@@ -1,6 +1,6 @@
 import { Context, Next } from "koa";
 import { Server } from "@server/index";
-import { ErrorTypes } from "@server/services/http/api/v1/responses/types";
+import { ErrorTypes } from "@server/services/httpService/api/v1/responses/types";
 import { HTTPError } from "../responses/errors";
 import { createServerErrorResponse } from "../responses";
 
@@ -9,7 +9,7 @@ export const ErrorMiddleware = async (ctx: Context, next: Next) => {
         await next();
     } catch (ex: any) {
         // Log the error, no matter what it is
-        Server().log(ex.message, "error");
+        Server().log(`API Error: ${ex?.message ?? ex}`, "error");
 
         // Use the custom HTTPError handler
         if (ex instanceof HTTPError) {

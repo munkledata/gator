@@ -18,7 +18,7 @@ import { isEmpty, isNotEmpty, safeTrim } from "@server/helpers/utils";
 
 // Helpers
 import { ChatResponse, HandleResponse, ServerMetadataResponse } from "@server/types";
-import { ResponseFormat, ResponseJson } from "@server/services/http/api/v1/responses/types";
+import { ResponseFormat, ResponseJson } from "@server/services/httpService/api/v1/responses/types";
 
 // Entities
 import { getChatResponse } from "@server/databases/imessage/entity/Chat";
@@ -27,10 +27,11 @@ import { getMessageResponse } from "@server/databases/imessage/entity/Message";
 import { getAttachmentResponse } from "@server/databases/imessage/entity/Attachment";
 import { DBMessageParams } from "@server/databases/imessage/types";
 import { ActionHandler } from "@server/api/v1/apple/actions";
-import { QueueItem } from "@server/services/queue/index";
+import { QueueItem } from "@server/services/queueService";
 import { restartMessages } from "@server/api/v1/apple/scripts";
 import { GeneralInterface } from "@server/api/v1/interfaces/generalInterface";
 import { MessageInterface } from "@server/api/v1/interfaces/messageInterface";
+import { convertAudio } from "@server/databases/imessage/helpers/utils";
 
 import {
     createSuccessResponse,
@@ -120,7 +121,7 @@ export class SocketRoutes {
                     return response(cb, "error", createBadRequestResponse("No service name provided!"));
 
                 // Make sure the service is one that we can handle
-                const serviceOpts = ["Ngrok", "LocalTunnel", "Dynamic DNS"];
+                const serviceOpts = ["Ngrok", "Cloudflare", "LocalTunnel", "Dynamic DNS"];
                 if (!serviceOpts.includes(params.service))
                     return response(
                         cb,
@@ -473,30 +474,7 @@ export class SocketRoutes {
 
                 // If the attachment is a caf, let's convert it
                 if (attachment.uti === "com.apple.coreaudio-format") {
-                    const newPath = `${FileSystem.convertDir}/${attachment.guid}.mp3`;
-
-                    // If the path doesn't exist, let's convert the attachment
-                    let failed = false;
-                    if (!fs.existsSync(newPath)) {
-                        try {
-                            Server().log(`Converting attachment, ${attachment.transferName}, to an MP3...`);
-                            await FileSystem.convertCafToMp3(attachment, newPath);
-                        } catch (ex: any) {
-                            failed = true;
-                            Server().log(`Failed to convert CAF to MP3 for attachment, ${attachment.transferName}`);
-                            Server().log(ex, "error");
-                        }
-                    }
-
-                    if (!failed) {
-                        // If conversion is successful, we need to modify the attachment a bit
-                        attachment.mimeType = "audio/mp3";
-                        attachment.filePath = newPath;
-                        attachment.transferName = basename(newPath).replace(".caf", ".mp3");
-
-                        // Set the fPath to the newly converted path
-                        fPath = newPath;
-                    }
+                    fPath = await convertAudio(attachment);
                 }
 
                 // Check if the file exists before trying to read it
@@ -537,8 +515,7 @@ export class SocketRoutes {
                     chatGuid: chats[0].guid,
                     limit: 1
                 });
-                if (isEmpty(messages))
-                    return response(cb, "last-chat-message", createNoDataResponse());
+                if (isEmpty(messages)) return response(cb, "last-chat-message", createNoDataResponse());
 
                 const result = await getMessageResponse(messages[0]);
                 return response(cb, "last-chat-message", createSuccessResponse(result));
@@ -594,26 +571,29 @@ export class SocketRoutes {
                 }
 
                 // Make sure we have a temp GUID, for matching
-                if ((tempGuid && (isEmpty(message))) || (!tempGuid && message))
+                if ((tempGuid && isEmpty(message)) || (!tempGuid && message))
                     return response(cb, "error", createBadRequestResponse("No temporary GUID provided with message"));
 
                 // Make sure that if we have an attachment, there is also a guid and name
                 if (params?.attachment && (!params.attachmentName || !params.attachmentGuid))
                     return response(cb, "error", createBadRequestResponse("No attachment name or GUID provided"));
 
-                if (typeof tempGuid === 'number') {
+                if (typeof tempGuid === "number") {
                     tempGuid = String(tempGuid);
                 }
 
                 // Debug logging
                 if (isNotEmpty(tempGuid)) {
-                    Server().log(`Attempting to send message using Temp GUID: ${tempGuid}`, 'debug');
+                    Server().log(`Attempting to send message using Temp GUID: ${tempGuid}`, "debug");
                 }
 
                 // Make sure the message isn't already in the queue
                 if (Server().httpService.sendCache.find(tempGuid)) {
-                    return response(cb, "error", createBadRequestResponse(
-                        `Message is already queued to be sent (Temp GUID: ${tempGuid})!`));
+                    return response(
+                        cb,
+                        "error",
+                        createBadRequestResponse(`Message is already queued to be sent (Temp GUID: ${tempGuid})!`)
+                    );
                 }
 
                 // Add to send cache
@@ -674,7 +654,7 @@ export class SocketRoutes {
 
                 // If it's the last chunk, but no message, default it to an empty string
                 if (!hasMore && !message) message = "";
-                if (!hasMore && !tempGuid && (isEmpty(message)))
+                if (!hasMore && !tempGuid && isEmpty(message))
                     return response(cb, "error", createBadRequestResponse("No temp GUID provided with message!"));
 
                 // If it's the last chunk, make sure there an attachment name
