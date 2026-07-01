@@ -8,6 +8,7 @@ import { Server as SocketServer } from "socket.io";
 import { Daemon } from "./bootstrap/daemon";
 import { HeadlessHostPlatform } from "./host-platform/electron-adapter";
 import { createConsoleLogger, type Logger } from "./core/logger";
+import { LogBuffer, bufferedConsoleSink } from "./core/logBuffer";
 import { DrizzleConfigStore } from "./data/config-db/DrizzleConfigStore";
 import { VaultedConfigStore } from "./data/config-db/VaultedConfigStore";
 import { MacKeychainSecretStore } from "./data/config-db/SecretStore";
@@ -110,6 +111,12 @@ export interface BackendOptions {
     zrokBinPath?: string;
     /** Root logger (defaults to a console logger). */
     logger?: Logger;
+    /**
+     * Recent-log ring buffer backing the app's read-only `get-logs` channel. Pass the SAME buffer
+     * whose sink is wired into `logger` (see {@link bufferedConsoleSink}) so captured lines are
+     * readable. Defaults to a fresh buffer wired into the default console logger.
+     */
+    logBuffer?: LogBuffer;
     /** If set, the built UI bundle at this directory is served at `/` (SPA). */
     serveUiFrom?: string;
     /**
@@ -135,7 +142,12 @@ export interface RunningBackend {
  */
 export async function startBbdBackend(options: BackendOptions = {}): Promise<RunningBackend> {
     const bootAt = Date.now();
-    const logger = options.logger ?? createConsoleLogger("bbd");
+    // Ring buffer of recent log lines so the app's "Server Logs" screen can read them over the
+    // password-authed API (no on-disk log file exists). The caller (daemon-entry) creates the
+    // buffer, wires its sink into its own logger, and passes BOTH here so get-logs sees the lines;
+    // headless/dev falls back to a fresh buffer wired into the default console logger.
+    const logBuffer = options.logBuffer ?? new LogBuffer(500);
+    const logger = options.logger ?? createConsoleLogger("bbd", { sink: bufferedConsoleSink(logBuffer) });
     const host = new HeadlessHostPlatform();
     const userDataPath = options.userDataPath ?? host.userDataPath();
     const messagesDir = options.messagesDir ?? path.join(os.homedir(), "Library", "Messages");
@@ -541,7 +553,8 @@ export async function startBbdBackend(options: BackendOptions = {}): Promise<Run
             permissions: new MacPermissions(),
             version: BBD_VERSION,
             emit: (event, data) => emitToAuthed(event, data),
-            logger
+            logger,
+            logBuffer
         })
     );
 

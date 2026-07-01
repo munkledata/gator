@@ -30,6 +30,38 @@ export class StatsReader {
         return this.#safe(() => this.#count("SELECT COUNT(*) c FROM message"), 0);
     }
 
+    /** Total chat count — a plain number. */
+    chatCount(): number {
+        return this.#safe(() => this.#count("SELECT COUNT(*) c FROM chat"), 0);
+    }
+
+    /** Total handle (registered iMessage number/email) count — a plain number. */
+    handleCount(): number {
+        return this.#safe(() => this.#count("SELECT COUNT(*) c FROM handle"), 0);
+    }
+
+    /** Total attachment count — [{ media_count }] (same shape as image/video). */
+    attachmentCount(): { media_count: number }[] {
+        return this.#safe(
+            () => [{ media_count: this.#count("SELECT COUNT(*) c FROM attachment") }],
+            [{ media_count: 0 }]
+        );
+    }
+
+    /** Location attachments (shared/pinned locations) — [{ media_count }]. */
+    locationCount(): { media_count: number }[] {
+        return this.#safe(
+            () => [
+                {
+                    media_count: this.#count(
+                        "SELECT COUNT(*) c FROM attachment WHERE mime_type = 'text/x-vlocation' OR uti = 'public.vlocation'"
+                    )
+                }
+            ],
+            [{ media_count: 0 }]
+        );
+    }
+
     /** Image attachments — [{ media_count }] (summed by the box). */
     imageCount(): { media_count: number }[] {
         return this.#safe(

@@ -117,6 +117,8 @@ export interface AttachmentV1 {
 export interface ServerInfoV1 {
     version: string;
     server_version: string;
+    /** Human-readable macOS version, e.g. "Sequoia 15.5" — the app's "macOS" status row. */
+    os_version: string;
     private_api: boolean;
     proxy_service: string | null;
     supports_header_auth: boolean;

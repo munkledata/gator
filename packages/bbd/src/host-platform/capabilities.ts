@@ -14,6 +14,7 @@
  */
 
 import os from "node:os";
+import { execFileSync } from "node:child_process";
 
 export interface MacOSVersion {
     /** macOS product major (11, 12, …, 15, 26). */
@@ -72,6 +73,32 @@ export function detectMacOSVersion(darwinRelease: string = os.release()): MacOSV
  */
 export function helperDylibDir(major: number = detectMacOSVersion().major): "macos11" | "macos10" {
     return major >= 11 ? "macos11" : "macos10";
+}
+
+let cachedMacOSVersionString: string | undefined;
+
+/**
+ * A human-readable macOS version for display (the app's "macOS" status row), e.g.
+ * "Sequoia 15.5". The Darwin kernel release gives a reliable *major* but an unreliable
+ * minor/patch (Darwin minor ≠ macOS minor), so we prefer the exact `sw_vers -productVersion`
+ * and fall back to the marketing name + major when that isn't available (non-macOS, tests).
+ * Cached — `sw_vers` is spawned at most once per process.
+ */
+export function macOSVersionString(): string {
+    if (cachedMacOSVersionString !== undefined) return cachedMacOSVersionString;
+    const detected = detectMacOSVersion();
+    let productVersion: string | undefined;
+    if (process.platform === "darwin") {
+        try {
+            productVersion = execFileSync("sw_vers", ["-productVersion"], { encoding: "utf8", timeout: 3000 }).trim();
+        } catch {
+            productVersion = undefined;
+        }
+    }
+    const marketingName = MACOS_NAMES[productVersion ? parseInt(productVersion, 10) || detected.major : detected.major];
+    const versionNumber = productVersion || String(detected.major);
+    cachedMacOSVersionString = marketingName ? `${marketingName} ${versionNumber}` : `macOS ${versionNumber}`;
+    return cachedMacOSVersionString;
 }
 
 export interface Capabilities {

@@ -1,5 +1,6 @@
 import { startBbdBackend } from "./backend";
 import { createConsoleLogger } from "./core/logger";
+import { LogBuffer, bufferedConsoleSink } from "./core/logBuffer";
 
 /**
  * The entry the Electron shell forks with `utilityProcess.fork()`. It runs the bbd
@@ -10,7 +11,11 @@ import { createConsoleLogger } from "./core/logger";
  */
 const toPort = (v: string | undefined): number | undefined => (v && /^\d+$/.test(v) ? Number(v) : undefined);
 
-const logger = createConsoleLogger("bbd");
+// Tee log lines into a ring buffer so the app's read-only `get-logs` channel can read them
+// (this same buffer is handed to the backend below). Without this the buffer stays empty,
+// because the backend uses THIS logger, not its own default.
+const logBuffer = new LogBuffer(500);
+const logger = createConsoleLogger("bbd", { sink: bufferedConsoleSink(logBuffer) });
 
 interface ParentPort {
     postMessage(message: unknown): void;
@@ -45,7 +50,8 @@ startBbdBackend({
     serveUiFrom: process.env.BBD_UI_DIR,
     // Dir containing appResources/ — locates the bundled helper dylibs for injection.
     resourcesDir: process.env.BBD_RESOURCES_DIR || undefined,
-    logger
+    logger,
+    logBuffer
 })
     .then(running => {
         logger.info(`bbd backend ready on :${running.port}`);

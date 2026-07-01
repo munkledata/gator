@@ -6,6 +6,7 @@ import type { ConfigStore } from "../../data/config-db/ConfigStore";
 import type { Device } from "../../notifications/types";
 import { sanitizeConfig } from "../../config/sanitize";
 import { isPublicHttpUrl } from "../../networking/webhook";
+import { macOSVersionString } from "../../host-platform/capabilities";
 
 /** Permissive "no meaningful input" schema. */
 const NoInput = z.object({}).passthrough();
@@ -65,6 +66,7 @@ export function buildCoreOperations(deps: CoreOperationDeps): Operation[] {
                 return {
                     version: deps.version,
                     server_version: deps.version, // the field name upstream/the app reads
+                    os_version: macOSVersionString(), // e.g. "Sequoia 15.5" for the app's macOS row
                     private_api: cfg.enablePrivateApi,
                     proxy_service: cfg.tunnelProvider === "none" ? null : cfg.tunnelProvider,
                     supports_header_auth: true // Gator's REST+socket adapters accept Authorization: Bearer

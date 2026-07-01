@@ -129,6 +129,69 @@ test("reinject-helper is local-admin-only and invokes the injector", async () =>
     assert.deepEqual(d.skipped, ["FaceTime"]);
 });
 
+test("restart-imessage is password-accessible (NOT admin-only) and relaunches the helper", async () => {
+    const store = new InMemoryConfigStore();
+    let called = 0;
+    const deps = {
+        configService: new ConfigService(store, new EventBus(), silent),
+        configStore: store,
+        version: "2.0.0",
+        emit: () => {},
+        logger: silent,
+        helperInjector: {
+            reinject: async () => {
+                called += 1;
+                return { injected: ["Messages"], skipped: [] };
+            }
+        }
+    } as unknown as AdminCommandDeps;
+    const op = buildAdminCommandOperations(deps).find(o => o.name === "admin-command")!;
+    // Unlike reinject-helper, a REMOTE password caller is allowed (the app invokes this).
+    const r = await executeOperation(op, { input: { channel: "restart-imessage" }, credential: "pw" }, ctx, auth);
+    assert.equal(r.status, 200);
+    assert.equal(called, 1);
+    assert.equal((r.data as Record<string, unknown>).success, true);
+});
+
+test("get-logs returns recent buffered log lines on the password path", async () => {
+    const store = new InMemoryConfigStore();
+    const deps = {
+        configService: new ConfigService(store, new EventBus(), silent),
+        configStore: store,
+        version: "2.0.0",
+        emit: () => {},
+        logger: silent,
+        logBuffer: { text: (n: number) => `last ${n} lines` }
+    } as unknown as AdminCommandDeps;
+    const op = buildAdminCommandOperations(deps).find(o => o.name === "admin-command")!;
+    const r = await executeOperation(op, { input: { channel: "get-logs", data: { count: 42 } }, credential: "pw" }, ctx, auth);
+    assert.equal(r.status, 200);
+    assert.equal((r.data as { logs: string }).logs, "last 42 lines");
+});
+
+test("new home-screen stat channels route to the StatsReader", async () => {
+    const store = new InMemoryConfigStore();
+    const deps = {
+        configService: new ConfigService(store, new EventBus(), silent),
+        configStore: store,
+        version: "2.0.0",
+        emit: () => {},
+        logger: silent,
+        stats: {
+            chatCount: () => 12,
+            handleCount: () => 34,
+            attachmentCount: () => [{ media_count: 56 }],
+            locationCount: () => [{ media_count: 7 }]
+        }
+    } as unknown as AdminCommandDeps;
+    const op = buildAdminCommandOperations(deps).find(o => o.name === "admin-command")!;
+    const call = (channel: string) => executeOperation(op, { input: { channel }, credential: "pw" }, ctx, auth);
+    assert.equal((await call("get-chat-count")).data, 12);
+    assert.equal((await call("get-handle-count")).data, 34);
+    assert.deepEqual((await call("get-chat-attachment-count")).data, [{ media_count: 56 }]);
+    assert.deepEqual((await call("get-chat-location-count")).data, [{ media_count: 7 }]);
+});
+
 test("get-config (read) is allowed via password and never leaks secrets (audit F9/F15)", async () => {
     const { op, configService } = setup();
     await configService.update({ password: "super-secret-pw" });

@@ -25,6 +25,7 @@ import { isMinSonoma14_4 } from "../../findmy/macosVersion";
 import { detectMacOSVersion } from "../../host-platform/capabilities";
 import type { FirebaseSetupService } from "../../notifications/fcm/FirebaseSetupService";
 import type { Logger } from "../../core/logger";
+import type { LogBuffer } from "../../core/logBuffer";
 
 export interface AdminCommandDeps {
     configService: ConfigService;
@@ -50,6 +51,8 @@ export interface AdminCommandDeps {
     /** Push a Socket.IO event to all connected clients (former main->renderer pushes). */
     emit: (event: string, data: unknown) => void;
     logger: Logger;
+    /** Recent-log ring buffer backing the read-only `get-logs` channel. */
+    logBuffer: LogBuffer;
 }
 
 type Handler = (data: Record<string, unknown>) => Promise<unknown> | unknown;
@@ -233,6 +236,47 @@ export function buildAdminCommandOperations(deps: AdminCommandDeps): Operation[]
             { name: "macOS Messages running", pass: true }
         ],
 
+        // --- server-management actions (password-accessible; the app's Server Management screen) ---
+        // These are intentionally NOT in ADMIN_ONLY_CHANNELS: unlike `reinject-helper` (kept
+        // local-only), the app is meant to invoke them over the password-authed API.
+        // Restart iMessage: relaunch the Messages/FaceTime helper apps (same mechanism as
+        // reinject-helper). Returns which apps were relaunched vs skipped (toggle off).
+        "restart-imessage": async () => {
+            const result = await deps.helperInjector.reinject();
+            return { success: true, ...result };
+        },
+        // Soft restart: reload the helper (Private API) and bounce the tunnel, without exiting.
+        "soft-restart": async () => {
+            const result = await deps.helperInjector.reinject();
+            try {
+                if (zrok.isRunning()) {
+                    await zrok.stop();
+                    await zrok.start();
+                }
+            } catch (e) {
+                logger.warn("soft-restart: tunnel bounce failed", e);
+            }
+            return { success: true, ...result };
+        },
+        // Hard restart: exit so launchd (KeepAlive) / the app shell respawns us. Ack first, then
+        // exit on a short unref'd delay so the client receives the response. Guarded under Jest so
+        // exercising this channel in a test can't kill the runner.
+        "hard-restart": () => {
+            logger.info("hard-restart requested via admin-command");
+            const t = setTimeout(() => {
+                logger.info("hard-restart: exiting for respawn");
+                if (process.env.JEST_WORKER_ID === undefined) process.exit(0);
+            }, 250);
+            t.unref?.();
+            return { success: true, message: "Server restarting" };
+        },
+        // Read-only recent server logs (in-memory ring buffer; there is no on-disk log file).
+        "get-logs": d => {
+            const requested = Number(d.count ?? d.limit ?? 500);
+            const limit = Number.isFinite(requested) && requested > 0 ? requested : 500;
+            return { logs: deps.logBuffer.text(limit) };
+        },
+
         // --- environment / status ---
         "get-env": () => ({
             version: deps.version,
@@ -246,8 +290,12 @@ export function buildAdminCommandOperations(deps: AdminCommandDeps): Operation[]
 
         // --- home-screen stats (read path; degrade to 0 without a real chat.db) ---
         "get-message-count": () => stats.messageCount(),
+        "get-chat-count": () => stats.chatCount(),
+        "get-handle-count": () => stats.handleCount(),
+        "get-chat-attachment-count": () => stats.attachmentCount(),
         "get-chat-image-count": () => stats.imageCount(),
         "get-chat-video-count": () => stats.videoCount(),
+        "get-chat-location-count": () => stats.locationCount(),
         "get-group-message-counts": () => stats.groupMessageCounts(),
         "get-best-friend": () => stats.bestFriend(),
 
