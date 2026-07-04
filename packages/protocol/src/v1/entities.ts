@@ -45,8 +45,19 @@ export interface MessageV1 {
     groupTitle: string | null;
     groupActionType: number | null;
     associatedMessageGuid: string | null;
-    /** Reaction name (e.g. "love", "-like"), or the stringified code, or null. */
+    /**
+     * Reaction name, or the stringified code, or null. Classic tapbacks: "love"/"-love",
+     * "like"/"-like", "dislike", "laugh", "emphasize", "question". macOS 15 / iOS 18+:
+     * "emoji"/"-emoji" (arbitrary-emoji tapback — the glyph is in `associatedMessageEmoji`)
+     * and "sticker"/"-sticker".
+     */
     associatedMessageType: string | null;
+    /**
+     * The literal emoji character for an emoji tapback (`associatedMessageType` "emoji"/"-emoji",
+     * macOS 15 / iOS 18+). null for classic tapbacks, non-reaction messages, and chat.dbs from
+     * macOS 14 and earlier (which lack the `associated_message_emoji` column).
+     */
+    associatedMessageEmoji: string | null;
     balloonBundleId: string | null;
     expressiveSendStyleId: string | null;
     threadOriginatorGuid: string | null;
@@ -88,6 +99,13 @@ export interface ChatV1 {
     groupId: string | null;
     participants?: HandleV1[];
     lastMessage?: MessageV1 | null;
+    /**
+     * Additive (macOS 26): the GUID of the chat's synced "transcript background" (chat
+     * wallpaper), when one is set. Present only for chats that have a background — a chat
+     * without one is byte-identical to before (key omitted). Also serves as the version key:
+     * fetch `GET /api/v1/chat/:guid/background` and refetch when this GUID changes.
+     */
+    backgroundChannelGuid?: string | null;
 }
 
 /** v1 handle DTO — wire-compatible with the legacy HandleResponse. */

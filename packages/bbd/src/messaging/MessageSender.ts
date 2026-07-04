@@ -40,7 +40,18 @@ export interface SendAttachmentInput {
 export interface SendReactionInput {
     chatGuid: string;
     messageGuid: string;
+    /**
+     * Classic tapback name ("love"/"-love", "like", "dislike", "laugh", "emphasize",
+     * "question", …) or the emoji-tapback selector "emoji"/"-emoji" (macOS 15+). When an
+     * emoji tapback, pass the glyph in {@link emoji}.
+     */
     reactionType: string;
+    /**
+     * The emoji glyph for an arbitrary-emoji tapback (macOS 15 / iOS 18+). Presence routes
+     * the helper to the emoji-tapback factory (associated_message_type 2006/3006); omit for
+     * classic tapbacks.
+     */
+    emoji?: string;
     /** Message part to react to (multi-part messages); defaults to 0. */
     partIndex?: number;
 }
@@ -132,14 +143,16 @@ export class MessageSender {
     }
 
     async sendReaction(input: SendReactionInput): Promise<SendResult> {
-        return this.#privateApi("send-reaction", {
+        return this.#privateApi("send-reaction", compact({
             chatGuid: input.chatGuid,
             // The dylib's reaction handler keys off `selectedMessageGuid` + `partIndex`
             // (not `messageGuid`) — sending `messageGuid` here silently no-op'd tapbacks.
             selectedMessageGuid: input.messageGuid,
             partIndex: input.partIndex ?? 0,
-            reactionType: input.reactionType
-        });
+            reactionType: input.reactionType,
+            // Only present for emoji tapbacks; the helper routes on this to the emoji factory.
+            reactionEmoji: input.emoji
+        }));
     }
 
     /**

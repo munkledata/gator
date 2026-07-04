@@ -150,17 +150,36 @@ export function buildReadOperations(deps: ReadOperationDeps): Operation[] {
                 });
 
                 const want = wantSet(input.with);
-                // No attachment hydration requested → byte-identical to before (bare serializeMessage).
-                if (!want.has("attachments") && !want.has("attachment")) {
+                const wantHandle = want.has("handle");
+                const wantAttachments = want.has("attachments") || want.has("attachment");
+                // No hydration requested → byte-identical to before (bare serializeMessage).
+                if (!wantHandle && !wantAttachments) {
                     return { messages: messages.map(row => serializeMessage(row)) };
                 }
 
+                // Batch-fetch the page's sender handles (so a group message carries its sender —
+                // matches query-messages; without this the app's chat-open backfill stores a null
+                // handle and renders every sender as an unknown "?" avatar).
+                let handlesByRowId: Map<number, Record<string, unknown>> | undefined;
+                if (wantHandle) {
+                    const handleIds = [
+                        ...new Set(
+                            messages
+                                .map(row => Number(row["handle_id"]))
+                                .filter(id => Number.isFinite(id) && id > 0)
+                        )
+                    ];
+                    handlesByRowId = deps.handleReader.getHandlesByRowIds(handleIds);
+                }
                 // Batch-fetch this page's attachments in one query, keyed by message guid.
-                const guids = messages.map(row => String(row["guid"]));
-                const byGuid = deps.attachmentReader.getMessageAttachmentsBatch(guids);
+                const attsByGuid = wantAttachments
+                    ? deps.attachmentReader.getMessageAttachmentsBatch(messages.map(row => String(row["guid"])))
+                    : undefined;
                 return {
                     messages: messages.map(row => {
-                        const extra: MessageExtra = { attachments: byGuid.get(String(row["guid"])) ?? [] };
+                        const extra: MessageExtra = {};
+                        if (handlesByRowId) extra.handle = handlesByRowId.get(Number(row["handle_id"])) ?? null;
+                        if (attsByGuid) extra.attachments = attsByGuid.get(String(row["guid"])) ?? [];
                         return serializeMessage(row, extra);
                     })
                 };

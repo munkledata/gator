@@ -33,6 +33,10 @@ export const WANTED_MESSAGE_COLUMNS: readonly string[] = [
     "group_action_type",
     "associated_message_guid",
     "associated_message_type",
+    // macOS 15 (Sequoia) / iOS 18+: the literal emoji grapheme for an emoji tapback
+    // (associated_message_type 2006/3006). Absent on macOS 14 and earlier — ColumnSet.project
+    // drops it there, so the SELECT never references a missing column.
+    "associated_message_emoji",
     "balloon_bundle_id",
     "payload_data",
     "expressive_send_style_id",

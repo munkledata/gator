@@ -35,6 +35,7 @@ import { AttachmentReader } from "./data/imessage/AttachmentReader";
 import { AttachmentStreamer } from "./data/imessage/AttachmentStreamer";
 import { mountAttachmentRoutes } from "./api/attachmentRoutes";
 import { mountContactAvatarRoutes } from "./api/contactAvatarRoutes";
+import { mountChatBackgroundRoutes } from "./api/chatBackgroundRoutes";
 import { excludeFromBackups } from "./host-platform/backupExclusion";
 import { parseHelperEvent } from "./private-api/eventValidation";
 import { FramedUdsTransport } from "./private-api/PrivateApiTransport";
@@ -604,6 +605,12 @@ export async function startBbdBackend(options: BackendOptions = {}): Promise<Run
         mountFastify(target, registry, { logger, auth });
         mountAttachmentRoutes(target, { streamer: attachmentStreamer, auth });
         mountContactAvatarRoutes(target, { contacts, auth });
+        mountChatBackgroundRoutes(target, {
+            chatReader,
+            messagesDir,
+            cacheDir: path.join(userDataPath, "cache", "backgrounds"),
+            auth
+        });
         // The OAuth callback + the static admin SPA are LOCAL-UI-ONLY surfaces (audit F17):
         // Google only ever redirects to the loopback 127.0.0.1 callback, and the admin SPA must
         // never be reachable through a public tunnel/TLS endpoint. Gating both on `withUi`

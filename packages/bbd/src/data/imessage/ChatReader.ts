@@ -14,7 +14,10 @@ export const WANTED_CHAT_COLUMNS: readonly string[] = [
     "is_archived",
     "group_id",
     "room_name",
-    "last_addressed_handle"
+    "last_addressed_handle",
+    // NSKeyedArchiver/bplist BLOB; carries the synced transcript-background (macOS 26)
+    // under `backgroundChannelGUID` — serializeChat extracts just that GUID from it.
+    "properties"
 ];
 
 export interface GetChatsParams {
@@ -96,6 +99,22 @@ export class ChatReader {
         const cols = this.#chatCols.map(c => `chat.${c}`).join(", ");
         const sql = `SELECT ${cols} FROM chat WHERE chat.guid = @guid LIMIT 1`;
         return this.#db.prepare(sql).get({ guid }) as Record<string, unknown> | undefined;
+    }
+
+    /**
+     * The raw `properties` BLOB for a chat guid (or null). Backs the chat-background route,
+     * which extracts `backgroundChannelGUID` from it. The guid is bound as `@guid`.
+     */
+    getPropertiesBlob(guid: string): Buffer | null {
+        try {
+            const row = this.#db
+                .prepare("SELECT properties FROM chat WHERE guid = @guid LIMIT 1")
+                .get({ guid }) as { properties?: Buffer | null } | undefined;
+            const p = row?.properties;
+            return Buffer.isBuffer(p) ? p : null;
+        } catch {
+            return null;
+        }
     }
 
     getChatMessages(params: GetChatMessagesParams): Record<string, unknown>[] {

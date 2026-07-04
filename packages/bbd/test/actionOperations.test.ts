@@ -78,6 +78,41 @@ test("send-reaction / edit / unsend / typing / read map to the right actions", a
     );
 });
 
+test("send-reaction forwards an emoji tapback glyph to the helper", async () => {
+    const { transport, by } = setup();
+    const r = await executeOperation(
+        by("send-reaction"),
+        { input: { chatGuid: "c", messageGuid: "m", reactionType: "emoji", reactionEmoji: "🎉" }, credential: "pw" },
+        ctx,
+        auth
+    );
+    assert.equal(r.status, 200);
+    assert.equal(transport.requests[0]!.action, "send-reaction");
+    assert.equal((transport.requests[0]!.data as { reactionEmoji?: string }).reactionEmoji, "🎉");
+});
+
+test("send-reaction rejects an emoji tapback with no glyph (400)", async () => {
+    const { by } = setup();
+    const r = await executeOperation(
+        by("send-reaction"),
+        { input: { chatGuid: "c", messageGuid: "m", reactionType: "emoji" }, credential: "pw" },
+        ctx,
+        auth
+    );
+    assert.equal(r.status, 400);
+});
+
+test("send-reaction rejects a glyph on a classic tapback (400) — no silent override", async () => {
+    const { by } = setup();
+    const r = await executeOperation(
+        by("send-reaction"),
+        { input: { chatGuid: "c", messageGuid: "m", reactionType: "love", reactionEmoji: "🎉" }, credential: "pw" },
+        ctx,
+        auth
+    );
+    assert.equal(r.status, 400);
+});
+
 test("group management maps to the right helper actions and returns the updated chat", async () => {
     const { transport, by } = setup();
     const rn = await executeOperation(by("rename-chat"), { input: { guid: "c", displayName: "New" }, credential: "pw" }, ctx, auth);

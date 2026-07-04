@@ -215,6 +215,51 @@ test("get-chat-messages returns a chat's messages, newest first, bound by guid",
     assert.equal((none.data as { messages: unknown[] }).messages.length, 0);
 });
 
+test("get-chat-messages surfaces an emoji tapback's type + glyph on a macOS 15+ schema", async () => {
+    // A message table that HAS the macOS 15 associated_message_emoji column, with an emoji
+    // tapback row (type 2006 carries the glyph) alongside a classic tapback (type 2000).
+    const db = new Database(":memory:");
+    db.exec(`
+        CREATE TABLE chat(ROWID INTEGER PRIMARY KEY AUTOINCREMENT, guid TEXT, chat_identifier TEXT,
+            display_name TEXT, style INTEGER, is_archived INTEGER DEFAULT 0, group_id TEXT);
+        CREATE TABLE message(ROWID INTEGER PRIMARY KEY AUTOINCREMENT, guid TEXT, text TEXT, date INTEGER,
+            is_from_me INTEGER DEFAULT 0, associated_message_type INTEGER DEFAULT 0,
+            associated_message_guid TEXT, associated_message_emoji TEXT DEFAULT NULL);
+        CREATE TABLE chat_message_join(chat_id INTEGER, message_id INTEGER);
+        CREATE TABLE chat_handle_join(chat_id INTEGER, handle_id INTEGER);
+        CREATE TABLE handle(ROWID INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT, country TEXT, service TEXT, uncanonicalized_id TEXT);
+        CREATE TABLE attachment(ROWID INTEGER PRIMARY KEY AUTOINCREMENT, guid TEXT, mime_type TEXT, transfer_name TEXT, total_bytes INTEGER, is_sticker INTEGER DEFAULT 0, hide_attachment INTEGER DEFAULT 0);
+        CREATE TABLE message_attachment_join(message_id INTEGER, attachment_id INTEGER);
+    `);
+    db.prepare("INSERT INTO chat(guid, chat_identifier, display_name, style) VALUES (?,?,?,?)")
+        .run("iMessage;-;+15551234567", "+15551234567", "Alice", 45);
+    const m = db.prepare(
+        "INSERT INTO message(guid, text, date, associated_message_type, associated_message_guid, associated_message_emoji) VALUES (?,?,?,?,?,?)"
+    );
+    m.run("base", "hello", 1000, 0, null, null); // the reacted-to message
+    m.run("classic", null, 2000, 2000, "p:0/base", null); // classic Loved tapback
+    m.run("emoji", null, 3000, 2006, "p:0/base", "🎉"); // emoji tapback carries the glyph
+    db.prepare("INSERT INTO chat_message_join(chat_id, message_id) VALUES (1,1),(1,2),(1,3)").run();
+
+    const r = await executeOperation(
+        ops(db)("get-chat-messages"),
+        { input: { guid: "iMessage;-;+15551234567" }, credential: "pw" },
+        ctx,
+        auth
+    );
+    assert.equal(r.status, 200);
+    const byGuid = new Map(
+        (r.data as { messages: { guid: string; associatedMessageType: string | null; associatedMessageEmoji: string | null }[] }).messages.map(
+            x => [x.guid, x]
+        )
+    );
+    assert.equal(byGuid.get("emoji")!.associatedMessageType, "emoji");
+    assert.equal(byGuid.get("emoji")!.associatedMessageEmoji, "🎉");
+    // A classic tapback on the same (emoji-capable) schema has no glyph.
+    assert.equal(byGuid.get("classic")!.associatedMessageType, "love");
+    assert.equal(byGuid.get("classic")!.associatedMessageEmoji, null);
+});
+
 test("get-chat-messages WITHOUT `with` omits attachments (byte-identical to before)", async () => {
     const by = ops(seed());
     const r = await executeOperation(
@@ -227,6 +272,36 @@ test("get-chat-messages WITHOUT `with` omits attachments (byte-identical to befo
     const msgs = (r.data as { messages: Record<string, unknown>[] }).messages;
     assert.equal(msgs.length, 2);
     for (const m of msgs) assert.equal("attachments" in m, false);
+});
+
+test("get-chat-messages WITH handle hydrates each message's sender (fixes the '?' avatar)", async () => {
+    const by = ops(seedTwoChats());
+    const r = await executeOperation(
+        by("get-chat-messages"),
+        { input: { guid: "iMessage;-;+1111", with: "handle" }, credential: "pw" },
+        ctx,
+        auth
+    );
+    assert.equal(r.status, 200);
+    type Row = { guid: string; handle: { address: string } | null };
+    const msgs = (r.data as { messages: Row[] }).messages;
+    assert.equal(msgs.length, 2);
+    // Both of ChatA's messages carry their sender (+1111) — previously the sender was never
+    // hydrated here, so the app stored a null handle and rendered every sender as "?".
+    for (const m of msgs) assert.equal(m.handle!.address, "+1111");
+});
+
+test("get-chat-messages WITHOUT handle omits the sender (byte-identical to before)", async () => {
+    const by = ops(seedTwoChats());
+    const r = await executeOperation(
+        by("get-chat-messages"),
+        { input: { guid: "iMessage;-;+1111" }, credential: "pw" },
+        ctx,
+        auth
+    );
+    assert.equal(r.status, 200);
+    const msgs = (r.data as { messages: Record<string, unknown>[] }).messages;
+    for (const m of msgs) assert.equal("handle" in m, false);
 });
 
 test("get-chat-messages WITH attachments nests each message's own attachments", async () => {

@@ -129,6 +129,34 @@ test("sendReaction requires the Private API", async () => {
     );
 });
 
+test("sendReaction keys the helper off selectedMessageGuid and omits reactionEmoji for classic tapbacks", async () => {
+    const t = new FakeTransport();
+    const sender = new MessageSender(t, new AppleScriptFallback(new FakeRunner(), silent), silent);
+    await sender.sendReaction({ chatGuid: "c", messageGuid: "m", reactionType: "love", partIndex: 1 });
+    assert.equal(t.lastRequest?.action, "send-reaction");
+    assert.deepEqual(t.lastRequest?.data, {
+        chatGuid: "c",
+        selectedMessageGuid: "m",
+        partIndex: 1,
+        reactionType: "love"
+    });
+    // The emoji key must be absent (not null/undefined) so the helper takes the classic path.
+    assert.equal("reactionEmoji" in (t.lastRequest?.data ?? {}), false);
+});
+
+test("sendReaction forwards the glyph as reactionEmoji for an emoji tapback (macOS 15+)", async () => {
+    const t = new FakeTransport();
+    const sender = new MessageSender(t, new AppleScriptFallback(new FakeRunner(), silent), silent);
+    await sender.sendReaction({ chatGuid: "c", messageGuid: "m", reactionType: "emoji", emoji: "🎉" });
+    assert.deepEqual(t.lastRequest?.data, {
+        chatGuid: "c",
+        selectedMessageGuid: "m",
+        partIndex: 0,
+        reactionType: "emoji",
+        reactionEmoji: "🎉"
+    });
+});
+
 test("a Private-API error surfaces to the caller", async () => {
     const t = new FakeTransport();
     t.response = { error: "send failed" };
@@ -155,8 +183,35 @@ test("serializeMessage projects a row to the v1 DTO with date + reaction decodin
     // reaction codes become their legacy string name (NOT a number — wire compat)
     assert.equal(serializeMessage({ guid: "g", associated_message_type: 2000 }).associatedMessageType, "love");
     assert.equal(serializeMessage({ guid: "g", associated_message_type: 3001 }).associatedMessageType, "-like");
+    // legacy sticker (1000) still maps to "sticker"
+    assert.equal(serializeMessage({ guid: "g", associated_message_type: 1000 }).associatedMessageType, "sticker");
     // non-reaction codes become the stringified number
     assert.equal(serializeMessage({ guid: "g", associated_message_type: 5 }).associatedMessageType, "5");
+});
+
+test("serializeMessage decodes emoji + sticker tapbacks (macOS 15+) and carries the glyph", () => {
+    // Emoji tapback: type 2006/3006 → "emoji"/"-emoji", glyph surfaced from associated_message_emoji.
+    const add = serializeMessage({ guid: "g", associated_message_type: 2006, associated_message_emoji: "🎉" });
+    assert.equal(add.associatedMessageType, "emoji");
+    assert.equal(add.associatedMessageEmoji, "🎉");
+
+    const remove = serializeMessage({ guid: "g", associated_message_type: 3006, associated_message_emoji: "🎉" });
+    assert.equal(remove.associatedMessageType, "-emoji");
+    assert.equal(remove.associatedMessageEmoji, "🎉");
+
+    // Sticker tapback: type 2007/3007 → "sticker"/"-sticker" (previously leaked as the raw code).
+    assert.equal(serializeMessage({ guid: "g", associated_message_type: 2007 }).associatedMessageType, "sticker");
+    assert.equal(serializeMessage({ guid: "g", associated_message_type: 3007 }).associatedMessageType, "-sticker");
+
+    // A classic tapback / a macOS 14- row (no emoji column) → null glyph, not undefined.
+    assert.equal(serializeMessage({ guid: "g", associated_message_type: 2000 }).associatedMessageEmoji, null);
+    assert.equal(serializeMessage({ guid: "g" }).associatedMessageEmoji, null);
+
+    // Defensive: a stray glyph on a non-emoji type is not surfaced (gated on isEmojiReaction).
+    assert.equal(
+        serializeMessage({ guid: "g", associated_message_type: 2000, associated_message_emoji: "🎉" }).associatedMessageEmoji,
+        null
+    );
 });
 
 test("serializeMessage maps missing columns to null without throwing", () => {

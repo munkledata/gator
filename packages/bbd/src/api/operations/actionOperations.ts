@@ -120,14 +120,35 @@ export function buildActionOperations(deps: ActionOperationDeps): Operation[] {
             method: "POST",
             path: "/api/v1/message/react",
             auth: true,
-            input: z.object({
-                chatGuid: z.string().min(1),
-                messageGuid: z.string().min(1),
-                reactionType: z.string().min(1),
-                partIndex: z.coerce.number().int().min(0).optional()
-            }),
-            summary: "Send a tapback (Private API)",
-            handler: (_ctx, input) => deps.sender.sendReaction(input)
+            input: z
+                .object({
+                    chatGuid: z.string().min(1),
+                    // Classic tapback name or the emoji selector "emoji"/"-emoji" (macOS 15+).
+                    reactionType: z.string().min(1),
+                    messageGuid: z.string().min(1),
+                    // The emoji glyph, required when reactionType is "emoji"/"-emoji".
+                    reactionEmoji: z.string().min(1).optional(),
+                    partIndex: z.coerce.number().int().min(0).optional()
+                })
+                // An emoji tapback needs a glyph; a classic tapback must not carry one (else the
+                // glyph would silently override the named type into an emoji tapback).
+                .refine(v => !/^-?emoji$/i.test(v.reactionType) || (v.reactionEmoji?.length ?? 0) > 0, {
+                    message: 'reactionEmoji is required when reactionType is "emoji" or "-emoji"',
+                    path: ["reactionEmoji"]
+                })
+                .refine(v => /^-?emoji$/i.test(v.reactionType) || v.reactionEmoji === undefined, {
+                    message: 'reactionEmoji is only valid when reactionType is "emoji" or "-emoji"',
+                    path: ["reactionEmoji"]
+                }),
+            summary: "Send a tapback — classic or an arbitrary-emoji tapback (Private API, macOS 15+)",
+            handler: (_ctx, input) =>
+                deps.sender.sendReaction({
+                    chatGuid: input.chatGuid,
+                    messageGuid: input.messageGuid,
+                    reactionType: input.reactionType,
+                    emoji: input.reactionEmoji,
+                    partIndex: input.partIndex
+                })
         }),
         defineOperation({
             name: "start-typing",

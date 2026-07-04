@@ -1,5 +1,6 @@
 import { serializeHandle } from "./handleSerializer";
 import { serializeMessage } from "./messageSerializer";
+import { extractBackgroundChannelGuid } from "../data/imessage/transcriptBackground";
 import type { ChatV1 } from "@bluebubbles/protocol";
 
 /**
@@ -29,6 +30,11 @@ export function serializeChat(row: Record<string, unknown>, extra?: ChatExtra): 
         isArchived: bool(row["is_archived"]),
         groupId: str(row["group_id"])
     };
+    // macOS 26 synced background: emit the channel GUID only when the chat actually has one
+    // (parsed from the raw `properties` BLOB, if present on the row). Chats without a
+    // background stay byte-identical — the key is omitted, not set to null.
+    const bgGuid = extractBackgroundChannelGuid(row["properties"]);
+    if (bgGuid) out.backgroundChannelGuid = bgGuid;
     // Presence (the property existing on `extra`), not value, drives the wire fields:
     // an absent property means the hydration wasn't requested (key omitted); a present
     // one means it was, so it always emits — even when empty (`[]` / `null`).

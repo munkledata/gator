@@ -34,7 +34,11 @@ export function unixMsToAppleNanos(unixMs: number): number {
 }
 
 /** associated_message_type → reaction name. 2000–2005 add, 3000–3005 remove;
- *  2006/3006 sticker, 2007/3007 emoji (macOS 14+). */
+ *  2006/3006 arbitrary-emoji tapback (glyph in `associated_message_emoji`),
+ *  2007/3007 sticker tapback. Emoji + sticker tapbacks are macOS 15 (Sequoia) /
+ *  iOS 18+ and carry unchanged into macOS 26 (Tahoe). The 2006↔emoji / 2007↔sticker
+ *  assignment is verified against Apple's chat.db (imessage-exporter `get_tapback`);
+ *  it was previously transposed here. */
 export const REACTION_TYPES: Readonly<Record<number, string>> = {
     2000: "love",
     2001: "like",
@@ -42,17 +46,22 @@ export const REACTION_TYPES: Readonly<Record<number, string>> = {
     2003: "laugh",
     2004: "emphasize",
     2005: "question",
-    2006: "sticker",
-    2007: "emoji",
+    2006: "emoji",
+    2007: "sticker",
     3000: "-love",
     3001: "-like",
     3002: "-dislike",
     3003: "-laugh",
     3004: "-emphasize",
     3005: "-question",
-    3006: "-sticker",
-    3007: "-emoji"
+    3006: "-emoji",
+    3007: "-sticker"
 };
+
+/** True for the emoji-tapback add/remove codes, whose glyph lives in `associated_message_emoji`. */
+export function isEmojiReaction(associatedMessageType: number | null | undefined): boolean {
+    return associatedMessageType === 2006 || associatedMessageType === 3006;
+}
 
 export function isReaction(associatedMessageType: number | null | undefined): boolean {
     return associatedMessageType != null && associatedMessageType >= 2000 && associatedMessageType <= 3007;

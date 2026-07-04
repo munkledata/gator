@@ -1,4 +1,4 @@
-import { appleDateToUnixMs } from "../data/imessage/appleConstants";
+import { appleDateToUnixMs, isEmojiReaction, REACTION_TYPES } from "../data/imessage/appleConstants";
 import { attributedBodyText } from "../data/imessage/attributedBody";
 import { serializeAttachment } from "./attachmentSerializer";
 import { serializeChat } from "./chatSerializer";
@@ -26,28 +26,17 @@ export type { MessageV1 as MessageResponse } from "@bluebubbles/protocol";
  * `MessageTypeTransformer` (ReactionIdToString): a reaction code maps to its name,
  * 0 maps to null, anything else is the code stringified. Clients parse this field
  * as a string, so emitting a number would break them.
+ *
+ * The reaction names come from the centralized {@link REACTION_TYPES} (the single
+ * source of truth, shared with `isReaction`), so the newer emoji (2006/3006) and
+ * sticker (2007/3007) tapbacks serialize to "emoji"/"sticker" instead of leaking
+ * their raw code. `0` (no reaction) and the legacy `1000` sticker are wire additions
+ * on top of that map.
  */
-const REACTION_ID_TO_STRING: Readonly<Record<number, string | null>> = {
-    0: null,
-    1000: "sticker",
-    2000: "love",
-    2001: "like",
-    2002: "dislike",
-    2003: "laugh",
-    2004: "emphasize",
-    2005: "question",
-    3000: "-love",
-    3001: "-like",
-    3002: "-dislike",
-    3003: "-laugh",
-    3004: "-emphasize",
-    3005: "-question"
-};
-
 function associatedMessageTypeToString(code: number | null): string | null {
-    if (code == null) return null;
-    if (code in REACTION_ID_TO_STRING) return REACTION_ID_TO_STRING[code]!;
-    return String(code);
+    if (code == null || code === 0) return null;
+    if (code === 1000) return "sticker";
+    return REACTION_TYPES[code] ?? String(code);
 }
 
 const str = (v: unknown): string | null => (typeof v === "string" ? v : null);
@@ -94,6 +83,12 @@ export function serializeMessage(row: Record<string, unknown>, extra?: MessageEx
         groupActionType: numOrNull(row["group_action_type"]),
         associatedMessageGuid: str(row["associated_message_guid"]),
         associatedMessageType: associatedMessageTypeToString(numOrNull(row["associated_message_type"])),
+        // The literal emoji grapheme for an emoji tapback (associated_message_type 2006/3006).
+        // null for classic tapbacks, non-reactions, and on macOS 14- where the column doesn't exist.
+        // Gated on the type so the glyph can never leak onto a non-emoji message.
+        associatedMessageEmoji: isEmojiReaction(numOrNull(row["associated_message_type"]))
+            ? str(row["associated_message_emoji"])
+            : null,
         balloonBundleId: str(row["balloon_bundle_id"]),
         expressiveSendStyleId: str(row["expressive_send_style_id"]),
         threadOriginatorGuid: str(row["thread_originator_guid"]),
