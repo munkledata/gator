@@ -2,9 +2,11 @@
 // Making them relative to the scripts folder will break the commands
 module.exports = {
     "productName": "Gator",
-    // appId is intentionally kept as the upstream value for client wire-compat and
-    // userData continuity (changing it would orphan existing installs' config/data dir).
-    "appId": "com.BlueBubbles.BlueBubbles-Server",
+    // Gator's own bundle id (renamed from the upstream com.BlueBubbles.BlueBubbles-Server).
+    // A distinct id gives Gator its own macOS userData dir + TCC grants, so it can run
+    // side-by-side with a stock BlueBubbles.app install. A fresh install re-grants Full Disk
+    // Access under this id (needed to read chat.db) — expected on a new machine.
+    "appId": "com.gator.server",
     "electronVersion": "42.4.1",
     // No Developer ID on this machine, so electron-builder leaves Electron's placeholder
     // signature (which reads as "damaged" on other Apple Silicon Macs). This hook ad-hoc
