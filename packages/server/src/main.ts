@@ -69,6 +69,16 @@ const zrokBinPath = (): string | undefined => {
     return fs.existsSync(p) ? p : undefined;
 };
 
+/** Resolve the bundled gator-rcs sidecar binary for this arch (the RCS bridge). Unset →
+ *  the daemon's RcsSidecarService falls back to `go run .` (dev machines only). */
+const rcsBinPath = (): string | undefined => {
+    const arch = process.arch === "arm64" ? "arm64" : "x86";
+    const p = app.isPackaged
+        ? path.join(process.resourcesPath, "appResources", "macos", "daemons", "gator-rcs", arch, "gator-rcs")
+        : path.resolve(__dirname, "../appResources/macos/daemons/gator-rcs", arch, "gator-rcs");
+    return fs.existsSync(p) ? p : undefined;
+};
+
 /** Dir CONTAINING appResources/ — the daemon joins on it to locate the helper dylibs. */
 const resourcesDir = (): string => (app.isPackaged ? process.resourcesPath : path.resolve(__dirname, ".."));
 
@@ -98,7 +108,8 @@ function forkBackend(): Promise<number> {
                 BBD_MESSAGES_DIR: path.join(app.getPath("home"), "Library", "Messages"),
                 BBD_LOCAL_AUTH: localAuthToken,
                 BBD_RESOURCES_DIR: resourcesDir(),
-                ...(zrokBinPath() ? { BBD_ZROK_BIN: zrokBinPath()! } : {})
+                ...(zrokBinPath() ? { BBD_ZROK_BIN: zrokBinPath()! } : {}),
+                ...(rcsBinPath() ? { BBD_RCS_BIN: rcsBinPath()! } : {})
             }
         });
 
