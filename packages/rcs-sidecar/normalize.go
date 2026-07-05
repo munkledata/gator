@@ -34,6 +34,20 @@ type NormAttachment struct {
 	DecryptionKey string `json:"decryptionKey,omitempty"` // std-base64; required to download+decrypt
 }
 
+// NormReaction is one emoji reaction currently on a message, flattened to one
+// entry per (emoji, participant).
+//
+// SNAPSHOT SEMANTICS: libgm carries reactions embedded in the message as a
+// FULL current-state list (repeated ReactionEntry, each with a participant
+// list) — NOT as add/remove deltas. So there is no per-reaction "action" field:
+// a removed reaction simply disappears from the next message update's list. The
+// parent should treat this list as the authoritative reaction set for the
+// message and diff against its own prior state if it needs add/remove events.
+type NormReaction struct {
+	Emoji  string `json:"emoji"`
+	Sender string `json:"sender"`
+}
+
 // NormMessage is one row of GET /conversations/{id}/messages and the payload of
 // a "message" event line on GET /events.
 type NormMessage struct {
@@ -48,6 +62,7 @@ type NormMessage struct {
 	StatusRaw      string           `json:"statusRaw"`
 	IsOld          bool             `json:"isOld"`
 	Attachments    []NormAttachment `json:"attachments"`
+	Reactions      []NormReaction   `json:"reactions"`
 }
 
 // microToMillis converts libgm's microsecond epoch timestamps to milliseconds.
@@ -174,7 +189,36 @@ func normalizeMessage(m *gmproto.Message) NormMessage {
 		Status:         shortStatus(m.GetMessageStatus().GetStatus()),
 		StatusRaw:      m.GetMessageStatus().GetStatus().String(),
 		Attachments:    attachmentsOf(m),
+		Reactions:      reactionsOf(m),
 	}
+}
+
+// reactionsOf flattens a message's embedded reaction list (a full current-state
+// snapshot) into one NormReaction per (emoji, participant). Emoji resolution
+// mirrors the connector (handlegmessages.go): CUSTOM keeps the unicode string,
+// EMOTIFY is surfaced as ":custom:", and the standard reaction types map through
+// the EmojiType.Unicode() table; an empty/unknown mapping is skipped.
+func reactionsOf(m *gmproto.Message) []NormReaction {
+	out := []NormReaction{}
+	for _, re := range m.GetReactions() {
+		data := re.GetData()
+		var emoji string
+		switch data.GetType() {
+		case gmproto.EmojiType_EMOTIFY:
+			emoji = ":custom:"
+		case gmproto.EmojiType_CUSTOM:
+			emoji = data.GetUnicode()
+		default:
+			emoji = data.GetType().Unicode()
+		}
+		if emoji == "" {
+			continue
+		}
+		for _, participant := range re.GetParticipantIDs() {
+			out = append(out, NormReaction{Emoji: emoji, Sender: participant})
+		}
+	}
+	return out
 }
 
 // normalizeWrapped is normalizeMessage plus the IsOld flag that only the event

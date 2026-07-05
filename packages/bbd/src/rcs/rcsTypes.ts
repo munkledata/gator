@@ -20,6 +20,19 @@ export interface RcsSidecarConversation {
     unread: boolean;
 }
 
+/**
+ * One emoji reaction currently on a message (sidecar `NormReaction`). The sidecar emits a
+ * FULL current-state snapshot per message line — one entry per (emoji, participant) — NOT
+ * add/remove deltas: a removed reaction simply disappears from the next message's list. The
+ * listener diffs successive snapshots (see {@link diffReactions}) to synthesize add/remove
+ * reaction events. `sender` is the raw participant identifier the sidecar carries (a
+ * formatted number/id — NOT resolved to "me"; see the self-detection note in RcsListener).
+ */
+export interface RcsSidecarReaction {
+    emoji: string;
+    sender: string;
+}
+
 /** One media part of a message. `mediaID`+`decryptionKey` fetch the bytes in Prompt 6. */
 export interface RcsSidecarAttachment {
     mediaID: string;
@@ -49,6 +62,12 @@ export interface RcsSidecarMessage {
     /** True for backfilled history frames on the event path. */
     isOld: boolean;
     attachments: RcsSidecarAttachment[];
+    /**
+     * The message's CURRENT reaction set (a full snapshot, not a delta). Present on the
+     * `/events` `message` line (Prompt 9); optional because the cache read path
+     * (`rowToMessage`) leaves it undefined — reactions are relayed live, not re-served here.
+     */
+    reactions?: RcsSidecarReaction[];
 }
 
 /** `GET /conversations/{id}/messages` response: messages oldest→newest + an opaque next cursor. */

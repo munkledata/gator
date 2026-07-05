@@ -46,6 +46,9 @@ found, 409 conflict, 500 panic, 502 upstream libgm/phone error).
 | `POST /send` | body `{"conversationID","text","tmpID"?}` → `{"status","tmpID","messageID":"","type"}` |
 | `POST /conversations` | body `{"address":"+1801..."}` → normalized conversation (start a chat with a new number) |
 | `POST /send-media` | body `{"conversationID","text"?,"fileName","mimeType","dataBase64","tmpID"?}` → like `/send` |
+| `POST /send-reaction` | body `{"conversationID","messageID","emoji","action":"add\|remove\|switch"}` → `{"ok","success"}`. Maps `emoji` through libgm `MakeReactionData` (unicode→GM `EmojiType`, else `CUSTOM`). SIM attached for add/switch, omitted for remove (matches connector). |
+| `POST /mark-read` | body `{"conversationID","messageID"?}` → `{"ok":true}`. `messageID` optional — defaults to the conversation's latest message (libgm `MarkRead(convID, msgID)` needs a concrete id). |
+| `POST /typing` | body `{"conversationID","typing":bool}` → `{"ok":true}`. **`typing:false` is a no-op** — libgm has no stop-typing wire message (`SetTyping` hard-codes started); GM auto-expires the indicator recipient-side. |
 | `GET /media/{mediaID}?key=<b64>&mime=<type>` | streams decrypted attachment bytes |
 | `GET /events` | long-lived **NDJSON** stream; one normalized event per line + a heartbeat every ~20s |
 
@@ -61,11 +64,28 @@ Message:
 {"messageID","conversationID","sender","senderIsMe":false,"text","timestampMs":0,
  "type":"SMS|MMS|RCS","status":"sending|sent|delivered|read|failed|received",
  "statusRaw":"OUTGOING_COMPLETE","isOld":false,
- "attachments":[{"mediaID","mimeType","fileName","sizeBytes":0,"decryptionKey":"<b64>"}]}
+ "attachments":[{"mediaID","mimeType","fileName","sizeBytes":0,"decryptionKey":"<b64>"}],
+ "reactions":[{"emoji":"👍","sender":"<participantID>"}]}
 ```
 Event line (`GET /events`): `{"kind":"message|conversation|typing|alert|ready|heartbeat", ...payload}`
 where a `message` line carries the message shape above, `alert` carries `{"alertType":"..."}`,
 `ready` carries `{"sessionID","conversations":[...]}`, and `heartbeat` carries `{"timestampMs"}`.
+
+**Reactions are message-embedded (a full snapshot, not deltas).** libgm delivers
+reactions inside the message (`Message.reactions`), so they ride the normalized
+`message` event's `reactions` array — there is NO separate `reaction` event kind.
+The array is the message's **current** reaction set (one entry per emoji×participant);
+a removed reaction just disappears from the next `message` update. Consumers wanting
+add/remove events must diff against their own prior state. Emoji resolution mirrors
+the connector: standard GM types map to unicode (👍😍😂😮😥😠👎🤔😢😡❤️), `CUSTOM`
+keeps its unicode string, `EMOTIFY` surfaces as `":custom:"`.
+
+**Typing** line: `{"kind":"typing","conversationID","typingType":"STARTED_TYPING|STOPPED_TYPING","isTyping":bool,"sender":"<number>"}`.
+
+**Read receipts / delivery status** are NOT a separate event — they flow as the
+`status` field of a re-delivered `message` line advancing `sent→delivered→read`
+(`read` = GM `OUTGOING_DISPLAYED`/`INCOMING_DISPLAYED`). There is no `dateRead`
+signal in libgm; the parent derives read-time from when the `read` status arrives.
 
 ## Smoke test (no re-pair needed — reuse a paired session)
 

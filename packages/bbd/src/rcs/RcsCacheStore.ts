@@ -1,11 +1,18 @@
 import Database from "better-sqlite3";
 import { drizzle, type BetterSQLite3Database } from "drizzle-orm/better-sqlite3";
 import { eq, and, desc } from "drizzle-orm";
-import { rcsConversationsTable, rcsMessagesTable, rcsAttachmentsTable, rcsCursorTable } from "./rcsTables";
+import {
+    rcsConversationsTable,
+    rcsMessagesTable,
+    rcsAttachmentsTable,
+    rcsReactionsTable,
+    rcsCursorTable
+} from "./rcsTables";
 import type {
     RcsSidecarAttachment,
     RcsSidecarConversation,
-    RcsSidecarMessage
+    RcsSidecarMessage,
+    RcsSidecarReaction
 } from "./rcsTypes";
 
 /** A stored attachment plus the message it belongs to (Prompt 6's media route needs the pair). */
@@ -46,6 +53,10 @@ export class RcsCacheStore {
              CREATE TABLE IF NOT EXISTS rcs_attachments (
                  message_id TEXT NOT NULL, media_id TEXT NOT NULL, mime_type TEXT, file_name TEXT,
                  size_bytes INTEGER, decryption_key TEXT, PRIMARY KEY (message_id, media_id)
+             );
+             CREATE TABLE IF NOT EXISTS rcs_reactions (
+                 message_id TEXT NOT NULL, sender TEXT NOT NULL, emoji TEXT NOT NULL,
+                 PRIMARY KEY (message_id, sender, emoji)
              );
              CREATE TABLE IF NOT EXISTS rcs_cursor (
                  conv_id TEXT PRIMARY KEY, cursor TEXT, backfilled_complete INTEGER NOT NULL
@@ -199,6 +210,35 @@ export class RcsCacheStore {
             .where(eq(rcsAttachmentsTable.mediaId, mediaId))
             .get();
         return row ? { messageId: row.messageId, ...rowToAttachment(row) } : undefined;
+    }
+
+    // ---- reactions (Prompt 9 reaction-diffing) ----
+
+    /** The last-stored reaction snapshot for a message (the diff baseline). Empty when unseen. */
+    getReactions(messageId: string): RcsSidecarReaction[] {
+        return this.#db
+            .select({ sender: rcsReactionsTable.sender, emoji: rcsReactionsTable.emoji })
+            .from(rcsReactionsTable)
+            .where(eq(rcsReactionsTable.messageId, messageId))
+            .all()
+            .map(r => ({ sender: r.sender, emoji: r.emoji }));
+    }
+
+    /**
+     * Replace a message's stored reaction snapshot wholesale (delete-then-insert). Called AFTER the
+     * listener has diffed the incoming snapshot against {@link getReactions}, so the next frame
+     * diffs against this state. Synchronous like every other write, so no transaction is needed.
+     */
+    replaceReactions(messageId: string, reactions: readonly RcsSidecarReaction[]): void {
+        this.#db.delete(rcsReactionsTable).where(eq(rcsReactionsTable.messageId, messageId)).run();
+        for (const r of reactions) {
+            if (!r.emoji) continue;
+            this.#db
+                .insert(rcsReactionsTable)
+                .values({ messageId, sender: r.sender ?? "", emoji: r.emoji })
+                .onConflictDoNothing()
+                .run();
+        }
     }
 
     // ---- cursor ----

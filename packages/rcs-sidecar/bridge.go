@@ -487,6 +487,109 @@ func (b *Bridge) DownloadMedia(mediaID string, key []byte) ([]byte, error) {
 	return cli.DownloadMedia(mediaID, key)
 }
 
+// MarkRead marks a conversation read up to messageID (libgm
+// Client.MarkRead(conversationID, messageID) — verified methods.go). libgm
+// requires a concrete messageID; when the caller omits it we look up the
+// conversation's latest message ID (mirrors the connector's read-receipt path,
+// which resolves the last message before marking read).
+func (b *Bridge) MarkRead(convID, messageID string) error {
+	cli, err := b.client()
+	if err != nil {
+		return err
+	}
+	if messageID == "" {
+		conv, err := cli.GetConversation(convID)
+		if err != nil {
+			return fmt.Errorf("failed to look up conversation for mark-read: %w", err)
+		}
+		messageID = conv.GetLatestMessageID()
+		if messageID == "" {
+			return errors.New("conversation has no latest message to mark read")
+		}
+	}
+	return cli.MarkRead(convID, messageID)
+}
+
+// SetTyping sends a typing indicator to a conversation.
+//
+// CAPABILITY GAP: libgm's Client.SetTyping(convID, simPayload) HARD-CODES
+// Typing:true (TypingUpdateRequest_Data{Typing: true} — verified methods.go) —
+// there is NO "stopped typing" wire message, and the mautrix connector likewise
+// no-ops on typing-stop (HandleMatrixTyping returns early when !IsTyping). So a
+// `typing:false` call here is intentionally a no-op that returns ok — Google
+// Messages auto-expires the indicator on the recipient side.
+func (b *Bridge) SetTyping(convID string, typing bool) error {
+	cli, err := b.client()
+	if err != nil {
+		return err
+	}
+	if !typing {
+		// No stop-typing capability in libgm; treat as a successful no-op.
+		return nil
+	}
+	conv, err := cli.GetConversation(convID)
+	if err != nil {
+		return fmt.Errorf("failed to look up conversation for typing: %w", err)
+	}
+	return cli.SetTyping(convID, conv.GetSimCard().GetSIMData().GetSIMPayload())
+}
+
+// ReactionResult is the JSON body of POST /send-reaction.
+type ReactionResult struct {
+	Ok      bool `json:"ok"`
+	Success bool `json:"success"`
+}
+
+// SendReaction adds or removes an emoji reaction on a message. Mirrors the
+// mautrix connector's reaction path (handlematrix.go): the emoji is wrapped via
+// gmproto.MakeReactionData (which maps a unicode emoji to the GM EmojiType enum,
+// falling back to EmojiType_CUSTOM), Action is ADD/REMOVE/SWITCH, and — matching
+// the connector — the SIMPayload is attached for add/switch but omitted for
+// remove. `action` accepts "add" (default), "remove", or "switch".
+func (b *Bridge) SendReaction(convID, messageID, emoji, action string) (*ReactionResult, error) {
+	cli, err := b.client()
+	if err != nil {
+		return nil, err
+	}
+	if messageID == "" {
+		return nil, errors.New("messageID is required")
+	}
+	if emoji == "" {
+		return nil, errors.New("emoji is required")
+	}
+	var act gmproto.SendReactionRequest_Action
+	switch action {
+	case "", "add":
+		act = gmproto.SendReactionRequest_ADD
+	case "remove":
+		act = gmproto.SendReactionRequest_REMOVE
+	case "switch":
+		act = gmproto.SendReactionRequest_SWITCH
+	default:
+		return nil, fmt.Errorf("unknown reaction action %q (want add|remove|switch)", action)
+	}
+
+	req := &gmproto.SendReactionRequest{
+		MessageID:    messageID,
+		ReactionData: gmproto.MakeReactionData(emoji),
+		Action:       act,
+	}
+	// The connector attaches the SIM for add/switch but not for remove.
+	if act != gmproto.SendReactionRequest_REMOVE {
+		conv, err := cli.GetConversation(convID)
+		if err != nil {
+			return nil, fmt.Errorf("failed to look up conversation for reaction: %w", err)
+		}
+		req.SIMPayload = conv.GetSimCard().GetSIMData().GetSIMPayload()
+	}
+
+	resp, err := cli.SendReaction(req)
+	if err != nil {
+		return nil, err
+	}
+	return &ReactionResult{Ok: resp.GetSuccess(), Success: resp.GetSuccess()}, nil
+}
+
 // ---- event handling ----
 
 // handleEvent is the single libgm callback. It updates liveness/pair state and
@@ -506,6 +609,7 @@ func (b *Bridge) handleEvent(rawEvt any) {
 			"conversationID": evt.GetConversationID(),
 			"typingType":     evt.GetType().String(),
 			"isTyping":       evt.GetType() == gmproto.TypingTypes_STARTED_TYPING,
+			"sender":         evt.GetUser().GetNumber(),
 		})
 	case *gmproto.UserAlertEvent:
 		b.touchPhone()

@@ -534,7 +534,10 @@ export async function startBbdBackend(options: BackendOptions = {}): Promise<Run
         fanout: {
             emit: (event, data) => emitToAuthed(event, data),
             webhook: (type, dto) => webhookSubscriber.onEvent(type, dto),
-            notify: pushMessageSink
+            notify: pushMessageSink,
+            // Typing relays through the SAME path as the iMessage helper's typing events (socket +
+            // webhook), so RCS typing reaches clients in the identical shape.
+            relayEvent: (event, data) => forwardHelperEvent(event, data)
         },
         logger
     });

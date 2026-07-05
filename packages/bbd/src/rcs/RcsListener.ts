@@ -1,8 +1,17 @@
 import type { Logger } from "../core/logger";
 import type { HealthStatus, Service } from "../core/lifecycle";
 import type { RcsCacheStore } from "./RcsCacheStore";
-import type { RcsSidecarConversation, RcsSidecarMessage, RcsMessagesPage } from "./rcsTypes";
-import { mapRcsConversationToChat, mapRcsMessageToMessageV1 } from "./rcsMapping";
+import type { RcsSidecarConversation, RcsSidecarMessage, RcsSidecarReaction } from "./rcsTypes";
+import type { RcsMessagesPage } from "./rcsTypes";
+import type { ChatV1 } from "@bluebubbles/protocol";
+import {
+    mapRcsConversationToChat,
+    mapRcsMessageToMessageV1,
+    rcsChatGuid,
+    rcsMessageGuid,
+    rcsHandle
+} from "./rcsMapping";
+import { diffReactions, emojiToAssociatedType, emojiToTapback } from "./rcsReactions";
 
 /** The subset of {@link RcsSidecarService} the listener needs (narrow, so it's fakeable in tests). */
 export interface RcsEventSource {
@@ -27,6 +36,12 @@ export interface RcsFanoutSinks {
     webhook: (type: "new-message" | "updated-message", dto: unknown) => void | Promise<void>;
     /** Deliver a push (FCM `AEAD_GCM_V1` etc.) for new messages. Optional. */
     notify?: (type: "new-message" | "updated-message", dto: unknown) => void | Promise<void>;
+    /**
+     * Relay a NON-message live event (typing indicators) to socket + webhook clients — the exact
+     * iMessage helper-event path (`forwardHelperEvent`: emitToAuthed + webhookSubscriber.onEvent).
+     * Optional: when absent, {@link emit} (socket only) is used as the fallback.
+     */
+    relayEvent?: (event: string, data: Record<string, unknown>) => void;
 }
 
 export interface RcsListenerDeps {
@@ -55,7 +70,14 @@ export interface RcsListenerDeps {
  *  - `ready`        → upsert the conversation snapshot + kick a bounded backfill of recent history.
  *  - `conversation` → upsert the conversation.
  *  - `alert`        → forward to socket clients as `rcs-alert` (unchanged Prompt-4 behavior).
- *  - `typing`/`heartbeat`/unknown → ignored here (typing is Prompt 9).
+ *  - `typing`       → relay as the SAME `typing-indicator` event iMessage emits (Prompt 9).
+ *  - `heartbeat`/unknown → ignored.
+ *
+ * A `message` line's embedded `reactions[]` (a full current-state snapshot) is diffed against the
+ * cached snapshot; each added/removed reaction is fanned out as a reaction `MessageV1` in the
+ * IDENTICAL shape iMessage uses (associated message: `associatedMessageGuid` = the target's guid,
+ * `associatedMessageType` = a classic tapback name / its "-" removal), so the app's existing
+ * reaction UI renders it with no client changes (Prompt 9).
  *
  * Modeled as a {@link Service} like the other supervised pieces; `start()` returns immediately and
  * the read loop runs detached, reconnecting with a fixed backoff whenever the stream drops. A
@@ -180,8 +202,11 @@ export class RcsListener implements Service {
             case "alert":
                 this.#deps.fanout.emit(RCS_ALERT_EVENT, evt);
                 return;
+            case "typing":
+                this.#relayTyping(evt);
+                return;
             default:
-                // typing (Prompt 9), heartbeat, and anything unknown are ignored here.
+                // heartbeat and anything unknown are ignored here.
                 return;
         }
     }
@@ -201,16 +226,106 @@ export class RcsListener implements Service {
         const chat = mapRcsConversationToChat(conv);
         const dto = { ...mapRcsMessageToMessageV1(msg, chat), chatGuid: chat.guid };
 
+        // Only fresh inserts get a push; a status/text/read update rides socket+webhook but must not re-alert.
+        this.#fanoutMessage(type, dto, { push: type === "new-message" });
+
+        // Reactions ride ON the message frame as a full snapshot — diff + relay any change (Prompt 9).
+        this.#relayReactions(msg, chat);
+    }
+
+    /** Serialize-once → socket + webhook (+ optional push) for one message-shaped DTO. */
+    #fanoutMessage(
+        type: "new-message" | "updated-message",
+        dto: Record<string, unknown>,
+        opts: { push: boolean }
+    ): void {
         this.#deps.fanout.emit(type, dto);
         Promise.resolve(this.#deps.fanout.webhook(type, dto)).catch(e =>
             this.#deps.logger.error(`rcs webhook fanout (${type}) failed`, e)
         );
-        // Only fresh inserts get a push; a status/text update rides socket+webhook but must not re-alert.
-        if (type === "new-message" && this.#deps.fanout.notify) {
+        if (opts.push && this.#deps.fanout.notify) {
             Promise.resolve(this.#deps.fanout.notify(type, dto)).catch(e =>
                 this.#deps.logger.error(`rcs push fanout (${type}) failed`, e)
             );
         }
+    }
+
+    /**
+     * Diff the message's reaction snapshot against the cached one; emit each added/removed reaction
+     * as a reaction `MessageV1` (the app's associated-message shape), then persist the new snapshot.
+     * Reactions fan out over socket + webhook but NEVER push (avoids "reacted with" notification
+     * spam; iMessage tapbacks are low-signal). No emit on the backfill path — see {@link #backfillOne}.
+     */
+    #relayReactions(msg: RcsSidecarMessage, chat: ChatV1): void {
+        const next = msg.reactions ?? [];
+        let prev: RcsSidecarReaction[] = [];
+        try {
+            prev = this.#deps.cache.getReactions(msg.messageID);
+        } catch (e) {
+            this.#deps.logger.error("rcs listener: reaction snapshot read failed", e);
+            return;
+        }
+        const { added, removed } = diffReactions(prev, next);
+        for (const r of added) this.#emitReaction(msg, chat, r, false);
+        for (const r of removed) this.#emitReaction(msg, chat, r, true);
+        if (added.length > 0 || removed.length > 0) {
+            try {
+                this.#deps.cache.replaceReactions(msg.messageID, next);
+            } catch (e) {
+                this.#deps.logger.error("rcs listener: reaction snapshot write failed", e);
+            }
+        }
+    }
+
+    /**
+     * Emit ONE reaction as a `new-message` carrying the iMessage associated-message fields. The
+     * synthetic guid is STABLE per (target, reactor, tapback) — so an add then a later removal
+     * reuse the SAME guid and the app's upsert flips `associatedMessageType` from "love" → "-love"
+     * (its collapse-by-(target,sender,baseType) reducer then drops the badge). Self-detection is
+     * best-effort: the sidecar carries a raw participant id for the reactor, so isFromMe is true only
+     * when it resolves to "me" — reactions I make on OTHER Google surfaces relay as from the peer.
+     */
+    #emitReaction(msg: RcsSidecarMessage, chat: ChatV1, reaction: RcsSidecarReaction, isRemoval: boolean): void {
+        const isFromMe = reaction.sender === "me";
+        const baseType = emojiToTapback(reaction.emoji);
+        const senderKey = isFromMe ? "me" : reaction.sender.replace(/[^A-Za-z0-9]/g, "") || "peer";
+        const reactionId = `reaction-${msg.messageID}-${senderKey}-${baseType}`;
+        const base = mapRcsMessageToMessageV1(
+            {
+                messageID: reactionId,
+                conversationID: msg.conversationID,
+                sender: reaction.sender,
+                senderIsMe: isFromMe,
+                text: "",
+                timestampMs: Date.now(),
+                type: msg.type,
+                status: isFromMe ? "sent" : "received",
+                statusRaw: "",
+                isOld: false,
+                attachments: []
+            },
+            chat
+        );
+        const dto: Record<string, unknown> = {
+            ...base,
+            associatedMessageGuid: rcsMessageGuid(msg.messageID),
+            associatedMessageType: emojiToAssociatedType(reaction.emoji, isRemoval),
+            handle: isFromMe ? null : rcsHandle(reaction.sender),
+            chatGuid: chat.guid
+        };
+        this.#fanoutMessage("new-message", dto, { push: false });
+    }
+
+    /** Relay a sidecar `typing` line as the SAME `typing-indicator` event iMessage emits. */
+    #relayTyping(evt: Record<string, unknown>): void {
+        const convId = typeof evt.conversationID === "string" ? evt.conversationID : "";
+        if (!convId) return;
+        const display = evt.isTyping === true;
+        // The app reads `{ guid, display }` (src/core/realtime/events.ts TypingIndicatorPayload);
+        // guid is the minted RCS chat guid so it routes to the right conversation.
+        const data: Record<string, unknown> = { guid: rcsChatGuid(convId), display };
+        if (this.#deps.fanout.relayEvent) this.#deps.fanout.relayEvent("typing-indicator", data);
+        else this.#deps.fanout.emit("typing-indicator", data);
     }
 
     /** A minimal conversation stand-in when a message arrives before its conversation is cached. */
@@ -259,6 +374,12 @@ export class RcsListener implements Service {
                 for (const m of page.messages) {
                     try {
                         this.#deps.cache.upsertMessage(m);
+                        // Seed the reaction diff baseline for history WITHOUT emitting (no reaction
+                        // spam for old messages). Only when non-empty, so a backfill sweep can't wipe
+                        // a snapshot a live frame already recorded for the same message.
+                        if (m.reactions && m.reactions.length > 0) {
+                            this.#deps.cache.replaceReactions(m.messageID, m.reactions);
+                        }
                         stored += 1;
                     } catch (e) {
                         this.#deps.logger.debug(`rcs backfill upsert failed: ${(e as Error)?.message ?? e}`);

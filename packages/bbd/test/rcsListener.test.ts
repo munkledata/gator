@@ -82,6 +82,133 @@ async function waitFor(pred: () => boolean, ms = 1000): Promise<void> {
     while (!pred() && Date.now() - start < ms) await new Promise(r => setTimeout(r, 5));
 }
 
+/** Build a listener over a one-shot fixture stream; returns the captured sinks + a stop(). */
+function runFixture(lines: string[], dir: string) {
+    const cache = new RcsCacheStore(path.join(dir, "rcs.db"));
+    const emitted: Array<{ event: string; data: unknown }> = [];
+    const relayed: Array<{ event: string; data: unknown }> = [];
+    const notifyCalls: string[] = [];
+
+    let eventsCalls = 0;
+    const fetchImpl = (async (url: unknown, opts?: { signal?: AbortSignal }) => {
+        const u = String(url);
+        if (u.includes("/events")) {
+            eventsCalls += 1;
+            const body = eventsCalls === 1 ? fixtureStream(lines) : pendingStream(opts?.signal);
+            return { ok: true, body } as unknown as Response;
+        }
+        return { ok: true, json: async () => ({ messages: [] }) } as unknown as Response;
+    }) as unknown as typeof fetch;
+
+    const listener = new RcsListener({
+        source: { baseUrl: () => "http://127.0.0.1:8099", secret: "s3cr3t", isRunning: () => true },
+        enabled: () => true,
+        cache,
+        fanout: {
+            emit: (event, data) => emitted.push({ event, data }),
+            webhook: () => {},
+            notify: type => {
+                notifyCalls.push(type);
+            },
+            relayEvent: (event, data) => {
+                relayed.push({ event, data });
+            }
+        },
+        logger: silent,
+        fetchImpl,
+        reconnectDelayMs: 5
+    });
+    listener.start();
+    return { cache, emitted, relayed, notifyCalls, stop: () => listener.stop() };
+}
+
+function msgLine(over: Record<string, unknown>): string {
+    return JSON.stringify({
+        kind: "message",
+        messageID: "m1",
+        conversationID: "conv1",
+        sender: "+15551234567",
+        senderIsMe: false,
+        text: "hello",
+        timestampMs: 2000,
+        type: "RCS",
+        status: "received",
+        statusRaw: "INCOMING_COMPLETE",
+        isOld: false,
+        attachments: [],
+        ...over
+    });
+}
+
+test("RcsListener: reaction snapshots diff into add + remove reaction messages (iMessage assoc shape)", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-rcs-react-"));
+    const lines = [
+        msgLine({}), // no reactions
+        msgLine({ reactions: [{ emoji: "❤️", sender: "+15551234567" }] }), // add ❤️
+        msgLine({ reactions: [] }) // remove ❤️
+    ];
+    const h = runFixture(lines, dir);
+    try {
+        await waitFor(() => h.emitted.filter(e => (e.data as { associatedMessageType?: string }).associatedMessageType).length >= 2);
+        const reactions = h.emitted
+            .filter(e => e.event === "new-message")
+            .map(e => e.data as { associatedMessageGuid?: string; associatedMessageType?: string; guid: string; handle?: { address: string } | null })
+            .filter(d => d.associatedMessageType);
+        assert.equal(reactions.length, 2, "one add, one remove reaction fanned out");
+        // ADD: love, targeting rcs-m1, with the reactor handle.
+        assert.equal(reactions[0]!.associatedMessageType, "love");
+        assert.equal(reactions[0]!.associatedMessageGuid, "rcs-m1");
+        assert.equal(reactions[0]!.handle?.address, "+15551234567");
+        // REMOVE reuses the SAME guid so the app flips the row to "-love" (drops the badge).
+        assert.equal(reactions[1]!.associatedMessageType, "-love");
+        assert.equal(reactions[1]!.guid, reactions[0]!.guid, "stable reaction guid across add→remove");
+        // Reactions never push.
+        assert.deepEqual(h.notifyCalls, ["new-message"], "only the base message pushed, not the reactions");
+    } finally {
+        await h.stop();
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+test("RcsListener: a typing line relays as the iMessage-shaped typing-indicator event", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-rcs-typing-"));
+    const lines = [
+        JSON.stringify({ kind: "typing", conversationID: "conv1", isTyping: true, sender: "+15551234567" }),
+        JSON.stringify({ kind: "typing", conversationID: "conv1", isTyping: false, sender: "+15551234567" })
+    ];
+    const h = runFixture(lines, dir);
+    try {
+        await waitFor(() => h.relayed.length >= 2);
+        assert.equal(h.relayed[0]!.event, "typing-indicator");
+        assert.deepEqual(h.relayed[0]!.data, { guid: "RCS;-;conv1", display: true });
+        assert.deepEqual(h.relayed[1]!.data, { guid: "RCS;-;conv1", display: false });
+    } finally {
+        await h.stop();
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+test("RcsListener: an OUTBOUND message reaching 'read' fans out updated-message with dateRead/isRead", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-rcs-read-"));
+    const lines = [
+        msgLine({ messageID: "out1", senderIsMe: true, sender: "me", status: "delivered", statusRaw: "OUTGOING_DELIVERED" }),
+        msgLine({ messageID: "out1", senderIsMe: true, sender: "me", status: "read", statusRaw: "OUTGOING_DISPLAYED" })
+    ];
+    const h = runFixture(lines, dir);
+    try {
+        await waitFor(() => h.cache.getMessage("out1")?.status === "read");
+        const updated = h.emitted.find(e => e.event === "updated-message");
+        assert.ok(updated, "read transition emits updated-message");
+        const dto = updated!.data as { isRead: boolean; dateRead: number | null; isFromMe: boolean };
+        assert.equal(dto.isFromMe, true);
+        assert.equal(dto.isRead, true, "read receipt flows into isRead");
+        assert.equal(dto.dateRead, 2000, "dateRead carried (message timestamp — sidecar has no separate read ts)");
+    } finally {
+        await h.stop();
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+});
+
 test("RcsListener ingests a fixture /events sequence: cache upserts + fanout + rcs-alert", async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-rcs-listener-"));
     const cache = new RcsCacheStore(path.join(dir, "rcs.db"));

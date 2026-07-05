@@ -41,6 +41,9 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /conversations/{id}/messages", s.handleMessages)
 	mux.HandleFunc("POST /send", s.handleSend)
 	mux.HandleFunc("POST /send-media", s.handleSendMedia)
+	mux.HandleFunc("POST /send-reaction", s.handleSendReaction)
+	mux.HandleFunc("POST /mark-read", s.handleMarkRead)
+	mux.HandleFunc("POST /typing", s.handleTyping)
 	mux.HandleFunc("GET /media/{mediaID}", s.handleMedia)
 	mux.HandleFunc("GET /events", s.handleEvents)
 
@@ -250,6 +253,82 @@ func (s *Server) handleSendMedia(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleSendReaction(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		ConversationID string `json:"conversationID"`
+		MessageID      string `json:"messageID"`
+		Emoji          string `json:"emoji"`
+		Action         string `json:"action"` // "add" (default) | "remove" | "switch"
+	}
+	if err := decodeJSON(r, &body); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid JSON body")
+		return
+	}
+	if body.ConversationID == "" {
+		writeErr(w, http.StatusBadRequest, "conversationID is required")
+		return
+	}
+	if body.MessageID == "" {
+		writeErr(w, http.StatusBadRequest, "messageID is required")
+		return
+	}
+	if body.Emoji == "" {
+		writeErr(w, http.StatusBadRequest, "emoji is required")
+		return
+	}
+	res, err := s.bridge.SendReaction(body.ConversationID, body.MessageID, body.Emoji, body.Action)
+	if err != nil {
+		writeErr(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleMarkRead(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		ConversationID string `json:"conversationID"`
+		MessageID      string `json:"messageID"` // optional; defaults to the conversation's latest message
+	}
+	if err := decodeJSON(r, &body); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid JSON body")
+		return
+	}
+	if body.ConversationID == "" {
+		writeErr(w, http.StatusBadRequest, "conversationID is required")
+		return
+	}
+	if err := s.bridge.MarkRead(body.ConversationID, body.MessageID); err != nil {
+		writeErr(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) handleTyping(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		ConversationID string `json:"conversationID"`
+		Typing         *bool  `json:"typing"`
+	}
+	if err := decodeJSON(r, &body); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid JSON body")
+		return
+	}
+	if body.ConversationID == "" {
+		writeErr(w, http.StatusBadRequest, "conversationID is required")
+		return
+	}
+	if body.Typing == nil {
+		writeErr(w, http.StatusBadRequest, "typing (bool) is required")
+		return
+	}
+	if err := s.bridge.SetTyping(body.ConversationID, *body.Typing); err != nil {
+		writeErr(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	// NOTE: typing:false is a no-op (libgm has no stop-typing wire message).
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
 func (s *Server) handleMedia(w http.ResponseWriter, r *http.Request) {

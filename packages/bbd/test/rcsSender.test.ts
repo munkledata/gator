@@ -219,8 +219,8 @@ test("new-chat with service iMessage is unaffected by RCS routing (regression)",
     assert.equal(calls.length, 0);
 });
 
-test("mark-chat-read / typing on an RCS guid succeed without touching the iMessage Private API (TODO no-ops)", async () => {
-    const { calls, fetchImpl } = makeFetch(() => ({ json: {} }));
+test("mark-chat-read / typing on an RCS guid route to the sidecar (real routes), NOT the Private API", async () => {
+    const { calls, fetchImpl } = makeFetch(() => ({ json: { ok: true } }));
     const { transport, by } = setup({ fetchImpl });
     const read = await executeOperation(by("mark-chat-read"), { input: { guid: "RCS;-;conv1" }, credential: "pw" }, ctx, auth);
     const startT = await executeOperation(by("start-typing"), { input: { guid: "RCS;-;conv1" }, credential: "pw" }, ctx, auth);
@@ -229,7 +229,97 @@ test("mark-chat-read / typing on an RCS guid succeed without touching the iMessa
     assert.equal((read.data as { read: boolean }).read, true);
     assert.equal((startT.data as { typing: boolean }).typing, true);
     assert.equal((stopT.data as { typing: boolean }).typing, false);
-    // No Private-API transport calls (would be an error on an RCS guid) and no sidecar route yet.
+    // No Private-API transport calls (would be an error on an RCS guid).
     assert.equal(transport.requests.length, 0);
+    // Real sidecar routes: mark-read, then typing start, then typing stop (start-only: still POSTs false).
+    assert.equal(calls.length, 3);
+    assert.equal(calls[0]!.url, "http://127.0.0.1:8099/mark-read");
+    assert.deepEqual(calls[0]!.body, { conversationID: "conv1" });
+    assert.equal(calls[1]!.url, "http://127.0.0.1:8099/typing");
+    assert.deepEqual(calls[1]!.body, { conversationID: "conv1", typing: true });
+    assert.equal(calls[2]!.url, "http://127.0.0.1:8099/typing");
+    assert.deepEqual(calls[2]!.body, { conversationID: "conv1", typing: false });
+    assert.equal(calls[1]!.auth, "Bearer SECRET-1");
+});
+
+test("send-reaction on an RCS guid maps the tapback → emoji + add/remove and targets the sidecar message id", async () => {
+    const { calls, fetchImpl } = makeFetch(() => ({ json: { ok: true, success: true } }));
+    const { transport, by } = setup({ fetchImpl });
+    const add = await executeOperation(
+        by("send-reaction"),
+        { input: { chatGuid: "RCS;-;conv1", reactionType: "love", messageGuid: "rcs-m42" }, credential: "pw" },
+        ctx,
+        auth
+    );
+    const remove = await executeOperation(
+        by("send-reaction"),
+        { input: { chatGuid: "RCS;-;conv1", reactionType: "-laugh", messageGuid: "rcs-m42" }, credential: "pw" },
+        ctx,
+        auth
+    );
+    assert.equal(add.status, 200);
+    assert.equal((add.data as { guid: string }).guid, "rcs-m42");
+    assert.equal(remove.status, 200);
+    assert.equal(calls.length, 2);
+    assert.equal(calls[0]!.url, "http://127.0.0.1:8099/send-reaction");
+    assert.deepEqual(calls[0]!.body, { conversationID: "conv1", messageID: "m42", emoji: "❤️", action: "add" });
+    assert.deepEqual(calls[1]!.body, { conversationID: "conv1", messageID: "m42", emoji: "😂", action: "remove" });
+    // The iMessage Private API was never touched.
+    assert.equal(transport.requests.length, 0);
+});
+
+test("send-reaction on an iMessage guid still hits the MessageSender unchanged (regression)", async () => {
+    const { calls, fetchImpl } = makeFetch(() => ({ json: {} }));
+    const { transport, by } = setup({ fetchImpl });
+    const r = await executeOperation(
+        by("send-reaction"),
+        { input: { chatGuid: "iMessage;-;+15551234567", reactionType: "like", messageGuid: "p:0/GUID-9" }, credential: "pw" },
+        ctx,
+        auth
+    );
+    assert.equal(r.status, 200);
+    assert.equal(transport.requests[0]!.action, "send-reaction");
+    assert.equal(transport.requests[0]!.data!.reactionType, "like");
+    assert.equal(calls.length, 0);
+});
+
+test("send-attachment on an RCS guid routes to /send-media with an inferred MIME + acks the tmpID", async () => {
+    const { calls, fetchImpl } = makeFetch(() => ({ json: { status: "SUCCESS", tmpID: "t-9", messageID: "", type: "RCS" } }));
+    const { transport, by } = setup({ fetchImpl });
+    const r = await executeOperation(
+        by("send-attachment"),
+        {
+            input: { chatGuid: "RCS;-;conv1", name: "photo.jpg", data: "AAAA", subject: "look!", tempGuid: "t-9" },
+            credential: "pw"
+        },
+        ctx,
+        auth
+    );
+    assert.equal(r.status, 200);
+    assert.equal((r.data as { guid: string }).guid, "t-9");
+    assert.equal((r.data as { viaPrivateApi: boolean }).viaPrivateApi, false);
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0]!.url, "http://127.0.0.1:8099/send-media");
+    assert.deepEqual(calls[0]!.body, {
+        conversationID: "conv1",
+        text: "look!",
+        fileName: "photo.jpg",
+        mimeType: "image/jpeg",
+        dataBase64: "AAAA",
+        tmpID: "t-9"
+    });
+    assert.equal(transport.requests.length, 0);
+});
+
+test("send-attachment on an iMessage guid is unaffected by RCS routing (regression)", async () => {
+    const { calls, fetchImpl } = makeFetch(() => ({ json: {} }));
+    const { transport, by } = setup({ fetchImpl });
+    await executeOperation(
+        by("send-attachment"),
+        { input: { chatGuid: "iMessage;-;+15551234567", name: "a.png", data: "AAAA" }, credential: "pw" },
+        ctx,
+        auth
+    );
+    assert.equal(transport.requests[0]!.action, "send-attachment");
     assert.equal(calls.length, 0);
 });

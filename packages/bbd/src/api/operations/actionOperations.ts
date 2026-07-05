@@ -6,6 +6,40 @@ import { serializeChat } from "../../serialize/chatSerializer";
 import type { RcsSender } from "../../rcs/RcsSender";
 import type { RcsSidecarConversation } from "../../rcs/rcsTypes";
 import { isRcsChatGuid, rcsConversationIdFromGuid, mapRcsConversationToChat } from "../../rcs/rcsMapping";
+import { resolveOutboundReaction } from "../../rcs/rcsReactions";
+
+/** The `rcs-` message-guid prefix (mints in rcsMapping.rcsMessageGuid); stripped to the sidecar id. */
+const RCS_MSG_GUID_PREFIX = "rcs-";
+
+/** Minimal extension → MIME map for RCS media send (the sidecar requires a non-empty mimeType). */
+const MIME_BY_EXT: Readonly<Record<string, string>> = {
+    jpg: "image/jpeg",
+    jpeg: "image/jpeg",
+    png: "image/png",
+    gif: "image/gif",
+    webp: "image/webp",
+    heic: "image/heic",
+    mp4: "video/mp4",
+    mov: "video/quicktime",
+    m4v: "video/x-m4v",
+    "3gp": "video/3gpp",
+    mp3: "audio/mpeg",
+    m4a: "audio/mp4",
+    aac: "audio/aac",
+    ogg: "audio/ogg",
+    caf: "audio/x-caf",
+    amr: "audio/amr",
+    pdf: "application/pdf",
+    txt: "text/plain",
+    vcf: "text/vcard"
+};
+
+/** Best-effort MIME from a file name; falls back to a generic binary type the sidecar accepts. */
+function mimeFromName(name: string): string {
+    const dot = name.lastIndexOf(".");
+    const ext = dot >= 0 ? name.slice(dot + 1).toLowerCase() : "";
+    return MIME_BY_EXT[ext] ?? "application/octet-stream";
+}
 
 /**
  * The slice of {@link ChatReader} the group-management ops need to read an updated chat
@@ -151,9 +185,23 @@ export function buildActionOperations(deps: ActionOperationDeps): Operation[] {
                 partIndex: z.coerce.number().int().min(0).optional(),
                 tempGuid: z.string().optional()
             }),
-            summary: "Send a file attachment (Private API)",
-            handler: (_ctx, input) =>
-                deps.sender.sendAttachment({
+            summary: "Send a file attachment (Private API / RCS sidecar)",
+            handler: async (_ctx, input) => {
+                // RCS branch: base64 envelope → sidecar `POST /send-media` (UploadMedia + MediaContent).
+                // Same async-correlation contract as send-message: ack the tmpID, the real id arrives
+                // later on `/events`. `subject` doubles as the media caption (RCS has no subject line).
+                if (routesToRcs(input.chatGuid)) {
+                    const outcome = await deps.rcsSender!.sendMedia(
+                        rcsConversationIdFromGuid(input.chatGuid),
+                        input.subject ?? "",
+                        input.name,
+                        mimeFromName(input.name),
+                        input.data,
+                        input.tempGuid
+                    );
+                    return { guid: outcome.tmpID, viaPrivateApi: false };
+                }
+                return deps.sender.sendAttachment({
                     chatGuid: input.chatGuid,
                     name: input.name,
                     dataBase64: input.data,
@@ -163,7 +211,8 @@ export function buildActionOperations(deps: ActionOperationDeps): Operation[] {
                     selectedMessageGuid: input.selectedMessageGuid,
                     partIndex: input.partIndex,
                     tempGuid: input.tempGuid
-                })
+                });
+            }
         }),
         defineOperation({
             name: "send-reaction",
@@ -190,15 +239,37 @@ export function buildActionOperations(deps: ActionOperationDeps): Operation[] {
                     message: 'reactionEmoji is only valid when reactionType is "emoji" or "-emoji"',
                     path: ["reactionEmoji"]
                 }),
-            summary: "Send a tapback — classic or an arbitrary-emoji tapback (Private API, macOS 15+)",
-            handler: (_ctx, input) =>
-                deps.sender.sendReaction({
+            summary: "Send a tapback — classic or an arbitrary-emoji tapback (Private API / RCS sidecar)",
+            handler: async (_ctx, input) => {
+                // RCS branch: map the BB tapback → an emoji + add/remove, target the sidecar message id
+                // (strip the `rcs-` guid prefix). A tapback with no RCS-emoji representation (e.g. a
+                // sticker tapback) errors cleanly rather than silently no-op'ing.
+                if (routesToRcs(input.chatGuid)) {
+                    const resolved = resolveOutboundReaction(input.reactionType, input.reactionEmoji);
+                    if (!resolved) {
+                        throw new Error(`RCS reactions cannot represent tapback "${input.reactionType}"`);
+                    }
+                    const targetId = input.messageGuid.startsWith(RCS_MSG_GUID_PREFIX)
+                        ? input.messageGuid.slice(RCS_MSG_GUID_PREFIX.length)
+                        : input.messageGuid;
+                    await deps.rcsSender!.sendReaction(
+                        rcsConversationIdFromGuid(input.chatGuid),
+                        targetId,
+                        resolved.emoji,
+                        resolved.action
+                    );
+                    // No synchronous reaction guid from Google Messages; ack the target guid (the app
+                    // reconciles its optimistic tapback on the `/events` echo). Mirrors send-message RCS.
+                    return { guid: input.messageGuid, viaPrivateApi: false };
+                }
+                return deps.sender.sendReaction({
                     chatGuid: input.chatGuid,
                     messageGuid: input.messageGuid,
                     reactionType: input.reactionType,
                     emoji: input.reactionEmoji,
                     partIndex: input.partIndex
-                })
+                });
+            }
         }),
         defineOperation({
             name: "start-typing",
@@ -209,7 +280,7 @@ export function buildActionOperations(deps: ActionOperationDeps): Operation[] {
             summary: "Start the typing indicator (Private API)",
             handler: async (_ctx, input) => {
                 if (routesToRcs(input.guid)) {
-                    // TODO(Prompt 9): sidecar has no typing route yet — RcsSender.setTyping no-ops.
+                    // RCS: real sidecar `POST /typing` (start).
                     await deps.rcsSender!.setTyping(rcsConversationIdFromGuid(input.guid), true);
                     return { typing: true };
                 }
@@ -226,7 +297,8 @@ export function buildActionOperations(deps: ActionOperationDeps): Operation[] {
             summary: "Stop the typing indicator (Private API)",
             handler: async (_ctx, input) => {
                 if (routesToRcs(input.guid)) {
-                    // TODO(Prompt 9): sidecar has no typing route yet — RcsSender.setTyping no-ops.
+                    // RCS: the sidecar's typing route is START-ONLY — this POSTs typing:false but the
+                    // sidecar treats it as a no-op (the recipient indicator times out). See RcsSender.
                     await deps.rcsSender!.setTyping(rcsConversationIdFromGuid(input.guid), false);
                     return { typing: false };
                 }
@@ -243,7 +315,7 @@ export function buildActionOperations(deps: ActionOperationDeps): Operation[] {
             summary: "Mark a chat read (Private API)",
             handler: async (_ctx, input) => {
                 if (routesToRcs(input.guid)) {
-                    // TODO(Prompt 9): sidecar has no mark-read route yet — RcsSender.markRead no-ops.
+                    // RCS: real sidecar `POST /mark-read` (defaults to the conversation's latest message).
                     await deps.rcsSender!.markRead(rcsConversationIdFromGuid(input.guid));
                     return { read: true };
                 }

@@ -60,6 +60,22 @@ export const rcsAttachmentsTable = sqliteTable(
     t => ({ pk: primaryKey({ columns: [t.messageId, t.mediaId] }) })
 );
 
+/**
+ * The last-seen reaction snapshot per message (Prompt 9). The sidecar carries reactions as a
+ * FULL current-state list on each message frame — not add/remove deltas — so the listener diffs
+ * the incoming snapshot against this stored one to synthesize add/remove reaction events. Keyed
+ * on (messageId, sender, emoji): one row per active reaction; a removed reaction's row is deleted.
+ */
+export const rcsReactionsTable = sqliteTable(
+    "rcs_reactions",
+    {
+        messageId: text("message_id").notNull(),
+        sender: text("sender").notNull(),
+        emoji: text("emoji").notNull()
+    },
+    t => ({ pk: primaryKey({ columns: [t.messageId, t.sender, t.emoji] }) })
+);
+
 /** Per-conversation backfill bookkeeping: the paging cursor + whether the bound was reached. */
 export const rcsCursorTable = sqliteTable("rcs_cursor", {
     convId: text("conv_id").primaryKey(),
