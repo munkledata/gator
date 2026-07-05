@@ -3,6 +3,9 @@ import { defineOperation, type Operation } from "../Operation";
 import { NotFoundError } from "../execute";
 import type { MessageSender } from "../../messaging/MessageSender";
 import { serializeChat } from "../../serialize/chatSerializer";
+import type { RcsSender } from "../../rcs/RcsSender";
+import type { RcsSidecarConversation } from "../../rcs/rcsTypes";
+import { isRcsChatGuid, rcsConversationIdFromGuid, mapRcsConversationToChat } from "../../rcs/rcsMapping";
 
 /**
  * The slice of {@link ChatReader} the group-management ops need to read an updated chat
@@ -14,10 +17,26 @@ export interface ChatBackReader {
     getParticipants(chatRowIds: number[]): Map<number, Record<string, unknown>[]>;
 }
 
+/** The narrow cache slice `new-chat` needs to persist a freshly created RCS conversation. */
+export interface RcsChatCache {
+    upsertConversation(conv: RcsSidecarConversation): void;
+}
+
 export interface ActionOperationDeps {
     sender: MessageSender;
     /** Read-only chat.db reader — used to return the updated chat after a group mutation. */
     chatReader: ChatBackReader;
+    /**
+     * The RCS outbound router. When present AND {@link rcsEnabled} returns true, `send-message`,
+     * `mark-chat-read`, `start/stop-typing` on an `RCS;-;` guid — and `new-chat` with
+     * `service: "RCS"` — go through the sidecar instead of the iMessage {@link MessageSender}.
+     * Absent (or disabled) → every op behaves exactly as before (zero iMessage-send regression).
+     */
+    rcsSender?: RcsSender;
+    /** Cache written when `new-chat` creates an RCS conversation, so the read path sees it. */
+    rcsCache?: RcsChatCache;
+    /** Live `rcsEnabled` gate — the master switch for all RCS routing below. */
+    rcsEnabled?: () => boolean;
 }
 
 /**
@@ -42,6 +61,11 @@ function readChatBack(chatReader: ChatBackReader, guid: string): { chat: ReturnT
  * when the helper isn't injected.
  */
 export function buildActionOperations(deps: ActionOperationDeps): Operation[] {
+    // RCS routing is live only when the bridge is enabled AND a sender was injected. A guid-prefix
+    // check on top of this decides per-request whether an action targets the sidecar vs iMessage.
+    const rcsActive = (): boolean => Boolean(deps.rcsEnabled?.() && deps.rcsSender);
+    const routesToRcs = (guid: string): boolean => rcsActive() && isRcsChatGuid(guid);
+
     return [
         defineOperation({
             name: "send-message",
@@ -60,7 +84,19 @@ export function buildActionOperations(deps: ActionOperationDeps): Operation[] {
                 attributedBody: z.unknown().optional()
             }),
             summary: "Send a text message (effects, replies, attributed body via Private API)",
-            handler: (_ctx, input) => deps.sender.sendText(input)
+            handler: async (_ctx, input) => {
+                // RCS branch: route to the sidecar by guid prefix. The sidecar returns NO real
+                // messageID synchronously (libgm gives a status enum only) — the real id lands
+                // later on `/events` as a `new-message` (correlated by tmpID). So we ack with the
+                // tmpID and `viaPrivateApi:false`, exactly like the iMessage AppleScript fallback
+                // (guid absent), whose socket echo the app already reconciles by tempGuid.
+                if (routesToRcs(input.chatGuid)) {
+                    const convId = rcsConversationIdFromGuid(input.chatGuid);
+                    const outcome = await deps.rcsSender!.sendText(convId, input.text ?? "", input.tempGuid);
+                    return { guid: outcome.tmpID, viaPrivateApi: false };
+                }
+                return deps.sender.sendText(input);
+            }
         }),
         defineOperation({
             name: "new-chat",
@@ -73,8 +109,22 @@ export function buildActionOperations(deps: ActionOperationDeps): Operation[] {
                 service: z.string().optional(),
                 method: z.string().optional()
             }),
-            summary: "Create a chat with addresses + an initial message (Private API)",
+            summary: "Create a chat with addresses + an initial message (Private API / RCS sidecar)",
             handler: async (_ctx, input) => {
+                // RCS branch: when the requested service is RCS, create the conversation via the
+                // sidecar (get-or-create for the first address), cache it so the read path sees it,
+                // send the initial message, and return the minted `RCS;-;` chat (a bare ChatV1 —
+                // the RN `SingleChat` schema accepts either `{ chat }` or a bare chat).
+                if (rcsActive() && (input.service ?? "").toUpperCase() === "RCS") {
+                    const address = input.addresses[0];
+                    if (!address) throw new Error("new-chat: an address is required to start an RCS conversation");
+                    const conv = await deps.rcsSender!.getOrCreateConversation(address);
+                    deps.rcsCache?.upsertConversation(conv);
+                    // Send the initial message (new-chat's `message` is required); the resulting
+                    // `new-message` event fans out through the RcsListener like any other RCS send.
+                    if (input.message) await deps.rcsSender!.sendText(conv.conversationID, input.message);
+                    return mapRcsConversationToChat(conv, { withParticipants: true });
+                }
                 const { guid } = await deps.sender.createChat({
                     addresses: input.addresses,
                     service: input.service,
@@ -158,6 +208,11 @@ export function buildActionOperations(deps: ActionOperationDeps): Operation[] {
             input: z.object({ guid: z.string().min(1) }),
             summary: "Start the typing indicator (Private API)",
             handler: async (_ctx, input) => {
+                if (routesToRcs(input.guid)) {
+                    // TODO(Prompt 9): sidecar has no typing route yet — RcsSender.setTyping no-ops.
+                    await deps.rcsSender!.setTyping(rcsConversationIdFromGuid(input.guid), true);
+                    return { typing: true };
+                }
                 await deps.sender.setTyping(input.guid, true);
                 return { typing: true };
             }
@@ -170,6 +225,11 @@ export function buildActionOperations(deps: ActionOperationDeps): Operation[] {
             input: z.object({ guid: z.string().min(1) }),
             summary: "Stop the typing indicator (Private API)",
             handler: async (_ctx, input) => {
+                if (routesToRcs(input.guid)) {
+                    // TODO(Prompt 9): sidecar has no typing route yet — RcsSender.setTyping no-ops.
+                    await deps.rcsSender!.setTyping(rcsConversationIdFromGuid(input.guid), false);
+                    return { typing: false };
+                }
                 await deps.sender.setTyping(input.guid, false);
                 return { typing: false };
             }
@@ -182,6 +242,11 @@ export function buildActionOperations(deps: ActionOperationDeps): Operation[] {
             input: z.object({ guid: z.string().min(1) }),
             summary: "Mark a chat read (Private API)",
             handler: async (_ctx, input) => {
+                if (routesToRcs(input.guid)) {
+                    // TODO(Prompt 9): sidecar has no mark-read route yet — RcsSender.markRead no-ops.
+                    await deps.rcsSender!.markRead(rcsConversationIdFromGuid(input.guid));
+                    return { read: true };
+                }
                 await deps.sender.markRead(input.guid);
                 return { read: true };
             }

@@ -14,13 +14,26 @@ import type { RcsSidecarAttachment, RcsSidecarConversation, RcsSidecarMessage } 
 /** The service label RCS chats/handles carry on the wire (the app switches on it). */
 export const RCS_SERVICE = "RCS";
 
+/** The minted-guid prefix every RCS chat carries (`RCS;-;<conversationID>`). */
+export const RCS_CHAT_GUID_PREFIX = "RCS;-;";
+
+/** True when a chat guid targets the RCS bridge — the send/typing/read routing switch. */
+export function isRcsChatGuid(guid: string): boolean {
+    return guid.startsWith(RCS_CHAT_GUID_PREFIX);
+}
+
+/** Recover the sidecar conversationID from a minted `RCS;-;<conversationID>` chat guid. */
+export function rcsConversationIdFromGuid(guid: string): string {
+    return guid.slice(RCS_CHAT_GUID_PREFIX.length);
+}
+
 /** iMessage chat-style convention reused for RCS: 43 = group, 45 = single/DM. */
 const CHAT_STYLE_GROUP = 43;
 const CHAT_STYLE_SINGLE = 45;
 
 /** `RCS;-;<conversationID>` — the minted chat guid (BlueBubbles `service;-;identifier` form). */
 export function rcsChatGuid(conversationID: string): string {
-    return `RCS;-;${conversationID}`;
+    return `${RCS_CHAT_GUID_PREFIX}${conversationID}`;
 }
 
 /** `rcs-<messageID>` — the minted message guid. */

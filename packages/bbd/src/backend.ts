@@ -72,6 +72,7 @@ import { ZrokTunnel } from "./networking/ZrokTunnel";
 import { RcsSidecarService } from "./rcs/RcsSidecarService";
 import { RcsListener } from "./rcs/RcsListener";
 import { RcsCacheStore } from "./rcs/RcsCacheStore";
+import { RcsSender } from "./rcs/RcsSender";
 import { buildRcsOperations } from "./api/operations/rcsOperations";
 import { buildWebhookOperations } from "./api/operations/webhookOperations";
 import { wireMessageFanout } from "./serialize/messageFanout";
@@ -324,6 +325,12 @@ export async function startBbdBackend(options: BackendOptions = {}): Promise<Run
     // every read response is byte-identical to the chat.db-only path (frozen-contract guarantee).
     const rcsEnabled = (): boolean => Boolean((configStore.getConfig() as Record<string, unknown>).rcsEnabled);
 
+    // The RCS outbound router: `actionOperations` routes `send-message`/`mark-chat-read`/typing on
+    // an `RCS;-;` guid (and `new-chat` with service RCS) through the sidecar instead of the iMessage
+    // MessageSender. `source` is a getter because `rcsSidecar` is constructed further down (after the
+    // registry); the closure is only dereferenced at request time, so the temporal order is safe.
+    const rcsSender = new RcsSender({ source: () => rcsSidecar, logger });
+
     const registry = new OperationRegistry()
         .registerAll(buildCoreOperations({ configStore, version: BBD_VERSION }))
         .registerAll(buildAdminOperations({ configService, version: BBD_VERSION, startedAt: Date.now() }))
@@ -337,7 +344,7 @@ export async function startBbdBackend(options: BackendOptions = {}): Promise<Run
                 rcsEnabled
             })
         )
-        .registerAll(buildActionOperations({ sender, chatReader }))
+        .registerAll(buildActionOperations({ sender, chatReader, rcsSender, rcsCache, rcsEnabled }))
         .registerAll(buildContactsOperations({ contacts }))
         .registerAll(buildFaceTimeOperations({ facetime: new FaceTimeService(transportFt, logger) }))
         .registerAll(
