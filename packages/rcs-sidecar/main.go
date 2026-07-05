@@ -1,0 +1,122 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//
+// gator-rcs is the production RCS/SMS/MMS bridge sidecar for the Gator
+// (BlueBubbles) server. It embeds go.mau.fi/mautrix-gmessages (libgm), the
+// reverse-engineered "Messages for Web" protocol library, to pair with Google
+// Messages on an Android phone as a companion device and expose a loopback-only
+// HTTP API (pairing, conversations, messages, send, media, and an NDJSON event
+// stream) for the Node server to consume over arm's-length IPC.
+//
+// AGPL NOTICE: because it links libgm, this binary is a combined AGPL-3.0 work
+// (see the LICENSE file next to this source). It is a SEPARATE PROGRAM from the
+// Node server / RN app — it shares no code with them and communicates only over
+// HTTP. Keep it that way: never import this package into the Node/TS codebase,
+// and keep the IPC boundary at HTTP so the AGPL obligation does not spread to
+// the rest of the project.
+package main
+
+import (
+	"context"
+	"errors"
+	"net"
+	"net/http"
+	"os"
+	"os/signal"
+	"syscall"
+	"time"
+
+	"github.com/rs/zerolog"
+)
+
+// Environment contract (supplied by the parent supervisor — Prompt 3 / bbd):
+//
+//	BBD_RCS_PORT         listen port on 127.0.0.1 (required)
+//	BBD_RCS_SECRET       bearer token required on EVERY request (required)
+//	BBD_RCS_SESSION_FILE path to the AuthData JSON session (required; may not
+//	                     exist yet, in which case the bridge boots unpaired)
+//	BBD_RCS_LOG_LEVEL    zerolog level: trace|debug|info|warn|error (default info)
+const (
+	envPort        = "BBD_RCS_PORT"
+	envSecret      = "BBD_RCS_SECRET"
+	envSessionFile = "BBD_RCS_SESSION_FILE"
+	envLogLevel    = "BBD_RCS_LOG_LEVEL"
+)
+
+func main() {
+	log := newLogger(os.Getenv(envLogLevel))
+
+	port := os.Getenv(envPort)
+	secret := os.Getenv(envSecret)
+	sessionFile := os.Getenv(envSessionFile)
+
+	if port == "" || secret == "" || sessionFile == "" {
+		log.Fatal().
+			Bool("has_port", port != "").
+			Bool("has_secret", secret != "").
+			Bool("has_session_file", sessionFile != "").
+			Msgf("%s, %s, and %s are all required", envPort, envSecret, envSessionFile)
+	}
+
+	bridge := NewBridge(log, sessionFile)
+	if err := bridge.Start(); err != nil {
+		// A failure to resume a saved session is fatal (bad/corrupt session).
+		log.Fatal().Err(err).Msg("Bridge startup failed")
+	}
+
+	srv := NewServer(bridge, secret, log)
+
+	// Loopback bind is enforced by the LISTEN ADDRESS, not just a per-request
+	// check: nothing off-host can reach the socket.
+	addr := net.JoinHostPort("127.0.0.1", port)
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		log.Fatal().Err(err).Str("addr", addr).Msg("Failed to bind loopback listener")
+	}
+
+	httpSrv := &http.Server{
+		Handler:           srv.Handler(),
+		ReadHeaderTimeout: 15 * time.Second,
+		// No global write timeout: GET /events is a long-lived stream.
+	}
+
+	serveErr := make(chan error, 1)
+	go func() {
+		log.Info().Str("addr", addr).Msg("gator-rcs listening (loopback only)")
+		if err := httpSrv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			serveErr <- err
+		}
+	}()
+
+	sig := make(chan os.Signal, 1)
+	signal.Notify(sig, os.Interrupt, syscall.SIGTERM)
+
+	select {
+	case err := <-serveErr:
+		log.Error().Err(err).Msg("HTTP server error")
+	case s := <-sig:
+		log.Info().Str("signal", s.String()).Msg("Shutting down")
+	}
+
+	// Graceful shutdown: stop accepting, disconnect libgm, flush session, close
+	// event subscribers.
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := httpSrv.Shutdown(shutdownCtx); err != nil {
+		log.Warn().Err(err).Msg("HTTP shutdown returned an error")
+	}
+	bridge.Shutdown()
+	log.Info().Msg("Bye")
+}
+
+func newLogger(level string) zerolog.Logger {
+	lvl := zerolog.InfoLevel
+	if level != "" {
+		if parsed, err := zerolog.ParseLevel(level); err == nil {
+			lvl = parsed
+		}
+	}
+	return zerolog.New(zerolog.NewConsoleWriter(func(w *zerolog.ConsoleWriter) {
+		w.Out = os.Stdout
+		w.TimeFormat = time.RFC3339
+	})).Level(lvl).With().Timestamp().Str("component", "gator-rcs").Logger()
+}

@@ -140,6 +140,12 @@ export interface ServerInfoV1 {
     private_api: boolean;
     proxy_service: string | null;
     supports_header_auth: boolean;
+    /**
+     * Additive: true when the Google Messages RCS/SMS bridge is enabled (config `rcsEnabled`).
+     * The app gates RCS-chat visibility on this capability. Omitted when the server predates the
+     * flag — a client reads it as `undefined` (falsy), byte-identical to before for old servers.
+     */
+    rcs?: boolean;
 }
 
 /**

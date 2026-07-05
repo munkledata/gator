@@ -1,0 +1,274 @@
+import Database from "better-sqlite3";
+import { drizzle, type BetterSQLite3Database } from "drizzle-orm/better-sqlite3";
+import { eq, and, desc } from "drizzle-orm";
+import { rcsConversationsTable, rcsMessagesTable, rcsAttachmentsTable, rcsCursorTable } from "./rcsTables";
+import type {
+    RcsSidecarAttachment,
+    RcsSidecarConversation,
+    RcsSidecarMessage
+} from "./rcsTypes";
+
+/** A stored attachment plus the message it belongs to (Prompt 6's media route needs the pair). */
+export interface StoredRcsAttachment extends RcsSidecarAttachment {
+    messageId: string;
+}
+
+/** Per-conversation backfill cursor state. */
+export interface RcsCursorState {
+    cursor: string | null;
+    backfilledComplete: boolean;
+}
+
+/**
+ * The RCS message cache (better-sqlite3 via Drizzle), mirroring the {@link DrizzleWebhookStore}
+ * store-class pattern: own handle on a dedicated `rcs.db`, `CREATE TABLE IF NOT EXISTS`, typed
+ * Drizzle queries. Typecheck-verified here; the unit tests exercise it against a `:memory:` /
+ * temp-file DB (better-sqlite3 is available in tests). All writes are synchronous — no async
+ * interleave — so upserts + the attachment replace need no explicit transaction.
+ */
+export class RcsCacheStore {
+    readonly #db: BetterSQLite3Database;
+
+    constructor(dbPath: string) {
+        const sqlite = new Database(dbPath);
+        sqlite.pragma("journal_mode = WAL");
+        sqlite.exec(
+            `CREATE TABLE IF NOT EXISTS rcs_conversations (
+                 id TEXT PRIMARY KEY, type TEXT NOT NULL, name TEXT, participants_json TEXT NOT NULL,
+                 is_group INTEGER NOT NULL, snippet TEXT, last_ts_ms INTEGER NOT NULL, unread INTEGER NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS rcs_messages (
+                 id TEXT PRIMARY KEY, conv_id TEXT NOT NULL, sender TEXT NOT NULL, sender_is_me INTEGER NOT NULL,
+                 text TEXT, ts_ms INTEGER NOT NULL, type TEXT NOT NULL, status TEXT NOT NULL,
+                 status_raw TEXT, is_mms INTEGER NOT NULL
+             );
+             CREATE INDEX IF NOT EXISTS idx_rcs_messages_conv ON rcs_messages (conv_id, ts_ms);
+             CREATE TABLE IF NOT EXISTS rcs_attachments (
+                 message_id TEXT NOT NULL, media_id TEXT NOT NULL, mime_type TEXT, file_name TEXT,
+                 size_bytes INTEGER, decryption_key TEXT, PRIMARY KEY (message_id, media_id)
+             );
+             CREATE TABLE IF NOT EXISTS rcs_cursor (
+                 conv_id TEXT PRIMARY KEY, cursor TEXT, backfilled_complete INTEGER NOT NULL
+             );`
+        );
+        this.#db = drizzle(sqlite);
+    }
+
+    // ---- conversations ----
+
+    upsertConversation(conv: RcsSidecarConversation): void {
+        const row = {
+            id: conv.conversationID,
+            type: conv.type,
+            name: conv.name ? conv.name : null,
+            participantsJson: JSON.stringify(conv.participants ?? []),
+            isGroup: conv.isGroup ? 1 : 0,
+            snippet: conv.lastMessageSnippet ? conv.lastMessageSnippet : null,
+            lastTsMs: conv.lastMessageTimestampMs ?? 0,
+            unread: conv.unread ? 1 : 0
+        };
+        this.#db
+            .insert(rcsConversationsTable)
+            .values(row)
+            .onConflictDoUpdate({ target: rcsConversationsTable.id, set: row })
+            .run();
+    }
+
+    upsertConversations(convs: readonly RcsSidecarConversation[]): void {
+        for (const c of convs) this.upsertConversation(c);
+    }
+
+    getConversation(id: string): RcsSidecarConversation | undefined {
+        const row = this.#db
+            .select()
+            .from(rcsConversationsTable)
+            .where(eq(rcsConversationsTable.id, id))
+            .get();
+        return row ? rowToConversation(row) : undefined;
+    }
+
+    /** All conversations, most-recent first (Prompt 6's `get-chats`). */
+    listConversations(): RcsSidecarConversation[] {
+        return this.#db
+            .select()
+            .from(rcsConversationsTable)
+            .orderBy(desc(rcsConversationsTable.lastTsMs))
+            .all()
+            .map(rowToConversation);
+    }
+
+    // ---- messages ----
+
+    /**
+     * Idempotent upsert by messageID. Returns `isNew:true` on a first insert, `false` when the
+     * row already existed (a status/text advance) — the listener uses this to fan the event out
+     * as `new-message` vs `updated-message`. Attachments are replaced wholesale for the message.
+     */
+    upsertMessage(msg: RcsSidecarMessage): { isNew: boolean } {
+        const existing = this.#db
+            .select({ id: rcsMessagesTable.id })
+            .from(rcsMessagesTable)
+            .where(eq(rcsMessagesTable.id, msg.messageID))
+            .get();
+        const row = {
+            id: msg.messageID,
+            convId: msg.conversationID,
+            sender: msg.sender,
+            senderIsMe: msg.senderIsMe ? 1 : 0,
+            text: msg.text ? msg.text : null,
+            tsMs: msg.timestampMs ?? 0,
+            type: msg.type,
+            status: msg.status,
+            statusRaw: msg.statusRaw ? msg.statusRaw : null,
+            isMms: msg.type === "MMS" ? 1 : 0
+        };
+        this.#db
+            .insert(rcsMessagesTable)
+            .values(row)
+            .onConflictDoUpdate({ target: rcsMessagesTable.id, set: row })
+            .run();
+
+        // Replace this message's attachments (a re-delivery may add downloaded media).
+        this.#db.delete(rcsAttachmentsTable).where(eq(rcsAttachmentsTable.messageId, msg.messageID)).run();
+        for (const att of msg.attachments ?? []) {
+            if (!att.mediaID) continue;
+            this.#db
+                .insert(rcsAttachmentsTable)
+                .values({
+                    messageId: msg.messageID,
+                    mediaId: att.mediaID,
+                    mimeType: att.mimeType ? att.mimeType : null,
+                    fileName: att.fileName ? att.fileName : null,
+                    sizeBytes: typeof att.sizeBytes === "number" ? att.sizeBytes : null,
+                    decryptionKey: att.decryptionKey ? att.decryptionKey : null
+                })
+                .onConflictDoNothing()
+                .run();
+        }
+        return { isNew: existing == null };
+    }
+
+    getMessage(id: string): RcsSidecarMessage | undefined {
+        const row = this.#db.select().from(rcsMessagesTable).where(eq(rcsMessagesTable.id, id)).get();
+        if (!row) return undefined;
+        return rowToMessage(row, this.getAttachments(id));
+    }
+
+    /**
+     * Messages for a conversation, oldest→newest. When `limit` is given, the MOST RECENT
+     * `limit` are returned (still oldest→newest within that window) — the shape Prompt 6
+     * pages for `get-chat-messages`.
+     */
+    listMessages(convId: string, limit?: number): RcsSidecarMessage[] {
+        const q = this.#db
+            .select()
+            .from(rcsMessagesTable)
+            .where(eq(rcsMessagesTable.convId, convId))
+            .orderBy(desc(rcsMessagesTable.tsMs));
+        const rows = (typeof limit === "number" ? q.limit(limit).all() : q.all()).reverse();
+        return rows.map(r => rowToMessage(r, this.getAttachments(r.id)));
+    }
+
+    countMessages(convId?: string): number {
+        const rows = convId
+            ? this.#db
+                  .select({ id: rcsMessagesTable.id })
+                  .from(rcsMessagesTable)
+                  .where(eq(rcsMessagesTable.convId, convId))
+                  .all()
+            : this.#db.select({ id: rcsMessagesTable.id }).from(rcsMessagesTable).all();
+        return rows.length;
+    }
+
+    // ---- attachments ----
+
+    getAttachments(messageId: string): RcsSidecarAttachment[] {
+        return this.#db
+            .select()
+            .from(rcsAttachmentsTable)
+            .where(eq(rcsAttachmentsTable.messageId, messageId))
+            .all()
+            .map(rowToAttachment);
+    }
+
+    /** Look up one attachment by its mediaID (Prompt 6's `GET /media/:mediaID` route). */
+    getAttachmentByMediaId(mediaId: string): StoredRcsAttachment | undefined {
+        const row = this.#db
+            .select()
+            .from(rcsAttachmentsTable)
+            .where(eq(rcsAttachmentsTable.mediaId, mediaId))
+            .get();
+        return row ? { messageId: row.messageId, ...rowToAttachment(row) } : undefined;
+    }
+
+    // ---- cursor ----
+
+    getCursor(convId: string): RcsCursorState | undefined {
+        const row = this.#db.select().from(rcsCursorTable).where(eq(rcsCursorTable.convId, convId)).get();
+        if (!row) return undefined;
+        return { cursor: row.cursor ?? null, backfilledComplete: row.backfilledComplete === 1 };
+    }
+
+    setCursor(convId: string, cursor: string | null, backfilledComplete: boolean): void {
+        const row = {
+            convId,
+            cursor: cursor ?? null,
+            backfilledComplete: backfilledComplete ? 1 : 0
+        };
+        this.#db
+            .insert(rcsCursorTable)
+            .values(row)
+            .onConflictDoUpdate({ target: rcsCursorTable.convId, set: row })
+            .run();
+    }
+}
+
+function rowToConversation(row: typeof rcsConversationsTable.$inferSelect): RcsSidecarConversation {
+    let participants: string[] = [];
+    try {
+        const parsed = JSON.parse(row.participantsJson);
+        if (Array.isArray(parsed)) participants = parsed.map(String);
+    } catch {
+        participants = [];
+    }
+    return {
+        conversationID: row.id,
+        type: row.type,
+        name: row.name ?? "",
+        participants,
+        isGroup: row.isGroup === 1,
+        lastMessageSnippet: row.snippet ?? "",
+        lastMessageTimestampMs: row.lastTsMs,
+        unread: row.unread === 1
+    };
+}
+
+function rowToMessage(
+    row: typeof rcsMessagesTable.$inferSelect,
+    attachments: RcsSidecarAttachment[]
+): RcsSidecarMessage {
+    return {
+        messageID: row.id,
+        conversationID: row.convId,
+        sender: row.sender,
+        senderIsMe: row.senderIsMe === 1,
+        text: row.text ?? "",
+        timestampMs: row.tsMs,
+        type: row.type,
+        status: row.status,
+        statusRaw: row.statusRaw ?? "",
+        isOld: false,
+        attachments
+    };
+}
+
+function rowToAttachment(row: typeof rcsAttachmentsTable.$inferSelect): RcsSidecarAttachment {
+    const out: RcsSidecarAttachment = {
+        mediaID: row.mediaId,
+        mimeType: row.mimeType ?? "",
+        fileName: row.fileName ?? ""
+    };
+    if (row.sizeBytes != null) out.sizeBytes = row.sizeBytes;
+    if (row.decryptionKey != null) out.decryptionKey = row.decryptionKey;
+    return out;
+}

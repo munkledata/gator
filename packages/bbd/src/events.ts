@@ -23,6 +23,10 @@ export interface DomainEvents {
     "new-server": string;
     "server-update": unknown;
     "hello-world": unknown;
+    // RCS bridge (Google Messages) health alerts relayed from the sidecar's /events stream
+    // (phone offline / browser inactive / battery low / RCS connection). Additive; forwarded
+    // by rcs/RcsListener.ts, the single /events consumer that also ingests messages (Prompt 5).
+    "rcs-alert": unknown;
 }
 
 /** Runtime list of the domain event names (keep in sync with {@link DomainEvents}). */
@@ -40,5 +44,6 @@ export const DOMAIN_EVENT_NAMES: readonly (keyof DomainEvents)[] = [
     "typing-indicator",
     "new-server",
     "server-update",
-    "hello-world"
+    "hello-world",
+    "rcs-alert"
 ];

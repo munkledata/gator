@@ -34,6 +34,7 @@ import { HandleReader } from "./data/imessage/HandleReader";
 import { AttachmentReader } from "./data/imessage/AttachmentReader";
 import { AttachmentStreamer } from "./data/imessage/AttachmentStreamer";
 import { mountAttachmentRoutes } from "./api/attachmentRoutes";
+import { mountRcsAttachmentRoutes } from "./api/rcsAttachmentRoutes";
 import { mountContactAvatarRoutes } from "./api/contactAvatarRoutes";
 import { mountChatBackgroundRoutes } from "./api/chatBackgroundRoutes";
 import { excludeFromBackups } from "./host-platform/backupExclusion";
@@ -68,6 +69,10 @@ import { CertificateService, hostFromServerAddress } from "./networking/Certific
 import { AcmeService } from "./networking/AcmeService";
 import { LETS_ENCRYPT_PRODUCTION, LETS_ENCRYPT_STAGING } from "./networking/acme/AcmeClient";
 import { ZrokTunnel } from "./networking/ZrokTunnel";
+import { RcsSidecarService } from "./rcs/RcsSidecarService";
+import { RcsListener } from "./rcs/RcsListener";
+import { RcsCacheStore } from "./rcs/RcsCacheStore";
+import { buildRcsOperations } from "./api/operations/rcsOperations";
 import { buildWebhookOperations } from "./api/operations/webhookOperations";
 import { wireMessageFanout } from "./serialize/messageFanout";
 import { buildNotificationRegistry } from "./notifications/buildNotificationRegistry";
@@ -310,10 +315,28 @@ export async function startBbdBackend(options: BackendOptions = {}): Promise<Run
         tunnelIoRef.current?.to(AUTHED_ROOM).emit(event, data);
     };
 
+    // The RCS read path: a dedicated `rcs.db` cache beside config.db (message/attachment cache —
+    // NOT config/secret, so kept out of the chmod-0600/VACUUM/backup-excluded config.db lifecycle).
+    // Declared before the registry so the read operations can merge RCS rows (Prompt 6); the
+    // listener (below) writes into the same store.
+    const rcsCache = new RcsCacheStore(path.join(userDataPath, "rcs.db"));
+    // Live `rcsEnabled` gate reused by the read-op merge + the RCS attachment route: when false,
+    // every read response is byte-identical to the chat.db-only path (frozen-contract guarantee).
+    const rcsEnabled = (): boolean => Boolean((configStore.getConfig() as Record<string, unknown>).rcsEnabled);
+
     const registry = new OperationRegistry()
         .registerAll(buildCoreOperations({ configStore, version: BBD_VERSION }))
         .registerAll(buildAdminOperations({ configService, version: BBD_VERSION, startedAt: Date.now() }))
-        .registerAll(buildReadOperations({ chatReader, handleReader, attachmentReader, messageReader }))
+        .registerAll(
+            buildReadOperations({
+                chatReader,
+                handleReader,
+                attachmentReader,
+                messageReader,
+                rcsCacheStore: rcsCache,
+                rcsEnabled
+            })
+        )
         .registerAll(buildActionOperations({ sender, chatReader }))
         .registerAll(buildContactsOperations({ contacts }))
         .registerAll(buildFaceTimeOperations({ facetime: new FaceTimeService(transportFt, logger) }))
@@ -395,6 +418,16 @@ export async function startBbdBackend(options: BackendOptions = {}): Promise<Run
         webpush: webPushTransport
     });
 
+    // The push sink shared by the iMessage fanout and the RCS listener: only fresh inserts
+    // (new-message) alert a device; updates ride socket/webhook only. Encryption (FCM
+    // AEAD_GCM_V1 / Web Push) lives inside `notifications.dispatch` — reused, never duplicated.
+    const pushMessageSink = async (type: "new-message" | "updated-message", dto: unknown): Promise<void> => {
+        if (type !== "new-message") return;
+        const devices = await configStore.listDevices();
+        if (devices.length === 0) return;
+        await notifications.dispatch(devices, { type, data: dto, priority: "high" });
+    };
+
     // Automatic Firebase setup (Google OAuth -> provision project -> service account).
     // The redirect lands on the loopback /oauth/callback route mounted below.
     const firebaseSetup = new FirebaseSetupService({
@@ -442,6 +475,59 @@ export async function startBbdBackend(options: BackendOptions = {}): Promise<Run
         onUrl: async url => {
             await configService.update({ serverAddress: url } as Record<string, unknown>);
             emitToAuthed("new-server", url);
+        },
+        logger
+    });
+
+    // RCS bridge sidecar (Google Messages web-pairing). Supervised child, modeled on zrok:
+    // the per-arch `gator-rcs` binary is passed via BBD_RCS_BIN (like BBD_ZROK_BIN); with no
+    // bundled binary a dev checkout falls back to `go run .` in packages/rcs-sidecar. The
+    // AuthData session lives beside config.db (NOT in the repo). Only constructed here; it is
+    // gated on config `rcsEnabled` (start() is a no-op when disabled) and inserted into the
+    // services array below. Later prompts reach the sidecar's HTTP API via `rcsSidecar.port` /
+    // `rcsSidecar.secret` / `rcsSidecar.baseUrl()`.
+    const rcsSidecar = new RcsSidecarService({
+        binPath: process.env.BBD_RCS_BIN || undefined,
+        devRepoDir:
+            process.env.BBD_RCS_REPO_DIR ||
+            // dist/ → packages/bbd → packages/rcs-sidecar in a dev checkout (typeof guard: __dirname
+            // is undefined under ESM source, defined in the bundled CJS daemon).
+            (typeof __dirname !== "undefined" ? path.resolve(__dirname, "../../rcs-sidecar") : undefined),
+        port: Number(process.env.BBD_RCS_PORT) || undefined,
+        sessionFile: path.join(userDataPath, "rcs-session.json"),
+        settings: () => {
+            const c = configStore.getConfig() as Record<string, unknown>;
+            return {
+                enabled: Boolean(c.rcsEnabled),
+                pingMinutes: Number(c.rcsPingMinutes ?? 20)
+            };
+        },
+        logger
+    });
+
+    // Admin-gated RCS control ops (pairing + status) — thin proxies onto the sidecar's loopback
+    // HTTP API. `adminOnly: true` restricts them to the trusted local dashboard (x-bbd-local-auth).
+    registry.registerAll(
+        buildRcsOperations({
+            rcs: rcsSidecar,
+            enabled: rcsEnabled,
+            logger
+        })
+    );
+
+    // The SINGLE `/events` consumer (merges the Prompt-4 alert relay + message/conversation
+    // ingestion — only ONE stream connection). Runs as a supervised service (added below);
+    // disabled bridge = no connection. Fans RCS messages out through the SAME sinks as iMessage:
+    // socket (emitToAuthed), the webhook subscriber, and the shared push sink (FCM AEAD_GCM_V1).
+    // Writes into `rcsCache` (declared before the registry so the read ops read the same store).
+    const rcsListener = new RcsListener({
+        source: rcsSidecar,
+        enabled: rcsEnabled,
+        cache: rcsCache,
+        fanout: {
+            emit: (event, data) => emitToAuthed(event, data),
+            webhook: (type, dto) => webhookSubscriber.onEvent(type, dto),
+            notify: pushMessageSink
         },
         logger
     });
@@ -588,13 +674,9 @@ export async function startBbdBackend(options: BackendOptions = {}): Promise<Run
             return { chats, handle };
         },
         // Only fresh inserts get a push; updates (edits/reactions hitting existing rows)
-        // ride the socket/webhook sinks but shouldn't re-alert the device.
-        notify: async (type, dto) => {
-            if (type !== "new-message") return;
-            const devices = await configStore.listDevices();
-            if (devices.length === 0) return;
-            await notifications.dispatch(devices, { type, data: dto, priority: "high" });
-        }
+        // ride the socket/webhook sinks but shouldn't re-alert the device. Shared with the
+        // RCS listener so both paths encrypt/deliver identically (audit F19).
+        notify: pushMessageSink
     });
 
     // Mounts the API + attachment + firebase + health routes on a Fastify instance.
@@ -604,6 +686,16 @@ export async function startBbdBackend(options: BackendOptions = {}): Promise<Run
     const mountApiRoutes = (target: FastifyInstance, withUi: boolean): void => {
         mountFastify(target, registry, { logger, auth });
         mountAttachmentRoutes(target, { streamer: attachmentStreamer, auth });
+        // RCS media bytes (Prompt 6) — its own path so the iMessage attachment route is untouched.
+        // Streams decrypted bytes from the loopback sidecar with a fetched-once on-disk cache.
+        mountRcsAttachmentRoutes(target, {
+            cache: rcsCache,
+            sidecar: rcsSidecar,
+            enabled: rcsEnabled,
+            cacheDir: path.join(userDataPath, "cache", "rcs-media"),
+            auth,
+            logger
+        });
         mountContactAvatarRoutes(target, { contacts, auth });
         mountChatBackgroundRoutes(target, {
             chatReader,
@@ -796,7 +888,13 @@ export async function startBbdBackend(options: BackendOptions = {}): Promise<Run
             readPathService,
             ddnsService,
             findMyService,
-            zrokService
+            zrokService,
+            // RCS sidecar last: it depends on nothing else and its start() no-ops unless
+            // rcsEnabled (like zrok), so it never blocks/rolls back the core services.
+            rcsSidecar,
+            // The listener is ordered AFTER the sidecar so the child is (being) spawned first;
+            // its start() returns immediately and the read loop reconnects until /events answers.
+            rcsListener
         ],
         hostPlatform: host,
         logger

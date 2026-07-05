@@ -69,7 +69,8 @@ export function buildCoreOperations(deps: CoreOperationDeps): Operation[] {
                     os_version: macOSVersionString(), // e.g. "Sequoia 15.5" for the app's macOS row
                     private_api: cfg.enablePrivateApi,
                     proxy_service: cfg.tunnelProvider === "none" ? null : cfg.tunnelProvider,
-                    supports_header_auth: true // Gator's REST+socket adapters accept Authorization: Bearer
+                    supports_header_auth: true, // Gator's REST+socket adapters accept Authorization: Bearer
+                    rcs: cfg.rcsEnabled // Google Messages RCS/SMS bridge available (Prompt 5)
                 };
             }
         }),

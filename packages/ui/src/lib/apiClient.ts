@@ -77,6 +77,25 @@ class ApiClient {
         return env.data as T;
     }
 
+    /**
+     * Call a first-class operation by its REST path (not the admin-command dispatcher). Same
+     * local-trust header as `invokeHttp`, so `adminOnly` operations (e.g. the RCS pairing ops
+     * under `/api/v1/rcs/*`) accept it from the loopback dashboard. GET carries no body.
+     */
+    async request<T = unknown>(method: 'GET' | 'POST', path: string, data?: unknown): Promise<T> {
+        const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+        const token = localAuth();
+        if (token) headers['x-bbd-local-auth'] = token;
+        const res = await fetch(new URL(path, this.#baseUrl).toString(), {
+            method,
+            headers,
+            ...(method === 'POST' ? { body: JSON.stringify(data ?? {}) } : {})
+        });
+        const env = (await res.json()) as Envelope<T>;
+        if (env.status >= 400) throw new Error(env.error?.message ?? env.message);
+        return env.data as T;
+    }
+
     #ensureSocket(): Socket {
         if (!this.#socket) {
             this.#socket = io(this.#baseUrl, {

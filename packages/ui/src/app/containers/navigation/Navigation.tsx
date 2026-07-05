@@ -11,7 +11,7 @@ import {
 import { FiHome, FiSettings, FiBell } from 'react-icons/fi';
 import { FaGoogle } from 'react-icons/fa';
 import { AiOutlineBug, AiOutlineApi } from 'react-icons/ai';
-import { BsBook, BsPersonCircle, BsFillCalendarCheckFill, BsPhone } from 'react-icons/bs';
+import { BsBook, BsPersonCircle, BsFillCalendarCheckFill, BsPhone, BsChatDots } from 'react-icons/bs';
 import { IconType } from 'react-icons';
 
 import { ContactsLayout } from 'app/layouts/contacts/ContactsLayout';
@@ -24,6 +24,7 @@ import { NotificationsLayout } from '../../layouts/notifications/NotificationsLa
 import { ApiLayout } from '../../layouts/api/ApiLayout';
 import { GuidesLayout } from '../../layouts/guides/GuidesLayout';
 import { AlertsLayout } from '../../layouts/alerts/AlertsLayout';
+import { RcsLayout } from '../../layouts/rcs/RcsLayout';
 import logo from '../../../images/logo/icon-64.png';
 import './styles.css';
 
@@ -40,6 +41,7 @@ const LinkItems: Array<LinkItemProps> = [
     { name: 'Home', icon: FiHome, to: '/' },
     { name: 'Contacts', icon: BsPersonCircle, to: '/contacts' },
     { name: 'Android Devices', icon: BsPhone, to: '/devices' },
+    { name: 'Google Messages (RCS)', icon: BsChatDots, to: '/rcs' },
     { name: 'Notifications', icon: FaGoogle, to: '/notifications' },
     { name: 'Alerts', icon: FiBell, to: '/alerts' },
     { name: 'Scheduled Messages', icon: BsFillCalendarCheckFill, to: '/scheduled-messages' },
@@ -62,6 +64,7 @@ export const Navigation = (): JSX.Element => {
                         <Route path="/notifications" element={<NotificationsLayout />} />
                         <Route path="/alerts" element={<AlertsLayout />} />
                         <Route path="/devices" element={<DevicesLayout />} />
+                        <Route path="/rcs" element={<RcsLayout />} />
                         <Route path="/scheduled-messages" element={<ScheduledMessagesLayout />} />
                         <Route path="/webhooks" element={<ApiLayout />} />
                         <Route path="/guides" element={<GuidesLayout />} />

@@ -6,9 +6,10 @@ import { HandleReader } from "../src/data/imessage/HandleReader";
 import { AttachmentReader } from "../src/data/imessage/AttachmentReader";
 import { MessageReader } from "../src/data/imessage/MessageReader";
 import { introspectTable } from "../src/data/imessage/schema";
-import { buildReadOperations } from "../src/api/operations/readOperations";
+import { buildReadOperations, type RcsReadStore } from "../src/api/operations/readOperations";
 import { executeOperation } from "../src/api/execute";
 import { createConsoleLogger } from "../src/core/logger";
+import type { RcsSidecarConversation, RcsSidecarMessage } from "../src/rcs/rcsTypes";
 
 const ctx = { logger: createConsoleLogger("t", { level: "fatal" }) };
 const auth = { password: "pw" };
@@ -562,6 +563,254 @@ test("query-messages WITHOUT `with` omits chats/handle/attachments (byte-identic
         // no internal ROWID leaks onto the wire
         assert.equal("ROWID" in m, false);
     }
+});
+
+// ---- RCS merge (Prompt 6) ----
+
+function rcsConv(over: Partial<RcsSidecarConversation> & { conversationID: string }): RcsSidecarConversation {
+    return {
+        type: "RCS",
+        name: "",
+        participants: [],
+        isGroup: false,
+        lastMessageSnippet: "",
+        lastMessageTimestampMs: 0,
+        unread: false,
+        ...over
+    };
+}
+function rcsMsg(over: Partial<RcsSidecarMessage> & { messageID: string; conversationID: string }): RcsSidecarMessage {
+    return {
+        sender: "+1999",
+        senderIsMe: false,
+        text: "",
+        timestampMs: 0,
+        type: "RCS",
+        status: "received",
+        statusRaw: "",
+        isOld: false,
+        attachments: [],
+        ...over
+    };
+}
+
+/** A fake cache mirroring RcsCacheStore's read semantics (conversations most-recent-first; listMessages oldest→newest, most-recent `limit`). */
+function fakeRcsStore(convs: RcsSidecarConversation[], msgs: Record<string, RcsSidecarMessage[]>): RcsReadStore {
+    const sortedConvs = convs.slice().sort((a, b) => b.lastMessageTimestampMs - a.lastMessageTimestampMs);
+    return {
+        listConversations: () => sortedConvs,
+        getConversation: id => sortedConvs.find(c => c.conversationID === id),
+        listMessages: (convId, limit) => {
+            const all = (msgs[convId] ?? []).slice().sort((a, b) => a.timestampMs - b.timestampMs); // oldest→newest
+            return typeof limit === "number" ? all.slice(Math.max(0, all.length - limit)) : all;
+        }
+    };
+}
+
+function opsRcs(db: Database.Database, store: RcsReadStore, enabled = true) {
+    const chatReader = new ChatReader(db, {
+        chat: introspectTable(db, "chat"),
+        message: introspectTable(db, "message"),
+        handle: introspectTable(db, "handle")
+    });
+    const handleReader = new HandleReader(db, introspectTable(db, "handle"));
+    const attachmentReader = new AttachmentReader(db, introspectTable(db, "attachment"));
+    const messageReader = new MessageReader(db, introspectTable(db, "message"));
+    const list = buildReadOperations({
+        chatReader,
+        handleReader,
+        attachmentReader,
+        messageReader,
+        rcsCacheStore: store,
+        rcsEnabled: () => enabled
+    });
+    return (name: string) => list.find(o => o.name === name)!;
+}
+
+test("get-chats merges RCS conversations AHEAD of chat.db chats, most-recent RCS first", async () => {
+    const store = fakeRcsStore(
+        [
+            rcsConv({ conversationID: "conv-a", name: "Bob", participants: ["+1888"], lastMessageTimestampMs: 9000 }),
+            rcsConv({ conversationID: "conv-b", name: "Carol", participants: ["+1999"], lastMessageTimestampMs: 5000 })
+        ],
+        {}
+    );
+    const by = opsRcs(seed(), store);
+    const r = await executeOperation(by("get-chats"), { input: {}, credential: "pw" }, ctx, auth);
+    assert.equal(r.status, 200);
+    const chats = (r.data as { chats: { guid: string; style: number }[] }).chats;
+    // RCS (conv-a 9000 > conv-b 5000) then the 2 iMessage chats (ROWID desc).
+    assert.deepEqual(
+        chats.map(c => c.guid),
+        ["RCS;-;conv-a", "RCS;-;conv-b", "iMessage;+;chat99", "iMessage;-;+15551234567"]
+    );
+    // The RCS single chat carries the iMessage single-chat style (45).
+    assert.equal(chats[0]!.style, 45);
+});
+
+test("get-chats limit/offset page the COMBINED (RCS + iMessage) list", async () => {
+    const store = fakeRcsStore(
+        [
+            rcsConv({ conversationID: "conv-a", lastMessageTimestampMs: 9000 }),
+            rcsConv({ conversationID: "conv-b", lastMessageTimestampMs: 5000 })
+        ],
+        {}
+    );
+    const by = opsRcs(seed(), store);
+    // limit 1 → the first combined row only.
+    const p1 = await executeOperation(by("get-chats"), { input: { limit: 1 }, credential: "pw" }, ctx, auth);
+    assert.deepEqual((p1.data as { chats: { guid: string }[] }).chats.map(c => c.guid), ["RCS;-;conv-a"]);
+    // offset 1, limit 2 → the next two combined rows (spanning the RCS→iMessage boundary).
+    const p2 = await executeOperation(by("get-chats"), { input: { offset: 1, limit: 2 }, credential: "pw" }, ctx, auth);
+    assert.deepEqual(
+        (p2.data as { chats: { guid: string }[] }).chats.map(c => c.guid),
+        ["RCS;-;conv-b", "iMessage;+;chat99"]
+    );
+});
+
+test("get-chats WITH participants/lastMessage hydrates RCS chats too", async () => {
+    const store = fakeRcsStore(
+        [rcsConv({ conversationID: "conv-a", name: "Bob", participants: ["+1888"], lastMessageTimestampMs: 9000 })],
+        { "conv-a": [rcsMsg({ messageID: "m-new", conversationID: "conv-a", text: "hi", timestampMs: 9000 })] }
+    );
+    const by = opsRcs(seed(), store);
+    const r = await executeOperation(
+        by("get-chats"),
+        { input: { with: ["participants", "lastMessage"] }, credential: "pw" },
+        ctx,
+        auth
+    );
+    assert.equal(r.status, 200);
+    type Row = { guid: string; participants?: { address: string; service: string }[]; lastMessage?: { guid: string } | null };
+    const rcs = (r.data as { chats: Row[] }).chats.find(c => c.guid === "RCS;-;conv-a")!;
+    assert.deepEqual(rcs.participants!.map(p => p.address), ["+1888"]);
+    assert.equal(rcs.participants![0]!.service, "RCS");
+    assert.equal(rcs.lastMessage!.guid, "rcs-m-new");
+});
+
+test("get-chat serves an RCS;-; guid from the cache with participants", async () => {
+    const store = fakeRcsStore(
+        [rcsConv({ conversationID: "conv-a", name: "Bob", participants: ["+1888", "+1777"], lastMessageTimestampMs: 9000 })],
+        {}
+    );
+    const by = opsRcs(seed(), store);
+    const r = await executeOperation(
+        by("get-chat"),
+        { input: { guid: "RCS;-;conv-a" }, credential: "pw" },
+        ctx,
+        auth
+    );
+    assert.equal(r.status, 200);
+    const chat = (r.data as { chat: { guid: string; displayName: string; participants: { address: string }[] } }).chat;
+    assert.equal(chat.guid, "RCS;-;conv-a");
+    assert.equal(chat.displayName, "Bob");
+    assert.deepEqual(chat.participants.map(p => p.address), ["+1888", "+1777"]);
+
+    // Unknown RCS conversation → 404 (like a missing iMessage chat).
+    const missing = await executeOperation(
+        by("get-chat"),
+        { input: { guid: "RCS;-;nope" }, credential: "pw" },
+        ctx,
+        auth
+    );
+    assert.equal(missing.status, 404);
+});
+
+test("get-chat-messages serves an RCS;-; guid, newest-first, with attachments + sender mapped", async () => {
+    const store = fakeRcsStore([rcsConv({ conversationID: "conv-a", lastMessageTimestampMs: 3000 })], {
+        "conv-a": [
+            rcsMsg({ messageID: "m1", conversationID: "conv-a", text: "one", timestampMs: 1000 }),
+            rcsMsg({ messageID: "m2", conversationID: "conv-a", text: "two", timestampMs: 2000 }),
+            rcsMsg({
+                messageID: "m3",
+                conversationID: "conv-a",
+                text: "three",
+                timestampMs: 3000,
+                attachments: [{ mediaID: "media-9", mimeType: "image/jpeg", fileName: "x.jpg" }]
+            })
+        ]
+    });
+    const by = opsRcs(seed(), store);
+    const r = await executeOperation(
+        by("get-chat-messages"),
+        { input: { guid: "RCS;-;conv-a" }, credential: "pw" },
+        ctx,
+        auth
+    );
+    assert.equal(r.status, 200);
+    type Row = { guid: string; text: string; isFromMe: boolean; handle: { address: string } | null; attachments: { guid: string }[] };
+    const msgs = (r.data as { messages: Row[] }).messages;
+    assert.deepEqual(msgs.map(m => m.guid), ["rcs-m3", "rcs-m2", "rcs-m1"]); // newest first
+    assert.equal(msgs[0]!.handle!.address, "+1999"); // inbound sender hydrated
+    assert.deepEqual(msgs[0]!.attachments.map(a => a.guid), ["media-9"]); // attachment guid = mediaID
+
+    // limit + offset page the newest-first list.
+    const paged = await executeOperation(
+        by("get-chat-messages"),
+        { input: { guid: "RCS;-;conv-a", offset: 1, limit: 1 }, credential: "pw" },
+        ctx,
+        auth
+    );
+    assert.deepEqual((paged.data as { messages: Row[] }).messages.map(m => m.guid), ["rcs-m2"]);
+});
+
+test("get-handles appends RCS participants as service:RCS, deduped by address", async () => {
+    // seed() has an iMessage handle +15551234567. RCS adds +1888 (new) and +15551234567 (dup).
+    const store = fakeRcsStore(
+        [rcsConv({ conversationID: "conv-a", participants: ["+1888", "+15551234567"], lastMessageTimestampMs: 9000 })],
+        {}
+    );
+    const by = opsRcs(seed(), store);
+    const r = await executeOperation(by("get-handles"), { input: {}, credential: "pw" }, ctx, auth);
+    assert.equal(r.status, 200);
+    const handles = (r.data as { handles: { address: string; service: string }[] }).handles;
+    // iMessage handle stays; +1888 added as RCS; +15551234567 NOT duplicated.
+    assert.deepEqual(handles.map(h => `${h.address}/${h.service}`), ["+15551234567/iMessage", "+1888/RCS"]);
+});
+
+test("REGRESSION: rcsEnabled=false leaks NO RCS — chat.db-only, byte-identical", async () => {
+    const store = fakeRcsStore(
+        [rcsConv({ conversationID: "conv-a", participants: ["+1888"], lastMessageTimestampMs: 9000 })],
+        { "conv-a": [rcsMsg({ messageID: "m1", conversationID: "conv-a", timestampMs: 1000 })] }
+    );
+    const off = opsRcs(seed(), store, false); // enabled=false
+    const plain = ops(seed()); // no RCS deps at all
+
+    for (const name of ["get-chats", "get-handles"] as const) {
+        const a = await executeOperation(off(name), { input: {}, credential: "pw" }, ctx, auth);
+        const b = await executeOperation(plain(name), { input: {}, credential: "pw" }, ctx, auth);
+        assert.deepEqual(a.data, b.data, `${name} must be identical to the chat.db-only result`);
+    }
+    // An RCS guid is NOT served while disabled — falls through to chat.db (404 / empty).
+    assert.equal((await executeOperation(off("get-chat"), { input: { guid: "RCS;-;conv-a" }, credential: "pw" }, ctx, auth)).status, 404);
+    assert.deepEqual(
+        (await executeOperation(off("get-chat-messages"), { input: { guid: "RCS;-;conv-a" }, credential: "pw" }, ctx, auth)).data,
+        { messages: [] }
+    );
+});
+
+test("REGRESSION: rcsEnabled=true but EMPTY store — chat.db-only, byte-identical", async () => {
+    const empty = opsRcs(seed(), fakeRcsStore([], {}), true);
+    const plain = ops(seed());
+    for (const name of ["get-chats", "get-handles"] as const) {
+        for (const input of [{}, { limit: 1 }, { offset: 1, limit: 5 }]) {
+            const a = await executeOperation(empty(name), { input, credential: "pw" }, ctx, auth);
+            const b = await executeOperation(plain(name), { input, credential: "pw" }, ctx, auth);
+            assert.deepEqual(a.data, b.data, `${name} ${JSON.stringify(input)} must match chat.db-only`);
+        }
+    }
+});
+
+test("query-messages is NEVER merged with RCS (cursor-safety) even when the bridge is active", async () => {
+    const store = fakeRcsStore(
+        [rcsConv({ conversationID: "conv-a", lastMessageTimestampMs: 9000 })],
+        { "conv-a": [rcsMsg({ messageID: "m1", conversationID: "conv-a", timestampMs: 9000 })] }
+    );
+    const active = opsRcs(seedTwoChats(), store, true);
+    const plain = ops(seedTwoChats());
+    const a = await executeOperation(active("query-messages"), { input: {}, credential: "pw" }, ctx, auth);
+    const b = await executeOperation(plain("query-messages"), { input: {}, credential: "pw" }, ctx, auth);
+    assert.deepEqual(a.data, b.data); // RCS rows never appear in the incremental-sync stream
 });
 
 test("query-messages timestamp cursor (after, Unix-ms) filters via the Cocoa-epoch inverse", async () => {

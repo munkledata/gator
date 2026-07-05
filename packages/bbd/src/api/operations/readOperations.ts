@@ -9,6 +9,9 @@ import { serializeChat, type ChatExtra } from "../../serialize/chatSerializer";
 import { serializeMessage, type MessageExtra } from "../../serialize/messageSerializer";
 import { serializeHandle } from "../../serialize/handleSerializer";
 import { serializeAttachment } from "../../serialize/attachmentSerializer";
+import type { ChatV1 } from "@bluebubbles/protocol";
+import type { RcsSidecarConversation, RcsSidecarMessage } from "../../rcs/rcsTypes";
+import { mapRcsConversationToChat, mapRcsMessageToMessageV1, rcsHandle } from "../../rcs/rcsMapping";
 
 const Pagination = {
     limit: z.coerce.number().int().min(1).max(1000).optional(),
@@ -48,11 +51,73 @@ const QueryMessagesInput = z.object({
     sort: z.string().optional()
 });
 
+/**
+ * The narrow read surface the RCS merge needs from {@link RcsCacheStore} (Prompt 5) — kept
+ * to just these three methods so it stays trivially fakeable in the unit tests.
+ */
+export interface RcsReadStore {
+    listConversations(): RcsSidecarConversation[];
+    getConversation(id: string): RcsSidecarConversation | undefined;
+    listMessages(convId: string, limit?: number): RcsSidecarMessage[];
+}
+
 export interface ReadOperationDeps {
     chatReader: ChatReader;
     handleReader: HandleReader;
     attachmentReader: AttachmentReader;
     messageReader: MessageReader;
+    /**
+     * The RCS read cache (Prompt 6). When absent OR {@link ReadOperationDeps.rcsEnabled}
+     * returns false, RCS is ENTIRELY inert — every response is byte-identical to the
+     * chat.db-only path (the frozen-contract no-regression guarantee).
+     */
+    rcsCacheStore?: RcsReadStore;
+    /** Live `rcsEnabled` config gate. RCS rows are merged/served only when this returns true. */
+    rcsEnabled?: () => boolean;
+}
+
+/** BlueBubbles chat-guid prefix minted for RCS conversations (`RCS;-;<conversationID>`). */
+const RCS_GUID_PREFIX = "RCS;-;";
+
+/** True only when a cache is wired AND the live `rcsEnabled` gate is on. */
+function rcsIsActive(deps: ReadOperationDeps): boolean {
+    return deps.rcsCacheStore != null && (deps.rcsEnabled?.() ?? false);
+}
+
+/**
+ * Serialize a page of chat.db rows with the requested `with` hydration — the EXACT original
+ * `get-chats` logic, extracted verbatim so the RCS-merge branch reuses it (and the no-RCS
+ * path stays byte-identical). Absent hydration → bare `serializeChat`.
+ */
+function serializeChatPage(chats: Record<string, unknown>[], want: Set<string>, deps: ReadOperationDeps): ChatV1[] {
+    if (want.size === 0) return chats.map(row => serializeChat(row));
+    const rowIds = chats.map(c => Number(c["ROWID"]));
+    const participants = want.has("participants") ? deps.chatReader.getParticipants(rowIds) : undefined;
+    const lastMessages = want.has("lastMessage") ? deps.chatReader.getLastMessages(rowIds) : undefined;
+    return chats.map(row => {
+        const rowId = Number(row["ROWID"]);
+        const extra: ChatExtra = {};
+        if (participants) extra.participants = participants.get(rowId) ?? [];
+        if (lastMessages) extra.lastMessage = lastMessages.get(rowId);
+        return serializeChat(row, extra);
+    });
+}
+
+/**
+ * Map one cached RCS conversation → `ChatV1`, honoring the same `with` tokens `get-chats`
+ * acts on: `participants` hydrates the participant handles, `lastMessage` attaches the
+ * newest cached message (mapped to `MessageV1`) — matching the iMessage hydration shape.
+ * `want` tokens are matched case-sensitively for get-chats (`participants`/`lastMessage`)
+ * and lower-cased for get-chat (`participants`/`lastmessage`); pass whichever the caller uses.
+ */
+function serializeRcsChat(conv: RcsSidecarConversation, store: RcsReadStore, wantParticipants: boolean, wantLastMessage: boolean): ChatV1 {
+    const chat = mapRcsConversationToChat(conv, { withParticipants: wantParticipants });
+    if (wantLastMessage) {
+        const recent = store.listMessages(conv.conversationID, 1); // oldest→newest, so the newest is last
+        const last = recent.length > 0 ? recent[recent.length - 1] : undefined;
+        chat.lastMessage = last ? mapRcsMessageToMessageV1(last) : null;
+    }
+    return chat;
 }
 
 /**
@@ -83,30 +148,34 @@ export function buildReadOperations(deps: ReadOperationDeps): Operation[] {
             input: GetChatsInput,
             summary: "List chats",
             handler: (_ctx, input) => {
-                const chats = deps.chatReader.getChats({ limit: input.limit, offset: input.offset });
-
                 const want = new Set(input.with ?? []);
-                // No hydration requested → byte-identical to before (bare serializeChat).
-                if (want.size === 0) return { chats: chats.map(row => serializeChat(row)) };
 
-                // Batch-fetch only what's asked for, keyed by chat ROWID, for this page.
-                const rowIds = chats.map(c => Number(c["ROWID"]));
-                const participants = want.has("participants")
-                    ? deps.chatReader.getParticipants(rowIds)
-                    : undefined;
-                const lastMessages = want.has("lastMessage")
-                    ? deps.chatReader.getLastMessages(rowIds)
-                    : undefined;
+                // No RCS (disabled or unwired) → the original path, byte-identical to before.
+                if (!rcsIsActive(deps)) {
+                    return {
+                        chats: serializeChatPage(
+                            deps.chatReader.getChats({ limit: input.limit, offset: input.offset }),
+                            want,
+                            deps
+                        )
+                    };
+                }
 
-                return {
-                    chats: chats.map(row => {
-                        const rowId = Number(row["ROWID"]);
-                        const extra: ChatExtra = {};
-                        if (participants) extra.participants = participants.get(rowId) ?? [];
-                        if (lastMessages) extra.lastMessage = lastMessages.get(rowId);
-                        return serializeChat(row, extra);
-                    })
-                };
+                // RCS active: merge cached RCS conversations (most-recent-first) AHEAD of the
+                // chat.db list (ROWID-desc — the reader's native order) and apply the op's
+                // limit/offset over the COMBINED list. The chat.db page is fetched with the
+                // FRONT window (offset 0, limit = offset+limit) so slicing [offset, offset+limit]
+                // over `[...rcs, ...imessage]` reproduces the EXACT page the no-RCS path returns
+                // when the RCS store is empty (byte-identical; asserted in the regression test).
+                const reqOffset = input.offset ?? 0;
+                const window = input.limit != null ? reqOffset + input.limit : undefined;
+                const imChats = serializeChatPage(deps.chatReader.getChats({ limit: window, offset: 0 }), want, deps);
+                const wantParticipants = want.has("participants");
+                const wantLastMessage = want.has("lastMessage");
+                const rcsChats = deps
+                    .rcsCacheStore!.listConversations()
+                    .map(conv => serializeRcsChat(conv, deps.rcsCacheStore!, wantParticipants, wantLastMessage));
+                return { chats: [...rcsChats, ...imChats].slice(reqOffset, window) };
             }
         }),
         defineOperation({
@@ -120,6 +189,20 @@ export function buildReadOperations(deps: ReadOperationDeps): Operation[] {
             }),
             summary: "Get a single chat by guid (optionally with participants / lastMessage)",
             handler: (_ctx, input) => {
+                // RCS guid (`RCS;-;<id>`) served from the cache when the bridge is active. When
+                // disabled the guid falls through to chat.db → NotFoundError (same as today).
+                if (rcsIsActive(deps) && input.guid.startsWith(RCS_GUID_PREFIX)) {
+                    const convId = input.guid.slice(RCS_GUID_PREFIX.length);
+                    const conv = deps.rcsCacheStore!.getConversation(convId);
+                    if (!conv) throw new NotFoundError(`no chat with guid ${input.guid}`);
+                    const want = new Set([...wantSet(input.with)].map(t => t.toLowerCase()));
+                    // Single-chat reads always carry participants (mirrors withParticipters:true
+                    // in the plan); lastMessage is opt-in via the app's lowercased `lastmessage`.
+                    return {
+                        chat: serializeRcsChat(conv, deps.rcsCacheStore!, true, want.has("lastmessage"))
+                    };
+                }
+
                 const row = deps.chatReader.getChatByGuid(input.guid);
                 if (!row) throw new NotFoundError(`no chat with guid ${input.guid}`);
                 // Tokens are lowercased so the app's "lastmessage" matches getLastMessages.
@@ -143,6 +226,20 @@ export function buildReadOperations(deps: ReadOperationDeps): Operation[] {
             input: GetChatMessagesInput,
             summary: "Messages in a chat (newest first)",
             handler: (_ctx, input) => {
+                // RCS chat (`RCS;-;<id>`) served from the cache. `listMessages` returns
+                // oldest→newest; we reverse to honor the op's newest-first contract and apply
+                // limit/offset over that reversed window. The mapped `MessageV1` always carries
+                // its attachments + sender handle, so the `with` param is a no-op here (the app
+                // gets media/sender regardless — a superset of what `with` would opt into).
+                if (rcsIsActive(deps) && input.guid.startsWith(RCS_GUID_PREFIX)) {
+                    const convId = input.guid.slice(RCS_GUID_PREFIX.length);
+                    const off = input.offset ?? 0;
+                    const window = input.limit != null ? off + input.limit : undefined;
+                    const rows = deps.rcsCacheStore!.listMessages(convId, window);
+                    const newestFirst = rows.slice().reverse();
+                    return { messages: newestFirst.slice(off, window).map(m => mapRcsMessageToMessageV1(m)) };
+                }
+
                 const messages = deps.chatReader.getChatMessages({
                     chatGuid: input.guid,
                     limit: input.limit,
@@ -192,6 +289,15 @@ export function buildReadOperations(deps: ReadOperationDeps): Operation[] {
             auth: true,
             input: QueryMessagesInput,
             summary: "Global incremental message query (oldest-first, after a cursor)",
+            // DELIBERATELY NOT merged with RCS. This is the app's incremental-sync cursor
+            // endpoint: it pages the chat.db message table by `afterRowId` (a chat.db ROWID) or
+            // the Cocoa-epoch timestamp, and the app advances its global cursor by
+            // MAX(originalROWID) of each page. RCS rows have `originalROWID: null` (no chat.db
+            // ROWID) and live in a separate cache keyed by string IDs — interleaving them would
+            // either need a synthetic ROWID that collides with real chat.db ROWIDs (corrupting
+            // the app's cursor) or timestamp-only paging that risks re-delivery/skips. RCS chats
+            // are instead served through get-chats + get-chat-messages, and realtime RCS delivery
+            // already rides the socket/FCM fanout (Prompt 5). So this handler stays byte-identical.
             handler: (_ctx, input) => {
                 const limit = Math.min(input.limit ?? QUERY_MESSAGES_MAX_LIMIT, QUERY_MESSAGES_MAX_LIMIT);
                 // ROWID cursor preferred; fall back to the app's Unix-ms cursor (either key).
@@ -250,9 +356,32 @@ export function buildReadOperations(deps: ReadOperationDeps): Operation[] {
             auth: true,
             input: GetHandlesInput,
             summary: "List handles (addresses)",
-            handler: (_ctx, input) => ({
-                handles: deps.handleReader.getHandles({ limit: input.limit, offset: input.offset }).map(serializeHandle)
-            })
+            handler: (_ctx, input) => {
+                // No RCS → original path, byte-identical.
+                if (!rcsIsActive(deps)) {
+                    return {
+                        handles: deps.handleReader
+                            .getHandles({ limit: input.limit, offset: input.offset })
+                            .map(serializeHandle)
+                    };
+                }
+                // RCS active: append RCS participant addresses as HandleV1{service:"RCS"},
+                // deduped against the iMessage handles by address, honoring limit/offset over the
+                // combined list (same front-window trick as get-chats → byte-identical when the
+                // RCS store is empty). TODO: dedup is against the fetched page only; a shared
+                // address that lives outside the requested window could double — harmless here
+                // because the app fetches all handles in one large-limit call.
+                const reqOffset = input.offset ?? 0;
+                const window = input.limit != null ? reqOffset + input.limit : undefined;
+                const imHandles = deps.handleReader.getHandles({ limit: window, offset: 0 }).map(serializeHandle);
+                const seen = new Set(imHandles.map(h => h.address));
+                const rcsAddrs = new Set<string>();
+                for (const conv of deps.rcsCacheStore!.listConversations()) {
+                    for (const addr of conv.participants) if (addr) rcsAddrs.add(addr);
+                }
+                const rcsHandles = [...rcsAddrs].filter(a => !seen.has(a)).map(rcsHandle);
+                return { handles: [...imHandles, ...rcsHandles].slice(reqOffset, window) };
+            }
         }),
         defineOperation({
             name: "get-message-attachments",

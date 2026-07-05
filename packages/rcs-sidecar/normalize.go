@@ -1,0 +1,239 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+package main
+
+import (
+	"strings"
+
+	"go.mau.fi/mautrix-gmessages/pkg/libgm"
+	"go.mau.fi/mautrix-gmessages/pkg/libgm/gmproto"
+)
+
+// The normalized JSON shapes below are the sidecar's stable contract with the
+// Node parent (bbd). They deliberately flatten libgm's protobuf types so that a
+// monthly `go get -u` bump only touches the mapping here, never the parent.
+
+// NormConversation is one row of GET /conversations.
+type NormConversation struct {
+	ConversationID         string   `json:"conversationID"`
+	Type                   string   `json:"type"` // "SMS" | "RCS" | "UNKNOWN"
+	Name                   string   `json:"name"`
+	Participants           []string `json:"participants"`
+	IsGroup                bool     `json:"isGroup"`
+	LastMessageSnippet     string   `json:"lastMessageSnippet"`
+	LastMessageTimestampMs int64    `json:"lastMessageTimestampMs"`
+	Unread                 bool     `json:"unread"`
+}
+
+// NormAttachment describes one media part of a message. mediaID+decryptionKey
+// are what GET /media/{mediaID}?key= needs to fetch and decrypt the bytes.
+type NormAttachment struct {
+	MediaID       string `json:"mediaID"`
+	MimeType      string `json:"mimeType"`
+	FileName      string `json:"fileName"`
+	SizeBytes     int64  `json:"sizeBytes,omitempty"`
+	DecryptionKey string `json:"decryptionKey,omitempty"` // std-base64; required to download+decrypt
+}
+
+// NormMessage is one row of GET /conversations/{id}/messages and the payload of
+// a "message" event line on GET /events.
+type NormMessage struct {
+	MessageID      string           `json:"messageID"`
+	ConversationID string           `json:"conversationID"`
+	Sender         string           `json:"sender"`
+	SenderIsMe     bool             `json:"senderIsMe"`
+	Text           string           `json:"text"`
+	TimestampMs    int64            `json:"timestampMs"`
+	Type           string           `json:"type"`   // "SMS" | "MMS" | "RCS"
+	Status         string           `json:"status"` // sending|sent|delivered|read|failed|received
+	StatusRaw      string           `json:"statusRaw"`
+	IsOld          bool             `json:"isOld"`
+	Attachments    []NormAttachment `json:"attachments"`
+}
+
+// microToMillis converts libgm's microsecond epoch timestamps to milliseconds.
+// (Verified: the connector reads message/conversation timestamps via
+// time.UnixMicro — handlegmessages.go.)
+func microToMillis(micros int64) int64 {
+	if micros == 0 {
+		return 0
+	}
+	return micros / 1000
+}
+
+func convTypeLabel(t gmproto.ConversationType) string {
+	switch t {
+	case gmproto.ConversationType_SMS:
+		return "SMS"
+	case gmproto.ConversationType_RCS:
+		return "RCS"
+	default:
+		return "UNKNOWN"
+	}
+}
+
+// msgTypeLabel maps Message.type (1=sms, 2=downloaded mms, 3=undownloaded mms,
+// 4=rcs) to a short label.
+func msgTypeLabel(t int64) string {
+	switch t {
+	case 1:
+		return "SMS"
+	case 2, 3:
+		return "MMS"
+	case 4:
+		return "RCS"
+	default:
+		return "SMS"
+	}
+}
+
+// shortStatus collapses the ~60-value MessageStatusType enum into the six stable
+// strings the parent switches on. Anything unrecognized falls back by direction.
+func shortStatus(s gmproto.MessageStatusType) string {
+	switch s {
+	case gmproto.MessageStatusType_OUTGOING_YET_TO_SEND,
+		gmproto.MessageStatusType_OUTGOING_SENDING,
+		gmproto.MessageStatusType_OUTGOING_RESENDING,
+		gmproto.MessageStatusType_OUTGOING_SEND_AFTER_PROCESSING,
+		gmproto.MessageStatusType_OUTGOING_AWAITING_RETRY,
+		gmproto.MessageStatusType_OUTGOING_VALIDATING,
+		gmproto.MessageStatusType_OUTGOING_SCHEDULED,
+		gmproto.MessageStatusType_OUTGOING_DRAFT:
+		return "sending"
+	case gmproto.MessageStatusType_OUTGOING_COMPLETE,
+		gmproto.MessageStatusType_OUTGOING_NOT_DELIVERED_YET:
+		return "sent"
+	case gmproto.MessageStatusType_OUTGOING_DELIVERED:
+		return "delivered"
+	case gmproto.MessageStatusType_OUTGOING_DISPLAYED,
+		gmproto.MessageStatusType_INCOMING_DISPLAYED:
+		return "read"
+	case gmproto.MessageStatusType_OUTGOING_FAILED_GENERIC,
+		gmproto.MessageStatusType_OUTGOING_FAILED_EMERGENCY_NUMBER,
+		gmproto.MessageStatusType_OUTGOING_CANCELED,
+		gmproto.MessageStatusType_OUTGOING_FAILED_TOO_LARGE,
+		gmproto.MessageStatusType_OUTGOING_FAILED_RECIPIENT_LOST_RCS,
+		gmproto.MessageStatusType_OUTGOING_FAILED_NO_RETRY_NO_FALLBACK,
+		gmproto.MessageStatusType_OUTGOING_FAILED_RECIPIENT_DID_NOT_DECRYPT,
+		gmproto.MessageStatusType_OUTGOING_FAILED_RECIPIENT_LOST_ENCRYPTION,
+		gmproto.MessageStatusType_OUTGOING_FAILED_RECIPIENT_DID_NOT_DECRYPT_NO_MORE_RETRY,
+		gmproto.MessageStatusType_INCOMING_DOWNLOAD_FAILED,
+		gmproto.MessageStatusType_INCOMING_DOWNLOAD_FAILED_TOO_LARGE,
+		gmproto.MessageStatusType_INCOMING_FAILED_TO_DECRYPT:
+		return "failed"
+	}
+	// Everything else: incoming statuses (100-114), tombstones (200+), unknown.
+	if s >= 100 {
+		return "received"
+	}
+	return "sent"
+}
+
+func normalizeConversation(c *gmproto.Conversation) NormConversation {
+	var participants []string
+	for _, p := range c.GetParticipants() {
+		if p.GetIsMe() {
+			continue
+		}
+		if name := p.GetFullName(); name != "" {
+			participants = append(participants, name)
+			continue
+		}
+		if num := p.GetFormattedNumber(); num != "" {
+			participants = append(participants, num)
+			continue
+		}
+		participants = append(participants, p.GetID().GetParticipantID())
+	}
+	if participants == nil {
+		participants = []string{}
+	}
+	return NormConversation{
+		ConversationID:         c.GetConversationID(),
+		Type:                   convTypeLabel(c.GetType()),
+		Name:                   c.GetName(),
+		Participants:           participants,
+		IsGroup:                c.GetIsGroupChat(),
+		LastMessageSnippet:     oneLine(c.GetLatestMessage().GetDisplayContent()),
+		LastMessageTimestampMs: microToMillis(c.GetLastMessageTimestamp()),
+		Unread:                 c.GetUnread(),
+	}
+}
+
+// normalizeMessage flattens a *gmproto.Message (from FetchMessages or a wrapped
+// event) into the stable NormMessage. Works for both because WrappedMessage
+// embeds *gmproto.Message.
+func normalizeMessage(m *gmproto.Message) NormMessage {
+	return NormMessage{
+		MessageID:      m.GetMessageID(),
+		ConversationID: m.GetConversationID(),
+		Sender:         senderOf(m),
+		SenderIsMe:     m.GetSenderParticipant().GetIsMe(),
+		Text:           messageText(m),
+		TimestampMs:    microToMillis(m.GetTimestamp()),
+		Type:           msgTypeLabel(m.GetType()),
+		Status:         shortStatus(m.GetMessageStatus().GetStatus()),
+		StatusRaw:      m.GetMessageStatus().GetStatus().String(),
+		Attachments:    attachmentsOf(m),
+	}
+}
+
+// normalizeWrapped is normalizeMessage plus the IsOld flag that only the event
+// path carries (inbound events set IsOld for backfilled history).
+func normalizeWrapped(w *libgm.WrappedMessage) NormMessage {
+	nm := normalizeMessage(w.Message)
+	nm.IsOld = w.IsOld
+	return nm
+}
+
+func attachmentsOf(m *gmproto.Message) []NormAttachment {
+	out := []NormAttachment{}
+	for _, info := range m.GetMessageInfo() {
+		mc := info.GetMediaContent()
+		if mc == nil || mc.GetMediaID() == "" {
+			continue
+		}
+		att := NormAttachment{
+			MediaID:   mc.GetMediaID(),
+			MimeType:  mc.GetMimeType(),
+			FileName:  mc.GetMediaName(),
+			SizeBytes: mc.GetSize(),
+		}
+		if key := mc.GetDecryptionKey(); len(key) > 0 {
+			att.DecryptionKey = stdB64(key)
+		}
+		out = append(out, att)
+	}
+	return out
+}
+
+func messageText(m *gmproto.Message) string {
+	var sb strings.Builder
+	for _, info := range m.GetMessageInfo() {
+		if c := info.GetMessageContent().GetContent(); c != "" {
+			if sb.Len() > 0 {
+				sb.WriteByte(' ')
+			}
+			sb.WriteString(c)
+		}
+	}
+	return sb.String()
+}
+
+func senderOf(m *gmproto.Message) string {
+	if p := m.GetSenderParticipant(); p != nil {
+		if p.GetIsMe() {
+			return "me"
+		}
+		if n := p.GetFullName(); n != "" {
+			return n
+		}
+		if num := p.GetFormattedNumber(); num != "" {
+			return num
+		}
+	}
+	return m.GetParticipantID()
+}
+
+func oneLine(s string) string {
+	return strings.Join(strings.Fields(s), " ")
+}

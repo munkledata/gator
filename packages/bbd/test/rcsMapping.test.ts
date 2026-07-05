@@ -1,0 +1,157 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import {
+    RCS_SERVICE,
+    rcsChatGuid,
+    rcsMessageGuid,
+    rcsHandle,
+    rcsStatusFields,
+    mapRcsAttachment,
+    mapRcsConversationToChat,
+    mapRcsMessageToMessageV1
+} from "../src/rcs/rcsMapping";
+import type { RcsSidecarConversation, RcsSidecarMessage } from "../src/rcs/rcsTypes";
+
+const conv = (over: Partial<RcsSidecarConversation> = {}): RcsSidecarConversation => ({
+    conversationID: "conv1",
+    type: "RCS",
+    name: "Alice",
+    participants: ["+15551234567"],
+    isGroup: false,
+    lastMessageSnippet: "hi",
+    lastMessageTimestampMs: 1000,
+    unread: false,
+    ...over
+});
+
+const msg = (over: Partial<RcsSidecarMessage> = {}): RcsSidecarMessage => ({
+    messageID: "m1",
+    conversationID: "conv1",
+    sender: "+15551234567",
+    senderIsMe: false,
+    text: "hello",
+    timestampMs: 2000,
+    type: "RCS",
+    status: "received",
+    statusRaw: "INCOMING_COMPLETE",
+    isOld: false,
+    attachments: [],
+    ...over
+});
+
+test("guid minting + handle service follow the RCS;-; / rcs- conventions", () => {
+    assert.equal(rcsChatGuid("conv1"), "RCS;-;conv1");
+    assert.equal(rcsMessageGuid("m1"), "rcs-m1");
+    assert.deepEqual(rcsHandle("+15551234567"), {
+        address: "+15551234567",
+        country: null,
+        uncanonicalizedId: null,
+        service: RCS_SERVICE
+    });
+    assert.equal(RCS_SERVICE, "RCS");
+});
+
+test("1:1 conversation → single-style chat keyed on the other participant", () => {
+    const chat = mapRcsConversationToChat(conv());
+    assert.equal(chat.guid, "RCS;-;conv1");
+    assert.equal(chat.chatIdentifier, "+15551234567");
+    assert.equal(chat.displayName, "Alice");
+    assert.equal(chat.style, 45);
+    assert.equal(chat.groupId, null);
+    assert.equal(chat.isArchived, false);
+    assert.ok(!("participants" in chat), "participants omitted unless requested (parity with live iMessage fanout)");
+});
+
+test("group conversation → group-style chat keyed on the conversation id, with participants when requested", () => {
+    const chat = mapRcsConversationToChat(
+        conv({ isGroup: true, participants: ["+1555", "+1666"], name: "Squad" }),
+        { withParticipants: true }
+    );
+    assert.equal(chat.style, 43);
+    assert.equal(chat.chatIdentifier, "conv1");
+    assert.equal(chat.groupId, "conv1");
+    assert.deepEqual(chat.participants?.map(p => p.address), ["+1555", "+1666"]);
+    assert.equal(chat.participants?.[0]?.service, "RCS");
+});
+
+test("status → MessageV1 delivery fields (inbound + each outbound stage)", () => {
+    // Inbound: delivered to us, read tracked separately, no fabricated timestamps.
+    assert.deepEqual(rcsStatusFields("received", 2000, false), {
+        isSent: false,
+        isDelivered: true,
+        isRead: false,
+        dateDelivered: null,
+        dateRead: null
+    });
+    assert.deepEqual(rcsStatusFields("sending", 2000, true), {
+        isSent: false,
+        isDelivered: false,
+        isRead: false,
+        dateDelivered: null,
+        dateRead: null
+    });
+    assert.deepEqual(rcsStatusFields("sent", 2000, true).isSent, true);
+    assert.deepEqual(rcsStatusFields("delivered", 2000, true), {
+        isSent: true,
+        isDelivered: true,
+        isRead: false,
+        dateDelivered: 2000,
+        dateRead: null
+    });
+    assert.deepEqual(rcsStatusFields("read", 2000, true), {
+        isSent: true,
+        isDelivered: true,
+        isRead: true,
+        dateDelivered: 2000,
+        dateRead: 2000
+    });
+    // failed: no error field on the frozen contract → falls back to not-sent.
+    assert.equal(rcsStatusFields("failed", 2000, true).isSent, false);
+});
+
+test("attachment → AttachmentV1 carries mediaID/mime/name/size (no bytes)", () => {
+    const a = mapRcsAttachment({
+        mediaID: "media9",
+        mimeType: "image/jpeg",
+        fileName: "pic.jpg",
+        sizeBytes: 1234,
+        decryptionKey: "a2V5"
+    });
+    assert.deepEqual(a, {
+        guid: "media9",
+        uti: null,
+        mimeType: "image/jpeg",
+        transferName: "pic.jpg",
+        totalBytes: 1234,
+        isSticker: false,
+        hideAttachment: false
+    });
+});
+
+test("inbound RCS message → MessageV1 with sender handle, null ROWID, attachments, chat", () => {
+    const chat = mapRcsConversationToChat(conv());
+    const m = mapRcsMessageToMessageV1(
+        msg({ attachments: [{ mediaID: "med1", mimeType: "image/png", fileName: "x.png" }] }),
+        chat
+    );
+    assert.equal(m.guid, "rcs-m1");
+    assert.equal(m.originalROWID, null);
+    assert.equal(m.text, "hello");
+    assert.equal(m.isFromMe, false);
+    assert.equal(m.dateCreated, 2000);
+    assert.equal(m.isDelivered, true);
+    assert.equal(m.handle?.address, "+15551234567");
+    assert.equal(m.handle?.service, "RCS");
+    assert.equal(m.attachments?.length, 1);
+    assert.equal(m.attachments?.[0]?.guid, "med1");
+    assert.equal(m.chats?.[0]?.guid, "RCS;-;conv1");
+});
+
+test("outbound (from-me) MMS message → isFromMe, null handle, MMS carried", () => {
+    const m = mapRcsMessageToMessageV1(msg({ senderIsMe: true, sender: "me", type: "MMS", status: "delivered" }));
+    assert.equal(m.isFromMe, true);
+    assert.equal(m.handle, null);
+    assert.equal(m.isSent, true);
+    assert.equal(m.isDelivered, true);
+    assert.ok(!("chats" in m), "chats omitted when no chat supplied");
+});

@@ -1,0 +1,199 @@
+import { z } from "zod";
+import { defineOperation, type Operation } from "../Operation";
+import type { Logger } from "../../core/logger";
+
+/**
+ * The slice of {@link RcsSidecarService} these ops need to reach the loopback sidecar HTTP API.
+ * A narrow interface (not the concrete class) so the operations are trivially fakeable in tests;
+ * `RcsSidecarService` satisfies it structurally (`baseUrl()`, `secret`, `isRunning()`).
+ */
+export interface RcsSidecarHandle {
+    baseUrl(): string;
+    readonly secret: string;
+    isRunning(): boolean;
+}
+
+export interface RcsOperationDeps {
+    rcs: RcsSidecarHandle;
+    /** Live config gate (`rcsEnabled`) — read fresh each call, like ZrokTunnel's settings. */
+    enabled: () => boolean;
+    logger: Logger;
+    /** Injectable for tests; defaults to the global `fetch`. */
+    fetchImpl?: typeof fetch;
+}
+
+/**
+ * Thrown when the RCS bridge is disabled (`rcsEnabled=false`) or the sidecar process isn't up.
+ * We pre-check for it so a call never falls through to a raw `fetch` that would blow up with a
+ * cryptic `ECONNREFUSED`/"fetch failed" — the caller gets a clean, actionable message instead.
+ * {@link executeOperation} still maps a bare throw to a 500 envelope with only `error.message`
+ * (never a stack), so this surfaces as a tidy typed error, not a 500 stack.
+ */
+export class RcsUnavailableError extends Error {
+    constructor(message: string) {
+        super(message);
+        this.name = "RcsUnavailableError";
+    }
+}
+
+/** Guard the mutating pairing ops: they require the bridge enabled AND the sidecar running. */
+function ensureUp(deps: RcsOperationDeps): void {
+    if (!deps.enabled()) {
+        throw new RcsUnavailableError("The RCS bridge is disabled. Enable it on the Google Messages (RCS) page first.");
+    }
+    if (!deps.rcs.isRunning()) {
+        throw new RcsUnavailableError("The RCS sidecar is not running yet. Give it a moment after enabling, then retry.");
+    }
+}
+
+/**
+ * Proxy a request to the loopback sidecar with the per-boot bearer. NEVER logs the body (it may
+ * carry Google session cookies) or the secret. On a non-2xx the sidecar answers `{"error":"..."}`,
+ * which we surface as a clean message.
+ */
+async function sidecarFetch<T = Record<string, unknown>>(
+    deps: RcsOperationDeps,
+    method: "GET" | "POST",
+    path: string,
+    body?: unknown
+): Promise<T> {
+    const f = deps.fetchImpl ?? (globalThis.fetch as typeof fetch);
+    const hasBody = body !== undefined;
+    const res = await f(`${deps.rcs.baseUrl()}${path}`, {
+        method,
+        headers: {
+            Authorization: `Bearer ${deps.rcs.secret}`,
+            ...(hasBody ? { "Content-Type": "application/json" } : {})
+        },
+        ...(hasBody ? { body: JSON.stringify(body) } : {})
+    });
+    const text = await res.text();
+    if (!res.ok) {
+        let detail = `RCS sidecar responded ${res.status}`;
+        try {
+            const parsed = text ? (JSON.parse(text) as { error?: unknown }) : null;
+            if (parsed && typeof parsed.error === "string") detail = parsed.error;
+        } catch {
+            /* non-JSON error body — keep the status-code message */
+        }
+        throw new Error(detail);
+    }
+    // 202 (pair/start) / 200 with an empty body → treat as `{}`.
+    return (text ? JSON.parse(text) : {}) as T;
+}
+
+/**
+ * The RCS bridge control operations — pairing + status — each a thin admin-gated proxy onto the
+ * `gator-rcs` sidecar's loopback HTTP API (see `packages/rcs-sidecar/README.md`). Kept OUT of the
+ * legacy admin-command dispatcher because the sidecar-proxy concern (bearer auth, cookie
+ * redaction, disabled/down handling) is meaningfully different from that file's IPC-channel
+ * routing, and this way each op is independently unit-testable via `executeOperation`.
+ *
+ * `adminOnly: true` gates every op to the trusted LOCAL admin UI (`x-bbd-local-auth`) — pairing
+ * is a local admin action driven from the loopback dashboard, never the mobile app. A remote
+ * password-authed client is denied (403) even with the correct password (audit F15 posture).
+ */
+export function buildRcsOperations(deps: RcsOperationDeps): Operation[] {
+    return [
+        defineOperation({
+            name: "rcs-status",
+            method: "GET",
+            path: "/api/v1/rcs/status",
+            auth: true,
+            adminOnly: true,
+            input: z.object({}).passthrough(),
+            summary: "RCS bridge liveness (enabled / running / paired / connected / phoneID)",
+            handler: async () => {
+                // Never throws — this is also the plain health probe. Report the local gate state
+                // when the bridge is disabled or the child hasn't come up, else proxy `/status`.
+                if (!deps.enabled()) {
+                    return { enabled: false, running: false, paired: false, connected: false, state: "disabled" };
+                }
+                if (!deps.rcs.isRunning()) {
+                    return { enabled: true, running: false, paired: false, connected: false, state: "starting" };
+                }
+                try {
+                    const status = await sidecarFetch(deps, "GET", "/status");
+                    return { enabled: true, running: true, ...status };
+                } catch (e) {
+                    deps.logger.debug(`rcs-status: sidecar /status unreachable: ${(e as Error)?.message ?? e}`);
+                    return {
+                        enabled: true,
+                        running: true,
+                        paired: false,
+                        connected: false,
+                        state: "unreachable",
+                        error: (e as Error)?.message ?? String(e)
+                    };
+                }
+            }
+        }),
+        defineOperation({
+            name: "rcs-pair-status",
+            method: "GET",
+            path: "/api/v1/rcs/pair/status",
+            auth: true,
+            adminOnly: true,
+            input: z.object({}).passthrough(),
+            summary: "Current Gaia pairing state (+ confirmation emoji while awaiting the tap)",
+            handler: async () => {
+                // Non-throwing like rcs-status so the page can poll it freely.
+                if (!deps.enabled()) return { state: "disabled" };
+                if (!deps.rcs.isRunning()) return { state: "idle" };
+                const body = await sidecarFetch<{ state?: string; emoji?: string; error?: string; lastError?: string }>(
+                    deps,
+                    "GET",
+                    "/pair/status"
+                );
+                return {
+                    state: body.state ?? "idle",
+                    ...(body.emoji ? { emoji: body.emoji } : {}),
+                    // The sidecar names the failure `lastError`; expose it as `error` for the UI.
+                    ...(body.error || body.lastError ? { error: body.error ?? body.lastError } : {})
+                };
+            }
+        }),
+        defineOperation({
+            name: "rcs-pair-start",
+            method: "POST",
+            path: "/api/v1/rcs/pair/start",
+            auth: true,
+            adminOnly: true,
+            input: z.object({ cookies: z.string().min(1) }),
+            summary: "Begin Gaia pairing with pasted Google cookies / copy-as-cURL",
+            handler: async (_ctx, input) => {
+                ensureUp(deps);
+                // CRITICAL: never log `input.cookies` — they are live Google session credentials.
+                deps.logger.info("rcs-pair-start: kicking off Gaia pairing (cookies redacted)");
+                await sidecarFetch(deps, "POST", "/pair/start", { cookies: input.cookies });
+                // Return the initial pair state so the UI can render it immediately, then poll.
+                const status = await sidecarFetch<{ state?: string; emoji?: string; error?: string; lastError?: string }>(
+                    deps,
+                    "GET",
+                    "/pair/status"
+                );
+                return {
+                    started: true,
+                    state: status.state ?? "pairing",
+                    ...(status.emoji ? { emoji: status.emoji } : {}),
+                    ...(status.error || status.lastError ? { error: status.error ?? status.lastError } : {})
+                };
+            }
+        }),
+        defineOperation({
+            name: "rcs-unpair",
+            method: "POST",
+            path: "/api/v1/rcs/unpair",
+            auth: true,
+            adminOnly: true,
+            input: z.object({}).passthrough(),
+            summary: "Disconnect + delete the session (reset the bridge to unpaired)",
+            handler: async () => {
+                ensureUp(deps);
+                deps.logger.info("rcs-unpair: disconnecting and clearing the RCS session");
+                await sidecarFetch(deps, "POST", "/unpair", {});
+                return { unpaired: true };
+            }
+        })
+    ];
+}

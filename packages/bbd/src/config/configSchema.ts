@@ -107,6 +107,11 @@ export const ConfigSchema = z
         // Issuance reuses the Cloudflare DDNS token + zone for the _acme-challenge record.
         acmeEmail: z.string().default(""),
         acmeStaging: z.boolean().default(false),
+        // RCS bridge (Google Messages web-pairing sidecar). Off by default — enabling it
+        // spawns the supervised `gator-rcs` child (see rcs/RcsSidecarService.ts). rcsPingMinutes
+        // is the libgm liveness-ping cadence handed to the sidecar (NotifyDittoActivity default 20).
+        rcsEnabled: z.boolean().default(false),
+        rcsPingMinutes: z.number().int().min(1).default(20),
         notifications: NotificationsConfigSchema
     })
     // passthrough() keeps the wider legacy config surface (the UI reads ~40 snake_case

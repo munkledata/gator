@@ -1,0 +1,143 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { buildRcsOperations, type RcsOperationDeps, type RcsSidecarHandle } from "../src/api/operations/rcsOperations";
+import { executeOperation } from "../src/api/execute";
+import type { Logger } from "../src/core/logger";
+
+const auth = { password: "pw" };
+// adminOnly ops require the trusted LOCAL channel — the dashboard presents x-bbd-local-auth.
+const trustedReq = (input: unknown): { input: unknown; trusted: boolean } => ({ input, trusted: true });
+
+interface Recorded {
+    url: string;
+    method: string;
+    auth?: string;
+    body?: unknown;
+}
+
+/** A logger that records every emitted line so tests can assert cookies are never logged. */
+function recordingLogger(): { logger: Logger; lines: string[] } {
+    const lines: string[] = [];
+    const push =
+        (level: string) =>
+        (msg: string, ...args: unknown[]): void => {
+            lines.push(`${level} ${msg} ${args.map(a => JSON.stringify(a)).join(" ")}`);
+        };
+    const logger = {
+        trace: push("trace"),
+        debug: push("debug"),
+        info: push("info"),
+        warn: push("warn"),
+        error: push("error"),
+        fatal: push("fatal"),
+        child: () => logger
+    } as unknown as Logger;
+    return { logger, lines };
+}
+
+function setup(opts: { enabled?: boolean; running?: boolean; responders?: Record<string, { status?: number; body?: unknown }> } = {}) {
+    const enabled = opts.enabled ?? true;
+    const running = opts.running ?? true;
+    const responders = opts.responders ?? {};
+    const calls: Recorded[] = [];
+    const { logger, lines } = recordingLogger();
+
+    const rcs: RcsSidecarHandle = {
+        baseUrl: () => "http://127.0.0.1:8099",
+        secret: "SEKRET",
+        isRunning: () => running
+    };
+
+    const fetchImpl = (async (url: string, init?: { method?: string; headers?: Record<string, string>; body?: string }) => {
+        const path = url.replace("http://127.0.0.1:8099", "");
+        const headers = init?.headers ?? {};
+        calls.push({
+            url,
+            method: init?.method ?? "GET",
+            auth: headers["Authorization"],
+            body: init?.body ? JSON.parse(init.body) : undefined
+        });
+        const r = responders[path] ?? { status: 200, body: {} };
+        const status = r.status ?? 200;
+        return {
+            ok: status >= 200 && status < 300,
+            status,
+            text: async () => (r.body === undefined ? "" : JSON.stringify(r.body))
+        };
+    }) as unknown as typeof fetch;
+
+    const deps: RcsOperationDeps = { rcs, enabled: () => enabled, logger, fetchImpl };
+    const list = buildRcsOperations(deps);
+    return { calls, lines, by: (n: string) => list.find(o => o.name === n)!, ctx: { logger } };
+}
+
+test("rcs-pair-start posts cookies to the sidecar with the bearer and redacts them from logs", async () => {
+    const cookies = "SID=super-secret-google-cookie; HSID=another-secret";
+    const t = setup({
+        responders: {
+            "/pair/start": { status: 202, body: {} },
+            "/pair/status": { status: 200, body: { state: "awaiting_emoji", emoji: "🍕" } }
+        }
+    });
+    const r = await executeOperation(t.by("rcs-pair-start"), trustedReq({ cookies }), t.ctx, auth);
+    assert.equal(r.status, 200);
+    assert.deepEqual(r.data, { started: true, state: "awaiting_emoji", emoji: "🍕" });
+
+    // POSTed to the right URL, with the bearer, carrying the cookies in the body.
+    const post = t.calls.find(c => c.url.endsWith("/pair/start"))!;
+    assert.equal(post.method, "POST");
+    assert.equal(post.auth, "Bearer SEKRET");
+    assert.deepEqual(post.body, { cookies });
+    // ...and it also read back the initial pair state.
+    assert.ok(t.calls.some(c => c.url.endsWith("/pair/status") && c.method === "GET"));
+
+    // The cookies must NEVER appear in any log line.
+    assert.ok(!t.lines.some(l => l.includes("super-secret-google-cookie")), "cookies leaked into logs");
+    assert.ok(t.lines.some(l => l.includes("redacted")), "expected a redacted pairing log line");
+});
+
+test("rcs-status maps the sidecar /status response and tags enabled/running", async () => {
+    const t = setup({
+        responders: { "/status": { status: 200, body: { paired: true, connected: true, state: "paired", phoneID: "pixel-9" } } }
+    });
+    const r = await executeOperation(t.by("rcs-status"), trustedReq({}), t.ctx, auth);
+    assert.equal(r.status, 200);
+    assert.deepEqual(r.data, { enabled: true, running: true, paired: true, connected: true, state: "paired", phoneID: "pixel-9" });
+    const call = t.calls.find(c => c.url.endsWith("/status"))!;
+    assert.equal(call.auth, "Bearer SEKRET");
+});
+
+test("rcs-pair-status maps lastError -> error and surfaces the emoji", async () => {
+    const t = setup({ responders: { "/pair/status": { status: 200, body: { state: "failed", lastError: "cookies expired" } } } });
+    const r = await executeOperation(t.by("rcs-pair-status"), trustedReq({}), t.ctx, auth);
+    assert.equal(r.status, 200);
+    assert.deepEqual(r.data, { state: "failed", error: "cookies expired" });
+});
+
+test("rcs-status is a clean 200 with a disabled state when the bridge is off (no fetch)", async () => {
+    const t = setup({ enabled: false });
+    const r = await executeOperation(t.by("rcs-status"), trustedReq({}), t.ctx, auth);
+    assert.equal(r.status, 200);
+    assert.deepEqual(r.data, { enabled: false, running: false, paired: false, connected: false, state: "disabled" });
+    assert.equal(t.calls.length, 0, "no sidecar call when disabled");
+});
+
+test("mutating ops fail with a clean typed message when the bridge is disabled or down (not a stack)", async () => {
+    const disabled = setup({ enabled: false });
+    const r1 = await executeOperation(disabled.by("rcs-pair-start"), trustedReq({ cookies: "x" }), disabled.ctx, auth);
+    assert.equal(r1.status, 500);
+    assert.match(r1.error?.message ?? "", /disabled/i);
+    assert.equal(disabled.calls.length, 0);
+
+    const down = setup({ enabled: true, running: false });
+    const r2 = await executeOperation(down.by("rcs-unpair"), trustedReq({}), down.ctx, auth);
+    assert.equal(r2.status, 500);
+    assert.match(r2.error?.message ?? "", /not running/i);
+    assert.equal(down.calls.length, 0);
+});
+
+test("rcs ops are admin-only: a remote password-authed caller (no local trust) is denied 403", async () => {
+    const t = setup();
+    const r = await executeOperation(t.by("rcs-status"), { input: {}, credential: "pw" }, t.ctx, auth);
+    assert.equal(r.status, 403);
+});
