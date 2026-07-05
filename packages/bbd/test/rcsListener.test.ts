@@ -88,6 +88,7 @@ function runFixture(lines: string[], dir: string) {
     const emitted: Array<{ event: string; data: unknown }> = [];
     const relayed: Array<{ event: string; data: unknown }> = [];
     const notifyCalls: string[] = [];
+    const bridgeDown: Array<{ alertType: string; title: string; body: string }> = [];
 
     let eventsCalls = 0;
     const fetchImpl = (async (url: unknown, opts?: { signal?: AbortSignal }) => {
@@ -114,12 +115,15 @@ function runFixture(lines: string[], dir: string) {
                 relayed.push({ event, data });
             }
         },
+        notifyBridgeDown: info => {
+            bridgeDown.push(info);
+        },
         logger: silent,
         fetchImpl,
         reconnectDelayMs: 5
     });
     listener.start();
-    return { cache, emitted, relayed, notifyCalls, stop: () => listener.stop() };
+    return { cache, emitted, relayed, notifyCalls, bridgeDown, stop: () => listener.stop() };
 }
 
 function msgLine(over: Record<string, unknown>): string {
@@ -164,6 +168,29 @@ test("RcsListener: reaction snapshots diff into add + remove reaction messages (
         assert.equal(reactions[1]!.guid, reactions[0]!.guid, "stable reaction guid across add→remove");
         // Reactions never push.
         assert.deepEqual(h.notifyCalls, ["new-message"], "only the base message pushed, not the reactions");
+    } finally {
+        await h.stop();
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+test("RcsListener: a down-alert fires ONE bridge-down push, deduped per type until recovery", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-rcs-down-"));
+    const lines = [
+        JSON.stringify({ kind: "alert", alertType: "GAIA_LOGGED_OUT" }), // down → push #1
+        JSON.stringify({ kind: "alert", alertType: "GAIA_LOGGED_OUT" }), // same type → deduped (no push)
+        JSON.stringify({ kind: "alert", alertType: "BROWSER_ACTIVE" }), // recovery → clears the latch
+        JSON.stringify({ kind: "alert", alertType: "GAIA_LOGGED_OUT" }), // down again → push #2
+        JSON.stringify({ kind: "alert", alertType: "PHONE_RESPONDING_AGAIN" }) // recovery (no push)
+    ];
+    const h = runFixture(lines, dir);
+    try {
+        await waitFor(() => h.bridgeDown.length >= 2);
+        assert.equal(h.bridgeDown.length, 2, "one push per down-transition (repeat deduped, recovery re-arms)");
+        assert.equal(h.bridgeDown[0]!.alertType, "GAIA_LOGGED_OUT");
+        assert.match(h.bridgeDown[0]!.body, /re-authenticate/i);
+        // Every alert (including the deduped/recovery ones) still relays to the socket unchanged.
+        assert.equal(h.emitted.filter(e => e.event === RCS_ALERT_EVENT).length, 5, "all alerts relay to socket");
     } finally {
         await h.stop();
         fs.rmSync(dir, { recursive: true, force: true });

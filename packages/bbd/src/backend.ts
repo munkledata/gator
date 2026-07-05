@@ -435,6 +435,21 @@ export async function startBbdBackend(options: BackendOptions = {}): Promise<Run
         await notifications.dispatch(devices, { type, data: dto, priority: "high" });
     };
 
+    // One-shot "RCS bridge down" push (Prompt 10). The RcsListener calls this ONCE per down
+    // transition (deduped by alert type), so this fires a single system push — not per poll. The
+    // payload carries no message content (a fixed status string + the alert reason), so there is
+    // nothing to redact for hide-preview. A distinct `type` lets the app render a status
+    // notification rather than a chat message.
+    const pushBridgeAlert = async (info: { alertType: string; title: string; body: string }): Promise<void> => {
+        const devices = await configStore.listDevices();
+        if (devices.length === 0) return;
+        await notifications.dispatch(devices, {
+            type: "rcs-bridge-down",
+            data: { title: info.title, body: info.body, reason: info.alertType },
+            priority: "high"
+        });
+    };
+
     // Automatic Firebase setup (Google OAuth -> provision project -> service account).
     // The redirect lands on the loopback /oauth/callback route mounted below.
     const firebaseSetup = new FirebaseSetupService({
@@ -539,6 +554,9 @@ export async function startBbdBackend(options: BackendOptions = {}): Promise<Run
             // webhook), so RCS typing reaches clients in the identical shape.
             relayEvent: (event, data) => forwardHelperEvent(event, data)
         },
+        // One push when the bridge drops (auth-expired / phone-offline / browser-inactive), deduped
+        // by the listener so it fires only on the down-transition.
+        notifyBridgeDown: pushBridgeAlert,
         logger
     });
 
@@ -650,6 +668,15 @@ export async function startBbdBackend(options: BackendOptions = {}): Promise<Run
             permissions: new MacPermissions(),
             version: BBD_VERSION,
             emit: (event, data) => emitToAuthed(event, data),
+            // RCS bridge health for the `get-rcs-status` read channel (the app's Server Health
+            // screen). Cached /status from the supervisor + last alert from the listener; never a
+            // synchronous re-proxy into the sidecar.
+            rcs: {
+                enabled: rcsEnabled,
+                isRunning: () => rcsSidecar.isRunning(),
+                lastStatus: () => rcsSidecar.lastStatus(),
+                lastAlert: () => rcsListener.lastAlert()
+            },
             logger,
             logBuffer
         })

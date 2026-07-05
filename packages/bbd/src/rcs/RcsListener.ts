@@ -23,6 +23,33 @@ export interface RcsEventSource {
 /** The domain event name RCS bridge-health alerts are relayed under (Prompt 4 behavior). */
 export const RCS_ALERT_EVENT = "rcs-alert";
 
+/**
+ * Sidecar `alertType`s that mean the bridge is DOWN / needs attention — the ones that fire the
+ * one-shot "bridge down" push (Prompt 10). `GAIA_LOGGED_OUT` is the auth-expired reauth trigger;
+ * the rest are phone-offline / browser-inactive / fatal-listen. Everything else (recovery, unknown)
+ * does not push.
+ */
+const DOWN_ALERTS: ReadonlySet<string> = new Set<string>([
+    "GAIA_LOGGED_OUT",
+    "PHONE_NOT_RESPONDING",
+    "BROWSER_INACTIVE",
+    "BROWSER_INACTIVE_FROM_TIMEOUT",
+    "BROWSER_INACTIVE_FROM_INACTIVITY",
+    "LISTEN_FATAL_ERROR"
+]);
+
+/** Recovery `alertType`s — seeing one clears the down-alert dedup so a later drop re-notifies. */
+const RECOVERY_ALERTS: ReadonlySet<string> = new Set<string>(["PHONE_RESPONDING_AGAIN", "BROWSER_ACTIVE"]);
+
+/** Human-readable push copy per down-alert (data-only push; the app renders title/body). */
+function describeBridgeDown(alertType: string): { title: string; body: string } {
+    if (alertType === "PHONE_NOT_RESPONDING") {
+        return { title: "RCS bridge: phone offline", body: "Your phone stopped responding — check its connection and charge." };
+    }
+    // GAIA_LOGGED_OUT / BROWSER_INACTIVE* / LISTEN_FATAL_ERROR all need a cookie refresh on the dashboard.
+    return { title: "RCS bridge disconnected", body: "Re-authenticate on the server dashboard to keep receiving RCS messages." };
+}
+
 /** How many most-recent messages we backfill per conversation on connect (bounded; see #backfill). */
 const BACKFILL_MSGS_PER_CONV = 200;
 /** Page size for the backfill's `GET /conversations/:id/messages?count=` paging. */
@@ -57,6 +84,14 @@ export interface RcsListenerDeps {
     reconnectDelayMs?: number;
     /** Most-recent messages to backfill per conversation. Default {@link BACKFILL_MSGS_PER_CONV}. */
     backfillPerConversation?: number;
+    /**
+     * Fire ONE push when the bridge transitions to a down/auth-expired state (Prompt 10). The
+     * listener de-dupes by alert type (a repeated same-type alert doesn't re-push; a recovery
+     * clears the latch), so this is invoked only on the down-transition. The payload carries NO
+     * message content (a fixed status string), so there is nothing to redact for hide-preview.
+     * Optional: when absent, down-alerts still relay to the socket via {@link RcsFanoutSinks.emit}.
+     */
+    notifyBridgeDown?: (info: { alertType: string; title: string; body: string }) => void | Promise<void>;
 }
 
 /**
@@ -95,6 +130,10 @@ export class RcsListener implements Service {
     #connected = false;
     #loop: Promise<void> | null = null;
     #backfilling = false;
+    /** The most recent `alertType` seen on the stream — surfaced in the server-health `rcs` block. */
+    #lastAlert: string | null = null;
+    /** The down-alert type we last pushed for, so we don't re-notify until a recovery clears it. */
+    #pushedDownAlert: string | null = null;
 
     constructor(deps: RcsListenerDeps) {
         this.#deps = deps;
@@ -124,6 +163,39 @@ export class RcsListener implements Service {
     health(): HealthStatus {
         if (!this.#deps.enabled()) return { ok: true, detail: "rcs listener disabled" };
         return { ok: true, detail: this.#connected ? "rcs listener connected" : "rcs listener reconnecting" };
+    }
+
+    /** The most recent bridge alert type seen (e.g. `GAIA_LOGGED_OUT`), or null. For server-health. */
+    lastAlert(): string | null {
+        return this.#lastAlert;
+    }
+
+    /**
+     * Handle a sidecar `alert` line: relay it to socket clients (unchanged Prompt-4 behavior),
+     * record it for the server-health block, and — on a DOWN transition — fire ONE de-duplicated
+     * push. A recovery alert clears the latch so a later drop re-notifies.
+     */
+    #handleAlert(evt: Record<string, unknown>): void {
+        const alertType = typeof evt.alertType === "string" ? evt.alertType : "";
+        // Relay every alert to socket clients exactly as before (the pairing page listens on this).
+        this.#deps.fanout.emit(RCS_ALERT_EVENT, evt);
+        if (!alertType) return;
+        this.#lastAlert = alertType;
+
+        if (RECOVERY_ALERTS.has(alertType)) {
+            // Bridge came back — arm the notifier so the next real down-transition pushes again.
+            this.#pushedDownAlert = null;
+            return;
+        }
+        if (!DOWN_ALERTS.has(alertType)) return;
+        // Dedup: only push on the transition INTO this down-alert, not on every repeat/heartbeat.
+        if (this.#pushedDownAlert === alertType) return;
+        this.#pushedDownAlert = alertType;
+        if (!this.#deps.notifyBridgeDown) return;
+        const { title, body } = describeBridgeDown(alertType);
+        Promise.resolve(this.#deps.notifyBridgeDown({ alertType, title, body })).catch(e =>
+            this.#deps.logger.error("rcs bridge-down push failed", e)
+        );
     }
 
     /** Reconnect loop: (re)open `/events` while enabled + running; back off between attempts. */
@@ -200,7 +272,7 @@ export class RcsListener implements Service {
                 return;
             }
             case "alert":
-                this.#deps.fanout.emit(RCS_ALERT_EVENT, evt);
+                this.#handleAlert(evt);
                 return;
             case "typing":
                 this.#relayTyping(evt);

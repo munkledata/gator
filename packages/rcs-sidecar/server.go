@@ -34,6 +34,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /pair/start", s.handlePairStart)
 	mux.HandleFunc("GET /pair/status", s.handlePairStatus)
 	mux.HandleFunc("POST /unpair", s.handleUnpair)
+	mux.HandleFunc("POST /reauth-cookies", s.handleReauthCookies)
 	mux.HandleFunc("GET /status", s.handleStatus)
 	mux.HandleFunc("GET /session", s.handleSession)
 	mux.HandleFunc("GET /conversations", s.handleConversations)
@@ -116,6 +117,43 @@ func (s *Server) handleUnpair(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+// handleReauthCookies refreshes an already-paired session's Google cookies
+// without re-pairing (see Bridge.ReauthCookies). Body is the same
+// `{"cookies":"<raw header OR copy-as-cURL>"}` shape as /pair/start; the cookie
+// VALUES are never logged. Rejects with 409 when unpaired (that's /pair/start's
+// job) and 502 when the reconnect itself fails.
+func (s *Server) handleReauthCookies(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Cookies string `json:"cookies"`
+	}
+	if err := decodeJSON(r, &body); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid JSON body")
+		return
+	}
+	if strings.TrimSpace(body.Cookies) == "" {
+		writeErr(w, http.StatusBadRequest, "cookies field is required")
+		return
+	}
+	cookies, missing, err := parseCookies(body.Cookies)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "could not parse cookies: "+err.Error())
+		return
+	}
+	if len(missing) > 0 {
+		s.log.Warn().Strs("missing", missing).Msg("Some required cookies missing; reauth may fail")
+	}
+	connected, err := s.bridge.ReauthCookies(cookies)
+	if err != nil {
+		if errors.Is(err, errNotPaired) {
+			writeErr(w, http.StatusConflict, err.Error())
+			return
+		}
+		writeErr(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "connected": connected})
 }
 
 func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {

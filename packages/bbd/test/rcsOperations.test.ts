@@ -96,6 +96,39 @@ test("rcs-pair-start posts cookies to the sidecar with the bearer and redacts th
     assert.ok(t.lines.some(l => l.includes("redacted")), "expected a redacted pairing log line");
 });
 
+test("rcs-reauth-cookies posts fresh cookies to /reauth-cookies with the bearer and redacts them", async () => {
+    const cookies = "SID=fresh-secret-cookie; HSID=another-fresh-secret";
+    const t = setup({ responders: { "/reauth-cookies": { status: 200, body: { ok: true, connected: false } } } });
+    const r = await executeOperation(t.by("rcs-reauth-cookies"), trustedReq({ cookies }), t.ctx, auth);
+    assert.equal(r.status, 200);
+    assert.deepEqual(r.data, { reauthed: true, ok: true, connected: false });
+
+    const post = t.calls.find(c => c.url.endsWith("/reauth-cookies"))!;
+    assert.equal(post.method, "POST");
+    assert.equal(post.auth, "Bearer SEKRET");
+    assert.deepEqual(post.body, { cookies });
+    // Never routed through the pairing endpoint (reauth, not re-pair).
+    assert.ok(!t.calls.some(c => c.url.endsWith("/pair/start")), "reauth must not hit /pair/start");
+    // The cookies must NEVER appear in any log line.
+    assert.ok(!t.lines.some(l => l.includes("fresh-secret-cookie")), "cookies leaked into logs");
+    assert.ok(t.lines.some(l => l.includes("redacted")), "expected a redacted reauth log line");
+});
+
+test("rcs-reauth-cookies maps a sidecar 409 to a clean 'pair first' typed error (not a stack)", async () => {
+    const t = setup({ responders: { "/reauth-cookies": { status: 409, body: { error: "not paired" } } } });
+    const r = await executeOperation(t.by("rcs-reauth-cookies"), trustedReq({ cookies: "SID=x" }), t.ctx, auth);
+    assert.equal(r.status, 500);
+    assert.match(r.error?.message ?? "", /pair/i);
+});
+
+test("rcs-reauth-cookies fails cleanly when the bridge is disabled (no fetch)", async () => {
+    const t = setup({ enabled: false });
+    const r = await executeOperation(t.by("rcs-reauth-cookies"), trustedReq({ cookies: "SID=x" }), t.ctx, auth);
+    assert.equal(r.status, 500);
+    assert.match(r.error?.message ?? "", /disabled/i);
+    assert.equal(t.calls.length, 0);
+});
+
 test("rcs-status maps the sidecar /status response and tags enabled/running", async () => {
     const t = setup({
         responders: { "/status": { status: 200, body: { paired: true, connected: true, state: "paired", phoneID: "pixel-9" } } }

@@ -36,6 +36,18 @@ export class RcsUnavailableError extends Error {
     }
 }
 
+/**
+ * Thrown by `rcs-reauth-cookies` when the sidecar answers `409 "not paired"` — refreshing cookies
+ * only makes sense on a live (paired) session. The UI surfaces this as "pair first", and
+ * {@link executeOperation} maps the bare throw to a clean typed message (never a stack).
+ */
+export class RcsNotPairedError extends Error {
+    constructor(message: string) {
+        super(message);
+        this.name = "RcsNotPairedError";
+    }
+}
+
 /** Guard the mutating pairing ops: they require the bridge enabled AND the sidecar running. */
 function ensureUp(deps: RcsOperationDeps): void {
     if (!deps.enabled()) {
@@ -76,7 +88,11 @@ async function sidecarFetch<T = Record<string, unknown>>(
         } catch {
             /* non-JSON error body — keep the status-code message */
         }
-        throw new Error(detail);
+        // Attach the HTTP status so callers can map specific codes (e.g. 409 → not-paired) without
+        // re-parsing the body. Additive: existing callers that only read `.message` are unaffected.
+        const err = new Error(detail) as Error & { status?: number };
+        err.status = res.status;
+        throw err;
     }
     // 202 (pair/start) / 200 with an empty body → treat as `{}`.
     return (text ? JSON.parse(text) : {}) as T;
@@ -178,6 +194,39 @@ export function buildRcsOperations(deps: RcsOperationDeps): Operation[] {
                     ...(status.emoji ? { emoji: status.emoji } : {}),
                     ...(status.error || status.lastError ? { error: status.error ?? status.lastError } : {})
                 };
+            }
+        }),
+        defineOperation({
+            name: "rcs-reauth-cookies",
+            method: "POST",
+            path: "/api/v1/rcs/reauth-cookies",
+            auth: true,
+            adminOnly: true,
+            input: z.object({ cookies: z.string().min(1) }),
+            summary: "Refresh an EXPIRED session's Google cookies WITHOUT re-pairing (libgm v0.6.0+)",
+            handler: async (_ctx, input) => {
+                ensureUp(deps);
+                // CRITICAL: never log `input.cookies` — they are live Google session credentials.
+                deps.logger.info("rcs-reauth-cookies: applying fresh cookies to the live session (cookies redacted)");
+                try {
+                    // The sidecar applies the cookies + reconnects asynchronously; the UI re-polls
+                    // `rcs-status` for the settled connection state (reconnect is not instantaneous).
+                    const result = await sidecarFetch<{ ok?: boolean; connected?: boolean }>(
+                        deps,
+                        "POST",
+                        "/reauth-cookies",
+                        { cookies: input.cookies }
+                    );
+                    return { reauthed: true, ...result };
+                } catch (e) {
+                    // 409 = the bridge isn't paired; refreshing cookies is meaningless there.
+                    if ((e as { status?: number })?.status === 409) {
+                        throw new RcsNotPairedError(
+                            "The RCS bridge isn't paired yet — run the pairing flow first, then refresh cookies."
+                        );
+                    }
+                    throw e;
+                }
             }
         }),
         defineOperation({

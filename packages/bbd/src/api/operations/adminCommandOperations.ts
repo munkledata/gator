@@ -53,6 +53,32 @@ export interface AdminCommandDeps {
     logger: Logger;
     /** Recent-log ring buffer backing the read-only `get-logs` channel. */
     logBuffer: LogBuffer;
+    /**
+     * RCS bridge health source, read by the `get-rcs-status` channel (Prompt 10). Optional so a
+     * server built without the bridge — and the admin-command tests — still construct cleanly; the
+     * channel then reports a clean disabled state. Sourced from the sidecar's cached `/status`
+     * (`lastStatus()`, never a synchronous re-proxy) + the listener's last alert.
+     */
+    rcs?: RcsHealthHandle;
+}
+
+/** Narrow read-only view of the RCS bridge for the `get-rcs-status` server-health channel. */
+export interface RcsHealthHandle {
+    /** Live `rcsEnabled` config gate. */
+    enabled: () => boolean;
+    /** Whether the sidecar child process is up. */
+    isRunning: () => boolean;
+    /** The last `GET /status` the supervisor observed (null before the first poll). */
+    lastStatus: () => {
+        paired: boolean;
+        connected: boolean;
+        state: string;
+        phoneID?: string;
+        phoneResponding?: boolean;
+        browserActive?: boolean;
+    } | null;
+    /** The most recent bridge alert type the listener saw (e.g. `GAIA_LOGGED_OUT`), or null. */
+    lastAlert: () => string | null;
 }
 
 type Handler = (data: Record<string, unknown>) => Promise<unknown> | unknown;
@@ -365,6 +391,37 @@ export function buildAdminCommandOperations(deps: AdminCommandDeps): Operation[]
                 clientEmail: account?.clientEmail ?? null,
                 // Whether the automatic (Google sign-in) setup is available.
                 oauthClientConfigured: Boolean(fcm.oauthClientId)
+            };
+        },
+
+        // --- RCS bridge health (Prompt 10) — read channel; the app's Server Health screen reads it ---
+        // NOT admin-only: like get-zrok-status, a remote password-authed app reads it. Sourced from
+        // the sidecar's CACHED /status (the 15s supervisor poll) + the listener's last alert — never
+        // a synchronous re-proxy. When the bridge is disabled, a clean disabled block is returned.
+        "get-rcs-status": () => {
+            const rcs = deps.rcs;
+            if (!rcs || !rcs.enabled()) {
+                return {
+                    enabled: false,
+                    running: false,
+                    paired: false,
+                    connected: false,
+                    phoneResponding: false,
+                    state: "disabled"
+                };
+            }
+            const s = rcs.lastStatus();
+            const alert = rcs.lastAlert();
+            return {
+                enabled: true,
+                running: rcs.isRunning(),
+                paired: s?.paired ?? false,
+                connected: s?.connected ?? false,
+                phoneResponding: s?.phoneResponding ?? false,
+                state: s?.state ?? (rcs.isRunning() ? "starting" : "stopped"),
+                ...(s?.phoneID ? { phoneID: s.phoneID } : {}),
+                ...(s?.browserActive !== undefined ? { browserActive: s.browserActive } : {}),
+                ...(alert ? { lastAlert: alert } : {})
             };
         },
 

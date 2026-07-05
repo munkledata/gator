@@ -27,6 +27,7 @@ import {
     getRcsPairStatus,
     startRcsPairing,
     unpairRcs,
+    reauthRcsCookies,
     type RcsStatus,
     type RcsPairStatus,
 } from '../../actions/RcsActions';
@@ -123,6 +124,22 @@ export const RcsLayout = (): JSX.Element => {
         }
     };
 
+    const onReauth = async (): Promise<void> => {
+        if (!cookies.trim()) return;
+        setBusy(true);
+        try {
+            await reauthRcsCookies(cookies.trim());
+            setCookies('');
+            // The sidecar reconnects asynchronously — the 3s status poll flips to Connected.
+            showSuccessToast({ id: 'rcs', description: 'Fresh cookies applied — reconnecting…' });
+            await refresh();
+        } catch (ex) {
+            showErrorToast({ id: 'rcs', description: `Re-authentication failed: ${errMsg(ex)}` });
+        } finally {
+            setBusy(false);
+        }
+    };
+
     const onUnpair = async (): Promise<void> => {
         setBusy(true);
         try {
@@ -197,6 +214,33 @@ export const RcsLayout = (): JSX.Element => {
                         <Text><b>Browser session active:</b> {status.browserActive ? 'yes' : 'no'}</Text>
                     ) : null}
                 </Box>
+                {!status.connected ? (
+                    // ----- Paired but disconnected → session expired: re-authenticate WITHOUT re-pairing -----
+                    // Distinct from the unpaired pairing flow: no emoji tap, just fresh cookies applied to
+                    // the live session (libgm v0.6.0+). Triggered by paired:true + connected:false.
+                    <>
+                        <Divider />
+                        <Alert color="orange" variant="light" icon={<AiOutlineWarning />} title="Session expired — re-authenticate">
+                            The bridge is paired but its Google session went stale (expired cookies, or a
+                            <Code>GAIA_LOGGED_OUT</Code> alert). Paste <b>fresh</b> cookies to reconnect — you do
+                            <b> not</b> need to re-pair (no emoji tap).
+                        </Alert>
+                        <CookieInstructions />
+                        <Textarea
+                            label="Paste the copied cURL command or raw cookie header"
+                            placeholder="curl 'https://messages.google.com/...' -H 'cookie: SID=...; HSID=...' ..."
+                            minRows={6}
+                            autosize
+                            value={cookies}
+                            onChange={e => setCookies(e.currentTarget.value)}
+                        />
+                        <Box>
+                            <Button color="gator" loading={busy} disabled={!cookies.trim()} onClick={() => void onReauth()}>
+                                Re-authenticate
+                            </Button>
+                        </Box>
+                    </>
+                ) : null}
                 <Divider />
                 <Box>
                     <Button color="red" leftSection={<FiTrash />} loading={busy} onClick={() => setConfirmUnpair(true)}>

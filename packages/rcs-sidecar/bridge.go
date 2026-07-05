@@ -36,6 +36,17 @@ const (
 // before we drop-and-log on it (protecting the libgm callback goroutine).
 const eventBufferPerSub = 256
 
+// reauthSettleTimeout bounds how long POST /reauth-cookies waits for the fresh
+// long-poll to open before reporting the connected state. The reconnect's
+// long-poll is spawned async by libgm (Connect -> go doLongPoll), so we give it
+// a short window to settle so the common (cookies-now-valid) case reports
+// connected:true immediately; GET /status reflects the fully settled value.
+const reauthSettleTimeout = 2500 * time.Millisecond
+
+// errNotPaired is returned by cookie reauth when there is no paired session to
+// refresh — pairing (emoji tap) is /pair/start's job, not this route's.
+var errNotPaired = errors.New("not paired — pair first via /pair/start before refreshing cookies")
+
 // Bridge wraps a single libgm.Client, owns the AuthData session file, tracks the
 // pairing/connection state, and fans out normalized events to /events consumers.
 // All mutable state is guarded: `mu` for client+pair state, `hubMu` for the
@@ -237,6 +248,78 @@ func (b *Bridge) Unpair() error {
 	return nil
 }
 
+// ReauthCookies refreshes an EXISTING paired session's Google cookies without
+// re-pairing (no emoji tap). It is the recovery for the #1 operational failure
+// mode: Google cookies expire, the long-poll starts 401/403-ing, and the
+// session goes connected:false until fresh cookies are supplied.
+//
+// Mechanism (verified against libgm v0.2605.0 source):
+//   - AuthData.SetCookies(map) swaps the live cookie set under the CookiesLock;
+//     every request (long-poll ReceiveMessagesURLGoogle + the tachyon
+//     RegisterRefresh) attaches them via AddCookiesToRequest (http.go).
+//   - Client.Reconnect() closes the stale long-poll and re-runs Connect()
+//     (refreshAuthToken + a fresh long-poll) REUSING the saved Tachyon token,
+//     RefreshKey, Browser and Mobile identity — so this is a pure cookie swap,
+//     never a re-pair. This mirrors exactly what libgm itself does after a
+//     successful pairing (pair_google.go: DoGaiaPairing -> go c.Reconnect()).
+//
+// Only valid when already paired; an unpaired bridge returns errNotPaired
+// (pairing is /pair/start's job). The reconnect's long-poll is spawned async,
+// so we wait briefly for it to open and report the best-known connected state;
+// GET /status reflects the fully settled value.
+func (b *Bridge) ReauthCookies(cookies map[string]string) (bool, error) {
+	b.mu.Lock()
+	cli := b.cli
+	sess := b.sess
+	paired := b.isPairedLocked()
+	b.mu.Unlock()
+
+	if !paired || cli == nil || sess == nil {
+		return false, errNotPaired
+	}
+
+	// Swap the cookies on the live AuthData (thread-safe via CookiesLock), then
+	// reconnect so the fresh cookies are used for the token refresh + long-poll.
+	sess.SetCookies(cookies)
+	if err := cli.Reconnect(); err != nil {
+		b.mu.Lock()
+		b.lastError = "cookie reauth reconnect failed: " + err.Error()
+		b.mu.Unlock()
+		return false, fmt.Errorf("reconnect after cookie refresh failed: %w", err)
+	}
+
+	// Persist the updated AuthData (now carrying the fresh cookies) atomically.
+	b.saveSession()
+
+	// A prior GAIA_LOGGED_OUT / expired-cookie failure left state=StateFailed;
+	// a successful reconnect recovers it to paired. Clear the stale error.
+	b.mu.Lock()
+	if b.state == StateFailed {
+		b.state = StatePaired
+	}
+	b.lastError = ""
+	b.mu.Unlock()
+
+	connected := b.awaitConnected(reauthSettleTimeout)
+	b.log.Info().Bool("connected", connected).Msg("Cookie reauth applied — reconnected without re-pairing")
+	return connected, nil
+}
+
+// awaitConnected polls connectedLocked up to timeout, returning as soon as the
+// fresh long-poll opens (or the deadline passes). Never logs cookie values.
+func (b *Bridge) awaitConnected(timeout time.Duration) bool {
+	deadline := time.Now().Add(timeout)
+	for {
+		b.mu.RLock()
+		ok := b.connectedLocked()
+		b.mu.RUnlock()
+		if ok || !time.Now().Before(deadline) {
+			return ok
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+}
+
 // Shutdown disconnects and flushes the session; called on SIGINT/SIGTERM.
 func (b *Bridge) Shutdown() {
 	b.mu.RLock()
@@ -271,7 +354,7 @@ func (b *Bridge) Status() StatusSnapshot {
 	}
 	return StatusSnapshot{
 		Paired:            b.isPairedLocked(),
-		Connected:         b.cli != nil && b.cli.IsConnected(),
+		Connected:         b.connectedLocked(),
 		State:             string(b.state),
 		PhoneID:           b.phoneID,
 		LastPhoneResponse: lastResp,
@@ -299,6 +382,24 @@ func (b *Bridge) PairStatus() PairStatus {
 
 func (b *Bridge) isPairedLocked() bool {
 	return b.cli != nil && b.sess != nil && b.sess.Browser != nil
+}
+
+// connectedLocked reports whether the session is fully settled AND has a live
+// long-poll. Caller must hold at least b.mu.RLock.
+//
+// Root cause this guards: libgm opens the long-poll DURING the Gaia handshake
+// (StartGaiaPairing spawns doLongPoll to receive the UKEY2/emoji events), so
+// cli.IsConnected() (longPollingConn != nil) flips true SECONDS before pairing
+// actually completes — while Browser is still nil and phoneID is still "". A
+// bare `cli.IsConnected()` therefore reported connected:true with an empty
+// phoneID during the emoji-tap window, before /pair/status flipped to paired.
+// Gating on isPairedLocked() (Browser populated => handshake finished) AND a
+// non-empty phoneID makes /status internally consistent: connected:true only
+// once the session is genuinely usable. This does NOT change steady-state
+// reporting for a resumed/paired session (both conditions already hold there),
+// so the bbd health-poll and live tests are unaffected.
+func (b *Bridge) connectedLocked() bool {
+	return b.isPairedLocked() && b.phoneID != "" && b.cli.IsConnected()
 }
 
 func (b *Bridge) client() (*libgm.Client, error) {

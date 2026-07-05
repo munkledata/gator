@@ -39,7 +39,8 @@ found, 409 conflict, 500 panic, 502 upstream libgm/phone error).
 | `POST /pair/start` | body `{"cookies":"<raw header OR copy-as-cURL>"}` → starts Gaia pairing in the background; emoji surfaces on `/pair/status`. Returns 202. |
 | `GET /pair/status` | `{"state":"idle\|awaiting_cookies\|pairing\|awaiting_emoji\|paired\|failed","emoji":"...","lastError":"..."}` |
 | `POST /unpair` | disconnect, delete session file, reset to unpaired |
-| `GET /status` | `{"paired","connected","state","phoneID","lastPhoneResponse","phoneResponding","browserActive"}` — bbd health-polls this |
+| `POST /reauth-cookies` | body `{"cookies":"<raw header OR copy-as-cURL>"}` → refresh an **already-paired** session's Google cookies WITHOUT re-pairing (no emoji). `{"ok":true,"connected":bool}`. **409** if unpaired (use `/pair/start`), **400** on empty/blank cookies, **502** if the reconnect fails. See "Cookie re-auth" below. |
+| `GET /status` | `{"paired","connected","state","phoneID","lastPhoneResponse","phoneResponding","browserActive"}` — bbd health-polls this. `connected` is gated on the session being fully settled (paired + `phoneID` populated), not just libgm's raw long-poll state — see "Status consistency" below. |
 | `GET /session` | raw `AuthData` blob so bbd can vault it (loopback+bearer only; secret) |
 | `GET /conversations?count=25` | array of normalized conversations |
 | `GET /conversations/{id}/messages?count=50&cursor=` | `{"messages":[...], "cursor":"<opaque, for older history>"}`, oldest→newest |
@@ -86,6 +87,48 @@ keeps its unicode string, `EMOTIFY` surfaces as `":custom:"`.
 `status` field of a re-delivered `message` line advancing `sent→delivered→read`
 (`read` = GM `OUTGOING_DISPLAYED`/`INCOMING_DISPLAYED`). There is no `dateRead`
 signal in libgm; the parent derives read-time from when the `read` status arrives.
+
+## Cookie re-auth (the #1 operational failure mode)
+
+Google cookies expire. When they do, libgm's long-poll starts returning 401/403
+(`ReceiveMessagesURLGoogle`) and the session goes `connected:false` — but it is
+still **paired** (Browser/Mobile identity + Tachyon token intact). `POST
+/reauth-cookies` recovers it by swapping in fresh cookies **without re-pairing**
+(no emoji tap):
+
+1. Capture fresh cookies the same way as pairing (incognito login to
+   messages.google.com, DBSC off / Firefox, close WITHOUT logging out) and paste
+   the raw `Cookie:` header or a devtools "Copy as cURL" — same parser as
+   `/pair/start`.
+2. `POST /reauth-cookies {"cookies":"..."}`. The bridge calls
+   `AuthData.SetCookies(map)` (swaps the live cookie set under libgm's
+   `CookiesLock`) then `Client.Reconnect()` (closes the stale long-poll and
+   re-runs `Connect()` — token refresh + a fresh long-poll — reusing the saved
+   Tachyon token, refresh key, and Browser/Mobile identity). This is exactly what
+   libgm itself does after a successful pairing, so it is a pure cookie swap, not
+   a re-pair.
+3. The updated `AuthData` (now carrying the fresh cookies) is persisted
+   atomically at mode `0600`, same save path as pairing/token-refresh.
+
+Returns `{"ok":true,"connected":bool}`. The reconnect's long-poll is spawned
+asynchronously, so the handler waits up to ~2.5s for it to open and reports the
+best-known state; `GET /status` reflects the fully settled value shortly after.
+Only valid when already paired — an unpaired bridge returns **409** (`not paired
+— pair first via /pair/start`). **Cookie values are never logged.**
+
+## Status consistency (connected vs paired)
+
+`GET /status` derives `connected` from the session being **fully settled**, not
+from libgm's raw long-poll flag. Root cause: libgm opens the long-poll *during*
+the Gaia handshake (`StartGaiaPairing` spawns `doLongPoll` to receive the
+UKEY2/emoji events), so `client.IsConnected()` flips `true` several seconds
+before pairing actually completes — while `Browser` is still nil and `phoneID`
+is still `""`. A naive `connected` therefore briefly reported `connected:true`
+with an EMPTY `phoneID` during the emoji-tap window, before `/pair/status`
+flipped to `paired`. `connected` is now gated on `paired` (Browser populated =>
+handshake finished) **AND** a non-empty `phoneID`, so it is `true` only once the
+session is genuinely usable. Steady-state reporting for a resumed/paired session
+is unchanged (both conditions already hold), so the bbd health-poll is unaffected.
 
 ## Smoke test (no re-pair needed — reuse a paired session)
 

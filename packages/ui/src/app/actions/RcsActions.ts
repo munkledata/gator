@@ -32,3 +32,11 @@ export const startRcsPairing = (cookies: string): Promise<RcsPairStatus> =>
 
 export const unpairRcs = (): Promise<{ unpaired: boolean }> =>
     apiClient.request<{ unpaired: boolean }>('POST', '/api/v1/rcs/unpair');
+
+/**
+ * Refresh an EXPIRED session's Google cookies WITHOUT re-pairing (libgm v0.6.0+). Used by the
+ * "Session expired — re-authenticate" panel when the bridge is paired but disconnected. The
+ * sidecar reconnects asynchronously, so the page re-polls `rcs-status` for the settled state.
+ */
+export const reauthRcsCookies = (cookies: string): Promise<{ reauthed: boolean; connected?: boolean }> =>
+    apiClient.request<{ reauthed: boolean; connected?: boolean }>('POST', '/api/v1/rcs/reauth-cookies', { cookies });

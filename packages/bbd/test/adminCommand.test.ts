@@ -95,6 +95,73 @@ test("get-private-api-status reports messages + facetime connection and enabled 
     assert.equal(d.ft_enabled, false);
 });
 
+test("get-rcs-status returns a clean disabled block when the bridge is off (password path)", async () => {
+    const store = new InMemoryConfigStore();
+    const deps = {
+        configService: new ConfigService(store, new EventBus(), silent),
+        configStore: store,
+        version: "2.0.0",
+        emit: () => {},
+        logger: silent,
+        rcs: {
+            enabled: () => false,
+            isRunning: () => false,
+            lastStatus: () => null,
+            lastAlert: () => null
+        }
+    } as unknown as AdminCommandDeps;
+    const op = buildAdminCommandOperations(deps).find(o => o.name === "admin-command")!;
+    // NOT admin-only: a remote password-authed caller (the app's Server Health screen) may read it.
+    const r = await executeOperation(op, { input: { channel: "get-rcs-status" }, credential: "pw" }, ctx, auth);
+    assert.equal(r.status, 200);
+    assert.deepEqual(r.data, {
+        enabled: false,
+        running: false,
+        paired: false,
+        connected: false,
+        phoneResponding: false,
+        state: "disabled"
+    });
+});
+
+test("get-rcs-status reflects the sidecar's cached status + last alert when enabled", async () => {
+    const store = new InMemoryConfigStore();
+    const deps = {
+        configService: new ConfigService(store, new EventBus(), silent),
+        configStore: store,
+        version: "2.0.0",
+        emit: () => {},
+        logger: silent,
+        rcs: {
+            enabled: () => true,
+            isRunning: () => true,
+            lastStatus: () => ({
+                paired: true,
+                connected: false,
+                state: "disconnected",
+                phoneID: "pixel-9",
+                phoneResponding: false,
+                browserActive: false
+            }),
+            lastAlert: () => "GAIA_LOGGED_OUT"
+        }
+    } as unknown as AdminCommandDeps;
+    const op = buildAdminCommandOperations(deps).find(o => o.name === "admin-command")!;
+    const r = await executeOperation(op, { input: { channel: "get-rcs-status" }, credential: "pw" }, ctx, auth);
+    assert.equal(r.status, 200);
+    assert.deepEqual(r.data, {
+        enabled: true,
+        running: true,
+        paired: true,
+        connected: false,
+        phoneResponding: false,
+        state: "disconnected",
+        phoneID: "pixel-9",
+        browserActive: false,
+        lastAlert: "GAIA_LOGGED_OUT"
+    });
+});
+
 test("reinject-helper is local-admin-only and invokes the injector", async () => {
     const store = new InMemoryConfigStore();
     let called = 0;
