@@ -43,9 +43,11 @@ const logStartupError = (m: string): void => {
 };
 process.on("uncaughtException", e => logStartupError(`uncaughtException: ${(e as Error)?.stack ?? e}`));
 
-// Pin the userData directory to the historical location so the existing config.db
-// (server password, FCM setup, address, etc.) survives the rename to "Gator".
-app.setPath("userData", path.join(app.getPath("appData"), "bluebubbles-server"));
+// Gator uses its OWN userData dir (not the stock "bluebubbles-server") so it coexists
+// with a running BlueBubbles.app: separate config.db AND a separate Electron
+// single-instance lock (which is scoped to userData) — otherwise Gator sees BlueBubbles
+// holding the lock and exits on launch. Part of the com.gator.server rebrand.
+app.setPath("userData", path.join(app.getPath("appData"), "gator-server"));
 
 let backend: UtilityProcess | null = null;
 let win: BrowserWindow | null = null;
