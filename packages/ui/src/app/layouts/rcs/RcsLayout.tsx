@@ -82,8 +82,12 @@ export const RcsLayout = (): JSX.Element => {
         try {
             const s = await getRcsStatus();
             setStatus(s);
-            // Only poll the pairing state machine while the bridge is up but not yet paired.
-            if (s.enabled && s.running && !s.paired) {
+            // Poll the pairing state machine whenever the bridge is up but not fully CONNECTED —
+            // covers the unpaired flow (cookie form / emoji) AND the brief window where `paired`
+            // flips true mid-handshake while still `awaiting_emoji`. Gating on `!paired` (the old
+            // behaviour) nulled `pair` the instant paired flipped, so the emoji screen never showed
+            // and the dashboard fell through to the "session stale" panel — confusing mid-pairing.
+            if (s.enabled && s.running && !s.connected) {
                 setPair(await getRcsPairStatus());
             } else {
                 setPair(null);
@@ -196,8 +200,11 @@ export const RcsLayout = (): JSX.Element => {
                 </Box>
             </Stack>
         );
-    } else if (status.paired) {
-        // ----- Paired -----
+    } else if (status.paired && pair?.state !== 'awaiting_emoji' && pair?.state !== 'pairing') {
+        // ----- Paired (and NOT mid-handshake) -----
+        // `paired` can flip true a beat BEFORE the emoji is confirmed, so an in-flight
+        // `awaiting_emoji`/`pairing` state wins over this branch — otherwise the user sees the
+        // paired/"session stale" view (blank Phone ID) instead of the "tap this emoji" screen.
         const liveness = status.connected ? 'Connected' : 'Disconnected (phone may be offline or cookies expired)';
         body = (
             <Stack>
@@ -265,8 +272,10 @@ export const RcsLayout = (): JSX.Element => {
                 <Loader size="sm" />
             </Stack>
         );
-    } else if (pair && (pair.state === 'pairing' || pair.state === 'awaiting_cookies')) {
-        // ----- Handshake in progress -----
+    } else if (pair && pair.state === 'pairing') {
+        // ----- Handshake in progress (cookies submitted, Google issuing the emoji) -----
+        // NOTE: `awaiting_cookies` deliberately falls through to the cookie-capture form below —
+        // it is the *pre-submission* state, so showing a spinner there is a dead-end (no input).
         body = (
             <Group>
                 <Loader size="sm" />
