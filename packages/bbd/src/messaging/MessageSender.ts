@@ -37,6 +37,21 @@ export interface SendAttachmentInput {
     tempGuid?: string;
 }
 
+/** Like {@link SendAttachmentInput}, but the bytes are already on disk at `filePath`. */
+export interface SendAttachmentFileInput {
+    chatGuid: string;
+    /** Absolute path to the file to send (owned by the caller). */
+    filePath: string;
+    /** Attachment/display name. */
+    name: string;
+    isAudioMessage?: boolean;
+    subject?: string;
+    effectId?: string;
+    selectedMessageGuid?: string;
+    partIndex?: number;
+    tempGuid?: string;
+}
+
 export interface SendReactionInput {
     chatGuid: string;
     messageGuid: string;
@@ -113,33 +128,59 @@ export class MessageSender {
      * had dropped entirely.
      */
     async sendAttachment(input: SendAttachmentInput): Promise<SendResult> {
-        if (!this.#transport.isConnected()) {
-            throw new Error('"send-attachment" requires the Private API (helper not connected)');
-        }
+        // Base64 transport (legacy JSON path): materialize the bytes to a temp file and send by
+        // path, then clean up. Large files should use the streamed multipart route, which calls
+        // sendAttachmentFile directly with an already-on-disk file so nothing is held in memory.
         const dir = await fs.mkdtemp(path.join(os.tmpdir(), "gator-att-"));
         const safeName = path.basename(input.name || "attachment");
         const filePath = path.join(dir, safeName);
         await fs.writeFile(filePath, Buffer.from(input.dataBase64, "base64"));
         try {
-            const res = await this.#transport.send({
-                action: "send-attachment",
-                data: compact({
-                    chatGuid: input.chatGuid,
-                    attachmentPath: filePath,
-                    attachmentName: safeName,
-                    isAudioMessage: input.isAudioMessage ?? false,
-                    subject: input.subject,
-                    effectId: input.effectId,
-                    selectedMessageGuid: input.selectedMessageGuid,
-                    partIndex: input.partIndex,
-                    tempGuid: input.tempGuid
-                })
+            return await this.sendAttachmentFile({
+                chatGuid: input.chatGuid,
+                filePath,
+                name: safeName,
+                isAudioMessage: input.isAudioMessage,
+                subject: input.subject,
+                effectId: input.effectId,
+                selectedMessageGuid: input.selectedMessageGuid,
+                partIndex: input.partIndex,
+                tempGuid: input.tempGuid
             });
-            if (res.error) throw new Error(res.error);
-            return { guid: res.identifier, viaPrivateApi: true };
         } finally {
             await fs.rm(dir, { recursive: true, force: true });
         }
+    }
+
+    /**
+     * Send an attachment that is ALREADY on disk — the caller owns the file's lifecycle. Used by
+     * the streamed multipart upload route so a large video is piped to a temp file and sent by
+     * path, never buffered in memory as base64 (restoring original BlueBubbles' large-file
+     * behavior). The Private API helper reads the bytes from `attachmentPath`.
+     */
+    async sendAttachmentFile(input: SendAttachmentFileInput): Promise<SendResult> {
+        if (!this.#transport.isConnected()) {
+            throw new Error('"send-attachment" requires the Private API (helper not connected)');
+        }
+        const safeName = path.basename(input.name || "attachment");
+        const res = await this.#transport.send({
+            action: "send-attachment",
+            data: compact({
+                chatGuid: input.chatGuid,
+                // The BlueBubbles helper reads the attachment path from `filePath` (not
+                // `attachmentPath`) — sending the wrong key gave it nil → NSURL crash.
+                filePath: input.filePath,
+                attachmentName: safeName,
+                isAudioMessage: input.isAudioMessage ?? false,
+                subject: input.subject,
+                effectId: input.effectId,
+                selectedMessageGuid: input.selectedMessageGuid,
+                partIndex: input.partIndex,
+                tempGuid: input.tempGuid
+            })
+        });
+        if (res.error) throw new Error(res.error);
+        return { guid: res.identifier, viaPrivateApi: true };
     }
 
     async sendReaction(input: SendReactionInput): Promise<SendResult> {

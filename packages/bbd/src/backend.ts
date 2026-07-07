@@ -3,6 +3,7 @@ import path from "node:path";
 import os from "node:os";
 import { randomBytes, X509Certificate } from "node:crypto";
 import Fastify, { type FastifyInstance } from "fastify";
+import fastifyMultipart from "@fastify/multipart";
 import { Server as SocketServer } from "socket.io";
 
 import { Daemon } from "./bootstrap/daemon";
@@ -34,6 +35,7 @@ import { HandleReader } from "./data/imessage/HandleReader";
 import { AttachmentReader } from "./data/imessage/AttachmentReader";
 import { AttachmentStreamer } from "./data/imessage/AttachmentStreamer";
 import { mountAttachmentRoutes } from "./api/attachmentRoutes";
+import { mountAttachmentUploadRoute } from "./api/attachmentUploadRoutes";
 import { mountRcsAttachmentRoutes } from "./api/rcsAttachmentRoutes";
 import { mountContactAvatarRoutes } from "./api/contactAvatarRoutes";
 import { mountChatBackgroundRoutes } from "./api/chatBackgroundRoutes";
@@ -86,6 +88,16 @@ import type { OAuthFetch } from "./notifications/fcm/googleOAuth";
 import type { Service } from "./core/lifecycle";
 
 export const BBD_VERSION = "2.0.0-bbd";
+
+// Fastify defaults bodyLimit to 1 MB. The legacy base64 JSON `send-attachment` op is bounded by
+// this (it buffers the whole body in memory), so keep a modest raise for any small base64 caller —
+// but real attachment sends now use the STREAMED multipart upload route below, which is not bound
+// by bodyLimit at all.
+const API_BODY_LIMIT = 100 * 1024 * 1024;
+
+// Per-file ceiling for the streamed multipart upload route. The file is piped to disk (never held
+// in memory), so this bounds disk use, not RAM — set generously to cover large videos (~2 GB).
+const ATTACHMENT_UPLOAD_LIMIT = 2 * 1024 * 1024 * 1024;
 
 export interface BackendOptions {
     /** Where the writable state lives (config.db, cursor.json, sockets). Defaults to the headless path. */
@@ -690,7 +702,7 @@ export async function startBbdBackend(options: BackendOptions = {}): Promise<Run
         listener.poll().catch(e => logger.error("chat.db poll failed (will retry on next change)", e));
     });
 
-    const app = Fastify();
+    const app = Fastify({ bodyLimit: API_BODY_LIMIT });
 
     wireMessageFanout(domainBus, {
         emit: (type, dto) => emitToAuthed(type, dto),
@@ -721,8 +733,27 @@ export async function startBbdBackend(options: BackendOptions = {}): Promise<Run
     // serve it only on the loopback listener so the admin UI isn't exposed on the public
     // TLS endpoint (native clients use the API directly).
     const mountApiRoutes = (target: FastifyInstance, withUi: boolean): void => {
+        // Stream uploads straight to disk (throwFileSizeLimit:false → an over-limit file is flagged,
+        // not thrown, so the route returns a clean error). Loaded before listen(), so request.parts()
+        // is available by the time requests arrive.
+        target.register(fastifyMultipart, {
+            throwFileSizeLimit: false,
+            limits: { fileSize: ATTACHMENT_UPLOAD_LIMIT, files: 1, fields: 20 }
+        });
         mountFastify(target, registry, { logger, auth });
         mountAttachmentRoutes(target, { streamer: attachmentStreamer, auth });
+        // Streamed attachment upload (large videos) — sends by on-disk path, never buffering base64.
+        mountAttachmentUploadRoute(target, {
+            sender,
+            rcsSender,
+            rcsActive: () => Boolean(rcsEnabled() && rcsSender),
+            auth,
+            logger,
+            // Stage uploads next to the helper handshake (INSIDE the Messages container) so the
+            // sandboxed helper can read the file it's asked to attach — a /var/folders temp is
+            // outside the container and unreadable to it.
+            imessageStagingDir: helperRendezvous(messagesContainer, "uploads")
+        });
         // RCS media bytes (Prompt 6) — its own path so the iMessage attachment route is untouched.
         // Streams decrypted bytes from the loopback sidecar with a fetched-once on-disk cache.
         mountRcsAttachmentRoutes(target, {
@@ -813,7 +844,7 @@ export async function startBbdBackend(options: BackendOptions = {}): Promise<Run
                 }
             }
 
-            tlsApp = Fastify({ https: { key: material.key, cert: material.cert } });
+            tlsApp = Fastify({ https: { key: material.key, cert: material.cert }, bodyLimit: API_BODY_LIMIT });
             mountApiRoutes(tlsApp, false);
             await tlsApp.listen({ port: c.tlsPort, host: "0.0.0.0" });
             tlsIo = new SocketServer(tlsApp.server, { allowEIO3: true });
@@ -835,7 +866,7 @@ export async function startBbdBackend(options: BackendOptions = {}): Promise<Run
     const tunnelService: Service = {
         name: "tunnel-api",
         async start() {
-            tunnelApp = Fastify();
+            tunnelApp = Fastify({ bodyLimit: API_BODY_LIMIT });
             mountApiRoutes(tunnelApp, false);
             await tunnelApp.listen({ port: 0, host: "127.0.0.1" });
             const addr = tunnelApp.server.address();
