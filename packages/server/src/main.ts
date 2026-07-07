@@ -49,6 +49,11 @@ process.on("uncaughtException", e => logStartupError(`uncaughtException: ${(e as
 // holding the lock and exits on launch. Part of the com.gator.server rebrand.
 app.setPath("userData", path.join(app.getPath("appData"), "gator-server"));
 
+// The default macOS app menu ("<Name>" / "Quit <Name>") uses app.getName(), which falls back to
+// the packaged package.json `name` (@bluebubbles/server) when no productName is set — reading as
+// "bluebubbles" in the menu. Force it to the brand so the app/Quit menu says "Gator".
+app.setName("Gator");
+
 let backend: UtilityProcess | null = null;
 let win: BrowserWindow | null = null;
 let tray: Tray | null = null;

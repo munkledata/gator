@@ -1,5 +1,6 @@
 {
   "name": "@bluebubbles/server",
+  "productName": "Gator",
   "version": "1.9.9",
   "main": "./dist/main.js",
   "license": "Apache-2.0",
