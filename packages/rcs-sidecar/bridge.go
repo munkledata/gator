@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"os"
 	"path/filepath"
 	"sync"
@@ -47,6 +48,26 @@ const reauthSettleTimeout = 2500 * time.Millisecond
 // refresh — pairing (emoji tap) is /pair/start's job, not this route's.
 var errNotPaired = errors.New("not paired — pair first via /pair/start before refreshing cookies")
 
+// reauthDebounce is the minimum gap between automatic token-refresh reconnects
+// (reconnectForAuth). A burst of sends that all hit the same expired token must
+// trigger AT MOST one reconnect — the rest retry against the already-refreshed
+// session rather than each tearing the long-poll down again.
+const reauthDebounce = 10 * time.Second
+
+// rpcTimeout bounds one blocking libgm RPC (GetConversation/SendMessage/…).
+// libgm's sendMessageWithParams waits 5s for the phone's reply then blocks on the
+// response channel with NO hard timeout (session_handler.go), so a dead long-poll
+// would hang the HTTP handler — and the whole app→server→sidecar send chain —
+// forever. This cap converts that hang into a clean, retryable error. Generous so
+// a slow-but-live send is never cut off.
+const rpcTimeout = 30 * time.Second
+
+// errRPCTimeout is returned when a libgm RPC does not complete within rpcTimeout.
+// It is NOT an auth error, so it is surfaced to the caller (the app shows a failed
+// bubble the user can retry) rather than triggering a token refresh — a send that
+// timed out MAY have reached Google, so auto-retrying it risks a double-send.
+var errRPCTimeout = errors.New("timed out waiting for Google Messages — the phone or bridge connection may be down")
+
 // Bridge wraps a single libgm.Client, owns the AuthData session file, tracks the
 // pairing/connection state, and fans out normalized events to /events consumers.
 // All mutable state is guarded: `mu` for client+pair state, `hubMu` for the
@@ -66,6 +87,16 @@ type Bridge struct {
 	browserActive     bool
 	phoneResponding   bool
 	lastPhoneResponse time.Time
+
+	// Serializes + debounces the automatic token-refresh reconnect so concurrent
+	// sends that all hit an expired token trigger at most one reconnect.
+	reauthMu   sync.Mutex
+	lastReauth time.Time
+
+	// The token-refresh reconnect used by withReauthRetry. Real code leaves this
+	// nil (defaults to reconnectForAuth); tests inject a stub to exercise the
+	// retry logic without a live libgm session.
+	reconnectFn func() (bool, error)
 
 	hubMu       sync.Mutex
 	subscribers map[int]chan []byte
@@ -278,6 +309,12 @@ func (b *Bridge) ReauthCookies(cookies map[string]string) (bool, error) {
 		return false, errNotPaired
 	}
 
+	// Serialize with the on-demand token-refresh reconnect (reconnectForAuth) so a
+	// SCHEDULED cookie refresh (the host's every-2h LaunchAgent) and an in-flight
+	// send-triggered refresh can never run two overlapping libgm Reconnect()s.
+	b.reauthMu.Lock()
+	defer b.reauthMu.Unlock()
+
 	// Swap the cookies on the live AuthData (thread-safe via CookiesLock), then
 	// reconnect so the fresh cookies are used for the token refresh + long-poll.
 	sess.SetCookies(cookies)
@@ -287,6 +324,9 @@ func (b *Bridge) ReauthCookies(cookies map[string]string) (bool, error) {
 		b.mu.Unlock()
 		return false, fmt.Errorf("reconnect after cookie refresh failed: %w", err)
 	}
+	// Record the reconnect time so an on-demand reconnectForAuth within the debounce
+	// window skips redundantly tearing this fresh long-poll back down.
+	b.lastReauth = time.Now()
 
 	// Persist the updated AuthData (now carrying the fresh cookies) atomically.
 	b.saveSession()
@@ -318,6 +358,158 @@ func (b *Bridge) awaitConnected(timeout time.Duration) bool {
 		}
 		time.Sleep(100 * time.Millisecond)
 	}
+}
+
+// ---- automatic re-auth + RPC timeout (send-path resilience) ----
+
+// isAuthError reports whether err is a Google-side AUTHENTICATION failure — an
+// expired tachyon auth token or expired/invalid cookies. libgm surfaces these as
+// events.ErrInvalidCredentials / events.ErrCallerNoPermission (a RequestError) or
+// a bare events.HTTPError carrying a 401/403 status (http.go typedHTTPResponse).
+// These are exactly the failures a token refresh (Reconnect, reusing the stored
+// cookies) can recover from; a timeout / phone-offline / transient network error
+// is deliberately NOT classified here, so it is never auto-retried.
+func isAuthError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, events.ErrInvalidCredentials) || errors.Is(err, events.ErrCallerNoPermission) {
+		return true
+	}
+	var httpErr events.HTTPError
+	if errors.As(err, &httpErr) && httpErr.Resp != nil {
+		switch httpErr.Resp.StatusCode {
+		case http.StatusUnauthorized, http.StatusForbidden:
+			return true
+		}
+	}
+	return false
+}
+
+// callRPC runs one value-returning libgm call under a hard timeout. libgm's RPCs
+// take no context and can block forever on their response channel (see rpcTimeout),
+// so on timeout we abandon the still-running call in a leaked goroutine and return
+// errRPCTimeout; the buffered result channel lets that goroutine finish and exit
+// cleanly whenever libgm eventually returns, with nothing left waiting on it.
+func callRPC[T any](timeout time.Duration, fn func() (T, error)) (T, error) {
+	type result struct {
+		val T
+		err error
+	}
+	ch := make(chan result, 1)
+	go func() {
+		v, e := fn()
+		ch <- result{v, e}
+	}()
+	select {
+	case r := <-ch:
+		return r.val, r.err
+	case <-time.After(timeout):
+		var zero T
+		return zero, errRPCTimeout
+	}
+}
+
+// callRPCVoid is callRPC for a libgm call that returns only an error (MarkRead).
+func callRPCVoid(timeout time.Duration, fn func() error) error {
+	_, err := callRPC(timeout, func() (struct{}, error) { return struct{}{}, fn() })
+	return err
+}
+
+// withReauthRetry runs a libgm operation and, if it fails with an auth error
+// (expired token/cookies — see isAuthError), refreshes the auth token by
+// reconnecting with the STORED cookies (no re-pair, no human) and retries the
+// operation ONCE. This transparently recovers the #1 operational failure: the
+// short-lived tachyon token expiring mid-session while the cookies are still good.
+//
+// If the refresh itself is auth-rejected the cookies are truly dead (only a fresh
+// browser capture can fix that) — reconnectForAuth has already marked the session
+// logged-out and broadcast the dashboard-reauth alert, and we return a clear,
+// actionable error instead of an opaque 500.
+func (b *Bridge) withReauthRetry(op string, fn func() error) error {
+	err := fn()
+	if err == nil || !isAuthError(err) {
+		return err
+	}
+	b.log.Warn().Err(err).Str("op", op).Msg("RCS operation hit an auth error — refreshing token and retrying once")
+	reconnect := b.reconnectFn
+	if reconnect == nil {
+		reconnect = b.reconnectForAuth
+	}
+	if _, rerr := reconnect(); rerr != nil {
+		return fmt.Errorf("%s failed: the RCS session's Google login expired and the automatic token refresh was rejected — refresh the Google Messages cookies on the server dashboard (underlying: %w)", op, rerr)
+	}
+	if err2 := fn(); err2 != nil {
+		b.log.Warn().Err(err2).Str("op", op).Msg("RCS operation still failed after an automatic token refresh")
+		return err2
+	}
+	b.log.Info().Str("op", op).Msg("RCS operation succeeded after an automatic token refresh")
+	return nil
+}
+
+// reconnectForAuth refreshes the Google auth token by reconnecting with the STORED
+// cookies (libgm Reconnect -> Connect -> refreshAuthToken). The cookies are the
+// long-lived credential and are reused untouched, so this is NEVER a re-pair — it
+// is the same thing libgm itself does after pairing. Serialized + debounced via
+// reauthMu so a burst of failing sends triggers at most one reconnect. When the
+// reconnect's own refresh POST is auth-rejected, the cookies themselves have
+// expired — markCookiesExpired surfaces the dashboard-reauth alert.
+func (b *Bridge) reconnectForAuth() (bool, error) {
+	b.reauthMu.Lock()
+	defer b.reauthMu.Unlock()
+
+	// Debounce: a concurrent send may have JUST refreshed the token — don't tear
+	// the fresh long-poll down again; report the settled state so the caller
+	// retries against it.
+	if !b.lastReauth.IsZero() && time.Since(b.lastReauth) < reauthDebounce {
+		b.log.Debug().Msg("Skipping token refresh — session was reconnected moments ago")
+		return b.awaitConnected(reauthSettleTimeout), nil
+	}
+
+	cli, err := b.client()
+	if err != nil {
+		return false, err
+	}
+	b.log.Warn().Msg("Refreshing RCS auth token (Reconnect, reusing stored cookies — no re-pair)")
+	if err := cli.Reconnect(); err != nil {
+		if isAuthError(err) {
+			b.markCookiesExpired("automatic token refresh was rejected — the Google cookies have expired")
+		} else {
+			b.mu.Lock()
+			b.lastError = "token refresh reconnect failed: " + err.Error()
+			b.mu.Unlock()
+		}
+		return false, fmt.Errorf("reconnect for token refresh failed: %w", err)
+	}
+	b.lastReauth = time.Now()
+	b.saveSession()
+
+	// A prior expired-token/cookie failure may have left state=Failed; a successful
+	// refresh recovers it. Clear the stale error.
+	b.mu.Lock()
+	if b.state == StateFailed {
+		b.state = StatePaired
+	}
+	b.lastError = ""
+	b.mu.Unlock()
+
+	connected := b.awaitConnected(reauthSettleTimeout)
+	b.log.Info().Bool("connected", connected).Msg("RCS auth token refreshed — reconnected without re-pairing")
+	return connected, nil
+}
+
+// markCookiesExpired records that the Google cookies (not merely the token) are
+// dead and broadcasts GAIA_LOGGED_OUT — the SAME alert libgm emits on a real
+// logout — so the parent (RcsListener) fires the one-shot dashboard-reauth push
+// and the app shows re-auth guidance. Only a fresh cookie capture in a browser can
+// recover from here; the sidecar cannot fetch cookies itself.
+func (b *Bridge) markCookiesExpired(reason string) {
+	b.mu.Lock()
+	b.state = StateFailed
+	b.lastError = reason + " — re-authenticate on the server dashboard"
+	b.mu.Unlock()
+	b.log.Error().Str("reason", reason).Msg("RCS cookies expired — dashboard re-auth required")
+	b.broadcast("alert", map[string]any{"alertType": "GAIA_LOGGED_OUT"})
 }
 
 // Shutdown disconnects and flushes the session; called on SIGINT/SIGTERM.
@@ -478,15 +670,26 @@ type SendResult struct {
 	Type      string `json:"type"`
 }
 
-// Send sends a plain text to an existing conversation.
+// Send sends a plain text to an existing conversation. Wrapped in withReauthRetry
+// so an expired-token auth failure triggers an automatic token refresh + one retry.
+// tmpID is minted up-front so it stays STABLE across the retry (the correlation key).
 func (b *Bridge) Send(convID, text, tmpID string) (*SendResult, error) {
-	return b.sendWithInfo(convID, tmpID, func() []*gmproto.MessageInfo {
-		return []*gmproto.MessageInfo{{
-			Data: &gmproto.MessageInfo_MessageContent{
-				MessageContent: &gmproto.MessageContent{Content: text},
-			},
-		}}
+	if tmpID == "" {
+		tmpID = uuid.NewString()
+	}
+	var res *SendResult
+	err := b.withReauthRetry("send", func() error {
+		var e error
+		res, e = b.sendWithInfo(convID, tmpID, func() []*gmproto.MessageInfo {
+			return []*gmproto.MessageInfo{{
+				Data: &gmproto.MessageInfo_MessageContent{
+					MessageContent: &gmproto.MessageContent{Content: text},
+				},
+			}}
+		})
+		return e
 	})
+	return res, err
 }
 
 // SendMedia uploads bytes then sends them (optionally with a caption) to a
@@ -494,35 +697,52 @@ func (b *Bridge) Send(convID, text, tmpID string) (*SendResult, error) {
 // (connector/handlematrix.go: UploadMedia -> MessageInfo_MediaContent, caption
 // appended as a second MessageInfo_MessageContent).
 func (b *Bridge) SendMedia(convID, text, fileName, mime string, data []byte, tmpID string) (*SendResult, error) {
-	cli, err := b.client()
-	if err != nil {
-		return nil, err
+	if tmpID == "" {
+		tmpID = uuid.NewString()
 	}
-	media, err := cli.UploadMedia(data, fileName, mime)
-	if err != nil {
-		return nil, fmt.Errorf("failed to upload media: %w", err)
-	}
-	return b.sendWithInfo(convID, tmpID, func() []*gmproto.MessageInfo {
-		info := []*gmproto.MessageInfo{{
-			Data: &gmproto.MessageInfo_MediaContent{MediaContent: media},
-		}}
-		if text != "" {
-			info = append(info, &gmproto.MessageInfo{
-				Data: &gmproto.MessageInfo_MessageContent{
-					MessageContent: &gmproto.MessageContent{Content: text},
-				},
-			})
+	var res *SendResult
+	err := b.withReauthRetry("send-media", func() error {
+		cli, e := b.client()
+		if e != nil {
+			return e
 		}
-		return info
+		// UploadMedia uses the plain HTTP client (not the hang-prone RPC response
+		// channel), so it is not callRPC-wrapped — but it CAN auth-fail, which
+		// withReauthRetry recovers. A big upload must not be cut off by rpcTimeout.
+		media, e := cli.UploadMedia(data, fileName, mime)
+		if e != nil {
+			return fmt.Errorf("failed to upload media: %w", e)
+		}
+		res, e = b.sendWithInfo(convID, tmpID, func() []*gmproto.MessageInfo {
+			info := []*gmproto.MessageInfo{{
+				Data: &gmproto.MessageInfo_MediaContent{MediaContent: media},
+			}}
+			if text != "" {
+				info = append(info, &gmproto.MessageInfo{
+					Data: &gmproto.MessageInfo_MessageContent{
+						MessageContent: &gmproto.MessageContent{Content: text},
+					},
+				})
+			}
+			return info
+		})
+		return e
 	})
+	return res, err
 }
 
+// sendWithInfo is ONE send attempt (no retry of its own — Send/SendMedia wrap it
+// in withReauthRetry). The two blocking libgm RPCs are callRPC-wrapped so a dead
+// long-poll can't hang the request forever. tmpID is expected non-empty (minted by
+// the caller) so it stays stable across a retry; the guard is defensive.
 func (b *Bridge) sendWithInfo(convID, tmpID string, buildInfo func() []*gmproto.MessageInfo) (*SendResult, error) {
 	cli, err := b.client()
 	if err != nil {
 		return nil, err
 	}
-	conv, err := cli.GetConversation(convID)
+	conv, err := callRPC(rpcTimeout, func() (*gmproto.Conversation, error) {
+		return cli.GetConversation(convID)
+	})
 	if err != nil {
 		return nil, fmt.Errorf("failed to look up conversation: %w", err)
 	}
@@ -541,7 +761,9 @@ func (b *Bridge) sendWithInfo(convID, tmpID string, buildInfo func() []*gmproto.
 		SIMPayload: conv.GetSimCard().GetSIMData().GetSIMPayload(),
 		TmpID:      tmpID,
 	}
-	resp, err := cli.SendMessage(req)
+	resp, err := callRPC(rpcTimeout, func() (*gmproto.SendMessageResponse, error) {
+		return cli.SendMessage(req)
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -556,26 +778,33 @@ func (b *Bridge) sendWithInfo(convID, tmpID string, buildInfo func() []*gmproto.
 // number and returns it normalized. Mirrors the connector's ResolveIdentifier
 // (connector/startchat.go): ContactNumber{MysteriousInt:2, Number, Number2}.
 func (b *Bridge) GetOrCreateConversation(address string) (*NormConversation, error) {
-	cli, err := b.client()
-	if err != nil {
-		return nil, err
-	}
-	resp, err := cli.GetOrCreateConversation(&gmproto.GetOrCreateConversationRequest{
-		Numbers: []*gmproto.ContactNumber{{
-			MysteriousInt: 2,
-			Number:        address,
-			Number2:       address,
-		}},
+	var out *NormConversation
+	err := b.withReauthRetry("create-conversation", func() error {
+		cli, e := b.client()
+		if e != nil {
+			return e
+		}
+		resp, e := callRPC(rpcTimeout, func() (*gmproto.GetOrCreateConversationResponse, error) {
+			return cli.GetOrCreateConversation(&gmproto.GetOrCreateConversationRequest{
+				Numbers: []*gmproto.ContactNumber{{
+					MysteriousInt: 2,
+					Number:        address,
+					Number2:       address,
+				}},
+			})
+		})
+		if e != nil {
+			return e
+		}
+		conv := resp.GetConversation()
+		if conv == nil || conv.GetConversationID() == "" {
+			return fmt.Errorf("no conversation returned (status: %s)", resp.GetStatus())
+		}
+		nc := normalizeConversation(conv)
+		out = &nc
+		return nil
 	})
-	if err != nil {
-		return nil, err
-	}
-	conv := resp.GetConversation()
-	if conv == nil || conv.GetConversationID() == "" {
-		return nil, fmt.Errorf("no conversation returned (status: %s)", resp.GetStatus())
-	}
-	nc := normalizeConversation(conv)
-	return &nc, nil
+	return out, err
 }
 
 // DownloadMedia fetches and decrypts one attachment's bytes. `key` is the
@@ -594,21 +823,26 @@ func (b *Bridge) DownloadMedia(mediaID string, key []byte) ([]byte, error) {
 // conversation's latest message ID (mirrors the connector's read-receipt path,
 // which resolves the last message before marking read).
 func (b *Bridge) MarkRead(convID, messageID string) error {
-	cli, err := b.client()
-	if err != nil {
-		return err
-	}
-	if messageID == "" {
-		conv, err := cli.GetConversation(convID)
-		if err != nil {
-			return fmt.Errorf("failed to look up conversation for mark-read: %w", err)
+	return b.withReauthRetry("mark-read", func() error {
+		cli, e := b.client()
+		if e != nil {
+			return e
 		}
-		messageID = conv.GetLatestMessageID()
-		if messageID == "" {
-			return errors.New("conversation has no latest message to mark read")
+		mID := messageID
+		if mID == "" {
+			conv, e := callRPC(rpcTimeout, func() (*gmproto.Conversation, error) {
+				return cli.GetConversation(convID)
+			})
+			if e != nil {
+				return fmt.Errorf("failed to look up conversation for mark-read: %w", e)
+			}
+			mID = conv.GetLatestMessageID()
+			if mID == "" {
+				return errors.New("conversation has no latest message to mark read")
+			}
 		}
-	}
-	return cli.MarkRead(convID, messageID)
+		return callRPCVoid(rpcTimeout, func() error { return cli.MarkRead(convID, mID) })
+	})
 }
 
 // SetTyping sends a typing indicator to a conversation.
@@ -620,19 +854,25 @@ func (b *Bridge) MarkRead(convID, messageID string) error {
 // `typing:false` call here is intentionally a no-op that returns ok — Google
 // Messages auto-expires the indicator on the recipient side.
 func (b *Bridge) SetTyping(convID string, typing bool) error {
-	cli, err := b.client()
-	if err != nil {
-		return err
-	}
 	if !typing {
 		// No stop-typing capability in libgm; treat as a successful no-op.
 		return nil
 	}
-	conv, err := cli.GetConversation(convID)
-	if err != nil {
-		return fmt.Errorf("failed to look up conversation for typing: %w", err)
-	}
-	return cli.SetTyping(convID, conv.GetSimCard().GetSIMData().GetSIMPayload())
+	return b.withReauthRetry("typing", func() error {
+		cli, e := b.client()
+		if e != nil {
+			return e
+		}
+		conv, e := callRPC(rpcTimeout, func() (*gmproto.Conversation, error) {
+			return cli.GetConversation(convID)
+		})
+		if e != nil {
+			return fmt.Errorf("failed to look up conversation for typing: %w", e)
+		}
+		// cli.SetTyping is a fire-and-forget POST (sendMessageNoResponse), so it
+		// cannot hang on the RPC response channel — no callRPC wrapper needed.
+		return cli.SetTyping(convID, conv.GetSimCard().GetSIMData().GetSIMPayload())
+	})
 }
 
 // ReactionResult is the JSON body of POST /send-reaction.
@@ -648,10 +888,6 @@ type ReactionResult struct {
 // the connector — the SIMPayload is attached for add/switch but omitted for
 // remove. `action` accepts "add" (default), "remove", or "switch".
 func (b *Bridge) SendReaction(convID, messageID, emoji, action string) (*ReactionResult, error) {
-	cli, err := b.client()
-	if err != nil {
-		return nil, err
-	}
 	if messageID == "" {
 		return nil, errors.New("messageID is required")
 	}
@@ -670,25 +906,37 @@ func (b *Bridge) SendReaction(convID, messageID, emoji, action string) (*Reactio
 		return nil, fmt.Errorf("unknown reaction action %q (want add|remove|switch)", action)
 	}
 
-	req := &gmproto.SendReactionRequest{
-		MessageID:    messageID,
-		ReactionData: gmproto.MakeReactionData(emoji),
-		Action:       act,
-	}
-	// The connector attaches the SIM for add/switch but not for remove.
-	if act != gmproto.SendReactionRequest_REMOVE {
-		conv, err := cli.GetConversation(convID)
-		if err != nil {
-			return nil, fmt.Errorf("failed to look up conversation for reaction: %w", err)
+	var result *ReactionResult
+	err := b.withReauthRetry("send-reaction", func() error {
+		cli, e := b.client()
+		if e != nil {
+			return e
 		}
-		req.SIMPayload = conv.GetSimCard().GetSIMData().GetSIMPayload()
-	}
-
-	resp, err := cli.SendReaction(req)
-	if err != nil {
-		return nil, err
-	}
-	return &ReactionResult{Ok: resp.GetSuccess(), Success: resp.GetSuccess()}, nil
+		req := &gmproto.SendReactionRequest{
+			MessageID:    messageID,
+			ReactionData: gmproto.MakeReactionData(emoji),
+			Action:       act,
+		}
+		// The connector attaches the SIM for add/switch but not for remove.
+		if act != gmproto.SendReactionRequest_REMOVE {
+			conv, ce := callRPC(rpcTimeout, func() (*gmproto.Conversation, error) {
+				return cli.GetConversation(convID)
+			})
+			if ce != nil {
+				return fmt.Errorf("failed to look up conversation for reaction: %w", ce)
+			}
+			req.SIMPayload = conv.GetSimCard().GetSIMData().GetSIMPayload()
+		}
+		resp, e := callRPC(rpcTimeout, func() (*gmproto.SendReactionResponse, error) {
+			return cli.SendReaction(req)
+		})
+		if e != nil {
+			return e
+		}
+		result = &ReactionResult{Ok: resp.GetSuccess(), Success: resp.GetSuccess()}
+		return nil
+	})
+	return result, err
 }
 
 // ---- event handling ----

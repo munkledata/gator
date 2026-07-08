@@ -293,6 +293,13 @@ export class RcsListener implements Service {
             this.#deps.logger.error("rcs listener: cache upsert failed", e);
             return;
         }
+        // TEMP diagnostic (reaction-on-media investigation): log every incoming frame's shape. A
+        // reaction that surfaces as a NEW message-with-attachment (spurious file push + attachment
+        // bubble) will show here as `isNew=true atts>0`; a native reaction shows as a reaction diff.
+        this.#deps.logger.info(
+            `rcs frame: id=${msg.messageID} isNew=${isNew} type=${msg.type} fromMe=${msg.senderIsMe ? 1 : 0} ` +
+                `atts=${msg.attachments?.length ?? 0} reactions=${msg.reactions?.length ?? 0} textLen=${(msg.text ?? "").length}`
+        );
         const type = isNew ? "new-message" : "updated-message";
         const conv = this.#deps.cache.getConversation(msg.conversationID) ?? this.#syntheticConv(msg);
         const chat = mapRcsConversationToChat(conv);
@@ -338,6 +345,14 @@ export class RcsListener implements Service {
             return;
         }
         const { added, removed } = diffReactions(prev, next);
+        // TEMP diagnostic (reaction-on-media investigation): confirms native reactions arrive as a
+        // snapshot diff (vs. a degraded reaction that would instead show up as a new message above).
+        if (added.length || removed.length) {
+            this.#deps.logger.info(
+                `rcs reactions on ${msg.messageID}: +${added.length} -${removed.length} ` +
+                    `emojis=[${[...added, ...removed].map(r => r.emoji).join(",")}]`
+            );
+        }
         for (const r of added) this.#emitReaction(msg, chat, r, false);
         for (const r of removed) this.#emitReaction(msg, chat, r, true);
         if (added.length > 0 || removed.length > 0) {

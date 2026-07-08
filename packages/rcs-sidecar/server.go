@@ -197,6 +197,7 @@ func (s *Server) handleCreateConversation(w http.ResponseWriter, r *http.Request
 	}
 	conv, err := s.bridge.GetOrCreateConversation(body.Address)
 	if err != nil {
+		s.log.Warn().Err(err).Msg("RCS create-conversation failed")
 		writeErr(w, http.StatusBadGateway, err.Error())
 		return
 	}
@@ -249,9 +250,11 @@ func (s *Server) handleSend(w http.ResponseWriter, r *http.Request) {
 	}
 	res, err := s.bridge.Send(body.ConversationID, body.Text, body.TmpID)
 	if err != nil {
+		s.log.Warn().Err(err).Str("conversationID", body.ConversationID).Int("textLen", len(body.Text)).Msg("RCS send failed")
 		writeErr(w, http.StatusBadGateway, err.Error())
 		return
 	}
+	s.log.Debug().Str("conversationID", body.ConversationID).Str("status", res.Status).Str("type", res.Type).Msg("RCS send accepted")
 	writeJSON(w, http.StatusOK, res)
 }
 
@@ -287,6 +290,7 @@ func (s *Server) handleSendMedia(w http.ResponseWriter, r *http.Request) {
 	}
 	res, err := s.bridge.SendMedia(body.ConversationID, body.Text, fileName, body.MimeType, data, body.TmpID)
 	if err != nil {
+		s.log.Warn().Err(err).Str("conversationID", body.ConversationID).Str("mimeType", body.MimeType).Int("bytes", len(data)).Msg("RCS send-media failed")
 		writeErr(w, http.StatusBadGateway, err.Error())
 		return
 	}
@@ -318,6 +322,7 @@ func (s *Server) handleSendReaction(w http.ResponseWriter, r *http.Request) {
 	}
 	res, err := s.bridge.SendReaction(body.ConversationID, body.MessageID, body.Emoji, body.Action)
 	if err != nil {
+		s.log.Warn().Err(err).Str("conversationID", body.ConversationID).Str("messageID", body.MessageID).Str("action", body.Action).Msg("RCS send-reaction failed")
 		writeErr(w, http.StatusBadGateway, err.Error())
 		return
 	}
@@ -338,6 +343,7 @@ func (s *Server) handleMarkRead(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := s.bridge.MarkRead(body.ConversationID, body.MessageID); err != nil {
+		s.log.Warn().Err(err).Str("conversationID", body.ConversationID).Msg("RCS mark-read failed")
 		writeErr(w, http.StatusBadGateway, err.Error())
 		return
 	}

@@ -106,11 +106,13 @@ export class RcsSender {
         });
         if (!res.ok) {
             const detail = await safeErrText(res);
+            this.#logger.warn(`rcs send failed (HTTP ${res.status}) on conversation ${conversationID}${detail}`);
             throw new RcsSendError("http_" + String(res.status), `RCS send failed (HTTP ${res.status})${detail}`);
         }
         const body = (await res.json()) as Partial<RcsSendOutcome>;
         const status = typeof body.status === "string" ? body.status : "UNKNOWN";
         if (status !== SEND_STATUS_SUCCESS) {
+            this.#logger.warn(`rcs send rejected by Google Messages (status ${status}) on conversation ${conversationID}`);
             throw new RcsSendError(status, `RCS send was not accepted by Google Messages (status: ${status})`);
         }
         return {
@@ -137,6 +139,7 @@ export class RcsSender {
         });
         if (!res.ok) {
             const detail = await safeErrText(res);
+            this.#logger.warn(`rcs create-conversation failed (HTTP ${res.status})${detail}`);
             throw new RcsSendError("http_" + String(res.status), `RCS create-conversation failed (HTTP ${res.status})${detail}`);
         }
         return (await res.json()) as RcsSidecarConversation;
@@ -168,11 +171,13 @@ export class RcsSender {
         });
         if (!res.ok) {
             const detail = await safeErrText(res);
+            this.#logger.warn(`rcs send-media failed (HTTP ${res.status}) on conversation ${conversationID}${detail}`);
             throw new RcsSendError("http_" + String(res.status), `RCS send-media failed (HTTP ${res.status})${detail}`);
         }
         const body = (await res.json()) as Partial<RcsSendOutcome>;
         const status = typeof body.status === "string" ? body.status : "UNKNOWN";
         if (status !== SEND_STATUS_SUCCESS) {
+            this.#logger.warn(`rcs send-media rejected by Google Messages (status ${status}) on conversation ${conversationID}`);
             throw new RcsSendError(status, `RCS send-media was not accepted by Google Messages (status: ${status})`);
         }
         return {
@@ -206,11 +211,13 @@ export class RcsSender {
         });
         if (!res.ok) {
             const detail = await safeErrText(res);
+            this.#logger.warn(`rcs send-reaction failed (HTTP ${res.status}) on conversation ${conversationID}, message ${messageID}${detail}`);
             throw new RcsSendError("http_" + String(res.status), `RCS send-reaction failed (HTTP ${res.status})${detail}`);
         }
         const body = (await res.json()) as Partial<RcsReactionOutcome>;
         const success = body.success === true;
         if (!success) {
+            this.#logger.warn(`rcs reaction rejected by Google Messages on conversation ${conversationID}, message ${messageID}`);
             throw new RcsSendError("reaction_failed", "RCS reaction was not accepted by Google Messages");
         }
         return { ok: body.ok === true, success };
@@ -234,6 +241,7 @@ export class RcsSender {
         });
         if (!res.ok) {
             const detail = await safeErrText(res);
+            this.#logger.warn(`rcs mark-read failed (HTTP ${res.status}) on conversation ${conversationID}${detail}`);
             throw new RcsSendError("http_" + String(res.status), `RCS mark-read failed (HTTP ${res.status})${detail}`);
         }
     }
