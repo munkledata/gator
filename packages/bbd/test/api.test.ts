@@ -1,8 +1,10 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import Fastify from "fastify";
+import { z } from "zod";
 import { OperationRegistry } from "../src/api/registry";
 import { buildCoreOperations } from "../src/api/operations/coreOperations";
+import { defineOperation } from "../src/api/Operation";
 import { mountFastify } from "../src/api/fastifyAdapter";
 import { mountSocket } from "../src/api/socketAdapter";
 import { executeOperation } from "../src/api/execute";
@@ -171,6 +173,58 @@ test("Socket.IO connection with the local token is trusted (audit S1)", () => {
     mountSocket(t.fakeIo as any, registry, { logger: silent, auth: { password: PASSWORD, localToken: LOCAL_TOKEN } });
     assert.equal(t.disconnected, false);
     assert.equal(t.joined, "authed");
+});
+
+// An adminOnly op + a plain auth op, mounted on their own registry to probe the socket trust gate.
+const adminOnlyOp = defineOperation({
+    name: "admin-thing",
+    method: "POST",
+    path: "/admin-thing",
+    auth: true,
+    adminOnly: true,
+    input: z.object({}).passthrough(),
+    handler: () => ({ didAdmin: true })
+});
+const plainAuthOp = defineOperation({
+    name: "user-thing",
+    method: "POST",
+    path: "/user-thing",
+    auth: true,
+    input: z.object({}).passthrough(),
+    handler: () => ({ didUser: true })
+});
+function callSocket(handlers: Record<string, (d: unknown, ack?: (r: unknown) => void) => void>, event: string) {
+    return new Promise<{ status: number; data?: unknown }>(resolve => {
+        handlers[event]!({}, r => resolve(r as { status: number; data?: unknown }));
+    });
+}
+
+test("Socket.IO: a password-only client is REFUSED adminOnly ops (regression: socket forwarded trusted=true, audit F15)", async () => {
+    const registry = new OperationRegistry().registerAll([adminOnlyOp, plainAuthOp]);
+    // Password in the handshake, but NO local token => the connection is authenticated, NOT trusted.
+    const t = fakeSocketIo({ query: { password: PASSWORD } });
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    mountSocket(t.fakeIo as any, registry, { logger: silent, auth: { password: PASSWORD, localToken: LOCAL_TOKEN } });
+    assert.equal(t.joined, "authed", "correct password still authenticates the connection");
+
+    // The bug: this returned 200 (full admin) because the adapter hardcoded trusted:true.
+    const admin = await callSocket(t.handlers, "admin-thing");
+    assert.equal(admin.status, 403, "adminOnly op over a password-only socket must be 403, exactly like REST");
+
+    // A legitimate (non-admin) authenticated op must still work over the same socket.
+    const user = await callSocket(t.handlers, "user-thing");
+    assert.equal(user.status, 200, "a password-only client can still call normal auth ops");
+    assert.deepEqual(user.data, { didUser: true });
+});
+
+test("Socket.IO: the local admin UI (valid token) CAN call adminOnly ops", async () => {
+    const registry = new OperationRegistry().registerAll([adminOnlyOp, plainAuthOp]);
+    const t = fakeSocketIo({ auth: { localAuth: LOCAL_TOKEN } });
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    mountSocket(t.fakeIo as any, registry, { logger: silent, auth: { password: PASSWORD, localToken: LOCAL_TOKEN } });
+    const admin = await callSocket(t.handlers, "admin-thing");
+    assert.equal(admin.status, 200, "the trusted local channel keeps admin access");
+    assert.deepEqual(admin.data, { didAdmin: true });
 });
 
 test("server-info returns version aliases and feature/proxy flags", async () => {

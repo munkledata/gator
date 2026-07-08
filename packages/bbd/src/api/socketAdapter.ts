@@ -90,8 +90,13 @@ export function mountSocket(io: Server, registry: OperationRegistry, deps: Socke
                         input: data ?? {},
                         credential: extractCredential(socket, data),
                         rateLimitKey: socket.handshake.address,
-                        // The connection was authenticated at handshake.
-                        trusted: true
+                        // Forward the connection's REAL trust value (the per-boot local-token
+                        // check from the handshake), NOT a blanket `true`. A password-only socket
+                        // must stay untrusted so executeOperation enforces the SAME op-level `auth`
+                        // + `adminOnly` gates it enforces over REST (audit F15) — otherwise any
+                        // remote password holder could invoke admin-only ops the REST path 403s.
+                        // Only the local admin UI (valid localToken) is trusted here.
+                        trusted
                     },
                     { logger: deps.logger },
                     deps.auth
