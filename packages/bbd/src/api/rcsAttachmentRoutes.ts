@@ -5,7 +5,7 @@ import type { FastifyInstance } from "fastify";
 import { failure, ResponseMessage } from "@bluebubbles/protocol";
 import type { StoredRcsAttachment } from "../rcs/RcsCacheStore";
 import type { Logger } from "../core/logger";
-import { checkPasswordAuth, isTrustedLocal } from "./auth";
+import { checkPasswordAuth, clientIpForRateLimit, isTrustedLocal } from "./auth";
 import { extractCredential, extractLocalToken } from "./fastifyAdapter";
 import type { AuthConfig } from "./execute";
 
@@ -56,7 +56,7 @@ export function mountRcsAttachmentRoutes(app: FastifyInstance, deps: RcsAttachme
             const result = checkPasswordAuth(
                 extractCredential(request),
                 deps.auth.password,
-                request.ip,
+                clientIpForRateLimit(request.ip, request.headers["x-forwarded-for"]),
                 deps.auth.rateLimiter
             );
             if (result === "locked") {

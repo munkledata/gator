@@ -8,6 +8,7 @@ import { defineOperation } from "../src/api/Operation";
 import { mountFastify } from "../src/api/fastifyAdapter";
 import { mountSocket } from "../src/api/socketAdapter";
 import { executeOperation } from "../src/api/execute";
+import { RateLimiter } from "../src/api/auth";
 import { generateOpenApi } from "../src/api/openapi";
 import { InMemoryConfigStore } from "../src/data/config-db/ConfigStore";
 import { createConsoleLogger } from "../src/core/logger";
@@ -112,6 +113,47 @@ test("REST and the shared core produce a byte-identical envelope", async () => {
     const direct = await executeOperation(ops.find(o => o.name === "ping")!, { input: {} }, { logger: silent }, { password: PASSWORD });
     const viaRest = (await app.inject({ method: "GET", url: "/api/v1/ping" })).json();
     assert.deepEqual(viaRest, direct);
+    await app.close();
+});
+
+test("REST rate-limit keys on X-Forwarded-For behind a loopback proxy — one attacker can't lock out everyone (audit S3)", async () => {
+    const authedOp = defineOperation({
+        name: "s3-probe",
+        method: "GET",
+        path: "/s3-probe",
+        auth: true,
+        input: z.object({}).passthrough(),
+        handler: () => ({ ok: true })
+    });
+    const registry = new OperationRegistry().registerAll([authedOp]);
+    const app = Fastify();
+    const limiter = new RateLimiter(2, 60_000); // lock a key after 2 failures
+    mountFastify(app, registry, { logger: silent, auth: { password: PASSWORD, localToken: LOCAL_TOKEN, rateLimiter: limiter } });
+
+    // An attacker reaching us THROUGH the loopback proxy (so app.inject's default 127.0.0.1 peer,
+    // with their real IP in X-Forwarded-For) trips the lockout for their OWN client IP.
+    for (let i = 0; i < 2; i++) {
+        await app.inject({
+            method: "GET",
+            url: "/s3-probe",
+            headers: { authorization: "Bearer wrong", "x-forwarded-for": "203.0.113.1" }
+        });
+    }
+    const attacker = await app.inject({
+        method: "GET",
+        url: "/s3-probe",
+        headers: { authorization: `Bearer ${PASSWORD}`, "x-forwarded-for": "203.0.113.1" }
+    });
+    assert.equal(attacker.statusCode, 403, "the attacking client IP is locked out");
+
+    // A DIFFERENT client (same loopback peer, different X-Forwarded-For) is NOT collateral damage —
+    // before the S3 fix both collapsed to the 127.0.0.1 key and this would have been 403.
+    const other = await app.inject({
+        method: "GET",
+        url: "/s3-probe",
+        headers: { authorization: `Bearer ${PASSWORD}`, "x-forwarded-for": "203.0.113.2" }
+    });
+    assert.equal(other.statusCode, 200, "a different client is unaffected by the attacker's lockout");
     await app.close();
 });
 

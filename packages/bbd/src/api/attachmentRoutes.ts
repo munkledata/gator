@@ -2,7 +2,7 @@ import fs from "node:fs";
 import type { FastifyInstance } from "fastify";
 import { failure, ResponseMessage } from "@bluebubbles/protocol";
 import type { AttachmentStreamer } from "../data/imessage/AttachmentStreamer";
-import { checkPasswordAuth, isTrustedLocal } from "./auth";
+import { checkPasswordAuth, clientIpForRateLimit, isTrustedLocal } from "./auth";
 import { extractCredential, extractLocalToken } from "./fastifyAdapter";
 import type { AuthConfig } from "./execute";
 
@@ -26,7 +26,7 @@ export function mountAttachmentRoutes(app: FastifyInstance, deps: AttachmentRout
             const result = checkPasswordAuth(
                 extractCredential(request),
                 deps.auth.password,
-                request.ip,
+                clientIpForRateLimit(request.ip, request.headers["x-forwarded-for"]),
                 deps.auth.rateLimiter
             );
             if (result === "locked") {

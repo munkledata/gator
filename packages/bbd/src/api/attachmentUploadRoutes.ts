@@ -9,7 +9,7 @@ import type { Logger } from "../core/logger";
 import type { MessageSender } from "../messaging/MessageSender";
 import type { RcsSender } from "../rcs/RcsSender";
 import { isRcsChatGuid, rcsConversationIdFromGuid } from "../rcs/rcsMapping";
-import { checkPasswordAuth, isTrustedLocal } from "./auth";
+import { checkPasswordAuth, clientIpForRateLimit, isTrustedLocal } from "./auth";
 import { extractCredential, extractLocalToken } from "./fastifyAdapter";
 import type { AuthConfig } from "./execute";
 
@@ -77,7 +77,7 @@ export function mountAttachmentUploadRoute(app: FastifyInstance, deps: Attachmen
             const result = checkPasswordAuth(
                 extractCredential(request),
                 deps.auth.password,
-                request.ip,
+                clientIpForRateLimit(request.ip, request.headers["x-forwarded-for"]),
                 deps.auth.rateLimiter
             );
             if (result === "locked") {

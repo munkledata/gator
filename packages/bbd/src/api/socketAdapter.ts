@@ -1,7 +1,7 @@
 import type { Server, Socket } from "socket.io";
 import type { OperationRegistry } from "./registry";
 import { executeOperation, type AuthConfig } from "./execute";
-import { isTrustedLocal, checkPasswordAuth } from "./auth";
+import { isTrustedLocal, checkPasswordAuth, clientIpForRateLimit } from "./auth";
 import type { Logger } from "../core/logger";
 
 export interface SocketAdapterDeps {
@@ -57,22 +57,26 @@ export function mountSocket(io: Server, registry: OperationRegistry, deps: Socke
         const localToken = extractLocalToken(socket);
         const credential = extractCredential(socket, undefined);
         const trusted = isTrustedLocal(localToken, deps.auth.localToken);
+        // Behind the loopback reverse proxy (Caddy/zrok) every remote client's handshake address
+        // is 127.0.0.1; resolve the real client IP from X-Forwarded-For so the brute-force limiter
+        // keys per-client rather than one shared bucket (audit S3) — same helper as the REST path.
+        const rateKey = clientIpForRateLimit(socket.handshake.address, socket.handshake.headers["x-forwarded-for"]);
 
         // The handshake is a password surface, so it must enforce the SAME brute-force lockout
         // as the REST/operation path (audit F8) — otherwise an attacker can hammer passwords by
-        // opening sockets. Route through the shared helper keyed on the handshake address: a
+        // opening sockets. Route through the shared helper keyed on the resolved client IP: a
         // locked key is rejected, a mismatch records a failure, a success resets the counter.
         if (!trusted) {
             const result = checkPasswordAuth(
                 credential,
                 deps.auth.password,
-                socket.handshake.address,
+                rateKey,
                 deps.auth.rateLimiter
             );
             if (result !== "ok") {
                 const reason = result === "locked" ? "too many failed attempts" : "authentication required";
                 deps.logger.debug(
-                    `rejecting socket ${socket.id} from ${socket.handshake.address} (${result})`
+                    `rejecting socket ${socket.id} from ${rateKey} (${result})`
                 );
                 socket.emit("unauthorized", { message: reason });
                 socket.disconnect(true);
@@ -89,7 +93,7 @@ export function mountSocket(io: Server, registry: OperationRegistry, deps: Socke
                     {
                         input: data ?? {},
                         credential: extractCredential(socket, data),
-                        rateLimitKey: socket.handshake.address,
+                        rateLimitKey: rateKey,
                         // Forward the connection's REAL trust value (the per-boot local-token
                         // check from the handshake), NOT a blanket `true`. A password-only socket
                         // must stay untrusted so executeOperation enforces the SAME op-level `auth`

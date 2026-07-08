@@ -153,3 +153,51 @@ export function checkPasswordAuth(
     rateLimiter?.reset(key);
     return "ok";
 }
+
+/** Normalize an IP for comparison: lowercase, strip an IPv4-mapped IPv6 prefix + any zone id. */
+function normalizeIp(ip: string | undefined): string {
+    if (!ip) return "";
+    let s = ip.trim().toLowerCase();
+    if (s.startsWith("::ffff:")) s = s.slice(7); // "::ffff:127.0.0.1" -> "127.0.0.1"
+    const pct = s.indexOf("%");
+    if (pct !== -1) s = s.slice(0, pct); // drop "%en0" zone id
+    return s;
+}
+
+function isLoopbackIp(ip: string): boolean {
+    return ip === "::1" || ip.startsWith("127.");
+}
+
+/**
+ * The client IP to key the brute-force limiter on, honoring a trusted LOOPBACK reverse proxy
+ * (Caddy / the zrok tunnel) that fronts the daemon on 127.0.0.1.
+ *
+ * The daemon sits behind a same-host proxy, so the TCP peer is ALWAYS loopback for every remote
+ * client. Keying the limiter on that peer collapses all remote traffic into ONE bucket — a single
+ * attacker's failed passwords then lock out EVERY legitimate client, and distinct attackers can't
+ * be told apart (audit S3). Instead key on the client IP the proxy records in `X-Forwarded-For`.
+ *
+ * Trust model: XFF is honored ONLY when the immediate peer is loopback (the request really came
+ * through the local proxy). We scan XFF right-to-left and return the first NON-loopback hop — the
+ * address the local proxy appended — so a client that pre-seeds a spoofed left-most `X-Forwarded-For`
+ * cannot choose its own key (nor frame a victim's IP): the proxy always appends the true client to
+ * the right of any client-sent value. A direct (non-loopback) peer is used as-is and its XFF ignored.
+ *
+ * Deliberately NOT Fastify `trustProxy`, which would rewrite `request.ip` globally and break the
+ * `isLoopback(request.ip)` auth guards (the OAuth/Firebase callbacks are loopback-only). This yields
+ * a rate-limit key ONLY; `request.ip` stays the raw peer.
+ */
+export function clientIpForRateLimit(peer: string | undefined, xff: string | string[] | undefined): string {
+    const p = normalizeIp(peer);
+    if (!p) return "global";
+    if (!isLoopbackIp(p)) return p; // direct connection — the peer IS the client; ignore XFF.
+    const header = Array.isArray(xff) ? xff.join(",") : xff;
+    if (header) {
+        const parts = header.split(",").map(normalizeIp).filter(Boolean);
+        for (let i = parts.length - 1; i >= 0; i--) {
+            const candidate = parts[i];
+            if (candidate && !isLoopbackIp(candidate)) return candidate; // client the proxy saw
+        }
+    }
+    return p; // genuine local request (no proxy hop) — key on loopback.
+}

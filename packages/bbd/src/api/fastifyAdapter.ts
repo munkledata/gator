@@ -1,7 +1,7 @@
 import type { FastifyInstance, FastifyRequest } from "fastify";
 import type { OperationRegistry } from "./registry";
 import { executeOperation, type AuthConfig } from "./execute";
-import { isTrustedLocal } from "./auth";
+import { clientIpForRateLimit, isTrustedLocal } from "./auth";
 import type { Logger } from "../core/logger";
 
 export interface FastifyAdapterDeps {
@@ -58,7 +58,7 @@ export function mountFastify(app: FastifyInstance, registry: OperationRegistry, 
                     {
                         input,
                         credential: extractCredential(request),
-                        rateLimitKey: request.ip,
+                        rateLimitKey: clientIpForRateLimit(request.ip, request.headers["x-forwarded-for"]),
                         trusted: isTrustedLocal(extractLocalToken(request), deps.auth.localToken)
                     },
                     { logger: deps.logger },
