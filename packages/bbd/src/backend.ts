@@ -72,6 +72,7 @@ import { AcmeService } from "./networking/AcmeService";
 import { LETS_ENCRYPT_PRODUCTION, LETS_ENCRYPT_STAGING } from "./networking/acme/AcmeClient";
 import { ZrokTunnel } from "./networking/ZrokTunnel";
 import { RcsSidecarService } from "./rcs/RcsSidecarService";
+import { CaffeinateService } from "./system/CaffeinateService";
 import { RcsListener } from "./rcs/RcsListener";
 import { RcsCacheStore } from "./rcs/RcsCacheStore";
 import { RcsSender } from "./rcs/RcsSender";
@@ -539,6 +540,17 @@ export async function startBbdBackend(options: BackendOptions = {}): Promise<Run
         logger
     });
 
+    // "Keep macOS Awake" (config `autoCaffeinate`): runs a supervised `caffeinate` that holds a
+    // power assertion for as long as it lives, so a headless server never idle-sleeps. Live toggle:
+    // the config-changed hook below starts/stops it the moment the switch flips (no daemon restart).
+    const caffeinate = new CaffeinateService({
+        settings: () => ({ enabled: Boolean(configStore.getConfig().autoCaffeinate) }),
+        logger
+    });
+    configBus.on("config-changed", changes => {
+        if (changes.some(c => c.key === "autoCaffeinate")) caffeinate.refresh();
+    });
+
     // Admin-gated RCS control ops (pairing + status) — thin proxies onto the sidecar's loopback
     // HTTP API. `adminOnly: true` restricts them to the trusted local dashboard (x-bbd-local-auth).
     registry.registerAll(
@@ -956,6 +968,7 @@ export async function startBbdBackend(options: BackendOptions = {}): Promise<Run
             readPathService,
             ddnsService,
             findMyService,
+            caffeinate,
             zrokService,
             // RCS sidecar last: it depends on nothing else and its start() no-ops unless
             // rcsEnabled (like zrok), so it never blocks/rolls back the core services.
