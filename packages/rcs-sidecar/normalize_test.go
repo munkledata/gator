@@ -1,0 +1,52 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+package main
+
+import (
+	"testing"
+
+	"go.mau.fi/mautrix-gmessages/pkg/libgm/gmproto"
+)
+
+// TestNormalizeMessageTmpIDAndFailed pins the correlation contract bbd relies on: an outbound
+// (from-me) message frame carries the client tmpID we sent, and a Google delivery failure
+// collapses to the stable "failed" status. Together these let RcsListener match a failed photo
+// back to the app's optimistic bubble (by tempGuid) and raise message-send-error instead of
+// silently showing it as still-sending.
+func TestNormalizeMessageTmpIDAndFailed(t *testing.T) {
+	m := &gmproto.Message{
+		MessageID:         "m-123",
+		ConversationID:    "c-1",
+		TmpID:             "temp-abc",
+		SenderParticipant: &gmproto.Participant{IsMe: true},
+		MessageStatus:     &gmproto.MessageStatus{Status: gmproto.MessageStatusType_OUTGOING_FAILED_GENERIC},
+	}
+
+	got := normalizeMessage(m)
+
+	if got.TmpID != "temp-abc" {
+		t.Errorf("TmpID: got %q, want %q", got.TmpID, "temp-abc")
+	}
+	if !got.SenderIsMe {
+		t.Error("SenderIsMe: got false, want true (outbound frame)")
+	}
+	if got.Status != "failed" {
+		t.Errorf("Status: got %q, want %q (OUTGOING_FAILED_GENERIC must collapse to failed)", got.Status, "failed")
+	}
+}
+
+// TestNormalizeMessageInboundHasNoTmpID confirms inbound frames leave TmpID empty (the field is
+// omitempty JSON), so a received message is never mistaken for a from-me correlation echo.
+func TestNormalizeMessageInboundHasNoTmpID(t *testing.T) {
+	m := &gmproto.Message{
+		MessageID:         "m-in",
+		ConversationID:    "c-1",
+		SenderParticipant: &gmproto.Participant{IsMe: false},
+		MessageStatus:     &gmproto.MessageStatus{Status: gmproto.MessageStatusType_OUTGOING_DELIVERED},
+	}
+
+	got := normalizeMessage(m)
+
+	if got.TmpID != "" {
+		t.Errorf("TmpID: got %q, want empty for an inbound frame", got.TmpID)
+	}
+}

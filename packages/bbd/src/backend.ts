@@ -328,6 +328,21 @@ export async function startBbdBackend(options: BackendOptions = {}): Promise<Run
         tlsIo?.to(AUTHED_ROOM).emit(event, data);
         tunnelIoRef.current?.to(AUTHED_ROOM).emit(event, data);
     };
+    // Report a FAILED outbound RCS send to the app as `message-send-error`, keyed by the app's
+    // `tempGuid` so the RN client flips the matching optimistic bubble to a failed/retry state
+    // (see its dbEventSink `message-send-error` handler, which matches on guid/tempGuid). Used by
+    // the immediate-ack media path (a send-phase failure) and by RcsListener (a delivery-phase
+    // `failed` frame). Mirrors the socket event the iMessage helper already emits, and reuses the
+    // same socket + webhook sinks. NB: `webhookSubscriber` is declared further below; this closure
+    // is only ever invoked at request/event time (long after wiring), so the forward reference is
+    // safe.
+    const emitRcsSendError = (tempGuid: string, chatGuid: string, errorCode: number): void => {
+        const dto = { guid: tempGuid, tempGuid, chatGuid, error: errorCode || 1, isFromMe: true };
+        emitToAuthed("message-send-error", dto);
+        webhookSubscriber
+            .onEvent("message-send-error", dto)
+            .catch(e => logger.error("webhook onEvent(message-send-error) failed", e));
+    };
 
     // The RCS read path: a dedicated `rcs.db` cache beside config.db (message/attachment cache —
     // NOT config/secret, so kept out of the chmod-0600/VACUUM/backup-excluded config.db lifecycle).
@@ -357,7 +372,7 @@ export async function startBbdBackend(options: BackendOptions = {}): Promise<Run
                 rcsEnabled
             })
         )
-        .registerAll(buildActionOperations({ sender, chatReader, rcsSender, rcsCache, rcsEnabled }))
+        .registerAll(buildActionOperations({ sender, chatReader, rcsSender, rcsCache, rcsEnabled, onRcsSendError: emitRcsSendError }))
         .registerAll(buildContactsOperations({ contacts }))
         .registerAll(buildFaceTimeOperations({ facetime: new FaceTimeService(transportFt, logger) }))
         .registerAll(
@@ -576,7 +591,10 @@ export async function startBbdBackend(options: BackendOptions = {}): Promise<Run
             notify: pushMessageSink,
             // Typing relays through the SAME path as the iMessage helper's typing events (socket +
             // webhook), so RCS typing reaches clients in the identical shape.
-            relayEvent: (event, data) => forwardHelperEvent(event, data)
+            relayEvent: (event, data) => forwardHelperEvent(event, data),
+            // A Google-side delivery failure (`failed` frame) → `message-send-error` on the app,
+            // reusing the same emitter as the immediate-ack send path so both flip the bubble.
+            sendError: (bubbleGuid, chatGuid, errorCode) => emitRcsSendError(bubbleGuid, chatGuid, errorCode)
         },
         // One push when the bridge drops (auth-expired / phone-offline / browser-inactive), deduped
         // by the listener so it fires only on the down-transition.
@@ -759,6 +777,7 @@ export async function startBbdBackend(options: BackendOptions = {}): Promise<Run
             sender,
             rcsSender,
             rcsActive: () => Boolean(rcsEnabled() && rcsSender),
+            onRcsSendError: emitRcsSendError,
             auth,
             logger,
             // Stage uploads next to the helper handshake (INSIDE the Messages container) so the

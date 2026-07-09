@@ -89,6 +89,7 @@ function runFixture(lines: string[], dir: string) {
     const relayed: Array<{ event: string; data: unknown }> = [];
     const notifyCalls: string[] = [];
     const bridgeDown: Array<{ alertType: string; title: string; body: string }> = [];
+    const sendErrors: Array<{ guid: string; chatGuid: string; error: number }> = [];
 
     let eventsCalls = 0;
     const fetchImpl = (async (url: unknown, opts?: { signal?: AbortSignal }) => {
@@ -113,6 +114,9 @@ function runFixture(lines: string[], dir: string) {
             },
             relayEvent: (event, data) => {
                 relayed.push({ event, data });
+            },
+            sendError: (guid, chatGuid, error) => {
+                sendErrors.push({ guid, chatGuid, error });
             }
         },
         notifyBridgeDown: info => {
@@ -123,7 +127,7 @@ function runFixture(lines: string[], dir: string) {
         reconnectDelayMs: 5
     });
     listener.start();
-    return { cache, emitted, relayed, notifyCalls, bridgeDown, stop: () => listener.stop() };
+    return { cache, emitted, relayed, notifyCalls, bridgeDown, sendErrors, stop: () => listener.stop() };
 }
 
 function msgLine(over: Record<string, unknown>): string {
@@ -230,6 +234,67 @@ test("RcsListener: an OUTBOUND message reaching 'read' fans out updated-message 
         assert.equal(dto.isFromMe, true);
         assert.equal(dto.isRead, true, "read receipt flows into isRead");
         assert.equal(dto.dateRead, 2000, "dateRead carried (message timestamp — sidecar has no separate read ts)");
+    } finally {
+        await h.stop();
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+test("RcsListener: an OUTBOUND 'failed' frame raises message-send-error (by tmpID) and is NOT fanned out as a message", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-rcs-fail-"));
+    const lines = [
+        msgLine({
+            messageID: "out-f1",
+            senderIsMe: true,
+            sender: "me",
+            tmpID: "temp-photo-1",
+            status: "failed",
+            statusRaw: "OUTGOING_FAILED_GENERIC"
+        })
+    ];
+    const h = runFixture(lines, dir);
+    try {
+        await waitFor(() => h.sendErrors.length >= 1);
+        assert.equal(h.sendErrors.length, 1, "exactly one send-error surfaced");
+        assert.equal(h.sendErrors[0]!.guid, "temp-photo-1", "keyed by the app's tmpID so the optimistic bubble matches");
+        assert.ok(h.sendErrors[0]!.error > 0, "carries a non-zero error code");
+        // Must NOT ALSO surface as a normal message (that would read as 'sent').
+        const asMessage = h.emitted.filter(e => e.event === "new-message" || e.event === "updated-message");
+        assert.equal(asMessage.length, 0, "a failed send is never fanned out as a new/updated message");
+    } finally {
+        await h.stop();
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+test("RcsListener: a later 'failed' update with no tmpID resolves via the remembered messageID→tmpID map", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-rcs-failmap-"));
+    const lines = [
+        // First frame carries the tmpID (libgm echoes it once); it is remembered.
+        msgLine({ messageID: "out-f2", senderIsMe: true, sender: "me", tmpID: "temp-photo-2", status: "sending", statusRaw: "OUTGOING_SENDING" }),
+        // Later status-only failure omits the tmpID — must still resolve to temp-photo-2.
+        msgLine({ messageID: "out-f2", senderIsMe: true, sender: "me", status: "failed", statusRaw: "OUTGOING_FAILED_TOO_LARGE" })
+    ];
+    const h = runFixture(lines, dir);
+    try {
+        await waitFor(() => h.sendErrors.length >= 1);
+        assert.equal(h.sendErrors[0]!.guid, "temp-photo-2", "failure matched to the bubble via the remembered tmpID");
+    } finally {
+        await h.stop();
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+test("RcsListener: an INBOUND 'failed' frame is NOT a send error (falls through to normal fanout)", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-rcs-infail-"));
+    const lines = [
+        // Incoming download failure: senderIsMe=false → not an outbound send error.
+        msgLine({ messageID: "in-f1", senderIsMe: false, status: "failed", statusRaw: "INCOMING_DOWNLOAD_FAILED" })
+    ];
+    const h = runFixture(lines, dir);
+    try {
+        await waitFor(() => h.emitted.some(e => e.event === "new-message"));
+        assert.equal(h.sendErrors.length, 0, "an inbound failure is not reported as a send error");
     } finally {
         await h.stop();
         fs.rmSync(dir, { recursive: true, force: true });

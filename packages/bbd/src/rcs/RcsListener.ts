@@ -55,6 +55,13 @@ const BACKFILL_MSGS_PER_CONV = 200;
 /** Page size for the backfill's `GET /conversations/:id/messages?count=` paging. */
 const BACKFILL_PAGE_SIZE = 50;
 
+/**
+ * Error code carried on a `message-send-error` for a Google-side RCS delivery failure (an outbound
+ * `failed` frame — too-large, recipient-lost-RCS, generic). Non-zero so the app renders a failed
+ * bubble + retry; it is not an HTTP status (there is no request behind a delivery-phase failure).
+ */
+const RCS_DELIVERY_FAILED_CODE = 1;
+
 /** The serialize-once → three-sinks fanout, reusing the backend's real sink handles. */
 export interface RcsFanoutSinks {
     /** Push to authenticated socket clients (backend's `emitToAuthed`). Also carries `rcs-alert`. */
@@ -69,6 +76,14 @@ export interface RcsFanoutSinks {
      * Optional: when absent, {@link emit} (socket only) is used as the fallback.
      */
     relayEvent?: (event: string, data: Record<string, unknown>) => void;
+    /**
+     * Report a FAILED outbound (from-me) send to the app as `message-send-error`, keyed by the guid
+     * its optimistic bubble is stored under — the app's `tempGuid` when libgm echoed it, else the
+     * real `rcs-<id>` guid. Lets a Google delivery failure flip the bubble to failed/retry instead
+     * of leaving it looking un-sent. Optional: when absent, a `failed` frame falls through to the
+     * ordinary message fanout (legacy behavior, no regression).
+     */
+    sendError?: (bubbleGuid: string, chatGuid: string, errorCode: number) => void;
 }
 
 export interface RcsListenerDeps {
@@ -134,6 +149,14 @@ export class RcsListener implements Service {
     #lastAlert: string | null = null;
     /** The down-alert type we last pushed for, so we don't re-notify until a recovery clears it. */
     #pushedDownAlert: string | null = null;
+    /**
+     * messageID → the app's tmpID, remembered from earlier OUTBOUND frames so a later status-only
+     * `failed` update (which libgm may send without the tmpID) can still be matched to the right
+     * optimistic bubble. Entries are dropped when the message reaches a terminal status; capped so a
+     * never-terminal send can't leak (a dropped entry just falls back to the real `rcs-<id>` guid).
+     */
+    readonly #tmpIdByMessageId = new Map<string, string>();
+    static readonly #MAX_TMPID_TRACKED = 2000;
 
     constructor(deps: RcsListenerDeps) {
         this.#deps = deps;
@@ -283,6 +306,15 @@ export class RcsListener implements Service {
         }
     }
 
+    /** Remember messageID→tmpID for an in-flight outbound send, evicting the oldest past the cap. */
+    #rememberTmpId(messageID: string, tmpID: string): void {
+        if (this.#tmpIdByMessageId.size >= RcsListener.#MAX_TMPID_TRACKED) {
+            const oldest = this.#tmpIdByMessageId.keys().next().value;
+            if (oldest !== undefined) this.#tmpIdByMessageId.delete(oldest);
+        }
+        this.#tmpIdByMessageId.set(messageID, tmpID);
+    }
+
     /** Upsert a live message into the cache, then fan it out (new vs updated by first-sight). */
     #ingestMessage(msg: RcsSidecarMessage): void {
         if (!msg.messageID || !msg.conversationID) return;
@@ -300,6 +332,28 @@ export class RcsListener implements Service {
             `rcs frame: id=${msg.messageID} isNew=${isNew} type=${msg.type} fromMe=${msg.senderIsMe ? 1 : 0} ` +
                 `atts=${msg.attachments?.length ?? 0} reactions=${msg.reactions?.length ?? 0} textLen=${(msg.text ?? "").length}`
         );
+
+        // Track the app's tmpID for this OUTBOUND message so a later status-only `failed` update
+        // (which libgm may send without the tmpID) can still be matched to the bubble.
+        if (msg.senderIsMe && msg.tmpID) this.#rememberTmpId(msg.messageID, msg.tmpID);
+
+        // A FAILED outbound send → surface it as `message-send-error` (matched to the optimistic
+        // bubble by tempGuid) instead of an ordinary update that would still read as "sending".
+        // Inbound download/decrypt failures (senderIsMe=false) are NOT send errors — they fall
+        // through to the normal fanout below.
+        if (msg.senderIsMe && msg.status === "failed" && this.#deps.fanout.sendError) {
+            const tmpId = msg.tmpID || this.#tmpIdByMessageId.get(msg.messageID);
+            this.#tmpIdByMessageId.delete(msg.messageID); // terminal — stop tracking
+            const failConv = this.#deps.cache.getConversation(msg.conversationID) ?? this.#syntheticConv(msg);
+            const failChat = mapRcsConversationToChat(failConv);
+            this.#deps.fanout.sendError(tmpId ?? rcsMessageGuid(msg.messageID), failChat.guid, RCS_DELIVERY_FAILED_CODE);
+            return; // failure surfaced; do NOT also fan it out as a normal (looks-sent) message
+        }
+        // A terminal success ends tracking too (keeps the tmpID map bounded to in-flight sends).
+        if (msg.senderIsMe && (msg.status === "delivered" || msg.status === "read")) {
+            this.#tmpIdByMessageId.delete(msg.messageID);
+        }
+
         const type = isNew ? "new-message" : "updated-message";
         const conv = this.#deps.cache.getConversation(msg.conversationID) ?? this.#syntheticConv(msg);
         const chat = mapRcsConversationToChat(conv);

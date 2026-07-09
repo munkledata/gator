@@ -3,7 +3,7 @@ import { defineOperation, type Operation } from "../Operation";
 import { NotFoundError } from "../execute";
 import type { MessageSender } from "../../messaging/MessageSender";
 import { serializeChat } from "../../serialize/chatSerializer";
-import type { RcsSender } from "../../rcs/RcsSender";
+import { rcsSendErrorCode, type RcsSender } from "../../rcs/RcsSender";
 import type { RcsSidecarConversation } from "../../rcs/rcsTypes";
 import { isRcsChatGuid, rcsConversationIdFromGuid, mapRcsConversationToChat } from "../../rcs/rcsMapping";
 import { resolveOutboundReaction } from "../../rcs/rcsReactions";
@@ -71,6 +71,14 @@ export interface ActionOperationDeps {
     rcsCache?: RcsChatCache;
     /** Live `rcsEnabled` gate — the master switch for all RCS routing below. */
     rcsEnabled?: () => boolean;
+    /**
+     * Report a FAILED async RCS media send back to the app as `message-send-error`, keyed by the
+     * given `tempGuid`. Enables the immediate-ack path in `send-attachment` (mirrors the streamed
+     * upload route): reply the moment the send is dispatched, relay in the background, and surface a
+     * send-phase failure asynchronously instead of holding the request open. Optional — when absent
+     * (or no tempGuid) `send-attachment` stays synchronous so a failure still 500s.
+     */
+    onRcsSendError?: (tempGuid: string, chatGuid: string, errorCode: number) => void;
 }
 
 /**
@@ -191,11 +199,32 @@ export function buildActionOperations(deps: ActionOperationDeps): Operation[] {
                 // Same async-correlation contract as send-message: ack the tmpID, the real id arrives
                 // later on `/events`. `subject` doubles as the media caption (RCS has no subject line).
                 if (routesToRcs(input.chatGuid)) {
-                    const outcome = await deps.rcsSender!.sendMedia(
-                        rcsConversationIdFromGuid(input.chatGuid),
+                    const rcsSender = deps.rcsSender!;
+                    const convId = rcsConversationIdFromGuid(input.chatGuid);
+                    const mime = mimeFromName(input.name);
+
+                    // Immediate-ack when we have a tempGuid to correlate on AND a failure channel:
+                    // ack NOW, relay in the background, and report a send-phase failure async via
+                    // `message-send-error` (matched to the bubble by tempGuid). This keeps a slow
+                    // photo from holding the request open long enough to surface as a false
+                    // "connection refused" while the send actually completes. Mirrors the streamed
+                    // upload route (attachmentUploadRoutes.ts).
+                    if (input.tempGuid && deps.onRcsSendError) {
+                        const tempGuid = input.tempGuid;
+                        const onErr = deps.onRcsSendError;
+                        const chatGuid = input.chatGuid;
+                        void rcsSender
+                            .sendMedia(convId, input.subject ?? "", input.name, mime, input.data, tempGuid)
+                            .catch((err: unknown) => onErr(tempGuid, chatGuid, rcsSendErrorCode(err)));
+                        return { guid: tempGuid, viaPrivateApi: false };
+                    }
+
+                    // No tempGuid (or no failure channel): stay synchronous so a failure still 500s.
+                    const outcome = await rcsSender.sendMedia(
+                        convId,
                         input.subject ?? "",
                         input.name,
-                        mimeFromName(input.name),
+                        mime,
                         input.data,
                         input.tempGuid
                     );

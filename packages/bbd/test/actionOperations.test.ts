@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { buildActionOperations } from "../src/api/operations/actionOperations";
 import { executeOperation } from "../src/api/execute";
 import { MessageSender } from "../src/messaging/MessageSender";
+import { RcsSendError } from "../src/rcs/RcsSender";
 import { AppleScriptFallback, type AppleScriptRunner } from "../src/messaging/appleScriptFallback";
 import type { PrivateApiTransport, TransportRequest, TransportResponse } from "../src/private-api/PrivateApiTransport";
 import { createConsoleLogger } from "../src/core/logger";
@@ -165,4 +166,81 @@ test("action operations require auth and validate input", async () => {
     const { by } = setup();
     assert.equal((await executeOperation(by("send-message"), { input: { chatGuid: "c" } }, ctx, auth)).status, 401);
     assert.equal((await executeOperation(by("send-reaction"), { input: { chatGuid: "c" }, credential: "pw" }, ctx, auth)).status, 400);
+});
+
+// --- RCS send-attachment: immediate-ack + async failure reporting (the photo phantom-failure fix) ---
+
+const RCS_GUID = "RCS;-;+15557654321";
+
+/** Build the ops with a controllable fake RcsSender + a captured onRcsSendError. */
+function setupRcs(sendMedia: () => Promise<unknown>) {
+    const transport = new FakeTransport();
+    const sender = new MessageSender(transport, new AppleScriptFallback(new FakeRunner(), silent), silent);
+    const sendErrors: Array<{ tempGuid: string; chatGuid: string; code: number }> = [];
+    let sendMediaCalls = 0;
+    const rcsSender = {
+        sendMedia: (...args: unknown[]) => {
+            sendMediaCalls += 1;
+            void args;
+            return sendMedia();
+        }
+    } as unknown as Parameters<typeof buildActionOperations>[0]["rcsSender"];
+    const list = buildActionOperations({
+        sender,
+        chatReader: fakeChatReader,
+        rcsSender,
+        rcsEnabled: () => true,
+        onRcsSendError: (tempGuid, chatGuid, code) => sendErrors.push({ tempGuid, chatGuid, code })
+    });
+    return { by: (n: string) => list.find(o => o.name === n)!, sendErrors, calls: () => sendMediaCalls };
+}
+
+/** Let queued microtasks/timers flush so a background .catch can run. */
+const flush = () => new Promise(r => setTimeout(r, 10));
+
+test("send-attachment (RCS, with tempGuid) acks IMMEDIATELY without awaiting the send", async () => {
+    // sendMedia never settles during the request — a real slow photo relay. The op must still return.
+    let settle: () => void = () => {};
+    const h = setupRcs(() => new Promise<unknown>(res => { settle = () => res({ status: "SUCCESS", tmpID: "temp-1", type: "RCS" }); }));
+    const res = await executeOperation(
+        h.by("send-attachment"),
+        { input: { chatGuid: RCS_GUID, name: "pic.jpg", data: "Zm9v", tempGuid: "temp-1" }, credential: "pw" },
+        ctx,
+        auth
+    );
+    assert.equal(res.status, 200, "acks 200 even though the send has not settled");
+    assert.equal((res.data as { guid: string }).guid, "temp-1", "acks back the tempGuid immediately");
+    assert.equal(h.calls(), 1, "the send was dispatched");
+    assert.equal(h.sendErrors.length, 0, "no failure reported yet");
+    settle(); // complete the background send as success
+    await flush();
+    assert.equal(h.sendErrors.length, 0, "a successful background send reports NO error");
+});
+
+test("send-attachment (RCS, with tempGuid): a background send FAILURE surfaces as message-send-error", async () => {
+    const err = new RcsSendError("http_502", "sidecar 502");
+    const h = setupRcs(() => Promise.reject(err));
+    const res = await executeOperation(
+        h.by("send-attachment"),
+        { input: { chatGuid: RCS_GUID, name: "pic.jpg", data: "Zm9v", tempGuid: "temp-2" }, credential: "pw" },
+        ctx,
+        auth
+    );
+    assert.equal(res.status, 200, "still acks 200 immediately (failure comes async)");
+    await flush();
+    assert.equal(h.sendErrors.length, 1, "the background failure was reported");
+    assert.equal(h.sendErrors[0]!.tempGuid, "temp-2", "keyed by tempGuid so the app flips the right bubble");
+    assert.equal(h.sendErrors[0]!.code, 502, "http_502 → error code 502");
+});
+
+test("send-attachment (RCS, NO tempGuid): stays synchronous so a failure still 500s", async () => {
+    const h = setupRcs(() => Promise.reject(new RcsSendError("FAILURE_2", "google rejected")));
+    const res = await executeOperation(
+        h.by("send-attachment"),
+        { input: { chatGuid: RCS_GUID, name: "pic.jpg", data: "Zm9v" }, credential: "pw" },
+        ctx,
+        auth
+    );
+    assert.equal(res.status, 500, "without a tempGuid the send stays synchronous and the failure 500s");
+    assert.equal(h.sendErrors.length, 0, "no async message-send-error on the synchronous path");
 });

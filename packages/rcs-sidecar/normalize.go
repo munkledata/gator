@@ -60,6 +60,11 @@ type NormMessage struct {
 	Type           string           `json:"type"`   // "SMS" | "MMS" | "RCS"
 	Status         string           `json:"status"` // sending|sent|delivered|read|failed|received
 	StatusRaw      string           `json:"statusRaw"`
+	// TmpID is the client-supplied correlation token libgm echoes back on OUTBOUND (from-me)
+	// message frames — the same tmpID we passed to /send{,-media}. It lets bbd match an async
+	// delivery outcome (esp. a `failed` frame) back to the app's optimistic bubble by tempGuid.
+	// Empty on inbound frames, and may be empty on later status-only updates of a message.
+	TmpID          string           `json:"tmpID,omitempty"`
 	IsOld          bool             `json:"isOld"`
 	Attachments    []NormAttachment `json:"attachments"`
 	Reactions      []NormReaction   `json:"reactions"`
@@ -188,6 +193,7 @@ func normalizeMessage(m *gmproto.Message) NormMessage {
 		Type:           msgTypeLabel(m.GetType()),
 		Status:         shortStatus(m.GetMessageStatus().GetStatus()),
 		StatusRaw:      m.GetMessageStatus().GetStatus().String(),
+		TmpID:          m.GetTmpID(),
 		Attachments:    attachmentsOf(m),
 		Reactions:      reactionsOf(m),
 	}

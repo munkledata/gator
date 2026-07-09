@@ -7,7 +7,7 @@ import type { FastifyInstance } from "fastify";
 import { success, failure, ResponseMessage } from "@bluebubbles/protocol";
 import type { Logger } from "../core/logger";
 import type { MessageSender } from "../messaging/MessageSender";
-import type { RcsSender } from "../rcs/RcsSender";
+import { rcsSendErrorCode, type RcsSender } from "../rcs/RcsSender";
 import { isRcsChatGuid, rcsConversationIdFromGuid } from "../rcs/rcsMapping";
 import { checkPasswordAuth, clientIpForRateLimit, isTrustedLocal } from "./auth";
 import { extractCredential, extractLocalToken } from "./fastifyAdapter";
@@ -47,6 +47,13 @@ export interface AttachmentUploadDeps {
     rcsSender: RcsSender | null;
     /** True only when the RCS bridge is enabled AND a sender is wired (mirrors the action ops). */
     rcsActive: () => boolean;
+    /**
+     * Report a FAILED async RCS media send back to the app as `message-send-error`, keyed by the
+     * given `tempGuid`. Called by the immediate-ack path below when the backgrounded send rejects,
+     * so a genuine failure still reaches the bubble even though we already replied 200. Optional so
+     * tests / non-RCS setups can omit it (then the tempGuid-present branch stays synchronous).
+     */
+    onRcsSendError?: (tempGuid: string, chatGuid: string, errorCode: number) => void;
     auth: AuthConfig;
     logger: Logger;
     /**
@@ -161,14 +168,31 @@ export function mountAttachmentUploadRoute(app: FastifyInstance, deps: Attachmen
                         .send(failure(500, ResponseMessage.SERVER_ERROR, { message: "RCS bridge unavailable" }));
                 }
                 const dataBase64 = (await fs.readFile(filePath)).toString("base64");
-                const outcome = await deps.rcsSender.sendMedia(
-                    rcsConversationIdFromGuid(chatGuid),
-                    subject ?? "",
-                    name,
-                    mimeType,
-                    dataBase64,
-                    tempGuid
-                );
+                const rcsSender = deps.rcsSender;
+                const convId = rcsConversationIdFromGuid(chatGuid);
+
+                // Immediate-ack: when the app gave us a tempGuid to correlate on AND we have a
+                // failure channel, ack NOW and relay to Google in the BACKGROUND. This stops the
+                // app's upload request from being held open for the whole (slow) media relay — the
+                // race that made a still-succeeding photo surface as "connection refused" while it
+                // actually went through. A send-phase failure is reported back via onRcsSendError →
+                // `message-send-error` (matched to the optimistic bubble by tempGuid). The bytes are
+                // already in `dataBase64` (memory), so the temp file may be swept immediately.
+                if (tempGuid && deps.onRcsSendError) {
+                    const onErr = deps.onRcsSendError;
+                    void rcsSender
+                        .sendMedia(convId, subject ?? "", name, mimeType, dataBase64, tempGuid)
+                        .catch((err: unknown) => {
+                            deps.logger.warn(
+                                `rcs send-media (background) failed for ${tempGuid}: ${err instanceof Error ? err.message : String(err)}`
+                            );
+                            onErr(tempGuid, chatGuid, rcsSendErrorCode(err));
+                        });
+                    return reply.status(200).send(success({ guid: tempGuid, viaPrivateApi: false }));
+                }
+
+                // No tempGuid (or no failure channel): stay synchronous so a failure still 500s.
+                const outcome = await rcsSender.sendMedia(convId, subject ?? "", name, mimeType, dataBase64, tempGuid);
                 return reply.status(200).send(success({ guid: outcome.tmpID, viaPrivateApi: false }));
             }
 

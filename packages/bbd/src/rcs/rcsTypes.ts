@@ -59,6 +59,13 @@ export interface RcsSidecarMessage {
     status: string;
     /** The raw libgm MessageStatusType name (diagnostics only). */
     statusRaw: string;
+    /**
+     * The client tmpID libgm echoes back on OUTBOUND (from-me) frames — the app's `tempGuid`,
+     * the same token we passed to `/send{,-media}`. Lets a `failed` frame be matched back to the
+     * app's optimistic bubble (see {@link RcsListener}). Absent on inbound frames, and may be
+     * absent on later status-only updates of a message.
+     */
+    tmpID?: string;
     /** True for backfilled history frames on the event path. */
     isOld: boolean;
     attachments: RcsSidecarAttachment[];

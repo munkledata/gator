@@ -49,6 +49,21 @@ export class RcsSendError extends Error {
     }
 }
 
+/**
+ * Derive a numeric error code for the app's `message-send-error` from a failed RCS send. An
+ * HTTP-status failure (e.g. the sidecar's 502 on an ack-timeout) maps to that status so the app
+ * can label it (502→"Bad Gateway", 504→"Gateway Timeout"); any other failure → a generic non-zero
+ * code so the bubble still shows failed + retry. Kept beside {@link RcsSendError} so the immediate-
+ * ack media path and the `failed`-frame path in RcsListener classify failures identically.
+ */
+export function rcsSendErrorCode(err: unknown): number {
+    if (err instanceof RcsSendError) {
+        const m = /^http_(\d+)$/.exec(err.status);
+        if (m) return Number(m[1]);
+    }
+    return 1;
+}
+
 export interface RcsSenderDeps {
     /** Getter for the sidecar's loopback base URL + bearer (see {@link RcsSidecarSource}). */
     source: () => RcsSidecarSource;
