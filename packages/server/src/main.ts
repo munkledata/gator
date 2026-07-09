@@ -115,6 +115,9 @@ function forkBackend(): Promise<number> {
                 BBD_MESSAGES_DIR: path.join(app.getPath("home"), "Library", "Messages"),
                 BBD_LOCAL_AUTH: localAuthToken,
                 BBD_RESOURCES_DIR: resourcesDir(),
+                // The app executable the "Auto Start" LaunchAgent should relaunch at login (only
+                // the shell knows its own bundle path). The daemon's AutoStartService reads this.
+                BBD_APP_EXE: app.getPath("exe"),
                 ...(zrokBinPath() ? { BBD_ZROK_BIN: zrokBinPath()! } : {}),
                 ...(rcsBinPath() ? { BBD_RCS_BIN: rcsBinPath()! } : {})
             }

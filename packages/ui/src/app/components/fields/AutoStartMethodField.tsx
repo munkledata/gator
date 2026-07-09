@@ -30,15 +30,12 @@ export const AutoStartMethodField = ({ helpText }: AutoStartMethodFieldProps): J
                     }}
                 >
                     <option value='unset'>Do Not Auto Start</option>
-                    <option value='login-item'>Login Item</option>
-                    <option value='launch-agent'>Launch Agent (Crash Persistent)</option>
+                    <option value='login-item'>Start on Login</option>
                 </NativeSelect>
             </Flex>
             <Text fz="xs" c="dimmed">
                 {helpText ?? (
-                    'Select whether you want the Gator Server to automatically start when you login to your computer. ' +
-                    'The "Launch Agent" option will let Gator restart itself, even after a hard crash. If you try to ' +
-                    'switch away from the "Launch Agent" method, the server may automatically close itself.'
+                    'Select whether you want the Gator Server to automatically start when you log in to your computer.'
                 )}
             </Text>
         </Box>

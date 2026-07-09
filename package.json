@@ -1,6 +1,6 @@
 {
   "name": "bluebubbles-server",
-  "version": "1.9.9",
+  "version": "2.0.0",
   "description": "BlueBubbles Server is the app that powers the BlueBubbles app ecosystem",
   "private": true,
   "workspaces": [

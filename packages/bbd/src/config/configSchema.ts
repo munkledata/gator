@@ -72,7 +72,15 @@ export const ConfigSchema = z
         serverAddress: z.string().default(""),
         password: z.string().default(""),
         autoCaffeinate: z.boolean().default(false),
+        // Legacy on/off auto-start toggle. Superseded by `autoStartMethod` below (coerceLegacy
+        // migrates a stored `autoStart: true` forward); kept so old configs still validate.
         autoStart: z.boolean().default(false),
+        // "Auto Start Method" — the dropdown. The UI writes snake_case `auto_start_method`;
+        // set-config camelCases it to `autoStartMethod`. 'unset' = off, 'login-item' = start at
+        // login. (A former 'launch-agent'/crash-persistent option was removed — coerceLegacy folds
+        // it into 'login-item'.) Consumed by AutoStartService (host-platform/autoStart.ts) via the
+        // config-changed bus in backend.ts.
+        autoStartMethod: z.enum(["unset", "login-item"]).default("unset"),
         enablePrivateApi: z.boolean().default(false),
         // FaceTime Private API — gates injecting the helper into FaceTime.app (separate
         // socket from Messages). Off by default so we don't launch FaceTime for users who
@@ -132,6 +140,20 @@ function coerceLegacy(input: unknown): unknown {
         const v = { ...(input as Record<string, unknown>) };
         // Cloudflare tunnel was removed as an option.
         if (v.tunnelProvider === "cloudflare") v.tunnelProvider = "none";
+        // Auto-start method migration (the boolean `autoStart` toggle became `autoStartMethod`):
+        // (1) The 'launch-agent' (crash-persistent) option was removed — fold it into 'login-item'
+        //     so a user who had it keeps auto-starting at login, just without the KeepAlive relaunch.
+        if (v.autoStartMethod === "launch-agent") v.autoStartMethod = "login-item";
+        // (2) Coerce any other legacy/unknown method (old builds also had a 'none') to 'unset' so a
+        //     stale value can't fail the enum and crash boot — same guard style as tunnelProvider.
+        if (v.autoStartMethod !== undefined && !["unset", "login-item"].includes(v.autoStartMethod as string)) {
+            v.autoStartMethod = "unset";
+        }
+        // (3) Carry the old boolean forward: `autoStart: true` -> start at login, when the new key
+        //     isn't already set, so users who had auto-start on keep it after upgrading.
+        if (v.autoStartMethod === undefined && v.autoStart === true) {
+            v.autoStartMethod = "login-item";
+        }
         return v;
     }
     return input;

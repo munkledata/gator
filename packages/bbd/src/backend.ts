@@ -31,6 +31,7 @@ import { StatsReader } from "./data/imessage/StatsReader";
 import { MacPermissions } from "./host-platform/MacPermissions";
 import { HelperInjector, MacHelperProcessRunner, type InjectableTarget } from "./host-platform/HelperInjector";
 import { helperDylibDir } from "./host-platform/capabilities";
+import { AutoStartService } from "./host-platform/autoStart";
 import { HandleReader } from "./data/imessage/HandleReader";
 import { AttachmentReader } from "./data/imessage/AttachmentReader";
 import { AttachmentStreamer } from "./data/imessage/AttachmentStreamer";
@@ -564,6 +565,28 @@ export async function startBbdBackend(options: BackendOptions = {}): Promise<Run
     });
     configBus.on("config-changed", changes => {
         if (changes.some(c => c.key === "autoCaffeinate")) caffeinate.refresh();
+    });
+
+    // "Auto Start Method" (config `autoStartMethod`): places/removes a per-user launchd LaunchAgent
+    // in ~/Library/LaunchAgents so the Gator app starts at login ('login-item'). The Electron shell
+    // hands us the app executable to launch via BBD_APP_EXE; a headless/dev run has none, so the
+    // feature is a no-op there. The effect lands at the NEXT login — we deliberately don't
+    // live-(un)load the agent that supervises this very app (see AutoStartService). Reconcile once
+    // at boot (re-create a deleted plist / clear a stale one), then keep it in sync when the
+    // dropdown flips. Legacy `autoStart` boolean changes are honored too — coerceLegacy folds that
+    // key into `autoStartMethod` on read.
+    // No StandardOut/ErrorPath: launchd requires the log dir to exist at spawn time (login),
+    // but this server keeps logs in an in-memory buffer and doesn't guarantee that dir — a
+    // missing path would make launchd refuse to start the job. Default (/dev/null) is safe.
+    const autoStart = new AutoStartService({
+        programPath: process.env.BBD_APP_EXE || undefined,
+        logger
+    });
+    void autoStart.apply(configStore.getConfig().autoStartMethod);
+    configBus.on("config-changed", changes => {
+        if (changes.some(c => c.key === "autoStartMethod" || c.key === "autoStart")) {
+            void autoStart.apply(configStore.getConfig().autoStartMethod);
+        }
     });
 
     // Admin-gated RCS control ops (pairing + status) — thin proxies onto the sidecar's loopback
