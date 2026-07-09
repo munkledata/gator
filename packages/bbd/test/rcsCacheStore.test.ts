@@ -45,25 +45,50 @@ test("upsertMessage is idempotent by messageID: same id twice → one row, statu
     });
 });
 
-test("attachments are replaced wholesale on re-upsert, and queryable by mediaID", () => {
+test("attachment MERGE: a keyless re-send of the same mediaID keeps the learned decryptionKey", () => {
     withStore(store => {
-        store.upsertMessage(msg({ attachments: [{ mediaID: "a1", mimeType: "image/png", fileName: "a.png" }] }));
-        assert.equal(store.getAttachments("m1").length, 1);
+        // Frame 1: media is known WITH its decryption key.
+        store.upsertMessage(
+            msg({ attachments: [{ mediaID: "a1", mimeType: "image/png", fileName: "a.png", decryptionKey: "a2V5" }] })
+        );
+        assert.equal(store.getAttachmentByMediaId("a1")?.decryptionKey, "a2V5");
 
-        // A later delivery carries a different (downloaded) media set → replace, not accumulate.
+        // Frame 2: a status re-delivery re-sends the SAME mediaID WITHOUT the key. The old wholesale
+        // delete+reinsert wiped it here → the media route 404'd and the picture never loaded.
+        store.upsertMessage(
+            msg({ status: "delivered", attachments: [{ mediaID: "a1", mimeType: "image/png", fileName: "a.png" }] })
+        );
+        assert.equal(store.getAttachmentByMediaId("a1")?.decryptionKey, "a2V5", "key preserved (COALESCE)");
+
+        // Frame 3: a text-only frame omits attachments entirely → media must NOT be dropped.
+        store.upsertMessage(msg({ status: "read", text: "seen", attachments: [] }));
+        assert.equal(
+            store.getAttachmentByMediaId("a1")?.decryptionKey,
+            "a2V5",
+            "key survived a text-only re-delivery"
+        );
+    });
+});
+
+test("attachment MERGE: learns a late key, adds newly-downloaded media, keeps earlier media", () => {
+    withStore(store => {
+        // Frame 1: mediaID a1 arrives BEFORE its key is downloaded (async sidecar decrypt).
+        store.upsertMessage(msg({ attachments: [{ mediaID: "a1", mimeType: "image/png", fileName: "a.png" }] }));
+        assert.equal(store.getAttachmentByMediaId("a1")?.decryptionKey, undefined, "no key yet");
+
+        // Frame 2: a1's key arrives AND a second media b1 has now downloaded.
         store.upsertMessage(
             msg({
                 status: "delivered",
-                attachments: [{ mediaID: "b1", mimeType: "image/jpeg", fileName: "b.jpg", sizeBytes: 42, decryptionKey: "a2V5" }]
+                attachments: [
+                    { mediaID: "a1", mimeType: "image/png", fileName: "a.png", decryptionKey: "k1" },
+                    { mediaID: "b1", mimeType: "image/jpeg", fileName: "b.jpg", sizeBytes: 42, decryptionKey: "k2" }
+                ]
             })
         );
-        const atts = store.getAttachments("m1");
-        assert.equal(atts.length, 1, "old attachment removed");
-        assert.equal(atts[0]?.mediaID, "b1");
-
-        const byId = store.getAttachmentByMediaId("b1");
-        assert.equal(byId?.messageId, "m1");
-        assert.equal(byId?.decryptionKey, "a2V5", "decryption key persisted for Prompt 6 media fetch");
+        assert.equal(store.getAttachments("m1").length, 2, "both media present (mediaIDs are stable per message)");
+        assert.equal(store.getAttachmentByMediaId("a1")?.decryptionKey, "k1", "a1 key learned");
+        assert.equal(store.getAttachmentByMediaId("b1")?.decryptionKey, "k2", "b1 added with key");
     });
 });
 

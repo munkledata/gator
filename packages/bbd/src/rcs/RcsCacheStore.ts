@@ -139,21 +139,35 @@ export class RcsCacheStore {
             .onConflictDoUpdate({ target: rcsMessagesTable.id, set: row })
             .run();
 
-        // Replace this message's attachments (a re-delivery may add downloaded media).
-        this.#db.delete(rcsAttachmentsTable).where(eq(rcsAttachmentsTable.messageId, msg.messageID)).run();
+        // MERGE this message's attachments per (messageId, mediaId) — do NOT wholesale
+        // delete+reinsert. RCS media downloads/decrypts ASYNCHRONOUSLY in the sidecar, so an early
+        // frame can carry a mediaID with no decryptionKey and a later status/text-only frame can
+        // re-send it keyless (or omit it entirely). The old delete-then-reinsert dropped the learned
+        // key, so the media route (`/rcs/attachment/:id/download`) then 404'd and the picture never
+        // loaded ("some load, some don't"). COALESCE instead: an incoming null/empty field never
+        // overwrites a stored non-null one, and we don't delete attachments a later frame omits.
         for (const att of msg.attachments ?? []) {
             if (!att.mediaID) continue;
+            const prior = this.#db
+                .select()
+                .from(rcsAttachmentsTable)
+                .where(and(eq(rcsAttachmentsTable.messageId, msg.messageID), eq(rcsAttachmentsTable.mediaId, att.mediaID)))
+                .get();
+            const merged = {
+                messageId: msg.messageID,
+                mediaId: att.mediaID,
+                mimeType: att.mimeType ? att.mimeType : (prior?.mimeType ?? null),
+                fileName: att.fileName ? att.fileName : (prior?.fileName ?? null),
+                sizeBytes: typeof att.sizeBytes === "number" ? att.sizeBytes : (prior?.sizeBytes ?? null),
+                decryptionKey: att.decryptionKey ? att.decryptionKey : (prior?.decryptionKey ?? null)
+            };
             this.#db
                 .insert(rcsAttachmentsTable)
-                .values({
-                    messageId: msg.messageID,
-                    mediaId: att.mediaID,
-                    mimeType: att.mimeType ? att.mimeType : null,
-                    fileName: att.fileName ? att.fileName : null,
-                    sizeBytes: typeof att.sizeBytes === "number" ? att.sizeBytes : null,
-                    decryptionKey: att.decryptionKey ? att.decryptionKey : null
+                .values(merged)
+                .onConflictDoUpdate({
+                    target: [rcsAttachmentsTable.messageId, rcsAttachmentsTable.mediaId],
+                    set: merged
                 })
-                .onConflictDoNothing()
                 .run();
         }
         return { isNew: existing == null };
