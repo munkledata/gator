@@ -39,8 +39,12 @@ export class NotificationRegistry {
 
     /** Deliver a payload to many devices concurrently, routing each to its provider. */
     async dispatch(devices: readonly Device[], payload: NotificationPayload): Promise<DeliveryResult[]> {
+        // Dedup by SEND TARGET (FCM token / web-push endpoint), not device id: the app re-registers
+        // the same token under a fresh row on every boot, so without this one message would fire one
+        // push PER row (a phone seen thousands of times → thousands of duplicate notifications).
+        // Belt-and-suspenders with the register-device token dedup — the registry never double-sends.
         return Promise.all(
-            devices.map(async (device): Promise<DeliveryResult> => {
+            dedupeByTarget(devices).map(async (device): Promise<DeliveryResult> => {
                 const provider = this.#providers.get(device.provider);
                 if (!provider) {
                     const e = new Error(`no provider registered for "${device.provider}" (device ${device.id})`);
@@ -55,4 +59,22 @@ export class NotificationRegistry {
             })
         );
     }
+}
+
+/** A device's unique send target — same token/endpoint = same physical destination. */
+function deviceTarget(d: Device): string {
+    return d.provider === "fcm" ? `fcm:${d.token}` : `webpush:${d.subscription.endpoint}`;
+}
+
+/** Keep the first device per send target, dropping later rows that would double-deliver. */
+function dedupeByTarget(devices: readonly Device[]): Device[] {
+    const seen = new Set<string>();
+    const out: Device[] = [];
+    for (const d of devices) {
+        const key = deviceTarget(d);
+        if (seen.has(key)) continue;
+        seen.add(key);
+        out.push(d);
+    }
+    return out;
 }

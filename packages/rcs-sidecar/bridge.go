@@ -54,6 +54,14 @@ var errNotPaired = errors.New("not paired — pair first via /pair/start before 
 // session rather than each tearing the long-poll down again.
 const reauthDebounce = 10 * time.Second
 
+// retrySettleTimeout bounds how long withReauthRetry waits for the refreshed
+// long-poll to finish re-establishing BEFORE it retries the operation. The token
+// refresh (reconnectForAuth) only blocks reauthSettleTimeout (2.5s) — often too
+// short for the long-poll to reconnect — so the immediate retry would race a
+// not-yet-connected client and fail, surfacing as a 500 that "works on the next
+// send". This extra bounded wait lets the single retry land on a live session.
+const retrySettleTimeout = 8 * time.Second
+
 // rpcTimeout bounds one blocking libgm RPC (GetConversation/SendMessage/…).
 // libgm's sendMessageWithParams waits 5s for the phone's reply then blocks on the
 // response channel with NO hard timeout (session_handler.go), so a dead long-poll
@@ -436,8 +444,18 @@ func (b *Bridge) withReauthRetry(op string, fn func() error) error {
 	if reconnect == nil {
 		reconnect = b.reconnectForAuth
 	}
-	if _, rerr := reconnect(); rerr != nil {
+	connected, rerr := reconnect()
+	if rerr != nil {
 		return fmt.Errorf("%s failed: the RCS session's Google login expired and the automatic token refresh was rejected — refresh the Google Messages cookies on the server dashboard (underlying: %w)", op, rerr)
+	}
+	// The refreshed session's long-poll may still be re-establishing when reconnect() returns
+	// (reconnectForAuth only waits reauthSettleTimeout). Retrying the op against a not-yet-connected
+	// client fails and surfaces as a 500 that "works on the next send"; wait (bounded) for the
+	// connection to actually settle before the single retry so it lands on a live session.
+	if !connected {
+		b.log.Info().Str("op", op).Dur("maxWait", retrySettleTimeout).Msg("awaiting refreshed RCS session to settle before retry")
+		connected = b.awaitConnected(retrySettleTimeout)
+		b.log.Info().Str("op", op).Bool("settled", connected).Msg("proceeding with post-refresh retry")
 	}
 	if err2 := fn(); err2 != nil {
 		b.log.Warn().Err(err2).Str("op", op).Msg("RCS operation still failed after an automatic token refresh")

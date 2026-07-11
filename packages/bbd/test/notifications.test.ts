@@ -98,6 +98,34 @@ test("registry routes each device to its provider; unknown provider is reported,
     assert.equal(results.find(r => r.device.id === "b")!.result.ok, false);
 });
 
+test("dispatch dedups by send target — one push per token even if registered under many rows", async () => {
+    const t = fakeTransport();
+    const registry = new NotificationRegistry(silent);
+    registry.register(new FcmProvider({ credentials: creds, fetch: t.fetch, sign: () => "SIG", now: () => 0 }));
+
+    // The real prod bug: one phone re-registered the SAME token thousands of times → thousands of
+    // rows. Without target-dedup, one message = one push PER row. Here 3 rows, same token → 1 push.
+    const devices: Device[] = [
+        { id: "a", name: "Phone", provider: "fcm", token: "same-tok", createdAt: 0 },
+        { id: "b", name: "Phone", provider: "fcm", token: "same-tok", createdAt: 0 },
+        { id: "c", name: "Phone", provider: "fcm", token: "same-tok", createdAt: 0 }
+    ];
+    const results = await registry.dispatch(devices, payload);
+    assert.equal(results.length, 1, "3 same-token rows collapse to a single delivery");
+    const sends = t.calls.filter(c => c.url.includes(":send"));
+    assert.equal(sends.length, 1, "exactly one FCM send POST reached the transport");
+
+    // Distinct tokens are still delivered independently.
+    const two = await registry.dispatch(
+        [
+            { id: "a", name: "P1", provider: "fcm", token: "tok-A", createdAt: 0 },
+            { id: "b", name: "P2", provider: "fcm", token: "tok-B", createdAt: 0 }
+        ],
+        payload
+    );
+    assert.equal(two.length, 2, "two different tokens → two deliveries");
+});
+
 test("buildNotificationRegistry: FCM is the default and is registered", () => {
     const config = NotificationsConfigSchema.parse({});
     assert.equal(config.defaultProvider, "fcm");

@@ -100,6 +100,24 @@ export function buildCoreOperations(deps: CoreOperationDeps): Operation[] {
             input: RegisterDeviceInput,
             summary: "Register a device for push (any provider)",
             handler: async (_ctx, input) => {
+                // DEDUP BY TOKEN. Devices are keyed by a random UUID, but the app re-registers the
+                // SAME FCM token on every boot/reconnect — minting a fresh row each time let one
+                // phone pile up thousands of rows, and (once FCM is configured) EACH row = one
+                // duplicate push. So for FCM: reuse the existing row for this token, and collapse any
+                // historical duplicates of it down to that single row. (webpush is keyed by its
+                // subscription endpoint, which the app already reuses, so it doesn't accumulate.)
+                if (input.provider === "fcm") {
+                    const sameToken = (await deps.configStore.listDevices()).filter(
+                        (d): d is Extract<Device, { provider: "fcm" }> =>
+                            d.provider === "fcm" && d.token === input.token
+                    );
+                    if (sameToken.length > 0) {
+                        const keep = sameToken[0]!;
+                        for (const dupe of sameToken.slice(1)) await deps.configStore.removeDevice(dupe.id);
+                        await deps.configStore.upsertDevice({ ...keep, name: input.name, lastActiveAt: now() });
+                        return { id: keep.id };
+                    }
+                }
                 const base = { id: randomUUID(), name: input.name, createdAt: now() };
                 let device: Device;
                 switch (input.provider) {
