@@ -107,6 +107,13 @@ export interface RcsListenerDeps {
      * Optional: when absent, down-alerts still relay to the socket via {@link RcsFanoutSinks.emit}.
      */
     notifyBridgeDown?: (info: { alertType: string; title: string; body: string }) => void | Promise<void>;
+    /**
+     * Eager media prefetch: called with each arriving attachment's mediaID so the server captures
+     * the DECRYPTED bytes into its on-disk cache the moment the media (and its key) arrive — while
+     * they're still fetchable from Google — rather than only when the chat is opened. Optional;
+     * when absent, media is fetched lazily on first view (no regression). Fire-and-forget.
+     */
+    prefetchMedia?: (mediaID: string) => void;
 }
 
 /**
@@ -371,6 +378,15 @@ export class RcsListener implements Service {
 
         // Reactions ride ON the message frame as a full snapshot — diff + relay any change (Prompt 9).
         this.#relayReactions(msg, chat);
+
+        // Eagerly cache each attachment's bytes NOW (the cache upsert above merged in any key), while
+        // the media is still fetchable from Google — so a picture survives even if it's viewed days
+        // later or never (a keyless attachment is skipped and re-tried on the frame that carries its key).
+        if (this.#deps.prefetchMedia) {
+            for (const att of msg.attachments ?? []) {
+                if (att.mediaID) this.#deps.prefetchMedia(att.mediaID);
+            }
+        }
     }
 
     /** Serialize-once → socket + webhook (+ optional push) for one message-shaped DTO. */

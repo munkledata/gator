@@ -76,6 +76,7 @@ import { RcsSidecarService } from "./rcs/RcsSidecarService";
 import { CaffeinateService } from "./system/CaffeinateService";
 import { RcsListener } from "./rcs/RcsListener";
 import { RcsCacheStore } from "./rcs/RcsCacheStore";
+import { RcsMediaCache } from "./rcs/RcsMediaCache";
 import { RcsSender } from "./rcs/RcsSender";
 import { buildRcsOperations } from "./api/operations/rcsOperations";
 import { buildWebhookOperations } from "./api/operations/webhookOperations";
@@ -563,6 +564,17 @@ export async function startBbdBackend(options: BackendOptions = {}): Promise<Run
         logger
     });
 
+    // The RCS media byte cache (decrypt-once → serve-from-disk), SHARED by the download route (lazy
+    // fill on first view) and the listener (EAGER fill the moment media arrives — see `prefetchMedia`
+    // below — so a picture is captured while it's still fetchable from Google). Size-capped so the
+    // eager fetch-everything can't grow the cache without bound.
+    const rcsMediaCache = new RcsMediaCache({
+        cacheDir: path.join(userDataPath, "cache", "rcs-media"),
+        sidecar: rcsSidecar,
+        lookup: mediaID => rcsCache.getAttachmentByMediaId(mediaID),
+        logger
+    });
+
     // "Keep macOS Awake" (config `autoCaffeinate`): runs a supervised `caffeinate` that holds a
     // power assertion for as long as it lives, so a headless server never idle-sleeps. Live toggle:
     // the config-changed hook below starts/stops it the moment the switch flips (no daemon restart).
@@ -629,6 +641,8 @@ export async function startBbdBackend(options: BackendOptions = {}): Promise<Run
         // One push when the bridge drops (auth-expired / phone-offline / browser-inactive), deduped
         // by the listener so it fires only on the down-transition.
         notifyBridgeDown: pushBridgeAlert,
+        // Eagerly cache each arriving attachment's bytes while still fetchable (keeps pictures loaded).
+        prefetchMedia: mediaID => rcsMediaCache.prefetch(mediaID),
         logger
     });
 
@@ -819,9 +833,8 @@ export async function startBbdBackend(options: BackendOptions = {}): Promise<Run
         // Streams decrypted bytes from the loopback sidecar with a fetched-once on-disk cache.
         mountRcsAttachmentRoutes(target, {
             cache: rcsCache,
-            sidecar: rcsSidecar,
+            mediaCache: rcsMediaCache,
             enabled: rcsEnabled,
-            cacheDir: path.join(userDataPath, "cache", "rcs-media"),
             auth,
             logger
         });

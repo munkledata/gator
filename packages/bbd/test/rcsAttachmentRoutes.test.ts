@@ -4,7 +4,8 @@ import Fastify from "fastify";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { mountRcsAttachmentRoutes, type RcsAttachmentLookup, type RcsMediaSource } from "../src/api/rcsAttachmentRoutes";
+import { mountRcsAttachmentRoutes, type RcsAttachmentLookup } from "../src/api/rcsAttachmentRoutes";
+import { RcsMediaCache, type RcsMediaSource } from "../src/rcs/RcsMediaCache";
 import type { StoredRcsAttachment } from "../src/rcs/RcsCacheStore";
 import { RateLimiter } from "../src/api/auth";
 import { createConsoleLogger } from "../src/core/logger";
@@ -43,18 +44,27 @@ function stubFetch(bytes: string) {
     return { impl, calls };
 }
 
+/** Build the shared media cache the route now delegates to (fake sidecar + lookup). */
+function makeMediaCache(cacheDir: string, impl: typeof fetch, att: StoredRcsAttachment | null): RcsMediaCache {
+    return new RcsMediaCache({
+        cacheDir,
+        sidecar: fakeSidecar,
+        lookup: id => (att && id === att.mediaID ? att : undefined),
+        fetchImpl: impl,
+        logger
+    });
+}
+
 test("rcs attachment route fetches via the sidecar, streams bytes, then serves the 2nd call FROM CACHE", async () => {
     const cacheDir = tmpDir();
     const { impl, calls } = stubFetch("MEDIA");
     const app = Fastify();
     mountRcsAttachmentRoutes(app, {
         cache: fakeCache(ATT),
-        sidecar: fakeSidecar,
+        mediaCache: makeMediaCache(cacheDir, impl, ATT),
         enabled: () => true,
-        cacheDir,
         auth: { password: "pw" },
-        logger,
-        fetchImpl: impl
+        logger
     });
     try {
         const first = await app.inject({ method: "GET", url: "/api/v1/rcs/attachment/media-9/download?password=pw" });
@@ -86,12 +96,10 @@ test("rcs attachment route: 404 unauthorized (no oracle), 404 unknown media, 404
     const app = Fastify();
     mountRcsAttachmentRoutes(app, {
         cache: fakeCache(ATT),
-        sidecar: fakeSidecar,
+        mediaCache: makeMediaCache(cacheDir, impl, ATT),
         enabled: () => true,
-        cacheDir,
         auth: { password: "pw" },
-        logger,
-        fetchImpl: impl
+        logger
     });
     try {
         // No/ wrong password → 404 (indistinguishable from missing media).
@@ -112,12 +120,10 @@ test("rcs attachment route: disabled bridge → 404 (media not exposed)", async 
     const app = Fastify();
     mountRcsAttachmentRoutes(app, {
         cache: fakeCache(ATT),
-        sidecar: fakeSidecar,
+        mediaCache: makeMediaCache(cacheDir, impl, ATT),
         enabled: () => false,
-        cacheDir,
         auth: { password: "pw" },
-        logger,
-        fetchImpl: impl
+        logger
     });
     try {
         assert.equal((await app.inject({ method: "GET", url: "/api/v1/rcs/attachment/media-9/download?password=pw" })).statusCode, 404);
@@ -133,12 +139,10 @@ test("rcs attachment route locks out after repeated bad passwords (audit F8)", a
     const app = Fastify();
     mountRcsAttachmentRoutes(app, {
         cache: fakeCache(ATT),
-        sidecar: fakeSidecar,
+        mediaCache: makeMediaCache(cacheDir, impl, ATT),
         enabled: () => true,
-        cacheDir,
         auth: { password: "pw", rateLimiter: new RateLimiter(3, 60_000) },
-        logger,
-        fetchImpl: impl
+        logger
     });
     try {
         for (let i = 0; i < 3; i++) {

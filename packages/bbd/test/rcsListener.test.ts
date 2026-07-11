@@ -90,6 +90,7 @@ function runFixture(lines: string[], dir: string) {
     const notifyCalls: string[] = [];
     const bridgeDown: Array<{ alertType: string; title: string; body: string }> = [];
     const sendErrors: Array<{ guid: string; chatGuid: string; error: number }> = [];
+    const prefetched: string[] = [];
 
     let eventsCalls = 0;
     const fetchImpl = (async (url: unknown, opts?: { signal?: AbortSignal }) => {
@@ -122,12 +123,13 @@ function runFixture(lines: string[], dir: string) {
         notifyBridgeDown: info => {
             bridgeDown.push(info);
         },
+        prefetchMedia: id => prefetched.push(id),
         logger: silent,
         fetchImpl,
         reconnectDelayMs: 5
     });
     listener.start();
-    return { cache, emitted, relayed, notifyCalls, bridgeDown, sendErrors, stop: () => listener.stop() };
+    return { cache, emitted, relayed, notifyCalls, bridgeDown, sendErrors, prefetched, stop: () => listener.stop() };
 }
 
 function msgLine(over: Record<string, unknown>): string {
@@ -172,6 +174,24 @@ test("RcsListener: reaction snapshots diff into add + remove reaction messages (
         assert.equal(reactions[1]!.guid, reactions[0]!.guid, "stable reaction guid across add→remove");
         // Reactions never push.
         assert.deepEqual(h.notifyCalls, ["new-message"], "only the base message pushed, not the reactions");
+    } finally {
+        await h.stop();
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+test("RcsListener eagerly prefetches each arriving attachment's media (by mediaID)", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-rcs-prefetch-"));
+    const lines = [
+        msgLine({
+            messageID: "pm1",
+            attachments: [{ mediaID: "vid-1", mimeType: "image/jpeg", fileName: "a.jpg", decryptionKey: "a2V5" }]
+        })
+    ];
+    const h = runFixture(lines, dir);
+    try {
+        await waitFor(() => h.prefetched.includes("vid-1"));
+        assert.deepEqual(h.prefetched, ["vid-1"], "prefetch fired once for the arriving attachment's mediaID");
     } finally {
         await h.stop();
         fs.rmSync(dir, { recursive: true, force: true });

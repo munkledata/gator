@@ -1,0 +1,121 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { RcsMediaCache, type RcsMediaSource } from "../src/rcs/RcsMediaCache";
+import type { StoredRcsAttachment } from "../src/rcs/RcsCacheStore";
+import { createConsoleLogger } from "../src/core/logger";
+
+const logger = createConsoleLogger("t", { level: "fatal" });
+const fakeSidecar: RcsMediaSource = { baseUrl: () => "http://127.0.0.1:9999", secret: "s3cr3t" };
+
+const ATT: StoredRcsAttachment = {
+    messageId: "m1",
+    mediaID: "media-9",
+    mimeType: "image/jpeg",
+    fileName: "pic.jpg",
+    sizeBytes: 5,
+    decryptionKey: "a2V5"
+};
+
+function tmpDir(): string {
+    const dir = path.join(os.tmpdir(), `bbd-mediacache-${process.pid}-${Date.now()}-${Math.floor(Math.random() * 1e6)}`);
+    fs.mkdirSync(dir, { recursive: true });
+    return dir;
+}
+
+function stubFetch(bytes: string) {
+    const calls: string[] = [];
+    const impl = (async (input: Parameters<typeof fetch>[0]) => {
+        calls.push(String(input));
+        return new Response(Buffer.from(bytes), { status: 200 });
+    }) as unknown as typeof fetch;
+    return { impl, calls };
+}
+
+async function waitFor(cond: () => boolean, ms = 1000): Promise<void> {
+    const start = Number(process.hrtime.bigint() / 1_000_000n);
+    while (!cond()) {
+        if (Number(process.hrtime.bigint() / 1_000_000n) - start > ms) throw new Error("waitFor timeout");
+        await new Promise(r => setTimeout(r, 5));
+    }
+}
+
+test("prefetch eagerly fills the cache for a keyed attachment, and a 2nd prefetch is a no-op", async () => {
+    const cacheDir = tmpDir();
+    const { impl, calls } = stubFetch("BYTES");
+    const cache = new RcsMediaCache({
+        cacheDir,
+        sidecar: fakeSidecar,
+        lookup: id => (id === ATT.mediaID ? ATT : undefined),
+        fetchImpl: impl,
+        logger
+    });
+    try {
+        cache.prefetch(ATT.mediaID);
+        await waitFor(() => fs.readdirSync(cacheDir).filter(f => !f.endsWith(".tmp")).length === 1);
+        assert.equal(calls.length, 1, "fetched exactly once");
+        assert.ok(cache.isCached(ATT.mediaID), "reported cached");
+
+        cache.prefetch(ATT.mediaID);
+        await new Promise(r => setTimeout(r, 20));
+        assert.equal(calls.length, 1, "already cached → no re-fetch");
+    } finally {
+        fs.rmSync(cacheDir, { recursive: true, force: true });
+    }
+});
+
+test("prefetch skips a KEYLESS attachment (can't fetch until the key arrives)", async () => {
+    const cacheDir = tmpDir();
+    const { impl, calls } = stubFetch("BYTES");
+    const keyless: StoredRcsAttachment = { ...ATT, decryptionKey: undefined };
+    const cache = new RcsMediaCache({
+        cacheDir,
+        sidecar: fakeSidecar,
+        lookup: () => keyless,
+        fetchImpl: impl,
+        logger
+    });
+    try {
+        cache.prefetch(ATT.mediaID);
+        await new Promise(r => setTimeout(r, 20));
+        assert.equal(calls.length, 0, "no sidecar fetch without a decryption key");
+        assert.equal(fs.readdirSync(cacheDir).length, 0, "nothing cached");
+    } finally {
+        fs.rmSync(cacheDir, { recursive: true, force: true });
+    }
+});
+
+test("ensureCached serves a hit without re-fetching (lazy path shares the cache)", async () => {
+    const cacheDir = tmpDir();
+    const { impl, calls } = stubFetch("BYTES");
+    const cache = new RcsMediaCache({ cacheDir, sidecar: fakeSidecar, lookup: () => ATT, fetchImpl: impl, logger });
+    try {
+        const first = await cache.ensureCached(ATT);
+        assert.ok(first?.bytes, "miss returns freshly-fetched bytes");
+        assert.equal(calls.length, 1);
+        const second = await cache.ensureCached(ATT);
+        assert.equal(second?.bytes, null, "hit returns null bytes (caller streams the file)");
+        assert.equal(calls.length, 1, "hit did not re-fetch");
+    } finally {
+        fs.rmSync(cacheDir, { recursive: true, force: true });
+    }
+});
+
+test("prune evicts oldest files once the cache exceeds its size cap", () => {
+    const cacheDir = tmpDir();
+    const cache = new RcsMediaCache({ cacheDir, sidecar: fakeSidecar, lookup: () => undefined, logger, maxBytes: 20 });
+    try {
+        // three 10-byte files with ascending mtimes (a oldest → c newest); total 30 > cap 20.
+        for (const [name, t] of [["a", 1000], ["b", 2000], ["c", 3000]] as const) {
+            const p = path.join(cacheDir, name);
+            fs.writeFileSync(p, Buffer.alloc(10));
+            fs.utimesSync(p, new Date(t), new Date(t));
+        }
+        cache.prune();
+        assert.deepEqual(fs.readdirSync(cacheDir).sort(), ["b", "c"], "oldest file evicted to fit under the cap");
+    } finally {
+        fs.rmSync(cacheDir, { recursive: true, force: true });
+    }
+});
