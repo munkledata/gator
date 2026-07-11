@@ -454,11 +454,18 @@ export async function startBbdBackend(options: BackendOptions = {}): Promise<Run
         webpush: webPushTransport
     });
 
-    // The push sink shared by the iMessage fanout and the RCS listener: only fresh inserts
-    // (new-message) alert a device; updates ride socket/webhook only. Encryption (FCM
-    // AEAD_GCM_V1 / Web Push) lives inside `notifications.dispatch` — reused, never duplicated.
+    // The push sink shared by the iMessage fanout and the RCS listener. BOTH new- and
+    // updated-message are pushed, but they play different roles on the device:
+    //   • new-message   → wakes a backgrounded/killed app AND posts a chat notification.
+    //   • updated-message (delivered/read/edit/unsend) → a SILENT status sync: the app writes
+    //     date_delivered/date_read to its DB and repaints "Delivered", but shows NO notification
+    //     (the client's buildMessageIntents returns nothing for updates). Without this, a receipt
+    //     that lands while the app is backgrounded never arrives — the socket is gone and the
+    //     forward-only catch-up sync can't re-fetch a status-only change — so "Delivered" stalls
+    //     at "Sent" until the chat is reopened. Data-only (never a display notification), so it
+    //     cannot re-alert. Encryption (FCM AEAD_GCM_V1 / Web Push) lives inside
+    //     `notifications.dispatch` — reused, never duplicated.
     const pushMessageSink = async (type: "new-message" | "updated-message", dto: unknown): Promise<void> => {
-        if (type !== "new-message") return;
         const devices = await configStore.listDevices();
         if (devices.length === 0) return;
         await notifications.dispatch(devices, { type, data: dto, priority: "high" });

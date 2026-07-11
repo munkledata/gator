@@ -356,7 +356,11 @@ test("RcsListener ingests a fixture /events sequence: cache upserts + fanout + r
         assert.equal(first.guid, "rcs-m1");
         assert.equal(first.chatGuid, "RCS;-;conv1", "top-level chatGuid so the app can route");
         assert.ok(webhookCalls.includes("new-message") && webhookCalls.includes("updated-message"), "webhook sink got both");
-        assert.deepEqual(notifyCalls, ["new-message"], "push fires only for the fresh insert, not the update");
+        assert.deepEqual(
+            notifyCalls,
+            ["new-message", "updated-message"],
+            "fresh insert pushes (wakes + notifies); a status update pushes too now, but as a silent status sync (the app writes delivered/read to its DB with no notification for updated-message)"
+        );
 
         // (c) alert forwarded unchanged (preserves Prompt-4 behavior).
         const alert = emitted.find(e => e.event === RCS_ALERT_EVENT);

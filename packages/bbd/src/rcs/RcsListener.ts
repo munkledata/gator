@@ -319,8 +319,9 @@ export class RcsListener implements Service {
     #ingestMessage(msg: RcsSidecarMessage): void {
         if (!msg.messageID || !msg.conversationID) return;
         let isNew = true;
+        let changed = false;
         try {
-            ({ isNew } = this.#deps.cache.upsertMessage(msg));
+            ({ isNew, changed } = this.#deps.cache.upsertMessage(msg));
         } catch (e) {
             this.#deps.logger.error("rcs listener: cache upsert failed", e);
             return;
@@ -359,8 +360,14 @@ export class RcsListener implements Service {
         const chat = mapRcsConversationToChat(conv);
         const dto = { ...mapRcsMessageToMessageV1(msg, chat), chatGuid: chat.guid };
 
-        // Only fresh inserts get a push; a status/text/read update rides socket+webhook but must not re-alert.
-        this.#fanoutMessage(type, dto, { push: type === "new-message" });
+        // Push a fresh insert (wakes + notifies) AND any real status/text advance (delivered/read/
+        // edit), but as a SILENT status sync — the app writes delivered/read/edited to its DB with
+        // NO notification (see pushMessageSink; buildMessageIntents yields nothing for
+        // updated-message), so a backgrounded RCS chat stops stalling at "Sent" until reopened.
+        // `changed` gates OUT a re-delivery whose only difference is the reaction snapshot (relayed
+        // separately below) — otherwise every reaction would wake the device for nothing. Backfill
+        // fans out with push:false, so this only pushes LIVE first-hand frames.
+        this.#fanoutMessage(type, dto, { push: isNew || changed });
 
         // Reactions ride ON the message frame as a full snapshot — diff + relay any change (Prompt 9).
         this.#relayReactions(msg, chat);

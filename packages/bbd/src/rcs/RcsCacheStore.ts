@@ -113,11 +113,14 @@ export class RcsCacheStore {
     /**
      * Idempotent upsert by messageID. Returns `isNew:true` on a first insert, `false` when the
      * row already existed (a status/text advance) — the listener uses this to fan the event out
-     * as `new-message` vs `updated-message`. Attachments are replaced wholesale for the message.
+     * as `new-message` vs `updated-message`. Also returns `changed:true` when an EXISTING row's
+     * status or text actually advanced, so the listener can push a status update (delivered/read/
+     * edit) but SKIP a re-delivery that changed nothing but the reaction snapshot (reactions ride
+     * on message frames and are relayed separately — pushing them would wake the device for nothing).
      */
-    upsertMessage(msg: RcsSidecarMessage): { isNew: boolean } {
+    upsertMessage(msg: RcsSidecarMessage): { isNew: boolean; changed: boolean } {
         const existing = this.#db
-            .select({ id: rcsMessagesTable.id })
+            .select({ id: rcsMessagesTable.id, status: rcsMessagesTable.status, text: rcsMessagesTable.text })
             .from(rcsMessagesTable)
             .where(eq(rcsMessagesTable.id, msg.messageID))
             .get();
@@ -170,7 +173,8 @@ export class RcsCacheStore {
                 })
                 .run();
         }
-        return { isNew: existing == null };
+        const changed = existing != null && (existing.status !== row.status || existing.text !== row.text);
+        return { isNew: existing == null, changed };
     }
 
     getMessage(id: string): RcsSidecarMessage | undefined {

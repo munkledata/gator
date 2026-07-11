@@ -273,6 +273,15 @@ export class RcsSidecarService implements Service {
         if (!this.#child) return { ok: false, detail: "rcs sidecar not running" };
         const s = this.#lastStatus;
         if (!s) return { ok: true, detail: "rcs sidecar starting (no /status yet)" };
+        // A sticky logged-out bridge (Google Messages cookies expired → bridge set state="failed")
+        // keeps the child alive and answering 200, but every send/receive silently fails until
+        // someone re-authenticates. Surface it as a real FAULT so the dashboard/health check flags
+        // it (instead of reporting "healthy" while RCS is dead) — it auto-recovers to "paired" once
+        // the cookies are refreshed (reconnectForAuth / ReauthCookies reset the state). `connected:
+        // false` is still NOT a fault: an expired TOKEN answers 200 and self-heals via withReauthRetry.
+        if (s.state === "failed") {
+            return { ok: false, detail: "rcs bridge logged out (state=failed) — re-authenticate/re-pair Google Messages on the dashboard" };
+        }
         return {
             ok: true,
             detail: `paired=${s.paired} connected=${s.connected} state=${s.state}`

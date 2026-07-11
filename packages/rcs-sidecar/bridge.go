@@ -808,13 +808,27 @@ func (b *Bridge) GetOrCreateConversation(address string) (*NormConversation, err
 }
 
 // DownloadMedia fetches and decrypts one attachment's bytes. `key` is the
-// std-base64 DecryptionKey exposed in the attachment JSON.
+// std-base64 DecryptionKey exposed in the attachment JSON. Wrapped in
+// withReauthRetry (like Send/SendMedia) so a media fetch during a token-expiry
+// window recovers via an automatic token refresh + one retry instead of failing —
+// otherwise a picture download in that window 400s and the client shows a stuck
+// "reload" button. b.client() is re-fetched inside the closure so the retry uses
+// the post-refresh client.
 func (b *Bridge) DownloadMedia(mediaID string, key []byte) ([]byte, error) {
-	cli, err := b.client()
-	if err != nil {
-		return nil, err
-	}
-	return cli.DownloadMedia(mediaID, key)
+	var out []byte
+	err := b.withReauthRetry("download-media", func() error {
+		cli, e := b.client()
+		if e != nil {
+			return e
+		}
+		data, e := cli.DownloadMedia(mediaID, key)
+		if e != nil {
+			return e
+		}
+		out = data
+		return nil
+	})
+	return out, err
 }
 
 // MarkRead marks a conversation read up to messageID (libgm
