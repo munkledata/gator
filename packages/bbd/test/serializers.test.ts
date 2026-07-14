@@ -1,0 +1,139 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { execFileSync } from "node:child_process";
+import { serializeChat } from "../src/serialize/chatSerializer";
+import { serializeHandle } from "../src/serialize/handleSerializer";
+import { serializeAttachment } from "../src/serialize/attachmentSerializer";
+
+// Same trick as transcriptBackground.test.ts: mint a real binary plist via plutil so the
+// backgroundChannelGuid path exercises the production bplist parsing.
+function binaryPlist(dictInnerXml: string): Buffer {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ser-"));
+    try {
+        const xmlPath = path.join(dir, "in.plist");
+        const binPath = path.join(dir, "out.plist");
+        fs.writeFileSync(
+            xmlPath,
+            `<?xml version="1.0" encoding="UTF-8"?>` +
+                `<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">` +
+                `<plist version="1.0"><dict>${dictInnerXml}</dict></plist>`
+        );
+        execFileSync("/usr/bin/plutil", ["-convert", "binary1", xmlPath, "-o", binPath]);
+        return fs.readFileSync(binPath);
+    } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+}
+
+test("serializeHandle projects a chat.db row to the v1 DTO; missing columns become null", () => {
+    assert.deepEqual(
+        serializeHandle({ id: "+15551234567", country: "us", uncanonicalized_id: "5551234567", service: "iMessage" }),
+        { address: "+15551234567", country: "us", uncanonicalizedId: "5551234567", service: "iMessage" }
+    );
+    // Empty row: address falls back to "", the rest to null — and wrong types coerce to null.
+    assert.deepEqual(serializeHandle({}), { address: "", country: null, uncanonicalizedId: null, service: null });
+    assert.deepEqual(serializeHandle({ id: 42, country: 1 }), {
+        address: "",
+        country: null,
+        uncanonicalizedId: null,
+        service: null
+    });
+});
+
+test("serializeAttachment projects the row; sqlite 0/1 flags become booleans", () => {
+    assert.deepEqual(
+        serializeAttachment({
+            guid: "att-1",
+            uti: "public.jpeg",
+            mime_type: "image/jpeg",
+            transfer_name: "IMG_0001.jpeg",
+            total_bytes: 12345,
+            is_sticker: 1,
+            hide_attachment: 0
+        }),
+        {
+            guid: "att-1",
+            uti: "public.jpeg",
+            mimeType: "image/jpeg",
+            transferName: "IMG_0001.jpeg",
+            totalBytes: 12345,
+            isSticker: true,
+            hideAttachment: false
+        }
+    );
+    assert.deepEqual(serializeAttachment({}), {
+        guid: "",
+        uti: null,
+        mimeType: null,
+        transferName: null,
+        totalBytes: null,
+        isSticker: false,
+        hideAttachment: false
+    });
+});
+
+test("serializeChat projects the row; flags coerce and missing columns become null", () => {
+    const dto = serializeChat({
+        guid: "iMessage;-;+15551234567",
+        chat_identifier: "+15551234567",
+        display_name: "Pat",
+        style: 45,
+        is_archived: 1,
+        group_id: "grp-1"
+    });
+    assert.deepEqual(dto, {
+        guid: "iMessage;-;+15551234567",
+        chatIdentifier: "+15551234567",
+        displayName: "Pat",
+        style: 45,
+        isArchived: true,
+        groupId: "grp-1"
+    });
+    const empty = serializeChat({});
+    assert.equal(empty.guid, "");
+    assert.equal(empty.chatIdentifier, null);
+    assert.equal(empty.isArchived, false);
+    // No hydration requested and no background → the optional keys are OMITTED, not null.
+    assert.equal("participants" in empty, false);
+    assert.equal("lastMessage" in empty, false);
+    assert.equal("backgroundChannelGuid" in empty, false);
+});
+
+test("serializeChat hydration is presence-driven: a present key always emits, even when empty", () => {
+    // extra given but WITHOUT the keys → still omitted (hydration wasn't requested).
+    const none = serializeChat({ guid: "g" }, {});
+    assert.equal("participants" in none, false);
+    assert.equal("lastMessage" in none, false);
+
+    // Keys present → they emit even for empty/null values.
+    const empty = serializeChat({ guid: "g" }, { participants: undefined, lastMessage: undefined });
+    assert.deepEqual(empty.participants, []);
+    assert.equal(empty.lastMessage, null);
+
+    // Populated hydration rides through the handle/message serializers.
+    const dto = serializeChat(
+        { guid: "g" },
+        { participants: [{ id: "a@b.com", service: "iMessage" }], lastMessage: { guid: "msg-1" } }
+    );
+    assert.equal(dto.participants?.length, 1);
+    assert.equal(dto.participants?.[0]?.address, "a@b.com");
+    assert.equal(dto.lastMessage?.guid, "msg-1");
+});
+
+test("serializeChat emits backgroundChannelGuid only when the properties blob has one", () => {
+    const guid = "A2EA440B-8005-460A-A0DC-3E5CC25F0DEB";
+    const withBg = serializeChat({
+        guid: "g",
+        properties: binaryPlist(`<key>backgroundChannelGUID</key><string>${guid}</string>`)
+    });
+    assert.equal(withBg.backgroundChannelGuid, guid);
+
+    // A blob without the key — or a junk/absent blob — omits the key entirely (byte-identical wire).
+    const noBg = serializeChat({ guid: "g", properties: binaryPlist(`<key>pv</key><integer>34</integer>`) });
+    assert.equal("backgroundChannelGuid" in noBg, false);
+    const junk = serializeChat({ guid: "g", properties: Buffer.from("not a plist") });
+    assert.equal("backgroundChannelGuid" in junk, false);
+});

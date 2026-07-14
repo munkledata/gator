@@ -1,3 +1,4 @@
+/// <reference types="vitest/config" />
 import { defineConfig } from "vite";
 import react from "@vitejs/plugin-react";
 import { fileURLToPath, URL } from "node:url";
@@ -18,5 +19,13 @@ export default defineConfig({
         }
     },
     build: { outDir: "build" },
-    server: { port: 3000 }
+    server: { port: 3000 },
+    // Vitest reads this same config, so the `resolve.alias` entries above keep
+    // `app/...` and `lib/...` imports resolving in tests too. Explicit imports from
+    // "vitest" (globals: false) match the repo's no-implicit-globals style.
+    test: {
+        environment: "jsdom",
+        globals: false,
+        setupFiles: "./src/test/setup.ts"
+    }
 });

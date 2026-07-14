@@ -106,7 +106,9 @@ test("sendAttachment writes bytes to a temp file, sends, and returns the GUID ac
     const data = t.lastRequest?.data as Record<string, unknown>;
     assert.equal(data.chatGuid, "c");
     assert.equal(data.attachmentName, "pic.png");
-    assert.match(String(data.attachmentPath), /pic\.png$/);
+    // The helper reads the path from `filePath` (not `attachmentPath`) — see MessageSender.
+    assert.match(String(data.filePath), /pic\.png$/);
+    assert.equal("attachmentPath" in data, false, "legacy key must not be sent");
 });
 
 test("sendAttachment requires the Private API (no AppleScript fallback)", async () => {

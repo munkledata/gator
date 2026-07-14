@@ -1,0 +1,260 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import Fastify, { type FastifyInstance } from "fastify";
+import fastifyMultipart from "@fastify/multipart";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { mountAttachmentUploadRoute, type AttachmentUploadDeps } from "../src/api/attachmentUploadRoutes";
+import { MessageSender } from "../src/messaging/MessageSender";
+import { AppleScriptFallback, type AppleScriptRunner } from "../src/messaging/appleScriptFallback";
+import { RcsSender } from "../src/rcs/RcsSender";
+import type { PrivateApiTransport, TransportRequest, TransportResponse } from "../src/private-api/PrivateApiTransport";
+import { RateLimiter } from "../src/api/auth";
+import { createConsoleLogger } from "../src/core/logger";
+
+const logger = createConsoleLogger("t", { level: "fatal" });
+
+function tmpDir(): string {
+    const dir = path.join(os.tmpdir(), `bbd-upload-${process.pid}-${Date.now()}-${Math.floor(Math.random() * 1e6)}`);
+    fs.mkdirSync(dir, { recursive: true });
+    return dir;
+}
+
+class FakeTransport implements PrivateApiTransport {
+    connected = true;
+    lastRequest?: TransportRequest;
+    response: TransportResponse = { identifier: "GUID-1" };
+    async send(req: TransportRequest): Promise<TransportResponse> {
+        this.lastRequest = req;
+        return this.response;
+    }
+    isConnected(): boolean {
+        return this.connected;
+    }
+    onEvent(): void {}
+    async stop(): Promise<void> {}
+}
+
+class FakeRunner implements AppleScriptRunner {
+    async run(): Promise<string> {
+        return "";
+    }
+}
+
+/** A sidecar fetch stub for the RCS branch — records the request, returns a canned send outcome. */
+function stubSidecarFetch(response: { ok: boolean; status?: number; body?: unknown }) {
+    const calls: { url: string; body: Record<string, unknown> }[] = [];
+    const impl = (async (input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
+        calls.push({ url: String(input), body: JSON.parse(String(init?.body)) as Record<string, unknown> });
+        return new Response(JSON.stringify(response.body ?? {}), { status: response.ok ? 200 : response.status ?? 500 });
+    }) as unknown as typeof fetch;
+    return { impl, calls };
+}
+
+interface BuildOpts {
+    transport?: FakeTransport;
+    stagingDir?: string;
+    rcs?: { fetchImpl: typeof fetch };
+    onRcsSendError?: AttachmentUploadDeps["onRcsSendError"];
+    rateLimiter?: RateLimiter;
+}
+
+async function buildApp(opts: BuildOpts = {}): Promise<FastifyInstance> {
+    const app = Fastify();
+    // Same registration shape as backend.ts (tiny fileSize so the truncation path is testable).
+    app.register(fastifyMultipart, { throwFileSizeLimit: false, limits: { fileSize: 1024, files: 1, fields: 20 } });
+    const transport = opts.transport ?? new FakeTransport();
+    const sender = new MessageSender(transport, new AppleScriptFallback(new FakeRunner(), logger), logger);
+    const rcsSender = opts.rcs
+        ? new RcsSender({ source: () => ({ baseUrl: () => "http://127.0.0.1:9999", secret: "s3cr3t" }), logger, fetchImpl: opts.rcs.fetchImpl })
+        : null;
+    mountAttachmentUploadRoute(app, {
+        sender,
+        rcsSender,
+        rcsActive: () => rcsSender != null,
+        onRcsSendError: opts.onRcsSendError,
+        auth: { password: "pw", rateLimiter: opts.rateLimiter },
+        logger,
+        imessageStagingDir: opts.stagingDir
+    });
+    await app.ready();
+    return app;
+}
+
+const BOUNDARY = "----bbd-test-boundary";
+
+/** Hand-rolled multipart body: text fields first, then the file — the order the real client uses. */
+function multipartBody(fields: Record<string, string>, file?: { name: string; mime: string; data: string }): Buffer {
+    let body = "";
+    for (const [k, v] of Object.entries(fields)) {
+        body += `--${BOUNDARY}\r\nContent-Disposition: form-data; name="${k}"\r\n\r\n${v}\r\n`;
+    }
+    if (file) {
+        body +=
+            `--${BOUNDARY}\r\nContent-Disposition: form-data; name="attachment"; filename="${file.name}"\r\n` +
+            `Content-Type: ${file.mime}\r\n\r\n${file.data}\r\n`;
+    }
+    return Buffer.from(body + `--${BOUNDARY}--\r\n`);
+}
+
+const MULTIPART_HEADERS = { "content-type": `multipart/form-data; boundary=${BOUNDARY}` };
+const URL_ = "/api/v1/message/attachment/upload";
+
+test("iMessage upload: streams to the staging dir, sends BY PATH, and defers cleanup for imagent", async () => {
+    const stagingDir = tmpDir();
+    const transport = new FakeTransport();
+    const app = await buildApp({ transport, stagingDir });
+    try {
+        const res = await app.inject({
+            method: "POST",
+            url: `${URL_}?password=pw`,
+            headers: MULTIPART_HEADERS,
+            payload: multipartBody({ chatGuid: "iMessage;-;+1555", tempGuid: "tmp-1" }, { name: "vid.mov", mime: "video/quicktime", data: "MOVBYTES" })
+        });
+        assert.equal(res.statusCode, 200);
+        assert.equal(res.json().data.guid, "GUID-1");
+
+        const data = transport.lastRequest?.data as Record<string, unknown>;
+        assert.equal(transport.lastRequest?.action, "send-attachment");
+        assert.equal(data.chatGuid, "iMessage;-;+1555");
+        assert.equal(data.attachmentName, "vid.mov");
+        assert.equal(data.tempGuid, "tmp-1");
+        // Sent by path, and the path lives inside the sandbox-readable staging dir.
+        const sentPath = String(data.filePath);
+        assert.ok(sentPath.startsWith(stagingDir), `helper path ${sentPath} is inside the staging dir`);
+        // Deferred cleanup: imagent uploads the file to MMCS AFTER we respond, so it must still exist.
+        assert.equal(fs.readFileSync(sentPath, "utf8"), "MOVBYTES");
+    } finally {
+        await app.close();
+    }
+});
+
+test("a path-traversal filename is flattened to its basename before staging", async () => {
+    const stagingDir = tmpDir();
+    const transport = new FakeTransport();
+    const app = await buildApp({ transport, stagingDir });
+    try {
+        const res = await app.inject({
+            method: "POST",
+            url: `${URL_}?password=pw`,
+            headers: MULTIPART_HEADERS,
+            payload: multipartBody({ chatGuid: "c" }, { name: "../../evil.bin", mime: "application/octet-stream", data: "X" })
+        });
+        assert.equal(res.statusCode, 200);
+        const sentPath = String((transport.lastRequest?.data as Record<string, unknown>).filePath);
+        assert.ok(sentPath.startsWith(stagingDir), "file did not escape the staging dir");
+        assert.equal(path.basename(sentPath), "evil.bin");
+    } finally {
+        await app.close();
+    }
+});
+
+test("RCS upload (no tempGuid) relays base64 to the sidecar synchronously and acks its tmpID", async () => {
+    const { impl, calls } = stubSidecarFetch({ ok: true, body: { status: "SUCCESS", tmpID: "sidecar-tmp", type: "RCS" } });
+    const app = await buildApp({ rcs: { fetchImpl: impl }, stagingDir: tmpDir() });
+    try {
+        const res = await app.inject({
+            method: "POST",
+            url: `${URL_}?password=pw`,
+            headers: MULTIPART_HEADERS,
+            payload: multipartBody({ chatGuid: "RCS;-;conv-1" }, { name: "pic.jpg", mime: "image/jpeg", data: "JPGBYTES" })
+        });
+        assert.equal(res.statusCode, 200);
+        assert.equal(res.json().data.guid, "sidecar-tmp");
+        assert.equal(res.json().data.viaPrivateApi, false);
+        assert.equal(calls.length, 1);
+        assert.match(calls[0]!.url, /\/send-media$/);
+        assert.equal(calls[0]!.body.conversationID, "conv-1");
+        assert.equal(calls[0]!.body.fileName, "pic.jpg");
+        assert.equal(calls[0]!.body.mimeType, "image/jpeg");
+        assert.equal(Buffer.from(String(calls[0]!.body.dataBase64), "base64").toString(), "JPGBYTES");
+    } finally {
+        await app.close();
+    }
+});
+
+test("RCS upload with tempGuid acks IMMEDIATELY; a background send failure reports via onRcsSendError", async () => {
+    const { impl } = stubSidecarFetch({ ok: false, status: 502 });
+    const reported: { tempGuid: string; chatGuid: string; errorCode: number }[] = [];
+    const app = await buildApp({
+        rcs: { fetchImpl: impl },
+        stagingDir: tmpDir(),
+        onRcsSendError: (tempGuid, chatGuid, errorCode) => void reported.push({ tempGuid, chatGuid, errorCode })
+    });
+    try {
+        const res = await app.inject({
+            method: "POST",
+            url: `${URL_}?password=pw`,
+            headers: MULTIPART_HEADERS,
+            payload: multipartBody({ chatGuid: "RCS;-;conv-1", tempGuid: "tmp-7" }, { name: "pic.jpg", mime: "image/jpeg", data: "JPG" })
+        });
+        // Acked with the app's tempGuid even though the relay will fail — that's the contract.
+        assert.equal(res.statusCode, 200);
+        assert.equal(res.json().data.guid, "tmp-7");
+
+        // The failure lands asynchronously on the message-send-error channel, keyed by tempGuid.
+        for (let i = 0; i < 100 && reported.length === 0; i++) await new Promise(r => setImmediate(r));
+        assert.deepEqual(reported, [{ tempGuid: "tmp-7", chatGuid: "RCS;-;conv-1", errorCode: 502 }]);
+    } finally {
+        await app.close();
+    }
+});
+
+test("400s: not multipart, no file part, missing chatGuid, over-limit file", async () => {
+    const app = await buildApp({ stagingDir: tmpDir() });
+    try {
+        const notMultipart = await app.inject({
+            method: "POST",
+            url: `${URL_}?password=pw`,
+            headers: { "content-type": "application/json" },
+            payload: JSON.stringify({ chatGuid: "c" })
+        });
+        assert.equal(notMultipart.statusCode, 400);
+        assert.match(notMultipart.json().error.message, /multipart/);
+
+        const noFile = await app.inject({
+            method: "POST",
+            url: `${URL_}?password=pw`,
+            headers: MULTIPART_HEADERS,
+            payload: multipartBody({ chatGuid: "c" })
+        });
+        assert.equal(noFile.statusCode, 400);
+        assert.match(noFile.json().error.message, /no file part/);
+
+        const noChat = await app.inject({
+            method: "POST",
+            url: `${URL_}?password=pw`,
+            headers: MULTIPART_HEADERS,
+            payload: multipartBody({}, { name: "a.bin", mime: "application/octet-stream", data: "X" })
+        });
+        assert.equal(noChat.statusCode, 400);
+        assert.match(noChat.json().error.message, /missing chatGuid/);
+
+        // Over the (test-sized 1 KiB) limit: busboy truncates instead of throwing → clean 400.
+        const tooBig = await app.inject({
+            method: "POST",
+            url: `${URL_}?password=pw`,
+            headers: MULTIPART_HEADERS,
+            payload: multipartBody({ chatGuid: "c" }, { name: "big.bin", mime: "application/octet-stream", data: "x".repeat(2048) })
+        });
+        assert.equal(tooBig.statusCode, 400);
+        assert.match(tooBig.json().error.message, /maximum size/);
+    } finally {
+        await app.close();
+    }
+});
+
+test("auth: 401 without/with a wrong password; lockout → 403 (audit F8)", async () => {
+    const app = await buildApp({ stagingDir: tmpDir(), rateLimiter: new RateLimiter(1, 60_000) });
+    try {
+        const payload = () => multipartBody({ chatGuid: "c" }, { name: "a.bin", mime: "application/octet-stream", data: "X" });
+        const first = await app.inject({ method: "POST", url: `${URL_}?password=wrong`, headers: MULTIPART_HEADERS, payload: payload() });
+        assert.equal(first.statusCode, 401);
+        const locked = await app.inject({ method: "POST", url: `${URL_}?password=wrong`, headers: MULTIPART_HEADERS, payload: payload() });
+        assert.equal(locked.statusCode, 403);
+        assert.equal(locked.json().error.type, "rate_limit");
+    } finally {
+        await app.close();
+    }
+});

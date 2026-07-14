@@ -1,0 +1,307 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import Database from "better-sqlite3";
+import { DrizzleWebhookStore } from "../src/webhooks/DrizzleWebhookStore";
+import { DrizzleScheduledMessageStore } from "../src/scheduled/DrizzleScheduledMessageStore";
+
+// Each store owns its own better-sqlite3 connection + table (new Database(dbPath)),
+// so every test gets a fresh temp dir with one DB file. withDb hands the callback the
+// file path so a test can also open a second store (persistence) or a raw connection
+// (to prove ordering) on the SAME file.
+function withDb(fn: (dbPath: string) => Promise<void> | void): () => Promise<void> {
+    return async () => {
+        const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-drizzle-"));
+        try {
+            await fn(path.join(dir, "store.db"));
+        } finally {
+            fs.rmSync(dir, { recursive: true, force: true });
+        }
+    };
+}
+
+// ---------------------------------------------------------------------------
+// DrizzleWebhookStore
+// ---------------------------------------------------------------------------
+
+test(
+    "webhook create round-trips through list with a generated id + createdAt",
+    withDb(async dbPath => {
+        const store = new DrizzleWebhookStore(dbPath);
+        const before = Date.now();
+        const created = await store.create({ url: "https://hook.example.com", events: ["new-message"] });
+        const after = Date.now();
+
+        assert.match(created.id, /[0-9a-f-]{36}/, "id is a generated uuid");
+        assert.equal(created.url, "https://hook.example.com");
+        assert.deepEqual(created.events, ["new-message"]);
+        assert.ok(created.createdAt >= before && created.createdAt <= after, "createdAt is set to now");
+
+        const [row] = await store.list();
+        assert.deepEqual(row, created, "list returns exactly what create returned");
+    })
+);
+
+test(
+    "webhook data survives reopening a new store on the same dbPath (the whole point of the Drizzle variant)",
+    withDb(async dbPath => {
+        const first = new DrizzleWebhookStore(dbPath);
+        const created = await first.create({ url: "https://persist.example.com", events: ["typing-indicator"], secret: "sh" });
+
+        const second = new DrizzleWebhookStore(dbPath);
+        const listed = await second.list();
+        assert.equal(listed.length, 1);
+        assert.deepEqual(listed[0], created, "a brand-new store instance reads the persisted row");
+    })
+);
+
+test(
+    "webhook delete returns true for a known id and false for an unknown id",
+    withDb(async dbPath => {
+        const store = new DrizzleWebhookStore(dbPath);
+        const wh = await store.create({ url: "https://del.example.com", events: ["*"] });
+
+        assert.equal(await store.delete("no-such-id"), false, "unknown id deletes nothing");
+        assert.equal((await store.list()).length, 1, "unknown-id delete left the row untouched");
+
+        assert.equal(await store.delete(wh.id), true, "known id reports a removal");
+        assert.equal((await store.list()).length, 0);
+        assert.equal(await store.delete(wh.id), false, "deleting the same id again reports false");
+    })
+);
+
+test(
+    "webhook events array (including '*') round-trips exactly through the serialized column",
+    withDb(async dbPath => {
+        const store = new DrizzleWebhookStore(dbPath);
+        const events = ["new-message", "updated-message", "typing-indicator", "*"];
+        const created = await store.create({ url: "https://ev.example.com", events });
+
+        // Re-open to force a real JSON.parse of the persisted `events` TEXT column.
+        const reopened = new DrizzleWebhookStore(dbPath);
+        const [row] = await reopened.list();
+        assert.deepEqual(row!.events, events, "every event name (and '*') survives serialize/parse in order");
+    })
+);
+
+test(
+    "webhook with an empty events[] is normalized to ['*'] and persists that way",
+    withDb(async dbPath => {
+        const store = new DrizzleWebhookStore(dbPath);
+        const created = await store.create({ url: "https://empty.example.com", events: [] });
+        assert.deepEqual(created.events, ["*"], "empty filter means 'all events'");
+
+        const reopened = new DrizzleWebhookStore(dbPath);
+        assert.deepEqual((await reopened.list())[0]!.events, ["*"]);
+    })
+);
+
+test(
+    "webhook secret is present when given and absent (not null) when omitted",
+    withDb(async dbPath => {
+        const store = new DrizzleWebhookStore(dbPath);
+        const withSecret = await store.create({ url: "https://s.example.com", events: ["*"], secret: "topsecret" });
+        const noSecret = await store.create({ url: "https://n.example.com", events: ["*"] });
+
+        assert.equal(withSecret.secret, "topsecret");
+        assert.equal("secret" in noSecret, false, "an omitted secret is not a key on the object (not secret: null)");
+
+        // Persisted form: stored as NULL, read back as an absent key.
+        const reopened = new DrizzleWebhookStore(dbPath);
+        const rows = await reopened.list();
+        const s = rows.find(r => r.url === "https://s.example.com")!;
+        const n = rows.find(r => r.url === "https://n.example.com")!;
+        assert.equal(s.secret, "topsecret", "secret round-trips");
+        assert.equal("secret" in n, false, "null secret column round-trips as an absent key");
+    })
+);
+
+test(
+    "webhook list has no ORDER BY: rows come back in insertion (rowid) order, not created_at order",
+    withDb(async dbPath => {
+        const store = new DrizzleWebhookStore(dbPath);
+        const a = await store.create({ url: "https://a.example.com", events: ["*"] });
+        const b = await store.create({ url: "https://b.example.com", events: ["*"] });
+
+        // Insert a third row LAST but with a created_at far in the past, straight into the
+        // same file. Since list() does a bare SELECT (no ORDER BY), SQLite returns rows in
+        // rowid order — so this "old" row must appear last, not first.
+        const raw = new Database(dbPath);
+        raw.prepare("INSERT INTO webhooks (id, url, events, secret, created_at) VALUES (?, ?, ?, ?, ?)").run(
+            "old-row-id",
+            "https://old.example.com",
+            JSON.stringify(["*"]),
+            null,
+            1 // created_at = 1ms after epoch, far older than a/b
+        );
+        raw.close();
+
+        const reopened = new DrizzleWebhookStore(dbPath);
+        const urls = (await reopened.list()).map(w => w.url);
+        assert.deepEqual(
+            urls,
+            ["https://a.example.com", "https://b.example.com", "https://old.example.com"],
+            "insertion order preserved; the older created_at does NOT sort to the front"
+        );
+        void a;
+        void b;
+    })
+);
+
+// ---------------------------------------------------------------------------
+// DrizzleScheduledMessageStore
+// ---------------------------------------------------------------------------
+
+test(
+    "scheduled create round-trips through list/get with a generated id, createdAt, and pending status",
+    withDb(async dbPath => {
+        const store = new DrizzleScheduledMessageStore(dbPath);
+        const before = Date.now();
+        const created = await store.create({ chatGuid: "iMessage;-;+1555", text: "hi later", scheduledFor: 9_999 });
+        const after = Date.now();
+
+        assert.match(created.id, /[0-9a-f-]{36}/, "id is a generated uuid");
+        assert.equal(created.chatGuid, "iMessage;-;+1555");
+        assert.equal(created.text, "hi later");
+        assert.equal(created.scheduledFor, 9_999);
+        assert.equal(created.status, "pending", "new messages start pending");
+        assert.ok(created.createdAt >= before && created.createdAt <= after, "createdAt is set to now");
+        assert.equal("error" in created, false, "no error key on a fresh row");
+
+        assert.deepEqual((await store.list())[0], created, "list returns what create returned");
+        assert.deepEqual(await store.get(created.id), created, "get by id returns the same row");
+        assert.equal(await store.get("nope"), undefined, "get of an unknown id is undefined");
+    })
+);
+
+test(
+    "scheduled messages survive reopening a new store on the same dbPath",
+    withDb(async dbPath => {
+        const first = new DrizzleScheduledMessageStore(dbPath);
+        const created = await first.create({ chatGuid: "c", text: "persist me", scheduledFor: 42 });
+
+        const second = new DrizzleScheduledMessageStore(dbPath);
+        assert.deepEqual(await second.get(created.id), created, "a new instance reads the persisted row");
+    })
+);
+
+test(
+    "scheduled delete returns true for a known id and false for an unknown id",
+    withDb(async dbPath => {
+        const store = new DrizzleScheduledMessageStore(dbPath);
+        const m = await store.create({ chatGuid: "c", text: "x", scheduledFor: 0 });
+
+        assert.equal(await store.delete("missing"), false);
+        assert.equal(await store.delete(m.id), true);
+        assert.equal(await store.get(m.id), undefined, "the row is gone after delete");
+    })
+);
+
+test(
+    "markSent moves a message to 'sent' and the transition persists across instances",
+    withDb(async dbPath => {
+        const store = new DrizzleScheduledMessageStore(dbPath);
+        const m = await store.create({ chatGuid: "c", text: "x", scheduledFor: 0 });
+        await store.markSent(m.id);
+
+        assert.equal((await store.get(m.id))!.status, "sent");
+        const reopened = new DrizzleScheduledMessageStore(dbPath);
+        assert.equal((await reopened.get(m.id))!.status, "sent", "sent status is durable");
+    })
+);
+
+test(
+    "markFailed sets status 'failed' AND stores the error string (round-trips)",
+    withDb(async dbPath => {
+        const store = new DrizzleScheduledMessageStore(dbPath);
+        const m = await store.create({ chatGuid: "c", text: "x", scheduledFor: 0 });
+        await store.markFailed(m.id, "transport boom");
+
+        const got = (await store.get(m.id))!;
+        assert.equal(got.status, "failed");
+        assert.equal(got.error, "transport boom", "the error string is persisted on the row");
+
+        const reopened = new DrizzleScheduledMessageStore(dbPath);
+        assert.equal((await reopened.get(m.id))!.error, "transport boom", "error column is durable");
+    })
+);
+
+test(
+    "claim is a one-shot pending->sending compare-and-set (audit F11)",
+    withDb(async dbPath => {
+        const store = new DrizzleScheduledMessageStore(dbPath);
+        const m = await store.create({ chatGuid: "c", text: "x", scheduledFor: 0 });
+
+        assert.equal(await store.claim(m.id), true, "first claim wins");
+        assert.equal((await store.get(m.id))!.status, "sending");
+        assert.equal(await store.claim(m.id), false, "second claim loses (row is no longer pending)");
+        assert.equal(await store.claim("no-such-id"), false, "claiming a missing id is false, not a throw");
+    })
+);
+
+test(
+    "due returns only pending rows whose scheduledFor <= now, and claim removes a row from the due set",
+    withDb(async dbPath => {
+        const store = new DrizzleScheduledMessageStore(dbPath);
+        const due = await store.create({ chatGuid: "c", text: "due", scheduledFor: 1_000 });
+        const future = await store.create({ chatGuid: "c", text: "future", scheduledFor: 100_000 });
+        await store.create({ chatGuid: "c", text: "exactly-now", scheduledFor: 5_000 });
+
+        const dueTexts = (await store.due(5_000)).map(m => m.text).sort();
+        assert.deepEqual(dueTexts, ["due", "exactly-now"], "scheduledFor <= now is inclusive; the future one is excluded");
+        void future;
+
+        // Once claimed (pending -> sending), a row drops out of due().
+        await store.claim(due.id);
+        assert.deepEqual(
+            (await store.due(5_000)).map(m => m.text),
+            ["exactly-now"],
+            "a claimed (sending) row is no longer due"
+        );
+    })
+);
+
+test(
+    "resetStuck moves crash-orphaned 'sending' rows back to 'pending' and returns the count",
+    withDb(async dbPath => {
+        const store = new DrizzleScheduledMessageStore(dbPath);
+        const a = await store.create({ chatGuid: "c", text: "a", scheduledFor: 0 });
+        const b = await store.create({ chatGuid: "c", text: "b", scheduledFor: 0 });
+        await store.create({ chatGuid: "c", text: "c", scheduledFor: 0 }); // stays pending
+        await store.claim(a.id);
+        await store.claim(b.id);
+
+        // Simulate the startup recovery on a NEW instance (as production would after a crash).
+        const afterCrash = new DrizzleScheduledMessageStore(dbPath);
+        assert.equal(await afterCrash.resetStuck(), 2, "both orphaned 'sending' rows are reset");
+        assert.equal((await afterCrash.get(a.id))!.status, "pending");
+        assert.equal((await afterCrash.get(b.id))!.status, "pending");
+        // A second call finds nothing to reset.
+        assert.equal(await afterCrash.resetStuck(), 0);
+    })
+);
+
+test(
+    "scheduled list has no ORDER BY: rows come back in insertion (rowid) order, not created_at order",
+    withDb(async dbPath => {
+        const store = new DrizzleScheduledMessageStore(dbPath);
+        await store.create({ chatGuid: "c", text: "first", scheduledFor: 0 });
+        await store.create({ chatGuid: "c", text: "second", scheduledFor: 0 });
+
+        // Insert a third row last but with the oldest created_at, straight into the file.
+        const raw = new Database(dbPath);
+        raw.prepare(
+            "INSERT INTO scheduled_messages (id, chat_guid, text, scheduled_for, status, created_at, error) VALUES (?, ?, ?, ?, ?, ?, ?)"
+        ).run("old-id", "c", "oldest-created", 0, "pending", 1, null);
+        raw.close();
+
+        const reopened = new DrizzleScheduledMessageStore(dbPath);
+        assert.deepEqual(
+            (await reopened.list()).map(m => m.text),
+            ["first", "second", "oldest-created"],
+            "insertion order preserved; the older created_at does NOT sort to the front"
+        );
+    })
+);
