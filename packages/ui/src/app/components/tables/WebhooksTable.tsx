@@ -2,7 +2,7 @@ import React, { useRef, useState } from 'react';
 import {
     Table,
     Box,
-    Grid,
+    ActionIcon,
     Tooltip,
     Group,
 } from '@mantine/core';
@@ -37,15 +37,25 @@ export const WebhooksTable = ({ webhooks }: { webhooks: Array<WebhookItem> }): J
                             <Table.Td>
                                 <Group style={{ justifyContent: 'end' }}>
                                     <Tooltip label='Edit' position='bottom' withArrow>
-                                        <Grid.Col onClick={() => setSelectedId(item.id)}>
+                                        <ActionIcon
+                                            variant='subtle'
+                                            color='gray'
+                                            aria-label='Edit webhook'
+                                            onClick={() => setSelectedId(item.id)}
+                                        >
                                             <AiOutlineEdit />
-                                        </Grid.Col>
+                                        </ActionIcon>
                                     </Tooltip>
 
                                     <Tooltip label='Delete' position='bottom' withArrow>
-                                        <Grid.Col onClick={() => dispatch(remove(item.id))}>
+                                        <ActionIcon
+                                            variant='subtle'
+                                            color='gray'
+                                            aria-label='Delete webhook'
+                                            onClick={() => dispatch(remove(item.id))}
+                                        >
                                             <FiTrash />
-                                        </Grid.Col>
+                                        </ActionIcon>
                                     </Tooltip>
                                 </Group>
                             </Table.Td>

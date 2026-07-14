@@ -1,5 +1,5 @@
 import { describe, test, expect, vi, afterEach } from "vitest";
-import { renderWithProviders, screen, userEvent, cleanup } from "../../../test/testUtils";
+import { renderWithProviders, screen, within, userEvent, cleanup } from "../../../test/testUtils";
 
 // WebhooksTable -> WebhooksSlice -> IpcUtils imports `invoke` from lib/apiClient at
 // module load. Mock it so importing never touches the network, and so the `remove`
@@ -23,14 +23,7 @@ const makeWebhooks = (): WebhookItem[] => [
     { id: 2, url: "https://other.test/cb", events: JSON.stringify(["*"]), created: new Date() }
 ];
 
-// SUSPECTED BUG (WebhooksTable.tsx:40 and :46): the edit/delete controls are rendered
-// as <Grid.Col> elements placed inside a <Group>, with NO parent <Grid>. Mantine 7's
-// Grid.Col reads a required Grid context and throws "Grid component was not found in
-// tree" when that context is missing, so the whole table crashes on render. These tests
-// document the intended behavior (render urls/event labels; delete removes the row from
-// the store) and are skipped because the component cannot currently mount. DropZone.test
-// covers a working leaf component in its place.
-describe.skip("WebhooksTable (blocked by Grid.Col-without-Grid render crash)", () => {
+describe("WebhooksTable", () => {
     test("renders each webhook's url and human-readable event labels", () => {
         const webhooks = makeWebhooks();
         renderWithProviders(<WebhooksTable webhooks={webhooks} />, {
@@ -52,8 +45,7 @@ describe.skip("WebhooksTable (blocked by Grid.Col-without-Grid render crash)", (
         expect(store.getState().webhookStore.webhooks).toHaveLength(2);
 
         const row = screen.getByText("https://example.com/hook").closest("tr");
-        const icons = (row as HTMLElement).querySelectorAll("svg");
-        await userEvent.click(icons[icons.length - 1]);
+        await userEvent.click(within(row as HTMLElement).getByRole("button", { name: "Delete webhook" }));
 
         expect(store.getState().webhookStore.webhooks.map((w) => w.id)).toEqual([2]);
     });
