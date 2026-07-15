@@ -1,6 +1,14 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { invoke, SHELL_CHANNELS } from "./apiClient";
 
+// Mock socket.io-client with a recording fake socket so onEvent/offEvent and the
+// io() handshake can be asserted without opening a real websocket.
+const { ioMock, fakeSocket } = vi.hoisted(() => {
+    const fakeSocket = { on: vi.fn(), off: vi.fn(), emit: vi.fn(), connected: true };
+    return { ioMock: vi.fn(() => fakeSocket), fakeSocket };
+});
+vi.mock("socket.io-client", () => ({ io: ioMock }));
+
 // The daemon serves this bundle same-origin, so invokeHttp POSTs to the jsdom
 // window.location.origin. We derive the expected URL from that rather than
 // hardcoding a host.
@@ -133,5 +141,77 @@ describe("invoke - SHELL_CHANNELS", () => {
             "shell channel pick-folder unavailable (not in the Electron host)"
         );
         expect(fetchMock).not.toHaveBeenCalled();
+    });
+});
+
+describe("onEvent / offEvent - socket subscriptions", () => {
+    // The apiClient singleton caches its socket, so import a fresh module per test
+    // (resetModules) to get a fresh, uncreated socket and control the handshake auth.
+    beforeEach(() => {
+        vi.resetModules();
+        ioMock.mockClear();
+        fakeSocket.on.mockClear();
+        fakeSocket.off.mockClear();
+        delete (window as { bbShell?: unknown }).bbShell;
+    });
+
+    afterEach(() => {
+        delete (window as { bbShell?: unknown }).bbShell;
+    });
+
+    it("onEvent lazily creates the socket and forwards the subscription to socket.on", async () => {
+        const mod = await import("./apiClient");
+        const cb = vi.fn();
+        mod.onEvent("new-message", cb);
+        expect(ioMock).toHaveBeenCalledTimes(1);
+        expect(fakeSocket.on).toHaveBeenCalledWith("new-message", cb);
+    });
+
+    it("carries auth.localAuth in the handshake when window.bbShell.localAuth is set", async () => {
+        (window as { bbShell?: unknown }).bbShell = { invoke: vi.fn(), localAuth: "socket-trust-token" };
+        const mod = await import("./apiClient");
+        mod.onEvent("evt", vi.fn());
+        expect(ioMock).toHaveBeenCalledWith(
+            window.location.origin,
+            expect.objectContaining({ auth: { localAuth: "socket-trust-token" } })
+        );
+    });
+
+    it("sends auth.localAuth undefined when there is no shell token", async () => {
+        const mod = await import("./apiClient");
+        mod.onEvent("evt", vi.fn());
+        expect(ioMock).toHaveBeenCalledWith(
+            window.location.origin,
+            expect.objectContaining({ auth: { localAuth: undefined } })
+        );
+    });
+
+    it("reuses the same socket across multiple onEvent calls", async () => {
+        const mod = await import("./apiClient");
+        mod.onEvent("a", vi.fn());
+        mod.onEvent("b", vi.fn());
+        expect(ioMock).toHaveBeenCalledTimes(1);
+    });
+
+    it("offEvent with a callback forwards to socket.off(event, cb)", async () => {
+        const mod = await import("./apiClient");
+        const cb = vi.fn();
+        mod.onEvent("evt", cb);
+        mod.offEvent("evt", cb);
+        expect(fakeSocket.off).toHaveBeenCalledWith("evt", cb);
+    });
+
+    it("offEvent without a callback forwards to socket.off(event)", async () => {
+        const mod = await import("./apiClient");
+        mod.onEvent("evt", vi.fn());
+        mod.offEvent("evt");
+        expect(fakeSocket.off).toHaveBeenCalledWith("evt");
+    });
+
+    it("offEvent is a no-op when no socket has been created yet", async () => {
+        const mod = await import("./apiClient");
+        mod.offEvent("evt");
+        expect(ioMock).not.toHaveBeenCalled();
+        expect(fakeSocket.off).not.toHaveBeenCalled();
     });
 });
