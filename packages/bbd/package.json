@@ -10,7 +10,7 @@
   },
   "scripts": {
     "typecheck": "tsc --noEmit",
-    "test": "tsx --test test/**/*.test.ts",
+    "test": "node ../../scripts/ensure-node-sqlite3.mjs && tsx --test test/**/*.test.ts",
     "lint": "eslint src test",
     "build": "node scripts/build.mjs"
   },
