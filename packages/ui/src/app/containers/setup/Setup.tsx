@@ -1,16 +1,9 @@
 import React from 'react';
 import {
-    ActionIcon,
     Box,
     Flex,
-    Group,
-    Anchor,
-    Text,
-    Tooltip
+    Text
 } from '@mantine/core';
-import { FiGithub, FiMessageCircle } from 'react-icons/fi';
-import { FaDiscord } from 'react-icons/fa';
-import { AiOutlineHome } from 'react-icons/ai';
 import { WalkthroughLayout } from '../../layouts/walkthrough/WalkthroughLayout';
 import logo from '../../../images/logo/icon-64.png';
 
@@ -38,33 +31,11 @@ const NavBar = (): JSX.Element => {
                 borderBottom: '1px solid var(--mantine-color-dark-4)'
             }}
         >
+            {/* Logo/title only — the external-link icons were dropped here to match the
+                main screen, whose top bar shed them and was later removed entirely. */}
             <Flex align="center" justify="flex-start">
                 <img src={logo} className="logo" alt="logo" height={48} />
                 <Text fz="1xl" ml={8}>Gator</Text>
-            </Flex>
-            <Flex justify="flex-end">
-                <Group>
-                    <Tooltip label="Website Home" aria-label="website-tip" withArrow>
-                        <Anchor href="https://bluebubbles.app" style={{ textDecoration: 'none' }} target="_blank">
-                            <ActionIcon size="lg" variant="subtle" aria-label="website"><AiOutlineHome /></ActionIcon>
-                        </Anchor>
-                    </Tooltip>
-                    <Tooltip label="Gator Web" aria-label="website-tip" withArrow>
-                        <Anchor href="https://bluebubbles.app/web" style={{ textDecoration: 'none' }} target="_blank">
-                            <ActionIcon size="lg" variant="subtle" aria-label="gator web"><FiMessageCircle /></ActionIcon>
-                        </Anchor>
-                    </Tooltip>
-                    <Tooltip label="Join our Discord" aria-label="discord-tip" withArrow>
-                        <Anchor href="https://discord.gg/yC4wr38" style={{ textDecoration: 'none' }} target="_blank">
-                            <ActionIcon size="lg" variant="subtle" aria-label="discord"><FaDiscord /></ActionIcon>
-                        </Anchor>
-                    </Tooltip>
-                    <Tooltip label="Read our Source Code" aria-label="github-tip" withArrow>
-                        <Anchor href="https://github.com/munkledata/gator" style={{ textDecoration: 'none' }} target="_blank">
-                            <ActionIcon size="lg" variant="subtle" aria-label="github"><FiGithub /></ActionIcon>
-                        </Anchor>
-                    </Tooltip>
-                </Group>
             </Flex>
         </Flex>
     );
