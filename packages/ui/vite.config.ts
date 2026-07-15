@@ -26,6 +26,23 @@ export default defineConfig({
     test: {
         environment: "jsdom",
         globals: false,
-        setupFiles: "./src/test/setup.ts"
+        setupFiles: "./src/test/setup.ts",
+        coverage: {
+            provider: "v8",
+            // Count EVERY source file, not just the ones tests happen to import —
+            // otherwise untested layouts/components are invisible and the number lies.
+            include: ["src/**/*.{ts,tsx}"],
+            exclude: [
+                "src/test/**",
+                "src/**/*.test.*",
+                "src/vite-env.d.ts",
+                // Bootstrap-only entry point (ReactDOM.render + socket wiring): no unit seam.
+                "src/index.tsx"
+            ],
+            reporter: ["text-summary", "json-summary", "html"]
+            // Once the UI_COVERAGE_PLAN.md waves land, add:
+            //   thresholds: { lines: 70, statements: 70 }
+            // so the suite FAILS if coverage regresses below the target.
+        }
     }
 });
