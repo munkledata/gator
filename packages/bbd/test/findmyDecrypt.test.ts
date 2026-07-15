@@ -18,6 +18,8 @@ const fakeHome = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-findmy-home-"));
 process.env.HOME = fakeHome;
 const paths = await import("../src/findmy/paths");
 const { readFmfContacts } = await import("../src/findmy/decrypt/fmfReader");
+// localStorageReader statically imports paths, so it must load after HOME is faked too.
+const { readFriendLocations, dumpLocalStorageSchema } = await import("../src/findmy/decrypt/localStorageReader");
 
 const requireCjs = createRequire(import.meta.url);
 
@@ -392,13 +394,124 @@ test("paths.ts: cache/db/key paths are derived under the expected ~/Library loca
 // macosVersion.ts
 // ---------------------------------------------------------------------------------------------
 
-// isMinSonoma14_4() reads os.release() directly with no injectable seam, so it cannot be fed
-// representative version strings without monkey-patching a Node builtin (against house style). We
-// assert it returns a boolean and is self-consistent with the documented Darwin>=23.4 mapping on the
-// host. The seam gap (recommend `isMinSonoma14_4(release = os.release())`) is called out in the report.
 test("isMinSonoma14_4: matches the Darwin 23.4+ rule for the host's os.release()", () => {
     const [major, minor] = os.release().split(".").map((n) => parseInt(n, 10));
     const expected = major! > 23 || (major === 23 && (minor ?? 0) >= 4);
     assert.equal(typeof isMinSonoma14_4(), "boolean");
     assert.equal(isMinSonoma14_4(), expected);
+});
+
+test("isMinSonoma14_4: the 14.4 boundary (Darwin 23.4) is inclusive; older releases are below it", () => {
+    assert.equal(isMinSonoma14_4("22.6.0"), false, "macOS 13 (Ventura)");
+    assert.equal(isMinSonoma14_4("23.3.0"), false, "macOS 14.3 — last release with the plaintext caches");
+    assert.equal(isMinSonoma14_4("23.4.0"), true, "macOS 14.4 — encryption begins");
+    assert.equal(isMinSonoma14_4("23.5.0"), true, "macOS 14.5");
+    assert.equal(isMinSonoma14_4("24.0.0"), true, "macOS 15 (Sequoia)");
+    assert.equal(isMinSonoma14_4("25.5.0"), true, "macOS 26");
+});
+
+test("isMinSonoma14_4: an unparseable release string is treated as below the boundary", () => {
+    assert.equal(isMinSonoma14_4(""), false);
+    assert.equal(isMinSonoma14_4("not-a-version"), false);
+});
+
+// ---------------------------------------------------------------------------------------------
+// localStorageReader.ts — friend locations from a synthetic encrypted LocalStorage.db
+// ---------------------------------------------------------------------------------------------
+
+/** Build a real SQLite db via `build`, then return it encrypted with the LS page codec. */
+function makeEncryptedLsDb(key: Buffer, build: (db: any) => void): string {
+    const Database = requireCjs("better-sqlite3");
+    const srcPath = tmpFile("fmd-lsr-src-");
+    const src = new Database(srcPath);
+    src.pragma("page_size = 4096");
+    src.pragma("journal_mode = DELETE");
+    build(src);
+    src.close();
+    const encPath = tmpFile("fmd-lsr-enc-");
+    fs.writeFileSync(encPath, encryptLsDb(key, fs.readFileSync(srcPath)));
+    return encPath;
+}
+
+const locationPlist = (lat: number, long: number): Buffer =>
+    binaryPlist(`<key>latitude</key><real>${lat}</real><key>longitude</key><real>${long}</real>`);
+
+test("readFriendLocations: joins coordinates to handles, prefers email, strips ~ padding", () => {
+    const key = crypto.randomBytes(32);
+    const dbPath = makeEncryptedLsDb(key, db => {
+        db.exec("CREATE TABLE friends (handleServerIdentifier TEXT, handleIdentifier TEXT)");
+        const f = db.prepare("INSERT INTO friends VALUES (?, ?)");
+        f.run("friend-1~", "+15551234567"); // phone first...
+        f.run("friend-1~", "one@example.com"); // ...email must win
+        db.exec("CREATE TABLE secureLocations (serverUserID TEXT, value BLOB)");
+        const l = db.prepare("INSERT INTO secureLocations VALUES (?, ?)");
+        l.run("friend-1~", locationPlist(37.33, -122.03));
+        l.run("friend-2", locationPlist(40.71, -74.0)); // no friends row -> handle null
+        l.run("friend-3", Buffer.from("not a plist")); // unparseable -> skipped
+    });
+
+    const out = readFriendLocations(key, dbPath);
+    assert.equal(out.length, 2);
+    const one = out.find(r => r.findMyId === "friend-1")!;
+    assert.equal(one.handle, "one@example.com", "email preferred over phone");
+    assert.equal(one.location.latitude, 37.33);
+    const two = out.find(r => r.findMyId === "friend-2")!;
+    assert.equal(two.handle, null);
+    assert.equal(two.location.longitude, -74.0);
+});
+
+test("readFriendLocations: falls back to the serverID column-name variants", () => {
+    const key = crypto.randomBytes(32);
+    const dbPath = makeEncryptedLsDb(key, db => {
+        db.exec("CREATE TABLE friends (serverID TEXT, handleIdentifier TEXT)");
+        db.prepare("INSERT INTO friends VALUES (?, ?)").run("alt-1", "alt@example.com");
+        db.exec("CREATE TABLE secureLocations (serverID TEXT, value BLOB)");
+        db.prepare("INSERT INTO secureLocations VALUES (?, ?)").run("alt-1", locationPlist(1, 2));
+    });
+
+    const out = readFriendLocations(key, dbPath);
+    assert.equal(out.length, 1);
+    assert.equal(out[0]!.handle, "alt@example.com");
+});
+
+test("readFriendLocations: schema drift (missing/renamed tables) degrades to [] — never throws", () => {
+    const key = crypto.randomBytes(32);
+    const noLocations = makeEncryptedLsDb(key, db => {
+        db.exec("CREATE TABLE friends (handleServerIdentifier TEXT, handleIdentifier TEXT)");
+    });
+    assert.deepEqual(readFriendLocations(key, noLocations), []);
+
+    const wrongColumns = makeEncryptedLsDb(key, db => {
+        db.exec("CREATE TABLE secureLocations (something TEXT)");
+    });
+    assert.deepEqual(readFriendLocations(key, wrongColumns), []);
+});
+
+test("readFriendLocations: the decrypted plaintext temp file is cleaned up (private coordinates)", () => {
+    const key = crypto.randomBytes(32);
+    const dbPath = makeEncryptedLsDb(key, db => {
+        db.exec("CREATE TABLE secureLocations (serverUserID TEXT, value BLOB)");
+        db.prepare("INSERT INTO secureLocations VALUES (?, ?)").run("x", locationPlist(0, 0));
+    });
+
+    const leftovers = () => fs.readdirSync(os.tmpdir()).filter(n => n.startsWith("findmy-localstorage-")).length;
+    const before = leftovers();
+    readFriendLocations(key, dbPath);
+    assert.equal(leftovers(), before, "no plaintext sqlite left behind in tmp");
+});
+
+test("dumpLocalStorageSchema: reports tables, columns, and row counts without values", () => {
+    const key = crypto.randomBytes(32);
+    const dbPath = makeEncryptedLsDb(key, db => {
+        db.exec("CREATE TABLE friends (serverID TEXT, handleIdentifier TEXT)");
+        db.prepare("INSERT INTO friends VALUES (?, ?)").run("a", "a@b.c");
+        db.prepare("INSERT INTO friends VALUES (?, ?)").run("b", "b@c.d");
+        db.exec("CREATE TABLE secureLocations (serverUserID TEXT, value BLOB)");
+    });
+
+    const schema = dumpLocalStorageSchema(key, dbPath);
+    assert.deepEqual(new Set(Object.keys(schema)), new Set(["friends", "secureLocations"]));
+    assert.equal(schema["friends"]!.rowCount, 2);
+    assert.deepEqual(new Set(schema["friends"]!.columns), new Set(["serverID", "handleIdentifier"]));
+    assert.equal(schema["secureLocations"]!.rowCount, 0);
 });

@@ -27,12 +27,13 @@ const stripPadding = (id: string): string => (id ?? "").replace(/~+$/, "");
 /**
  * Decrypt LocalStorage.db to a temporary plaintext SQLite file, run `fn` against it, then delete
  * the temp file. The plaintext holds real private coordinates, so it is always cleaned up — even on
- * error (0600, in the OS temp dir).
+ * error (0600, in the OS temp dir). `dbPath` is injectable so tests can point at a synthetic
+ * encrypted DB; production callers use the real Find My cache path.
  */
-const withDecryptedDb = <T>(key: Buffer, fn: (db: DatabaseType.Database) => T): T => {
+const withDecryptedDb = <T>(key: Buffer, fn: (db: DatabaseType.Database) => T, dbPath: string = LOCAL_STORAGE_DB_PATH): T => {
     const Database = requireCjs("better-sqlite3") as typeof DatabaseType;
     const tmpPath = path.join(os.tmpdir(), `findmy-localstorage-${randomUUID()}.sqlite`);
-    const decrypted = decryptLocalStorageDb(key, LOCAL_STORAGE_DB_PATH);
+    const decrypted = decryptLocalStorageDb(key, dbPath);
     fs.writeFileSync(tmpPath, decrypted, { mode: 0o600 });
 
     let db: DatabaseType.Database | null = null;
@@ -68,7 +69,7 @@ const tableColumns = (db: DatabaseType.Database, table: string): Set<string> => 
  * - `secureLocations` holds one coordinate plist per friend (keyed by serverUserID).
  * - `friends` maps serverID -> handleIdentifier (email/phone).
  */
-export const readFriendLocations = (key: Buffer): RawFriendLocation[] => {
+export const readFriendLocations = (key: Buffer, dbPath?: string): RawFriendLocation[] => {
     return withDecryptedDb(key, (db): RawFriendLocation[] => {
         // findMyId -> handle (defensive about column names). A single findMyId can have multiple
         // handle rows (email + phone) — prefer the email-style handle.
@@ -120,7 +121,7 @@ export const readFriendLocations = (key: Buffer): RawFriendLocation[] => {
         }
 
         return out;
-    });
+    }, dbPath);
 };
 
 /**
@@ -128,7 +129,8 @@ export const readFriendLocations = (key: Buffer): RawFriendLocation[] => {
  * machine to confirm the schema (where coordinates/handles live). Never logs coordinate values.
  */
 export const dumpLocalStorageSchema = (
-    key: Buffer
+    key: Buffer,
+    dbPath?: string
 ): Record<string, { columns: string[]; rowCount: number }> => {
     return withDecryptedDb(key, (db) => {
         const tables = db
@@ -147,5 +149,5 @@ export const dumpLocalStorageSchema = (
             schema[name] = { columns, rowCount };
         }
         return schema;
-    });
+    }, dbPath);
 };
