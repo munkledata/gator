@@ -50,20 +50,23 @@ export const decryptChaCha20Poly1305 = async (encryptedData: Buffer, key: Buffer
  * @returns The parsed decrypted object, or null on failure.
  */
 export const decryptCacheBuffer = async (fileBuffer: Buffer, key: Buffer): Promise<any | null> => {
-    const wrapper = await parsePlistBuffer(fileBuffer);
-
-    const encryptedData = wrapper?.encryptedData;
-    if (!encryptedData) return null;
-
-    const encryptedBuffer = Buffer.isBuffer(encryptedData) ? encryptedData : Buffer.from(encryptedData);
-    const decrypted = await decryptChaCha20Poly1305(encryptedBuffer, key);
-    if (!decrypted) return null;
-
-    if (decrypted.toString("utf8", 0, 6) === "bplist") {
-        return normalizePlistNulls(await parsePlistBuffer(decrypted));
-    }
-
+    // Total "null on failure" contract: a wrong key (Poly1305 tag failure), a junk wrapper
+    // file, or unparseable plaintext must all degrade to null — callers like fmfReader treat
+    // null as "no data" and must never crash on a bad key.
     try {
+        const wrapper = await parsePlistBuffer(fileBuffer);
+
+        const encryptedData = wrapper?.encryptedData;
+        if (!encryptedData) return null;
+
+        const encryptedBuffer = Buffer.isBuffer(encryptedData) ? encryptedData : Buffer.from(encryptedData);
+        const decrypted = await decryptChaCha20Poly1305(encryptedBuffer, key);
+        if (!decrypted) return null;
+
+        if (decrypted.toString("utf8", 0, 6) === "bplist") {
+            return normalizePlistNulls(await parsePlistBuffer(decrypted));
+        }
+
         return normalizePlistNulls(JSON.parse(decrypted.toString()));
     } catch {
         return null;

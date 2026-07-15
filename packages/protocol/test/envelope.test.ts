@@ -37,14 +37,7 @@ test("failure serializes to JSON with no error key when none is provided (the fr
     assert.deepEqual(Object.keys(onWire), ["status", "message"]);
 });
 
-// BUG (reported, not fixed — src/ is frozen and must not be edited here):
-// `failure()` returns `{ status, message, error }` with `error` shorthand, so when the
-// caller omits `error` the returned OBJECT still carries an `error` key whose value is
-// `undefined`. On the JSON wire this is harmless (undefined keys are dropped — see the
-// passing test above), but the documented contract says the key should be ABSENT, and any
-// in-memory consumer using `"error" in env`, `Object.keys(env)`, or deepStrictEqual sees a
-// 3-key object. This test asserts the documented in-memory contract and currently FAILS.
-test.skip("failure without an error omits the error key entirely from the in-memory object", () => {
+test("failure without an error omits the error key entirely from the in-memory object", () => {
     const env = failure(404, "Not Found");
     assert.deepEqual(env, { status: 404, message: "Not Found" });
     assert.deepEqual(Object.keys(env), ["status", "message"]);

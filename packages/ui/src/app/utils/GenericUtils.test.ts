@@ -95,15 +95,14 @@ describe("getRandomInt", () => {
         spy.mockRestore();
     });
 
-    // NOTE (suspected bug): despite the name, getRandomInt returns a floating-point
-    // number, not an integer — it computes Math.random() * (max - min) + min with no
-    // Math.floor. The assertion below documents that observed behavior.
-    it("returns a non-integer float (documents current behavior, not necessarily desired)", () => {
+    it("always returns an integer", () => {
         const spy = vi.spyOn(Math, "random").mockReturnValue(0.5);
-        // 0.5 * (10 - 5) + 5 = 7.5
-        expect(getRandomInt(10, 5)).toBe(7.5);
-        expect(Number.isInteger(getRandomInt(10, 5))).toBe(false);
+        // floor(0.5 * (10 - 5)) + 5 = 7
+        expect(getRandomInt(10, 5)).toBe(7);
         spy.mockRestore();
+        for (let i = 0; i < 1000; i++) {
+            expect(Number.isInteger(getRandomInt(10, 5))).toBe(true);
+        }
     });
 });
 

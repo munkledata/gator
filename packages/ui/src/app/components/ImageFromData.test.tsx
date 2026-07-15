@@ -23,14 +23,9 @@ describe("ImageFromData", () => {
         expect(img).toHaveClass("rounded");
     });
 
-    // SUSPECTED BUG (ImageFromData.tsx:4): when `data` is undefined the component still
-    // renders <img src="data:image/jpeg;base64,undefined">, which triggers a broken
-    // image request, instead of rendering nothing or a fallback. This test documents
-    // the desired behavior and is skipped because the component does not implement it.
-    test.skip("renders no broken-image src when data is absent", () => {
+    test("renders nothing at all when data is absent (no broken-image request)", () => {
         render(<ImageFromData data={undefined} alt="empty" />);
 
-        const img = screen.queryByRole("img");
-        expect(img?.getAttribute("src") ?? "").not.toContain("undefined");
+        expect(screen.queryByRole("img")).toBeNull();
     });
 });

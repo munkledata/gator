@@ -54,26 +54,12 @@ describe("NotificationsSlice.add", () => {
         expect(state.notifications.map(n => n.id)).toEqual([2, 3, 1]);
     });
 
-    // --- SUSPECTED BUG (NotificationsSlice.ts:35-37, mirrored at :52-54) -------------------
-    // The cap sorts ASCENDING (oldest first) then slice(0, max), which keeps the OLDEST `max`
-    // notifications and DROPS the newest before the final reverse(). Adding a brand-new
-    // notification when already at capacity discards it in favour of stale ones. This passing
-    // test pins the ACTUAL (buggy) behaviour; the skipped test below states the intent.
-    it("caps at max by keeping the OLDEST entries (documents current behavior)", () => {
+    it("caps at max by keeping the NEWEST entries", () => {
         let state = baseState([], 2);
         state = NotificationsReducer(state, add(note(1, 10)));
         state = NotificationsReducer(state, add(note(2, 30)));
         state = NotificationsReducer(state, add(note(3, 20)));
-        // Newest (id 2, t=30) is dropped; the two oldest (t=20, t=10) survive, newest-first.
-        expect(state.notifications.map(n => n.id)).toEqual([3, 1]);
-    });
-
-    it.skip("SHOULD cap at max by keeping the NEWEST entries (intended behavior — currently broken)", () => {
-        let state = baseState([], 2);
-        state = NotificationsReducer(state, add(note(1, 10)));
-        state = NotificationsReducer(state, add(note(2, 30)));
-        state = NotificationsReducer(state, add(note(3, 20)));
-        // Intended: keep the two most-recent (t=30, t=20), newest first.
+        // The two most-recent (t=30, t=20) survive, newest first; the oldest (t=10) is dropped.
         expect(state.notifications.map(n => n.id)).toEqual([2, 3]);
     });
 });

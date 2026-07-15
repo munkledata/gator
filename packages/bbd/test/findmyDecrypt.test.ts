@@ -226,16 +226,15 @@ test("decryptCacheBuffer: null when the wrapper has no encryptedData field", asy
     assert.equal(await decryptCacheBuffer(file, crypto.randomBytes(32)), null);
 });
 
-// NOTE (suspected contract bug — cache.ts:52 / fmfReader.ts:15): decryptCacheBuffer's doc says it
-// returns null on failure, but a wrong key makes decryptChaCha20Poly1305 throw and that error is NOT
-// caught here — so decryptCacheBuffer REJECTS instead of returning null. cacheReader wraps the call
-// in try/catch, but fmfReader.readFmfContacts does not, so a present-but-wrong FMF key crashes it.
-// The test asserts the actual (throwing) behavior; see the final report.
-test("decryptCacheBuffer: wrong key rejects rather than returning null (documents the mismatch)", async () => {
+test("decryptCacheBuffer: wrong key returns null (never rejects — callers treat null as no-data)", async () => {
     const key = crypto.randomBytes(32);
     const nonce = crypto.randomBytes(12);
     const file = cacheFileFromSealed(await sealChaCha(key, nonce, Buffer.from(JSON.stringify({ a: 1 }))));
-    await assert.rejects(() => decryptCacheBuffer(file, crypto.randomBytes(32)) as Promise<unknown>);
+    assert.equal(await decryptCacheBuffer(file, crypto.randomBytes(32)), null);
+});
+
+test("decryptCacheBuffer: a junk (non-plist) wrapper file returns null, not a rejection", async () => {
+    assert.equal(await decryptCacheBuffer(Buffer.from("not a plist at all"), crypto.randomBytes(32)), null);
 });
 
 // ---------------------------------------------------------------------------------------------
@@ -260,6 +259,17 @@ test("readFmfContacts: decrypts FriendCacheData.data into findMyId -> displayNam
 
 test("readFmfContacts: empty map when the FMF cache file is absent", async () => {
     fs.rmSync(paths.FMF_FRIEND_CACHE_PATH, { force: true });
+    assert.deepEqual(await readFmfContacts(crypto.randomBytes(32)), {});
+});
+
+test("readFmfContacts: a present cache read with the WRONG key degrades to an empty map, not a crash", async () => {
+    const key = crypto.randomBytes(32);
+    const nonce = crypto.randomBytes(12);
+    const inner = binaryPlist(
+        `<key>contacts</key><dict><key>friend-1</key><dict><key>displayName</key><string>Bob</string></dict></dict>`
+    );
+    fs.mkdirSync(paths.FMF_CACHE_DIR, { recursive: true });
+    fs.writeFileSync(paths.FMF_FRIEND_CACHE_PATH, cacheFileFromSealed(await sealChaCha(key, nonce, inner)));
     assert.deepEqual(await readFmfContacts(crypto.randomBytes(32)), {});
 });
 

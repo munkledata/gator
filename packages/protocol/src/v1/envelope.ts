@@ -63,5 +63,7 @@ export function failure(
     message: string,
     error?: ResponseError
 ): ResponseFormat<never> {
-    return { status, message, error };
+    // Omit the key entirely (not `error: undefined`) so in-memory consumers using
+    // `"error" in env` / Object.keys see the same shape the JSON wire carries.
+    return error === undefined ? { status, message } : { status, message, error };
 }

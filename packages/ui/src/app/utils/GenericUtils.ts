@@ -36,7 +36,7 @@ export const readFile = async (file: Blob): Promise<string> => {
 };
 
 export const getRandomInt = (max: number, min = 0): number => {
-    return Math.random() * (max - min) + min;
+    return Math.floor(Math.random() * (max - min)) + min;
 };
 
 export const hasKey = (object: NodeJS.Dict<any>, key: string): boolean => {
