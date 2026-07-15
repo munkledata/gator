@@ -176,7 +176,7 @@ export const ContactDialog = ({
                     </Box>
                 )}
                 <Box mt={20}>
-                    <Text component="label" fw={500} fz="sm" mb={4} htmlFor='lastName'>Display Name</Text>
+                    <Text component="label" fw={500} fz="sm" mb={4} htmlFor='displayName'>Display Name</Text>
                     <TextInput
                         id='displayName'
                         type='text'

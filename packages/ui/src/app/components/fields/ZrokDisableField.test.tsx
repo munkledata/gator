@@ -39,25 +39,16 @@ describe("ZrokDisableField", () => {
         expect(screen.getByText("custom disable help")).toBeInTheDocument();
     });
 
-    test("clicking disable opens the popover tooltip", async () => {
+    test("hovering the disable button shows the hint tooltip without triggering anything", async () => {
         renderWithProviders(<ZrokDisableField />);
 
-        await userEvent.click(screen.getByRole("button", { name: "Disable Zrok" }));
+        await userEvent.hover(screen.getByRole("button", { name: "Disable Zrok" }));
 
-        // The click only toggles the Popover (see BUG below), so all that appears is the tooltip.
         expect(await screen.findByText("Disable Your Zrok Environment")).toBeInTheDocument();
         expect(disableZrok).not.toHaveBeenCalled();
     });
 
-    // BUG (ZrokDisableField.tsx:47-57): the "Disable Zrok" ActionIcon is wrapped in
-    // <Popover.Target>, which clones the child and OVERWRITES its onClick with the popover's
-    // toggle handler (see @mantine/core PopoverTarget.mjs: `...!ctx.controlled ? { onClick:
-    // ctx.onToggle } : null` spread last). So `onClick={() => confirm('disable')}` never runs,
-    // `requiresConfirmation` stays null, and the ConfirmationDialog can NEVER open. The whole
-    // disable-Zrok flow (disableZrok + saveLanUrl + switch to LAN URL + toast) is unreachable
-    // from the UI. Skipped until the source is fixed (e.g. move the ActionIcon out of
-    // Popover.Target, or use a controlled Popover so the child onClick is preserved).
-    test.skip("confirming disables Zrok, switches to LAN URL, and toasts (blocked by bug)", async () => {
+    test("clicking disable opens the confirmation; confirming disables Zrok", async () => {
         renderWithProviders(<ZrokDisableField />);
 
         await userEvent.click(screen.getByRole("button", { name: "Disable Zrok" }));

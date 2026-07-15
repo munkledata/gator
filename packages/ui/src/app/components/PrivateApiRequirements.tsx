@@ -4,7 +4,7 @@ import {
     Text,
     Group,
     List,
-    Popover
+    HoverCard
 } from '@mantine/core';
 import { useDisclosure } from '@mantine/hooks';
 import { keyframes } from '@emotion/react';
@@ -64,21 +64,23 @@ export const PrivateApiRequirements = (): JSX.Element => {
                                 <Box c={e.pass ? 'green' : 'red'}>{e.pass ? 'Pass' : 'Fail'}</Box>
                             </Text>
                             {(!e.pass) ? (
-                                <Popover withArrow {...{ trigger: 'hover' }}>
-                                    <Popover.Target>
+                                // HoverCard, not Popover: Popover has no `trigger` prop, so the
+                                // old hover intent was silently ignored (click-only).
+                                <HoverCard withArrow>
+                                    <HoverCard.Target>
                                         <Box ml={8} style={{ cursor: 'pointer' }}>
                                             <AiOutlineInfoCircle />
                                         </Box>
-                                    </Popover.Target>
-                                    <Popover.Dropdown>
+                                    </HoverCard.Target>
+                                    <HoverCard.Dropdown>
                                         <Text fw={600} mb='xs'>How to Fix</Text>
                                         <Box>
                                             <Text>
                                                 {e.solution}
                                             </Text>
                                         </Box>
-                                    </Popover.Dropdown>
-                                </Popover>
+                                    </HoverCard.Dropdown>
+                                </HoverCard>
                             ): null}
                         </Group>
                     </List.Item>

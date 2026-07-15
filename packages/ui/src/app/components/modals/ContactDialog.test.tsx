@@ -211,14 +211,7 @@ describe("ContactDialog", () => {
         expect(onClose).toHaveBeenCalledTimes(1);
     });
 
-    // BUG (ContactDialog.tsx:179): the "Display Name" <Text component="label"> uses
-    // htmlFor='lastName' instead of htmlFor='displayName', so the label is associated
-    // with the Last Name input (id='lastName') rather than the Display Name input
-    // (id='displayName'). As a result getByLabelText('Display Name') resolves to the
-    // Last Name field, and the Display Name field has no accessible label at all — an
-    // accessibility defect. This test asserts the intended (correct) association and is
-    // skipped until the htmlFor is fixed. Reported to the caller.
-    test.skip("Display Name input is labelled by its own label", () => {
+    test("Display Name input is labelled by its own label", () => {
         renderWithProviders(
             <ContactDialog isOpen modalRef={makeRef()} onClose={vi.fn()} />
         );

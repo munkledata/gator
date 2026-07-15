@@ -3,7 +3,7 @@ import {
     Box,
     Text,
     ActionIcon,
-    Popover
+    Tooltip
 } from '@mantine/core';
 import { ConfirmationItems, showSuccessToast } from '../../utils/ToastUtils';
 import { disableZrok, saveLanUrl } from 'app/utils/IpcUtils';
@@ -44,23 +44,18 @@ export const ZrokDisableField = ({ helpText }: ZrokDisableFieldProps): JSX.Eleme
     return (
         <Box>
             <Text component="label" fw={500} fz="sm" mb={4} htmlFor='zrok_disable'>Zrok Management</Text>
-            <Popover position='right' withArrow>
-                <Popover.Target>
-                    <ActionIcon
-                        variant="subtle"
-                        style={{ verticalAlign: 'top' }}
-                        aria-label='Disable Zrok'
-                        onClick={() => confirm('disable')}
-                    >
-                        <MdDesktopAccessDisabled />
-                    </ActionIcon>
-                </Popover.Target>
-                <Popover.Dropdown w={'auto'}>
-                    <Box>
-                        <Text>Disable Your Zrok Environment</Text>
-                    </Box>
-                </Popover.Dropdown>
-            </Popover>
+            {/* Tooltip, not Popover: an uncontrolled Popover.Target REPLACES the child's
+                onClick with its own toggle, which made this button unreachable. */}
+            <Tooltip label='Disable Your Zrok Environment' position='right' withArrow>
+                <ActionIcon
+                    variant="subtle"
+                    style={{ verticalAlign: 'top' }}
+                    aria-label='Disable Zrok'
+                    onClick={() => confirm('disable')}
+                >
+                    <MdDesktopAccessDisabled />
+                </ActionIcon>
+            </Tooltip>
             <Text fz="xs" c="dimmed">
                 {helpText ?? (
                     <Text>

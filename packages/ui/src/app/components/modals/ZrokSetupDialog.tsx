@@ -65,7 +65,7 @@ export const ZrokSetupDialog = ({
                 </Text>
                 <br />
                 <Box>
-                    <Text component="label" fw={500} fz="sm" mb={4} htmlFor='address'>Email Address</Text>
+                    <Text component="label" fw={500} fz="sm" mb={4} htmlFor='zrok_email'>Email Address</Text>
 
                     <TextInput
                         id='zrok_email'
@@ -115,7 +115,7 @@ export const ZrokSetupDialog = ({
                 <Text>Save your token somewhere safe, then paste it into the field below.</Text>
                 <br />
                 <Box>
-                    <Text component="label" fw={500} fz="sm" mb={4} htmlFor='address'>Token</Text>
+                    <Text component="label" fw={500} fz="sm" mb={4} htmlFor='zrok_token'>Token</Text>
 
                     <TextInput
                         id='zrok_token'

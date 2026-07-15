@@ -128,7 +128,7 @@ export const ScheduledMessageDialog = ({
                 </Box>
                 {chatType === 'dm' ? (
                     <Box mt={20}>
-                        <Text component="label" fw={500} fz="sm" mb={4} htmlFor='message'>Phone Number / Chat GUID</Text>
+                        <Text component="label" fw={500} fz="sm" mb={4} htmlFor='chatGuid'>Phone Number / Chat GUID</Text>
                         <TextInput
                             id='chatGuid'
                             type='text'

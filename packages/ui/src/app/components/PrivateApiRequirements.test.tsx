@@ -62,18 +62,17 @@ describe("PrivateApiRequirements", () => {
         await waitFor(() => expect(getPrivateApiRequirements).toHaveBeenCalledTimes(1));
     });
 
-    test("clicking the info icon on a failing row reveals its solution", async () => {
+    test("hovering the info icon on a failing row reveals its solution", async () => {
         const { container } = renderWithProviders(
             <PrivateApiRequirements />,
             withRequirements([{ name: "SIP Disabled", pass: false, solution: "Please disable SIP" }])
         );
 
-        // For a failing row the svgs are: [0] refresh, [1] info circle. The Mantine
-        // Popover opens on click (its `trigger` prop is not honored), so click it.
+        // For a failing row the svgs are: [0] refresh, [1] info circle. It's a HoverCard.
         const info = container.querySelectorAll("svg")[1];
-        await userEvent.click(info);
+        await userEvent.hover(info);
 
-        // Popover dropdown renders into a portal at the document level.
+        // HoverCard dropdown renders into a portal at the document level.
         expect(await screen.findByText("Please disable SIP")).toBeInTheDocument();
         expect(screen.getByText("How to Fix")).toBeInTheDocument();
     });
