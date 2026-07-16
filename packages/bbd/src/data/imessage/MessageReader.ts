@@ -23,6 +23,9 @@ export const WANTED_MESSAGE_COLUMNS: readonly string[] = [
     "date_delivered",
     "date_edited",
     "date_retracted",
+    // macOS 13+: per-part edit history & unsent ("retracted") part indexes, a binary-plist BLOB
+    // parsed by messageSummaryInfo.ts. ColumnSet.project drops it on older macOS that lacks it.
+    "message_summary_info",
     "is_from_me",
     "is_read",
     "is_sent",

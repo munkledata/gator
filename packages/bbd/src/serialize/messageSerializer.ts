@@ -1,5 +1,6 @@
 import { appleDateToUnixMs, isEmojiReaction, REACTION_TYPES } from "../data/imessage/appleConstants";
 import { attributedBodyText } from "../data/imessage/attributedBody";
+import { parseMessageSummaryInfo } from "../data/imessage/messageSummaryInfo";
 import { serializeAttachment, type AttachmentDimensions } from "./attachmentSerializer";
 import { serializeChat } from "./chatSerializer";
 import { serializeHandle } from "./handleSerializer";
@@ -48,6 +49,8 @@ function associatedMessageTypeToString(code: number | null): string | null {
 const str = (v: unknown): string | null => (typeof v === "string" ? v : null);
 const numOrNull = (v: unknown): number | null => (typeof v === "number" ? v : null);
 const bool = (v: unknown): boolean => v === 1 || v === true;
+/** A non-zero numeric column — the 0/absent sentinel that Apple date columns use for "unset". */
+const nonZero = (v: unknown): boolean => typeof v === "number" && v !== 0;
 
 /** The `text` column, or — when it's empty (edited messages) — the decoded attributedBody. */
 function textOf(row: Record<string, unknown>): string | null {
@@ -105,6 +108,15 @@ export function serializeMessage(row: Record<string, unknown>, extra?: MessageEx
         threadOriginatorGuid: str(row["thread_originator_guid"]),
         partCount: numOrNull(row["part_count"])
     };
+    // Edit history & retracted (unsent) parts (macOS 13+): parse the message_summary_info blob
+    // inline, like textOf()/backgroundChannelGuid. Presence-driven (style (b)) and double-gated —
+    // emitted only when the message is actually edited/unsent (date_edited or date_retracted
+    // non-zero) AND the blob parses to real data. An ordinary message omits the key entirely,
+    // staying byte-identical to before.
+    if (nonZero(row["date_edited"]) || nonZero(row["date_retracted"])) {
+        const summary = parseMessageSummaryInfo(row["message_summary_info"]);
+        if (summary) out.messageSummaryInfo = summary;
+    }
     // Presence (the property existing on `extra`), not value, drives each wire field: an
     // absent property means that hydration wasn't requested (key omitted — byte-identical
     // to before); a present one always emits, even when empty (`[]` / `null`).

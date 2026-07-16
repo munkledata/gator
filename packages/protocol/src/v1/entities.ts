@@ -65,6 +65,20 @@ export interface MessageV1 {
     threadOriginatorGuid: string | null;
     partCount: number | null;
     /**
+     * Additive (macOS 13+): per-part edit history and unsent ("retracted") part indexes,
+     * parsed from the `message_summary_info` blob. Presence-driven (style (b)) — present only
+     * on an edited or unsent message whose blob parsed to real data; omitted entirely otherwise,
+     * so an ordinary message stays byte-identical to before. `editedParts` maps a part index to
+     * its ordered revisions ([0] = original … [last] = current), each carrying the edit time
+     * (Unix ms, null if unknown) and the decoded text (null if undecodable). `retractedParts`
+     * lists the indexes of parts the sender unsent. Each inner key is itself omitted when its
+     * source is absent/empty.
+     */
+    messageSummaryInfo?: {
+        editedParts?: Record<number, { date: number | null; text: string | null }[]>;
+        retractedParts?: number[];
+    };
+    /**
      * Additive: appears only when the caller passed the matching `attachments` `with`
      * hydration. A no-`with` query is byte-identical to before — the key is omitted
      * entirely, not set to undefined or `[]`.

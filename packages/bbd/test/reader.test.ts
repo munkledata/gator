@@ -73,6 +73,34 @@ test("drains the full delta set across pages — no loss when updates exceed the
     assert.equal(reader.readSince(cursor, 10).rows.length, 0);
 });
 
+test("message_summary_info is projected when the column exists, and omitted (no throw) when absent", () => {
+    // Absent case: the default seed()'s schema has no message_summary_info → not selected.
+    const bare = seed();
+    const bareRows = new MessageReader(bare, introspectTable(bare, "message")).readSince(INITIAL_CURSOR).rows;
+    assert.equal("message_summary_info" in bareRows[0]!, false);
+
+    // Present case: a schema that DOES carry the column projects its BLOB value onto the row.
+    const db = new Database(":memory:");
+    db.exec(
+        `CREATE TABLE message(
+            ROWID INTEGER PRIMARY KEY AUTOINCREMENT,
+            guid TEXT, text TEXT, date INTEGER,
+            date_edited INTEGER DEFAULT 0, message_summary_info BLOB
+        )`
+    );
+    const blob = Buffer.from("bplist00-fixture");
+    db.prepare("INSERT INTO message(guid, text, date, date_edited, message_summary_info) VALUES (?, ?, ?, ?, ?)").run(
+        "g1",
+        "edited",
+        1000,
+        5000,
+        blob
+    );
+    const rows = new MessageReader(db, introspectTable(db, "message")).readSince(INITIAL_CURSOR).rows;
+    assert.equal("message_summary_info" in rows[0]!, true);
+    assert.deepEqual(rows[0]!["message_summary_info"], blob);
+});
+
 test("byGuid hydrates specific messages", () => {
     const db = seed();
     const reader = new MessageReader(db, introspectTable(db, "message"));
