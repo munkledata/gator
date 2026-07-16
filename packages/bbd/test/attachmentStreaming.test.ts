@@ -193,9 +193,32 @@ test("download with ?width= transcodes/resizes an image via sips and streams the
         assert.equal(r.statusCode, 200);
         assert.equal(r.body, "TRANSFORMED", "served the sips output, not the original");
         assert.match(r.headers["content-type"] as string, /image\/jpeg/);
+
+        // Resize WITHOUT a format keeps the ORIGINAL mime (att-ok is image/png) — not a
+        // re-guessed "jpg" -> application/octet-stream (regression guard for the review finding).
+        const noFormat = await app.inject({ method: "GET", url: "/api/v1/attachment/att-ok/download?password=pw&width=100" });
+        assert.equal(noFormat.statusCode, 200);
+        assert.equal(noFormat.body, "TRANSFORMED");
+        assert.match(noFormat.headers["content-type"] as string, /image\/png/);
     } finally {
         await app.close();
         fs.rmSync(root, { recursive: true, force: true });
+    }
+});
+
+test("ImageProcessor.transform returns the temp DIR (for cleanup) and preserves source mime when not transcoding", async () => {
+    const src = path.join(os.tmpdir(), `bbd-src-${process.pid}-${Date.now()}.png`);
+    fs.writeFileSync(src, "PNG");
+    try {
+        const r = await new ImageProcessor(silent, fakeSips).transform(src, { width: 50 }, "image/png");
+        assert.ok(r);
+        assert.equal(r!.mimeType, "image/png", "no ?format -> keep the original mime (not octet-stream)");
+        assert.ok(fs.existsSync(r!.dir), "temp dir is returned so the caller can remove it");
+        assert.ok(fs.existsSync(r!.path));
+        fs.rmSync(r!.dir, { recursive: true, force: true });
+        assert.equal(fs.existsSync(r!.dir), false, "removing the returned dir leaves nothing behind");
+    } finally {
+        fs.rmSync(src, { force: true });
     }
 });
 

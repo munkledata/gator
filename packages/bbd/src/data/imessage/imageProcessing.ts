@@ -32,6 +32,8 @@ export interface TransformOptions {
 /** A produced, on-disk transformed image the caller must stream then delete. */
 export interface TransformResult {
     path: string;
+    /** The temp DIRECTORY holding {@link path} — the caller removes it (recursively) after streaming. */
+    dir: string;
     mimeType: string;
 }
 
@@ -68,15 +70,26 @@ export class ImageProcessor {
      * (no opts) or sips fails — the caller then falls back to streaming the original. The caller
      * OWNS the returned temp file and must delete it after streaming.
      */
-    async transform(filePath: string, opts: TransformOptions): Promise<TransformResult | null> {
+    async transform(filePath: string, opts: TransformOptions, sourceMime?: string | null): Promise<TransformResult | null> {
         const width = opts.width && Number.isFinite(opts.width) ? Math.max(1, Math.min(10_000, Math.floor(opts.width))) : undefined;
         const format = opts.format && FORMAT_MIME[opts.format] ? opts.format : undefined;
         const quality =
             opts.quality != null && Number.isFinite(opts.quality) ? Math.max(1, Math.min(100, Math.floor(opts.quality))) : undefined;
         if (width === undefined && format === undefined && quality === undefined) return null;
 
+        // The output mime: an explicit transcode changes it; otherwise the bytes stay in their
+        // original format, so keep the ORIGINAL mime (never re-guess "jpg" -> octet-stream).
+        const outMime = format ? FORMAT_MIME[format]! : sourceMime || FORMAT_MIME[path.extname(filePath).replace(".", "").toLowerCase()] || "application/octet-stream";
         const ext = format ?? (path.extname(filePath).replace(".", "").toLowerCase() || "jpg");
-        const dir = await fs.mkdtemp(path.join(os.tmpdir(), "gator-img-"));
+
+        // mkdtemp is inside the try so any failure (temp, sips) degrades to null (serve the original).
+        let dir: string;
+        try {
+            dir = await fs.mkdtemp(path.join(os.tmpdir(), "gator-img-"));
+        } catch (e) {
+            this.#logger.debug(`sips transform: mkdtemp failed for ${filePath}`, e);
+            return null;
+        }
         const outPath = path.join(dir, `out.${ext}`);
         const args: string[] = [];
         if (format) args.push("-s", "format", format);
@@ -86,8 +99,7 @@ export class ImageProcessor {
 
         try {
             await this.#sips(args);
-            const mimeType = format ? FORMAT_MIME[format]! : FORMAT_MIME[ext] ?? "application/octet-stream";
-            return { path: outPath, mimeType };
+            return { path: outPath, dir, mimeType: outMime };
         } catch (e) {
             this.#logger.debug(`sips transform failed for ${filePath}`, e);
             await fs.rm(dir, { recursive: true, force: true }).catch(() => undefined);

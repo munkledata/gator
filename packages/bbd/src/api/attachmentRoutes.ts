@@ -68,17 +68,25 @@ export function mountAttachmentRoutes(app: FastifyInstance, deps: AttachmentRout
         // Transform path: resize/transcode an IMAGE to a temp file and stream that (200, no Range —
         // the transformed bytes are freshly generated). Non-images ignore transform params.
         if (wantsTransform && deps.imageProcessor && (location.mimeType ?? "").startsWith("image/")) {
-            const result = await deps.imageProcessor.transform(location.path, {
-                width: toInt(query.width),
-                format: toFormat(query.format),
-                quality: toInt(query.quality)
-            });
+            // transform() is written not to throw (it degrades to null), but guard anyway so a
+            // surprise rejection still falls through to serving the original rather than 500ing.
+            let result = null;
+            try {
+                result = await deps.imageProcessor.transform(
+                    location.path,
+                    { width: toInt(query.width), format: toFormat(query.format), quality: toInt(query.quality) },
+                    location.mimeType
+                );
+            } catch {
+                result = null;
+            }
             if (result) {
                 reply.type(result.mimeType);
                 const stream = fs.createReadStream(result.path);
-                // Delete the temp file once it's been fully streamed (or on error).
+                // Remove the whole temp DIRECTORY once streamed (or on error) — not just the file,
+                // or the empty mkdtemp dir leaks one-per-request.
                 const cleanup = (): void => {
-                    fs.rm(result.path, { force: true }, () => undefined);
+                    fs.rm(result.dir, { recursive: true, force: true }, () => undefined);
                 };
                 stream.on("close", cleanup);
                 stream.on("error", cleanup);
