@@ -170,6 +170,35 @@ test("get-private-api-requirements reports honest pass/fail with a How-to-Fix so
     assert.ok(items2.every(i => i.pass === true), "every requirement passes when PA is on and the helper is connected");
 });
 
+test("send-test-notification dispatches to devices and returns per-attempt counts (password path)", async () => {
+    const store = new InMemoryConfigStore();
+    let called = 0;
+    const deps = {
+        configService: new ConfigService(store, new EventBus(), silent),
+        configStore: store,
+        version: "2.0.0",
+        emit: () => {},
+        logger: silent,
+        testPush: async () => {
+            called += 1;
+            return { total: 3, sent: 2, failed: 1 };
+        }
+    } as unknown as AdminCommandDeps;
+    const op = buildAdminCommandOperations(deps).find(o => o.name === "admin-command")!;
+    // NOT admin-only: the dashboard invokes it over the password API (like restart-imessage).
+    const r = await executeOperation(op, { input: { channel: "send-test-notification" }, credential: "pw" }, ctx, auth);
+    assert.equal(r.status, 200);
+    assert.equal(called, 1);
+    assert.deepEqual(r.data, { total: 3, sent: 2, failed: 1, configured: true });
+});
+
+test("send-test-notification reports configured:false when no push registry is wired", async () => {
+    const { op } = setup(); // deps has no testPush
+    const r = await executeOperation(op, { input: { channel: "send-test-notification" }, credential: "pw" }, ctx, auth);
+    assert.equal(r.status, 200);
+    assert.deepEqual(r.data, { total: 0, sent: 0, failed: 0, configured: false });
+});
+
 test("get-rcs-status returns a clean disabled block when the bridge is off (password path)", async () => {
     const store = new InMemoryConfigStore();
     const deps = {

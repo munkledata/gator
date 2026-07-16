@@ -462,8 +462,26 @@ export async function startBbdBackend(options: BackendOptions = {}): Promise<Run
             if (!c.encryptComs || !c.password) return null;
             return { data: encryptFcmPayload(json, c.password), encryptionType: FCM_ENCRYPTION_TYPE };
         },
-        webpush: webPushTransport
+        webpush: webPushTransport,
+        // Auto-prune a device whose push target is permanently dead (FCM UNREGISTERED / Web Push
+        // 410 Gone). Keyed by the device row id — the registry hands back the full Device on failure.
+        onDeadDevice: device => configStore.removeDevice(device.id)
     });
+
+    // Send a test push to every registered device (the dashboard's "Send Test Notification"
+    // button). Reuses the same dispatch/encryption path as real notifications, so a green result
+    // proves the whole pipeline (credentials -> provider -> device) works. Returns per-provider
+    // counts; dead targets are pruned by onDeadDevice as a side effect, exactly like a live send.
+    const testPush = async (): Promise<{ total: number; sent: number; failed: number }> => {
+        const devices = await configStore.listDevices();
+        const results = await notifications.dispatch(devices, {
+            type: "test-notification",
+            data: { title: "Gator", body: "Test notification from your Gator server 🐊" },
+            priority: "high"
+        });
+        const sent = results.filter(r => r.result.ok).length;
+        return { total: results.length, sent, failed: results.length - sent };
+    };
 
     // The push sink shared by the iMessage fanout and the RCS listener. BOTH new- and
     // updated-message are pushed, but they play different roles on the device:
@@ -764,6 +782,8 @@ export async function startBbdBackend(options: BackendOptions = {}): Promise<Run
             permissions: new MacPermissions(),
             version: BBD_VERSION,
             emit: (event, data) => emitToAuthed(event, data),
+            // Backs the "Send Test Notification" dashboard button.
+            testPush,
             // RCS bridge health for the `get-rcs-status` read channel (the app's Server Health
             // screen). Cached /status from the supervisor + last alert from the listener; never a
             // synchronous re-proxy into the sidecar.

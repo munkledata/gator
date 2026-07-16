@@ -1,11 +1,22 @@
 import { type Result, err } from "../core/result";
 import type { Logger } from "../core/logger";
 import type { NotificationProvider } from "./NotificationProvider";
+import { isDeadTargetError } from "./pushErrors";
 import type { Device, NotificationPayload, ProviderName } from "./types";
 
 export interface DeliveryResult {
     device: Device;
     result: Result<void, Error>;
+}
+
+export interface NotificationRegistryOptions {
+    /**
+     * Called once per device whose delivery failed with a PERMANENTLY-dead target (HTTP 404/410 —
+     * see {@link isDeadTargetError}). Wired to the device store's remove so a phone that uninstalled
+     * / rotated its token stops being pushed to forever. Fire-and-forget: a store error is logged,
+     * never allowed to break delivery to the remaining devices.
+     */
+    onDeadDevice?: (device: Device) => void | Promise<void>;
 }
 
 /**
@@ -19,9 +30,11 @@ export interface DeliveryResult {
 export class NotificationRegistry {
     readonly #providers = new Map<ProviderName, NotificationProvider<Device>>();
     readonly #logger: Logger;
+    readonly #onDeadDevice?: (device: Device) => void | Promise<void>;
 
-    constructor(logger: Logger) {
+    constructor(logger: Logger, options: NotificationRegistryOptions = {}) {
         this.#logger = logger.child({ component: "NotificationRegistry" });
+        this.#onDeadDevice = options.onDeadDevice;
     }
 
     register<D extends Device>(provider: NotificationProvider<D>): this {
@@ -54,6 +67,16 @@ export class NotificationRegistry {
                 const result = await provider.send(device, payload);
                 if (!result.ok) {
                     this.#logger.debug(`delivery to ${device.id} via ${device.provider} failed`, result.error);
+                    // Prune a permanently-dead send target (404/410) so we stop pushing to it. Guarded
+                    // so a store failure can't break the Promise.all for the other devices.
+                    if (isDeadTargetError(result.error)) {
+                        this.#logger.info(`pruning dead ${device.provider} device ${device.id} (${result.error.message})`);
+                        try {
+                            await this.#onDeadDevice?.(device);
+                        } catch (e) {
+                            this.#logger.warn(`failed to prune dead device ${device.id}`, e);
+                        }
+                    }
                 }
                 return { device, result };
             })

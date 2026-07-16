@@ -1,5 +1,6 @@
 import type { Logger } from "../../core/logger";
 import type { WebPushTransport } from "../WebPushProvider";
+import { PushHttpError } from "../pushErrors";
 import { encryptAes128gcm } from "./encrypt";
 import { vapidAuthorization } from "./vapid";
 
@@ -78,9 +79,10 @@ export function createWebPushTransport(deps: WebPushSenderDeps): WebPushTranspor
 
         if (!res.ok) {
             const text = await res.text().catch(() => "");
-            // 404/410 mean the subscription is gone — the caller may want to prune it.
+            // 404/410 mean the subscription is gone — carry the status so the registry prunes it
+            // (isDeadTargetError). 429/5xx are transient and 401/403 are VAPID config issues: kept.
             log.debug(`web push -> HTTP ${res.status}`);
-            throw new Error(`Web Push send failed: HTTP ${res.status}${text ? `: ${text.slice(0, 200)}` : ""}`);
+            throw new PushHttpError(`Web Push send failed: HTTP ${res.status}${text ? `: ${text.slice(0, 200)}` : ""}`, res.status);
         }
     };
 }

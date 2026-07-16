@@ -146,6 +146,11 @@ export const getPrivateApiRequirements = async () => {
     return await invoke('get-private-api-requirements');
 };
 
+/** Send a test push to every registered device. Returns per-attempt counts (+ whether push is configured). */
+export const sendTestNotification = async (): Promise<{ total: number; sent: number; failed: number; configured: boolean }> => {
+    return (await invoke('send-test-notification')) as { total: number; sent: number; failed: number; configured: boolean };
+};
+
 export const checkPermissions = async () => {
     return await invoke('check-permissions');
 };

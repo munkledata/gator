@@ -10,18 +10,18 @@ import {
     Popover,
 } from '@mantine/core';
 import { BsChevronDown } from 'react-icons/bs';
-import { FiTrash } from 'react-icons/fi';
+import { FiTrash, FiSend } from 'react-icons/fi';
 import { BiRefresh } from 'react-icons/bi';
 import { store } from '../../store';
 import { DevicesTable } from '../../components/tables/DevicesTable';
-import { ConfirmationItems, showSuccessToast } from '../../utils/ToastUtils';
+import { ConfirmationItems, showSuccessToast, showErrorToast } from '../../utils/ToastUtils';
 import { ConfirmationDialog } from '../../components/modals/ConfirmationDialog';
 import { hasKey } from '../../utils/GenericUtils';
 import { useAppSelector, useAppDispatch } from '../../hooks';
 import { clear, DeviceItem, addAll as addAllDevices } from '../../slices/DevicesSlice';
 import { AnyAction } from '@reduxjs/toolkit';
 import { AiOutlineInfoCircle } from 'react-icons/ai';
-import { getDevices } from '../../utils/IpcUtils';
+import { getDevices, sendTestNotification } from '../../utils/IpcUtils';
 
 
 const confirmationActions: ConfirmationItems = {
@@ -50,6 +50,26 @@ const refreshDevices = (showToast = true) => {
 
     if (showToast) {
         showSuccessToast({ id: 'devices', description: 'Successfully refreshed devices!' });
+    }
+};
+
+/** Fire a test push to every registered device and toast the outcome (sent/failed counts). */
+const handleTestNotification = async () => {
+    const res = await sendTestNotification();
+    if (!res || !res.configured) {
+        showErrorToast({ id: 'test-push', description: 'No push provider is configured yet — set up FCM or Web Push first.' });
+        return;
+    }
+    if (res.total === 0) {
+        showErrorToast({ id: 'test-push', description: 'No devices are registered to receive a test notification.' });
+        return;
+    }
+    if (res.sent === 0) {
+        showErrorToast({ id: 'test-push', description: `Test notification failed for all ${res.total} device(s).` });
+    } else if (res.failed > 0) {
+        showSuccessToast({ id: 'test-push', description: `Sent to ${res.sent}/${res.total} device(s); ${res.failed} failed.` });
+    } else {
+        showSuccessToast({ id: 'test-push', description: `Test notification sent to ${res.sent} device(s)!` });
     }
 };
 
@@ -93,6 +113,9 @@ export const DevicesLayout = (): JSX.Element => {
                         <Menu.Dropdown>
                             <Menu.Item leftSection={<BiRefresh />} onClick={() => refreshDevices()}>
                                 Refresh Devices
+                            </Menu.Item>
+                            <Menu.Item leftSection={<FiSend />} onClick={() => handleTestNotification()}>
+                                Send Test Notification
                             </Menu.Item>
                             <Menu.Item leftSection={<FiTrash />} onClick={() => confirm('clearDevices')}>
                                 Clear Devices

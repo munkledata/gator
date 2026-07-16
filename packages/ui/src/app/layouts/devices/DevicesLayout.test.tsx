@@ -14,21 +14,24 @@ vi.mock("../../utils/ToastUtils", () => ({
     showErrorToast: vi.fn()
 }));
 
-// getDevices is the refresh seam; clearDevices is fired by DevicesSlice.clear().
-const { getDevices, clearDevices } = vi.hoisted(() => ({
+// getDevices is the refresh seam; clearDevices is fired by DevicesSlice.clear();
+// sendTestNotification backs the "Send Test Notification" menu item.
+const { getDevices, clearDevices, sendTestNotification } = vi.hoisted(() => ({
     getDevices: vi.fn(),
-    clearDevices: vi.fn()
+    clearDevices: vi.fn(),
+    sendTestNotification: vi.fn()
 }));
-vi.mock("../../utils/IpcUtils", () => ({ getDevices, clearDevices }));
+vi.mock("../../utils/IpcUtils", () => ({ getDevices, clearDevices, sendTestNotification }));
 
 import { DevicesLayout } from "./DevicesLayout";
-import { showSuccessToast } from "../../utils/ToastUtils";
+import { showSuccessToast, showErrorToast } from "../../utils/ToastUtils";
 
 afterEach(cleanup);
 beforeEach(() => {
     vi.clearAllMocks();
     getDevices.mockResolvedValue([]);
     clearDevices.mockResolvedValue(undefined);
+    sendTestNotification.mockResolvedValue({ total: 2, sent: 2, failed: 0, configured: true });
 });
 
 const makeDevices = () => [
@@ -61,6 +64,71 @@ describe("DevicesLayout", () => {
 
         expect(getDevices).toHaveBeenCalled();
         expect(showSuccessToast).toHaveBeenCalled();
+    });
+
+    test("Send Test Notification calls the seam and toasts the sent count", async () => {
+        renderWithProviders(<DevicesLayout />, { preloadedState: withDevices() });
+
+        await userEvent.click(screen.getByRole("button", { name: "Manage" }));
+        await userEvent.click(await screen.findByText("Send Test Notification"));
+
+        expect(sendTestNotification).toHaveBeenCalled();
+        expect(showSuccessToast).toHaveBeenCalledWith(
+            expect.objectContaining({ description: expect.stringContaining("2 device") })
+        );
+    });
+
+    test("Send Test Notification error-toasts when no push provider is configured", async () => {
+        sendTestNotification.mockResolvedValue({ total: 0, sent: 0, failed: 0, configured: false });
+        renderWithProviders(<DevicesLayout />, { preloadedState: withDevices() });
+
+        await userEvent.click(screen.getByRole("button", { name: "Manage" }));
+        await userEvent.click(await screen.findByText("Send Test Notification"));
+
+        expect(showErrorToast).toHaveBeenCalledWith(
+            expect.objectContaining({ description: expect.stringMatching(/no push provider/i) })
+        );
+        expect(showSuccessToast).not.toHaveBeenCalled();
+    });
+
+    test("Send Test Notification error-toasts (not success) when EVERY device fails", async () => {
+        // The honesty-critical branch: total failure must never show a "sent!" toast.
+        sendTestNotification.mockResolvedValue({ total: 2, sent: 0, failed: 2, configured: true });
+        renderWithProviders(<DevicesLayout />, { preloadedState: withDevices() });
+
+        await userEvent.click(screen.getByRole("button", { name: "Manage" }));
+        await userEvent.click(await screen.findByText("Send Test Notification"));
+
+        expect(showErrorToast).toHaveBeenCalledWith(
+            expect.objectContaining({ description: expect.stringMatching(/failed for all/i) })
+        );
+        expect(showSuccessToast).not.toHaveBeenCalled();
+    });
+
+    test("Send Test Notification error-toasts when push is configured but no devices are registered", async () => {
+        sendTestNotification.mockResolvedValue({ total: 0, sent: 0, failed: 0, configured: true });
+        renderWithProviders(<DevicesLayout />, { preloadedState: withDevices() });
+
+        await userEvent.click(screen.getByRole("button", { name: "Manage" }));
+        await userEvent.click(await screen.findByText("Send Test Notification"));
+
+        expect(showErrorToast).toHaveBeenCalledWith(
+            expect.objectContaining({ description: expect.stringMatching(/no devices/i) })
+        );
+        expect(showSuccessToast).not.toHaveBeenCalled();
+    });
+
+    test("Send Test Notification success-toasts a partial result with the failed count", async () => {
+        sendTestNotification.mockResolvedValue({ total: 3, sent: 2, failed: 1, configured: true });
+        renderWithProviders(<DevicesLayout />, { preloadedState: withDevices() });
+
+        await userEvent.click(screen.getByRole("button", { name: "Manage" }));
+        await userEvent.click(await screen.findByText("Send Test Notification"));
+
+        expect(showSuccessToast).toHaveBeenCalledWith(
+            expect.objectContaining({ description: expect.stringMatching(/2\/3.*1 failed/i) })
+        );
+        expect(showErrorToast).not.toHaveBeenCalled();
     });
 
     test("Clear Devices confirms then empties the list", async () => {

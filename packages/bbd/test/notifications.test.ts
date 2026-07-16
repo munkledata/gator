@@ -4,6 +4,9 @@ import { FcmProvider, type FcmFetch, type FcmResponse } from "../src/notificatio
 import { parseServiceAccount } from "../src/notifications/fcm/serviceAccount";
 import { NotificationRegistry } from "../src/notifications/NotificationRegistry";
 import { buildNotificationRegistry } from "../src/notifications/buildNotificationRegistry";
+import { WebPushProvider } from "../src/notifications/WebPushProvider";
+import { PushHttpError } from "../src/notifications/pushErrors";
+import { InMemoryConfigStore } from "../src/data/config-db/ConfigStore";
 import { NotificationsConfigSchema } from "../src/config/configSchema";
 import { createConsoleLogger } from "../src/core/logger";
 import type { Device, FcmDevice, NotificationPayload } from "../src/notifications/types";
@@ -124,6 +127,68 @@ test("dispatch dedups by send target — one push per token even if registered u
         payload
     );
     assert.equal(two.length, 2, "two different tokens → two deliveries");
+});
+
+test("dispatch prunes a DEAD FCM target (404) via onDeadDevice, but KEEPS a transient failure (500)", async () => {
+    // 404 UNREGISTERED → the token is gone → prune it.
+    const dead = fakeTransport(404);
+    const pruned: string[] = [];
+    const reg404 = new NotificationRegistry(silent, { onDeadDevice: d => void pruned.push(d.id) });
+    reg404.register(new FcmProvider({ credentials: creds, fetch: dead.fetch, sign: () => "SIG", now: () => 0 }));
+    const r = await reg404.dispatch([fcmDevice], payload);
+    assert.equal(r[0]!.result.ok, false);
+    assert.deepEqual(pruned, ["d1"], "a 404 token is pruned");
+
+    // 500 is transient — pruning here would silently kill a LIVE device, so it must not happen.
+    const transient = fakeTransport(500);
+    const wronglyPruned: string[] = [];
+    const reg500 = new NotificationRegistry(silent, { onDeadDevice: d => void wronglyPruned.push(d.id) });
+    reg500.register(new FcmProvider({ credentials: creds, fetch: transient.fetch, sign: () => "SIG", now: () => 0 }));
+    await reg500.dispatch([fcmDevice], payload);
+    assert.deepEqual(wronglyPruned, [], "a 5xx failure must NOT prune the device");
+});
+
+test("dispatch prunes a DEAD Web Push subscription (410 Gone) end to end", async () => {
+    const pruned: string[] = [];
+    const reg = new NotificationRegistry(silent, { onDeadDevice: d => void pruned.push(d.id) });
+    // A Web Push transport reporting the subscription is Gone (the sender throws PushHttpError(410)).
+    reg.register(new WebPushProvider(async () => { throw new PushHttpError("Web Push send failed: HTTP 410: gone", 410); }));
+    const wpDevice: Device = {
+        id: "w1", name: "Browser", provider: "webpush",
+        subscription: { endpoint: "https://push.example/x", keys: { p256dh: "p", auth: "a" } }, createdAt: 0
+    };
+    const r = await reg.dispatch([wpDevice], payload);
+    assert.equal(r[0]!.result.ok, false);
+    assert.deepEqual(pruned, ["w1"], "a 410 Gone subscription is pruned");
+});
+
+test("wiring the prune callback to a real store actually removes the dead device row", async () => {
+    // Exercises the exact backend wiring: onDeadDevice = device => configStore.removeDevice(device.id).
+    const store = new InMemoryConfigStore();
+    await store.upsertDevice(fcmDevice);
+    assert.equal((await store.listDevices()).length, 1);
+
+    const dead = fakeTransport(404);
+    const reg = new NotificationRegistry(silent, { onDeadDevice: d => store.removeDevice(d.id) });
+    reg.register(new FcmProvider({ credentials: creds, fetch: dead.fetch, sign: () => "SIG", now: () => 0 }));
+    await reg.dispatch([fcmDevice], payload);
+
+    assert.deepEqual(await store.listDevices(), [], "the dead device was removed from the store");
+});
+
+test("an ASYNC prune-callback rejection is swallowed — delivery to the other devices still completes", async () => {
+    const dead = fakeTransport(404);
+    // Prod's callback returns a Promise (configStore.removeDevice), so model an async REJECTION.
+    const reg = new NotificationRegistry(silent, {
+        onDeadDevice: () => Promise.reject(new Error("device store is down"))
+    });
+    reg.register(new FcmProvider({ credentials: creds, fetch: dead.fetch, sign: () => "SIG", now: () => 0 }));
+    const results = await reg.dispatch(
+        [fcmDevice, { id: "d2", name: "Phone2", provider: "fcm", token: "tok-2", createdAt: 0 }],
+        payload
+    );
+    assert.equal(results.length, 2, "both devices still get a DeliveryResult despite the rejecting prune");
+    assert.ok(results.every(r => !r.result.ok));
 });
 
 test("buildNotificationRegistry: FCM is the default and is registered", () => {

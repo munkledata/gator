@@ -50,6 +50,12 @@ export interface AdminCommandDeps {
     version: string;
     /** Push a Socket.IO event to all connected clients (former main->renderer pushes). */
     emit: (event: string, data: unknown) => void;
+    /**
+     * Send a test push to every registered device (the dashboard's "Send Test Notification"
+     * button). Returns per-attempt counts. Optional so tests/servers built without the push
+     * registry still construct; the channel then reports a clean "no push configured" result.
+     */
+    testPush?: () => Promise<{ total: number; sent: number; failed: number }>;
     logger: Logger;
     /** Recent-log ring buffer backing the read-only `get-logs` channel. */
     logBuffer: LogBuffer;
@@ -286,6 +292,15 @@ export function buildAdminCommandOperations(deps: AdminCommandDeps): Operation[]
                     "Make sure Messages is open and signed in, SIP is disabled (required to inject the helper), and the Private API toggle is on — then click Restart iMessage to re-inject the helper."
             }
         ],
+
+        // Send a test push to every registered device (dashboard "Send Test Notification" button).
+        // Password-accessible (NOT admin-only): a benign action the app's own UI invokes. Returns
+        // {total, sent, failed}; total:0 means no devices are registered. When the server was built
+        // without a push registry (deps.testPush absent), report a clean zeroed result.
+        "send-test-notification": async () => {
+            if (!deps.testPush) return { total: 0, sent: 0, failed: 0, configured: false };
+            return { ...(await deps.testPush()), configured: true };
+        },
 
         // --- server-management actions (password-accessible; the app's Server Management screen) ---
         // These are intentionally NOT in ADMIN_ONLY_CHANNELS: unlike `reinject-helper` (kept

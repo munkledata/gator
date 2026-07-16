@@ -1,4 +1,5 @@
 import { type Result, ok, err, toError } from "../core/result";
+import { PushHttpError } from "./pushErrors";
 import type { NotificationProvider } from "./NotificationProvider";
 import type { FcmDevice, NotificationPayload } from "./types";
 import type { FcmServiceAccount } from "./fcm/serviceAccount";
@@ -103,7 +104,9 @@ export class FcmProvider implements NotificationProvider<FcmDevice> {
             });
             if (!res.ok) {
                 const body = await res.text().catch(() => "");
-                return err(new Error(`FCM send returned HTTP ${res.status}${body ? `: ${body}` : ""}`));
+                // Carry the HTTP status so the registry can prune a dead token (404 UNREGISTERED)
+                // without string-matching. 401/403/400 stay non-prunable (config/payload issues).
+                return err(new PushHttpError(`FCM send returned HTTP ${res.status}${body ? `: ${body}` : ""}`, res.status));
             }
             return ok(undefined);
         } catch (e) {
