@@ -35,6 +35,13 @@ export interface CoreOperationDeps {
     configStore: ConfigStore;
     version: string;
     now?: () => number;
+    /**
+     * Whether deletion detection is active (the DeletedMessageReader is enabled = this macOS has
+     * the `chat_recoverable_message_join` table). Surfaced as `supports_message_deleted` so the app
+     * can gate its `message-deleted` handling (schema-gaps P6). Optional/defaults to false — a
+     * degraded read path or an older macOS reports the capability off.
+     */
+    supportsMessageDeleted?: boolean;
 }
 
 /**
@@ -70,6 +77,9 @@ export function buildCoreOperations(deps: CoreOperationDeps): Operation[] {
                     private_api: cfg.enablePrivateApi,
                     proxy_service: cfg.tunnelProvider === "none" ? null : cfg.tunnelProvider,
                     supports_header_auth: true, // Gator's REST+socket adapters accept Authorization: Bearer
+                    // Deletion detection active (Recently-Deleted table present + reader enabled),
+                    // so clients may subscribe to `message-deleted` (schema-gaps P6).
+                    supports_message_deleted: deps.supportsMessageDeleted ?? false,
                     rcs: cfg.rcsEnabled // Google Messages RCS/SMS bridge available (Prompt 5)
                 };
             }

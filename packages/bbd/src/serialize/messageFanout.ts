@@ -1,6 +1,9 @@
 import type { EventBus } from "../core/bus";
 import type { DomainEvents } from "../events";
 import type { Logger } from "../core/logger";
+import type { MessageDeletedV1 } from "@bluebubbles/protocol";
+import { appleDateToUnixMs } from "../data/imessage/appleConstants";
+import type { DeletedMessageRow } from "../data/imessage/DeletedMessageReader";
 import { serializeMessage, type MessageExtra } from "./messageSerializer";
 
 /**
@@ -22,7 +25,7 @@ export interface MessageFanoutDeps {
     /** Hand off to the webhook subscriber. */
     webhook: (type: string, dto: unknown) => void | Promise<void>;
     /** Deliver a push notification to registered devices (optional sink). */
-    notify?: (type: "new-message" | "updated-message", dto: unknown) => void | Promise<void>;
+    notify?: (type: "new-message" | "updated-message" | "message-deleted", dto: unknown) => void | Promise<void>;
     /**
      * Resolve the message's chats[] + sender handle from the raw row (by ROWID / handle_id).
      * Injected so this module stays free of the chat.db readers. Optional: when absent the
@@ -79,4 +82,27 @@ export function wireMessageFanout(bus: EventBus<DomainEvents>, deps: MessageFano
     };
     bus.on("new-message", handler("new-message"));
     bus.on("updated-message", handler("updated-message"));
+
+    // Deletion fanout (schema-gaps P6): the DeletedMessageReader emits `message-deleted` with a
+    // raw DeletedMessageRow (delete_date in Apple nanos). Project it to the MessageDeletedV1 wire
+    // DTO (dateDeleted in Unix ms) and deliver to the SAME three sinks, following the exact
+    // socket/webhook/push registration pattern above. The push is a data-only sync — the app
+    // removes the message from its store — never a display notification.
+    bus.on("message-deleted", (raw: unknown) => {
+        const row = (raw ?? {}) as Partial<DeletedMessageRow>;
+        const dto: MessageDeletedV1 = {
+            guid: typeof row.guid === "string" ? row.guid : "",
+            chatGuid: typeof row.chatGuid === "string" ? row.chatGuid : null,
+            dateDeleted: appleDateToUnixMs(typeof row.deleteDate === "number" ? row.deleteDate : null, "nanoseconds")
+        };
+        deps.emit("message-deleted", dto);
+        Promise.resolve(deps.webhook("message-deleted", dto)).catch(e =>
+            deps.logger?.error("webhook fanout (message-deleted) failed", e)
+        );
+        if (deps.notify) {
+            Promise.resolve(deps.notify("message-deleted", dto)).catch(e =>
+                deps.logger?.error("push fanout (message-deleted) failed", e)
+            );
+        }
+    });
 }

@@ -17,6 +17,20 @@ export interface Cursor {
     maxDateRetracted: number;
     maxDateDelivered: number;
     maxDateRead: number;
+    /**
+     * High-water mark for deletion detection (schema-gaps P6): the largest `delete_date` in
+     * `chat_recoverable_message_join` already emitted as `message-deleted`, in RAW Apple/Cocoa
+     * nanoseconds (same unit as the other date marks — the serializer converts to Unix ms).
+     *
+     * This mark is NOT part of {@link DATE_FIELDS}/{@link advanceCursor} — those track the
+     * `message` table (inserts/edits/receipts). Deletions live in a separate table with no
+     * monotonic ROWID cursor, so {@link DeletedMessageReader} owns the delta query and advances
+     * this field independently on each poll.
+     *
+     * CRITICAL: on first run/upgrade it is SEEDED to the DB's current max delete_date (see
+     * FileCursorStore), never 0 — a 0 default would replay every historical deletion once.
+     */
+    maxDeleteDate: number;
 }
 
 export const INITIAL_CURSOR: Cursor = {
@@ -25,7 +39,8 @@ export const INITIAL_CURSOR: Cursor = {
     maxDateEdited: 0,
     maxDateRetracted: 0,
     maxDateDelivered: 0,
-    maxDateRead: 0
+    maxDateRead: 0,
+    maxDeleteDate: 0
 };
 
 const DATE_FIELDS: readonly [column: string, cursorKey: keyof Cursor][] = [

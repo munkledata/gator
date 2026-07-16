@@ -2,6 +2,7 @@ import type { EventBus } from "../../core/bus";
 import type { Logger } from "../../core/logger";
 import type { DomainEvents } from "../../events";
 import type { MessageReader } from "./MessageReader";
+import type { DeletedMessageReader } from "./DeletedMessageReader";
 import { type Cursor, INITIAL_CURSOR } from "./cursor";
 
 /** Persistence for the detection cursor (e.g. a row in the config DB). */
@@ -22,19 +23,31 @@ const asNumber = (v: unknown): number => (typeof v === "number" ? v : 0);
  * advanced and persisted, so a restart resumes exactly where it left off. This is
  * the same event surface the legacy `IMessageListener` exposed, so downstream
  * (the serializer, sinks) is unaffected.
+ *
+ * When a {@link DeletedMessageReader} is supplied (macOS 13+), the SAME tick also detects
+ * "Recently Deleted" rows and emits `message-deleted` — deletions leave no trace in the
+ * insert/update cursor, so this is the only way clients learn a message was removed (P6).
  */
 export class IMessageListener {
     readonly #reader: MessageReader;
+    readonly #deletedReader: DeletedMessageReader | undefined;
     readonly #cursorStore: CursorStore;
     readonly #bus: EventBus<DomainEvents>;
     readonly #logger: Logger;
     #cursor: Cursor = INITIAL_CURSOR;
 
-    constructor(reader: MessageReader, cursorStore: CursorStore, bus: EventBus<DomainEvents>, logger: Logger) {
+    constructor(
+        reader: MessageReader,
+        cursorStore: CursorStore,
+        bus: EventBus<DomainEvents>,
+        logger: Logger,
+        deletedReader?: DeletedMessageReader
+    ) {
         this.#reader = reader;
         this.#cursorStore = cursorStore;
         this.#bus = bus;
         this.#logger = logger.child({ component: "IMessageListener" });
+        this.#deletedReader = deletedReader;
     }
 
     async init(): Promise<void> {
@@ -65,11 +78,31 @@ export class IMessageListener {
             this.#bus.emit(isNew ? "new-message" : "updated-message", row);
         }
 
-        if (rows.length > 0) {
-            this.#cursor = cursor;
-            await this.#cursorStore.save(cursor);
-            this.#logger.debug(`emitted ${rows.length} change(s); cursor at ROWID ${cursor.lastRowId}`);
+        // Deletion detection, same tick. Runs AFTER the message read so a deletion-read failure
+        // can't drop message events. Reads from the SAME start-of-poll cursor (the deletion mark is
+        // independent of the message ROWID/date marks) and only advances maxDeleteDate. Degrades to
+        // "no deletions" when the reader is absent (older macOS / degraded read path) or throws
+        // (transient chat.db busy) — never propagates out of poll (invariant 5, audit F19).
+        let nextCursor = cursor;
+        let deletedCount = 0;
+        if (this.#deletedReader) {
+            try {
+                const del = this.#deletedReader.readSince(previous);
+                for (const d of del.rows) this.#bus.emit("message-deleted", d);
+                deletedCount = del.rows.length;
+                nextCursor = { ...nextCursor, maxDeleteDate: del.maxDeleteDate };
+            } catch (e) {
+                this.#logger.error("deletion read failed; skipping deletions this poll (cursor unchanged)", e);
+            }
         }
-        return rows.length;
+
+        if (rows.length > 0 || deletedCount > 0) {
+            this.#cursor = nextCursor;
+            await this.#cursorStore.save(nextCursor);
+            this.#logger.debug(
+                `emitted ${rows.length} change(s) + ${deletedCount} deletion(s); cursor at ROWID ${nextCursor.lastRowId}`
+            );
+        }
+        return rows.length + deletedCount;
     }
 }

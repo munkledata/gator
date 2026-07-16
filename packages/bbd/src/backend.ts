@@ -70,6 +70,7 @@ import { Scheduler } from "./scheduled/Scheduler";
 import { buildScheduledOperations } from "./api/operations/scheduledOperations";
 import type { DomainEvents } from "./events";
 import { MessageReader } from "./data/imessage/MessageReader";
+import { DeletedMessageReader } from "./data/imessage/DeletedMessageReader";
 import { IMessageListener } from "./data/imessage/IMessageListener";
 import { ChatDbWatcher } from "./data/imessage/watcher";
 import { FileCursorStore } from "./data/imessage/FileCursorStore";
@@ -254,6 +255,11 @@ export async function startBbdBackend(options: BackendOptions = {}): Promise<Run
     const handleReader = new HandleReader(chatDb, schema.handle);
     const attachmentReader = new AttachmentReader(chatDb, schema.attachment);
     const messageReader = new MessageReader(chatDb, schema.message);
+    // Deletion detection (schema-gaps P6): reads the "Recently Deleted" join table when this macOS
+    // has it. `enabled` gates supports_message_deleted; it also seeds the cursor's maxDeleteDate so
+    // historical deletions don't replay (below). Disabled automatically on a degraded/empty chat.db
+    // (the table won't exist), so it never throws.
+    const deletedMessageReader = new DeletedMessageReader(chatDb);
     const attachmentStreamer = new AttachmentStreamer(chatDb);
     // sips-backed image resize/transcode + dimensions for the attachment routes (no native dep).
     const imageProcessor = new ImageProcessor(logger);
@@ -420,7 +426,15 @@ export async function startBbdBackend(options: BackendOptions = {}): Promise<Run
     const rcsSender = new RcsSender({ source: () => rcsSidecar, logger });
 
     const registry = new OperationRegistry()
-        .registerAll(buildCoreOperations({ configStore, version: BBD_VERSION }))
+        .registerAll(
+            buildCoreOperations({
+                configStore,
+                version: BBD_VERSION,
+                // Reflect the LIVE capability: true only when this macOS exposes the Recently-Deleted
+                // table (reader enabled), so the app gates `message-deleted` on real support (P6).
+                supportsMessageDeleted: deletedMessageReader.enabled
+            })
+        )
         .registerAll(buildAdminOperations({ configService, version: BBD_VERSION, startedAt: Date.now() }))
         .registerAll(
             buildReadOperations({
@@ -565,7 +579,12 @@ export async function startBbdBackend(options: BackendOptions = {}): Promise<Run
     //     at "Sent" until the chat is reopened. Data-only (never a display notification), so it
     //     cannot re-alert. Encryption (FCM AEAD_GCM_V1 / Web Push) lives inside
     //     `notifications.dispatch` — reused, never duplicated.
-    const pushMessageSink = async (type: "new-message" | "updated-message", dto: unknown): Promise<void> => {
+    //   • message-deleted (P6) → also a SILENT data-only sync: the app removes the message from its
+    //     store. Never a display notification, so it can't alert. Same dispatch/encryption path.
+    const pushMessageSink = async (
+        type: "new-message" | "updated-message" | "message-deleted",
+        dto: unknown
+    ): Promise<void> => {
         const devices = await configStore.listDevices();
         if (devices.length === 0) return;
         await notifications.dispatch(devices, { type, data: dto, priority: "high" });
@@ -886,8 +905,13 @@ export async function startBbdBackend(options: BackendOptions = {}): Promise<Run
         })
     );
 
-    const cursorStore = new FileCursorStore(path.join(userDataPath, "cursor.json"));
-    const listener = new IMessageListener(messageReader, cursorStore, domainBus, logger);
+    // Seed maxDeleteDate to the CURRENT max delete_date on first run / upgrade from a pre-P6 cursor
+    // file, so the up-to-30-days of already-in-Recently-Deleted rows aren't replayed as
+    // `message-deleted` (DeletedMessageReader / FileCursorStore). Lazy — only queried at load().
+    const cursorStore = new FileCursorStore(path.join(userDataPath, "cursor.json"), {
+        seedMaxDeleteDate: () => deletedMessageReader.currentMaxDeleteDate()
+    });
+    const listener = new IMessageListener(messageReader, cursorStore, domainBus, logger, deletedMessageReader);
     // A poll failure (transient SQLITE_BUSY/IOERR on chat.db) must not become an unhandled
     // rejection that crashes the daemon (audit F19) — log and let the next watcher tick retry.
     const watcher = new ChatDbWatcher(messagesDir, () => {

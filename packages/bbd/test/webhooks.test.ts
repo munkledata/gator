@@ -9,6 +9,7 @@ import { buildWebhookOperations } from "../src/api/operations/webhookOperations"
 import { WebhookDispatcher, isPublicHttpUrl, type WebhookFetch } from "../src/networking/webhook";
 import { wireMessageFanout } from "../src/serialize/messageFanout";
 import { FileCursorStore } from "../src/data/imessage/FileCursorStore";
+import { INITIAL_CURSOR } from "../src/data/imessage/cursor";
 import { EventBus } from "../src/core/bus";
 import { executeOperation } from "../src/api/execute";
 import { createConsoleLogger } from "../src/core/logger";
@@ -120,15 +121,98 @@ test("live fanout still emits (without chats[]) when hydration throws (audit F1/
     assert.equal("chats" in emitted[0]!, false, "no chats[] when hydration failed");
 });
 
-test("FileCursorStore round-trips the cursor and resets on a missing file", async () => {
+test("message-deleted fanout projects the DeletedMessageRow to MessageDeletedV1 across all sinks (P6)", async () => {
+    const bus = new EventBus<DomainEvents>();
+    const emitted: Array<{ type: string; dto: Record<string, unknown> }> = [];
+    const hooked: Array<{ type: string; dto: Record<string, unknown> }> = [];
+    const pushed: Array<{ type: string; dto: Record<string, unknown> }> = [];
+    wireMessageFanout(bus, {
+        emit: (type, dto) => emitted.push({ type, dto: dto as Record<string, unknown> }),
+        webhook: (type, dto) => void hooked.push({ type, dto: dto as Record<string, unknown> }),
+        notify: (type, dto) => void pushed.push({ type, dto: dto as Record<string, unknown> })
+    });
+
+    // The raw event carries `deleteDate` in Apple/Cocoa nanoseconds (as DeletedMessageReader emits);
+    // the DTO must expose `dateDeleted` in Unix ms. 1e14 ns -> 1e14/1e6 + COCOA_EPOCH = 978407200000.
+    bus.emit("message-deleted", {
+        guid: "g-del",
+        chatGuid: "iMessage;-;+15550001111",
+        deleteDate: 100_000_000_000_000
+    });
+    await Promise.resolve(); // let the .catch-wrapped sinks settle
+
+    assert.equal(emitted[0]!.type, "message-deleted");
+    const dto = emitted[0]!.dto;
+    assert.equal(dto.guid, "g-del");
+    assert.equal(dto.chatGuid, "iMessage;-;+15550001111");
+    assert.equal(dto.dateDeleted, 978_407_200_000, "Apple nanos converted to Unix ms");
+    assert.equal("deleteDate" in dto, false, "raw column name not leaked onto the wire");
+    // The SAME DTO reaches the socket, webhook, AND push sinks.
+    assert.deepEqual(emitted[0]!.dto, hooked[0]!.dto);
+    assert.deepEqual(emitted[0]!.dto, pushed[0]!.dto);
+});
+
+test("FileCursorStore round-trips the cursor (incl. maxDeleteDate) and resets on a missing file", async () => {
     const file = path.join(os.tmpdir(), `bbd-cursor-${process.pid}-${Date.now()}.json`);
     const store = new FileCursorStore(file);
     assert.equal((await store.load()).lastRowId, 0); // missing -> initial
     try {
-        await store.save({ lastRowId: 42, maxDate: 100, maxDateEdited: 0, maxDateRetracted: 0, maxDateDelivered: 0, maxDateRead: 0 });
-        assert.equal((await store.load()).lastRowId, 42);
+        await store.save({
+            lastRowId: 42,
+            maxDate: 100,
+            maxDateEdited: 0,
+            maxDateRetracted: 0,
+            maxDateDelivered: 0,
+            maxDateRead: 0,
+            maxDeleteDate: 9999
+        });
+        const loaded = await store.load();
+        assert.equal(loaded.lastRowId, 42);
+        assert.equal(loaded.maxDeleteDate, 9999, "the new P6 mark round-trips");
     } finally {
         fs.rmSync(file, { force: true });
+    }
+});
+
+test("FileCursorStore seeds maxDeleteDate on a missing/pre-P6 file, preserves a persisted one (P6)", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-seed-"));
+    try {
+        // (1) Missing file (fresh install) -> seed from the callback, never 0.
+        const missing = new FileCursorStore(path.join(dir, "a.json"), { seedMaxDeleteDate: () => 777 });
+        assert.equal((await missing.load()).maxDeleteDate, 777);
+
+        // (2) Pre-P6 file (no maxDeleteDate key) -> also seed, other marks preserved.
+        const preP6 = path.join(dir, "b.json");
+        fs.writeFileSync(
+            preP6,
+            JSON.stringify({
+                lastRowId: 5,
+                maxDate: 100,
+                maxDateEdited: 0,
+                maxDateRetracted: 0,
+                maxDateDelivered: 0,
+                maxDateRead: 0
+            })
+        );
+        const upgraded = new FileCursorStore(preP6, { seedMaxDeleteDate: () => 777 });
+        const loaded = await upgraded.load();
+        assert.equal(loaded.maxDeleteDate, 777, "missing key is seeded, not defaulted to 0");
+        assert.equal(loaded.lastRowId, 5, "other persisted marks are preserved");
+
+        // (3) Post-P6 file (key present, genuine 0) -> preserved; seed NOT consulted.
+        const postP6 = path.join(dir, "c.json");
+        fs.writeFileSync(postP6, JSON.stringify({ ...INITIAL_CURSOR, maxDeleteDate: 0 }));
+        let seedCalls = 0;
+        const kept = new FileCursorStore(postP6, {
+            seedMaxDeleteDate: () => {
+                seedCalls++;
+                return 777;
+            }
+        });
+        assert.equal((await kept.load()).maxDeleteDate, 0, "a genuine persisted 0 is kept");
+        assert.equal(seedCalls, 0, "seed is not consulted when the key is present");
+    } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
     }
 });
 

@@ -1,0 +1,133 @@
+import type DatabaseType from "better-sqlite3";
+import { tableExists } from "./schema";
+import type { Cursor } from "./cursor";
+
+/**
+ * The macOS 13+ "Recently Deleted" join table. Absent on older macOS — the reader gates on it
+ * existing and reports disabled/empty when it doesn't, so the SELECT never references a missing
+ * table (invariant 5: readers degrade, never throw).
+ */
+export const RECOVERABLE_JOIN_TABLE = "chat_recoverable_message_join";
+
+/**
+ * One detected deletion. `deleteDate` is RAW Apple/Cocoa nanoseconds — the same unit the cursor
+ * stores and the serializer/fanout converts to Unix ms via `appleDateToUnixMs` (verified against
+ * the live DB: `delete_date` values are ~8.0e17, well above the ns/seconds threshold).
+ */
+export interface DeletedMessageRow {
+    guid: string;
+    chatGuid: string | null;
+    deleteDate: number;
+}
+
+export interface DeletedReadResult {
+    rows: DeletedMessageRow[];
+    /** The new deletion high-water mark (raw Apple nanos) after this read — feeds cursor.maxDeleteDate. */
+    maxDeleteDate: number;
+}
+
+/**
+ * Detects message deletions by watching `chat_recoverable_message_join` (macOS 13+ "Recently
+ * Deleted"). The insert/update cursor ({@link MessageReader}) only ever sees rows appear or change
+ * in the `message` table — a delete produces no such change — so a client would show deleted
+ * content forever. This reader closes that gap with its own high-water mark.
+ *
+ * OUT OF SCOPE (v1): a "hard" delete that skips Recently Deleted — deleting a whole chat, or a
+ * message on a device syncing an already-emptied trash — leaves NO row here; it surfaces only in
+ * the `deleted_messages` / `sync_deleted_messages` tombstone tables (guid only, no chat). A future
+ * reader wanting whole-chat / hard-delete detection should add a second delta over those tables.
+ *
+ * RECOVERY NUANCE (v1): a user can RECOVER a message within 30 days. Recovery removes the row from
+ * this table and the message's own dates do NOT change, so it will NOT re-emit as `new-message`
+ * (the ROWID is below the insert cursor and no tracked date advanced). Clients that removed the
+ * message on `message-deleted` won't see it come back until a full resync. Accepted for v1.
+ */
+export class DeletedMessageReader {
+    readonly #db: DatabaseType.Database;
+    readonly #enabled: boolean;
+
+    constructor(db: DatabaseType.Database) {
+        this.#db = db;
+        // macOS < 13 (no "Recently Deleted") has no such table → reader permanently disabled:
+        // currentMaxDeleteDate()/readSince() return 0/empty and never touch the DB.
+        this.#enabled = tableExists(db, RECOVERABLE_JOIN_TABLE);
+    }
+
+    /** True when this macOS exposes the Recently-Deleted table (drives supports_message_deleted). */
+    get enabled(): boolean {
+        return this.#enabled;
+    }
+
+    /**
+     * The DB's current max `delete_date` (raw Apple nanos), or 0 when the table is absent/empty.
+     *
+     * This SEEDS `cursor.maxDeleteDate` on first run / upgrade (see FileCursorStore). Seeding to
+     * the current max — not 0 — is load-bearing: the recoverable table already holds up to 30 days
+     * of pre-existing deletions, and a 0 seed would replay every one of them as `message-deleted`
+     * the first time a P6 server polls. With the seed, the first poll's `delete_date > @seed`
+     * clause matches nothing (nothing exceeds the max), so historical deletions never emit.
+     */
+    currentMaxDeleteDate(): number {
+        if (!this.#enabled) return 0;
+        const row = this.#db.prepare(`SELECT MAX(delete_date) AS m FROM ${RECOVERABLE_JOIN_TABLE}`).get() as
+            | { m: number | null }
+            | undefined;
+        return typeof row?.m === "number" ? row.m : 0;
+    }
+
+    /**
+     * Read every deletion whose `delete_date` advanced past the cursor and report the new mark.
+     *
+     * Delta query — `delete_date > @maxDeleteDate`, joining `message` to recover the deleted
+     * message's guid and `chat` for the chat guid. The only value is the bound `@maxDeleteDate`;
+     * the table/column identifiers are fixed literals (a hardcoded constant, not user input).
+     *
+     * NEVER-MISS / NEVER-RE-EMIT (invariant 6) — `maxDeleteDate` is the single high-water mark of
+     * the largest `delete_date` already emitted:
+     *  - Never re-emit: every returned row has `delete_date > maxDeleteDate_before`. We then set
+     *    `maxDeleteDate = max(delete_date)` over the batch, so every emitted row now satisfies
+     *    `delete_date <= maxDeleteDate`, and the next poll's `> maxDeleteDate` excludes them all. A
+     *    row only reappears if its `delete_date` grows — i.e. the user recovered then re-deleted
+     *    the message, minting a strictly larger delete_date, which is a genuinely new deletion that
+     *    SHOULD re-emit.
+     *  - Never miss: `delete_date` is wall-clock deletion time, monotonically non-decreasing. We
+     *    seed the mark to the DB's current max on first run (currentMaxDeleteDate), so a poll only
+     *    ever skips deletions that predate this server — which we intentionally never emit. Any
+     *    deletion made while the server runs has `delete_date >= seed`; the first exceeding the
+     *    last-emitted max qualifies and is caught on the next poll.
+     *  - Tie caveat (documented; matches the message cursor's `>`-on-dates for edits/receipts): a
+     *    batch delete may stamp N rows with the SAME `delete_date` D. They are all caught together
+     *    in the first poll that sees D (`> maxDeleteDate` returns every row with delete_date D at
+     *    once), advancing the mark to D. The only unhandled case is identical-D rows becoming
+     *    visible to a LATER poll after the mark already reached D — which needs Apple to write
+     *    same-nanosecond rows non-atomically across a watcher-fired poll boundary, not observable
+     *    in practice. `>=` would re-emit already-seen deletions (worse), so we match `>`.
+     */
+    readSince(cursor: Cursor): DeletedReadResult {
+        if (!this.#enabled) return { rows: [], maxDeleteDate: cursor.maxDeleteDate };
+        const sql =
+            `SELECT m.guid AS guid, c.guid AS chatGuid, crmj.delete_date AS deleteDate ` +
+            `FROM ${RECOVERABLE_JOIN_TABLE} crmj ` +
+            `JOIN message m ON m.ROWID = crmj.message_id ` +
+            `JOIN chat c ON c.ROWID = crmj.chat_id ` +
+            `WHERE crmj.delete_date > @maxDeleteDate ORDER BY crmj.delete_date ASC`;
+        const raw = this.#db.prepare(sql).all({ maxDeleteDate: cursor.maxDeleteDate }) as {
+            guid: unknown;
+            chatGuid: unknown;
+            deleteDate: unknown;
+        }[];
+
+        const rows: DeletedMessageRow[] = [];
+        let maxDeleteDate = cursor.maxDeleteDate;
+        for (const r of raw) {
+            // INNER JOIN on message, so guid is normally present; skip defensively if the message
+            // row somehow vanished — we can't emit a deletion for a message we can't name.
+            const guid = typeof r.guid === "string" ? r.guid : null;
+            if (guid == null) continue;
+            const deleteDate = typeof r.deleteDate === "number" ? r.deleteDate : 0;
+            rows.push({ guid, chatGuid: typeof r.chatGuid === "string" ? r.chatGuid : null, deleteDate });
+            if (deleteDate > maxDeleteDate) maxDeleteDate = deleteDate;
+        }
+        return { rows, maxDeleteDate };
+    }
+}

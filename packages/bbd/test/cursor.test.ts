@@ -37,3 +37,13 @@ test("advanceCursor never moves backwards", () => {
     assert.equal(next.lastRowId, 100);
     assert.equal(next.maxDate, 999);
 });
+
+test("advanceCursor leaves the deletion mark (maxDeleteDate) untouched — it's owned by DeletedMessageReader", () => {
+    // The message-table advance must never read or clobber maxDeleteDate; the deletion reader
+    // advances it separately (a delete_date column on the message rows must be ignored here).
+    assert.equal(INITIAL_CURSOR.maxDeleteDate, 0);
+    const start: Cursor = { ...INITIAL_CURSOR, maxDeleteDate: 12345 };
+    const next = advanceCursor(start, [{ ROWID: 9, date: 100, delete_date: 999999 }]);
+    assert.equal(next.maxDeleteDate, 12345, "preserved verbatim across a message advance");
+    assert.equal(next.lastRowId, 9, "message marks still advance normally");
+});

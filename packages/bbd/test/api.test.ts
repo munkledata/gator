@@ -285,6 +285,21 @@ test("server-info returns version aliases and feature/proxy flags", async () => 
     assert.equal(data.private_api, false);
     assert.equal(data.proxy_service, null, "tunnelProvider 'none' maps to null");
     assert.equal(data.supports_header_auth, true);
+    assert.equal(data.supports_message_deleted, false, "capability defaults off when the reader isn't enabled (P6)");
+    await app.close();
+});
+
+test("server-info advertises supports_message_deleted when the reader is enabled (P6)", async () => {
+    const store = new InMemoryConfigStore();
+    const ops = buildCoreOperations({ configStore: store, version: "9.9.9", now: () => 1000, supportsMessageDeleted: true });
+    const app = fastifyApp(new OperationRegistry().registerAll(ops));
+    const res = await app.inject({
+        method: "GET",
+        url: "/api/v1/server/info",
+        headers: { authorization: `Bearer ${PASSWORD}` },
+        remoteAddress: "203.0.113.5"
+    });
+    assert.equal(res.json().data.supports_message_deleted, true);
     await app.close();
 });
 

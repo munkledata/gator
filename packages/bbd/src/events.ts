@@ -11,6 +11,10 @@
 export interface DomainEvents {
     "new-message": unknown;
     "updated-message": unknown;
+    // A message moved to "Recently Deleted" (chat_recoverable_message_join, macOS 13+). Emitted by
+    // the DeletedMessageReader poll in IMessageListener; carries a DeletedMessageRow, fanned out as
+    // the MessageDeletedV1 wire DTO (schema-gaps P6). Additive.
+    "message-deleted": unknown;
     "message-send-error": unknown;
     "group-name-change": unknown;
     "group-icon-changed": unknown;
@@ -33,6 +37,7 @@ export interface DomainEvents {
 export const DOMAIN_EVENT_NAMES: readonly (keyof DomainEvents)[] = [
     "new-message",
     "updated-message",
+    "message-deleted",
     "message-send-error",
     "group-name-change",
     "group-icon-changed",

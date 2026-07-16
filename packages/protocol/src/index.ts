@@ -10,6 +10,7 @@ export type { ResponseFormat, ResponseError, ResponseMetadata, ValidStatus } fro
 export { ResponseMessage, success, failure } from "./v1/envelope";
 export type {
     MessageV1,
+    MessageDeletedV1,
     ChatV1,
     HandleV1,
     AttachmentV1,

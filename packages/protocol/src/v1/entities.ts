@@ -99,6 +99,22 @@ export interface MessageV1 {
 }
 
 /**
+ * The `message-deleted` event payload (schema-gaps P6, macOS 13+). Emitted when a message
+ * lands in "Recently Deleted" (`chat_recoverable_message_join`) so clients can remove it from
+ * their local store/UI — the ROWID/max-date cursor only ever sees inserts and updates, never a
+ * deletion. Gated on {@link ServerInfoV1.supports_message_deleted}; a client that predates the
+ * capability simply never receives the event.
+ */
+export interface MessageDeletedV1 {
+    /** GUID of the deleted message (recovered by joining `message`). */
+    guid: string;
+    /** GUID of the chat the message was in (from `chat`); null if it couldn't be resolved. */
+    chatGuid: string | null;
+    /** When the message was deleted, Unix ms (from `delete_date`); null only if unset. */
+    dateDeleted: number | null;
+}
+
+/**
  * The v1 chat DTO. Field shapes are wire-compatible with the legacy `ChatResponse`
  * (guid, chatIdentifier, displayName, style, isArchived, groupId).
  *
@@ -181,6 +197,14 @@ export interface ServerInfoV1 {
     private_api: boolean;
     proxy_service: string | null;
     supports_header_auth: boolean;
+    /**
+     * Additive (schema-gaps P6): true when the server can detect message deletions and emit the
+     * `message-deleted` event — i.e. this macOS has the `chat_recoverable_message_join`
+     * ("Recently Deleted") table and the reader is enabled. The app gates its deletion handling
+     * on this. Always emitted as a boolean (matches `supports_header_auth`); an old server that
+     * predates it reads as `undefined` (falsy) on the client, byte-identical to before.
+     */
+    supports_message_deleted: boolean;
     /**
      * Additive: true when the Google Messages RCS/SMS bridge is enabled (config `rcsEnabled`).
      * The app gates RCS-chat visibility on this capability. Omitted when the server predates the
