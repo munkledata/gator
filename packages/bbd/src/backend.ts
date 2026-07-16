@@ -49,6 +49,7 @@ import { AppleScriptFallback } from "./messaging/appleScriptFallback";
 import { OsascriptRunner } from "./messaging/OsascriptRunner";
 import { MessageSender } from "./messaging/MessageSender";
 import { buildActionOperations } from "./api/operations/actionOperations";
+import { buildHandleOperations } from "./api/operations/handleOperations";
 import { ContactsService } from "./contacts/ContactsService";
 import { MacContactsSource } from "./contacts/MacContactsSource";
 import { buildContactsOperations } from "./api/operations/contactsOperations";
@@ -383,6 +384,7 @@ export async function startBbdBackend(options: BackendOptions = {}): Promise<Run
             })
         )
         .registerAll(buildActionOperations({ sender, chatReader, rcsSender, rcsCache, rcsEnabled, onRcsSendError: emitRcsSendError }))
+        .registerAll(buildHandleOperations({ sender }))
         .registerAll(buildContactsOperations({ contacts }))
         .registerAll(buildFaceTimeOperations({ facetime: new FaceTimeService(transportFt, logger) }))
         .registerAll(

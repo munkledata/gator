@@ -18,6 +18,14 @@ export interface TransportResponse {
     error?: string;
     /** The message GUID the dylib created — a real send ack. */
     identifier?: string;
+    /**
+     * Any OTHER top-level keys the helper put beside `transactionId` in its reply.
+     * Several helper queries answer with sibling keys instead of a nested `data`
+     * object (e.g. `check-imessage-availability` → `{ transactionId, available }`,
+     * `should-offer-nickname-sharing` → `{ transactionId, share }`), so the caller
+     * reads those here. Present only when at least one such key exists.
+     */
+    extra?: Record<string, unknown>;
 }
 
 export type EventHandler = (event: string, data: Record<string, unknown>) => void;
@@ -152,10 +160,18 @@ export class FramedUdsTransport implements PrivateApiTransport {
 
         const transactionId = message["transactionId"];
         if (typeof transactionId === "string") {
+            // Carry any remaining top-level keys through as `extra` — some helper
+            // replies put their payload beside `transactionId` rather than under
+            // `data` (see TransportResponse.extra).
+            const extra: Record<string, unknown> = {};
+            for (const [k, v] of Object.entries(message)) {
+                if (k !== "transactionId" && k !== "data" && k !== "error" && k !== "identifier") extra[k] = v;
+            }
             this.#txn.resolve(transactionId, {
                 data: message["data"] as Record<string, unknown> | undefined,
                 error: message["error"] as string | undefined,
-                identifier: message["identifier"] as string | undefined
+                identifier: message["identifier"] as string | undefined,
+                ...(Object.keys(extra).length > 0 ? { extra } : {})
             });
             return;
         }

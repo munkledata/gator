@@ -55,6 +55,25 @@ test("handshake + send + real GUID ack over a Unix-domain socket", async () => {
     await transport.stop();
 });
 
+test("surfaces top-level reply siblings via `extra` (helper replies like { transactionId, available })", async () => {
+    const socketPath = sockPath();
+    const transport = new FramedUdsTransport({ socketPath, secret: "s3cr3t", logger: silent });
+    await transport.start();
+    const client = await fakeDylib(socketPath, "s3cr3t", (msg, reply) => {
+        if (msg["action"] === "check-imessage-availability")
+            reply({ transactionId: msg["transactionId"], available: true });
+    });
+    await tick();
+    const res = await transport.send({
+        action: "check-imessage-availability",
+        data: { address: "user@example.com", aliasType: "email" }
+    });
+    assert.deepEqual(res.extra, { available: true });
+    assert.equal(res.error, undefined);
+    client.destroy();
+    await transport.stop();
+});
+
 test("rejects a client presenting the wrong secret", async () => {
     const socketPath = sockPath();
     const transport = new FramedUdsTransport({ socketPath, secret: "right", logger: silent });

@@ -331,6 +331,28 @@ export class MessageSender {
         });
     }
 
+    /**
+     * Ask the injected helper whether `address` is reachable over iMessage (an IDS
+     * availability query — the same check Messages runs while composing). The helper
+     * expects `{ address, aliasType }` where `aliasType: "phone"` routes through
+     * IDSCopyIDForPhoneNumber and anything else through IDSCopyIDForEmailAddress, so
+     * we derive it from the address shape. It replies `{ transactionId, available }`
+     * with `available` as a TOP-LEVEL sibling (not nested under `data`), which the
+     * transport surfaces via `TransportResponse.extra`.
+     */
+    async checkIMessageAvailability(address: string): Promise<boolean> {
+        const action = "check-imessage-availability";
+        if (!this.#transport.isConnected()) {
+            throw new Error(`"${action}" requires the Private API (helper not connected)`);
+        }
+        const aliasType = address.includes("@") ? "email" : "phone";
+        const res = await this.#transport.send({ action, data: { address, aliasType } });
+        if (res.error) throw new Error(res.error);
+        const raw = res.extra?.["available"] ?? res.data?.["available"];
+        // Normalize: NSNumber bools serialize as true/false, but tolerate 1/0 too.
+        return raw === true || raw === 1;
+    }
+
     /** Shared Private-API call: requires the helper, surfaces errors, returns the GUID ack. */
     async #privateApi(action: string, data: Record<string, unknown>): Promise<SendResult> {
         if (!this.#transport.isConnected()) {
