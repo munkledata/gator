@@ -83,7 +83,7 @@ the Batch 6–9 diff) went through an adversarial multi-agent review before comm
   webhook edit keeping id + HMAC secret (`043df4dc`), Contacts made read-only (`a1338f9f`), shell
   toggles wired + dead ones dropped (`ddea68f5`), log streaming (`8a1d4528`), table crash fixes
   (`40c965f2`).
-- **Group chat icon** — get / set (multipart upload) / remove (`08e8e9a7`).
+- **Group chat icon** — set (multipart upload) / remove (`08e8e9a7`).
 - **Scheduled messages** — create-shape fix (dashboard creates were silently rejected), recurring
   repeat, carried send fidelity, in-place edit (`10bbb557`).
 - **Message search** — text / chat / sender / time filters, injection-safe (`8fb0eb10`).

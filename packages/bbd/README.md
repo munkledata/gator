@@ -1,12 +1,35 @@
-# @bluebubbles/bbd — Phase 0 scaffold
+# @bluebubbles/bbd — the headless daemon
 
-`bbd` is the headless BlueBubbles daemon the legacy `@bluebubbles/server` is being
-**strangled into**. This package is the Phase-0 foundation: it ships *no behavior*
-yet, only the primitives and boundaries the rest of the rebuild stands on. Every
-file here is dependency-free and unit-tested, so the foundation is solid before
-any feature moves over.
+`bbd` is the headless BlueBubbles/Gator daemon. It holds **nearly all of the backend
+logic**: the legacy monolithic `Server()` god-object was strangled into this package,
+and the `@bluebubbles/server` Electron app is now just a thin shell that
+`utilityProcess.fork()`s it. `compose.ts` exports `composeCore()`, which wires the
+container the daemon boots from (`bootstrap/daemon.ts` → `backend.ts`).
 
 ## What's here
+
+### The daemon (feature areas)
+
+| Area | What it does |
+|---|---|
+| `api/` + `api/operations/` | The unified API: Fastify HTTP + Socket.IO, with ~13 operation modules (read, action, admin, contacts, findmy, facetime, backup, scheduled, webhook, handle, rcs, core) on one `OperationRegistry` mounted on **both** REST and socket. Also serves the built UI as static files (`staticUi.ts`) and the Firebase OAuth callback. |
+| `data/imessage/` | Read-only access to the Mac's `chat.db` — column-projected, degrade-never-throw readers (messages, chats, handles, attachments, stats) + the change-detection cursor/listener. |
+| `private-api/` | The **write path** — drives the bundled BlueBubblesHelper dylib over a chmod-0600 Unix socket; validates helper event frames before relay. |
+| `serialize/` | Turns rows into the frozen v1 wire DTOs and fans a message out **once** to three sinks (Socket.IO / FCM / webhook) via `messageFanout.ts`. |
+| `notifications/` | Push: hand-rolled **FCM HTTP v1** (RS256 JWT on `node:crypto`) and **Web Push** (VAPID), with dead-target pruning. |
+| `networking/` | Remote access: Cloudflare **Dynamic DNS**, a **zrok** tunnel, and built-in **TLS** including auto-renewing Let's Encrypt via the Cloudflare dns-01 challenge (`networking/acme/`). |
+| `scheduled/` | The server's own scheduled-message store + scheduler (recurring, edit, attachments). |
+| `rcs/` | The RCS bridge: supervises the Go sidecar, consumes its event stream, caches, and maps RCS ↔ v1/iMessage shapes. |
+| `findmy/` | Find My friends/devices, including the cache-decryption pipeline (`findmy/decrypt/`). |
+| `webhooks/`, `backups/`, `contacts/`, `facetime/`, `messaging/` | Webhook delivery (with SSRF guard), theme/settings backup store, contacts + avatars, FaceTime, and send-idempotency. |
+| `data/config-db/` | The SQLite config store (Drizzle + better-sqlite3), with cloud credentials vaulted into the macOS Keychain. |
+
+Bundled to CommonJS with esbuild (`npm run build` → `dist/daemon-entry.cjs`, which the shell forks).
+
+### Core foundation
+
+Under all of that sits a dependency-free, unit-tested core — the primitives that broke the
+legacy server's structural problems:
 
 | Module | Replaces / fixes in the legacy server |
 |---|---|
@@ -19,35 +42,27 @@ any feature moves over.
 | `host-platform/capabilities.ts` | 65+ scattered `isMin*` version checks → one capability registry |
 | `host-platform/electron-adapter.ts` | `import { app } from "electron"` everywhere → the single sanctioned Electron boundary (lint-enforced) |
 
-`compose.ts` wires these into a container — the shape the legacy `Server()` facade
-will delegate into during migration.
-
 ## The Electron boundary
 
 `eslint.config.mjs` forbids importing `electron` anywhere except
 `src/host-platform/electron-adapter.ts`. That one rule is what keeps the eventual
-"de-Electron → launchd LaunchAgent" step (Phase 7) a packaging change instead of a
-rewrite. The headless implementation (`HeadlessHostPlatform`) already works today.
+"de-Electron → launchd LaunchAgent" step a packaging change instead of a rewrite —
+the headless implementation (`HeadlessHostPlatform`) already works today.
 
 ## Logging note
 
-The core depends on the `Logger` *interface*, not on pino. The production daemon
-registers a pino-backed `Logger` in the container — same interface, no upstream
-changes. Keeping the core pino-free is deliberate: it's what makes logging a seam
-the UI/alerts subscribe to (via the bus) rather than something logging reaches
-back into.
+The core depends on the `Logger` *interface*, not on any concrete logger. In production the
+daemon registers a **console logger** (`createConsoleLogger`) whose sink tees every line into an
+in-memory ring buffer (`LogBuffer`, surfaced to the app's log stream) and, when `persistLogs` is
+on, into a rotating on-disk file (`createFileLogSink`). Keeping the core logger-agnostic is
+deliberate: it makes logging a seam the UI/alerts subscribe to (via the bus) rather than something
+logging reaches back into. `logger.ts` also runs a recursive redactor so secret-ish keys never
+reach a sink.
 
 ## Develop
 
 ```bash
 npm run typecheck   # tsc --noEmit
-npm run test        # node:test via tsx
+npm run test        # node:test via tsx (test/**/*.test.ts)
 npm run lint        # eslint (incl. the Electron-boundary rule)
 ```
-
-## Next (Phase 1+)
-
-`Server()` becomes a thin facade delegating to `composeCore()`; logging is
-inverted so the UI/alerts subscribe to the bus; `emitMessage` moves onto the bus
-with the three sinks (Socket.IO / FCM / webhook). The `@bluebubbles/protocol`
-package gains the `bb-helper-proto` contract when the H1 transport work lands.

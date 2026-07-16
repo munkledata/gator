@@ -3,7 +3,7 @@
   "version": "0.0.0",
   "private": true,
   "type": "module",
-  "description": "bbd — the headless BlueBubbles daemon. Phase 0 scaffold: core primitives (DI, event bus, logger, lifecycle, Result) and the host-platform boundary that the legacy server is incrementally strangled into.",
+  "description": "bbd — the headless BlueBubbles/Gator daemon: unified API (Fastify + Socket.IO), iMessage read/write paths, scheduler, notifications (FCM/WebPush), networking (DDNS/zrok/TLS), private-API transport, FindMy, RCS bridge, webhooks, and backups. Forked as a child process by the @bluebubbles/server Electron shell.",
   "main": "./dist/main.cjs",
   "exports": {
     ".": "./src/index.ts"

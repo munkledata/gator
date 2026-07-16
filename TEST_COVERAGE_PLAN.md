@@ -1,5 +1,11 @@
 # Test Coverage Plan
 
+> **STATUS: COMPLETED.** Every task below (A1–A4, B1, C1–C4) has been executed. `protocol` and `ui`
+> now have full test suites and tooling, and all the named new test files exist. The "Current state
+> (2026-07-13)" figures below are the pre-work baseline, kept as the record; current numbers are:
+> **bbd 640 tests / 92 files, protocol 8 tests, ui 454 tests / 69 files** (all green). Follow-up
+> UI-coverage work is tracked in `UI_COVERAGE_PLAN.md` (also completed — 70% floor now enforced).
+
 Plan for closing the remaining test gaps in this repo. Written to be executed by
 independent agents (Opus 4.8): each task below has a self-contained prompt with all the
 context needed, plus verification steps and done-criteria. A human (or an orchestrating
@@ -8,12 +14,16 @@ agent) can run tasks in the stated order and check the "Done when" boxes.
 ## Current state (2026-07-13)
 
 - `packages/bbd` (the daemon — nearly all logic lives here): **76 test files, 448 tests,
-  all passing.** Recent additions covered the upload/background/avatar routes, wire
+  all passing.** _(Baseline as of 2026-07-13; now 92 test files / 640 tests — see status header.)_
+  Recent additions covered the upload/background/avatar routes, wire
   serializers, security headers, log buffer, FCM RS256 signer, and the Private-API call
   helper.
-- `packages/protocol` (frozen v1 wire contract): **no tests, no test script.**
+- `packages/protocol` (frozen v1 wire contract): **no tests, no test script.** _(Baseline —
+  Task B1 has since added a `test` script + `test/envelope.test.ts` and `test/helper.test.ts`,
+  8 tests.)_
 - `packages/ui` (React admin SPA, Vite + Mantine 7 + Redux Toolkit): **no tests, no test
-  tooling at all.**
+  tooling at all.** _(Baseline — Phase C has since wired Vitest + jsdom + Testing Library with
+  69 test files / 454 tests and a 70% coverage floor.)_
 - `packages/server` (thin Electron shell) and `packages/rcs-sidecar` (Go; has
   `bridge_test.go` / `normalize_test.go`): out of scope for this plan.
 

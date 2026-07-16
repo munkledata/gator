@@ -9,6 +9,12 @@ tailnet name `bubbless-macbook-pro`, reachable from anywhere). Use the Tailscale
 you're off the home network. First connect to a new address may need
 `ssh -o StrictHostKeyChecking=accept-new`.
 
+> **Backend port:** this runbook uses `localhost:1235` for the daemon. Heads-up if the port ever
+> looks wrong: the daemon's *default* plain-HTTP (loopback) port is **1234** (`socketPort` in
+> `configSchema.ts`); **1235** is the default built-in **TLS** port (`tlsPort`). Confirm the port
+> this host actually listens on with `lsof -iTCP -sTCP:LISTEN -P | grep -E '123[45]'` before
+> assuming `1235`.
+
 ---
 
 ## 1. Gator auto-relaunch watchdog

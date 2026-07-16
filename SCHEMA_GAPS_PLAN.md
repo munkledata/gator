@@ -1,5 +1,14 @@
 # chat.db Schema-Gap Remediation Plan
 
+> **STATUS (2026-07-16): NOT STARTED — all 7 phases remain OPEN in code.** Verified against the
+> current tree: no `dateRetracted` on `MessageV1`/`serializeMessage` (P1), no
+> `schedule_type`/`schedule_state`/`isScheduled` anywhere (P2), no `emoji_image*` columns or
+> `AttachmentV1` Genmoji keys (P3), no `messageSummaryInfo` parser/field (P4), no expanded
+> `item_type`/`GROUP_EVENT` constants (P5), no `DeletedMessageReader`/`message-deleted` event (P6),
+> no `lastReadMessageTimestamp` (P7). NOTE: the `date_retracted` *read path* that Phase 1 builds on
+> (in `WANTED_MESSAGE_COLUMNS` + the update cursor) already existed before this plan and is not
+> itself Phase-1 work. This plan is an accurate, unstarted backlog — not superseded history.
+
 **Audience:** an implementing agent (Opus 4.8) working in this repo (`bluebubbles-server`) and the app repo (`bluebubbles-rn`).
 **Origin:** a 2026-07-02 audit that diffed every query in `packages/bbd/src/data/imessage/` against a live macOS 26.5.2 (Tahoe) `chat.db`. **All existing queries are correct** — every selected column/table exists, and the `PRAGMA table_info` projection in `schema.ts` makes missing-column crashes impossible on older macOS. This plan closes the *feature* gaps: newer-macOS data that the read path currently drops on the floor.
 
@@ -97,7 +106,7 @@ Verify after every phase: `npm run -w packages/bbd typecheck && npm test -w pack
 
 ## Phase 5 — item_type / group_action_type constants: correct & complete  ~1–2h
 
-**Problem:** the live DB contains `item_type` 4, 5, 6 and `item_type=3` rows with `group_action_type` 0, 3, 4 — `appleConstants.ts` names only item types 0–3 and group actions 0/1, and mislabels `3` as `GROUP_ICON_CHANGE` when 3 is a *family* of group events discriminated by `group_action_type` (0 = left group, 1 = icon set, 2 = icon removed, 4 = transcript background per `TRANSCRIPT_BACKGROUND_RE.md`; the meaning of gat=3 and item types 5/6 must be verified — cross-ref imessage-exporter's `Variant`/`GroupAction` enums and sample rows' `attributedBody`/`payload_data` from the dev Mac before naming them; leave anything unverifiable as a documented "observed, semantics unconfirmed" comment rather than a guessed constant).
+**Problem:** the live DB contains `item_type` 4, 5, 6 and `item_type=3` rows with `group_action_type` 0, 3, 4 — `appleConstants.ts` names only item types 0–3 and group actions 0/1, and mislabels `3` as `GROUP_ICON_CHANGE` when 3 is a *family* of group events discriminated by `group_action_type` (0 = left group, 1 = icon set, 2 = icon removed, 4 = transcript background per `packages/bbd/src/data/imessage/transcriptBackground.ts`; the meaning of gat=3 and item types 5/6 must be verified — cross-ref imessage-exporter's `Variant`/`GroupAction` enums and sample rows' `attributedBody`/`payload_data` from the dev Mac before naming them; leave anything unverifiable as a documented "observed, semantics unconfirmed" comment rather than a guessed constant).
 
 **Server changes:**
 1. Extend `ITEM_TYPE` with verified values (expected: `SHARED_LOCATION: 4` — uses `share_status`/`share_direction`; add those two columns to `WANTED_MESSAGE_COLUMNS` if and only if you also emit them). Rename `GROUP_ICON_CHANGE` → `GROUP_EVENT` **only after** `grep -rn GROUP_ICON_CHANGE packages/` shows the blast radius; keep the old name as a deprecated alias if anything external could reference it.

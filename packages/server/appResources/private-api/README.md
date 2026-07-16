@@ -1,9 +1,14 @@
 # Signature Verification
 
-The `<Type>Helper.md5` files within each macOS directory contain a single string that is the Bundle's MD5 hash, per the build type. The hash is a hash of all the file MD5s within the bundle, in the case of the bundle. You can verify the Bundle by running the following command in your macOS terminal. Replacing `/path/to/private/api/folder` with the path to the parent directory of `BlueBubblesHelper.bundle`:
+The BlueBubbles Private-API helpers ship here as `.dylib` files (per macOS version:
+`macos10/BlueBubblesHelper.dylib`, `macos11/BlueBubblesHelper.dylib`,
+`macos11/BlueBubblesFaceTimeHelper.dylib`). Each `.dylib` has a `<Name>Helper.dylib.md5` sidecar
+containing a single string — the official MD5 hash of that dylib. Verify one by running the
+following in your macOS terminal and comparing the output to the matching `.md5` file (replace
+`/path/to/dylib` with the dylib's path):
 
-`md5 /path/to/private/api/folder/BlueBubblesHelper.dylib`
+`md5 /path/to/dylib`
 
 **GitHub Release Reference**: https://github.com/BlueBubblesApp/BlueBubbles-Server-Helper/releases
 
-You can also check the current versions of these bundles by opening the `version.txt` file.
+You can also check the currently-bundled helper versions by opening the `version.txt` file.

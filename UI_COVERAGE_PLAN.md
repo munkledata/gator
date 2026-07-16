@@ -1,5 +1,12 @@
 # UI Coverage Plan — target: ≥70% line coverage in `packages/ui`
 
+> **STATUS: COMPLETED.** The ≥70% target was met (~85% lines reached across the waves) and the
+> floor is now **enforced** — `packages/ui/vite.config.ts` has `thresholds: { lines: 70,
+> statements: 70 }` active. Current UI suite: **69 test files / 454 tests**, all green. The
+> baseline and per-wave plan below are kept as the record of the work. (Minor plan-author drift,
+> now moot: there is no `ContactDialog` component, and `src/app/actions/` has 6 files, not 7 —
+> all covered.)
+
 Follow-up to `TEST_COVERAGE_PLAN.md` (executed 2026-07-13). Written so each task can be
 handed to an independent agent (Opus 4.8) as a self-contained prompt.
 

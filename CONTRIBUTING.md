@@ -1,7 +1,7 @@
 # Contribution Guide
 
 Contributions to Gator are welcome! Gator is a fork of BlueBubbles Server, restructured into an
-npm workspace (`packages/{protocol,bbd,server,ui}`). Please follow these basics:
+npm workspace (`packages/{protocol,bbd,server,ui,rcs-sidecar}`). Please follow these basics:
 
 * Write clean, commented code
 * Follow TypeScript and React best practices
@@ -27,7 +27,8 @@ git remote add upstream git@github.com:munkledata/gator.git
 git fetch upstream
 ```
 
-There is **no `development` branch**. All work targets **`master`** (PRs merge into `master`).
+The inherited `development` branch is **unused** — all work targets **`master`** (PRs merge into
+`master`).
 
 ## Building & running
 
