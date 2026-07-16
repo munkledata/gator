@@ -24,6 +24,7 @@ import {
 import path from "path";
 import fs from "fs";
 import { randomBytes } from "crypto";
+import { execFile } from "child_process";
 
 // Per-boot secret shared only between this shell and the daemon it forks (env) and
 // this shell's own renderer (preload, via additionalArguments). It marks the local
@@ -58,6 +59,25 @@ let backend: UtilityProcess | null = null;
 let win: BrowserWindow | null = null;
 let tray: Tray | null = null;
 let isQuitting = false;
+
+// Shell-only behaviors the daemon reports in its `ready` message (from config.db, which the
+// shell doesn't read). Applied at launch — a change takes effect next launch, matching how
+// upstream's boot-time preferences behave.
+interface ShellSettings {
+    hideDockIcon?: boolean;
+    startMinimized?: boolean;
+    autoLockMac?: boolean;
+}
+let shellSettings: ShellSettings = {};
+
+/** Lock the macOS screen once (best-effort). Used by the "Auto Lock Mac After Login" toggle. */
+function lockMacScreen(): void {
+    // CGSession -suspend is the documented way to lock the screen without sleeping the machine.
+    const cgSession = "/System/Library/CoreServices/Menu Extras/User.menu/Contents/Resources/CGSession";
+    execFile(cgSession, ["-suspend"], err => {
+        if (err) logStartupError(`auto-lock: could not lock the screen: ${err.message}`);
+    });
+}
 
 const backendEntry = (): string =>
     app.isPackaged
@@ -124,10 +144,12 @@ function forkBackend(): Promise<number> {
         });
 
         let settled = false;
-        backend.on("message", (msg: { type?: string; port?: number; message?: string }) => {
+        type ReadyMsg = { type?: string; port?: number; message?: string; shellSettings?: ShellSettings };
+        backend.on("message", (msg: ReadyMsg) => {
             if (settled) return;
             if (msg?.type === "ready" && typeof msg.port === "number") {
                 settled = true;
+                if (msg.shellSettings) shellSettings = msg.shellSettings;
                 resolve(msg.port);
             } else if (msg?.type === "error") {
                 settled = true;
@@ -189,6 +211,8 @@ function createWindow(port: number): void {
         minWidth: 900,
         minHeight: 600,
         title: "Gator Server",
+        // Create hidden so we can start minimized (or show normally) once content is ready.
+        show: false,
         webPreferences: {
             contextIsolation: true,
             nodeIntegration: false,
@@ -219,6 +243,13 @@ function createWindow(port: number): void {
     win.webContents.setWindowOpenHandler(({ url }) => {
         if (/^https?:\/\//i.test(url)) void shell.openExternal(url).catch(() => undefined);
         return { action: "deny" };
+    });
+    // With show:false above, reveal the window only once it has content — minimized to the
+    // Dock if the user chose "Start Minimized", otherwise shown normally.
+    win.once("ready-to-show", () => {
+        if (!win) return;
+        if (shellSettings.startMinimized) win.minimize();
+        else win.show();
     });
     void win.loadURL(origin);
     win.on("closed", () => {
@@ -350,8 +381,11 @@ if (!app.requestSingleInstanceLock()) {
         try {
             registerShellHandlers();
             const port = await startBackend();
-            createWindow(port);
+            // Apply the shell-only settings the daemon reported (from config.db).
+            if (shellSettings.hideDockIcon) app.dock?.hide();
+            createWindow(port); // honors shellSettings.startMinimized
             createTray(port);
+            if (shellSettings.autoLockMac) lockMacScreen();
             app.on("activate", () => {
                 if (win == null) createWindow(port);
             });

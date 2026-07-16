@@ -8,12 +8,9 @@ import {
 } from '@mantine/core';
 import { AutoStartMethodField } from '../../../components/fields/AutoStartMethodField';
 import { AutoCaffeinateField } from '../../../components/fields/AutoCaffeinateField';
-import { DockBadgeField } from '../../../components/fields/DockBadgeField';
 import { HideDockIconField } from '../../../components/fields/HideDockIconField';
 import { StartViaTerminalField } from '../../../components/fields/StartViaTerminalField';
 import { StartMinimizedField } from '../../../components/fields/StartMinimizedField';
-import { StartDelayField } from 'app/components/fields/StartDelayField';
-import { LandingPageField } from 'app/components/fields/LandingPageField';
 import { OpenFindMyOnStartupField } from 'app/components/fields/OpenFindMyOnStartupField';
 import { FindMyKeysField } from 'app/components/fields/FindMyKeysField';
 import { AutoLockMacField } from 'app/components/fields/AutoLockMacField';
@@ -38,11 +35,7 @@ export const FeatureSettings = (): JSX.Element => {
                 <Box style={{ flex: 1 }} />
                 <AutoLockMacField />
                 <Box style={{ flex: 1 }} />
-                <DockBadgeField />
-                <Box style={{ flex: 1 }} />
                 <HideDockIconField />
-                <Box style={{ flex: 1 }} />
-                <StartDelayField />
                 <Box style={{ flex: 1 }} />
                 <Accordion multiple>
                     <Accordion.Item value="advanced-feature-settings">
@@ -54,8 +47,6 @@ export const FeatureSettings = (): JSX.Element => {
                         <Accordion.Panel pb={16}>
                             <Stack>
                                 <StartViaTerminalField />
-                                <Box style={{ flex: 1 }} />
-                                <LandingPageField />
                             </Stack>
                         </Accordion.Panel>
                     </Accordion.Item>

@@ -55,7 +55,9 @@ startBbdBackend({
 })
     .then(running => {
         logger.info(`bbd backend ready on :${running.port}`);
-        parentPort?.postMessage({ type: "ready", port: running.port });
+        // shellSettings ride along so the Electron shell can apply dock/window/OS behaviors
+        // it alone controls (the shell doesn't read the daemon's config.db).
+        parentPort?.postMessage({ type: "ready", port: running.port, shellSettings: running.shellSettings });
         const shutdown = (): void => {
             void running.stop().finally(() => process.exit(0));
         };

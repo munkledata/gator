@@ -32,6 +32,7 @@ import { MacPermissions } from "./host-platform/MacPermissions";
 import { HelperInjector, MacHelperProcessRunner, type InjectableTarget } from "./host-platform/HelperInjector";
 import { helperDylibDir } from "./host-platform/capabilities";
 import { AutoStartService } from "./host-platform/autoStart";
+import { readShellSettings, type ShellSettings } from "./host-platform/shellSettings";
 import { HandleReader } from "./data/imessage/HandleReader";
 import { AttachmentReader } from "./data/imessage/AttachmentReader";
 import { AttachmentStreamer } from "./data/imessage/AttachmentStreamer";
@@ -152,6 +153,8 @@ export interface BackendOptions {
 export interface RunningBackend {
     daemon: Daemon;
     port: number;
+    /** Config the Electron shell applies (dock/window/OS behaviors the daemon can't). */
+    shellSettings: ShellSettings;
     stop(): Promise<void>;
 }
 
@@ -1053,6 +1056,7 @@ export async function startBbdBackend(options: BackendOptions = {}): Promise<Run
         get port() {
             return boundPort;
         },
+        shellSettings: readShellSettings(configStore.getConfig() as unknown as Record<string, unknown>),
         stop: () => daemon.stop()
     };
 }
