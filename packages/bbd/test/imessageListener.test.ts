@@ -300,3 +300,90 @@ test("first-run/upgrade seeding does not replay pre-existing deletions; a new on
         fs.rmSync(file, { force: true });
     }
 });
+
+// ── FileCursorStore.load() resilience: a throwing seed must never crash daemon startup (Finding 1) ──
+
+test("FileCursorStore.load survives a throwing seed callback on a fresh install (degrades to 0)", async () => {
+    // The production seed queries chat.db (currentMaxDeleteDate); if that throws (transient
+    // SqliteError, schema variant), load() must NOT reject — a rejected load() rejects
+    // listener.init() and crashes daemon startup (invariant 5). No file → the catch-branch seed.
+    const file = path.join(os.tmpdir(), `bbd-seed-throw-${process.pid}-${Date.now()}.json`); // does not exist
+    const store = new FileCursorStore(file, {
+        seedMaxDeleteDate: () => {
+            throw new Error("boom (simulated SqliteError from the seed)");
+        }
+    });
+    const cursor = await store.load();
+    assert.deepEqual(cursor, { ...INITIAL_CURSOR, maxDeleteDate: 0 }, "usable initial cursor; seed degraded to 0");
+});
+
+test("FileCursorStore.load survives a throwing seed on a pre-P6 file (valid file NOT misread as corrupt)", async () => {
+    const file = path.join(os.tmpdir(), `bbd-seed-throw2-${process.pid}-${Date.now()}.json`);
+    // A pre-P6 cursor file: valid JSON with real message marks but NO maxDeleteDate key → triggers the
+    // seed at the TOP of load(). A throwing seed must degrade to 0 WITHOUT the throw escaping into the
+    // catch branch, which would misread this valid file as corrupt and wipe the real message marks.
+    fs.writeFileSync(file, JSON.stringify({ lastRowId: 123, maxDate: 456 }));
+    try {
+        const store = new FileCursorStore(file, {
+            seedMaxDeleteDate: () => {
+                throw new Error("boom");
+            }
+        });
+        const cursor = await store.load();
+        assert.equal(cursor.lastRowId, 123, "real message marks preserved (file NOT misread as corrupt)");
+        assert.equal(cursor.maxDate, 456);
+        assert.equal(cursor.maxDeleteDate, 0, "throwing seed degraded to 0");
+    } finally {
+        fs.rmSync(file, { force: true });
+    }
+});
+
+test("FileCursorStore.load with a disabled (missing-delete_date) reader seeds 0 and does not throw", async () => {
+    // End-to-end of Finding 1: a schema-variant DB whose recoverable table lacks delete_date makes the
+    // reader disabled (supports_message_deleted false); wired as the real seed, load() must succeed
+    // with maxDeleteDate 0 — no throw anywhere on the startup path.
+    const db = new Database(":memory:");
+    db.exec(
+        `CREATE TABLE message(ROWID INTEGER PRIMARY KEY AUTOINCREMENT, guid TEXT, date INTEGER);
+         CREATE TABLE chat(ROWID INTEGER PRIMARY KEY AUTOINCREMENT, guid TEXT);
+         CREATE TABLE chat_recoverable_message_join(chat_id INTEGER, message_id INTEGER, PRIMARY KEY (chat_id, message_id))`
+    );
+    const deletedReader = new DeletedMessageReader(db);
+    assert.equal(deletedReader.enabled, false, "table present but no delete_date → disabled");
+    const file = path.join(os.tmpdir(), `bbd-missing-col-${process.pid}-${Date.now()}.json`); // no file → catch branch
+    const store = new FileCursorStore(file, { seedMaxDeleteDate: () => deletedReader.currentMaxDeleteDate() });
+    const cursor = await store.load();
+    assert.equal(cursor.maxDeleteDate, 0, "disabled reader seeds 0; load succeeds, no throw");
+});
+
+test("deletion detection still runs when the message read throws (independent cursor — Finding 3)", async () => {
+    const db = seedForDeletions();
+    recover(db, 1, 1, 100); // a genuine deletion sitting in Recently Deleted
+    // A message reader that ALWAYS throws (a persistent SQLITE_BUSY/IOERR on the message table). The
+    // deletion path has an INDEPENDENT cursor/table, so a broken message read must NOT permanently
+    // disable it. Before Finding 3, poll() returned early on the message-read failure and never
+    // reached the deletion block.
+    const throwingReader = {
+        readSince() {
+            throw new Error("simulated persistent message-read failure");
+        }
+    } as unknown as MessageReader;
+    const deletedReader = new DeletedMessageReader(db);
+    const store = new FakeCursorStore();
+    const bus = new EventBus<DomainEvents>();
+    const deleted: DeletedMessageRow[] = [];
+    const news: unknown[] = [];
+    bus.on("message-deleted", d => deleted.push(d as DeletedMessageRow));
+    bus.on("new-message", m => news.push(m));
+    const listener = new IMessageListener(throwingReader, store, bus, silent, deletedReader);
+
+    await listener.init();
+    const n = await listener.poll();
+
+    assert.equal(news.length, 0, "message read failed → no message events");
+    assert.equal(deleted.length, 1, "deletion still detected despite the message-read failure");
+    assert.equal(deleted[0]!.guid, "m1");
+    assert.equal(store.saved.maxDeleteDate, 100, "deletion mark persisted even though message marks are unchanged");
+    assert.equal(store.saved.lastRowId, 0, "message marks stay at previous (message read failed)");
+    assert.equal(n, 1, "one deletion counted");
+});

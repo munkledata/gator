@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import Database from "better-sqlite3";
-import { DeletedMessageReader } from "../src/data/imessage/DeletedMessageReader";
+import { DeletedMessageReader, RECOVERABLE_JOIN_TABLE } from "../src/data/imessage/DeletedMessageReader";
 import { INITIAL_CURSOR, type Cursor } from "../src/data/imessage/cursor";
 
 /** A fixture WITH the macOS 13+ Recently-Deleted join table (message + chat + join). */
@@ -44,6 +44,40 @@ test("reader is disabled (empty, no throw) when the Recently-Deleted table is ab
     const res = reader.readSince(INITIAL_CURSOR);
     assert.deepEqual(res.rows, []);
     assert.equal(res.maxDeleteDate, INITIAL_CURSOR.maxDeleteDate);
+});
+
+test("reader is DISABLED (no throw) when the Recently-Deleted table exists but LACKS delete_date", () => {
+    // Schema variant (Finding 1c): the join table is present but has NO delete_date column. Every
+    // readSince/seed SELECT delete_date would throw here, so advertising deletion detection would be
+    // a lie. The reader must self-disable at construction → enabled false → supports_message_deleted
+    // false → currentMaxDeleteDate()/readSince() return 0/empty and never touch the DB, no throw.
+    const db = new Database(":memory:");
+    db.exec(
+        `CREATE TABLE message(ROWID INTEGER PRIMARY KEY AUTOINCREMENT, guid TEXT, date INTEGER);
+         CREATE TABLE chat(ROWID INTEGER PRIMARY KEY AUTOINCREMENT, guid TEXT);
+         CREATE TABLE ${RECOVERABLE_JOIN_TABLE}(chat_id INTEGER, message_id INTEGER, PRIMARY KEY (chat_id, message_id))`
+    );
+    const reader = new DeletedMessageReader(db);
+    assert.equal(reader.enabled, false, "table present but delete_date absent → disabled");
+    assert.doesNotThrow(() => reader.currentMaxDeleteDate());
+    assert.equal(reader.currentMaxDeleteDate(), 0);
+    assert.doesNotThrow(() => reader.readSince(INITIAL_CURSOR));
+    const res = reader.readSince(INITIAL_CURSOR);
+    assert.deepEqual(res.rows, []);
+    assert.equal(res.maxDeleteDate, INITIAL_CURSOR.maxDeleteDate);
+});
+
+test("currentMaxDeleteDate degrades to 0 (never throws) when the query fails at runtime", () => {
+    // enabled is captured at construction, but the seed SELECT can still fail later — a transient
+    // SqliteError (BUSY/IOERR at startup) or the table/column vanishing. Simulate by dropping the
+    // table out from under an enabled reader: the seed must swallow it and return 0, because a
+    // throwing seed crashes FileCursorStore.load() → listener.init() → daemon startup (invariant 5).
+    const db = seedWithJoinTable();
+    const reader = new DeletedMessageReader(db);
+    assert.equal(reader.enabled, true);
+    db.exec(`DROP TABLE ${RECOVERABLE_JOIN_TABLE}`);
+    assert.doesNotThrow(() => reader.currentMaxDeleteDate());
+    assert.equal(reader.currentMaxDeleteDate(), 0);
 });
 
 test("delta query recovers guid + chatGuid and advances the high-water mark", () => {

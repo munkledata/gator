@@ -38,13 +38,30 @@ export class FileCursorStore implements CursorStore {
             // replay every historical deletion once. Detect the MISSING key (not a genuine 0) and
             // seed to the DB's current max instead. A file that already carries the key (post-P6)
             // keeps its persisted value untouched.
-            if (parsed.maxDeleteDate === undefined) base.maxDeleteDate = this.#seedMaxDeleteDate();
+            if (parsed.maxDeleteDate === undefined) base.maxDeleteDate = this.#seed();
             return base;
         } catch {
             // Missing/corrupt file = fresh install. The message marks reset to 0 (the intended
             // one-time backfill of new-message events), but deletions must NOT backfill — seed
             // maxDeleteDate to the current max so pre-existing Recently-Deleted rows don't emit.
-            return { ...INITIAL_CURSOR, maxDeleteDate: this.#seedMaxDeleteDate() };
+            return { ...INITIAL_CURSOR, maxDeleteDate: this.#seed() };
+        }
+    }
+
+    /**
+     * Total wrapper around the (possibly-throwing) seed callback. In production the seed queries the
+     * chat.db (DeletedMessageReader.currentMaxDeleteDate). If that throws — a transient SqliteError,
+     * or a schema variant — the seed MUST degrade to 0, never propagate: a throw here would reject
+     * load(), which rejects listener.init(), which crashes daemon startup (invariant 5). This also
+     * keeps a throwing seed from being misread by load()'s catch as a "corrupt file" and wiping the
+     * real message marks. Defense in depth: the store must not trust any injected seed to be total.
+     */
+    #seed(): number {
+        try {
+            const v = this.#seedMaxDeleteDate();
+            return typeof v === "number" && Number.isFinite(v) ? v : 0;
+        } catch {
+            return 0;
         }
     }
 

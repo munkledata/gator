@@ -62,17 +62,21 @@ export class IMessageListener {
     /** Read the delta since the cursor, emit events, advance + persist the cursor. */
     async poll(): Promise<number> {
         const previous = this.#cursor;
-        // A transient chat.db read failure (SQLITE_BUSY/IOERR while Messages is writing) must
-        // degrade to "no changes this tick" + a log, never throw out of poll (audit F19). The
-        // cursor is untouched, so the next watcher tick re-reads the same delta — no loss.
-        let result: { rows: Record<string, unknown>[]; cursor: Cursor };
+        // A transient chat.db read failure (SQLITE_BUSY/IOERR while Messages is writing) must degrade
+        // to "no message changes this tick" + a log, never throw out of poll (audit F19). We do NOT
+        // return early: deletion detection below uses an INDEPENDENT cursor/table, so a persistent
+        // message-read fault must not permanently disable it (Finding 3). On failure the message marks
+        // stay at `previous` (cursor = previous, rows = []), so the next watcher tick re-reads the same
+        // message delta — no loss — while deletions can still advance maxDeleteDate this tick.
+        let rows: Record<string, unknown>[] = [];
+        let cursor: Cursor = previous;
         try {
-            result = this.#reader.readSince(previous);
+            const result = this.#reader.readSince(previous);
+            rows = result.rows;
+            cursor = result.cursor;
         } catch (e) {
-            this.#logger.error("readSince failed; skipping this poll (cursor unchanged)", e);
-            return 0;
+            this.#logger.error("readSince failed; skipping message changes this poll (message marks unchanged)", e);
         }
-        const { rows, cursor } = result;
 
         let suppressed = 0;
         for (const row of rows) {
@@ -90,8 +94,9 @@ export class IMessageListener {
             this.#bus.emit(isNew ? "new-message" : "updated-message", row);
         }
 
-        // Deletion detection, same tick. Runs AFTER the message read so a deletion-read failure
-        // can't drop message events. Reads from the SAME start-of-poll cursor (the deletion mark is
+        // Deletion detection, same tick. Ordered AFTER the message EMIT so a deletion-read failure
+        // can't drop message events — but it runs even when the message READ above failed (its cursor
+        // is independent, Finding 3). Reads from the SAME start-of-poll cursor (the deletion mark is
         // independent of the message ROWID/date marks) and only advances maxDeleteDate. Degrades to
         // "no deletions" when the reader is absent (older macOS / degraded read path) or throws
         // (transient chat.db busy) — never propagates out of poll (invariant 5, audit F19).

@@ -101,3 +101,30 @@ test("advanceCursor clamp is a no-op for an ordinary (non-scheduled) row — byt
     const next = advanceCursor({ ...INITIAL_CURSOR }, [{ ROWID: 3, date: past }], now);
     assert.equal(next.maxDate, past, "min(date, now) === date when date <= now");
 });
+
+test("advanceCursor folds an ORDINARY future-dated row's TRUE date (clamp is scoped to scheduled rows)", () => {
+    const now = unixMsToAppleNanos(Date.UTC(2026, 6, 16, 14, 0, 0));
+    const future = unixMsToAppleNanos(Date.UTC(2026, 6, 16, 17, 0, 0)); // sender's clock 3h ahead of the server
+    // A plain inbound message whose sender clock runs ahead (schedule_type absent/0). The P2 clamp,
+    // if applied to ordinary rows, capped the fold at `now` — leaving date > maxDate so this row
+    // re-qualified via the date clause and re-emitted as updated-message EVERY poll until wall-clock
+    // passed 17:00 (a remotely-triggerable never-re-emit bug). The clamp must be scoped to scheduled
+    // rows: an ordinary row folds its TRUE date (pre-P2 behavior), advancing the mark past it once.
+    const next = advanceCursor({ ...INITIAL_CURSOR }, [{ ROWID: 3, date: future }], now);
+    assert.equal(next.maxDate, future, "ordinary row folds its true (future) date, NOT clamped to now");
+    // Never-re-emit proof: buildDeltaQuery's date clause is `date > @maxDate`. With maxDate === the
+    // row's own date, the same row on the next poll has date == maxDate, so `date > maxDate` is false.
+    assert.equal(future > next.maxDate, false, "date > maxDate is false next poll → does NOT re-qualify");
+});
+
+test("advanceCursor with an explicit schedule_type 0 (ordinary) still folds the true future date", () => {
+    // Guard the discriminator itself: schedule_type present but 0 (ordinary) must NOT clamp.
+    const now = unixMsToAppleNanos(Date.UTC(2026, 6, 16, 14, 0, 0));
+    const future = unixMsToAppleNanos(Date.UTC(2026, 6, 16, 17, 0, 0));
+    const next = advanceCursor(
+        { ...INITIAL_CURSOR },
+        [{ ROWID: 4, date: future, schedule_type: 0, schedule_state: 0, is_sent: 1 }],
+        now
+    );
+    assert.equal(next.maxDate, future, "schedule_type 0 → ordinary → folds true date, no clamp");
+});

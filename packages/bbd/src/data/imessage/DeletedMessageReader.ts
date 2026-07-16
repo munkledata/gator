@@ -1,5 +1,5 @@
 import type DatabaseType from "better-sqlite3";
-import { tableExists } from "./schema";
+import { introspectTable, tableExists } from "./schema";
 import type { Cursor } from "./cursor";
 
 /**
@@ -27,6 +27,22 @@ export interface DeletedReadResult {
 }
 
 /**
+ * Gate for {@link DeletedMessageReader}: true only when the Recently-Deleted table EXISTS *and*
+ * exposes its `delete_date` column. macOS < 13 lacks the table; a schema variant could have the
+ * table but not the column, in which case every `readSince`/seed `SELECT delete_date` would throw —
+ * so we must NOT advertise the capability (supports_message_deleted) there. Totally guarded
+ * (invariant 5): any probe failure (missing table/column, transient SqliteError) → false, so the
+ * reader stays a permanent no-op instead of throwing at construction.
+ */
+function hasRecoverableDeleteDate(db: DatabaseType.Database): boolean {
+    try {
+        return tableExists(db, RECOVERABLE_JOIN_TABLE) && introspectTable(db, RECOVERABLE_JOIN_TABLE).has("delete_date");
+    } catch {
+        return false;
+    }
+}
+
+/**
  * Detects message deletions by watching `chat_recoverable_message_join` (macOS 13+ "Recently
  * Deleted"). The insert/update cursor ({@link MessageReader}) only ever sees rows appear or change
  * in the `message` table — a delete produces no such change — so a client would show deleted
@@ -48,12 +64,15 @@ export class DeletedMessageReader {
 
     constructor(db: DatabaseType.Database) {
         this.#db = db;
-        // macOS < 13 (no "Recently Deleted") has no such table → reader permanently disabled:
-        // currentMaxDeleteDate()/readSince() return 0/empty and never touch the DB.
-        this.#enabled = tableExists(db, RECOVERABLE_JOIN_TABLE);
+        // Enabled only when this macOS has the Recently-Deleted table AND its `delete_date` column.
+        // macOS < 13 lacks the table; a schema variant could have the table but not the column, which
+        // would make every seed/readSince throw — so we must NOT advertise the capability there. When
+        // disabled, currentMaxDeleteDate()/readSince() return 0/empty and never touch the DB.
+        this.#enabled = hasRecoverableDeleteDate(db);
     }
 
-    /** True when this macOS exposes the Recently-Deleted table (drives supports_message_deleted). */
+    /** True when this macOS exposes the Recently-Deleted table AND its `delete_date` column (drives
+     *  supports_message_deleted — so we never advertise deletion detection whose reads would fail). */
     get enabled(): boolean {
         return this.#enabled;
     }
@@ -69,10 +88,18 @@ export class DeletedMessageReader {
      */
     currentMaxDeleteDate(): number {
         if (!this.#enabled) return 0;
-        const row = this.#db.prepare(`SELECT MAX(delete_date) AS m FROM ${RECOVERABLE_JOIN_TABLE}`).get() as
-            | { m: number | null }
-            | undefined;
-        return typeof row?.m === "number" ? row.m : 0;
+        try {
+            const row = this.#db.prepare(`SELECT MAX(delete_date) AS m FROM ${RECOVERABLE_JOIN_TABLE}`).get() as
+                | { m: number | null }
+                | undefined;
+            return typeof row?.m === "number" ? row.m : 0;
+        } catch {
+            // A transient SqliteError (BUSY/IOERR), or — defensively — a delete_date that vanished
+            // after the construction probe, must degrade to 0, never throw (invariant 5). This value
+            // SEEDS FileCursorStore.load(); a throw here would reject load() → listener.init() →
+            // daemon startup crash.
+            return 0;
+        }
     }
 
     /**
