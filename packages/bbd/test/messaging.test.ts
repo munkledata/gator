@@ -159,6 +159,60 @@ test("sendReaction forwards the glyph as reactionEmoji for an emoji tapback (mac
     });
 });
 
+test("setGroupPhoto sends update-group-photo with the file path; an empty path removes", async () => {
+    const t = new FakeTransport();
+    const sender = new MessageSender(t, new AppleScriptFallback(new FakeRunner(), silent), silent);
+    await sender.setGroupPhoto("iMessage;-;chat123", "/tmp/pic.png");
+    assert.equal(t.lastRequest?.action, "update-group-photo");
+    assert.deepEqual(t.lastRequest?.data, { chatGuid: "iMessage;-;chat123", filePath: "/tmp/pic.png" });
+    // No filePath → empty string → the helper clears the photo.
+    await sender.setGroupPhoto("iMessage;-;chat123");
+    assert.deepEqual(t.lastRequest?.data, { chatGuid: "iMessage;-;chat123", filePath: "" });
+});
+
+test("setGroupPhoto requires the Private API", async () => {
+    const t = new FakeTransport();
+    t.connected = false;
+    const sender = new MessageSender(t, new AppleScriptFallback(new FakeRunner(), silent), silent);
+    await assert.rejects(() => sender.setGroupPhoto("c", "/tmp/x.png"), /requires the Private API/);
+});
+
+test("sendMultipart sends send-multipart with the parts and returns the GUID ack", async () => {
+    const t = new FakeTransport();
+    const sender = new MessageSender(t, new AppleScriptFallback(new FakeRunner(), silent), silent);
+    const res = await sender.sendMultipart({
+        chatGuid: "c",
+        parts: [
+            { partIndex: 0, text: "hi " },
+            { partIndex: 0, text: "@bob", mention: "+15551234567" }
+        ],
+        tempGuid: "temp-1"
+    });
+    assert.equal(res.viaPrivateApi, true);
+    assert.equal(res.guid, "GUID-1");
+    assert.equal(t.lastRequest?.action, "send-multipart");
+    const data = t.lastRequest?.data as Record<string, unknown>;
+    assert.equal(data.chatGuid, "c");
+    assert.equal(data.tempGuid, "temp-1");
+    assert.deepEqual(data.parts, [
+        { partIndex: 0, text: "hi " },
+        { partIndex: 0, text: "@bob", mention: "+15551234567" }
+    ]);
+    // Undefined optional fields are omitted (compact), just like sendText.
+    assert.equal("selectedMessageGuid" in data, false);
+    assert.equal("effectId" in data, false);
+});
+
+test("sendMultipart requires the Private API (mentions have no AppleScript fallback)", async () => {
+    const t = new FakeTransport();
+    t.connected = false;
+    const sender = new MessageSender(t, new AppleScriptFallback(new FakeRunner(), silent), silent);
+    await assert.rejects(
+        () => sender.sendMultipart({ chatGuid: "c", parts: [{ partIndex: 0, text: "x" }] }),
+        /requires the Private API/
+    );
+});
+
 test("a Private-API error surfaces to the caller", async () => {
     const t = new FakeTransport();
     t.response = { error: "send failed" };

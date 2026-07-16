@@ -1,7 +1,7 @@
 import { z } from "zod";
 import { defineOperation, type Operation } from "../Operation";
 import { NotFoundError } from "../execute";
-import type { MessageSender } from "../../messaging/MessageSender";
+import type { MessageSender, MultipartPart } from "../../messaging/MessageSender";
 import { serializeChat } from "../../serialize/chatSerializer";
 import { rcsSendErrorCode, type RcsSender } from "../../rcs/RcsSender";
 import type { RcsSidecarConversation } from "../../rcs/rcsTypes";
@@ -95,6 +95,38 @@ function readChatBack(chatReader: ChatBackReader, guid: string): { chat: ReturnT
     return { chat: serializeChat(row, { participants }) };
 }
 
+/** A single mention range: `[start, start + length)` indices into the message `text` (UTF-16). */
+export interface MentionRange {
+    start: number;
+    length: number;
+    /** The mentioned handle's address (phone/email) — the helper renders it as an @mention. */
+    address: string;
+}
+
+/**
+ * Split `text` into the `send-multipart` parts that render @mentions. Mentions are sorted by
+ * `start`, then the string is walked emitting a plain-text run for each non-mention gap and a
+ * mention run (`mention: address`) for each range; empty gaps are skipped. Ranges are UTF-16
+ * string indices into `text`. Pure — unit-tested in isolation.
+ */
+export function buildMentionParts(text: string, mentions: MentionRange[]): MultipartPart[] {
+    const sorted = [...mentions].sort((a, b) => a.start - b.start);
+    const parts: MultipartPart[] = [];
+    let cursor = 0;
+    for (const m of sorted) {
+        // The plain-text gap before this mention (skip if the mention starts at/behind the cursor).
+        if (m.start > cursor) {
+            const gap = text.slice(cursor, m.start);
+            if (gap.length > 0) parts.push({ partIndex: 0, text: gap });
+        }
+        parts.push({ partIndex: 0, text: text.slice(m.start, m.start + m.length), mention: m.address });
+        cursor = Math.max(cursor, m.start + m.length);
+    }
+    // The trailing remainder after the last mention.
+    if (cursor < text.length) parts.push({ partIndex: 0, text: text.slice(cursor) });
+    return parts;
+}
+
 /**
  * The write/action operations — send, react, typing, mark-read, edit, unsend —
  * the legacy `actions.ts` / socket handlers, defined once on the Phase 4 layer and
@@ -123,9 +155,20 @@ export function buildActionOperations(deps: ActionOperationDeps): Operation[] {
                 partIndex: z.coerce.number().int().min(0).optional(),
                 ddScan: z.coerce.boolean().optional(),
                 tempGuid: z.string().optional(),
-                attributedBody: z.unknown().optional()
+                attributedBody: z.unknown().optional(),
+                // @mention ranges over `text` (UTF-16 indices). When present + non-empty on a
+                // non-RCS chat, the send routes through the helper's `send-multipart` command.
+                mentions: z
+                    .array(
+                        z.object({
+                            start: z.coerce.number().int().min(0),
+                            length: z.coerce.number().int().min(1),
+                            address: z.string().min(1)
+                        })
+                    )
+                    .optional()
             }),
-            summary: "Send a text message (effects, replies, attributed body via Private API)",
+            summary: "Send a text message (effects, replies, @mentions, attributed body via Private API)",
             handler: async (_ctx, input) => {
                 // RCS branch: route to the sidecar by guid prefix. The sidecar returns NO real
                 // messageID synchronously (libgm gives a status enum only) — the real id lands
@@ -136,6 +179,18 @@ export function buildActionOperations(deps: ActionOperationDeps): Operation[] {
                     const convId = rcsConversationIdFromGuid(input.chatGuid);
                     const outcome = await deps.rcsSender!.sendText(convId, input.text ?? "", input.tempGuid);
                     return { guid: outcome.tmpID, viaPrivateApi: false };
+                }
+                // @mentions (iMessage only — the RCS branch returned above; RCS ignores mentions).
+                // When the caller supplies mention ranges over a non-empty text, render them via the
+                // helper's `send-multipart` command instead of the plain `send-message` text path.
+                if (input.mentions && input.mentions.length > 0 && input.text) {
+                    return deps.sender.sendMultipart({
+                        chatGuid: input.chatGuid,
+                        parts: buildMentionParts(input.text, input.mentions),
+                        tempGuid: input.tempGuid,
+                        selectedMessageGuid: input.selectedMessageGuid,
+                        effectId: input.effectId
+                    });
                 }
                 return deps.sender.sendText(input);
             }
@@ -431,6 +486,21 @@ export function buildActionOperations(deps: ActionOperationDeps): Operation[] {
             handler: async (_ctx, input) => {
                 await deps.sender.leaveChat(input.guid);
                 return { left: true };
+            }
+        }),
+        defineOperation({
+            // The SET counterpart is the multipart route in `groupIconRoutes.ts` (an uploaded image
+            // can't ride the JSON operation layer); removal has no body, so it's a plain operation.
+            name: "remove-group-icon",
+            method: "DELETE",
+            path: "/api/v1/chat/:guid/icon",
+            auth: true,
+            input: z.object({ guid: z.string().min(1) }),
+            summary: "Remove a group chat's photo (Private API)",
+            handler: async (_ctx, input) => {
+                // An empty filePath tells the helper's `update-group-photo` to clear the photo.
+                await deps.sender.setGroupPhoto(input.guid);
+                return { removed: true };
             }
         })
     ];

@@ -41,6 +41,7 @@ import { mountAttachmentUploadRoute } from "./api/attachmentUploadRoutes";
 import { mountRcsAttachmentRoutes } from "./api/rcsAttachmentRoutes";
 import { mountContactAvatarRoutes } from "./api/contactAvatarRoutes";
 import { mountChatBackgroundRoutes } from "./api/chatBackgroundRoutes";
+import { mountGroupIconRoute } from "./api/groupIconRoutes";
 import { excludeFromBackups } from "./host-platform/backupExclusion";
 import { parseHelperEvent } from "./private-api/eventValidation";
 import { FramedUdsTransport } from "./private-api/PrivateApiTransport";
@@ -834,6 +835,14 @@ export async function startBbdBackend(options: BackendOptions = {}): Promise<Run
             // Stage uploads next to the helper handshake (INSIDE the Messages container) so the
             // sandboxed helper can read the file it's asked to attach — a /var/folders temp is
             // outside the container and unreadable to it.
+            imessageStagingDir: helperRendezvous(messagesContainer, "uploads")
+        });
+        // Group-chat photo SET (multipart image upload) — sends by on-disk path via the helper's
+        // `update-group-photo`. The matching REMOVE is the DELETE operation in actionOperations.ts.
+        mountGroupIconRoute(target, {
+            sender,
+            auth,
+            logger,
             imessageStagingDir: helperRendezvous(messagesContainer, "uploads")
         });
         // RCS media bytes (Prompt 6) — its own path so the iMessage attachment route is untouched.

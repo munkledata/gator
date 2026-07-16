@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { buildActionOperations } from "../src/api/operations/actionOperations";
+import { buildActionOperations, buildMentionParts } from "../src/api/operations/actionOperations";
 import { executeOperation } from "../src/api/execute";
 import { MessageSender } from "../src/messaging/MessageSender";
 import { RcsSendError } from "../src/rcs/RcsSender";
@@ -166,6 +166,91 @@ test("action operations require auth and validate input", async () => {
     const { by } = setup();
     assert.equal((await executeOperation(by("send-message"), { input: { chatGuid: "c" } }, ctx, auth)).status, 401);
     assert.equal((await executeOperation(by("send-reaction"), { input: { chatGuid: "c" }, credential: "pw" }, ctx, auth)).status, 400);
+});
+
+// --- Feature B: @mentions via send-multipart ---
+
+test("buildMentionParts splits text around two mentions into gap + mention runs", () => {
+    // "Hey @Alice and @Bob!"  — indices: @Alice = [4,10), @Bob = [15,19)
+    const text = "Hey @Alice and @Bob!";
+    const parts = buildMentionParts(text, [
+        { start: 4, length: 6, address: "+15550001111" },
+        { start: 15, length: 4, address: "bob@example.com" }
+    ]);
+    assert.deepEqual(parts, [
+        { partIndex: 0, text: "Hey " },
+        { partIndex: 0, text: "@Alice", mention: "+15550001111" },
+        { partIndex: 0, text: " and " },
+        { partIndex: 0, text: "@Bob", mention: "bob@example.com" },
+        { partIndex: 0, text: "!" }
+    ]);
+});
+
+test("buildMentionParts sorts by start and skips empty gaps (mention at index 0)", () => {
+    // Mention at the very start (no leading gap) + out-of-order input.
+    const parts = buildMentionParts("@Bob hi @Alice", [
+        { start: 8, length: 6, address: "alice@x.com" },
+        { start: 0, length: 4, address: "+1999" }
+    ]);
+    assert.deepEqual(parts, [
+        { partIndex: 0, text: "@Bob", mention: "+1999" },
+        { partIndex: 0, text: " hi " },
+        { partIndex: 0, text: "@Alice", mention: "alice@x.com" }
+    ]);
+});
+
+test("send-message WITH mentions routes to send-multipart with the built parts", async () => {
+    const { transport, by } = setup();
+    const r = await executeOperation(
+        by("send-message"),
+        {
+            input: {
+                chatGuid: "c",
+                text: "Hey @Alice",
+                mentions: [{ start: 4, length: 6, address: "+15550001111" }],
+                tempGuid: "t-1"
+            },
+            credential: "pw"
+        },
+        ctx,
+        auth
+    );
+    assert.equal(r.status, 200);
+    assert.equal((r.data as { guid: string }).guid, "GUID-1");
+    assert.equal(transport.requests[0]!.action, "send-multipart");
+    const data = transport.requests[0]!.data as Record<string, unknown>;
+    assert.equal(data.chatGuid, "c");
+    assert.equal(data.tempGuid, "t-1");
+    assert.deepEqual(data.parts, [
+        { partIndex: 0, text: "Hey " },
+        { partIndex: 0, text: "@Alice", mention: "+15550001111" }
+    ]);
+});
+
+test("send-message WITHOUT mentions (or an empty array) stays on the plain send-message path", async () => {
+    const { transport, by } = setup();
+    await executeOperation(by("send-message"), { input: { chatGuid: "c", text: "hi" }, credential: "pw" }, ctx, auth);
+    await executeOperation(by("send-message"), { input: { chatGuid: "c", text: "hi", mentions: [] }, credential: "pw" }, ctx, auth);
+    assert.deepEqual(
+        transport.requests.map(r => r.action),
+        ["send-message", "send-message"]
+    );
+});
+
+// --- Feature A: group-icon REMOVE operation (SET is the multipart route in groupIconRoutes.ts) ---
+
+test("remove-group-icon maps to update-group-photo with an EMPTY filePath (removes)", async () => {
+    const { transport, by } = setup();
+    const r = await executeOperation(by("remove-group-icon"), { input: { guid: "c" }, credential: "pw" }, ctx, auth);
+    assert.equal(r.status, 200);
+    assert.equal((r.data as { removed: boolean }).removed, true);
+    assert.equal(transport.requests[0]!.action, "update-group-photo");
+    assert.deepEqual(transport.requests[0]!.data, { chatGuid: "c", filePath: "" });
+});
+
+test("remove-group-icon requires auth", async () => {
+    const { by } = setup();
+    assert.equal((await executeOperation(by("remove-group-icon"), { input: { guid: "c" } }, ctx, auth)).status, 401);
 });
 
 // --- RCS send-attachment: immediate-ack + async failure reporting (the photo phantom-failure fix) ---

@@ -52,6 +52,28 @@ export interface SendAttachmentFileInput {
     tempGuid?: string;
 }
 
+/** One rendered part of a `send-multipart` message: a text run, optionally an @mention. */
+export interface MultipartPart {
+    /** Index of the source part this run belongs to (0 for a single-body message). */
+    partIndex: number;
+    /** The literal text of this run. */
+    text: string;
+    /** When present + non-empty, the run renders as an @mention of this handle address. */
+    mention?: string;
+}
+
+export interface SendMultipartInput {
+    chatGuid: string;
+    /** The ordered text/mention runs the helper stitches into one message. */
+    parts: MultipartPart[];
+    /** Client-supplied correlation id, echoed back for optimistic-send matching. */
+    tempGuid?: string;
+    /** GUID of the message being replied to (threaded reply). */
+    selectedMessageGuid?: string;
+    /** Screen/bubble effect id. */
+    effectId?: string;
+}
+
 export interface SendReactionInput {
     chatGuid: string;
     messageGuid: string;
@@ -119,6 +141,26 @@ export class MessageSender {
         this.#logger.debug("helper not connected; using AppleScript fallback (plain text only)");
         await this.#fallback.sendText({ chatGuid: input.chatGuid, text: input.text });
         return { viaPrivateApi: false };
+    }
+
+    /**
+     * Send a multi-part message via the Private API — the path that renders @mentions. Each part is
+     * a text run; a run carrying a non-empty `mention` (the mentioned handle's address) is rendered
+     * as an @mention by the helper's `send-multipart` command. Returns the same {@link SendResult}
+     * ack shape as {@link sendText}'s Private-API path. Mentions are a Private-API-only fidelity
+     * feature, so there is no AppleScript fallback — it errors cleanly when the helper isn't connected.
+     */
+    async sendMultipart(input: SendMultipartInput): Promise<SendResult> {
+        return this.#privateApi(
+            "send-multipart",
+            compact({
+                chatGuid: input.chatGuid,
+                parts: input.parts,
+                tempGuid: input.tempGuid,
+                selectedMessageGuid: input.selectedMessageGuid,
+                effectId: input.effectId
+            })
+        );
     }
 
     /**
@@ -249,6 +291,16 @@ export class MessageSender {
     /** Leave a group chat. Helper: `leave-chat` {chatGuid}. */
     async leaveChat(chatGuid: string): Promise<void> {
         await this.#privateApi("leave-chat", { chatGuid });
+    }
+
+    /**
+     * Set or remove a group chat's photo. Helper: `update-group-photo` {chatGuid, filePath}. The
+     * image must already be on disk at `filePath` (an absolute path the sandboxed helper can read) —
+     * the caller owns that file's lifecycle (materialize + cleanup), mirroring `sendAttachmentFile`.
+     * An empty/absent `filePath` REMOVES the current photo.
+     */
+    async setGroupPhoto(chatGuid: string, filePath?: string): Promise<SendResult> {
+        return this.#privateApi("update-group-photo", { chatGuid, filePath: filePath ?? "" });
     }
 
     async markRead(chatGuid: string): Promise<void> {
