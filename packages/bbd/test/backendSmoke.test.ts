@@ -77,6 +77,10 @@ test("composition root boots; ping/health open, password + local-token trusted, 
         // the tunnel/TLS (withUi:false) listeners do not (audit F17).
         const callback = await fetch(`${base}/oauth/callback`);
         assert.equal(callback.status, 200, "OAuth callback is mounted on the local UI listener");
+
+        // The daemon surfaces the shell-only settings it reports to the Electron host in its
+        // `ready` message (dock/window/OS behaviors the shell applies). Default config → all false.
+        assert.deepEqual(running.shellSettings, { hideDockIcon: false, startMinimized: false, autoLockMac: false });
     } finally {
         await running.stop();
         fs.rmSync(dir, { recursive: true, force: true });

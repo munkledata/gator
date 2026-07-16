@@ -4,6 +4,7 @@ import { buildAdminCommandOperations, type AdminCommandDeps } from "../src/api/o
 import { executeOperation } from "../src/api/execute";
 import { ConfigService } from "../src/config/ConfigService";
 import { InMemoryConfigStore } from "../src/data/config-db/ConfigStore";
+import { InMemoryWebhookStore } from "../src/webhooks/Webhook";
 import { EventBus } from "../src/core/bus";
 import { createConsoleLogger } from "../src/core/logger";
 
@@ -69,6 +70,39 @@ test("read/status channels stay on the normal password path (audit F15)", async 
     );
     assert.equal(r.status, 200);
     assert.equal((r.data as { version: string }).version, "2.0.0");
+});
+
+test("update-webhook patches in place via the admin dispatcher: id + secret preserved", async () => {
+    const webhookStore = new InMemoryWebhookStore();
+    const created = await webhookStore.create({ url: "https://a.example.com", events: ["new-message"], secret: "sig-1" });
+    const configService = new ConfigService(new InMemoryConfigStore(), new EventBus(), silent);
+    const deps = {
+        configService,
+        configStore: (configService as unknown as { store: unknown }).store,
+        webhookStore,
+        version: "2.0.0",
+        emit: () => {},
+        logger: silent
+    } as unknown as AdminCommandDeps;
+    const op = buildAdminCommandOperations(deps).find(o => o.name === "admin-command")!;
+
+    // Edit URL + events, omit secret → the app-facing update path keeps the id and the secret.
+    const r = await executeOperation(
+        op,
+        { input: { channel: "update-webhook", data: { id: created.id, url: "https://b.example.com", events: [{ value: "read" }] } }, trusted: true },
+        ctx,
+        auth
+    );
+    assert.equal(r.status, 200);
+    const updated = r.data as { id: string; url: string; events: string[]; secret?: string };
+    assert.equal(updated.id, created.id, "id preserved (not a delete+recreate)");
+    assert.equal(updated.url, "https://b.example.com");
+    assert.deepEqual(updated.events, ["read"]);
+    assert.equal(updated.secret, "sig-1", "an edit that omits secret keeps the existing one");
+    // And the store now holds exactly one row with that id.
+    const rows = await webhookStore.list();
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0]!.id, created.id);
 });
 
 test("get-private-api-status reports messages + facetime connection and enabled flags", async () => {
