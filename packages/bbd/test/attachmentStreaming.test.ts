@@ -7,7 +7,19 @@ import os from "node:os";
 import path from "node:path";
 import { AttachmentStreamer } from "../src/data/imessage/AttachmentStreamer";
 import { mountAttachmentRoutes } from "../src/api/attachmentRoutes";
+import { ImageProcessor, type SipsRunner } from "../src/data/imessage/imageProcessing";
 import { RateLimiter } from "../src/api/auth";
+import { createConsoleLogger } from "../src/core/logger";
+
+const silent = createConsoleLogger("t", { level: "fatal" });
+
+/** A fake `sips` that reports 640x480 for -g and writes "TRANSFORMED" to the --out path. */
+const fakeSips: SipsRunner = async args => {
+    if (args.includes("pixelWidth")) return "pixelWidth: 640\npixelHeight: 480\n";
+    const outIdx = args.indexOf("--out");
+    if (outIdx >= 0) fs.writeFileSync(args[outIdx + 1]!, "TRANSFORMED");
+    return "";
+};
 
 function tmpRoot(): string {
     const root = path.join(os.tmpdir(), `bbd-att-${process.pid}-${Date.now()}-${Math.floor(Math.random() * 1e6)}`);
@@ -112,6 +124,99 @@ test("the download route streams bytes with auth, 404 without (no oracle), 404 u
         assert.equal(wrongPw.statusCode, 404);
         const missing = await app.inject({ method: "GET", url: "/api/v1/attachment/nope/download?password=pw" });
         assert.equal(missing.statusCode, 404);
+    } finally {
+        await app.close();
+        fs.rmSync(root, { recursive: true, force: true });
+    }
+});
+
+test("download honors an HTTP Range request with a 206 partial response", async () => {
+    const root = tmpRoot();
+    const file = path.join(root, "vid.bin");
+    fs.writeFileSync(file, "0123456789"); // 10 bytes
+    const app = Fastify();
+    mountAttachmentRoutes(app, { streamer: seed(root, file), auth: { password: "pw" } });
+    try {
+        // Full request advertises range support.
+        const full = await app.inject({ method: "GET", url: "/api/v1/attachment/att-ok/download?password=pw" });
+        assert.equal(full.statusCode, 200);
+        assert.equal(full.headers["accept-ranges"], "bytes");
+        assert.equal(full.headers["content-length"], "10");
+
+        // bytes=2-5 → inclusive "2345".
+        const mid = await app.inject({
+            method: "GET",
+            url: "/api/v1/attachment/att-ok/download?password=pw",
+            headers: { range: "bytes=2-5" }
+        });
+        assert.equal(mid.statusCode, 206);
+        assert.equal(mid.headers["content-range"], "bytes 2-5/10");
+        assert.equal(mid.headers["content-length"], "4");
+        assert.equal(mid.body, "2345");
+
+        // Suffix bytes=-3 → last 3 bytes "789".
+        const suffix = await app.inject({
+            method: "GET",
+            url: "/api/v1/attachment/att-ok/download?password=pw",
+            headers: { range: "bytes=-3" }
+        });
+        assert.equal(suffix.statusCode, 206);
+        assert.equal(suffix.headers["content-range"], "bytes 7-9/10");
+        assert.equal(suffix.body, "789");
+
+        // Unsatisfiable range → 416 with the valid extent.
+        const bad = await app.inject({
+            method: "GET",
+            url: "/api/v1/attachment/att-ok/download?password=pw",
+            headers: { range: "bytes=50-60" }
+        });
+        assert.equal(bad.statusCode, 416);
+        assert.equal(bad.headers["content-range"], "bytes */10");
+    } finally {
+        await app.close();
+        fs.rmSync(root, { recursive: true, force: true });
+    }
+});
+
+test("download with ?width= transcodes/resizes an image via sips and streams the result", async () => {
+    const root = tmpRoot();
+    const file = path.join(root, "pic.png");
+    fs.writeFileSync(file, "ORIGINALPNG");
+    const app = Fastify();
+    mountAttachmentRoutes(app, {
+        streamer: seed(root, file),
+        imageProcessor: new ImageProcessor(silent, fakeSips),
+        auth: { password: "pw" }
+    });
+    try {
+        const r = await app.inject({ method: "GET", url: "/api/v1/attachment/att-ok/download?password=pw&width=100&format=jpeg" });
+        assert.equal(r.statusCode, 200);
+        assert.equal(r.body, "TRANSFORMED", "served the sips output, not the original");
+        assert.match(r.headers["content-type"] as string, /image\/jpeg/);
+    } finally {
+        await app.close();
+        fs.rmSync(root, { recursive: true, force: true });
+    }
+});
+
+test("metadata returns byte size + pixel dimensions for an image", async () => {
+    const root = tmpRoot();
+    const file = path.join(root, "pic.png");
+    fs.writeFileSync(file, "PNGBYTES"); // 8 bytes
+    const app = Fastify();
+    mountAttachmentRoutes(app, {
+        streamer: seed(root, file),
+        imageProcessor: new ImageProcessor(silent, fakeSips),
+        auth: { password: "pw" }
+    });
+    try {
+        const r = await app.inject({ method: "GET", url: "/api/v1/attachment/att-ok/metadata?password=pw" });
+        assert.equal(r.statusCode, 200);
+        const body = JSON.parse(r.body) as { data: { size: number; width: number; height: number; mimeType: string } };
+        assert.equal(body.data.size, 8);
+        assert.equal(body.data.width, 640);
+        assert.equal(body.data.height, 480);
+        assert.equal(body.data.mimeType, "image/png");
     } finally {
         await app.close();
         fs.rmSync(root, { recursive: true, force: true });

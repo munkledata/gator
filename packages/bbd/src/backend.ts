@@ -36,6 +36,7 @@ import { readShellSettings, type ShellSettings } from "./host-platform/shellSett
 import { HandleReader } from "./data/imessage/HandleReader";
 import { AttachmentReader } from "./data/imessage/AttachmentReader";
 import { AttachmentStreamer } from "./data/imessage/AttachmentStreamer";
+import { ImageProcessor } from "./data/imessage/imageProcessing";
 import { mountAttachmentRoutes } from "./api/attachmentRoutes";
 import { mountAttachmentUploadRoute } from "./api/attachmentUploadRoutes";
 import { mountRcsAttachmentRoutes } from "./api/rcsAttachmentRoutes";
@@ -236,6 +237,8 @@ export async function startBbdBackend(options: BackendOptions = {}): Promise<Run
     const attachmentReader = new AttachmentReader(chatDb, schema.attachment);
     const messageReader = new MessageReader(chatDb, schema.message);
     const attachmentStreamer = new AttachmentStreamer(chatDb);
+    // sips-backed image resize/transcode + dimensions for the attachment routes (no native dep).
+    const imageProcessor = new ImageProcessor(logger);
 
     // Populate the server-info display fields the fork never set (so the UI showed blank):
     // the Mac's registered iMessage email (from chat.db) and a computer identifier (its
@@ -853,7 +856,7 @@ export async function startBbdBackend(options: BackendOptions = {}): Promise<Run
             limits: { fileSize: ATTACHMENT_UPLOAD_LIMIT, files: 1, fields: 20 }
         });
         mountFastify(target, registry, { logger, auth });
-        mountAttachmentRoutes(target, { streamer: attachmentStreamer, auth });
+        mountAttachmentRoutes(target, { streamer: attachmentStreamer, imageProcessor, auth });
         // Streamed attachment upload (large videos) — sends by on-disk path, never buffering base64.
         mountAttachmentUploadRoute(target, {
             sender,
