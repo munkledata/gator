@@ -49,5 +49,14 @@ export const scheduledMessagesTable = sqliteTable("scheduled_messages", {
     // `sending` is the in-flight claim used to prevent overlapping-tick double-sends (audit F11).
     status: text("status", { enum: ["pending", "sending", "sent", "failed"] }).notNull(),
     createdAt: integer("created_at").notNull(),
-    error: text("error")
+    error: text("error"),
+    // Recurrence (JSON: { type, interval, intervalType }) + carried send fidelity. Added after the
+    // base table shipped, so DrizzleScheduledMessageStore ALTERs them in idempotently on open.
+    schedule: text("schedule"),
+    subject: text("subject"),
+    method: text("method"),
+    effectId: text("effect_id"),
+    selectedMessageGuid: text("selected_message_guid"),
+    partIndex: integer("part_index"),
+    sentAt: integer("sent_at")
 });

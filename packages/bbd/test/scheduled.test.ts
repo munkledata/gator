@@ -126,3 +126,143 @@ test("create-scheduled-message validates input", async () => {
     const op = ops.find(o => o.name === "create-scheduled-message")!;
     assert.equal((await executeOperation(op, { input: { chatGuid: "c", text: "hi" }, credential: "pw" }, ctx, auth)).status, 400);
 });
+
+test("nextScheduledFor: fixed spans and calendar months/years; null for non-recurring", async () => {
+    const { nextScheduledFor } = await import("../src/scheduled/ScheduledMessage");
+    const base = Date.UTC(2026, 0, 15, 12, 0, 0); // 2026-01-15T12:00:00Z
+    assert.equal(nextScheduledFor(base, { type: "recurring", interval: 2, intervalType: "hourly" }), base + 2 * 3_600_000);
+    assert.equal(nextScheduledFor(base, { type: "recurring", interval: 3, intervalType: "daily" }), base + 3 * 86_400_000);
+    assert.equal(nextScheduledFor(base, { type: "recurring", interval: 1, intervalType: "weekly" }), base + 604_800_000);
+    // Monthly/yearly are calendar-aware (same day-of-month / month-of-year).
+    assert.equal(nextScheduledFor(base, { type: "recurring", interval: 1, intervalType: "monthly" }), new Date(base).setMonth(new Date(base).getMonth() + 1) && Date.UTC(2026, 1, 15, 12, 0, 0));
+    assert.equal(nextScheduledFor(base, { type: "recurring", intervalType: "yearly", interval: 1 }), Date.UTC(2027, 0, 15, 12, 0, 0));
+    // Non-recurring / one-time → null (the scheduler then marks it sent).
+    assert.equal(nextScheduledFor(base, { type: "once" }), null);
+    assert.equal(nextScheduledFor(base, undefined), null);
+});
+
+test("a recurring message repeats: after sending it re-arms as pending at the next occurrence", async () => {
+    const store = new InMemoryScheduledMessageStore();
+    const created = await store.create({
+        chatGuid: "c",
+        text: "daily standup",
+        scheduledFor: 1000,
+        schedule: { type: "recurring", interval: 1, intervalType: "daily" }
+    });
+    const transport = new FakeTransport();
+    const scheduler = new Scheduler(store, senderWith(transport), silent, { now: () => 5000 });
+
+    assert.equal(await scheduler.tick(), 1);
+    const after = await store.get(created.id);
+    // NOT terminal: it's pending again, advanced ~1 day, with sentAt recorded.
+    assert.equal(after!.status, "pending", "recurring message re-arms instead of going 'sent'");
+    assert.equal(after!.scheduledFor, 1000 + 86_400_000);
+    assert.equal(after!.sentAt, 5000);
+    // A second tick at the same time does nothing (it's now in the future).
+    assert.equal(await scheduler.tick(), 0);
+});
+
+test("recurring catch-up: a long-off server skips to the next FUTURE occurrence (no burst)", async () => {
+    const store = new InMemoryScheduledMessageStore();
+    const created = await store.create({
+        chatGuid: "c",
+        text: "hourly",
+        scheduledFor: 0,
+        schedule: { type: "recurring", interval: 1, intervalType: "hourly" }
+    });
+    const transport = new FakeTransport();
+    // "now" is ~3.5h after the first due time; the next fire should be the 4th hour, not the 1st.
+    const now = 3 * 3_600_000 + 1_800_000;
+    const scheduler = new Scheduler(store, senderWith(transport), silent, { now: () => now });
+    await scheduler.tick();
+    const after = await store.get(created.id);
+    assert.equal(after!.status, "pending");
+    assert.equal(after!.scheduledFor, 4 * 3_600_000, "advanced past every missed occurrence to the next future one");
+});
+
+test("scheduler carries send fidelity (subject/effect/reply/partIndex) into the send", async () => {
+    const store = new InMemoryScheduledMessageStore();
+    await store.create({
+        chatGuid: "c",
+        text: "hi",
+        scheduledFor: 1000,
+        subject: "Subject!",
+        effectId: "com.apple.MobileSMS.expressivesend.impact",
+        selectedMessageGuid: "reply-to",
+        partIndex: 2
+    });
+    const transport = new FakeTransport();
+    await new Scheduler(store, senderWith(transport), silent, { now: () => 5000 }).tick();
+    const data = transport.requests[0]!.data as Record<string, unknown>;
+    assert.equal(data.subject, "Subject!");
+    assert.equal(data.effectId, "com.apple.MobileSMS.expressivesend.impact");
+    assert.equal(data.selectedMessageGuid, "reply-to");
+    assert.equal(data.partIndex, 2);
+});
+
+test("create-scheduled-message accepts the dashboard's NESTED shape (payload + schedule)", async () => {
+    const store = new InMemoryScheduledMessageStore();
+    const ops = buildScheduledOperations({ store });
+    const by = (n: string) => ops.find(o => o.name === n)!;
+
+    // The dashboard dialog sends { payload: { chatGuid, message, ... }, scheduledFor, schedule }.
+    const r = await executeOperation(
+        by("create-scheduled-message"),
+        {
+            input: {
+                type: "send-message",
+                payload: { chatGuid: "iMessage;-;+1555", message: "hello", method: "private-api", subject: "S" },
+                scheduledFor: 99_000,
+                schedule: { type: "recurring", interval: 2, intervalType: "weekly" }
+            },
+            credential: "pw"
+        },
+        ctx,
+        auth
+    );
+    assert.equal(r.status, 200);
+    const created = r.data as { chatGuid: string; text: string; schedule?: { intervalType?: string }; subject?: string };
+    assert.equal(created.chatGuid, "iMessage;-;+1555", "chatGuid lifted out of payload (was silently dropped before)");
+    assert.equal(created.text, "hello", "payload.message mapped to text");
+    assert.equal(created.subject, "S");
+    assert.equal(created.schedule?.intervalType, "weekly", "the recurring schedule is no longer discarded");
+});
+
+test("create-scheduled-message still accepts the flat API shape", async () => {
+    const store = new InMemoryScheduledMessageStore();
+    const ops = buildScheduledOperations({ store });
+    const r = await executeOperation(
+        ops.find(o => o.name === "create-scheduled-message")!,
+        { input: { chatGuid: "c", text: "flat", scheduledFor: 1000 }, credential: "pw" },
+        ctx,
+        auth
+    );
+    assert.equal(r.status, 200);
+    assert.equal((r.data as { text: string }).text, "flat");
+});
+
+test("update-scheduled-message edits in place (keeps id) and 404s an unknown id", async () => {
+    const store = new InMemoryScheduledMessageStore();
+    const ops = buildScheduledOperations({ store });
+    const created = await store.create({ chatGuid: "c", text: "old", scheduledFor: 1000 });
+
+    const r = await executeOperation(
+        ops.find(o => o.name === "update-scheduled-message")!,
+        { input: { id: created.id, text: "new", scheduledFor: 2000 }, credential: "pw" },
+        ctx,
+        auth
+    );
+    assert.equal(r.status, 200);
+    const updated = r.data as { id: string; text: string; scheduledFor: number };
+    assert.equal(updated.id, created.id);
+    assert.equal(updated.text, "new");
+    assert.equal(updated.scheduledFor, 2000);
+
+    const missing = await executeOperation(
+        ops.find(o => o.name === "update-scheduled-message")!,
+        { input: { id: "no-such-id", text: "x" }, credential: "pw" },
+        ctx,
+        auth
+    );
+    assert.notEqual(missing.status, 200);
+});

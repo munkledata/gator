@@ -1,6 +1,6 @@
 import type { Logger } from "../core/logger";
 import type { MessageSender } from "../messaging/MessageSender";
-import type { ScheduledMessageStore } from "./ScheduledMessage";
+import { nextScheduledFor, type ScheduledMessageStore } from "./ScheduledMessage";
 
 export interface SchedulerOptions {
     /** How often to check for due messages. */
@@ -49,6 +49,22 @@ export class Scheduler {
         this.#timer = undefined;
     }
 
+    /**
+     * The next occurrence strictly in the future for a recurring schedule, or null if not recurring.
+     * If the server was off and several occurrences are past-due, skip forward to the next FUTURE
+     * one (bounded) so we don't fire a backlog burst.
+     */
+    #nextFuture(from: number, schedule: Parameters<typeof nextScheduledFor>[1]): number | null {
+        const now = this.#now();
+        let at = nextScheduledFor(from, schedule);
+        for (let i = 0; at != null && at <= now && i < 10_000; i++) {
+            const advanced = nextScheduledFor(at, schedule);
+            if (advanced == null || advanced <= at) break; // guard against a non-advancing schedule
+            at = advanced;
+        }
+        return at;
+    }
+
     /** Send every currently-due message; returns the count sent. */
     async tick(): Promise<number> {
         const due = await this.#store.due(this.#now());
@@ -61,8 +77,20 @@ export class Scheduler {
             // return it; claim() closes the residual race between due() and claim().
             if (!(await this.#store.claim(msg.id))) continue;
             try {
-                await this.#sender.sendText({ chatGuid: msg.chatGuid, text: msg.text });
-                await this.#store.markSent(msg.id);
+                // Carry the stored send fidelity (subject/effect/reply/partIndex) into the send.
+                await this.#sender.sendText({
+                    chatGuid: msg.chatGuid,
+                    text: msg.text,
+                    subject: msg.subject,
+                    effectId: msg.effectId,
+                    selectedMessageGuid: msg.selectedMessageGuid,
+                    partIndex: msg.partIndex
+                });
+                // Recurring: advance to the NEXT occurrence and re-arm as pending (past-due catch-up
+                // is bounded so a server that was off doesn't fire a burst). One-time: mark sent.
+                const next = this.#nextFuture(msg.scheduledFor, msg.schedule);
+                if (next != null) await this.#store.reschedule(msg.id, next, this.#now());
+                else await this.#store.markSent(msg.id);
                 sent++;
             } catch (e) {
                 this.#logger.error(`scheduled message ${msg.id} failed`, e);

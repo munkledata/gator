@@ -153,11 +153,30 @@ export interface ServerInfoV1 {
  * The persisted record carries additional bookkeeping (createdAt, error), but only
  * these fields are part of the frozen wire contract.
  */
+/** How a scheduled message repeats. Absent/`once` = fire a single time. */
+export interface ScheduleV1 {
+    type: "once" | "recurring";
+    /** For `recurring`: how many `intervalType` units between sends (>= 1). */
+    interval?: number;
+    intervalType?: "hourly" | "daily" | "weekly" | "monthly" | "yearly";
+}
+
 export interface ScheduledMessageV1 {
     id: string;
     chatGuid: string;
     text: string;
-    /** When to send, Unix ms. */
+    /** When to send (next occurrence for a recurring message), Unix ms. */
     scheduledFor: number;
     status: string;
+    /** Recurrence; omitted for a plain one-time send. */
+    schedule?: ScheduleV1;
+    /** Optional send fidelity carried through to the actual send. */
+    subject?: string | null;
+    method?: string | null;
+    effectId?: string | null;
+    selectedMessageGuid?: string | null;
+    partIndex?: number | null;
+    /** When it was last sent (Unix ms); null until the first send. */
+    sentAt?: number | null;
+    error?: string;
 }

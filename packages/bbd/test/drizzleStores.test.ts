@@ -331,3 +331,78 @@ test(
         );
     })
 );
+
+test(
+    "scheduled recurrence + fidelity persist through the Drizzle store (JSON schedule column)",
+    withDb(async dbPath => {
+        const store = new DrizzleScheduledMessageStore(dbPath);
+        const created = await store.create({
+            chatGuid: "c",
+            text: "weekly",
+            scheduledFor: 1000,
+            schedule: { type: "recurring", interval: 2, intervalType: "weekly" },
+            subject: "Subj",
+            effectId: "fx",
+            selectedMessageGuid: "reply",
+            partIndex: 3
+        });
+
+        // Reopen to force a real read of the persisted columns (schedule via JSON.parse).
+        const reopened = new DrizzleScheduledMessageStore(dbPath);
+        const got = await reopened.get(created.id);
+        assert.deepEqual(got!.schedule, { type: "recurring", interval: 2, intervalType: "weekly" });
+        assert.equal(got!.subject, "Subj");
+        assert.equal(got!.effectId, "fx");
+        assert.equal(got!.selectedMessageGuid, "reply");
+        assert.equal(got!.partIndex, 3);
+    })
+);
+
+test(
+    "scheduled update + reschedule patch in place and persist",
+    withDb(async dbPath => {
+        const store = new DrizzleScheduledMessageStore(dbPath);
+        const created = await store.create({ chatGuid: "c", text: "old", scheduledFor: 1000 });
+
+        const updated = await store.update(created.id, { text: "new", schedule: { type: "recurring", interval: 1, intervalType: "daily" } });
+        assert.equal(updated!.id, created.id, "id preserved");
+        assert.equal(updated!.text, "new");
+        assert.deepEqual(updated!.schedule, { type: "recurring", interval: 1, intervalType: "daily" });
+
+        const rearmed = await store.reschedule(created.id, 5000, 4000);
+        assert.equal(rearmed!.status, "pending");
+        assert.equal(rearmed!.scheduledFor, 5000);
+        assert.equal(rearmed!.sentAt, 4000);
+
+        // Durable across a reopen.
+        const got = await new DrizzleScheduledMessageStore(dbPath).get(created.id);
+        assert.equal(got!.scheduledFor, 5000);
+        assert.equal(got!.sentAt, 4000);
+        assert.equal(await store.update("no-such-id", { text: "x" }), null);
+    })
+);
+
+test(
+    "scheduled store migrates an OLD-schema DB (base columns only) by adding the new columns",
+    withDb(async dbPath => {
+        // Simulate a DB created before recurrence/fidelity existed: only the original columns.
+        const raw = new Database(dbPath);
+        raw.exec(
+            `CREATE TABLE scheduled_messages (
+                 id TEXT PRIMARY KEY, chat_guid TEXT NOT NULL, text TEXT NOT NULL,
+                 scheduled_for INTEGER NOT NULL, status TEXT NOT NULL, created_at INTEGER NOT NULL, error TEXT
+             );`
+        );
+        raw.prepare("INSERT INTO scheduled_messages VALUES (?,?,?,?,?,?,?)").run("old-1", "c", "legacy", 1000, "pending", 1, null);
+        raw.close();
+
+        // Opening the Drizzle store must ALTER in the new columns without dropping the legacy row,
+        // and then support recurrence on it.
+        const store = new DrizzleScheduledMessageStore(dbPath);
+        const legacy = await store.get("old-1");
+        assert.equal(legacy!.text, "legacy", "legacy row survived the migration");
+        assert.equal(legacy!.schedule, undefined);
+        const updated = await store.update("old-1", { schedule: { type: "recurring", interval: 1, intervalType: "monthly" } });
+        assert.deepEqual(updated!.schedule, { type: "recurring", interval: 1, intervalType: "monthly" });
+    })
+);

@@ -3,7 +3,13 @@ import { drizzle, type BetterSQLite3Database } from "drizzle-orm/better-sqlite3"
 import { eq, and, lte } from "drizzle-orm";
 import { randomUUID } from "node:crypto";
 import { scheduledMessagesTable } from "../data/config-db/tables";
-import type { CreateScheduledMessage, ScheduledMessage, ScheduledMessageStore } from "./ScheduledMessage";
+import type {
+    CreateScheduledMessage,
+    Schedule,
+    ScheduledMessage,
+    ScheduledMessageStore,
+    UpdateScheduledMessage
+} from "./ScheduledMessage";
 
 /**
  * Production scheduled-message store (better-sqlite3 via Drizzle). Typecheck-verified
@@ -21,6 +27,19 @@ export class DrizzleScheduledMessageStore implements ScheduledMessageStore {
                  scheduled_for INTEGER NOT NULL, status TEXT NOT NULL, created_at INTEGER NOT NULL, error TEXT
              );`
         );
+        // Idempotently add the recurrence/fidelity columns to a table that predates them. SQLite
+        // has no ADD COLUMN IF NOT EXISTS, so add each and swallow the "duplicate column" error.
+        const addColumns: [string, string][] = [
+            ["schedule", "TEXT"], ["subject", "TEXT"], ["method", "TEXT"], ["effect_id", "TEXT"],
+            ["selected_message_guid", "TEXT"], ["part_index", "INTEGER"], ["sent_at", "INTEGER"]
+        ];
+        for (const [name, type] of addColumns) {
+            try {
+                sqlite.exec(`ALTER TABLE scheduled_messages ADD COLUMN ${name} ${type};`);
+            } catch {
+                /* column already exists */
+            }
+        }
         this.#db = drizzle(sqlite);
     }
 
@@ -31,10 +50,44 @@ export class DrizzleScheduledMessageStore implements ScheduledMessageStore {
             text: input.text,
             scheduledFor: input.scheduledFor,
             status: "pending",
-            createdAt: Date.now()
+            createdAt: Date.now(),
+            ...(input.schedule !== undefined ? { schedule: input.schedule } : {}),
+            ...(input.subject !== undefined ? { subject: input.subject } : {}),
+            ...(input.method !== undefined ? { method: input.method } : {}),
+            ...(input.effectId !== undefined ? { effectId: input.effectId } : {}),
+            ...(input.selectedMessageGuid !== undefined ? { selectedMessageGuid: input.selectedMessageGuid } : {}),
+            ...(input.partIndex !== undefined ? { partIndex: input.partIndex } : {})
         };
-        this.#db.insert(scheduledMessagesTable).values({ ...msg, error: null }).run();
+        this.#db.insert(scheduledMessagesTable).values(toRow(msg)).run();
         return msg;
+    }
+
+    async update(id: string, patch: UpdateScheduledMessage): Promise<ScheduledMessage | null> {
+        const existing = await this.get(id);
+        if (!existing) return null;
+        const updated: ScheduledMessage = {
+            ...existing,
+            ...(patch.chatGuid != null ? { chatGuid: patch.chatGuid } : {}),
+            ...(patch.text != null ? { text: patch.text } : {}),
+            ...(patch.scheduledFor != null ? { scheduledFor: patch.scheduledFor } : {}),
+            ...(patch.schedule !== undefined ? { schedule: patch.schedule } : {}),
+            ...(patch.subject !== undefined ? { subject: patch.subject } : {}),
+            ...(patch.method !== undefined ? { method: patch.method } : {}),
+            ...(patch.effectId !== undefined ? { effectId: patch.effectId } : {}),
+            ...(patch.selectedMessageGuid !== undefined ? { selectedMessageGuid: patch.selectedMessageGuid } : {}),
+            ...(patch.partIndex !== undefined ? { partIndex: patch.partIndex } : {})
+        };
+        this.#db.update(scheduledMessagesTable).set(toRow(updated)).where(eq(scheduledMessagesTable.id, id)).run();
+        return updated;
+    }
+
+    async reschedule(id: string, nextScheduledFor: number, sentAt: number): Promise<ScheduledMessage | null> {
+        const existing = await this.get(id);
+        if (!existing) return null;
+        const updated: ScheduledMessage = { ...existing, scheduledFor: nextScheduledFor, status: "pending", sentAt };
+        delete updated.error;
+        this.#db.update(scheduledMessagesTable).set(toRow(updated)).where(eq(scheduledMessagesTable.id, id)).run();
+        return updated;
     }
 
     async list(): Promise<ScheduledMessage[]> {
@@ -85,7 +138,11 @@ export class DrizzleScheduledMessageStore implements ScheduledMessageStore {
     }
 
     async markSent(id: string): Promise<void> {
-        this.#db.update(scheduledMessagesTable).set({ status: "sent" }).where(eq(scheduledMessagesTable.id, id)).run();
+        this.#db
+            .update(scheduledMessagesTable)
+            .set({ status: "sent", sentAt: Date.now() })
+            .where(eq(scheduledMessagesTable.id, id))
+            .run();
     }
 
     async markFailed(id: string, error: string): Promise<void> {
@@ -97,7 +154,36 @@ export class DrizzleScheduledMessageStore implements ScheduledMessageStore {
     }
 }
 
+/** Serialize a message to its DB row (schedule → JSON; undefined optional fields → null). */
+function toRow(msg: ScheduledMessage): typeof scheduledMessagesTable.$inferInsert {
+    return {
+        id: msg.id,
+        chatGuid: msg.chatGuid,
+        text: msg.text,
+        scheduledFor: msg.scheduledFor,
+        status: msg.status,
+        createdAt: msg.createdAt,
+        error: msg.error ?? null,
+        schedule: msg.schedule ? JSON.stringify(msg.schedule) : null,
+        subject: msg.subject ?? null,
+        method: msg.method ?? null,
+        effectId: msg.effectId ?? null,
+        selectedMessageGuid: msg.selectedMessageGuid ?? null,
+        partIndex: msg.partIndex ?? null,
+        sentAt: msg.sentAt ?? null
+    };
+}
+
 function rowToMessage(row: typeof scheduledMessagesTable.$inferSelect): ScheduledMessage {
+    let schedule: Schedule | undefined;
+    if (row.schedule) {
+        try {
+            const parsed = JSON.parse(row.schedule) as Schedule;
+            if (parsed && (parsed.type === "once" || parsed.type === "recurring")) schedule = parsed;
+        } catch {
+            /* malformed → treat as one-time */
+        }
+    }
     return {
         id: row.id,
         chatGuid: row.chatGuid,
@@ -105,6 +191,13 @@ function rowToMessage(row: typeof scheduledMessagesTable.$inferSelect): Schedule
         scheduledFor: row.scheduledFor,
         status: row.status,
         createdAt: row.createdAt,
-        ...(row.error != null ? { error: row.error } : {})
+        ...(row.error != null ? { error: row.error } : {}),
+        ...(schedule ? { schedule } : {}),
+        ...(row.subject != null ? { subject: row.subject } : {}),
+        ...(row.method != null ? { method: row.method } : {}),
+        ...(row.effectId != null ? { effectId: row.effectId } : {}),
+        ...(row.selectedMessageGuid != null ? { selectedMessageGuid: row.selectedMessageGuid } : {}),
+        ...(row.partIndex != null ? { partIndex: row.partIndex } : {}),
+        ...(row.sentAt != null ? { sentAt: row.sentAt } : {})
     };
 }
