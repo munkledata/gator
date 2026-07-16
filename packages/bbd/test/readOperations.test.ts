@@ -848,3 +848,57 @@ test("query-messages timestamp cursor (after, Unix-ms) filters via the Cocoa-epo
         ["t2"]
     );
 });
+
+test("search-messages: text LIKE filter returns only matching messages, newest-first", async () => {
+    const by = ops(seedTwoChats());
+    const r = await executeOperation(by("search-messages"), { input: { text: "old" }, credential: "pw" }, ctx, auth);
+    assert.equal(r.status, 200);
+    const msgs = (r.data as { messages: { guid: string; text: string }[] }).messages;
+    // "a old" (date 1000) and "b old" (date 2000) match; newest-first → b-old before a-old.
+    assert.deepEqual(msgs.map(m => m.guid), ["b-old", "a-old"]);
+});
+
+test("search-messages: chatGuid filter scopes to one chat (via chat_message_join)", async () => {
+    const by = ops(seedTwoChats());
+    const r = await executeOperation(
+        by("search-messages"),
+        { input: { chatGuid: "iMessage;-;+1111" }, credential: "pw" },
+        ctx,
+        auth
+    );
+    const msgs = (r.data as { messages: { guid: string }[] }).messages;
+    // Chat 1 holds a-old + a-new only; newest-first.
+    assert.deepEqual(msgs.map(m => m.guid), ["a-new", "a-old"]);
+});
+
+test("search-messages: ascending sort + limit/offset page the results", async () => {
+    const by = ops(seedTwoChats());
+    const r = await executeOperation(
+        by("search-messages"),
+        { input: { sort: "asc", limit: 2, offset: 1 }, credential: "pw" },
+        ctx,
+        auth
+    );
+    const msgs = (r.data as { messages: { guid: string }[] }).messages;
+    // All 4 ascending by date: a-old(1000), b-old(2000), a-new(3000), b-new(4000). offset 1, limit 2.
+    assert.deepEqual(msgs.map(m => m.guid), ["b-old", "a-new"]);
+});
+
+test("search-messages: no filters returns most-recent messages bounded by limit", async () => {
+    const by = ops(seedTwoChats());
+    const r = await executeOperation(by("search-messages"), { input: { limit: 1 }, credential: "pw" }, ctx, auth);
+    const msgs = (r.data as { messages: { guid: string }[] }).messages;
+    assert.deepEqual(msgs.map(m => m.guid), ["b-new"], "newest overall");
+});
+
+test("search-messages: hydration (with: handle) attaches the sender", async () => {
+    const by = ops(seedTwoChats());
+    const r = await executeOperation(
+        by("search-messages"),
+        { input: { chatGuid: "iMessage;-;+2222", with: ["handle"], limit: 1 }, credential: "pw" },
+        ctx,
+        auth
+    );
+    const msg = (r.data as { messages: { handle?: { address: string } }[] }).messages[0]!;
+    assert.equal(msg.handle?.address, "+2222");
+});

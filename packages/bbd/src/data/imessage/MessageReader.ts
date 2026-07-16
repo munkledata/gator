@@ -143,6 +143,66 @@ export class MessageReader {
         return this.#db.prepare(sql).all({ limit }) as Record<string, unknown>[];
     }
 
+    /**
+     * Full-text-ish message search — the counterpart to {@link queryAfter} (which is a
+     * forward-only sync cursor, NOT a search). Filters are optional and all values are BOUND
+     * parameters (never interpolated), so the query is injection-safe; the only literal SQL is
+     * fixed column/table identifiers. `text` is a case-insensitive LIKE on `message.text` (LIKE
+     * metacharacters in the term are escaped so a user's `%`/`_` are literal). `chatGuid` filters
+     * to one chat via the chat_message_join. Results are newest-first by default, paged by
+     * limit/offset. Degrades safely (empty result) when the chat.db has no message columns.
+     */
+    search(opts: {
+        text?: string;
+        chatGuid?: string;
+        /** Unix ms bounds (inclusive). */
+        before?: number;
+        after?: number;
+        fromMe?: boolean;
+        limit: number;
+        offset?: number;
+        sort?: "asc" | "desc";
+    }): Record<string, unknown>[] {
+        if (this.#columns.length === 0) return [];
+        const hasDate = this.#message.has("date");
+        const params: Record<string, unknown> = { limit: opts.limit, offset: opts.offset ?? 0 };
+        const where: string[] = [];
+
+        if (opts.chatGuid) {
+            where.push("chat.guid = @chatGuid");
+            params.chatGuid = opts.chatGuid;
+        }
+        if (opts.text != null && opts.text !== "" && this.#message.has("text")) {
+            // Escape LIKE metacharacters so the user's % / _ / \ are matched literally.
+            const escaped = opts.text.replace(/[\\%_]/g, ch => `\\${ch}`);
+            where.push("message.text LIKE @text ESCAPE '\\'");
+            params.text = `%${escaped}%`;
+        }
+        if (opts.fromMe !== undefined && this.#message.has("is_from_me")) {
+            where.push("message.is_from_me = @fromMe");
+            params.fromMe = opts.fromMe ? 1 : 0;
+        }
+        if (hasDate && opts.after !== undefined) {
+            where.push("message.date >= @afterCocoa");
+            params.afterCocoa = unixMsToAppleNanos(opts.after);
+        }
+        if (hasDate && opts.before !== undefined) {
+            where.push("message.date <= @beforeCocoa");
+            params.beforeCocoa = unixMsToAppleNanos(opts.before);
+        }
+
+        const join = opts.chatGuid
+            ? "JOIN chat_message_join cmj ON cmj.message_id = message.ROWID JOIN chat ON chat.ROWID = cmj.chat_id"
+            : "";
+        const dir = opts.sort === "asc" ? "ASC" : "DESC";
+        const orderCol = hasDate ? "message.date" : "message.ROWID";
+        const sql =
+            `SELECT ${this.#select()} FROM message ${join} ` +
+            (where.length ? `WHERE ${where.join(" AND ")} ` : "") +
+            `ORDER BY ${orderCol} ${dir}, message.ROWID ${dir} LIMIT @limit OFFSET @offset`;
+        return this.#db.prepare(sql).all(params) as Record<string, unknown>[];
+    }
+
     /** Hydrate specific messages by GUID — the fast path when the dylib pushes a GUID. */
     byGuid(guids: readonly string[]): Record<string, unknown>[] {
         if (guids.length === 0) return [];

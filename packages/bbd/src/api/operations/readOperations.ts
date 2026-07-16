@@ -51,6 +51,22 @@ const QueryMessagesInput = z.object({
     sort: z.string().optional()
 });
 
+const SEARCH_MESSAGES_DEFAULT_LIMIT = 100;
+// Distinct from the sync cursor (query-messages): a real filtered search over chat.db. All
+// filters optional; no filters = most-recent messages, bounded by limit.
+const SearchMessagesInput = z.object({
+    text: z.string().optional(),
+    chatGuid: z.string().optional(),
+    /** Unix ms bounds. */
+    before: z.coerce.number().int().min(0).optional(),
+    after: z.coerce.number().int().min(0).optional(),
+    fromMe: z.boolean().optional(),
+    limit: z.coerce.number().int().min(1).max(QUERY_MESSAGES_MAX_LIMIT).optional(),
+    offset: z.coerce.number().int().min(0).optional(),
+    sort: z.enum(["asc", "desc"]).optional(),
+    with: z.union([z.string(), z.array(z.string())]).optional()
+});
+
 /**
  * The narrow read surface the RCS merge needs from {@link RcsCacheStore} (Prompt 5) — kept
  * to just these three methods so it stays trivially fakeable in the unit tests.
@@ -334,6 +350,58 @@ export function buildReadOperations(deps: ReadOperationDeps): Operation[] {
                     handlesByRowId = deps.handleReader.getHandlesByRowIds(handleIds);
                 }
 
+                const attsByGuid = wantAttachments
+                    ? deps.attachmentReader.getMessageAttachmentsBatch(messages.map(row => String(row["guid"])))
+                    : undefined;
+
+                return {
+                    messages: messages.map(row => {
+                        const extra: MessageExtra = {};
+                        if (chatsByMsg) extra.chats = chatsByMsg.get(Number(row["ROWID"])) ?? [];
+                        if (handlesByRowId) extra.handle = handlesByRowId.get(Number(row["handle_id"])) ?? null;
+                        if (attsByGuid) extra.attachments = attsByGuid.get(String(row["guid"])) ?? [];
+                        return serializeMessage(row, extra);
+                    })
+                };
+            }
+        }),
+        defineOperation({
+            name: "search-messages",
+            method: "POST",
+            path: "/api/v1/message/search",
+            auth: true,
+            input: SearchMessagesInput,
+            summary: "Search messages by text / chat / sender / time (newest-first)",
+            handler: (_ctx, input) => {
+                const limit = Math.min(input.limit ?? SEARCH_MESSAGES_DEFAULT_LIMIT, QUERY_MESSAGES_MAX_LIMIT);
+                const messages = deps.messageReader.search({
+                    text: input.text,
+                    chatGuid: input.chatGuid,
+                    before: input.before,
+                    after: input.after,
+                    fromMe: input.fromMe,
+                    limit,
+                    offset: input.offset,
+                    sort: input.sort
+                });
+
+                const want = wantSet(input.with);
+                const wantChats = want.has("chats");
+                const wantHandle = want.has("handle");
+                const wantAttachments = want.has("attachments") || want.has("attachment");
+                if (!wantChats && !wantHandle && !wantAttachments) {
+                    return { messages: messages.map(row => serializeMessage(row)) };
+                }
+
+                const rowIds = messages.map(row => Number(row["ROWID"]));
+                const chatsByMsg = wantChats ? deps.chatReader.getChatsForMessages(rowIds) : undefined;
+                let handlesByRowId: Map<number, Record<string, unknown>> | undefined;
+                if (wantHandle) {
+                    const handleIds = [
+                        ...new Set(messages.map(row => Number(row["handle_id"])).filter(id => Number.isFinite(id) && id > 0))
+                    ];
+                    handlesByRowId = deps.handleReader.getHandlesByRowIds(handleIds);
+                }
                 const attsByGuid = wantAttachments
                     ? deps.attachmentReader.getMessageAttachmentsBatch(messages.map(row => String(row["guid"])))
                     : undefined;
