@@ -76,6 +76,17 @@ describe("AddWebhookDialog", () => {
         expect(onClose).toHaveBeenCalledTimes(1);
     });
 
+    test("dispatches the typed HMAC signing secret on create", async () => {
+        const { dispatchSpy } = setup({});
+
+        await userEvent.type(screen.getByLabelText("URL"), "https://example.com/hook");
+        await userEvent.type(screen.getByLabelText("Signing Secret (optional)"), "hmac-key");
+        await userEvent.click(screen.getByRole("button", { name: "Save" }));
+
+        const action = dispatchSpy.mock.calls[0][0] as { payload: { secret?: string } };
+        expect(action.payload.secret).toBe("hmac-key");
+    });
+
     test("lets the user add another event subscription before saving", async () => {
         const { dispatchSpy } = setup({});
 
@@ -96,29 +107,32 @@ describe("AddWebhookDialog", () => {
         expect(values).toContain("new-message");
     });
 
-    test("prefills the URL and events from an existing webhook (edit mode)", async () => {
+    test("prefills the URL, events and secret from an existing webhook (edit mode)", async () => {
         const existing: WebhookItem = {
             id: 7,
             url: "https://edit.example/cb",
-            events: JSON.stringify(["new-message"]),
+            events: ["new-message"],
+            secret: "existing-secret",
             created: new Date()
         };
         const { dispatchSpy } = setup({ existingId: 7 }, [existing]);
 
-        // URL should be prefilled from the existing webhook.
+        // URL + secret should be prefilled so an edit that doesn't touch them keeps them.
         expect(screen.getByLabelText("URL")).toHaveValue("https://edit.example/cb");
+        expect(screen.getByLabelText("Signing Secret (optional)")).toHaveValue("existing-secret");
 
         await userEvent.click(screen.getByRole("button", { name: "Save" }));
 
         expect(dispatchSpy).toHaveBeenCalledTimes(1);
         const action = dispatchSpy.mock.calls[0][0] as {
             type: string;
-            payload: { id: number; url: string; events: Array<{ value: string }> };
+            payload: { id: number; url: string; events: Array<{ value: string }>; secret?: string };
         };
         expect(action.type).toBe("webhooks/update");
         expect(action.payload.id).toBe(7);
         expect(action.payload.url).toBe("https://edit.example/cb");
         expect(action.payload.events.map((e) => e.value)).toEqual(["new-message"]);
+        expect(action.payload.secret).toBe("existing-secret");
     });
 
     test("shows an events error when saving an edited webhook that has no events", async () => {

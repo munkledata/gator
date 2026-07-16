@@ -3,7 +3,7 @@ import { drizzle, type BetterSQLite3Database } from "drizzle-orm/better-sqlite3"
 import { eq } from "drizzle-orm";
 import { randomUUID } from "node:crypto";
 import { webhooksTable } from "../data/config-db/tables";
-import type { CreateWebhook, Webhook, WebhookStore } from "./Webhook";
+import { applyWebhookPatch, type CreateWebhook, type UpdateWebhook, type Webhook, type WebhookStore } from "./Webhook";
 
 /** Production webhook store (better-sqlite3 via Drizzle); typecheck-verified. */
 export class DrizzleWebhookStore implements WebhookStore {
@@ -38,6 +38,22 @@ export class DrizzleWebhookStore implements WebhookStore {
             })
             .run();
         return webhook;
+    }
+
+    async update(id: string, patch: UpdateWebhook): Promise<Webhook | null> {
+        const row = this.#db.select().from(webhooksTable).where(eq(webhooksTable.id, id)).get();
+        if (!row) return null;
+        const updated = applyWebhookPatch(rowToWebhook(row), patch);
+        this.#db
+            .update(webhooksTable)
+            .set({
+                url: updated.url,
+                events: JSON.stringify(updated.events),
+                secret: updated.secret ?? null
+            })
+            .where(eq(webhooksTable.id, id))
+            .run();
+        return updated;
     }
 
     async list(): Promise<Webhook[]> {

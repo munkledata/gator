@@ -16,10 +16,34 @@ export interface CreateWebhook {
     secret?: string;
 }
 
+/**
+ * Fields to change on an existing webhook. Omitted fields are left as-is (so an edit that
+ * doesn't touch the secret keeps it). A `secret` of `""`/`null` clears it; a non-empty string sets it.
+ */
+export interface UpdateWebhook {
+    url?: string;
+    events?: string[];
+    secret?: string | null;
+}
+
 export interface WebhookStore {
     create(input: CreateWebhook): Promise<Webhook>;
+    /** Patch an existing webhook in place (keeps id + createdAt). Returns null if the id is unknown. */
+    update(id: string, patch: UpdateWebhook): Promise<Webhook | null>;
     list(): Promise<Webhook[]>;
     delete(id: string): Promise<boolean>;
+}
+
+/** Apply an UpdateWebhook patch to a webhook, honoring the keep/clear secret semantics. */
+export function applyWebhookPatch(existing: Webhook, patch: UpdateWebhook): Webhook {
+    const updated: Webhook = { ...existing };
+    if (patch.url != null) updated.url = patch.url;
+    if (patch.events != null) updated.events = patch.events.length > 0 ? patch.events : ["*"];
+    if (patch.secret !== undefined) {
+        if (patch.secret) updated.secret = patch.secret;
+        else delete updated.secret;
+    }
+    return updated;
 }
 
 export class InMemoryWebhookStore implements WebhookStore {
@@ -42,6 +66,14 @@ export class InMemoryWebhookStore implements WebhookStore {
         };
         this.#items.set(webhook.id, webhook);
         return webhook;
+    }
+
+    async update(id: string, patch: UpdateWebhook): Promise<Webhook | null> {
+        const existing = this.#items.get(id);
+        if (!existing) return null;
+        const updated = applyWebhookPatch(existing, patch);
+        this.#items.set(id, updated);
+        return updated;
     }
 
     async list(): Promise<Webhook[]> {

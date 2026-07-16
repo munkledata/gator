@@ -33,6 +33,7 @@ export const AddWebhookDialog = ({
     existingId,
 }: AddWebhookDialogProps): JSX.Element => {
     const [url, setUrl] = useState('');
+    const [secret, setSecret] = useState('');
     const dispatch = useAppDispatch();
     const webhooks = useAppSelector(state => state.webhookStore.webhooks) ?? [];
     const [selectedEvents, setSelectedEvents] = useState(
@@ -49,6 +50,8 @@ export const AddWebhookDialog = ({
         if (webhook) {
             setUrl(webhook.url);
             setSelectedEvents(convertMultiSelectValues(parseWebhookEvents(webhook.events)));
+            // Prefill the secret so an edit that doesn't touch it keeps it; clearing the field clears it.
+            setSecret(webhook.secret ?? '');
         }
     }, [existingId]);
 
@@ -98,6 +101,19 @@ export const AddWebhookDialog = ({
                         <Text fz="xs" c="red">{eventsError}</Text>
                     ) : null}
                 </Box>
+                <Box mt={20}>
+                    <Text component="label" fw={500} fz="sm" mb={4} htmlFor='webhook_secret'>Signing Secret (optional)</Text>
+                    <TextInput
+                        id='webhook_secret'
+                        type='text'
+                        value={secret}
+                        placeholder='Used to HMAC-SHA256 sign each delivery'
+                        onChange={(e: any) => setSecret(e.target.value)}
+                    />
+                    <Text fz="xs" c="dimmed">
+                        If set, every delivery is signed so your endpoint can verify it came from this server. Leave blank for none.
+                    </Text>
+                </Box>
 
             </Box>
 
@@ -107,6 +123,7 @@ export const AddWebhookDialog = ({
                     onClick={() => {
                         if (onCancel) onCancel();
                         setUrl('');
+                        setSecret('');
                         onClose();
                     }}
                 >
@@ -128,12 +145,13 @@ export const AddWebhookDialog = ({
                         }
 
                         if (existingId) {
-                            dispatch(update({ id: existingId, url, events: selectedEvents }));
+                            dispatch(update({ id: existingId, url, events: selectedEvents, secret }));
                         } else {
-                            dispatch(create({ url, events: selectedEvents }));
+                            dispatch(create({ url, events: selectedEvents, secret: secret || undefined }));
                         }
 
                         setUrl('');
+                        setSecret('');
                         onClose();
                     }}
                 >

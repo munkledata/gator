@@ -76,6 +76,15 @@ describe("WebhooksSlice.create", () => {
         expect(mockDispatch).toHaveBeenCalledTimes(1);
         expect(mockSuccess).toHaveBeenCalledWith(expect.objectContaining({ id: "webhooks" }));
     });
+
+    it("forwards an HMAC signing secret to createWebhook when one is given", () => {
+        WebhooksReducer(baseState(), create({ url: "http://signed", events: [{ label: "A", value: "a" }], secret: "hmac-key" }));
+        expect(mockCreate).toHaveBeenCalledWith({
+            url: "http://signed",
+            events: [{ label: "A", value: "a" }],
+            secret: "hmac-key"
+        });
+    });
 });
 
 describe("WebhooksSlice.update", () => {
@@ -101,8 +110,18 @@ describe("WebhooksSlice.update", () => {
         expect(mockUpdate).toHaveBeenCalledWith({
             id: 1,
             url: "http://a2",
-            events: [{ label: "Msg", value: "new-message" }, { label: "Rd", value: "read" }]
+            events: [{ label: "Msg", value: "new-message" }, { label: "Rd", value: "read" }],
+            secret: undefined
         });
+    });
+
+    it("threads the signing secret through update (state + IPC)", () => {
+        const next = WebhooksReducer(
+            baseState([hook(1, "http://a")]),
+            update({ id: 1, url: "http://a", events: [{ label: "A", value: "a" }], secret: "sig" })
+        );
+        expect(next.webhooks[0].secret).toBe("sig");
+        expect(mockUpdate).toHaveBeenCalledWith(expect.objectContaining({ id: 1, secret: "sig" }));
     });
 });
 

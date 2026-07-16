@@ -10,6 +10,8 @@ export interface WebhookItem {
     // The backend stores/returns events as a string[]; older local state may hold the legacy
     // JSON-string form, so consumers normalize via parseWebhookEvents before rendering.
     events: string[] | string;
+    /** Optional HMAC-SHA256 signing secret. */
+    secret?: string;
     created: Date;
 }
 
@@ -31,7 +33,7 @@ export const WebhooksSlice = createSlice({
                 if (!exists) state.webhooks.push(i);
             }
         },
-        create: (state, action: PayloadAction<{ url: string, events: Array<MultiSelectValue> }>) => {
+        create: (state, action: PayloadAction<{ url: string, events: Array<MultiSelectValue>, secret?: string }>) => {
             const exists = state.webhooks.find(e => e.url === action.payload.url);
             if (exists) {
                 return showErrorToast({
@@ -55,7 +57,7 @@ export const WebhooksSlice = createSlice({
                 });
             });
         },
-        update: (state, action: PayloadAction<{ id: number, url: string, events: Array<MultiSelectValue> }>) => {
+        update: (state, action: PayloadAction<{ id: number, url: string, events: Array<MultiSelectValue>, secret?: string }>) => {
             const existingIndex = state.webhooks.findIndex(e => e.id === action.payload.id);
             if (existingIndex === -1) {
                 return showErrorToast({
@@ -68,13 +70,14 @@ export const WebhooksSlice = createSlice({
             // Update it in the state — store events as a string[] (the backend's shape), not the
             // legacy JSON string, so the table/dialog render it consistently.
             state.webhooks = state.webhooks.map(e => (e.id === action.payload.id) ?
-                { ...e, url: action.payload.url, events: action.payload.events.map(i => i.value) } : e);
+                { ...e, url: action.payload.url, events: action.payload.events.map(i => i.value), secret: action.payload.secret || undefined } : e);
 
             // Send the update to the backend
             updateWebhook({
                 id: action.payload.id,
                 url: action.payload.url,
-                events: action.payload.events
+                events: action.payload.events,
+                secret: action.payload.secret
             }).then(() => {
                 showSuccessToast({
                     id: 'webhooks',

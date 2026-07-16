@@ -119,6 +119,32 @@ test(
 );
 
 test(
+    "webhook update patches in place: id + createdAt preserved, secret kept unless changed",
+    withDb(async dbPath => {
+        const store = new DrizzleWebhookStore(dbPath);
+        const created = await store.create({ url: "https://a.example.com", events: ["new-message"], secret: "sig-1" });
+
+        // Patch url + events, leave secret untouched → id/createdAt/secret all preserved.
+        const updated = await store.update(created.id, { url: "https://b.example.com", events: ["read"] });
+        assert.equal(updated!.id, created.id, "id preserved (not a delete+recreate)");
+        assert.equal(updated!.createdAt, created.createdAt, "createdAt preserved");
+        assert.equal(updated!.url, "https://b.example.com");
+        assert.deepEqual(updated!.events, ["read"]);
+        assert.equal(updated!.secret, "sig-1", "an edit that omits secret keeps the existing one");
+
+        // Durable across a reopen.
+        assert.equal((await new DrizzleWebhookStore(dbPath).list())[0]!.secret, "sig-1");
+
+        // Explicit "" clears the secret; a new value sets it.
+        assert.equal("secret" in (await store.update(created.id, { secret: "" }))!, false, "empty secret clears it");
+        assert.equal((await store.update(created.id, { secret: "sig-2" }))!.secret, "sig-2");
+
+        // Unknown id → null (no throw, no accidental create).
+        assert.equal(await store.update("no-such-id", { url: "https://x" }), null);
+    })
+);
+
+test(
     "webhook list has no ORDER BY: rows come back in insertion (rowid) order, not created_at order",
     withDb(async dbPath => {
         const store = new DrizzleWebhookStore(dbPath);

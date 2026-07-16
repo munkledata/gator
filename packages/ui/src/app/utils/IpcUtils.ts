@@ -154,7 +154,7 @@ export const getWebhooks = async () => {
     return await invoke('get-webhooks');
 };
 
-export const createWebhook = async (payload: { url: string, events: Array<MultiSelectValue> }) => {
+export const createWebhook = async (payload: { url: string, events: Array<MultiSelectValue>, secret?: string }) => {
     return await invoke('create-webhook', payload);
 };
 
@@ -162,8 +162,8 @@ export const deleteWebhook = async ({ url = null, id = null }: { url?: string | 
     return await invoke('delete-webhook', { url, id });
 };
 
-export const updateWebhook = async ({ id, url, events }: { id: number, url?: string, events?: Array<MultiSelectValue> }) => {
-    return await invoke('update-webhook', { id, url, events });
+export const updateWebhook = async ({ id, url, events, secret }: { id: number, url?: string, events?: Array<MultiSelectValue>, secret?: string }) => {
+    return await invoke('update-webhook', { id, url, events, secret });
 };
 
 export const openFullDiskPrefs = async () => {

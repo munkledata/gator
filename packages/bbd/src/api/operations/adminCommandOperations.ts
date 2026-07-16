@@ -236,12 +236,20 @@ export function buildAdminCommandOperations(deps: AdminCommandDeps): Operation[]
             }),
         "delete-webhook": d => webhookStore.delete(String(d.id ?? "")).then(removed => ({ removed })),
         "update-webhook": async d => {
-            // No in-place update in the store yet; recreate to mirror legacy semantics.
-            if (d.id != null) await webhookStore.delete(String(d.id));
-            return webhookStore.create({
-                url: String(d.url ?? ""),
-                events: Array.isArray(d.events) ? d.events.map(e => String((e as { value?: unknown })?.value ?? e)) : []
-            });
+            const events = Array.isArray(d.events)
+                ? d.events.map(e => String((e as { value?: unknown })?.value ?? e))
+                : undefined;
+            // `secret` is only touched when present in the payload — an edit that omits it keeps the
+            // existing HMAC secret; an explicit "" clears it.
+            const patch = {
+                url: d.url != null ? String(d.url) : undefined,
+                events,
+                secret: d.secret != null ? String(d.secret) : undefined
+            };
+            // In-place update preserves the id + createdAt + (untouched) secret.
+            const updated = d.id != null ? await webhookStore.update(String(d.id), patch) : null;
+            // Unknown id (shouldn't happen from the edit UI) → create, so the edit is never lost.
+            return updated ?? webhookStore.create({ url: patch.url ?? "", events: events ?? [], secret: patch.secret });
         },
 
         // --- private API / helper ---
