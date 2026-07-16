@@ -19,8 +19,10 @@ import type { WebhookItem } from "../../slices/WebhooksSlice";
 afterEach(cleanup);
 
 const makeWebhooks = (): WebhookItem[] => [
-    { id: 1, url: "https://example.com/hook", events: JSON.stringify(["new-message"]), created: new Date() },
-    { id: 2, url: "https://other.test/cb", events: JSON.stringify(["*"]), created: new Date() }
+    // events as a string[] — the real backend shape (a JSON string used to crash the table).
+    { id: 1, url: "https://example.com/hook", events: ["new-message"], created: new Date() },
+    // legacy JSON-string shape must still render (not crash), proving parseWebhookEvents handles both.
+    { id: 2, url: "https://other.test/cb", events: JSON.stringify(["*"]) as unknown as string[], created: new Date() }
 ];
 
 describe("WebhooksTable", () => {

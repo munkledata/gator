@@ -59,6 +59,20 @@ export const webhookEventValueToLabel = (value: string) => {
     return output && output.length > 0 ? output[0] : 'Unknown';
 };
 
+/**
+ * Normalize a webhook's `events` to a string[]. The backend returns it as an array, but a
+ * locally-edited webhook may still carry the legacy JSON-string form — accept either (and junk)
+ * without throwing, so the webhooks table/dialog can never crash on a real row.
+ */
+export const parseWebhookEvents = (events: unknown): Array<string> => {
+    if (Array.isArray(events)) return events.filter((e): e is string => typeof e === 'string');
+    if (typeof events === 'string') {
+        const parsed = testJson(events);
+        if (Array.isArray(parsed)) return parsed.filter((e): e is string => typeof e === 'string');
+    }
+    return [];
+};
+
 export const convertMultiSelectValues = (values: Array<string>): Array<MultiSelectValue> => {
     const output: Array<MultiSelectValue> = [];
     for (const i of values) {

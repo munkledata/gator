@@ -39,23 +39,19 @@ export interface ScheduledMessageItem {
     sentAt?: number
 }
 
+// Keys are the backend's ScheduledMessageStatus values (pending | sending | sent | failed).
+// The legacy upstream names (in-progress/complete/error) are kept as aliases so either shape
+// renders, and UNKNOWN is the fallback so a new/unexpected status can never crash the table.
 const statusMap: {[key: string]: { icon: IconType, label: string }} = {
-    pending: {
-        icon: IoIosTimer,
-        label: 'Pending'
-    },
-    'in-progress': {
-        icon: VscDebugStart,
-        label: 'In Progress'
-    },
-    error: {
-        icon: MdErrorOutline,
-        label: 'Error'
-    },
-    complete: {
-        icon: AiOutlineCheck,
-        label: 'Complete'
-    }
+    pending: { icon: IoIosTimer, label: 'Pending' },
+    sending: { icon: VscDebugStart, label: 'Sending' },
+    sent: { icon: AiOutlineCheck, label: 'Sent' },
+    failed: { icon: MdErrorOutline, label: 'Failed' },
+    // legacy aliases
+    'in-progress': { icon: VscDebugStart, label: 'In Progress' },
+    complete: { icon: AiOutlineCheck, label: 'Complete' },
+    error: { icon: MdErrorOutline, label: 'Error' },
+    unknown: { icon: IoIosTimer, label: 'Unknown' }
 };
 
 
@@ -81,11 +77,12 @@ export const ScheduledMessagesTable = ({
                 </Table.Thead>
                 <Table.Tbody>
                     {messages.map(item => {
-                        const StatusIcon = statusMap[item.status as string].icon;
-                        let label = statusMap[item.status as string]?.label;
+                        const status = statusMap[item.status as string] ?? statusMap.unknown;
+                        const StatusIcon = status.icon;
+                        let label = status.label;
                         if (item.error) {
                             label = item.error;
-                        } else if (item.status === 'complete' && item.sentAt) {
+                        } else if ((item.status === 'sent' || item.status === 'complete') && item.sentAt) {
                             const sentDate = new Date(item.sentAt);
                             label = `Sent at ${sentDate.toLocaleString()}`;
                         }

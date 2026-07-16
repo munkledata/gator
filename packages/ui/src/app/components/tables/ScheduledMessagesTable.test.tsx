@@ -30,7 +30,9 @@ const makeMessages = (): ScheduledMessageItem[] => [
         payload: { chatGuid: "iMessage;-;+15552223333", message: "Recurring weekly note", method: "private-api" },
         scheduledFor: new Date("2024-06-02T12:00:00Z").getTime(),
         schedule: { type: "recurring", interval: 2, intervalType: "weekly" },
-        status: "complete",
+        // "sent" is the real backend status (ScheduledMessageStatus). The table's status map used
+        // to only know upstream's "complete", so a genuinely-sent message crashed the whole table.
+        status: "sent",
         sentAt: new Date("2024-06-02T12:01:00Z").getTime()
     }
 ];
@@ -62,6 +64,28 @@ describe("ScheduledMessagesTable", () => {
     // NOTE: the error-status path (label = item.error) only changes a Mantine Tooltip's
     // label, which renders via floating-ui on hover and does not mount in jsdom — so that
     // one branch is intentionally left uncovered rather than asserted with a flaky hover.
+
+    test("renders every backend status (pending/sending/sent/failed) without crashing", () => {
+        const statuses = ["pending", "sending", "sent", "failed", "some-future-status"];
+        const messages: ScheduledMessageItem[] = statuses.map((status, i) => ({
+            id: String(i),
+            type: "send-message",
+            payload: { chatGuid: "iMessage;-;+1555", message: `msg-${status}`, method: "private-api" },
+            scheduledFor: Date.now(),
+            schedule: { type: "once" },
+            status
+        }));
+        // Before the fix, statusMap[status].icon threw a TypeError for sending/sent/failed and
+        // took the whole table down. Now each row renders (unknown statuses fall back gracefully).
+        // Rendering ALL five rows proves the fix: before, statusMap[status].icon threw for
+        // sending/sent/failed and took the whole table down, so not a single row would appear.
+        renderWithProviders(<ScheduledMessagesTable messages={messages} />);
+        for (const status of statuses) {
+            expect(screen.getByText(`msg-${status}`)).toBeInTheDocument();
+        }
+        // A status icon (span) renders for every row — none fell through to a crash.
+        expect(screen.getAllByRole("row")).toHaveLength(statuses.length + 1); // + header row
+    });
 
     test("renders without onDelete without crashing when the delete cell is clicked", async () => {
         renderWithProviders(<ScheduledMessagesTable messages={makeMessages()} />);

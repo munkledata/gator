@@ -7,7 +7,8 @@ import {
     hasKey,
     buildQrData,
     webhookEventValueToLabel,
-    convertMultiSelectValues
+    convertMultiSelectValues,
+    parseWebhookEvents
 } from "./GenericUtils";
 
 describe("testJson", () => {
@@ -138,6 +139,24 @@ describe("webhookEventValueToLabel", () => {
 
     it("returns 'Unknown' for an unrecognized value", () => {
         expect(webhookEventValueToLabel("no-such-event")).toBe("Unknown");
+    });
+});
+
+describe("parseWebhookEvents", () => {
+    it("returns a string[] as-is (the backend shape)", () => {
+        expect(parseWebhookEvents(["new-message", "*"])).toEqual(["new-message", "*"]);
+    });
+
+    it("parses the legacy JSON-string shape", () => {
+        expect(parseWebhookEvents(JSON.stringify(["read"]))).toEqual(["read"]);
+    });
+
+    it("never throws on junk — returns []", () => {
+        expect(parseWebhookEvents("not json")).toEqual([]);
+        expect(parseWebhookEvents(undefined)).toEqual([]);
+        expect(parseWebhookEvents(null)).toEqual([]);
+        expect(parseWebhookEvents(42)).toEqual([]);
+        expect(parseWebhookEvents([1, "ok", null])).toEqual(["ok"]);
     });
 });
 

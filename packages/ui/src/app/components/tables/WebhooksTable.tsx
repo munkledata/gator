@@ -10,7 +10,7 @@ import { FiTrash } from 'react-icons/fi';
 import { AiOutlineEdit } from 'react-icons/ai';
 import { remove, WebhookItem } from '../../slices/WebhooksSlice';
 import { useAppDispatch } from '../../hooks';
-import { webhookEventValueToLabel } from '../../utils/GenericUtils';
+import { webhookEventValueToLabel, parseWebhookEvents } from '../../utils/GenericUtils';
 import { AddWebhookDialog } from '../modals/AddWebhookDialog';
 
 
@@ -33,7 +33,7 @@ export const WebhooksTable = ({ webhooks }: { webhooks: Array<WebhookItem> }): J
                     {webhooks.map(item => (
                         <Table.Tr key={item.id}>
                             <Table.Td>{item.url}</Table.Td>
-                            <Table.Td>{JSON.parse(item.events).map((e: string) => webhookEventValueToLabel(e)).join(', ')}</Table.Td>
+                            <Table.Td>{parseWebhookEvents(item.events).map((e: string) => webhookEventValueToLabel(e)).join(', ')}</Table.Td>
                             <Table.Td>
                                 <Group style={{ justifyContent: 'end' }}>
                                     <Tooltip label='Edit' position='bottom' withArrow>

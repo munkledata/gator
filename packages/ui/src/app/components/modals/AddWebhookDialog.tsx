@@ -13,7 +13,7 @@ import { webhookEventOptions } from '../../constants';
 import { MultiSelectValue } from '../../types';
 import { useAppDispatch, useAppSelector } from '../../hooks';
 import { create, update } from '../../slices/WebhooksSlice';
-import { convertMultiSelectValues } from '../../utils/GenericUtils';
+import { convertMultiSelectValues, parseWebhookEvents } from '../../utils/GenericUtils';
 
 
 interface AddWebhookDialogProps {
@@ -48,7 +48,7 @@ export const AddWebhookDialog = ({
         const webhook = webhooks.find(e => e.id === existingId);
         if (webhook) {
             setUrl(webhook.url);
-            setSelectedEvents(convertMultiSelectValues(JSON.parse(webhook.events)));
+            setSelectedEvents(convertMultiSelectValues(parseWebhookEvents(webhook.events)));
         }
     }, [existingId]);
 

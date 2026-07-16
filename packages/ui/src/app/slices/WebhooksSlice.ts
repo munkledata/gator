@@ -7,7 +7,9 @@ import { showErrorToast, showSuccessToast } from '../utils/ToastUtils';
 export interface WebhookItem {
     id: number;
     url: string;
-    events: string;
+    // The backend stores/returns events as a string[]; older local state may hold the legacy
+    // JSON-string form, so consumers normalize via parseWebhookEvents before rendering.
+    events: string[] | string;
     created: Date;
 }
 
@@ -63,11 +65,10 @@ export const WebhooksSlice = createSlice({
                 });
             }
 
-            // Update it in the state
+            // Update it in the state — store events as a string[] (the backend's shape), not the
+            // legacy JSON string, so the table/dialog render it consistently.
             state.webhooks = state.webhooks.map(e => (e.id === action.payload.id) ?
-                { ...e, url: action.payload.url, events: JSON.stringify(action.payload.events.map(i => {
-                    return i.value;
-                })) } : e);
+                { ...e, url: action.payload.url, events: action.payload.events.map(i => i.value) } : e);
 
             // Send the update to the backend
             updateWebhook({

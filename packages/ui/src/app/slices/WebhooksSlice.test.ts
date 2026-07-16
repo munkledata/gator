@@ -5,7 +5,7 @@ import { describe, it, expect, vi, beforeEach } from "vitest";
 // '../store' also breaks the store<->slice import cycle during the test module load.
 vi.mock("../store", () => ({ store: { dispatch: vi.fn() } }));
 vi.mock("../utils/IpcUtils", () => ({
-    createWebhook: vi.fn().mockResolvedValue({ id: 1, url: "http://new", events: "[]", created: new Date() }),
+    createWebhook: vi.fn().mockResolvedValue({ id: 1, url: "http://new", events: [], created: new Date() }),
     updateWebhook: vi.fn().mockResolvedValue(undefined),
     deleteWebhook: vi.fn().mockResolvedValue(undefined)
 }));
@@ -23,7 +23,7 @@ const mockDelete = vi.mocked(deleteWebhook);
 const mockSuccess = vi.mocked(showSuccessToast);
 const mockError = vi.mocked(showErrorToast);
 
-const hook = (id: number, url: string, events = "[]"): WebhookItem => ({
+const hook = (id: number, url: string, events: string[] | string = []): WebhookItem => ({
     id,
     url,
     events,
@@ -86,16 +86,16 @@ describe("WebhooksSlice.update", () => {
         expect(mockUpdate).not.toHaveBeenCalled();
     });
 
-    it("updates url + JSON-stringified event values in state and calls updateWebhook with the raw events", () => {
+    it("updates url + stores event values as a string[] and calls updateWebhook with the raw events", () => {
         const prev = baseState([hook(1, "http://a")]);
         const next = WebhooksReducer(
             prev,
             update({ id: 1, url: "http://a2", events: [{ label: "Msg", value: "new-message" }, { label: "Rd", value: "read" }] })
         );
 
-        // Non-obvious: state stores events as a JSON string of just the `.value`s.
+        // State stores events as a string[] (the backend's shape), not the legacy JSON string.
         expect(next.webhooks[0].url).toBe("http://a2");
-        expect(next.webhooks[0].events).toBe(JSON.stringify(["new-message", "read"]));
+        expect(next.webhooks[0].events).toEqual(["new-message", "read"]);
 
         // The IPC call receives the id, url and the ORIGINAL events array (not stringified).
         expect(mockUpdate).toHaveBeenCalledWith({
