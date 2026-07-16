@@ -1,13 +1,25 @@
 # chat.db Schema-Gap Remediation Plan
 
-> **STATUS (2026-07-16): NOT STARTED — all 7 phases remain OPEN in code.** Verified against the
-> current tree: no `dateRetracted` on `MessageV1`/`serializeMessage` (P1), no
-> `schedule_type`/`schedule_state`/`isScheduled` anywhere (P2), no `emoji_image*` columns or
-> `AttachmentV1` Genmoji keys (P3), no `messageSummaryInfo` parser/field (P4), no expanded
-> `item_type`/`GROUP_EVENT` constants (P5), no `DeletedMessageReader`/`message-deleted` event (P6),
-> no `lastReadMessageTimestamp` (P7). NOTE: the `date_retracted` *read path* that Phase 1 builds on
-> (in `WANTED_MESSAGE_COLUMNS` + the update cursor) already existed before this plan and is not
-> itself Phase-1 work. This plan is an accurate, unstarted backlog — not superseded history.
+> **STATUS (2026-07-16 evening): SERVER SIDE COMPLETE — all 7 phases implemented, tested, and
+> adversarially reviewed.** Commits: P1 `e81973f3`, P3 `9d4b44e1`, P7 `294cbaab`, P5 `054ba0ba`,
+> P4 `fd0d2c8c`, P6 `884825ef`, P2 `66bbc430`, + review fixes `9bd157d5`. bbd suite 640 → 688
+> tests (protocol 8, ui 454), typecheck + lint clean throughout; each phase its own verified
+> commit.
+>
+> Corrections/learnings vs. the plan as written:
+> - **P2:** Send Later is macOS 15+/iOS 18+ (not "14+"). Pending = `schedule_type = 2 AND
+>   schedule_state IN (1, 2)` per Apple's own IMDPersistence query (imessage-exporter does NOT
+>   model it). The at-send `schedule_state`/`date` transition remains empirically unconfirmed —
+>   iPhone-scheduled pending rows never synced into this Mac's chat.db — so the shipped design is
+>   proven under BOTH possible at-send behaviors (tests simulate each; `is_sent` guard +
+>   scheduled-row-scoped watermark clamp).
+> - **P5:** gat 3 and 5 left deliberately unnamed (semantics unconfirmed); `gat 6 = chat
+>   background removed` added (not in the plan's list).
+> - **P4:** `ec` revision `d` timestamps are Cocoa **seconds**, not nanoseconds.
+> - **P6:** v1 covers Recently Deleted only (hard-delete tombstones documented out of scope);
+>   `supports_message_deleted` reflects the live table+column capability.
+>
+> **Still open: the "App-side work" section below** (`bluebubbles-rn` repo — not on this machine).
 
 **Audience:** an implementing agent (Opus 4.8) working in this repo (`bluebubbles-server`) and the app repo (`bluebubbles-rn`).
 **Origin:** a 2026-07-02 audit that diffed every query in `packages/bbd/src/data/imessage/` against a live macOS 26.5.2 (Tahoe) `chat.db`. **All existing queries are correct** — every selected column/table exists, and the `PRAGMA table_info` projection in `schema.ts` makes missing-column crashes impossible on older macOS. This plan closes the *feature* gaps: newer-macOS data that the read path currently drops on the floor.
