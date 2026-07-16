@@ -505,6 +505,51 @@ export function buildActionOperations(deps: ActionOperationDeps): Operation[] {
                 await deps.sender.setGroupPhoto(input.guid);
                 return { removed: true };
             }
+        }),
+        defineOperation({
+            name: "mark-chat-unread",
+            method: "POST",
+            path: "/api/v1/chat/:guid/unread",
+            auth: true,
+            input: z.object({ guid: z.string().min(1) }),
+            summary: "Mark a chat unread (Private API)",
+            // iMessage-only: the RCS sidecar has no unread endpoint, so (unlike mark-chat-read)
+            // there's no RCS branch — an RCS guid would surface a clean Private-API error.
+            handler: async (_ctx, input) => {
+                await deps.sender.markUnread(input.guid);
+                return { unread: true };
+            }
+        }),
+        // ── Destructive deletes (Private API only; no AppleScript path, no undo) ────────────
+        defineOperation({
+            name: "delete-chat",
+            method: "DELETE",
+            path: "/api/v1/chat/:guid",
+            auth: true,
+            input: z.object({ guid: z.string().min(1) }),
+            summary: "Delete a chat from Messages (Private API — DESTRUCTIVE, no undo)",
+            handler: async (_ctx, input) => {
+                await deps.sender.deleteChat(input.guid);
+                return { deleted: true };
+            }
+        }),
+        defineOperation({
+            name: "delete-message",
+            method: "DELETE",
+            path: "/api/v1/message/:guid",
+            auth: true,
+            // chatGuid is required (the helper locates the message within its chat, like unsend).
+            // The client sends it in the body or as ?chatGuid= — the router merges both into input.
+            input: z.object({
+                guid: z.string().min(1),
+                chatGuid: z.string().min(1),
+                partIndex: z.coerce.number().int().min(0).optional()
+            }),
+            summary: "Delete a message from a conversation (Private API — DESTRUCTIVE, no undo)",
+            handler: async (_ctx, input) => {
+                await deps.sender.deleteMessage({ chatGuid: input.chatGuid, messageGuid: input.guid, partIndex: input.partIndex });
+                return { deleted: true };
+            }
         })
     ];
 }

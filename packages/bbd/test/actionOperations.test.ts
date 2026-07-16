@@ -253,6 +253,45 @@ test("remove-group-icon requires auth", async () => {
     assert.equal((await executeOperation(by("remove-group-icon"), { input: { guid: "c" } }, ctx, auth)).status, 401);
 });
 
+// --- Batch 4: mark-unread + delete-chat + delete-message (destructive, Private-API-only) ---
+
+test("mark-chat-unread / delete-chat / delete-message map to the right helper actions", async () => {
+    const { transport, by } = setup();
+    const u = await executeOperation(by("mark-chat-unread"), { input: { guid: "c" }, credential: "pw" }, ctx, auth);
+    assert.equal(u.status, 200);
+    assert.equal((u.data as { unread: boolean }).unread, true);
+
+    const dc = await executeOperation(by("delete-chat"), { input: { guid: "c" }, credential: "pw" }, ctx, auth);
+    assert.equal(dc.status, 200);
+    assert.equal((dc.data as { deleted: boolean }).deleted, true);
+
+    const dm = await executeOperation(by("delete-message"), { input: { guid: "m", chatGuid: "c", partIndex: 1 }, credential: "pw" }, ctx, auth);
+    assert.equal(dm.status, 200);
+    assert.equal((dm.data as { deleted: boolean }).deleted, true);
+
+    assert.deepEqual(
+        transport.requests.map(r => r.action),
+        ["mark-chat-unread", "delete-chat", "delete-message"]
+    );
+    // delete-message carries chatGuid + messageGuid (from :guid) + partIndex.
+    assert.deepEqual(transport.requests[2]!.data, { chatGuid: "c", messageGuid: "m", partIndex: 1 });
+});
+
+test("delete-message requires chatGuid (400); the destructive ops require auth (401)", async () => {
+    const { by } = setup();
+    assert.equal((await executeOperation(by("delete-message"), { input: { guid: "m" }, credential: "pw" }, ctx, auth)).status, 400);
+    assert.equal((await executeOperation(by("delete-chat"), { input: { guid: "c" } }, ctx, auth)).status, 401);
+    assert.equal((await executeOperation(by("mark-chat-unread"), { input: { guid: "c" } }, ctx, auth)).status, 401);
+    assert.equal((await executeOperation(by("delete-message"), { input: { guid: "m", chatGuid: "c" } }, ctx, auth)).status, 401);
+});
+
+test("delete ops fail cleanly (500, requires-PA) when the helper isn't connected", async () => {
+    const { by } = setup(false);
+    const r = await executeOperation(by("delete-chat"), { input: { guid: "c" }, credential: "pw" }, ctx, auth);
+    assert.equal(r.status, 500);
+    assert.match(r.error?.message ?? "", /requires the Private API/);
+});
+
 // --- RCS send-attachment: immediate-ack + async failure reporting (the photo phantom-failure fix) ---
 
 const RCS_GUID = "RCS;-;+15557654321";

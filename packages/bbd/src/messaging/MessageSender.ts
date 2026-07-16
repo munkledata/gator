@@ -328,6 +328,35 @@ export class MessageSender {
         await this.#privateApi("mark-chat-read", { chatGuid });
     }
 
+    /** Mark a chat UNread. Helper: `mark-chat-unread` {chatGuid} — the mirror of mark-chat-read. */
+    async markUnread(chatGuid: string): Promise<void> {
+        await this.#privateApi("mark-chat-unread", { chatGuid });
+    }
+
+    /**
+     * Permanently delete an entire chat from Messages. Helper: `delete-chat` {chatGuid}.
+     * DESTRUCTIVE and Private-API-only — no AppleScript path, no undo. The helper deletes the
+     * IMChat; the removal lands in chat.db, which the app re-syncs authoritatively.
+     */
+    async deleteChat(chatGuid: string): Promise<void> {
+        await this.#privateApi("delete-chat", { chatGuid });
+    }
+
+    /**
+     * Delete a single message from a conversation. Helper: `delete-message`
+     * {chatGuid, messageGuid, partIndex}. DESTRUCTIVE and Private-API-only. Distinct from
+     * {@link unsendMessage} (which RETRACTS a recently-sent message for everyone); this removes the
+     * message locally. NOTE: the bundled helper dylib's support for this command is UNVERIFIED — if
+     * it lacks it, the helper's error surfaces to the caller rather than a silent success.
+     */
+    async deleteMessage(input: { chatGuid: string; messageGuid: string; partIndex?: number }): Promise<void> {
+        await this.#privateApi("delete-message", {
+            chatGuid: input.chatGuid,
+            messageGuid: input.messageGuid,
+            partIndex: input.partIndex ?? 0
+        });
+    }
+
     async editMessage(input: {
         chatGuid: string;
         messageGuid: string;
