@@ -143,3 +143,42 @@ test("built-in TLS listener serves HTTPS when enabled (audit S4 / restored self-
         fs.rmSync(dir, { recursive: true, force: true });
     }
 });
+
+test("toggling Hide Dock Icon at runtime pushes updated shell settings to the host (#105)", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-dock-"));
+    const pushed: Array<{ hideDockIcon: boolean }> = [];
+    const running = await startBbdBackend({
+        userDataPath: dir,
+        messagesDir: path.join(dir, "no-messages"),
+        port: 0,
+        password: "smoke-pass-123",
+        localAuthToken: "smoke-local-token",
+        logger: silent,
+        onShellSettingsChanged: s => pushed.push({ hideDockIcon: s.hideDockIcon })
+    });
+    try {
+        const base = `http://127.0.0.1:${running.port}`;
+        assert.equal(running.shellSettings.hideDockIcon, false, "starts shown");
+
+        // Flip the toggle through the REAL admin set-config path (local-trusted, exactly like the UI).
+        const setHidden = await fetch(`${base}/api/v1/admin/command`, {
+            method: "POST",
+            headers: { "content-type": "application/json", "x-bbd-local-auth": "smoke-local-token" },
+            body: JSON.stringify({ channel: "set-config", data: { hide_dock_icon: true } })
+        });
+        assert.equal(setHidden.status, 200, "set-config accepted on the local-trusted channel");
+        // The daemon pushed the new shell settings so the shell hides the Dock live — no relaunch.
+        assert.deepEqual(pushed, [{ hideDockIcon: true }]);
+
+        // Flipping it back pushes hideDockIcon:false so the shell un-hides the Dock.
+        await fetch(`${base}/api/v1/admin/command`, {
+            method: "POST",
+            headers: { "content-type": "application/json", "x-bbd-local-auth": "smoke-local-token" },
+            body: JSON.stringify({ channel: "set-config", data: { hide_dock_icon: false } })
+        });
+        assert.deepEqual(pushed, [{ hideDockIcon: true }, { hideDockIcon: false }]);
+    } finally {
+        await running.stop();
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+});

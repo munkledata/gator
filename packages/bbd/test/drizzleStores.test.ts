@@ -215,6 +215,33 @@ test(
 );
 
 test(
+    "scheduled attachment: name is stored + wired, base64 bytes persist server-side but stay off the row (#557)",
+    withDb(async dbPath => {
+        const store = new DrizzleScheduledMessageStore(dbPath);
+        const b64 = Buffer.from("png-bytes").toString("base64");
+        const created = await store.create({
+            chatGuid: "c",
+            text: "",
+            scheduledFor: 5,
+            attachmentName: "photo.png",
+            attachmentData: b64
+        });
+        assert.equal(created.attachmentName, "photo.png");
+        assert.equal((created as unknown as Record<string, unknown>).attachmentData, undefined, "bytes never on the domain object");
+
+        // Persist across a reopen: the name comes back on the row, the bytes only via getAttachmentData.
+        const reopened = new DrizzleScheduledMessageStore(dbPath);
+        assert.equal((await reopened.get(created.id))!.attachmentName, "photo.png");
+        assert.equal(((await reopened.list())[0] as unknown as Record<string, unknown>).attachmentData, undefined);
+        assert.equal(await reopened.getAttachmentData(created.id), b64, "bytes are retrievable for the send");
+
+        // An update that doesn't touch the attachment leaves the stored bytes intact.
+        await reopened.update(created.id, { text: "caption now" });
+        assert.equal(await reopened.getAttachmentData(created.id), b64, "untouched attachment survives an unrelated edit");
+    })
+);
+
+test(
     "scheduled delete returns true for a known id and false for an unknown id",
     withDb(async dbPath => {
         const store = new DrizzleScheduledMessageStore(dbPath);

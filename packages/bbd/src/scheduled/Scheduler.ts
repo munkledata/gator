@@ -83,15 +83,38 @@ export class Scheduler {
                 // falls back to the default prefer-PA behavior.
                 const method =
                     msg.method === "private-api" || msg.method === "apple-script" ? msg.method : undefined;
-                await this.#sender.sendText({
-                    chatGuid: msg.chatGuid,
-                    text: msg.text,
-                    subject: msg.subject,
-                    effectId: msg.effectId,
-                    selectedMessageGuid: msg.selectedMessageGuid,
-                    partIndex: msg.partIndex,
-                    method
-                });
+                if (msg.attachmentName) {
+                    // Attachment (#557): fetch the base64 bytes now (they're kept out of the row's
+                    // domain object) and send the file. subject/effect/reply ride WITH the attachment;
+                    // a non-empty `text` follows as a plain caption bubble. sendAttachment is Private
+                    // API-only, so an attachment send ignores an "apple-script" method (which then
+                    // only applies to the caption).
+                    const data = await this.#store.getAttachmentData(msg.id);
+                    if (data) {
+                        await this.#sender.sendAttachment({
+                            chatGuid: msg.chatGuid,
+                            name: msg.attachmentName,
+                            dataBase64: data,
+                            subject: msg.subject,
+                            effectId: msg.effectId,
+                            selectedMessageGuid: msg.selectedMessageGuid,
+                            partIndex: msg.partIndex
+                        });
+                    }
+                    if (msg.text.length > 0) {
+                        await this.#sender.sendText({ chatGuid: msg.chatGuid, text: msg.text, method });
+                    }
+                } else {
+                    await this.#sender.sendText({
+                        chatGuid: msg.chatGuid,
+                        text: msg.text,
+                        subject: msg.subject,
+                        effectId: msg.effectId,
+                        selectedMessageGuid: msg.selectedMessageGuid,
+                        partIndex: msg.partIndex,
+                        method
+                    });
+                }
                 // Recurring: advance to the NEXT occurrence and re-arm as pending (past-due catch-up
                 // is bounded so a server that was off doesn't fire a burst). One-time: mark sent.
                 const next = this.#nextFuture(msg.scheduledFor, msg.schedule);

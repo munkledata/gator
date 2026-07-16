@@ -27,7 +27,9 @@ const PayloadShape = z
         method: z.string().optional(),
         effectId: z.string().optional(),
         selectedMessageGuid: z.string().optional(),
-        partIndex: z.coerce.number().int().optional()
+        partIndex: z.coerce.number().int().optional(),
+        attachmentName: z.string().optional(),
+        attachmentData: z.string().optional()
     })
     .optional();
 
@@ -42,18 +44,24 @@ const RawCreate = z.object({
     method: z.string().optional(),
     effectId: z.string().optional(),
     selectedMessageGuid: z.string().optional(),
-    partIndex: z.coerce.number().int().optional()
+    partIndex: z.coerce.number().int().optional(),
+    // Optional attachment (#557): file name + base64 bytes. With an attachment, `text` may be empty.
+    attachmentName: z.string().optional(),
+    attachmentData: z.string().optional()
 });
 
 /** Flatten the nested-or-flat create input to the store's CreateScheduledMessage. */
 function normalizeCreate(d: z.infer<typeof RawCreate>): CreateScheduledMessage {
     const p = d.payload ?? {};
-    const chatGuid = p.chatGuid ?? d.chatGuid;
-    const text = p.message ?? p.text ?? d.text ?? d.message;
-    if (!chatGuid || !text) {
-        throw Object.assign(new Error("chatGuid and text (or payload.chatGuid/message) are required"), { status: 400 });
-    }
     const opt = <T>(a: T | undefined, b: T | undefined): T | undefined => (a !== undefined ? a : b);
+    const chatGuid = p.chatGuid ?? d.chatGuid;
+    // Text is optional when an attachment is present (an attachment-only schedule); default to "".
+    const text = p.message ?? p.text ?? d.text ?? d.message ?? "";
+    const attachmentName = opt(p.attachmentName, d.attachmentName);
+    const attachmentData = opt(p.attachmentData, d.attachmentData);
+    if (!chatGuid || (!text && !attachmentData)) {
+        throw Object.assign(new Error("chatGuid and either text or an attachment are required"), { status: 400 });
+    }
     return {
         chatGuid,
         text,
@@ -63,7 +71,9 @@ function normalizeCreate(d: z.infer<typeof RawCreate>): CreateScheduledMessage {
         method: opt(p.method, d.method),
         effectId: opt(p.effectId, d.effectId),
         selectedMessageGuid: opt(p.selectedMessageGuid, d.selectedMessageGuid),
-        partIndex: opt(p.partIndex, d.partIndex)
+        partIndex: opt(p.partIndex, d.partIndex),
+        attachmentName,
+        attachmentData
     };
 }
 
@@ -79,7 +89,9 @@ const UpdateInput = z.object({
     method: z.string().optional(),
     effectId: z.string().optional(),
     selectedMessageGuid: z.string().optional(),
-    partIndex: z.coerce.number().int().optional()
+    partIndex: z.coerce.number().int().optional(),
+    attachmentName: z.string().optional(),
+    attachmentData: z.string().optional()
 });
 
 export function buildScheduledOperations(deps: ScheduledOperationDeps): Operation[] {
@@ -112,7 +124,9 @@ export function buildScheduledOperations(deps: ScheduledOperationDeps): Operatio
                     method: opt(p.method, input.method),
                     effectId: opt(p.effectId, input.effectId),
                     selectedMessageGuid: opt(p.selectedMessageGuid, input.selectedMessageGuid),
-                    partIndex: opt(p.partIndex, input.partIndex)
+                    partIndex: opt(p.partIndex, input.partIndex),
+                    attachmentName: opt(p.attachmentName, input.attachmentName),
+                    attachmentData: opt(p.attachmentData, input.attachmentData)
                 };
                 const updated = await deps.store.update(input.id, patch);
                 if (!updated) throw Object.assign(new Error("no such scheduled message"), { status: 404 });

@@ -124,7 +124,9 @@ test("attachment → AttachmentV1 carries mediaID/mime/name/size (no bytes)", ()
         transferName: "pic.jpg",
         totalBytes: 1234,
         isSticker: false,
-        hideAttachment: false
+        hideAttachment: false,
+        height: null,
+        width: null
     });
 });
 

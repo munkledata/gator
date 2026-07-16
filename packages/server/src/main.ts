@@ -61,14 +61,21 @@ let tray: Tray | null = null;
 let isQuitting = false;
 
 // Shell-only behaviors the daemon reports in its `ready` message (from config.db, which the
-// shell doesn't read). Applied at launch — a change takes effect next launch, matching how
-// upstream's boot-time preferences behave.
+// shell doesn't read). Applied at launch; `hideDockIcon` is ALSO applied live — the daemon pushes
+// a `shell-settings` message when the toggle flips so the Dock updates without a relaunch (#105).
+// `startMinimized`/`autoLockMac` remain boot-only (re-applying them at runtime makes no sense).
 interface ShellSettings {
     hideDockIcon?: boolean;
     startMinimized?: boolean;
     autoLockMac?: boolean;
 }
 let shellSettings: ShellSettings = {};
+
+/** Show or hide the Dock icon (issue #105). `app.dock` is macOS-only, hence the optional chain. */
+function applyDockVisibility(hide: boolean | undefined): void {
+    if (hide) app.dock?.hide();
+    else app.dock?.show();
+}
 
 /** Lock the macOS screen once (best-effort). Used by the "Auto Lock Mac After Login" toggle. */
 function lockMacScreen(): void {
@@ -132,6 +139,8 @@ function forkBackend(): Promise<number> {
                 ...process.env,
                 BBD_USER_DATA: app.getPath("userData"),
                 BBD_UI_DIR: uiDir(),
+                // The folder "Open Log Location" opens, so the daemon's opt-in file logger writes here.
+                BBD_LOGS_DIR: app.getPath("logs"),
                 BBD_MESSAGES_DIR: path.join(app.getPath("home"), "Library", "Messages"),
                 BBD_LOCAL_AUTH: localAuthToken,
                 BBD_RESOURCES_DIR: resourcesDir(),
@@ -154,6 +163,15 @@ function forkBackend(): Promise<number> {
             } else if (msg?.type === "error") {
                 settled = true;
                 reject(new Error(msg.message ?? "backend failed to start"));
+            }
+        });
+        // A SECOND, always-on listener for post-`ready` messages (the handler above stops at the
+        // first message via `settled`). The daemon posts `shell-settings` when "Hide Dock Icon"
+        // flips at runtime, so the Dock is shown/hidden live without a relaunch (#105).
+        backend.on("message", (msg: ReadyMsg) => {
+            if (msg?.type === "shell-settings" && msg.shellSettings) {
+                shellSettings = { ...shellSettings, ...msg.shellSettings };
+                applyDockVisibility(shellSettings.hideDockIcon);
             }
         });
         backend.on("exit", code => {
@@ -382,7 +400,7 @@ if (!app.requestSingleInstanceLock()) {
             registerShellHandlers();
             const port = await startBackend();
             // Apply the shell-only settings the daemon reported (from config.db).
-            if (shellSettings.hideDockIcon) app.dock?.hide();
+            applyDockVisibility(shellSettings.hideDockIcon);
             createWindow(port); // honors shellSettings.startMinimized
             createTray(port);
             if (shellSettings.autoLockMac) lockMacScreen();

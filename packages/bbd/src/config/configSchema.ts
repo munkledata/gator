@@ -124,6 +124,10 @@ export const ConfigSchema = z
         // caches (the only lever on macOS 14.4+). The dashboard persists the snake_case
         // `open_findmy_on_startup`; this typed key is what the daemon reads.
         openFindmyOnStartup: z.boolean().default(false),
+        // When on, tee log lines to a rolling on-disk file in the app's logs dir — the folder the
+        // dashboard's "Open Log Location" button opens. Off by default (logs are otherwise in-memory
+        // only and lost on restart). Applied at boot; toggling it takes effect on the next restart.
+        persistLogs: z.boolean().default(false),
         notifications: NotificationsConfigSchema
     })
     // passthrough() keeps the wider legacy config surface (the UI reads ~40 snake_case

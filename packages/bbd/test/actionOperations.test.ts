@@ -7,6 +7,8 @@ import { RcsSendError } from "../src/rcs/RcsSender";
 import { AppleScriptFallback, type AppleScriptRunner } from "../src/messaging/appleScriptFallback";
 import type { PrivateApiTransport, TransportRequest, TransportResponse } from "../src/private-api/PrivateApiTransport";
 import { createConsoleLogger } from "../src/core/logger";
+import { IdempotencyCache } from "../src/messaging/IdempotencyCache";
+import type { SendResult } from "../src/messaging/MessageSender";
 
 const silent = createConsoleLogger("t", { level: "fatal" });
 const ctx = { logger: silent };
@@ -367,4 +369,53 @@ test("send-attachment (RCS, NO tempGuid): stays synchronous so a failure still 5
     );
     assert.equal(res.status, 500, "without a tempGuid the send stays synchronous and the failure 500s");
     assert.equal(h.sendErrors.length, 0, "no async message-send-error on the synchronous path");
+});
+
+// ── Idempotency: a retried send (same tempGuid) must not send twice (#190/#673) ──────
+function setupIdempotent() {
+    const transport = new FakeTransport();
+    const sender = new MessageSender(transport, new AppleScriptFallback(new FakeRunner(), silent), silent);
+    const idempotency = new IdempotencyCache<SendResult>();
+    const list = buildActionOperations({ sender, chatReader: fakeChatReader, idempotency });
+    return { transport, by: (n: string) => list.find(o => o.name === n)! };
+}
+
+test("send-message dedups a retried tempGuid — the transport sends once, same ack both times", async () => {
+    const { transport, by } = setupIdempotent();
+    const input = { chatGuid: "c", text: "hi", tempGuid: "t-1" };
+    const r1 = await executeOperation(by("send-message"), { input, credential: "pw" }, ctx, auth);
+    const r2 = await executeOperation(by("send-message"), { input, credential: "pw" }, ctx, auth);
+    assert.equal((r1.data as { guid: string }).guid, "GUID-1");
+    assert.equal((r2.data as { guid: string }).guid, "GUID-1");
+    assert.equal(transport.requests.length, 1, "the same tempGuid must not send twice");
+});
+
+test("send-message WITHOUT a tempGuid is never deduped (sends each time)", async () => {
+    const { transport, by } = setupIdempotent();
+    await executeOperation(by("send-message"), { input: { chatGuid: "c", text: "a" }, credential: "pw" }, ctx, auth);
+    await executeOperation(by("send-message"), { input: { chatGuid: "c", text: "a" }, credential: "pw" }, ctx, auth);
+    assert.equal(transport.requests.length, 2);
+});
+
+test("two CONCURRENT retries of the same tempGuid collapse to a single send", async () => {
+    const transport = new FakeTransport();
+    let release!: (v: TransportResponse) => void;
+    transport.send = async (req: TransportRequest): Promise<TransportResponse> => {
+        transport.requests.push(req);
+        return new Promise<TransportResponse>(res => {
+            release = res;
+        });
+    };
+    const sender = new MessageSender(transport, new AppleScriptFallback(new FakeRunner(), silent), silent);
+    const list = buildActionOperations({ sender, chatReader: fakeChatReader, idempotency: new IdempotencyCache<SendResult>() });
+    const op = list.find(o => o.name === "send-message")!;
+    const input = { chatGuid: "c", text: "hi", tempGuid: "t-9" };
+    const p1 = executeOperation(op, { input, credential: "pw" }, ctx, auth);
+    const p2 = executeOperation(op, { input, credential: "pw" }, ctx, auth);
+    await new Promise(r => setTimeout(r, 10)); // let both requests reach the cache
+    release({ identifier: "GUID-9" });
+    const [r1, r2] = await Promise.all([p1, p2]);
+    assert.equal((r1.data as { guid: string }).guid, "GUID-9");
+    assert.equal((r2.data as { guid: string }).guid, "GUID-9");
+    assert.equal(transport.requests.length, 1, "only one send should reach the transport");
 });

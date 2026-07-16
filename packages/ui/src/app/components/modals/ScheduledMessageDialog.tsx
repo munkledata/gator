@@ -12,8 +12,22 @@ import {
 } from '@mantine/core';
 type FocusableElement = HTMLElement;
 import { ScheduledMessageItem } from '../tables/ScheduledMessagesTable';
+import FilePicker from '../FilePicker';
 import { intervalTypeOpts, scheduledMessageTypeOptions, scheduleTypeOptions } from 'app/constants';
 import { useAppSelector } from 'app/hooks';
+
+/** Read a File's bytes as base64 (without the `data:...;base64,` prefix) for the create payload. */
+const fileToBase64 = (file: File): Promise<string> =>
+    new Promise((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => {
+            const result = String(reader.result ?? '');
+            const comma = result.indexOf(',');
+            resolve(comma >= 0 ? result.slice(comma + 1) : result);
+        };
+        reader.onerror = () => reject(reader.error);
+        reader.readAsDataURL(file);
+    });
 
 
 interface ScheduledMessageDialogProps {
@@ -49,6 +63,8 @@ export const ScheduledMessageDialog = ({
     const usePrivateApi = useAppSelector(state => state.config.enable_private_api as boolean) ?? false;
     const [type, setType] = useState(scheduledMessageTypeOptions[0] as any | null);
     const [message, setMessage] = useState('');
+    const [attachmentName, setAttachmentName] = useState('');
+    const [attachmentData, setAttachmentData] = useState(''); // base64, no data: prefix
     const [chatType, setChatType] = useState('dm');
     const [chatGuid, setChatGuid] = useState('');
     const [scheduledFor, setScheduledFor] = useState(null as Date | null);
@@ -83,6 +99,8 @@ export const ScheduledMessageDialog = ({
     const _onClose = () => {
         setType(scheduledMessageTypeOptions[0] as any | null);
         setMessage('');
+        setAttachmentName('');
+        setAttachmentData('');
         setChatType('dm');
         setGroups([]);
         setSelectedGroup(null);
@@ -176,6 +194,28 @@ export const ScheduledMessageDialog = ({
                     ) : null}
                 </Box>
                 <Box mt={20}>
+                    <Text component="label" fw={500} fz="sm" mb={4}>Attachment (optional)</Text>
+                    <FilePicker
+                        placeholder='Choose a file to attach'
+                        onFileChange={async (files) => {
+                            const file = files[0];
+                            if (!file) return;
+                            setMessageError('');
+                            // Set the name only after the bytes are read, so both land together.
+                            const data = await fileToBase64(file);
+                            setAttachmentName(file.name);
+                            setAttachmentData(data);
+                        }}
+                        onClear={() => {
+                            setAttachmentName('');
+                            setAttachmentData('');
+                        }}
+                    />
+                    {attachmentName ? (
+                        <Text fz="xs" c="dimmed" mt={4}>Attached: {attachmentName}</Text>
+                    ) : null}
+                </Box>
+                <Box mt={20}>
                     <Text component="label" fw={500} fz="sm" mb={4}>Schedule Type</Text>
                     <Select
                         size='md'
@@ -263,8 +303,8 @@ export const ScheduledMessageDialog = ({
                             guid = `iMessage;-;${guid}`;
                         }
 
-                        if (message.length === 0) {
-                            setMessageError('Please enter a message to send!');
+                        if (message.length === 0 && attachmentData.length === 0) {
+                            setMessageError('Please enter a message or attach a file!');
                             return;
                         }
 
@@ -289,7 +329,9 @@ export const ScheduledMessageDialog = ({
                                 payload: {
                                     chatGuid: guid,
                                     message,
-                                    method: usePrivateApi ? 'private-api' : 'apple-script'
+                                    method: usePrivateApi ? 'private-api' : 'apple-script',
+                                    ...(attachmentName ? { attachmentName } : {}),
+                                    ...(attachmentData ? { attachmentData } : {})
                                 },
                                 scheduledFor: scheduledFor.getTime(),
                                 schedule: {

@@ -62,13 +62,13 @@ describe("ScheduledMessageDialog", () => {
         expect(onCreate).not.toHaveBeenCalled();
     });
 
-    test("requires a message once a GUID is entered", async () => {
+    test("requires a message or an attachment once a GUID is entered", async () => {
         const { onCreate } = setup();
 
         await userEvent.type(getGuidInput(), "+15551234567");
         await userEvent.click(screen.getByRole("button", { name: "Create" }));
 
-        expect(screen.getByText("Please enter a message to send!")).toBeInTheDocument();
+        expect(screen.getByText("Please enter a message or attach a file!")).toBeInTheDocument();
         expect(onCreate).not.toHaveBeenCalled();
     });
 
@@ -211,6 +211,28 @@ describe("ScheduledMessageDialog", () => {
         // 0 is falsy -> "Please enter a valid interval!" branch.
         expect(screen.getByText("Please enter a valid interval!")).toBeInTheDocument();
         expect(onCreate).not.toHaveBeenCalled();
+    }, 15000);
+
+    test("attaching a file lets you schedule with no message, carrying the attachment in the payload (#557)", async () => {
+        const { onCreate } = setup();
+
+        await userEvent.type(getGuidInput(), "+15551234567");
+        fireEvent.change(getDateInput(), { target: { value: "2099-06-15T10:30" } });
+
+        // Pick a file — base64 is read via FileReader, then "Attached: <name>" renders once both are set.
+        const file = new File(["hello"], "photo.png", { type: "image/png" });
+        const fileInput = screen.getByTestId("Choose a file to attach") as HTMLInputElement;
+        fireEvent.change(fileInput, { target: { files: [file] } });
+        await screen.findByText("Attached: photo.png");
+
+        await userEvent.click(screen.getByRole("button", { name: "Create" }));
+
+        expect(onCreate).toHaveBeenCalledTimes(1);
+        const payload = onCreate.mock.calls[0][0].payload;
+        expect(payload.attachmentName).toBe("photo.png");
+        expect(payload.attachmentData).toBe("aGVsbG8="); // base64 of "hello"
+        // Scheduled with an attachment and no text — the message-required guard is relaxed.
+        expect(payload.message).toBe("");
     }, 15000);
 
     test("cancel fires onCancel and closes without creating", async () => {

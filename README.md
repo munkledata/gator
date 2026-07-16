@@ -28,6 +28,20 @@ UI (renderer)  ⇄  HTTP / Socket.IO  ⇄  bbd daemon  ⇄  chat.db · private A
 The Electron shell only hosts the window and the daemon process — so the eventual fully-headless
 build is just "stop forking the daemon, start it as a LaunchAgent."
 
+## Recent additions
+
+Parity/quality features restored from upstream BlueBubbles feature requests (details live in code —
+config keys are documented on the Zod schema in `packages/bbd/src/config/configSchema.ts`, wire
+fields on the frozen contracts in `packages/protocol/src/v1/entities.ts`):
+
+| Feature | What it does | Where |
+| --- | --- | --- |
+| **Image dimensions** (#132) | Image attachments now carry `height`/`width` (read from the file via `sips`, images-only, cached) so clients can size a bubble before downloading. | `AttachmentV1`, `data/imessage/attachmentDimensions.ts` |
+| **Send idempotency** (#190) | A retried `send-message`/`send-attachment` carrying the same `tempGuid` replays the first ack instead of sending twice — safe client auto-retry. | `messaging/IdempotencyCache.ts` |
+| **File logging** (#86) | New `persistLogs` toggle writes a rolling on-disk log to the folder the dashboard's "Open Log Location" button opens (in-memory ring buffer otherwise). | `core/fileLogSink.ts`, config `persistLogs` |
+| **Live "Hide Dock Icon"** (#105) | Toggling Hide Dock Icon now shows/hides the Dock immediately instead of only at the next launch. | `host-platform/shellSettings.ts`, shell `main.ts` |
+| **Scheduled attachments** (#557) | Schedule a message with a file attachment (or attachment-only). Bytes are stored server-side and sent when the message fires; only the file name rides the wire. | `scheduled/*`, `ScheduledMessageV1.attachmentName` |
+
 ## Prerequisites
 
 - **Node.js 24+** (see `.nvmrc`; the native addons — better-sqlite3, node-mac-contacts,
@@ -51,24 +65,29 @@ npm install                            # installs all workspaces; a postinstall 
 npm run build-ui                       # build the UI and copy it where the daemon serves it
 npm run build -w @bluebubbles/bbd      # bundle the daemon the shell forks (dist/daemon-entry.cjs)
 
-npm run start                          # launch the Electron shell (it forks the daemon and
-                                       # opens a window against the locally served UI)
+npm run start                          # runs the Vite UI dev server (http://localhost:3000) AND
+                                       # the Electron shell together (concurrently); the shell forks
+                                       # the daemon and opens a window against the locally served UI
 ```
 
-For fast UI iteration with hot-reload, run the Vite dev server on its own and point a browser at
-it (it talks to a running daemon over HTTP/Socket):
+To launch only the Electron shell (no Vite dev server), or only the UI dev server on its own (e.g.
+for hot-reload against an already-running daemon — it talks to the daemon over HTTP/Socket):
 
 ```bash
-npm run start -w @bluebubbles/ui       # Vite dev server on http://localhost:3000
+npm run start -w @bluebubbles/server   # just the Electron shell (forks the daemon)
+npm run start -w @bluebubbles/ui       # just the Vite dev server on http://localhost:3000
 ```
 
-### Testing the daemon
+### Testing
 
-`bbd` is the package with the test suite:
+`bbd` holds the daemon's test suite (the bulk of the backend logic), but `ui` and `protocol`
+have their own suites too:
 
 ```bash
 npm run typecheck -w @bluebubbles/bbd
 npm test -w @bluebubbles/bbd           # tsx --test over packages/bbd/test
+npm test -w @bluebubbles/ui            # Vitest (jsdom + Testing Library), 70% coverage floor
+npm test -w @bluebubbles/protocol      # tsx --test over the frozen v1 wire contract
 ```
 
 ### Push notifications setup

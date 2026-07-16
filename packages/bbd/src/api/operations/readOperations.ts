@@ -8,7 +8,8 @@ import type { MessageReader } from "../../data/imessage/MessageReader";
 import { serializeChat, type ChatExtra } from "../../serialize/chatSerializer";
 import { serializeMessage, type MessageExtra } from "../../serialize/messageSerializer";
 import { serializeHandle } from "../../serialize/handleSerializer";
-import { serializeAttachment } from "../../serialize/attachmentSerializer";
+import { serializeAttachment, type AttachmentDimensions } from "../../serialize/attachmentSerializer";
+import type { AttachmentDimensionService } from "../../data/imessage/attachmentDimensions";
 import type { ChatV1 } from "@bluebubbles/protocol";
 import type { RcsSidecarConversation, RcsSidecarMessage } from "../../rcs/rcsTypes";
 import { mapRcsConversationToChat, mapRcsMessageToMessageV1, rcsHandle } from "../../rcs/rcsMapping";
@@ -90,6 +91,12 @@ export interface ReadOperationDeps {
     rcsCacheStore?: RcsReadStore;
     /** Live `rcsEnabled` config gate. RCS rows are merged/served only when this returns true. */
     rcsEnabled?: () => boolean;
+    /**
+     * Fills image attachment pixel dimensions (height/width) from the file bytes. Optional: when
+     * absent, attachments serialize with null dimensions — byte-identical to before (every existing
+     * test that builds these deps without it keeps passing).
+     */
+    attachmentDimensions?: AttachmentDimensionService;
 }
 
 /** BlueBubbles chat-guid prefix minted for RCS conversations (`RCS;-;<conversationID>`). */
@@ -145,6 +152,20 @@ function wantSet(value: string | string[] | undefined): Set<string> {
     if (value === undefined) return new Set();
     const tokens = Array.isArray(value) ? value : value.split(",");
     return new Set(tokens.map(t => t.trim()).filter(t => t.length > 0));
+}
+
+/**
+ * Compute image pixel dimensions for a page's batched attachments (keyed by message guid),
+ * returning a GUID → dimensions map to thread into serializeMessage. Undefined when there are no
+ * attachments or no dimension service is wired — callers then stay byte-identical to before.
+ */
+async function resolveDimensions(
+    deps: ReadOperationDeps,
+    attsByGuid: Map<string, Record<string, unknown>[]> | undefined
+): Promise<Map<string, AttachmentDimensions> | undefined> {
+    if (!attsByGuid || !deps.attachmentDimensions) return undefined;
+    const allRows = [...attsByGuid.values()].flat();
+    return deps.attachmentDimensions.dimensionsFor(allRows);
 }
 
 /**
@@ -241,7 +262,7 @@ export function buildReadOperations(deps: ReadOperationDeps): Operation[] {
             auth: true,
             input: GetChatMessagesInput,
             summary: "Messages in a chat (newest first)",
-            handler: (_ctx, input) => {
+            handler: async (_ctx, input) => {
                 // RCS chat (`RCS;-;<id>`) served from the cache. `listMessages` returns
                 // oldest→newest; we reverse to honor the op's newest-first contract and apply
                 // limit/offset over that reversed window. The mapped `MessageV1` always carries
@@ -288,11 +309,13 @@ export function buildReadOperations(deps: ReadOperationDeps): Operation[] {
                 const attsByGuid = wantAttachments
                     ? deps.attachmentReader.getMessageAttachmentsBatch(messages.map(row => String(row["guid"])))
                     : undefined;
+                const attDims = await resolveDimensions(deps, attsByGuid);
                 return {
                     messages: messages.map(row => {
                         const extra: MessageExtra = {};
                         if (handlesByRowId) extra.handle = handlesByRowId.get(Number(row["handle_id"])) ?? null;
                         if (attsByGuid) extra.attachments = attsByGuid.get(String(row["guid"])) ?? [];
+                        if (attDims) extra.attachmentDimensions = attDims;
                         return serializeMessage(row, extra);
                     })
                 };
@@ -314,7 +337,7 @@ export function buildReadOperations(deps: ReadOperationDeps): Operation[] {
             // the app's cursor) or timestamp-only paging that risks re-delivery/skips. RCS chats
             // are instead served through get-chats + get-chat-messages, and realtime RCS delivery
             // already rides the socket/FCM fanout (Prompt 5). So this handler stays byte-identical.
-            handler: (_ctx, input) => {
+            handler: async (_ctx, input) => {
                 const limit = Math.min(input.limit ?? QUERY_MESSAGES_MAX_LIMIT, QUERY_MESSAGES_MAX_LIMIT);
                 // ROWID cursor preferred; fall back to the app's Unix-ms cursor (either key).
                 const afterTimestamp = input.after ?? input.afterTimestamp;
@@ -353,6 +376,7 @@ export function buildReadOperations(deps: ReadOperationDeps): Operation[] {
                 const attsByGuid = wantAttachments
                     ? deps.attachmentReader.getMessageAttachmentsBatch(messages.map(row => String(row["guid"])))
                     : undefined;
+                const attDims = await resolveDimensions(deps, attsByGuid);
 
                 return {
                     messages: messages.map(row => {
@@ -360,6 +384,7 @@ export function buildReadOperations(deps: ReadOperationDeps): Operation[] {
                         if (chatsByMsg) extra.chats = chatsByMsg.get(Number(row["ROWID"])) ?? [];
                         if (handlesByRowId) extra.handle = handlesByRowId.get(Number(row["handle_id"])) ?? null;
                         if (attsByGuid) extra.attachments = attsByGuid.get(String(row["guid"])) ?? [];
+                        if (attDims) extra.attachmentDimensions = attDims;
                         return serializeMessage(row, extra);
                     })
                 };
@@ -372,7 +397,7 @@ export function buildReadOperations(deps: ReadOperationDeps): Operation[] {
             auth: true,
             input: SearchMessagesInput,
             summary: "Search messages by text / chat / sender / time (newest-first)",
-            handler: (_ctx, input) => {
+            handler: async (_ctx, input) => {
                 const limit = Math.min(input.limit ?? SEARCH_MESSAGES_DEFAULT_LIMIT, QUERY_MESSAGES_MAX_LIMIT);
                 const messages = deps.messageReader.search({
                     text: input.text,
@@ -405,6 +430,7 @@ export function buildReadOperations(deps: ReadOperationDeps): Operation[] {
                 const attsByGuid = wantAttachments
                     ? deps.attachmentReader.getMessageAttachmentsBatch(messages.map(row => String(row["guid"])))
                     : undefined;
+                const attDims = await resolveDimensions(deps, attsByGuid);
 
                 return {
                     messages: messages.map(row => {
@@ -412,6 +438,7 @@ export function buildReadOperations(deps: ReadOperationDeps): Operation[] {
                         if (chatsByMsg) extra.chats = chatsByMsg.get(Number(row["ROWID"])) ?? [];
                         if (handlesByRowId) extra.handle = handlesByRowId.get(Number(row["handle_id"])) ?? null;
                         if (attsByGuid) extra.attachments = attsByGuid.get(String(row["guid"])) ?? [];
+                        if (attDims) extra.attachmentDimensions = attDims;
                         return serializeMessage(row, extra);
                     })
                 };
@@ -458,9 +485,11 @@ export function buildReadOperations(deps: ReadOperationDeps): Operation[] {
             auth: true,
             input: GetAttachmentsInput,
             summary: "Attachment metadata for a message",
-            handler: (_ctx, input) => ({
-                attachments: deps.attachmentReader.getMessageAttachments(input.guid).map(serializeAttachment)
-            })
+            handler: async (_ctx, input) => {
+                const rows = deps.attachmentReader.getMessageAttachments(input.guid);
+                const dims = deps.attachmentDimensions ? await deps.attachmentDimensions.dimensionsFor(rows) : undefined;
+                return { attachments: rows.map(row => serializeAttachment(row, dims?.get(String(row["guid"])))) };
+            }
         })
     ];
 }

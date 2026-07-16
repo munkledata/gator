@@ -74,5 +74,9 @@ export const scheduledMessagesTable = sqliteTable("scheduled_messages", {
     effectId: text("effect_id"),
     selectedMessageGuid: text("selected_message_guid"),
     partIndex: integer("part_index"),
-    sentAt: integer("sent_at")
+    sentAt: integer("sent_at"),
+    // Optional attachment (#557): the file name (also exposed on the wire) and its base64 bytes
+    // (kept server-side, fetched only at send time). Added after the base table shipped → ALTERed in.
+    attachmentName: text("attachment_name"),
+    attachmentData: text("attachment_data")
 });

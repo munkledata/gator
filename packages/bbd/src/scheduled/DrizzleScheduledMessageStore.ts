@@ -31,7 +31,8 @@ export class DrizzleScheduledMessageStore implements ScheduledMessageStore {
         // has no ADD COLUMN IF NOT EXISTS, so add each and swallow the "duplicate column" error.
         const addColumns: [string, string][] = [
             ["schedule", "TEXT"], ["subject", "TEXT"], ["method", "TEXT"], ["effect_id", "TEXT"],
-            ["selected_message_guid", "TEXT"], ["part_index", "INTEGER"], ["sent_at", "INTEGER"]
+            ["selected_message_guid", "TEXT"], ["part_index", "INTEGER"], ["sent_at", "INTEGER"],
+            ["attachment_name", "TEXT"], ["attachment_data", "TEXT"]
         ];
         for (const [name, type] of addColumns) {
             try {
@@ -56,9 +57,12 @@ export class DrizzleScheduledMessageStore implements ScheduledMessageStore {
             ...(input.method !== undefined ? { method: input.method } : {}),
             ...(input.effectId !== undefined ? { effectId: input.effectId } : {}),
             ...(input.selectedMessageGuid !== undefined ? { selectedMessageGuid: input.selectedMessageGuid } : {}),
-            ...(input.partIndex !== undefined ? { partIndex: input.partIndex } : {})
+            ...(input.partIndex !== undefined ? { partIndex: input.partIndex } : {}),
+            ...(input.attachmentName !== undefined ? { attachmentName: input.attachmentName } : {})
         };
-        this.#db.insert(scheduledMessagesTable).values(toRow(msg)).run();
+        // attachmentData is intentionally not part of the domain object (never returned/wired); write
+        // it straight to its column alongside the serialized row.
+        this.#db.insert(scheduledMessagesTable).values({ ...toRow(msg), attachmentData: input.attachmentData ?? null }).run();
         return msg;
     }
 
@@ -75,9 +79,14 @@ export class DrizzleScheduledMessageStore implements ScheduledMessageStore {
             ...(patch.method !== undefined ? { method: patch.method } : {}),
             ...(patch.effectId !== undefined ? { effectId: patch.effectId } : {}),
             ...(patch.selectedMessageGuid !== undefined ? { selectedMessageGuid: patch.selectedMessageGuid } : {}),
-            ...(patch.partIndex !== undefined ? { partIndex: patch.partIndex } : {})
+            ...(patch.partIndex !== undefined ? { partIndex: patch.partIndex } : {}),
+            ...(patch.attachmentName !== undefined ? { attachmentName: patch.attachmentName } : {})
         };
-        this.#db.update(scheduledMessagesTable).set(toRow(updated)).where(eq(scheduledMessagesTable.id, id)).run();
+        // Only overwrite the attachment bytes when the caller supplied new ones; toRow omits the
+        // column, so an untouched update leaves the stored attachment as-is.
+        const row =
+            patch.attachmentData !== undefined ? { ...toRow(updated), attachmentData: patch.attachmentData } : toRow(updated);
+        this.#db.update(scheduledMessagesTable).set(row).where(eq(scheduledMessagesTable.id, id)).run();
         return updated;
     }
 
@@ -152,6 +161,15 @@ export class DrizzleScheduledMessageStore implements ScheduledMessageStore {
             .where(eq(scheduledMessagesTable.id, id))
             .run();
     }
+
+    async getAttachmentData(id: string): Promise<string | undefined> {
+        const row = this.#db
+            .select({ data: scheduledMessagesTable.attachmentData })
+            .from(scheduledMessagesTable)
+            .where(eq(scheduledMessagesTable.id, id))
+            .get();
+        return row?.data ?? undefined;
+    }
 }
 
 /** Serialize a message to its DB row (schedule → JSON; undefined optional fields → null). */
@@ -170,7 +188,10 @@ function toRow(msg: ScheduledMessage): typeof scheduledMessagesTable.$inferInser
         effectId: msg.effectId ?? null,
         selectedMessageGuid: msg.selectedMessageGuid ?? null,
         partIndex: msg.partIndex ?? null,
-        sentAt: msg.sentAt ?? null
+        sentAt: msg.sentAt ?? null,
+        attachmentName: msg.attachmentName ?? null
+        // attachmentData is deliberately omitted: the domain object never carries the bytes, so an
+        // update() built from toRow() leaves the stored attachment_data column untouched.
     };
 }
 
@@ -198,6 +219,8 @@ function rowToMessage(row: typeof scheduledMessagesTable.$inferSelect): Schedule
         ...(row.effectId != null ? { effectId: row.effectId } : {}),
         ...(row.selectedMessageGuid != null ? { selectedMessageGuid: row.selectedMessageGuid } : {}),
         ...(row.partIndex != null ? { partIndex: row.partIndex } : {}),
-        ...(row.sentAt != null ? { sentAt: row.sentAt } : {})
+        ...(row.sentAt != null ? { sentAt: row.sentAt } : {}),
+        ...(row.attachmentName != null ? { attachmentName: row.attachmentName } : {})
+        // attachmentData intentionally not mapped — the bytes stay server-side (getAttachmentData).
     };
 }

@@ -10,6 +10,7 @@ import { Daemon } from "./bootstrap/daemon";
 import { HeadlessHostPlatform } from "./host-platform/electron-adapter";
 import { createConsoleLogger, type Logger } from "./core/logger";
 import { LogBuffer, bufferedConsoleSink } from "./core/logBuffer";
+import { createFileLogSink } from "./core/fileLogSink";
 import { DrizzleConfigStore } from "./data/config-db/DrizzleConfigStore";
 import { VaultedConfigStore } from "./data/config-db/VaultedConfigStore";
 import { MacKeychainSecretStore } from "./data/config-db/SecretStore";
@@ -37,6 +38,7 @@ import { HandleReader } from "./data/imessage/HandleReader";
 import { AttachmentReader } from "./data/imessage/AttachmentReader";
 import { AttachmentStreamer } from "./data/imessage/AttachmentStreamer";
 import { ImageProcessor } from "./data/imessage/imageProcessing";
+import { AttachmentDimensionService } from "./data/imessage/attachmentDimensions";
 import { mountAttachmentRoutes } from "./api/attachmentRoutes";
 import { mountAttachmentUploadRoute } from "./api/attachmentUploadRoutes";
 import { mountRcsAttachmentRoutes } from "./api/rcsAttachmentRoutes";
@@ -48,7 +50,8 @@ import { parseHelperEvent } from "./private-api/eventValidation";
 import { FramedUdsTransport } from "./private-api/PrivateApiTransport";
 import { AppleScriptFallback } from "./messaging/appleScriptFallback";
 import { OsascriptRunner } from "./messaging/OsascriptRunner";
-import { MessageSender } from "./messaging/MessageSender";
+import { MessageSender, type SendResult } from "./messaging/MessageSender";
+import { IdempotencyCache } from "./messaging/IdempotencyCache";
 import { buildActionOperations } from "./api/operations/actionOperations";
 import { buildHandleOperations } from "./api/operations/handleOperations";
 import { ContactsService } from "./contacts/ContactsService";
@@ -155,6 +158,19 @@ export interface BackendOptions {
      * helper injection is skipped.
      */
     resourcesDir?: string;
+    /**
+     * Where the rolling on-disk log file is written when `persistLogs` is enabled — the shell
+     * passes `app.getPath("logs")`, the SAME folder the dashboard's "Open Log Location" button
+     * opens. Falls back to `<userDataPath>/logs` for headless/dev runs.
+     */
+    logsDir?: string;
+    /**
+     * Called when a shell-only setting (currently "Hide Dock Icon") changes at runtime, so the
+     * Electron shell can apply it live (show/hide the Dock) instead of only at the next launch. The
+     * shell reads the initial values from {@link RunningBackend.shellSettings}; this keeps it in
+     * sync afterwards. Optional — headless runs (no shell) leave it unset.
+     */
+    onShellSettingsChanged?: (settings: ShellSettings) => void;
 }
 
 export interface RunningBackend {
@@ -241,6 +257,9 @@ export async function startBbdBackend(options: BackendOptions = {}): Promise<Run
     const attachmentStreamer = new AttachmentStreamer(chatDb);
     // sips-backed image resize/transcode + dimensions for the attachment routes (no native dep).
     const imageProcessor = new ImageProcessor(logger);
+    // Fills image height/width on serialized attachments (reuses the streamer's path guard + the
+    // sips reader; images-only, guid-cached forever since attachment bytes are immutable).
+    const attachmentDimensions = new AttachmentDimensionService(attachmentStreamer, imageProcessor);
 
     // Populate the server-info display fields the fork never set (so the UI showed blank):
     // the Mac's registered iMessage email (from chat.db) and a computer identifier (its
@@ -320,8 +339,17 @@ export async function startBbdBackend(options: BackendOptions = {}): Promise<Run
             void helperInjector.refresh();
         }
     });
+    // Apply "Hide Dock Icon" live: when the toggle flips at runtime, re-read the shell settings and
+    // hand them to the Electron shell so it can show/hide the Dock without a relaunch (issue #105).
+    configBus.on("config-changed", changes => {
+        if (changes.some(c => c.key === "hideDockIcon")) {
+            options.onShellSettingsChanged?.(readShellSettings(configStore.getConfig() as unknown as Record<string, unknown>));
+        }
+    });
 
     const sender = new MessageSender(transport, new AppleScriptFallback(new OsascriptRunner(), logger), logger);
+    // Dedups a retried send by client tempGuid so an over-eager retry doesn't send twice.
+    const sendIdempotency = new IdempotencyCache<SendResult>();
     const contacts = new ContactsService(new MacContactsSource(), logger);
     // Hoisted so a lifecycle Service can warm + periodically refresh the friends cache
     // (otherwise GET /findmy/friends is empty until a client POSTs /friends/refresh).
@@ -346,10 +374,20 @@ export async function startBbdBackend(options: BackendOptions = {}): Promise<Run
         tlsIo?.to(AUTHED_ROOM).emit(event, data);
         tunnelIoRef.current?.to(AUTHED_ROOM).emit(event, data);
     };
+    // Opt-in rolling on-disk log file (config `persistLogs`). Writes to the shell's logs dir — the
+    // exact folder the dashboard's "Open Log Location" button opens — so that button surfaces real
+    // logs. Off by default; applied at boot (toggling takes effect on the next restart). Falls back
+    // to <userDataPath>/logs when the shell didn't pass a logs dir (headless/dev).
+    const fileLog = config.persistLogs
+        ? createFileLogSink(options.logsDir ?? path.join(userDataPath, "logs"))
+        : undefined;
     // Stream every buffered log line to authed clients as `new-log` — the Server Logs screen
     // listens for this event; without a producer it never populated. `level` maps to the UI's
-    // `type` (it hides `debug` unless the debug toggle is on).
-    logBuffer.onPush = entry => emitToAuthed("new-log", { message: entry.line, type: entry.level });
+    // `type` (it hides `debug` unless the debug toggle is on). Also tee to the file sink when on.
+    logBuffer.onPush = entry => {
+        emitToAuthed("new-log", { message: entry.line, type: entry.level });
+        fileLog?.write(entry);
+    };
     // Report a FAILED outbound RCS send to the app as `message-send-error`, keyed by the app's
     // `tempGuid` so the RN client flips the matching optimistic bubble to a failed/retry state
     // (see its dbEventSink `message-send-error` handler, which matches on guid/tempGuid). Used by
@@ -391,10 +429,21 @@ export async function startBbdBackend(options: BackendOptions = {}): Promise<Run
                 attachmentReader,
                 messageReader,
                 rcsCacheStore: rcsCache,
-                rcsEnabled
+                rcsEnabled,
+                attachmentDimensions
             })
         )
-        .registerAll(buildActionOperations({ sender, chatReader, rcsSender, rcsCache, rcsEnabled, onRcsSendError: emitRcsSendError }))
+        .registerAll(
+            buildActionOperations({
+                sender,
+                chatReader,
+                rcsSender,
+                rcsCache,
+                rcsEnabled,
+                onRcsSendError: emitRcsSendError,
+                idempotency: sendIdempotency
+            })
+        )
         .registerAll(buildHandleOperations({ sender }))
         .registerAll(buildContactsOperations({ contacts }))
         .registerAll(buildFaceTimeOperations({ facetime: new FaceTimeService(transportFt, logger) }))

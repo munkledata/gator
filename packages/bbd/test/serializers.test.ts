@@ -61,7 +61,9 @@ test("serializeAttachment projects the row; sqlite 0/1 flags become booleans", (
             transferName: "IMG_0001.jpeg",
             totalBytes: 12345,
             isSticker: true,
-            hideAttachment: false
+            hideAttachment: false,
+            height: null,
+            width: null
         }
     );
     assert.deepEqual(serializeAttachment({}), {
@@ -71,8 +73,21 @@ test("serializeAttachment projects the row; sqlite 0/1 flags become booleans", (
         transferName: null,
         totalBytes: null,
         isSticker: false,
-        hideAttachment: false
+        hideAttachment: false,
+        height: null,
+        width: null
     });
+});
+
+test("serializeAttachment emits pixel dimensions when the caller resolved them", () => {
+    const att = serializeAttachment({ guid: "img-1", mime_type: "image/png" }, { width: 640, height: 480 });
+    assert.equal(att.width, 640);
+    assert.equal(att.height, 480);
+    // null dims (non-image / unreadable) leave both null — byte-identical to a server that never resolves them.
+    assert.deepEqual(
+        [serializeAttachment({ guid: "img-2" }, null).width, serializeAttachment({ guid: "img-2" }, null).height],
+        [null, null]
+    );
 });
 
 test("serializeChat projects the row; flags coerce and missing columns become null", () => {

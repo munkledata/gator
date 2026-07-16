@@ -50,6 +50,11 @@ startBbdBackend({
     serveUiFrom: process.env.BBD_UI_DIR,
     // Dir containing appResources/ — locates the bundled helper dylibs for injection.
     resourcesDir: process.env.BBD_RESOURCES_DIR || undefined,
+    // Where the opt-in rolling log file goes — the folder "Open Log Location" opens.
+    logsDir: process.env.BBD_LOGS_DIR || undefined,
+    // Push a shell-only setting change (e.g. "Hide Dock Icon") to the Electron shell so it applies
+    // live without a relaunch. The shell's runtime listener handles `type: "shell-settings"`.
+    onShellSettingsChanged: s => parentPort?.postMessage({ type: "shell-settings", shellSettings: s }),
     logger,
     logBuffer
 })

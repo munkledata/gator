@@ -212,10 +212,15 @@ export function buildAdminCommandOperations(deps: AdminCommandDeps): Operation[]
         // --- scheduled messages ---
         "get-scheduled-messages": () => scheduledStore.list(),
         "create-scheduled-message": async d => {
+            const p = asRecord(d.payload);
+            const attachmentName = d.attachmentName ?? p.attachmentName;
+            const attachmentData = d.attachmentData ?? p.attachmentData;
             const created = await scheduledStore.create({
-                chatGuid: String(d.chatGuid ?? (asRecord(d.payload).chatGuid ?? "")),
-                text: String(d.message ?? asRecord(d.payload).message ?? d.text ?? ""),
-                scheduledFor: Number(d.scheduledFor ?? d.date ?? Date.now())
+                chatGuid: String(d.chatGuid ?? (p.chatGuid ?? "")),
+                text: String(d.message ?? p.message ?? d.text ?? ""),
+                scheduledFor: Number(d.scheduledFor ?? d.date ?? Date.now()),
+                ...(attachmentName != null ? { attachmentName: String(attachmentName) } : {}),
+                ...(attachmentData != null ? { attachmentData: String(attachmentData) } : {})
             });
             emit("scheduled-message-update", null);
             return created;

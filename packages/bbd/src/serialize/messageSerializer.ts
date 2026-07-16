@@ -1,6 +1,6 @@
 import { appleDateToUnixMs, isEmojiReaction, REACTION_TYPES } from "../data/imessage/appleConstants";
 import { attributedBodyText } from "../data/imessage/attributedBody";
-import { serializeAttachment } from "./attachmentSerializer";
+import { serializeAttachment, type AttachmentDimensions } from "./attachmentSerializer";
 import { serializeChat } from "./chatSerializer";
 import { serializeHandle } from "./handleSerializer";
 import type { MessageV1 } from "@bluebubbles/protocol";
@@ -8,6 +8,12 @@ import type { MessageV1 } from "@bluebubbles/protocol";
 /** Optional hydration the chat-messages handler batch-fetches and threads in per message. */
 export interface MessageExtra {
     attachments?: Record<string, unknown>[];
+    /**
+     * Pixel dimensions for the message's image attachments, keyed by attachment GUID. When
+     * present, each attachment is serialized with its dimensions; a GUID absent from the map
+     * (non-image or unreadable) serializes with null dimensions.
+     */
+    attachmentDimensions?: Map<string, AttachmentDimensions>;
     /** Chats this message belongs to (incremental sync routes on `chats[0].guid`). */
     chats?: Record<string, unknown>[];
     /** The message's sender handle; `null` when not resolvable (e.g. is-from-me). */
@@ -97,7 +103,12 @@ export function serializeMessage(row: Record<string, unknown>, extra?: MessageEx
     // Presence (the property existing on `extra`), not value, drives each wire field: an
     // absent property means that hydration wasn't requested (key omitted — byte-identical
     // to before); a present one always emits, even when empty (`[]` / `null`).
-    if (extra && "attachments" in extra) out.attachments = (extra.attachments ?? []).map(serializeAttachment);
+    if (extra && "attachments" in extra) {
+        const dims = extra.attachmentDimensions;
+        out.attachments = (extra.attachments ?? []).map(row =>
+            serializeAttachment(row, dims?.get(typeof row["guid"] === "string" ? (row["guid"] as string) : ""))
+        );
+    }
     if (extra && "chats" in extra) out.chats = (extra.chats ?? []).map(row => serializeChat(row));
     if (extra && "handle" in extra) out.handle = extra.handle ? serializeHandle(extra.handle) : null;
     return out;

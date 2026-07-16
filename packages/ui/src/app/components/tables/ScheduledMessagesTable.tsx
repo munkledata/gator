@@ -25,7 +25,10 @@ export interface ScheduledMessageItem {
         effectId?: string,
         subject?: string,
         attributedBody?: NodeJS.Dict<any>,
-        partIndex?: number
+        partIndex?: number,
+        // Optional attachment (#557): file name + base64 bytes sent to the server on create.
+        attachmentName?: string,
+        attachmentData?: string
     },
     scheduledFor: number;
     schedule: {

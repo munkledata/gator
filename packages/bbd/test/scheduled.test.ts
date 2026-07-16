@@ -288,3 +288,69 @@ test("update-scheduled-message edits in place (keeps id) and 404s an unknown id"
     );
     assert.notEqual(missing.status, 200);
 });
+
+// ── Scheduled attachments (#557) ─────────────────────────────────────────────────────
+test("scheduler sends a scheduled attachment (file) with text as a follow-up caption (#557)", async () => {
+    const store = new InMemoryScheduledMessageStore();
+    await store.create({
+        chatGuid: "c",
+        text: "here's the pic",
+        scheduledFor: 1000,
+        attachmentName: "photo.jpg",
+        attachmentData: Buffer.from("fake-image-bytes").toString("base64")
+    });
+    const transport = new FakeTransport();
+    const scheduler = new Scheduler(store, senderWith(transport), silent, { now: () => 5000 });
+
+    assert.equal(await scheduler.tick(), 1);
+    // The file first, then the caption text.
+    assert.deepEqual(transport.requests.map(r => r.action), ["send-attachment", "send-message"]);
+    assert.equal((transport.requests[0]!.data as { attachmentName: string }).attachmentName, "photo.jpg");
+    assert.equal((await store.list())[0]!.status, "sent");
+});
+
+test("an attachment-only scheduled message (empty text) sends just the file", async () => {
+    const store = new InMemoryScheduledMessageStore();
+    await store.create({
+        chatGuid: "c",
+        text: "",
+        scheduledFor: 1000,
+        attachmentName: "clip.mp4",
+        attachmentData: Buffer.from("bytes").toString("base64")
+    });
+    const transport = new FakeTransport();
+    await new Scheduler(store, senderWith(transport), silent, { now: () => 5000 }).tick();
+    assert.deepEqual(transport.requests.map(r => r.action), ["send-attachment"]);
+});
+
+test("attachment bytes stay off the domain object + wire, but are fetchable for the send", async () => {
+    const store = new InMemoryScheduledMessageStore();
+    const b64 = Buffer.from("secret-bytes").toString("base64");
+    const created = await store.create({ chatGuid: "c", text: "", scheduledFor: 1000, attachmentName: "a.png", attachmentData: b64 });
+    // The domain object exposes the NAME but never the bytes.
+    assert.equal(created.attachmentName, "a.png");
+    assert.equal((created as unknown as Record<string, unknown>).attachmentData, undefined);
+    assert.equal(((await store.list())[0] as unknown as Record<string, unknown>).attachmentData, undefined);
+    // The bytes remain retrievable server-side for the actual send...
+    assert.equal(await store.getAttachmentData(created.id), b64);
+    // ...and are dropped when the message is deleted.
+    await store.delete(created.id);
+    assert.equal(await store.getAttachmentData(created.id), undefined);
+});
+
+test("create-scheduled-message accepts an attachment (empty text allowed) and never returns the bytes", async () => {
+    const store = new InMemoryScheduledMessageStore();
+    const ops = buildScheduledOperations({ store });
+    const by = (n: string) => ops.find(o => o.name === n)!;
+    const r = await executeOperation(
+        by("create-scheduled-message"),
+        { input: { chatGuid: "c", scheduledFor: 9_999_999_999_999, attachmentName: "photo.jpg", attachmentData: "Zm9v" }, credential: "pw" },
+        ctx,
+        auth
+    );
+    assert.equal(r.status, 200);
+    const data = r.data as Record<string, unknown>;
+    assert.equal(data.attachmentName, "photo.jpg");
+    assert.equal(data.attachmentData, undefined, "base64 bytes must never ride the wire");
+    assert.equal(await store.getAttachmentData(data.id as string), "Zm9v", "bytes stored server-side for the send");
+});

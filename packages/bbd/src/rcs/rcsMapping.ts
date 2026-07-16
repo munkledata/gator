@@ -79,7 +79,10 @@ export function mapRcsAttachment(att: RcsSidecarAttachment): AttachmentV1 {
         transferName: att.fileName ? att.fileName : null,
         totalBytes: typeof att.sizeBytes === "number" && att.sizeBytes > 0 ? att.sizeBytes : null,
         isSticker: false,
-        hideAttachment: false
+        hideAttachment: false,
+        // The RCS sidecar doesn't expose pixel dimensions; clients fall back to intrinsic sizing.
+        height: null,
+        width: null
     };
 }
 

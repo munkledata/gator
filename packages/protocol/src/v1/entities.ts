@@ -125,6 +125,15 @@ export interface AttachmentV1 {
     totalBytes: number | null;
     isSticker: boolean;
     hideAttachment: boolean;
+    /**
+     * Additive: pixel dimensions of an image attachment, so a client can size the image
+     * bubble before downloading the bytes (matches the legacy `AttachmentResponse.height`/
+     * `width`). Computed from the file via `sips` and null when unknown — a non-image, a
+     * missing/unreadable file, or a server that never resolved it. Always emitted (as
+     * `number | null`) to keep the shape uniform, like `totalBytes`.
+     */
+    height: number | null;
+    width: number | null;
 }
 
 /**
@@ -178,5 +187,11 @@ export interface ScheduledMessageV1 {
     partIndex?: number | null;
     /** When it was last sent (Unix ms); null until the first send. */
     sentAt?: number | null;
+    /**
+     * Additive (#557): the file name of an attached file, so a client can show "📎 photo.jpg".
+     * Present only for a scheduled message that carries an attachment; the bytes are never on the
+     * wire (the server holds them and sends the file when the message fires). Omitted otherwise.
+     */
+    attachmentName?: string | null;
     error?: string;
 }

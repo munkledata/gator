@@ -1,7 +1,8 @@
 import { z } from "zod";
 import { defineOperation, type Operation } from "../Operation";
 import { NotFoundError } from "../execute";
-import type { MessageSender, MultipartPart } from "../../messaging/MessageSender";
+import type { MessageSender, MultipartPart, SendResult } from "../../messaging/MessageSender";
+import type { IdempotencyCache } from "../../messaging/IdempotencyCache";
 import { serializeChat } from "../../serialize/chatSerializer";
 import { rcsSendErrorCode, type RcsSender } from "../../rcs/RcsSender";
 import type { RcsSidecarConversation } from "../../rcs/rcsTypes";
@@ -79,6 +80,25 @@ export interface ActionOperationDeps {
      * (or no tempGuid) `send-attachment` stays synchronous so a failure still 500s.
      */
     onRcsSendError?: (tempGuid: string, chatGuid: string, errorCode: number) => void;
+    /**
+     * Dedup cache for outbound sends, keyed by the client `tempGuid`. When present, a retried
+     * `send-message`/`send-attachment` carrying a tempGuid the server has already handled replays
+     * the first ack instead of sending the message twice. Optional — absent (or a request with no
+     * tempGuid) behaves exactly as before (no dedup).
+     */
+    idempotency?: IdempotencyCache<SendResult>;
+}
+
+/**
+ * Wrap a send handler body so a retried request with the same `tempGuid` replays the first ack
+ * rather than sending twice. No tempGuid (or no cache wired) → run the body directly, unchanged.
+ */
+function withIdempotency(
+    deps: ActionOperationDeps,
+    tempGuid: string | undefined,
+    run: () => Promise<SendResult>
+): Promise<SendResult> {
+    return tempGuid && deps.idempotency ? deps.idempotency.run(tempGuid, run) : run();
 }
 
 /**
@@ -172,30 +192,34 @@ export function buildActionOperations(deps: ActionOperationDeps): Operation[] {
                     .optional()
             }),
             summary: "Send a text message (effects, replies, @mentions, attributed body via Private API)",
-            handler: async (_ctx, input) => {
-                // RCS branch: route to the sidecar by guid prefix. The sidecar returns NO real
-                // messageID synchronously (libgm gives a status enum only) — the real id lands
-                // later on `/events` as a `new-message` (correlated by tmpID). So we ack with the
-                // tmpID and `viaPrivateApi:false`, exactly like the iMessage AppleScript fallback
-                // (guid absent), whose socket echo the app already reconciles by tempGuid.
-                if (routesToRcs(input.chatGuid)) {
-                    const convId = rcsConversationIdFromGuid(input.chatGuid);
-                    const outcome = await deps.rcsSender!.sendText(convId, input.text ?? "", input.tempGuid);
-                    return { guid: outcome.tmpID, viaPrivateApi: false };
-                }
-                // @mentions (iMessage only — the RCS branch returned above; RCS ignores mentions).
-                // When the caller supplies mention ranges over a non-empty text, render them via the
-                // helper's `send-multipart` command instead of the plain `send-message` text path.
-                if (input.mentions && input.mentions.length > 0 && input.text) {
-                    return deps.sender.sendMultipart({
-                        chatGuid: input.chatGuid,
-                        parts: buildMentionParts(input.text, input.mentions),
-                        tempGuid: input.tempGuid,
-                        selectedMessageGuid: input.selectedMessageGuid,
-                        effectId: input.effectId
-                    });
-                }
-                return deps.sender.sendText(input);
+            handler: (_ctx, input) => {
+                const run = async (): Promise<SendResult> => {
+                    // RCS branch: route to the sidecar by guid prefix. The sidecar returns NO real
+                    // messageID synchronously (libgm gives a status enum only) — the real id lands
+                    // later on `/events` as a `new-message` (correlated by tmpID). So we ack with the
+                    // tmpID and `viaPrivateApi:false`, exactly like the iMessage AppleScript fallback
+                    // (guid absent), whose socket echo the app already reconciles by tempGuid.
+                    if (routesToRcs(input.chatGuid)) {
+                        const convId = rcsConversationIdFromGuid(input.chatGuid);
+                        const outcome = await deps.rcsSender!.sendText(convId, input.text ?? "", input.tempGuid);
+                        return { guid: outcome.tmpID, viaPrivateApi: false };
+                    }
+                    // @mentions (iMessage only — the RCS branch returned above; RCS ignores mentions).
+                    // When the caller supplies mention ranges over a non-empty text, render them via the
+                    // helper's `send-multipart` command instead of the plain `send-message` text path.
+                    if (input.mentions && input.mentions.length > 0 && input.text) {
+                        return deps.sender.sendMultipart({
+                            chatGuid: input.chatGuid,
+                            parts: buildMentionParts(input.text, input.mentions),
+                            tempGuid: input.tempGuid,
+                            selectedMessageGuid: input.selectedMessageGuid,
+                            effectId: input.effectId
+                        });
+                    }
+                    return deps.sender.sendText(input);
+                };
+                // Dedup a retried send by tempGuid so the same message isn't sent twice.
+                return withIdempotency(deps, input.tempGuid, run);
             }
         }),
         defineOperation({
@@ -252,53 +276,57 @@ export function buildActionOperations(deps: ActionOperationDeps): Operation[] {
                 tempGuid: z.string().optional()
             }),
             summary: "Send a file attachment (Private API / RCS sidecar)",
-            handler: async (_ctx, input) => {
-                // RCS branch: base64 envelope → sidecar `POST /send-media` (UploadMedia + MediaContent).
-                // Same async-correlation contract as send-message: ack the tmpID, the real id arrives
-                // later on `/events`. `subject` doubles as the media caption (RCS has no subject line).
-                if (routesToRcs(input.chatGuid)) {
-                    const rcsSender = deps.rcsSender!;
-                    const convId = rcsConversationIdFromGuid(input.chatGuid);
-                    const mime = mimeFromName(input.name);
+            handler: (_ctx, input) => {
+                const run = async (): Promise<SendResult> => {
+                    // RCS branch: base64 envelope → sidecar `POST /send-media` (UploadMedia + MediaContent).
+                    // Same async-correlation contract as send-message: ack the tmpID, the real id arrives
+                    // later on `/events`. `subject` doubles as the media caption (RCS has no subject line).
+                    if (routesToRcs(input.chatGuid)) {
+                        const rcsSender = deps.rcsSender!;
+                        const convId = rcsConversationIdFromGuid(input.chatGuid);
+                        const mime = mimeFromName(input.name);
 
-                    // Immediate-ack when we have a tempGuid to correlate on AND a failure channel:
-                    // ack NOW, relay in the background, and report a send-phase failure async via
-                    // `message-send-error` (matched to the bubble by tempGuid). This keeps a slow
-                    // photo from holding the request open long enough to surface as a false
-                    // "connection refused" while the send actually completes. Mirrors the streamed
-                    // upload route (attachmentUploadRoutes.ts).
-                    if (input.tempGuid && deps.onRcsSendError) {
-                        const tempGuid = input.tempGuid;
-                        const onErr = deps.onRcsSendError;
-                        const chatGuid = input.chatGuid;
-                        void rcsSender
-                            .sendMedia(convId, input.subject ?? "", input.name, mime, input.data, tempGuid)
-                            .catch((err: unknown) => onErr(tempGuid, chatGuid, rcsSendErrorCode(err)));
-                        return { guid: tempGuid, viaPrivateApi: false };
+                        // Immediate-ack when we have a tempGuid to correlate on AND a failure channel:
+                        // ack NOW, relay in the background, and report a send-phase failure async via
+                        // `message-send-error` (matched to the bubble by tempGuid). This keeps a slow
+                        // photo from holding the request open long enough to surface as a false
+                        // "connection refused" while the send actually completes. Mirrors the streamed
+                        // upload route (attachmentUploadRoutes.ts).
+                        if (input.tempGuid && deps.onRcsSendError) {
+                            const tempGuid = input.tempGuid;
+                            const onErr = deps.onRcsSendError;
+                            const chatGuid = input.chatGuid;
+                            void rcsSender
+                                .sendMedia(convId, input.subject ?? "", input.name, mime, input.data, tempGuid)
+                                .catch((err: unknown) => onErr(tempGuid, chatGuid, rcsSendErrorCode(err)));
+                            return { guid: tempGuid, viaPrivateApi: false };
+                        }
+
+                        // No tempGuid (or no failure channel): stay synchronous so a failure still 500s.
+                        const outcome = await rcsSender.sendMedia(
+                            convId,
+                            input.subject ?? "",
+                            input.name,
+                            mime,
+                            input.data,
+                            input.tempGuid
+                        );
+                        return { guid: outcome.tmpID, viaPrivateApi: false };
                     }
-
-                    // No tempGuid (or no failure channel): stay synchronous so a failure still 500s.
-                    const outcome = await rcsSender.sendMedia(
-                        convId,
-                        input.subject ?? "",
-                        input.name,
-                        mime,
-                        input.data,
-                        input.tempGuid
-                    );
-                    return { guid: outcome.tmpID, viaPrivateApi: false };
-                }
-                return deps.sender.sendAttachment({
-                    chatGuid: input.chatGuid,
-                    name: input.name,
-                    dataBase64: input.data,
-                    isAudioMessage: input.isAudioMessage,
-                    subject: input.subject,
-                    effectId: input.effectId,
-                    selectedMessageGuid: input.selectedMessageGuid,
-                    partIndex: input.partIndex,
-                    tempGuid: input.tempGuid
-                });
+                    return deps.sender.sendAttachment({
+                        chatGuid: input.chatGuid,
+                        name: input.name,
+                        dataBase64: input.data,
+                        isAudioMessage: input.isAudioMessage,
+                        subject: input.subject,
+                        effectId: input.effectId,
+                        selectedMessageGuid: input.selectedMessageGuid,
+                        partIndex: input.partIndex,
+                        tempGuid: input.tempGuid
+                    });
+                };
+                // Dedup a retried attachment send by tempGuid so the same file isn't sent twice.
+                return withIdempotency(deps, input.tempGuid, run);
             }
         }),
         defineOperation({

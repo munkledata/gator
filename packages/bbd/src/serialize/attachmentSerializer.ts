@@ -11,7 +11,19 @@ const str = (v: unknown): string | null => (typeof v === "string" ? v : null);
 const numOrNull = (v: unknown): number | null => (typeof v === "number" ? v : null);
 const bool = (v: unknown): boolean => v === 1 || v === true;
 
-export function serializeAttachment(row: Record<string, unknown>): AttachmentV1 {
+/** Pixel dimensions the caller resolved for an image attachment (see AttachmentDimensionService). */
+export interface AttachmentDimensions {
+    width: number;
+    height: number;
+}
+
+/**
+ * Project a raw chat.db `attachment` row into the v1 DTO. chat.db carries no pixel
+ * dimensions, so `dims` — computed from the file by the caller (images only, cached) — is
+ * threaded in when available; absent/null leaves `height`/`width` null (byte-identical to a
+ * server that never resolves dimensions).
+ */
+export function serializeAttachment(row: Record<string, unknown>, dims?: AttachmentDimensions | null): AttachmentV1 {
     return {
         guid: str(row["guid"]) ?? "",
         uti: str(row["uti"]),
@@ -19,6 +31,8 @@ export function serializeAttachment(row: Record<string, unknown>): AttachmentV1 
         transferName: str(row["transfer_name"]),
         totalBytes: numOrNull(row["total_bytes"]),
         isSticker: bool(row["is_sticker"]),
-        hideAttachment: bool(row["hide_attachment"])
+        hideAttachment: bool(row["hide_attachment"]),
+        height: dims?.height ?? null,
+        width: dims?.width ?? null
     };
 }
