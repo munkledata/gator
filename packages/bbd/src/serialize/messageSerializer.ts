@@ -77,6 +77,11 @@ export function serializeMessage(row: Record<string, unknown>, extra?: MessageEx
         dateRead: appleDateToUnixMs(numOrNull(row["date_read"])),
         dateDelivered: appleDateToUnixMs(numOrNull(row["date_delivered"])),
         dateEdited: appleDateToUnixMs(numOrNull(row["date_edited"])),
+        // An UNSENT (retracted, macOS 13+) message: date_retracted is already selected
+        // (WANTED_MESSAGE_COLUMNS) and drives the update cursor, so an unsend fires an
+        // updated-message with text: null — this surfaces WHY so clients can render "unsent".
+        // Always emitted as number | null (style (a)); null when the column is absent/zero.
+        dateRetracted: appleDateToUnixMs(numOrNull(row["date_retracted"])),
         isFromMe: bool(row["is_from_me"]),
         isDelivered: bool(row["is_delivered"]),
         isRead: bool(row["is_read"]),

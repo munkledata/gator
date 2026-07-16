@@ -32,6 +32,8 @@ export interface MessageV1 {
     dateRead: number | null;
     dateDelivered: number | null;
     dateEdited: number | null;
+    /** When the message was unsent (macOS 13+ "retract"), Unix ms; null otherwise. */
+    dateRetracted: number | null;
     isFromMe: boolean;
     isDelivered: boolean;
     isRead: boolean;

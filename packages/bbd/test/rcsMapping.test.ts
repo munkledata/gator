@@ -138,6 +138,8 @@ test("inbound RCS message → MessageV1 with sender handle, null ROWID, attachme
     );
     assert.equal(m.guid, "rcs-m1");
     assert.equal(m.originalROWID, null);
+    // RCS has no unsend, so a bridged message carries the frozen-contract field as null.
+    assert.equal(m.dateRetracted, null);
     assert.equal(m.text, "hello");
     assert.equal(m.isFromMe, false);
     assert.equal(m.dateCreated, 2000);

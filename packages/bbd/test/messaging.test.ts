@@ -344,6 +344,21 @@ test("serializeMessage maps missing columns to null without throwing", () => {
     assert.equal(dto.didNotifyRecipient, false);
 });
 
+test("serializeMessage emits dateRetracted (unsend) as Unix ms, and null when absent/zero", () => {
+    // (a) A non-zero date_retracted (Cocoa nanoseconds) → converted to Unix ms.
+    const when = Date.UTC(2026, 5, 30, 12, 0, 0);
+    const retracted = serializeMessage({ guid: "g", date_retracted: unixMsToAppleNanos(when) });
+    assert.equal(retracted.dateRetracted, when);
+
+    // (b) Column absent (older macOS / not-yet-unsent) → null. Style (a): always-emitted key.
+    const normal = serializeMessage({ guid: "g" });
+    assert.equal("dateRetracted" in normal, true, "dateRetracted is always emitted (style (a))");
+    assert.equal(normal.dateRetracted, null);
+
+    // The 0 sentinel (present column, never retracted) also serializes to null.
+    assert.equal(serializeMessage({ guid: "g", date_retracted: 0 }).dateRetracted, null);
+});
+
 test("serializeMessage emits the Apple delivered-tier flags", () => {
     const dto = serializeMessage({ guid: "g", was_delivered_quietly: 1, did_notify_recipient: 0 });
     assert.equal(dto.wasDeliveredQuietly, true);

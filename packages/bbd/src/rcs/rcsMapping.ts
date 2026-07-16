@@ -142,6 +142,9 @@ export function mapRcsMessageToMessageV1(msg: RcsSidecarMessage, chat?: ChatV1):
         dateRead: sf.dateRead,
         dateDelivered: sf.dateDelivered,
         dateEdited: null,
+        // RCS/SMS/MMS has no unsend, so retraction never applies (matches the frozen contract's
+        // number | null shape without leaking an iMessage-only concept onto a bridged message).
+        dateRetracted: null,
         isFromMe: msg.senderIsMe,
         isDelivered: sf.isDelivered,
         isRead: sf.isRead,
