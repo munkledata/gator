@@ -77,3 +77,24 @@ test("bufferedConsoleSink tees: buffers every line AND writes to the right conso
     assert.deepEqual(outCalls, ["hello", "careful"]);
     assert.deepEqual(errCalls, ["bad", "worse"]);
 });
+
+test("onPush streams each entry to a subscriber (backs the live new-log socket event)", () => {
+    const buf = new LogBuffer(10, () => 123);
+    const seen: { level: string; line: string; time: number }[] = [];
+    buf.onPush = e => seen.push({ level: e.level, line: e.line, time: e.time });
+    buf.push("info", "hello");
+    buf.push("error", "boom");
+    assert.deepEqual(seen, [
+        { level: "info", line: "hello", time: 123 },
+        { level: "error", line: "boom", time: 123 }
+    ]);
+});
+
+test("a throwing onPush subscriber never breaks logging (line is still buffered)", () => {
+    const buf = new LogBuffer(10, () => 0);
+    buf.onPush = () => {
+        throw new Error("subscriber blew up");
+    };
+    assert.doesNotThrow(() => buf.push("info", "still recorded"));
+    assert.deepEqual(buf.recent().map(e => e.line), ["still recorded"]);
+});

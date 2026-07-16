@@ -21,6 +21,14 @@ export class LogBuffer {
     readonly #entries: LogBufferEntry[] = [];
     readonly #now: () => number;
 
+    /**
+     * Optional real-time subscriber, called with each entry as it lands. The backend sets this
+     * to emit a `new-log` socket event so the app's Server Logs screen streams live (the screen
+     * listens for `new-log`; without a producer it stayed empty). A throwing subscriber must never
+     * break logging, so the call is guarded.
+     */
+    onPush?: (entry: LogBufferEntry) => void;
+
     constructor(max = 500, now: () => number = () => Date.now()) {
         this.#max = Math.max(1, max);
         this.#now = now;
@@ -28,9 +36,17 @@ export class LogBuffer {
 
     /** Append a line, evicting the oldest once the cap is exceeded. */
     push(level: LogLevel, line: string): void {
-        this.#entries.push({ time: this.#now(), level, line });
+        const entry: LogBufferEntry = { time: this.#now(), level, line };
+        this.#entries.push(entry);
         const overflow = this.#entries.length - this.#max;
         if (overflow > 0) this.#entries.splice(0, overflow);
+        if (this.onPush) {
+            try {
+                this.onPush(entry);
+            } catch {
+                // A broken subscriber (e.g. a socket mid-teardown) must not stop logging.
+            }
+        }
     }
 
     /** Most-recent-last entries, optionally limited to the last `limit`. */

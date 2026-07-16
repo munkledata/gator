@@ -330,6 +330,10 @@ export async function startBbdBackend(options: BackendOptions = {}): Promise<Run
         tlsIo?.to(AUTHED_ROOM).emit(event, data);
         tunnelIoRef.current?.to(AUTHED_ROOM).emit(event, data);
     };
+    // Stream every buffered log line to authed clients as `new-log` — the Server Logs screen
+    // listens for this event; without a producer it never populated. `level` maps to the UI's
+    // `type` (it hides `debug` unless the debug toggle is on).
+    logBuffer.onPush = entry => emitToAuthed("new-log", { message: entry.line, type: entry.level });
     // Report a FAILED outbound RCS send to the app as `message-send-error`, keyed by the app's
     // `tempGuid` so the RN client flips the matching optimistic bubble to a failed/retry state
     // (see its dbEventSink `message-send-error` handler, which matches on guid/tempGuid). Used by
