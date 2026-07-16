@@ -76,9 +76,7 @@ module.exports = {
         "gatekeeperAssess": false,
         "minimumSystemVersion": "26.0",
         "signIgnore": [
-            "ngrok$",
-            "zrok$",
-            "cloudflared$"
+            "zrok$"
         ],
     },
     "dmg": {
