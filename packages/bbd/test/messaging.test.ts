@@ -364,3 +364,16 @@ test("serializeMessage emits the Apple delivered-tier flags", () => {
     assert.equal(dto.wasDeliveredQuietly, true);
     assert.equal(dto.didNotifyRecipient, false);
 });
+
+test("serializeMessage emits isScheduled only for Apple Send-Later rows (schema-gaps P2)", () => {
+    // schedule_type 2 → presence-driven `isScheduled: true` (lets sync/query paths badge pending rows).
+    const sched = serializeMessage({ guid: "g", schedule_type: 2, schedule_state: 1 });
+    assert.equal(sched.isScheduled, true);
+
+    // Ordinary row (schedule_type 0) → key OMITTED entirely (byte-identical to before, style (b)).
+    const normal = serializeMessage({ guid: "g", schedule_type: 0 });
+    assert.equal("isScheduled" in normal, false);
+
+    // Absent column (older macOS) → key omitted.
+    assert.equal("isScheduled" in serializeMessage({ guid: "g" }), false);
+});

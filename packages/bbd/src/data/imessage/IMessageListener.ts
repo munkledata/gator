@@ -4,6 +4,7 @@ import type { DomainEvents } from "../../events";
 import type { MessageReader } from "./MessageReader";
 import type { DeletedMessageReader } from "./DeletedMessageReader";
 import { type Cursor, INITIAL_CURSOR } from "./cursor";
+import { isPendingScheduled } from "./appleConstants";
 
 /** Persistence for the detection cursor (e.g. a row in the config DB). */
 export interface CursorStore {
@@ -73,7 +74,18 @@ export class IMessageListener {
         }
         const { rows, cursor } = result;
 
+        let suppressed = 0;
         for (const row of rows) {
+            // Apple "Send Later" (schema-gaps P2): a still-PENDING scheduled row was INSERTed with a
+            // FUTURE date and hasn't sent — emitting it would surface/notify a message from the future.
+            // Suppress it here (the cursor still advanced past its ROWID). When it later sends, is_sent
+            // flips to 1 → isPendingScheduled false → it re-qualifies via the date clause and emits as
+            // updated-message (its ROWID is already below the high-water mark); the app upserts on
+            // updated-message. See cursor.ts advanceCursor for the full never-miss/never-re-emit proof.
+            if (isPendingScheduled(row)) {
+                suppressed++;
+                continue;
+            }
             const isNew = asNumber(row["ROWID"]) > previous.lastRowId;
             this.#bus.emit(isNew ? "new-message" : "updated-message", row);
         }
@@ -100,7 +112,8 @@ export class IMessageListener {
             this.#cursor = nextCursor;
             await this.#cursorStore.save(nextCursor);
             this.#logger.debug(
-                `emitted ${rows.length} change(s) + ${deletedCount} deletion(s); cursor at ROWID ${nextCursor.lastRowId}`
+                `emitted ${rows.length - suppressed} change(s) (${suppressed} pending Send-Later suppressed) + ` +
+                    `${deletedCount} deletion(s); cursor at ROWID ${nextCursor.lastRowId}`
             );
         }
         return rows.length + deletedCount;

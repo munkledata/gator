@@ -1,4 +1,5 @@
 import type { ColumnSet } from "./schema";
+import { isPendingScheduled, unixMsToAppleNanos } from "./appleConstants";
 
 /**
  * A durable detection cursor.
@@ -73,16 +74,70 @@ export function buildDeltaQuery(
 
 const asNumber = (v: unknown): number => (typeof v === "number" ? v : 0);
 
-/** Advance a cursor over a batch of rows (the new high-water marks). */
-export function advanceCursor(cursor: Cursor, rows: readonly Record<string, unknown>[]): Cursor {
+/**
+ * Advance a cursor over a batch of rows (the new high-water marks).
+ *
+ * `now` (raw Apple/Cocoa nanoseconds, defaults to the wall clock) is the ceiling the date marks are
+ * CLAMPED to — a real message's dates are always <= now, so `min(date, now) === date` and this is
+ * byte-identical to the old fold for every ordinary row. The clamp exists solely for Apple
+ * "Send Later" (schema-gaps P2) — see the invariant-6 argument below.
+ *
+ * ── INVARIANT 6 (never-miss / never-re-emit) for Apple Send-Later scheduled rows ──────────────────
+ *
+ * A pending Send-Later row is INSERTed with schedule_type=2, schedule_state ∈ {1,2}, is_sent=0, and
+ * a FUTURE `date` (the scheduled send time). The listener SUPPRESSES it (isPendingScheduled). Here we
+ * (i) ADVANCE lastRowId past it — NOT holding it back, or every higher-ROWID row would re-qualify by
+ * the ROWID clause each poll (a re-emit bug) — but (ii) fold NONE of its date fields, because a
+ * future value would poison the watermarks and hide legitimate later updates whose real dates sit
+ * below it. Because its date is never folded, the pending row keeps re-qualifying via `date > maxDate`
+ * every poll and is harmlessly re-suppressed — which is exactly what keeps it watched until it sends.
+ *
+ * NEVER-MISS at send. The row's ROWID is now <= lastRowId, so it can only re-qualify through a DATE
+ * clause. maxDate only ever holds folded (real, past) timestamps <= now, and this row was never
+ * folded, so at send:
+ *   (a) date rewritten to the real send time  → date ≈ now(send) > maxDate  → re-qualifies → 1 emit.
+ *   (b) date left at the scheduled time        → the message sends AT that time, so at send
+ *       wall-clock ≈ row.date and every real message before send has date <= that instant while
+ *       maxDate excludes this row → row.date > maxDate still holds → re-qualifies → 1 emit.
+ * At send is_sent=1 → isPendingScheduled=false → the listener no longer suppresses → EXACTLY ONE emit.
+ *
+ * NEVER-RE-EMIT after send. The send row is now SETTLED (not pending), so it folds normally here:
+ * that raises maxDate to its date, `date > maxDate` is false next poll, and the row drops out. In the
+ * on-time cases (a)/(b) the settled date is <= now, so folding it is safe and sufficient.
+ *
+ * THE "SEND NOW EARLY" CORNER (unconfirmed behavior (b) only, and why the clamp). User schedules for
+ * 17:00 then Send-Now at 14:00; under (b) the SENT row keeps date=17:00 (future) with is_sent=1.
+ * Folding 17:00 into maxDate would POISON date-based update detection for three hours — silently
+ * missing any OTHER row whose only qualifying signal is a `date` change in that window (in practice,
+ * a different scheduled message's on-time send under behavior (a)). The CLAMP fixes this: folding
+ * `min(date, now)` means a future date can NEVER advance maxDate beyond now, so the watermark is
+ * never poisoned. Residual (accepted + documented): the early-sent future-dated row itself keeps
+ * re-qualifying (its stored 17:00 stays above the clamped mark) and re-emits as updated-message until
+ * wall-clock passes 17:00 — bounded, self-healing, and idempotent on the app (which upserts on
+ * updated-message). We accept bounded re-emission of ONE row over silently missing OTHER rows.
+ *
+ * (No schedule guard is added to buildDeltaQuery: its `date > @maxDate` clause is PRECISELY what
+ * re-qualifies the formerly-pending row at send. Excluding schedule_type=2 rows from the date clauses
+ * would sever that and MISS the send, so it is deliberately omitted.)
+ */
+export function advanceCursor(
+    cursor: Cursor,
+    rows: readonly Record<string, unknown>[],
+    now: number = unixMsToAppleNanos(Date.now())
+): Cursor {
     const next: Cursor = { ...cursor };
     for (const row of rows) {
+        // Always advances — even for a suppressed pending row (see invariant note (i)).
         next.lastRowId = Math.max(next.lastRowId, asNumber(row["ROWID"]));
-        next.maxDate = Math.max(next.maxDate, asNumber(row["date"]));
-        next.maxDateEdited = Math.max(next.maxDateEdited, asNumber(row["date_edited"]));
-        next.maxDateRetracted = Math.max(next.maxDateRetracted, asNumber(row["date_retracted"]));
-        next.maxDateDelivered = Math.max(next.maxDateDelivered, asNumber(row["date_delivered"]));
-        next.maxDateRead = Math.max(next.maxDateRead, asNumber(row["date_read"]));
+        // A still-pending Send-Later row's dates are future/meaningless: never fold them (note (ii)).
+        if (isPendingScheduled(row)) continue;
+        // Every other row (ordinary, or a settled/sent formerly-scheduled row) folds each date field,
+        // CLAMPED to `now` so a stray future value can't poison the watermark (the "Send Now early"
+        // corner). For real rows date <= now, so this is the same as before.
+        for (const [column, key] of DATE_FIELDS) {
+            const value = asNumber(row[column]);
+            next[key] = Math.max(next[key], value > now ? now : value);
+        }
     }
     return next;
 }

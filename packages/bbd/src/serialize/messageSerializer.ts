@@ -1,4 +1,4 @@
-import { appleDateToUnixMs, isEmojiReaction, REACTION_TYPES } from "../data/imessage/appleConstants";
+import { appleDateToUnixMs, isEmojiReaction, REACTION_TYPES, SCHEDULE_TYPE } from "../data/imessage/appleConstants";
 import { attributedBodyText } from "../data/imessage/attributedBody";
 import { parseMessageSummaryInfo } from "../data/imessage/messageSummaryInfo";
 import { serializeAttachment, type AttachmentDimensions } from "./attachmentSerializer";
@@ -117,6 +117,10 @@ export function serializeMessage(row: Record<string, unknown>, extra?: MessageEx
         const summary = parseMessageSummaryInfo(row["message_summary_info"]);
         if (summary) out.messageSummaryInfo = summary;
     }
+    // Apple "Send Later" (macOS 15+): flag a scheduled message so sync/query paths (which — unlike
+    // the live listener — do NOT suppress) let clients badge a synced-but-pending row. Presence-driven
+    // (style (b)): emitted only when schedule_type === 2; ordinary rows and older macOS omit the key.
+    if (numOrNull(row["schedule_type"]) === SCHEDULE_TYPE.SCHEDULED) out.isScheduled = true;
     // Presence (the property existing on `extra`), not value, drives each wire field: an
     // absent property means that hydration wasn't requested (key omitted — byte-identical
     // to before); a present one always emits, even when empty (`[]` / `null`).

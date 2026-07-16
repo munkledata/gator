@@ -79,6 +79,16 @@ export interface MessageV1 {
         retractedParts?: number[];
     };
     /**
+     * Additive (macOS 15 / iOS 18+ Apple "Send Later"): present and `true` only for a scheduled
+     * message (`message.schedule_type === 2`). Presence-driven (style (b)) — omitted entirely for
+     * ordinary messages and on older macOS that lacks the column, so those stay byte-identical.
+     *
+     * The LIVE event path suppresses still-PENDING scheduled rows entirely; this flag exists for the
+     * sync/query paths (`queryAfter`/`getChatMessages`), which do NOT filter and so return a synced
+     * scheduled row — a client badges "pending" as `isScheduled && !isSent`.
+     */
+    isScheduled?: boolean;
+    /**
      * Additive: appears only when the caller passed the matching `attachments` `with`
      * hydration. A no-`with` query is byte-identical to before — the key is omitted
      * entirely, not set to undefined or `[]`.

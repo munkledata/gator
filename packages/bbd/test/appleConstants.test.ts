@@ -9,7 +9,10 @@ import {
     isEmojiReaction,
     ITEM_TYPE,
     GROUP_ACTION_TYPE,
-    GROUP_EVENT_ACTION
+    GROUP_EVENT_ACTION,
+    SCHEDULE_TYPE,
+    SCHEDULE_STATE_PENDING,
+    isPendingScheduled
 } from "../src/data/imessage/appleConstants";
 
 test("Cocoa epoch is 2001-01-01T00:00:00Z", () => {
@@ -92,4 +95,29 @@ test("group_event_action discriminates item_type=3; only HIGH-confidence values 
     const namedValues = Object.values(GROUP_EVENT_ACTION) as number[];
     assert.equal(namedValues.includes(3), false);
     assert.equal(namedValues.includes(5), false);
+});
+
+test("Send-Later (schedule) constants + isPendingScheduled predicate (schema-gaps P2)", () => {
+    // Verified against Apple IMDPersistence IMDDatabase.m pending-list query
+    // (schedule_type == 2 AND schedule_state IN (1,2)).
+    assert.equal(SCHEDULE_TYPE.SCHEDULED, 2);
+    assert.equal(SCHEDULE_TYPE.NONE, 0);
+    assert.deepEqual([...SCHEDULE_STATE_PENDING].sort((a, b) => a - b), [1, 2]);
+
+    // Pending: schedule_type 2, schedule_state in {1,2}, not yet sent.
+    assert.equal(isPendingScheduled({ schedule_type: 2, schedule_state: 1, is_sent: 0 }), true);
+    assert.equal(isPendingScheduled({ schedule_type: 2, schedule_state: 2, is_sent: 0 }), true);
+
+    // The is_sent BELT: once actually sent, NEVER pending regardless of schedule_state (whose at-send
+    // transition is unconfirmed) — this is what provably ends suppression.
+    assert.equal(isPendingScheduled({ schedule_type: 2, schedule_state: 1, is_sent: 1 }), false);
+    assert.equal(isPendingScheduled({ schedule_type: 2, schedule_state: 2, is_sent: true }), false);
+
+    // Not a scheduled message, or a non-pending schedule_state.
+    assert.equal(isPendingScheduled({ schedule_type: 0, schedule_state: 0, is_sent: 0 }), false);
+    assert.equal(isPendingScheduled({ schedule_type: 2, schedule_state: 3, is_sent: 0 }), false);
+
+    // Absent columns (older macOS) → predicate false → no suppression, no behavior change.
+    assert.equal(isPendingScheduled({}), false);
+    assert.equal(isPendingScheduled({ guid: "g", is_sent: 0 }), false);
 });

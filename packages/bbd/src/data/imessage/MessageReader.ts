@@ -48,7 +48,14 @@ export const WANTED_MESSAGE_COLUMNS: readonly string[] = [
     "reply_to_guid",
     "did_notify_recipient",
     "was_delivered_quietly",
-    "part_count"
+    "part_count",
+    // macOS 15 (Sequoia) / iOS 18+: Apple "Send Later" scheduled-message state. schedule_type 2 =
+    // scheduled; schedule_state ∈ {1,2} = pending (see appleConstants.isPendingScheduled). Absent on
+    // older macOS — ColumnSet.project drops them, so isPendingScheduled reads undefined and the row
+    // behaves exactly as before. Consumed by the live listener (suppress pending) + the serializer
+    // (isScheduled flag). is_sent (above) is the belt guard the predicate also reads.
+    "schedule_type",
+    "schedule_state"
 ];
 
 export interface ReadResult {
