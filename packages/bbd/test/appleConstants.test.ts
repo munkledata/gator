@@ -6,7 +6,10 @@ import {
     unixMsToAppleNanos,
     REACTION_TYPES,
     isReaction,
-    isEmojiReaction
+    isEmojiReaction,
+    ITEM_TYPE,
+    GROUP_ACTION_TYPE,
+    GROUP_EVENT_ACTION
 } from "../src/data/imessage/appleConstants";
 
 test("Cocoa epoch is 2001-01-01T00:00:00Z", () => {
@@ -56,4 +59,37 @@ test("emoji + sticker tapback codes (macOS 15+) are 2006=emoji / 2007=sticker (n
     assert.equal(isEmojiReaction(2007), false); // sticker
     assert.equal(isEmojiReaction(2000), false); // classic
     assert.equal(isEmojiReaction(null), false);
+});
+
+test("item_type constants cover the system/group item kinds (schema-gaps P5)", () => {
+    // Verified against imessage-exporter Variant/GroupAction + Apple IMDPersistence.
+    assert.equal(ITEM_TYPE.MESSAGE, 0);
+    assert.equal(ITEM_TYPE.PARTICIPANT_CHANGE, 1);
+    assert.equal(ITEM_TYPE.GROUP_NAME_CHANGE, 2);
+    // Renamed from GROUP_ICON_CHANGE: item_type=3 is a group-event FAMILY, not just an icon change.
+    assert.equal(ITEM_TYPE.GROUP_EVENT, 3);
+    assert.equal(ITEM_TYPE.SHARED_LOCATION, 4);
+    assert.equal(ITEM_TYPE.KEPT_AUDIO_MESSAGE, 5);
+    assert.equal(ITEM_TYPE.SHAREPLAY, 6);
+    // The old, misleading name is gone — nothing in-repo consumed it (bbd is a private package).
+    assert.equal("GROUP_ICON_CHANGE" in ITEM_TYPE, false);
+});
+
+test("group_action_type discriminates item_type=1 participant add/remove", () => {
+    assert.equal(GROUP_ACTION_TYPE.ADD, 0);
+    assert.equal(GROUP_ACTION_TYPE.REMOVE, 1);
+});
+
+test("group_event_action discriminates item_type=3; only HIGH-confidence values are named (schema-gaps P5)", () => {
+    assert.equal(GROUP_EVENT_ACTION.PARTICIPANT_LEFT, 0);
+    assert.equal(GROUP_EVENT_ACTION.ICON_SET, 1);
+    assert.equal(GROUP_EVENT_ACTION.ICON_REMOVED, 2);
+    assert.equal(GROUP_EVENT_ACTION.BACKGROUND_CHANGED, 4);
+    assert.equal(GROUP_EVENT_ACTION.BACKGROUND_REMOVED, 6);
+    // group_action_type 3 and 5 are observed on-device but semantically unconfirmed — they are
+    // deliberately NOT shipped as named constants (a wrong name is worse than none). Guard so a
+    // future edit can't quietly promote them.
+    const namedValues = Object.values(GROUP_EVENT_ACTION) as number[];
+    assert.equal(namedValues.includes(3), false);
+    assert.equal(namedValues.includes(5), false);
 });

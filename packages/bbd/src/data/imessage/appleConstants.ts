@@ -67,18 +67,80 @@ export function isReaction(associatedMessageType: number | null | undefined): bo
     return associatedMessageType != null && associatedMessageType >= 2000 && associatedMessageType <= 3007;
 }
 
-/** message.item_type values. 0 is a normal message; the rest are system/group items. */
+/**
+ * message.item_type — what KIND of row this is. 0 is a normal text message; every other
+ * value is a system / group "transcript" item (a client should render it as a status line,
+ * never a blank bubble). The discriminator for the group families lives in a sibling column:
+ * item_type 1 → group_action_type via {@link GROUP_ACTION_TYPE}; item_type 3 →
+ * group_action_type via {@link GROUP_EVENT_ACTION}; item_type 4 → `share_status` (see note).
+ *
+ * Confidence per value — verified against imessage-exporter `develop` (Variant / GroupAction
+ * enums) + Apple's decompiled IMDPersistence / IMDaemonCore frameworks, with live-DB rows on
+ * the dev Mac cross-checked strictly read-only:
+ *   0 MESSAGE            normal text message.                                          [HIGH]
+ *   1 PARTICIPANT_CHANGE someone was added/removed (group_action_type 0=add, 1=remove),
+ *                        or a self phone-number change (when handle_id == other_handle). [HIGH]
+ *   2 GROUP_NAME_CHANGE  group display name changed (for any group_action_type).        [HIGH]
+ *   3 GROUP_EVENT        a group-event FAMILY (icon / left / background), discriminated by
+ *                        group_action_type — see {@link GROUP_EVENT_ACTION}.            [HIGH]
+ *   4 SHARED_LOCATION    legacy location-share start/stop. group_action_type=0; start vs stop
+ *                        comes from `share_status` (false → started, true → stopped), NOT
+ *                        `share_direction` (whose meaning is unconfirmed).              [HIGH]
+ *   5 KEPT_AUDIO_MESSAGE recipient tapped "Keep" on an expiring audio message.          [HIGH]
+ *   6 SHAREPLAY          a SharePlay session item.                                      [HIGH]
+ *
+ * NOTE: `share_status` / `share_direction` are intentionally NOT in WANTED_MESSAGE_COLUMNS —
+ * the wire doesn't emit shared-location start/stop yet, and invariant #2 forbids selecting a
+ * column we don't consume. Add both together if/when the serializer starts emitting them.
+ */
 export const ITEM_TYPE = {
     MESSAGE: 0,
     PARTICIPANT_CHANGE: 1,
     GROUP_NAME_CHANGE: 2,
-    GROUP_ICON_CHANGE: 3
+    /** Renamed from GROUP_ICON_CHANGE (schema-gaps P5): item_type=3 is a group-event FAMILY
+     *  (icon set/removed, participant left, background changed/removed) discriminated by
+     *  group_action_type — not specifically an icon change. See {@link GROUP_EVENT_ACTION}. */
+    GROUP_EVENT: 3,
+    SHARED_LOCATION: 4,
+    KEPT_AUDIO_MESSAGE: 5,
+    SHAREPLAY: 6
 } as const;
 
-/** message.group_action_type (meaningful when item_type === PARTICIPANT_CHANGE). */
+/**
+ * message.group_action_type WHEN item_type === PARTICIPANT_CHANGE (1): whether a participant
+ * was added to or removed from the group. The SAME physical column carries a DIFFERENT set of
+ * meanings under item_type=3 — see {@link GROUP_EVENT_ACTION}.
+ */
 export const GROUP_ACTION_TYPE = {
     ADD: 0,
     REMOVE: 1
+} as const;
+
+/**
+ * message.group_action_type WHEN item_type === GROUP_EVENT (3): which group event occurred.
+ * Source: imessage-exporter GroupAction enum + Apple IMDPersistence (the chat.db trimmer that
+ * preserves current group-icon state) + this repo's transcriptBackground.ts (group_action_type=4).
+ *
+ * Confidence per value:
+ *   0 PARTICIPANT_LEFT    a member left the group (distinct from being removed = item_type 1). [HIGH]
+ *   1 ICON_SET            group photo/icon set or changed.                                     [HIGH]
+ *   2 ICON_REMOVED        group photo/icon cleared.                                            [HIGH]
+ *   4 BACKGROUND_CHANGED  chat transcript background/wallpaper changed (see transcriptBackground.ts). [HIGH]
+ *   6 BACKGROUND_REMOVED  chat transcript background cleared.                                  [HIGH]
+ *
+ * DELIBERATELY UNNAMED — observed on the dev Mac but semantics genuinely unconfirmed, and a
+ * wrong constant name is worse than none, so these stay as documentation only:
+ *   3  observed, semantics unconfirmed (likely an icon-change VARIANT: Apple's DB trimmer
+ *      preserves group_action_type IN (1,3) as current-icon state, and dremin/message-bridge
+ *      renders 1 and 3 identically as "Changed the group photo" — circumstantial, NOT verified).
+ *   5  observed elsewhere, unconfirmed — left unmapped.
+ */
+export const GROUP_EVENT_ACTION = {
+    PARTICIPANT_LEFT: 0,
+    ICON_SET: 1,
+    ICON_REMOVED: 2,
+    BACKGROUND_CHANGED: 4,
+    BACKGROUND_REMOVED: 6
 } as const;
 
 /** chat.style. */
