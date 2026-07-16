@@ -11,7 +11,12 @@ export const WANTED_ATTACHMENT_COLUMNS: readonly string[] = [
     "transfer_name",
     "total_bytes",
     "is_sticker",
-    "hide_attachment"
+    "hide_attachment",
+    // macOS 15.1+ Genmoji: image identity + natural-language description (ideal alt-text).
+    // Absent on earlier macOS — ColumnSet.project drops them there, so the SELECT never
+    // references a missing column; the serializer emits the keys only when populated.
+    "emoji_image_content_identifier",
+    "emoji_image_short_description"
 ];
 
 /** Read-only queries over the chat.db `attachment` table. */

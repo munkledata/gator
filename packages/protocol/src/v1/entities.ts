@@ -136,6 +136,14 @@ export interface AttachmentV1 {
      */
     height: number | null;
     width: number | null;
+    /**
+     * Additive (macOS 15.1+): Genmoji image identity; present only on Genmoji attachments.
+     * Presence-driven (style (b)) — omitted entirely on ordinary attachments and on older
+     * macOS that lacks the column, so a non-Genmoji attachment stays byte-identical.
+     */
+    emojiImageContentIdentifier?: string;
+    /** Additive (macOS 15.1+): Genmoji natural-language description (alt text). Presence-driven — see above. */
+    emojiImageShortDescription?: string;
 }
 
 /**

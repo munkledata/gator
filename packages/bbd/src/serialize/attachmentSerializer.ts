@@ -24,7 +24,7 @@ export interface AttachmentDimensions {
  * server that never resolves dimensions).
  */
 export function serializeAttachment(row: Record<string, unknown>, dims?: AttachmentDimensions | null): AttachmentV1 {
-    return {
+    const out: AttachmentV1 = {
         guid: str(row["guid"]) ?? "",
         uti: str(row["uti"]),
         mimeType: str(row["mime_type"]),
@@ -35,4 +35,12 @@ export function serializeAttachment(row: Record<string, unknown>, dims?: Attachm
         height: dims?.height ?? null,
         width: dims?.width ?? null
     };
+    // Genmoji metadata (macOS 15.1+): emit each key only when the column holds a non-empty
+    // string, mirroring serializeChat's backgroundChannelGuid. A non-Genmoji attachment (or an
+    // older macOS that never projected the column) omits the keys entirely — byte-identical wire.
+    const emojiId = str(row["emoji_image_content_identifier"]);
+    if (emojiId) out.emojiImageContentIdentifier = emojiId;
+    const emojiDesc = str(row["emoji_image_short_description"]);
+    if (emojiDesc) out.emojiImageShortDescription = emojiDesc;
+    return out;
 }

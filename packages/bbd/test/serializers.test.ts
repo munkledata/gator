@@ -90,6 +90,37 @@ test("serializeAttachment emits pixel dimensions when the caller resolved them",
     );
 });
 
+test("serializeAttachment emits Genmoji keys only when populated (macOS 15.1+, presence-driven)", () => {
+    // A Genmoji attachment: both keys emit with their string values (identity + alt-text).
+    const genmoji = serializeAttachment({
+        guid: "gm-1",
+        uti: "public.png",
+        emoji_image_content_identifier: "F0E1-D2C3",
+        emoji_image_short_description: "a smiling cat wearing a top hat"
+    });
+    assert.equal(genmoji.emojiImageContentIdentifier, "F0E1-D2C3");
+    assert.equal(genmoji.emojiImageShortDescription, "a smiling cat wearing a top hat");
+
+    // An ordinary attachment: the keys are OMITTED entirely (byte-identical to before), not undefined.
+    const ordinary = serializeAttachment({ guid: "att-1", uti: "public.jpeg" });
+    assert.equal("emojiImageContentIdentifier" in ordinary, false);
+    assert.equal("emojiImageShortDescription" in ordinary, false);
+
+    // Absent columns (older macOS — the fixture never carries the keys) → still omitted.
+    assert.equal("emojiImageContentIdentifier" in serializeAttachment({}), false);
+    assert.equal("emojiImageShortDescription" in serializeAttachment({}), false);
+
+    // Empty-string / wrong-type values are treated as absent (falsy str()) → key omitted.
+    const blank = serializeAttachment({ guid: "att-2", emoji_image_content_identifier: "", emoji_image_short_description: 42 });
+    assert.equal("emojiImageContentIdentifier" in blank, false);
+    assert.equal("emojiImageShortDescription" in blank, false);
+
+    // The two keys are independent: a row with only the description emits only that key.
+    const descOnly = serializeAttachment({ guid: "att-3", emoji_image_short_description: "a blue rocket" });
+    assert.equal("emojiImageContentIdentifier" in descOnly, false);
+    assert.equal(descOnly.emojiImageShortDescription, "a blue rocket");
+});
+
 test("serializeChat projects the row; flags coerce and missing columns become null", () => {
     const dto = serializeChat({
         guid: "iMessage;-;+15551234567",
