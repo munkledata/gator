@@ -1,14 +1,9 @@
-import React, { useRef, useState } from 'react';
+import React from 'react';
 import {
     Table,
     Badge,
-    Box,
-    Tooltip
+    Box
 } from '@mantine/core';
-import { useDisclosure } from '@mantine/hooks';
-import { AiOutlineEdit } from 'react-icons/ai';
-import { MdOutlineEditOff } from 'react-icons/md';
-import { ContactDialog } from '../modals/ContactDialog';
 import { ImageFromData } from '../ImageFromData';
 
 
@@ -30,31 +25,18 @@ export interface ContactItem {
 }
 
 
+// Read-only: Gator serves the Mac's address book but does not write to it, so this table
+// only displays contacts (the create/edit/delete/import UI was removed — it silently no-op'd).
 export const ContactsTable = ({
-    contacts,
-    onCreate,
-    onDelete,
-    onUpdate,
-    onAddressAdd,
-    onAddressDelete
+    contacts
 }: {
-    contacts: Array<ContactItem>,
-    onCreate?: (contact: ContactItem) => void,
-    onDelete?: (contactId: number | string) => void,
-    onUpdate?: (contact: Partial<ContactItem>) => void,
-    onAddressAdd?: (contactId: number | string, address: string) => void;
-    onAddressDelete?: (contactAddressId: number) => void;
+    contacts: Array<ContactItem>
 }): JSX.Element => {
-    const dialogRef = useRef(null);
-    const [dialogOpen, setDialogOpen] = useDisclosure();
-    const [selectedContact, setSelectedContact] = useState(null as any | null);
-
     return (
         <Box>
             <Table>
                 <Table.Thead>
                     <Table.Tr>
-                        <Table.Th>Edit</Table.Th>
                         <Table.Th>Avatar</Table.Th>
                         <Table.Th>Display Name</Table.Th>
                         <Table.Th>Addresses</Table.Th>
@@ -71,25 +53,6 @@ export const ContactsTable = ({
                         ];
                         return (
                             <Table.Tr key={`${item.sourceType}-${item.id}-${name}-${addresses.join('_')}`}>
-                                <Table.Td onClick={() => {
-                                    if (item?.sourceType === 'api') return;
-                                    setSelectedContact(item);
-                                    setDialogOpen.open();
-                                }}>
-                                    {(item?.sourceType === 'api') ? (
-                                        <Tooltip label="Not Editable" withArrow aria-label='not editable tooltip'>
-                                            <span>
-                                                <MdOutlineEditOff />
-                                            </span>
-                                        </Tooltip>
-                                    ): (
-                                        <Tooltip label="Click to Edit" withArrow aria-label='editable tooltip'>
-                                            <span>
-                                                <AiOutlineEdit />
-                                            </span>
-                                        </Tooltip>
-                                    )}
-                                </Table.Td>
                                 <Table.Td>
                                     <Box ml={12}>
                                         {(item?.avatar && item.avatar.length > 0) ? (
@@ -108,21 +71,6 @@ export const ContactsTable = ({
                     })}
                 </Table.Tbody>
             </Table>
-
-            <ContactDialog
-                modalRef={dialogRef}
-                isOpen={dialogOpen}
-                existingContact={selectedContact}
-                onDelete={onDelete}
-                onCreate={onCreate}
-                onUpdate={onUpdate}
-                onAddressAdd={onAddressAdd}
-                onAddressDelete={onAddressDelete}
-                onClose={() => {
-                    setSelectedContact(null);
-                    setDialogOpen.close();
-                }}
-            />
         </Box>
     );
 };

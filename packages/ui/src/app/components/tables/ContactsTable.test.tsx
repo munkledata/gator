@@ -1,8 +1,8 @@
 import { describe, test, expect, vi, afterEach } from "vitest";
-import { renderWithProviders, screen, within, userEvent, cleanup } from "../../../test/testUtils";
+import { renderWithProviders, screen, cleanup } from "../../../test/testUtils";
 
-// ContactsTable -> ContactDialog -> ToastUtils, and testUtils itself transitively loads
-// lib/apiClient. Mock it so importing never touches the network/socket at module load.
+// testUtils transitively loads lib/apiClient (slice -> IpcUtils); mock it so importing
+// never touches the network/socket at module load.
 vi.mock("lib/apiClient", () => ({
     invoke: vi.fn(() => new Promise(() => {})),
     onEvent: vi.fn(),
@@ -52,31 +52,18 @@ describe("ContactsTable", () => {
         expect(screen.getByText("+15559998888")).toBeInTheDocument();
     });
 
-    test("clicking an editable (db) contact row opens the edit dialog; Delete fires onDelete with the numeric id", async () => {
-        const onDelete = vi.fn();
-        renderWithProviders(<ContactsTable contacts={makeContacts()} onDelete={onDelete} />);
-
-        // Click the first (Edit) cell of the db contact's row to open the dialog.
-        const row = screen.getByText("Tim Apple").closest("tr") as HTMLElement;
-        const editCell = within(row).getAllByRole("cell")[0];
-        await userEvent.click(editCell);
-
-        // Dialog opens in edit mode.
-        expect(await screen.findByText("Edit Contact")).toBeInTheDocument();
-
-        // Deleting from the dialog calls onDelete with Number.parseInt(id) === 5.
-        await userEvent.click(screen.getByRole("button", { name: "Delete" }));
-        expect(onDelete).toHaveBeenCalledWith(5);
-    });
-
-    test("clicking an api (non-editable) contact row does not open the dialog", async () => {
+    test("is read-only: no Edit column or edit affordance (Gator does not write the address book)", () => {
         renderWithProviders(<ContactsTable contacts={makeContacts()} />);
 
-        const row = screen.getByText("Read Only").closest("tr") as HTMLElement;
-        const editCell = within(row).getAllByRole("cell")[0];
-        await userEvent.click(editCell);
+        expect(screen.queryByText("Edit")).not.toBeInTheDocument();
+        // The header is Avatar / Display Name / Addresses only.
+        const headers = screen.getAllByRole("columnheader").map(h => h.textContent);
+        expect(headers).toEqual(["Avatar", "Display Name", "Addresses"]);
+    });
 
-        // sourceType 'api' short-circuits the open handler.
-        expect(screen.queryByText("Edit Contact")).not.toBeInTheDocument();
+    test("shows an N/A badge when a contact has no avatar", () => {
+        renderWithProviders(<ContactsTable contacts={makeContacts()} />);
+        // Both fixtures have empty avatars → each row shows the N/A placeholder.
+        expect(screen.getAllByText("N/A").length).toBe(2);
     });
 });

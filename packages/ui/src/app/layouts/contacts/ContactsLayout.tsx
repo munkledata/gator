@@ -1,5 +1,5 @@
-import React, { useEffect, useRef, useState } from 'react';
-import { invoke, onEvent, offEvent } from 'lib/apiClient';
+import React, { useEffect, useState } from 'react';
+import { invoke } from 'lib/apiClient';
 import {
     Box,
     Divider,
@@ -12,24 +12,15 @@ import {
     TextInput,
     Menu,
     Button,
-    Anchor,
-    Image,
     Pagination
 } from '@mantine/core';
 import { useDisclosure } from '@mantine/hooks';
 import { AiOutlineInfoCircle, AiOutlineSearch } from 'react-icons/ai';
-import { BsCheckAll, BsChevronDown, BsPersonPlus, BsUnlockFill } from 'react-icons/bs';
-import { BiImport, BiRefresh } from 'react-icons/bi';
-import { ContactAddress, ContactItem, ContactsTable } from 'app/components/tables/ContactsTable';
-import { ContactDialog } from 'app/components/modals/ContactDialog';
-import { addAddressToContact, createContact, deleteContact, deleteContactAddress, deleteLocalContacts, updateContact } from 'app/actions/ContactActions';
-import { FiTrash } from 'react-icons/fi';
-import { ConfirmationItems, showSuccessToast } from 'app/utils/ToastUtils';
-import { ConfirmationDialog } from 'app/components/modals/ConfirmationDialog';
+import { BsChevronDown, BsUnlockFill } from 'react-icons/bs';
+import { BiRefresh } from 'react-icons/bi';
+import { ContactItem, ContactsTable } from 'app/components/tables/ContactsTable';
+import { showSuccessToast } from 'app/utils/ToastUtils';
 import { waitMs } from 'app/utils/GenericUtils';
-import { ProgressStatus } from 'app/types';
-import { getContactsOauthUrl, restartOauthService } from 'app/utils/IpcUtils';
-import GoogleIcon from '../../../images/walkthrough/google-icon.png';
 
 const perPage = 25;
 
@@ -55,16 +46,6 @@ export const ContactsLayout = (): JSX.Element => {
     const [permission, setPermission] = useState((): string | null => {
         return null;
     });
-    const dialogRef = useRef(null);
-    const inputFile = useRef(null);
-    const [dialogOpen, { open: setDialogOpenOn, close: setDialogOpenOff }] = useDisclosure();
-    const alertRef = useRef(null);
-    const [requiresConfirmation, confirm] = useState((): string | null => {
-        return null;
-    });
-
-    const [authStatus, setAuthStatus] = useState(ProgressStatus.NOT_STARTED);
-    const [oauthUrl, setOauthUrl] = useState('');
 
     let filteredContacts = contacts;
     if (search && search.length > 0) {
@@ -95,7 +76,7 @@ export const ContactsLayout = (): JSX.Element => {
 
     const loadContacts = (showToast = false, extraProps: string[] = ['contactThumbnailImage']) => {
         invoke('get-contacts', extraProps).then((contactList: any[]) => {
-            setContacts(contactList.map((e: any) => { 
+            setContacts(contactList.map((e: any) => {
                 // Patch the ID as a string
                 e.id = String(e.id);
                 return e;
@@ -113,30 +94,9 @@ export const ContactsLayout = (): JSX.Element => {
         }
     };
 
-    const getOauthIcon = () => {
-        if (authStatus === ProgressStatus.IN_PROGRESS) {
-            return <Loader size='md' speed='0.65s' />;
-        } else if (authStatus === ProgressStatus.COMPLETED) {
-            return <BsCheckAll size={24} color='green' />;
-        }
-
-        return null;
-    };
-
     useEffect(() => {
         loadContacts();
         refreshPermissionStatus();
-
-        offEvent('oauth-status');
-        getContactsOauthUrl().then(url => setOauthUrl(url));
-
-        onEvent('oauth-status', (data: ProgressStatus) => {
-            setAuthStatus(data);
-
-            if (data === ProgressStatus.COMPLETED) {
-                loadContacts(true);
-            }
-        });
     }, []);
 
     const getEmptyContent = () => {
@@ -163,105 +123,6 @@ export const ContactsLayout = (): JSX.Element => {
         return filteredContacts.slice((currentPage - 1) * perPage, currentPage * perPage);
     };
 
-    const onCreate = async (contact: ContactItem) => {
-        const newContact = await createContact(
-            contact.firstName,
-            contact.lastName,
-            {
-                emails: contact.emails.map((e: NodeJS.Dict<any>) => e.address),
-                phoneNumbers: contact.phoneNumbers.map((e: NodeJS.Dict<any>) => e.address)
-            }
-        );
-
-        if (newContact) {
-            // Patch the contact using a string ID & source type
-            newContact.id = String(newContact.id);
-            newContact.sourceType = 'db';
-
-            // Patch the addresses
-            (newContact as any).phoneNumbers = (newContact as any).addresses.filter((e: any) => e.type === 'phone');
-            (newContact as any).emails = (newContact as any).addresses.filter((e: any) => e.type === 'email');
-
-            setContacts([newContact, ...contacts]);
-        }
-    };
-
-    const onUpdate = async (contact: NodeJS.Dict<any>) => {
-        const cId = typeof(contact.id) === 'string' ? Number.parseInt(contact.id) : contact.id as number;
-        const newContact = await updateContact(
-            cId,
-            {
-                firstName: contact.firstName,
-                lastName: contact.lastName,
-                displayName: contact.displayName
-            }
-        );
-
-        const copiedContacts = [...contacts];
-        let updated = false;
-        for (let i = 0; i < copiedContacts.length; i++) {
-            if (copiedContacts[i].id === String(cId)) {
-                copiedContacts[i].firstName = newContact.firstName;
-                copiedContacts[i].lastName = newContact.lastName;
-                copiedContacts[i].displayName = newContact.displayName;
-                updated = true;
-            }
-        }
-
-        if (updated) {
-            setContacts(copiedContacts);
-        }
-    };
-
-    const onDelete = async (contactId: number | string) => {
-        await deleteContact(typeof(contactId) === 'string' ? Number.parseInt(contactId as string) : contactId);
-        setContacts(contacts.filter((e: ContactItem) => {
-            return e.id !== String(contactId);
-        }));
-    };
-
-    const onAddAddress = async (contactId: number | string, address: string) => {
-        const cId = typeof(contactId) === 'string' ? Number.parseInt(contactId as string) : contactId;
-        const addr = await addAddressToContact(cId, address, address.includes('@') ? 'email' : 'phone');
-        if (addr) {
-            setContacts(contacts.map((e: ContactItem) => {
-                if (e.id !== String(contactId)) return e;
-                if (address.includes('@')) {
-                    e.emails = [...e.emails, addr];
-                } else {
-                    e.phoneNumbers = [...e.phoneNumbers, addr];
-                }
-
-                return e;
-            }));
-        }
-    };
-
-    const onDeleteAddress = async (contactAddressId: number) => {
-        await deleteContactAddress(contactAddressId);
-        setContacts(contacts.map((e: ContactItem) => {
-            e.emails = e.emails.filter((e: ContactAddress) => e.id !== contactAddressId);
-            e.phoneNumbers = e.phoneNumbers.filter((e: ContactAddress) => e.id !== contactAddressId);
-            return e;
-        }));
-    };
-
-    const clearLocalContacts = async () => {
-        // Delete the contacts, then filter out the DB items
-        await deleteLocalContacts();
-        setContacts(contacts.filter(e => e.sourceType !== 'db'));
-    };
-
-    const confirmationActions: ConfirmationItems = {
-        clearLocalContacts: {
-            message: (
-                'Are you sure you want to clear/delete all local Contacts?<br /><br />' +
-                'This will remove any Contacts added manually, via the API, or via the import process'
-            ),
-            func: clearLocalContacts
-        }
-    };
-
     return (
         <Box p={12} style={{ borderRadius: 10 }}>
             <Stack p={20}>
@@ -280,40 +141,8 @@ export const ContactsLayout = (): JSX.Element => {
                             </Button>
                         </Menu.Target>
                         <Menu.Dropdown>
-                            <Menu.Item leftSection={<BsPersonPlus />} onClick={() => setDialogOpenOn()}>
-                                Add Contact
-                            </Menu.Item>
                             <Menu.Item leftSection={<BiRefresh />} onClick={() => loadContacts(true)}>
                                 Refresh Contacts
-                            </Menu.Item>
-                            <Menu.Item
-                                leftSection={<BiImport />}
-                                onClick={() => {
-                                    if (inputFile && inputFile.current) {
-                                        (inputFile.current as HTMLElement).click();
-                                    }
-                                }}
-                            >
-                                Import VCF
-                                <input
-                                    type='file'
-                                    id='file'
-                                    ref={inputFile}
-                                    accept=".vcf"
-                                    style={{display: 'none'}}
-                                    onChange={async (e) => {
-                                        const files = e?.target?.files ?? [];
-                                        for (const i of files) {
-                                            await invoke('import-vcf', i.path);
-                                        }
-
-                                        loadContacts();
-                                    }}
-                                />
-                            </Menu.Item>
-                            <Menu.Divider />
-                            <Menu.Item leftSection={<FiTrash />} onClick={() => confirm('clearLocalContacts')}>
-                                Clear Local Contacts
                             </Menu.Item>
                         </Menu.Dropdown>
                     </Menu>
@@ -346,34 +175,6 @@ export const ContactsLayout = (): JSX.Element => {
                     </Text>
                 </Box>
             </Stack>
-            <Box ml={20} mr={20}>
-                <Text fz='md'>
-                    Using the button below, you can authorize Gator to access your Google Contacts. This will allow Gator to
-                    download your contacts + avatars from Google, and serve them to any connected clients.
-                </Text>
-                <Anchor
-                    href={oauthUrl}
-                    target="_blank"
-                >
-                    <Group align='center'>
-                        <Button
-                            pl={40}
-                            pr={40}
-                            mt={16}
-                            leftSection={<Image src={GoogleIcon} mr={4} w={5} />}
-                            variant='outline'
-                            onClick={() => {
-                                restartOauthService();
-                            }}
-                        >
-                            Continue with Google
-                        </Button>
-                        <Box pt={12} pl={8}>
-                            {getOauthIcon()}
-                        </Box>
-                    </Group>
-                </Anchor>
-            </Box>
             <Stack p={20}>
                 <Flex direction='row' justify='flex-start' align='center'>
                     <Text fz='2xl'>Contacts ({filteredContacts.length})</Text>
@@ -387,10 +188,9 @@ export const ContactsLayout = (): JSX.Element => {
                             <Text fw={600} mb="xs">Information</Text>
                             <Box>
                                 <Text>
-                                    Here are the contacts on your macOS device that Gator knows about,
-                                    and will serve to any clients that want to know about them. These include
-                                    contacts from this Mac's Address Book, as well as contacts from uploads/imports
-                                    or manual entry.
+                                    These are the contacts on your macOS device that Gator knows about,
+                                    and will serve to any clients that want to know about them. Gator reads
+                                    your Mac's Address Book — it does not modify it.
                                 </Text>
                             </Box>
                         </Popover.Dropdown>
@@ -419,43 +219,16 @@ export const ContactsLayout = (): JSX.Element => {
                     {getEmptyContent()}
                 </Flex>
                 {(contacts.length > 0) ? (
-                    <ContactsTable
-                        contacts={filterContacts()}
-                        onCreate={onCreate}
-                        onDelete={onDelete}
-                        onUpdate={onUpdate}
-                        onAddressAdd={onAddAddress}
-                        onAddressDelete={onDeleteAddress}
-                    />
+                    <ContactsTable contacts={filterContacts()} />
                 ) : null}
-                <Pagination
-                    total={pagesCount}
-                    value={currentPage}
-                    onChange={setCurrentPage}
-                    w="full"
-                    pt={2}
-                />
+                <Group justify="center" pt={2}>
+                    <Pagination
+                        total={pagesCount}
+                        value={currentPage}
+                        onChange={setCurrentPage}
+                    />
+                </Group>
             </Stack>
-
-            <ContactDialog
-                modalRef={dialogRef}
-                isOpen={dialogOpen}
-                onCreate={onCreate}
-                onDelete={onDelete}
-                onAddressAdd={onAddAddress}
-                onAddressDelete={onDeleteAddress}
-                onClose={() => setDialogOpenOff()}
-            />
-
-            <ConfirmationDialog
-                modalRef={alertRef}
-                onClose={() => confirm(null)}
-                body={confirmationActions[requiresConfirmation as string]?.message}
-                onAccept={() => {
-                    confirmationActions[requiresConfirmation as string].func();
-                }}
-                isOpen={requiresConfirmation !== null}
-            />
         </Box>
     );
 };
