@@ -156,6 +156,9 @@ export function buildActionOperations(deps: ActionOperationDeps): Operation[] {
                 ddScan: z.coerce.boolean().optional(),
                 tempGuid: z.string().optional(),
                 attributedBody: z.unknown().optional(),
+                // Explicit transport choice (send-method selector). "apple-script" forces plain-text
+                // GUI scripting; "private-api" requires the helper. Unset = prefer PA, fall back.
+                method: z.enum(["private-api", "apple-script"]).optional(),
                 // @mention ranges over `text` (UTF-16 indices). When present + non-empty on a
                 // non-RCS chat, the send routes through the helper's `send-multipart` command.
                 mentions: z

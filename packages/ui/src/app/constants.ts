@@ -1,4 +1,11 @@
-// Also modify packages/server/src/server/api/http/constants.ts
+// The webhook events a user can subscribe to. This list is HONEST: every value below is
+// actually emitted by the server today — either from the chat.db watcher (new-message /
+// updated-message), an explicit backend emit (message-send-error / new-server), or a live
+// Private-API helper event forwarded to socket + webhook sinks (group / participant / typing /
+// read-status / FaceTime). Events with no producer were removed so the UI can't advertise a
+// subscription that never fires. When a new producer lands (e.g. theme/settings backups in a
+// later batch), add its event back here alongside the emitter — see the guard in
+// constants.test.ts, which fails if a producer-less value creeps back in.
 export const webhookEventOptions = [
     {
         label: 'All Events',
@@ -49,24 +56,8 @@ export const webhookEventOptions = [
         value: 'typing-indicator'
     },
     {
-        label: 'Scheduled Message Errors',
-        value: 'scheduled-message-error'
-    },
-    {
-        label: 'Server Update',
-        value: 'server-update'
-    },
-    {
         label: 'New Server URL',
         value: 'new-server'
-    },
-    {
-        label: 'FindMy Location Update',
-        value: 'new-findmy-location'
-    },
-    {
-        label: 'Websocket Hello World',
-        value: 'hello-world'
     },
     {
         label: 'Incoming Facetime Call',
@@ -75,34 +66,6 @@ export const webhookEventOptions = [
     {
         label: 'FaceTime Call Status Changed (Experimental)',
         value: 'ft-call-status-changed'
-    },
-    {
-        label: 'iMessage Alias Removed',
-        value: 'imessage-alias-removed'
-    },
-    {
-        label: 'Theme Backup Created',
-        value: 'theme-backup-created'
-    },
-    {
-        label: 'Theme Backup Updated',
-        value: 'theme-backup-updated'
-    },
-    {
-        label: 'Theme Backup Deleted',
-        value: 'theme-backup-deleted'
-    },
-    {
-        label: 'Settings Backup Created',
-        value: 'settings-backup-created'
-    },
-    {
-        label: 'Settings Backup Updated',
-        value: 'settings-backup-updated'
-    },
-    {
-        label: 'Settings Backup Deleted',
-        value: 'settings-backup-deleted'
     }
 ];
 

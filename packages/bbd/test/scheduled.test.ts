@@ -200,6 +200,28 @@ test("scheduler carries send fidelity (subject/effect/reply/partIndex) into the 
     assert.equal(data.partIndex, 2);
 });
 
+test("scheduler honors the stored send method: apple-script bypasses the Private API even when connected", async () => {
+    const store = new InMemoryScheduledMessageStore();
+    await store.create({ chatGuid: "c", text: "am", scheduledFor: 1000, method: "apple-script" });
+    const transport = new FakeTransport(); // isConnected() === true
+    const scheduler = new Scheduler(store, senderWith(transport), silent, { now: () => 5000 });
+
+    assert.equal(await scheduler.tick(), 1);
+    // The dialog's Private API toggle used to be ignored; now apple-script forces the fallback, so
+    // the connected transport is never called.
+    assert.equal(transport.requests.length, 0, "apple-script must not call the Private API");
+    assert.equal((await store.list())[0]!.status, "sent");
+});
+
+test("scheduler honors the stored send method: private-api routes through the helper", async () => {
+    const store = new InMemoryScheduledMessageStore();
+    await store.create({ chatGuid: "c", text: "pa", scheduledFor: 1000, method: "private-api" });
+    const transport = new FakeTransport();
+    await new Scheduler(store, senderWith(transport), silent, { now: () => 5000 }).tick();
+    assert.equal(transport.requests.length, 1);
+    assert.equal(transport.requests[0]!.action, "send-message");
+});
+
 test("create-scheduled-message accepts the dashboard's NESTED shape (payload + schedule)", async () => {
     const store = new InMemoryScheduledMessageStore();
     const ops = buildScheduledOperations({ store });

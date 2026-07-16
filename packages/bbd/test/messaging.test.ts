@@ -51,6 +51,37 @@ test("sendText falls back to AppleScript with positional args (no interpolation)
     assert.deepEqual(runner.calls[0]!.args, ["c", "hi"]);
 });
 
+test('sendText method:"apple-script" forces the fallback even when the helper is connected', async () => {
+    const t = new FakeTransport(); // connected = true
+    const runner = new FakeRunner();
+    const sender = new MessageSender(t, new AppleScriptFallback(runner, silent), silent);
+    const res = await sender.sendText({ chatGuid: "c", text: "hi", method: "apple-script" });
+    // Forced AppleScript: plain text via the runner, no Private-API call, no GUID ack.
+    assert.equal(res.viaPrivateApi, false);
+    assert.equal(t.lastRequest, undefined, "the Private API must not be called when apple-script is forced");
+    assert.deepEqual(runner.calls[0]!.args, ["c", "hi"]);
+});
+
+test('sendText method:"private-api" errors when the helper is not connected (no silent downgrade)', async () => {
+    const t = new FakeTransport();
+    t.connected = false;
+    const runner = new FakeRunner();
+    const sender = new MessageSender(t, new AppleScriptFallback(runner, silent), silent);
+    await assert.rejects(
+        () => sender.sendText({ chatGuid: "c", text: "hi", method: "private-api" }),
+        /requires the Private API/
+    );
+    assert.equal(runner.calls.length, 0, "must not fall back to AppleScript when private-api is forced");
+});
+
+test('sendText method:"private-api" uses the Private API when connected', async () => {
+    const t = new FakeTransport();
+    const sender = new MessageSender(t, new AppleScriptFallback(new FakeRunner(), silent), silent);
+    const res = await sender.sendText({ chatGuid: "c", text: "hi", method: "private-api" });
+    assert.equal(res.viaPrivateApi, true);
+    assert.equal(t.lastRequest?.action, "send-message");
+});
+
 test("createChat sends create-chat with addresses + message and returns the new chat guid", async () => {
     const t = new FakeTransport();
     t.response = { data: { chatGuid: "iMessage;-;+15551234567" } };

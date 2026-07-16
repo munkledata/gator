@@ -77,14 +77,20 @@ export class Scheduler {
             // return it; claim() closes the residual race between due() and claim().
             if (!(await this.#store.claim(msg.id))) continue;
             try {
-                // Carry the stored send fidelity (subject/effect/reply/partIndex) into the send.
+                // Carry the stored send fidelity (subject/effect/reply/partIndex) AND the chosen
+                // transport (the dialog's Private API toggle) into the send. `method` is a free-form
+                // string in storage, so narrow it to the two the sender honors — any other value
+                // falls back to the default prefer-PA behavior.
+                const method =
+                    msg.method === "private-api" || msg.method === "apple-script" ? msg.method : undefined;
                 await this.#sender.sendText({
                     chatGuid: msg.chatGuid,
                     text: msg.text,
                     subject: msg.subject,
                     effectId: msg.effectId,
                     selectedMessageGuid: msg.selectedMessageGuid,
-                    partIndex: msg.partIndex
+                    partIndex: msg.partIndex,
+                    method
                 });
                 // Recurring: advance to the NEXT occurrence and re-arm as pending (past-due catch-up
                 // is bounded so a server that was off doesn't fire a burst). One-time: mark sent.

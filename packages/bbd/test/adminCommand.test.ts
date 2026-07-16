@@ -129,6 +129,47 @@ test("get-private-api-status reports messages + facetime connection and enabled 
     assert.equal(d.ft_enabled, false);
 });
 
+test("get-private-api-requirements reports honest pass/fail with a How-to-Fix solution for each", async () => {
+    const store = new InMemoryConfigStore();
+    const configService = new ConfigService(store, new EventBus(), silent);
+    // Nothing set up: Private API disabled + helper not connected → BOTH requirements fail, and
+    // each must carry a non-empty `solution` (the UI renders it in the "How to Fix" hover). The old
+    // handler hardcoded "Messages running: pass=true" and shipped no solution — a blank, lying panel.
+    const failing = {
+        configService,
+        configStore: store,
+        version: "2.0.0",
+        emit: () => {},
+        logger: silent,
+        transport: { isConnected: () => false },
+        transportFt: { isConnected: () => false }
+    } as unknown as AdminCommandDeps;
+    const op = buildAdminCommandOperations(failing).find(o => o.name === "admin-command")!;
+    const r = await executeOperation(op, { input: { channel: "get-private-api-requirements" }, credential: "pw" }, ctx, auth);
+    assert.equal(r.status, 200);
+    const items = r.data as Array<{ name: string; pass: boolean; solution: string }>;
+    assert.ok(items.length >= 2);
+    assert.ok(items.every(i => i.pass === false), "every requirement fails when PA is off and the helper is down");
+    assert.ok(items.every(i => typeof i.solution === "string" && i.solution.length > 0), "each item has a fix hint");
+    assert.ok(!items.some(i => i.name === "macOS Messages running"), "the fabricated always-true check is gone");
+
+    // Toggle on + helper connected → every requirement passes.
+    await configService.update({ enablePrivateApi: true });
+    const passing = {
+        configService,
+        configStore: store,
+        version: "2.0.0",
+        emit: () => {},
+        logger: silent,
+        transport: { isConnected: () => true },
+        transportFt: { isConnected: () => true }
+    } as unknown as AdminCommandDeps;
+    const op2 = buildAdminCommandOperations(passing).find(o => o.name === "admin-command")!;
+    const r2 = await executeOperation(op2, { input: { channel: "get-private-api-requirements" }, credential: "pw" }, ctx, auth);
+    const items2 = r2.data as Array<{ pass: boolean }>;
+    assert.ok(items2.every(i => i.pass === true), "every requirement passes when PA is on and the helper is connected");
+});
+
 test("get-rcs-status returns a clean disabled block when the bridge is off (password path)", async () => {
     const store = new InMemoryConfigStore();
     const deps = {

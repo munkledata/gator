@@ -265,9 +265,26 @@ export function buildAdminCommandOperations(deps: AdminCommandDeps): Operation[]
             const result = await deps.helperInjector.reinject();
             return { success: true, ...result };
         },
+        // Honest requirements the UI's "Private API Requirements" panel renders (each item has a
+        // `solution` the panel shows in a "How to Fix" hover when `pass` is false). The old version
+        // hardcoded `pass: true` for "Messages running" (a lie — we can't know that) and shipped no
+        // `solution`, so the hover was blank. We only report signals we can actually observe: the
+        // config toggle, and whether the injected helper has connected back over the UDS. A live
+        // helper connection PROVES Messages is running + the dylib is injected + the handshake
+        // succeeded, so it subsumes a separate (unknowable) "Messages running" check.
         "get-private-api-requirements": () => [
-            { name: "Helper bundle", pass: transport.isConnected() },
-            { name: "macOS Messages running", pass: true }
+            {
+                name: "Private API enabled",
+                pass: Boolean(configStore.getConfig().enablePrivateApi),
+                solution:
+                    "Turn on “Private API Features” in Settings, then click Restart iMessage so the helper is injected."
+            },
+            {
+                name: "Helper connected to Messages",
+                pass: transport.isConnected(),
+                solution:
+                    "Make sure Messages is open and signed in, SIP is disabled (required to inject the helper), and the Private API toggle is on — then click Restart iMessage to re-inject the helper."
+            }
         ],
 
         // --- server-management actions (password-accessible; the app's Server Management screen) ---

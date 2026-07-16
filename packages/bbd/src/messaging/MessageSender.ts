@@ -21,6 +21,14 @@ export interface SendTextInput {
     tempGuid?: string;
     /** Serialized attributed body for rich text (passed through to the helper). */
     attributedBody?: unknown;
+    /**
+     * Explicit transport choice (the dashboard/scheduler send-method selector):
+     *  - `"private-api"` — require the helper; error if it isn't connected (no silent downgrade).
+     *  - `"apple-script"` — force the AppleScript/GUI-scripting path (plain text only), even if
+     *    the helper is available.
+     *  - unset — the default: prefer the Private API, fall back to AppleScript when disconnected.
+     */
+    method?: "private-api" | "apple-script";
 }
 
 export interface SendAttachmentInput {
@@ -118,7 +126,16 @@ export class MessageSender {
     }
 
     async sendText(input: SendTextInput): Promise<SendResult> {
-        if (this.#transport.isConnected()) {
+        // Honor an explicit transport choice (the send-method selector). Forcing AppleScript sends
+        // plain text via GUI scripting even when the helper is up; forcing the Private API errors
+        // clearly rather than silently downgrading to plain text. Unset = prefer PA, fall back.
+        const forceAppleScript = input.method === "apple-script";
+        const forcePrivateApi = input.method === "private-api";
+
+        if (forcePrivateApi && !this.#transport.isConnected()) {
+            throw new Error('"send-message" requires the Private API (helper not connected)');
+        }
+        if (!forceAppleScript && this.#transport.isConnected()) {
             const res = await this.#transport.send({
                 action: "send-message",
                 data: compact({
@@ -138,7 +155,11 @@ export class MessageSender {
         }
         // Fidelity fields (effects, replies, attributed text, subject) need the Private
         // API; the AppleScript fallback can only send plain text.
-        this.#logger.debug("helper not connected; using AppleScript fallback (plain text only)");
+        this.#logger.debug(
+            forceAppleScript
+                ? "send-method forced AppleScript; sending plain text only"
+                : "helper not connected; using AppleScript fallback (plain text only)"
+        );
         await this.#fallback.sendText({ chatGuid: input.chatGuid, text: input.text });
         return { viaPrivateApi: false };
     }
