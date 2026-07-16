@@ -38,10 +38,14 @@ Current state:
   core group management (create/add/remove/rename/leave), FindMy (friends boot-seeded on a timer), zrok
   tunnel (now enrolls + `share`s + auto-restarts — no longer "only stores config"), LAN URL (real LAN IP,
   skips virtual interfaces). The `protocol` package now also exports typed DTOs, not just the envelope.
-- **Still removed / open (lower-priority parity):** group icon/mark-unread/contact-card, attachment media
-  richness (transcode/resize/blurhash/live-photo), legacy `/fcm/*` paths + 504 status + VCF + chunked
-  socket transfer, Google Contacts, iCloud alias mgmt, macOS lock/restart-Messages, message search,
-  auto-update, theme/settings backup-sync, managed ngrok/cloudflared tunnels.
+- **Feature-parity backlog — mostly closed 2026-07-16** (see the *feature parity* STATUS UPDATE below
+  for per-item commits). **Done:** group icon, mark-unread, delete chat/message, message search, Find My
+  (richer fields + AirTag item groups + forced refresh + open-on-startup), attachment richness
+  (Range + sips transcode/resize/thumbnail + metadata), theme/settings backup-sync, macOS lock +
+  restart-Messages, offline URL rediscovery, push hygiene, scheduled recurring/fidelity/edit,
+  send-method selector. **Still open:** contact-card/VCF *send*, attachment blurhash + live-photo,
+  Google Contacts, iCloud alias mgmt, stock-client wire-compat (`/fcm/*`, 504, chunked transfer).
+  **Excluded by owner:** auto-update, managed ngrok/cloudflared tunnels, UnifiedPush.
 
 ### Improvements (Sections 4 & 5)
 - **Fixed:** daemon respawn with capped exponential backoff (not `app.quit()`), config.db RENAMEs legacy
@@ -61,6 +65,63 @@ Current state:
 **Net:** the security-critical work is complete. What remains is (a) two documented trusted-registry
 deferrals (S10/S16 + S18), (b) on-device validation of four already-wired items, and (c) a
 lower-severity feature-parity backlog.
+
+---
+
+## STATUS UPDATE — feature parity 2026-07-16
+
+A dedicated feature-parity pass closed most of the "lower-priority parity" backlog. Scope was
+explicitly bounded by the owner: do everything **except** auto-update, managed ngrok/cloudflared
+tunnels, and UnifiedPush. Stock-client wire-compat gaps are also out of scope — the fork ships its
+own client, so upstream-client compatibility is not a goal. Each item shipped as its own tested
+commit (bbd `node:test`, ui Vitest ≥70% floor), and the two riskiest passes (dead-token pruning,
+the Batch 6–9 diff) went through an adversarial multi-agent review before commit.
+
+### Completed (commit)
+- **Dashboard honesty** — trimmed dead webhook events, honest Private-API requirements panel with
+  fix-hints, honored the send-method selector (`591bac15`). Related earlier dashboard fixes: real
+  webhook edit keeping id + HMAC secret (`043df4dc`), Contacts made read-only (`a1338f9f`), shell
+  toggles wired + dead ones dropped (`ddea68f5`), log streaming (`8a1d4528`), table crash fixes
+  (`40c965f2`).
+- **Group chat icon** — get / set (multipart upload) / remove (`08e8e9a7`).
+- **Scheduled messages** — create-shape fix (dashboard creates were silently rejected), recurring
+  repeat, carried send fidelity, in-place edit (`10bbb557`).
+- **Message search** — text / chat / sender / time filters, injection-safe (`8fb0eb10`).
+- **iMessage availability** — compose-screen blue/green check (`2b3d711f`).
+- **Mark-unread + delete chat + delete message** — Private-API actions (`b528f02e`).
+- **Push hygiene** — auto-prune dead FCM/WebPush targets on 404/410, "Send Test Notification"
+  button, honest defaultProvider doc (`fa07cdf2`).
+- **Find My** — richer wire fields, AirTag item groups, forced fresh-coords refresh, open-on-startup
+  toggle wiring (`f3b0c7be`).
+- **Attachment richness** — HTTP Range (206), sips resize/thumbnail + HEIC→JPEG transcode, metadata
+  endpoint (`cdf11889`; Content-Type + temp-dir fixes `656e74b8`). Uses macOS `sips` — **no native
+  image dependency** (chosen over `sharp` to avoid another ABI-managed native module).
+- **Theme + settings backup/restore** — new backups store + CRUD ops; re-added the six
+  theme/settings backup webhook events now that they have a producer (`18230e93`).
+- **Offline URL rediscovery** — FCM push of a rotated tunnel URL so a backgrounded/offline app can
+  reconnect when its socket is dead (`d801e352`).
+
+### Still open (feature parity)
+- **Attachment blurhash placeholders + live-photo pairing** — deferred from the attachment pass
+  (fragile pipelines, low headline value; the transcode/resize/thumbnail capability shipped).
+- **Contact-card / VCF *send*** as a first-class action (a `.vcf` can already ride the raw
+  attachment path; only the MIME mapping exists).
+- **Google Contacts**, **iCloud account/alias management** — never in this pass's scope.
+- **Stock-client wire-compat** (legacy `/fcm/*` paths, `504` status, chunked socket transfer,
+  ~13/15 legacy socket events) — intentionally out of scope.
+
+### Excluded by owner
+- Auto-update, managed ngrok/cloudflared tunnels, UnifiedPush.
+
+### Needs on-device proof (wired in code, not verifiable on a dev box)
+- Find My launch-refresh + open-on-startup (drives the real Find My.app; Apple only refreshes the
+  coordinate cache while it runs).
+- `delete-chat` / `delete-message` (depend on the bundled helper dylib actually supporting those
+  commands — the code surfaces the helper's error rather than a silent success).
+- Offline URL rediscovery push (only fires when the public tunnel URL actually rotates).
+
+Verification at time of writing: **bbd 617 tests, ui 453 tests** (coverage 85%/86%), lint +
+typecheck clean; deployed to `bubbless-macbook-pro` (build from `656e74b8`).
 
 ---
 
