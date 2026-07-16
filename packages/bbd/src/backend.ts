@@ -537,6 +537,20 @@ export async function startBbdBackend(options: BackendOptions = {}): Promise<Run
         });
     };
 
+    // Offline URL rediscovery (Batch 9): when the public tunnel URL rotates, the socket "new-server"
+    // emit only reaches clients whose socket is still UP — which excludes the very apps that need it
+    // (backgrounded/offline, socket dropped when the old URL died). So ALSO push the new URL via FCM,
+    // which Google delivers to a backgrounded app, letting it rediscover the server and reconnect.
+    const pushNewServer = async (url: string): Promise<void> => {
+        const devices = await configStore.listDevices();
+        if (devices.length === 0) return;
+        await notifications.dispatch(devices, {
+            type: "new-server",
+            data: { server_address: url },
+            priority: "high"
+        });
+    };
+
     // Automatic Firebase setup (Google OAuth -> provision project -> service account).
     // The redirect lands on the loopback /oauth/callback route mounted below.
     const firebaseSetup = new FirebaseSetupService({
@@ -584,6 +598,9 @@ export async function startBbdBackend(options: BackendOptions = {}): Promise<Run
         onUrl: async url => {
             await configService.update({ serverAddress: url } as Record<string, unknown>);
             emitToAuthed("new-server", url);
+            // Reach the offline apps the socket can't (fire-and-forget; a push failure must not
+            // roll back the URL update or crash the tunnel callback).
+            await pushNewServer(url).catch(e => logger.error("push(new-server) failed", e));
         },
         logger
     });
