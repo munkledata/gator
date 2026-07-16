@@ -108,6 +108,14 @@ export interface ChatV1 {
      * fetch `GET /api/v1/chat/:guid/background` and refetch when this GUID changes.
      */
     backgroundChannelGuid?: string | null;
+    /**
+     * Additive: Unix-ms timestamp of the newest message the user has read on the Mac
+     * (chat.last_read_message_timestamp), letting a client reconcile per-chat read markers.
+     * Presence-driven (style (b)) — present (as `number | null`, null for the never-read
+     * sentinel) only when the source row projected the column; omitted entirely on older
+     * macOS that lacks it, so those chats stay byte-identical to before.
+     */
+    lastReadMessageTimestamp?: number | null;
 }
 
 /** v1 handle DTO — wire-compatible with the legacy HandleResponse. */

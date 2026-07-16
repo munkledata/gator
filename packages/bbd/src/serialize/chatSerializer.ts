@@ -1,6 +1,7 @@
 import { serializeHandle } from "./handleSerializer";
 import { serializeMessage } from "./messageSerializer";
 import { extractBackgroundChannelGuid } from "../data/imessage/transcriptBackground";
+import { appleDateToUnixMs } from "../data/imessage/appleConstants";
 import type { ChatV1 } from "@bluebubbles/protocol";
 
 /**
@@ -35,6 +36,13 @@ export function serializeChat(row: Record<string, unknown>, extra?: ChatExtra): 
     // background stay byte-identical — the key is omitted, not set to null.
     const bgGuid = extractBackgroundChannelGuid(row["properties"]);
     if (bgGuid) out.backgroundChannelGuid = bgGuid;
+    // Read-state: the newest message the user has read on the Mac (Apple/Cocoa nanoseconds →
+    // Unix ms). Presence-driven on the ROW KEY (style (b)): emit only when the column was
+    // projected onto the row (older macOS lacking it omits the wire key entirely — byte-identical);
+    // the 0/never-read sentinel serializes to null via appleDateToUnixMs.
+    if ("last_read_message_timestamp" in row) {
+        out.lastReadMessageTimestamp = appleDateToUnixMs(numOrNull(row["last_read_message_timestamp"]));
+    }
     // Presence (the property existing on `extra`), not value, drives the wire fields:
     // an absent property means the hydration wasn't requested (key omitted); a present
     // one means it was, so it always emits — even when empty (`[]` / `null`).

@@ -7,6 +7,7 @@ import { execFileSync } from "node:child_process";
 import { serializeChat } from "../src/serialize/chatSerializer";
 import { serializeHandle } from "../src/serialize/handleSerializer";
 import { serializeAttachment } from "../src/serialize/attachmentSerializer";
+import { unixMsToAppleNanos } from "../src/data/imessage/appleConstants";
 
 // Same trick as transcriptBackground.test.ts: mint a real binary plist via plutil so the
 // backgroundChannelGuid path exercises the production bplist parsing.
@@ -182,4 +183,20 @@ test("serializeChat emits backgroundChannelGuid only when the properties blob ha
     assert.equal("backgroundChannelGuid" in noBg, false);
     const junk = serializeChat({ guid: "g", properties: Buffer.from("not a plist") });
     assert.equal("backgroundChannelGuid" in junk, false);
+});
+
+test("serializeChat emits lastReadMessageTimestamp only when the column is present (read-state)", () => {
+    // Column present with a real Cocoa-nanosecond value → converted to Unix ms.
+    const when = Date.UTC(2026, 6, 16, 20, 43, 11);
+    const read = serializeChat({ guid: "g", last_read_message_timestamp: unixMsToAppleNanos(when) });
+    assert.equal(read.lastReadMessageTimestamp, when);
+
+    // Column present but the never-read 0 sentinel → key present, value null (via appleDateToUnixMs).
+    const zero = serializeChat({ guid: "g", last_read_message_timestamp: 0 });
+    assert.equal("lastReadMessageTimestamp" in zero, true);
+    assert.equal(zero.lastReadMessageTimestamp, null);
+
+    // Column ABSENT (older macOS never projected it) → key omitted entirely (byte-identical wire).
+    const none = serializeChat({ guid: "g" });
+    assert.equal("lastReadMessageTimestamp" in none, false);
 });

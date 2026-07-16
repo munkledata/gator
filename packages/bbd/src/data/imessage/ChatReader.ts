@@ -15,6 +15,10 @@ export const WANTED_CHAT_COLUMNS: readonly string[] = [
     "group_id",
     "room_name",
     "last_addressed_handle",
+    // Apple/Cocoa-nanosecond timestamp of the newest message the user has read on the Mac.
+    // Older macOS may lack it — ColumnSet.project drops it there, so the SELECT never references
+    // a missing column and serializeChat omits the wire key entirely for those rows.
+    "last_read_message_timestamp",
     // NSKeyedArchiver/bplist BLOB; carries the synced transcript-background (macOS 26)
     // under `backgroundChannelGUID` — serializeChat extracts just that GUID from it.
     "properties"
