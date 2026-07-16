@@ -66,6 +66,31 @@ export const webhookEventOptions = [
     {
         label: 'FaceTime Call Status Changed (Experimental)',
         value: 'ft-call-status-changed'
+    },
+    // Producers added in Batch 8 (backup save/delete emit these via buildBackupOperations).
+    {
+        label: 'Theme Backup Created',
+        value: 'theme-backup-created'
+    },
+    {
+        label: 'Theme Backup Updated',
+        value: 'theme-backup-updated'
+    },
+    {
+        label: 'Theme Backup Deleted',
+        value: 'theme-backup-deleted'
+    },
+    {
+        label: 'Settings Backup Created',
+        value: 'settings-backup-created'
+    },
+    {
+        label: 'Settings Backup Updated',
+        value: 'settings-backup-updated'
+    },
+    {
+        label: 'Settings Backup Deleted',
+        value: 'settings-backup-deleted'
     }
 ];
 

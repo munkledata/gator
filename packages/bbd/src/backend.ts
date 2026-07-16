@@ -86,6 +86,8 @@ import { RcsMediaCache } from "./rcs/RcsMediaCache";
 import { RcsSender } from "./rcs/RcsSender";
 import { buildRcsOperations } from "./api/operations/rcsOperations";
 import { buildWebhookOperations } from "./api/operations/webhookOperations";
+import { buildBackupOperations } from "./api/operations/backupOperations";
+import { DrizzleBackupStore } from "./backups/DrizzleBackupStore";
 import { wireMessageFanout } from "./serialize/messageFanout";
 import { buildNotificationRegistry } from "./notifications/buildNotificationRegistry";
 import { createWebPushTransport } from "./notifications/webpush/WebPushSender";
@@ -421,6 +423,15 @@ export async function startBbdBackend(options: BackendOptions = {}): Promise<Run
         logger
     );
     registry.registerAll(buildWebhookOperations({ store: webhookStore }));
+
+    // Client theme/settings backup sync (Batch 8). A save/delete emits the
+    // theme-backup-*/settings-backup-* events to BOTH the socket clients and the webhook
+    // subscribers — the producer the dashboard's re-added webhook options now have.
+    const emitDomain = (event: string, data: unknown): void => {
+        emitToAuthed(event, data);
+        webhookSubscriber.onEvent(event, data).catch(e => logger.error(`webhook onEvent(${event}) failed`, e));
+    };
+    registry.registerAll(buildBackupOperations({ store: new DrizzleBackupStore(dbPath), emit: emitDomain }));
 
     // Forward live Private-API helper events (typing indicators, read receipts,
     // group rename/participant changes, incoming FaceTime, etc.) to socket + webhook

@@ -1,4 +1,4 @@
-import { sqliteTable, text, integer } from "drizzle-orm/sqlite-core";
+import { sqliteTable, text, integer, primaryKey } from "drizzle-orm/sqlite-core";
 
 /**
  * The writable config database (config.db) schema, in Drizzle.
@@ -31,6 +31,22 @@ export const devicesTable = sqliteTable("devices", {
 });
 
 /** Registered webhooks (URL + event filter + optional signing secret). */
+/**
+ * Client backup blobs (theme + settings) the server persists verbatim for cross-device sync.
+ * Keyed by (kind, name); `data` is opaque client JSON — never the server's own config.
+ */
+export const backupsTable = sqliteTable(
+    "backups",
+    {
+        kind: text("kind", { enum: ["theme", "settings"] }).notNull(),
+        name: text("name").notNull(),
+        data: text("data").notNull(),
+        createdAt: integer("created_at").notNull(),
+        updatedAt: integer("updated_at").notNull()
+    },
+    t => ({ pk: primaryKey({ columns: [t.kind, t.name] }) })
+);
+
 export const webhooksTable = sqliteTable("webhooks", {
     id: text("id").primaryKey(),
     url: text("url").notNull(),

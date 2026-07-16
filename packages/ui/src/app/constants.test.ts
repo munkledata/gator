@@ -11,18 +11,14 @@ describe("webhookEventOptions", () => {
 
     // Events that were removed because nothing in the server emits them. Subscribing to any of these
     // fired NOTHING, so the UI must not offer them until a producer exists.
+    // NOTE: the six theme/settings-backup events were dead in Batch 3 but gained producers in
+    // Batch 8 (buildBackupOperations emits them), so they're intentionally no longer listed here.
     const KNOWN_DEAD = [
         "scheduled-message-error",
         "server-update",
         "new-findmy-location",
         "hello-world",
-        "imessage-alias-removed",
-        "theme-backup-created",
-        "theme-backup-updated",
-        "theme-backup-deleted",
-        "settings-backup-created",
-        "settings-backup-updated",
-        "settings-backup-deleted"
+        "imessage-alias-removed"
     ];
 
     it("offers the wildcard plus the live events", () => {
@@ -32,6 +28,8 @@ describe("webhookEventOptions", () => {
         expect(values).toContain("message-send-error"); // explicit backend emit
         expect(values).toContain("typing-indicator"); // forwarded helper event
         expect(values).toContain("incoming-facetime"); // forwarded FaceTime helper event
+        expect(values).toContain("theme-backup-created"); // Batch 8 producer
+        expect(values).toContain("settings-backup-deleted"); // Batch 8 producer
     });
 
     it("does not advertise any producer-less (dead) event", () => {

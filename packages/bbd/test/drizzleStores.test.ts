@@ -6,6 +6,7 @@ import path from "node:path";
 import Database from "better-sqlite3";
 import { DrizzleWebhookStore } from "../src/webhooks/DrizzleWebhookStore";
 import { DrizzleScheduledMessageStore } from "../src/scheduled/DrizzleScheduledMessageStore";
+import { DrizzleBackupStore } from "../src/backups/DrizzleBackupStore";
 
 // Each store owns its own better-sqlite3 connection + table (new Database(dbPath)),
 // so every test gets a fresh temp dir with one DB file. withDb hands the callback the
@@ -404,5 +405,37 @@ test(
         assert.equal(legacy!.schedule, undefined);
         const updated = await store.update("old-1", { schedule: { type: "recurring", interval: 1, intervalType: "monthly" } });
         assert.deepEqual(updated!.schedule, { type: "recurring", interval: 1, intervalType: "monthly" });
+    })
+);
+
+// ---------------------------------------------------------------------------
+// DrizzleBackupStore
+// ---------------------------------------------------------------------------
+
+test(
+    "backup upsert reports created then updated; get/list by kind; persists across reopen",
+    withDb(async dbPath => {
+        const store = new DrizzleBackupStore(dbPath);
+
+        const first = await store.upsert("theme", "Dark", JSON.stringify({ bg: "#000" }));
+        assert.equal(first.created, true, "brand-new name -> created");
+        const second = await store.upsert("theme", "Dark", JSON.stringify({ bg: "#111" }));
+        assert.equal(second.created, false, "same name again -> updated (overwrite)");
+        assert.equal(second.backup.createdAt, first.backup.createdAt, "createdAt is preserved across an overwrite");
+
+        // Scoped by kind: a settings backup with the same name is independent.
+        await store.upsert("settings", "Dark", "settings-blob");
+        assert.equal((await store.list("theme")).length, 1);
+        assert.equal((await store.list("settings")).length, 1);
+        assert.equal((await store.get("theme", "Dark"))!.data, JSON.stringify({ bg: "#111" }));
+
+        // Persists across a fresh store on the same file.
+        const reopened = new DrizzleBackupStore(dbPath);
+        assert.equal((await reopened.get("theme", "Dark"))!.data, JSON.stringify({ bg: "#111" }));
+
+        assert.equal(await reopened.delete("theme", "Dark"), true);
+        assert.equal(await reopened.delete("theme", "Dark"), false, "second delete is a no-op");
+        assert.equal((await reopened.list("theme")).length, 0);
+        assert.equal((await reopened.list("settings")).length, 1, "deleting a theme left settings untouched");
     })
 );
