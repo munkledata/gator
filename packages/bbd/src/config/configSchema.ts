@@ -120,6 +120,10 @@ export const ConfigSchema = z
         // is the libgm liveness-ping cadence handed to the sidecar (NotifyDittoActivity default 20).
         rcsEnabled: z.boolean().default(false),
         rcsPingMinutes: z.number().int().min(1).default(20),
+        // Briefly launch Find My.app at startup so Apple refreshes the device/item coordinate
+        // caches (the only lever on macOS 14.4+). The dashboard persists the snake_case
+        // `open_findmy_on_startup`; this typed key is what the daemon reads.
+        openFindmyOnStartup: z.boolean().default(false),
         notifications: NotificationsConfigSchema
     })
     // passthrough() keeps the wider legacy config surface (the UI reads ~40 snake_case

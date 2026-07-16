@@ -14,6 +14,8 @@ const home = os.homedir();
 export const FMIP_CACHE_DIR = path.join(home, "Library", "Caches", "com.apple.findmy.fmipcore");
 export const ITEMS_DATA_PATH = path.join(FMIP_CACHE_DIR, "Items.data");
 export const DEVICES_DATA_PATH = path.join(FMIP_CACHE_DIR, "Devices.data");
+/** AirTag "item groups" (grouped accessories + role/emoji) — same encrypted bplist wrapper. */
+export const ITEM_GROUPS_DATA_PATH = path.join(FMIP_CACHE_DIR, "ItemGroups.data");
 
 /** FMF cache — friend display names (`FriendCacheData.data`). */
 export const FMF_CACHE_DIR = path.join(home, "Library", "Caches", "com.apple.findmy.fmfcore");

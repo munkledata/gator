@@ -57,6 +57,8 @@ import { FaceTimeService } from "./facetime/FaceTimeService";
 import { FindMyService } from "./findmy/FindMyService";
 import { FindMyDevicesReader } from "./findmy/FindMyDevicesReader";
 import { FindMyItemsReader } from "./findmy/FindMyItemsReader";
+import { FindMyItemGroupsReader } from "./findmy/FindMyItemGroupsReader";
+import { FindMyLauncher } from "./findmy/FindMyLauncher";
 import { buildFaceTimeOperations } from "./api/operations/facetimeOperations";
 import { buildFindMyOperations } from "./api/operations/findmyOperations";
 import { DrizzleScheduledMessageStore } from "./scheduled/DrizzleScheduledMessageStore";
@@ -319,6 +321,10 @@ export async function startBbdBackend(options: BackendOptions = {}): Promise<Run
     // Hoisted so a lifecycle Service can warm + periodically refresh the friends cache
     // (otherwise GET /findmy/friends is empty until a client POSTs /friends/refresh).
     const findmy = new FindMyService(transport, logger);
+    // Launches Find My.app on demand to force Apple to rewrite fresh device/item coordinates
+    // (macOS 14.4+ only updates the cache while the app runs). Backs the refresh-findmy-* ops and
+    // the open-on-startup boot behavior below.
+    const findMyLauncher = new FindMyLauncher(logger);
     // Two Socket.IO servers may be live: one on the loopback plain-HTTP listener (local
     // UI) and one on the public TLS listener. Declared early so the admin-command
     // dispatcher can emit() to clients once they exist.
@@ -391,7 +397,9 @@ export async function startBbdBackend(options: BackendOptions = {}): Promise<Run
             buildFindMyOperations({
                 findmy,
                 devices: new FindMyDevicesReader(),
-                items: new FindMyItemsReader()
+                items: new FindMyItemsReader(),
+                itemGroups: new FindMyItemGroupsReader(),
+                launcher: findMyLauncher
             })
         );
 
@@ -1029,9 +1037,18 @@ export async function startBbdBackend(options: BackendOptions = {}): Promise<Run
 
     // Warm + periodically refresh the FindMy friends cache. start() is void + best-effort
     // (swallows a missing key / disconnected helper) so it never rolls back Supervisor.start().
+    // Also honors `open_findmy_on_startup`: briefly launch Find My.app so Apple refreshes the
+    // device/item coordinate caches at boot. Best-effort + fire-and-forget so it never blocks or
+    // fails startup (the friends cache warm is the load-bearing part).
     const findMyService: Service = {
         name: "findmy",
-        start: () => findmy.start(),
+        start: () => {
+            const cfg = configStore.getConfig() as Record<string, unknown>;
+            if (Boolean(cfg.openFindmyOnStartup ?? cfg.open_findmy_on_startup)) {
+                findMyLauncher.launchAndHide().catch(e => logger.warn("open-findmy-on-startup failed", e));
+            }
+            return findmy.start();
+        },
         stop: () => findmy.stop()
     };
 

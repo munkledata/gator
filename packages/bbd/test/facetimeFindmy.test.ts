@@ -7,6 +7,8 @@ import { FaceTimeService } from "../src/facetime/FaceTimeService";
 import { FindMyService } from "../src/findmy/FindMyService";
 import { FindMyDevicesReader } from "../src/findmy/FindMyDevicesReader";
 import { FindMyItemsReader } from "../src/findmy/FindMyItemsReader";
+import { FindMyItemGroupsReader } from "../src/findmy/FindMyItemGroupsReader";
+import { FindMyLauncher } from "../src/findmy/FindMyLauncher";
 import { buildFaceTimeOperations } from "../src/api/operations/facetimeOperations";
 import { buildFindMyOperations } from "../src/api/operations/findmyOperations";
 import { executeOperation } from "../src/api/execute";
@@ -62,7 +64,8 @@ test("FindMy refresh caches friends; get returns the cache", async () => {
     const svc = new FindMyService(t, silent, false);
     const devices = new FindMyDevicesReader("/nonexistent/Devices.data", false);
     const items = new FindMyItemsReader("/nonexistent/Items.data", false);
-    const fm = buildFindMyOperations({ findmy: svc, devices, items });
+    const itemGroups = new FindMyItemGroupsReader("/nonexistent/ItemGroups.data", false);
+    const fm = buildFindMyOperations({ findmy: svc, devices, items, itemGroups });
     const by = (n: string) => fm.find(o => o.name === n)!;
 
     assert.deepEqual((await executeOperation(by("get-findmy-friends"), { input: {}, credential: "pw" }, ctx, auth)).data, {
@@ -126,4 +129,85 @@ test("FindMy items reader parses Items.data (AirTags) incl. address passthrough"
     } finally {
         fs.rmSync(file, { force: true });
     }
+});
+
+test("FindMy reader surfaces richer fields (battery status, fix timestamp/accuracy, staleness)", async () => {
+    const file = path.join(os.tmpdir(), `bbd-findmy-rich-${process.pid}-${Date.now()}.json`);
+    fs.writeFileSync(
+        file,
+        JSON.stringify([
+            {
+                name: "iPhone", deviceModel: "iPhone15,2", batteryLevel: 0.8, batteryStatus: "high", id: "abc-123",
+                location: { latitude: 1, longitude: 2, timeStamp: 1_700_000_000_000, horizontalAccuracy: 12, isInaccurate: false, isOld: true }
+            }
+        ])
+    );
+    try {
+        const [d] = await new FindMyDevicesReader(file, false).read();
+        assert.equal(d!.batteryStatus, "high");
+        assert.equal(d!.id, "abc-123");
+        assert.equal(d!.locationTimestamp, 1_700_000_000_000);
+        assert.equal(d!.horizontalAccuracy, 12);
+        assert.equal(d!.isInaccurate, false);
+        assert.equal(d!.isOld, true);
+        // Older caches lacking these fields → nulls, never undefined (additive wire shape).
+        const bare = path.join(os.tmpdir(), `bbd-findmy-bare-${process.pid}-${Date.now()}.json`);
+        fs.writeFileSync(bare, JSON.stringify([{ name: "iPad", location: { latitude: 1, longitude: 2 } }]));
+        const [b] = await new FindMyDevicesReader(bare, false).read();
+        assert.equal(b!.batteryStatus, null);
+        assert.equal(b!.locationTimestamp, null);
+        assert.equal(b!.isOld, null);
+        fs.rmSync(bare, { force: true });
+    } finally {
+        fs.rmSync(file, { force: true });
+    }
+});
+
+test("FindMy item-groups reader returns raw group objects (name/role/emoji), degrades to []", async () => {
+    const file = path.join(os.tmpdir(), `bbd-findmy-groups-${process.pid}-${Date.now()}.json`);
+    fs.writeFileSync(file, JSON.stringify([{ name: "Keys", role: { emoji: "🔑", name: "Keys" }, items: ["airtag-1"] }]));
+    try {
+        const groups = await new FindMyItemGroupsReader(file, false).read();
+        assert.equal(groups.length, 1);
+        assert.equal(groups[0]!.name, "Keys");
+        assert.deepEqual(groups[0]!.role, { emoji: "🔑", name: "Keys" });
+    } finally {
+        fs.rmSync(file, { force: true });
+    }
+    assert.deepEqual(await new FindMyItemGroupsReader("/definitely/missing.data", false).read(), []);
+});
+
+test("refresh-findmy-devices launches Find My (via the injected runner) then re-reads", async () => {
+    const t = new FakeTransport();
+    const svc = new FindMyService(t, silent, false);
+    const file = path.join(os.tmpdir(), `bbd-findmy-refresh-${process.pid}-${Date.now()}.json`);
+    fs.writeFileSync(file, JSON.stringify([{ name: "iPhone", location: { latitude: 9, longitude: 9 } }]));
+    const calls: string[] = [];
+    // Fake runner records the shell commands; settleMs:0 so the test doesn't wait.
+    const launcher = new FindMyLauncher(silent, { run: async cmd => void calls.push(cmd), settleMs: 0 });
+    try {
+        const fm = buildFindMyOperations({
+            findmy: svc,
+            devices: new FindMyDevicesReader(file, false),
+            items: new FindMyItemsReader("/nonexistent/Items.data", false),
+            itemGroups: new FindMyItemGroupsReader("/nonexistent/ItemGroups.data", false),
+            launcher
+        });
+        const r = await executeOperation(fm.find(o => o.name === "refresh-findmy-devices")!, { input: {}, credential: "pw" }, ctx, auth);
+        assert.equal(r.status, 200);
+        assert.equal((r.data as { devices: unknown[] }).devices.length, 1, "re-read after refresh");
+        assert.ok(calls.includes("/usr/bin/open"), "the launcher ran `open` to activate Find My");
+    } finally {
+        fs.rmSync(file, { force: true });
+    }
+});
+
+test("FindMyLauncher.launchAndHide swallows a launch failure (never throws)", async () => {
+    const launcher = new FindMyLauncher(silent, {
+        run: async cmd => {
+            if (cmd === "/usr/bin/open") throw new Error("open failed");
+        },
+        settleMs: 0
+    });
+    await launcher.launchAndHide(); // must resolve, not reject
 });
