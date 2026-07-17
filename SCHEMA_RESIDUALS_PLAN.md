@@ -1,0 +1,188 @@
+# Schema-Gap Residuals Plan
+
+**Audience:** an implementing agent (with an orchestrator) working in this repo and `~/github/bluebubbles-rn`.
+**Origin:** the honest residuals documented while shipping `SCHEMA_GAPS_PLAN.md` end-to-end
+(server 2026-07-16, app 2026-07-17, deployed to prod 2026-07-17). Each item below was
+*deliberately accepted for v1* and recorded in code comments / commit bodies — this plan is the
+consolidated backlog for closing them. Server invariants: `SCHEMA_GAPS_PLAN.md` §Invariants.
+App conventions: `bluebubbles-rn/AGENTS.md` (binding — EventRouter sinks, additive named
+migrations, two-project jest, redaction discipline).
+
+Ordered by suggested execution (value ÷ effort), not severity. R2 and R6 need a human at the
+dev Mac for minutes; everything else is agent-executable.
+
+---
+
+## R2 — Pin the Send Later at-send semantics ⭐ do first, XS + 2 min of human
+
+**Residual:** pending = `schedule_type=2 AND schedule_state IN (1,2)` is confirmed (Apple's own
+IMDPersistence query), but what happens **at send** (does `schedule_state` leave {1,2}? is `date`
+rewritten?) is empirically unconfirmed. The shipped server design is belt-and-braces (`is_sent`
+guard + schedule-scoped watermark clamp in `cursor.ts`) and provably correct under both
+behaviors, with one documented corner (Send-Now-early + date-unchanged ⇒ bounded idempotent
+re-emission of that one row). **Known fact:** iPhone-scheduled pending rows do NOT sync into the
+Mac's chat.db (proven 2026-07-16 — 3 scheduled, zero rows) — capture MUST happen Mac-side.
+
+**Steps:**
+1. Human: in the dev Mac's Messages.app, compose to yourself → click-and-hold send → Send Later
+   → tomorrow. Confirm the bubble shows.
+2. Agent: snapshot read-only —
+   `sqlite3 -readonly ~/Library/Messages/chat.db "SELECT ROWID, schedule_type, schedule_state,
+   is_sent, is_finished, date, date_delivered FROM message WHERE schedule_type != 0 OR
+   schedule_state != 0"`.
+3. Human: long-press the scheduled bubble → **Send Now**. Agent: re-snapshot (same query, plus
+   the row by ROWID after it sends). Also cancel-test with a second scheduled message if cheap.
+4. Agent: record the transition in `packages/bbd/src/data/imessage/appleConstants.ts`
+   (name the confirmed sent/cancelled `SCHEDULE_STATE` values; replace the "unconfirmed" caveats),
+   decide whether `isPendingScheduled` / the clamp scope can be tightened (only simplify if the
+   evidence removes a branch — the `is_sent` belt can stay regardless), update the
+   `SCHEMA_GAPS_PLAN.md` header caveat + the memory note, and add a pinned-constants test.
+
+**Done when:** no "unconfirmed" language remains for schedule_state; tests green.
+
+---
+
+## R7 — Contract-fixture hygiene sweep (app) — XS
+
+**Residual (flagged by the review-fix agent):** 4 app fixtures still use `0` where the server
+emits `null` for unset dates: `message.gator.json`, `messageQueryHydrated.gator.json`,
+`messageWithAttachments.gator.json`, and `chat.gator.json`'s nested `lastMessage`
+(`dateRead`/`dateEdited` sentinels). Harmless today (both are falsy) but not byte-faithful —
+they'd mask a `=== null` regression.
+
+**Steps:** flip the sentinel fields to `null` (verify each against
+`packages/bbd/src/serialize/messageSerializer.ts` — `appleDateToUnixMs` emits null for unset);
+run the app contract suite. One commit in `bluebubbles-rn`.
+
+---
+
+## R1 — Missed-deletion catch-up sync (the one real user-facing gap) — S server + S app
+
+**Residual:** a `message-deleted` event that arrives while the app is dead or app-locked is
+LOST — the locked FCM path never touches the DB, and nothing else signals deletions (the
+server's query/sync paths keep returning Recently-Deleted rows with no marker). The deleted
+message lingers in the app forever. Documented in `dbEventSink.ts`.
+
+**Design — server half (this repo):**
+1. New REST read op `GET /api/v1/message/deleted?after=<unixMs>` (normal password auth, NOT
+   admin — the phone calls it remotely; mount like `message/query`). Implementation: reuse
+   `DeletedMessageReader`'s existing delta query with a caller-supplied watermark (convert ms →
+   Apple ns via `unixMsToAppleNanos`); return `{ deleted: MessageDeletedV1[] }` (existing DTO),
+   ordered by `dateDeleted`, capped (e.g. 500) with the cap documented. Absent table / disabled
+   reader → empty array (invariant 5). The `supports_message_deleted` capability already
+   advertises availability — the endpoint makes the capability flag genuinely load-bearing.
+2. Tests: fixture DB round-trip, after-filtering, disabled-reader empty, route auth.
+
+**Design — app half (`bluebubbles-rn`):**
+3. Persist a `deletionsSyncedAt` watermark (kv table, like other sync marks). On the
+   boot/reconnect sync path (after chat sync in `src/services/sync/engine.ts`), when
+   `sessionAccessors.messageDeletedSupported()`: fetch `/message/deleted?after=<watermark>`,
+   apply `markMessageDeleted` per row (idempotent — re-tombstoning is a no-op), advance the
+   watermark to the max `dateDeleted` returned (first run: seed to now, do NOT replay 30 days of
+   history into a fresh install — mirror the server's own seeding argument).
+4. Tests: sink+repo already covered; add engine-level tests (fetch gated on capability, watermark
+   seed/advance, idempotent re-run).
+
+**Explicitly out of scope here (R1-v3, investigate before building):** *recovery* detection
+(un-tombstoning a message the Mac user recovers within 30 days). A full-set reconcile can detect
+it (tombstoned-locally but absent from the server's current Recently-Deleted set) **but has a
+trap**: after ~30 days rows leave Recently Deleted by *permanent deletion* too — un-tombstoning
+those would resurrect truly-deleted messages. Distinguishing recovery from age-out requires a
+server-side existence check per candidate. Decide the product behavior first; v1's
+"recovered messages stay hidden" is the documented, safe default.
+
+---
+
+## R4 — On-device verification pass (app device spike) — one session
+
+**Residual:** all 7 app features are test-verified but the app's own rules (AGENTS.md) require
+on-device proof for DB/FCM/screen behavior via the `docs/SPIKES.md` process. The prod server
+already runs the new build, so every driver action below is real end-to-end.
+
+**Prereq:** cut an Android build with waves A–F (`npm run release:android`, or
+`expo run:android` on the AVD for the non-FCM items; note the emulator has no biometrics and
+FCM needs the real phone).
+
+**Checklist (feature → driver on the Mac/prod → expected on device):**
+| Feature | Drive it by | Expect |
+|---|---|---|
+| Unsend + notification withdrawal | send to the phone, let it notify, then unsend in Messages | tombstone line appears; the chat's notification is withdrawn |
+| Scheduled badge lifecycle | needs R2's Mac-side Send Later to a chat the phone syncs | badge while pending; badge gone after send (gated on `isSent`) |
+| Genmoji | send a Genmoji from the Mac | inline emoji-size render; TalkBack reads the description; notification body uses it (and stays generic with hide-preview ON) |
+| Edit history | edit a message 2–3 times from the Mac | long-press → View Edit History → ordered revisions; redaction masks bodies |
+| Group events + wallpaper | change/remove a group background from the Mac | correct system lines (no "Unknown group event"); wallpaper refetches without re-opening the chat |
+| Deletions | delete a message (Recently Deleted) on the Mac | message vanishes; inbox preview + position correct; unread count correct; killed-app FCM delivery reconciles on open (until R1, a fully-missed event is expected to linger — verify THAT too, it proves R1's premise) |
+| Read-state | read a chat on the Mac | phone's unread badge clears after next sync |
+
+Record results in `bluebubbles-rn/docs/SPIKES.md` per its format; file bugs as skipped tests +
+notes per house rules.
+
+**Ride-along (older backlog, same session, from `analysis.md`/`AUDIT_FOLLOWUPS.md`):** F18
+launchd keychain-ACL prompt on a packaged build, F17 zrok tunnel omits SPA/OAuth, F19 crash
+resilience, Find My launch-refresh, `delete-chat`/`delete-message` helper support. Opportunistic
+— don't block the schema checklist on them.
+
+---
+
+## R6 — Identify `gat=3` / `gat=5` (cosmetic) — XS + minutes of human
+
+**Residual:** item_type 3 group_action_type 3 and 5 are deliberately unnamed (server) and render
+"Unknown group event" (app). Circumstantial evidence says gat=3 is an icon-change variant
+(Apple's trimmer pairs it with gat=1; message-bridge renders both as "changed the group photo").
+
+**Steps:** in a throwaway Mac group chat: set a group **photo** → observe gat; set an
+**emoji/Memoji/monogram** icon → observe; change vs set again → observe; remove → observe
+(read-only snapshots per event, same query style as R2). If a value pins down: name it in
+`appleConstants.ts` `GROUP_EVENT_ACTION` + add the app label branch in `groupEvent.ts` + tests.
+If not: tighten the code comment with the new observations and stop — a wrong name is worse
+than none.
+
+---
+
+## R3 — Per-message notification withdrawal (app) — M, optional
+
+**Residual:** notifications are keyed per-chat (`notifee id = chatGuid`, Android MESSAGING
+style), so withdrawing on unsend cancels the WHOLE chat's notification, including newer unread
+messages. Accepted v1; annoying only for active group chats.
+
+**Design:** keep a small persisted per-chat list of the active notification's messages
+(guid/sender/text/timestamp — the data bag already carries `messageGuid`/`messageDate`). On
+post: append + display the full MESSAGING `messages[]`. On unsend: remove that guid — if the
+list is non-empty, re-display with the reduced array (silent update); if empty, cancel. Clear
+the list on notification press/dismiss + `cancelForChat`. Respect `hidePreview` on every
+rebuild. Files: `notifeeService.ts`, `intents.ts`, a tiny store; extend the notifee mock +
+tests. Device-verify in the next R4-style session (jest can't prove MESSAGING re-display).
+
+---
+
+## R5 — Whole-chat / hard-delete detection (server P6 v2) — M–L, investigation-gated
+
+**Residual:** deletions that skip Recently Deleted (notably whole-chat deletion) leave no
+`chat_recoverable_message_join` row — v1 never emits for them. chat.db has tombstone tables
+(`deleted_messages`, `sync_deleted_messages`, guid-only).
+
+**Investigate FIRST on the dev Mac (read-only):** delete a throwaway chat; watch whether rows
+appear in those tables and — critical — whether they *persist* or are pruned once CloudKit syncs
+(upstream lore says `sync_deleted_messages` rows vanish after sync, which would make slow polling
+lossy). Record findings. Only then design: a second reader (delta by ROWID), same
+`message-deleted` event (`dateDeleted` = observed-at, since the tables carry no date), fold into
+R1's endpoint, and a `chat-deleted` variant if whole-chat proves distinguishable. If pruning
+makes it unreliable, document that as a permanent limitation instead of shipping a lossy
+detector.
+
+---
+
+## Suggested execution order
+
+| Order | Item | Size | Needs human? |
+|---|---|---|---|
+| 1 | R2 Send Later semantics | XS | 2 min at the Mac |
+| 2 | R7 fixture sweep | XS | no |
+| 3 | R1 missed-deletion catch-up | S+S | no |
+| 4 | R4 device pass (+ ride-alongs) | session | yes (phone in hand) |
+| 5 | R6 gat 3/5 | XS | minutes at the Mac |
+| 6 | R3 per-message withdrawal | M | device verify only |
+| 7 | R5 hard-delete v2 | M–L | delete a throwaway chat |
+
+Every item ends with the standard gates (server: typecheck + bbd/protocol suites + lint; app:
+typecheck + jest + lint + `coverage:ui` ≥70%) and its own commit(s), per the parent plans.
