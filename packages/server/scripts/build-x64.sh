@@ -31,6 +31,8 @@ restore_arm64() {
 # Whatever happens after this point, leave the host on arm64.
 trap restore_arm64 EXIT
 
+node "$ROOT/scripts/bump-version.mjs"
+
 echo "[x64] cross-rebuilding native modules for x64 (against Electron)..."
 ( cd "$SERVER" && npx electron-rebuild -f -a x64 -o "$MODLIST" )
 
