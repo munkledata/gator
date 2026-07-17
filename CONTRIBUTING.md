@@ -50,10 +50,12 @@ npm run start -w @bluebubbles/ui       # Vite dev server (talks to a running dae
 
 ## Tests, typecheck & lint
 
-There are three test suites: `packages/bbd` (node:test, the largest), `packages/protocol`
+There are three package test suites: `packages/bbd` (node:test, the largest), `packages/protocol`
 (node:test, frozen wire contract), and `packages/ui` (Vitest — run with
-`npm test -w @bluebubbles/ui`). The bbd tests load `better-sqlite3` as a native addon, so
-rebuild it for your Node ABI first (the postinstall builds it against Electron's ABI):
+`npm test -w @bluebubbles/ui`). Root-level build tooling has its own tests too: `npm test` at the
+repo root runs `scripts/**/*.test.mjs` (e.g. the version-bump helper). The bbd tests load
+`better-sqlite3` as a native addon, so rebuild it for your Node ABI first (the postinstall builds
+it against Electron's ABI):
 
 ```bash
 npm rebuild better-sqlite3

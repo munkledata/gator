@@ -4,7 +4,10 @@
 > same day (pulled forward from the backlog / added by owner request): first-class VCF
 > contact-card send (`send-contact` + `supports_send_contact`, bbd 688 → 702 tests, protocol
 > 8 → 11), and an automatic patch-version bump on every DMG build (`scripts/bump-version.mjs`,
-> wired into root `build`, `release`, and `build-x64.sh`). Phases 2–5 remain open.** This plan collects everything still open after
+> wired into root `build`, `release`, and `build-x64.sh`; keeps root + server `package.json` in
+> lockstep, covered by `npm test` at the repo root). Gator **2.0.1 built and deployed to the prod
+> MacBook** (verified: version + `send-contact` marker flipped, daemon on 1235, local + public
+> ping green). Phases 2–5 remain open.** This plan collects everything still open after
 > the full documentation audit of 2026-07-17, which verified that all items marked complete in
 > `SCHEMA_GAPS_PLAN.md`, `TEST_COVERAGE_PLAN.md`, `UI_COVERAGE_PLAN.md`, and `analysis.md` /
 > `AUDIT_FOLLOWUPS.md` are genuinely done (zero false claims). What follows is the remainder,
