@@ -50,6 +50,19 @@ export class NotificationRegistry {
         return [...this.#providers.keys()];
     }
 
+    /**
+     * Best-effort pre-warm for providers that support it (FCM mints its OAuth token off the send
+     * hot path, so the first real push after an idle stretch doesn't wait on a token exchange).
+     * Called at boot; a failure is swallowed — the first send falls back to on-demand minting.
+     */
+    async warmUp(): Promise<void> {
+        await Promise.all(
+            [...this.#providers.values()].map(p =>
+                Promise.resolve((p as { warmUp?: () => Promise<void> }).warmUp?.()).catch(() => undefined)
+            )
+        );
+    }
+
     /** Deliver a payload to many devices concurrently, routing each to its provider. */
     async dispatch(devices: readonly Device[], payload: NotificationPayload): Promise<DeliveryResult[]> {
         // Dedup by SEND TARGET (FCM token / web-push endpoint), not device id: the app re-registers

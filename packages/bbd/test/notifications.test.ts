@@ -73,8 +73,69 @@ test("FcmProvider reports an unconfigured account and a non-2xx send as err", as
     const unconfigured = new FcmProvider({ credentials: () => null, fetch: t.fetch, sign: () => "SIG" });
     assert.equal((await unconfigured.send(fcmDevice, payload)).ok, false);
 
-    const failing = new FcmProvider({ credentials: creds, fetch: t.fetch, sign: () => "SIG", now: () => 0 });
+    // sleep is stubbed so the transient-retry backoff doesn't add real delay to the test.
+    const failing = new FcmProvider({ credentials: creds, fetch: t.fetch, sign: () => "SIG", now: () => 0, sleep: async () => {} });
     assert.equal((await failing.send(fcmDevice, payload)).ok, false);
+});
+
+test("FcmProvider retries a transient 5xx and succeeds when it clears", async () => {
+    let attempts = 0;
+    const fetch: FcmFetch = async url => {
+        if (url.includes("oauth2.googleapis.com/token")) {
+            return { ok: true, status: 200, text: async () => "", json: async () => ({ access_token: "a", expires_in: 3600 }) };
+        }
+        attempts++;
+        // Fail twice with 503, then succeed.
+        return attempts <= 2
+            ? { ok: false, status: 503, text: async () => "UNAVAILABLE", json: async () => ({}) }
+            : { ok: true, status: 200, text: async () => "", json: async () => ({}) };
+    };
+    const provider = new FcmProvider({ credentials: creds, fetch, sign: () => "SIG", now: () => 0, sleep: async () => {} });
+    const r = await provider.send(fcmDevice, payload);
+    assert.equal(r.ok, true, "delivery succeeds after the transient failures clear");
+    assert.equal(attempts, 3, "two 503s were retried, the third attempt succeeded");
+});
+
+test("FcmProvider gives up after maxRetries on a persistent 5xx (bounded, still err)", async () => {
+    const t = fakeTransport(500);
+    const provider = new FcmProvider({ credentials: creds, fetch: t.fetch, sign: () => "SIG", now: () => 0, sleep: async () => {}, maxRetries: 2 });
+    const r = await provider.send(fcmDevice, payload);
+    assert.equal(r.ok, false);
+    const sends = t.calls.filter(c => c.url.includes(":send"));
+    assert.equal(sends.length, 3, "first attempt + 2 retries = 3 POSTs, then it stops");
+});
+
+test("FcmProvider does NOT retry a permanent 400 (retrying would just re-fail)", async () => {
+    const t = fakeTransport(400);
+    const provider = new FcmProvider({ credentials: creds, fetch: t.fetch, sign: () => "SIG", now: () => 0, sleep: async () => {} });
+    const r = await provider.send(fcmDevice, payload);
+    assert.equal(r.ok, false);
+    assert.equal(t.calls.filter(c => c.url.includes(":send")).length, 1, "a 400 is sent exactly once");
+});
+
+test("FcmProvider maps a normal-priority payload to android priority normal", async () => {
+    const t = fakeTransport();
+    const provider = new FcmProvider({ credentials: creds, fetch: t.fetch, sign: () => "SIG", now: () => 0 });
+    await provider.send(fcmDevice, { type: "updated-message", data: { guid: "x" }, priority: "normal" });
+    const send = t.calls.find(c => c.url.includes(":send"))!;
+    assert.equal(JSON.parse(send.body).message.android.priority, "normal");
+});
+
+test("FcmProvider coalesces concurrent cold-cache token mints into ONE (no thundering herd)", async () => {
+    const t = fakeTransport();
+    const provider = new FcmProvider({ credentials: creds, fetch: t.fetch, sign: () => "SIG", now: () => 0 });
+    // Two sends fire before either resolves; with a cold cache both would otherwise mint their own token.
+    await Promise.all([provider.send(fcmDevice, payload), provider.send(fcmDevice, payload)]);
+    assert.equal(t.tokenMints(), 1, "the in-flight mint is shared by both concurrent sends");
+});
+
+test("FcmProvider.warmUp pre-mints the token so the first send reuses it", async () => {
+    const t = fakeTransport();
+    const provider = new FcmProvider({ credentials: creds, fetch: t.fetch, sign: () => "SIG", now: () => 0 });
+    await provider.warmUp();
+    assert.equal(t.tokenMints(), 1, "warmUp mints once");
+    await provider.send(fcmDevice, payload);
+    assert.equal(t.tokenMints(), 1, "the send reused the warmed token (no second mint)");
 });
 
 test("parseServiceAccount accepts the JSON string or object, rejects junk", () => {
@@ -143,7 +204,7 @@ test("dispatch prunes a DEAD FCM target (404) via onDeadDevice, but KEEPS a tran
     const transient = fakeTransport(500);
     const wronglyPruned: string[] = [];
     const reg500 = new NotificationRegistry(silent, { onDeadDevice: d => void wronglyPruned.push(d.id) });
-    reg500.register(new FcmProvider({ credentials: creds, fetch: transient.fetch, sign: () => "SIG", now: () => 0 }));
+    reg500.register(new FcmProvider({ credentials: creds, fetch: transient.fetch, sign: () => "SIG", now: () => 0, sleep: async () => {} }));
     await reg500.dispatch([fcmDevice], payload);
     assert.deepEqual(wronglyPruned, [], "a 5xx failure must NOT prune the device");
 });

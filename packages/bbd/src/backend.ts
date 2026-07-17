@@ -93,6 +93,7 @@ import { buildWebhookOperations } from "./api/operations/webhookOperations";
 import { buildBackupOperations } from "./api/operations/backupOperations";
 import { DrizzleBackupStore } from "./backups/DrizzleBackupStore";
 import { wireMessageFanout } from "./serialize/messageFanout";
+import { capMessagePushPayload } from "./serialize/pushPayloadCap";
 import { buildNotificationRegistry } from "./notifications/buildNotificationRegistry";
 import { createWebPushTransport } from "./notifications/webpush/WebPushSender";
 import { parseServiceAccount } from "./notifications/fcm/serviceAccount";
@@ -552,6 +553,9 @@ export async function startBbdBackend(options: BackendOptions = {}): Promise<Run
         // 410 Gone). Keyed by the device row id — the registry hands back the full Device on failure.
         onDeadDevice: device => configStore.removeDevice(device.id)
     });
+    // Pre-mint the FCM OAuth token off the send hot path so the first push after an idle stretch
+    // isn't delayed by a blocking token exchange. Best-effort; a no-op until FCM is configured.
+    void notifications.warmUp();
 
     // Send a test push to every registered device (the dashboard's "Send Test Notification"
     // button). Reuses the same dispatch/encryption path as real notifications, so a green result
@@ -587,7 +591,20 @@ export async function startBbdBackend(options: BackendOptions = {}): Promise<Run
     ): Promise<void> => {
         const devices = await configStore.listDevices();
         if (devices.length === 0) return;
-        await notifications.dispatch(devices, { type, data: dto, priority: "high" });
+        // Only new-message produces a user-visible notification on the client; updated-message
+        // (delivered/read/edit) and message-deleted are SILENT data-only syncs. Send the silent ones
+        // at NORMAL priority so they don't burn the app's finite FCM high-priority (Doze) wake quota —
+        // once that quota is exhausted Android downgrades the REAL new-message pushes to normal and
+        // defers them to maintenance windows (minutes late). Reserve "high" strictly for new-message.
+        const priority = type === "new-message" ? "high" : "normal";
+        // Trim an over-long new-message body so the assembled FCM data stays under the 4096-byte cap
+        // (esp. with encryptComs base64 inflation) rather than being rejected with HTTP 400 and
+        // silently dropped. Guids/chats are preserved so the app re-fetches the full body on open.
+        const data =
+            type === "new-message" && dto !== null && typeof dto === "object"
+                ? capMessagePushPayload(dto as Record<string, unknown>)
+                : dto;
+        await notifications.dispatch(devices, { type, data, priority });
     };
 
     // One-shot "RCS bridge down" push (Prompt 10). The RcsListener calls this ONCE per down
@@ -914,9 +931,15 @@ export async function startBbdBackend(options: BackendOptions = {}): Promise<Run
     const listener = new IMessageListener(messageReader, cursorStore, domainBus, logger, deletedMessageReader);
     // A poll failure (transient SQLITE_BUSY/IOERR on chat.db) must not become an unhandled
     // rejection that crashes the daemon (audit F19) — log and let the next watcher tick retry.
-    const watcher = new ChatDbWatcher(messagesDir, () => {
-        listener.poll().catch(e => logger.error("chat.db poll failed (will retry on next change)", e));
-    });
+    const watcher = new ChatDbWatcher(
+        messagesDir,
+        () => {
+            listener.poll().catch(e => logger.error("chat.db poll failed (will retry on next change)", e));
+        },
+        // Shorten the FSEvents-drop backstop 60s → 5s (poll is a cheap incremental ROWID delta), and
+        // cap debounce coalescing at 1s so a continuous WAL-commit stream can't defer pickup for long.
+        { reconcileMs: 5_000, debounceMaxWaitMs: 1_000 }
+    );
 
     const app = Fastify({ bodyLimit: API_BODY_LIMIT });
 
