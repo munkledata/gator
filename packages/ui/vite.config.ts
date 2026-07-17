@@ -27,6 +27,14 @@ export default defineConfig({
         environment: "jsdom",
         globals: false,
         setupFiles: "./src/test/setup.ts",
+        // On a busy machine (e.g. the bbd suite running concurrently) async-heavy specs can be
+        // *slow* without being *hung*. The default 5s per-test / 10s hook+teardown limits then
+        // trip on contention rather than real deadlocks. Raise them so a timeout genuinely means
+        // "stuck", not "the CPU was starved for a second". (The matching per-wait ceiling for
+        // findBy*/waitFor lives in src/test/setup.ts via Testing Library's asyncUtilTimeout.)
+        testTimeout: 20000,
+        hookTimeout: 20000,
+        teardownTimeout: 20000,
         coverage: {
             provider: "v8",
             // Count EVERY source file, not just the ones tests happen to import —
