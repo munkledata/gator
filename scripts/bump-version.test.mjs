@@ -1,0 +1,80 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { nextPatch, bumpVersionFiles } from "./bump-version.mjs";
+
+test("nextPatch increments the patch component", () => {
+    assert.equal(nextPatch("2.0.1"), "2.0.2");
+    assert.equal(nextPatch("0.0.0"), "0.0.1");
+    assert.equal(nextPatch("2.9.9"), "2.9.10"); // patch just increments; no carry into minor
+    assert.equal(nextPatch("10.20.30"), "10.20.31");
+});
+
+test("nextPatch rejects anything that isn't plain X.Y.Z", () => {
+    for (const bad of ["2.0", "2.0.0.0", "2.0.x", "v2.0.0", "2.0.0-beta.1", "", " 2.0.0"]) {
+        assert.throws(() => nextPatch(bad), /not a plain X\.Y\.Z version/);
+    }
+});
+
+test("bumpVersionFiles writes the SAME bumped version to every file (lockstep)", () => {
+    // Start deliberately OUT of sync to prove the first file is the source of truth and both
+    // end identical — the whole point of the lockstep behavior.
+    const store = {
+        root: JSON.stringify({ name: "gator", version: "2.0.1", private: true }, null, 2),
+        server: JSON.stringify({ name: "@bluebubbles/server", version: "2.0.0" }, null, 2)
+    };
+    const read = f => store[f];
+    const write = (f, data) => {
+        store[f] = data;
+    };
+
+    const result = bumpVersionFiles(["root", "server"], read, write);
+
+    assert.deepEqual(result, { from: "2.0.1", to: "2.0.2" });
+    assert.equal(JSON.parse(store.root).version, "2.0.2");
+    assert.equal(JSON.parse(store.server).version, "2.0.2"); // dragged up to match root's bump
+});
+
+test("bumpVersionFiles preserves other fields and key order", () => {
+    const original = { name: "gator", version: "1.2.3", private: true, scripts: { build: "x" } };
+    const store = { pkg: JSON.stringify(original, null, 2) };
+
+    bumpVersionFiles(
+        ["pkg"],
+        f => store[f],
+        (f, d) => {
+            store[f] = d;
+        }
+    );
+
+    const out = JSON.parse(store.pkg);
+    assert.equal(out.version, "1.2.4");
+    assert.equal(out.name, "gator");
+    assert.equal(out.private, true);
+    assert.deepEqual(out.scripts, { build: "x" });
+    assert.deepEqual(Object.keys(out), ["name", "version", "private", "scripts"]);
+});
+
+test("bumpVersionFiles ends each file with a trailing newline", () => {
+    const store = { pkg: JSON.stringify({ version: "1.0.0" }, null, 2) };
+    bumpVersionFiles(
+        ["pkg"],
+        f => store[f],
+        (f, d) => {
+            store[f] = d;
+        }
+    );
+    assert.ok(store.pkg.endsWith("}\n"));
+});
+
+test("bumpVersionFiles surfaces a malformed source version", () => {
+    const store = { pkg: JSON.stringify({ version: "not-semver" }, null, 2) };
+    assert.throws(
+        () =>
+            bumpVersionFiles(
+                ["pkg"],
+                f => store[f],
+                () => {}
+            ),
+        /not a plain X\.Y\.Z version/
+    );
+});

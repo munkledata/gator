@@ -1,6 +1,6 @@
 {
   "name": "gator",
-  "version": "2.0.0",
+  "version": "2.0.1",
   "description": "Gator is a fork of BlueBubbles Server — the macOS backend that powers the Gator app ecosystem",
   "private": true,
   "workspaces": [
@@ -15,6 +15,7 @@
     "build": "node ./scripts/bump-version.mjs && npm run build-ui && npm run build-bbd && npm run build-server && rm -rf ./dist && mkdir -p ./dist && cp -R ./packages/server/releases/* ./dist/ && rm -rf ./packages/server/releases/ && rm -rf ./packages/ui/build/",
     "build-x64": "bash ./packages/server/scripts/build-x64.sh",
     "release": "node ./scripts/bump-version.mjs && npm run build-ui && npm run build-bbd && npm run release-server",
+    "test": "node --test \"scripts/**/*.test.mjs\"",
     "prepare": "husky"
   },
   "repository": "https://github.com/munkledata/gator",
