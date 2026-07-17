@@ -255,7 +255,7 @@ function createWindow(port: number): void {
     win.webContents.on("will-navigate", (evt, url) => {
         if (denyOffOrigin(url)) {
             evt.preventDefault();
-            void shell.openExternal(url).catch(() => undefined);
+            if (/^https?:\/\//i.test(url)) void shell.openExternal(url).catch(() => undefined);
         }
     });
     win.webContents.setWindowOpenHandler(({ url }) => {
