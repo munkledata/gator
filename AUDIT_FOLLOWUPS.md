@@ -5,6 +5,31 @@ The full cross-repo audit lives in the app repo at
 merged to `master` (verification at merge: `tsc --noEmit` clean, 249 tests pass). These are the
 items deliberately left open.
 
+## DONE — Push-delivery hardening (2026-07-17, cross-repo adversarial review)
+
+Fixes for the FCM delivery path found by a six-lens adversarial review of the push pipeline
+(the app-side counterparts landed in `bluebubbles-rn`). Verified: `tsc --noEmit` clean, 713 bbd
+tests pass.
+- **Silent syncs no longer burn the FCM high-priority quota (S1).** `pushMessageSink` (`backend.ts`)
+  now sends only `new-message` at `priority: "high"`; `updated-message` (delivered/read/edit) and
+  `message-deleted` — which the client shows NO notification for — go at `"normal"`. Sending those
+  silent data-only syncs at high priority exhausts the app's per-Doze-bucket high-priority wake
+  budget, after which Android downgrades the REAL message pushes to normal and defers them.
+- **Transient FCM failures are retried (S3).** `FcmProvider` retries 408/429/5xx and network throws
+  with jittered exponential backoff, honoring `Retry-After`; 400/401/403 and 404/410 (dead-target
+  prune) are not retried. Previously one blip permanently dropped the push — and for a backgrounded
+  app FCM is the only delivery path. `sleep`/`maxRetries` are injected (tests run instantly).
+- **4 KB payload cap (S4).** `serialize/pushPayloadCap.ts` trims an over-long `new-message` body
+  (preserving guids/chats so the app re-fetches on open) so the assembled data — inflated ~33 % by
+  the AEAD base64 frame under `encryptComs` — stays under FCM's 4096-byte hard cap instead of a
+  silent HTTP 400 drop. The Web Push path already had a cap; FCM did not.
+- **OAuth token: in-flight mint dedup + boot pre-warm.** `FcmProvider.#accessToken` shares one
+  in-flight mint across concurrent sends (a cold-cache fanout no longer stampedes Google's token
+  endpoint), and `NotificationRegistry.warmUp()` (called at boot) pre-mints off the send hot path.
+- **Pickup latency backstops.** `ChatDbWatcher` reconcile shortened 60 s → 5 s (poll is a cheap
+  incremental ROWID delta), and the debounce gained a 1 s max-wait ceiling so a continuous
+  WAL-commit stream can't defer pickup indefinitely.
+
 ## DONE — F18: cloud credentials moved to the macOS Keychain (2026-06-22)
 
 The 5 long-lived **cloud** credentials (FCM service-account, OAuth client secret, VAPID private

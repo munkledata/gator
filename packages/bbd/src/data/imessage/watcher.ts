@@ -6,35 +6,53 @@ import { watch, type FSWatcher } from "node:fs";
  */
 export class Debouncer {
     #timer: NodeJS.Timeout | undefined;
+    /** A hard ceiling timer (set once per burst, never reset) so a continuous stream still fires. */
+    #maxTimer: NodeJS.Timeout | undefined;
     readonly #fn: () => void;
     readonly #ms: number;
+    readonly #maxMs: number | undefined;
 
-    constructor(fn: () => void, ms: number) {
+    constructor(fn: () => void, ms: number, maxMs?: number) {
         this.#fn = fn;
         this.#ms = ms;
+        this.#maxMs = maxMs;
     }
 
     trigger(): void {
         if (this.#timer) clearTimeout(this.#timer);
-        this.#timer = setTimeout(() => {
-            this.#timer = undefined;
-            this.#fn();
-        }, this.#ms);
+        this.#timer = setTimeout(() => this.#fire(), this.#ms);
+        // Start the max-wait ceiling on the FIRST trigger of a burst and do NOT reset it, so a
+        // steady WAL-commit stream (commits < debounce window apart) can't starve the call forever.
+        if (this.#maxMs !== undefined && this.#maxTimer === undefined) {
+            this.#maxTimer = setTimeout(() => this.#fire(), this.#maxMs);
+        }
+    }
+
+    #fire(): void {
+        if (this.#timer) clearTimeout(this.#timer);
+        if (this.#maxTimer) clearTimeout(this.#maxTimer);
+        this.#timer = undefined;
+        this.#maxTimer = undefined;
+        this.#fn();
     }
 
     cancel(): void {
         if (this.#timer) clearTimeout(this.#timer);
+        if (this.#maxTimer) clearTimeout(this.#maxTimer);
         this.#timer = undefined;
+        this.#maxTimer = undefined;
     }
 
     get pending(): boolean {
-        return this.#timer !== undefined;
+        return this.#timer !== undefined || this.#maxTimer !== undefined;
     }
 }
 
 export interface WatcherOptions {
     /** Coalesce window for WAL-commit bursts. */
     debounceMs?: number;
+    /** Hard ceiling on debounce coalescing, so a continuous write stream can't defer pickup. */
+    debounceMaxWaitMs?: number;
     /** Low-frequency full reconcile, the backstop for FSEvents drops. */
     reconcileMs?: number;
 }
@@ -57,7 +75,7 @@ export class ChatDbWatcher {
     constructor(dir: string, onChange: () => void, opts: WatcherOptions = {}) {
         this.#dir = dir;
         this.#onChange = onChange;
-        this.#debouncer = new Debouncer(onChange, opts.debounceMs ?? 250);
+        this.#debouncer = new Debouncer(onChange, opts.debounceMs ?? 250, opts.debounceMaxWaitMs);
         this.#reconcileMs = opts.reconcileMs ?? 60_000;
     }
 

@@ -33,3 +33,14 @@ test("cancel prevents a pending call", async () => {
     await new Promise(r => setTimeout(r, 30));
     assert.equal(calls, 0);
 });
+
+test("maxWait fires within the ceiling even under a continuous trigger stream (no starvation)", async () => {
+    let calls = 0;
+    // Debounce 30ms, ceiling 50ms. Re-trigger every 10ms (< debounce) so the trailing timer keeps
+    // resetting — without the ceiling it would never fire. It must fire once by ~50ms.
+    const d = new Debouncer(() => calls++, 30, 50);
+    const iv = setInterval(() => d.trigger(), 10);
+    await new Promise(r => setTimeout(r, 70));
+    clearInterval(iv);
+    assert.ok(calls >= 1, "the max-wait ceiling forced a fire despite the continuous stream");
+});
