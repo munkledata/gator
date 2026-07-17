@@ -15,7 +15,7 @@ agent) can run tasks in the stated order and check the "Done when" boxes.
 ## Current state (2026-07-13)
 
 - `packages/bbd` (the daemon — nearly all logic lives here): **76 test files, 448 tests,
-  all passing.** _(Baseline as of 2026-07-13; now 92 test files / 640 tests — see status header.)_
+  all passing.** _(Baseline as of 2026-07-13; now 94 test files / 688 tests — see status header.)_
   Recent additions covered the upload/background/avatar routes, wire
   serializers, security headers, log buffer, FCM RS256 signer, and the Private-API call
   helper.

@@ -50,7 +50,9 @@ npm run start -w @bluebubbles/ui       # Vite dev server (talks to a running dae
 
 ## Tests, typecheck & lint
 
-The test suite lives in `packages/bbd`. The tests load `better-sqlite3` as a native addon, so
+There are three test suites: `packages/bbd` (node:test, the largest), `packages/protocol`
+(node:test, frozen wire contract), and `packages/ui` (Vitest — run with
+`npm test -w @bluebubbles/ui`). The bbd tests load `better-sqlite3` as a native addon, so
 rebuild it for your Node ABI first (the postinstall builds it against Electron's ABI):
 
 ```bash

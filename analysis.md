@@ -43,8 +43,9 @@ Current state:
   (richer fields + AirTag item groups + forced refresh + open-on-startup), attachment richness
   (Range + sips transcode/resize/thumbnail + metadata), theme/settings backup-sync, macOS lock +
   restart-Messages, offline URL rediscovery, push hygiene, scheduled recurring/fidelity/edit,
-  send-method selector. **Still open:** contact-card/VCF *send*, attachment blurhash + live-photo,
-  Google Contacts, iCloud alias mgmt, stock-client wire-compat (`/fcm/*`, 504, chunked transfer).
+  send-method selector, contact-card/VCF send (2026-07-17). **Still open:** attachment blurhash +
+  live-photo, Google Contacts, iCloud alias mgmt, stock-client wire-compat (`/fcm/*`, 504, chunked
+  transfer).
   **Excluded by owner:** auto-update, managed ngrok/cloudflared tunnels, UnifiedPush.
 
 ### Improvements (Sections 4 & 5)
@@ -104,8 +105,9 @@ the Batch 6–9 diff) went through an adversarial multi-agent review before comm
 ### Still open (feature parity)
 - **Attachment blurhash placeholders + live-photo pairing** — deferred from the attachment pass
   (fragile pipelines, low headline value; the transcode/resize/thumbnail capability shipped).
-- **Contact-card / VCF *send*** as a first-class action (a `.vcf` can already ride the raw
-  attachment path; only the MIME mapping exists).
+- ~~**Contact-card / VCF *send*** as a first-class action~~ — **DONE 2026-07-17**: `send-contact`
+  (POST `/api/v1/message/contact`) builds a vCard 3.0 server-side from structured fields and ships
+  it through the existing attachment pipeline; advertised via `supports_send_contact`.
 - **Google Contacts**, **iCloud account/alias management** — never in this pass's scope.
 - **Stock-client wire-compat** (legacy `/fcm/*` paths, `504` status, chunked socket transfer,
   ~13/15 legacy socket events) — intentionally out of scope.
@@ -318,6 +320,10 @@ npm install        # repopulates integrity + resolved from the real registry
 
 CI then enforces it with `npm ci` (done — `main.yml`, `bbd-daemon.yml`, and the new
 `ci.yml` all use `npm ci`, which fails if the lockfile drifts or lacks integrity).
+
+_Status check 2026-07-17:_ 119 of 1,105 external deps now carry `integrity`/`resolved`
+(entries added later on direct-registry machines); the remaining ~986 — including the
+synthetic `lodash@4.18.1` pin — still have none. The from-scratch regen above is still owed.
 
 **S18 — EOL build toolchain bump (deferred to the same trusted-registry machine).** The
 build toolchain (eslint 8, prettier 2, babel-loader 8, webpack-cli 4) is past EOL and

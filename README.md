@@ -41,6 +41,7 @@ fields on the frozen contracts in `packages/protocol/src/v1/entities.ts`):
 | **File logging** (#86) | New `persistLogs` toggle writes a rolling on-disk log to the folder the dashboard's "Open Log Location" button opens (in-memory ring buffer otherwise). | `core/fileLogSink.ts`, config `persistLogs` |
 | **Live "Hide Dock Icon"** (#105) | Toggling Hide Dock Icon now shows/hides the Dock immediately instead of only at the next launch. | `host-platform/shellSettings.ts`, shell `main.ts` |
 | **Scheduled attachments** (#557) | Schedule a message with a file attachment (or attachment-only). Bytes are stored server-side and sent when the message fires; only the file name rides the wire. | `scheduled/*`, `ScheduledMessageV1.attachmentName` |
+| **Contact-card send** (2026-07-17) | `send-contact` (POST `/api/v1/message/contact`) takes structured contact fields, builds a vCard 3.0 server-side, and sends it through the normal attachment pipeline (iMessage or RCS). Feature-detected via `supports_send_contact`. | `messaging/vcard.ts`, `actionOperations.ts`, `ContactCardV1` |
 
 **chat.db schema-gap features (2026-07-16)** — newer-macOS data the read path used to drop is now
 on the wire (all additive; full plan + per-phase record in `SCHEMA_GAPS_PLAN.md`, implemented with
@@ -139,8 +140,9 @@ npm run build      # builds the UI (Vite) → copies it into the shell, then bui
 The packaged artifacts land in `./dist` (e.g. `Gator-<version>-arm64.dmg`). `npm run release`
 additionally publishes to GitHub. Packaging configuration lives in
 `packages/server/scripts/electron-builder-config.js`; the bbd daemon bundle and the native
-modules it needs at runtime are shipped via `extraResources`. Builds are **arm64-only**
-(`minimumSystemVersion` 26.0).
+modules it needs at runtime are shipped via `extraResources`. The default build is **arm64**
+(`minimumSystemVersion` 26.0); an Intel build exists as a separate path via `npm run build-x64`
+(`packages/server/scripts/build-x64.sh`).
 
 ### Updating / Gatekeeper
 
