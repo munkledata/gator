@@ -16,22 +16,25 @@ test("nextPatch rejects anything that isn't plain X.Y.Z", () => {
 });
 
 test("bumpVersionFiles writes the SAME bumped version to every file (lockstep)", () => {
-    // Start deliberately OUT of sync to prove the first file is the source of truth and both
-    // end identical — the whole point of the lockstep behavior.
+    // Start all three deliberately OUT of sync to prove the first file is the source of truth
+    // and every file ends identical — the whole point of the lockstep behavior. Mirrors the
+    // real VERSION_FILES set: root + server + ui.
     const store = {
         root: JSON.stringify({ name: "gator", version: "2.0.1", private: true }, null, 2),
-        server: JSON.stringify({ name: "@bluebubbles/server", version: "2.0.0" }, null, 2)
+        server: JSON.stringify({ name: "@bluebubbles/server", version: "2.0.0" }, null, 2),
+        ui: JSON.stringify({ name: "@bluebubbles/ui", version: "1.9.5" }, null, 2)
     };
     const read = f => store[f];
     const write = (f, data) => {
         store[f] = data;
     };
 
-    const result = bumpVersionFiles(["root", "server"], read, write);
+    const result = bumpVersionFiles(["root", "server", "ui"], read, write);
 
     assert.deepEqual(result, { from: "2.0.1", to: "2.0.2" });
     assert.equal(JSON.parse(store.root).version, "2.0.2");
     assert.equal(JSON.parse(store.server).version, "2.0.2"); // dragged up to match root's bump
+    assert.equal(JSON.parse(store.ui).version, "2.0.2"); // dragged up too, regardless of prior value
 });
 
 test("bumpVersionFiles preserves other fields and key order", () => {

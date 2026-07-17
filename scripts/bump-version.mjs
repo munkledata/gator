@@ -1,9 +1,9 @@
 // Bump the Gator patch version so every packaged DMG gets a unique version number.
 //
 // electron-builder reads the version from packages/server/package.json (that value names the
-// DMG, e.g. Gator-2.0.1-arm64.dmg). We keep the root package.json in LOCKSTEP with it so the
-// monorepo version and the shipped app version never drift apart. The first file in
-// VERSION_FILES is the source of truth: its version is bumped, and the SAME new version is
+// DMG, e.g. Gator-2.0.1-arm64.dmg). We keep the root and packages/ui package.json in LOCKSTEP
+// with it so the monorepo, the shipped app, and the UI package never drift apart. The first file
+// in VERSION_FILES is the source of truth: its version is bumped, and the SAME new version is
 // written to every file in the list.
 //
 // Called at the start of every DMG-producing entry point: root `build`, root `release`, and
@@ -18,7 +18,8 @@ import { fileURLToPath } from "node:url";
  */
 export const VERSION_FILES = [
     new URL("../package.json", import.meta.url),
-    new URL("../packages/server/package.json", import.meta.url)
+    new URL("../packages/server/package.json", import.meta.url),
+    new URL("../packages/ui/package.json", import.meta.url)
 ];
 
 /** Bump the patch component of a plain `X.Y.Z` semver string. Throws on anything else. */
@@ -49,5 +50,5 @@ export function bumpVersionFiles(files, read = readFileSync, write = writeFileSy
 // Run the bump only when invoked directly (`node scripts/bump-version.mjs`), never on import.
 if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
     const { from, to } = bumpVersionFiles(VERSION_FILES);
-    console.log(`[bump-version] Gator ${from} -> ${to} (root + server in lockstep)`);
+    console.log(`[bump-version] Gator ${from} -> ${to} (root + server + ui in lockstep)`);
 }
