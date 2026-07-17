@@ -146,11 +146,12 @@ modules it needs at runtime are shipped via `extraResources`. The default build 
 
 **Automatic version bump.** Every DMG-producing build (`build`, `release`, `build-x64`) first
 runs `scripts/bump-version.mjs`, which increments the patch version so each DMG gets a unique
-version and filename. It keeps the root `package.json` and `packages/server/package.json`
-**in lockstep** (electron-builder reads the version from the server package; the root is kept
-identical so the two never drift). This means a build leaves both `package.json` files modified
-— commit them with your change. The bump logic is covered by `npm test` at the repo root
-(`scripts/bump-version.test.mjs`).
+version and filename. It keeps the root, `packages/server`, and `packages/ui` `package.json`
+versions **in lockstep** (electron-builder reads the version from the server package; the root
+and ui are kept identical so they never drift). This means a build leaves all three `package.json`
+files modified — commit them with your change. The bump logic (including the lockstep guarantee)
+is covered by `npm test` at the repo root (`scripts/bump-version.test.mjs`). The set of synced
+files is the `VERSION_FILES` list in `scripts/bump-version.mjs` — add a package there to include it.
 
 ### Updating / Gatekeeper
 
