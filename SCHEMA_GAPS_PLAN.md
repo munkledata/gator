@@ -19,7 +19,11 @@
 > - **P6:** v1 covers Recently Deleted only (hard-delete tombstones documented out of scope);
 >   `supports_message_deleted` reflects the live table+column capability.
 >
-> **Still open: the "App-side work" section below** (`bluebubbles-rn` repo — not on this machine).
+> **App-side work: CLOSED 2026-07-17** — all 7 features wired in `~/github/bluebubbles-rn`
+> (commits `75cfb25..97e04e1`; suite 1628 → 1727 tests, adversarially reviewed with 5 findings
+> fixed, incl. gating the Scheduled badge on `isScheduled && !isSent` per this repo's
+> `entities.ts` contract note). Details: `bluebubbles-rn/docs/APP_SERVER_PARITY.md`
+> "✅ Closed (2026-07-17)".
 
 **Audience:** an implementing agent (Opus 4.8) working in this repo (`bluebubbles-server`) and the app repo (`bluebubbles-rn`).
 **Origin:** a 2026-07-02 audit that diffed every query in `packages/bbd/src/data/imessage/` against a live macOS 26.5.2 (Tahoe) `chat.db`. **All existing queries are correct** — every selected column/table exists, and the `PRAGMA table_info` projection in `schema.ts` makes missing-column crashes impossible on older macOS. This plan closes the *feature* gaps: newer-macOS data that the read path currently drops on the floor.
