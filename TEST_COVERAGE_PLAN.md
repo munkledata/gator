@@ -2,9 +2,10 @@
 
 > **STATUS: COMPLETED.** Every task below (A1–A4, B1, C1–C4) has been executed. `protocol` and `ui`
 > now have full test suites and tooling, and all the named new test files exist. The "Current state
-> (2026-07-13)" figures below are the pre-work baseline, kept as the record; current numbers are:
-> **bbd 640 tests / 92 files, protocol 8 tests, ui 454 tests / 69 files** (all green). Follow-up
-> UI-coverage work is tracked in `UI_COVERAGE_PLAN.md` (also completed — 70% floor now enforced).
+> (2026-07-13)" figures below are the pre-work baseline, kept as the record; current numbers
+> (2026-07-17, after the schema-gaps work): **bbd 688 tests, protocol 8 tests, ui 454 tests /
+> 69 files** (all green). Follow-up UI-coverage work is tracked in `UI_COVERAGE_PLAN.md` (also
+> completed — 70% floor now enforced).
 
 Plan for closing the remaining test gaps in this repo. Written to be executed by
 independent agents (Opus 4.8): each task below has a self-contained prompt with all the

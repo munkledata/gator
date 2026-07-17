@@ -42,6 +42,16 @@ fields on the frozen contracts in `packages/protocol/src/v1/entities.ts`):
 | **Live "Hide Dock Icon"** (#105) | Toggling Hide Dock Icon now shows/hides the Dock immediately instead of only at the next launch. | `host-platform/shellSettings.ts`, shell `main.ts` |
 | **Scheduled attachments** (#557) | Schedule a message with a file attachment (or attachment-only). Bytes are stored server-side and sent when the message fires; only the file name rides the wire. | `scheduled/*`, `ScheduledMessageV1.attachmentName` |
 
+**chat.db schema-gap features (2026-07-16)** — newer-macOS data the read path used to drop is now
+on the wire (all additive; full plan + per-phase record in `SCHEMA_GAPS_PLAN.md`, implemented with
+48 new bbd tests and an adversarial review): unsend visibility (`dateRetracted`), per-part **edit
+history** (`messageSummaryInfo`, parsed from the binary plist), **Genmoji** identity + alt text on
+attachments, per-chat **last-read** timestamps, corrected `item_type`/`group_action_type` constants
+(SharePlay, background changed/removed), Apple **Send Later** rows suppressed from live events with
+cursor-safety, and **deletion detection** — a new `message-deleted` event plus a
+`supports_message_deleted` capability flag on server-info. The companion app work is complete in
+`bluebubbles-rn` (see its `docs/APP_SERVER_PARITY.md`).
+
 ## Prerequisites
 
 - **Node.js 24+** (see `.nvmrc`; the native addons — better-sqlite3, node-mac-contacts,
