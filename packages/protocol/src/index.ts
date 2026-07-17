@@ -15,7 +15,10 @@ export type {
     HandleV1,
     AttachmentV1,
     ServerInfoV1,
-    ScheduledMessageV1
+    ScheduledMessageV1,
+    ContactCardV1,
+    ContactPhoneV1,
+    ContactEmailV1
 } from "./v1/entities";
 
 // bb-helper-proto — the daemon <-> injected dylib contract (Phase 5 / H1).

@@ -1,8 +1,10 @@
 import { z } from "zod";
+import type { ContactCardV1 } from "@bluebubbles/protocol";
 import { defineOperation, type Operation } from "../Operation";
 import { NotFoundError } from "../execute";
 import type { MessageSender, MultipartPart, SendResult } from "../../messaging/MessageSender";
 import type { IdempotencyCache } from "../../messaging/IdempotencyCache";
+import { buildVCard, contactFileName } from "../../messaging/vcard";
 import { serializeChat } from "../../serialize/chatSerializer";
 import { rcsSendErrorCode, type RcsSender } from "../../rcs/RcsSender";
 import type { RcsSidecarConversation } from "../../rcs/rcsTypes";
@@ -160,6 +162,72 @@ export function buildActionOperations(deps: ActionOperationDeps): Operation[] {
     const rcsActive = (): boolean => Boolean(deps.rcsEnabled?.() && deps.rcsSender);
     const routesToRcs = (guid: string): boolean => rcsActive() && isRcsChatGuid(guid);
 
+    /**
+     * The core attachment-send body — the exact pipeline `send-attachment` runs (iMessage Private
+     * API, or the RCS sidecar with its immediate-ack + async-failure path). Extracted so
+     * `send-contact` can build a .vcf and ship it through the SAME machinery instead of duplicating
+     * the send. The caller wraps this in {@link withIdempotency} by `tempGuid`.
+     */
+    const dispatchAttachment = async (att: {
+        chatGuid: string;
+        name: string;
+        /** Base64-encoded file bytes. */
+        data: string;
+        isAudioMessage?: boolean;
+        subject?: string;
+        effectId?: string;
+        selectedMessageGuid?: string;
+        partIndex?: number;
+        tempGuid?: string;
+    }): Promise<SendResult> => {
+        // RCS branch: base64 envelope → sidecar `POST /send-media` (UploadMedia + MediaContent).
+        // Same async-correlation contract as send-message: ack the tmpID, the real id arrives
+        // later on `/events`. `subject` doubles as the media caption (RCS has no subject line).
+        if (routesToRcs(att.chatGuid)) {
+            const rcsSender = deps.rcsSender!;
+            const convId = rcsConversationIdFromGuid(att.chatGuid);
+            const mime = mimeFromName(att.name);
+
+            // Immediate-ack when we have a tempGuid to correlate on AND a failure channel:
+            // ack NOW, relay in the background, and report a send-phase failure async via
+            // `message-send-error` (matched to the bubble by tempGuid). This keeps a slow
+            // photo from holding the request open long enough to surface as a false
+            // "connection refused" while the send actually completes. Mirrors the streamed
+            // upload route (attachmentUploadRoutes.ts).
+            if (att.tempGuid && deps.onRcsSendError) {
+                const tempGuid = att.tempGuid;
+                const onErr = deps.onRcsSendError;
+                const chatGuid = att.chatGuid;
+                void rcsSender
+                    .sendMedia(convId, att.subject ?? "", att.name, mime, att.data, tempGuid)
+                    .catch((err: unknown) => onErr(tempGuid, chatGuid, rcsSendErrorCode(err)));
+                return { guid: tempGuid, viaPrivateApi: false };
+            }
+
+            // No tempGuid (or no failure channel): stay synchronous so a failure still 500s.
+            const outcome = await rcsSender.sendMedia(
+                convId,
+                att.subject ?? "",
+                att.name,
+                mime,
+                att.data,
+                att.tempGuid
+            );
+            return { guid: outcome.tmpID, viaPrivateApi: false };
+        }
+        return deps.sender.sendAttachment({
+            chatGuid: att.chatGuid,
+            name: att.name,
+            dataBase64: att.data,
+            isAudioMessage: att.isAudioMessage,
+            subject: att.subject,
+            effectId: att.effectId,
+            selectedMessageGuid: att.selectedMessageGuid,
+            partIndex: att.partIndex,
+            tempGuid: att.tempGuid
+        });
+    };
+
     return [
         defineOperation({
             name: "send-message",
@@ -276,57 +344,86 @@ export function buildActionOperations(deps: ActionOperationDeps): Operation[] {
                 tempGuid: z.string().optional()
             }),
             summary: "Send a file attachment (Private API / RCS sidecar)",
-            handler: (_ctx, input) => {
-                const run = async (): Promise<SendResult> => {
-                    // RCS branch: base64 envelope → sidecar `POST /send-media` (UploadMedia + MediaContent).
-                    // Same async-correlation contract as send-message: ack the tmpID, the real id arrives
-                    // later on `/events`. `subject` doubles as the media caption (RCS has no subject line).
-                    if (routesToRcs(input.chatGuid)) {
-                        const rcsSender = deps.rcsSender!;
-                        const convId = rcsConversationIdFromGuid(input.chatGuid);
-                        const mime = mimeFromName(input.name);
-
-                        // Immediate-ack when we have a tempGuid to correlate on AND a failure channel:
-                        // ack NOW, relay in the background, and report a send-phase failure async via
-                        // `message-send-error` (matched to the bubble by tempGuid). This keeps a slow
-                        // photo from holding the request open long enough to surface as a false
-                        // "connection refused" while the send actually completes. Mirrors the streamed
-                        // upload route (attachmentUploadRoutes.ts).
-                        if (input.tempGuid && deps.onRcsSendError) {
-                            const tempGuid = input.tempGuid;
-                            const onErr = deps.onRcsSendError;
-                            const chatGuid = input.chatGuid;
-                            void rcsSender
-                                .sendMedia(convId, input.subject ?? "", input.name, mime, input.data, tempGuid)
-                                .catch((err: unknown) => onErr(tempGuid, chatGuid, rcsSendErrorCode(err)));
-                            return { guid: tempGuid, viaPrivateApi: false };
-                        }
-
-                        // No tempGuid (or no failure channel): stay synchronous so a failure still 500s.
-                        const outcome = await rcsSender.sendMedia(
-                            convId,
-                            input.subject ?? "",
-                            input.name,
-                            mime,
-                            input.data,
-                            input.tempGuid
-                        );
-                        return { guid: outcome.tmpID, viaPrivateApi: false };
-                    }
-                    return deps.sender.sendAttachment({
+            handler: (_ctx, input) =>
+                // Dedup a retried attachment send by tempGuid so the same file isn't sent twice.
+                withIdempotency(deps, input.tempGuid, () =>
+                    dispatchAttachment({
                         chatGuid: input.chatGuid,
                         name: input.name,
-                        dataBase64: input.data,
+                        data: input.data,
                         isAudioMessage: input.isAudioMessage,
                         subject: input.subject,
                         effectId: input.effectId,
                         selectedMessageGuid: input.selectedMessageGuid,
                         partIndex: input.partIndex,
                         tempGuid: input.tempGuid
-                    });
+                    })
+                )
+        }),
+        defineOperation({
+            name: "send-contact",
+            method: "POST",
+            path: "/api/v1/message/contact",
+            auth: true,
+            input: z
+                .object({
+                    chatGuid: z.string().min(1),
+                    firstName: z.string().optional(),
+                    lastName: z.string().optional(),
+                    organization: z.string().optional(),
+                    phones: z
+                        .array(z.object({ number: z.string().min(1), label: z.string().optional() }))
+                        .optional(),
+                    emails: z
+                        .array(z.object({ address: z.string().min(1), label: z.string().optional() }))
+                        .optional(),
+                    // Send fidelity, carried through exactly like send-attachment.
+                    subject: z.string().optional(),
+                    effectId: z.string().optional(),
+                    selectedMessageGuid: z.string().optional(),
+                    partIndex: z.coerce.number().int().min(0).optional(),
+                    tempGuid: z.string().optional()
+                })
+                // A contact must carry SOMETHING — a name, an org, a phone, or an email — else the
+                // generated card would be an empty "Contact" placeholder. Reject with a clear 400.
+                .refine(
+                    v =>
+                        Boolean(
+                            (v.firstName ?? "").trim() ||
+                                (v.lastName ?? "").trim() ||
+                                (v.organization ?? "").trim() ||
+                                (v.phones?.length ?? 0) > 0 ||
+                                (v.emails?.length ?? 0) > 0
+                        ),
+                    { message: "a contact needs at least a name, organization, phone, or email" }
+                ),
+            summary: "Send a contact card — server builds a vCard 3.0 and sends it as an attachment",
+            handler: (_ctx, input) => {
+                // Server-side vCard assembly: the client sends structured fields, we build a
+                // standards-correct .vcf and route the bytes through the SAME attachment pipeline
+                // send-attachment uses (iMessage Private API, or the RCS sidecar by guid prefix).
+                const contact: ContactCardV1 = {
+                    firstName: input.firstName,
+                    lastName: input.lastName,
+                    organization: input.organization,
+                    phones: input.phones,
+                    emails: input.emails
                 };
-                // Dedup a retried attachment send by tempGuid so the same file isn't sent twice.
-                return withIdempotency(deps, input.tempGuid, run);
+                const data = Buffer.from(buildVCard(contact), "utf8").toString("base64");
+                const name = contactFileName(contact);
+                // Dedup a retried contact send by tempGuid so the same card isn't sent twice.
+                return withIdempotency(deps, input.tempGuid, () =>
+                    dispatchAttachment({
+                        chatGuid: input.chatGuid,
+                        name,
+                        data,
+                        subject: input.subject,
+                        effectId: input.effectId,
+                        selectedMessageGuid: input.selectedMessageGuid,
+                        partIndex: input.partIndex,
+                        tempGuid: input.tempGuid
+                    })
+                );
             }
         }),
         defineOperation({

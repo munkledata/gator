@@ -216,11 +216,46 @@ export interface ServerInfoV1 {
      */
     supports_message_deleted: boolean;
     /**
+     * Additive: true when the server can build and send a contact card from structured fields —
+     * the `send-contact` action (POST /api/v1/message/contact) that assembles a vCard 3.0 on the
+     * server and ships it as an attachment. The app feature-detects on this before offering
+     * "share contact". Always emitted as a boolean (matches `supports_message_deleted`); an old
+     * server that predates it reads as `undefined` (falsy) on the client, byte-identical to before.
+     */
+    supports_send_contact: boolean;
+    /**
      * Additive: true when the Google Messages RCS/SMS bridge is enabled (config `rcsEnabled`).
      * The app gates RCS-chat visibility on this capability. Omitted when the server predates the
      * flag — a client reads it as `undefined` (falsy), byte-identical to before for old servers.
      */
     rcs?: boolean;
+}
+
+/** One phone number on a {@link ContactCardV1}. `label` (e.g. "cell", "home", "work") is optional. */
+export interface ContactPhoneV1 {
+    number: string;
+    label?: string;
+}
+
+/** One email address on a {@link ContactCardV1}. `label` (e.g. "home", "work") is optional. */
+export interface ContactEmailV1 {
+    address: string;
+    label?: string;
+}
+
+/**
+ * The structured contact the `send-contact` action accepts (POST /api/v1/message/contact). The
+ * server turns these fields into a standards-correct vCard 3.0 and sends it as an attachment, so
+ * the client never has to build a .vcf itself. Every field is optional and presence-driven, but a
+ * valid request carries at least one of a name (`firstName`/`lastName`), `organization`, a phone,
+ * or an email — the server rejects an empty contact with a 400.
+ */
+export interface ContactCardV1 {
+    firstName?: string;
+    lastName?: string;
+    organization?: string;
+    phones?: ContactPhoneV1[];
+    emails?: ContactEmailV1[];
 }
 
 /**

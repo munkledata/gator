@@ -80,6 +80,9 @@ export function buildCoreOperations(deps: CoreOperationDeps): Operation[] {
                     // Deletion detection active (Recently-Deleted table present + reader enabled),
                     // so clients may subscribe to `message-deleted` (schema-gaps P6).
                     supports_message_deleted: deps.supportsMessageDeleted ?? false,
+                    // Server-side contact-card assembly (`send-contact`) is always available in this
+                    // build — a static capability so the app can offer "share contact" (feature-detect).
+                    supports_send_contact: true,
                     rcs: cfg.rcsEnabled // Google Messages RCS/SMS bridge available (Prompt 5)
                 };
             }

@@ -1,5 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import fs from "node:fs/promises";
 import { buildActionOperations, buildMentionParts } from "../src/api/operations/actionOperations";
 import { executeOperation } from "../src/api/execute";
 import { MessageSender } from "../src/messaging/MessageSender";
@@ -237,6 +238,110 @@ test("send-message WITHOUT mentions (or an empty array) stays on the plain send-
         transport.requests.map(r => r.action),
         ["send-message", "send-message"]
     );
+});
+
+// --- send-contact: server-built vCard shipped through the send-attachment pipeline ---
+
+/** The attachment name the transport received for a `send-attachment` request. */
+function sentAttachmentName(transport: FakeTransport): string {
+    const req = transport.requests.find(r => r.action === "send-attachment")!;
+    return (req.data as { attachmentName: string }).attachmentName;
+}
+
+/**
+ * Wrap a transport so it snapshots the on-disk attachment bytes DURING the send — sendAttachment
+ * deletes the temp file in a `finally`, so the file is gone by the time the op returns.
+ */
+function captureVcf(transport: FakeTransport): () => string {
+    let vcf = "";
+    const orig = transport.send.bind(transport);
+    transport.send = async req => {
+        const fp = (req.data as { filePath?: string }).filePath;
+        if (fp) vcf = await fs.readFile(fp, "utf8");
+        return orig(req);
+    };
+    return () => vcf;
+}
+
+test("send-contact builds a vCard and routes it through send-attachment", async () => {
+    const { transport, by } = setup();
+    const vcfOf = captureVcf(transport);
+    const r = await executeOperation(
+        by("send-contact"),
+        {
+            input: {
+                chatGuid: "c",
+                firstName: "Ada",
+                lastName: "Lovelace",
+                organization: "Analytical Engine",
+                phones: [{ number: "+15551234567", label: "cell" }],
+                emails: [{ address: "ada@example.com", label: "work" }]
+            },
+            credential: "pw"
+        },
+        ctx,
+        auth
+    );
+    assert.equal(r.status, 200);
+    assert.equal((r.data as { guid: string }).guid, "GUID-1");
+    // It reached the SAME helper action the raw attachment send uses.
+    assert.equal(transport.requests[0]!.action, "send-attachment");
+    // Filename derived + sanitized from the contact name.
+    assert.equal(sentAttachmentName(transport), "Ada_Lovelace.vcf");
+    // The bytes materialized to a temp .vcf whose contents are a real vCard 3.0.
+    const vcf = vcfOf();
+    assert.ok(vcf.startsWith("BEGIN:VCARD\r\nVERSION:3.0\r\n"));
+    assert.ok(vcf.includes("FN:Ada Lovelace"));
+    assert.ok(vcf.includes("ORG:Analytical Engine"));
+    assert.ok(vcf.includes("TEL;TYPE=CELL:+15551234567"));
+    assert.ok(vcf.includes("EMAIL;TYPE=WORK:ada@example.com"));
+    assert.ok(vcf.endsWith("END:VCARD\r\n"));
+});
+
+test("send-contact accepts a phone-only contact (name derived from the number)", async () => {
+    const { transport, by } = setup();
+    const r = await executeOperation(
+        by("send-contact"),
+        { input: { chatGuid: "c", phones: [{ number: "+15551234567" }] }, credential: "pw" },
+        ctx,
+        auth
+    );
+    assert.equal(r.status, 200);
+    assert.equal(sentAttachmentName(transport), "15551234567.vcf");
+});
+
+test("send-contact rejects an empty contact (400) — no name, org, phone, or email", async () => {
+    const { by } = setup();
+    const r = await executeOperation(by("send-contact"), { input: { chatGuid: "c" }, credential: "pw" }, ctx, auth);
+    assert.equal(r.status, 400);
+});
+
+test("send-contact requires auth (401)", async () => {
+    const { by } = setup();
+    const r = await executeOperation(by("send-contact"), { input: { chatGuid: "c", firstName: "Ada" } }, ctx, auth);
+    assert.equal(r.status, 401);
+});
+
+test("send-contact fails cleanly (500, requires-PA) when the helper isn't connected", async () => {
+    const { by } = setup(false);
+    const r = await executeOperation(
+        by("send-contact"),
+        { input: { chatGuid: "c", firstName: "Ada" }, credential: "pw" },
+        ctx,
+        auth
+    );
+    assert.equal(r.status, 500);
+    assert.match(r.error?.message ?? "", /requires the Private API/);
+});
+
+test("send-contact dedups a retried tempGuid — the card is sent once", async () => {
+    const { transport, by } = setupIdempotent();
+    const input = { chatGuid: "c", firstName: "Ada", tempGuid: "ct-1" };
+    const r1 = await executeOperation(by("send-contact"), { input, credential: "pw" }, ctx, auth);
+    const r2 = await executeOperation(by("send-contact"), { input, credential: "pw" }, ctx, auth);
+    assert.equal((r1.data as { guid: string }).guid, "GUID-1");
+    assert.equal((r2.data as { guid: string }).guid, "GUID-1");
+    assert.equal(transport.requests.length, 1, "the same tempGuid must not send twice");
 });
 
 // --- Feature A: group-icon REMOVE operation (SET is the multipart route in groupIconRoutes.ts) ---
