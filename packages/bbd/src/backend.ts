@@ -54,6 +54,7 @@ import { MessageSender, type SendResult } from "./messaging/MessageSender";
 import { IdempotencyCache } from "./messaging/IdempotencyCache";
 import { buildActionOperations } from "./api/operations/actionOperations";
 import { buildHandleOperations } from "./api/operations/handleOperations";
+import { buildIcloudOperations } from "./api/operations/icloudOperations";
 import { ContactsService } from "./contacts/ContactsService";
 import { MacContactsSource } from "./contacts/MacContactsSource";
 import { buildContactsOperations } from "./api/operations/contactsOperations";
@@ -468,6 +469,7 @@ export async function startBbdBackend(options: BackendOptions = {}): Promise<Run
             })
         )
         .registerAll(buildHandleOperations({ sender }))
+        .registerAll(buildIcloudOperations({ sender }))
         .registerAll(buildContactsOperations({ contacts }))
         .registerAll(buildFaceTimeOperations({ facetime: new FaceTimeService(transportFt, logger) }))
         .registerAll(

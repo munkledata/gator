@@ -83,6 +83,10 @@ export function buildCoreOperations(deps: CoreOperationDeps): Operation[] {
                     // Server-side contact-card assembly (`send-contact`) is always available in this
                     // build — a static capability so the app can offer "share contact" (feature-detect).
                     supports_send_contact: true,
+                    // The `icloud/account` endpoints (account info + send-from alias picker) require the
+                    // Private-API helper, so the honest capability is "true iff Private API is on" — a
+                    // static `true` would lie on private-API-off servers (the endpoints would 500).
+                    supports_icloud_account: cfg.enablePrivateApi,
                     rcs: cfg.rcsEnabled, // Google Messages RCS/SMS bridge available (Prompt 5)
                     // Live capability: the app uploads client error reports only when the operator
                     // has turned ingestion on (mirrors `rcs` reflecting `rcsEnabled`).

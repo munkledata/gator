@@ -251,6 +251,14 @@ export interface ServerInfoV1 {
      */
     supports_send_contact: boolean;
     /**
+     * Additive: true when the server can read/modify the signed-in iMessage account — the
+     * `icloud/account` endpoints (Apple ID, display name, and the send-from alias picker),
+     * which require the Private-API helper. Emitted as `enablePrivateApi` (the endpoints only
+     * work when the helper is present). The app gates the Settings "iMessage Account" row on
+     * this. An old server that predates it reads as `undefined` (falsy) on the client.
+     */
+    supports_icloud_account: boolean;
+    /**
      * Additive: true when the Google Messages RCS/SMS bridge is enabled (config `rcsEnabled`).
      * The app gates RCS-chat visibility on this capability. Omitted when the server predates the
      * flag — a client reads it as `undefined` (falsy), byte-identical to before for old servers.

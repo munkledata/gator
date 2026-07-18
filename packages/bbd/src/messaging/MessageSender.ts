@@ -412,6 +412,39 @@ export class MessageSender {
         if (res.error) throw new Error(res.error);
         return { guid: res.identifier, viaPrivateApi: true };
     }
+
+    /**
+     * Read the signed-in iMessage/iCloud account: Apple ID, display name, the active
+     * send-from alias, and the phone/email aliases (incl. the Apple-vetted subset the
+     * user may send from). The helper replies with the account dict nested under `data`,
+     * so it surfaces via `TransportResponse.data` (snake_case keys: apple_id/account_name/
+     * active_alias/aliases/vetted_aliases[{Alias}]/login_status_message). Returned RAW —
+     * the icloud operation normalizes it to the app's camelCase `AccountInfo` shape.
+     */
+    async getAccountInfo(): Promise<Record<string, unknown>> {
+        const action = "get-account-info";
+        if (!this.#transport.isConnected()) {
+            throw new Error(`"${action}" requires the Private API (helper not connected)`);
+        }
+        const res = await this.#transport.send({ action, data: {} });
+        if (res.error) throw new Error(res.error);
+        return (res.data ?? res.extra ?? {}) as Record<string, unknown>;
+    }
+
+    /**
+     * Set which Apple-vetted alias new iMessage chats are sent FROM. The helper action is
+     * `modify-active-alias` with `{ alias }`; the reply carries no meaningful payload (just
+     * an ack), so we surface only success/failure. Callers should validate `alias` against
+     * the account's vetted aliases first — the icloud operation does.
+     */
+    async setActiveAlias(alias: string): Promise<void> {
+        const action = "modify-active-alias";
+        if (!this.#transport.isConnected()) {
+            throw new Error(`"${action}" requires the Private API (helper not connected)`);
+        }
+        const res = await this.#transport.send({ action, data: { alias } });
+        if (res.error) throw new Error(res.error);
+    }
 }
 
 /** Drop undefined keys so optional fidelity fields aren't sent as nulls to the helper. */

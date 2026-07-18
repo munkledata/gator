@@ -286,6 +286,7 @@ test("server-info returns version aliases and feature/proxy flags", async () => 
     assert.equal(data.proxy_service, null, "tunnelProvider 'none' maps to null");
     assert.equal(data.supports_header_auth, true);
     assert.equal(data.supports_message_deleted, false, "capability defaults off when the reader isn't enabled (P6)");
+    assert.equal(data.supports_icloud_account, false, "icloud/account capability off when Private API is disabled");
     await app.close();
 });
 
@@ -318,6 +319,7 @@ test("server-info surfaces an active proxy + enabled private API", async () => {
     const data = res.json().data;
     assert.equal(data.private_api, true);
     assert.equal(data.proxy_service, "zrok");
+    assert.equal(data.supports_icloud_account, true, "icloud/account capability tracks Private API being on");
     await app.close();
 });
 
