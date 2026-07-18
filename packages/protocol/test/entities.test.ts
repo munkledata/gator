@@ -36,8 +36,11 @@ test("ServerInfoV1 carries supports_send_contact as a boolean capability flag", 
         proxy_service: null,
         supports_header_auth: true,
         supports_message_deleted: false,
-        supports_send_contact: true
+        supports_send_contact: true,
+        supports_icloud_account: false
     };
     assert.equal(info.supports_send_contact, true);
     assert.equal(typeof info.supports_send_contact, "boolean");
+    assert.equal(info.supports_icloud_account, false);
+    assert.equal(typeof info.supports_icloud_account, "boolean");
 });
