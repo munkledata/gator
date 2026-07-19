@@ -1,4 +1,12 @@
 import { build } from "esbuild";
+import { readFileSync } from "node:fs";
+
+// Stamp the reported server version from the root package.json (the maintained "gator" release
+// number — bbd's own package.json version is a frozen 0.0.0 placeholder). Injected into
+// backend.ts's `BBD_VERSION` via the esbuild `define` below, so GET /server/info reflects the
+// actual build instead of a hardcoded literal.
+const rootPkg = JSON.parse(readFileSync(new URL("../../../package.json", import.meta.url), "utf8"));
+const BBD_VERSION = `${rootPkg.version}-bbd`;
 
 /**
  * Bundles the bbd backend to CJS files the Electron shell can `utilityProcess.fork()`.
@@ -41,7 +49,11 @@ await build({
     // The ESM source uses `createRequire(import.meta.url)` to load native addons; in a
     // CJS bundle import.meta.url is invalid, so map it to the file's URL derived from
     // __filename (which CJS does provide).
-    define: { "import.meta.url": "__bbdImportMetaUrl" },
+    define: {
+        "import.meta.url": "__bbdImportMetaUrl",
+        // Replaces the `process.env.BBD_VERSION` read in backend.ts with the stamped literal.
+        "process.env.BBD_VERSION": JSON.stringify(BBD_VERSION)
+    },
     banner: { js: "const __bbdImportMetaUrl = require('node:url').pathToFileURL(__filename).href;" },
     plugins: [externalizeNativeOnly]
 });
