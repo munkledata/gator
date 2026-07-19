@@ -2,7 +2,8 @@ import { build } from "esbuild";
 import { readFileSync } from "node:fs";
 
 // Stamp the reported server version from the root package.json (the maintained "gator" release
-// number — bbd's own package.json version is a frozen 0.0.0 placeholder). Injected into
+// number — the single source of truth; every workspace package.json, bbd's included, is kept in
+// lockstep with it by scripts/bump-version.mjs, but the stamp reads root directly). Injected into
 // backend.ts's `BBD_VERSION` via the esbuild `define` below, so GET /server/info reflects the
 // actual build instead of a hardcoded literal.
 const rootPkg = JSON.parse(readFileSync(new URL("../../../package.json", import.meta.url), "utf8"));

@@ -1,6 +1,23 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { nextPatch, bumpVersionFiles } from "./bump-version.mjs";
+import { nextPatch, bumpVersionFiles, VERSION_FILES } from "./bump-version.mjs";
+
+test("VERSION_FILES covers every workspace package.json (guards against a dropped package)", () => {
+    const paths = VERSION_FILES.map(u => u.pathname);
+    // root package.json (not under packages/)
+    assert.ok(
+        paths.some(p => p.endsWith("/package.json") && !p.includes("/packages/")),
+        "root package.json must be in the lockstep set"
+    );
+    // every workspace package that carries the shared Gator version
+    for (const pkg of ["server", "ui", "bbd", "protocol"]) {
+        assert.ok(
+            paths.some(p => p.endsWith(`/packages/${pkg}/package.json`)),
+            `packages/${pkg}/package.json must be in the lockstep set`
+        );
+    }
+    assert.equal(VERSION_FILES.length, 5, "expected exactly 5 lockstep package.json files");
+});
 
 test("nextPatch increments the patch component", () => {
     assert.equal(nextPatch("2.0.1"), "2.0.2");
