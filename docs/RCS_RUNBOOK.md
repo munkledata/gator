@@ -63,11 +63,27 @@ alert), and it surfaces as:
 If the bridge is fully **unpaired** (never paired, or you hit Unpair), re-auth returns
 `409 not paired` — run the full pairing flow instead.
 
+### Automated refresh (prod) + the token-decoy gotcha
+
+On the prod host a LaunchAgent (`com.gator.rcs-refresh`, every 15 min) runs
+`gator-rcs-refresh.py` to do the above automatically: scrape the Firefox cookies, read
+Gator's per-boot admin token from its process args, and `POST /reauth-cookies`. Both the
+script and the plist are versioned + tested under
+[`packages/rcs-sidecar/ops/`](../packages/rcs-sidecar/ops/).
+
+**Gotcha — caused a silent prod outage on 2026-07-18:** Gator's command line carries
+short *decoy* `bbd-local-auth=` fragments *before* the real ~64-char token. The extractor
+MUST pick the **longest** `bbd-local-auth=<value>` match. An older `... | head -1` grabbed
+a 2-char decoy, logged `no Gator local-auth token`, and the cookie scrape silently stopped
+— so the bridge sat `connected:false` and every RCS send failed with no obvious cause. See
+`ops/README.md`; the fix is regression-tested in `ops/test_gator_rcs_refresh.py`.
+
 ## Failure modes
 
 | Symptom | Cause | Fix |
 |---|---|---|
 | `paired:true, connected:false`, auth-expired alert | Google cookies expired (most common) | Cookie re-auth (above) |
+| `connected:false` for a long time; refresh log says `no Gator local-auth token` | The auto-refresh couldn't read Gator's admin token (token-decoy bug, or Gator restarted) | Check `~/Library/Logs/gator-rcs-refresh.log`; ensure `ops/gator-rcs-refresh.py` picks the LONGEST `bbd-local-auth=` match; run it once by hand |
 | `connected:false` right after pairing, HTTP 401 on start | Cookies were stale/Chrome-DBSC-bound at capture | Re-capture in Firefox private, don't log out |
 | `ErrNoDevicesFound` during pairing | Phone not in "Google Account pairing" mode | Switch the phone's Device pairing mode, retry |
 | `ErrHadMultipleDevices` | Multiple phones on the Google account | Known libgm edge case; ensure the intended phone is the primary paired device |
