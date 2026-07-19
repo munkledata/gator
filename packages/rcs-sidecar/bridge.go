@@ -59,8 +59,18 @@ const reauthDebounce = 10 * time.Second
 // refresh (reconnectForAuth) only blocks reauthSettleTimeout (2.5s) — often too
 // short for the long-poll to reconnect — so the immediate retry would race a
 // not-yet-connected client and fail, surfacing as a 500 that "works on the next
-// send". This extra bounded wait lets the single retry land on a live session.
+// send". This extra bounded wait lets the retry land on a live session.
 const retrySettleTimeout = 8 * time.Second
+
+// maxPostRefreshAttempts bounds how many times withReauthRetry re-runs the operation
+// AFTER a token refresh, re-awaiting the refreshed long-poll to settle before each
+// attempt. A single attempt (the old behavior) loses the race when the reconnect's
+// long-poll is slow to re-establish (slow network / host waking from sleep): the one
+// retry fires against a not-yet-connected client and the send fails, "works on the next
+// send". Retrying a few times against a re-checked connection turns that into a success.
+// Bounded so a genuinely dead token/cookie set still fails fast (see the connected-break
+// in the loop below) instead of hanging the send.
+const maxPostRefreshAttempts = 3
 
 // rpcTimeout bounds one blocking libgm RPC (GetConversation/SendMessage/…).
 // libgm's sendMessageWithParams waits 5s for the phone's reply then blocks on the
@@ -105,6 +115,17 @@ type Bridge struct {
 	// nil (defaults to reconnectForAuth); tests inject a stub to exercise the
 	// retry logic without a live libgm session.
 	reconnectFn func() (bool, error)
+
+	// The settle-wait used between post-refresh retries in withReauthRetry. Real code
+	// leaves this nil (defaults to awaitConnected(retrySettleTimeout)); tests inject a
+	// stub to drive the multi-attempt settle loop without a live session.
+	settleFn func() bool
+
+	// The last cookie set applied via ReauthCookies, guarded by reauthMu (its only
+	// reader/writer). Lets a scheduled cookie scrape skip a redundant long-poll reconnect
+	// when it re-POSTs UNCHANGED cookies — the common case, since Google's cookies rotate
+	// over hours, not the scrape interval.
+	lastCookies map[string]string
 
 	hubMu       sync.Mutex
 	subscribers map[int]chan []byte
@@ -323,6 +344,20 @@ func (b *Bridge) ReauthCookies(cookies map[string]string) (bool, error) {
 	b.reauthMu.Lock()
 	defer b.reauthMu.Unlock()
 
+	// Skip the reconnect when the scrape re-POSTs the SAME cookies we already applied AND the
+	// long-poll is currently up. cli.Reconnect() tears the long-poll down and rebuilds it, which
+	// opens a brief connected:false window where every send fails — pure churn if nothing changed.
+	// A frequent scheduled scrape usually re-POSTs identical cookies (Google rotates them over
+	// hours), so this is the common path. We DON'T skip when disconnected: an unchanged-cookie
+	// scrape is then exactly how a dead long-poll gets recovered.
+	b.mu.RLock()
+	connectedNow := b.connectedLocked()
+	b.mu.RUnlock()
+	if connectedNow && cookiesEqual(b.lastCookies, cookies) {
+		b.log.Debug().Msg("Cookie reauth: cookies unchanged and session already connected — skipping reconnect")
+		return true, nil
+	}
+
 	// Swap the cookies on the live AuthData (thread-safe via CookiesLock), then
 	// reconnect so the fresh cookies are used for the token refresh + long-poll.
 	sess.SetCookies(cookies)
@@ -333,8 +368,10 @@ func (b *Bridge) ReauthCookies(cookies map[string]string) (bool, error) {
 		return false, fmt.Errorf("reconnect after cookie refresh failed: %w", err)
 	}
 	// Record the reconnect time so an on-demand reconnectForAuth within the debounce
-	// window skips redundantly tearing this fresh long-poll back down.
+	// window skips redundantly tearing this fresh long-poll back down, and remember the
+	// applied cookies so the next identical scrape can skip the reconnect above.
 	b.lastReauth = time.Now()
+	b.lastCookies = cloneCookies(cookies)
 
 	// Persist the updated AuthData (now carrying the fresh cookies) atomically.
 	b.saveSession()
@@ -449,20 +486,37 @@ func (b *Bridge) withReauthRetry(op string, fn func() error) error {
 		return fmt.Errorf("%s failed: the RCS session's Google login expired and the automatic token refresh was rejected — refresh the Google Messages cookies on the server dashboard (underlying: %w)", op, rerr)
 	}
 	// The refreshed session's long-poll may still be re-establishing when reconnect() returns
-	// (reconnectForAuth only waits reauthSettleTimeout). Retrying the op against a not-yet-connected
-	// client fails and surfaces as a 500 that "works on the next send"; wait (bounded) for the
-	// connection to actually settle before the single retry so it lands on a live session.
-	if !connected {
-		b.log.Info().Str("op", op).Dur("maxWait", retrySettleTimeout).Msg("awaiting refreshed RCS session to settle before retry")
-		connected = b.awaitConnected(retrySettleTimeout)
-		b.log.Info().Str("op", op).Bool("settled", connected).Msg("proceeding with post-refresh retry")
+	// (reconnectForAuth only waits reauthSettleTimeout). Retrying against a not-yet-connected
+	// client fails and surfaces as a 500 that "works on the next send". So retry up to
+	// maxPostRefreshAttempts times, re-awaiting the connection to settle before each attempt —
+	// on a slow long-poll a single 8s wait isn't enough, but a few of them is. Stop early on
+	// success, on a non-auth error (won't recover), or once we've retried against a LIVE session
+	// and STILL hit an auth error (the token/cookies are genuinely dead — retrying can't help).
+	settle := b.settleFn
+	if settle == nil {
+		settle = func() bool { return b.awaitConnected(retrySettleTimeout) }
 	}
-	if err2 := fn(); err2 != nil {
-		b.log.Warn().Err(err2).Str("op", op).Msg("RCS operation still failed after an automatic token refresh")
-		return err2
+	var lastErr error
+	for attempt := 1; attempt <= maxPostRefreshAttempts; attempt++ {
+		if !connected {
+			b.log.Info().Str("op", op).Int("attempt", attempt).Dur("maxWait", retrySettleTimeout).Msg("awaiting refreshed RCS session to settle before retry")
+			connected = settle()
+		}
+		lastErr = fn()
+		if lastErr == nil {
+			b.log.Info().Str("op", op).Int("attempt", attempt).Msg("RCS operation succeeded after an automatic token refresh")
+			return nil
+		}
+		if !isAuthError(lastErr) {
+			return lastErr // phone offline / timeout / server error — a settle-and-retry can't fix it
+		}
+		if connected {
+			break // retried against a live session and still auth-failing: cookies/token are dead
+		}
+		// still not connected — loop to await the long-poll again and retry
 	}
-	b.log.Info().Str("op", op).Msg("RCS operation succeeded after an automatic token refresh")
-	return nil
+	b.log.Warn().Err(lastErr).Str("op", op).Msg("RCS operation still failed after an automatic token refresh")
+	return lastErr
 }
 
 // reconnectForAuth refreshes the Google auth token by reconnecting with the STORED

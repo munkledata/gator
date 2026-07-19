@@ -152,6 +152,80 @@ func TestWithReauthRetry(t *testing.T) {
 	})
 }
 
+// TestWithReauthRetrySettleLoop exercises the multi-attempt settle loop added to fix the
+// "fails this send, works the next" race: when the token refresh reconnects but the long-poll
+// hasn't come up yet (connected=false), the op is retried across several settle waits instead
+// of a single one. Uses injected reconnectFn + settleFn so no live session is needed.
+func TestWithReauthRetrySettleLoop(t *testing.T) {
+	authErr := events.ErrInvalidCredentials
+
+	t.Run("not-connected refresh: retries across settle waits until the long-poll comes up", func(t *testing.T) {
+		b := NewBridge(zerolog.Nop(), "")
+		reconnects, settles, calls := 0, 0, 0
+		b.reconnectFn = func() (bool, error) { reconnects++; return false, nil } // refreshed, but not connected yet
+		b.settleFn = func() bool { settles++; return settles >= 2 }              // long-poll comes up on the 2nd await
+		err := b.withReauthRetry("send", func() error {
+			calls++
+			if settles >= 2 {
+				return nil // only succeeds once the session is actually connected
+			}
+			return authErr
+		})
+		// initial call (authErr) + attempt1 (settle=false, authErr) + attempt2 (settle=true, ok) = 3
+		if err != nil || calls != 3 || reconnects != 1 || settles != 2 {
+			t.Fatalf("got err=%v calls=%d reconnects=%d settles=%d; want nil/3/1/2", err, calls, reconnects, settles)
+		}
+	})
+
+	t.Run("never settles: gives up after maxPostRefreshAttempts with the last error", func(t *testing.T) {
+		b := NewBridge(zerolog.Nop(), "")
+		reconnects, settles, calls := 0, 0, 0
+		b.reconnectFn = func() (bool, error) { reconnects++; return false, nil }
+		b.settleFn = func() bool { settles++; return false } // long-poll never comes up
+		err := b.withReauthRetry("send", func() error { calls++; return authErr })
+		if !errors.Is(err, authErr) || calls != 1+maxPostRefreshAttempts || reconnects != 1 || settles != maxPostRefreshAttempts {
+			t.Fatalf("got err=%v calls=%d reconnects=%d settles=%d; want authErr/%d/1/%d",
+				err, calls, reconnects, settles, 1+maxPostRefreshAttempts, maxPostRefreshAttempts)
+		}
+	})
+
+	t.Run("connected refresh + persistent auth error: one retry then stop, no settle spin", func(t *testing.T) {
+		b := NewBridge(zerolog.Nop(), "")
+		reconnects, settles, calls := 0, 0, 0
+		b.reconnectFn = func() (bool, error) { reconnects++; return true, nil } // already connected
+		b.settleFn = func() bool { settles++; return true }
+		err := b.withReauthRetry("send", func() error { calls++; return authErr })
+		// connected → settle never called → one retry against the live session → break (dead cookies)
+		if !errors.Is(err, authErr) || calls != 2 || reconnects != 1 || settles != 0 {
+			t.Fatalf("got err=%v calls=%d reconnects=%d settles=%d; want authErr/2/1/0", err, calls, reconnects, settles)
+		}
+	})
+}
+
+// TestCookiesEqual pins the diff that lets ReauthCookies skip a redundant reconnect when a
+// scheduled scrape re-POSTs unchanged cookies.
+func TestCookiesEqual(t *testing.T) {
+	cases := []struct {
+		name string
+		a, b map[string]string
+		want bool
+	}{
+		{"both nil", nil, nil, true},
+		{"nil vs empty", nil, map[string]string{}, true},
+		{"identical (order-independent)", map[string]string{"SID": "x", "HSID": "y"}, map[string]string{"HSID": "y", "SID": "x"}, true},
+		{"different value", map[string]string{"SID": "x"}, map[string]string{"SID": "z"}, false},
+		{"different length", map[string]string{"SID": "x"}, map[string]string{"SID": "x", "HSID": "y"}, false},
+		{"same length, different key", map[string]string{"SID": "x", "HSID": "y"}, map[string]string{"SID": "x", "OSID": "y"}, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := cookiesEqual(tc.a, tc.b); got != tc.want {
+				t.Fatalf("cookiesEqual(%v, %v) = %v, want %v", tc.a, tc.b, got, tc.want)
+			}
+		})
+	}
+}
+
 func contains(s, sub string) bool {
 	for i := 0; i+len(sub) <= len(s); i++ {
 		if s[i:i+len(sub)] == sub {

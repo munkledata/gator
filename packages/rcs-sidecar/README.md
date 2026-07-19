@@ -116,6 +116,29 @@ best-known state; `GET /status` reflects the fully settled value shortly after.
 Only valid when already paired — an unpaired bridge returns **409** (`not paired
 — pair first via /pair/start`). **Cookie values are never logged.**
 
+### Send-time auth resilience (`withReauthRetry`)
+
+Two failure modes made sends intermittently fail with a "couldn't get a fresh
+token" 500 even though the credentials were fine. Both are handled on the send
+path, so no cookie re-paste is needed:
+
+- **Slow long-poll after a token refresh.** When a send hits an expired Tachyon
+  token, `withReauthRetry` reconnects (reusing stored cookies) and retries. The
+  refreshed long-poll can take longer than one settle window to re-establish
+  (slow network, host waking from sleep), so a single retry raced a not-yet-live
+  session and failed — "works on the next send." It now retries up to
+  `maxPostRefreshAttempts` (3) times, re-awaiting the connection to settle before
+  each attempt, and stops early on success, on a non-auth error, or once it has
+  retried against a *live* session and still hit an auth error (cookies/token
+  genuinely dead — retrying can't help).
+- **Reconnect churn from the scheduled cookie scrape.** `POST /reauth-cookies`
+  used to `Client.Reconnect()` on *every* call, opening a brief `connected:false`
+  window each time — during which sends fail. It now **skips the reconnect when
+  the incoming cookies are unchanged AND the session is already connected** (the
+  common case: a frequent scrape re-POSTs identical cookies, since Google rotates
+  them over hours). It still reconnects when disconnected, so an unchanged-cookie
+  scrape remains the way a dead long-poll gets recovered.
+
 ## Status consistency (connected vs paired)
 
 `GET /status` derives `connected` from the session being **fully settled**, not

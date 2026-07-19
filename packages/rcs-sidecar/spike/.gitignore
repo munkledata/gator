@@ -1,0 +1,8 @@
+# Live Google account credentials must NEVER be committed. Real cookies were
+# committed here once by mistake and later purged from git history (2026-07).
+# These spike captures are throwaway prototype data — keep them out of git for good.
+cookies.txt
+session.json
+*.cookies
+*cookies*.txt
+*session*.json

@@ -52,6 +52,34 @@ func parseCookies(raw string) (cookies map[string]string, missing []string, err 
 	return cookies, missing, nil
 }
 
+// cookiesEqual reports whether two cookie maps hold exactly the same name→value
+// pairs. Used by ReauthCookies to skip a redundant long-poll reconnect when a
+// scheduled scrape re-POSTs unchanged cookies. Nil and empty maps compare equal.
+func cookiesEqual(a, b map[string]string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for name, val := range a {
+		if bv, ok := b[name]; !ok || bv != val {
+			return false
+		}
+	}
+	return true
+}
+
+// cloneCookies returns a shallow copy so a stored reference can't be mutated by a
+// later caller. Nil in → nil out.
+func cloneCookies(in map[string]string) map[string]string {
+	if in == nil {
+		return nil
+	}
+	out := make(map[string]string, len(in))
+	for k, v := range in {
+		out[k] = v
+	}
+	return out
+}
+
 // extractCookieString pulls the raw "name=value; ..." string out of whatever
 // the caller supplied (raw header, bare string, or "Copy as cURL" paste).
 func extractCookieString(raw string) string {
