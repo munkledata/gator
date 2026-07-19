@@ -128,6 +128,11 @@ export const ConfigSchema = z
         // dashboard's "Open Log Location" button opens. Off by default (logs are otherwise in-memory
         // only and lost on restart). Applied at boot; toggling it takes effect on the next restart.
         persistLogs: z.boolean().default(false),
+        // Accept client error-report uploads (POST /api/v1/error-reports) and write categorized
+        // (fingerprinted) logs to <userData>/error-reports. Off by default — opt-in on the receiving
+        // side (like persistLogs); the server advertises `supports_error_log_upload` = this flag, so
+        // the app only uploads once the operator turns it on. Applied live (no restart).
+        errorLogIngestionEnabled: z.boolean().default(false),
         notifications: NotificationsConfigSchema
     })
     // passthrough() keeps the wider legacy config surface (the UI reads ~40 snake_case

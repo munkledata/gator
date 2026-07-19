@@ -83,7 +83,10 @@ export function buildCoreOperations(deps: CoreOperationDeps): Operation[] {
                     // Server-side contact-card assembly (`send-contact`) is always available in this
                     // build — a static capability so the app can offer "share contact" (feature-detect).
                     supports_send_contact: true,
-                    rcs: cfg.rcsEnabled // Google Messages RCS/SMS bridge available (Prompt 5)
+                    rcs: cfg.rcsEnabled, // Google Messages RCS/SMS bridge available (Prompt 5)
+                    // Live capability: the app uploads client error reports only when the operator
+                    // has turned ingestion on (mirrors `rcs` reflecting `rcsEnabled`).
+                    supports_error_log_upload: cfg.errorLogIngestionEnabled
                 };
             }
         }),

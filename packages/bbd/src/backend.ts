@@ -90,6 +90,8 @@ import { RcsMediaCache } from "./rcs/RcsMediaCache";
 import { RcsSender } from "./rcs/RcsSender";
 import { buildRcsOperations } from "./api/operations/rcsOperations";
 import { buildWebhookOperations } from "./api/operations/webhookOperations";
+import { buildErrorReportOperations } from "./api/operations/errorReportOperations";
+import { ErrorReportStore } from "./errors/ErrorReportStore";
 import { buildBackupOperations } from "./api/operations/backupOperations";
 import { DrizzleBackupStore } from "./backups/DrizzleBackupStore";
 import { wireMessageFanout } from "./serialize/messageFanout";
@@ -102,7 +104,11 @@ import { mountFirebaseSetupRoutes } from "./api/firebaseSetupRoutes";
 import type { OAuthFetch } from "./notifications/fcm/googleOAuth";
 import type { Service } from "./core/lifecycle";
 
-export const BBD_VERSION = "2.0.0-bbd";
+// Reported to clients via GET /api/v1/server/info (the app's "Server version" row) and
+// GET /admin/status. Injected at bundle time by esbuild (scripts/build.mjs) from the root
+// package.json version, so it tracks each release instead of a frozen literal. Under tsx
+// (dev / tests) the define isn't applied and process.env.BBD_VERSION is unset → "dev".
+export const BBD_VERSION = process.env.BBD_VERSION ?? "dev";
 
 // Fastify defaults bodyLimit to 1 MB. The legacy base64 JSON `send-attachment` op is bounded by
 // this (it buffers the whole body in memory), so keep a modest raise for any small base64 caller —
@@ -415,6 +421,8 @@ export async function startBbdBackend(options: BackendOptions = {}): Promise<Run
     // Declared before the registry so the read operations can merge RCS rows (Prompt 6); the
     // listener (below) writes into the same store.
     const rcsCache = new RcsCacheStore(path.join(userDataPath, "rcs.db"));
+    // Categorized on-disk sink for uploaded client error reports (fingerprint + JSONL per issue).
+    const errorReportStore = new ErrorReportStore(path.join(userDataPath, "error-reports"));
     // Live `rcsEnabled` gate reused by the read-op merge + the RCS attachment route: when false,
     // every read response is byte-identical to the chat.db-only path (frozen-contract guarantee).
     const rcsEnabled = (): boolean => Boolean((configStore.getConfig() as Record<string, unknown>).rcsEnabled);
@@ -486,6 +494,15 @@ export async function startBbdBackend(options: BackendOptions = {}): Promise<Run
         logger
     );
     registry.registerAll(buildWebhookOperations({ store: webhookStore }));
+    // Client error-report ingestion (opt-in via `errorLogIngestionEnabled`; the server-info
+    // capability reflects the same flag so the app only uploads when it's on).
+    registry.registerAll(
+        buildErrorReportOperations({
+            store: errorReportStore,
+            isEnabled: () =>
+                Boolean((configStore.getConfig() as Record<string, unknown>).errorLogIngestionEnabled)
+        })
+    );
 
     // Client theme/settings backup sync (Batch 8). A save/delete emits the
     // theme-backup-*/settings-backup-* events to BOTH the socket clients and the webhook

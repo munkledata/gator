@@ -229,6 +229,13 @@ export interface ServerInfoV1 {
      * flag — a client reads it as `undefined` (falsy), byte-identical to before for old servers.
      */
     rcs?: boolean;
+    /**
+     * Additive: true when the server accepts client error-report uploads (POST /api/v1/error-reports)
+     * and writes categorized logs to disk (config `errorLogIngestionEnabled`). The app gates uploads
+     * on this. Omitted when the server predates the flag — a client reads it as `undefined` (falsy),
+     * byte-identical to before for old servers.
+     */
+    supports_error_log_upload?: boolean;
 }
 
 /** One phone number on a {@link ContactCardV1}. `label` (e.g. "cell", "home", "work") is optional. */
