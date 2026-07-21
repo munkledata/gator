@@ -1,6 +1,7 @@
 import { appleDateToUnixMs, isEmojiReaction, REACTION_TYPES, SCHEDULE_TYPE } from "../data/imessage/appleConstants";
 import { attributedBodyText } from "../data/imessage/attributedBody";
 import { parseMessageSummaryInfo } from "../data/imessage/messageSummaryInfo";
+import { parsePayloadData } from "../data/imessage/payloadData";
 import { serializeAttachment, type AttachmentDimensions } from "./attachmentSerializer";
 import { serializeChat } from "./chatSerializer";
 import { serializeHandle } from "./handleSerializer";
@@ -116,6 +117,16 @@ export function serializeMessage(row: Record<string, unknown>, extra?: MessageEx
     if (nonZero(row["date_edited"]) || nonZero(row["date_retracted"])) {
         const summary = parseMessageSummaryInfo(row["message_summary_info"]);
         if (summary) out.messageSummaryInfo = summary;
+    }
+    // Rich-link preview (URL balloons): the SENDER's device already fetched the page's
+    // title/summary/image and archived it into payload_data — decode it so clients render the
+    // link card without re-fetching the URL (which bot-hostile sites serve a blank shell to).
+    // Presence-driven (style (b)) and double-gated: emitted only for the URL balloon bundle id
+    // AND when the blob decodes to real data (a placeholder RichLink — link sent before its
+    // metadata resolved — parses to null). Ordinary messages stay byte-identical to before.
+    if (row["payload_data"] && str(row["balloon_bundle_id"]) === "com.apple.messages.URLBalloonProvider") {
+        const payload = parsePayloadData(row["payload_data"]);
+        if (payload) out.payloadData = payload;
     }
     // Apple "Send Later" (macOS 15+): flag a scheduled message so sync/query paths (which — unlike
     // the live listener — do NOT suppress) let clients badge a synced-but-pending row. Presence-driven

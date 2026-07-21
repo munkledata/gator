@@ -89,6 +89,33 @@ export interface MessageV1 {
      */
     isScheduled?: boolean;
     /**
+     * Additive: the decoded rich-link preview of a URL balloon
+     * (`balloonBundleId === "com.apple.messages.URLBalloonProvider"`) — the LPLinkMetadata
+     * the SENDER's device already fetched (title/summary/site + image/icon/video URLs), so a
+     * client can render the link card without re-fetching the URL. Presence-driven (style
+     * (b)): present only when the `payload_data` blob decodes to real data; omitted for
+     * non-URL messages, app balloons, and placeholder RichLinks (link sent before its
+     * metadata resolved), so those stay byte-identical to before. No capability flag —
+     * clients use-if-present and fall back to their own fetch otherwise.
+     */
+    payloadData?: {
+        urlData: {
+            /** The resolved page URL, usually post-redirect. */
+            url: string | null;
+            /** The URL as originally typed/sent. */
+            originalUrl: string | null;
+            title: string | null;
+            summary: string | null;
+            siteName: string | null;
+            /** LPLinkMetadata itemType (e.g. "article", "product.item"). */
+            itemType: string | null;
+            /** Preview image URL the sender's device recorded (public https, typically a CDN). */
+            imageUrl: string | null;
+            iconUrl: string | null;
+            videoUrl: string | null;
+        }[];
+    };
+    /**
      * Additive: appears only when the caller passed the matching `attachments` `with`
      * hydration. A no-`with` query is byte-identical to before — the key is omitted
      * entirely, not set to undefined or `[]`.
