@@ -1,0 +1,113 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import {
+    INTERRUPTED_ERROR,
+    InMemoryBackupRunStore,
+    RUN_HISTORY_LIMIT,
+    intervalMs,
+    type BackupRunStore
+} from "../src/message-backup/BackupRun";
+import { DrizzleBackupRunStore } from "../src/message-backup/DrizzleBackupRunStore";
+
+test("intervalMs maps the three schedules", () => {
+    assert.equal(intervalMs("hourly"), 3_600_000);
+    assert.equal(intervalMs("daily"), 86_400_000);
+    assert.equal(intervalMs("weekly"), 604_800_000);
+});
+
+/** Run the same behavioral suite against both implementations. */
+function suite(name: string, makeStore: () => { store: BackupRunStore; cleanup?: () => void }) {
+    test(`${name}: create/finish/list round-trip, newest first`, async () => {
+        const { store, cleanup } = makeStore();
+        try {
+            const a = await store.create("manual", 1000);
+            const b = await store.create("scheduled", 2000);
+            await store.finish(
+                a.id,
+                { status: "success", chatsExported: 3, attachmentsCopied: 12, bytesCopied: 999, snapshotName: "chat-x.db" },
+                1500
+            );
+            await store.finish(b.id, { status: "failed", error: "mount failed" }, 2500);
+
+            const runs = await store.list();
+            assert.equal(runs.length, 2);
+            // Newest first.
+            assert.equal(runs[0]!.id, b.id);
+            assert.equal(runs[0]!.status, "failed");
+            assert.equal(runs[0]!.error, "mount failed");
+            assert.equal(runs[0]!.finishedAt, 2500);
+            assert.equal(runs[1]!.status, "success");
+            assert.equal(runs[1]!.chatsExported, 3);
+            assert.equal(runs[1]!.attachmentsCopied, 12);
+            assert.equal(runs[1]!.bytesCopied, 999);
+            assert.equal(runs[1]!.snapshotName, "chat-x.db");
+
+            const latest = await store.latest();
+            assert.equal(latest?.id, b.id);
+        } finally {
+            cleanup?.();
+        }
+    });
+
+    test(`${name}: history prunes to the newest ${RUN_HISTORY_LIMIT} rows`, async () => {
+        const { store, cleanup } = makeStore();
+        try {
+            for (let i = 0; i < RUN_HISTORY_LIMIT + 5; i++) {
+                const run = await store.create("scheduled", i);
+                await store.finish(run.id, { status: "success" }, i);
+            }
+            const runs = await store.list(RUN_HISTORY_LIMIT + 10);
+            assert.equal(runs.length, RUN_HISTORY_LIMIT);
+            // The oldest 5 are gone; the newest survives.
+            assert.equal(runs[0]!.startedAt, RUN_HISTORY_LIMIT + 4);
+            assert.equal(runs[runs.length - 1]!.startedAt, 5);
+        } finally {
+            cleanup?.();
+        }
+    });
+
+    test(`${name}: markInterrupted fails orphaned running rows only`, async () => {
+        const { store, cleanup } = makeStore();
+        try {
+            const done = await store.create("manual", 100);
+            await store.finish(done.id, { status: "success" }, 150);
+            await store.create("scheduled", 200); // left running, as after a crash
+
+            const recovered = await store.markInterrupted(300);
+            assert.equal(recovered, 1);
+
+            const runs = await store.list();
+            const orphan = runs.find(r => r.trigger === "scheduled")!;
+            assert.equal(orphan.status, "failed");
+            assert.equal(orphan.error, INTERRUPTED_ERROR);
+            assert.equal(orphan.finishedAt, 300);
+            // The completed run is untouched.
+            assert.equal(runs.find(r => r.id === done.id)!.status, "success");
+        } finally {
+            cleanup?.();
+        }
+    });
+
+    test(`${name}: finish on an unknown id is a no-op`, async () => {
+        const { store, cleanup } = makeStore();
+        try {
+            await store.finish("nope", { status: "success" });
+            assert.equal((await store.list()).length, 0);
+        } finally {
+            cleanup?.();
+        }
+    });
+}
+
+suite("InMemoryBackupRunStore", () => ({ store: new InMemoryBackupRunStore() }));
+
+suite("DrizzleBackupRunStore", () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "gator-backup-runs-"));
+    return {
+        store: new DrizzleBackupRunStore(path.join(dir, "config.db")),
+        cleanup: () => rmSync(dir, { recursive: true, force: true })
+    };
+});

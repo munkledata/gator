@@ -62,6 +62,13 @@ const SECRET_SPECS: readonly SecretSpec[] = [
         deserialize: s => s
     },
     {
+        key: "messageBackupSmbPassword",
+        account: "messageBackupSmbPassword",
+        path: ["messageBackupSmbPassword"],
+        serialize: asString,
+        deserialize: s => s
+    },
+    {
         // zrok token lives in the .passthrough() surface (not the typed core) — keyed snake_case.
         key: "zrok_token",
         account: "zrok_token",

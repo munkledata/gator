@@ -14,6 +14,7 @@ import { StartMinimizedField } from '../../../components/fields/StartMinimizedFi
 import { OpenFindMyOnStartupField } from 'app/components/fields/OpenFindMyOnStartupField';
 import { FindMyKeysField } from 'app/components/fields/FindMyKeysField';
 import { AutoLockMacField } from 'app/components/fields/AutoLockMacField';
+import { MessageBackupField } from 'app/components/fields/MessageBackupField';
 
 
 export const FeatureSettings = (): JSX.Element => {
@@ -36,6 +37,8 @@ export const FeatureSettings = (): JSX.Element => {
                 <AutoLockMacField />
                 <Box style={{ flex: 1 }} />
                 <HideDockIconField />
+                <Box style={{ flex: 1 }} />
+                <MessageBackupField />
                 <Box style={{ flex: 1 }} />
                 <Accordion multiple>
                     <Accordion.Item value="advanced-feature-settings">

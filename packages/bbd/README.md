@@ -22,6 +22,7 @@ container the daemon boots from (`bootstrap/daemon.ts` → `backend.ts`).
 | `rcs/` | The RCS bridge: supervises the Go sidecar, consumes its event stream, caches, and maps RCS ↔ v1/iMessage shapes. |
 | `findmy/` | Find My friends/devices, including the cache-decryption pipeline (`findmy/decrypt/`). |
 | `webhooks/`, `backups/`, `contacts/`, `facetime/`, `messaging/` | Webhook delivery (with SSRF guard), theme/settings backup store, contacts + avatars, FaceTime, and send-idempotency. |
+| `message-backup/` | Automatic message/attachment backup: dated `chat.db` snapshots (SQLite online-backup API), per-conversation JSON exports, and incremental attachment copies to a local folder or a self-mounted SMB share. See `docs/MESSAGE_BACKUP.md`. **Distinct from `backups/`** (client theme/settings blobs). |
 | `data/config-db/` | The SQLite config store (Drizzle + better-sqlite3), with cloud credentials vaulted into the macOS Keychain. |
 
 Bundled to CommonJS with esbuild (`npm run build` → `dist/daemon-entry.cjs`, which the shell forks).

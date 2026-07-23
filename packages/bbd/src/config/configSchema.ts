@@ -124,6 +124,21 @@ export const ConfigSchema = z
         // caches (the only lever on macOS 14.4+). The dashboard persists the snake_case
         // `open_findmy_on_startup`; this typed key is what the daemon reads.
         openFindmyOnStartup: z.boolean().default(false),
+        // Message backup — periodic archive of chat.db snapshots, per-conversation JSON
+        // exports, and incremental attachment copies to a local folder or an SMB share the
+        // daemon mounts itself (message-backup/MessageBackupService.ts). Flat keys so the
+        // UI's snake_case <-> camelCase mapping round-trips them like the other config.
+        messageBackupEnabled: z.boolean().default(false),
+        messageBackupDestinationType: z.enum(["folder", "smb"]).default("folder"),
+        messageBackupFolderPath: z.string().default(""),
+        // e.g. "smb://server/share" (a Windows-style "//server/share" is normalized on use).
+        messageBackupSmbUrl: z.string().default(""),
+        messageBackupSmbUsername: z.string().default(""),
+        // Vaulted in the macOS Keychain (VaultedConfigStore) and stripped from every
+        // config read path (sanitize.ts).
+        messageBackupSmbPassword: z.string().default(""),
+        messageBackupInterval: z.enum(["hourly", "daily", "weekly"]).default("daily"),
+        messageBackupRetainSnapshots: z.number().int().min(1).default(7),
         // When on, tee log lines to a rolling on-disk file in the app's logs dir — the folder the
         // dashboard's "Open Log Location" button opens. Off by default (logs are otherwise in-memory
         // only and lost on restart). Applied at boot; toggling it takes effect on the next restart.

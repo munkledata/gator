@@ -13,6 +13,8 @@ export const SECRET_TOP_LEVEL_KEYS: readonly string[] = [
     "password",
     "cloudflareDdnsApiToken",
     "cloudflare_ddns_api_token",
+    "messageBackupSmbPassword",
+    "message_backup_smb_password",
     "zrok_token"
 ];
 

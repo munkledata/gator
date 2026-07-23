@@ -94,6 +94,9 @@ import { buildWebhookOperations } from "./api/operations/webhookOperations";
 import { buildErrorReportOperations } from "./api/operations/errorReportOperations";
 import { ErrorReportStore } from "./errors/ErrorReportStore";
 import { buildBackupOperations } from "./api/operations/backupOperations";
+import { buildMessageBackupOperations } from "./api/operations/messageBackupOperations";
+import { DrizzleBackupRunStore } from "./message-backup/DrizzleBackupRunStore";
+import { MessageBackupService } from "./message-backup/MessageBackupService";
 import { DrizzleBackupStore } from "./backups/DrizzleBackupStore";
 import { wireMessageFanout } from "./serialize/messageFanout";
 import { capMessagePushPayload } from "./serialize/pushPayloadCap";
@@ -527,6 +530,35 @@ export async function startBbdBackend(options: BackendOptions = {}): Promise<Run
         webhookSubscriber.onEvent(event, data).catch(e => logger.error(`webhook onEvent(${event}) failed`, e));
     };
     registry.registerAll(buildBackupOperations({ store: new DrizzleBackupStore(dbPath), emit: emitDomain }));
+
+    // Message backup (message-backup/ — DISTINCT from the theme/settings blobs above):
+    // scheduled chat.db snapshots + JSON conversation exports + incremental attachment
+    // copies to a local folder or a self-mounted SMB share. Settings are read live from
+    // config on every tick/run, so toggling them needs no restart and no config-changed
+    // hook. The SMB password reaches this closure fully hydrated (VaultedConfigStore).
+    const messageBackupService = new MessageBackupService({
+        settings: () => {
+            const cfg = configStore.getConfig();
+            return {
+                enabled: Boolean(cfg.messageBackupEnabled),
+                destinationType: cfg.messageBackupDestinationType,
+                folderPath: cfg.messageBackupFolderPath,
+                smbUrl: cfg.messageBackupSmbUrl,
+                smbUsername: cfg.messageBackupSmbUsername,
+                smbPassword: cfg.messageBackupSmbPassword,
+                interval: cfg.messageBackupInterval,
+                retainSnapshots: cfg.messageBackupRetainSnapshots
+            };
+        },
+        runStore: new DrizzleBackupRunStore(dbPath),
+        chatDbPath,
+        attachmentRoot: path.join(messagesDir, "Attachments"),
+        tmpDir: path.join(userDataPath, "cache", "message-backup"),
+        emit: emitToAuthed,
+        logger,
+        runner: new OsascriptRunner()
+    });
+    registry.registerAll(buildMessageBackupOperations({ service: messageBackupService }));
 
     // Forward live Private-API helper events (typing indicators, read receipts,
     // group rename/participant changes, incoming FaceTime, etc.) to socket + webhook
@@ -1191,6 +1223,12 @@ export async function startBbdBackend(options: BackendOptions = {}): Promise<Run
         stop: () => scheduler.stop()
     };
 
+    const messageBackupBgService: Service = {
+        name: "message-backup",
+        start: () => messageBackupService.start(),
+        stop: () => messageBackupService.stop()
+    };
+
     const ddnsService: Service = {
         name: "cloudflare-ddns",
         start: () => cloudflareDdns.start(),
@@ -1244,6 +1282,7 @@ export async function startBbdBackend(options: BackendOptions = {}): Promise<Run
             tlsService,
             tunnelService,
             schedulerService,
+            messageBackupBgService,
             readPathService,
             ddnsService,
             findMyService,

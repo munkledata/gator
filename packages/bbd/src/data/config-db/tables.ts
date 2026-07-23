@@ -56,6 +56,26 @@ export const webhooksTable = sqliteTable("webhooks", {
     createdAt: integer("created_at").notNull()
 });
 
+/**
+ * Message-backup run history (message-backup/): one row per backup attempt so the
+ * dashboard can show outcomes and the scheduler can compute the next due time from
+ * persisted timestamps. Pruned to the newest ~50 rows on insert. NOT related to the
+ * `backups` table above (client theme/settings blobs).
+ */
+export const messageBackupRunsTable = sqliteTable("message_backup_runs", {
+    id: text("id").primaryKey(),
+    trigger: text("trigger", { enum: ["manual", "scheduled"] }).notNull(),
+    // `running` rows found at startup were orphaned by a crash → marked failed ("interrupted").
+    status: text("status", { enum: ["running", "success", "failed"] }).notNull(),
+    startedAt: integer("started_at").notNull(),
+    finishedAt: integer("finished_at"),
+    error: text("error"),
+    chatsExported: integer("chats_exported"),
+    attachmentsCopied: integer("attachments_copied"),
+    bytesCopied: integer("bytes_copied"),
+    snapshotName: text("snapshot_name")
+});
+
 /** Scheduled (future-dated) messages — must survive restarts, hence persisted here. */
 export const scheduledMessagesTable = sqliteTable("scheduled_messages", {
     id: text("id").primaryKey(),
