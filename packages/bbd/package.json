@@ -1,6 +1,6 @@
 {
   "name": "@bluebubbles/bbd",
-  "version": "2.0.7",
+  "version": "2.0.8",
   "private": true,
   "type": "module",
   "description": "bbd — the headless BlueBubbles/Gator daemon: unified API (Fastify + Socket.IO), iMessage read/write paths, scheduler, notifications (FCM/WebPush), networking (DDNS/zrok/TLS), private-API transport, FindMy, RCS bridge, webhooks, and backups. Forked as a child process by the @bluebubbles/server Electron shell.",
