@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { z } from "zod";
-import { executeOperation, AdminOnlyError } from "../src/api/execute";
+import { executeOperation, AdminOnlyError, BridgeUnavailableError } from "../src/api/execute";
 import { defineOperation } from "../src/api/Operation";
 import { RateLimiter } from "../src/api/auth";
 import { createConsoleLogger } from "../src/core/logger";
@@ -110,4 +110,22 @@ test("a handler throwing AdminOnlyError maps to a 403 (not 500) (audit F15)", as
     const denied = await executeOperation(op, { input: {}, credential: "pw" }, ctx, { password: "pw" });
     assert.equal(denied.status, 403);
     assert.equal(denied.error?.type, "admin_only");
+});
+
+test("a handler throwing BridgeUnavailableError maps to a 503 retryable envelope (not 500)", async () => {
+    const op = defineOperation({
+        name: "bridge-down-op",
+        method: "POST",
+        path: "/x",
+        auth: false,
+        input: z.object({}),
+        summary: "t",
+        handler: async () => {
+            throw new BridgeUnavailableError();
+        }
+    });
+    const r = await executeOperation(op, { input: {} }, ctx, { password: "pw" });
+    assert.equal(r.status, 503);
+    assert.equal(r.error?.type, "bridge_unavailable");
+    assert.equal(r.error?.retryable, true);
 });

@@ -1,12 +1,12 @@
 import { z } from "zod";
 import type { ContactCardV1 } from "@bluebubbles/protocol";
 import { defineOperation, type Operation } from "../Operation";
-import { NotFoundError } from "../execute";
+import { BridgeUnavailableError, NotFoundError } from "../execute";
 import type { MessageSender, MultipartPart, SendResult } from "../../messaging/MessageSender";
 import type { IdempotencyCache } from "../../messaging/IdempotencyCache";
 import { buildVCard, contactFileName } from "../../messaging/vcard";
 import { serializeChat } from "../../serialize/chatSerializer";
-import { rcsSendErrorCode, type RcsSender } from "../../rcs/RcsSender";
+import { isRetryableRcsSendError, rcsSendErrorCode, type RcsSender } from "../../rcs/RcsSender";
 import type { RcsSidecarConversation } from "../../rcs/rcsTypes";
 import { isRcsChatGuid, rcsConversationIdFromGuid, mapRcsConversationToChat } from "../../rcs/rcsMapping";
 import { resolveOutboundReaction } from "../../rcs/rcsReactions";
@@ -81,7 +81,7 @@ export interface ActionOperationDeps {
      * send-phase failure asynchronously instead of holding the request open. Optional — when absent
      * (or no tempGuid) `send-attachment` stays synchronous so a failure still 500s.
      */
-    onRcsSendError?: (tempGuid: string, chatGuid: string, errorCode: number) => void;
+    onRcsSendError?: (tempGuid: string, chatGuid: string, errorCode: number, retryable?: boolean) => void;
     /**
      * Dedup cache for outbound sends, keyed by the client `tempGuid`. When present, a retried
      * `send-message`/`send-attachment` carrying a tempGuid the server has already handled replays
@@ -89,6 +89,15 @@ export interface ActionOperationDeps {
      * tempGuid) behaves exactly as before (no dedup).
      */
     idempotency?: IdempotencyCache<SendResult>;
+    /**
+     * Live "is the sidecar CHILD PROCESS up" probe (`RcsSidecarService.isRunning`). The send
+     * paths check it before dialing the sidecar so a send during a supervisor restart window
+     * fails FAST with a typed {@link BridgeUnavailableError} (→ 503 retryable) instead of an
+     * ECONNREFUSED "fetch failed" 500. Optional — absent skips the pre-flight (tests, or a
+     * dev wiring without the supervisor); the transport-level wrap in RcsSender still catches
+     * the refusal, just with a less specific message.
+     */
+    rcsReady?: () => boolean;
 }
 
 /**
@@ -161,6 +170,14 @@ export function buildActionOperations(deps: ActionOperationDeps): Operation[] {
     // check on top of this decides per-request whether an action targets the sidecar vs iMessage.
     const rcsActive = (): boolean => Boolean(deps.rcsEnabled?.() && deps.rcsSender);
     const routesToRcs = (guid: string): boolean => rcsActive() && isRcsChatGuid(guid);
+    // Fail FAST (typed 503, retryable) when the sidecar child is down/restarting — an RCS-routed
+    // send can never fall through to iMessage, so without this it dialed a dead loopback socket
+    // and surfaced an opaque ECONNREFUSED 500. Called at the top of every RCS send branch.
+    const assertBridgeReady = (): void => {
+        if (deps.rcsReady && !deps.rcsReady()) {
+            throw new BridgeUnavailableError();
+        }
+    };
 
     /**
      * The core attachment-send body — the exact pipeline `send-attachment` runs (iMessage Private
@@ -184,6 +201,7 @@ export function buildActionOperations(deps: ActionOperationDeps): Operation[] {
         // Same async-correlation contract as send-message: ack the tmpID, the real id arrives
         // later on `/events`. `subject` doubles as the media caption (RCS has no subject line).
         if (routesToRcs(att.chatGuid)) {
+            assertBridgeReady();
             const rcsSender = deps.rcsSender!;
             const convId = rcsConversationIdFromGuid(att.chatGuid);
             const mime = mimeFromName(att.name);
@@ -200,7 +218,15 @@ export function buildActionOperations(deps: ActionOperationDeps): Operation[] {
                 const chatGuid = att.chatGuid;
                 void rcsSender
                     .sendMedia(convId, att.subject ?? "", att.name, mime, att.data, tempGuid)
-                    .catch((err: unknown) => onErr(tempGuid, chatGuid, rcsSendErrorCode(err)));
+                    .catch((err: unknown) => {
+                        // The idempotency cache holds this send's synthetic success ack (minted at
+                        // immediate-ack time) — evict it BEFORE reporting the failure, or the app's
+                        // same-tempGuid retry replays the stale "success" instead of re-sending.
+                        deps.idempotency?.evict(tempGuid);
+                        // Send-phase failure: nothing reached Google, so a retry can't duplicate —
+                        // mark transport/bridge-class failures retryable for the app's auto-retry.
+                        onErr(tempGuid, chatGuid, rcsSendErrorCode(err), isRetryableRcsSendError(err));
+                    });
                 return { guid: tempGuid, viaPrivateApi: false };
             }
 
@@ -268,6 +294,7 @@ export function buildActionOperations(deps: ActionOperationDeps): Operation[] {
                     // tmpID and `viaPrivateApi:false`, exactly like the iMessage AppleScript fallback
                     // (guid absent), whose socket echo the app already reconciles by tempGuid.
                     if (routesToRcs(input.chatGuid)) {
+                        assertBridgeReady();
                         const convId = rcsConversationIdFromGuid(input.chatGuid);
                         const outcome = await deps.rcsSender!.sendText(convId, input.text ?? "", input.tempGuid);
                         return { guid: outcome.tmpID, viaPrivateApi: false };
@@ -308,6 +335,7 @@ export function buildActionOperations(deps: ActionOperationDeps): Operation[] {
                 // send the initial message, and return the minted `RCS;-;` chat (a bare ChatV1 —
                 // the RN `SingleChat` schema accepts either `{ chat }` or a bare chat).
                 if (rcsActive() && (input.service ?? "").toUpperCase() === "RCS") {
+                    assertBridgeReady();
                     const address = input.addresses[0];
                     if (!address) throw new Error("new-chat: an address is required to start an RCS conversation");
                     const conv = await deps.rcsSender!.getOrCreateConversation(address);
@@ -457,6 +485,7 @@ export function buildActionOperations(deps: ActionOperationDeps): Operation[] {
                 // (strip the `rcs-` guid prefix). A tapback with no RCS-emoji representation (e.g. a
                 // sticker tapback) errors cleanly rather than silently no-op'ing.
                 if (routesToRcs(input.chatGuid)) {
+                    assertBridgeReady();
                     const resolved = resolveOutboundReaction(input.reactionType, input.reactionEmoji);
                     if (!resolved) {
                         throw new Error(`RCS reactions cannot represent tapback "${input.reactionType}"`);

@@ -55,4 +55,15 @@ export class IdempotencyCache<T> {
         );
         return p;
     }
+
+    /**
+     * Drop a cached entry immediately. Needed by the RCS immediate-ack paths: they resolve the
+     * key with a synthetic success ack BEFORE the real (backgrounded) send runs, so when that
+     * background send later FAILS the cached "success" would swallow the client's retry for the
+     * whole TTL — the retry must re-dispatch, not replay a lie. Call this from the background
+     * failure handler before emitting `message-send-error`.
+     */
+    evict(key: string): void {
+        this.#pending.delete(key);
+    }
 }

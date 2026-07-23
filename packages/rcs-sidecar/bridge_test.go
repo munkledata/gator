@@ -10,7 +10,9 @@ import (
 
 	"github.com/rs/zerolog"
 
+	"go.mau.fi/mautrix-gmessages/pkg/libgm"
 	"go.mau.fi/mautrix-gmessages/pkg/libgm/events"
+	"go.mau.fi/mautrix-gmessages/pkg/libgm/gmproto"
 )
 
 // TestIsAuthError pins the classification that decides whether a failed send is
@@ -33,6 +35,14 @@ func TestIsAuthError(t *testing.T) {
 		{"http 404", events.HTTPError{Resp: &http.Response{StatusCode: http.StatusNotFound}}, false},
 		{"rpc timeout", errRPCTimeout, false},
 		{"generic error", errors.New("phone offline"), false},
+		// The media-upload path: libgm returns UNTYPED "unexpected status code N" strings
+		// (media.go), which classifyUploadError re-tags. A classified 401/403 must be an auth
+		// error (the picture-send-dies-while-text-heals regression); 500 must not; and the RAW
+		// string without classification must not — the SendMedia wrap is load-bearing.
+		{"media upload 401 (classified)", fmt.Errorf("failed to upload media: %w", classifyUploadError(errors.New("failed to start upload: unexpected status code 401"))), true},
+		{"media upload 403 (classified)", classifyUploadError(errors.New("unexpected status code 403")), true},
+		{"media upload 500 (classified)", classifyUploadError(errors.New("failed to finalize upload: unexpected status code 500")), false},
+		{"media upload 401 (raw, unclassified)", errors.New("failed to start upload: unexpected status code 401"), false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -40,6 +50,31 @@ func TestIsAuthError(t *testing.T) {
 				t.Fatalf("isAuthError(%v) = %v, want %v", tc.err, got, tc.want)
 			}
 		})
+	}
+}
+
+// TestClassifyUploadError pins the re-tagging of libgm's untyped media-upload
+// failures: a status-carrying message becomes an errors.As-able httpStatusError
+// (original message + unwrap preserved); anything else passes through unchanged.
+func TestClassifyUploadError(t *testing.T) {
+	if classifyUploadError(nil) != nil {
+		t.Fatal("nil must stay nil")
+	}
+	plain := errors.New("connection reset by peer")
+	if got := classifyUploadError(plain); got != plain {
+		t.Fatalf("statusless error must pass through unchanged, got %v", got)
+	}
+	orig := errors.New("failed to start upload: unexpected status code 401")
+	got := classifyUploadError(orig)
+	var statusErr *httpStatusError
+	if !errors.As(got, &statusErr) || statusErr.status != 401 {
+		t.Fatalf("expected httpStatusError{401}, got %v", got)
+	}
+	if got.Error() != orig.Error() {
+		t.Fatalf("message must be preserved: %q vs %q", got.Error(), orig.Error())
+	}
+	if !errors.Is(got, orig) {
+		t.Fatal("classified error must unwrap to the original")
 	}
 }
 
@@ -138,6 +173,26 @@ func TestWithReauthRetry(t *testing.T) {
 		}
 	})
 
+	t.Run("MEDIA regression: an untyped upload-401 (as SendMedia wraps it) refreshes and retries", func(t *testing.T) {
+		// Exactly the error shape bridge.SendMedia produces from libgm's opaque upload failure.
+		// Before classifyUploadError, this took the not-an-auth-error fast path: no refresh, no
+		// retry, straight 502 — the root cause of "picture never sent, text self-healed".
+		b := NewBridge(zerolog.Nop(), "")
+		reconnects, calls := 0, 0
+		b.reconnectFn = func() (bool, error) { reconnects++; return true, nil }
+		err := b.withReauthRetry("send-media", func() error {
+			calls++
+			if calls == 1 {
+				return fmt.Errorf("failed to upload media: %w",
+					classifyUploadError(errors.New("failed to start upload: unexpected status code 401")))
+			}
+			return nil
+		})
+		if err != nil || calls != 2 || reconnects != 1 {
+			t.Fatalf("got err=%v calls=%d reconnects=%d; want nil/2/1", err, calls, reconnects)
+		}
+	})
+
 	t.Run("auth error → refresh rejected (cookies dead): no retry, actionable error", func(t *testing.T) {
 		b := NewBridge(zerolog.Nop(), "")
 		reconnects, calls := 0, 0
@@ -198,6 +253,65 @@ func TestWithReauthRetrySettleLoop(t *testing.T) {
 		// connected → settle never called → one retry against the live session → break (dead cookies)
 		if !errors.Is(err, authErr) || calls != 2 || reconnects != 1 || settles != 0 {
 			t.Fatalf("got err=%v calls=%d reconnects=%d settles=%d; want authErr/2/1/0", err, calls, reconnects, settles)
+		}
+	})
+}
+
+// pairedDisconnectedBridge builds a Bridge that LOOKS paired (client + Browser +
+// phoneID set) but whose long-poll is down (zero-value libgm.Client → IsConnected
+// false) — the exact state a valid-token/dead-long-poll send used to hang 30s in.
+func pairedDisconnectedBridge() *Bridge {
+	b := NewBridge(zerolog.Nop(), "")
+	b.cli = &libgm.Client{}
+	b.sess = &libgm.AuthData{Browser: &gmproto.Device{}}
+	b.phoneID = "phone-1"
+	return b
+}
+
+// TestEnsureConnectedForSend covers the pre-flight reconnect that turns a send
+// against an OBSERVED-dead long-poll into a self-heal instead of a 30s rpcTimeout
+// → 502 (a timeout is deliberately not an auth error, so nothing else retries it).
+func TestEnsureConnectedForSend(t *testing.T) {
+	t.Run("unpaired: no reconnect (pairing is not this path's job)", func(t *testing.T) {
+		b := NewBridge(zerolog.Nop(), "")
+		reconnects := 0
+		b.reconnectFn = func() (bool, error) { reconnects++; return true, nil }
+		b.ensureConnectedForSend("send")
+		if reconnects != 0 {
+			t.Fatalf("reconnects = %d, want 0", reconnects)
+		}
+	})
+
+	t.Run("paired but disconnected: kicks the debounced reconnect once", func(t *testing.T) {
+		b := pairedDisconnectedBridge()
+		reconnects, settles := 0, 0
+		b.reconnectFn = func() (bool, error) { reconnects++; return true, nil } // reconnect reports connected
+		b.settleFn = func() bool { settles++; return true }
+		b.ensureConnectedForSend("send")
+		if reconnects != 1 || settles != 0 {
+			t.Fatalf("reconnects=%d settles=%d; want 1/0 (connected → no settle wait)", reconnects, settles)
+		}
+	})
+
+	t.Run("reconnect returns not-yet-connected: waits one settle window", func(t *testing.T) {
+		b := pairedDisconnectedBridge()
+		reconnects, settles := 0, 0
+		b.reconnectFn = func() (bool, error) { reconnects++; return false, nil }
+		b.settleFn = func() bool { settles++; return true }
+		b.ensureConnectedForSend("send-media")
+		if reconnects != 1 || settles != 1 {
+			t.Fatalf("reconnects=%d settles=%d; want 1/1", reconnects, settles)
+		}
+	})
+
+	t.Run("reconnect fails: proceeds (the send surfaces its own error)", func(t *testing.T) {
+		b := pairedDisconnectedBridge()
+		settles := 0
+		b.reconnectFn = func() (bool, error) { return false, errors.New("network down") }
+		b.settleFn = func() bool { settles++; return true }
+		b.ensureConnectedForSend("send")
+		if settles != 0 {
+			t.Fatalf("settles = %d, want 0 (no settle after a failed reconnect)", settles)
 		}
 	})
 }

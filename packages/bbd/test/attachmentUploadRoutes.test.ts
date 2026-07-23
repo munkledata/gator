@@ -6,7 +6,8 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { mountAttachmentUploadRoute, type AttachmentUploadDeps } from "../src/api/attachmentUploadRoutes";
-import { MessageSender } from "../src/messaging/MessageSender";
+import { IdempotencyCache } from "../src/messaging/IdempotencyCache";
+import { MessageSender, type SendResult } from "../src/messaging/MessageSender";
 import { AppleScriptFallback, type AppleScriptRunner } from "../src/messaging/appleScriptFallback";
 import { RcsSender } from "../src/rcs/RcsSender";
 import type { PrivateApiTransport, TransportRequest, TransportResponse } from "../src/private-api/PrivateApiTransport";
@@ -24,9 +25,11 @@ function tmpDir(): string {
 class FakeTransport implements PrivateApiTransport {
     connected = true;
     lastRequest?: TransportRequest;
+    sends = 0;
     response: TransportResponse = { identifier: "GUID-1" };
     async send(req: TransportRequest): Promise<TransportResponse> {
         this.lastRequest = req;
+        this.sends++;
         return this.response;
     }
     isConnected(): boolean {
@@ -57,6 +60,9 @@ interface BuildOpts {
     stagingDir?: string;
     rcs?: { fetchImpl: typeof fetch };
     onRcsSendError?: AttachmentUploadDeps["onRcsSendError"];
+    idempotency?: IdempotencyCache<SendResult>;
+    rcsReady?: () => boolean;
+    rcsMediaMaxBytes?: number;
     rateLimiter?: RateLimiter;
 }
 
@@ -73,7 +79,10 @@ async function buildApp(opts: BuildOpts = {}): Promise<FastifyInstance> {
         sender,
         rcsSender,
         rcsActive: () => rcsSender != null,
+        rcsReady: opts.rcsReady,
+        rcsMediaMaxBytes: opts.rcsMediaMaxBytes,
         onRcsSendError: opts.onRcsSendError,
+        idempotency: opts.idempotency,
         auth: { password: "pw", rateLimiter: opts.rateLimiter },
         logger,
         imessageStagingDir: opts.stagingDir
@@ -174,13 +183,14 @@ test("RCS upload (no tempGuid) relays base64 to the sidecar synchronously and ac
     }
 });
 
-test("RCS upload with tempGuid acks IMMEDIATELY; a background send failure reports via onRcsSendError", async () => {
+test("RCS upload with tempGuid acks IMMEDIATELY; a background send failure reports via onRcsSendError (retryable)", async () => {
     const { impl } = stubSidecarFetch({ ok: false, status: 502 });
-    const reported: { tempGuid: string; chatGuid: string; errorCode: number }[] = [];
+    const reported: { tempGuid: string; chatGuid: string; errorCode: number; retryable?: boolean }[] = [];
     const app = await buildApp({
         rcs: { fetchImpl: impl },
         stagingDir: tmpDir(),
-        onRcsSendError: (tempGuid, chatGuid, errorCode) => void reported.push({ tempGuid, chatGuid, errorCode })
+        onRcsSendError: (tempGuid, chatGuid, errorCode, retryable) =>
+            void reported.push({ tempGuid, chatGuid, errorCode, retryable })
     });
     try {
         const res = await app.inject({
@@ -194,8 +204,108 @@ test("RCS upload with tempGuid acks IMMEDIATELY; a background send failure repor
         assert.equal(res.json().data.guid, "tmp-7");
 
         // The failure lands asynchronously on the message-send-error channel, keyed by tempGuid.
+        // A sidecar 502 is a SEND-PHASE bridge failure → flagged retryable for the app's auto-retry.
         for (let i = 0; i < 100 && reported.length === 0; i++) await new Promise(r => setImmediate(r));
-        assert.deepEqual(reported, [{ tempGuid: "tmp-7", chatGuid: "RCS;-;conv-1", errorCode: 502 }]);
+        assert.deepEqual(reported, [{ tempGuid: "tmp-7", chatGuid: "RCS;-;conv-1", errorCode: 502, retryable: true }]);
+    } finally {
+        await app.close();
+    }
+});
+
+test("sidecar child down (rcsReady false) → fast 503 bridge_unavailable, retryable, no dispatch", async () => {
+    const { impl, calls } = stubSidecarFetch({ ok: true, body: { status: "SUCCESS", tmpID: "t", type: "RCS" } });
+    const app = await buildApp({ rcs: { fetchImpl: impl }, stagingDir: tmpDir(), rcsReady: () => false });
+    try {
+        const res = await app.inject({
+            method: "POST",
+            url: `${URL_}?password=pw`,
+            headers: MULTIPART_HEADERS,
+            payload: multipartBody({ chatGuid: "RCS;-;conv-1", tempGuid: "tmp-x" }, { name: "pic.jpg", mime: "image/jpeg", data: "JPG" })
+        });
+        assert.equal(res.statusCode, 503);
+        assert.equal(res.json().error.type, "bridge_unavailable");
+        assert.equal(res.json().error.retryable, true);
+        assert.equal(calls.length, 0); // never dialed the dead sidecar
+    } finally {
+        await app.close();
+    }
+});
+
+test("RCS media over the platform cap → permanent 413 BEFORE the base64 read, no dispatch", async () => {
+    const { impl, calls } = stubSidecarFetch({ ok: true, body: { status: "SUCCESS", tmpID: "t", type: "RCS" } });
+    const app = await buildApp({ rcs: { fetchImpl: impl }, stagingDir: tmpDir(), rcsMediaMaxBytes: 4 });
+    try {
+        const res = await app.inject({
+            method: "POST",
+            url: `${URL_}?password=pw`,
+            headers: MULTIPART_HEADERS,
+            payload: multipartBody({ chatGuid: "RCS;-;conv-1", tempGuid: "tmp-big" }, { name: "big.jpg", mime: "image/jpeg", data: "MORETHAN4" })
+        });
+        assert.equal(res.statusCode, 413);
+        assert.equal(res.json().error.type, "media_too_large");
+        assert.equal(res.json().error.retryable, false);
+        assert.equal(calls.length, 0);
+    } finally {
+        await app.close();
+    }
+});
+
+test("a same-tempGuid retry replays the first ack — the file is dispatched exactly once", async () => {
+    // The app's outgoing queue re-uploads a failed/ack-lost send under the SAME tempGuid; the
+    // idempotency cache must absorb the duplicate so the recipient never gets the picture twice.
+    const transport = new FakeTransport();
+    const app = await buildApp({ transport, stagingDir: tmpDir(), idempotency: new IdempotencyCache<SendResult>() });
+    try {
+        const send = () =>
+            app.inject({
+                method: "POST",
+                url: `${URL_}?password=pw`,
+                headers: MULTIPART_HEADERS,
+                payload: multipartBody({ chatGuid: "iMessage;-;+1555", tempGuid: "tmp-idem" }, { name: "pic.jpg", mime: "image/jpeg", data: "JPG" })
+            });
+        const first = await send();
+        const second = await send();
+        assert.equal(first.statusCode, 200);
+        assert.equal(second.statusCode, 200);
+        assert.equal(second.json().data.guid, first.json().data.guid); // replayed ack
+        assert.equal(transport.sends, 1); // dispatched once — no duplicate to the recipient
+    } finally {
+        await app.close();
+    }
+});
+
+test("an RCS background failure EVICTS the cached ack so a same-tempGuid retry re-dispatches", async () => {
+    // The immediate-ack path caches a synthetic success before the relay runs. When the relay
+    // fails, that entry must be evicted — otherwise the app's retry (same tempGuid, inside the
+    // TTL) replays the stale "success" and the picture is silently never sent.
+    const { impl, calls } = stubSidecarFetch({ ok: false, status: 502 });
+    const reported: string[] = [];
+    const app = await buildApp({
+        rcs: { fetchImpl: impl },
+        stagingDir: tmpDir(),
+        idempotency: new IdempotencyCache<SendResult>(),
+        onRcsSendError: tempGuid => void reported.push(tempGuid)
+    });
+    try {
+        const send = () =>
+            app.inject({
+                method: "POST",
+                url: `${URL_}?password=pw`,
+                headers: MULTIPART_HEADERS,
+                payload: multipartBody({ chatGuid: "RCS;-;conv-1", tempGuid: "tmp-evict" }, { name: "pic.jpg", mime: "image/jpeg", data: "JPG" })
+            });
+        const first = await send();
+        assert.equal(first.statusCode, 200);
+        // Wait for the background failure to land (it evicts, then reports).
+        for (let i = 0; i < 100 && reported.length === 0; i++) await new Promise(r => setImmediate(r));
+        assert.deepEqual(reported, ["tmp-evict"]);
+        assert.equal(calls.length, 1);
+
+        const second = await send();
+        assert.equal(second.statusCode, 200);
+        for (let i = 0; i < 100 && reported.length < 2; i++) await new Promise(r => setImmediate(r));
+        // Re-dispatched (a second sidecar call) — the stale cached ack did not swallow the retry.
+        assert.equal(calls.length, 2);
     } finally {
         await app.close();
     }

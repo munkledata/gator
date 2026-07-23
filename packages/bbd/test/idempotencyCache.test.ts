@@ -65,3 +65,17 @@ test("a cached success expires after the TTL, then re-runs", async () => {
     await cache.run("k", work); // runs afresh
     assert.equal(calls, 2);
 });
+
+test("evict() drops a cached success immediately so the next call re-runs", async () => {
+    // The RCS immediate-ack paths cache a synthetic success BEFORE the background relay runs;
+    // when that relay fails they evict, so the client's same-key retry re-dispatches instead of
+    // replaying the stale ack for the whole TTL.
+    const cache = new IdempotencyCache<number>();
+    let calls = 0;
+    const work = async (): Promise<number> => ++calls;
+    assert.equal(await cache.run("k", work), 1);
+    assert.equal(await cache.run("k", work), 1); // cached
+    cache.evict("k");
+    assert.equal(await cache.run("k", work), 2); // re-ran after evict
+    assert.equal(calls, 2);
+});

@@ -267,7 +267,9 @@ func (s *Server) handleSendMedia(w http.ResponseWriter, r *http.Request) {
 		DataBase64     string `json:"dataBase64"`
 		TmpID          string `json:"tmpID"`
 	}
-	if err := decodeJSON(r, &body); err != nil {
+	// 160 MiB: covers Google's ~100 MB raw media limit after base64 inflation (~133 MB) +
+	// JSON overhead. Scoped to THIS route — every other route keeps the 64 MiB default.
+	if err := decodeJSONLimit(r, &body, 160<<20); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid JSON body")
 		return
 	}
@@ -454,10 +456,18 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 // ---- helpers ----
 
 func decodeJSON(r *http.Request, dst any) error {
+	return decodeJSONLimit(r, dst, 64<<20) // 64 MiB — plenty for every non-media route
+}
+
+// decodeJSONLimit is decodeJSON with a caller-chosen body cap. /send-media needs a
+// bigger one: Google's RCS media limit is ~100 MB RAW, which base64-inflates to
+// ~133 MB plus JSON overhead — under the shared 64 MiB cap the real ceiling was a
+// silent ~48 MB, failing bigger media with an opaque "invalid JSON body" 400.
+func decodeJSONLimit(r *http.Request, dst any, limit int64) error {
 	if r.Body == nil {
 		return errors.New("empty body")
 	}
-	dec := json.NewDecoder(http.MaxBytesReader(nil, r.Body, 64<<20)) // 64 MiB cap (media)
+	dec := json.NewDecoder(http.MaxBytesReader(nil, r.Body, limit))
 	return dec.Decode(dst)
 }
 

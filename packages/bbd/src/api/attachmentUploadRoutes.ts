@@ -6,8 +6,9 @@ import { pipeline } from "node:stream/promises";
 import type { FastifyInstance } from "fastify";
 import { success, failure, ResponseMessage } from "@bluebubbles/protocol";
 import type { Logger } from "../core/logger";
-import type { MessageSender } from "../messaging/MessageSender";
-import { rcsSendErrorCode, type RcsSender } from "../rcs/RcsSender";
+import type { IdempotencyCache } from "../messaging/IdempotencyCache";
+import type { MessageSender, SendResult } from "../messaging/MessageSender";
+import { isRetryableRcsSendError, rcsSendErrorCode, type RcsSender } from "../rcs/RcsSender";
 import { isRcsChatGuid, rcsConversationIdFromGuid } from "../rcs/rcsMapping";
 import { checkPasswordAuth, clientIpForRateLimit, isTrustedLocal } from "./auth";
 import { extractCredential, extractLocalToken } from "./fastifyAdapter";
@@ -42,18 +43,42 @@ async function sweepOldStagingDirs(dir: string, maxAgeMs: number): Promise<void>
     );
 }
 
+/**
+ * Hard per-file cap for RCS media, matching Google's ~100 MB platform limit. Checked BEFORE the
+ * whole-file base64 read: without it an oversized upload was buffered into memory (base64 ≈
+ * +33%) only to die at the sidecar's JSON body cap with an opaque "invalid JSON body" → 500 —
+ * and a multi-GB video (the multipart limit is 2 GiB, sized for iMessage) was an OOM risk.
+ * A clean 413 tells the client this is permanent: retrying the same file cannot succeed.
+ */
+export const RCS_MEDIA_MAX_BYTES = 100 * 1024 * 1024;
+
 export interface AttachmentUploadDeps {
     sender: MessageSender;
     rcsSender: RcsSender | null;
     /** True only when the RCS bridge is enabled AND a sender is wired (mirrors the action ops). */
     rcsActive: () => boolean;
     /**
+     * Live "is the sidecar child process up" probe (`RcsSidecarService.isRunning`). Checked
+     * before dialing the sidecar so an upload during a supervisor-restart window fails FAST
+     * with a 503 (retryable) instead of an ECONNREFUSED 500. Optional (tests / dev wiring).
+     */
+    rcsReady?: () => boolean;
+    /** Override of {@link RCS_MEDIA_MAX_BYTES} for tests; production leaves it unset. */
+    rcsMediaMaxBytes?: number;
+    /**
      * Report a FAILED async RCS media send back to the app as `message-send-error`, keyed by the
      * given `tempGuid`. Called by the immediate-ack path below when the backgrounded send rejects,
      * so a genuine failure still reaches the bubble even though we already replied 200. Optional so
      * tests / non-RCS setups can omit it (then the tempGuid-present branch stays synchronous).
      */
-    onRcsSendError?: (tempGuid: string, chatGuid: string, errorCode: number) => void;
+    onRcsSendError?: (tempGuid: string, chatGuid: string, errorCode: number, retryable?: boolean) => void;
+    /**
+     * Dedup cache keyed by the client `tempGuid` (share the action ops' instance). The app's
+     * outgoing-queue retries an upload under the SAME tempGuid — if the first attempt actually
+     * dispatched but its ack was lost (proxy 502 mid-response), the retry must replay the ack,
+     * not upload the picture to the recipient a second time.
+     */
+    idempotency?: IdempotencyCache<SendResult>;
     auth: AuthConfig;
     logger: Logger;
     /**
@@ -159,47 +184,93 @@ export function mountAttachmentUploadRoute(app: FastifyInstance, deps: Attachmen
             const subject = fields.subject || undefined;
             const name = fields.name ? path.basename(fields.name) : fileName;
 
-            // RCS branch: the sidecar wants base64. RCS media caps ~100MB (Google's limit), so
-            // reading it into memory here is bounded and acceptable; large videos only go to iMessage.
+            // Pre-flights for an RCS-routed upload (an RCS;-; guid can never fall through to
+            // iMessage, so fail fast and specifically rather than deep in the dispatch):
             if (deps.rcsActive() && isRcsChatGuid(chatGuid)) {
+                // No wired sender can never dispatch (config drift).
                 if (!deps.rcsSender) {
                     return reply
                         .status(500)
                         .send(failure(500, ResponseMessage.SERVER_ERROR, { message: "RCS bridge unavailable" }));
                 }
-                const dataBase64 = (await fs.readFile(filePath)).toString("base64");
-                const rcsSender = deps.rcsSender;
-                const convId = rcsConversationIdFromGuid(chatGuid);
-
-                // Immediate-ack: when the app gave us a tempGuid to correlate on AND we have a
-                // failure channel, ack NOW and relay to Google in the BACKGROUND. This stops the
-                // app's upload request from being held open for the whole (slow) media relay — the
-                // race that made a still-succeeding photo surface as "connection refused" while it
-                // actually went through. A send-phase failure is reported back via onRcsSendError →
-                // `message-send-error` (matched to the optimistic bubble by tempGuid). The bytes are
-                // already in `dataBase64` (memory), so the temp file may be swept immediately.
-                if (tempGuid && deps.onRcsSendError) {
-                    const onErr = deps.onRcsSendError;
-                    void rcsSender
-                        .sendMedia(convId, subject ?? "", name, mimeType, dataBase64, tempGuid)
-                        .catch((err: unknown) => {
-                            deps.logger.warn(
-                                `rcs send-media (background) failed for ${tempGuid}: ${err instanceof Error ? err.message : String(err)}`
-                            );
-                            onErr(tempGuid, chatGuid, rcsSendErrorCode(err));
-                        });
-                    return reply.status(200).send(success({ guid: tempGuid, viaPrivateApi: false }));
+                // Sidecar child down/restarting → typed 503 the client may retry shortly,
+                // instead of the ECONNREFUSED "fetch failed" 500 it used to surface as.
+                if (deps.rcsReady && !deps.rcsReady()) {
+                    return reply.status(503).send(
+                        failure(503, ResponseMessage.SERVICE_UNAVAILABLE, {
+                            type: "bridge_unavailable",
+                            retryable: true,
+                            message: "the RCS bridge is restarting — retry shortly"
+                        })
+                    );
                 }
-
-                // No tempGuid (or no failure channel): stay synchronous so a failure still 500s.
-                const outcome = await rcsSender.sendMedia(convId, subject ?? "", name, mimeType, dataBase64, tempGuid);
-                return reply.status(200).send(success({ guid: outcome.tmpID, viaPrivateApi: false }));
+                // Over Google's media limit → permanent 413 BEFORE the whole-file base64 read
+                // (memory guard + an honest "don't retry this file" signal).
+                const mediaCap = deps.rcsMediaMaxBytes ?? RCS_MEDIA_MAX_BYTES;
+                const { size } = await fs.stat(filePath);
+                if (size > mediaCap) {
+                    return reply.status(413).send(
+                        failure(413, ResponseMessage.PAYLOAD_TOO_LARGE, {
+                            type: "media_too_large",
+                            retryable: false,
+                            message: `RCS media is limited to ${Math.floor(mediaCap / (1024 * 1024))} MB (this file is ${Math.ceil(size / (1024 * 1024))} MB)`
+                        })
+                    );
+                }
             }
 
-            // iMessage: send straight from the on-disk temp file — no base64, no in-memory copy.
-            // Defer cleanup: imagent reads this file to upload to MMCS AFTER the helper acks.
-            deferCleanup = true;
-            const result = await deps.sender.sendAttachmentFile({ chatGuid, filePath, name, subject, tempGuid });
+            const uploadedPath = filePath;
+            const dispatch = async (): Promise<SendResult> => {
+                // RCS branch: the sidecar wants base64. RCS media caps ~100MB (Google's limit), so
+                // reading it into memory here is bounded and acceptable; large videos only go to iMessage.
+                if (deps.rcsActive() && isRcsChatGuid(chatGuid) && deps.rcsSender) {
+                    const dataBase64 = (await fs.readFile(uploadedPath)).toString("base64");
+                    const rcsSender = deps.rcsSender;
+                    const convId = rcsConversationIdFromGuid(chatGuid);
+
+                    // Immediate-ack: when the app gave us a tempGuid to correlate on AND we have a
+                    // failure channel, ack NOW and relay to Google in the BACKGROUND. This stops the
+                    // app's upload request from being held open for the whole (slow) media relay — the
+                    // race that made a still-succeeding photo surface as "connection refused" while it
+                    // actually went through. A send-phase failure is reported back via onRcsSendError →
+                    // `message-send-error` (matched to the optimistic bubble by tempGuid). The bytes are
+                    // already in `dataBase64` (memory), so the temp file may be swept immediately.
+                    if (tempGuid && deps.onRcsSendError) {
+                        const onErr = deps.onRcsSendError;
+                        void rcsSender
+                            .sendMedia(convId, subject ?? "", name, mimeType, dataBase64, tempGuid)
+                            .catch((err: unknown) => {
+                                deps.logger.warn(
+                                    `rcs send-media (background) failed for ${tempGuid}: ${err instanceof Error ? err.message : String(err)}`
+                                );
+                                // The cached ack is a synthetic success minted BEFORE this failure —
+                                // evict it so the app's same-tempGuid retry re-dispatches instead of
+                                // replaying the lie for the whole TTL.
+                                deps.idempotency?.evict(tempGuid);
+                                // Send-phase failure (nothing reached Google): transport/bridge-class
+                                // failures are flagged retryable for the app's auto-re-enqueue.
+                                onErr(tempGuid, chatGuid, rcsSendErrorCode(err), isRetryableRcsSendError(err));
+                            });
+                        return { guid: tempGuid, viaPrivateApi: false };
+                    }
+
+                    // No tempGuid (or no failure channel): stay synchronous so a failure still 500s.
+                    const outcome = await rcsSender.sendMedia(convId, subject ?? "", name, mimeType, dataBase64, tempGuid);
+                    return { guid: outcome.tmpID, viaPrivateApi: false };
+                }
+
+                // iMessage: send straight from the on-disk temp file — no base64, no in-memory copy.
+                // Defer cleanup: imagent reads this file to upload to MMCS AFTER the helper acks.
+                deferCleanup = true;
+                return deps.sender.sendAttachmentFile({ chatGuid, filePath: uploadedPath, name, subject, tempGuid });
+            };
+
+            // Dedup a retried upload by tempGuid: a retry whose FIRST attempt dispatched but lost
+            // its ack replays that ack (no duplicate picture); a replay skips dispatch entirely, so
+            // this request's freshly-staged temp file is simply swept by `finally` (deferCleanup
+            // stays false on the replay path).
+            const result =
+                tempGuid && deps.idempotency ? await deps.idempotency.run(tempGuid, dispatch) : await dispatch();
             return reply.status(200).send(success(result));
         } catch (e) {
             deps.logger.error("attachment upload failed", e);

@@ -362,8 +362,11 @@ export async function startBbdBackend(options: BackendOptions = {}): Promise<Run
     });
 
     const sender = new MessageSender(transport, new AppleScriptFallback(new OsascriptRunner(), logger), logger);
-    // Dedups a retried send by client tempGuid so an over-eager retry doesn't send twice.
-    const sendIdempotency = new IdempotencyCache<SendResult>();
+    // Dedups a retried send by client tempGuid so an over-eager retry doesn't send twice. TTL must
+    // cover the app's outgoing-queue backoff ladder (retries at +30s/60s/120s/240s/480s ≈ 8 min
+    // after the last failure), so an ack-lost retry near the ladder's end still replays the cached
+    // ack instead of dispatching a duplicate.
+    const sendIdempotency = new IdempotencyCache<SendResult>({ ttlMs: 10 * 60_000 });
     const contacts = new ContactsService(new MacContactsSource(), logger);
     // Hoisted so a lifecycle Service can warm + periodically refresh the friends cache
     // (otherwise GET /findmy/friends is empty until a client POSTs /friends/refresh).
@@ -410,8 +413,14 @@ export async function startBbdBackend(options: BackendOptions = {}): Promise<Run
     // same socket + webhook sinks. NB: `webhookSubscriber` is declared further below; this closure
     // is only ever invoked at request/event time (long after wiring), so the forward reference is
     // safe.
-    const emitRcsSendError = (tempGuid: string, chatGuid: string, errorCode: number): void => {
-        const dto = { guid: tempGuid, tempGuid, chatGuid, error: errorCode || 1, isFromMe: true };
+    //
+    // `retryable` distinguishes the two failure phases for the app's auto-retry policy:
+    // TRUE only for a SEND-PHASE transport/bridge failure (nothing reached Google — an automatic
+    // re-send can help and can never duplicate); FALSE (default) for delivery-phase `failed`
+    // frames (Google ACCEPTED the message, so a blind re-send risks a duplicate) and for
+    // rejections re-sending can't fix. The app only auto-re-enqueues when true.
+    const emitRcsSendError = (tempGuid: string, chatGuid: string, errorCode: number, retryable = false): void => {
+        const dto = { guid: tempGuid, tempGuid, chatGuid, error: errorCode || 1, isFromMe: true, retryable };
         emitToAuthed("message-send-error", dto);
         webhookSubscriber
             .onEvent("message-send-error", dto)
@@ -465,7 +474,10 @@ export async function startBbdBackend(options: BackendOptions = {}): Promise<Run
                 rcsCache,
                 rcsEnabled,
                 onRcsSendError: emitRcsSendError,
-                idempotency: sendIdempotency
+                idempotency: sendIdempotency,
+                // Deferred: rcsSidecar is constructed below (same trick as RcsSender's `source`);
+                // only ever dereferenced at request time. Down/restarting child → fast 503.
+                rcsReady: () => rcsSidecar.isRunning()
             })
         )
         .registerAll(buildHandleOperations({ sender }))
@@ -1005,7 +1017,11 @@ export async function startBbdBackend(options: BackendOptions = {}): Promise<Run
             sender,
             rcsSender,
             rcsActive: () => Boolean(rcsEnabled() && rcsSender),
+            rcsReady: () => rcsSidecar.isRunning(),
             onRcsSendError: emitRcsSendError,
+            // Share the send ops' dedup cache: the app retries uploads under the same tempGuid,
+            // and an ack-lost retry must replay the first dispatch, not re-send the picture.
+            idempotency: sendIdempotency,
             auth,
             logger,
             // Stage uploads next to the helper handshake (INSIDE the Messages container) so the

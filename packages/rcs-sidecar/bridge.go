@@ -10,6 +10,8 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
+	"strconv"
 	"sync"
 	"time"
 
@@ -407,10 +409,47 @@ func (b *Bridge) awaitConnected(timeout time.Duration) bool {
 
 // ---- automatic re-auth + RPC timeout (send-path resilience) ----
 
+// httpStatusError tags an otherwise-UNTYPED libgm failure with the HTTP status its
+// message carried, so isAuthError can classify it via errors.As. libgm's media
+// upload path (StartUploadMedia / FinalizeUploadMedia in media.go) returns bare
+// `fmt.Errorf("unexpected status code %d")` strings — never an events.HTTPError —
+// so an expired-token 401 DURING a media upload was invisible to the auth
+// classifier: withReauthRetry never refreshed, the send-media surfaced a 502, and
+// the picture died while a TEXT on the same expired token self-healed. Tagging the
+// status restores media/text parity in the auto-reauth path.
+type httpStatusError struct {
+	status int
+	err    error
+}
+
+func (e *httpStatusError) Error() string { return e.err.Error() }
+func (e *httpStatusError) Unwrap() error { return e.err }
+
+// Matches libgm's untyped non-2xx failures, e.g. "failed to start upload:
+// unexpected status code 401" (media.go) — the only place the status survives.
+var untypedStatusRe = regexp.MustCompile(`unexpected status code (\d{3})`)
+
+// classifyUploadError tags libgm's opaque media-upload failures with the HTTP
+// status their message carries (when one does) so the auth classifier can see a
+// 401/403. Any other error is returned unchanged.
+func classifyUploadError(err error) error {
+	if err == nil {
+		return nil
+	}
+	if m := untypedStatusRe.FindStringSubmatch(err.Error()); m != nil {
+		if code, convErr := strconv.Atoi(m[1]); convErr == nil {
+			return &httpStatusError{status: code, err: err}
+		}
+	}
+	return err
+}
+
 // isAuthError reports whether err is a Google-side AUTHENTICATION failure — an
 // expired tachyon auth token or expired/invalid cookies. libgm surfaces these as
 // events.ErrInvalidCredentials / events.ErrCallerNoPermission (a RequestError) or
-// a bare events.HTTPError carrying a 401/403 status (http.go typedHTTPResponse).
+// a bare events.HTTPError carrying a 401/403 status (http.go typedHTTPResponse);
+// the media-upload path only carries the status inside an untyped message, which
+// classifyUploadError re-tags as httpStatusError so it is recognized here too.
 // These are exactly the failures a token refresh (Reconnect, reusing the stored
 // cookies) can recover from; a timeout / phone-offline / transient network error
 // is deliberately NOT classified here, so it is never auto-retried.
@@ -424,6 +463,13 @@ func isAuthError(err error) bool {
 	var httpErr events.HTTPError
 	if errors.As(err, &httpErr) && httpErr.Resp != nil {
 		switch httpErr.Resp.StatusCode {
+		case http.StatusUnauthorized, http.StatusForbidden:
+			return true
+		}
+	}
+	var statusErr *httpStatusError
+	if errors.As(err, &statusErr) {
+		switch statusErr.status {
 		case http.StatusUnauthorized, http.StatusForbidden:
 			return true
 		}
@@ -742,10 +788,51 @@ type SendResult struct {
 	Type      string `json:"type"`
 }
 
+// ensureConnectedForSend gives a send-class operation a live long-poll BEFORE its
+// first attempt. Root cause: a send issued while the long-poll is down but the
+// token is still VALID posts fine, but its response is delivered over the (dead)
+// long-poll — the RPC blocks to the 30s rpcTimeout and fails WITHOUT entering the
+// auth-refresh path (a timeout is deliberately not an auth error), surfacing as a
+// 502 the user must retry by hand. When the disconnect has already been observed
+// (connectedLocked false on a paired session), kick the SAME debounced reconnect
+// the auth path uses and give the long-poll a bounded settle window — then proceed
+// regardless: an unpaired/failed session falls through to the operation's own
+// error, and the reauthDebounce makes a burst of sends trigger at most one
+// reconnect. An UNOBSERVED dead long-poll still hits rpcTimeout (nothing to see
+// pre-flight); this converts only the known-disconnected case into a self-heal.
+func (b *Bridge) ensureConnectedForSend(op string) {
+	b.mu.RLock()
+	paired := b.isPairedLocked()
+	connected := paired && b.connectedLocked()
+	b.mu.RUnlock()
+	if !paired || connected {
+		return
+	}
+	b.log.Warn().Str("op", op).Msg("RCS bridge is disconnected before a send — reconnecting first")
+	reconnect := b.reconnectFn
+	if reconnect == nil {
+		reconnect = b.reconnectForAuth
+	}
+	connected, err := reconnect()
+	if err != nil {
+		b.log.Warn().Err(err).Str("op", op).Msg("pre-send reconnect failed — the send will surface its own error")
+		return
+	}
+	if connected {
+		return
+	}
+	settle := b.settleFn
+	if settle == nil {
+		settle = func() bool { return b.awaitConnected(retrySettleTimeout) }
+	}
+	settle()
+}
+
 // Send sends a plain text to an existing conversation. Wrapped in withReauthRetry
 // so an expired-token auth failure triggers an automatic token refresh + one retry.
 // tmpID is minted up-front so it stays STABLE across the retry (the correlation key).
 func (b *Bridge) Send(convID, text, tmpID string) (*SendResult, error) {
+	b.ensureConnectedForSend("send")
 	if tmpID == "" {
 		tmpID = uuid.NewString()
 	}
@@ -769,6 +856,7 @@ func (b *Bridge) Send(convID, text, tmpID string) (*SendResult, error) {
 // (connector/handlematrix.go: UploadMedia -> MessageInfo_MediaContent, caption
 // appended as a second MessageInfo_MessageContent).
 func (b *Bridge) SendMedia(convID, text, fileName, mime string, data []byte, tmpID string) (*SendResult, error) {
+	b.ensureConnectedForSend("send-media")
 	if tmpID == "" {
 		tmpID = uuid.NewString()
 	}
@@ -781,9 +869,13 @@ func (b *Bridge) SendMedia(convID, text, fileName, mime string, data []byte, tmp
 		// UploadMedia uses the plain HTTP client (not the hang-prone RPC response
 		// channel), so it is not callRPC-wrapped — but it CAN auth-fail, which
 		// withReauthRetry recovers. A big upload must not be cut off by rpcTimeout.
+		// Its errors are UNTYPED strings (media.go: "unexpected status code %d"), so
+		// classifyUploadError re-tags a 401/403 as an auth error — without this the
+		// refresh-and-retry never fired for media and an expired-token picture send
+		// died with a 502 while a text on the same token self-healed.
 		media, e := cli.UploadMedia(data, fileName, mime)
 		if e != nil {
-			return fmt.Errorf("failed to upload media: %w", e)
+			return fmt.Errorf("failed to upload media: %w", classifyUploadError(e))
 		}
 		res, e = b.sendWithInfo(convID, tmpID, func() []*gmproto.MessageInfo {
 			info := []*gmproto.MessageInfo{{
@@ -850,6 +942,7 @@ func (b *Bridge) sendWithInfo(convID, tmpID string, buildInfo func() []*gmproto.
 // number and returns it normalized. Mirrors the connector's ResolveIdentifier
 // (connector/startchat.go): ContactNumber{MysteriousInt:2, Number, Number2}.
 func (b *Bridge) GetOrCreateConversation(address string) (*NormConversation, error) {
+	b.ensureConnectedForSend("create-conversation")
 	var out *NormConversation
 	err := b.withReauthRetry("create-conversation", func() error {
 		cli, e := b.client()
@@ -974,6 +1067,7 @@ type ReactionResult struct {
 // the connector — the SIMPayload is attached for add/switch but omitted for
 // remove. `action` accepts "add" (default), "remove", or "switch".
 func (b *Bridge) SendReaction(convID, messageID, emoji, action string) (*ReactionResult, error) {
+	b.ensureConnectedForSend("send-reaction")
 	if messageID == "" {
 		return nil, errors.New("messageID is required")
 	}

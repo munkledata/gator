@@ -2,9 +2,10 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { buildActionOperations, type RcsChatCache } from "../src/api/operations/actionOperations";
 import { executeOperation } from "../src/api/execute";
-import { MessageSender } from "../src/messaging/MessageSender";
+import { MessageSender, type SendResult } from "../src/messaging/MessageSender";
+import { IdempotencyCache } from "../src/messaging/IdempotencyCache";
 import { AppleScriptFallback, type AppleScriptRunner } from "../src/messaging/appleScriptFallback";
-import { RcsSender } from "../src/rcs/RcsSender";
+import { isRetryableRcsSendError, rcsSendErrorCode, RcsSender, RcsSendError } from "../src/rcs/RcsSender";
 import type { PrivateApiTransport, TransportRequest, TransportResponse } from "../src/private-api/PrivateApiTransport";
 import type { RcsSidecarConversation } from "../src/rcs/rcsTypes";
 import { createConsoleLogger } from "../src/core/logger";
@@ -76,6 +77,9 @@ function setup(opts: {
     rcsEnabled?: boolean;
     fetchImpl?: typeof fetch;
     cache?: RcsChatCache;
+    rcsReady?: () => boolean;
+    idempotency?: IdempotencyCache<SendResult>;
+    onRcsSendError?: (tempGuid: string, chatGuid: string, errorCode: number, retryable?: boolean) => void;
 } = {}) {
     const transport = new FakeTransport();
     const runner = new FakeRunner();
@@ -86,7 +90,10 @@ function setup(opts: {
         chatReader: fakeChatReader,
         rcsSender,
         rcsCache: opts.cache,
-        rcsEnabled: () => opts.rcsEnabled ?? true
+        rcsEnabled: () => opts.rcsEnabled ?? true,
+        rcsReady: opts.rcsReady,
+        idempotency: opts.idempotency,
+        onRcsSendError: opts.onRcsSendError
     });
     return { transport, runner, by: (n: string) => list.find(o => o.name === n)! };
 }
@@ -322,4 +329,98 @@ test("send-attachment on an iMessage guid is unaffected by RCS routing (regressi
     );
     assert.equal(transport.requests[0]!.action, "send-attachment");
     assert.equal(calls.length, 0);
+});
+
+// ---- transport-failure typing + retryable classification (Step 4/5 hardening) ----
+
+test("sidecar unreachable (fetch rejects) → typed RcsSendError, code 503, retryable", async () => {
+    const rejecting = (async () => {
+        throw new TypeError("fetch failed");
+    }) as unknown as typeof fetch;
+    const s = new RcsSender({ source, logger: silent, fetchImpl: rejecting });
+    await assert.rejects(
+        s.sendText("conv-1", "hi", "tmp-1"),
+        (e: unknown) => e instanceof RcsSendError && e.status === "sidecar_unreachable"
+    );
+    try {
+        await s.sendMedia("conv-1", "", "a.jpg", "image/jpeg", "QUFB", "tmp-2");
+        assert.fail("expected sendMedia to reject");
+    } catch (e) {
+        assert.ok(e instanceof RcsSendError && e.status === "sidecar_unreachable");
+        assert.equal(rcsSendErrorCode(e), 503);
+        assert.equal(isRetryableRcsSendError(e), true);
+    }
+});
+
+test("timeout abort (TimeoutError rejection) → typed RcsSendError 'timeout', code 504, retryable", async () => {
+    const timingOut = (async () => {
+        const err = new Error("The operation was aborted due to timeout");
+        err.name = "TimeoutError";
+        throw err;
+    }) as unknown as typeof fetch;
+    const s = new RcsSender({ source, logger: silent, fetchImpl: timingOut });
+    try {
+        await s.sendText("conv-1", "hi", "tmp-1");
+        assert.fail("expected sendText to reject");
+    } catch (e) {
+        assert.ok(e instanceof RcsSendError && e.status === "timeout");
+        assert.equal(rcsSendErrorCode(e), 504);
+        assert.equal(isRetryableRcsSendError(e), true);
+    }
+});
+
+test("isRetryableRcsSendError: transport/5xx retryable; 4xx, Google rejections, and foreign errors not", () => {
+    assert.equal(isRetryableRcsSendError(new RcsSendError("http_502", "x")), true);
+    assert.equal(isRetryableRcsSendError(new RcsSendError("http_500", "x")), true);
+    assert.equal(isRetryableRcsSendError(new RcsSendError("timeout", "x")), true);
+    assert.equal(isRetryableRcsSendError(new RcsSendError("sidecar_unreachable", "x")), true);
+    assert.equal(isRetryableRcsSendError(new RcsSendError("http_400", "x")), false);
+    assert.equal(isRetryableRcsSendError(new RcsSendError("http_409", "x")), false);
+    assert.equal(isRetryableRcsSendError(new RcsSendError("FAILURE_3", "x")), false);
+    assert.equal(isRetryableRcsSendError(new Error("boom")), false);
+});
+
+test("rcsReady:false → an RCS send-message fails FAST with 503 bridge_unavailable (retryable)", async () => {
+    const { calls, fetchImpl } = makeFetch(() => ({ json: { status: "SUCCESS", tmpID: "t", type: "RCS" } }));
+    const { by } = setup({ fetchImpl, rcsReady: () => false });
+    const r = await executeOperation(
+        by("send-message"),
+        { input: { chatGuid: "RCS;-;conv-9", text: "hello", tempGuid: "tmp-9" }, credential: "pw" },
+        ctx,
+        auth
+    );
+    assert.equal(r.status, 503);
+    assert.equal(r.error?.type, "bridge_unavailable");
+    assert.equal(r.error?.retryable, true);
+    assert.equal(calls.length, 0); // failed pre-flight — never dialed the dead sidecar
+});
+
+test("send-attachment (JSON op) background failure EVICTS the cached ack so a same-tempGuid retry re-dispatches", async () => {
+    // The immediate-ack path resolves the idempotency key with a synthetic success BEFORE the
+    // relay runs; on relay failure the entry must be evicted or the app's retry (same tempGuid,
+    // within TTL) replays the stale ack and the picture silently never sends.
+    const { calls, fetchImpl } = makeFetch(() => ({ status: 502, json: { error: "bridge sad" } }));
+    const reported: { tempGuid: string; errorCode: number; retryable?: boolean }[] = [];
+    const { by } = setup({
+        fetchImpl,
+        idempotency: new IdempotencyCache<SendResult>(),
+        onRcsSendError: (tempGuid, _chatGuid, errorCode, retryable) =>
+            void reported.push({ tempGuid, errorCode, retryable })
+    });
+    const input = { chatGuid: "RCS;-;conv-1", name: "pic.jpg", data: "QUFB", tempGuid: "tmp-json-1" };
+
+    const first = await executeOperation(by("send-attachment"), { input, credential: "pw" }, ctx, auth);
+    assert.equal(first.status, 200);
+    assert.equal((first.data as { guid: string }).guid, "tmp-json-1"); // immediate ack
+
+    // Await the async failure report — a sidecar 502 is send-phase → retryable:true.
+    for (let i = 0; i < 100 && reported.length === 0; i++) await new Promise(r => setImmediate(r));
+    assert.deepEqual(reported, [{ tempGuid: "tmp-json-1", errorCode: 502, retryable: true }]);
+    assert.equal(calls.length, 1);
+
+    // Retry with the SAME tempGuid: the evict must let it re-dispatch (a second sidecar call).
+    const second = await executeOperation(by("send-attachment"), { input, credential: "pw" }, ctx, auth);
+    assert.equal(second.status, 200);
+    for (let i = 0; i < 100 && reported.length < 2; i++) await new Promise(r => setImmediate(r));
+    assert.equal(calls.length, 2);
 });

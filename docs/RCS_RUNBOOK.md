@@ -131,3 +131,50 @@ back to the last-good version.
 - **`packages/ui/`** — the "Google Messages (RCS)" dashboard page (pairing + reauth).
 - RCS rides the frozen v1 API with `RCS;-;<id>` chat guids and `service:"RCS"`, so the RN
   app serves/sends RCS through its existing pipeline; `query-messages` stays iMessage-only.
+
+## Send reliability (2026-07-22 hardening)
+
+The full design lives in the app repo (`bluebubbles-rn/docs/RCS_SEND_RELIABILITY.md`); this is
+the ops-relevant summary of what the server half now does.
+
+**Sidecar (deployed to prod 2026-07-22, hot-swap; backup
+`gator-rcs.bak-pre-rcs-hardening-0722`):**
+- Media uploads self-heal expired tokens like texts do. libgm's `StartUploadMedia` returns
+  UNTYPED `"unexpected status code 401"` strings that `isAuthError` couldn't see, so an
+  expired-token picture send 502'd with no refresh while a text on the same token recovered.
+  `classifyUploadError` (bridge.go) re-tags them; `withReauthRetry` now covers media for real.
+- Send-class ops run a pre-flight reconnect when the long-poll is OBSERVED dead
+  (`ensureConnectedForSend`) — previously such sends hung to the 30s `rpcTimeout` and died with
+  a non-retryable 502.
+- `/send-media` accepts a 160 MiB JSON body (base64 of Google's ~100 MB media limit); all
+  other routes keep the 64 MiB cap. Before, the shared cap silently limited media to ~48 MB
+  with an opaque "invalid JSON body" 400.
+
+**bbd (ships with the next Gator build):**
+- `RcsSender` calls carry timeouts (5 min send / 12 min media / 60 s aux) and wrap transport
+  failures into typed `RcsSendError`s: `sidecar_unreachable` → error code 503,
+  `timeout` → 504 (previously a bare "fetch failed" → generic code 1).
+- Every RCS send path pre-flights `RcsSidecarService.isRunning()` — a send during a
+  supervisor-restart window returns a fast `503 { type: "bridge_unavailable", retryable: true }`
+  envelope (new `BridgeUnavailableError` in execute.ts) instead of an ECONNREFUSED 500.
+- RCS media over 100 MB → `413 { type: "media_too_large", retryable: false }` BEFORE the
+  whole-file base64 read (also an OOM guard; the 2 GiB multipart cap is for iMessage).
+- The streamed upload route is now idempotent by client `tempGuid` (shares the send ops'
+  `IdempotencyCache`, TTL raised to 10 min to cover the app's full retry-backoff ladder): a
+  retry whose first attempt actually dispatched replays the ack instead of sending the picture
+  twice.
+- `message-send-error` now carries **`retryable: true`** for SEND-PHASE failures (transport /
+  bridge-down / sidecar 5xx — nothing reached Google, so a client re-send can't duplicate);
+  delivery-phase `failed` frames from RcsListener stay non-retryable. On a background
+  send-phase failure the cached immediate-ack is **evicted** first, so the app's same-tempGuid
+  retry re-dispatches instead of replaying a stale success.
+- Protocol envelope additions (additive, backward-compatible): statuses 413 + 503, and an
+  optional `error.retryable` boolean.
+
+**Diagnosing a send failure now:** a 503 `bridge_unavailable` = sidecar child restarting
+(supervisor relaunches with backoff); error code 503/504 on `message-send-error` = sidecar
+unreachable/wedged; 413 = the file is over Google's media cap (permanent — don't retry the
+same file); `connected:false` on `/status` still means cookie/long-poll trouble → the reauth
+flow above. Prod's Caddy has NO explicit timeouts/body caps configured, and its access log
+showed zero `/api/v1/message` 502s — an app-visible 502 most likely originates at the zrok
+tunnel frontend (backend unreachable) or a Gator restart window, not Caddy.

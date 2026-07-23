@@ -28,6 +28,20 @@ export class NotFoundError extends Error {
     }
 }
 
+/**
+ * Thrown by the RCS send paths when the bridge is temporarily unable to dispatch — the sidecar
+ * child process is down/restarting (its supervisor relaunches it with backoff). {@link executeOperation}
+ * maps it to a **503 + `retryable: true`** envelope instead of the generic 500, so a client can
+ * tell "bridge restarting — retry shortly" (the app's outgoing queue retries any 5xx; the flag
+ * and distinct status make the intent explicit and the failure diagnosable in logs).
+ */
+export class BridgeUnavailableError extends Error {
+    constructor(message = "the RCS bridge is restarting — retry shortly") {
+        super(message);
+        this.name = "BridgeUnavailableError";
+    }
+}
+
 export interface AuthConfig {
     /** The configured shared password (the frozen v1 model). */
     password: string;
@@ -107,6 +121,15 @@ export async function executeOperation<I, O>(
         }
         if (e instanceof NotFoundError) {
             return failure(404, ResponseMessage.NOT_FOUND, { message: e.message });
+        }
+        // A down/restarting RCS bridge is a TRANSIENT condition, not a server error: 503 +
+        // retryable so clients (and their retry queues) treat it as "try again shortly".
+        if (e instanceof BridgeUnavailableError) {
+            return failure(503, ResponseMessage.SERVICE_UNAVAILABLE, {
+                type: "bridge_unavailable",
+                retryable: true,
+                message: e.message
+            });
         }
         ctx.logger.error(`operation "${op.name}" failed`, e);
         return failure(500, ResponseMessage.SERVER_ERROR, { message: e instanceof Error ? e.message : String(e) });
