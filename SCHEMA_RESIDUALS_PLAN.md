@@ -42,7 +42,11 @@ Mac's chat.db (proven 2026-07-16 — 3 scheduled, zero rows) — capture MUST ha
 
 ---
 
-## R7 — Contract-fixture hygiene sweep (app) — XS
+## R7 — Contract-fixture hygiene sweep (app) — XS — ✅ DONE 2026-07-23
+
+> Shipped as `bluebubbles-rn` commit `93aa1d8`: the 4 fixtures' unset `dateRead` sentinels (plus
+> `message.gator.json`'s `dateEdited`, the only other 0-sentinel) flipped to `null`; the other 13
+> fixtures swept clean. Contract suite 25/25.
 
 **Residual (flagged by the review-fix agent):** 4 app fixtures still use `0` where the server
 emits `null` for unset dates: `message.gator.json`, `messageQueryHydrated.gator.json`,
@@ -58,13 +62,26 @@ run the app contract suite. One commit in `bluebubbles-rn`.
 
 ## R1 — Missed-deletion catch-up sync (the one real user-facing gap) — S server + S app
 
-> **STATUS: server half DONE 2026-07-23.** `get-deleted-messages` (GET `/api/v1/message/deleted?after=<unixMs>`,
+> **STATUS: DONE end-to-end 2026-07-23 — both halves shipped.**
+>
+> **Server half:** `get-deleted-messages` (GET `/api/v1/message/deleted?after=<unixMs>`,
 > normal password auth) shipped in `readOperations.ts`, backed by `DeletedMessageReader.readAfterMark`
 > (same delta query, caller-supplied watermark, 500-row page cap, oldest-first). Disabled/unwired
 > reader → empty list. One deliberate deviation from the design below: `after` accepts (and floors)
 > fractional ms, because `dateDeleted` on the wire is Apple-nanos ÷ 1e6 and can be fractional — a
 > client echoing it back must not 400. Verified: bbd typecheck + lint + 797 tests (5 new endpoint
 > tests + a reader paging test).
+>
+> **App half (`bluebubbles-rn` commit `97ae2fd`):** `syncDeletedMessages` in
+> `src/services/sync/engine.ts`, called from `runSync` after chat/message sync, gated on
+> `sessionAccessors.messageDeletedSupported()`, best-effort (a failure never flips sync status).
+> Watermark `sync.deletionsSyncedAt` lives in the existing kv table (no migration); first
+> supported run seeds to now() WITHOUT fetching (no history replay). Applies rows via the
+> idempotent `markMessageDeleted` tombstone; null `dateDeleted` → tombstone with now() fallback,
+> watermark not advanced. Paging bounded at 5 pages/sync, breaks on a short page or a full page
+> that can't advance the watermark. 7 engine-level tests; app suite 281 suites / 1993 tests,
+> coverage:ui 76.87% (floor 70). `dbEventSink.ts`'s "never reconciles" residual comment now
+> points at this path; parity closed in `docs/APP_SERVER_PARITY.md`.
 
 **Residual:** a `message-deleted` event that arrives while the app is dead or app-locked is
 LOST — the locked FCM path never touches the DB, and nothing else signals deletions (the
