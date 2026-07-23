@@ -58,6 +58,14 @@ run the app contract suite. One commit in `bluebubbles-rn`.
 
 ## R1 — Missed-deletion catch-up sync (the one real user-facing gap) — S server + S app
 
+> **STATUS: server half DONE 2026-07-23.** `get-deleted-messages` (GET `/api/v1/message/deleted?after=<unixMs>`,
+> normal password auth) shipped in `readOperations.ts`, backed by `DeletedMessageReader.readAfterMark`
+> (same delta query, caller-supplied watermark, 500-row page cap, oldest-first). Disabled/unwired
+> reader → empty list. One deliberate deviation from the design below: `after` accepts (and floors)
+> fractional ms, because `dateDeleted` on the wire is Apple-nanos ÷ 1e6 and can be fractional — a
+> client echoing it back must not 400. Verified: bbd typecheck + lint + 797 tests (5 new endpoint
+> tests + a reader paging test).
+
 **Residual:** a `message-deleted` event that arrives while the app is dead or app-locked is
 LOST — the locked FCM path never touches the DB, and nothing else signals deletions (the
 server's query/sync paths keep returning Recently-Deleted rows with no marker). The deleted

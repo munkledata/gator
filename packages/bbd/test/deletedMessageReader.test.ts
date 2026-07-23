@@ -128,6 +128,30 @@ test("currentMaxDeleteDate returns the DB max (seed source), 0 when empty", () =
     assert.equal(reader.currentMaxDeleteDate(), 300, "max across rows");
 });
 
+test("readAfterMark caps a page at `limit`, oldest-first, and reports the PAGE's max (paging never skips)", () => {
+    const db = seedWithJoinTable();
+    db.prepare("INSERT INTO message(guid, date) VALUES (?, ?)").run("msg-guid-3", 700); // ROWID 3
+    recover(db, 1, 1, 100);
+    recover(db, 1, 2, 200);
+    recover(db, 1, 3, 300);
+    const reader = new DeletedMessageReader(db);
+
+    const page1 = reader.readAfterMark(0, 2);
+    assert.deepEqual(
+        page1.rows.map(r => r.deleteDate),
+        [100, 200],
+        "capped page returns the OLDEST pending deletions"
+    );
+    assert.equal(page1.maxDeleteDate, 200, "mark advances only to the page's max, not the table's");
+
+    // Re-calling from the page's mark yields the remainder — nothing skipped, nothing repeated.
+    const page2 = reader.readAfterMark(page1.maxDeleteDate, 2);
+    assert.deepEqual(
+        page2.rows.map(r => r.deleteDate),
+        [300]
+    );
+});
+
 test("multiple deletions past the mark all come back in one read, ordered by delete_date", () => {
     const db = seedWithJoinTable();
     recover(db, 1, 1, 100);

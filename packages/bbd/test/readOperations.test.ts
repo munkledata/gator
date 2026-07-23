@@ -6,6 +6,8 @@ import { HandleReader } from "../src/data/imessage/HandleReader";
 import { AttachmentReader } from "../src/data/imessage/AttachmentReader";
 import { MessageReader } from "../src/data/imessage/MessageReader";
 import { introspectTable } from "../src/data/imessage/schema";
+import { DeletedMessageReader } from "../src/data/imessage/DeletedMessageReader";
+import { appleDateToUnixMs } from "../src/data/imessage/appleConstants";
 import { buildReadOperations, type RcsReadStore } from "../src/api/operations/readOperations";
 import { executeOperation } from "../src/api/execute";
 import { createConsoleLogger } from "../src/core/logger";
@@ -901,4 +903,120 @@ test("search-messages: hydration (with: handle) attaches the sender", async () =
     );
     const msg = (r.data as { messages: { handle?: { address: string } }[] }).messages[0]!;
     assert.equal(msg.handle?.address, "+2222");
+});
+
+// ---------------------------------------------------------------------------
+// get-deleted-messages (R1 deletion catch-up sync)
+// ---------------------------------------------------------------------------
+
+/** seed() plus the macOS 13+ Recently-Deleted join table and a wired DeletedMessageReader. */
+function opsWithDeletions(deletions: { chatId: number; messageId: number; deleteDate: number }[]) {
+    const db = seed();
+    db.exec(
+        `CREATE TABLE chat_recoverable_message_join(
+            chat_id INTEGER, message_id INTEGER, delete_date INTEGER, ck_sync_state INTEGER DEFAULT 0,
+            PRIMARY KEY (chat_id, message_id))`
+    );
+    const ins = db.prepare("INSERT INTO chat_recoverable_message_join(chat_id, message_id, delete_date) VALUES (?, ?, ?)");
+    for (const d of deletions) ins.run(d.chatId, d.messageId, d.deleteDate);
+    const chatReader = new ChatReader(db, {
+        chat: introspectTable(db, "chat"),
+        message: introspectTable(db, "message"),
+        handle: introspectTable(db, "handle")
+    });
+    const list = buildReadOperations({
+        chatReader,
+        handleReader: new HandleReader(db, introspectTable(db, "handle")),
+        attachmentReader: new AttachmentReader(db, introspectTable(db, "attachment")),
+        messageReader: new MessageReader(db, introspectTable(db, "message")),
+        deletedMessageReader: new DeletedMessageReader(db)
+    });
+    return (name: string) => list.find(o => o.name === name)!;
+}
+
+// Apple-nanos values kept < 2^53 so ns→ms→ns round-trips exactly in a JS double.
+const DEL_NS_1 = 1_700_000_000_000_000;
+const DEL_NS_2 = 1_700_000_500_000_000;
+const nsToMs = (ns: number) => appleDateToUnixMs(ns, "nanoseconds")!;
+
+test("get-deleted-messages: fixture round-trip emits MessageDeletedV1 rows (Unix ms, oldest-first)", async () => {
+    const by = opsWithDeletions([
+        { chatId: 1, messageId: 2, deleteDate: DEL_NS_2 },
+        { chatId: 1, messageId: 1, deleteDate: DEL_NS_1 }
+    ]);
+    const r = await executeOperation(by("get-deleted-messages"), { input: { after: 0 }, credential: "pw" }, ctx, auth);
+    assert.equal(r.status, 200);
+    const deleted = (r.data as { deleted: { guid: string; chatGuid: string | null; dateDeleted: number | null }[] })
+        .deleted;
+    assert.deepEqual(deleted, [
+        { guid: "m1", chatGuid: "iMessage;-;+15551234567", dateDeleted: nsToMs(DEL_NS_1) },
+        { guid: "m2", chatGuid: "iMessage;-;+15551234567", dateDeleted: nsToMs(DEL_NS_2) }
+    ]);
+});
+
+test("get-deleted-messages: `after` (Unix ms) filters strictly — the watermark row itself is excluded", async () => {
+    const by = opsWithDeletions([
+        { chatId: 1, messageId: 1, deleteDate: DEL_NS_1 },
+        { chatId: 1, messageId: 2, deleteDate: DEL_NS_2 }
+    ]);
+    // Watermark = the first deletion's own dateDeleted, exactly as the app would send it back.
+    const r = await executeOperation(
+        by("get-deleted-messages"),
+        { input: { after: nsToMs(DEL_NS_1) }, credential: "pw" },
+        ctx,
+        auth
+    );
+    const deleted = (r.data as { deleted: { guid: string }[] }).deleted;
+    assert.deepEqual(deleted.map(d => d.guid), ["m2"]);
+});
+
+test("get-deleted-messages: disabled reader (no Recently-Deleted table) and unwired reader both -> empty", async () => {
+    // seed() has NO join table, so a constructed reader self-disables.
+    const db = seed();
+    const chatReader = new ChatReader(db, {
+        chat: introspectTable(db, "chat"),
+        message: introspectTable(db, "message"),
+        handle: introspectTable(db, "handle")
+    });
+    const base = {
+        chatReader,
+        handleReader: new HandleReader(db, introspectTable(db, "handle")),
+        attachmentReader: new AttachmentReader(db, introspectTable(db, "attachment")),
+        messageReader: new MessageReader(db, introspectTable(db, "message"))
+    };
+    for (const deps of [base, { ...base, deletedMessageReader: new DeletedMessageReader(db) }]) {
+        const op = buildReadOperations(deps).find(o => o.name === "get-deleted-messages")!;
+        const r = await executeOperation(op, { input: { after: 0 }, credential: "pw" }, ctx, auth);
+        assert.equal(r.status, 200);
+        assert.deepEqual((r.data as { deleted: unknown[] }).deleted, []);
+    }
+});
+
+test("get-deleted-messages: route auth — missing/wrong credential -> 401; missing `after` -> 400", async () => {
+    const by = opsWithDeletions([{ chatId: 1, messageId: 1, deleteDate: DEL_NS_1 }]);
+    assert.equal((await executeOperation(by("get-deleted-messages"), { input: { after: 0 } }, ctx, auth)).status, 401);
+    assert.equal(
+        (await executeOperation(by("get-deleted-messages"), { input: { after: 0 }, credential: "nope" }, ctx, auth))
+            .status,
+        401
+    );
+    assert.equal((await executeOperation(by("get-deleted-messages"), { input: {}, credential: "pw" }, ctx, auth)).status, 400);
+});
+
+test("get-deleted-messages: a FRACTIONAL `after` (as dateDeleted can be on the wire) is accepted, floored", async () => {
+    // Real delete_date nanos are rarely ms-aligned, so the emitted dateDeleted is fractional.
+    const DEL_NS_FRAC = 1_700_000_000_123_456;
+    const by = opsWithDeletions([
+        { chatId: 1, messageId: 1, deleteDate: DEL_NS_FRAC },
+        { chatId: 1, messageId: 2, deleteDate: DEL_NS_2 }
+    ]);
+    // A client echoing m1's own fractional dateDeleted must not 400. The handler floors it to a
+    // whole ms BELOW m1's delete_date, so the boundary row m1 re-emits alongside the genuinely
+    // newer m2 — the documented never-skip trade-off.
+    const after = nsToMs(DEL_NS_FRAC);
+    assert.notEqual(after, Math.floor(after), "fixture must exercise a truly fractional watermark");
+    const r = await executeOperation(by("get-deleted-messages"), { input: { after }, credential: "pw" }, ctx, auth);
+    assert.equal(r.status, 200);
+    const deleted = (r.data as { deleted: { guid: string }[] }).deleted;
+    assert.deepEqual(deleted.map(d => d.guid), ["m1", "m2"]);
 });

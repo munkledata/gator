@@ -131,21 +131,36 @@ export class DeletedMessageReader {
      *    in practice. `>=` would re-emit already-seen deletions (worse), so we match `>`.
      */
     readSince(cursor: Cursor): DeletedReadResult {
-        if (!this.#enabled) return { rows: [], maxDeleteDate: cursor.maxDeleteDate };
+        return this.readAfterMark(cursor.maxDeleteDate);
+    }
+
+    /**
+     * The same delta query with a caller-supplied high-water mark (raw Apple nanos) and an
+     * optional row cap — the entry point for the REST catch-up endpoint (`GET
+     * /api/v1/message/deleted`, R1), which converts the app's Unix-ms watermark to nanos and
+     * pages by re-calling with the max `deleteDate` it received. `limit` bounds one page
+     * (ordered `delete_date ASC`, so a capped read returns the OLDEST pending deletions and the
+     * caller's next watermark still never skips); omitted = unbounded (the event path).
+     */
+    readAfterMark(maxDeleteDate: number, limit?: number): DeletedReadResult {
+        if (!this.#enabled) return { rows: [], maxDeleteDate };
         const sql =
             `SELECT m.guid AS guid, c.guid AS chatGuid, crmj.delete_date AS deleteDate ` +
             `FROM ${RECOVERABLE_JOIN_TABLE} crmj ` +
             `JOIN message m ON m.ROWID = crmj.message_id ` +
             `JOIN chat c ON c.ROWID = crmj.chat_id ` +
-            `WHERE crmj.delete_date > @maxDeleteDate ORDER BY crmj.delete_date ASC`;
-        const raw = this.#db.prepare(sql).all({ maxDeleteDate: cursor.maxDeleteDate }) as {
+            `WHERE crmj.delete_date > @maxDeleteDate ORDER BY crmj.delete_date ASC` +
+            (limit != null ? ` LIMIT @limit` : "");
+        const params: Record<string, number> = { maxDeleteDate };
+        if (limit != null) params["limit"] = limit;
+        const raw = this.#db.prepare(sql).all(params) as {
             guid: unknown;
             chatGuid: unknown;
             deleteDate: unknown;
         }[];
 
         const rows: DeletedMessageRow[] = [];
-        let maxDeleteDate = cursor.maxDeleteDate;
+        let mark = maxDeleteDate;
         for (const r of raw) {
             // INNER JOIN on message, so guid is normally present; skip defensively if the message
             // row somehow vanished — we can't emit a deletion for a message we can't name.
@@ -153,8 +168,8 @@ export class DeletedMessageReader {
             if (guid == null) continue;
             const deleteDate = typeof r.deleteDate === "number" ? r.deleteDate : 0;
             rows.push({ guid, chatGuid: typeof r.chatGuid === "string" ? r.chatGuid : null, deleteDate });
-            if (deleteDate > maxDeleteDate) maxDeleteDate = deleteDate;
+            if (deleteDate > mark) mark = deleteDate;
         }
-        return { rows, maxDeleteDate };
+        return { rows, maxDeleteDate: mark };
     }
 }

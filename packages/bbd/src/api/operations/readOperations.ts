@@ -5,12 +5,14 @@ import type { ChatReader } from "../../data/imessage/ChatReader";
 import type { HandleReader } from "../../data/imessage/HandleReader";
 import type { AttachmentReader } from "../../data/imessage/AttachmentReader";
 import type { MessageReader } from "../../data/imessage/MessageReader";
+import type { DeletedMessageReader } from "../../data/imessage/DeletedMessageReader";
+import { appleDateToUnixMs, unixMsToAppleNanos } from "../../data/imessage/appleConstants";
 import { serializeChat, type ChatExtra } from "../../serialize/chatSerializer";
 import { serializeMessage, type MessageExtra } from "../../serialize/messageSerializer";
 import { serializeHandle } from "../../serialize/handleSerializer";
 import { serializeAttachment, type AttachmentDimensions } from "../../serialize/attachmentSerializer";
 import type { AttachmentDimensionService } from "../../data/imessage/attachmentDimensions";
-import type { ChatV1 } from "@bluebubbles/protocol";
+import type { ChatV1, MessageDeletedV1 } from "@bluebubbles/protocol";
 import type { RcsSidecarConversation, RcsSidecarMessage } from "../../rcs/rcsTypes";
 import { mapRcsConversationToChat, mapRcsMessageToMessageV1, rcsHandle } from "../../rcs/rcsMapping";
 
@@ -52,6 +54,23 @@ const QueryMessagesInput = z.object({
     sort: z.string().optional()
 });
 
+// Deletion catch-up sync (R1). A `message-deleted` event that fires while the app is dead or
+// locked is otherwise lost forever — the FCM locked path never touches the app DB, and no other
+// sync surface signals deletions. The app calls this on boot/reconnect with its Unix-ms deletion
+// watermark; we replay every Recently-Deleted row whose `delete_date` is strictly past it.
+// One page is capped at DELETED_MESSAGES_MAX rows, oldest-first — a client with more pending
+// simply advances its watermark to the page's max `dateDeleted` and calls again.
+const DELETED_MESSAGES_MAX = 500;
+const GetDeletedMessagesInput = z.object({
+    /**
+     * Unix-ms watermark: return deletions strictly after this. 0 = everything the Mac still
+     * has. Deliberately NOT `.int()`: `dateDeleted` on the wire is Apple nanos ÷ 1e6 and can be
+     * fractional, and a client echoing it back verbatim must not be rejected. The handler floors
+     * it, which only loosens the filter (boundary rows re-emit; nothing is ever skipped).
+     */
+    after: z.coerce.number().finite().min(0)
+});
+
 const SEARCH_MESSAGES_DEFAULT_LIMIT = 100;
 // Distinct from the sync cursor (query-messages): a real filtered search over chat.db. All
 // filters optional; no filters = most-recent messages, bounded by limit.
@@ -83,6 +102,13 @@ export interface ReadOperationDeps {
     handleReader: HandleReader;
     attachmentReader: AttachmentReader;
     messageReader: MessageReader;
+    /**
+     * Deletion catch-up reader (R1). Optional: when absent — or when the reader is disabled
+     * because this macOS lacks the Recently-Deleted table — `get-deleted-messages` returns an
+     * empty list rather than erroring (invariant 5: readers degrade, never throw). Clients
+     * should gate calls on the `supports_message_deleted` capability.
+     */
+    deletedMessageReader?: DeletedMessageReader;
     /**
      * The RCS read cache (Prompt 6). When absent OR {@link ReadOperationDeps.rcsEnabled}
      * returns false, RCS is ENTIRELY inert — every response is byte-identical to the
@@ -442,6 +468,32 @@ export function buildReadOperations(deps: ReadOperationDeps): Operation[] {
                         return serializeMessage(row, extra);
                     })
                 };
+            }
+        }),
+        defineOperation({
+            name: "get-deleted-messages",
+            method: "GET",
+            path: "/api/v1/message/deleted",
+            auth: true,
+            input: GetDeletedMessagesInput,
+            summary: "Deletions since a Unix-ms watermark (catch-up sync for missed message-deleted events)",
+            // Same wire DTO as the `message-deleted` event (MessageDeletedV1), so the app applies
+            // both through one code path. Watermark semantics: `after` is the max `dateDeleted` the
+            // client has already applied. It's floored to a whole ms before the ms→nanos conversion,
+            // so the effective mark is always ≤ the true delete_date and `>` can never skip a later
+            // deletion. The cost is bounded: rows within the watermark's ms re-emit on the next
+            // call — harmless, since re-tombstoning is idempotent app-side.
+            handler: (_ctx, input) => {
+                const reader = deps.deletedMessageReader;
+                if (!reader || !reader.enabled) return { deleted: [] };
+                const afterNanos = unixMsToAppleNanos(Math.floor(input.after));
+                const { rows } = reader.readAfterMark(afterNanos, DELETED_MESSAGES_MAX);
+                const deleted: MessageDeletedV1[] = rows.map(r => ({
+                    guid: r.guid,
+                    chatGuid: r.chatGuid,
+                    dateDeleted: appleDateToUnixMs(r.deleteDate, "nanoseconds")
+                }));
+                return { deleted };
             }
         }),
         defineOperation({

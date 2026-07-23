@@ -464,6 +464,7 @@ export async function startBbdBackend(options: BackendOptions = {}): Promise<Run
                 handleReader,
                 attachmentReader,
                 messageReader,
+                deletedMessageReader,
                 rcsCacheStore: rcsCache,
                 rcsEnabled,
                 attachmentDimensions
