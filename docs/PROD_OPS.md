@@ -23,14 +23,26 @@ you're off the home network. First connect to a new address may need
 crashes, it stays down until someone reopens it (this caused a multi-hour outage on 2026-07-08).
 The watchdog reopens it automatically within ~30 seconds.
 
-**What it is:** a LaunchAgent that runs a tiny script every 30 s; the script relaunches Gator
-only if its process isn't running.
+**What it is:** a LaunchAgent that runs a tiny script every 30 s. The script:
+
+1. Relaunches Gator if its **process is gone** (the original behavior), and
+2. Since 2026-07-23, also probes the daemon with `curl http://localhost:1235/api/v1/ping`
+   (unauthenticated; 1235 is this host's configured `socketPort`, code default 1234) and
+   **restarts a running-but-hung Gator** after **3 consecutive** failed probes (~90 s), so a
+   momentary stall under load doesn't cause flapping. The failure counter lives in
+   `/tmp/gator-watchdog.fails` (auto-resets on success and on reboot). The restart is
+   TERM → wait 5 s → KILL, then kills any orphaned listener still holding port 1235 (a
+   hard-killed shell can strand a hung daemon helper on the port, which would make every
+   relaunch fail to bind) before reopening the app.
+
+Verified 2026-07-23 by `SIGSTOP`-ing the daemon helper on prod: the watchdog logged 3 probe
+failures and restored a healthy daemon.
 
 | Piece | Path |
 |-------|------|
 | LaunchAgent | `~/Library/LaunchAgents/com.gator.watchdog.plist` |
-| Script | `~/bin/gator-watchdog.sh` |
-| Log (one line per relaunch) | `~/Library/Logs/gator-watchdog.log` |
+| Script | `~/bin/gator-watchdog.sh` (versioned copy: `docs/ops/gator-watchdog.sh` in this repo) |
+| Log (one line per relaunch / probe failure) | `~/Library/Logs/gator-watchdog.log` |
 
 **Check it's active:**
 ```bash
@@ -58,9 +70,10 @@ launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.gator.watchdog.plist
 **Change how often it checks:** edit `StartInterval` (seconds) in the plist, then bootout +
 bootstrap (above).
 
-**Limitation:** it restarts Gator only if the *process is gone*. It does **not** catch a
-running-but-hung Gator. If you ever see the server unresponsive while the process is alive, the
-watchdog can be upgraded to hit `http://localhost:1235/api/v1/ping` and restart on no response.
+**Test the hung-daemon path** (causes ~2 min of downtime — the point is to watch the recovery):
+`kill -STOP` the daemon helper (the PID listening on 1235, via `lsof -nP -iTCP:1235 -sTCP:LISTEN`),
+then watch `~/Library/Logs/gator-watchdog.log` — expect three "daemon ping failed (n/3)" lines
+followed by a restart line, and a healthy ping within ~2.5 min.
 
 ---
 

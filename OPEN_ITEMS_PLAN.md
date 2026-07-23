@@ -100,7 +100,14 @@ whether gat 3/5 appear. Low priority; keep unnamed if still unobserved.
 
 ---
 
-## Phase 3 — production watchdog health check [prod-mac, ops]
+## Phase 3 — production watchdog health check [prod-mac, ops] — ✅ DONE 2026-07-23
+
+_Shipped and live-verified: `~/bin/gator-watchdog.sh` on prod now pings
+`localhost:1235/api/v1/ping` (unauthenticated, `--max-time 5`) and restarts Gator after 3
+consecutive failures (~90 s at the 30 s interval), with TERM→KILL escalation and cleanup of any
+orphaned listener still holding the port. Verified end-to-end by SIGSTOP-ing the live daemon:
+3 logged failures → restart → healthy local + public ping, no flapping. Versioned copy at
+`docs/ops/gator-watchdog.sh`; behavior + test procedure documented in `docs/PROD_OPS.md` §1._
 
 `docs/PROD_OPS.md` notes the watchdog only restarts a **dead** process, not a **hung** one.
 Upgrade `~/bin/gator-watchdog.sh` on the prod host: curl `/api/v1/ping` (localhost, with the
