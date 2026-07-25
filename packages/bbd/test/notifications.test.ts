@@ -8,7 +8,7 @@ import { WebPushProvider } from "../src/notifications/WebPushProvider";
 import { PushHttpError } from "../src/notifications/pushErrors";
 import { InMemoryConfigStore } from "../src/data/config-db/ConfigStore";
 import { NotificationsConfigSchema } from "../src/config/configSchema";
-import { createConsoleLogger } from "../src/core/logger";
+import { createConsoleLogger, type Logger } from "../src/core/logger";
 import type { Device, FcmDevice, NotificationPayload } from "../src/notifications/types";
 
 const silent = createConsoleLogger("test", { level: "fatal" });
@@ -207,6 +207,46 @@ test("dispatch prunes a DEAD FCM target (404) via onDeadDevice, but KEEPS a tran
     reg500.register(new FcmProvider({ credentials: creds, fetch: transient.fetch, sign: () => "SIG", now: () => 0, sleep: async () => {} }));
     await reg500.dispatch([fcmDevice], payload);
     assert.deepEqual(wronglyPruned, [], "a 5xx failure must NOT prune the device");
+});
+
+/**
+ * REGRESSION (push-outage diagnosability): a delivery failure used to be logged at `debug`, which
+ * the file/console sinks drop. For a backgrounded app FCM is the ONLY delivery path, so a totally
+ * broken push config meant every notification silently vanished with NOTHING in the server log —
+ * the outage was undiagnosable from the server side. Failures must be WARN. The one exception is a
+ * dead target (404/410): expected, self-healing via the prune, and it would otherwise warn on every
+ * single message until the prune landed.
+ */
+test("a delivery failure is logged at WARN, but a dead-target prune stays at debug", async () => {
+    const lines: { level: string; msg: string }[] = [];
+    const capturing = {
+        trace: () => {},
+        debug: (msg: string) => void lines.push({ level: "debug", msg }),
+        info: () => {},
+        warn: (msg: string) => void lines.push({ level: "warn", msg }),
+        error: () => {},
+        fatal: () => {},
+        child: () => capturing
+    } as unknown as Logger;
+
+    // A 500 is a REAL outage signal (bad config / Google down) → must be visible at warn.
+    const transient = fakeTransport(500);
+    const reg = new NotificationRegistry(capturing);
+    reg.register(new FcmProvider({ credentials: creds, fetch: transient.fetch, sign: () => "SIG", now: () => 0, sleep: async () => {} }));
+    await reg.dispatch([fcmDevice], payload);
+    const warned = lines.filter(l => l.level === "warn");
+    assert.equal(warned.length, 1, "a transient/config delivery failure must warn");
+    assert.match(warned[0]!.msg, /FAILED/);
+    assert.match(warned[0]!.msg, /d1/, "the failing device is identified");
+
+    // A 404 is an expected dead token — noisy at warn, and the prune already handles it.
+    lines.length = 0;
+    const dead = fakeTransport(404);
+    const regDead = new NotificationRegistry(capturing, { onDeadDevice: () => {} });
+    regDead.register(new FcmProvider({ credentials: creds, fetch: dead.fetch, sign: () => "SIG", now: () => 0 }));
+    await regDead.dispatch([fcmDevice], payload);
+    assert.equal(lines.filter(l => l.level === "warn").length, 0, "a dead target must not warn");
+    assert.ok(lines.some(l => l.level === "debug" && /FAILED/.test(l.msg)), "it is still logged at debug");
 });
 
 test("dispatch prunes a DEAD Web Push subscription (410 Gone) end to end", async () => {

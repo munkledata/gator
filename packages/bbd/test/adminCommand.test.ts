@@ -181,7 +181,7 @@ test("send-test-notification dispatches to devices and returns per-attempt count
         logger: silent,
         testPush: async () => {
             called += 1;
-            return { total: 3, sent: 2, failed: 1 };
+            return { total: 3, sent: 2, failed: 1, errors: ["fcm dev-3: FCM send returned HTTP 403: forbidden"] };
         }
     } as unknown as AdminCommandDeps;
     const op = buildAdminCommandOperations(deps).find(o => o.name === "admin-command")!;
@@ -189,14 +189,22 @@ test("send-test-notification dispatches to devices and returns per-attempt count
     const r = await executeOperation(op, { input: { channel: "send-test-notification" }, credential: "pw" }, ctx, auth);
     assert.equal(r.status, 200);
     assert.equal(called, 1);
-    assert.deepEqual(r.data, { total: 3, sent: 2, failed: 1, configured: true });
+    // The failure REASONS pass through, not just the counts — a bare `failed: 1` can't tell the
+    // user whether the service account is wrong, the quota is spent, or a phone is simply gone.
+    assert.deepEqual(r.data, {
+        total: 3,
+        sent: 2,
+        failed: 1,
+        errors: ["fcm dev-3: FCM send returned HTTP 403: forbidden"],
+        configured: true
+    });
 });
 
 test("send-test-notification reports configured:false when no push registry is wired", async () => {
     const { op } = setup(); // deps has no testPush
     const r = await executeOperation(op, { input: { channel: "send-test-notification" }, credential: "pw" }, ctx, auth);
     assert.equal(r.status, 200);
-    assert.deepEqual(r.data, { total: 0, sent: 0, failed: 0, configured: false });
+    assert.deepEqual(r.data, { total: 0, sent: 0, failed: 0, errors: [], configured: false });
 });
 
 test("get-rcs-status returns a clean disabled block when the bridge is off (password path)", async () => {

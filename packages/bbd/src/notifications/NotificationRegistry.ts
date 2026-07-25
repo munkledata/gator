@@ -79,10 +79,20 @@ export class NotificationRegistry {
                 }
                 const result = await provider.send(device, payload);
                 if (!result.ok) {
-                    this.#logger.debug(`delivery to ${device.id} via ${device.provider} failed`, result.error);
+                    // WARN, not debug. For a backgrounded app push is the ONLY delivery path, so a
+                    // failure here is a notification the user never receives — but at `debug` (which
+                    // the file/console sinks drop) a 100%-failing FCM config produced NO visible log
+                    // at all. "Push stopped working" was then undiagnosable from the server side:
+                    // every layer reported success and the only real signal was invisible. A dead
+                    // target is the one exception — it is expected, self-healing (pruned just below),
+                    // and would otherwise warn on every message until the prune lands.
+                    const dead = isDeadTargetError(result.error);
+                    const line = `push delivery to device ${device.id} via ${device.provider} FAILED: ${result.error.message}`;
+                    if (dead) this.#logger.debug(line);
+                    else this.#logger.warn(line);
                     // Prune a permanently-dead send target (404/410) so we stop pushing to it. Guarded
                     // so a store failure can't break the Promise.all for the other devices.
-                    if (isDeadTargetError(result.error)) {
+                    if (dead) {
                         this.#logger.info(`pruning dead ${device.provider} device ${device.id} (${result.error.message})`);
                         try {
                             await this.#onDeadDevice?.(device);

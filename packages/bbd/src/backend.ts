@@ -625,7 +625,12 @@ export async function startBbdBackend(options: BackendOptions = {}): Promise<Run
     // button). Reuses the same dispatch/encryption path as real notifications, so a green result
     // proves the whole pipeline (credentials -> provider -> device) works. Returns per-provider
     // counts; dead targets are pruned by onDeadDevice as a side effect, exactly like a live send.
-    const testPush = async (): Promise<{ total: number; sent: number; failed: number }> => {
+    const testPush = async (): Promise<{
+        total: number;
+        sent: number;
+        failed: number;
+        errors: string[];
+    }> => {
         const devices = await configStore.listDevices();
         const results = await notifications.dispatch(devices, {
             type: "test-notification",
@@ -633,7 +638,13 @@ export async function startBbdBackend(options: BackendOptions = {}): Promise<Run
             priority: "high"
         });
         const sent = results.filter(r => r.result.ok).length;
-        return { total: results.length, sent, failed: results.length - sent };
+        // Return the actual failure reasons, not just a count. A bare `failed: 2` tells the user
+        // nothing actionable — "FCM send returned HTTP 403: …" tells them their service account is
+        // wrong. This is the primary self-diagnosis surface for push, so it must explain itself.
+        const errors = results
+            .filter(r => !r.result.ok)
+            .map(r => `${r.device.provider} ${r.device.id}: ${(r.result as { error: Error }).error.message}`);
+        return { total: results.length, sent, failed: results.length - sent, errors };
     };
 
     // The push sink shared by the iMessage fanout and the RCS listener. BOTH new- and
@@ -668,7 +679,15 @@ export async function startBbdBackend(options: BackendOptions = {}): Promise<Run
             type === "new-message" && dto !== null && typeof dto === "object"
                 ? capMessagePushPayload(dto as Record<string, unknown>)
                 : dto;
-        await notifications.dispatch(devices, { type, data, priority });
+        const results = await notifications.dispatch(devices, { type, data, priority });
+        // Surface a partial/total delivery failure. The registry logs each device's own error;
+        // this one line gives the SHAPE of the outage (2 of 2 failed = the pipeline is down, 1 of 2
+        // = one dead phone) without having to correlate per-device lines. Previously the results
+        // array was discarded entirely, so a completely broken push path was silent.
+        const failed = results.filter(r => !r.result.ok).length;
+        if (failed > 0) {
+            logger.warn(`push fanout (${type}): ${failed}/${results.length} device deliveries failed`);
+        }
     };
 
     // One-shot "RCS bridge down" push (Prompt 10). The RcsListener calls this ONCE per down

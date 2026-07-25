@@ -52,10 +52,12 @@ export interface AdminCommandDeps {
     emit: (event: string, data: unknown) => void;
     /**
      * Send a test push to every registered device (the dashboard's "Send Test Notification"
-     * button). Returns per-attempt counts. Optional so tests/servers built without the push
-     * registry still construct; the channel then reports a clean "no push configured" result.
+     * button). Returns per-attempt counts PLUS the failure reasons — a bare count can't tell the
+     * user whether their service account is wrong, their quota is spent, or a phone is simply
+     * gone. Optional so tests/servers built without the push registry still construct; the channel
+     * then reports a clean "no push configured" result.
      */
-    testPush?: () => Promise<{ total: number; sent: number; failed: number }>;
+    testPush?: () => Promise<{ total: number; sent: number; failed: number; errors: string[] }>;
     logger: Logger;
     /** Recent-log ring buffer backing the read-only `get-logs` channel. */
     logBuffer: LogBuffer;
@@ -303,7 +305,7 @@ export function buildAdminCommandOperations(deps: AdminCommandDeps): Operation[]
         // {total, sent, failed}; total:0 means no devices are registered. When the server was built
         // without a push registry (deps.testPush absent), report a clean zeroed result.
         "send-test-notification": async () => {
-            if (!deps.testPush) return { total: 0, sent: 0, failed: 0, configured: false };
+            if (!deps.testPush) return { total: 0, sent: 0, failed: 0, errors: [], configured: false };
             return { ...(await deps.testPush()), configured: true };
         },
 
