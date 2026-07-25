@@ -1,33 +1,12 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createHmac, createHash } from "node:crypto";
-import { StaticHostnameProvider, ManagedTunnelProvider } from "../src/networking/TunnelProvider";
-import { WebhookDispatcher, type WebhookFetch } from "../src/networking/webhook";
+import { WebhookDispatcher, isPublicHttpUrl, type WebhookFetch } from "../src/networking/webhook";
 import { generatePkce, buildAuthorizationUrl, buildTokenExchangeBody } from "../src/networking/oauthPkce";
 import { createConsoleLogger } from "../src/core/logger";
 
 const silent = createConsoleLogger("t", { level: "fatal" });
 const noSleep = async () => {};
-
-test("StaticHostnameProvider reports a fixed, always-connected URL", async () => {
-    const p = new StaticHostnameProvider("https://bb.example.com");
-    assert.deepEqual(await p.start(), { url: "https://bb.example.com", connected: true });
-    assert.equal(p.status().connected, true);
-});
-
-test("ManagedTunnelProvider acquires a URL via its launcher and tears down", async () => {
-    let stopped = false;
-    const p = new ManagedTunnelProvider("fake", async () => ({
-        url: "https://abc123.trycloudflare.com",
-        stop: async () => void (stopped = true)
-    }));
-    assert.equal(p.status().connected, false);
-    const s = await p.start();
-    assert.equal(s.url, "https://abc123.trycloudflare.com");
-    await p.stop();
-    assert.equal(stopped, true);
-    assert.equal(p.status().connected, false);
-});
 
 test("webhook signs the body with HMAC-SHA256 when a secret is set", async () => {
     let seen: { headers: Record<string, string>; body: string } | null = null;
@@ -42,19 +21,26 @@ test("webhook signs the body with HMAC-SHA256 when a secret is set", async () =>
     assert.equal(seen!.headers["X-BB-Signature"], expected);
 });
 
-test("webhook refuses a target rejected by the SSRF allow-list", async () => {
-    let called = false;
+test("webhook refuses an SSRF target (cloud metadata / private host) via the real isPublicHttpUrl guard", async () => {
+    const calls: string[] = [];
     const wh = new WebhookDispatcher({
         logger: silent,
-        fetch: async () => {
-            called = true;
+        fetch: async url => {
+            calls.push(url);
             return { ok: true, status: 200 };
         },
-        allow: url => url.startsWith("https://"),
+        allow: isPublicHttpUrl,
         sleep: noSleep
     });
+    // Link-local metadata address — rejected because it is link-local (169.254/16), not merely
+    // because of its scheme. A toy `startsWith("https")` guard would pass the https case below.
     assert.equal(await wh.dispatch({ url: "http://169.254.169.254/" }, { type: "x", data: {} }), false);
-    assert.equal(called, false);
+    // A private host over HTTPS is still refused — proving this is the SSRF check, not a scheme check.
+    assert.equal(await wh.dispatch({ url: "https://192.168.1.10/hook" }, { type: "x", data: {} }), false);
+    assert.deepEqual(calls, [], "no fetch should be attempted for a disallowed target");
+    // A genuinely public https target passes the guard and is delivered.
+    assert.equal(await wh.dispatch({ url: "https://hooks.example.com/x" }, { type: "x", data: {} }), true);
+    assert.deepEqual(calls, ["https://hooks.example.com/x"]);
 });
 
 test("webhook retries and eventually succeeds", async () => {
@@ -70,6 +56,38 @@ test("webhook retries and eventually succeeds", async () => {
     });
     assert.equal(await wh.dispatch({ url: "https://h" }, { type: "x", data: {} }), true);
     assert.equal(attempts, 3);
+});
+
+test("webhook returns false after exhausting all retries when every attempt fails", async () => {
+    let attempts = 0;
+    const wh = new WebhookDispatcher({
+        logger: silent,
+        maxRetries: 3,
+        sleep: noSleep,
+        fetch: async () => {
+            attempts++;
+            return { ok: false, status: 500 };
+        }
+    });
+    // Every attempt is a non-2xx: dispatch must resolve false, having tried initial + maxRetries times.
+    assert.equal(await wh.dispatch({ url: "https://h" }, { type: "x", data: {} }), false);
+    assert.equal(attempts, 4, "initial try + 3 retries");
+});
+
+test("webhook catches a thrown fetch and keeps retrying, succeeding on a later attempt", async () => {
+    let attempts = 0;
+    const wh = new WebhookDispatcher({
+        logger: silent,
+        maxRetries: 3,
+        sleep: noSleep,
+        fetch: async () => {
+            attempts++;
+            if (attempts < 3) throw new Error("ECONNRESET"); // a thrown fetch must be caught, not propagated
+            return { ok: true, status: 200 };
+        }
+    });
+    assert.equal(await wh.dispatch({ url: "https://h" }, { type: "x", data: {} }), true);
+    assert.equal(attempts, 3, "two thrown attempts were caught, the third succeeded");
 });
 
 test("PKCE: challenge is base64url(SHA-256(verifier)); auth URL uses S256", () => {

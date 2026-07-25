@@ -275,6 +275,42 @@ test("send-reaction on an RCS guid maps the tapback → emoji + add/remove and t
     assert.equal(transport.requests.length, 0);
 });
 
+test("send-reaction RCS: an unrepresentable tapback (no RCS emoji) is rejected by the guard, never dialed", async () => {
+    // A tapback with no RCS-emoji representation (e.g. a "sticker" tapback) must be rejected by the
+    // resolveOutboundReaction guard BEFORE any sidecar call — not surface as a downstream fetch error.
+    const { calls, fetchImpl } = makeFetch(() => ({ json: { ok: true, success: true } }));
+    const { transport, by } = setup({ fetchImpl });
+    const r = await executeOperation(
+        by("send-reaction"),
+        { input: { chatGuid: "RCS;-;conv1", reactionType: "sticker", messageGuid: "rcs-m42" }, credential: "pw" },
+        ctx,
+        auth
+    );
+    assert.equal(r.status, 500);
+    assert.match(r.error?.message ?? "", /cannot represent tapback/);
+    // The guard fired pre-flight: the sidecar and Private API were never touched.
+    assert.equal(calls.length, 0);
+    assert.equal(transport.requests.length, 0);
+});
+
+test("send-reaction RCS: a sidecar success:false rejection maps to the standard error envelope (500)", async () => {
+    // The sidecar acked the HTTP request (ok) but Google Messages rejected the reaction (success:false);
+    // the success-flag guard must throw so the op reports failure, not silently ack a dropped reaction.
+    const { calls, fetchImpl } = makeFetch(() => ({ json: { ok: true, success: false } }));
+    const { by } = setup({ fetchImpl });
+    const r = await executeOperation(
+        by("send-reaction"),
+        { input: { chatGuid: "RCS;-;conv1", reactionType: "love", messageGuid: "rcs-m42" }, credential: "pw" },
+        ctx,
+        auth
+    );
+    assert.equal(r.status, 500);
+    assert.match(r.error?.message ?? "", /not accepted by Google Messages/);
+    // It did reach the sidecar (unlike the guard case), then rejected on the success flag.
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0]!.url, "http://127.0.0.1:8099/send-reaction");
+});
+
 test("send-reaction on an iMessage guid still hits the MessageSender unchanged (regression)", async () => {
     const { calls, fetchImpl } = makeFetch(() => ({ json: {} }));
     const { transport, by } = setup({ fetchImpl });

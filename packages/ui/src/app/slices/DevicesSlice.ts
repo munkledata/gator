@@ -1,6 +1,6 @@
 import { createSlice, PayloadAction } from '@reduxjs/toolkit';
 import { clearDevices } from '../utils/IpcUtils';
-import { showSuccessToast } from '../utils/ToastUtils';
+import { showSuccessToast, showErrorToast } from '../utils/ToastUtils';
 
 export interface DeviceItem {
     id: string;
@@ -43,6 +43,13 @@ export const DevicesSlice = createSlice({
                 showSuccessToast({
                     id: 'devices',
                     description: 'Successfully cleared registered devices!'
+                });
+            }).catch(() => {
+                // The IPC round-trip can fail (transport down / main process error). Without a
+                // .catch this rejects unhandled and the user sees nothing; surface an error toast.
+                showErrorToast({
+                    id: 'devices',
+                    description: 'Failed to clear registered devices!'
                 });
             });
         }

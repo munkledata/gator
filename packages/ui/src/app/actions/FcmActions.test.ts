@@ -52,6 +52,16 @@ describe("saveFcmServiceAccount", () => {
         });
         expect(result).toBe(false);
     });
+
+    it("falls back to String(ex) when a message-less value is thrown", async () => {
+        mockInvoke.mockRejectedValue("raw string failure");
+        const result = await saveFcmServiceAccount(json);
+        expect(mockError).toHaveBeenCalledWith({
+            id: "fcm",
+            description: "Failed to save service account! Error: raw string failure"
+        });
+        expect(result).toBe(false);
+    });
 });
 
 describe("clearFcmConfiguration", () => {
@@ -69,6 +79,16 @@ describe("clearFcmConfiguration", () => {
         expect(mockError).toHaveBeenCalledWith({
             id: "fcm",
             description: "Failed to clear configuration! Error: nope"
+        });
+        expect(result).toBe(false);
+    });
+
+    it("falls back to String(ex) when a message-less value is thrown", async () => {
+        mockInvoke.mockRejectedValue("raw string failure");
+        const result = await clearFcmConfiguration();
+        expect(mockError).toHaveBeenCalledWith({
+            id: "fcm",
+            description: "Failed to clear configuration! Error: raw string failure"
         });
         expect(result).toBe(false);
     });

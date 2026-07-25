@@ -213,6 +213,29 @@ describe("ScheduledMessageDialog", () => {
         expect(onCreate).not.toHaveBeenCalled();
     }, 15000);
 
+    test("rejects a negative interval with 'Interval must be > 0!' when recurring", async () => {
+        const { onCreate } = setup();
+
+        await userEvent.type(getGuidInput(), "+15551234567");
+        await userEvent.type(getMessageInput(), "Recurring hi");
+        fireEvent.change(getDateInput(), { target: { value: "2099-06-15T10:30" } });
+
+        await userEvent.click(screen.getByDisplayValue("One-Time"));
+        await userEvent.click(await screen.findByText("Recurring"));
+
+        const intervalInput = screen.getByLabelText("Every");
+        // Number inputs can swallow keystroke-typed "-", so set the value directly;
+        // the component's onChange runs Number.parseInt on it either way.
+        fireEvent.change(intervalInput, { target: { value: "-1" } });
+
+        await userEvent.click(screen.getByRole("button", { name: "Create" }));
+
+        // -1 is truthy but < 1 -> the "else if (interval < 1)" branch, distinct
+        // from the falsy-0 case above. This is the only value that reaches it.
+        expect(screen.getByText("Interval must be > 0!")).toBeInTheDocument();
+        expect(onCreate).not.toHaveBeenCalled();
+    }, 15000);
+
     test("attaching a file lets you schedule with no message, carrying the attachment in the payload (#557)", async () => {
         const { onCreate } = setup();
 

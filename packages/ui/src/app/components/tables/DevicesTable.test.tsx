@@ -21,14 +21,26 @@ const makeDevices = (): DeviceItem[] => [
 ];
 
 describe("DevicesTable", () => {
-    test("renders a row per device with name and truncated id", () => {
+    test("renders a row per device with name and id", () => {
         renderWithProviders(<DevicesTable devices={makeDevices()} />);
 
         expect(screen.getByText("Pixel 7")).toBeInTheDocument();
         expect(screen.getByText("Galaxy S23")).toBeInTheDocument();
-        // The id is truncated to the first 100 chars with a trailing ellipsis.
+        // Short ids fit within the 100-char cap, so the full id is shown with a trailing ellipsis.
         expect(screen.getByText("device-token-abc...")).toBeInTheDocument();
         expect(screen.getByText("device-token-xyz...")).toBeInTheDocument();
+    });
+
+    test("truncates ids longer than 100 chars to the first 100 chars before the ellipsis", () => {
+        const longId = "z".repeat(150);
+        const devices: DeviceItem[] = [
+            { id: longId, name: "Long Device", lastActive: new Date("2024-03-04T05:06:07Z") }
+        ];
+        renderWithProviders(<DevicesTable devices={devices} />);
+
+        // Exactly the first 100 chars, then the ellipsis — the full 150-char id must not appear.
+        expect(screen.getByText(`${"z".repeat(100)}...`)).toBeInTheDocument();
+        expect(screen.queryByText(`${longId}...`)).not.toBeInTheDocument();
     });
 
     test("renders the explanatory caption", () => {

@@ -41,6 +41,32 @@ test("track calls exactly one teardown method (stop wins over close)", async () 
     assert.deepEqual(calls, ["stop"], "only stop() called, not both");
 });
 
+test("track adopts a close-only resource (close branch)", async () => {
+    const reg = new DisposableRegistry();
+    let closed = false;
+    reg.track({ close: () => void (closed = true) });
+    await reg.disposeAll();
+    assert.equal(closed, true, "close() should run when no stop() is present");
+});
+
+test("track adopts a dispose-only resource (dispose branch)", async () => {
+    const reg = new DisposableRegistry();
+    let disposed = false;
+    reg.track({ dispose: () => void (disposed = true) });
+    await reg.disposeAll();
+    assert.equal(disposed, true, "dispose() should run when no stop()/close() is present");
+});
+
+test("disposeAll is idempotent: runs each disposable exactly once", async () => {
+    const reg = new DisposableRegistry();
+    let count = 0;
+    reg.add(() => void count++);
+    await reg.disposeAll();
+    assert.equal(count, 1);
+    await reg.disposeAll(); // second call must be a no-op, not re-run or throw
+    assert.equal(count, 1, "second disposeAll() must not re-run disposables");
+});
+
 test("add after disposeAll throws", async () => {
     const reg = new DisposableRegistry();
     await reg.disposeAll();

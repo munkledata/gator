@@ -51,7 +51,7 @@ export function mountChatBackgroundRoutes(app: FastifyInstance, deps: ChatBackgr
         // The channel GUID is the content version — let the client skip the download when unchanged.
         const etag = `"${channelGuid}"`;
         const inm = request.headers["if-none-match"];
-        if (typeof inm === "string" && inm.replace(/^W\//, "").split(",").some(t => t.trim() === etag)) {
+        if (typeof inm === "string" && inm.split(",").some(t => t.trim().replace(/^W\//, "") === etag)) {
             return reply.status(304).header("ETag", etag).send();
         }
 

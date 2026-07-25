@@ -19,18 +19,45 @@ function setup() {
     return { svc, byName };
 }
 
-test("admin-update-config applies a patch and returns config without the password", async () => {
+test("admin-update-config applies a patch and strips every credential, not just the password", async () => {
     const { svc, byName } = setup();
     const r = await executeOperation(
         byName("admin-update-config"),
-        { input: { socketPort: 7777 }, credential: "pw" },
+        {
+            input: {
+                socketPort: 7777,
+                password: "topsecret",
+                cloudflareDdnsApiToken: "cf-token",
+                messageBackupSmbPassword: "smb-pw",
+                zrok_token: "zrok-secret",
+                notifications: {
+                    fcm: { serviceAccount: { private_key: "fcm-key" }, oauthClientSecret: "oauth-secret" },
+                    webpush: { vapidPrivateKey: "vapid-secret" }
+                }
+            },
+            credential: "pw"
+        },
         ctx,
         auth
     );
     assert.equal(r.status, 200);
-    assert.equal((r.data as { socketPort: number }).socketPort, 7777);
-    assert.equal((r.data as Record<string, unknown>)["password"], undefined);
+    const data = r.data as Record<string, unknown>;
+    assert.equal((data as { socketPort: number }).socketPort, 7777);
+    // audit F9: the handler must sanitizeConfig, stripping ALL plaintext credentials — a
+    // regression to the old `{ password, ...safe }` strip would leak every key below.
+    assert.equal(data["password"], undefined);
+    assert.equal(data["cloudflareDdnsApiToken"], undefined);
+    assert.equal(data["messageBackupSmbPassword"], undefined);
+    assert.equal(data["zrok_token"], undefined);
+    const fcm = (data["notifications"] as { fcm?: Record<string, unknown> })?.fcm ?? {};
+    const webpush = (data["notifications"] as { webpush?: Record<string, unknown> })?.webpush ?? {};
+    assert.equal(fcm["serviceAccount"], undefined);
+    assert.equal(fcm["oauthClientSecret"], undefined);
+    assert.equal(webpush["vapidPrivateKey"], undefined);
+    // the patch itself still applied, and the persisted secret is really there (proving the
+    // strip happens on the response, not by dropping the write).
     assert.equal(svc.get().socketPort, 7777);
+    assert.equal((svc.get() as unknown as Record<string, unknown>)["cloudflareDdnsApiToken"], "cf-token");
 });
 
 test("admin-server-status reports version and uptime", async () => {

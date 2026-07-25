@@ -136,6 +136,30 @@ test("parsePayloadData is total: garbage, non-Buffer, non-bplist, cyclic → nul
     assert.equal(parsePayloadData(cyclic), null);
 });
 
+test("parsePayloadData rejects a sub-8-byte buffer via the length guard (before magic/parse)", () => {
+    // 6 bytes: begins with the exact "bplist" magic yet is shorter than the 8-byte minimum,
+    // so the `blob.length < 8` fast-path (payloadData.ts:129) rejects it BEFORE the magic
+    // check or bplist-parser run — a distinct branch from the >=8-byte "bplist"-prefixed
+    // garbage above (which reaches the try/catch). Total: returns null, never throws.
+    assert.equal(parsePayloadData(Buffer.from("bplist")), null); // exactly 6 bytes
+    assert.doesNotThrow(() => parsePayloadData(Buffer.from("bplist")));
+});
+
+test("parsePayloadData bounds recursion on a deeply-nested acyclic archive (depth > MAX_DEPTH)", () => {
+    // A NON-cyclic chain far deeper than MAX_DEPTH (32): each $objects entry points at the
+    // next. This exercises the pure `depth > MAX_DEPTH` limit (payloadData.ts:62) — distinct
+    // from the `path.has(uid)` cycle guard the cyclic case above hits — so resolveUids stops
+    // at the bound instead of recursing to the bottom. No LPLinkMetadata ever surfaces, so
+    // the result is null, produced without a stack overflow.
+    const N = 50; // chain length; ~2*N recursion depth, well past 32
+    let objectsXml = `<string>$null</string>`; // index 0
+    for (let i = 1; i < N; i++) objectsXml += `<dict><key>k</key>${uid(i + 1)}</dict>`; // i → i+1
+    objectsXml += `<string>bottom</string>`; // index N
+    const deep = archive(objectsXml, 1);
+    assert.doesNotThrow(() => parsePayloadData(deep));
+    assert.equal(parsePayloadData(deep), null);
+});
+
 test("serializeMessage emits payloadData only for URL balloons with decodable data", () => {
     const base = { guid: "g", payload_data: FULL_ARCHIVE };
     const urlBalloon = serializeMessage({

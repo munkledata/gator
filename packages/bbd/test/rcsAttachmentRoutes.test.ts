@@ -133,6 +133,60 @@ test("rcs attachment route: disabled bridge → 404 (media not exposed)", async 
     }
 });
 
+test("rcs attachment route: sidecar has no bytes (non-2xx) → 404, nothing persisted", async () => {
+    const cacheDir = tmpDir();
+    const calls: string[] = [];
+    // Sidecar answers non-2xx → #fetchMediaBytes returns null → ensureCached returns null → 404.
+    const impl = (async (input: Parameters<typeof fetch>[0]) => {
+        calls.push(String(input));
+        return new Response(null, { status: 404 });
+    }) as unknown as typeof fetch;
+    const app = Fastify();
+    mountRcsAttachmentRoutes(app, {
+        cache: fakeCache(ATT),
+        mediaCache: makeMediaCache(cacheDir, impl, ATT),
+        enabled: () => true,
+        auth: { password: "pw" },
+        logger
+    });
+    try {
+        const res = await app.inject({ method: "GET", url: "/api/v1/rcs/attachment/media-9/download?password=pw" });
+        assert.equal(res.statusCode, 404, "sidecar returned nothing → 404");
+        assert.equal(calls.length, 1, "sidecar was actually consulted");
+        // A non-2xx fetch must NOT poison the on-disk cache.
+        assert.equal(fs.readdirSync(cacheDir).length, 0, "no bytes persisted on a failed fetch");
+    } finally {
+        await app.close();
+        fs.rmSync(cacheDir, { recursive: true, force: true });
+    }
+});
+
+test("rcs attachment route: sidecar fetch throws → 500 (error not leaked)", async () => {
+    const cacheDir = tmpDir();
+    // A network-level failure (fetch rejects) propagates out of ensureCached → route 500s.
+    const impl = (async () => {
+        throw new Error("ECONNREFUSED");
+    }) as unknown as typeof fetch;
+    const app = Fastify();
+    mountRcsAttachmentRoutes(app, {
+        cache: fakeCache(ATT),
+        mediaCache: makeMediaCache(cacheDir, impl, ATT),
+        enabled: () => true,
+        auth: { password: "pw" },
+        logger
+    });
+    try {
+        const res = await app.inject({ method: "GET", url: "/api/v1/rcs/attachment/media-9/download?password=pw" });
+        assert.equal(res.statusCode, 500, "fetch rejection surfaces as 500, not a hang or leak");
+        // The raw error text must not bleed into the response body.
+        assert.doesNotMatch(res.body, /ECONNREFUSED/, "internal error detail is not leaked to the client");
+        assert.equal(fs.readdirSync(cacheDir).length, 0, "nothing persisted when the fetch throws");
+    } finally {
+        await app.close();
+        fs.rmSync(cacheDir, { recursive: true, force: true });
+    }
+});
+
 test("rcs attachment route locks out after repeated bad passwords (audit F8)", async () => {
     const cacheDir = tmpDir();
     const { impl } = stubFetch("MEDIA");

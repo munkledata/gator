@@ -19,9 +19,11 @@ class FakeTransport implements PrivateApiTransport {
     connected = true;
     requests: TransportRequest[] = [];
     response: TransportResponse = {};
+    // Optional per-action override; when unset for an action, `response` answers it.
+    responseByAction: Partial<Record<string, TransportResponse>> = {};
     async send(req: TransportRequest): Promise<TransportResponse> {
         this.requests.push(req);
-        return this.response;
+        return this.responseByAction[req.action] ?? this.response;
     }
     isConnected(): boolean {
         return this.connected;
@@ -104,6 +106,35 @@ test("GET account: errors cleanly when the helper isn't connected (500, no reque
     assert.equal(r.status, 500);
     assert.match(r.error?.message ?? "", /requires the Private API/);
     assert.equal(transport.requests.length, 0);
+});
+
+test("GET account: a connected helper that returns an error surfaces it as a 500", async () => {
+    const { transport, get } = setup();
+    transport.response = { error: "helper failed" }; // connected, but the helper rejected the call
+
+    const r = await executeOperation(get, { input: {}, credential: "pw" }, ctx, auth);
+
+    assert.equal(r.status, 500);
+    assert.match(r.error?.message ?? "", /helper failed/);
+    // Distinct from the disconnected case: the request WAS dispatched to the helper.
+    assert.equal(transport.requests.length, 1);
+    assert.equal(transport.requests[0]!.action, "get-account-info");
+});
+
+test("POST alias: the helper rejecting modify-active-alias surfaces as a 500 (after a good vet read)", async () => {
+    const { transport, post } = setup();
+    // Vet read succeeds so we reach the modify step; the modify step is rejected by the helper.
+    transport.response = { data: HELPER_ACCOUNT };
+    transport.responseByAction["modify-active-alias"] = { error: "alias change rejected on-device" };
+
+    const r = await executeOperation(post, { input: { alias: "ada@icloud.com" }, credential: "pw" }, ctx, auth);
+
+    assert.equal(r.status, 500);
+    assert.match(r.error?.message ?? "", /alias change rejected on-device/);
+    // Both steps were attempted: the account read (to vet) then the rejected modify.
+    assert.equal(transport.requests.length, 2);
+    assert.equal(transport.requests[0]!.action, "get-account-info");
+    assert.equal(transport.requests[1]!.action, "modify-active-alias");
 });
 
 test("POST alias: a vetted alias is validated, set, and echoed back", async () => {

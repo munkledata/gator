@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { generateLaunchAgentPlist, LaunchAgentManager, type LaunchctlRunner } from "../src/host-platform/launchd";
+import { generateLaunchAgentPlist } from "../src/host-platform/launchd";
 
 test("plist contains the essential keys", () => {
     const xml = generateLaunchAgentPlist({
@@ -19,34 +19,20 @@ test("plist contains the essential keys", () => {
     assert.match(xml, /StandardOutPath/);
 });
 
-test("install writes the plist and bootstraps it into the user's GUI domain", async () => {
-    const writes: { path: string; content: string }[] = [];
-    const calls: string[][] = [];
-    const mgr = new LaunchAgentManager({
-        agentDir: "/Users/x/Library/LaunchAgents",
-        uid: 501,
-        writeFile: async (p, c) => void writes.push({ path: p, content: c }),
-        removeFile: async () => {},
-        launchctl: { run: async args => void calls.push([...args]) } as LaunchctlRunner
+test("plist XML-escapes &, <, > in labels, args, and environment so the plist stays well-formed", () => {
+    const xml = generateLaunchAgentPlist({
+        label: "app.bluebubbles.bbd & <daemon>",
+        programPath: "/bin/bbd",
+        args: ["--flag=<a & b>"],
+        environment: { "K<1>": "v & w" }
     });
-    await mgr.install({ label: "app.bluebubbles.bbd", programPath: "/bin/bbd" });
-    assert.equal(writes[0]!.path, "/Users/x/Library/LaunchAgents/app.bluebubbles.bbd.plist");
-    assert.match(writes[0]!.content, /<plist/);
-    // gui/<uid> domain — a LaunchAgent in the Aqua session, not a system LaunchDaemon
-    assert.deepEqual(calls[0], ["bootstrap", "gui/501", "/Users/x/Library/LaunchAgents/app.bluebubbles.bbd.plist"]);
-});
-
-test("uninstall boots out and removes the plist", async () => {
-    const removed: string[] = [];
-    const calls: string[][] = [];
-    const mgr = new LaunchAgentManager({
-        agentDir: "/A",
-        uid: 501,
-        writeFile: async () => {},
-        removeFile: async p => void removed.push(p),
-        launchctl: { run: async a => void calls.push([...a]) }
-    });
-    await mgr.uninstall("app.bluebubbles.bbd");
-    assert.deepEqual(calls[0], ["bootout", "gui/501/app.bluebubbles.bbd"]);
-    assert.deepEqual(removed, ["/A/app.bluebubbles.bbd.plist"]);
+    // Raw metacharacters would corrupt the plist; every one must be entity-escaped.
+    assert.match(xml, /<string>app\.bluebubbles\.bbd &amp; &lt;daemon&gt;<\/string>/);
+    assert.match(xml, /<string>--flag=&lt;a &amp; b&gt;<\/string>/);
+    assert.match(xml, /<key>K&lt;1&gt;<\/key>/);
+    assert.match(xml, /<string>v &amp; w<\/string>/);
+    // No raw '&' should survive except as the start of an entity, and no raw angle brackets
+    // inside the string/key text we injected.
+    assert.doesNotMatch(xml, /bbd & </);
+    assert.doesNotMatch(xml, /--flag=<a/);
 });

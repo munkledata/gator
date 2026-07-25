@@ -1,4 +1,4 @@
-import { type ResponseFormat, success, failure, ResponseMessage } from "@bluebubbles/protocol";
+import { type ResponseFormat, type ValidStatus, success, failure, ResponseMessage } from "@bluebubbles/protocol";
 import type { Operation, OperationContext } from "./Operation";
 import { checkPasswordAuth, RateLimiter } from "./auth";
 
@@ -71,6 +71,22 @@ export interface InvocationRequest {
 }
 
 /**
+ * A handler may attach a numeric `status` to a thrown Error to request a specific
+ * response status (e.g. scheduled-message validation → 400, unknown id → 404) without
+ * needing a dedicated Error subclass. {@link executeOperation} honors any status in this
+ * map; anything else falls through to the logged generic 500. 500 is intentionally NOT
+ * listed so a genuine server error is still logged via the fallback.
+ */
+const HANDLER_STATUS_MESSAGE: Partial<Record<ValidStatus, ResponseMessage>> = {
+    400: ResponseMessage.BAD_REQUEST,
+    401: ResponseMessage.UNAUTHORIZED,
+    403: ResponseMessage.FORBIDDEN,
+    404: ResponseMessage.NOT_FOUND,
+    413: ResponseMessage.PAYLOAD_TOO_LARGE,
+    503: ResponseMessage.SERVICE_UNAVAILABLE
+};
+
+/**
  * The single execution path **both** transports call: auth → validate → handle →
  * envelope. Because the REST and socket adapters route through here, an operation's
  * behavior, validation, error mapping, and the v1 response envelope are guaranteed
@@ -130,6 +146,18 @@ export async function executeOperation<I, O>(
                 retryable: true,
                 message: e.message
             });
+        }
+        // A handler that attached a known `status` to its Error gets that exact status
+        // (e.g. scheduled-message validation → 400, unknown id → 404) rather than a 500
+        // that masks the intended contract. Client errors (4xx) are not logged as server faults.
+        const wanted = (e as { status?: unknown })?.status;
+        if (typeof wanted === "number") {
+            const mapped = HANDLER_STATUS_MESSAGE[wanted as ValidStatus];
+            if (mapped) {
+                return failure(wanted as Exclude<ValidStatus, 200 | 201>, mapped, {
+                    message: e instanceof Error ? e.message : String(e)
+                });
+            }
         }
         ctx.logger.error(`operation "${op.name}" failed`, e);
         return failure(500, ResponseMessage.SERVER_ERROR, { message: e instanceof Error ? e.message : String(e) });

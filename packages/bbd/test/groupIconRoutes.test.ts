@@ -10,6 +10,8 @@ import { MessageSender } from "../src/messaging/MessageSender";
 import { AppleScriptFallback, type AppleScriptRunner } from "../src/messaging/appleScriptFallback";
 import type { PrivateApiTransport, TransportRequest, TransportResponse } from "../src/private-api/PrivateApiTransport";
 import { createConsoleLogger } from "../src/core/logger";
+import { RateLimiter } from "../src/api/auth";
+import type { AuthConfig } from "../src/api/execute";
 
 const logger = createConsoleLogger("t", { level: "fatal" });
 
@@ -40,12 +42,12 @@ class FakeRunner implements AppleScriptRunner {
     }
 }
 
-async function buildApp(opts: { transport?: FakeTransport; stagingDir?: string } = {}): Promise<{ app: FastifyInstance; transport: FakeTransport }> {
+async function buildApp(opts: { transport?: FakeTransport; stagingDir?: string; auth?: AuthConfig } = {}): Promise<{ app: FastifyInstance; transport: FakeTransport }> {
     const app = Fastify();
     app.register(fastifyMultipart, { throwFileSizeLimit: false, limits: { fileSize: 1024, files: 1, fields: 20 } });
     const transport = opts.transport ?? new FakeTransport();
     const sender = new MessageSender(transport, new AppleScriptFallback(new FakeRunner(), logger), logger);
-    mountGroupIconRoute(app, { sender, auth: { password: "pw" }, logger, imessageStagingDir: opts.stagingDir });
+    mountGroupIconRoute(app, { sender, auth: opts.auth ?? { password: "pw" }, logger, imessageStagingDir: opts.stagingDir });
     await app.ready();
     return { app, transport };
 }
@@ -173,6 +175,50 @@ test("SET group icon: 401 without a password", async () => {
             payload: multipartBody({}, { name: "x.png", mime: "image/png", data: "X" })
         });
         assert.equal(res.statusCode, 401);
+    } finally {
+        await app.close();
+    }
+});
+
+test("SET group icon: 403 when the rate limiter has locked the client", async () => {
+    // Pre-seed a limiter to the locked state for the loopback key `app.inject` presents,
+    // so auth short-circuits to FORBIDDEN before any upload work — the distinct 403 branch.
+    const rateLimiter = new RateLimiter(1, 60_000);
+    rateLimiter.recordFailure("127.0.0.1"); // count reaches maxFailures(1) → locked
+    const { app } = await buildApp({ stagingDir: tmpDir(), auth: { password: "pw", rateLimiter } });
+    try {
+        const res = await app.inject({
+            method: "POST",
+            url: url("c"), // even WITH the correct password, a locked key is refused
+            headers: MULTIPART_HEADERS,
+            payload: multipartBody({}, { name: "x.png", mime: "image/png", data: "X" })
+        });
+        assert.equal(res.statusCode, 403);
+        assert.equal(res.json().error.type, "rate_limit");
+    } finally {
+        await app.close();
+    }
+});
+
+test("SET group icon: a helper failure surfaces as 500, not a false-positive 200", async () => {
+    // The transport acks with an error, so MessageSender.setGroupPhoto throws → the route's
+    // catch/500 branch. Without it the upload would report success despite the helper failing.
+    const stagingDir = tmpDir();
+    const transport = new FakeTransport();
+    transport.response = { error: "boom" };
+    const { app } = await buildApp({ stagingDir, transport });
+    try {
+        const res = await app.inject({
+            method: "POST",
+            url: url("iMessage;-;chat1"),
+            headers: MULTIPART_HEADERS,
+            payload: multipartBody({ name: "pic.png" }, { name: "pic.png", mime: "image/png", data: "PNGBYTES" })
+        });
+        assert.equal(res.statusCode, 500);
+        assert.match(res.json().error.message, /boom/);
+        // The temp file is still cleaned up on the error path (the `finally` in the route).
+        for (let i = 0; i < 100 && fs.readdirSync(stagingDir).length > 0; i++) await new Promise(r => setImmediate(r));
+        assert.equal(fs.readdirSync(stagingDir).length, 0, "staged temp dir removed even after a helper failure");
     } finally {
         await app.close();
     }

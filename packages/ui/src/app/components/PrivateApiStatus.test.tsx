@@ -40,12 +40,33 @@ describe("PrivateApiStatus", () => {
     });
 
     test("keeps the last-known status when a fetch rejects", async () => {
+        // First load succeeds and shows Yes for both rows.
+        vi.mocked(getPrivateApiStatus).mockResolvedValue({ connected: true, ft_connected: true });
+        renderWithProviders(<PrivateApiStatus />);
+        await waitFor(() => expect(screen.getAllByText("Yes")).toHaveLength(2));
+
+        // The next fetch rejects; the catch handler must preserve the prior status
+        // instead of clearing it back to "..." or flipping it to "No".
         vi.mocked(getPrivateApiStatus).mockRejectedValue(new Error("ipc hiccup"));
+        const icon = document.querySelector("svg");
+        icon?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+
+        await waitFor(() => expect(getPrivateApiStatus).toHaveBeenCalledTimes(2));
+        // Last-known Yes/Yes persists across the rejection.
+        expect(screen.getAllByText("Yes")).toHaveLength(2);
+        expect(screen.queryAllByText("...")).toHaveLength(0);
+        expect(screen.queryByText("No")).not.toBeInTheDocument();
+    });
+
+    test("renders 'No' for flags missing from the resolved status object", async () => {
+        // A truthy-but-partial object (no connected/ft_connected keys) must coalesce
+        // the missing flags to "No" via `?? false`, not stay "..." or crash.
+        vi.mocked(getPrivateApiStatus).mockResolvedValue({} as never);
         renderWithProviders(<PrivateApiStatus />);
 
         await waitFor(() => expect(getPrivateApiStatus).toHaveBeenCalled());
-        // Never got a value, so both rows remain neutral rather than showing "No".
-        expect(screen.getAllByText("...")).toHaveLength(2);
+        expect(await screen.findAllByText("No")).toHaveLength(2);
+        expect(screen.queryAllByText("...")).toHaveLength(0);
     });
 
     test("clicking the refresh icon re-fetches the status", async () => {

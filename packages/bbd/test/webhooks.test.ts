@@ -32,10 +32,19 @@ test("webhook create/list/delete operations", async () => {
     );
     assert.equal(created.status, 200);
     const id = (created.data as { id: string }).id;
-    assert.equal((await store.list()).length, 1);
+
+    const listed = await executeOperation(by("list-webhooks"), { input: {}, credential: "pw" }, ctx, auth);
+    assert.equal(listed.status, 200);
+    const webhooks = (listed.data as { webhooks: Array<{ id: string; url: string }> }).webhooks;
+    assert.equal(webhooks.length, 1);
+    assert.equal(webhooks[0]!.id, id);
+    assert.equal(webhooks[0]!.url, "https://hook.example.com");
 
     const del = await executeOperation(by("delete-webhook"), { input: { id }, credential: "pw" }, ctx, auth);
     assert.equal((del.data as { removed: boolean }).removed, true);
+
+    const afterDelete = await executeOperation(by("list-webhooks"), { input: {}, credential: "pw" }, ctx, auth);
+    assert.equal((afterDelete.data as { webhooks: unknown[] }).webhooks.length, 0);
 });
 
 test("subscriber dispatches only to webhooks subscribed to the event (or '*')", async () => {
@@ -54,6 +63,37 @@ test("subscriber dispatches only to webhooks subscribed to the event (or '*')", 
 
     await sub.onEvent("new-message", { guid: "g" });
     assert.deepEqual(hits.sort(), ["https://all.example.com", "https://msg.example.com"]);
+});
+
+test("subscriber degrades (no throw, no fanout) when the store read fails (audit F19)", async () => {
+    // A transient store-read failure on the per-message path must not abort delivery.
+    const failingStore = {
+        async create() {
+            throw new Error("unused");
+        },
+        async update() {
+            throw new Error("unused");
+        },
+        async list(): Promise<never> {
+            throw new Error("SQLITE_BUSY");
+        },
+        async delete() {
+            throw new Error("unused");
+        }
+    } satisfies import("../src/webhooks/Webhook").WebhookStore;
+
+    let fetchCalls = 0;
+    const fetchImpl: WebhookFetch = async () => {
+        fetchCalls++;
+        return { ok: true, status: 200 };
+    };
+    const dispatcher = new WebhookDispatcher({ logger: silent, fetch: fetchImpl, sleep: async () => {} });
+    const sub = new WebhookSubscriber(failingStore, dispatcher, silent);
+
+    // Must resolve (not reject) despite the store rejecting...
+    await assert.doesNotReject(() => sub.onEvent("new-message", { guid: "g" }));
+    // ...and must never dispatch when it couldn't read the subscriber list.
+    assert.equal(fetchCalls, 0, "no webhook fetched when the store read failed");
 });
 
 test("message fanout serializes once and delivers to both sinks", () => {
@@ -228,6 +268,12 @@ test("isPublicHttpUrl blocks SSRF targets and non-http schemes (audit S5)", () =
     assert.equal(isPublicHttpUrl("http://172.16.0.1/x"), false);
     assert.equal(isPublicHttpUrl("http://169.254.169.254/latest/meta-data"), false);
     assert.equal(isPublicHttpUrl("http://[::1]/x"), false);
+    assert.equal(isPublicHttpUrl("http://foo.local/x"), false); // mDNS *.local
+    assert.equal(isPublicHttpUrl("http://100.64.0.1/x"), false); // CGNAT 100.64/10
+    assert.equal(isPublicHttpUrl("http://[fd00::1]/x"), false); // IPv6 ULA
+    assert.equal(isPublicHttpUrl("http://[fc00::1]/x"), false); // IPv6 ULA
+    assert.equal(isPublicHttpUrl("http://[fe80::1]/x"), false); // IPv6 link-local
+    assert.equal(isPublicHttpUrl("http://[::ffff:127.0.0.1]/x"), false); // IPv4-mapped loopback
     assert.equal(isPublicHttpUrl("file:///etc/passwd"), false);
     assert.equal(isPublicHttpUrl("gopher://x"), false);
     assert.equal(isPublicHttpUrl("not a url"), false);

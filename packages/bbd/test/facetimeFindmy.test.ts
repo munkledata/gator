@@ -48,6 +48,48 @@ test("FaceTime answer/leave/createLink route to the right actions", async () => 
     assert.equal((link.data as { link: string }).link, "https://facetime.apple.com/abc");
 });
 
+test("start-facetime passes call_uuid/link through and keeps snake_case wire keys", async () => {
+    const t = new FakeTransport();
+    t.response = { data: { call_uuid: "call-123", link: "https://facetime.apple.com/xyz" } };
+    const ft = buildFaceTimeOperations({ facetime: new FaceTimeService(t, silent) });
+    const r = await executeOperation(
+        ft.find(o => o.name === "start-facetime")!,
+        { input: { addresses: ["+15551234567"], video: true }, credential: "pw" },
+        ctx,
+        auth
+    );
+    assert.equal(t.requests[0]!.action, "start-facetime");
+    assert.deepEqual(r.data, { call_uuid: "call-123", link: "https://facetime.apple.com/xyz" });
+});
+
+test("start-facetime coerces a helper response that omits call_uuid/link to nulls (snake_case)", async () => {
+    const t = new FakeTransport();
+    t.response = { data: {} }; // dial succeeded but the helper minted neither field
+    const ft = buildFaceTimeOperations({ facetime: new FaceTimeService(t, silent) });
+    const r = await executeOperation(
+        ft.find(o => o.name === "start-facetime")!,
+        { input: { addresses: ["+15551234567"], video: false }, credential: "pw" },
+        ctx,
+        auth
+    );
+    // Both fields present on the wire as explicit nulls (never dropped, never undefined).
+    assert.deepEqual(r.data, { call_uuid: null, link: null });
+    assert.ok(r.data && "call_uuid" in (r.data as object) && "link" in (r.data as object));
+});
+
+test("create-facetime-link returns { link: null } when the helper omits a link", async () => {
+    const t = new FakeTransport();
+    t.response = { data: {} }; // no `link` field in the helper response
+    const ft = buildFaceTimeOperations({ facetime: new FaceTimeService(t, silent) });
+    const r = await executeOperation(
+        ft.find(o => o.name === "create-facetime-link")!,
+        { input: {}, credential: "pw" },
+        ctx,
+        auth
+    );
+    assert.deepEqual(r.data, { link: null });
+});
+
 test("FaceTime errors cleanly when the helper isn't connected", async () => {
     const t = new FakeTransport();
     t.connected = false;
@@ -75,6 +117,36 @@ test("FindMy refresh caches friends; get returns the cache", async () => {
     assert.equal((refreshed.data as { friends: unknown[] }).friends.length, 1);
     const cached = await executeOperation(by("get-findmy-friends"), { input: {}, credential: "pw" }, ctx, auth);
     assert.equal((cached.data as { friends: unknown[] }).friends.length, 1);
+});
+
+test("FindMy refresh degrades to [] when the helper response has no locations array", async () => {
+    const t = new FakeTransport();
+    t.response = { data: {} }; // helper connected but returned no `locations`
+    const svc = new FindMyService(t, silent, false);
+    const fm = buildFindMyOperations({
+        findmy: svc,
+        devices: new FindMyDevicesReader("/nonexistent/Devices.data", false),
+        items: new FindMyItemsReader("/nonexistent/Items.data", false),
+        itemGroups: new FindMyItemGroupsReader("/nonexistent/ItemGroups.data", false)
+    });
+    const refreshed = await executeOperation(
+        fm.find(o => o.name === "refresh-findmy-friends")!,
+        { input: {}, credential: "pw" },
+        ctx,
+        auth
+    );
+    assert.deepEqual(refreshed.data, { friends: [] });
+    assert.deepEqual(svc.getFriends(), []);
+});
+
+test("FindMy devices reader degrades to [] on a corrupt (non-JSON) cache file", async () => {
+    const file = path.join(os.tmpdir(), `bbd-findmy-corrupt-${process.pid}-${Date.now()}.json`);
+    fs.writeFileSync(file, "this is not json {{{");
+    try {
+        assert.deepEqual(await new FindMyDevicesReader(file, false).read(), []);
+    } finally {
+        fs.rmSync(file, { force: true });
+    }
 });
 
 test("FindMy start() warms the cache before any GET, then stop() halts refreshes", async () => {

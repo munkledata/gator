@@ -54,8 +54,15 @@ describe("WebPushField", () => {
     });
 
     test("status load failure falls back to not-configured", async () => {
-        vi.mocked(getVapidPublicKey).mockRejectedValue(new Error("boom"));
+        // Start configured so "Not set up" is NOT the default first render — this way
+        // only the .catch(() => setStatus(null)) fallback can produce it.
+        vi.mocked(getVapidPublicKey).mockResolvedValue(configured as never);
         renderWithProviders(<WebPushField />);
+        await screen.findByText("Configured");
+
+        // A subsequent refresh whose status load rejects must revert to not-configured.
+        vi.mocked(getVapidPublicKey).mockRejectedValue(new Error("boom"));
+        await userEvent.click(screen.getByRole("button", { name: "Disable" }));
 
         expect(await screen.findByText("Not set up")).toBeInTheDocument();
     });
@@ -108,6 +115,8 @@ describe("WebPushField", () => {
         await userEvent.click(screen.getByRole("button", { name: "Disable" }));
 
         await waitFor(() => expect(disableWebPush).toHaveBeenCalledTimes(1));
+        // refresh() calls getVapidPublicKey a second time (once on mount, once after disable).
+        await waitFor(() => expect(getVapidPublicKey).toHaveBeenCalledTimes(2));
     });
 
     test("blurring the subject with content saves it; empty does not", async () => {
@@ -122,5 +131,32 @@ describe("WebPushField", () => {
         await userEvent.type(subject, "mailto:you@example.com");
         fireEvent.blur(subject);
         await waitFor(() => expect(setWebPushSubject).toHaveBeenCalledWith("mailto:you@example.com"));
+    });
+
+    test("blurring a whitespace-only subject does not save (trim guard)", async () => {
+        renderWithProviders(<WebPushField />);
+        await screen.findByText("Not set up");
+        const subject = screen.getByLabelText(/Contact subject/);
+
+        await userEvent.type(subject, "   ");
+        fireEvent.blur(subject);
+
+        // saveSubject() returns early on !subject.trim(), so no persistence occurs.
+        await Promise.resolve();
+        expect(setWebPushSubject).not.toHaveBeenCalled();
+    });
+
+    test("a rejected subject save is swallowed (no crash, no error toast)", async () => {
+        vi.mocked(setWebPushSubject).mockRejectedValueOnce(new Error("save failed"));
+        renderWithProviders(<WebPushField />);
+        await screen.findByText("Not set up");
+        const subject = screen.getByLabelText(/Contact subject/);
+
+        await userEvent.type(subject, "mailto:you@example.com");
+        fireEvent.blur(subject);
+
+        await waitFor(() => expect(setWebPushSubject).toHaveBeenCalledWith("mailto:you@example.com"));
+        // The try/catch swallows the rejection: it must not surface as an error toast.
+        expect(showErrorToast).not.toHaveBeenCalled();
     });
 });

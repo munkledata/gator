@@ -48,6 +48,27 @@ test("loadFrom reads a user-supplied cert/key pair", () => {
     }
 });
 
+test("loadFrom throws when the cert or key file is missing", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-cert3-"));
+    try {
+        fs.writeFileSync(path.join(dir, "k.pem"), "KEYDATA");
+        const svc = new CertificateService(dir, silent);
+        // Missing cert file: fs.readFileSync must surface an ENOENT.
+        assert.throws(
+            () => svc.loadFrom(path.join(dir, "missing.pem"), path.join(dir, "k.pem")),
+            (err: NodeJS.ErrnoException) => err.code === "ENOENT"
+        );
+        // Missing key file: same contract for the key side.
+        fs.writeFileSync(path.join(dir, "c.pem"), "CERTDATA");
+        assert.throws(
+            () => svc.loadFrom(path.join(dir, "c.pem"), path.join(dir, "missing.pem")),
+            (err: NodeJS.ErrnoException) => err.code === "ENOENT"
+        );
+    } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+});
+
 test("hostFromServerAddress extracts the bare hostname", () => {
     assert.equal(hostFromServerAddress("https://gator.example.com:1235"), "gator.example.com");
     assert.equal(hostFromServerAddress("https://[::1]:1235"), "::1");

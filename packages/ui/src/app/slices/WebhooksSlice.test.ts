@@ -77,6 +77,21 @@ describe("WebhooksSlice.create", () => {
         expect(mockSuccess).toHaveBeenCalledWith(expect.objectContaining({ id: "webhooks" }));
     });
 
+    it("shows an error toast (and no success toast) when createWebhook rejects", async () => {
+        mockCreate.mockRejectedValueOnce(new Error("boom"));
+        WebhooksReducer(baseState(), create({ url: "http://new", events: [] }));
+
+        // Flush the rejected-promise microtasks so the .catch handler runs.
+        await Promise.resolve();
+        await Promise.resolve();
+        expect(mockError).toHaveBeenCalledWith(expect.objectContaining({
+            id: "webhooks",
+            description: expect.stringContaining("Failed to create webhook! Error:")
+        }));
+        expect(mockSuccess).not.toHaveBeenCalled();
+        expect(mockDispatch).not.toHaveBeenCalled();
+    });
+
     it("forwards an HMAC signing secret to createWebhook when one is given", () => {
         WebhooksReducer(baseState(), create({ url: "http://signed", events: [{ label: "A", value: "a" }], secret: "hmac-key" }));
         expect(mockCreate).toHaveBeenCalledWith({
@@ -115,6 +130,19 @@ describe("WebhooksSlice.update", () => {
         });
     });
 
+    it("shows an error toast (and no success toast) when updateWebhook rejects", async () => {
+        mockUpdate.mockRejectedValueOnce(new Error("boom"));
+        WebhooksReducer(baseState([hook(1, "http://a")]), update({ id: 1, url: "http://a2", events: [] }));
+
+        await Promise.resolve();
+        await Promise.resolve();
+        expect(mockError).toHaveBeenCalledWith(expect.objectContaining({
+            id: "webhooks",
+            description: expect.stringContaining("Failed to update webhook! Error:")
+        }));
+        expect(mockSuccess).not.toHaveBeenCalled();
+    });
+
     it("threads the signing secret through update (state + IPC)", () => {
         const next = WebhooksReducer(
             baseState([hook(1, "http://a")]),
@@ -131,6 +159,19 @@ describe("WebhooksSlice.remove", () => {
         expect(next.webhooks).toHaveLength(1);
         expect(mockError).toHaveBeenCalledWith(expect.objectContaining({ id: "webhooks" }));
         expect(mockDelete).not.toHaveBeenCalled();
+    });
+
+    it("shows an error toast (and no success toast) when deleteWebhook rejects", async () => {
+        mockDelete.mockRejectedValueOnce(new Error("boom"));
+        WebhooksReducer(baseState([hook(1, "http://a")]), remove(1));
+
+        await Promise.resolve();
+        await Promise.resolve();
+        expect(mockError).toHaveBeenCalledWith(expect.objectContaining({
+            id: "webhooks",
+            description: expect.stringContaining("Failed to delete webhook! Error:")
+        }));
+        expect(mockSuccess).not.toHaveBeenCalled();
     });
 
     it("splices the webhook out of state and calls deleteWebhook with its id", () => {

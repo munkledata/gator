@@ -177,6 +177,27 @@ test(
     })
 );
 
+test(
+    "webhook with a corrupt events column (non-JSON or JSON non-array) falls back to ['*']",
+    withDb(async dbPath => {
+        // Create the table via the store, then raw-write rows whose events column can't
+        // deserialize into a string[]. rowToWebhook must degrade each to ['*'] rather than throw.
+        new DrizzleWebhookStore(dbPath);
+        const raw = new Database(dbPath);
+        const insert = raw.prepare("INSERT INTO webhooks (id, url, events, secret, created_at) VALUES (?, ?, ?, ?, ?)");
+        insert.run("bad-json-id", "https://badjson.example.com", "not-json", null, 1); // JSON.parse throws
+        insert.run("non-array-id", "https://nonarray.example.com", JSON.stringify({ any: true }), null, 2); // parses, but not an array
+        raw.close();
+
+        const reopened = new DrizzleWebhookStore(dbPath);
+        const rows = await reopened.list();
+        const badJson = rows.find(r => r.id === "bad-json-id")!;
+        const nonArray = rows.find(r => r.id === "non-array-id")!;
+        assert.deepEqual(badJson.events, ["*"], "non-JSON events column degrades to ['*'] (catch branch)");
+        assert.deepEqual(nonArray.events, ["*"], "JSON-but-not-an-array events column degrades to ['*'] (isArray guard)");
+    })
+);
+
 // ---------------------------------------------------------------------------
 // DrizzleScheduledMessageStore
 // ---------------------------------------------------------------------------
@@ -432,6 +453,31 @@ test(
         assert.equal(legacy!.schedule, undefined);
         const updated = await store.update("old-1", { schedule: { type: "recurring", interval: 1, intervalType: "monthly" } });
         assert.deepEqual(updated!.schedule, { type: "recurring", interval: 1, intervalType: "monthly" });
+    })
+);
+
+test(
+    "scheduled row with a corrupt or wrong-typed schedule column degrades to schedule === undefined",
+    withDb(async dbPath => {
+        // Create the table (incl. the ALTERed schedule column) via the store, then raw-write rows
+        // whose schedule column is either non-JSON or a JSON object with a bogus `type`. rowToMessage
+        // must drop the value (schedule stays undefined) instead of throwing or surfacing garbage.
+        new DrizzleScheduledMessageStore(dbPath);
+        const raw = new Database(dbPath);
+        const insert = raw.prepare(
+            "INSERT INTO scheduled_messages (id, chat_guid, text, scheduled_for, status, created_at, error, schedule) VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
+        );
+        insert.run("bad-json-id", "c", "x", 0, "pending", 1, null, "not-json"); // JSON.parse throws → catch
+        insert.run("bogus-type-id", "c", "x", 0, "pending", 2, null, JSON.stringify({ type: "bogus" })); // parses, wrong type → dropped
+        raw.close();
+
+        const reopened = new DrizzleScheduledMessageStore(dbPath);
+        assert.equal((await reopened.get("bad-json-id"))!.schedule, undefined, "non-JSON schedule column is dropped (catch branch)");
+        assert.equal(
+            "schedule" in (await reopened.get("bogus-type-id"))!,
+            false,
+            "a schedule with an unrecognized type is dropped (not 'once'|'recurring')"
+        );
     })
 );
 

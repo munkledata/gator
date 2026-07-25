@@ -78,11 +78,34 @@ test("rejects a client presenting the wrong secret", async () => {
     const socketPath = sockPath();
     const transport = new FramedUdsTransport({ socketPath, secret: "right", logger: silent });
     await transport.start();
+    let closedByServer = false;
     const sock = net.connect(socketPath, () =>
         sock.write(encodeFrame({ protocolVersion: HELPER_PROTOCOL_VERSION, secret: "wrong" }))
     );
+    sock.on("close", () => (closedByServer = true));
     await tick(40);
     assert.equal(transport.isConnected(), false);
+    // The rejection path must have actively dropped the socket, not merely
+    // failed to authenticate it — confirm the server closed our connection.
+    assert.equal(closedByServer, true);
+    sock.destroy();
+    await transport.stop();
+});
+
+test("rejects a client whose protocol version is too old (right secret, stale dylib)", async () => {
+    const socketPath = sockPath();
+    const transport = new FramedUdsTransport({ socketPath, secret: "right", logger: silent });
+    await transport.start();
+    let closedByServer = false;
+    const sock = net.connect(socketPath, () =>
+        sock.write(encodeFrame({ protocolVersion: HELPER_PROTOCOL_VERSION - 1, secret: "right" }))
+    );
+    sock.on("close", () => (closedByServer = true));
+    await tick(40);
+    // Correct secret but an outdated/incompatible protocol version must still be
+    // rejected — the version half of the handshake guard must fire.
+    assert.equal(transport.isConnected(), false);
+    assert.equal(closedByServer, true);
     sock.destroy();
     await transport.stop();
 });

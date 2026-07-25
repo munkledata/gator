@@ -56,15 +56,18 @@ test("forgives and prunes a sub-threshold entry after the window (audit F27)", (
 
 test("caps the map under a flood of distinct keys (audit F27)", () => {
     let clock = 0;
-    const rl = new RateLimiter(10, 60_000, () => clock, 100);
+    // maxFailures=1 so a single failure locks a key: isLocked then reveals whether a key is
+    // still TRACKED (locked) or was EVICTED by the cap (forgotten -> false). A larger threshold
+    // would make isLocked false for every count=1 key, masking whether eviction happened at all.
+    const rl = new RateLimiter(1, 60_000, () => clock, 100);
     for (let i = 0; i < 500; i++) {
         clock = i; // each key seen at a distinct time so the oldest-first eviction is deterministic
         rl.recordFailure(`ip-${i}`);
     }
-    // Reach into the private map size via a JSON-free probe: the most recent keys survive,
-    // the oldest were evicted. We can only observe behavior, so assert the newest is tracked
-    // and a very old one was forgiven/evicted.
-    assert.equal(rl.isLocked("ip-499"), false); // tracked but below threshold
-    rl.reset("ip-499");
-    assert.equal(rl.isLocked("ip-0"), false); // long since evicted/forgiven
+    // The 60_000ms lockout window has NOT elapsed for any key (clock only reached 499), so nothing
+    // is forgiven by expiry — the ONLY way an old key stops being tracked is the #maxEntries cap
+    // evicting the oldest-seen. The newest keys must survive (still locked); the oldest are gone.
+    // If the cap/#sweep were removed, ip-0 would remain locked and this test would fail.
+    assert.equal(rl.isLocked("ip-499"), true, "newest key still tracked (locked)");
+    assert.equal(rl.isLocked("ip-0"), false, "oldest key evicted by the map cap");
 });

@@ -45,6 +45,8 @@ function seed(): Database.Database {
     j.run(1, 2);
     j.run(1, 3); // Family: 3 messages
     j.run(2, 4); // Work: 1 message
+    j.run(3, 1); // empty-named chat DOES have a joined message — only the display_name filter excludes it
+    j.run(4, 2); // NULL-named chat DOES have a joined message — only the display_name filter excludes it
 
     const a = db.prepare("INSERT INTO attachment(mime_type, uti) VALUES (?, ?)");
     a.run("image/png", "public.png");

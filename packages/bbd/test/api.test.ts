@@ -64,6 +64,31 @@ test("auth-gated route: 401 without password, 200 with; config strips secrets", 
     await app.close();
 });
 
+test("an empty configured password never authenticates any caller", async () => {
+    const { registry } = setup();
+    const app = Fastify();
+    // Server configured with a blank password: checkPasswordAuth gates on password.length > 0,
+    // so NO credential (not even a matching empty one) may open an auth-gated route.
+    mountFastify(app, registry, { logger: silent, auth: { password: "" } });
+    // A caller presenting an empty password must NOT be let in.
+    assert.equal(
+        (await app.inject({
+            method: "GET",
+            url: "/api/v1/config",
+            headers: { authorization: "Bearer " },
+            remoteAddress: "203.0.113.5"
+        })).statusCode,
+        401,
+        "empty presented password does not authenticate against an empty configured password"
+    );
+    // Nor a caller presenting nothing at all.
+    assert.equal(
+        (await app.inject({ method: "GET", url: "/api/v1/config", remoteAddress: "203.0.113.5" })).statusCode,
+        401
+    );
+    await app.close();
+});
+
 test("trust is by local token, not source IP: a loopback caller without the token is rejected (audit S1)", async () => {
     const { registry } = setup();
     const app = fastifyApp(registry);
@@ -104,6 +129,41 @@ test("register-device validates the provider discriminated union and persists", 
     });
     assert.equal(ok.statusCode, 200);
     assert.equal((await store.listDevices()).length, 1);
+    await app.close();
+});
+
+test("register-device rejects a webpush endpoint pointed at an internal host (SSRF guard, audit F16)", async () => {
+    const { store, registry } = setup();
+    const app = fastifyApp(registry);
+    // The endpoint is fetched server-side on every push, so an internal/metadata URL is an SSRF sink.
+    for (const endpoint of ["http://169.254.169.254/push", "http://localhost/push", "http://127.0.0.1/push"]) {
+        const bad = await app.inject({
+            method: "POST",
+            url: `/api/v1/devices?password=${PASSWORD}`,
+            payload: { name: "W", provider: "webpush", subscription: { endpoint, keys: { p256dh: "p", auth: "a" } } }
+        });
+        assert.equal(bad.statusCode, 400, `${endpoint} must be refused`);
+    }
+    assert.equal((await store.listDevices()).length, 0, "no internal-endpoint device is persisted");
+    await app.close();
+});
+
+test("register-device accepts a webpush endpoint on a public https host", async () => {
+    const { store, registry } = setup();
+    const app = fastifyApp(registry);
+    const ok = await app.inject({
+        method: "POST",
+        url: `/api/v1/devices?password=${PASSWORD}`,
+        payload: {
+            name: "W",
+            provider: "webpush",
+            subscription: { endpoint: "https://fcm.googleapis.com/wp/abc", keys: { p256dh: "p", auth: "a" } }
+        }
+    });
+    assert.equal(ok.statusCode, 200);
+    const devices = await store.listDevices();
+    assert.equal(devices.length, 1);
+    assert.equal(devices[0]!.provider, "webpush");
     await app.close();
 });
 

@@ -36,7 +36,7 @@ export const ZrokReservedNameField = ({ helpText }: ZrokReservedNameFieldProps):
         if (theNewZrokReservedName === zrokToken) {
             setZrokReservedNameError('You have not changed the name since your last save!');
             return;
-        } else if (/[^a-zA-Z0-9-_]/.test(theNewZrokReservedName)) {
+        } else if (/[^a-z0-9-_]/.test(theNewZrokReservedName)) {
             setZrokReservedNameError(
                 'Invalid Zrok Tunnel Name! Only lowercase alpha-numeric characters are allowed.');
             return;

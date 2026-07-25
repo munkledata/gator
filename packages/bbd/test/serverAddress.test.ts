@@ -19,6 +19,17 @@ test("http loopback / private-LAN URLs are allowed (the LAN-URL case)", () => {
     assert.equal(isInsecurePublicUrl("http://192.168.1.50:1234"), false);
     assert.equal(isInsecurePublicUrl("http://10.0.0.5:1234"), false);
     assert.equal(isInsecurePublicUrl("http://172.16.4.2:1234"), false);
+    // IPv6 loopback — the bracketed form must be unwrapped and matched against ::1.
+    assert.equal(isInsecurePublicUrl("http://[::1]:1234"), false);
+});
+
+test("172.16.0.0/12 boundary: addresses just outside the private range are public", () => {
+    // Inside the range stays allowed (the low and high edges of the block).
+    assert.equal(isInsecurePublicUrl("http://172.16.0.1:1234"), false);
+    assert.equal(isInsecurePublicUrl("http://172.31.255.254:1234"), false);
+    // Just outside the block on either side must be treated as insecure public hosts.
+    assert.equal(isInsecurePublicUrl("http://172.15.0.1:1234"), true);
+    assert.equal(isInsecurePublicUrl("http://172.32.0.1:1234"), true);
 });
 
 test("non-address values are ignored", () => {

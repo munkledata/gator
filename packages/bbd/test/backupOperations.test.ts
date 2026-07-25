@@ -66,4 +66,15 @@ test("backup operations require auth and a non-empty name", async () => {
         (await executeOperation(by("create-theme-backup"), { input: { data: "x" }, credential: "pw" }, ctx, auth)).status,
         400
     );
+    // Empty-string name is the specific boundary z.string().min(1) rejects — distinct from an omitted key.
+    assert.equal(
+        (await executeOperation(by("create-theme-backup"), { input: { name: "", data: "x" }, credential: "pw" }, ctx, auth)).status,
+        400,
+        "empty name is rejected on create (min(1))"
+    );
+    assert.equal(
+        (await executeOperation(by("delete-theme-backup"), { input: { name: "" }, credential: "pw" }, ctx, auth)).status,
+        400,
+        "empty name is rejected on delete (min(1))"
+    );
 });

@@ -146,6 +146,29 @@ describe("TlsField", () => {
         );
     });
 
+    test("letsencrypt mode: surfaces a thrown/rejected invoke via the catch block", async () => {
+        // Unlike the {success:false} path, this exercises the try/catch: invoke itself rejects.
+        renderWithProviders(
+            <TlsField />,
+            enabled({ tls_mode: "letsencrypt", tls_domain: "bb.example.com", acme_email: "me@example.com" })
+        );
+        // Only reject the issuance call; get-tls-status must still resolve for the mount.
+        vi.mocked(invoke).mockImplementation(async (channel: string) => {
+            if (channel === "get-tls-status") return tlsStatus;
+            if (channel === "issue-letsencrypt") throw new Error("network down");
+            return undefined;
+        });
+
+        await userEvent.click(await screen.findByRole("button", { name: "Issue certificate" }));
+
+        await waitFor(() =>
+            expect(showErrorToast).toHaveBeenCalledWith(
+                expect.objectContaining({ description: "network down" })
+            )
+        );
+        expect(showSuccessToast).not.toHaveBeenCalled();
+    });
+
     test("shows a valid certificate's details and a green badge", async () => {
         const future = new Date(Date.now() + 60 * 24 * 60 * 60 * 1000).toISOString();
         tlsStatus = {
@@ -166,6 +189,22 @@ describe("TlsField", () => {
         expect(screen.getByText(/Covers:/)).toBeInTheDocument();
         // With a cert already present in LE mode, the button offers a renewal.
         expect(screen.getByRole("button", { name: "Renew certificate now" })).toBeInTheDocument();
+    });
+
+    test("shows an 'Expiring soon' (yellow) badge for a cert inside the 14-day window", async () => {
+        const soon = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString();
+        tlsStatus = {
+            enabled: true, port: 1235, mode: "letsencrypt", domain: "bb.example.com",
+            hasCert: true, certExpiry: soon, issuer: "Let's Encrypt", subjectAltName: null
+        };
+        renderWithProviders(<TlsField />, enabled({ tls_mode: "letsencrypt" }));
+
+        // The boundary branch: not expired, not plain "Valid", but the yellow "Expiring soon".
+        expect(await screen.findByText("Expiring soon")).toBeInTheDocument();
+        expect(screen.queryByText("Valid")).not.toBeInTheDocument();
+        expect(screen.queryByText("Expired")).not.toBeInTheDocument();
+        // The Expires line reflects the near-term countdown.
+        expect(screen.getByText(/in 7 days/)).toBeInTheDocument();
     });
 
     test("shows an expired badge for a past expiry", async () => {

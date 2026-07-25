@@ -82,6 +82,20 @@ describe("PrivateApiField", () => {
         ).not.toBeInTheDocument();
     });
 
+    test("hides the FaceTime Calling sub-field when FT API is on but OS is below Monterey", async () => {
+        getEnv.mockResolvedValue({ isMinMonterey: false });
+        renderWithProviders(<PrivateApiField />, {
+            preloadedState: { config: { enable_ft_private_api: true } }
+        });
+
+        // Wait for getEnv to resolve so the Monterey gate has had a chance to run.
+        await waitFor(() => expect(getEnv).toHaveBeenCalled());
+
+        expect(
+            screen.queryByRole("checkbox", { name: "FaceTime Calling (Experimental)" })
+        ).not.toBeInTheDocument();
+    });
+
     test("re-inject reports the injected targets on success", async () => {
         renderWithProviders(<PrivateApiField />);
 

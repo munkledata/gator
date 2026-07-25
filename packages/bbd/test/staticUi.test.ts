@@ -9,6 +9,7 @@ import { serveStaticUi } from "../src/api/staticUi";
 const INDEX_HTML = "<!doctype html><title>SPA</title><div id=root></div>";
 const APP_JS = "console.log('hello');";
 const LOGO_PNG = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3]);
+const DATA_BIN = Buffer.from([0x00, 0x01, 0xde, 0xad, 0xbe, 0xef, 0x7f]);
 const SECRET = "TOP-SECRET-OUTSIDE-THE-ROOT";
 
 function tmpDir(prefix: string): string {
@@ -26,6 +27,7 @@ function buildUiDir(opts?: { withIndex?: boolean }): { root: string; parent: str
     if (opts?.withIndex !== false) fs.writeFileSync(path.join(root, "index.html"), INDEX_HTML);
     fs.writeFileSync(path.join(root, "assets", "app.js"), APP_JS);
     fs.writeFileSync(path.join(root, "logo.png"), LOGO_PNG);
+    fs.writeFileSync(path.join(root, "data.bin"), DATA_BIN);
     fs.writeFileSync(path.join(parent, "secret.txt"), SECRET);
     return { root, parent };
 }
@@ -70,6 +72,37 @@ test("a real asset is served with the right MIME and NO CSP header on non-HTML",
         assert.equal(png.headers["content-type"], "image/png");
         assert.deepEqual(png.rawPayload, LOGO_PNG);
         assert.equal(png.headers["content-security-policy"], undefined, "no CSP on PNG");
+    } finally {
+        await app.close();
+    }
+});
+
+test("a real file with an unmapped extension falls back to application/octet-stream and gets no CSP header", async () => {
+    const { root } = buildUiDir();
+    const app = appFor(root);
+    try {
+        const res = await app.inject({ method: "GET", url: "/data.bin" });
+        assert.equal(res.statusCode, 200);
+        assert.equal(res.headers["content-type"], "application/octet-stream");
+        assert.deepEqual(res.rawPayload, DATA_BIN);
+        assert.equal(res.headers["content-security-policy"], undefined, "no CSP on octet-stream");
+        assert.equal(res.headers["x-frame-options"], undefined);
+    } finally {
+        await app.close();
+    }
+});
+
+test("a request resolving to an existing directory (not a file) serves index.html, not directory content", async () => {
+    const { root } = buildUiDir();
+    const app = appFor(root);
+    try {
+        // `assets/` exists as a directory under the root; isFile() is false so it must
+        // fall through to index.html rather than serving anything from the directory.
+        const res = await app.inject({ method: "GET", url: "/assets" });
+        assert.equal(res.statusCode, 200);
+        assert.match(res.headers["content-type"] as string, /text\/html/);
+        assert.equal(res.body, INDEX_HTML);
+        assert.ok(!res.body.includes(APP_JS), "must not leak directory contents");
     } finally {
         await app.close();
     }

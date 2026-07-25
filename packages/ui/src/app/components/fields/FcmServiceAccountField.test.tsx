@@ -101,6 +101,20 @@ describe("FcmServiceAccountField", () => {
         expect(openExternalUrl).toHaveBeenCalledWith("https://accounts.google.com/x");
     });
 
+    test("when the Electron bridge is absent, automatic setup falls back to window.open", async () => {
+        getFcmStatus.mockResolvedValue({ configured: false, oauthClientConfigured: true });
+        openExternalUrl.mockRejectedValue(new Error("no bridge"));
+        const openSpy = vi.spyOn(window, "open").mockReturnValue(null);
+        renderWithProviders(<FcmServiceAccountField />);
+
+        const startBtn = await screen.findByRole("button", { name: /Set up automatically with Google/i });
+        await userEvent.click(startBtn);
+
+        await waitFor(() => expect(openExternalUrl).toHaveBeenCalledWith("https://accounts.google.com/x"));
+        await waitFor(() => expect(openSpy).toHaveBeenCalledWith("https://accounts.google.com/x", "_blank"));
+        openSpy.mockRestore();
+    });
+
     test("a failed automatic setup surfaces an error toast", async () => {
         getFcmStatus.mockResolvedValue({ configured: false, oauthClientConfigured: true });
         startFirebaseSetup.mockResolvedValue({ success: false, message: "no client" });

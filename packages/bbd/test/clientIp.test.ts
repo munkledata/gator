@@ -37,6 +37,13 @@ test("a genuine local request (loopback peer, no XFF) keys on loopback", () => {
     assert.equal(clientIpForRateLimit("127.0.0.1", undefined), "127.0.0.1");
 });
 
+test("an XFF containing only loopback hops falls back to the loopback peer", () => {
+    // XFF is present but every hop is loopback: the right-to-left scan finds no non-loopback
+    // candidate and must fall through to the peer, distinct from the no-XFF fallback above.
+    assert.equal(clientIpForRateLimit("127.0.0.1", "127.0.0.1"), "127.0.0.1");
+    assert.equal(clientIpForRateLimit("127.0.0.1", "::1, 127.0.0.1"), "127.0.0.1");
+});
+
 test("XFF surfaced as an array (multiple headers) is handled", () => {
     assert.equal(clientIpForRateLimit("127.0.0.1", ["9.9.9.9", "203.0.113.9"]), "203.0.113.9");
 });

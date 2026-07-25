@@ -61,6 +61,18 @@ describe("ZrokReservedNameField", () => {
         expect(invoke).not.toHaveBeenCalledWith("set-config", expect.anything());
     });
 
+    test("rejects a name with uppercase letters (lowercase-only)", async () => {
+        renderWithProviders(<ZrokReservedNameField />, withName(""));
+
+        await userEvent.type(screen.getByRole("textbox"), "MyName");
+        await userEvent.click(screen.getByRole("button", { name: "Save Zrok token" }));
+
+        expect(
+            screen.getByText("Invalid Zrok Tunnel Name! Only lowercase alpha-numeric characters are allowed.")
+        ).toBeInTheDocument();
+        expect(invoke).not.toHaveBeenCalledWith("set-config", expect.anything());
+    });
+
     test("saves a valid, trimmed name and toasts", async () => {
         renderWithProviders(<ZrokReservedNameField />, withName(""));
 

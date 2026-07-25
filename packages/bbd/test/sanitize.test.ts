@@ -7,6 +7,8 @@ test("sanitizeConfig strips every plaintext credential (audit S3/S7)", () => {
     const config = parseConfig({
         password: "super-secret",
         cloudflareDdnsApiToken: "cf-token",
+        cloudflare_ddns_api_token: "cf-token-snake",
+        messageBackupSmbPassword: "smb-secret",
         zrok_token: "zrok-secret",
         serverAddress: "https://example.com",
         notifications: {
@@ -26,6 +28,8 @@ test("sanitizeConfig strips every plaintext credential (audit S3/S7)", () => {
     // Top-level secrets gone.
     assert.equal(safe.password, undefined);
     assert.equal(safe.cloudflareDdnsApiToken, undefined);
+    assert.equal(safe.cloudflare_ddns_api_token, undefined);
+    assert.equal(safe.messageBackupSmbPassword, undefined);
     assert.equal(safe.zrok_token, undefined);
     // Nested secrets gone.
     assert.equal(safe.notifications.fcm.serviceAccount, undefined);

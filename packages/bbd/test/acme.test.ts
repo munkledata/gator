@@ -31,6 +31,17 @@ const hasOpenssl = (() => {
 })();
 const noSleep = async (): Promise<void> => undefined;
 
+// A single ACME-style response (always carries a replay-nonce so #post can proceed).
+const acmeRes = (status: number, body: unknown, headers: Record<string, string> = {}) => {
+    const h = new Map(
+        Object.entries({ "replay-nonce": "nonce-" + Math.floor(performance.now()), ...headers }).map(([k, v]) => [k.toLowerCase(), v])
+    );
+    const text = typeof body === "string" ? body : JSON.stringify(body);
+    return { ok: status < 400, status, headers: { get: (n: string) => h.get(n.toLowerCase()) ?? null }, json: async () => JSON.parse(text), text: async () => text };
+};
+// A Cloudflare-style response (ok=true; the caller decides success via the body).
+const cfRes = (body: unknown, ok = true, status = 200) => ({ ok, status, json: async () => body, text: async () => JSON.stringify(body) });
+
 // ---------- JWS / thumbprint ----------
 
 test("jwkThumbprint is stable and dns01TxtValue follows the RFC formula", () => {
@@ -63,7 +74,9 @@ test("signJws produces an ES256 signature verifiable with the public key", () =>
 
 // ---------- A scripted ACME server over an injected fetch ----------
 
-function makeAcmeFetch() {
+function makeAcmeFetch(opts: { authzPollStatus?: string; orderStatus?: string } = {}) {
+    const authzPollStatus = opts.authzPollStatus ?? "valid";
+    const orderStatus = opts.orderStatus ?? "valid";
     const base = "https://acme.test";
     const counts: Record<string, number> = {};
     const hit = (k: string): number => (counts[k] = (counts[k] ?? 0) + 1);
@@ -82,11 +95,12 @@ function makeAcmeFetch() {
             // First call returns the challenge; subsequent polls return valid.
             return hit("authz") === 1
                 ? res(200, { status: "pending", identifier: { value: "gator.example.com" }, challenges: [{ type: "dns-01", url: `${base}/chal/1`, token: "challtoken", status: "pending" }] })
-                : res(200, { status: "valid" });
+                : res(200, { status: authzPollStatus });
         }
         if (url.endsWith("/chal/1")) return res(200, { status: "pending" });
         if (url.endsWith("/finalize/1")) return res(200, { status: "processing" });
-        if (url.endsWith("/order/1")) return res(200, { status: "valid", certificate: `${base}/cert/1` });
+        if (url.endsWith("/order/1"))
+            return orderStatus === "valid" ? res(200, { status: "valid", certificate: `${base}/cert/1` }) : res(200, { status: orderStatus });
         if (url.endsWith("/cert/1")) return res(200, "-----BEGIN CERTIFICATE-----\nMIIFAKE\n-----END CERTIFICATE-----\n");
         return res(404, { detail: "not found" });
     };
@@ -120,6 +134,71 @@ test("AcmeClient drives directory -> account -> order -> dns-01 -> finalize -> c
     assert.match(pem, /BEGIN CERTIFICATE/);
 });
 
+// A minimal fetch that satisfies directory + nonce + account so a bare AcmeClient can
+// register (setting its kid) and then exercise one specific endpoint via `handler`.
+function makeClientFetch(handler: AcmeFetch): { fetch: AcmeFetch; base: string } {
+    const base = "https://acme.test";
+    const fetch: AcmeFetch = async (url, init) => {
+        if (url.endsWith("/directory")) return acmeRes(200, { newNonce: `${base}/nonce`, newAccount: `${base}/acct`, newOrder: `${base}/order` });
+        if (url.endsWith("/nonce")) return acmeRes(204, "");
+        if (url.endsWith("/acct")) return acmeRes(201, { status: "valid" }, { location: `${base}/acct/1` });
+        return handler(url, init);
+    };
+    return { fetch, base };
+}
+
+const newClient = (fetch: AcmeFetch, base: string) =>
+    new AcmeClient({ fetch, accountKey: loadAccountKey(generateAccountKeyPem()), directoryUrl: `${base}/directory` });
+
+test("AcmeClient.pollStatus rejects after exhausting attempts on a stuck (always-pending) resource", async () => {
+    const { fetch, base } = makeClientFetch(async url =>
+        url.endsWith("/authz/stuck") ? acmeRes(200, { status: "pending" }) : acmeRes(404, { detail: "not found" })
+    );
+    const client = newClient(fetch, base);
+    await client.registerAccount("me@example.com");
+    await assert.rejects(() => client.pollStatus(`${base}/authz/stuck`, { attempts: 2, sleep: noSleep }), /polling timed out/);
+});
+
+test("AcmeClient.getDns01Challenge rejects when the authorization offers no dns-01 challenge", async () => {
+    const { fetch, base } = makeClientFetch(async url =>
+        url.endsWith("/authz/http")
+            ? acmeRes(200, { identifier: { value: "gator.example.com" }, challenges: [{ type: "http-01", url: `${base}/chal/http`, token: "t", status: "pending" }] })
+            : acmeRes(404, { detail: "not found" })
+    );
+    const client = newClient(fetch, base);
+    await client.registerAccount("me@example.com");
+    await assert.rejects(() => client.getDns01Challenge(`${base}/authz/http`), /no dns-01 challenge/);
+});
+
+test("AcmeClient.#post retries once on badNonce and surfaces other non-ok errors", async () => {
+    // badNonce on the first POST to /chal/1 -> one retry -> success.
+    let chalPosts = 0;
+    {
+        const { fetch, base } = makeClientFetch(async url => {
+            if (url.endsWith("/chal/1")) {
+                chalPosts++;
+                return chalPosts === 1
+                    ? acmeRes(400, { type: "urn:ietf:params:acme:error:badNonce", detail: "bad nonce, retry" })
+                    : acmeRes(200, {});
+            }
+            return acmeRes(404, { detail: "not found" });
+        });
+        const client = newClient(fetch, base);
+        await client.registerAccount("me@example.com");
+        await client.submitChallenge(`${base}/chal/1`);
+        assert.equal(chalPosts, 2, "badNonce triggered exactly one retry");
+    }
+    // A non-badNonce error must propagate with the CA's detail.
+    {
+        const { fetch, base } = makeClientFetch(async url =>
+            url.endsWith("/chal/2") ? acmeRes(403, { detail: "unauthorized: bad account" }) : acmeRes(404, { detail: "not found" })
+        );
+        const client = newClient(fetch, base);
+        await client.registerAccount("me@example.com");
+        await assert.rejects(() => client.submitChallenge(`${base}/chal/2`), /ACME POST .* failed: unauthorized: bad account/);
+    }
+});
+
 // ---------- Cloudflare DNS-01 ----------
 
 function makeCfFetch() {
@@ -145,6 +224,24 @@ test("CloudflareDns01 creates and removes the _acme-challenge TXT record", async
     await dns.removeChallenge(id);
     assert.ok(cf.calls.some(c => c.method === "POST" && c.url.endsWith("/dns_records")), "created the record");
     assert.ok(cf.calls.some(c => c.method === "DELETE" && c.url.includes("/dns_records/txt1")), "deleted the record");
+});
+
+test("CloudflareDns01 surfaces zone-not-found and API-failure errors", async () => {
+    // No zone matches the token -> clear "zone not found" error.
+    const notFound: CfFetch = async () => cfRes({ success: true, result: [] });
+    const dns1 = new CloudflareDns01({ token: "cf-token", zone: "example.com", fetch: notFound, logger: silent });
+    await assert.rejects(() => dns1.setChallenge("gator.example.com", "txtvalue"), /zone "example.com" not found/);
+
+    // Zone resolves but the record POST returns success:false -> surfaced as a Cloudflare API error.
+    const apiFail: CfFetch = async (url, init) => {
+        const method = init?.method ?? "GET";
+        if (url.includes("/zones?name=")) return cfRes({ success: true, result: [{ id: "zone1" }] });
+        if (url.includes("/dns_records?type=TXT")) return cfRes({ success: true, result: [] });
+        if (url.endsWith("/dns_records") && method === "POST") return cfRes({ success: false, errors: [{ message: "insufficient permissions" }] });
+        return cfRes({ success: true, result: [] });
+    };
+    const dns2 = new CloudflareDns01({ token: "cf-token", zone: "example.com", fetch: apiFail, logger: silent });
+    await assert.rejects(() => dns2.setChallenge("gator.example.com", "txtvalue"), /Cloudflare API .*insufficient permissions/);
 });
 
 // ---------- Full AcmeService.issue orchestration ----------
@@ -204,6 +301,57 @@ test("AcmeService.issue surfaces a clear error when Cloudflare creds are missing
             })
         });
         await assert.rejects(() => svc.issue(), /Cloudflare API token and zone/);
+    } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+const issueSettings = () => ({
+    enabled: true,
+    email: "me@example.com",
+    domain: "gator.example.com",
+    directoryUrl: "https://acme.test/directory",
+    cloudflareToken: "cf-token",
+    cloudflareZone: "example.com",
+    propagationSeconds: 0
+});
+
+test("AcmeService.issue throws when an authorization does not become valid", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-acme3-"));
+    try {
+        const { fetch } = makeAcmeFetch({ authzPollStatus: "invalid" });
+        const cf = makeCfFetch();
+        const svc = new AcmeService({
+            certsDir: dir,
+            cert: new CertificateService(dir, silent),
+            logger: silent,
+            fetch,
+            cfFetch: cf.fetch,
+            sleep: noSleep,
+            settings: issueSettings
+        });
+        // Fails at authz polling, before any CSR/openssl work — so no openssl gate needed.
+        await assert.rejects(() => svc.issue(), /authorization for .* is invalid/);
+    } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+test("AcmeService.issue throws when the final order does not become valid", { skip: hasOpenssl ? false : "openssl not available" }, async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-acme4-"));
+    try {
+        const { fetch } = makeAcmeFetch({ orderStatus: "invalid" });
+        const cf = makeCfFetch();
+        const svc = new AcmeService({
+            certsDir: dir,
+            cert: new CertificateService(dir, silent),
+            logger: silent,
+            fetch,
+            cfFetch: cf.fetch,
+            sleep: noSleep,
+            settings: issueSettings
+        });
+        await assert.rejects(() => svc.issue(), /order did not become valid \(status invalid\)/);
     } finally {
         fs.rmSync(dir, { recursive: true, force: true });
     }

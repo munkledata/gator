@@ -4,6 +4,7 @@ import crypto, { createECDH, createHmac, createDecipheriv, createPublicKey, rand
 import { encryptAes128gcm } from "../src/notifications/webpush/encrypt";
 import { generateVapidKeys, vapidAuthorization } from "../src/notifications/webpush/vapid";
 import { createWebPushTransport } from "../src/notifications/webpush/WebPushSender";
+import { PushHttpError } from "../src/notifications/pushErrors";
 import { isPublicHttpUrl } from "../src/networking/webhook";
 import { createConsoleLogger } from "../src/core/logger";
 
@@ -84,6 +85,29 @@ test("encrypt with a random ephemeral key + salt still round-trips for a fresh s
     assert.equal(decryptAes128gcm(r.body, uaPriv, auth).toString("utf8"), msg);
 });
 
+test("encryptAes128gcm rejects a payload too large for a single record", () => {
+    // Force the RFC 8188 single-record guard (record.length + 16 > rs) with a small recordSize.
+    const rs = 64;
+    const big = Buffer.alloc(rs); // plaintext(64) + 0x02 + 16-byte tag >> 64
+    assert.throws(
+        () =>
+            encryptAes128gcm(Buffer.from(big), V.uaPublic, V.auth, {
+                serverPrivateKey: dec(V.asPrivate),
+                salt: dec(V.salt),
+                recordSize: rs
+            }),
+        /too large for a single 64-byte record/
+    );
+    // A payload that fits the same record size still encrypts (guard isn't over-eager).
+    assert.ok(
+        encryptAes128gcm(Buffer.from("hi"), V.uaPublic, V.auth, {
+            serverPrivateKey: dec(V.asPrivate),
+            salt: dec(V.salt),
+            recordSize: rs
+        }).body.length > 0
+    );
+});
+
 test("generateVapidKeys yields a 65-byte uncompressed point; vapidAuthorization signs a verifiable ES256 JWT", () => {
     const { publicKey, privateKey } = generateVapidKeys();
     const pub = dec(publicKey);
@@ -111,6 +135,26 @@ test("generateVapidKeys yields a 65-byte uncompressed point; vapidAuthorization 
     });
     const ok = crypto.verify("sha256", Buffer.from(`${h}.${p}`), { key: pubKey, dsaEncoding: "ieee-p1363" }, Buffer.from(s!, "base64url"));
     assert.ok(ok, "VAPID JWT signature verifies against the public key");
+});
+
+test("vapidAuthorization rejects a public key that is not a 65-byte uncompressed P-256 point", () => {
+    const { privateKey } = generateVapidKeys();
+    const args = {
+        endpoint: "https://fcm.googleapis.com/fcm/send/abc123",
+        subject: "mailto:me@example.com",
+        privateKey
+    };
+    // Wrong length (32 bytes) — not a full point.
+    assert.throws(
+        () => vapidAuthorization({ ...args, publicKey: randomBytes(32).toString("base64url") }),
+        /uncompressed P-256 point/
+    );
+    // Correct length but wrong leading byte (0x02 compressed prefix, not 0x04).
+    const compressed = Buffer.concat([Buffer.from([2]), randomBytes(64)]);
+    assert.throws(
+        () => vapidAuthorization({ ...args, publicKey: compressed.toString("base64url") }),
+        /uncompressed P-256 point/
+    );
 });
 
 test("createWebPushTransport POSTs an encrypted body with VAPID + aes128gcm headers", async () => {
@@ -149,7 +193,18 @@ test("transport throws when VAPID is unconfigured and on a non-OK push response"
     await assert.rejects(() => noVapid(sub, "{}", { urgency: "normal" }), /not configured/);
 
     const gone = createWebPushTransport({ logger: silent, fetch: async () => ({ ok: false, status: 410, text: async () => "gone" }), vapid: () => ({ publicKey, privateKey, subject: "mailto:me@example.com" }) });
-    await assert.rejects(() => gone(sub, "{}", { urgency: "normal" }), /HTTP 410/);
+    await assert.rejects(
+        () => gone(sub, "{}", { urgency: "normal" }),
+        (err: unknown) => {
+            // The message is nice-to-have; the load-bearing contract is the typed status the
+            // registry prunes dead subscriptions on (isDeadTargetError). A regression that dropped
+            // the status or threw a plain Error must fail here.
+            assert.ok(err instanceof PushHttpError, "throws a typed PushHttpError, not a plain Error");
+            assert.equal(err.status, 410, "carries the HTTP status for pruning");
+            assert.match(err.message, /HTTP 410/);
+            return true;
+        }
+    );
 });
 
 test("transport refuses a non-public endpoint without fetching it (audit F16 SSRF)", async () => {

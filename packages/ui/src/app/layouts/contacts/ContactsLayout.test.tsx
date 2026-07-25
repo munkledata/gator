@@ -110,6 +110,31 @@ describe("ContactsLayout (read-only)", () => {
         expect(screen.queryByText("Clear Local Contacts")).not.toBeInTheDocument();
     });
 
+    test("when get-contacts fails, the spinner clears and the empty state renders", async () => {
+        invokeMock.mockImplementation((channel: string) => {
+            if (channel === "get-contacts") return Promise.reject(new Error("boom"));
+            if (channel === "contact-permission-status") return Promise.resolve("Authorized");
+            return Promise.resolve(undefined);
+        });
+        const { container } = renderWithProviders(<ContactsLayout />);
+
+        // The catch clears loading, so the empty state (not the spinner) is shown.
+        expect(await screen.findByText(/Gator found no contacts/i)).toBeInTheDocument();
+        expect(container.querySelector(".mantine-Loader-root")).not.toBeInTheDocument();
+    });
+
+    test("when the permission status lookup fails, Status shows 'Unknown'", async () => {
+        invokeMock.mockImplementation((channel: string) => {
+            if (channel === "get-contacts") return Promise.resolve(makeContacts());
+            if (channel === "contact-permission-status") return Promise.reject(new Error("nope"));
+            return Promise.resolve(undefined);
+        });
+        renderWithProviders(<ContactsLayout />);
+
+        // refreshPermissionStatus waits ~500ms then the catch sets 'Unknown'.
+        expect(await screen.findByText("Unknown", {}, { timeout: 2000 })).toBeInTheDocument();
+    });
+
     test("when permission is not Authorized, Request Permission invokes the request", async () => {
         invokeMock.mockImplementation((channel: string) => {
             if (channel === "get-contacts") return Promise.resolve(makeContacts());

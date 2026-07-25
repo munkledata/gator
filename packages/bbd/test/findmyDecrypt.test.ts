@@ -335,6 +335,27 @@ test("decryptLocalStorageDb: applies a WAL frame that overrides page 0", () => {
     assert.ok(decryptLocalStorageDb(key, dbPath).subarray(0, LS_PAGE).equals(newer));
 });
 
+test("decryptLocalStorageDb: a WAL frame for a page beyond the base grows the db", () => {
+    const key = crypto.randomBytes(32);
+    const base = makeLsPage0("BASE"); // single-page base db
+    const dbPath = tmpFile("fmd-ls-walgrow-");
+    fs.writeFileSync(dbPath, encryptLsDb(key, base));
+
+    // A WAL frame for pgno=2 (page index 1) — a NEWER page past the 1-page base, forcing applyWal's
+    // grow branch (needed > output.length).
+    const newPage = crypto.randomBytes(LS_PAGE);
+    Buffer.from("WAL-GROW", "utf8").copy(newPage, 100);
+    const walHeader = Buffer.alloc(32);
+    const frameHeader = Buffer.alloc(24);
+    frameHeader.writeUInt32BE(2, 0); // pgno = 2 (big-endian) -> page index 1
+    fs.writeFileSync(`${dbPath}-wal`, Buffer.concat([walHeader, frameHeader, encryptLsPage(key, newPage, 1)]));
+
+    const out = decryptLocalStorageDb(key, dbPath);
+    assert.equal(out.length, 2 * LS_PAGE, "db grew from 1 to 2 pages to hold the WAL frame");
+    assert.ok(out.subarray(0, LS_PAGE).equals(base), "base page 0 preserved");
+    assert.ok(out.subarray(LS_PAGE, 2 * LS_PAGE).equals(newPage), "WAL page landed in slot 1");
+});
+
 test("decryptLocalStorageDb: a real SQLite db survives encrypt->decrypt and re-opens", () => {
     const Database = requireCjs("better-sqlite3");
     const srcPath = tmpFile("fmd-ls-real-");
@@ -394,11 +415,12 @@ test("paths.ts: cache/db/key paths are derived under the expected ~/Library loca
 // macosVersion.ts
 // ---------------------------------------------------------------------------------------------
 
-test("isMinSonoma14_4: matches the Darwin 23.4+ rule for the host's os.release()", () => {
-    const [major, minor] = os.release().split(".").map((n) => parseInt(n, 10));
-    const expected = major! > 23 || (major === 23 && (minor ?? 0) >= 4);
+test("isMinSonoma14_4: the host path (no arg) returns a boolean and agrees with the explicit release", () => {
+    // Don't re-derive the source predicate (that would just test the formula against itself). Instead
+    // assert the no-arg path returns a real boolean AND matches passing os.release() in explicitly —
+    // i.e. the default-argument wiring calls os.release() and nothing else diverges.
     assert.equal(typeof isMinSonoma14_4(), "boolean");
-    assert.equal(isMinSonoma14_4(), expected);
+    assert.equal(isMinSonoma14_4(), isMinSonoma14_4(os.release()));
 });
 
 test("isMinSonoma14_4: the 14.4 boundary (Darwin 23.4) is inclusive; older releases are below it", () => {

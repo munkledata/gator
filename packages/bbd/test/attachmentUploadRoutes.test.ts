@@ -61,6 +61,7 @@ interface BuildOpts {
     rcs?: { fetchImpl: typeof fetch };
     onRcsSendError?: AttachmentUploadDeps["onRcsSendError"];
     idempotency?: IdempotencyCache<SendResult>;
+    rcsActive?: () => boolean;
     rcsReady?: () => boolean;
     rcsMediaMaxBytes?: number;
     rateLimiter?: RateLimiter;
@@ -78,7 +79,7 @@ async function buildApp(opts: BuildOpts = {}): Promise<FastifyInstance> {
     mountAttachmentUploadRoute(app, {
         sender,
         rcsSender,
-        rcsActive: () => rcsSender != null,
+        rcsActive: opts.rcsActive ?? (() => rcsSender != null),
         rcsReady: opts.rcsReady,
         rcsMediaMaxBytes: opts.rcsMediaMaxBytes,
         onRcsSendError: opts.onRcsSendError,
@@ -183,6 +184,26 @@ test("RCS upload (no tempGuid) relays base64 to the sidecar synchronously and ac
     }
 });
 
+test("RCS upload (no tempGuid) stays synchronous: a sidecar send failure surfaces as a 500", async () => {
+    // Without a tempGuid there is no immediate-ack/background path — the relay is awaited inline,
+    // so a sidecar rejection must throw and be caught into the 500 envelope (never a false 200).
+    const { impl, calls } = stubSidecarFetch({ ok: false, status: 502 });
+    const app = await buildApp({ rcs: { fetchImpl: impl }, stagingDir: tmpDir() });
+    try {
+        const res = await app.inject({
+            method: "POST",
+            url: `${URL_}?password=pw`,
+            headers: MULTIPART_HEADERS,
+            payload: multipartBody({ chatGuid: "RCS;-;conv-1" }, { name: "pic.jpg", mime: "image/jpeg", data: "JPGBYTES" })
+        });
+        assert.equal(res.statusCode, 500);
+        assert.match(res.json().error.message, /502/); // the sidecar failure is surfaced, not swallowed
+        assert.equal(calls.length, 1); // it really did dial the sidecar (synchronous relay)
+    } finally {
+        await app.close();
+    }
+});
+
 test("RCS upload with tempGuid acks IMMEDIATELY; a background send failure reports via onRcsSendError (retryable)", async () => {
     const { impl } = stubSidecarFetch({ ok: false, status: 502 });
     const reported: { tempGuid: string; chatGuid: string; errorCode: number; retryable?: boolean }[] = [];
@@ -226,6 +247,24 @@ test("sidecar child down (rcsReady false) → fast 503 bridge_unavailable, retry
         assert.equal(res.json().error.type, "bridge_unavailable");
         assert.equal(res.json().error.retryable, true);
         assert.equal(calls.length, 0); // never dialed the dead sidecar
+    } finally {
+        await app.close();
+    }
+});
+
+test("config drift (rcsActive true but no wired rcsSender) → 500 RCS bridge unavailable, no dispatch", async () => {
+    // If the bridge is reported active yet no sender was wired (misconfiguration), an RCS guid can
+    // never dispatch — fail fast and specifically rather than falling through to the iMessage path.
+    const app = await buildApp({ rcsActive: () => true, stagingDir: tmpDir() }); // no `rcs` → rcsSender is null
+    try {
+        const res = await app.inject({
+            method: "POST",
+            url: `${URL_}?password=pw`,
+            headers: MULTIPART_HEADERS,
+            payload: multipartBody({ chatGuid: "RCS;-;conv-1", tempGuid: "tmp-drift" }, { name: "pic.jpg", mime: "image/jpeg", data: "JPG" })
+        });
+        assert.equal(res.statusCode, 500);
+        assert.match(res.json().error.message, /RCS bridge unavailable/);
     } finally {
         await app.close();
     }
@@ -356,9 +395,13 @@ test("400s: not multipart, no file part, missing chatGuid, over-limit file", asy
 });
 
 test("auth: 401 without/with a wrong password; lockout → 403 (audit F8)", async () => {
-    const app = await buildApp({ stagingDir: tmpDir(), rateLimiter: new RateLimiter(1, 60_000) });
+    // Allow two failures before lockout so we can drive BOTH 401 shapes (missing + wrong) first.
+    const app = await buildApp({ stagingDir: tmpDir(), rateLimiter: new RateLimiter(2, 60_000) });
     try {
         const payload = () => multipartBody({ chatGuid: "c" }, { name: "a.bin", mime: "application/octet-stream", data: "X" });
+        // No password param at all → missing credential → 401 (not a lockout yet).
+        const missing = await app.inject({ method: "POST", url: URL_, headers: MULTIPART_HEADERS, payload: payload() });
+        assert.equal(missing.statusCode, 401);
         const first = await app.inject({ method: "POST", url: `${URL_}?password=wrong`, headers: MULTIPART_HEADERS, payload: payload() });
         assert.equal(first.statusCode, 401);
         const locked = await app.inject({ method: "POST", url: `${URL_}?password=wrong`, headers: MULTIPART_HEADERS, payload: payload() });

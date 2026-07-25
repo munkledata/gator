@@ -62,3 +62,20 @@ test("no program path (headless/dev, BBD_APP_EXE unset) disables the feature —
     assert.deepEqual(f.writes, []);
     assert.deepEqual(f.mkdirs, []);
 });
+
+test("enable is best-effort: a failing writeFile is swallowed, apply() never throws (daemon can't crash on config change)", async () => {
+    const f = fakeFs();
+    const boom = new Error("EACCES: permission denied, open plist");
+    f.fs.writeFile = async () => { throw boom; };
+    const svc = new AutoStartService({ programPath: "/bin/gator", logger: nullLogger, agentDir: AGENT_DIR, fs: f.fs });
+    // Would reject if the try/catch in apply() were removed; must resolve to undefined instead.
+    await assert.doesNotReject(() => svc.apply("login-item"));
+    assert.equal(await svc.apply("login-item"), undefined);
+});
+
+test("disable is best-effort: a failing remove is swallowed, apply('unset') never throws", async () => {
+    const f = fakeFs([PLIST]);
+    f.fs.remove = async () => { throw new Error("EIO: i/o error removing plist"); };
+    const svc = new AutoStartService({ programPath: "/bin/gator", logger: nullLogger, agentDir: AGENT_DIR, fs: f.fs });
+    await assert.doesNotReject(() => svc.apply("unset"));
+});

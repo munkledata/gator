@@ -136,6 +136,13 @@ test("built-in TLS listener serves HTTPS when enabled (audit S4 / restored self-
             // auth still enforced on the TLS endpoint.
             const cfg = await httpsGet(`https://127.0.0.1:${tlsPort}/api/v1/config`);
             assert.equal(cfg.status, 401, "auth enforced over TLS");
+            // The OAuth callback is a LOCAL-UI-ONLY surface: the TLS/tunnel listeners mount
+            // withUi:false, so /oauth/callback must be ABSENT (404) here — not the 200 the
+            // loopback UI listener serves (audit F17). If this listener ever mounted it, the
+            // unauthenticated callback (whose isLoopback guard is meaningless for same-host
+            // tunnel traffic) would be reachable through the public endpoint.
+            const callback = await httpsGet(`https://127.0.0.1:${tlsPort}/oauth/callback`);
+            assert.equal(callback.status, 404, "OAuth callback is NOT mounted on the withUi:false TLS listener");
         } finally {
             await running.stop();
         }

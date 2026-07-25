@@ -109,3 +109,40 @@ test("search: an empty message table returns [] (no matches, no crash)", () => {
     assert.deepEqual(reader(db).search({ chatGuid: "nope", limit: 10 }), []);
     assert.deepEqual(reader(db).search({ limit: 10 }), []);
 });
+
+test("search: a message table with no projectable columns degrades to [] without querying", () => {
+    // A `message` table whose columns don't overlap WANTED_MESSAGE_COLUMNS at all, so
+    // ColumnSet.project() yields [] and the `#columns.length === 0` guard short-circuits.
+    // If that guard were removed the SELECT list would be empty ("SELECT  FROM message"),
+    // a SQL syntax error — so this returning [] proves the query is never built.
+    const db = new Database(":memory:");
+    db.exec("CREATE TABLE message(foo TEXT, bar INTEGER);");
+    db.prepare("INSERT INTO message(foo, bar) VALUES (?, ?)").run("hi", 1);
+    assert.deepEqual(reader(db).search({ text: "hi", limit: 10 }), []);
+    assert.deepEqual(reader(db).search({ limit: 10 }), []);
+});
+
+test("search: a missing `text` column drops the text filter instead of crashing", () => {
+    // Seed a message table WITHOUT a `text` column. The text filter must be skipped
+    // (message.has('text') is false); if that guard were removed the WHERE would
+    // reference a nonexistent `message.text` and sqlite would throw "no such column".
+    const db = new Database(":memory:");
+    db.exec("CREATE TABLE message(ROWID INTEGER PRIMARY KEY AUTOINCREMENT, guid TEXT, date INTEGER, is_from_me INTEGER DEFAULT 0);");
+    db.prepare("INSERT INTO message(guid, date) VALUES (?, ?)").run("g1", unixMsToAppleNanos(1000));
+    db.prepare("INSERT INTO message(guid, date) VALUES (?, ?)").run("g2", unixMsToAppleNanos(2000));
+    // The text filter is silently ignored, so all rows come back (newest-first).
+    assert.deepEqual(guids(reader(db).search({ text: "anything", limit: 10 })), ["g2", "g1"]);
+});
+
+test("search: a missing `is_from_me` column drops the fromMe filter instead of crashing", () => {
+    // Seed a message table WITHOUT an `is_from_me` column. The fromMe filter must be
+    // skipped; if the message.has('is_from_me') guard were removed the WHERE would
+    // reference a nonexistent column and sqlite would throw "no such column".
+    const db = new Database(":memory:");
+    db.exec("CREATE TABLE message(ROWID INTEGER PRIMARY KEY AUTOINCREMENT, guid TEXT, text TEXT, date INTEGER);");
+    db.prepare("INSERT INTO message(guid, text, date) VALUES (?, ?, ?)").run("g1", "x", unixMsToAppleNanos(1000));
+    db.prepare("INSERT INTO message(guid, text, date) VALUES (?, ?, ?)").run("g2", "x", unixMsToAppleNanos(2000));
+    // The fromMe filter is silently ignored, so all rows come back regardless of value.
+    assert.deepEqual(guids(reader(db).search({ fromMe: true, limit: 10 })), ["g2", "g1"]);
+    assert.deepEqual(guids(reader(db).search({ fromMe: false, limit: 10 })), ["g2", "g1"]);
+});

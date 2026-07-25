@@ -387,3 +387,33 @@ test("deletion detection still runs when the message read throws (independent cu
     assert.equal(store.saved.lastRowId, 0, "message marks stay at previous (message read failed)");
     assert.equal(n, 1, "one deletion counted");
 });
+
+test("message events still flow when the deletion read throws (independent cursor — no propagate out of poll)", async () => {
+    // The symmetric partner of the message-read-throws case above: here the DELETION reader is the one
+    // that faults (a transient chat.db busy on the recoverable-join table). poll() must NOT reject, the
+    // message events must still emit, the deletion mark must stay unchanged (maxDeleteDate 0), and the
+    // message marks must still advance and persist (invariant 5 / audit F19: no propagate out of poll).
+    const db = seed(); // one message (g1, ROWID 1); no deletion needed — the reader throws before any read
+    const throwingDeletedReader = {
+        readSince() {
+            throw new Error("simulated persistent deletion-read failure");
+        }
+    } as unknown as DeletedMessageReader;
+    const store = new FakeCursorStore();
+    const bus = new EventBus<DomainEvents>();
+    const deleted: DeletedMessageRow[] = [];
+    const news: unknown[] = [];
+    bus.on("message-deleted", d => deleted.push(d as DeletedMessageRow));
+    bus.on("new-message", m => news.push(m));
+    const reader = new MessageReader(db, introspectTable(db, "message"));
+    const listener = new IMessageListener(reader, store, bus, silent, throwingDeletedReader);
+
+    await listener.init();
+    const n = await listener.poll(); // deletion read throws; message read succeeds
+
+    assert.equal(news.length, 1, "message events still flow despite the deletion-read failure");
+    assert.equal(deleted.length, 0, "no deletion events — the deletion read faulted");
+    assert.equal(store.saved.maxDeleteDate, 0, "deletion mark unchanged (cursor left at previous)");
+    assert.equal(store.saved.lastRowId, 1, "message marks advanced and persisted");
+    assert.equal(n, 1, "one message counted; the faulted deletion contributes nothing");
+});

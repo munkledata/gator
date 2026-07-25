@@ -30,7 +30,15 @@ class MockRunner implements HelperProcessRunner {
     hides: string[] = [];
     #pending: Array<() => void> = [];
 
+    /** When set (even to null), overrides what resolveAppBinary returns. */
+    binaryOverride?: string | null;
+    /** When true, spawnInjected rejects immediately (the app failed to launch). */
+    rejectSpawn = false;
+    /** Invoked with the running spawn count on every spawnInjected call. */
+    onSpawn?: (n: number) => void;
+
     resolveAppBinary(appName: string): string | null {
+        if (this.binaryOverride !== undefined) return this.binaryOverride;
         return `/Apps/${appName}`;
     }
     async killApp(appName: string): Promise<void> {
@@ -42,6 +50,8 @@ class MockRunner implements HelperProcessRunner {
     }
     spawnInjected(binary: string, dylib: string): Promise<void> {
         this.spawns.push({ binary, dylib });
+        this.onSpawn?.(this.spawns.length);
+        if (this.rejectSpawn) return Promise.reject(new Error("spawn failed to launch"));
         return new Promise<void>(resolve => this.#pending.push(resolve));
     }
     exitOne(): void {
@@ -118,4 +128,131 @@ test("no targets (resources dir unset) is a no-op", async () => {
     await flush();
     assert.equal(runner.spawns.length, 0);
     await injector.stop();
+});
+
+test("retries then gives up after MAX_FAILURES consecutive spawn failures", async () => {
+    const runner = new MockRunner();
+    runner.rejectSpawn = true; // every launch attempt fails
+    const dylib = tmpDylib("giveup");
+    const injector = new HelperInjector({
+        runner,
+        logger: silent,
+        backoffMs: 0,
+        hideDelayMs: 0,
+        targets: [{ appName: "Messages", dylibPath: dylib, isEnabled: () => true }]
+    });
+
+    await injector.start();
+    await flush(40);
+    // It retries after each failure but stops once it hits MAX_FAILURES (5) in a row.
+    // If the give-up guard (`failures < MAX_FAILURES`) were removed, this would spin forever.
+    assert.equal(runner.spawns.length, 5, "retried and gave up at exactly MAX_FAILURES");
+
+    await injector.stop();
+    fs.unlinkSync(dylib);
+});
+
+test("a spawn failure past the failure window resets the consecutive-failure counter", async () => {
+    const runner = new MockRunner();
+    runner.rejectSpawn = true;
+    const dylib = tmpDylib("window");
+    let enabled = true;
+    const realNow = Date.now;
+    let fakeNow = 1_000_000;
+    Date.now = () => fakeNow;
+    try {
+        runner.onSpawn = (n): void => {
+            fakeNow += 15_001; // each failure lands well past FAILURE_WINDOW_MS -> counter resets
+            if (n >= 8) enabled = false; // bound the test; the loop breaks on the next catch
+        };
+        const injector = new HelperInjector({
+            runner,
+            logger: silent,
+            backoffMs: 0,
+            hideDelayMs: 0,
+            targets: [{ appName: "Messages", dylibPath: dylib, isEnabled: () => enabled }]
+        });
+
+        await injector.start();
+        await flush(60);
+        // Without the failure-window reset, the counter would reach MAX_FAILURES and the loop
+        // would give up at 5 spawns. Because every failure is past the window, the counter keeps
+        // resetting and it keeps retrying until we disable it at the 8th attempt.
+        assert.equal(runner.spawns.length, 8, "counter reset let it retry past MAX_FAILURES");
+
+        await injector.stop();
+    } finally {
+        Date.now = realNow;
+    }
+    fs.unlinkSync(dylib);
+});
+
+test("does not spawn when the app binary cannot be located", async () => {
+    const runner = new MockRunner();
+    runner.binaryOverride = null; // resolveAppBinary returns null
+    const dylib = tmpDylib("nobin");
+    const injector = new HelperInjector({
+        runner,
+        logger: silent,
+        backoffMs: 0,
+        hideDelayMs: 0,
+        targets: [{ appName: "Messages", dylibPath: dylib, isEnabled: () => true }]
+    });
+
+    await injector.start();
+    await flush();
+    assert.equal(runner.spawns.length, 0, "no spawn when the binary is missing");
+
+    await injector.stop();
+    fs.unlinkSync(dylib);
+});
+
+test("does not spawn when the helper dylib file is missing", async () => {
+    const runner = new MockRunner();
+    const missing = path.join(os.tmpdir(), `bb-injtest-missing-${process.pid}.dylib`);
+    try {
+        fs.unlinkSync(missing);
+    } catch {
+        /* already absent */
+    }
+    const injector = new HelperInjector({
+        runner,
+        logger: silent,
+        backoffMs: 0,
+        hideDelayMs: 0,
+        targets: [{ appName: "Messages", dylibPath: missing, isEnabled: () => true }]
+    });
+
+    await injector.start();
+    await flush();
+    assert.equal(runner.spawns.length, 0, "no spawn when the dylib file is absent");
+
+    await injector.stop();
+});
+
+test("refresh() kills a running app whose target was disabled and stops relaunching", async () => {
+    const runner = new MockRunner();
+    const dylib = tmpDylib("refresh");
+    let enabled = true;
+    const injector = new HelperInjector({
+        runner,
+        logger: silent,
+        backoffMs: 0,
+        hideDelayMs: 0,
+        targets: [{ appName: "Messages", dylibPath: dylib, isEnabled: () => enabled }]
+    });
+
+    await injector.start();
+    await flush();
+    assert.equal(runner.spawns.length, 1, "running after start");
+
+    // Config toggle: disable the target, then refresh().
+    enabled = false;
+    await injector.refresh();
+    await flush();
+    assert.ok(runner.kills.includes("Messages"), "refresh killed the now-disabled app");
+    assert.equal(runner.spawns.length, 1, "did not relaunch after being disabled");
+
+    await injector.stop();
+    fs.unlinkSync(dylib);
 });

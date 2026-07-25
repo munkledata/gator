@@ -68,6 +68,19 @@ describe("useTimeout", () => {
         expect(callback).not.toHaveBeenCalled();
     });
 
+    test("schedules the timeout when delay is 0 (0 is a valid delay, unlike null)", () => {
+        const callback = vi.fn();
+        renderHook(() => useTimeout(callback, 0));
+
+        expect(callback).not.toHaveBeenCalled();
+
+        act(() => {
+            vi.advanceTimersByTime(0);
+        });
+
+        expect(callback).toHaveBeenCalledTimes(1);
+    });
+
     test("does not fire after the hook unmounts", () => {
         const callback = vi.fn();
         const { unmount } = renderHook(() => useTimeout(callback, 1000));

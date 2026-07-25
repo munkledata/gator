@@ -107,3 +107,37 @@ test("getPublicIp falls back to the trace endpoint when ipify fails", async () =
     const ip = await new CloudflareDdns(settings, { fetch }).getPublicIp();
     assert.equal(ip, "203.0.113.42");
 });
+
+test("getPublicIp throws when both ipify and the trace fallback fail to yield an IP", async () => {
+    const fetch: DdnsFetch = async url => {
+        if (url.includes("ipify")) return { ok: false, status: 500, json: async () => ({}), text: async () => "" };
+        // trace body with no `ip=` line
+        return { ok: true, status: 200, json: async () => ({}), text: async () => "fl=1\nts=1\nvisit_scheme=https\n" };
+    };
+    await assert.rejects(
+        new CloudflareDdns(settings, { fetch }).getPublicIp(),
+        /could not determine public IP/
+    );
+});
+
+test("syncOnce surfaces ok:false when getPublicIp cannot determine the IP", async () => {
+    const fetch: DdnsFetch = async url => {
+        if (url.includes("ipify")) return { ok: false, status: 500, json: async () => ({}), text: async () => "" };
+        return { ok: true, status: 200, json: async () => ({}), text: async () => "no ip here\n" };
+    };
+    const r = await new CloudflareDdns(settings, { fetch }).syncOnce();
+    assert.equal(r.ok, false);
+    assert.match(r.message, /could not determine public IP/);
+});
+
+test("syncOnce surfaces ok:false when the zone is not found for this token", async () => {
+    const fetch: DdnsFetch = async url => {
+        if (url.includes("ipify")) return { ok: true, status: 200, json: async () => ({ ip: "203.0.113.9" }), text: async () => "" };
+        // zone lookup succeeds at the HTTP level but returns no matching zone
+        if (url.includes("/zones?name=")) return { ok: true, status: 200, json: async () => ({ success: true, result: [] }), text: async () => "" };
+        return { ok: false, status: 404, json: async () => ({ success: false, errors: [{ message: "not found" }] }), text: async () => "" };
+    };
+    const r = await new CloudflareDdns(settings, { fetch }).syncOnce();
+    assert.equal(r.ok, false);
+    assert.match(r.message, /zone .* not found/i);
+});

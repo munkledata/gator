@@ -50,9 +50,14 @@ describe("StatBox (presentational)", () => {
     });
 
     test("null value shows the loading placeholder instead of a number", () => {
-        renderWithProviders(<StatBox title="Daily Messages" text={null} color="yellow" />);
-        // The title still renders; the value text does not (Skeleton loading state).
+        const { container } = renderWithProviders(
+            <StatBox title="Daily Messages" text={null} color="yellow" />
+        );
+        // The title still renders...
         expect(screen.getByText("Daily Messages")).toBeInTheDocument();
+        // ...and the value is the Skeleton loading placeholder, not a Text node.
+        expect(container.querySelector(".mantine-Skeleton-root")).toBeInTheDocument();
+        // No numeric value text is rendered under the loading branch.
         expect(screen.queryByText("0")).not.toBeInTheDocument();
     });
 });

@@ -14,7 +14,16 @@ import {
 // ---------- helpers ----------
 
 /** Fake AppleScript runner + io capturing every call. */
-function makeFakes(opts: { mountOutput?: string; osascriptResult?: string; osascriptError?: string; statFails?: Set<string> } = {}) {
+function makeFakes(
+    opts: {
+        mountOutput?: string;
+        osascriptResult?: string;
+        osascriptError?: string;
+        statFails?: Set<string>;
+        statHangs?: Set<string>;
+        mountExecFails?: boolean;
+    } = {}
+) {
     const calls: { scripts: string[]; execs: string[][]; stats: string[] } = { scripts: [], execs: [], stats: [] };
     const runner = {
         async run(script: string): Promise<string> {
@@ -26,12 +35,18 @@ function makeFakes(opts: { mountOutput?: string; osascriptResult?: string; osasc
     const io: SmbMounterIo = {
         async exec(cmd, args) {
             calls.execs.push([cmd, ...args]);
-            if (cmd === "mount") return opts.mountOutput ?? "";
+            if (cmd === "mount") {
+                if (opts.mountExecFails) throw new Error("mount: command failed");
+                return opts.mountOutput ?? "";
+            }
             return "";
         },
-        async stat(p) {
+        stat(p) {
             calls.stats.push(p);
-            if (opts.statFails?.has(p)) throw new Error("stale");
+            // A mounted-but-hung share: the health probe never resolves (relies on the timeout).
+            if (opts.statHangs?.has(p)) return new Promise<void>(() => {});
+            if (opts.statFails?.has(p)) return Promise.reject(new Error("stale"));
+            return Promise.resolve();
         }
     };
     return { runner, io, calls };
@@ -98,6 +113,43 @@ test("a stale pre-existing mount is force-unmounted and remounted", async () => 
 
     assert.ok(f.calls.execs.some(argv => argv.join(" ") === "diskutil unmount force /Volumes/backups"));
     assert.equal(f.calls.scripts.length, 1, "remounted fresh");
+    assert.equal(handle.root, "/Volumes/share");
+});
+
+test("a mounted-but-hung share (health probe never returns) is treated as stale via the timeout", async () => {
+    const f = makeFakes({
+        mountOutput: "//gator@nas/backups on /Volumes/backups (smbfs)\n",
+        statHangs: new Set(["/Volumes/backups"])
+    });
+    const handle = await new SmbMounter({
+        url: "//nas/backups",
+        username: "u",
+        password: "p",
+        runner: f.runner,
+        io: f.io,
+        probeTimeoutMs: 5
+    }).prepare();
+
+    // The probe was attempted, timed out, and the hung mount was force-unmounted + remounted.
+    assert.ok(f.calls.stats.includes("/Volumes/backups"), "health probe should have run");
+    assert.ok(f.calls.execs.some(argv => argv.join(" ") === "diskutil unmount force /Volumes/backups"));
+    assert.equal(f.calls.scripts.length, 1, "remounted fresh");
+    assert.equal(handle.root, "/Volumes/share");
+});
+
+test("a failed `mount` listing still leads to a successful fresh mount", async () => {
+    const f = makeFakes({ mountExecFails: true });
+    const handle = await new SmbMounter({
+        url: "//nas/backups",
+        username: "u",
+        password: "p",
+        runner: f.runner,
+        io: f.io
+    }).prepare();
+
+    // The `mount` probe threw → no existing mount detected → prepare falls through to a fresh mount.
+    assert.ok(f.calls.execs.some(argv => argv[0] === "mount"), "mount listing was attempted");
+    assert.equal(f.calls.scripts.length, 1, "mounted fresh after the failed listing");
     assert.equal(handle.root, "/Volumes/share");
 });
 

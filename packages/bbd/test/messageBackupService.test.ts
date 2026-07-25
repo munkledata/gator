@@ -310,6 +310,30 @@ test("operations: run-now + status round-trip; adminOnly rejects non-trusted cal
     }
 });
 
+test("testConnection: write-probe failure still unmounts (cleanup runs in finally)", async () => {
+    const f = makeFixture();
+    try {
+        // Point the mount root at a regular file so mkdir(backupRoot) fails with ENOTDIR.
+        const filePath = path.join(f.root, "not-a-dir");
+        writeFileSync(filePath, "x");
+        let cleaned = false;
+        const { service } = makeService(f, {
+            makeMounter: () => ({
+                prepare: async () => ({
+                    root: filePath,
+                    cleanup: async () => {
+                        cleaned = true;
+                    }
+                })
+            })
+        });
+        await assert.rejects(() => service.testConnection(), /ENOTDIR|not a directory/i);
+        assert.equal(cleaned, true, "cleanup must run even when the write-probe fails");
+    } finally {
+        f.cleanup();
+    }
+});
+
 /** Poll until the service reports not-running (ops fire-and-forget the pipeline). */
 async function waitForIdle(service: MessageBackupService): Promise<void> {
     for (let i = 0; i < 200; i++) {

@@ -16,6 +16,11 @@ test("resolve on an unknown id is a no-op", () => {
     assert.equal(tm.resolve("nope", null), false);
 });
 
+test("reject on an unknown id is a no-op", () => {
+    const tm = new TransactionManager();
+    assert.equal(tm.reject("nope", new Error("x")), false);
+});
+
 test("reject settles with the error and evicts", async () => {
     const tm = new TransactionManager();
     const p = tm.create("t1");

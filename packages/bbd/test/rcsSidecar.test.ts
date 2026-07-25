@@ -32,7 +32,11 @@ function fakeChild() {
     };
 }
 
-function makeService(settings: RcsSettings, status: RcsSidecarStatus | null = null) {
+function makeService(
+    settings: RcsSettings,
+    status: RcsSidecarStatus | null = null,
+    restartDelayMs: (attempt: number) => number = () => 0 // default: fire the restart on the next macrotask
+) {
     const fc = fakeChild();
     let spawns = 0;
     const svc = new RcsSidecarService({
@@ -50,7 +54,7 @@ function makeService(settings: RcsSettings, status: RcsSidecarStatus | null = nu
         },
         statusProbe: async () => status,
         healthPollMs: 1, // drive the health poll quickly in tests
-        restartDelayMs: () => 0 // fire the restart on the next macrotask
+        restartDelayMs
     });
     return { svc, fc, spawns: () => spawns };
 }
@@ -82,13 +86,46 @@ test("rcs sidecar does nothing when disabled", async () => {
     assert.deepEqual(t.svc.health(), { ok: true, detail: "rcs disabled" });
 });
 
-test("an unexpected child exit auto-restarts with backoff", async () => {
+test("an unexpected child exit auto-restarts on the next macrotask", async () => {
     const t = makeService({ enabled: true, pingMinutes: 20 });
     await t.svc.start();
     assert.equal(t.spawns(), 1);
     t.fc.emitExit(1); // crash → schedule a restart
     await new Promise(r => setTimeout(r, 5));
     assert.equal(t.spawns(), 2, "sidecar respawned after an unexpected exit");
+    await t.svc.stop();
+});
+
+test("the restart backoff is consulted with the incrementing attempt number", async () => {
+    // Prove the backoff hook actually runs (and is fed the 0-based attempt index), not just that
+    // *a* restart happened. statusProbe stays null so a health poll never resets the restart count.
+    const attempts: number[] = [];
+    const t = makeService({ enabled: true, pingMinutes: 20 }, null, attempt => {
+        attempts.push(attempt);
+        return 0; // still fire promptly so the test stays fast
+    });
+    await t.svc.start();
+    for (let i = 0; i < 3; i++) {
+        t.fc.emitExit(1);
+        await new Promise(r => setTimeout(r, 5));
+    }
+    // Backoff is computed once per scheduled restart, fed the pre-increment attempt index 0,1,2…
+    assert.deepEqual(attempts, [0, 1, 2], "backoff delay was requested for each attempt, in order");
+    assert.equal(t.spawns(), 4, "initial spawn + one respawn per crash");
+    await t.svc.stop();
+});
+
+test("auto-restart gives up after the MAX_RESTARTS cap (6)", async () => {
+    // Hammer the child with crashes past the cap; the supervisor must stop respawning rather than
+    // loop forever. statusProbe stays null so the restart counter is never reset by a live /status.
+    const t = makeService({ enabled: true, pingMinutes: 20 });
+    await t.svc.start();
+    for (let i = 0; i < 12; i++) {
+        t.fc.emitExit(1);
+        await new Promise(r => setTimeout(r, 5));
+    }
+    // Initial spawn + exactly MAX_RESTARTS (6) respawns, then it plateaus.
+    assert.equal(t.spawns(), 7, "restarts cap at 6 (7 total spawns) and stop growing");
     await t.svc.stop();
 });
 
@@ -126,4 +163,21 @@ test("health reflects running + last /status; connected:false is NOT a fault", a
 
     await t.svc.stop();
     assert.equal(t.svc.lastStatus(), null, "stop() clears the last status");
+});
+
+test("health flips to a fault when the bridge is logged out (state=failed)", async () => {
+    // A sticky logged-out bridge still answers 200 with a live child, but RCS is effectively dead
+    // until re-auth — health() must surface it as ok:false so the dashboard flags it.
+    const status: RcsSidecarStatus = { paired: true, connected: false, state: "failed" };
+    const t = makeService({ enabled: true, pingMinutes: 20 }, status);
+
+    await t.svc.start();
+    // Let the fast health poll land the failed /status.
+    await new Promise(r => setTimeout(r, 10));
+    assert.deepEqual(t.svc.lastStatus(), status);
+    const h = t.svc.health();
+    assert.equal(h.ok, false, "state=failed is a real fault even though the child is alive");
+    assert.match(h.detail ?? "", /logged out|state=failed/);
+
+    await t.svc.stop();
 });

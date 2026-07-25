@@ -34,6 +34,24 @@ test("rotates past maxBytes and keeps at most maxFiles backups (bounded disk)", 
     }
 });
 
+test("maxFiles:0 keeps zero backups — rotation truncates the active file in place", () => {
+    const dir = tmpDir();
+    try {
+        const sink = createFileLogSink(dir, { maxBytes: 60, maxFiles: 0 }); // ~1 line per file, no backups
+        for (let i = 0; i < 10; i++) sink.write(entry(`line-${i}-xxxxxxxxxxxxxxxxxxxx`));
+        const files = fs.readdirSync(dir).filter(f => f.startsWith("bbd.log"));
+        assert.deepEqual(files, ["bbd.log"], `only the active file survives, got: ${files.sort().join(",")}`);
+        // The active file was rotated (deleted+recreated), so it holds only lines written since the last rotation,
+        // not all 10 — proof the maxFiles===0 branch actually ran instead of accumulating.
+        const out = fs.readFileSync(path.join(dir, "bbd.log"), "utf8");
+        const lineCount = out.split("\n").filter(Boolean).length;
+        assert.ok(lineCount < 10, `active file was truncated by rotation, holds ${lineCount} of 10 lines`);
+        assert.match(out, /line-9-/, "the most recent line is retained");
+    } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+});
+
 test("appends across sink instances — logs survive a restart", () => {
     const dir = tmpDir();
     try {

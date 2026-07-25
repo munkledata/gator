@@ -27,10 +27,23 @@ describe("LogsTable", () => {
     test("renders a row per log message across all styled types", () => {
         renderWithProviders(<LogsTable logs={makeLogs()} />);
 
-        expect(screen.getByText("boom something failed")).toBeInTheDocument();
-        expect(screen.getByText("heads up warning")).toBeInTheDocument();
-        expect(screen.getByText("just some info")).toBeInTheDocument();
-        expect(screen.getByText("verbose debug detail")).toBeInTheDocument();
+        // Each message lives directly inside its own <td>, so getByText returns that cell.
+        // Assert the per-type color/weight getLogRow computes, not just that the text renders,
+        // so swapping/dropping a type's styling would fail this test.
+        const errorCell = screen.getByText("boom something failed");
+        expect(errorCell).toHaveStyle({ color: "#F56565", fontWeight: "600" });
+
+        const warnCell = screen.getByText("heads up warning");
+        expect(warnCell).toHaveStyle({ color: "#ED8936", fontWeight: "500" });
+
+        const infoCell = screen.getByText("just some info");
+        expect(infoCell).toHaveStyle({ fontWeight: "normal" });
+        expect(infoCell).not.toHaveStyle({ color: "#F56565" });
+        expect(infoCell).not.toHaveStyle({ color: "#ED8936" });
+        expect(infoCell).not.toHaveStyle({ color: "#4A5568" });
+
+        const debugCell = screen.getByText("verbose debug detail");
+        expect(debugCell).toHaveStyle({ color: "#4A5568", fontWeight: "normal" });
     });
 
     test("shows the default caption when none is provided", () => {

@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
-import { invoke, SHELL_CHANNELS } from "./apiClient";
+import { invoke, SHELL_CHANNELS, apiClient } from "./apiClient";
 
 // Mock socket.io-client with a recording fake socket so onEvent/offEvent and the
 // io() handshake can be asserted without opening a real websocket.
@@ -102,6 +102,83 @@ describe("invoke - data (HTTP) channels", () => {
         await invoke("get-something");
 
         expect("x-bbd-local-auth" in fetchMock.mock.calls[0][1].headers).toBe(false);
+    });
+});
+
+describe("apiClient.request - REST path transport", () => {
+    beforeEach(() => {
+        delete (window as { bbShell?: unknown }).bbShell;
+    });
+
+    afterEach(() => {
+        vi.unstubAllGlobals();
+        delete (window as { bbShell?: unknown }).bbShell;
+    });
+
+    it("GET unwraps data and carries no body", async () => {
+        const fetchMock = vi.fn().mockResolvedValue(
+            fakeResponse({ status: 200, message: "OK", data: { paired: true } })
+        );
+        vi.stubGlobal("fetch", fetchMock);
+
+        const result = await apiClient.request<{ paired: boolean }>("GET", "/api/v1/rcs/status");
+
+        expect(result).toEqual({ paired: true });
+        const [url, init] = fetchMock.mock.calls[0];
+        expect(url).toBe(new URL("/api/v1/rcs/status", window.location.origin).toString());
+        expect(init.method).toBe("GET");
+        // GET must not carry a request body.
+        expect("body" in init).toBe(false);
+    });
+
+    it("POST serializes the data argument as the JSON body", async () => {
+        const fetchMock = vi.fn().mockResolvedValue(
+            fakeResponse({ status: 200, message: "OK", data: { ok: 1 } })
+        );
+        vi.stubGlobal("fetch", fetchMock);
+
+        const result = await apiClient.request("POST", "/api/v1/rcs/pair", { code: "abc" });
+
+        expect(result).toEqual({ ok: 1 });
+        const init = fetchMock.mock.calls[0][1];
+        expect(init.method).toBe("POST");
+        expect(init.headers["Content-Type"]).toBe("application/json");
+        expect(JSON.parse(init.body)).toEqual({ code: "abc" });
+    });
+
+    it("POST sends an empty-object body when no data argument is passed", async () => {
+        const fetchMock = vi.fn().mockResolvedValue(fakeResponse({ status: 200, message: "OK", data: null }));
+        vi.stubGlobal("fetch", fetchMock);
+
+        await apiClient.request("POST", "/api/v1/rcs/pair");
+
+        expect(JSON.parse(fetchMock.mock.calls[0][1].body)).toEqual({});
+    });
+
+    it("throws the envelope error.message when the body status is >= 400", async () => {
+        const fetchMock = vi.fn().mockResolvedValue(
+            fakeResponse({ status: 403, message: "Forbidden", error: { message: "not paired", type: "AuthError" } })
+        );
+        vi.stubGlobal("fetch", fetchMock);
+
+        await expect(apiClient.request("GET", "/api/v1/rcs/status")).rejects.toThrow("not paired");
+    });
+
+    it("falls back to envelope message on a >= 400 status with no error.message", async () => {
+        const fetchMock = vi.fn().mockResolvedValue(fakeResponse({ status: 500, message: "boom" }));
+        vi.stubGlobal("fetch", fetchMock);
+
+        await expect(apiClient.request("POST", "/api/v1/rcs/pair", {})).rejects.toThrow("boom");
+    });
+
+    it("includes the x-bbd-local-auth header when the token exists", async () => {
+        const fetchMock = vi.fn().mockResolvedValue(fakeResponse({ status: 200, message: "OK", data: 1 }));
+        vi.stubGlobal("fetch", fetchMock);
+        (window as { bbShell?: unknown }).bbShell = { invoke: vi.fn(), localAuth: "trust-token-req" };
+
+        await apiClient.request("GET", "/api/v1/rcs/status");
+
+        expect(fetchMock.mock.calls[0][1].headers["x-bbd-local-auth"]).toBe("trust-token-req");
     });
 });
 

@@ -113,6 +113,97 @@ test("FcmProvider does NOT retry a permanent 400 (retrying would just re-fail)",
     assert.equal(t.calls.filter(c => c.url.includes(":send")).length, 1, "a 400 is sent exactly once");
 });
 
+test("FcmProvider surfaces an OAuth token-mint failure as err (non-2xx from Google's token endpoint)", async () => {
+    // Google rejects the service-account JWT (a common real misconfig): the token endpoint 401s.
+    // #mintToken must throw and send() must resolve to { ok:false } with the mint error surfaced —
+    // NOT reach the :send POST at all.
+    const calls: { url: string }[] = [];
+    const fetch: FcmFetch = async url => {
+        calls.push({ url });
+        if (url.includes("oauth2.googleapis.com/token")) {
+            return { ok: false, status: 401, text: async () => "invalid_grant", json: async () => ({}) };
+        }
+        return { ok: true, status: 200, text: async () => "", json: async () => ({}) };
+    };
+    const provider = new FcmProvider({ credentials: creds, fetch, sign: () => "SIG", now: () => 0 });
+    const r = await provider.send(fcmDevice, payload);
+    assert.equal(r.ok, false);
+    assert.ok(!r.ok && r.error instanceof Error);
+    assert.match((r as { error: Error }).error.message, /OAuth token request failed/);
+    assert.match((r as { error: Error }).error.message, /401/);
+    assert.equal(calls.filter(c => c.url.includes(":send")).length, 0, "no send POST once the mint fails");
+});
+
+test("FcmProvider treats a token response missing access_token as an err (never sends)", async () => {
+    // The token endpoint answers 200 but with no access_token — malformed/unexpected response.
+    const calls: { url: string }[] = [];
+    const fetch: FcmFetch = async url => {
+        calls.push({ url });
+        if (url.includes("oauth2.googleapis.com/token")) {
+            return { ok: true, status: 200, text: async () => "", json: async () => ({ expires_in: 3600 }) };
+        }
+        return { ok: true, status: 200, text: async () => "", json: async () => ({}) };
+    };
+    const provider = new FcmProvider({ credentials: creds, fetch, sign: () => "SIG", now: () => 0 });
+    const r = await provider.send(fcmDevice, payload);
+    assert.equal(r.ok, false);
+    assert.match((r as { error: Error }).error.message, /missing access_token/);
+    assert.equal(calls.filter(c => c.url.includes(":send")).length, 0, "no send POST without a token");
+});
+
+test("FcmProvider retries a fetch that THROWS (network error) then gives up as err", async () => {
+    // Not an HTTP error response — the fetch itself rejects (DNS/ECONNRESET/timeout). It must be
+    // retried until the budget is spent, then return { ok:false }.
+    let sendAttempts = 0;
+    const fetch: FcmFetch = async url => {
+        if (url.includes("oauth2.googleapis.com/token")) {
+            return { ok: true, status: 200, text: async () => "", json: async () => ({ access_token: "a", expires_in: 3600 }) };
+        }
+        sendAttempts++;
+        throw new Error("ECONNRESET");
+    };
+    const provider = new FcmProvider({ credentials: creds, fetch, sign: () => "SIG", now: () => 0, sleep: async () => {}, maxRetries: 2 });
+    const r = await provider.send(fcmDevice, payload);
+    assert.equal(r.ok, false);
+    assert.match((r as { error: Error }).error.message, /ECONNRESET/);
+    assert.equal(sendAttempts, 3, "first attempt + 2 retries = 3 throwing POSTs, then it stops");
+});
+
+test("FcmProvider retries a fetch that THROWS once then succeeds", async () => {
+    let sendAttempts = 0;
+    const fetch: FcmFetch = async url => {
+        if (url.includes("oauth2.googleapis.com/token")) {
+            return { ok: true, status: 200, text: async () => "", json: async () => ({ access_token: "a", expires_in: 3600 }) };
+        }
+        sendAttempts++;
+        if (sendAttempts === 1) throw new Error("ETIMEDOUT");
+        return { ok: true, status: 200, text: async () => "", json: async () => ({}) };
+    };
+    const provider = new FcmProvider({ credentials: creds, fetch, sign: () => "SIG", now: () => 0, sleep: async () => {} });
+    const r = await provider.send(fcmDevice, payload);
+    assert.equal(r.ok, true, "delivery succeeds after the network throw clears");
+    assert.equal(sendAttempts, 2, "one throw, then the retry succeeded");
+});
+
+test("FcmProvider ships an ENCRYPTED data body when an encryptData dep returns a value", async () => {
+    // encryptComs on: the `data` field is ciphertext; `type` stays plaintext for client routing;
+    // encrypted:'true' + encryptionType are attached so the client knows to decrypt.
+    const t = fakeTransport();
+    const encryptData = (plaintextJson: string) => ({ data: `ENC(${plaintextJson})`, encryptionType: "aes-256-gcm" });
+    const provider = new FcmProvider({ credentials: creds, fetch: t.fetch, sign: () => "SIG", now: () => 0, encryptData });
+    const r = await provider.send(fcmDevice, payload);
+    assert.equal(r.ok, true);
+
+    const send = t.calls.find(c => c.url.includes(":send"))!;
+    const sent = JSON.parse(send.body);
+    assert.deepEqual(sent.message.data, {
+        type: "new-message",
+        data: `ENC(${JSON.stringify({ guid: "x" })})`,
+        encrypted: "true",
+        encryptionType: "aes-256-gcm"
+    });
+});
+
 test("FcmProvider maps a normal-priority payload to android priority normal", async () => {
     const t = fakeTransport();
     const provider = new FcmProvider({ credentials: creds, fetch: t.fetch, sign: () => "SIG", now: () => 0 });

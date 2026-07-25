@@ -53,6 +53,25 @@ test("a legacy tunnelProvider of 'cloudflare' (removed option) coerces to 'none'
     assert.equal(parseConfigSafe({ tunnelProvider: "cloudflare" }).success, true);
 });
 
+test("legacy autoStartMethod 'launch-agent' (removed) folds forward to 'login-item'", () => {
+    // The crash-persistent launch-agent option was removed; a user who had it should keep
+    // auto-starting at login rather than losing the setting.
+    const c = parseConfig({ autoStartMethod: "launch-agent" });
+    assert.equal((c as Record<string, unknown>).autoStartMethod, "login-item");
+});
+
+test("an unknown autoStartMethod coerces to 'unset' and can't fail the enum on boot", () => {
+    const c = parseConfig({ autoStartMethod: "garbage" });
+    assert.equal((c as Record<string, unknown>).autoStartMethod, "unset");
+    // The boot guard's whole point: a stale value must parse successfully, not crash.
+    assert.equal(parseConfigSafe({ autoStartMethod: "garbage" }).success, true);
+});
+
+test("the old boolean autoStart:true carries forward to autoStartMethod 'login-item'", () => {
+    const c = parseConfig({ autoStart: true });
+    assert.equal((c as Record<string, unknown>).autoStartMethod, "login-item");
+});
+
 test("the FCM service account round-trips through the schema", () => {
     const account = { project_id: "p", client_email: "a@b.iam", private_key: "KEY" };
     const c = parseConfig({ notifications: { fcm: { enabled: true, serviceAccount: account } } });

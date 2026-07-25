@@ -60,7 +60,7 @@ describe("LocalPortField", () => {
         await userEvent.type(input, "80");
         await userEvent.click(screen.getByRole("button", { name: "Save port" }));
 
-        expect(screen.getByText("Port must be between 1,024 and 65,635")).toBeInTheDocument();
+        expect(screen.getByText("Port must be between 1,024 and 65,535")).toBeInTheDocument();
         expect(invoke).not.toHaveBeenCalled();
         expect(showSuccessToast).not.toHaveBeenCalled();
     });
@@ -75,8 +75,51 @@ describe("LocalPortField", () => {
         await userEvent.type(input, "70000");
         await userEvent.click(screen.getByRole("button", { name: "Save port" }));
 
-        expect(screen.getByText("Port must be between 1,024 and 65,635")).toBeInTheDocument();
+        expect(screen.getByText("Port must be between 1,024 and 65,535")).toBeInTheDocument();
         expect(invoke).not.toHaveBeenCalled();
+    });
+
+    test("rejects a port just above the real TCP maximum (65536) instead of the 65635 typo", async () => {
+        renderWithProviders(<LocalPortField />, {
+            preloadedState: { config: { socket_port: 1234 } }
+        });
+
+        const input = screen.getByRole("spinbutton");
+        await userEvent.clear(input);
+        await userEvent.type(input, "65536");
+        await userEvent.click(screen.getByRole("button", { name: "Save port" }));
+
+        expect(screen.getByText("Port must be between 1,024 and 65,535")).toBeInTheDocument();
+        expect(invoke).not.toHaveBeenCalled();
+        expect(showSuccessToast).not.toHaveBeenCalled();
+    });
+
+    test("accepts the port at the real TCP maximum (65535)", async () => {
+        renderWithProviders(<LocalPortField />, {
+            preloadedState: { config: { socket_port: 1234 } }
+        });
+
+        const input = screen.getByRole("spinbutton");
+        await userEvent.clear(input);
+        await userEvent.type(input, "65535");
+        await userEvent.click(screen.getByRole("button", { name: "Save port" }));
+
+        expect(invoke).toHaveBeenCalledWith("set-config", { socket_port: 65535 });
+        expect(showSuccessToast).toHaveBeenCalledTimes(1);
+    });
+
+    test("rejects saving an empty (NaN) port instead of dispatching an invalid config", async () => {
+        renderWithProviders(<LocalPortField />, {
+            preloadedState: { config: { socket_port: 1234 } }
+        });
+
+        const input = screen.getByRole("spinbutton");
+        await userEvent.clear(input);
+        await userEvent.click(screen.getByRole("button", { name: "Save port" }));
+
+        expect(screen.getByText("Port must be between 1,024 and 65,535")).toBeInTheDocument();
+        expect(invoke).not.toHaveBeenCalled();
+        expect(showSuccessToast).not.toHaveBeenCalled();
     });
 
     test("rejects saving an unchanged port", async () => {

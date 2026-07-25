@@ -19,6 +19,8 @@ test("ok/err construct discriminated variants", () => {
     assert.deepEqual(err("boom"), { ok: false, error: "boom" });
     assert.equal(isOk(ok(1)), true);
     assert.equal(isErr(err("x")), true);
+    assert.equal(isOk(err("x")), false);
+    assert.equal(isErr(ok(1)), false);
 });
 
 test("map transforms value, passes error through", () => {

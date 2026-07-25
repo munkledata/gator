@@ -66,6 +66,49 @@ test("loopback + code&state kicks off provisioning and returns the setup HTML wi
     }
 });
 
+test("a rejecting complete() is swallowed: the browser still gets 200 + the setup page, no error surfaced", async () => {
+    // The endpoint fires provisioning and forgets it (void … .catch(() => undefined)) because
+    // it runs for minutes and reports progress over the socket. If complete() rejects, the
+    // browser must NOT see a 500 — the catch keeps the fire-and-forget failure off the response.
+    const calls = {
+        complete: [] as { code: string; state: string }[],
+        errors: [] as string[]
+    };
+    let rejected: () => void = () => undefined;
+    const rejection = new Promise<void>(resolve => {
+        rejected = resolve;
+    });
+    const service = {
+        complete: async (code: string, state: string) => {
+            calls.complete.push({ code, state });
+            rejected();
+            throw new Error("provisioning blew up");
+        },
+        markError: (message: string) => {
+            calls.errors.push(message);
+        }
+    } as unknown as FirebaseSetupService;
+    const app = Fastify();
+    mountFirebaseSetupRoutes(app, service);
+    try {
+        const res = await app.inject({
+            method: "GET",
+            url: "/oauth/callback?code=the-code&state=the-state",
+            remoteAddress: LOOPBACK
+        });
+        assert.equal(res.statusCode, 200, "a background provisioning failure must not fail the browser response");
+        assert.match(res.headers["content-type"] as string, /text\/html/);
+        assert.match(res.body, /setting up Firebase/i);
+        assert.deepEqual(calls.complete, [{ code: "the-code", state: "the-state" }]);
+        // Wait for the rejected promise to actually settle so an unhandled rejection would have
+        // been raised by now; the .catch() must have absorbed it.
+        await rejection;
+        assert.equal(calls.errors.length, 0, "the fire-and-forget catch must not route through markError");
+    } finally {
+        await app.close();
+    }
+});
+
 test("?error=access_denied renders the failure page and marks the error WITHOUT provisioning", async () => {
     const { app, calls } = buildApp();
     try {

@@ -62,6 +62,35 @@ describe("useInterval", () => {
         expect(callback).not.toHaveBeenCalled();
     });
 
+    test("still schedules when delay is 0 (0 is a valid delay, unlike null)", () => {
+        // A 0-delay interval fires continuously, so advancing fake timers would
+        // loop forever. Instead assert the source's `delay !== 0` carve-out
+        // directly: delay=0 must still call setInterval (with 0), whereas null
+        // must not schedule anything at all.
+        const setIntervalSpy = vi.spyOn(globalThis, "setInterval");
+
+        const callback = vi.fn();
+        renderHook(() => useInterval(callback, 0));
+
+        // If 0 were treated like null, setInterval would never be called.
+        expect(setIntervalSpy).toHaveBeenCalledTimes(1);
+        expect(setIntervalSpy).toHaveBeenLastCalledWith(expect.any(Function), 0);
+
+        setIntervalSpy.mockRestore();
+    });
+
+    test("does not schedule anything (no setInterval) when delay is null", () => {
+        const setIntervalSpy = vi.spyOn(globalThis, "setInterval");
+
+        const callback = vi.fn();
+        renderHook(() => useInterval(callback, null));
+
+        // The null branch returns before setInterval; contrast with delay=0.
+        expect(setIntervalSpy).not.toHaveBeenCalled();
+
+        setIntervalSpy.mockRestore();
+    });
+
     test("stops firing after the hook unmounts", () => {
         const callback = vi.fn();
         const { unmount } = renderHook(() => useInterval(callback, 1000));

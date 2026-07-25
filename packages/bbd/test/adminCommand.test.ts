@@ -59,6 +59,45 @@ test("set-config is allowed for the trusted local channel (audit F15)", async ()
     assert.equal(configService.get().socketPort, 7777);
 });
 
+test("set-config rejects a too-short password server-side; empty stays allowed (audit S2)", async () => {
+    const { op, configService } = setup();
+    // A non-empty password under 8 chars is refused even on the trusted path (defense-in-depth
+    // behind the UI): the guard throws, mapped to a 500 whose message names the rule.
+    const short = await executeOperation(
+        op,
+        { input: { channel: "set-config", data: { password: "short" } }, trusted: true },
+        ctx,
+        auth
+    );
+    assert.equal(short.status, 500);
+    assert.equal(short.error?.message, "Password must be at least 8 characters");
+    // The weak password was NOT written (the guard fired before configService.update).
+    assert.notEqual(configService.get().password, "short");
+
+    // Empty string means "unset" and must still be accepted (e.g. first-run).
+    const empty = await executeOperation(
+        op,
+        { input: { channel: "set-config", data: { password: "" } }, trusted: true },
+        ctx,
+        auth
+    );
+    assert.equal(empty.status, 200);
+});
+
+test("an unrecognized admin channel degrades to an empty array, not a crash", async () => {
+    const { op } = setup();
+    // The dispatcher returns [] for unknown channels so UI consumers .map/.forEach a no-op
+    // instead of throwing on null/an object child. Guard against a silent regression to null/{}.
+    const r = await executeOperation(
+        op,
+        { input: { channel: "does-not-exist" }, credential: "pw" },
+        ctx,
+        auth
+    );
+    assert.equal(r.status, 200);
+    assert.deepEqual(r.data, []);
+});
+
 test("read/status channels stay on the normal password path (audit F15)", async () => {
     const { op } = setup();
     // get-env is a harmless status channel — a password-authed remote caller may use it.

@@ -81,8 +81,10 @@ describe("ServerPasswordField", () => {
         expect(invoke).not.toHaveBeenCalledWith("set-config", expect.anything());
     });
 
-    test("saves a valid new password, clears the error, and toasts", async () => {
-        // Start in the errorOnEmpty state so we also exercise the error-clearing branch.
+    test("saves a valid new password and toasts", async () => {
+        // Start in the errorOnEmpty state. Note: typing (onChange) clears the prompt on the
+        // first keystroke, so by save-click time no error remains; the dedicated
+        // "typing clears an existing validation error" test covers the clear branch.
         renderWithProviders(<ServerPasswordField errorOnEmpty />, withPassword(""));
         const input = screen.getByLabelText("Server Password");
 

@@ -103,6 +103,54 @@ test("ensureCached serves a hit without re-fetching (lazy path shares the cache)
     }
 });
 
+test("ensureCached returns null and writes nothing when the sidecar responds non-2xx (media unavailable)", async () => {
+    const cacheDir = tmpDir();
+    const calls: string[] = [];
+    const impl = (async (input: Parameters<typeof fetch>[0]) => {
+        calls.push(String(input));
+        return new Response("nope", { status: 404 });
+    }) as unknown as typeof fetch;
+    const cache = new RcsMediaCache({ cacheDir, sidecar: fakeSidecar, lookup: () => ATT, fetchImpl: impl, logger });
+    try {
+        const res = await cache.ensureCached(ATT);
+        assert.equal(res, null, "non-2xx → unavailable → null");
+        assert.equal(calls.length, 1, "attempted the fetch once");
+        assert.equal(fs.readdirSync(cacheDir).length, 0, "nothing persisted for unavailable media");
+        assert.equal(cache.isCached(ATT.mediaID), false, "not reported cached");
+    } finally {
+        fs.rmSync(cacheDir, { recursive: true, force: true });
+    }
+});
+
+test("prefetch swallows a fetch failure (logged, cache stays empty) and the lazy path still works after", async () => {
+    const cacheDir = tmpDir();
+    let mode: "throw" | "ok" = "throw";
+    const calls: string[] = [];
+    const impl = (async (input: Parameters<typeof fetch>[0]) => {
+        calls.push(String(input));
+        if (mode === "throw") throw new Error("network down");
+        return new Response(Buffer.from("BYTES"), { status: 200 });
+    }) as unknown as typeof fetch;
+    const cache = new RcsMediaCache({ cacheDir, sidecar: fakeSidecar, lookup: () => ATT, fetchImpl: impl, logger });
+    try {
+        assert.doesNotThrow(() => cache.prefetch(ATT.mediaID), "fire-and-forget prefetch never throws synchronously");
+        await waitFor(() => calls.length === 1);
+        // Give the rejected fetch's .finally a tick to settle the inflight/queue bookkeeping.
+        await new Promise(r => setTimeout(r, 20));
+        assert.equal(fs.readdirSync(cacheDir).length, 0, "failed prefetch persists nothing");
+        assert.equal(cache.isCached(ATT.mediaID), false, "not cached after a failed prefetch");
+
+        // Lazy path with a now-working fetch still populates the cache.
+        mode = "ok";
+        const res = await cache.ensureCached(ATT);
+        assert.ok(res?.bytes, "lazy fetch recovers and returns bytes");
+        assert.equal(fs.readdirSync(cacheDir).filter(f => !f.endsWith(".tmp")).length, 1, "lazy path filled the cache");
+        assert.equal(cache.isCached(ATT.mediaID), true);
+    } finally {
+        fs.rmSync(cacheDir, { recursive: true, force: true });
+    }
+});
+
 test("prune evicts oldest files once the cache exceeds its size cap", () => {
     const cacheDir = tmpDir();
     const cache = new RcsMediaCache({ cacheDir, sidecar: fakeSidecar, lookup: () => undefined, logger, maxBytes: 20 });

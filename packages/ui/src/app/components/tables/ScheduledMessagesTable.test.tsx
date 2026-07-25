@@ -87,6 +87,29 @@ describe("ScheduledMessagesTable", () => {
         expect(screen.getAllByRole("row")).toHaveLength(statuses.length + 1); // + header row
     });
 
+    test("does not call onDelete for a row whose id is null", async () => {
+        const onDelete = vi.fn();
+        const messages: ScheduledMessageItem[] = [
+            {
+                id: null,
+                type: "send-message",
+                payload: { chatGuid: "iMessage;-;+15550001111", message: "No-id draft", method: "private-api" },
+                scheduledFor: new Date("2024-06-01T12:00:00Z").getTime(),
+                schedule: { type: "once" },
+                status: "pending"
+            }
+        ];
+        renderWithProviders(<ScheduledMessagesTable messages={messages} onDelete={onDelete} />);
+
+        const row = screen.getByText("No-id draft").closest("tr") as HTMLElement;
+        const cells = within(row).getAllByRole("cell");
+        await userEvent.click(cells[cells.length - 1]);
+
+        // The `onDelete && item.id` guard must skip null-id rows; without it
+        // Number.parseInt(null) -> NaN would be handed to onDelete.
+        expect(onDelete).not.toHaveBeenCalled();
+    });
+
     test("renders without onDelete without crashing when the delete cell is clicked", async () => {
         renderWithProviders(<ScheduledMessagesTable messages={makeMessages()} />);
         const row = screen.getByText("Recurring weekly note").closest("tr") as HTMLElement;

@@ -905,6 +905,96 @@ test("search-messages: hydration (with: handle) attaches the sender", async () =
     assert.equal(msg.handle?.address, "+2222");
 });
 
+/**
+ * A 4-message fixture whose `date` values are real Apple/Cocoa nanoseconds (so the
+ * before/after Unix-ms → nanos inverse round-trips), with alternating is_from_me. This
+ * drives the fromMe / after / before WHERE-clause branches in MessageReader.search that
+ * the other search-messages tests never touch.
+ */
+const COCOA_MS = 978_307_200_000; // Unix ms at the Cocoa epoch
+const toAppleNanos = (unixMs: number): number => Math.round((unixMs - COCOA_MS) * 1e6);
+function seedSearchDates(): Database.Database {
+    const db = new Database(":memory:");
+    db.exec(`
+        CREATE TABLE chat(ROWID INTEGER PRIMARY KEY AUTOINCREMENT, guid TEXT, chat_identifier TEXT,
+            display_name TEXT, style INTEGER, is_archived INTEGER DEFAULT 0, group_id TEXT);
+        CREATE TABLE message(ROWID INTEGER PRIMARY KEY AUTOINCREMENT, guid TEXT, text TEXT, date INTEGER,
+            handle_id INTEGER DEFAULT 0, is_from_me INTEGER DEFAULT 0, associated_message_type INTEGER DEFAULT 0);
+        CREATE TABLE chat_message_join(chat_id INTEGER, message_id INTEGER);
+        CREATE TABLE chat_handle_join(chat_id INTEGER, handle_id INTEGER);
+        CREATE TABLE handle(ROWID INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT, country TEXT, service TEXT, uncanonicalized_id TEXT);
+        CREATE TABLE attachment(ROWID INTEGER PRIMARY KEY AUTOINCREMENT, guid TEXT, mime_type TEXT, transfer_name TEXT, total_bytes INTEGER, is_sticker INTEGER DEFAULT 0, hide_attachment INTEGER DEFAULT 0);
+        CREATE TABLE message_attachment_join(message_id INTEGER, attachment_id INTEGER);
+    `);
+    const m = db.prepare("INSERT INTO message(guid, text, date, is_from_me) VALUES (?,?,?,?)");
+    m.run("s1", "one", toAppleNanos(COCOA_MS + 1000), 0); // 1s, from them
+    m.run("s2", "two", toAppleNanos(COCOA_MS + 2000), 1); // 2s, from me
+    m.run("s3", "three", toAppleNanos(COCOA_MS + 3000), 0); // 3s, from them
+    m.run("s4", "four", toAppleNanos(COCOA_MS + 4000), 1); // 4s, from me
+    return db;
+}
+
+test("search-messages: fromMe:true returns only is_from_me rows (newest-first)", async () => {
+    const by = ops(seedSearchDates());
+    const r = await executeOperation(by("search-messages"), { input: { fromMe: true }, credential: "pw" }, ctx, auth);
+    assert.equal(r.status, 200);
+    const msgs = (r.data as { messages: { guid: string; isFromMe: boolean }[] }).messages;
+    // Only the two is_from_me rows (s2, s4), newest-first, and every row is actually from me.
+    assert.deepEqual(msgs.map(m => m.guid), ["s4", "s2"]);
+    for (const m of msgs) assert.equal(m.isFromMe, true);
+});
+
+test("search-messages: fromMe:false returns only inbound rows (guard is not a no-op)", async () => {
+    const by = ops(seedSearchDates());
+    const r = await executeOperation(by("search-messages"), { input: { fromMe: false }, credential: "pw" }, ctx, auth);
+    assert.equal(r.status, 200);
+    const msgs = (r.data as { messages: { guid: string; isFromMe: boolean }[] }).messages;
+    assert.deepEqual(msgs.map(m => m.guid), ["s3", "s1"]);
+    for (const m of msgs) assert.equal(m.isFromMe, false);
+});
+
+test("search-messages: after (Unix ms) scopes to date >= watermark (Cocoa-epoch inverse)", async () => {
+    const by = ops(seedSearchDates());
+    // 2.5s after epoch → only s3 (3s) and s4 (4s) qualify, newest-first.
+    const r = await executeOperation(
+        by("search-messages"),
+        { input: { after: COCOA_MS + 2500 }, credential: "pw" },
+        ctx,
+        auth
+    );
+    assert.equal(r.status, 200);
+    const msgs = (r.data as { messages: { guid: string }[] }).messages;
+    assert.deepEqual(msgs.map(m => m.guid), ["s4", "s3"]);
+});
+
+test("search-messages: before (Unix ms) scopes to date <= watermark (Cocoa-epoch inverse)", async () => {
+    const by = ops(seedSearchDates());
+    // 2.5s after epoch → only s1 (1s) and s2 (2s) qualify, newest-first.
+    const r = await executeOperation(
+        by("search-messages"),
+        { input: { before: COCOA_MS + 2500 }, credential: "pw" },
+        ctx,
+        auth
+    );
+    assert.equal(r.status, 200);
+    const msgs = (r.data as { messages: { guid: string }[] }).messages;
+    assert.deepEqual(msgs.map(m => m.guid), ["s2", "s1"]);
+});
+
+test("search-messages: before + after together bound the date window on both sides", async () => {
+    const by = ops(seedSearchDates());
+    // (1.5s, 3.5s) window → only s2 (2s) and s3 (3s), newest-first.
+    const r = await executeOperation(
+        by("search-messages"),
+        { input: { after: COCOA_MS + 1500, before: COCOA_MS + 3500 }, credential: "pw" },
+        ctx,
+        auth
+    );
+    assert.equal(r.status, 200);
+    const msgs = (r.data as { messages: { guid: string }[] }).messages;
+    assert.deepEqual(msgs.map(m => m.guid), ["s3", "s2"]);
+});
+
 // ---------------------------------------------------------------------------
 // get-deleted-messages (R1 deletion catch-up sync)
 // ---------------------------------------------------------------------------

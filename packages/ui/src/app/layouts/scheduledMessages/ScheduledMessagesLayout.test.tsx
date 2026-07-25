@@ -27,7 +27,7 @@ vi.mock("app/utils/IpcUtils", () => ({
 
 import { ScheduledMessagesLayout } from "./ScheduledMessagesLayout";
 import { deleteScheduledMessage, deleteScheduledMessages } from "app/utils/IpcUtils";
-import { showSuccessToast } from "app/utils/ToastUtils";
+import { showSuccessToast, showErrorToast } from "app/utils/ToastUtils";
 
 afterEach(cleanup);
 
@@ -117,5 +117,50 @@ describe("ScheduledMessagesLayout", () => {
         await userEvent.click(cells[cells.length - 1]);
 
         expect(deleteScheduledMessage).toHaveBeenCalledWith(3);
+    });
+
+    test("a failed single-row delete toasts an error and keeps the row", async () => {
+        (deleteScheduledMessage as any).mockRejectedValueOnce(new Error("nope"));
+        renderWithProviders(<ScheduledMessagesLayout />);
+        const row = (await screen.findByText("Pending hello")).closest("tr") as HTMLElement;
+
+        const cells = within(row).getAllByRole("cell");
+        await userEvent.click(cells[cells.length - 1]);
+
+        expect(deleteScheduledMessage).toHaveBeenCalledWith(3);
+        await vi.waitFor(() => expect(showErrorToast).toHaveBeenCalled());
+        // The delete failed, so the row must still be present.
+        expect(screen.getByText("Pending hello")).toBeInTheDocument();
+        expect(screen.getByText("Scheduled Messages (2)")).toBeInTheDocument();
+    });
+
+    test("a failed Delete All toasts an error and leaves the messages intact", async () => {
+        (deleteScheduledMessages as any).mockRejectedValueOnce(new Error("nope"));
+        renderWithProviders(<ScheduledMessagesLayout />);
+        await screen.findByText("Pending hello");
+
+        await userEvent.click(screen.getByRole("button", { name: "Manage" }));
+        await userEvent.click(await screen.findByText("Delete All"));
+        await userEvent.click(await screen.findByRole("button", { name: "Yes" }));
+
+        expect(deleteScheduledMessages).toHaveBeenCalled();
+        await vi.waitFor(() => expect(showErrorToast).toHaveBeenCalled());
+        // The bulk delete failed, so the messages must still be rendered.
+        expect(screen.getByText("Pending hello")).toBeInTheDocument();
+        expect(screen.getByText("Scheduled Messages (2)")).toBeInTheDocument();
+    });
+
+    test("a failed load clears the loader and shows the empty state", async () => {
+        invokeMock.mockImplementation((channel: string) => {
+            if (channel === "get-scheduled-messages") return Promise.reject(new Error("boom"));
+            if (channel === "get-chats") return Promise.resolve([]);
+            return Promise.resolve(undefined);
+        });
+        renderWithProviders(<ScheduledMessagesLayout />);
+
+        // The catch closes the loader and falls through to the empty state
+        // rather than leaving a hung Loader.
+        expect(await screen.findByText(/have not scheduled any messages/i)).toBeInTheDocument();
+        expect(screen.queryByRole("progressbar")).not.toBeInTheDocument();
     });
 });

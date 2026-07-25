@@ -141,5 +141,7 @@ describe("DevicesLayout", () => {
         // clear() dispatches on the test store, so the rows disappear.
         expect(screen.queryByText("Pixel 7")).not.toBeInTheDocument();
         expect(screen.getByText(/no devices registered/i)).toBeInTheDocument();
+        // ...and the backend purge seam must actually fire — the core purpose of Clear Devices.
+        expect(clearDevices).toHaveBeenCalled();
     });
 });

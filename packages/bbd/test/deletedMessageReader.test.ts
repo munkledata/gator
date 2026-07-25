@@ -152,6 +152,27 @@ test("readAfterMark caps a page at `limit`, oldest-first, and reports the PAGE's
     );
 });
 
+test("a recoverable row for a message with a NULL guid is defensively skipped; well-formed peers still emit", () => {
+    // The INNER JOIN on `message` can match a row whose guid is NULL (guid is a nullable TEXT
+    // column), and we can't emit a `message-deleted` for a message we can't name — readAfterMark
+    // must DROP it (source: `if (guid == null) continue;`) while other deletions in the same batch
+    // still come back. Regression guard: if that skip were removed, the un-nameable deletion would
+    // leak through as a row with guid null and this test would fail.
+    const db = seedWithJoinTable();
+    db.prepare("INSERT INTO message(guid, date) VALUES (?, ?)").run(null, 700); // ROWID 3, NULL guid
+    recover(db, 1, 3, 100); // the un-nameable deletion (older)
+    recover(db, 1, 1, 200); // a well-formed deletion (newer)
+    const reader = new DeletedMessageReader(db);
+
+    const res = reader.readSince(INITIAL_CURSOR);
+    assert.equal(res.rows.length, 1, "only the well-formed deletion survives; the NULL-guid row is dropped");
+    assert.equal(res.rows[0]!.guid, "msg-guid-1");
+    assert.deepEqual(res.rows.map(r => r.guid), ["msg-guid-1"], "no row with a null guid leaks through");
+    // The skipped row's delete_date never advances the mark (the `continue` precedes the mark bump),
+    // so the high-water mark reflects only the emitted deletion.
+    assert.equal(res.maxDeleteDate, 200);
+});
+
 test("multiple deletions past the mark all come back in one read, ordered by delete_date", () => {
     const db = seedWithJoinTable();
     recover(db, 1, 1, 100);

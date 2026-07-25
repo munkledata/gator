@@ -46,6 +46,25 @@ test("manifest: load of missing/corrupt file yields empty; save round-trips atom
     }
 });
 
+test("manifest: structurally-invalid but valid-JSON docs degrade to empty (wrong version / missing sections)", async () => {
+    const root = mkdtempSync(path.join(tmpdir(), "gator-manifest-struct-"));
+    try {
+        // Valid JSON, wrong version → structural guard, not the parse catch.
+        writeFileSync(path.join(root, MANIFEST_NAME), JSON.stringify({ version: 2, chats: {}, attachments: {} }));
+        assert.deepEqual(await loadManifest(root), emptyManifest());
+
+        // Missing chats section.
+        writeFileSync(path.join(root, MANIFEST_NAME), JSON.stringify({ version: 1, attachments: {} }));
+        assert.deepEqual(await loadManifest(root), emptyManifest());
+
+        // Missing attachments section.
+        writeFileSync(path.join(root, MANIFEST_NAME), JSON.stringify({ version: 1, chats: {} }));
+        assert.deepEqual(await loadManifest(root), emptyManifest());
+    } finally {
+        rmSync(root, { recursive: true, force: true });
+    }
+});
+
 test("first run copies all resolvable attachments, mirrors layout, counts the missing one", async () => {
     const f = makeFixture();
     try {
@@ -123,6 +142,27 @@ test("flush is called periodically and once at the end; progress reports counts"
         // flushEvery=1 → one flush per copy (2 copies), no trailing flush needed.
         assert.deepEqual(flushes, [1, 2]);
         assert.deepEqual(progress, [1, 2]);
+    } finally {
+        f.cleanup();
+    }
+});
+
+test("a partial trailing batch is flushed once at the end when flushEvery exceeds the copy count", async () => {
+    const f = makeFixture();
+    try {
+        const copier = new AttachmentCopier(f.db, f.attRoot);
+        const manifest = emptyManifest();
+        const flushes: number[] = [];
+        await copier.copyNew(f.backupRoot, manifest, {
+            // 2 copies but flushEvery=5 → the periodic flush never fires; only the
+            // end-of-run trailing flush (sinceFlush > 0) should run, exactly once.
+            flushEvery: 5,
+            flush: async m => {
+                flushes.push(Object.keys(m.attachments).length);
+            }
+        });
+        // Exactly one trailing flush carrying the complete final manifest (both copies).
+        assert.deepEqual(flushes, [2]);
     } finally {
         f.cleanup();
     }

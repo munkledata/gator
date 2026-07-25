@@ -50,6 +50,21 @@ describe("FindMyKeysField", () => {
         expect(screen.getByText("Missing")).toBeInTheDocument(); // FMF absent
     });
 
+    test("a failed status fetch degrades gracefully to all 'Missing' badges with no toast", async () => {
+        getFindMyKeysStatus.mockRejectedValue(new Error("status blew up"));
+        renderWithProviders(<FindMyKeysField />);
+
+        // The card still renders; the catch sets status to null so every key reads "Missing".
+        expect(await screen.findByText("Find My Decryption Keys")).toBeInTheDocument();
+        await waitFor(() => expect(getFindMyKeysStatus).toHaveBeenCalled());
+        await waitFor(() => expect(screen.getAllByText("Missing")).toHaveLength(3));
+        expect(screen.queryByText("Imported")).not.toBeInTheDocument();
+        expect(screen.queryByText("Invalid")).not.toBeInTheDocument();
+        // The failure is swallowed silently — no error surfaced to the user.
+        expect(showErrorToast).not.toHaveBeenCalled();
+        expect(showSuccessToast).not.toHaveBeenCalled();
+    });
+
     test("a cancelled import triggers no toast", async () => {
         renderWithProviders(<FindMyKeysField />);
         await userEvent.click(await screen.findByRole("button", { name: /Import Keys/i }));

@@ -107,6 +107,17 @@ test("status → MessageV1 delivery fields (inbound + each outbound stage)", () 
     });
     // failed: no error field on the frozen contract → falls back to not-sent.
     assert.equal(rcsStatusFields("failed", 2000, true).isSent, false);
+    // Unknown outbound status → default branch: assume it left the device (sent, not delivered).
+    assert.deepEqual(rcsStatusFields("queued", 2000, true), {
+        isSent: true,
+        isDelivered: false,
+        isRead: false,
+        dateDelivered: null,
+        dateRead: null
+    });
+    // Non-positive timestamp → no fabricated delivered date even for a delivered status.
+    assert.equal(rcsStatusFields("delivered", 0, true).dateDelivered, null);
+    assert.equal(rcsStatusFields("read", 0, true).dateRead, null);
 });
 
 test("attachment → AttachmentV1 carries mediaID/mime/name/size (no bytes)", () => {
@@ -128,6 +139,21 @@ test("attachment → AttachmentV1 carries mediaID/mime/name/size (no bytes)", ()
         height: null,
         width: null
     });
+});
+
+test("attachment → null fallbacks when mime/name/size are empty or omitted", () => {
+    const a = mapRcsAttachment({
+        mediaID: "media0",
+        mimeType: "",
+        fileName: ""
+        // sizeBytes omitted (sidecar emits 0/undefined when unknown)
+    });
+    assert.equal(a.guid, "media0");
+    assert.equal(a.mimeType, null);
+    assert.equal(a.transferName, null);
+    assert.equal(a.totalBytes, null);
+    // A zero size is also non-positive → null.
+    assert.equal(mapRcsAttachment({ mediaID: "m", mimeType: "", fileName: "", sizeBytes: 0 }).totalBytes, null);
 });
 
 test("inbound RCS message → MessageV1 with sender handle, null ROWID, attachments, chat", () => {
@@ -158,4 +184,12 @@ test("outbound (from-me) MMS message → isFromMe, null handle, MMS carried", ()
     assert.equal(m.isSent, true);
     assert.equal(m.isDelivered, true);
     assert.ok(!("chats" in m), "chats omitted when no chat supplied");
+});
+
+test("degenerate message → null text and null dates for empty text / zero timestamp", () => {
+    const m = mapRcsMessageToMessageV1(msg({ text: "", timestampMs: 0, senderIsMe: true, status: "delivered" }));
+    assert.equal(m.text, null);
+    assert.equal(m.dateCreated, null);
+    // A delivered status with a zero timestamp must not fabricate a delivered date.
+    assert.equal(m.dateDelivered, null);
 });

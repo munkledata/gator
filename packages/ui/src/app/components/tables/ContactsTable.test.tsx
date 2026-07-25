@@ -66,4 +66,18 @@ describe("ContactsTable", () => {
         // Both fixtures have empty avatars → each row shows the N/A placeholder.
         expect(screen.getAllByText("N/A").length).toBe(2);
     });
+
+    test("renders the avatar image (not the N/A badge) when a contact has avatar data", () => {
+        // base64 of "avatardata" — a non-empty avatar string exercises the truthy branch.
+        const avatarData = "YXZhdGFyZGF0YQ==";
+        const [withAvatar] = makeContacts();
+        renderWithProviders(<ContactsTable contacts={[{ ...withAvatar, avatar: avatarData }]} />);
+
+        // The image branch renders an <img> with the base64 data URI...
+        const img = document.querySelector("img") as HTMLImageElement | null;
+        expect(img).not.toBeNull();
+        expect(img?.getAttribute("src")).toBe(`data:image/jpeg;base64,${avatarData}`);
+        // ...and NOT the N/A placeholder for that row.
+        expect(screen.queryByText("N/A")).not.toBeInTheDocument();
+    });
 });

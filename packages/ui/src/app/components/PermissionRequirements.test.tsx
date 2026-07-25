@@ -17,6 +17,7 @@ vi.mock("../utils/IpcUtils", () => ({
 
 import { checkPermissions, openAccessibilityPrefs, openFullDiskPrefs } from "../utils/IpcUtils";
 import { PermissionRequirements } from "./PermissionRequirements";
+import { store } from "../store";
 
 // globals:false disables Testing Library's automatic per-test cleanup, so do it here.
 afterEach(cleanup);
@@ -51,7 +52,11 @@ describe("PermissionRequirements", () => {
         expect(screen.queryByText("Fail")).not.toBeInTheDocument();
     });
 
-    test("clicking the refresh icon re-checks permissions", async () => {
+    test("clicking the refresh icon re-checks permissions and stores the result", async () => {
+        // Positive control for the guard test below: when checkPermissions resolves a
+        // (truthy) list, the refresh handler dispatches it into the config store.
+        (checkPermissions as ReturnType<typeof vi.fn>).mockResolvedValueOnce([]);
+        const dispatchSpy = vi.spyOn(store, "dispatch");
         const { container } = renderWithProviders(
             <PermissionRequirements />,
             withPermissions([{ name: "Accessibility", pass: true, solution: "" }])
@@ -62,6 +67,36 @@ describe("PermissionRequirements", () => {
         icons[0].dispatchEvent(new MouseEvent("click", { bubbles: true }));
 
         await waitFor(() => expect(checkPermissions).toHaveBeenCalledTimes(1));
+        await waitFor(() =>
+            expect(dispatchSpy).toHaveBeenCalledWith(
+                expect.objectContaining({
+                    payload: expect.objectContaining({ name: "permissions", value: [] })
+                })
+            )
+        );
+        dispatchSpy.mockRestore();
+    });
+
+    test("refresh does not store anything when checkPermissions returns nothing", async () => {
+        // Exercises the `if (!permissions) return;` guard: a null result must NOT be
+        // dispatched into the store. Without the guard, dispatch would fire with null.
+        (checkPermissions as ReturnType<typeof vi.fn>).mockResolvedValueOnce(null);
+        const dispatchSpy = vi.spyOn(store, "dispatch");
+        const { container } = renderWithProviders(
+            <PermissionRequirements />,
+            withPermissions([{ name: "Accessibility", pass: true, solution: "" }])
+        );
+
+        const icons = container.querySelectorAll("svg");
+        icons[0].dispatchEvent(new MouseEvent("click", { bubbles: true }));
+
+        await waitFor(() => expect(checkPermissions).toHaveBeenCalledTimes(1));
+        // Flush the .then() microtask so any (erroneous) dispatch would have happened.
+        await Promise.resolve();
+        await Promise.resolve();
+
+        expect(dispatchSpy).not.toHaveBeenCalled();
+        dispatchSpy.mockRestore();
     });
 
     test("the gear on a failing Accessibility row opens accessibility prefs", () => {

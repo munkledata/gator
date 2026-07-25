@@ -51,6 +51,45 @@ test("a throwing listener is isolated and routed to onError", () => {
     assert.equal(errors.length, 1);
 });
 
+test("default onError swallows listener errors without escaping emit", () => {
+    // No onError passed → the default handler console.errors instead of rethrowing.
+    const bus = new EventBus<Events>();
+    const originalError = console.error;
+    const logged: unknown[] = [];
+    console.error = (...args: unknown[]) => logged.push(args);
+    let reachedSecond = false;
+    try {
+        bus.on("ping", () => {
+            throw new Error("bad listener");
+        });
+        bus.on("ping", () => {
+            reachedSecond = true;
+        });
+        assert.doesNotThrow(() => bus.emit("ping", 1));
+    } finally {
+        console.error = originalError;
+    }
+    assert.equal(reachedSecond, true, "second listener still ran after first threw");
+    assert.equal(logged.length, 1, "default onError logged exactly one error");
+});
+
+test("clear() drops all listeners across every event", () => {
+    const bus = new EventBus<Events>();
+    let pings = 0;
+    let hellos = 0;
+    bus.on("ping", () => pings++);
+    bus.on("hello", () => hellos++);
+    assert.equal(bus.listenerCount("ping"), 1);
+    assert.equal(bus.listenerCount("hello"), 1);
+    bus.clear();
+    assert.equal(bus.listenerCount("ping"), 0);
+    assert.equal(bus.listenerCount("hello"), 0);
+    bus.emit("ping", 1);
+    bus.emit("hello", "a");
+    assert.equal(pings, 0, "no ping listener fired after clear");
+    assert.equal(hellos, 0, "no hello listener fired after clear");
+});
+
 test("emit snapshots listeners so mutation during dispatch is safe", () => {
     const bus = new EventBus<Events>();
     let runs = 0;

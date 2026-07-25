@@ -94,6 +94,36 @@ test("parseMessageSummaryInfo: retracted (unsent) parts → retractedParts, edit
     assert.equal("editedParts" in parsed, false);
 });
 
+test("parseMessageSummaryInfo: rp with non-integer entries → only the true ints survive the filter", () => {
+    // Proves the `rp.filter(Number.isInteger)` guard (source line 66) actually drops bad
+    // entries: a string and a float must be discarded, the ints kept in order.
+    const blob = binaryPlist(
+        `<key>rp</key><array>` +
+            `<integer>0</integer><string>x</string><real>2.5</real><integer>3</integer>` +
+            `</array>`
+    );
+    const parsed = parseMessageSummaryInfo(blob)!;
+    assert.deepEqual(parsed.retractedParts, [0, 3]);
+    assert.equal("editedParts" in parsed, false);
+});
+
+test("parseMessageSummaryInfo: an ec whose only entry is malformed (bad key or non-array value) → null", () => {
+    // Proves the ec part-index guards (source lines 52-53): a non-numeric key, a negative key,
+    // and a non-array value each `continue`, leaving editedParts empty → whole result is null.
+    const badKey = binaryPlist(
+        `<key>ec</key><dict><key>notanum</key><array>${revXml(typedStreamString("x"), D_EDIT)}</array></dict>`
+    );
+    assert.equal(parseMessageSummaryInfo(badKey), null);
+
+    const negKey = binaryPlist(
+        `<key>ec</key><dict><key>-1</key><array>${revXml(typedStreamString("x"), D_EDIT)}</array></dict>`
+    );
+    assert.equal(parseMessageSummaryInfo(negKey), null);
+
+    const nonArrayValue = binaryPlist(`<key>ec</key><dict><key>0</key><integer>5</integer></dict>`);
+    assert.equal(parseMessageSummaryInfo(nonArrayValue), null);
+});
+
 test("parseMessageSummaryInfo: edit + retract together, on a non-zero part index", () => {
     const blob = binaryPlist(
         ecXml(1, revXml(typedStreamString("one"), D_ORIGINAL) + revXml(typedStreamString("two"), D_EDIT)) +

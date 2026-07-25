@@ -6,6 +6,8 @@ test("normalize strips numbers, hex, uuids, urls, and line:col positions", () =>
     assert.equal(normalize("failed at https://x/y?id=5 for user 12345"), "failed at <url> for user <n>");
     assert.equal(normalize("id 550e8400-e29b-41d4-a716-446655440000 bad"), "id <uuid> bad");
     assert.equal(normalize("ptr 0xdeadbeef at :10:20"), "ptr <hex> at :<pos>");
+    // A bare long hex token (e.g. a sha) is normalized by a rule distinct from the 0x-prefixed one.
+    assert.equal(normalize("blob deadbeefdeadbeef01 end"), "blob <hex> end");
 });
 
 test("same logical error → same fingerprint regardless of volatile ids/positions", () => {
@@ -30,9 +32,20 @@ test("a different top frame → a different fingerprint", () => {
     assert.notEqual(a.fingerprint, b.fingerprint);
 });
 
+test("a different level or tag → a different fingerprint", () => {
+    const err = fingerprintReport({ level: "error", tag: "ui", message: "x", stack: "at F" });
+    const warn = fingerprintReport({ level: "warn", tag: "ui", message: "x", stack: "at F" });
+    assert.notEqual(err.fingerprint, warn.fingerprint);
+
+    const tagUi = fingerprintReport({ level: "error", tag: "ui", message: "x", stack: "at F" });
+    const tagNet = fingerprintReport({ level: "error", tag: "net", message: "x", stack: "at F" });
+    assert.notEqual(tagUi.fingerprint, tagNet.fingerprint);
+});
+
 test("topFrame handles V8 and Hermes frames, and empty stacks", () => {
-    assert.equal(topFrame("Error: x\n    at Foo (app.js:10:5)\n    at Bar"), normalize("at Foo (app.js:10:5)"));
-    assert.equal(topFrame("Error: x\n    foo@bundle.js:1:2"), normalize("foo@bundle.js:1:2"));
+    // Pin against fixed literals so a normalize regression is caught here too (not just self-consistency).
+    assert.equal(topFrame("Error: x\n    at Foo (app.js:10:5)\n    at Bar"), "at Foo (app.js:<pos>)");
+    assert.equal(topFrame("Error: x\n    foo@bundle.js:1:2"), "foo@bundle.js:<pos>");
     assert.equal(topFrame(undefined), "");
     assert.equal(topFrame("just a message, no frames"), "");
 });

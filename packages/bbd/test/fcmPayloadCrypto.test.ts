@@ -14,7 +14,10 @@ test("the frame is base64, versioned, and long enough for salt+iv+tag", () => {
     const buf = Buffer.from(frame, "base64");
     assert.equal(buf[0], 0x01); // version
     assert.ok(buf.length >= 1 + 16 + 12 + 16); // ver + salt + iv + tag (+ ciphertext)
-    assert.equal(FCM_ENCRYPTION_TYPE, "AEAD_GCM_V1");
+    // The scheme label's version suffix must track the frame's actual version byte: the
+    // client routes on this label, so if the wire format bumped to V2 without the label
+    // following (or vice versa), the client would misdecode. Ties the constant to real output.
+    assert.match(FCM_ENCRYPTION_TYPE, new RegExp(`_V${buf[0]}$`));
 });
 
 test("each encryption is unique (fresh salt + iv)", () => {
@@ -34,4 +37,16 @@ test("a tampered ciphertext fails authentication", () => {
     const last = buf.length - 1;
     buf.writeUInt8(buf.readUInt8(last) ^ 0xff, last); // flip a ciphertext byte
     assert.throws(() => decryptFcmPayload(buf.toString("base64"), "pw"));
+});
+
+test("a frame shorter than the header is rejected", () => {
+    // 10 bytes < 1 + salt(16) + iv(12) + tag(16); slicing the header would silently
+    // read past the buffer, so the length guard must reject it up front.
+    assert.throws(() => decryptFcmPayload(Buffer.alloc(10).toString("base64"), "pw"), /frame too short/);
+});
+
+test("an unsupported frame version is rejected", () => {
+    const buf = Buffer.from(encryptFcmPayload("{}", "pw"), "base64");
+    buf.writeUInt8(0x02, 0); // bump the version byte past what this impl understands
+    assert.throws(() => decryptFcmPayload(buf.toString("base64"), "pw"), /unsupported frame version/);
 });

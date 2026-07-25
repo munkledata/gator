@@ -114,6 +114,79 @@ test("an unexpected exit auto-restarts the tunnel (with backoff)", async () => {
     await tunnel.stop();
 });
 
+test("start() does nothing when the zrok binary is missing", async () => {
+    let spawns = 0;
+    const fc = fakeChild();
+    const tunnel = new ZrokTunnel({
+        binPath: "/no/such/zrok", // real path check → fs.existsSync false → unavailable
+        settings: () => ({ enabled: true, token: "tok", backendTarget: "127.0.0.1:1234" }),
+        onUrl: () => undefined,
+        logger: silent,
+        spawn: (_cmd, args) => {
+            spawns += 1;
+            fc.state.args = args;
+            return fc.child;
+        },
+        enableEnv: async () => undefined
+    });
+    assert.equal(tunnel.isAvailable(), false);
+    await tunnel.start();
+    assert.equal(spawns, 0, "no share is spawned without the binary");
+    assert.equal(tunnel.isRunning(), false);
+});
+
+test("start() still spawns the share when enableEnv fails (already-enabled is ignored)", async () => {
+    // A tunnel whose enableEnv rejects (mimics 'already enabled').
+    let spawns = 0;
+    const fc = fakeChild();
+    const tunnel = new ZrokTunnel({
+        binPath: "zrok",
+        settings: () => ({ enabled: true, token: "tok", backendTarget: "127.0.0.1:1234" }),
+        onUrl: () => undefined,
+        logger: silent,
+        spawn: (_cmd, args) => {
+            spawns += 1;
+            fc.state.args = args;
+            return fc.child;
+        },
+        enableEnv: async () => {
+            throw new Error("already enabled");
+        }
+    });
+    await tunnel.start();
+    assert.equal(spawns, 1, "enable error does not block the share");
+    assert.deepEqual(fc.state.args, ["share", "public", "127.0.0.1:1234", "--headless"]);
+    assert.equal(tunnel.isRunning(), true);
+    await tunnel.stop();
+});
+
+test("auto-restart gives up after MAX_RESTARTS unexpected exits", async () => {
+    let spawns = 0;
+    const fc = fakeChild();
+    const tunnel = new ZrokTunnel({
+        binPath: "zrok",
+        settings: () => ({ enabled: true, token: "tok", backendTarget: "127.0.0.1:1234" }),
+        onUrl: () => undefined,
+        logger: silent,
+        spawn: () => {
+            spawns += 1;
+            return fc.child;
+        },
+        enableEnv: async () => undefined,
+        restartDelayMs: () => 0
+    });
+    await tunnel.start();
+    assert.equal(spawns, 1);
+    // Drop the tunnel repeatedly, more times than the cap allows.
+    for (let i = 0; i < 10; i += 1) {
+        fc.emitExit(1);
+        await new Promise(r => setTimeout(r, 2));
+    }
+    // 1 initial spawn + MAX_RESTARTS (6) respawns, then it stops trying.
+    assert.equal(spawns, 7, "respawns cap at MAX_RESTARTS + 1 then give up");
+    await tunnel.stop();
+});
+
 test("stop() prevents an auto-restart", async () => {
     let spawns = 0;
     const fc = fakeChild();

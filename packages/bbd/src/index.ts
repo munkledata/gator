@@ -102,7 +102,6 @@ export * from "./serialize/messageFanout";
 export * from "./data/imessage/FileCursorStore";
 
 // Phase 6 — networking + admin API
-export * from "./networking/TunnelProvider";
 export * from "./networking/CloudflareDdns";
 export * from "./networking/webhook";
 export * from "./networking/oauthPkce";

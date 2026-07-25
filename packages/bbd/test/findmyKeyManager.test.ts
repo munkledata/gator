@@ -139,6 +139,29 @@ test("importFromDir: a DataManager bplist without a symmetric key is rejected as
     assert.equal(fs.existsSync(path.join(FIND_MY_KEYS_DIR, FIND_MY_KEY_FILES.FMIP)), false);
 });
 
+test("importFromDir: a corrupt (non-plist) FMIP file is rejected as invalid (parse throws)", async () => {
+    reset();
+    // Random bytes are neither a binary plist (no "bplist" magic) nor valid XML, so
+    // parsePlistFile throws inside isValidKeyFile's try/catch -> must be reported "invalid".
+    const corrupt = crypto.randomBytes(40);
+    const result = await FindMyKeyManager.importFromDir(makeSourceDir({ fmip: corrupt, fmf: null, localStorage: null }));
+    assert.equal(result.FMIP, "invalid");
+    assert.equal(fs.existsSync(path.join(FIND_MY_KEYS_DIR, FIND_MY_KEY_FILES.FMIP)), false);
+});
+
+test("loadCacheKey: a corrupt (non-plist) file in the config dir returns null (parse throws)", async () => {
+    reset();
+    // A corrupt file sitting directly in the keys dir must make loadCacheKey swallow the parse
+    // throw and return null (loadCacheKey catch), and getStatus must report present-but-invalid.
+    fs.mkdirSync(FIND_MY_KEYS_DIR, { recursive: true, mode: 0o700 });
+    fs.writeFileSync(path.join(FIND_MY_KEYS_DIR, FIND_MY_KEY_FILES.FMIP), crypto.randomBytes(40));
+
+    assert.equal(await FindMyKeyManager.loadCacheKey("FMIP"), null);
+
+    const status = await FindMyKeyManager.getStatus();
+    assert.deepEqual(status.FMIP, { present: true, valid: false }, "corrupt FMIP is present but invalid");
+});
+
 test("importFromDir: absent source files are reported missing (per key)", async () => {
     reset();
     const src = makeSourceDir({ localStorage: crypto.randomBytes(32), fmip: null, fmf: null });

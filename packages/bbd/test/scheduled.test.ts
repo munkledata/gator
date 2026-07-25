@@ -124,7 +124,23 @@ test("create/list/delete operations", async () => {
 test("create-scheduled-message validates input", async () => {
     const ops = buildScheduledOperations({ store: new InMemoryScheduledMessageStore() });
     const op = ops.find(o => o.name === "create-scheduled-message")!;
+    // Zod path: scheduledFor is required, so omitting it is a 400 before the handler runs.
     assert.equal((await executeOperation(op, { input: { chatGuid: "c", text: "hi" }, credential: "pw" }, ctx, auth)).status, 400);
+});
+
+test("create-scheduled-message: business-rule guard 400s (not 500) for a valid time but missing chatGuid / no content", async () => {
+    const ops = buildScheduledOperations({ store: new InMemoryScheduledMessageStore() });
+    const op = ops.find(o => o.name === "create-scheduled-message")!;
+    // These pass the Zod schema (scheduledFor present & positive) and reach normalizeCreate's
+    // business guard, which throws { status: 400 }. Before the execute.ts status-honoring fix this
+    // surfaced as a 500; assert the intended 400 + the distinctive guard message so a regression is caught.
+    const missingChat = await executeOperation(op, { input: { scheduledFor: 9_999_999_999_999, text: "hi" }, credential: "pw" }, ctx, auth);
+    assert.equal(missingChat.status, 400);
+    assert.match(missingChat.error?.message ?? "", /chatGuid and either text or an attachment/);
+
+    const noContent = await executeOperation(op, { input: { scheduledFor: 9_999_999_999_999, chatGuid: "c" }, credential: "pw" }, ctx, auth);
+    assert.equal(noContent.status, 400);
+    assert.match(noContent.error?.message ?? "", /chatGuid and either text or an attachment/);
 });
 
 test("nextScheduledFor: fixed spans and calendar months/years; null for non-recurring", async () => {
@@ -286,7 +302,10 @@ test("update-scheduled-message edits in place (keeps id) and 404s an unknown id"
         ctx,
         auth
     );
-    assert.notEqual(missing.status, 200);
+    // Updating an unknown id must return the promised 404 (the handler throws { status: 404 }),
+    // not a generic 500. A loose `!= 200` here would pass on the wrong status and hide the bug.
+    assert.equal(missing.status, 404);
+    assert.match(missing.error?.message ?? "", /no such scheduled message/);
 });
 
 // ── Scheduled attachments (#557) ─────────────────────────────────────────────────────

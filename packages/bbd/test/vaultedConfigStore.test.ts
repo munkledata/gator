@@ -91,6 +91,46 @@ test("verify-before-redact: a keychain write failure NEVER loses the credential"
     assert.equal((inner.getConfig() as Record<string, unknown>).cloudflareDdnsApiToken, "cf-token");
 });
 
+test("verify-before-redact: a silent write corruption (readback mismatch) on migration keeps the credential", async () => {
+    // set() "succeeds" but get() returns a DIFFERENT value than was stored — the exact case the
+    // readback check (VaultedConfigStore #initSpec) exists to catch. Redacting here would lose the
+    // credential to an unreadable keychain, so vaulting must abort and leave plaintext intact.
+    class CorruptingSecrets extends InMemorySecretStore {
+        override async get(account: string): Promise<string | null> {
+            const real = await super.get(account);
+            return real == null ? null : `${real}-CORRUPTED`;
+        }
+    }
+    const secrets = new CorruptingSecrets();
+    const inner = new InMemoryConfigStore({ cloudflareDdnsApiToken: "cf-token" });
+    const store = await VaultedConfigStore.create(inner, secrets, silent);
+
+    // Readback mismatch → the credential is preserved BOTH in memory and on disk (NOT redacted).
+    assert.equal(store.getConfig().cloudflareDdnsApiToken, "cf-token");
+    assert.equal((inner.getConfig() as Record<string, unknown>).cloudflareDdnsApiToken, "cf-token");
+});
+
+test("verify-before-redact: a silent write corruption (readback mismatch) on setConfig keeps the credential", async () => {
+    // Same guard, exercised on the save path: a healthy store during create(), then a store whose
+    // readback disagrees with what was written when setConfig tries to vault a newly-set secret.
+    class CorruptingSecrets extends InMemorySecretStore {
+        override async get(account: string): Promise<string | null> {
+            const real = await super.get(account);
+            return real == null ? null : `${real}-CORRUPTED`;
+        }
+    }
+    const secrets = new CorruptingSecrets();
+    const inner = new InMemoryConfigStore({});
+    const store = await VaultedConfigStore.create(inner, secrets, silent);
+
+    await store.setConfig({ cloudflareDdnsApiToken: "new-token" } as never);
+
+    // Vaulting aborted on readback mismatch → the secret stays in memory AND is written to disk
+    // (not added to redactKeys), so it is never lost.
+    assert.equal(store.getConfig().cloudflareDdnsApiToken, "new-token");
+    assert.equal((inner.getConfig() as Record<string, unknown>).cloudflareDdnsApiToken, "new-token");
+});
+
 test("clearing a secret tombstones it in the keychain so it is NOT resurrected on restart", async () => {
     const secrets = new InMemorySecretStore();
     const inner = new InMemoryConfigStore({ cloudflareDdnsApiToken: "cf-token" });

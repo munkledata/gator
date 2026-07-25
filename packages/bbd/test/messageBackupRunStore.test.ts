@@ -91,6 +91,30 @@ function suite(name: string, makeStore: () => { store: BackupRunStore; cleanup?:
         }
     });
 
+    test(`${name}: markInterrupted returns 0 and mutates nothing when no rows are running`, async () => {
+        const { store, cleanup } = makeStore();
+        try {
+            const a = await store.create("manual", 100);
+            await store.finish(a.id, { status: "success" }, 150);
+            const b = await store.create("scheduled", 200);
+            await store.finish(b.id, { status: "failed", error: "mount failed" }, 250);
+
+            const recovered = await store.markInterrupted(300);
+            assert.equal(recovered, 0);
+
+            const runs = await store.list();
+            // Finished rows are left exactly as they were.
+            assert.equal(runs.find(r => r.id === a.id)!.status, "success");
+            const failed = runs.find(r => r.id === b.id)!;
+            assert.equal(failed.status, "failed");
+            assert.equal(failed.error, "mount failed");
+            assert.equal(failed.finishedAt, 250);
+            assert.notEqual(failed.error, INTERRUPTED_ERROR);
+        } finally {
+            cleanup?.();
+        }
+    });
+
     test(`${name}: finish on an unknown id is a no-op`, async () => {
         const { store, cleanup } = makeStore();
         try {

@@ -120,6 +120,62 @@ test("unchanged chats are skipped; a new message re-exports only that chat", asy
     }
 });
 
+test("a chat row with a non-string (NULL) guid is skipped, not exported or counted", async () => {
+    const db = seed();
+    const root = tmpRoot();
+    try {
+        // A malformed chat row whose guid is NULL — the export must skip it silently.
+        db.prepare("INSERT INTO chat(guid, chat_identifier, display_name, style) VALUES (?,?,?,?)").run(
+            null,
+            "broken",
+            "Broken",
+            45
+        );
+
+        const exporter = new ConversationExporter(db);
+        const result = await exporter.exportChanged(root, emptyManifest(), { nowMs: 12345 });
+
+        // Only the two valid chats are exported; the guid-less row is neither exported nor skipped.
+        assert.equal(result.exported, 2);
+        assert.equal(result.skipped, 0);
+
+        const files = readdirSync(path.join(root, "conversations"));
+        assert.equal(files.length, 2, `guid-less chat must not write a file: ${files}`);
+        assert.ok(!files.some(f => f.startsWith("Broken-")), `no file for the malformed chat: ${files}`);
+    } finally {
+        db.close();
+        rmSync(root, { recursive: true, force: true });
+    }
+});
+
+test("deleting a non-newest message re-exports the chat: messageCount alone trips the fingerprint", async () => {
+    const db = seed();
+    const root = tmpRoot();
+    try {
+        const exporter = new ConversationExporter(db);
+        const manifest = emptyManifest();
+        await exporter.exportChanged(root, manifest);
+
+        const aliceFile = path.join(root, "conversations", chatFileName({ display_name: "Alice" }, "iMessage;-;+1111"));
+        assert.equal(JSON.parse(readFileSync(aliceFile, "utf8")).messages.length, 2);
+
+        // Delete m-old (date 1000), the OLDER of Alice's two messages: maxMessageDate stays 2000,
+        // only messageCount drops (2 → 1). If the fingerprint ignored count, this would be missed.
+        db.prepare("DELETE FROM chat_message_join WHERE message_id = (SELECT ROWID FROM message WHERE guid = 'm-old')").run();
+        db.prepare("DELETE FROM message WHERE guid = 'm-old'").run();
+
+        const second = await exporter.exportChanged(root, manifest);
+        assert.equal(second.exported, 1, "count-only change must re-export Alice");
+        assert.equal(second.skipped, 1, "the unchanged group chat stays skipped");
+
+        const alice = JSON.parse(readFileSync(aliceFile, "utf8"));
+        assert.deepEqual(alice.messages.map((m: { guid: string }) => m.guid), ["m-new"]);
+    } finally {
+        db.close();
+        rmSync(root, { recursive: true, force: true });
+    }
+});
+
 test("chatFileName sanitizes hostile names and never collides for same-named chats", () => {
     const a = chatFileName({ display_name: "../../etc/passwd" }, "guid-a");
     assert.ok(!a.includes("/"), a);

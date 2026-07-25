@@ -33,8 +33,8 @@ export const LocalPortField = ({ helpText }: LocalPortFieldProps): JSX.Element =
      */
     const savePort = (theNewPort: number): void => {
         // Validate the port
-        if (theNewPort < 1024 || theNewPort > 65635) {
-            setPortError('Port must be between 1,024 and 65,635');
+        if (Number.isNaN(theNewPort) || theNewPort < 1024 || theNewPort > 65535) {
+            setPortError('Port must be between 1,024 and 65,535');
             return;
         } else if (theNewPort === port) {
             setPortError('You have not changed the port since your last save!');

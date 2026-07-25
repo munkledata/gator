@@ -75,7 +75,12 @@ test("serves the cached background JPEG with the channel GUID as ETag", async ()
 test("If-None-Match on the channel GUID → 304 with no body (strong and weak forms)", async () => {
     const app = appWithBackground({ jpegBytes: "JPEG-BYTES" });
     try {
-        for (const inm of [`"${BG_GUID}"`, `W/"${BG_GUID}"`, `"other", "${BG_GUID}"`]) {
+        for (const inm of [
+            `"${BG_GUID}"`,
+            `W/"${BG_GUID}"`,
+            `"other", "${BG_GUID}"`,
+            `"other", W/"${BG_GUID}"`
+        ]) {
             const res = await app.inject({
                 method: "GET",
                 url: "/api/v1/chat/any-chat/background?password=pw",

@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import Database from "better-sqlite3";
 import { RcsCacheStore } from "../src/rcs/RcsCacheStore";
 import type { RcsSidecarMessage } from "../src/rcs/rcsTypes";
 
@@ -10,6 +11,18 @@ function withStore(fn: (store: RcsCacheStore) => void): void {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-rcs-"));
     try {
         fn(new RcsCacheStore(path.join(dir, "rcs.db")));
+    } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+}
+
+/** Like {@link withStore}, but also hands the callback the raw db path so a test can reach past
+ * the store's typed API and corrupt a column directly (to exercise defensive read-path branches). */
+function withStorePath(fn: (store: RcsCacheStore, dbPath: string) => void): void {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-rcs-"));
+    const dbPath = path.join(dir, "rcs.db");
+    try {
+        fn(new RcsCacheStore(dbPath), dbPath);
     } finally {
         fs.rmSync(dir, { recursive: true, force: true });
     }
@@ -124,6 +137,65 @@ test("conversations upsert + list most-recent-first; cursor round-trips", () => 
         assert.deepEqual(store.getCursor("c1"), { cursor: "opaque-cursor", backfilledComplete: false });
         store.setCursor("c1", null, true);
         assert.deepEqual(store.getCursor("c1"), { cursor: null, backfilledComplete: true });
+    });
+});
+
+test("conversation read tolerates a corrupt participants_json → participants: [] (no throw)", () => {
+    withStorePath((store, dbPath) => {
+        store.upsertConversation({
+            conversationID: "c1",
+            type: "RCS",
+            name: "A",
+            participants: ["+1", "+2"],
+            isGroup: true,
+            lastMessageSnippet: "hey",
+            lastMessageTimestampMs: 100,
+            unread: false
+        });
+        assert.deepEqual(store.getConversation("c1")?.participants, ["+1", "+2"], "sanity: well-formed round-trips");
+
+        // Corrupt the column past the typed API: unparseable JSON (hits the catch) and, for a
+        // second row, valid-but-non-array JSON (hits the Array.isArray guard). Both must degrade
+        // to [] rather than throw when the row is read back.
+        const raw = new Database(dbPath);
+        raw.prepare("UPDATE rcs_conversations SET participants_json = ? WHERE id = ?").run("{not json", "c1");
+        raw.prepare(
+            "INSERT INTO rcs_conversations (id, type, name, participants_json, is_group, last_ts_ms, unread) VALUES (?, ?, ?, ?, ?, ?, ?)"
+        ).run("c2", "RCS", "B", "{\"a\":1}", 0, 200, 0);
+        raw.close();
+
+        assert.deepEqual(
+            store.getConversation("c1")?.participants,
+            [],
+            "unparseable participants_json falls back to [] (catch branch)"
+        );
+        assert.deepEqual(
+            store.getConversation("c2")?.participants,
+            [],
+            "valid-but-non-array participants_json falls back to [] (Array.isArray guard)"
+        );
+        // listConversations shares the same rowToConversation mapper — it must not throw either.
+        const list = store.listConversations();
+        assert.deepEqual(list.find(c => c.conversationID === "c1")?.participants, []);
+        assert.deepEqual(list.find(c => c.conversationID === "c2")?.participants, []);
+    });
+});
+
+test("upsertMessage silently drops an attachment with no mediaID (skip guard)", () => {
+    withStore(store => {
+        store.upsertMessage(
+            msg({
+                attachments: [
+                    { mediaID: "", mimeType: "image/png", fileName: "ghost.png", decryptionKey: "k" },
+                    { mediaID: "real1", mimeType: "image/jpeg", fileName: "b.jpg", decryptionKey: "k2" }
+                ]
+            })
+        );
+        const stored = store.getAttachments("m1");
+        assert.equal(stored.length, 1, "only the mediaID-bearing attachment is persisted");
+        assert.equal(stored[0]?.mediaID, "real1");
+        // The keyless/idless one must not have created a row (would be a null/empty-keyed orphan).
+        assert.equal(store.getAttachmentByMediaId("")?.mediaID, undefined, "no empty-mediaID row exists");
     });
 });
 

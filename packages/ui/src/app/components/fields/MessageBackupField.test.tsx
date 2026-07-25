@@ -4,13 +4,18 @@ import { renderWithProviders, screen, userEvent, cleanup, waitFor } from '../../
 // Shared invoke stub; per-channel behavior tweaked via these mutables.
 let statusResult: any = { running: false, nextDueAt: null, runs: [] };
 let runNowResult: any = { started: true, alreadyRunning: false };
+let runNowShouldThrow = false;
 let testShouldThrow = false;
 let pickedFolder: string | null = '/Volumes/Backups';
 
 vi.mock('lib/apiClient', () => ({
     invoke: vi.fn((channel: string) => {
         if (channel === 'message-backup-status') return Promise.resolve(statusResult);
-        if (channel === 'message-backup-run-now') return Promise.resolve(runNowResult);
+        if (channel === 'message-backup-run-now') {
+            return runNowShouldThrow
+                ? Promise.reject(new Error('Backup destination is not configured'))
+                : Promise.resolve(runNowResult);
+        }
         if (channel === 'message-backup-test-connection') {
             return testShouldThrow
                 ? Promise.reject(new Error('Could not connect to smb://nas/backups'))
@@ -37,6 +42,7 @@ beforeEach(() => {
     vi.clearAllMocks();
     statusResult = { running: false, nextDueAt: null, runs: [] };
     runNowResult = { started: true, alreadyRunning: false };
+    runNowShouldThrow = false;
     testShouldThrow = false;
     pickedFolder = '/Volumes/Backups';
 });
@@ -113,6 +119,26 @@ describe('MessageBackupField', () => {
                 expect.objectContaining({ description: 'A backup is already running' })
             )
         );
+    });
+
+    test('Back up now shows the rejection error when the run fails to start', async () => {
+        runNowShouldThrow = true;
+        renderWithProviders(<MessageBackupField />, { preloadedState: enabledState });
+
+        await userEvent.click(screen.getByRole('button', { name: 'Back up now' }));
+
+        await waitFor(() =>
+            expect(showErrorToast).toHaveBeenCalledWith(
+                expect.objectContaining({ description: 'Backup destination is not configured' })
+            )
+        );
+        // The catch branch is distinct from the alreadyRunning path…
+        expect(showErrorToast).not.toHaveBeenCalledWith(
+            expect.objectContaining({ description: 'A backup is already running' })
+        );
+        // …and it must not report success or flip into the running state.
+        expect(showSuccessToast).not.toHaveBeenCalled();
+        expect(screen.queryByText(/Backing up…/)).not.toBeInTheDocument();
     });
 
     test('test connection success and failure toasts', async () => {

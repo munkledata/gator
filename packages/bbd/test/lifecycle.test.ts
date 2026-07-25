@@ -58,3 +58,42 @@ test("health aggregates per running service", async () => {
     const health = await sup.health();
     assert.deepEqual(health, { a: { ok: true } });
 });
+
+test("health isolates a throwing service into { ok: false, detail }", async () => {
+    const log: string[] = [];
+    const sup = new Supervisor(
+        [
+            recordingService("a", log, {
+                health: () => {
+                    throw new Error("health probe failed");
+                }
+            }),
+            recordingService("b", log, { health: () => ({ ok: true }) })
+        ],
+        silent
+    );
+    await sup.start();
+    // A throwing health() must be caught and reported, not propagated,
+    // and must not stop other services from reporting.
+    const health = await sup.health();
+    assert.deepEqual(health, {
+        a: { ok: false, detail: "health probe failed" },
+        b: { ok: true }
+    });
+});
+
+test("a failing stop does not prevent earlier services from stopping", async () => {
+    const log: string[] = [];
+    const throwingStop = recordingService("b", log, {
+        stop: () => {
+            log.push("stop:b");
+            throw new Error("b stop failed");
+        }
+    });
+    const sup = new Supervisor([recordingService("a", log), throwingStop], silent);
+    await sup.start();
+    // stop() must not reject even though b's stop() throws...
+    await sup.stop();
+    // ...and a (started first, torn down last) must still be stopped.
+    assert.deepEqual(log.filter(l => l.startsWith("stop")), ["stop:b", "stop:a"]);
+});

@@ -21,6 +21,13 @@ const fakeSips: SipsRunner = async args => {
     return "";
 };
 
+/** A `sips` that answers -g dimension probes but REJECTS the transform (`--out`) invocation. */
+const failingSips: SipsRunner = async args => {
+    if (args.includes("--out")) throw new Error("sips: transform failed");
+    if (args.includes("pixelWidth")) return "pixelWidth: 640\npixelHeight: 480\n";
+    return "";
+};
+
 function tmpRoot(): string {
     const root = path.join(os.tmpdir(), `bbd-att-${process.pid}-${Date.now()}-${Math.floor(Math.random() * 1e6)}`);
     fs.mkdirSync(root, { recursive: true });
@@ -200,6 +207,56 @@ test("download with ?width= transcodes/resizes an image via sips and streams the
         assert.equal(noFormat.statusCode, 200);
         assert.equal(noFormat.body, "TRANSFORMED");
         assert.match(noFormat.headers["content-type"] as string, /image\/png/);
+    } finally {
+        await app.close();
+        fs.rmSync(root, { recursive: true, force: true });
+    }
+});
+
+test("download with ?width= falls back to the ORIGINAL untouched bytes when sips fails", async () => {
+    const root = tmpRoot();
+    const file = path.join(root, "pic.png");
+    fs.writeFileSync(file, "ORIGINALPNG");
+    const app = Fastify();
+    // failingSips throws on the transform (--out) call, so transform() degrades to null and the
+    // route must serve the original bytes with the original mime — not TRANSFORMED, not a 500.
+    mountAttachmentRoutes(app, {
+        streamer: seed(root, file),
+        imageProcessor: new ImageProcessor(silent, failingSips),
+        auth: { password: "pw" }
+    });
+    try {
+        const r = await app.inject({ method: "GET", url: "/api/v1/attachment/att-ok/download?password=pw&width=100&format=jpeg" });
+        assert.equal(r.statusCode, 200);
+        assert.equal(r.body, "ORIGINALPNG", "sips failure degrades to the original bytes, not the transform");
+        assert.match(r.headers["content-type"] as string, /image\/png/, "original mime preserved on fallback");
+    } finally {
+        await app.close();
+        fs.rmSync(root, { recursive: true, force: true });
+    }
+});
+
+test("download with ?width= against a NON-image ignores the transform and streams raw bytes", async () => {
+    const root = tmpRoot();
+    const file = path.join(root, "notes.txt");
+    fs.writeFileSync(file, "PLAINTEXT");
+    const db = new Database(":memory:");
+    db.exec("CREATE TABLE attachment(ROWID INTEGER PRIMARY KEY, guid TEXT, filename TEXT, mime_type TEXT, transfer_name TEXT)");
+    db.prepare("INSERT INTO attachment(guid, filename, mime_type, transfer_name) VALUES (?,?,?,?)")
+        .run("att-txt", file, "text/plain", "notes.txt");
+    const app = Fastify();
+    // fakeSips would write "TRANSFORMED" if invoked; the route must NOT invoke it for a non-image,
+    // so the body staying "PLAINTEXT" proves the `startsWith("image/")` gate short-circuited.
+    mountAttachmentRoutes(app, {
+        streamer: new AttachmentStreamer(db, root),
+        imageProcessor: new ImageProcessor(silent, fakeSips),
+        auth: { password: "pw" }
+    });
+    try {
+        const r = await app.inject({ method: "GET", url: "/api/v1/attachment/att-txt/download?password=pw&width=100&format=jpeg" });
+        assert.equal(r.statusCode, 200);
+        assert.equal(r.body, "PLAINTEXT", "non-image ignores the transform param and streams raw bytes");
+        assert.match(r.headers["content-type"] as string, /text\/plain/, "original mime preserved");
     } finally {
         await app.close();
         fs.rmSync(root, { recursive: true, force: true });

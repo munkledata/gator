@@ -1,4 +1,14 @@
-import { watch, type FSWatcher } from "node:fs";
+import { watch } from "node:fs";
+
+/**
+ * The slice of `fs.watch` this module needs, narrowed to a plain callback + `close()` so a
+ * test can drive filename events without touching the real filesystem (matching the DI style
+ * used across bbd for sleep/clock/launchctl/fetch).
+ */
+export type ChatDbWatchFn = (
+    dir: string,
+    listener: (event: string, filename: string | null) => void
+) => { close(): void };
 
 /**
  * Coalesces a burst of triggers into one trailing call. Extracted so the debounce
@@ -55,6 +65,8 @@ export interface WatcherOptions {
     debounceMaxWaitMs?: number;
     /** Low-frequency full reconcile, the backstop for FSEvents drops. */
     reconcileMs?: number;
+    /** Injectable `fs.watch` (tests drive the filename filter without real FS events). */
+    watch?: ChatDbWatchFn;
 }
 
 /**
@@ -69,7 +81,8 @@ export class ChatDbWatcher {
     readonly #onChange: () => void;
     readonly #debouncer: Debouncer;
     readonly #reconcileMs: number;
-    #watcher: FSWatcher | undefined;
+    readonly #watch: ChatDbWatchFn;
+    #watcher: { close(): void } | undefined;
     #reconcile: NodeJS.Timeout | undefined;
 
     constructor(dir: string, onChange: () => void, opts: WatcherOptions = {}) {
@@ -77,12 +90,13 @@ export class ChatDbWatcher {
         this.#onChange = onChange;
         this.#debouncer = new Debouncer(onChange, opts.debounceMs ?? 250, opts.debounceMaxWaitMs);
         this.#reconcileMs = opts.reconcileMs ?? 60_000;
+        this.#watch = opts.watch ?? ((dir, listener) => watch(dir, (event, filename) => listener(event, filename == null ? null : filename.toString())));
     }
 
     start(): void {
-        this.#watcher = watch(this.#dir, (_event, filename) => {
+        this.#watcher = this.#watch(this.#dir, (_event, filename) => {
             // Only react to the chat.db family (chat.db, -wal, -shm).
-            if (filename && !filename.toString().startsWith("chat.db")) return;
+            if (filename && !filename.startsWith("chat.db")) return;
             this.#debouncer.trigger();
         });
         this.#reconcile = setInterval(this.#onChange, this.#reconcileMs);

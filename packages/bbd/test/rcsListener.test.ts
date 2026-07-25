@@ -321,6 +321,31 @@ test("RcsListener: an INBOUND 'failed' frame is NOT a send error (falls through 
     }
 });
 
+test("RcsListener: malformed lines (non-JSON, missing ids) are skipped without stalling the stream", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-rcs-malformed-"));
+    const lines = [
+        "not json", // #handleLine JSON.parse throws → skipped
+        JSON.stringify({ noKind: true }), // kind is not a string → skipped
+        msgLine({ messageID: undefined, conversationID: undefined }), // #ingestMessage early-returns (no ids)
+        msgLine({ messageID: "good-1" }) // a well-formed frame that must STILL be ingested after the garbage
+    ];
+    const h = runFixture(lines, dir);
+    try {
+        // The trailing valid frame lands: proves the read loop survived the bad lines.
+        await waitFor(() => h.cache.getMessage("good-1") != null);
+        assert.ok(h.cache.getMessage("good-1"), "the valid frame after the garbage was ingested");
+        // Nothing was upserted for the id-less frame (nor could the garbage lines produce rows).
+        assert.equal(h.cache.countMessages("conv1"), 1, "only the well-formed frame produced a row");
+        // Exactly one fanout for the one good message; the bad lines emitted nothing.
+        const newMsgs = h.emitted.filter(e => e.event === "new-message");
+        assert.equal(newMsgs.length, 1, "only the well-formed frame fanned out");
+        assert.equal((newMsgs[0]!.data as { guid: string }).guid, "rcs-good-1");
+    } finally {
+        await h.stop();
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+});
+
 test("RcsListener ingests a fixture /events sequence: cache upserts + fanout + rcs-alert", async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-rcs-listener-"));
     const cache = new RcsCacheStore(path.join(dir, "rcs.db"));

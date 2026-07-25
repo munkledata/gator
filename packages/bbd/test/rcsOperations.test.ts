@@ -115,10 +115,12 @@ test("rcs-reauth-cookies posts fresh cookies to /reauth-cookies with the bearer 
 });
 
 test("rcs-reauth-cookies maps a sidecar 409 to a clean 'pair first' typed error (not a stack)", async () => {
-    const t = setup({ responders: { "/reauth-cookies": { status: 409, body: { error: "not paired" } } } });
+    // Use a raw sidecar body that does NOT contain "pair" so the assertion can only pass via the
+    // 409 → RcsNotPairedError mapping — if that branch were removed, the raw body would surface instead.
+    const t = setup({ responders: { "/reauth-cookies": { status: 409, body: { error: "nope" } } } });
     const r = await executeOperation(t.by("rcs-reauth-cookies"), trustedReq({ cookies: "SID=x" }), t.ctx, auth);
     assert.equal(r.status, 500);
-    assert.match(r.error?.message ?? "", /pair/i);
+    assert.match(r.error?.message ?? "", /pairing flow first|isn't paired yet/i);
 });
 
 test("rcs-reauth-cookies fails cleanly when the bridge is disabled (no fetch)", async () => {
@@ -145,6 +147,38 @@ test("rcs-pair-status maps lastError -> error and surfaces the emoji", async () 
     const r = await executeOperation(t.by("rcs-pair-status"), trustedReq({}), t.ctx, auth);
     assert.equal(r.status, 200);
     assert.deepEqual(r.data, { state: "failed", error: "cookies expired" });
+});
+
+test("rcs-status stays a non-throwing health probe and reports 'unreachable' when the sidecar errors", async () => {
+    const t = setup({ responders: { "/status": { status: 500, body: { error: "boom" } } } });
+    const r = await executeOperation(t.by("rcs-status"), trustedReq({}), t.ctx, auth);
+    // Even though /status returned 500, the op itself must be a clean 200 with the failure surfaced.
+    assert.equal(r.status, 200);
+    const d = r.data as Record<string, unknown>;
+    assert.equal(d.state, "unreachable");
+    assert.equal(d.enabled, true);
+    assert.equal(d.running, true);
+    assert.equal(d.paired, false);
+    assert.equal(d.connected, false);
+    assert.match(String(d.error ?? ""), /boom/);
+    // It did attempt the sidecar call (this is the reachable-check path, not a gated short-circuit).
+    assert.ok(t.calls.some(c => c.url.endsWith("/status")));
+});
+
+test("rcs-status reports 'starting' (no sidecar call) when enabled but the child isn't running yet", async () => {
+    const t = setup({ enabled: true, running: false });
+    const r = await executeOperation(t.by("rcs-status"), trustedReq({}), t.ctx, auth);
+    assert.equal(r.status, 200);
+    assert.deepEqual(r.data, { enabled: true, running: false, paired: false, connected: false, state: "starting" });
+    assert.equal(t.calls.length, 0, "must not touch the sidecar before it is running");
+});
+
+test("rcs-pair-status reports 'idle' (no sidecar call) when enabled but the child isn't running yet", async () => {
+    const t = setup({ enabled: true, running: false });
+    const r = await executeOperation(t.by("rcs-pair-status"), trustedReq({}), t.ctx, auth);
+    assert.equal(r.status, 200);
+    assert.deepEqual(r.data, { state: "idle" });
+    assert.equal(t.calls.length, 0, "must not touch the sidecar before it is running");
 });
 
 test("rcs-status is a clean 200 with a disabled state when the bridge is off (no fetch)", async () => {

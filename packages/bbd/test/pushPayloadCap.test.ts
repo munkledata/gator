@@ -37,3 +37,37 @@ test("counts UTF-8 bytes, not characters (multibyte text stays under the byte bu
     const out = capMessagePushPayload(dto, 400);
     assert.ok(Buffer.byteLength(JSON.stringify(out), "utf8") <= 400, "stays under the byte budget");
 });
+
+test("drops text entirely (no ellipsis) when the non-text fields alone blow the budget", () => {
+    // The routing fields (a pathologically long guid) already exceed maxBytes, so there is
+    // zero byte budget left for text: it must be emptied, and NOT get a dangling ellipsis.
+    const dto = { guid: "z".repeat(3000), chatGuid: "c1", text: "hey, are we still on for dinner?" };
+    const out = capMessagePushPayload(dto, 100);
+
+    assert.equal(out.text, "", "text is emptied, not just shortened");
+    assert.equal(out.textTruncated, true, "still marked truncated");
+    assert.ok(!(out.text as string).endsWith("…"), "no trailing ellipsis when nothing survived");
+    // Routing fields are still preserved even in this degenerate case.
+    assert.equal(out.guid, "z".repeat(3000));
+    assert.equal(out.chatGuid, "c1");
+    // Documented reality: when the skeleton alone is over budget the output CANNOT fit maxBytes —
+    // emptying text is the best the function can do; it does not (and cannot) drop routing fields.
+    assert.ok(Buffer.byteLength(JSON.stringify(out), "utf8") > 100, "still over budget — skeleton alone exceeds it");
+});
+
+test("handles an over-budget DTO whose text is missing / non-string without throwing", () => {
+    // text is a number here — the `typeof === "string"` guard must take the else branch and
+    // treat it as empty rather than crashing on string iteration.
+    const dto = { guid: "z".repeat(3000), chatGuid: "c1", text: 42 };
+    const out = capMessagePushPayload(dto, 100);
+
+    assert.equal(out.text, "", "non-string text collapses to empty");
+    assert.equal(out.textTruncated, true, "marked truncated");
+    assert.equal(out.guid, "z".repeat(3000), "routing fields preserved");
+
+    // Same for a DTO with no text field at all.
+    const noText = { guid: "z".repeat(3000), chatGuid: "c1" };
+    const out2 = capMessagePushPayload(noText, 100);
+    assert.equal((out2 as { text?: string }).text, "", "absent text yields empty text");
+    assert.equal(out2.textTruncated, true, "marked truncated");
+});

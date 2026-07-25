@@ -2,12 +2,17 @@ import { describe, test, expect, vi, beforeEach, afterEach } from "vitest";
 import { renderWithProviders, screen, userEvent, cleanup, waitFor } from "../../../test/testUtils";
 
 // A shared invoke stub whose per-channel behavior tests tweak via these mutables.
-let syncResult: any = { ok: true, ip: "9.9.9.9", message: "DNS record synced!" };
+let syncResult: any = { ok: true, ip: "9.9.9.9", message: "record ABC updated" };
 let syncShouldThrow = false;
+let publicIpShouldReject = false;
 
 vi.mock("lib/apiClient", () => ({
     invoke: vi.fn((channel: string) => {
-        if (channel === "get-public-ip") return Promise.resolve({ ip: "1.2.3.4" });
+        if (channel === "get-public-ip") {
+            return publicIpShouldReject
+                ? Promise.reject(new Error("no network"))
+                : Promise.resolve({ ip: "1.2.3.4" });
+        }
         if (channel === "cloudflare-ddns-sync-now") {
             return syncShouldThrow ? Promise.reject(new Error("boom")) : Promise.resolve(syncResult);
         }
@@ -29,8 +34,9 @@ import { CloudflareDdnsField } from "./CloudflareDdnsField";
 afterEach(cleanup);
 beforeEach(() => {
     vi.clearAllMocks();
-    syncResult = { ok: true, ip: "9.9.9.9", message: "DNS record synced!" };
+    syncResult = { ok: true, ip: "9.9.9.9", message: "record ABC updated" };
     syncShouldThrow = false;
+    publicIpShouldReject = false;
 });
 
 const enabledState = { config: { cloudflare_ddns_enabled: true } };
@@ -42,6 +48,15 @@ describe("CloudflareDdnsField", () => {
         expect(screen.getByRole("switch", { name: /pointed at this server/i })).not.toBeChecked();
         expect(screen.queryByPlaceholderText(/Token scoped to Zone/i)).not.toBeInTheDocument();
         expect(await screen.findByText(/currently 1\.2\.3\.4/)).toBeInTheDocument();
+    });
+
+    test("omits the current-IP text when the public IP lookup fails", async () => {
+        publicIpShouldReject = true;
+        renderWithProviders(<CloudflareDdnsField />);
+
+        // Let the rejected get-public-ip promise settle.
+        await waitFor(() => expect(invoke).toHaveBeenCalledWith("get-public-ip"));
+        expect(screen.queryByText(/currently/)).not.toBeInTheDocument();
     });
 
     test("enabling the switch saves the config flag", async () => {
@@ -95,21 +110,21 @@ describe("CloudflareDdnsField", () => {
 
         await waitFor(() =>
             expect(showSuccessToast).toHaveBeenCalledWith(
-                expect.objectContaining({ description: "DNS record synced!" })
+                expect.objectContaining({ description: "record ABC updated" })
             )
         );
         expect(showErrorToast).not.toHaveBeenCalled();
     });
 
     test("a failed manual sync shows an error toast", async () => {
-        syncResult = { ok: false, message: "DNS sync failed" };
+        syncResult = { ok: false, message: "zone not found" };
         renderWithProviders(<CloudflareDdnsField />, { preloadedState: enabledState });
 
         await userEvent.click(screen.getByRole("button", { name: "Update DNS now" }));
 
         await waitFor(() =>
             expect(showErrorToast).toHaveBeenCalledWith(
-                expect.objectContaining({ description: "DNS sync failed" })
+                expect.objectContaining({ description: "zone not found" })
             )
         );
     });
