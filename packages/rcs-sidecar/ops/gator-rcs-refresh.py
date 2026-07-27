@@ -29,6 +29,16 @@ GATOR = "http://127.0.0.1:1235"
 LOG = f"{HOME}/Library/Logs/gator-rcs-refresh.log"
 REQUIRED = ("SID", "HSID", "SSID", "APISID", "SAPISID")
 
+# The ONE cookie whose staleness actually breaks the bridge. Firefox re-sets it roughly every
+# 10 minutes while a Google tab is live, and libgm has no code to rotate it itself — so if that
+# tab wedges (observed 2026-07-27: the page "appeared stuck"), the jar stops moving and every
+# scrape after that ships a superseded value. The jar still looks COMPLETE, which is why
+# completeness alone was never a sufficient health check.
+ROTATING = "__Secure-1PSIDTS"
+STALE_AFTER_S = 45 * 60          # several missed rotations of slack, so a slept laptop is fine
+NUDGE_COOLDOWN_S = 30 * 60       # never reload the tab more than twice an hour
+NUDGE_STAMP = "/tmp/gator-rcs-firefox-nudge"
+
 
 def log(msg: str) -> None:
     os.makedirs(os.path.dirname(LOG), exist_ok=True)
@@ -37,8 +47,12 @@ def log(msg: str) -> None:
 
 
 def read_google_cookies() -> dict:
-    """Return {name: value} for all *.google.com cookies across Firefox profiles."""
+    """Return {name: value} for all *.google.com cookies across Firefox profiles.
+
+    Also records the age of ROTATING (seconds) on the returned dict via `_rotating_age`, so the
+    caller can tell a wedged-but-complete jar from a healthy one."""
     best: dict = {}
+    best_age = None
     for db in glob.glob(PROFILE_GLOB):
         tmp = tempfile.mkdtemp()
         try:
@@ -49,18 +63,57 @@ def read_google_cookies() -> dict:
                     shutil.copy(db + ext, dst + ext)
             con = sqlite3.connect(dst)
             rows = con.execute(
-                "SELECT name, value FROM moz_cookies WHERE host LIKE '%google.com'"
+                "SELECT name, value, lastAccessed, creationTime FROM moz_cookies "
+                "WHERE host LIKE '%google.com'"
             ).fetchall()
             con.close()
-            cmap = {name: value for name, value in rows}  # last write wins per name
+            cmap = {name: value for name, value, _la, _ct in rows}  # last write wins per name
+            # Newest of lastAccessed/creationTime (microseconds): a re-set cookie gets a new
+            # creationTime, a plain read only moves lastAccessed — so neither alone is reliable.
+            rot = [max(la or 0, ct or 0) for name, _v, la, ct in rows if name == ROTATING]
+            age = (datetime.datetime.now().timestamp() - max(rot) / 1_000_000) if rot else None
             # Prefer the profile that actually holds the auth cookies.
             if sum(c in cmap for c in REQUIRED) > sum(c in best for c in REQUIRED):
                 best = cmap
+                best_age = age
         except Exception as e:  # a locked/corrupt profile shouldn't kill the run
             log(f"skip profile {db}: {e}")
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
+    if best:
+        best["_rotating_age"] = best_age  # popped by main() before the cookies are sent
     return best
+
+
+def nudge_firefox() -> None:
+    """Reload messages.google.com in Firefox, so a wedged tab starts rotating cookies again.
+
+    Rate-limited: a genuinely logged-out Firefox would otherwise be reloaded every 15 minutes
+    forever. Best-effort and always non-fatal — the refresh itself still runs either way."""
+    try:
+        last = os.path.getmtime(NUDGE_STAMP)
+        if datetime.datetime.now().timestamp() - last < NUDGE_COOLDOWN_S:
+            return
+    except OSError:
+        pass  # no stamp yet → first nudge is allowed
+    try:
+        open(NUDGE_STAMP, "w").close()
+    except OSError:
+        pass
+    # `tell application "Firefox"` has no tab API, so drive it through the UI: focus the app and
+    # reload the front window. Harmless if the front tab isn't Google — it just reloads a page.
+    script = (
+        'tell application "System Events" to tell process "Firefox" '
+        'to keystroke "r" using command down'
+    )
+    try:
+        r = subprocess.run(["osascript", "-e", script], capture_output=True, text=True, timeout=15)
+        if r.returncode == 0:
+            log("firefox looked wedged — reloaded its front tab to restart cookie rotation")
+        else:
+            log(f"firefox nudge failed (needs Accessibility permission for the script runner?): {r.stderr.strip()[:120]}")
+    except Exception as e:
+        log(f"firefox nudge error: {e}")
 
 
 def gator_local_auth_token() -> str:
@@ -83,10 +136,19 @@ def main() -> int:
     if not cookies:
         log("no google cookies found — is Firefox open + logged into messages.google.com (normal window)?")
         return 1
+    rotating_age = cookies.pop("_rotating_age", None)
+
     missing = [c for c in REQUIRED if c not in cookies]
     if missing:
         log(f"missing required cookies {missing} — Firefox not fully logged into Google")
         return 1
+
+    # A COMPLETE but frozen jar is the failure mode a completeness check cannot see. Nudge the
+    # tab, then send the cookies anyway: stale ones are often still accepted, and refusing to
+    # try would turn a maybe into a certain failure.
+    if rotating_age is not None and rotating_age > STALE_AFTER_S:
+        log(f"{ROTATING} is {int(rotating_age / 60)}min old (> {STALE_AFTER_S // 60}min) — firefox tab looks stuck")
+        nudge_firefox()
 
     token = gator_local_auth_token()
     if not token:

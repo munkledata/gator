@@ -175,6 +175,19 @@ export class RcsListener implements Service {
     start(): void {
         if (this.#loop) return;
         this.#stopped = false;
+        // One-shot repair for threads that only ever existed as an in-memory DTO (see
+        // #syntheticConv). Cheap — a single grouped anti-join — and a no-op once clean. Guarded
+        // so a cache problem can never stop the listener from starting.
+        try {
+            const repaired = this.#deps.cache.repairOrphanedConversations();
+            if (repaired.length > 0) {
+                this.#deps.logger.warn(
+                    `rcs listener: rebuilt ${repaired.length} message-first conversation(s) missing a chat row: ${repaired.join(", ")}`
+                );
+            }
+        } catch (e) {
+            this.#deps.logger.error("rcs listener: orphaned-conversation repair failed", e);
+        }
         // Detached: never block the daemon's ordered startup on a long-lived stream.
         this.#loop = this.#runForever().catch(e =>
             this.#deps.logger.warn(`rcs listener loop crashed: ${(e as Error)?.message ?? e}`)
@@ -492,18 +505,38 @@ export class RcsListener implements Service {
         else this.#deps.fanout.emit("typing-indicator", data);
     }
 
-    /** A minimal conversation stand-in when a message arrives before its conversation is cached. */
+    /**
+     * A minimal conversation stand-in when a message arrives before its conversation is cached —
+     * AND, critically, one that is PERSISTED.
+     *
+     * It used to be built and thrown away, which made a "message-first" thread permanently
+     * invisible: `get-chats` serves from `listConversations()`, so a conversation that only ever
+     * existed as an in-memory DTO is never listed however many messages arrive. That is how a
+     * first-ever text from a new number lands in `rcs_messages` and still cannot be found in the
+     * app — confirmed in production 2026-07-27 for conversations 221, 822 and 94.
+     *
+     * Safe to write: we only get here when `getConversation()` returned undefined, so this can
+     * never clobber a real snapshot, and the next real `ready` snapshot upserts over it.
+     */
     #syntheticConv(msg: RcsSidecarMessage): RcsSidecarConversation {
-        return {
+        const conv: RcsSidecarConversation = {
             conversationID: msg.conversationID,
             type: msg.type,
             name: "",
             participants: msg.senderIsMe ? [] : [msg.sender],
             isGroup: false,
-            lastMessageSnippet: "",
+            // Seed the snippet so the thread has a usable inbox preview immediately.
+            lastMessageSnippet: msg.text ?? "",
             lastMessageTimestampMs: msg.timestampMs,
             unread: false
         };
+        try {
+            this.#deps.cache.upsertConversation(conv);
+        } catch (e) {
+            // Never let a cache write break message fanout — the DTO above still serves this frame.
+            this.#deps.logger.error("rcs listener: failed to persist a message-first conversation", e);
+        }
+        return conv;
     }
 
     /**

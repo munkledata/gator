@@ -1,6 +1,7 @@
 import { z } from "zod";
 import { defineOperation, type Operation } from "../Operation";
 import type { Logger } from "../../core/logger";
+import { buildCookieHeader, readFirefoxGoogleCookies, type CookieJar } from "../../rcs/firefoxCookies";
 
 /**
  * The slice of {@link RcsSidecarService} these ops need to reach the loopback sidecar HTTP API.
@@ -26,6 +27,8 @@ export interface RcsOperationDeps {
     logger: Logger;
     /** Injectable for tests; defaults to the global `fetch`. */
     fetchImpl?: typeof fetch;
+    /** Injectable for tests; defaults to reading the server's own Firefox profile. */
+    readCookies?: () => CookieJar;
 }
 
 /**
@@ -271,6 +274,78 @@ export function buildRcsOperations(deps: RcsOperationDeps): Operation[] {
                     if ((e as { status?: number })?.status === 409) {
                         throw new RcsNotPairedError(
                             "The RCS bridge isn't paired yet — run the pairing flow first, then refresh cookies."
+                        );
+                    }
+                    throw e;
+                }
+            }
+        }),
+        defineOperation({
+            name: "rcs-reauth-now",
+            method: "POST",
+            path: "/api/v1/rcs/reauth-now",
+            auth: true,
+            // DELIBERATELY NOT adminOnly. Every other mutating RCS op is dashboard-only because it
+            // takes Google COOKIES as input, and those must never leave the Mac. This one takes NO
+            // credentials at all — it tells the server to read its OWN Firefox jar and apply it —
+            // so a password-authed phone can safely trigger it. That is the whole point: the app's
+            // "RCS disconnected, re-authenticate on the server dashboard" notice was previously
+            // impossible to act on from the phone.
+            adminOnly: false,
+            input: z.object({}).passthrough(),
+            summary: "Re-authenticate the RCS bridge using the server's own Firefox cookies (no credentials from the caller)",
+            handler: async () => {
+                if (!deps.enabled()) {
+                    throw new RcsUnavailableError(
+                        "The RCS bridge is disabled. Enable it on the Google Messages (RCS) page first."
+                    );
+                }
+                const jar = deps.readCookies ? deps.readCookies() : readFirefoxGoogleCookies();
+                // Log names and freshness ONLY — never a value.
+                deps.logger.info(
+                    `rcs-reauth-now: read ${Object.keys(jar.cookies).length} google cookies from Firefox` +
+                        ` (profile ${jar.profile ?? "none"}, missing [${jar.missing.join(",")}],` +
+                        ` rotating cookie age ${jar.rotatingAgeMs == null ? "n/a" : Math.round(jar.rotatingAgeMs / 60_000) + "min"})`
+                );
+                if (jar.missing.length > 0) {
+                    throw new RcsUnavailableError(
+                        `Firefox on the server isn't fully signed in to Google (missing ${jar.missing.join(", ")}). ` +
+                            "Open a normal Firefox window on the server and sign in to messages.google.com."
+                    );
+                }
+                const header = buildCookieHeader(jar.cookies);
+                // Staleness is reported, NOT fatal: a wedged tab's cookies are often still valid,
+                // and refusing to try would turn a maybe into a definite failure.
+                const staleNote = jar.stale
+                    ? " (Firefox's cookies look stale — its Google tab may be stuck; reload it if this keeps happening)"
+                    : "";
+
+                if (!deps.rcs.isRunning()) {
+                    if (deps.rcs.stageCookies) {
+                        deps.rcs.stageCookies(header);
+                        return {
+                            reauthed: false,
+                            staged: true,
+                            connected: false,
+                            stale: jar.stale,
+                            message: `The RCS bridge isn't running yet; fresh cookies are staged and will be applied as soon as it comes back.${staleNote}`
+                        };
+                    }
+                    throw new RcsUnavailableError("The RCS sidecar is not running yet. Give it a moment, then retry.");
+                }
+
+                try {
+                    const result = await sidecarFetch<{ ok?: boolean; connected?: boolean }>(
+                        deps,
+                        "POST",
+                        "/reauth-cookies",
+                        { cookies: header }
+                    );
+                    return { reauthed: true, stale: jar.stale, ...result, message: `Re-authenticated.${staleNote}` };
+                } catch (e) {
+                    if ((e as { status?: number })?.status === 409) {
+                        throw new RcsNotPairedError(
+                            "The RCS bridge isn't paired yet — pair Google Messages on the server dashboard first."
                         );
                     }
                     throw e;

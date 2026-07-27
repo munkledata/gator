@@ -1,6 +1,6 @@
 import Database from "better-sqlite3";
 import { drizzle, type BetterSQLite3Database } from "drizzle-orm/better-sqlite3";
-import { eq, and, desc } from "drizzle-orm";
+import { eq, and, desc, isNull } from "drizzle-orm";
 import {
     rcsConversationsTable,
     rcsMessagesTable,
@@ -96,6 +96,60 @@ export class RcsCacheStore {
             .where(eq(rcsConversationsTable.id, id))
             .get();
         return row ? rowToConversation(row) : undefined;
+    }
+
+    /**
+     * Create conversation rows for any conv_id that has MESSAGES but no conversation — a
+     * "message-first" thread that was only ever synthesized in memory and never persisted.
+     *
+     * Such a thread is invisible: `get-chats` serves from {@link listConversations}, so the app
+     * never lists it no matter how many messages arrive. Verified in production on 2026-07-27,
+     * where conversations `221`, `822` and `94` each had messages and no row — `822` being the
+     * first-ever text from a new number, the exact "message I can see in Google Messages but not
+     * in the app" complaint that started this whole audit.
+     *
+     * Runs once at listener start. Rebuilds each row from that thread's own newest message, which
+     * is all the information we have; a later real conversation snapshot upserts over it.
+     * Returns the ids repaired so the caller can log them (no silent repairs).
+     */
+    repairOrphanedConversations(): string[] {
+        const orphans = this.#db
+            .select({ convId: rcsMessagesTable.convId })
+            .from(rcsMessagesTable)
+            .leftJoin(rcsConversationsTable, eq(rcsConversationsTable.id, rcsMessagesTable.convId))
+            .where(isNull(rcsConversationsTable.id))
+            .groupBy(rcsMessagesTable.convId)
+            .all();
+
+        const repaired: string[] = [];
+        for (const { convId } of orphans) {
+            const newest = this.#db
+                .select()
+                .from(rcsMessagesTable)
+                .where(eq(rcsMessagesTable.convId, convId))
+                .orderBy(desc(rcsMessagesTable.tsMs))
+                .get();
+            if (!newest) continue;
+            // Prefer a counterparty as the participant: our own address is not a useful title.
+            const sender = this.#db
+                .select()
+                .from(rcsMessagesTable)
+                .where(and(eq(rcsMessagesTable.convId, convId), eq(rcsMessagesTable.senderIsMe, 0)))
+                .orderBy(desc(rcsMessagesTable.tsMs))
+                .get();
+            this.upsertConversation({
+                conversationID: convId,
+                type: newest.type,
+                name: "",
+                participants: sender ? [sender.sender] : [],
+                isGroup: false,
+                lastMessageSnippet: newest.text ?? "",
+                lastMessageTimestampMs: newest.tsMs,
+                unread: false
+            });
+            repaired.push(convId);
+        }
+        return repaired;
     }
 
     /** All conversations, most-recent first (Prompt 6's `get-chats`). */

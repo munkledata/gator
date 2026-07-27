@@ -208,3 +208,60 @@ test("listMessages returns the most-recent N oldest→newest", () => {
         assert.deepEqual(recent.map(m => m.messageID), ["m3", "m4", "m5"], "3 most recent, ascending");
     });
 });
+
+// ---- message-first conversations (the "visible in Google Messages, missing in the app" bug) ----
+//
+// `get-chats` serves from listConversations(), so a thread whose conversation row was never
+// written is invisible no matter how many messages it has. Confirmed in production on
+// 2026-07-27: conversations 221, 822 and 94 each had messages and no row — 822 being a
+// first-ever text from a new number, which is exactly the reported symptom.
+
+test("repairOrphanedConversations rebuilds a chat row for a thread that only has messages", () => {
+    withStore(store => {
+        // Reproduce the prod shape: messages exist, no conversation was ever upserted.
+        store.upsertMessage(msg({ messageID: "o1", conversationID: "822", sender: "(302) 308-2950", senderIsMe: false, text: "Hi, is this Jeff?", timestampMs: 5000 }));
+        store.upsertMessage(msg({ messageID: "o2", conversationID: "822", sender: "me", senderIsMe: true, text: "Who are you?", timestampMs: 6000 }));
+        assert.equal(store.getConversation("822"), undefined, "precondition: no chat row");
+        assert.equal(store.listConversations().length, 0, "so the thread is invisible to get-chats");
+
+        const repaired = store.repairOrphanedConversations();
+        assert.deepEqual(repaired, ["822"], "the repaired ids are returned so they can be logged");
+
+        const conv = store.getConversation("822");
+        assert.ok(conv, "the chat row now exists");
+        assert.equal(conv?.conversationID, "822");
+        // Rebuilt from the thread's own newest message...
+        assert.equal(conv?.lastMessageTimestampMs, 6000);
+        assert.equal(conv?.lastMessageSnippet, "Who are you?");
+        // ...but the PARTICIPANT must be the counterparty, never us — otherwise the thread
+        // titles itself with our own address and is useless in the inbox.
+        assert.deepEqual(conv?.participants, ["(302) 308-2950"]);
+        assert.equal(store.listConversations().length, 1, "and get-chats can now see it");
+    });
+});
+
+test("repairOrphanedConversations is a no-op when every thread already has a chat row", () => {
+    withStore(store => {
+        store.upsertConversation({
+            conversationID: "conv1", type: "RCS", name: "Real", participants: ["+1555"],
+            isGroup: false, lastMessageSnippet: "real snippet", lastMessageTimestampMs: 9999, unread: false
+        });
+        store.upsertMessage(msg({ conversationID: "conv1" }));
+        assert.deepEqual(store.repairOrphanedConversations(), [], "nothing to repair");
+        // And it must NOT clobber the real snapshot with a synthesized one.
+        const conv = store.getConversation("conv1");
+        assert.equal(conv?.name, "Real");
+        assert.equal(conv?.lastMessageSnippet, "real snippet");
+        assert.equal(conv?.lastMessageTimestampMs, 9999);
+    });
+});
+
+test("repairOrphanedConversations handles a thread where every message is outbound", () => {
+    withStore(store => {
+        store.upsertMessage(msg({ messageID: "s1", conversationID: "94", senderIsMe: true, text: "anyone?", timestampMs: 7000 }));
+        assert.deepEqual(store.repairOrphanedConversations(), ["94"]);
+        const conv = store.getConversation("94");
+        assert.ok(conv, "still gets a row — an unanswered thread must not vanish");
+        assert.deepEqual(conv?.participants, [], "no counterparty known yet, so no bogus participant");
+    });
+});
