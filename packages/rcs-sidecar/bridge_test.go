@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -347,4 +349,51 @@ func contains(s, sub string) bool {
 		}
 	}
 	return false
+}
+
+// TestStartNeverFatalOnBadSession pins the fix for the 2026-07-23 four-day RCS outage.
+//
+// Start() used to return an error whenever the saved session could not be resumed, and
+// main() turned that into log.Fatal — so an expired credential made the process
+// un-bootable, which meant POST /reauth-cookies (the ONLY way to install fresh cookies)
+// never came into being, which meant the credential stayed expired. bbd's supervisor gave
+// up 62s later and RCS was dead for four days.
+//
+// The contract now: Start() reports a credential/session problem through STATE, never
+// through an error, so main() always reaches net.Listen and the repair route exists.
+func TestStartNeverFatalOnBadSession(t *testing.T) {
+	log := zerolog.Nop()
+
+	t.Run("missing session file comes up unpaired", func(t *testing.T) {
+		b := NewBridge(log, filepath.Join(t.TempDir(), "does-not-exist.json"))
+		if err := b.Start(); err != nil {
+			t.Fatalf("Start() must not error on a missing session file, got %v", err)
+		}
+		if got := b.PairStatus().State; got != string(StateAwaitingCookies) {
+			t.Fatalf("state = %q, want %q", got, StateAwaitingCookies)
+		}
+	})
+
+	t.Run("corrupt session file stays up so it can be repaired", func(t *testing.T) {
+		p := filepath.Join(t.TempDir(), "rcs-session.json")
+		if err := os.WriteFile(p, []byte("{ this is not json"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		b := NewBridge(log, p)
+		if err := b.Start(); err != nil {
+			t.Fatalf("Start() must not error on a corrupt session file, got %v", err)
+		}
+		st := b.PairStatus()
+		if st.State != string(StateFailed) {
+			t.Fatalf("state = %q, want %q", st.State, StateFailed)
+		}
+		if st.LastError == "" {
+			t.Fatal("a corrupt session must be explained in lastError, got empty")
+		}
+		// The file must be left alone: a re-pair overwriting a possibly-recoverable
+		// session is a worse outcome than staying failed and telling the operator.
+		if _, err := os.Stat(p); err != nil {
+			t.Fatalf("session file must not be deleted or moved: %v", err)
+		}
+	})
 }

@@ -398,15 +398,24 @@ export async function startBbdBackend(options: BackendOptions = {}): Promise<Run
     // exact folder the dashboard's "Open Log Location" button opens — so that button surfaces real
     // logs. Off by default; applied at boot (toggling takes effect on the next restart). Falls back
     // to <userDataPath>/logs when the shell didn't pass a logs dir (headless/dev).
-    const fileLog = config.persistLogs
-        ? createFileLogSink(options.logsDir ?? path.join(userDataPath, "logs"))
-        : undefined;
+    //
+    // ALWAYS-ON for warn/error/fatal. `persistLogs` now only governs info/debug (the noisy
+    // majority). Rationale, learned the hard way: during the 2026-07-23 RCS outage the sidecar's
+    // fatal error and the supervisor's give-up warning both existed — and both died with the
+    // process, because the ONLY sink was a 500-entry in-memory ring buffer and persistLogs was
+    // off. The incident had to be reconstructed from file mtimes. Warn-and-above is low-volume
+    // by construction, so keeping it durable costs almost nothing and is the difference between
+    // a diagnosable failure and a guess. Lines are already redaction-processed before reaching a
+    // sink, so this writes no secrets.
+    const fileLog = createFileLogSink(options.logsDir ?? path.join(userDataPath, "logs"));
+    const persistAll = Boolean(config.persistLogs);
+    const PERSISTED_LEVELS = new Set(["warn", "error", "fatal"]);
     // Stream every buffered log line to authed clients as `new-log` — the Server Logs screen
     // listens for this event; without a producer it never populated. `level` maps to the UI's
-    // `type` (it hides `debug` unless the debug toggle is on). Also tee to the file sink when on.
+    // `type` (it hides `debug` unless the debug toggle is on). Also tee to the file sink.
     logBuffer.onPush = entry => {
         emitToAuthed("new-log", { message: entry.line, type: entry.level });
-        fileLog?.write(entry);
+        if (persistAll || PERSISTED_LEVELS.has(entry.level)) fileLog?.write(entry);
     };
     // Report a FAILED outbound RCS send to the app as `message-send-error`, keyed by the app's
     // `tempGuid` so the RN client flips the matching optimistic bubble to a failed/retry state
@@ -796,7 +805,34 @@ export async function startBbdBackend(options: BackendOptions = {}): Promise<Run
                 pingMinutes: Number(c.rcsPingMinutes ?? 20)
             };
         },
+        // SUPERVISOR-DRIVEN ALERTING. The other "RCS is down" push (notifyBridgeDown, below)
+        // is driven by an `alert` line on the sidecar's OWN /events stream — so it can only
+        // fire while the sidecar is alive, which makes it structurally incapable of reporting
+        // the worst outage. This one is driven by the supervisor's own observation of a dead
+        // child, and is what turns a four-day silent outage into a push within a minute.
+        // RcsSidecarService announces exactly once per descent into the slow ladder, so this
+        // is not a notification loop.
+        onFault: fault => {
+            if (fault.kind !== "burst-exhausted" && fault.kind !== "spawn-failed") return;
+            void pushBridgeAlert({
+                alertType: "SIDECAR_DEAD",
+                title: "RCS bridge is down",
+                body:
+                    fault.nextRetryMs > 0
+                        ? `The Google Messages bridge keeps failing to start. Retrying every ${Math.round(fault.nextRetryMs / 60_000)} min — you may need to re-authenticate on the server dashboard.`
+                        : "The Google Messages bridge could not be started. Check the server dashboard."
+            }).catch(e => logger.error("push(rcs sidecar fault) failed", e));
+        },
         logger
+    });
+
+    // Live RCS toggle: without this hook `start()` had exactly ONE call site (boot), so the
+    // operator's most natural remedy — flip RCS off and back on — silently did nothing.
+    // Mirrors the `autoCaffeinate` hook above.
+    configBus.on("config-changed", changes => {
+        if (changes.some(c => c.key === "rcsEnabled" || c.key === "rcsPingMinutes")) {
+            void rcsSidecar.refresh().catch(e => logger.error("rcs sidecar refresh failed", e));
+        }
     });
 
     // The RCS media byte cache (decrypt-once → serve-from-disk), SHARED by the download route (lazy

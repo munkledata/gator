@@ -35,17 +35,31 @@ function recordingLogger(): { logger: Logger; lines: string[] } {
     return { logger, lines };
 }
 
-function setup(opts: { enabled?: boolean; running?: boolean; responders?: Record<string, { status?: number; body?: unknown }> } = {}) {
+function setup(
+    opts: {
+        enabled?: boolean;
+        running?: boolean;
+        responders?: Record<string, { status?: number; body?: unknown }>;
+        onSlowLadder?: boolean;
+        lastExitReason?: string | null;
+        /** Omit the stageCookies capability to exercise the legacy "just fail" path. */
+        canStage?: boolean;
+    } = {}
+) {
     const enabled = opts.enabled ?? true;
     const running = opts.running ?? true;
     const responders = opts.responders ?? {};
     const calls: Recorded[] = [];
+    const staged: string[] = [];
     const { logger, lines } = recordingLogger();
 
     const rcs: RcsSidecarHandle = {
         baseUrl: () => "http://127.0.0.1:8099",
         secret: "SEKRET",
-        isRunning: () => running
+        isRunning: () => running,
+        onSlowLadder: opts.onSlowLadder ?? false,
+        lastExitReason: opts.lastExitReason ?? null,
+        ...((opts.canStage ?? true) ? { stageCookies: (c: string) => staged.push(c) } : {})
     };
 
     const fetchImpl = (async (url: string, init?: { method?: string; headers?: Record<string, string>; body?: string }) => {
@@ -68,8 +82,51 @@ function setup(opts: { enabled?: boolean; running?: boolean; responders?: Record
 
     const deps: RcsOperationDeps = { rcs, enabled: () => enabled, logger, fetchImpl };
     const list = buildRcsOperations(deps);
-    return { calls, lines, by: (n: string) => list.find(o => o.name === n)!, ctx: { logger } };
+    return { calls, lines, staged, by: (n: string) => list.find(o => o.name === n)!, ctx: { logger } };
 }
+
+// ---- the 2026-07-23 outage guards ----
+
+test("rcs-reauth-cookies STAGES the cookies when the sidecar is down instead of discarding them", async () => {
+    // The refresh LaunchAgent fires every 15 min regardless of the child's state. Rejecting its
+    // delivery threw away the exact credential that would have repaired the bridge — 388 times
+    // over four days. It must be held for replay instead.
+    const t = setup({ enabled: true, running: false });
+    const r = await executeOperation(
+        t.by("rcs-reauth-cookies"),
+        trustedReq({ cookies: "SID=fresh-secret-cookie" }),
+        t.ctx,
+        auth
+    );
+    assert.equal(r.status, 200, "a staged delivery is a success, not a 5xx");
+    assert.deepEqual(t.staged, ["SID=fresh-secret-cookie"], "the cookies were handed to the supervisor");
+    assert.equal((r.data as { staged?: boolean })?.staged, true);
+    assert.equal((r.data as { reauthed?: boolean })?.reauthed, false, "nothing was applied yet — be honest about that");
+    assert.equal(t.calls.length, 0, "no sidecar call while it is down");
+    assert.ok(!t.lines.some(l => l.includes("fresh-secret-cookie")), "staged cookies must never be logged");
+});
+
+test("rcs-reauth-cookies still 503s when the supervisor cannot stage (older handle)", async () => {
+    const t = setup({ enabled: true, running: false, canStage: false });
+    const r = await executeOperation(t.by("rcs-reauth-cookies"), trustedReq({ cookies: "SID=x" }), t.ctx, auth);
+    assert.equal(r.status, 503);
+    assert.match(r.error?.message ?? "", /not running/i);
+});
+
+test("rcs-status says 'failed' (not 'starting') once the supervisor is on the slow ladder", async () => {
+    // Reporting a crash-looping sidecar as "starting" is what told the operator to keep waiting.
+    const t = setup({ enabled: true, running: false, onSlowLadder: true, lastExitReason: "exited (code 1)" });
+    const r = await executeOperation(t.by("rcs-status"), trustedReq({}), t.ctx, auth);
+    assert.equal(r.status, 200);
+    assert.equal((r.data as { state?: string })?.state, "failed");
+    assert.equal((r.data as { error?: string })?.error, "exited (code 1)");
+});
+
+test("rcs-status still says 'starting' while the child is genuinely coming up", async () => {
+    const t = setup({ enabled: true, running: false, onSlowLadder: false });
+    const r = await executeOperation(t.by("rcs-status"), trustedReq({}), t.ctx, auth);
+    assert.equal((r.data as { state?: string })?.state, "starting");
+});
 
 test("rcs-pair-start posts cookies to the sidecar with the bearer and redacts them from logs", async () => {
     const cookies = "SID=super-secret-google-cookie; HSID=another-secret";
@@ -126,7 +183,9 @@ test("rcs-reauth-cookies maps a sidecar 409 to a clean 'pair first' typed error 
 test("rcs-reauth-cookies fails cleanly when the bridge is disabled (no fetch)", async () => {
     const t = setup({ enabled: false });
     const r = await executeOperation(t.by("rcs-reauth-cookies"), trustedReq({ cookies: "SID=x" }), t.ctx, auth);
-    assert.equal(r.status, 500);
+    // 503, not 500: "this subsystem is down, retry" is a different contract from "the server
+    // is broken", and the refresh LaunchAgent + the app both need to tell them apart.
+    assert.equal(r.status, 503);
     assert.match(r.error?.message ?? "", /disabled/i);
     assert.equal(t.calls.length, 0);
 });
@@ -192,13 +251,13 @@ test("rcs-status is a clean 200 with a disabled state when the bridge is off (no
 test("mutating ops fail with a clean typed message when the bridge is disabled or down (not a stack)", async () => {
     const disabled = setup({ enabled: false });
     const r1 = await executeOperation(disabled.by("rcs-pair-start"), trustedReq({ cookies: "x" }), disabled.ctx, auth);
-    assert.equal(r1.status, 500);
+    assert.equal(r1.status, 503);
     assert.match(r1.error?.message ?? "", /disabled/i);
     assert.equal(disabled.calls.length, 0);
 
     const down = setup({ enabled: true, running: false });
     const r2 = await executeOperation(down.by("rcs-unpair"), trustedReq({}), down.ctx, auth);
-    assert.equal(r2.status, 500);
+    assert.equal(r2.status, 503);
     assert.match(r2.error?.message ?? "", /not running/i);
     assert.equal(down.calls.length, 0);
 });

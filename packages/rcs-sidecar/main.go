@@ -58,15 +58,20 @@ func main() {
 	}
 
 	bridge := NewBridge(log, sessionFile)
-	if err := bridge.Start(); err != nil {
-		// A failure to resume a saved session is fatal (bad/corrupt session).
-		log.Fatal().Err(err).Msg("Bridge startup failed")
-	}
-
 	srv := NewServer(bridge, secret, log)
 
-	// Loopback bind is enforced by the LISTEN ADDRESS, not just a per-request
-	// check: nothing off-host can reach the socket.
+	// BIND BEFORE CONNECTING — order is load-bearing, not stylistic.
+	//
+	// The HTTP surface is the ONLY channel through which this process can be repaired
+	// (POST /reauth-cookies, POST /pair/start). If anything about the Google session is
+	// wrong, the repair route has to already exist. Binding after bridge.Start() meant an
+	// expired credential killed the process before the socket opened, so the repair channel
+	// never came into being — the four-day outage of 2026-07-23. Bridge.Start() no longer
+	// returns an error for a credential problem either (see its doc comment); this ordering
+	// is the second, independent guarantee.
+	//
+	// Loopback bind is enforced by the LISTEN ADDRESS, not just a per-request check:
+	// nothing off-host can reach the socket.
 	addr := net.JoinHostPort("127.0.0.1", port)
 	ln, err := net.Listen("tcp", addr)
 	if err != nil {
@@ -86,6 +91,12 @@ func main() {
 			serveErr <- err
 		}
 	}()
+
+	// Now resume the session. A failure here is a RUNTIME state the HTTP surface reports
+	// and can repair — never a reason to exit.
+	if err := bridge.Start(); err != nil {
+		log.Error().Err(err).Msg("Bridge startup reported an error — staying up so it can be repaired over HTTP")
+	}
 
 	sig := make(chan os.Signal, 1)
 	signal.Notify(sig, os.Interrupt, syscall.SIGTERM)

@@ -11,6 +11,12 @@ export interface RcsSidecarHandle {
     baseUrl(): string;
     readonly secret: string;
     isRunning(): boolean;
+    /** Hold fresh cookies until the child revives (see RcsSidecarService.stageCookies). */
+    stageCookies?(cookies: string): void;
+    /** True when the supervisor has abandoned fast restarts and is on the slow ladder. */
+    readonly onSlowLadder?: boolean;
+    /** Why the child last exited — surfaced so the UI never says "starting" for a dead one. */
+    readonly lastExitReason?: string | null;
 }
 
 export interface RcsOperationDeps {
@@ -30,6 +36,14 @@ export interface RcsOperationDeps {
  * (never a stack), so this surfaces as a tidy typed error, not a 500 stack.
  */
 export class RcsUnavailableError extends Error {
+    /**
+     * 503, not 500. `executeOperation` honors a numeric `status` on a thrown Error, and the
+     * distinction is the difference between "the server is broken" and "this subsystem is
+     * temporarily down, retry" — the refresh LaunchAgent and the app both need to tell those
+     * apart, and for four days the only signal either got was an opaque 500.
+     */
+    readonly status = 503;
+
     constructor(message: string) {
         super(message);
         this.name = "RcsUnavailableError";
@@ -126,7 +140,19 @@ export function buildRcsOperations(deps: RcsOperationDeps): Operation[] {
                     return { enabled: false, running: false, paired: false, connected: false, state: "disabled" };
                 }
                 if (!deps.rcs.isRunning()) {
-                    return { enabled: true, running: false, paired: false, connected: false, state: "starting" };
+                    // "starting" is only honest while the child is genuinely coming up. A
+                    // crash-looping sidecar reported as "starting" is what kept the operator
+                    // waiting for four days, so once the supervisor is on the slow ladder we
+                    // say "failed" and hand over the exit reason.
+                    const failed = deps.rcs.onSlowLadder === true;
+                    return {
+                        enabled: true,
+                        running: false,
+                        paired: false,
+                        connected: false,
+                        state: failed ? "failed" : "starting",
+                        ...(deps.rcs.lastExitReason ? { error: deps.rcs.lastExitReason } : {})
+                    };
                 }
                 try {
                     const status = await sidecarFetch(deps, "GET", "/status");
@@ -205,7 +231,29 @@ export function buildRcsOperations(deps: RcsOperationDeps): Operation[] {
             input: z.object({ cookies: z.string().min(1) }),
             summary: "Refresh an EXPIRED session's Google cookies WITHOUT re-pairing (libgm v0.6.0+)",
             handler: async (_ctx, input) => {
-                ensureUp(deps);
+                if (!deps.enabled()) {
+                    throw new RcsUnavailableError(
+                        "The RCS bridge is disabled. Enable it on the Google Messages (RCS) page first."
+                    );
+                }
+                // STAGE, don't discard. The refresh LaunchAgent fires every 15 min regardless of
+                // the child's state; rejecting its delivery threw away the exact credential that
+                // would have repaired the bridge (388 times over four days). Hold it and apply it
+                // the moment the child answers /status again.
+                if (!deps.rcs.isRunning()) {
+                    if (deps.rcs.stageCookies) {
+                        deps.rcs.stageCookies(input.cookies);
+                        return {
+                            reauthed: false,
+                            staged: true,
+                            connected: false,
+                            message: "The RCS sidecar is not running; these cookies are staged and will be applied as soon as it comes back."
+                        };
+                    }
+                    throw new RcsUnavailableError(
+                        "The RCS sidecar is not running yet. Give it a moment after enabling, then retry."
+                    );
+                }
                 // CRITICAL: never log `input.cookies` — they are live Google session credentials.
                 deps.logger.info("rcs-reauth-cookies: applying fresh cookies to the live session (cookies redacted)");
                 try {

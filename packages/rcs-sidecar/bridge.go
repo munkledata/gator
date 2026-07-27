@@ -144,8 +144,24 @@ func NewBridge(log zerolog.Logger, sessionFile string) *Bridge {
 	}
 }
 
-// Start loads the session file (if present) and connects without re-pairing.
-// A missing file is not an error — the bridge simply comes up unpaired.
+// Start resumes a saved session if there is one. It NEVER returns an error for a
+// credential/connectivity problem — only for something that makes the process itself
+// unusable (currently: nothing).
+//
+// THE BUG THIS EXISTS TO PREVENT (2026-07-23 → 2026-07-27 outage): this used to return
+// an error when `cli.Connect()` failed, and main() turned that into log.Fatal. Google's
+// token refresh rejects a >24h-stale cookie set with HTTP 401, so an expired session made
+// the process UN-BOOTABLE — and the only route that can install fresh cookies
+// (POST /reauth-cookies) is served by this very process. Expired credentials therefore
+// meant "cannot boot", which meant "cannot accept new credentials", which meant the
+// credentials stayed expired. bbd's supervisor gave up 62s later and RCS was silently
+// dead for four days while a LaunchAgent delivered 388 perfectly good cookie sets to a
+// socket nobody was listening on.
+//
+// A connect failure is a RUNTIME state, not a startup precondition — exactly how a
+// runtime cookie expiry is already treated (see handleEvent's GaiaLoggedOut case, which
+// records state and keeps serving). We keep `sess`/`cli` populated so isPairedLocked()
+// still holds, which is what lets ReauthCookies repair the session in place.
 func (b *Bridge) Start() error {
 	sess, err := b.loadSession()
 	if err != nil {
@@ -156,7 +172,16 @@ func (b *Bridge) Start() error {
 			b.log.Info().Msg("No session file — starting unpaired (awaiting cookies)")
 			return nil
 		}
-		return fmt.Errorf("failed to load session: %w", err)
+		// A corrupt or unreadable session is not fatal either: stay up so the operator can
+		// re-pair through the HTTP surface. We deliberately do NOT fall through to
+		// awaiting_cookies — that state invites /pair/start to overwrite a session file
+		// that may be recoverable (e.g. a transient permissions problem).
+		b.mu.Lock()
+		b.state = StateFailed
+		b.lastError = "failed to load session: " + err.Error() + " — re-pair on the server dashboard"
+		b.mu.Unlock()
+		b.log.Error().Err(err).Msg("Failed to load session — staying up unpaired so the session can be repaired")
+		return nil
 	}
 
 	cli := libgm.NewClient(sess, nil, b.log)
@@ -171,12 +196,42 @@ func (b *Bridge) Start() error {
 	}
 	b.mu.Unlock()
 
-	if err := cli.Connect(); err != nil {
-		return fmt.Errorf("failed to connect with saved session: %w", err)
+	if err := safeConnect(cli); err != nil {
+		// Keep sess/cli set: isPairedLocked() stays true, so a fresh cookie POST can
+		// repair this in place without a phone-side re-pair.
+		b.mu.Lock()
+		b.state = StateFailed
+		b.lastError = "failed to connect with saved session: " + err.Error() +
+			" — refresh the Google cookies (automatic) or re-pair on the server dashboard"
+		b.mu.Unlock()
+		b.log.Error().Err(err).
+			Msg("Could not connect with the saved session — staying up so fresh cookies can repair it")
+		// Announce it the same way a runtime logout is announced, so bbd's alert path fires.
+		b.broadcast("alert", map[string]any{"alertType": "GAIA_LOGGED_OUT"})
+		return nil
 	}
 	b.log.Info().Msg("Resumed saved session — connecting without re-pairing")
 	go b.snapshotConversationsAfter(3 * time.Second)
 	return nil
+}
+
+// safeConnect calls cli.Connect() and converts a PANIC into an ordinary error.
+//
+// Making the connect error non-fatal is not enough on its own: libgm can panic rather than
+// return. A session missing `refresh_key` sends a nil `*crypto.JWK` into
+// `GetPrivateKey`/`GetPublicKey` (libgm crypto/ecdsa.go:41,49) and segfaults inside
+// `refreshAuthToken` (client.go:426) — reached from Connect (client.go:219). An unrecovered
+// panic in main's goroutine kills the process exactly as dead as the log.Fatal we just
+// removed, and lands us straight back in the un-bootable deadlock this whole change exists to
+// prevent. Found by running the rebuilt binary against a deliberately damaged session before
+// deploying it. A partly-written or hand-edited session file is a real way to reach this.
+func safeConnect(cli *libgm.Client) (err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			err = fmt.Errorf("libgm panicked while connecting (session is likely corrupt or incomplete): %v", r)
+		}
+	}()
+	return cli.Connect()
 }
 
 func (b *Bridge) loadSession() (*libgm.AuthData, error) {
