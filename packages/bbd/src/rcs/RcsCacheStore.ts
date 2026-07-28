@@ -16,6 +16,7 @@ import type {
     RcsSidecarMessage,
     RcsSidecarReaction
 } from "./rcsTypes";
+import { statusRank } from "./rcsGap";
 
 /** A stored attachment plus the message it belongs to (Prompt 6's media route needs the pair). */
 export interface StoredRcsAttachment extends RcsSidecarAttachment {
@@ -516,6 +517,118 @@ export class RcsCacheStore {
                      phone_id  = @phone`
             )
             .run({ conv: convId, phone: phoneId, id: numeric, ts: tsMs });
+    }
+
+    /**
+     * Record what DISCOVERY saw for a conversation — the phone's own `latestMessageID` and
+     * timestamp. Deliberately does NOT touch `hw_msg_id`: this is what the phone claims, not
+     * what we have. Conflating the two would mark us current with messages we never stored,
+     * which is precisely the failure this design exists to make impossible.
+     */
+    recordProbe(convId: string, latestMessageId: string, convTsMs: number, phoneId = ""): void {
+        this.#sqlite
+            .prepare(
+                `INSERT INTO rcs_sync_state (conv_id, phone_id, conv_latest_id, conv_ts_ms)
+                 VALUES (@conv, @phone, @latest, @ts)
+                 ON CONFLICT(conv_id) DO UPDATE SET
+                     conv_latest_id = @latest,
+                     conv_ts_ms     = @ts,
+                     phone_id       = CASE WHEN rcs_sync_state.phone_id = '' THEN @phone
+                                           ELSE rcs_sync_state.phone_id END`
+            )
+            .run({ conv: convId, phone: phoneId, latest: latestMessageId, ts: convTsMs });
+    }
+
+    /**
+     * Commit the outcome of one conversation's sweep.
+     *
+     * THE WATERMARK MOVES ON `clean` AND NOTHING ELSE. A capped or errored sweep did not prove
+     * it read a contiguous run back to the previous watermark, so advancing would claim coverage
+     * the sweep never achieved — and because the watermark is the gap gate, that claim is
+     * permanent and silent. On those outcomes the next sweep deliberately re-covers exactly the
+     * same ground.
+     *
+     * `outcome` is never terminal. Even `cooldown` is just a long backoff — see `backoffMs`.
+     */
+    recordSweep(
+        convId: string,
+        result: {
+            outcome: "clean" | "capped" | "error" | "cooldown";
+            newMax?: number;
+            deep?: boolean;
+            now: number;
+            nextAttemptAt?: number;
+            attempts?: number;
+            error?: string | null;
+        }
+    ): void {
+        const advance = result.outcome === "clean" && typeof result.newMax === "number" && result.newMax > 0;
+        this.#sqlite
+            .prepare(
+                `INSERT INTO rcs_sync_state (conv_id, hw_msg_id, swept_at, deep_swept_at, attempts, next_attempt_at, outcome, last_error)
+                 VALUES (@conv, @newMax, @now, @deepAt, @attempts, @nextAt, @outcome, @error)
+                 ON CONFLICT(conv_id) DO UPDATE SET
+                     hw_msg_id       = CASE WHEN @advance = 1 AND @newMax > rcs_sync_state.hw_msg_id
+                                            THEN @newMax ELSE rcs_sync_state.hw_msg_id END,
+                     swept_at        = @now,
+                     deep_swept_at   = CASE WHEN @deep = 1 THEN @now ELSE rcs_sync_state.deep_swept_at END,
+                     attempts        = @attempts,
+                     next_attempt_at = @nextAt,
+                     outcome         = @outcome,
+                     last_error      = @error`
+            )
+            .run({
+                conv: convId,
+                newMax: advance ? (result.newMax ?? 0) : 0,
+                advance: advance ? 1 : 0,
+                now: result.now,
+                deep: result.deep ? 1 : 0,
+                deepAt: result.deep ? result.now : 0,
+                attempts: result.attempts ?? 0,
+                nextAt: result.nextAttemptAt ?? 0,
+                outcome: result.outcome,
+                error: result.error ?? null
+            });
+    }
+
+    /**
+     * A sweep's variant of {@link upsertMessage}: identical write path, but it can never move a
+     * message BACKWARD.
+     *
+     * A sweep re-reads history, and the phone can hand back a staler view of a message than the
+     * live stream already gave us — a page reporting `sent` for something we know is `read`.
+     * Applied raw, the user would watch read receipts vanish during a recovery, and a message
+     * whose text the page omits would be blanked. So two guards, and only two:
+     *
+     *   - status (and its raw twin, which must stay consistent with it) only ever advances, by
+     *     {@link statusRank};
+     *   - non-empty stored text is never replaced by empty incoming text.
+     *
+     * It then DELEGATES to `upsertMessage`, so the live hot path stays literally byte-identical
+     * and the attachment COALESCE merge — which is what stops a keyless re-delivery erasing a
+     * learned decryption key — is shared rather than duplicated.
+     */
+    upsertMessageFromSweep(msg: RcsSidecarMessage): { isNew: boolean; changed: boolean } {
+        const existing = this.#db
+            .select({
+                status: rcsMessagesTable.status,
+                statusRaw: rcsMessagesTable.statusRaw,
+                text: rcsMessagesTable.text
+            })
+            .from(rcsMessagesTable)
+            .where(eq(rcsMessagesTable.id, msg.messageID))
+            .get();
+        if (!existing) return this.upsertMessage(msg);
+
+        const guarded: RcsSidecarMessage = { ...msg };
+        if (statusRank(msg.status) < statusRank(existing.status)) {
+            guarded.status = existing.status;
+            // statusRaw must travel with status or the two disagree and the raw value — which is
+            // what the app's tombstone/error handling reads — describes a state we rejected.
+            guarded.statusRaw = existing.statusRaw ?? "";
+        }
+        if (!msg.text && existing.text) guarded.text = existing.text;
+        return this.upsertMessage(guarded);
     }
 
     /**

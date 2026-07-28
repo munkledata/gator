@@ -505,3 +505,129 @@ test("a conversation with no stored messages has NO sync_state row (Phase 3 must
         assert.equal(!st || st.hwMsgId === 0, true, "missing-or-zero is the never-swept test");
     });
 });
+
+// ---- Phase 3: sweep-side store methods ----
+
+test("upsertMessageFromSweep can never move a message backward", () => {
+    withStore(store => {
+        // The live stream got there first and we know this message was READ.
+        store.upsertMessage(msg({ messageID: "m1", status: "read", statusRaw: "OUTGOING_DISPLAYED", text: "hello" }));
+
+        // A sweep page hands back a staler view — the phone's own history often lags. Applied
+        // raw, the user would watch a read receipt disappear during a recovery.
+        store.upsertMessageFromSweep(msg({ messageID: "m1", status: "sent", statusRaw: "OUTGOING_COMPLETE", text: "hello" }));
+        const after = store.getMessage("m1");
+        assert.equal(after?.status, "read", "status must not regress");
+        assert.equal(after?.statusRaw, "OUTGOING_DISPLAYED", "statusRaw must travel WITH status, or the two disagree");
+
+        // Forward movement still works.
+        store.upsertMessageFromSweep(msg({ messageID: "m1", status: "failed", statusRaw: "OUTGOING_FAILED_GENERIC", text: "hello" }));
+        assert.equal(store.getMessage("m1")?.status, "failed", "a genuine advance still applies");
+    });
+});
+
+test("upsertMessageFromSweep never blanks stored text", () => {
+    withStore(store => {
+        store.upsertMessage(msg({ messageID: "m1", text: "the real content" }));
+        store.upsertMessageFromSweep(msg({ messageID: "m1", text: "" }));
+        assert.equal(store.getMessage("m1")?.text, "the real content", "empty incoming text must not erase it");
+
+        // But a genuine edit does apply.
+        store.upsertMessageFromSweep(msg({ messageID: "m1", text: "edited" }));
+        assert.equal(store.getMessage("m1")?.text, "edited");
+    });
+});
+
+test("upsertMessageFromSweep inserts a brand-new message unchanged", () => {
+    withStore(store => {
+        const r = store.upsertMessageFromSweep(msg({ messageID: "new1", status: "received", text: "recovered" }));
+        assert.equal(r.isNew, true, "a message we never had is the whole point of a sweep");
+        assert.equal(store.getMessage("new1")?.text, "recovered");
+        assert.equal(store.getMessage("new1")?.status, "received");
+    });
+});
+
+test("upsertMessageFromSweep keeps the attachment key-merge (a keyless page can't erase a key)", () => {
+    withStore(store => {
+        store.upsertMessage(
+            msg({ messageID: "m1", attachments: [{ mediaID: "a1", mimeType: "image/jpeg", fileName: "p.jpg", decryptionKey: "KEY" }] })
+        );
+        // A sweep page re-reports the attachment with no key — the common case, since media
+        // decrypts asynchronously. Delegating to upsertMessage is what preserves the COALESCE.
+        store.upsertMessageFromSweep(msg({ messageID: "m1", attachments: [{ mediaID: "a1", mimeType: "image/jpeg", fileName: "p.jpg" }] }));
+        assert.equal(store.getAttachments("m1")[0]?.decryptionKey, "KEY", "the learned key must survive a sweep");
+    });
+});
+
+test("recordProbe records what the PHONE claims without touching what we HAVE", () => {
+    withStore(store => {
+        store.advanceWatermark("c1", "100", 1000, "p1");
+        store.recordProbe("c1", "500", 9999, "p1");
+        const st = store.getSyncState("c1");
+        assert.equal(st?.convLatestId, "500", "the phone's claim is recorded");
+        assert.equal(st?.convTsMs, 9999);
+        assert.equal(
+            st?.hwMsgId,
+            100,
+            "but the watermark is untouched — conflating the two would claim coverage we don't have"
+        );
+    });
+});
+
+test("recordProbe creates a row for a conversation we have never stored a message for", () => {
+    withStore(store => {
+        // Prod's conversations 39 and 208. Discovery must be able to register them.
+        store.recordProbe("39", "750", 1234, "p1");
+        const st = store.getSyncState("39");
+        assert.equal(st?.convLatestId, "750");
+        assert.equal(st?.hwMsgId, 0, "still never swept");
+    });
+});
+
+test("recordSweep advances the watermark ONLY on a clean outcome", () => {
+    withStore(store => {
+        store.advanceWatermark("c1", "100", 1000);
+
+        // capped: read a lot, proved nothing about contiguity → watermark frozen.
+        store.recordSweep("c1", { outcome: "capped", newMax: 900, now: 5000 });
+        assert.equal(store.getSyncState("c1")?.hwMsgId, 100, "capped must not advance the watermark");
+        assert.equal(store.getSyncState("c1")?.outcome, "capped");
+
+        // error: same.
+        store.recordSweep("c1", { outcome: "error", newMax: 900, now: 6000, attempts: 1, nextAttemptAt: 6000 + 30_000, error: "boom" });
+        assert.equal(store.getSyncState("c1")?.hwMsgId, 100, "error must not advance the watermark");
+        assert.equal(store.getSyncState("c1")?.attempts, 1);
+        assert.equal(store.getSyncState("c1")?.lastError, "boom");
+        assert.equal(store.getSyncState("c1")?.nextAttemptAt, 36_000);
+
+        // clean: now it may move.
+        store.recordSweep("c1", { outcome: "clean", newMax: 900, now: 7000 });
+        const st = store.getSyncState("c1");
+        assert.equal(st?.hwMsgId, 900, "only a sweep that proved contiguity moves it");
+        assert.equal(st?.attempts, 0, "a clean sweep clears the failure ladder");
+        assert.equal(st?.lastError, null);
+        assert.equal(st?.sweptAt, 7000);
+    });
+});
+
+test("recordSweep never lowers the watermark, even on a clean sweep of an old page", () => {
+    withStore(store => {
+        store.advanceWatermark("c1", "900", 1000);
+        store.recordSweep("c1", { outcome: "clean", newMax: 100, now: 5000 });
+        assert.equal(store.getSyncState("c1")?.hwMsgId, 900, "monotonic in the SQL, not in the caller");
+    });
+});
+
+test("recordSweep stamps deep_swept_at only for a deep sweep", () => {
+    withStore(store => {
+        store.recordSweep("c1", { outcome: "clean", newMax: 10, now: 1000 });
+        assert.equal(store.getSyncState("c1")?.deepSweptAt, 0, "a shallow sweep must not reset the 24h backstop");
+
+        store.recordSweep("c1", { outcome: "clean", newMax: 20, now: 2000, deep: true });
+        assert.equal(store.getSyncState("c1")?.deepSweptAt, 2000, "a deep sweep does");
+
+        // …and a later shallow sweep must not clear it.
+        store.recordSweep("c1", { outcome: "clean", newMax: 30, now: 3000 });
+        assert.equal(store.getSyncState("c1")?.deepSweptAt, 2000, "and it survives later shallow sweeps");
+    });
+});
