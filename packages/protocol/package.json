@@ -1,6 +1,6 @@
 {
   "name": "@bluebubbles/protocol",
-  "version": "2.0.8",
+  "version": "2.0.10",
   "private": true,
   "type": "module",
   "description": "Shared wire contracts for the BlueBubbles ecosystem. The v1 envelope is FROZEN — thousands of deployed clients depend on it byte-for-byte.",
