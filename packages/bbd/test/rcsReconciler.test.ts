@@ -401,3 +401,155 @@ test("a sweep never resurrects a deleted message", async () => {
         h.cleanup();
     }
 });
+
+// ---- regressions found by the adversarial review (each was reproduced before being fixed) ----
+
+/**
+ * `capped` WAS A FIXPOINT. The watermark deliberately does not advance on capped, so every input
+ * to the gate was byte-identical next tick and the same full-cost 6-page walk was re-issued every
+ * 60s forever, inserting nothing after the first pass. Measured before the fix: 6 page fetches per
+ * tick, for 10 ticks, hwMsgId frozen at 50, attempts 0, nextAttemptAt 0.
+ *
+ * Worse than the waste: a permanently-capped conversation never leaves the never-swept ordering
+ * class, so it holds a sweep slot indefinitely and STARVES every other conversation — the same
+ * permanent-skip failure as setCursor(convId, null, true), reached through queue starvation.
+ */
+test("a capped sweep resumes instead of restarting, and backs off so it cannot spin", async () => {
+    // A history far larger than SWEEP_MAX_MESSAGES, served as an endless cursor chain.
+    let page = 0;
+    const seenCursors: (string | null)[] = [];
+    const h = harness({
+        routes: {
+            "/status": { phoneID: "p1" },
+            "folder=inbox": [conv("c1", "99999")],
+            "folder=archive": [],
+            "/conversations/c1/messages": () => {
+                page += 1;
+                return {
+                    messages: [message(String(2000 + page * 2), "c1"), message(String(2001 + page * 2), "c1")],
+                    cursor: `cur-${page}`
+                };
+            }
+        }
+    });
+    try {
+        h.store.advanceWatermark("c1", "50", 10, "p1");
+
+        await h.rec.tick();
+        const first = h.store.getSyncState("c1");
+        assert.equal(first?.outcome, "capped");
+        assert.equal(first?.hwMsgId, 50, "capped still never advances the watermark");
+        assert.ok(first?.gapCursor, "…but it records WHERE to resume");
+        assert.ok(first!.nextAttemptAt > 1_000_000, "…and backs off rather than re-issuing next tick");
+        const pagesAfterFirst = page;
+
+        // Immediately after: the backoff holds, so the conversation is skipped entirely.
+        await h.rec.tick();
+        assert.equal(page, pagesAfterFirst, "no page fetches at all while the backoff holds");
+
+        // After the backoff, it RESUMES from the stored cursor rather than restarting at the head.
+        seenCursors.length = 0;
+        h.setNow(first!.nextAttemptAt + 1);
+        const before = h.calls.length;
+        await h.rec.tick();
+        const resumedCalls = h.calls.slice(before).filter(c => c.includes("/conversations/c1/messages"));
+        assert.ok(resumedCalls.length > 0, "it does become eligible again");
+        assert.ok(
+            resumedCalls[0]!.includes("cursor="),
+            "the first request of the resumed walk carries the stored cursor — it does NOT restart at the head"
+        );
+    } finally {
+        h.cleanup();
+    }
+});
+
+/**
+ * THE 24h BACKSTOP WAS AN UNBOUNDED WALK. A deep sweep ignores the watermark, which makes
+ * pageMeetsWatermark's `n <= 0` unsatisfiable — so it could only ever stop at end-of-history,
+ * turning the routine daily re-check of a long conversation into a 300-message re-page.
+ */
+test("the 24h deep-sweep backstop reads ONE page, not the whole history", async () => {
+    let pages = 0;
+    const h = harness({
+        routes: {
+            "/status": { phoneID: "p1" },
+            "folder=inbox": [conv("c1", "100")],
+            "folder=archive": [],
+            "/conversations/c1/messages": () => {
+                pages += 1;
+                return { messages: [message(String(90 + pages), "c1")], cursor: `cur-${pages}` };
+            }
+        }
+    });
+    try {
+        // Perfectly current by every currency test, but overdue for the backstop.
+        h.store.advanceWatermark("c1", "100", 1000, "p1");
+        h.store.recordSweep("c1", { outcome: "clean", newMax: 100, newMaxTsMs: 1000, deep: true, now: 0 });
+        h.setNow(25 * 60 * 60_000);
+
+        await h.rec.tick();
+        assert.equal(pages, 1, "the daily backstop costs exactly one page per conversation");
+        assert.equal(h.store.getSyncState("c1")?.deepSweptAt, 25 * 60 * 60_000, "and consumes the interval");
+    } finally {
+        h.cleanup();
+    }
+});
+
+/**
+ * AN EMPTY PAGE CARRYING A NEXT CURSOR ENDED THE SWEEP AS `clean`, advancing the watermark over
+ * ground that was never read. Google can return an empty page mid-walk; end-of-history is the
+ * ABSENT CURSOR alone.
+ */
+test("an empty page with a next cursor is not end-of-history", async () => {
+    let page = 0;
+    const h = harness({
+        routes: {
+            "/status": { phoneID: "p1" },
+            "folder=inbox": [conv("c1", "600")],
+            "folder=archive": [],
+            "/conversations/c1/messages": () => {
+                page += 1;
+                // page 1: EMPTY but with a cursor. page 2: the real messages.
+                if (page === 1) return { messages: [], cursor: "cur-1" };
+                return { messages: [message("600", "c1")] };
+            }
+        }
+    });
+    try {
+        h.store.advanceWatermark("c1", "500", 10, "p1");
+        await h.rec.tick();
+        assert.ok(page >= 2, "the walk continued past the empty page instead of declaring victory");
+        assert.ok(h.store.getMessage("600"), "…and found the message that was behind it");
+    } finally {
+        h.cleanup();
+    }
+});
+
+/**
+ * THE PUSH-THROTTLE LATCH HAD NO EXPIRY. PUSH_THROTTLE_ENDED arrives over the same NDJSON stream
+ * that drops lines under load (a 256-slot per-subscriber buffer), and a stream reconnect cannot
+ * re-deliver it. A missed _ENDED disabled the reconciler for the life of the process, silently —
+ * a give-up with no expiry, which is the precise failure this layer exists to remove.
+ */
+test("a push-throttle latch whose ENDED was dropped expires by itself", async () => {
+    const h = harness({
+        routes: {
+            "/status": { phoneID: "p1" },
+            "folder=inbox": [conv("c1", "500")],
+            "folder=archive": [],
+            "/conversations/c1/messages": { messages: [message("500", "c1")] }
+        }
+    });
+    try {
+        h.rec.setThrottled(true);
+        await h.rec.tick();
+        assert.deepEqual(h.calls, [], "while throttled we make no requests at all");
+
+        // _ENDED never arrives. Half an hour later the latch must let go on its own.
+        h.setNow(1_000_000 + 31 * 60_000);
+        await h.rec.tick();
+        assert.ok(h.calls.length > 0, "the latch expired rather than disabling recovery forever");
+    } finally {
+        h.cleanup();
+    }
+});

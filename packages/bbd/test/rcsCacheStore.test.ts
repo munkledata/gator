@@ -631,3 +631,108 @@ test("recordSweep stamps deep_swept_at only for a deep sweep", () => {
         assert.equal(store.getSyncState("c1")?.deepSweptAt, 2000, "and it survives later shallow sweeps");
     });
 });
+
+// ---- regressions found by the adversarial review of Phase 3 (all previously shipping bugs) ----
+
+/**
+ * THE WATERMARK COULD MOVE BACKWARD.
+ *
+ * advanceWatermark's re-pair branch tested `stored <> incoming` phone id. The LIVE path passes no
+ * phone id (it has none — only the reconciler polls /status), while the reconciler's recordProbe
+ * stamps the real one on the same row. So `'p1' <> ''` fired the RESET branch on ordinary live
+ * traffic and set the watermark unconditionally, in EITHER direction: probe stamps p1, a live
+ * message id 12 arrives, and a watermark of 1600 became 12.
+ *
+ * An empty phone id means "the caller does not know", never "a different phone".
+ */
+test("an unknown phone id can never reset or lower the watermark", () => {
+    withStore(store => {
+        store.advanceWatermark("c1", "1600", 9000); // live path — no phone id
+        store.recordProbe("c1", "1600", 9000, "p1"); // discovery stamps the real one
+        assert.equal(store.getSyncState("c1")?.phoneId, "p1");
+
+        store.advanceWatermark("c1", "12", 100); // an OLD live message
+        assert.equal(store.getSyncState("c1")?.hwMsgId, 1600, "an unknown caller must not reset the watermark");
+        assert.equal(store.getSyncState("c1")?.phoneId, "p1", "…nor erase the known phone id");
+
+        // A GENUINE re-pair must still reset — the branch has to remain reachable.
+        store.advanceWatermark("c1", "5", 50, "p2");
+        const st = store.getSyncState("c1");
+        assert.equal(st?.hwMsgId, 5, "a different KNOWN phone is a new id space and does reset");
+        assert.equal(st?.phoneId, "p2");
+    });
+});
+
+/**
+ * `capped` WAS A FIXPOINT. The watermark deliberately does not advance on capped, so every input
+ * to the gate was identical next tick and the same full-cost walk re-issued forever — and because
+ * a capped conversation never leaves the never-swept ordering class, it held a sweep slot
+ * indefinitely and starved every other conversation.
+ */
+test("a capped sweep stores a resume cursor and a backoff; a clean sweep clears them", () => {
+    withStore(store => {
+        store.recordSweep("c1", {
+            outcome: "capped",
+            newMax: 900,
+            now: 2000,
+            nextAttemptAt: 2000 + 300_000,
+            gapCursor: "resume-here"
+        });
+        const capped = store.getSyncState("c1");
+        assert.equal(capped?.gapCursor, "resume-here", "the walk must be able to resume, not restart");
+        assert.equal(capped?.nextAttemptAt, 302_000, "…and must not be re-issued on the very next tick");
+        assert.equal(capped?.hwMsgId, 0, "the watermark still does not advance on capped");
+
+        store.recordSweep("c1", { outcome: "clean", newMax: 900, newMaxTsMs: 55, now: 3000 });
+        assert.equal(store.getSyncState("c1")?.gapCursor, null, "a completed walk clears its resume point");
+    });
+});
+
+/**
+ * hw_ts_ms NEVER ROSE, so the DEGRADED gate (used when the sidecar sends no latestMessageID) was
+ * permanently satisfied and the conversation re-swept on every single tick, forever.
+ */
+test("a clean sweep raises hw_ts_ms alongside the watermark", () => {
+    withStore(store => {
+        store.recordSweep("c1", { outcome: "clean", newMax: 900, newMaxTsMs: 77_000, now: 1000 });
+        assert.equal(store.getSyncState("c1")?.hwTsMs, 77_000, "the degraded gate's only input must move");
+
+        // …and it is monotonic like the id.
+        store.recordSweep("c1", { outcome: "clean", newMax: 1000, newMaxTsMs: 5, now: 2000 });
+        assert.equal(store.getSyncState("c1")?.hwTsMs, 77_000, "never lowered by a later page with an older ts");
+    });
+});
+
+/**
+ * A stale sweep page could blank a timestamp — re-sorting the message to 1970, which reads as data
+ * loss — or blank the sender, or flip senderIsMe so a bubble changed sides.
+ */
+test("upsertMessageFromSweep guards every field a partial page can degrade", () => {
+    withStore(store => {
+        store.upsertMessage(
+            msg({ messageID: "m1", sender: "+15551234567", senderIsMe: true, text: "hi", timestampMs: 9999, status: "read", statusRaw: "OUTGOING_DISPLAYED" })
+        );
+        // A partial re-read: no text, no timestamp, no sender, senderIsMe absent, staler status.
+        store.upsertMessageFromSweep(
+            msg({ messageID: "m1", sender: "", senderIsMe: false, text: "", timestampMs: 0, status: "sent", statusRaw: "OUTGOING_COMPLETE" })
+        );
+        const m = store.getMessage("m1");
+        assert.equal(m?.timestampMs, 9999, "a blank timestamp must not re-sort the message to 1970");
+        assert.equal(m?.sender, "+15551234567", "a blank sender must not erase the stored one");
+        assert.equal(m?.senderIsMe, true, "senderIsMe must not flip a bubble to the other side");
+        assert.equal(m?.status, "read", "status must not regress");
+        assert.equal(m?.text, "hi", "text must not be blanked");
+    });
+});
+
+test("deep_swept_at is consumed only by a deep sweep that actually completed", () => {
+    withStore(store => {
+        // A capped deep sweep re-read nothing conclusive; burning the 24h interval on it would
+        // disable the interior-hole backstop for a full day.
+        store.recordSweep("c1", { outcome: "capped", newMax: 0, deep: false, now: 1000 });
+        assert.equal(store.getSyncState("c1")?.deepSweptAt, 0);
+
+        store.recordSweep("c1", { outcome: "clean", newMax: 10, newMaxTsMs: 1, deep: true, now: 2000 });
+        assert.equal(store.getSyncState("c1")?.deepSweptAt, 2000, "a completed deep sweep does consume it");
+    });
+});

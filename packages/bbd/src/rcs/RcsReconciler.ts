@@ -346,7 +346,13 @@ export class RcsReconciler implements Service {
                     break;
                 }
                 if (pages >= maxPages || seenMessages >= SWEEP_MAX_MESSAGES) {
-                    outcome = "capped";
+                    // FOR THE 24h BACKSTOP, EXHAUSTING THE BUDGET *IS* SUCCESS. It is a bounded
+                    // spot-check of the newest page, not an attempt to walk history, so completing
+                    // that page is the whole job. Reporting `capped` here would leave deep_swept_at
+                    // unstamped (only a clean deep sweep consumes the interval), so the backstop
+                    // would re-fire every single tick — forever, on every healthy conversation.
+                    // A budget exhausted by any OTHER reason genuinely means more history remains.
+                    outcome = reason === "deep-sweep" ? "clean" : "capped";
                     break;
                 }
 
