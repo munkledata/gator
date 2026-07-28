@@ -265,3 +265,243 @@ test("repairOrphanedConversations handles a thread where every message is outbou
         assert.deepEqual(conv?.participants, [], "no counterparty known yet, so no bogus participant");
     });
 });
+
+// ---- Phase 2: forward-currency tables (watermarks + ingest journal) ----
+
+test("seeding migrates an EXISTING pre-Phase-2 rcs.db exactly once", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-rcs-seed-"));
+    const dbPath = path.join(dir, "rcs.db");
+    try {
+        // Build a database the way the PRE-Phase-2 server left prod: messages and a backfill
+        // cursor, and none of the forward-currency tables. This is the actual upgrade moment —
+        // constructing a fresh RcsCacheStore first would mark an empty file "seeded" and test
+        // nothing.
+        const legacy = new Database(dbPath);
+        legacy.exec(
+            `CREATE TABLE rcs_messages (
+                 id TEXT PRIMARY KEY, conv_id TEXT NOT NULL, sender TEXT NOT NULL, sender_is_me INTEGER NOT NULL,
+                 text TEXT, ts_ms INTEGER NOT NULL, type TEXT NOT NULL, status TEXT NOT NULL,
+                 status_raw TEXT, is_mms INTEGER NOT NULL
+             );
+             CREATE TABLE rcs_cursor (conv_id TEXT PRIMARY KEY, cursor TEXT, backfilled_complete INTEGER NOT NULL);
+             INSERT INTO rcs_cursor VALUES ('a', 'legacy-cursor', 1);`
+        );
+        const ins = legacy.prepare(
+            "INSERT INTO rcs_messages VALUES (?,?,'+1555',1,'hi',?,'RCS','sent',NULL,0)"
+        );
+        ins.run("100", "a", 10);
+        ins.run("101", "a", 20);
+        ins.run("50", "b", 5);
+        legacy.close();
+
+        const readAll = (): { journal: number; seq: number; gen: string; wm: Record<string, number> } => {
+            const raw = new Database(dbPath, { readonly: true });
+            const journal = (raw.prepare("SELECT COUNT(*) c FROM rcs_ingest_log").get() as { c: number }).c;
+            const seqRow = raw.prepare("SELECT v FROM rcs_meta WHERE k='seq'").get() as { v: string } | undefined;
+            const genRow = raw.prepare("SELECT v FROM rcs_meta WHERE k='generation'").get() as
+                | { v: string }
+                | undefined;
+            const wm: Record<string, number> = {};
+            for (const r of raw.prepare("SELECT conv_id, hw_msg_id FROM rcs_sync_state").all() as {
+                conv_id: string;
+                hw_msg_id: number;
+            }[]) {
+                wm[r.conv_id] = r.hw_msg_id;
+            }
+            raw.close();
+            return { journal, seq: Number(seqRow?.v ?? 0), gen: genRow?.v ?? "", wm };
+        };
+
+        // THE UPGRADE: new code opens the old file.
+        const first = new RcsCacheStore(dbPath);
+        const seeded = readAll();
+        assert.equal(seeded.journal, 3, "existing history is journalled once");
+        assert.equal(seeded.seq, 3, "the counter starts at the journal head, not at 0");
+        assert.ok(seeded.gen.length > 0, "a generation uuid is minted");
+        assert.deepEqual(seeded.wm, { a: 101, b: 50 }, "watermark per conversation = max numeric id");
+        assert.equal(first.currentSeq(), 3);
+        // The pre-existing backfill cursor must survive untouched — two tables, two jobs.
+        assert.deepEqual(first.getCursor("a"), { cursor: "legacy-cursor", backfilledComplete: true });
+
+        // Re-opening must change absolutely nothing. The `seeded` marker makes this explicit
+        // rather than relying on INSERT OR IGNORE, which would silently swallow a seq collision
+        // for any message that reached rcs_messages without a journal entry.
+        const second = new RcsCacheStore(dbPath);
+        assert.deepEqual(readAll(), seeded, "re-opening must not re-seed, renumber, or re-mint");
+        assert.equal(second.generation(), seeded.gen, "the generation is stable, so a client cursor stays valid");
+
+        // A DIFFERENT file mints a DIFFERENT generation — that is the whole point of the uuid:
+        // a restored or recreated rcs.db must invalidate a client's cursor, not silently reuse it.
+        const other = new RcsCacheStore(path.join(dir, "other.db"));
+        assert.notEqual(other.generation(), seeded.gen);
+    } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+test("a fresh database seeds to an empty journal, not a bogus one", () => {
+    withStore(store => {
+        assert.equal(store.currentSeq(), 0, "nothing learned yet");
+        assert.equal(store.listIngestedSince(0).length, 0);
+        assert.ok(store.generation().length > 0, "but it still has an identity");
+    });
+});
+
+test("bumpIngestSeq moves a message to the head without duplicating it", () => {
+    withStore(store => {
+        const s1 = store.bumpIngestSeq("m1");
+        const s2 = store.bumpIngestSeq("m2");
+        assert.equal(s1, 1);
+        assert.equal(s2, 2);
+
+        // A status change on m1 must resurface it — new information a client still needs — but
+        // as a MOVE, not a second row: seq is UNIQUE, one message occupies one slot.
+        const s1b = store.bumpIngestSeq("m1");
+        assert.equal(s1b, 3, "re-journalling assigns a fresh head seq");
+        assert.deepEqual(
+            store.listIngestedSince(0),
+            [
+                { msgId: "m2", seq: 2 },
+                { msgId: "m1", seq: 3 }
+            ],
+            "m1 moved to the head; it did not duplicate"
+        );
+        assert.equal(store.currentSeq(), 3);
+    });
+});
+
+test("listIngestedSince pages forward with no gaps and no repeats", () => {
+    withStore(store => {
+        for (let i = 1; i <= 10; i += 1) store.bumpIngestSeq(`m${i}`);
+
+        const seen: string[] = [];
+        let cursor = 0;
+        for (;;) {
+            const page = store.listIngestedSince(cursor, 3);
+            if (page.length === 0) break;
+            for (const row of page) {
+                assert.ok(row.seq > cursor, "a page must never return anything at or before the cursor");
+                seen.push(row.msgId);
+            }
+            cursor = page[page.length - 1]!.seq;
+        }
+        assert.equal(seen.length, 10, "every message surfaced exactly once across the pages");
+        assert.equal(new Set(seen).size, 10, "no repeats");
+        assert.deepEqual(seen, Array.from({ length: 10 }, (_, i) => `m${i + 1}`), "in learn order");
+    });
+});
+
+test("advanceWatermark only ever moves forward, and ignores non-numeric ids", () => {
+    withStore(store => {
+        store.advanceWatermark("conv1", "100", 1000);
+        assert.equal(store.getSyncState("conv1")?.hwMsgId, 100);
+
+        // An older message arriving late (a backfill page, a re-delivery) must NOT lower it —
+        // a watermark that can regress silently re-opens a gap the sweep already closed.
+        store.advanceWatermark("conv1", "50", 500);
+        assert.equal(store.getSyncState("conv1")?.hwMsgId, 100, "watermark must not regress");
+        assert.equal(store.getSyncState("conv1")?.hwTsMs, 1000, "and neither must its timestamp");
+
+        store.advanceWatermark("conv1", "101", 2000);
+        assert.equal(store.getSyncState("conv1")?.hwMsgId, 101, "a newer id advances it");
+
+        // A non-numeric id cannot participate in an ordering, so it must be skipped rather than
+        // coerced into NaN and compared.
+        store.advanceWatermark("conv1", "not-a-number", 9999);
+        assert.equal(store.getSyncState("conv1")?.hwMsgId, 101, "a non-numeric id changes nothing");
+        assert.equal(store.getSyncState("conv1")?.hwTsMs, 2000);
+    });
+});
+
+/**
+ * THE ARGUMENT-ORDER TRAP. `advanceWatermark(convId, msgId, ...)` takes two strings in a row, so
+ * swapping them typechecks perfectly and fails silently — I made exactly this mistake writing the
+ * listener call. This pins the contract: the watermark is keyed by CONVERSATION and valued by
+ * MESSAGE id, never the reverse.
+ */
+test("advanceWatermark keys by conversation and values by message id", () => {
+    withStore(store => {
+        store.advanceWatermark("conv-A", "500", 1000);
+        assert.equal(store.getSyncState("conv-A")?.hwMsgId, 500, "keyed by conversation");
+        assert.equal(store.getSyncState("500"), undefined, "the message id must NOT become a row key");
+    });
+});
+
+test("a different phoneId resets the watermark instead of comparing incomparable ids", () => {
+    withStore(store => {
+        store.advanceWatermark("conv1", "9000", 1000, "phone-A");
+        assert.equal(store.getSyncState("conv1")?.hwMsgId, 9000);
+
+        // A re-pair means a whole new id space. A LOWER id under a new phone must take effect —
+        // the alternative is suppressing sweeps forever under a stale, meaningless high number.
+        store.advanceWatermark("conv1", "12", 2000, "phone-B");
+        const st = store.getSyncState("conv1");
+        assert.equal(st?.hwMsgId, 12, "a new pairing resets rather than keeping the old high-water");
+        assert.equal(st?.phoneId, "phone-B");
+
+        // …and within the new phone, monotonicity resumes.
+        store.advanceWatermark("conv1", "11", 3000, "phone-B");
+        assert.equal(store.getSyncState("conv1")?.hwMsgId, 12);
+    });
+});
+
+test("resetWatermarksForPhone zeroes every conversation", () => {
+    withStore(store => {
+        store.advanceWatermark("a", "10", 1, "p1");
+        store.advanceWatermark("b", "20", 2, "p1");
+        store.resetWatermarksForPhone("p2");
+        for (const st of store.listSyncStates()) {
+            assert.equal(st.hwMsgId, 0, `${st.convId} watermark cleared`);
+            assert.equal(st.phoneId, "p2");
+        }
+        assert.equal(store.listSyncStates().length, 2);
+    });
+});
+
+test("Phase 2 does not touch rcs_cursor — the two tables stay independent", () => {
+    withStore(store => {
+        // The original bug was conflating "how far back have we walked" with "are we current".
+        store.setCursor("conv1", "opaque-cursor", true);
+        store.advanceWatermark("conv1", "999", 1000);
+        store.bumpIngestSeq("999");
+
+        const cur = store.getCursor("conv1");
+        assert.equal(cur?.cursor, "opaque-cursor", "forward bookkeeping must not disturb the backfill cursor");
+        assert.equal(cur?.backfilledComplete, true, "…including its completion flag");
+        assert.equal(store.getSyncState("conv1")?.hwMsgId, 999);
+    });
+});
+
+/**
+ * PIN FOR PHASE 3, from real prod data. Seeding derives watermarks from `rcs_messages`, so a
+ * conversation with a live snippet and ZERO stored messages gets NO row at all — not a row with
+ * `hw_msg_id = 0`. On the prod copy that is conversations 39 and 208, which are precisely the two
+ * the reconciler must repair.
+ *
+ * So the sweep's "never swept" test must treat a MISSING row and `hw_msg_id === 0` identically.
+ * If it only checks `state.hwMsgId === 0` it will read `undefined`, skip, and the two
+ * conversations this whole plan exists to recover stay empty forever.
+ */
+test("a conversation with no stored messages has NO sync_state row (Phase 3 must treat that as never-swept)", () => {
+    withStore(store => {
+        store.upsertConversation({
+            conversationID: "empty-conv",
+            type: "RCS",
+            name: "Ghost",
+            participants: ["+1555"],
+            isGroup: false,
+            lastMessageSnippet: "a live snippet with nothing stored",
+            lastMessageTimestampMs: 5000,
+            unread: false
+        });
+        assert.equal(store.countMessages("empty-conv"), 0);
+        assert.equal(
+            store.getSyncState("empty-conv"),
+            undefined,
+            "no row — NOT a row with hwMsgId 0. `state?.hwMsgId === 0` would be false here."
+        );
+        // The safe predicate Phase 3 must use:
+        const st = store.getSyncState("empty-conv");
+        assert.equal(!st || st.hwMsgId === 0, true, "missing-or-zero is the never-swept test");
+    });
+});

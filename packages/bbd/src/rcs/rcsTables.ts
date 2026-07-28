@@ -83,3 +83,67 @@ export const rcsCursorTable = sqliteTable("rcs_cursor", {
     cursor: text("cursor"),
     backfilledComplete: integer("backfilled_complete").notNull()
 });
+
+/**
+ * FORWARD currency — "how current are we with the phone, per conversation?"
+ *
+ * Deliberately a SEPARATE table from {@link rcsCursorTable}, which answers the opposite
+ * question ("how far BACK have we walked?"). Conflating the two is the original bug: a
+ * `backfilled_complete` flag correctly describing the past ("we reached the oldest message the
+ * phone holds") was used to skip the conversation forever, turning a statement about history
+ * into a permanent decision about the future. The forward sweep reads only this table and never
+ * `rcs_cursor`; the backward backfill writes only `rcs_cursor` and never this one.
+ *
+ * The watermark is the numeric Google messageID, NOT the timestamp. Measured on prod's 4,496
+ * rows: id order agrees with time order on 499/499 adjacent pairs among the 500 newest, but on
+ * only 912 of 4,495 pairs globally — 831 rows carry ids > 15000 with 1970 timestamps, two have
+ * ts_ms = 0, and ids 15996/15997 share a second. Id is safe for live arrivals; the timestamp is
+ * kept for diagnostics and as the degraded fallback when the sidecar sends no `latestMessageID`.
+ */
+export const rcsSyncStateTable = sqliteTable("rcs_sync_state", {
+    convId: text("conv_id").primaryKey(),
+    /** Scopes the watermark to one pairing — a re-pair means a different id space entirely. */
+    phoneId: text("phone_id").notNull().default(""),
+    /** Numeric messageID high-water: the newest id we hold for this conversation. */
+    hwMsgId: integer("hw_msg_id").notNull().default(0),
+    /** Diagnostics + degraded fallback only. Never the primary gap test — see above. */
+    hwTsMs: integer("hw_ts_ms").notNull().default(0),
+    /** `Conversation.latestMessageID` as last reported by discovery. */
+    convLatestId: text("conv_latest_id").notNull().default(""),
+    /** `Conversation.lastMessageTimestamp` as last reported by discovery. */
+    convTsMs: integer("conv_ts_ms").notNull().default(0),
+    sweptAt: integer("swept_at").notNull().default(0),
+    /** Last watermark-IGNORING re-walk from page 1. The only thing that finds interior holes. */
+    deepSweptAt: integer("deep_swept_at").notNull().default(0),
+    attempts: integer("attempts").notNull().default(0),
+    /** Backoff only — NEVER a terminal state. Nothing here may mean "give up forever". */
+    nextAttemptAt: integer("next_attempt_at").notNull().default(0),
+    /** ''|clean|capped|error|cooldown */
+    outcome: text("outcome").notNull().default(""),
+    lastError: text("last_error")
+});
+
+/**
+ * The app-facing journal — "what has this server learned, and in what order?"
+ *
+ * A monotonic per-message sequence so a client can ask "everything since N" instead of relying
+ * on having been connected at the right instant. `seq` is UNIQUE, so a message appears exactly
+ * once; re-journalling a changed message MOVES it to the head rather than duplicating it.
+ */
+export const rcsIngestLogTable = sqliteTable("rcs_ingest_log", {
+    msgId: text("msg_id").primaryKey(),
+    seq: integer("seq").notNull()
+});
+
+/**
+ * Tiny key/value sidecar for the journal counter (`seq`), the per-file `generation` uuid, and
+ * the one-shot `seeded` marker.
+ *
+ * `generation` exists so a deleted or restored `rcs.db` cannot silently suppress everything: a
+ * new file mints a new uuid, and a client whose stored generation no longer matches knows to
+ * reset its cursor rather than trusting a sequence number from a different history.
+ */
+export const rcsMetaTable = sqliteTable("rcs_meta", {
+    k: text("k").primaryKey(),
+    v: text("v").notNull()
+});

@@ -365,6 +365,28 @@ export class RcsListener implements Service {
             this.#deps.logger.error("rcs listener: cache upsert failed", e);
             return;
         }
+
+        // FORWARD-CURRENCY BOOKKEEPING (Phase 2 — recorded now, acted on by the Phase 3 sweep).
+        //
+        // Two separate facts, deliberately not one:
+        //   - the watermark says "this is the newest id we hold for this conversation", which is
+        //     what lets a later sweep decide whether the phone has moved on without us;
+        //   - the journal says "we learned this, at this position", which is what lets a client
+        //     ask for everything since N instead of having to have been connected at the instant.
+        //
+        // Gated on `isNew || changed` so the common re-delivery — socket and FCM both carrying the
+        // same message — neither churns the journal nor drags an old row back to the head. Wrapped
+        // because bookkeeping must never be able to break message fanout: a message that arrives
+        // and is not journalled is recoverable by the sweep, but a throw here would drop it
+        // entirely, which is the failure mode this whole plan exists to remove.
+        if (isNew || changed) {
+            try {
+                this.#deps.cache.advanceWatermark(msg.conversationID, msg.messageID, msg.timestampMs ?? 0);
+                this.#deps.cache.bumpIngestSeq(msg.messageID);
+            } catch (e) {
+                this.#deps.logger.warn(`rcs listener: forward-currency bookkeeping failed: ${(e as Error)?.message ?? e}`);
+            }
+        }
         // TEMP diagnostic (reaction-on-media investigation): log every incoming frame's shape. A
         // reaction that surfaces as a NEW message-with-attachment (spurious file push + attachment
         // bubble) will show here as `isNew=true atts>0`; a native reaction shows as a reaction diff.

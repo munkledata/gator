@@ -1,4 +1,5 @@
 import Database from "better-sqlite3";
+import { randomUUID } from "node:crypto";
 import { drizzle, type BetterSQLite3Database } from "drizzle-orm/better-sqlite3";
 import { eq, and, desc, isNull } from "drizzle-orm";
 import {
@@ -6,7 +7,8 @@ import {
     rcsMessagesTable,
     rcsAttachmentsTable,
     rcsReactionsTable,
-    rcsCursorTable
+    rcsCursorTable,
+    rcsSyncStateTable
 } from "./rcsTables";
 import type {
     RcsSidecarAttachment,
@@ -19,6 +21,9 @@ import type {
 export interface StoredRcsAttachment extends RcsSidecarAttachment {
     messageId: string;
 }
+
+/** One row of `rcs_sync_state` — a conversation's FORWARD currency (see the table doc). */
+export type RcsSyncState = typeof rcsSyncStateTable.$inferSelect;
 
 /** Per-conversation backfill cursor state. */
 export interface RcsCursorState {
@@ -35,6 +40,8 @@ export interface RcsCursorState {
  */
 export class RcsCacheStore {
     readonly #db: BetterSQLite3Database;
+    /** The raw handle, kept for the seeding + counter statements Drizzle can't express. */
+    readonly #sqlite: Database.Database;
 
     constructor(dbPath: string) {
         const sqlite = new Database(dbPath);
@@ -60,9 +67,86 @@ export class RcsCacheStore {
              );
              CREATE TABLE IF NOT EXISTS rcs_cursor (
                  conv_id TEXT PRIMARY KEY, cursor TEXT, backfilled_complete INTEGER NOT NULL
-             );`
+             );
+             CREATE TABLE IF NOT EXISTS rcs_sync_state (
+                 conv_id         TEXT PRIMARY KEY,
+                 phone_id        TEXT    NOT NULL DEFAULT '',
+                 hw_msg_id       INTEGER NOT NULL DEFAULT 0,
+                 hw_ts_ms        INTEGER NOT NULL DEFAULT 0,
+                 conv_latest_id  TEXT    NOT NULL DEFAULT '',
+                 conv_ts_ms      INTEGER NOT NULL DEFAULT 0,
+                 swept_at        INTEGER NOT NULL DEFAULT 0,
+                 deep_swept_at   INTEGER NOT NULL DEFAULT 0,
+                 attempts        INTEGER NOT NULL DEFAULT 0,
+                 next_attempt_at INTEGER NOT NULL DEFAULT 0,
+                 outcome         TEXT    NOT NULL DEFAULT '',
+                 last_error      TEXT
+             );
+             CREATE INDEX IF NOT EXISTS idx_rcs_sync_due ON rcs_sync_state (next_attempt_at);
+             CREATE TABLE IF NOT EXISTS rcs_ingest_log (
+                 msg_id TEXT PRIMARY KEY,
+                 seq    INTEGER NOT NULL
+             );
+             CREATE UNIQUE INDEX IF NOT EXISTS idx_rcs_ingest_seq ON rcs_ingest_log (seq);
+             CREATE TABLE IF NOT EXISTS rcs_meta (k TEXT PRIMARY KEY, v TEXT NOT NULL);`
         );
+        this.#sqlite = sqlite;
         this.#db = drizzle(sqlite);
+        this.#seedForwardState();
+    }
+
+    /**
+     * One-shot seeding of the forward-currency tables from the history already on disk. Runs
+     * inside the constructor, immediately after the DDL, and is a no-op on every later boot.
+     *
+     * GUARDED BY A `seeded` MARKER RATHER THAN RELYING ON `INSERT OR IGNORE` ALONE. The plan
+     * called the raw statements self-idempotent, and for the rows they touch they are — but
+     * re-running them is not merely wasteful, it is subtly WRONG. `rcs_ingest_log.seq` carries a
+     * UNIQUE index, and the seed assigns `ROW_NUMBER()` over all of `rcs_messages`. On a second
+     * run any message that reached `rcs_messages` WITHOUT a journal entry (the backward backfill
+     * writes messages and deliberately does not journal them) would be handed a row number that
+     * some existing row already owns, and `INSERT OR IGNORE` would swallow the collision — so the
+     * message would be silently skipped rather than journalled. A marker makes "seed exactly once"
+     * explicit instead of emergent.
+     *
+     * Everything here is additive: no existing table is read for anything but its contents, and
+     * `rcs_cursor` is not touched, reset, or redefined.
+     */
+    #seedForwardState(): void {
+        const already = this.#sqlite.prepare("SELECT v FROM rcs_meta WHERE k = 'seeded'").get() as
+            | { v: string }
+            | undefined;
+        if (already) return;
+
+        this.#sqlite.transaction(() => {
+            // A uuid minted once per rcs.db FILE. If the file is deleted or restored from a
+            // backup, a new uuid is minted and a client can tell its cursor is meaningless
+            // instead of trusting a sequence number from a different history.
+            this.#sqlite
+                .prepare("INSERT OR IGNORE INTO rcs_meta (k, v) VALUES ('generation', ?)")
+                .run(randomUUID());
+
+            // Seed the journal from what we already hold, in (ts, id) order, so a client's first
+            // pull starts at the head rather than replaying the entire cache as "new".
+            this.#sqlite.exec(
+                `INSERT OR IGNORE INTO rcs_ingest_log (msg_id, seq)
+                   SELECT id, ROW_NUMBER() OVER (ORDER BY ts_ms, CAST(id AS INTEGER)) FROM rcs_messages;`
+            );
+            this.#sqlite.exec(
+                `INSERT OR IGNORE INTO rcs_meta (k, v)
+                   VALUES ('seq', (SELECT COALESCE(MAX(seq), 0) FROM rcs_ingest_log));`
+            );
+
+            // Seed watermarks from stored history so the first sweep is not a full re-page.
+            this.#sqlite.exec(
+                `INSERT OR IGNORE INTO rcs_sync_state (conv_id, hw_msg_id, hw_ts_ms)
+                   SELECT conv_id, MAX(CAST(id AS INTEGER)), MAX(ts_ms) FROM rcs_messages GROUP BY conv_id;`
+            );
+
+            this.#sqlite.prepare("INSERT OR REPLACE INTO rcs_meta (k, v) VALUES ('seeded', ?)").run(
+                String(Date.now())
+            );
+        })();
     }
 
     // ---- conversations ----
@@ -333,6 +417,128 @@ export class RcsCacheStore {
             .onConflictDoUpdate({ target: rcsCursorTable.convId, set: row })
             .run();
     }
+
+    // ---- forward currency: the ingest journal ----
+
+    /** The uuid minted for THIS `rcs.db` file. A client whose stored value differs must reset. */
+    generation(): string {
+        const row = this.#sqlite.prepare("SELECT v FROM rcs_meta WHERE k = 'generation'").get() as
+            | { v: string }
+            | undefined;
+        return row?.v ?? "";
+    }
+
+    /** Current journal head. A client that has seen this seq is fully caught up. */
+    currentSeq(): number {
+        const row = this.#sqlite.prepare("SELECT v FROM rcs_meta WHERE k = 'seq'").get() as { v: string } | undefined;
+        return row ? Number(row.v) || 0 : 0;
+    }
+
+    /**
+     * Record that we learned something about `msgId`, returning its new seq.
+     *
+     * MOVES an already-journalled message to the head rather than duplicating it: a status change
+     * (sent → delivered → read) is new information a client still needs, and `seq` is UNIQUE so a
+     * message can only occupy one slot. Callers gate this on the upsert actually reporting
+     * `isNew || changed`, so a re-delivered duplicate — the common case, since socket and FCM both
+     * carry the same message — does not churn the journal or drag old rows to the head.
+     */
+    bumpIngestSeq(msgId: string): number {
+        return this.#sqlite.transaction(() => {
+            const next = this.currentSeq() + 1;
+            this.#sqlite.prepare("INSERT OR REPLACE INTO rcs_meta (k, v) VALUES ('seq', ?)").run(String(next));
+            this.#sqlite
+                .prepare(
+                    `INSERT INTO rcs_ingest_log (msg_id, seq) VALUES (?, ?)
+                     ON CONFLICT(msg_id) DO UPDATE SET seq = excluded.seq`
+                )
+                .run(msgId, next);
+            return next;
+        })();
+    }
+
+    /**
+     * Message ids learned after `seq`, oldest-first, at most `limit`. The ordering is by `seq`,
+     * not by timestamp — the point of the journal is "the order this server learned things",
+     * which is the only order a resumable cursor can rely on.
+     */
+    listIngestedSince(seq: number, limit = 500): { msgId: string; seq: number }[] {
+        return this.#sqlite
+            .prepare("SELECT msg_id AS msgId, seq FROM rcs_ingest_log WHERE seq > ? ORDER BY seq ASC LIMIT ?")
+            .all(seq, limit) as { msgId: string; seq: number }[];
+    }
+
+    // ---- forward currency: per-conversation watermarks ----
+
+    getSyncState(convId: string): RcsSyncState | undefined {
+        const row = this.#db
+            .select()
+            .from(rcsSyncStateTable)
+            .where(eq(rcsSyncStateTable.convId, convId))
+            .get();
+        return row ? { ...row, lastError: row.lastError ?? null } : undefined;
+    }
+
+    listSyncStates(): RcsSyncState[] {
+        return this.#db
+            .select()
+            .from(rcsSyncStateTable)
+            .all()
+            .map(row => ({ ...row, lastError: row.lastError ?? null }));
+    }
+
+    /**
+     * Raise a conversation's high-water mark. MONOTONIC BY CONSTRUCTION — it can only ever move
+     * forward, and only for the same `phoneId`.
+     *
+     * A watermark that could go backwards would silently re-open a gap the sweep had already
+     * closed; one that could be lowered by a stale page would re-sweep forever. So the guard lives
+     * in the SQL (`WHERE excluded.hw_msg_id > hw_msg_id`) rather than in a caller that might
+     * forget it.
+     *
+     * A DIFFERENT `phoneId` means a different id space entirely — a re-pair. Rather than compare
+     * incomparable ids, the row resets to the new phone's value.
+     */
+    advanceWatermark(convId: string, msgId: string, tsMs: number, phoneId = ""): void {
+        const numeric = numericMessageId(msgId);
+        if (numeric <= 0) return; // non-numeric ids can't participate in an ordering
+        this.#sqlite
+            .prepare(
+                `INSERT INTO rcs_sync_state (conv_id, phone_id, hw_msg_id, hw_ts_ms)
+                 VALUES (@conv, @phone, @id, @ts)
+                 ON CONFLICT(conv_id) DO UPDATE SET
+                     hw_msg_id = CASE WHEN rcs_sync_state.phone_id <> @phone THEN @id
+                                      WHEN @id > rcs_sync_state.hw_msg_id THEN @id
+                                      ELSE rcs_sync_state.hw_msg_id END,
+                     hw_ts_ms  = CASE WHEN rcs_sync_state.phone_id <> @phone THEN @ts
+                                      WHEN @id > rcs_sync_state.hw_msg_id THEN @ts
+                                      ELSE rcs_sync_state.hw_ts_ms END,
+                     phone_id  = @phone`
+            )
+            .run({ conv: convId, phone: phoneId, id: numeric, ts: tsMs });
+    }
+
+    /**
+     * Reset every watermark to 0 — used when `/status` reports a different `phoneID` than the one
+     * the watermarks were recorded under. A new pairing means a new message-id space, so keeping
+     * the old numbers would suppress sweeps for conversations we have nothing for.
+     */
+    resetWatermarksForPhone(phoneId: string): void {
+        this.#sqlite
+            .prepare("UPDATE rcs_sync_state SET hw_msg_id = 0, hw_ts_ms = 0, phone_id = ?")
+            .run(phoneId);
+    }
+}
+
+/**
+ * Google message ids are decimal strings in practice (prod: all 4,496 numeric, 17..16000), but
+ * the wire type is a string and nothing guarantees it. Returns 0 for anything that is not a
+ * clean non-negative integer so callers can skip it rather than coerce `NaN` into a comparison.
+ */
+export function numericMessageId(id: string): number {
+    if (!/^\d+$/.test(id)) return 0;
+    const n = Number(id);
+    return Number.isSafeInteger(n) ? n : 0;
 }
 
 function rowToConversation(row: typeof rcsConversationsTable.$inferSelect): RcsSidecarConversation {
