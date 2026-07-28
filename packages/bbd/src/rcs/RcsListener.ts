@@ -56,6 +56,21 @@ const BACKFILL_MSGS_PER_CONV = 200;
 const BACKFILL_PAGE_SIZE = 50;
 
 /**
+ * Hard cap on ONE backfill page request. Just past the sidecar's own 30s `rpcTimeout`, so
+ * in the normal case Go times the libgm call out first and answers with the real, specific
+ * error ("timed out waiting for Google Messages") instead of us aborting a request that was
+ * about to explain itself.
+ *
+ * This exists because `fetch` without a signal waits FOREVER. `#backfillOne` is awaited
+ * inside the `#backfilling` guard below, whose `finally` cannot run if the await never
+ * returns — so a single wedged page permanently disabled ALL history backfill for the life
+ * of the process, with no error, no log, and no crash. This is the belt to the sidecar's
+ * braces: it also covers the sidecar being killed mid-request or the socket going silent,
+ * neither of which any Go-side timeout can help with.
+ */
+const BACKFILL_PAGE_TIMEOUT_MS = 35_000;
+
+/**
  * Error code carried on a `message-send-error` for a Google-side RCS delivery failure (an outbound
  * `failed` frame — too-large, recipient-lost-RCS, generic). Non-zero so the app renders a failed
  * bubble + retry; it is not an HTTP status (there is no request behind a delivery-phase failure).
@@ -99,6 +114,8 @@ export interface RcsListenerDeps {
     reconnectDelayMs?: number;
     /** Most-recent messages to backfill per conversation. Default {@link BACKFILL_MSGS_PER_CONV}. */
     backfillPerConversation?: number;
+    /** Per-page hard timeout. Default {@link BACKFILL_PAGE_TIMEOUT_MS}; tests shorten it. */
+    backfillPageTimeoutMs?: number;
     /**
      * Fire ONE push when the bridge transitions to a down/auth-expired state (Prompt 10). The
      * listener de-dupes by alert type (a repeated same-type alert doesn't re-push; a recovery
@@ -147,6 +164,7 @@ export class RcsListener implements Service {
     readonly #fetch: typeof fetch;
     readonly #reconnectMs: number;
     readonly #backfillPerConv: number;
+    readonly #pageTimeoutMs: number;
     #stopped = false;
     #abort: AbortController | null = null;
     #connected = false;
@@ -170,6 +188,7 @@ export class RcsListener implements Service {
         this.#fetch = deps.fetchImpl ?? (globalThis.fetch as typeof fetch);
         this.#reconnectMs = deps.reconnectDelayMs ?? 5000;
         this.#backfillPerConv = deps.backfillPerConversation ?? BACKFILL_MSGS_PER_CONV;
+        this.#pageTimeoutMs = deps.backfillPageTimeoutMs ?? BACKFILL_PAGE_TIMEOUT_MS;
     }
 
     start(): void {
@@ -600,17 +619,29 @@ export class RcsListener implements Service {
         }
     }
 
+    /** One backfill page, bounded by {@link BACKFILL_PAGE_TIMEOUT_MS} — never an unbounded await. */
     async #fetchPage(convId: string, cursor?: string): Promise<RcsMessagesPage> {
         const base = this.#deps.source.baseUrl();
         const qs = new URLSearchParams({ count: String(BACKFILL_PAGE_SIZE) });
         if (cursor) qs.set("cursor", cursor);
-        const res = await this.#fetch(
-            `${base}/conversations/${encodeURIComponent(convId)}/messages?${qs.toString()}`,
-            { headers: { Authorization: `Bearer ${this.#deps.source.secret}` } }
-        );
-        if (!res.ok) throw new Error(`messages page responded ${res.status}`);
-        const body = (await res.json()) as RcsMessagesPage;
-        return { messages: Array.isArray(body.messages) ? body.messages : [], cursor: body.cursor };
+        // The body read is INSIDE the try on purpose: the signal aborts the response stream
+        // too, so a page that stalls halfway rejects out of json(), not fetch().
+        try {
+            const res = await this.#fetch(`${base}/conversations/${encodeURIComponent(convId)}/messages?${qs.toString()}`, {
+                headers: { Authorization: `Bearer ${this.#deps.source.secret}` },
+                signal: AbortSignal.timeout(this.#pageTimeoutMs)
+            });
+            if (!res.ok) throw new Error(`messages page responded ${res.status}`);
+            const body = (await res.json()) as RcsMessagesPage;
+            return { messages: Array.isArray(body.messages) ? body.messages : [], cursor: body.cursor };
+        } catch (e) {
+            // Re-tag our own abort so the caller's log says "wedged", not a bare "fetch failed".
+            const name = (e as { name?: unknown } | null)?.name;
+            if (name === "TimeoutError" || name === "AbortError") {
+                throw new Error(`messages page timed out after ${this.#pageTimeoutMs}ms — sidecar or phone wedged`);
+            }
+            throw e;
+        }
     }
 
     #sleep(ms: number): Promise<void> {

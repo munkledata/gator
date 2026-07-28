@@ -12,6 +12,8 @@ import (
 	"time"
 
 	"github.com/rs/zerolog"
+
+	"go.mau.fi/mautrix-gmessages/pkg/libgm/gmproto"
 )
 
 const heartbeatInterval = 20 * time.Second
@@ -175,12 +177,38 @@ func (s *Server) handleSession(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleConversations(w http.ResponseWriter, r *http.Request) {
 	count := queryInt(r, "count", 25)
-	convs, err := s.bridge.ListConversations(count)
+	folder, ok := parseFolder(r.URL.Query().Get("folder"))
+	if !ok {
+		writeErr(w, http.StatusBadRequest, "folder must be one of: inbox, archive, spam_blocked")
+		return
+	}
+	convs, err := s.bridge.ListConversations(count, folder)
 	if err != nil {
 		writeErr(w, http.StatusBadGateway, err.Error())
 		return
 	}
 	writeJSON(w, http.StatusOK, convs)
+}
+
+// parseFolder maps the optional `?folder=` query param onto libgm's folder enum.
+// Absent/empty means INBOX, which is exactly today's hard-coded behaviour — so an old
+// bbd talking to a new sidecar sees no change at all.
+//
+// An UNRECOGNISED value is REJECTED rather than silently defaulted: quietly serving the
+// inbox for `?folder=archive` typo'd as `?folder=archived` would look like "the archive
+// is empty", which is precisely the kind of false-negative this whole phase exists to
+// stop. gmproto also has UNKNOWN(0), deliberately not exposed — it is not a folder.
+func parseFolder(raw string) (gmproto.ListConversationsRequest_Folder, bool) {
+	switch strings.ToUpper(strings.TrimSpace(raw)) {
+	case "", "INBOX":
+		return gmproto.ListConversationsRequest_INBOX, true
+	case "ARCHIVE":
+		return gmproto.ListConversationsRequest_ARCHIVE, true
+	case "SPAM_BLOCKED", "SPAM":
+		return gmproto.ListConversationsRequest_SPAM_BLOCKED, true
+	default:
+		return gmproto.ListConversationsRequest_INBOX, false
+	}
 }
 
 func (s *Server) handleCreateConversation(w http.ResponseWriter, r *http.Request) {

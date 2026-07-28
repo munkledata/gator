@@ -420,3 +420,96 @@ test("RcsListener ingests a fixture /events sequence: cache upserts + fanout + r
         fs.rmSync(dir, { recursive: true, force: true });
     }
 });
+
+/**
+ * Phase 1 regression guard: ONE wedged backfill page must not disable history recovery.
+ *
+ * `#fetchPage` used to `fetch` with no AbortSignal, and `fetch` waits forever. The page is
+ * awaited by `#backfillOne`, which runs inside `#backfill`'s `#backfilling` boolean — and a
+ * `finally` cannot run if the `await` before it never returns. So a single conversation
+ * whose page the phone never answered left `#backfilling` stuck true for the life of the
+ * process: every later conversation in that sweep, and every later sweep, was skipped
+ * silently. No error, no log, no crash.
+ *
+ * The test reproduces exactly that shape — conv1's page hangs, conv2's is fine — and
+ * asserts conv2 is still reached. Without the timeout this test does not fail fast; it
+ * hangs, which is the point.
+ */
+test("RcsListener: a hung backfill page times out instead of wedging the whole sweep", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-rcs-hang-"));
+    const cache = new RcsCacheStore(path.join(dir, "rcs.db"));
+
+    const conv = (id: string) => ({
+        conversationID: id,
+        type: "RCS",
+        name: id,
+        participants: ["+15551234567"],
+        isGroup: false,
+        lastMessageSnippet: "hi",
+        lastMessageTimestampMs: 1000,
+        unread: false
+    });
+    const ready = [JSON.stringify({ kind: "ready", conversations: [conv("hang1"), conv("ok2")] })];
+
+    let hangAttempts = 0;
+    const signalsSeen: Array<AbortSignal | undefined> = [];
+    let eventsCalls = 0;
+    const fetchImpl = (async (url: unknown, opts?: { signal?: AbortSignal }) => {
+        const u = String(url);
+        if (u.includes("/events")) {
+            eventsCalls += 1;
+            return { ok: true, body: eventsCalls === 1 ? fixtureStream(ready) : pendingStream(opts?.signal) } as unknown as Response;
+        }
+        signalsSeen.push(opts?.signal);
+        if (u.includes("hang1")) {
+            hangAttempts += 1;
+            // A phone that never answers: resolve only when OUR timeout aborts, exactly as
+            // a real fetch does (rejects with a TimeoutError once the signal fires).
+            return await new Promise<Response>((_resolve, reject) => {
+                opts?.signal?.addEventListener("abort", () => {
+                    const err = new Error("The operation was aborted due to timeout");
+                    err.name = "TimeoutError";
+                    reject(err);
+                });
+            });
+        }
+        return { ok: true, json: async () => ({ messages: [] }) } as unknown as Response;
+    }) as unknown as typeof fetch;
+
+    const listener = new RcsListener({
+        source: { baseUrl: () => "http://127.0.0.1:8099", secret: "s3cr3t", isRunning: () => true },
+        enabled: () => true,
+        cache,
+        fanout: { emit: () => {}, webhook: () => {}, notify: () => {} },
+        logger: silent,
+        fetchImpl,
+        reconnectDelayMs: 5,
+        backfillPageTimeoutMs: 50
+    });
+
+    try {
+        listener.start();
+
+        // THE ASSERTION: the sweep got past the conversation that never answered.
+        await waitFor(() => cache.getCursor("ok2")?.backfilledComplete === true, 5000);
+        assert.equal(
+            cache.getCursor("ok2")?.backfilledComplete,
+            true,
+            "the second conversation must still be backfilled after the first one's page hung"
+        );
+
+        assert.ok(hangAttempts >= 1, "the hanging page was actually requested");
+        assert.ok(
+            signalsSeen.length > 0 && signalsSeen.every(s => s instanceof AbortSignal),
+            "every backfill page request must carry an AbortSignal — an unsignalled fetch waits forever"
+        );
+
+        // The wedged conversation is left un-finalised (no `backfilledComplete`), so a later
+        // sweep retries it. Marking it complete would be the same "give up permanently on a
+        // transient failure" mistake the whole plan exists to remove.
+        assert.notEqual(cache.getCursor("hang1")?.backfilledComplete, true, "a timed-out conversation must stay retryable");
+    } finally {
+        await listener.stop();
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+});

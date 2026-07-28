@@ -397,3 +397,200 @@ func TestStartNeverFatalOnBadSession(t *testing.T) {
 		}
 	})
 }
+
+// TestPagingRPCsAreTimeoutBounded is the regression guard for Phase 1 of the forward-
+// reconcile plan. ListConversations and FetchMessages were the only libgm reads wrapped
+// in NEITHER callRPC NOR withReauthRetry, and libgm's response wait has no hard timeout
+// (`return <-ch, nil` under a literal "// TODO hard timeout?"). A phone that never
+// answered one page therefore blocked the caller forever — and on the bbd side that
+// caller is #backfillOne, running inside a `#backfilling` boolean whose `finally` cannot
+// run if the await never returns. ONE unanswered page permanently disabled all history
+// recovery for the life of the process, with no error, no log, and no crash.
+//
+// Both halves of the wrapping are asserted, because either alone leaves a real hole:
+// the timeout stops the hang, and the reauth retry stops an expired token from turning a
+// recoverable page into a permanent one.
+func TestPagingRPCsAreTimeoutBounded(t *testing.T) {
+	log := zerolog.Nop()
+
+	t.Run("ListConversations abandons a call that never returns", func(t *testing.T) {
+		b := NewBridge(log, filepath.Join(t.TempDir(), "s.json"))
+		b.rpcTimeoutOverride = 20 * time.Millisecond
+		released := make(chan struct{})
+		defer close(released)
+		b.listConvsFn = func(int, gmproto.ListConversationsRequest_Folder) (*gmproto.ListConversationsResponse, error) {
+			<-released // never returns within the test's timeout
+			return nil, nil
+		}
+		start := time.Now()
+		_, err := b.ListConversations(25, gmproto.ListConversationsRequest_INBOX)
+		if !errors.Is(err, errRPCTimeout) {
+			t.Fatalf("got %v, want errRPCTimeout", err)
+		}
+		if elapsed := time.Since(start); elapsed > 2*time.Second {
+			t.Fatalf("took %v — the call was not actually bounded", elapsed)
+		}
+	})
+
+	t.Run("FetchMessages abandons a call that never returns", func(t *testing.T) {
+		b := NewBridge(log, filepath.Join(t.TempDir(), "s.json"))
+		b.rpcTimeoutOverride = 20 * time.Millisecond
+		released := make(chan struct{})
+		defer close(released)
+		b.fetchMsgsFn = func(string, int64, *gmproto.Cursor) (*gmproto.ListMessagesResponse, error) {
+			<-released
+			return nil, nil
+		}
+		start := time.Now()
+		_, _, err := b.FetchMessages("conv-1", 50, "", 0)
+		if !errors.Is(err, errRPCTimeout) {
+			t.Fatalf("got %v, want errRPCTimeout", err)
+		}
+		if elapsed := time.Since(start); elapsed > 2*time.Second {
+			t.Fatalf("took %v — the call was not actually bounded", elapsed)
+		}
+	})
+
+	// A timeout must NOT be treated as an auth failure: a page that timed out tells us
+	// nothing about the credentials, and tearing down the long-poll to "fix" it would
+	// make a slow phone look like an expired login.
+	t.Run("a timeout does not trigger a token refresh", func(t *testing.T) {
+		b := NewBridge(log, filepath.Join(t.TempDir(), "s.json"))
+		b.rpcTimeoutOverride = 20 * time.Millisecond
+		reconnects := 0
+		b.reconnectFn = func() (bool, error) { reconnects++; return true, nil }
+		released := make(chan struct{})
+		defer close(released)
+		b.listConvsFn = func(int, gmproto.ListConversationsRequest_Folder) (*gmproto.ListConversationsResponse, error) {
+			<-released
+			return nil, nil
+		}
+		if _, err := b.ListConversations(25, gmproto.ListConversationsRequest_INBOX); !errors.Is(err, errRPCTimeout) {
+			t.Fatalf("got %v, want errRPCTimeout", err)
+		}
+		if reconnects != 0 {
+			t.Fatalf("a timed-out page triggered %d token refresh(es); want 0", reconnects)
+		}
+	})
+
+	// The other half: an EXPIRED token must be refreshed and the page retried, exactly
+	// as a send already is. Without this, a token that lapsed mid-backfill left the rest
+	// of history unrecoverable until the process happened to restart.
+	t.Run("an auth error refreshes the token and retries the page", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			run  func(*Bridge) error
+		}{
+			{"ListConversations", func(b *Bridge) error {
+				_, err := b.ListConversations(25, gmproto.ListConversationsRequest_INBOX)
+				return err
+			}},
+			{"FetchMessages", func(b *Bridge) error {
+				_, _, err := b.FetchMessages("conv-1", 50, "", 0)
+				return err
+			}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				b := NewBridge(log, filepath.Join(t.TempDir(), "s.json"))
+				reconnects, calls := 0, 0
+				b.reconnectFn = func() (bool, error) { reconnects++; return true, nil }
+				b.settleFn = func() bool { return true }
+				fail := func() error {
+					calls++
+					if calls == 1 {
+						return events.ErrInvalidCredentials
+					}
+					return nil
+				}
+				b.listConvsFn = func(int, gmproto.ListConversationsRequest_Folder) (*gmproto.ListConversationsResponse, error) {
+					return &gmproto.ListConversationsResponse{}, fail()
+				}
+				b.fetchMsgsFn = func(string, int64, *gmproto.Cursor) (*gmproto.ListMessagesResponse, error) {
+					return &gmproto.ListMessagesResponse{}, fail()
+				}
+				if err := tc.run(b); err != nil {
+					t.Fatalf("want the retry to succeed, got %v", err)
+				}
+				if reconnects != 1 || calls != 2 {
+					t.Fatalf("reconnects=%d calls=%d, want 1 and 2", reconnects, calls)
+				}
+			})
+		}
+	})
+
+	// The folder argument must default to today's behaviour, so an old bbd (which sends
+	// no ?folder=) against a new sidecar keeps reading the inbox and nothing else.
+	t.Run("the folder argument reaches libgm", func(t *testing.T) {
+		b := NewBridge(log, filepath.Join(t.TempDir(), "s.json"))
+		var got gmproto.ListConversationsRequest_Folder
+		b.listConvsFn = func(_ int, f gmproto.ListConversationsRequest_Folder) (*gmproto.ListConversationsResponse, error) {
+			got = f
+			return &gmproto.ListConversationsResponse{}, nil
+		}
+		if _, err := b.ListConversations(25, gmproto.ListConversationsRequest_ARCHIVE); err != nil {
+			t.Fatal(err)
+		}
+		if got != gmproto.ListConversationsRequest_ARCHIVE {
+			t.Fatalf("folder = %v, want ARCHIVE", got)
+		}
+	})
+}
+
+// TestParseFolder pins the ?folder= mapping, including the deliberate REJECTION of an
+// unrecognised value: silently serving the inbox for a typo'd folder would look exactly
+// like "that folder is empty" — the same class of silent false-negative this phase exists
+// to eliminate.
+func TestParseFolder(t *testing.T) {
+	cases := []struct {
+		in   string
+		want gmproto.ListConversationsRequest_Folder
+		ok   bool
+	}{
+		{"", gmproto.ListConversationsRequest_INBOX, true},
+		{"inbox", gmproto.ListConversationsRequest_INBOX, true},
+		{"  INBOX  ", gmproto.ListConversationsRequest_INBOX, true},
+		{"archive", gmproto.ListConversationsRequest_ARCHIVE, true},
+		{"spam_blocked", gmproto.ListConversationsRequest_SPAM_BLOCKED, true},
+		{"spam", gmproto.ListConversationsRequest_SPAM_BLOCKED, true},
+		{"archived", gmproto.ListConversationsRequest_INBOX, false},
+		{"unknown", gmproto.ListConversationsRequest_INBOX, false},
+		{"1", gmproto.ListConversationsRequest_INBOX, false},
+	}
+	for _, tc := range cases {
+		got, ok := parseFolder(tc.in)
+		if got != tc.want || ok != tc.ok {
+			t.Fatalf("parseFolder(%q) = (%v, %v), want (%v, %v)", tc.in, got, ok, tc.want, tc.ok)
+		}
+	}
+}
+
+// TestSetPingInterval pins the range check. libgm's own SetPingInterval SILENTLY ignores
+// out-of-range values, which is how BBD_RCS_PING_MINUTES sat unread for the sidecar's
+// whole life without anyone noticing; rejecting loudly here is the point.
+func TestSetPingInterval(t *testing.T) {
+	cases := []struct {
+		d    time.Duration
+		want bool
+	}{
+		{0, false},
+		{30 * time.Second, false},
+		{time.Minute, true},
+		{20 * time.Minute, true},
+		{239 * time.Minute, true},
+		{4 * time.Hour, false},
+		{25 * time.Hour, false},
+		{-5 * time.Minute, false},
+	}
+	for _, tc := range cases {
+		b := NewBridge(zerolog.Nop(), filepath.Join(t.TempDir(), "s.json"))
+		if got := b.SetPingInterval(tc.d); got != tc.want {
+			t.Fatalf("SetPingInterval(%v) = %v, want %v", tc.d, got, tc.want)
+		}
+		if tc.want && b.pingInterval != tc.d {
+			t.Fatalf("accepted %v but stored %v", tc.d, b.pingInterval)
+		}
+		if !tc.want && b.pingInterval != 0 {
+			t.Fatalf("rejected %v but still stored %v", tc.d, b.pingInterval)
+		}
+	}
+}

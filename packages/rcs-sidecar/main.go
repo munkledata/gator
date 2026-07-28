@@ -22,6 +22,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strconv"
 	"syscall"
 	"time"
 
@@ -35,11 +36,15 @@ import (
 //	BBD_RCS_SESSION_FILE path to the AuthData JSON session (required; may not
 //	                     exist yet, in which case the bridge boots unpaired)
 //	BBD_RCS_LOG_LEVEL    zerolog level: trace|debug|info|warn|error (default info)
+//	BBD_RCS_PING_MINUTES libgm liveness-ping cadence in minutes (optional; libgm's own
+//	                     default of 1 applies when absent/invalid). Must be 1..239 —
+//	                     libgm silently ignores anything outside [1min, 4h).
 const (
 	envPort        = "BBD_RCS_PORT"
 	envSecret      = "BBD_RCS_SECRET"
 	envSessionFile = "BBD_RCS_SESSION_FILE"
 	envLogLevel    = "BBD_RCS_LOG_LEVEL"
+	envPingMinutes = "BBD_RCS_PING_MINUTES"
 )
 
 func main() {
@@ -58,6 +63,21 @@ func main() {
 	}
 
 	bridge := NewBridge(log, sessionFile)
+
+	// bbd has exported BBD_RCS_PING_MINUTES (config `rcsPingMinutes`, default 20) since the
+	// sidecar was written, but nothing here ever read it — so libgm kept its 60s default and
+	// the setting was inert: 1,440 phone round-trips a day instead of 72. Applied BEFORE
+	// bridge.Start(), which is where the client gets built.
+	if raw := os.Getenv(envPingMinutes); raw != "" {
+		minutes, err := strconv.Atoi(raw)
+		if err != nil || !bridge.SetPingInterval(time.Duration(minutes)*time.Minute) {
+			log.Warn().Str("value", raw).Msgf(
+				"%s must be a whole number of minutes in 1..239 — ignoring it and keeping libgm's default cadence", envPingMinutes)
+		} else {
+			log.Info().Int("minutes", minutes).Msg("libgm liveness-ping cadence set from the environment")
+		}
+	}
+
 	srv := NewServer(bridge, secret, log)
 
 	// BIND BEFORE CONNECTING — order is load-bearing, not stylistic.

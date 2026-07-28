@@ -123,6 +123,20 @@ type Bridge struct {
 	// stub to drive the multi-attempt settle loop without a live session.
 	settleFn func() bool
 
+	// The two PAGING libgm calls, as injectable seams. Real code leaves these nil (the
+	// methods resolve b.cli themselves); tests install a blocking/erroring stub to prove
+	// the timeout + reauth wrappers actually engage, without a live Google session.
+	listConvsFn func(count int, folder gmproto.ListConversationsRequest_Folder) (*gmproto.ListConversationsResponse, error)
+	fetchMsgsFn func(convID string, count int64, cursor *gmproto.Cursor) (*gmproto.ListMessagesResponse, error)
+
+	// Overrides rpcTimeout when > 0. Tests set a few milliseconds so the timeout
+	// assertions run instantly instead of waiting out the real 30s cap.
+	rpcTimeoutOverride time.Duration
+
+	// libgm liveness-ping cadence, applied to every client this bridge creates. Zero
+	// leaves libgm's own default (see SetPingInterval).
+	pingInterval time.Duration
+
 	// The last cookie set applied via ReauthCookies, guarded by reauthMu (its only
 	// reader/writer). Lets a scheduled cookie scrape skip a redundant long-poll reconnect
 	// when it re-POSTs UNCHANGED cookies — the common case, since Google's cookies rotate
@@ -142,6 +156,50 @@ func NewBridge(log zerolog.Logger, sessionFile string) *Bridge {
 		phoneResponding: true,
 		subscribers:     make(map[int]chan []byte),
 	}
+}
+
+// SetPingInterval sets how often libgm sends its liveness ("ditto activity") ping to the
+// phone. It must be called BEFORE Start()/StartPairing(), since it is applied to each
+// client at construction.
+//
+// libgm's CONSTRUCTOR default is 60s — 1,440 phone round-trips a day, on a battery-powered
+// device, purely to notice a disconnect we also notice through the long-poll and the
+// supervisor's health poll. That 60s is a library default nobody is meant to keep: upstream
+// mautrix-gmessages' own connector always overrides it (connector/client.go), and its
+// shipped example-config.yaml sets `ping_interval: 20m` — which is plainly where bbd's
+// `rcsPingMinutes` default of 20 came from. bbd has exported it as BBD_RCS_PING_MINUTES
+// since day one, but nothing here ever read it, so the setting was inert and we ran at 60s.
+//
+// libgm SILENTLY IGNORES anything outside [1 minute, 4 hours) (Client.SetPingInterval), so
+// out-of-range values are rejected here instead — a silently-ignored setting is how the
+// last one went unnoticed. Returns false when the value was refused.
+func (b *Bridge) SetPingInterval(d time.Duration) bool {
+	if d < time.Minute || d >= 4*time.Hour {
+		return false
+	}
+	b.pingInterval = d
+	return true
+}
+
+// newClient builds a libgm client with this bridge's event handler and ping cadence.
+// Both construction sites (resume in Start, fresh pair in StartPairing) go through it so
+// a new client-level setting can never be applied to only one of them.
+func (b *Bridge) newClient(sess *libgm.AuthData) *libgm.Client {
+	cli := libgm.NewClient(sess, nil, b.log)
+	cli.SetEventHandler(b.handleEvent)
+	if b.pingInterval > 0 {
+		cli.SetPingInterval(b.pingInterval)
+	}
+	return cli
+}
+
+// rpcDeadline is the hard timeout for one libgm RPC — rpcTimeout, unless a test
+// shortened it via rpcTimeoutOverride.
+func (b *Bridge) rpcDeadline() time.Duration {
+	if b.rpcTimeoutOverride > 0 {
+		return b.rpcTimeoutOverride
+	}
+	return rpcTimeout
 }
 
 // Start resumes a saved session if there is one. It NEVER returns an error for a
@@ -184,8 +242,7 @@ func (b *Bridge) Start() error {
 		return nil
 	}
 
-	cli := libgm.NewClient(sess, nil, b.log)
-	cli.SetEventHandler(b.handleEvent)
+	cli := b.newClient(sess)
 
 	b.mu.Lock()
 	b.sess = sess
@@ -300,8 +357,7 @@ func (b *Bridge) StartPairing(cookies map[string]string) error {
 	}
 	sess := libgm.NewAuthData()
 	sess.SetCookies(cookies)
-	cli := libgm.NewClient(sess, nil, b.log)
-	cli.SetEventHandler(b.handleEvent)
+	cli := b.newClient(sess)
 	b.sess = sess
 	b.cli = cli
 	b.state = StatePairing
@@ -790,44 +846,85 @@ func (b *Bridge) SessionBytes() ([]byte, error) {
 
 // ---- libgm operations ----
 
-func (b *Bridge) ListConversations(count int) ([]NormConversation, error) {
-	cli, err := b.client()
+// ListConversations returns the newest `count` conversations in `folder`.
+//
+// TIMEOUT + REAUTH — WHY THIS AND FetchMessages ARE WRAPPED (2026-07-27). These two were
+// the ONLY libgm reads in this file wrapped in neither callRPC nor withReauthRetry, and
+// libgm's response wait ends in a bare `return <-ch, nil` under a literal
+// `// TODO hard timeout?` (session_handler.go). So a phone that never answered one page
+// blocked the calling HTTP handler forever. On the bbd side that handler is awaited by
+// #backfillOne inside a `#backfilling` boolean whose `finally` cannot run if the await
+// never returns — so ONE unanswered page permanently disabled ALL history recovery for
+// the life of the process, silently. Paging reads are idempotent (unlike a send, where a
+// timeout may mean "delivered anyway"), so an auth retry here is free.
+func (b *Bridge) ListConversations(count int, folder gmproto.ListConversationsRequest_Folder) ([]NormConversation, error) {
+	var out []NormConversation
+	err := b.withReauthRetry("list-conversations", func() error {
+		call := b.listConvsFn
+		if call == nil {
+			cli, cerr := b.client()
+			if cerr != nil {
+				return cerr
+			}
+			call = cli.ListConversations
+		}
+		resp, rerr := callRPC(b.rpcDeadline(), func() (*gmproto.ListConversationsResponse, error) {
+			return call(count, folder)
+		})
+		if rerr != nil {
+			return rerr
+		}
+		convs := resp.GetConversations()
+		out = make([]NormConversation, 0, len(convs))
+		for _, c := range convs {
+			out = append(out, normalizeConversation(c))
+		}
+		return nil
+	})
 	if err != nil {
 		return nil, err
-	}
-	resp, err := cli.ListConversations(count, gmproto.ListConversationsRequest_INBOX)
-	if err != nil {
-		return nil, err
-	}
-	out := make([]NormConversation, 0, len(resp.GetConversations()))
-	for _, c := range resp.GetConversations() {
-		out = append(out, normalizeConversation(c))
 	}
 	return out, nil
 }
 
 // FetchMessages returns messages OLDEST->NEWEST plus the next cursor (for
 // paging further back in history). `cursorID`/`cursorTS` come from a prior page.
+// Timeout-bounded and auth-retried for the reason documented on ListConversations.
 func (b *Bridge) FetchMessages(convID string, count int64, cursorID string, cursorTS int64) ([]NormMessage, *gmproto.Cursor, error) {
-	cli, err := b.client()
-	if err != nil {
-		return nil, nil, err
-	}
 	var cursor *gmproto.Cursor
 	if cursorID != "" || cursorTS != 0 {
 		cursor = &gmproto.Cursor{LastItemID: cursorID, LastItemTimestamp: cursorTS}
 	}
-	resp, err := cli.FetchMessages(convID, count, cursor)
+	var out []NormMessage
+	var next *gmproto.Cursor
+	err := b.withReauthRetry("fetch-messages", func() error {
+		call := b.fetchMsgsFn
+		if call == nil {
+			cli, cerr := b.client()
+			if cerr != nil {
+				return cerr
+			}
+			call = cli.FetchMessages
+		}
+		resp, rerr := callRPC(b.rpcDeadline(), func() (*gmproto.ListMessagesResponse, error) {
+			return call(convID, count, cursor)
+		})
+		if rerr != nil {
+			return rerr
+		}
+		msgs := resp.GetMessages()
+		out = make([]NormMessage, 0, len(msgs))
+		// libgm returns newest-first; reverse to oldest->newest.
+		for i := len(msgs) - 1; i >= 0; i-- {
+			out = append(out, normalizeMessage(msgs[i]))
+		}
+		next = resp.GetCursor()
+		return nil
+	})
 	if err != nil {
 		return nil, nil, err
 	}
-	msgs := resp.GetMessages()
-	out := make([]NormMessage, 0, len(msgs))
-	// libgm returns newest-first; reverse to oldest->newest.
-	for i := len(msgs) - 1; i >= 0; i-- {
-		out = append(out, normalizeMessage(msgs[i]))
-	}
-	return out, resp.GetCursor(), nil
+	return out, next, nil
 }
 
 // SendResult is the JSON body of POST /send and POST /send-media.
@@ -1273,7 +1370,7 @@ func (b *Bridge) touchPhone() {
 
 func (b *Bridge) snapshotConversationsAfter(d time.Duration) {
 	time.Sleep(d)
-	convs, err := b.ListConversations(25)
+	convs, err := b.ListConversations(25, gmproto.ListConversationsRequest_INBOX)
 	if err != nil {
 		b.log.Warn().Err(err).Msg("Initial conversation snapshot failed")
 		return

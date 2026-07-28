@@ -167,3 +167,64 @@ test("prune evicts oldest files once the cache exceeds its size cap", () => {
         fs.rmSync(cacheDir, { recursive: true, force: true });
     }
 });
+
+/**
+ * Phase 1 regression guard: a media download that never answers must free its prefetch slot.
+ *
+ * `#fetchMediaBytes` used to `fetch` with no AbortSignal, and `fetch` waits forever. Each
+ * `#runPrefetch` holds one of only `maxConcurrentPrefetch` (default 3) slots for the whole
+ * await, so three wedged downloads permanently stalled every later prefetch — the same
+ * silent, unrecoverable stall as the backfill guard, on a different queue.
+ *
+ * maxConcurrentPrefetch is pinned to 1 here so ONE hang is enough to prove the point.
+ */
+test("a wedged media download times out and frees its prefetch slot", async () => {
+    const cacheDir = tmpDir();
+    const HANG: StoredRcsAttachment = { ...ATT, mediaID: "media-hang" };
+    const OK: StoredRcsAttachment = { ...ATT, mediaID: "media-ok" };
+
+    const signalsSeen: Array<AbortSignal | undefined> = [];
+    const impl = (async (input: Parameters<typeof fetch>[0], init?: { signal?: AbortSignal }) => {
+        signalsSeen.push(init?.signal);
+        if (String(input).includes("media-hang")) {
+            return await new Promise<Response>((_resolve, reject) => {
+                init?.signal?.addEventListener("abort", () => {
+                    const err = new Error("The operation was aborted due to timeout");
+                    err.name = "TimeoutError";
+                    reject(err);
+                });
+            });
+        }
+        return new Response(Buffer.from("BYTES"), { status: 200 });
+    }) as unknown as typeof fetch;
+
+    const cache = new RcsMediaCache({
+        cacheDir,
+        sidecar: fakeSidecar,
+        lookup: id => (id === HANG.mediaID ? HANG : id === OK.mediaID ? OK : undefined),
+        fetchImpl: impl,
+        logger,
+        maxConcurrentPrefetch: 1,
+        fetchTimeoutMs: 50
+    });
+
+    try {
+        cache.prefetch(HANG.mediaID);
+        cache.prefetch(OK.mediaID);
+
+        // THE ASSERTION: the queued-behind download still completes.
+        await waitFor(() => cache.isCached(OK.mediaID), 5000);
+        assert.ok(cache.isCached(OK.mediaID), "the queued download must run after the wedged one is abandoned");
+        assert.ok(!cache.isCached(HANG.mediaID), "a timed-out download must not write a partial file");
+        assert.ok(
+            signalsSeen.length > 0 && signalsSeen.every(s => s instanceof AbortSignal),
+            "every media download must carry an AbortSignal — an unsignalled fetch waits forever"
+        );
+
+        // A timeout is "unavailable", not a throw: the lazy path returns null so the route
+        // answers 404 rather than 500, and a later request can retry.
+        assert.equal(await cache.ensureCached(HANG), null, "a timed-out lazy fetch reports unavailable, not an error");
+    } finally {
+        fs.rmSync(cacheDir, { recursive: true, force: true });
+    }
+});
