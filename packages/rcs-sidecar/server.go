@@ -246,12 +246,17 @@ func (s *Server) handleMessages(w http.ResponseWriter, r *http.Request) {
 		id, ts := parseCursor(cur)
 		cursorID, cursorTS = id, ts
 	}
-	msgs, next, err := s.bridge.FetchMessages(convID, count, cursorID, cursorTS)
+	msgs, next, total, err := s.bridge.FetchMessages(convID, count, cursorID, cursorTS)
 	if err != nil {
 		writeErr(w, http.StatusBadGateway, err.Error())
 		return
 	}
 	resp := map[string]any{"messages": msgs}
+	// Diagnostic only — see FetchMessages. `stored < totalMessages` is EXPECTED, because the
+	// phone counts message types this bridge deliberately drops.
+	if total > 0 {
+		resp["totalMessages"] = total
+	}
 	if next != nil && (next.GetLastItemID() != "" || next.GetLastItemTimestamp() != 0) {
 		resp["cursor"] = encodeCursor(next.GetLastItemID(), next.GetLastItemTimestamp())
 	}

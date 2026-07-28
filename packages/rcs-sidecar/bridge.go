@@ -890,13 +890,20 @@ func (b *Bridge) ListConversations(count int, folder gmproto.ListConversationsRe
 // FetchMessages returns messages OLDEST->NEWEST plus the next cursor (for
 // paging further back in history). `cursorID`/`cursorTS` come from a prior page.
 // Timeout-bounded and auth-retried for the reason documented on ListConversations.
-func (b *Bridge) FetchMessages(convID string, count int64, cursorID string, cursorTS int64) ([]NormMessage, *gmproto.Cursor, error) {
+// The int64 return is the phone's OWN count of messages in this conversation
+// (ListMessagesResponse.totalMessages, previously discarded here). It is a DIAGNOSTIC ONLY and
+// must never be used as a completeness test — the phone's total includes message types we
+// deliberately drop, so `stored < total` is expected and healthy. It is, however, the only
+// instrument that can ever answer "how much does the phone still hold?", which is the question
+// nobody has been able to answer during this whole investigation.
+func (b *Bridge) FetchMessages(convID string, count int64, cursorID string, cursorTS int64) ([]NormMessage, *gmproto.Cursor, int64, error) {
 	var cursor *gmproto.Cursor
 	if cursorID != "" || cursorTS != 0 {
 		cursor = &gmproto.Cursor{LastItemID: cursorID, LastItemTimestamp: cursorTS}
 	}
 	var out []NormMessage
 	var next *gmproto.Cursor
+	var total int64
 	err := b.withReauthRetry("fetch-messages", func() error {
 		call := b.fetchMsgsFn
 		if call == nil {
@@ -919,12 +926,13 @@ func (b *Bridge) FetchMessages(convID string, count int64, cursorID string, curs
 			out = append(out, normalizeMessage(msgs[i]))
 		}
 		next = resp.GetCursor()
+		total = resp.GetTotalMessages()
 		return nil
 	})
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, 0, err
 	}
-	return out, next, nil
+	return out, next, total, nil
 }
 
 // SendResult is the JSON body of POST /send and POST /send-media.

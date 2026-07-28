@@ -22,6 +22,25 @@ type NormConversation struct {
 	LastMessageSnippet     string   `json:"lastMessageSnippet"`
 	LastMessageTimestampMs int64    `json:"lastMessageTimestampMs"`
 	Unread                 bool     `json:"unread"`
+
+	// LatestMessageID is the phone's own id for this conversation's newest message.
+	//
+	// THE WHOLE FORWARD-RECONCILE DESIGN RESTS ON THIS FIELD. It is the only thing that lets
+	// the parent ask "has this conversation moved on without me?" without paging every
+	// conversation every minute: compare it against the stored high-water mark and sweep only
+	// on a mismatch. It has always been on the wire (Conversation.latestMessageID, field 17)
+	// and was simply dropped on the floor here.
+	//
+	// The TIMESTAMP is not a substitute and must never be treated as one — measured on prod's
+	// 4,475 cached rows, id order agrees with time order on 499/499 adjacent pairs among the
+	// 500 newest but on only 912 of 4,495 pairs overall, with 831 rows carrying ids above
+	// 15000 and 1970 timestamps. Empty when the phone did not supply it; the parent then falls
+	// back to the timestamp and logs that the degraded branch fired.
+	LatestMessageID string `json:"latestMessageID,omitempty"`
+
+	// Status is the conversation-level status enum (ACTIVE / ARCHIVED / SPAM_FOLDER / …), so
+	// the parent can tell an archived thread from an inbox one without a second round-trip.
+	Status string `json:"status,omitempty"`
 }
 
 // NormAttachment describes one media part of a message. mediaID+decryptionKey
@@ -51,23 +70,23 @@ type NormReaction struct {
 // NormMessage is one row of GET /conversations/{id}/messages and the payload of
 // a "message" event line on GET /events.
 type NormMessage struct {
-	MessageID      string           `json:"messageID"`
-	ConversationID string           `json:"conversationID"`
-	Sender         string           `json:"sender"`
-	SenderIsMe     bool             `json:"senderIsMe"`
-	Text           string           `json:"text"`
-	TimestampMs    int64            `json:"timestampMs"`
-	Type           string           `json:"type"`   // "SMS" | "MMS" | "RCS"
-	Status         string           `json:"status"` // sending|sent|delivered|read|failed|received
-	StatusRaw      string           `json:"statusRaw"`
+	MessageID      string `json:"messageID"`
+	ConversationID string `json:"conversationID"`
+	Sender         string `json:"sender"`
+	SenderIsMe     bool   `json:"senderIsMe"`
+	Text           string `json:"text"`
+	TimestampMs    int64  `json:"timestampMs"`
+	Type           string `json:"type"`   // "SMS" | "MMS" | "RCS"
+	Status         string `json:"status"` // sending|sent|delivered|read|failed|received
+	StatusRaw      string `json:"statusRaw"`
 	// TmpID is the client-supplied correlation token libgm echoes back on OUTBOUND (from-me)
 	// message frames — the same tmpID we passed to /send{,-media}. It lets bbd match an async
 	// delivery outcome (esp. a `failed` frame) back to the app's optimistic bubble by tempGuid.
 	// Empty on inbound frames, and may be empty on later status-only updates of a message.
-	TmpID          string           `json:"tmpID,omitempty"`
-	IsOld          bool             `json:"isOld"`
-	Attachments    []NormAttachment `json:"attachments"`
-	Reactions      []NormReaction   `json:"reactions"`
+	TmpID       string           `json:"tmpID,omitempty"`
+	IsOld       bool             `json:"isOld"`
+	Attachments []NormAttachment `json:"attachments"`
+	Reactions   []NormReaction   `json:"reactions"`
 }
 
 // microToMillis converts libgm's microsecond epoch timestamps to milliseconds.
@@ -176,6 +195,8 @@ func normalizeConversation(c *gmproto.Conversation) NormConversation {
 		LastMessageSnippet:     oneLine(c.GetLatestMessage().GetDisplayContent()),
 		LastMessageTimestampMs: microToMillis(c.GetLastMessageTimestamp()),
 		Unread:                 c.GetUnread(),
+		LatestMessageID:        c.GetLatestMessageID(),
+		Status:                 c.GetStatus().String(),
 	}
 }
 

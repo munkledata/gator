@@ -18,6 +18,15 @@ export interface RcsSidecarConversation {
     lastMessageSnippet: string;
     lastMessageTimestampMs: number;
     unread: boolean;
+    /**
+     * The phone's own id for this conversation's newest message. THE PRIMARY GAP SIGNAL —
+     * comparing it against the stored watermark is what lets the reconciler sweep one
+     * conversation instead of paging all of them. Optional because an older sidecar does not
+     * send it; the reconciler then falls back to the timestamp and logs the degradation.
+     */
+    latestMessageID?: string;
+    /** Conversation-level status enum (ACTIVE / ARCHIVED / SPAM_FOLDER / …). */
+    status?: string;
 }
 
 /**
@@ -82,4 +91,10 @@ export interface RcsMessagesPage {
     messages: RcsSidecarMessage[];
     /** Opaque; absent when there are no older pages. */
     cursor?: string;
+    /**
+     * The phone's own count for this conversation. DIAGNOSTIC ONLY — it includes message types
+     * this bridge deliberately drops, so `stored < totalMessages` is expected and healthy. It is
+     * nonetheless the only instrument that can answer "how much does the phone still hold?".
+     */
+    totalMessages?: number;
 }

@@ -442,7 +442,7 @@ func TestPagingRPCsAreTimeoutBounded(t *testing.T) {
 			return nil, nil
 		}
 		start := time.Now()
-		_, _, err := b.FetchMessages("conv-1", 50, "", 0)
+		_, _, _, err := b.FetchMessages("conv-1", 50, "", 0)
 		if !errors.Is(err, errRPCTimeout) {
 			t.Fatalf("got %v, want errRPCTimeout", err)
 		}
@@ -486,7 +486,7 @@ func TestPagingRPCsAreTimeoutBounded(t *testing.T) {
 				return err
 			}},
 			{"FetchMessages", func(b *Bridge) error {
-				_, _, err := b.FetchMessages("conv-1", 50, "", 0)
+				_, _, _, err := b.FetchMessages("conv-1", 50, "", 0)
 				return err
 			}},
 		} {
