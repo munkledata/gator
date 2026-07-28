@@ -29,6 +29,11 @@ export interface RcsOperationDeps {
     fetchImpl?: typeof fetch;
     /** Injectable for tests; defaults to reading the server's own Firefox profile. */
     readCookies?: () => CookieJar;
+    /** Per-call sidecar timeouts. Default {@link SIDECAR_CONTROL_TIMEOUT_MS} /
+     * {@link SIDECAR_STATUS_TIMEOUT_MS}; tests shorten them so the wedged-bridge guard runs in
+     * milliseconds instead of a real minute. */
+    controlTimeoutMs?: number;
+    statusTimeoutMs?: number;
 }
 
 /**
@@ -76,27 +81,76 @@ function ensureUp(deps: RcsOperationDeps): void {
 }
 
 /**
+ * Hard cap on a sidecar CONTROL call (`/pair/start`, `/unpair`, `/reauth-cookies`).
+ *
+ * THIS IS THE CONTROL PLANE, so an unbounded wait here is the worst kind. `/reauth-cookies` is
+ * the slowest legitimate call — it drives a libgm `Connect()` (a real network round-trip to
+ * Google) plus a long-poll settle wait — and `Connect()` is NOT covered by the sidecar's own
+ * `rpcTimeout`, which only wraps libgm RPCs. So nothing on the Go side bounds it; this does.
+ *
+ * Why it matters more than the paging guards shipped alongside it: these calls back the phone's
+ * "Reconnect" button, the dashboard pairing flow, and the 15-minute cookie-refresh LaunchAgent —
+ * i.e. every route by which a wedged bridge gets REPAIRED. A repair path that can hang forever
+ * inside the failure domain it repairs is exactly the shape of the 2026-07-23 outage, one layer
+ * up. Generous, because cutting a real reconnect short would be its own kind of failure.
+ */
+const SIDECAR_CONTROL_TIMEOUT_MS = 60_000;
+
+/**
+ * `GET /status` is a lock-guarded read of in-memory state — it returns in microseconds or the
+ * child is wedged. It is also the most-called route (app health poll + watchdog), so it gets a
+ * much tighter bound: a status probe that hangs for a minute is indistinguishable from a dead
+ * server to everything polling it.
+ */
+const SIDECAR_STATUS_TIMEOUT_MS = 10_000;
+
+/**
  * Proxy a request to the loopback sidecar with the per-boot bearer. NEVER logs the body (it may
  * carry Google session cookies) or the secret. On a non-2xx the sidecar answers `{"error":"..."}`,
  * which we surface as a clean message.
+ *
+ * A timeout surfaces as {@link RcsUnavailableError} (503, "retry later") rather than a 500: a
+ * sidecar that stopped answering is a temporarily-down subsystem, not a broken server, and the
+ * refresh LaunchAgent and the app both branch on exactly that distinction.
  */
 async function sidecarFetch<T = Record<string, unknown>>(
     deps: RcsOperationDeps,
     method: "GET" | "POST",
     path: string,
-    body?: unknown
+    body?: unknown,
+    timeoutMs?: number
 ): Promise<T> {
+    const bound = timeoutMs ?? deps.controlTimeoutMs ?? SIDECAR_CONTROL_TIMEOUT_MS;
     const f = deps.fetchImpl ?? (globalThis.fetch as typeof fetch);
     const hasBody = body !== undefined;
-    const res = await f(`${deps.rcs.baseUrl()}${path}`, {
-        method,
-        headers: {
-            Authorization: `Bearer ${deps.rcs.secret}`,
-            ...(hasBody ? { "Content-Type": "application/json" } : {})
-        },
-        ...(hasBody ? { body: JSON.stringify(body) } : {})
-    });
-    const text = await res.text();
+    let res: Response;
+    let text: string;
+    try {
+        res = await f(`${deps.rcs.baseUrl()}${path}`, {
+            method,
+            headers: {
+                Authorization: `Bearer ${deps.rcs.secret}`,
+                ...(hasBody ? { "Content-Type": "application/json" } : {})
+            },
+            ...(hasBody ? { body: JSON.stringify(body) } : {}),
+            signal: AbortSignal.timeout(bound)
+        });
+        // The body read is INSIDE the try deliberately: the signal aborts the response STREAM as
+        // well as the request, so a reply whose headers arrive and whose body then stalls rejects
+        // out of text(), not fetch(). Left outside, that escapes as a bare AbortError and becomes
+        // a 500 — the one status the callers must not see for a merely-unresponsive bridge.
+        text = await res.text();
+    } catch (e) {
+        const name = (e as { name?: unknown } | null)?.name;
+        if (name === "TimeoutError" || name === "AbortError") {
+            // Path only — NEVER the body (it may carry Google session cookies).
+            deps.logger.warn(`rcs sidecar ${method} ${path} timed out after ${bound}ms — the bridge is wedged`);
+            throw new RcsUnavailableError(
+                "The RCS bridge stopped responding. It will be restarted automatically — try again in a moment."
+            );
+        }
+        throw e;
+    }
     if (!res.ok) {
         let detail = `RCS sidecar responded ${res.status}`;
         try {
@@ -158,7 +212,7 @@ export function buildRcsOperations(deps: RcsOperationDeps): Operation[] {
                     };
                 }
                 try {
-                    const status = await sidecarFetch(deps, "GET", "/status");
+                    const status = await sidecarFetch(deps, "GET", "/status", undefined, deps.statusTimeoutMs ?? SIDECAR_STATUS_TIMEOUT_MS);
                     return { enabled: true, running: true, ...status };
                 } catch (e) {
                     deps.logger.debug(`rcs-status: sidecar /status unreachable: ${(e as Error)?.message ?? e}`);

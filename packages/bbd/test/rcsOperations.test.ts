@@ -267,3 +267,91 @@ test("rcs ops are admin-only: a remote password-authed caller (no local trust) i
     const r = await executeOperation(t.by("rcs-status"), { input: {}, credential: "pw" }, t.ctx, auth);
     assert.equal(r.status, 403);
 });
+
+// ---- control-plane timeout guard (audit item 14; missed by the Phase 1 file list) ----
+
+/**
+ * `sidecarFetch` had NO AbortSignal, and `fetch` waits forever.
+ *
+ * This is the CONTROL PLANE: these calls back the phone's "Reconnect" button, the dashboard
+ * pairing flow, and the 15-minute cookie-refresh LaunchAgent — every route by which a wedged
+ * bridge gets REPAIRED. A repair path that can hang forever inside the failure domain it repairs
+ * is the exact shape of the 2026-07-23 outage, one layer up. `/reauth-cookies` in particular
+ * drives a libgm `Connect()`, which the sidecar's own `rpcTimeout` does NOT cover (that wraps
+ * libgm RPCs only), so nothing on the Go side bounds it either.
+ *
+ * The timeout must surface as 503 (RcsUnavailableError), never 500: "this subsystem is down,
+ * retry" vs "the server is broken" is the distinction both the app and the LaunchAgent branch on.
+ */
+test("a wedged sidecar times out the control-plane call as 503 instead of hanging forever", async () => {
+    // rcs-status is DELIBERATELY non-throwing (it doubles as the plain health probe), so a
+    // wedged bridge must degrade it to state:"unreachable" rather than 503. Every other control
+    // op must surface 503. Both must RETURN — that is the property under test.
+    for (const tc of [
+        { op: "rcs-status", input: {}, expectStatus: 200, expectState: "unreachable" },
+        { op: "rcs-reauth-now", input: {}, expectStatus: 503, expectState: null }
+    ]) {
+        const { logger, lines } = recordingLogger();
+        const seenSignals: Array<AbortSignal | undefined> = [];
+        // A sidecar that accepted the connection and then went silent — the wedge this guards.
+        const fetchImpl = (async (_url: string, init?: { signal?: AbortSignal }) => {
+            seenSignals.push(init?.signal);
+            return await new Promise((_resolve, reject) => {
+                init?.signal?.addEventListener("abort", () => {
+                    const err = new Error("The operation was aborted due to timeout");
+                    err.name = "TimeoutError";
+                    reject(err);
+                });
+            });
+        }) as unknown as typeof fetch;
+
+        const rcs: RcsSidecarHandle = {
+            baseUrl: () => "http://127.0.0.1:8099",
+            secret: "SEKRET",
+            isRunning: () => true,
+            onSlowLadder: false,
+            lastExitReason: null,
+            stageCookies: () => {}
+        };
+        const deps: RcsOperationDeps = {
+            rcs,
+            enabled: () => true,
+            logger,
+            fetchImpl,
+            // rcs-reauth-now scrapes Firefox first; hand it a usable jar so it reaches the fetch.
+            controlTimeoutMs: 60,
+            statusTimeoutMs: 60,
+            readCookies: () => ({
+                cookies: { SID: "x", HSID: "x", SSID: "x", OSID: "x", APISID: "x", SAPISID: "x" },
+                missing: [],
+                rotatingAgeMs: 1000,
+                stale: false,
+                profile: "test"
+            })
+        };
+        const list = buildRcsOperations(deps);
+        const op = list.find(o => o.name === tc.op)!;
+
+        const started = Date.now();
+        const res = await executeOperation(op, trustedReq(tc.input), { logger }, auth);
+        const elapsed = Date.now() - started;
+
+        assert.equal(res.status, tc.expectStatus, `${tc.op}: wrong status for a wedged bridge`);
+        if (tc.expectState) {
+            const data = (res as { data?: { state?: string; connected?: boolean } }).data ?? {};
+            assert.equal(data.state, tc.expectState, `${tc.op}: must report the bridge as unreachable`);
+            assert.equal(data.connected, false, `${tc.op}: a wedged bridge is never "connected"`);
+        }
+        assert.ok(elapsed < 5_000, `${tc.op}: took ${elapsed}ms — the call was not actually bounded`);
+        assert.ok(
+            seenSignals.length > 0 && seenSignals.every(s => s instanceof AbortSignal),
+            `${tc.op}: every sidecar control call must carry an AbortSignal — an unsignalled fetch waits forever`
+        );
+        assert.ok(
+            lines.some(l => l.includes("timed out")),
+            `${tc.op}: the timeout must be logged so a wedged bridge is diagnosable`
+        );
+        // The warning names the path but must never carry cookies (rcs-reauth-now posts them).
+        assert.ok(!lines.join("\n").includes("SAPISID"), `${tc.op}: cookies must never reach a log line`);
+    }
+});
