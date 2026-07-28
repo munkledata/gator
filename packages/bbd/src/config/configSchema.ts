@@ -120,6 +120,15 @@ export const ConfigSchema = z
         // is the libgm liveness-ping cadence handed to the sidecar (NotifyDittoActivity default 20).
         rcsEnabled: z.boolean().default(false),
         rcsPingMinutes: z.number().int().min(1).default(20),
+        // The forward reconciler (rcs/RcsReconciler.ts) — the periodic "what does the phone have
+        // that I don't?" sweep. DEFAULT FALSE ON PURPOSE: it is the first RCS component that
+        // WRITES recovered history rather than only recording facts, so it ships dark and is
+        // enabled by flipping this key. Turning it off again needs no redeploy and no restart of
+        // anything else, which is the entire rollback plan for that phase.
+        rcsReconcileEnabled: z.boolean().default(false),
+        // Minutes between conversation-list discoveries. The sweep itself runs every 60s off
+        // stored state; this only bounds how often we re-ask the phone for the conversation list.
+        rcsDiscoveryMinutes: z.number().int().min(1).default(5),
         // Briefly launch Find My.app at startup so Apple refreshes the device/item coordinate
         // caches (the only lever on macOS 14.4+). The dashboard persists the snake_case
         // `open_findmy_on_startup`; this typed key is what the daemon reads.

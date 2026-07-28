@@ -86,6 +86,7 @@ import { ZrokTunnel } from "./networking/ZrokTunnel";
 import { RcsSidecarService } from "./rcs/RcsSidecarService";
 import { CaffeinateService } from "./system/CaffeinateService";
 import { RcsListener } from "./rcs/RcsListener";
+import { RcsReconciler } from "./rcs/RcsReconciler";
 import { RcsCacheStore } from "./rcs/RcsCacheStore";
 import { RcsMediaCache } from "./rcs/RcsMediaCache";
 import { RcsSender } from "./rcs/RcsSender";
@@ -917,6 +918,34 @@ export async function startBbdBackend(options: BackendOptions = {}): Promise<Run
         logger
     });
 
+    // The forward reconciler — the periodic "what does the phone have that I don't?" sweep.
+    // DEFAULT OFF (`rcsReconcileEnabled`), and the flag is read fresh every tick so it can be
+    // turned on and off on a live server with no redeploy and no restart of anything else.
+    //
+    // Recovered messages reuse the listener's sinks EXCEPT push: they reach socket + webhook so a
+    // connected client updates immediately, but a four-day recovery must not fire four days of
+    // notifications. (Today the backward backfill fans out nothing at all, so this is strictly
+    // more than the existing history path does.)
+    const rcsReconciler = new RcsReconciler({
+        source: rcsSidecar,
+        cache: rcsCache,
+        enabled: rcsEnabled,
+        reconcileEnabled: () => Boolean(configService.get().rcsReconcileEnabled),
+        discoveryMinutes: () => Number(configService.get().rcsDiscoveryMinutes ?? 5),
+        // Delegate to the listener, which already owns the conversation lookup + chat mapping.
+        // It fans out to socket + webhook with push:false — see fanoutRecovered.
+        onRecovered: (msg, isNew) => rcsListener.fanoutRecovered(msg, isNew),
+        prefetchMedia: mediaID => rcsMediaCache.prefetch(mediaID),
+        logger
+    });
+
+    // The listener owns the /events stream, so it is the only thing that sees the sidecar's
+    // alerts — it forwards the two that matter to the reconciler.
+    rcsListener.setReconcilerHooks({
+        hintDiscovery: () => rcsReconciler.hintDiscovery(),
+        setThrottled: on => rcsReconciler.setThrottled(on)
+    });
+
     const certsDir = path.join(userDataPath, "certs");
     const certService = new CertificateService(certsDir, logger);
     let tlsApp: FastifyInstance | null = null;
@@ -1349,7 +1378,12 @@ export async function startBbdBackend(options: BackendOptions = {}): Promise<Run
             rcsSidecar,
             // The listener is ordered AFTER the sidecar so the child is (being) spawned first;
             // its start() returns immediately and the read loop reconnects until /events answers.
-            rcsListener
+            rcsListener,
+            // The reconciler last of all. Its timer starts unconditionally but every tick returns
+            // immediately unless BOTH rcsEnabled and rcsReconcileEnabled (default false) are on,
+            // so starting it here costs nothing until the flag is flipped — which is what makes
+            // the flag a live on/off switch rather than a redeploy.
+            rcsReconciler
         ],
         hostPlatform: host,
         logger

@@ -71,6 +71,13 @@ const BACKFILL_PAGE_SIZE = 50;
 const BACKFILL_PAGE_TIMEOUT_MS = 35_000;
 
 /**
+ * Alerts that mean "the phone/browser just resynced, so now is a good moment to look for
+ * conversations that moved while we were not watching". Only a HINT — the reconciler discovers
+ * on its own cadence regardless; this just lets it react sooner than the next scheduled pass.
+ */
+const SWEEP_HINT_ALERTS = new Set(["BROWSER_ACTIVE", "MOBILE_DATABASE_SYNC_COMPLETE"]);
+
+/**
  * Error code carried on a `message-send-error` for a Google-side RCS delivery failure (an outbound
  * `failed` frame — too-large, recipient-lost-RCS, generic). Non-zero so the app renders a failed
  * bubble + retry; it is not an HTTP status (there is no request behind a delivery-phase failure).
@@ -134,6 +141,19 @@ export interface RcsListenerDeps {
 }
 
 /**
+ * The reconciler's hooks into the alert stream. The listener owns the ONE `/events` connection,
+ * so it is the only component that ever sees a sidecar alert — the reconciler cannot subscribe
+ * itself without opening a second stream, which the sidecar's per-subscriber buffer makes a bad
+ * idea. Injected rather than imported so the listener keeps no dependency on the reconciler.
+ */
+export interface RcsReconcilerHooks {
+    /** A browser/phone sync event says now is a good moment to look for new conversations. */
+    hintDiscovery(): void;
+    /** Google is rate-limiting us (PUSH_THROTTLE_STARTED / _ENDED). A hard stop, not a backoff. */
+    setThrottled(on: boolean): void;
+}
+
+/**
  * The SINGLE consumer of the sidecar's long-lived `GET /events` NDJSON stream — the merge of
  * the Prompt-4 alert relay and the Prompt-5 message/conversation ingestion, so only ONE
  * `/events` connection is ever open (two subscribers would each get their own stream). Per line:
@@ -165,6 +185,7 @@ export class RcsListener implements Service {
     readonly #reconnectMs: number;
     readonly #backfillPerConv: number;
     readonly #pageTimeoutMs: number;
+    #reconciler: RcsReconcilerHooks | null = null;
     #stopped = false;
     #abort: AbortController | null = null;
     #connected = false;
@@ -189,6 +210,11 @@ export class RcsListener implements Service {
         this.#reconnectMs = deps.reconnectDelayMs ?? 5000;
         this.#backfillPerConv = deps.backfillPerConversation ?? BACKFILL_MSGS_PER_CONV;
         this.#pageTimeoutMs = deps.backfillPageTimeoutMs ?? BACKFILL_PAGE_TIMEOUT_MS;
+    }
+
+    /** Wire the reconciler's alert hooks. Optional — without it the listener behaves as before. */
+    setReconcilerHooks(hooks: RcsReconcilerHooks): void {
+        this.#reconciler = hooks;
     }
 
     start(): void {
@@ -243,6 +269,13 @@ export class RcsListener implements Service {
         this.#deps.fanout.emit(RCS_ALERT_EVENT, evt);
         if (!alertType) return;
         this.#lastAlert = alertType;
+
+        // Forward the two alerts the reconciler acts on. Deliberately BEFORE the recovery/down
+        // classification below, because a throttle alert is neither and would otherwise fall
+        // through the `if (!DOWN_ALERTS.has(...)) return` and never be seen.
+        if (alertType === "PUSH_THROTTLE_STARTED") this.#reconciler?.setThrottled(true);
+        else if (alertType === "PUSH_THROTTLE_ENDED") this.#reconciler?.setThrottled(false);
+        else if (SWEEP_HINT_ALERTS.has(alertType)) this.#reconciler?.hintDiscovery();
 
         if (RECOVERY_ALERTS.has(alertType)) {
             // Bridge came back — arm the notifier so the next real down-transition pushes again.
@@ -440,6 +473,29 @@ export class RcsListener implements Service {
             for (const att of msg.attachments ?? []) {
                 if (att.mediaID) this.#deps.prefetchMedia(att.mediaID);
             }
+        }
+    }
+
+    /**
+     * Fan a RECOVERED (swept) message out to socket + webhook, never push.
+     *
+     * Exposed for the reconciler, which has no chat context of its own — building the DTO needs
+     * the conversation lookup + `mapRcsConversationToChat`, and duplicating that in backend.ts
+     * would be a second copy of the mapping to keep in step.
+     *
+     * NO PUSH, deliberately: a four-day recovery must not fire four days of notifications. The
+     * message still reaches a connected client immediately, and the app's own cursor pull
+     * (Phase 4) is what surfaces it after the fact. This is already strictly more than the
+     * backward backfill does today, which fans out nothing at all.
+     */
+    fanoutRecovered(msg: RcsSidecarMessage, isNew: boolean): void {
+        try {
+            const conv = this.#deps.cache.getConversation(msg.conversationID) ?? this.#syntheticConv(msg);
+            const chat = mapRcsConversationToChat(conv);
+            const dto = { ...mapRcsMessageToMessageV1(msg, chat), chatGuid: chat.guid };
+            this.#fanoutMessage(isNew ? "new-message" : "updated-message", dto, { push: false });
+        } catch (e) {
+            this.#deps.logger.debug(`rcs recovered-fanout failed for ${msg.messageID}: ${(e as Error)?.message ?? e}`);
         }
     }
 

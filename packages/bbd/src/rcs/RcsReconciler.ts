@@ -388,6 +388,13 @@ export class RcsReconciler implements Service {
 
     /** Store one swept message + its reactions, fan it out, and journal it. Never throws. */
     #ingest(m: RcsSidecarMessage): { isNew: boolean; changed: boolean } {
+        // NEVER RESURRECT A DELETED MESSAGE. libgm's MESSAGE_DELETED (status 300) falls into
+        // shortStatus's `>= 100 -> "received"` bucket, so a tombstone reaches us looking like an
+        // ordinary received message whose text is usually empty. On the live path that is
+        // harmless — we already have the row. On the SWEEP path it is not: the phone re-emits
+        // tombstones during a resync, and inserting one we never had would materialise a blank
+        // bubble in a conversation as the visible result of a "recovery".
+        if (m.statusRaw === "MESSAGE_DELETED") return { isNew: false, changed: false };
         try {
             const res = this.#deps.cache.upsertMessageFromSweep(m);
             // Only replace reactions when the incoming snapshot is non-empty: an empty list is

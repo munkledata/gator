@@ -372,3 +372,32 @@ test("overlapping ticks cannot run concurrently", async () => {
         h.cleanup();
     }
 });
+
+test("a sweep never resurrects a deleted message", async () => {
+    // libgm's MESSAGE_DELETED (status 300) falls into shortStatus's `>= 100 -> received` bucket,
+    // so a tombstone arrives looking like an ordinary received message with empty text. The phone
+    // re-emits tombstones during a resync; inserting one we never had would materialise a blank
+    // bubble as the visible result of a "recovery".
+    const h = harness({
+        routes: {
+            "/status": { phoneID: "p1" },
+            "folder=inbox": [conv("c1", "600")],
+            "folder=archive": [],
+            "/conversations/c1/messages": {
+                messages: [
+                    message("599", "c1", { statusRaw: "MESSAGE_DELETED", text: "" }),
+                    message("600", "c1")
+                ]
+            }
+        }
+    });
+    try {
+        h.store.advanceWatermark("c1", "500", 10, "p1");
+        await h.rec.tick();
+        assert.equal(h.store.getMessage("599"), undefined, "the tombstone must NOT be stored");
+        assert.ok(h.store.getMessage("600"), "…while the real message beside it still is");
+        assert.deepEqual(h.recovered.map(r => r.id), ["600"], "and only the real one is fanned out");
+    } finally {
+        h.cleanup();
+    }
+});
