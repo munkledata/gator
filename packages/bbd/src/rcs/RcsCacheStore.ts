@@ -81,7 +81,8 @@ export class RcsCacheStore {
                  attempts        INTEGER NOT NULL DEFAULT 0,
                  next_attempt_at INTEGER NOT NULL DEFAULT 0,
                  outcome         TEXT    NOT NULL DEFAULT '',
-                 last_error      TEXT
+                 last_error      TEXT,
+                 gap_cursor      TEXT
              );
              CREATE INDEX IF NOT EXISTS idx_rcs_sync_due ON rcs_sync_state (next_attempt_at);
              CREATE TABLE IF NOT EXISTS rcs_ingest_log (
@@ -497,8 +498,17 @@ export class RcsCacheStore {
      * in the SQL (`WHERE excluded.hw_msg_id > hw_msg_id`) rather than in a caller that might
      * forget it.
      *
-     * A DIFFERENT `phoneId` means a different id space entirely — a re-pair. Rather than compare
-     * incomparable ids, the row resets to the new phone's value.
+     * A DIFFERENT known `phoneId` means a different id space entirely — a re-pair. Rather than
+     * compare incomparable ids, the row resets to the new phone's value.
+     *
+     * AN EMPTY `phoneId` MEANS "THE CALLER DOES NOT KNOW", NEVER "A DIFFERENT PHONE". This
+     * distinction is load-bearing and getting it wrong cost a real bug: the live path calls this
+     * with no phone id (it has none — only the reconciler polls `/status`), while the reconciler's
+     * `recordProbe` stamps the real one on the same row. With a naive `stored <> incoming` test,
+     * `'p1' <> ''` is true, so the RE-PAIR RESET branch fired on ordinary live traffic and set the
+     * watermark unconditionally — in either direction. Measured: probe stamps `p1`, a live message
+     * id 12 arrives, and a watermark of 1600 becomes 12. Both operands must be non-empty and
+     * genuinely different before a reset is considered.
      */
     advanceWatermark(convId: string, msgId: string, tsMs: number, phoneId = ""): void {
         const numeric = numericMessageId(msgId);
@@ -508,13 +518,17 @@ export class RcsCacheStore {
                 `INSERT INTO rcs_sync_state (conv_id, phone_id, hw_msg_id, hw_ts_ms)
                  VALUES (@conv, @phone, @id, @ts)
                  ON CONFLICT(conv_id) DO UPDATE SET
-                     hw_msg_id = CASE WHEN rcs_sync_state.phone_id <> @phone THEN @id
+                     hw_msg_id = CASE WHEN @phone <> '' AND rcs_sync_state.phone_id <> ''
+                                       AND rcs_sync_state.phone_id <> @phone THEN @id
                                       WHEN @id > rcs_sync_state.hw_msg_id THEN @id
                                       ELSE rcs_sync_state.hw_msg_id END,
-                     hw_ts_ms  = CASE WHEN rcs_sync_state.phone_id <> @phone THEN @ts
+                     hw_ts_ms  = CASE WHEN @phone <> '' AND rcs_sync_state.phone_id <> ''
+                                       AND rcs_sync_state.phone_id <> @phone THEN @ts
                                       WHEN @id > rcs_sync_state.hw_msg_id THEN @ts
                                       ELSE rcs_sync_state.hw_ts_ms END,
-                     phone_id  = @phone`
+                     -- An unknown ('') caller must never ERASE a known phone id either, or the
+                     -- next call would see '' stored and the reset branch could never fire again.
+                     phone_id  = CASE WHEN @phone <> '' THEN @phone ELSE rcs_sync_state.phone_id END`
             )
             .run({ conv: convId, phone: phoneId, id: numeric, ts: tsMs });
     }
@@ -555,32 +569,44 @@ export class RcsCacheStore {
         result: {
             outcome: "clean" | "capped" | "error" | "cooldown";
             newMax?: number;
+            newMaxTsMs?: number;
             deep?: boolean;
             now: number;
             nextAttemptAt?: number;
             attempts?: number;
             error?: string | null;
+            /** Where a capped walk stopped, so the next sweep resumes. Null clears it. */
+            gapCursor?: string | null;
         }
     ): void {
         const advance = result.outcome === "clean" && typeof result.newMax === "number" && result.newMax > 0;
         this.#sqlite
             .prepare(
-                `INSERT INTO rcs_sync_state (conv_id, hw_msg_id, swept_at, deep_swept_at, attempts, next_attempt_at, outcome, last_error)
-                 VALUES (@conv, @newMax, @now, @deepAt, @attempts, @nextAt, @outcome, @error)
+                `INSERT INTO rcs_sync_state (conv_id, hw_msg_id, hw_ts_ms, swept_at, deep_swept_at, attempts, next_attempt_at, outcome, last_error, gap_cursor)
+                 VALUES (@conv, @newMax, @newTs, @now, @deepAt, @attempts, @nextAt, @outcome, @error, @gapCursor)
                  ON CONFLICT(conv_id) DO UPDATE SET
                      hw_msg_id       = CASE WHEN @advance = 1 AND @newMax > rcs_sync_state.hw_msg_id
                                             THEN @newMax ELSE rcs_sync_state.hw_msg_id END,
+                     -- hw_ts_ms MUST rise with hw_msg_id. It is the DEGRADED gate's only input
+                     -- (used when the sidecar sends no latestMessageID); left frozen, that gate
+                     -- stays permanently satisfied and the conversation re-sweeps every tick.
+                     hw_ts_ms        = CASE WHEN @advance = 1 AND @newMax > rcs_sync_state.hw_msg_id
+                                             AND @newTs > rcs_sync_state.hw_ts_ms
+                                            THEN @newTs ELSE rcs_sync_state.hw_ts_ms END,
                      swept_at        = @now,
                      deep_swept_at   = CASE WHEN @deep = 1 THEN @now ELSE rcs_sync_state.deep_swept_at END,
                      attempts        = @attempts,
                      next_attempt_at = @nextAt,
                      outcome         = @outcome,
-                     last_error      = @error`
+                     last_error      = @error,
+                     gap_cursor      = @gapCursor`
             )
             .run({
                 conv: convId,
                 newMax: advance ? (result.newMax ?? 0) : 0,
+                newTs: advance ? (result.newMaxTsMs ?? 0) : 0,
                 advance: advance ? 1 : 0,
+                gapCursor: result.gapCursor ?? null,
                 now: result.now,
                 deep: result.deep ? 1 : 0,
                 deepAt: result.deep ? result.now : 0,
@@ -613,7 +639,10 @@ export class RcsCacheStore {
             .select({
                 status: rcsMessagesTable.status,
                 statusRaw: rcsMessagesTable.statusRaw,
-                text: rcsMessagesTable.text
+                text: rcsMessagesTable.text,
+                tsMs: rcsMessagesTable.tsMs,
+                sender: rcsMessagesTable.sender,
+                senderIsMe: rcsMessagesTable.senderIsMe
             })
             .from(rcsMessagesTable)
             .where(eq(rcsMessagesTable.id, msg.messageID))
@@ -628,6 +657,16 @@ export class RcsCacheStore {
             guarded.statusRaw = existing.statusRaw ?? "";
         }
         if (!msg.text && existing.text) guarded.text = existing.text;
+        // EVERY field a stale page can degrade, not just the two obvious ones. A sweep page is a
+        // re-read of history, and a partial row (missing timestamp, blank sender) would otherwise
+        // overwrite good data — a timestamp of 0 in particular re-sorts the message to 1970 and
+        // silently moves it in the conversation, which reads as data loss to the user.
+        if (!msg.timestampMs && existing.tsMs) guarded.timestampMs = existing.tsMs;
+        if (!msg.sender && existing.sender) guarded.sender = existing.sender;
+        // senderIsMe false is indistinguishable from "absent" on the wire, so only ever let it
+        // move false -> true; a from-me message misattributed as incoming changes who a bubble
+        // belongs to.
+        if (!msg.senderIsMe && existing.senderIsMe === 1) guarded.senderIsMe = true;
         return this.upsertMessage(guarded);
     }
 

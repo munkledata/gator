@@ -120,7 +120,19 @@ export const rcsSyncStateTable = sqliteTable("rcs_sync_state", {
     nextAttemptAt: integer("next_attempt_at").notNull().default(0),
     /** ''|clean|capped|error|cooldown */
     outcome: text("outcome").notNull().default(""),
-    lastError: text("last_error")
+    lastError: text("last_error"),
+    /**
+     * Where a CAPPED walk stopped, so the next sweep RESUMES instead of restarting at the head.
+     *
+     * Without it, `capped` is a fixpoint: the watermark deliberately does not advance on a capped
+     * outcome, so every input to the gate is identical next tick and the same full-cost 6-page
+     * walk is re-issued every 60s forever — measured at 18 page fetches/minute at the
+     * 3-conversations-per-tick ceiling, inserting nothing after the first pass. Worse, a
+     * permanently-capped conversation never leaves the never-swept ordering class, so it holds a
+     * sweep slot indefinitely and STARVES every other conversation. That is the same
+     * permanent-skip failure as setCursor(convId, null, true), reached through queue starvation.
+     */
+    gapCursor: text("gap_cursor")
 });
 
 /**

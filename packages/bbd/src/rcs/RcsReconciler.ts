@@ -52,6 +52,10 @@ const DEFAULT_REQUEST_TIMEOUT_MS = 35_000;
 const DISCOVERY_COUNT = 100;
 /** Once a day the discovery pass also reads ARCHIVE, which is otherwise invisible entirely. */
 const ARCHIVE_SWEEP_INTERVAL_MS = 24 * 60 * 60_000;
+/** How long a CAPPED conversation waits before resuming, so it cannot monopolise the queue. */
+const CAPPED_RETRY_MS = 5 * 60_000;
+/** Longest the push-throttle latch may hold without an explicit _ENDED. See #throttleActive. */
+const THROTTLE_MAX_MS = 30 * 60_000;
 
 /**
  * The forward reconciler: the thing that periodically asks the phone "what do you have that I
@@ -98,6 +102,8 @@ export class RcsReconciler implements Service {
      * harder. A hard stop, not a backoff.
      */
     #throttled = false;
+    /** When the throttle latch was set, so it can expire — see setThrottled. */
+    #throttledAt = 0;
     /** Set by a BROWSER_ACTIVE / MOBILE_DATABASE_SYNC_COMPLETE alert — discover early, once. */
     #discoveryHint = false;
     /** True while a sweep is running, so the listener can suppress phone-replayed deletes. */
@@ -140,6 +146,29 @@ export class RcsReconciler implements Service {
             this.#deps.logger.info(`rcs-reconcile: push throttle ${on ? "STARTED — pausing sweeps" : "ENDED — resuming"}`);
         }
         this.#throttled = on;
+        this.#throttledAt = on ? this.#now() : 0;
+    }
+
+    /**
+     * Is the throttle latch still in force?
+     *
+     * IT EXPIRES ON PURPOSE. The latch is set by a `PUSH_THROTTLE_STARTED` line and cleared by
+     * `_ENDED` — but `_ENDED` arrives over the same NDJSON stream that drops lines under load, and
+     * the sidecar's per-subscriber buffer is exactly 256 deep. A missed `_ENDED` would leave the
+     * reconciler silently disabled for the life of the process, with no error and no log: a
+     * give-up with no expiry, which is the precise failure this whole layer exists to remove.
+     * A stream reconnect also cannot re-deliver it.
+     */
+    #throttleActive(): boolean {
+        if (!this.#throttled) return false;
+        if (this.#now() - this.#throttledAt < THROTTLE_MAX_MS) return true;
+        this.#deps.logger.warn(
+            `rcs-reconcile: push-throttle latch expired after ${Math.round(THROTTLE_MAX_MS / 60_000)}m ` +
+                `without a PUSH_THROTTLE_ENDED — resuming (the ENDED line was probably dropped)`
+        );
+        this.#throttled = false;
+        this.#throttledAt = 0;
+        return false;
     }
 
     /**
@@ -150,7 +179,7 @@ export class RcsReconciler implements Service {
         if (this.#stopped) return;
         if (!this.#deps.enabled() || !this.#deps.reconcileEnabled()) return;
         if (!this.#deps.source.isRunning()) return;
-        if (this.#throttled) return;
+        if (this.#throttleActive()) return;
         if (this.#sweeping) return; // a previous tick is still working; never overlap
 
         this.#sweeping = true;
@@ -240,7 +269,7 @@ export class RcsReconciler implements Service {
 
         let recoveredTotal = 0;
         for (const item of queue) {
-            if (this.#stopped || this.#throttled) break;
+            if (this.#stopped || this.#throttleActive()) break;
             recoveredTotal += await this.#sweepOne(item.conv.conversationID, item.decision.deep, item.decision.reason);
         }
         if (recoveredTotal > 0) {
@@ -287,21 +316,36 @@ export class RcsReconciler implements Service {
         const hw = deep ? 0 : (state?.hwMsgId ?? 0);
         const startedAt = this.#now();
 
-        let cursor: string | undefined;
+        // THE 24h BACKSTOP IS ONE PAGE, NOT A FULL WALK. With the watermark ignored,
+        // pageMeetsWatermark's `n <= 0` is unsatisfiable, so a deep walk can only ever stop at
+        // end-of-history — turning the routine daily re-check of a long conversation into a
+        // 300-message re-page. The design calls for "page 1 re-walked, ~50 messages back"; that
+        // is what this budget encodes. A NEVER-SWEPT conversation still gets the full budget,
+        // because there the goal genuinely is to walk the history.
+        const maxPages = reason === "deep-sweep" ? 1 : SWEEP_MAX_PAGES;
+
+        // RESUME where a previous capped walk stopped. Without this, `capped` is a fixpoint: the
+        // watermark deliberately does not advance on capped, so every input to the gate is
+        // identical next tick and the same full-cost walk is re-issued forever, inserting nothing
+        // after the first pass — and, because a capped conversation never leaves the never-swept
+        // ordering class, it holds a sweep slot indefinitely and starves every other conversation.
+        let cursor: string | undefined = reason === "deep-sweep" ? undefined : (state?.gapCursor ?? undefined);
+        const resumed = Boolean(cursor);
         let pages = 0;
         let seenMessages = 0;
         let recovered = 0;
         let newMax = state?.hwMsgId ?? 0;
+        let newMaxTsMs = state?.hwTsMs ?? 0;
         let outcome: "clean" | "capped" | "error" = "capped";
         let error: string | null = null;
 
         try {
             for (;;) {
-                if (this.#stopped || this.#throttled) {
+                if (this.#stopped || this.#throttleActive()) {
                     outcome = "capped";
                     break;
                 }
-                if (pages >= SWEEP_MAX_PAGES || seenMessages >= SWEEP_MAX_MESSAGES) {
+                if (pages >= maxPages || seenMessages >= SWEEP_MAX_MESSAGES) {
                     outcome = "capped";
                     break;
                 }
@@ -323,7 +367,11 @@ export class RcsReconciler implements Service {
                         insertedThisPage += 1;
                         recovered += 1;
                     }
-                    newMax = Math.max(newMax, numericId(m.messageID));
+                    const n = numericId(m.messageID);
+                    if (n > newMax) {
+                        newMax = n;
+                        newMaxTsMs = m.timestampMs ?? newMaxTsMs;
+                    }
                 }
 
                 if (pageMeetsWatermark(messages, hw, insertedThisPage)) {
@@ -331,9 +379,12 @@ export class RcsReconciler implements Service {
                     break;
                 }
                 cursor = page?.cursor;
-                if (!cursor || messages.length === 0) {
+                if (!cursor) {
                     // End of the phone's history for this conversation — a legitimate, complete
                     // walk, deliberately NOT conflated with "we caught up to the watermark".
+                    // NOTE the condition is the ABSENT CURSOR alone. An empty page that still
+                    // carries a cursor is not end-of-history — Google can return one mid-walk —
+                    // and treating it as clean would advance the watermark over ground never read.
                     outcome = "clean";
                     break;
                 }
@@ -363,19 +414,28 @@ export class RcsReconciler implements Service {
         this.#deps.cache.recordSweep(convId, {
             outcome,
             newMax,
-            deep,
+            newMaxTsMs,
+            // Only a deep sweep that actually COMPLETED may consume the 24h interval. Stamping it
+            // on a capped or aborted walk burns the interior-hole backstop for a full day without
+            // having re-read anything — the one check that finds prod's missing ids.
+            deep: deep && outcome === "clean",
             now,
             attempts: 0,
-            nextAttemptAt: 0,
-            error: null
+            // A capped walk gets a short cooling-off AND keeps its place, so the queue is not
+            // monopolised by one long conversation while it converges over several ticks.
+            nextAttemptAt: outcome === "capped" ? now + CAPPED_RETRY_MS : 0,
+            error: null,
+            // Clean clears the cursor (the walk finished); capped stores where to resume.
+            gapCursor: outcome === "capped" ? (cursor ?? null) : null
         });
 
         if (outcome === "capped") {
             // Loud on purpose: at prod's ~35 messages/day this should be unreachable for any
             // realistic outage. If it repeats, the design needs the resume cursor that was cut.
             this.#deps.logger.warn(
-                `rcs-reconcile: sweep of ${convId} CAPPED at ${pages} pages / ${seenMessages} messages — ` +
-                    `more history remains; watermark deliberately NOT advanced`
+                `rcs-reconcile: sweep of ${convId} CAPPED at ${pages} pages / ${seenMessages} messages ` +
+                    `(${resumed ? "resumed" : "fresh"}) — watermark deliberately NOT advanced; ` +
+                    `resuming from the stored cursor in ${Math.round(CAPPED_RETRY_MS / 1000)}s`
             );
         } else if (recovered > 0 || deep) {
             this.#deps.logger.info(

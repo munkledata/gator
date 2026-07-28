@@ -28,6 +28,7 @@ const state = (over: Partial<RcsSyncState> = {}): RcsSyncState => ({
     nextAttemptAt: 0,
     outcome: "clean",
     lastError: null,
+    gapCursor: null,
     ...over
 });
 
