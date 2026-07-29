@@ -553,3 +553,44 @@ test("a push-throttle latch whose ENDED was dropped expires by itself", async ()
         h.cleanup();
     }
 });
+
+test("an UNREACHABLE latestMessageID does not make `clean` a fixpoint", async () => {
+    // PROD BUG (convs 9, 38, 771). The phone reported latestMessageID 14871, but the message list
+    // never returned that id — only 14870. So every tick: gate says id-ahead -> sweep -> walk the
+    // whole thread -> store nothing -> report clean -> watermark stops at 14870 -> gate inputs are
+    // identical next tick. Those three re-swept every 60s for 45 minutes and, at 3 sweeps per
+    // tick, consumed the ENTIRE per-tick budget while recovering nothing.
+    const h = harness({
+        routes: {
+            "/status": { phoneID: "p1" },
+            "/conversations?": [conv("c1", "14871", 5000)],
+            // End of history (no cursor) and the claimed id is absent — a deleted message or an
+            // event type the sidecar drops.
+            "/messages": { messages: [message("14870", "c1")] }
+        }
+    });
+    try {
+        const msgCalls = () => h.calls.filter(c => c.includes("/messages")).length;
+
+        await h.rec.tick();
+        assert.equal(msgCalls(), 1, "tick 1 sweeps: never-swept");
+        assert.equal(h.store.getSyncState("c1")?.hwMsgId, 14870, "advances only to the id it SAW");
+
+        // Tick 2 is the one that used to spin. It re-walks, stores nothing, reaches ground — and
+        // that proof is what licenses the leap to the phone's claim.
+        await h.rec.tick();
+        assert.equal(msgCalls(), 2, "tick 2 re-sweeps once, because the gate is still unsatisfied");
+        const st = h.store.getSyncState("c1");
+        assert.equal(st?.outcome, "clean");
+        assert.equal(st?.hwMsgId, 14871, "watermark leaps to the unreachable claim once ground is proven");
+        assert.ok((st?.hwTsMs ?? 0) >= 5000, "hw_ts_ms must rise with it or the degraded gate spins instead");
+
+        // THE ASSERTION THAT FAILS WITHOUT THE FIX: the third tick must be silent.
+        await h.rec.tick();
+        assert.equal(msgCalls(), 2, "tick 3 must issue NO sweep — the fixpoint is broken");
+
+        assert.equal(h.recovered.length, 1, "exactly one message was ever recovered; the rest was spin");
+    } finally {
+        h.cleanup();
+    }
+});

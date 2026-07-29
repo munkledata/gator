@@ -270,7 +270,7 @@ export class RcsReconciler implements Service {
         let recoveredTotal = 0;
         for (const item of queue) {
             if (this.#stopped || this.#throttleActive()) break;
-            recoveredTotal += await this.#sweepOne(item.conv.conversationID, item.decision.deep, item.decision.reason);
+            recoveredTotal += await this.#sweepOne(item.conv, item.decision.deep, item.decision.reason);
         }
         if (recoveredTotal > 0) {
             this.#deps.logger.info(`rcs-reconcile: recovered ${recoveredTotal} message(s) this pass`);
@@ -309,7 +309,12 @@ export class RcsReconciler implements Service {
      * so a forward sweep is necessarily a backward walk from the head. Returns how many messages
      * were newly stored.
      */
-    async #sweepOne(convId: string, deep: boolean, reason: SweepReason | undefined): Promise<number> {
+    async #sweepOne(
+        conv: RcsSidecarConversation,
+        deep: boolean,
+        reason: SweepReason | undefined
+    ): Promise<number> {
+        const convId = conv.conversationID;
         const state = this.#deps.cache.getSyncState(convId);
         // A deep sweep ignores the watermark by definition — that is the only way to cross an
         // interior hole, which prod demonstrably has.
@@ -338,6 +343,10 @@ export class RcsReconciler implements Service {
         let newMaxTsMs = state?.hwTsMs ?? 0;
         let outcome: "clean" | "capped" | "error" = "capped";
         let error: string | null = null;
+        // Did this walk actually PROVE we hold the ground — by reading back into the watermark, or
+        // by reaching end-of-history? Budget exhaustion does not qualify even when it is reported
+        // as `clean` (the deep-sweep case), and only a proof licenses the leap below.
+        let reachedGround = false;
 
         try {
             for (;;) {
@@ -382,6 +391,7 @@ export class RcsReconciler implements Service {
 
                 if (pageMeetsWatermark(messages, hw, insertedThisPage)) {
                     outcome = "clean";
+                    reachedGround = true;
                     break;
                 }
                 cursor = page?.cursor;
@@ -392,6 +402,7 @@ export class RcsReconciler implements Service {
                     // carries a cursor is not end-of-history — Google can return one mid-walk —
                     // and treating it as clean would advance the watermark over ground never read.
                     outcome = "clean";
+                    reachedGround = true;
                     break;
                 }
             }
@@ -415,6 +426,39 @@ export class RcsReconciler implements Service {
                 `rcs-reconcile: sweep of ${convId} failed (attempt ${attempts}${cooling ? ", entering cooldown" : ""}): ${error}`
             );
             return recovered;
+        }
+
+        // THE GATE TARGET MAY BE UNREACHABLE, AND `clean` IS OTHERWISE A FIXPOINT.
+        // The gate fires on `latestMessageID > hw_msg_id`, but the watermark can only rise to the
+        // highest id the sweep actually SAW. Prod has conversations whose latestMessageID is never
+        // returned in the message list at all — a deleted message, or an event type the sidecar
+        // drops — so the walk reads the whole thread, stores nothing, reports `clean`, and leaves
+        // every input to the gate identical. Next tick it sweeps again. Forever: observed on convs
+        // 9, 38 and 771, which re-swept every 60s for 45 minutes and, at 3 sweeps per tick,
+        // occupied the entire per-tick budget while doing nothing.
+        //
+        // Reaching ground IS the proof that we hold everything the phone will hand over, so the
+        // watermark is allowed to jump to what the conversation claims. Three guards keep that
+        // honest:
+        //   - `reachedGround` — budget exhaustion never licenses a leap, only a real proof does.
+        //     Belt-and-braces today: `newMax` starts at the watermark and a deep sweep only runs
+        //     when the claim is NOT ahead of it, so clean-on-budget cannot currently coincide with
+        //     `convLatest > newMax`. Kept because that reasoning depends on needsSweep's priority
+        //     order, which is a gate detail this function should not have to trust.
+        //   - `recovered === 0` — a walk that is still pulling messages is converging normally;
+        //     let it advance on what it saw and leap on a later, quieter pass.
+        //   - the 24h deep sweep re-walks with the watermark ignored, so an id we leapt over that
+        //     later materialises is still found PROVIDED it is within the newest page — which a
+        //     leapt id is, by construction, since it sat at the conversation head. Anything deeper
+        //     is outside that backstop's one-page budget, as it always was.
+        const convLatest = numericId(conv.latestMessageID);
+        if (outcome === "clean" && reachedGround && recovered === 0 && convLatest > newMax) {
+            this.#deps.logger.debug(
+                `rcs-reconcile: ${convId} clean at ${newMax} but phone claims ${convLatest} — ` +
+                    `advancing watermark to the claim (unreachable id)`
+            );
+            newMax = convLatest;
+            newMaxTsMs = Math.max(newMaxTsMs, conv.lastMessageTimestampMs ?? 0);
         }
 
         this.#deps.cache.recordSweep(convId, {
