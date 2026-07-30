@@ -72,6 +72,12 @@ function harness(opts: {
             if (!u.includes(frag)) continue;
             const value = typeof body === "function" ? (body as () => unknown)() : body;
             if (value instanceof Error) throw value;
+            // `{ __status: n }` responds with a non-2xx status, so tests can exercise the
+            // reconciler's status-aware retry (a 502 is transient, a 400 never is).
+            if (value && typeof value === "object" && "__status" in (value as object)) {
+                const status = (value as { __status: number }).__status;
+                return { ok: false, status, json: async () => ({}) } as unknown as Response;
+            }
             if (value === "HANG") {
                 return await new Promise<Response>((_res, rej) => {
                     init?.signal?.addEventListener("abort", () => {
@@ -592,5 +598,130 @@ test("an UNREACHABLE latestMessageID does not make `clean` a fixpoint", async ()
         assert.equal(h.recovered.length, 1, "exactly one message was ever recovered; the rest was spin");
     } finally {
         h.cleanup();
+    }
+});
+
+// ---------------------------------------------------------------------------
+// Pass isolation (audit 2026-07-30). Discovery is the slowest, most
+// failure-prone request in the system, and its awaits used to be unguarded — so
+// ONE 502 discarded the identity check, discovery AND every sweep for that tick.
+// Prod showed exactly that: zero sweep lines on every tick logging `pass failed`.
+// ---------------------------------------------------------------------------
+
+test("a /status failure does NOT abort the pass — sweeps still run", async () => {
+    const h = harness({
+        routes: {
+            "/status": new Error("status boom"),
+            "folder=inbox": [conv("c1", "500")],
+            "folder=archive": [],
+            "/conversations/c1/messages": { messages: [message("500", "c1")] }
+        }
+    });
+    try {
+        h.store.advanceWatermark("c1", "50", 10, "p1");
+        await h.rec.tick();
+        const st = h.store.getSyncState("c1");
+        assert.equal(st?.outcome, "clean", "the sweep ran despite /status failing");
+        assert.equal(st?.hwMsgId, 500, "and advanced the watermark");
+    } finally {
+        h.cleanup();
+    }
+});
+
+test("an inbox-discovery failure falls back to known conversations instead of killing the tick", async () => {
+    const h = harness({
+        routes: {
+            "/status": { phoneID: "p1" },
+            "folder=inbox": new Error("discovery 502"),
+            "folder=archive": [],
+            "/conversations/c1/messages": { messages: [message("500", "c1")] }
+        }
+    });
+    try {
+        // c1 is already known from a previous run, with a gap to close: we hold up to 50, but the
+        // last probe saw the conversation's tip at 500.
+        h.store.advanceWatermark("c1", "50", 10, "p1");
+        h.store.recordProbe("c1", "500", 20, "p1");
+        await h.rec.tick();
+        // The fallback path (listSyncStates) must have supplied c1 so the sweep still happened.
+        assert.ok(
+            h.calls.some(c => c.includes("/conversations/c1/messages")),
+            `expected a sweep of the known conversation; calls were ${JSON.stringify(h.calls)}`
+        );
+    } finally {
+        h.cleanup();
+    }
+});
+
+test("a failed archive discovery does not consume the 24h archive interval", async () => {
+    let archiveCalls = 0;
+    // Start past the 24h archive interval (it is measured from 0), so the first tick attempts it.
+    const start = 2 * 24 * 60 * 60_000;
+    const h = harness({
+        now: start,
+        routes: {
+            "/status": { phoneID: "p1" },
+            "folder=inbox": [],
+            "folder=archive": () => {
+                archiveCalls += 1;
+                throw new Error("archive 502");
+            }
+        }
+    });
+    try {
+        await h.rec.tick();
+        assert.equal(archiveCalls, 1, "archive attempted once");
+        // Move past the discovery interval but NOWHERE NEAR another 24h. The archive must be
+        // retried anyway: the failed attempt must not have banked the timestamp. Before the fix
+        // `#lastArchiveAt = now` ran BEFORE the fetch, so one 502 silently disabled archive
+        // reconciliation for a full day.
+        h.setNow(start + 10 * 60_000);
+        await h.rec.tick();
+        assert.equal(archiveCalls, 2, "a failed archive discovery is retried, not deferred a full day");
+    } finally {
+        h.cleanup();
+    }
+});
+
+// ---------------------------------------------------------------------------
+// Status-aware retry. The sidecar now distinguishes a transient upstream hiccup
+// (502/503/504) from a request that will fail identically forever (4xx).
+// ---------------------------------------------------------------------------
+
+test("a 502 from the sidecar is retried once; a 400 is not", async () => {
+    let inboxCalls = 0;
+    const h = harness({
+        routes: {
+            "/status": { phoneID: "p1" },
+            "folder=inbox": () => {
+                inboxCalls += 1;
+                return { __status: 502 };
+            },
+            "folder=archive": []
+        }
+    });
+    try {
+        await h.rec.tick();
+        assert.equal(inboxCalls, 2, "a 502 gets exactly one retry");
+    } finally {
+        h.cleanup();
+    }
+
+    let badCalls = 0;
+    const h2 = harness({
+        routes: {
+            "/status": { phoneID: "p1" },
+            "folder=inbox": () => {
+                badCalls += 1;
+                return { __status: 400 };
+            },
+            "folder=archive": []
+        }
+    });
+    try {
+        await h2.rec.tick();
+        assert.equal(badCalls, 1, "a 400 is never retried — it would fail identically");
+    } finally {
+        h2.cleanup();
     }
 });

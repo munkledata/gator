@@ -8,6 +8,8 @@ import type { ConfigStore } from "./ConfigStore";
 import type { Device } from "../../notifications/types";
 
 const CONFIG_KEY = "config";
+/** Row holding the AES-GCM-encrypted secrets map, deliberately separate from the config blob. */
+const SECRETS_KEY = "secrets";
 
 /**
  * The production config store, backed by better-sqlite3 via Drizzle.
@@ -105,6 +107,38 @@ export class DrizzleConfigStore implements ConfigStore {
             .run();
         this.#config = merged;
         return merged;
+    }
+
+    /**
+     * Encrypted secrets live in their own row of the same `config(key, value)` table — see the
+     * interface doc for why they are kept out of the config object. Read straight from the DB
+     * rather than cached: this is touched only on boot and on a secret write.
+     */
+    getSecretsBlob(): Record<string, string> {
+        const row = this.#db.select().from(configTable).where(eq(configTable.key, SECRETS_KEY)).get();
+        if (!row) return {};
+        try {
+            const parsed: unknown = JSON.parse(row.value);
+            if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
+            // Keep only string values; a malformed row must degrade to "no secrets stored",
+            // never throw on the boot path.
+            return Object.fromEntries(
+                Object.entries(parsed as Record<string, unknown>).filter(
+                    (e): e is [string, string] => typeof e[1] === "string"
+                )
+            );
+        } catch {
+            return {};
+        }
+    }
+
+    async setSecretsBlob(blob: Record<string, string>): Promise<void> {
+        const value = JSON.stringify(blob);
+        this.#db
+            .insert(configTable)
+            .values({ key: SECRETS_KEY, value })
+            .onConflictDoUpdate({ target: configTable.key, set: { value } })
+            .run();
     }
 
     /**

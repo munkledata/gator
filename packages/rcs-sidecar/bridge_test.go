@@ -342,6 +342,142 @@ func TestCookiesEqual(t *testing.T) {
 	}
 }
 
+// The fix for the recurring RCS 502s. A cookie scrape that rotates only Google's short-lived
+// bookkeeping cookies must NOT be treated as a session change, because acting on it means
+// cli.Reconnect() -> closeLongPolling(), which orphans any in-flight RPC (libgm never drains its
+// responseWaiters) until our 30s rpcTimeout turns it into a 502.
+func TestMaterialCookiesEqual(t *testing.T) {
+	// A realistic jar: identity cookies plus the ones Firefox re-sets every ~10 minutes.
+	base := map[string]string{
+		"SID": "sid-1", "HSID": "hsid-1", "SSID": "ssid-1", "APISID": "apisid-1", "SAPISID": "sapisid-1",
+		"__Secure-1PSID": "1psid-1", "__Secure-3PSID": "3psid-1",
+		"__Secure-1PSIDTS": "ts-aaa", "__Secure-3PSIDTS": "ts-bbb", "SIDCC": "sidcc-aaa", "NID": "nid-1",
+	}
+	rotate := func(mut func(map[string]string)) map[string]string {
+		out := mergeCookies(base, nil)
+		mut(out)
+		return out
+	}
+
+	cases := []struct {
+		name string
+		b    map[string]string
+		want bool
+	}{
+		{"identical", mergeCookies(base, nil), true},
+		// THE case this exists for: the every-10-minute rotation, which must be a no-op.
+		{"only 1PSIDTS rotated", rotate(func(m map[string]string) { m["__Secure-1PSIDTS"] = "ts-zzz" }), true},
+		{"only 3PSIDTS rotated", rotate(func(m map[string]string) { m["__Secure-3PSIDTS"] = "ts-zzz" }), true},
+		{"only SIDCC rotated", rotate(func(m map[string]string) { m["SIDCC"] = "sidcc-zzz" }), true},
+		{"all bookkeeping rotated at once", rotate(func(m map[string]string) {
+			m["__Secure-1PSIDTS"] = "ts-z"
+			m["__Secure-3PSIDTS"] = "ts-y"
+			m["SIDCC"] = "sidcc-z"
+			m["NID"] = "nid-z"
+		}), true},
+		// A genuine session change MUST still force a reconnect.
+		{"SID changed (different login)", rotate(func(m map[string]string) { m["SID"] = "sid-2" }), false},
+		{"SAPISID changed", rotate(func(m map[string]string) { m["SAPISID"] = "sapisid-2" }), false},
+		{"__Secure-1PSID changed", rotate(func(m map[string]string) { m["__Secure-1PSID"] = "1psid-2" }), false},
+		{"an identity cookie disappeared (logged out)", rotate(func(m map[string]string) { delete(m, "SID") }), false},
+		{"empty jar vs populated", map[string]string{}, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := materialCookiesEqual(base, tc.b); got != tc.want {
+				t.Fatalf("materialCookiesEqual = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+// SetCookies replaces libgm's whole jar, so a bare scrape would drop cookies libgm learned from
+// Set-Cookie response headers. We overlay instead.
+func TestMergeCookies(t *testing.T) {
+	base := map[string]string{"SID": "sid-1", "LEARNED_BY_LIBGM": "keep-me"}
+	incoming := map[string]string{"SID": "sid-2", "SIDCC": "new"}
+	got := mergeCookies(base, incoming)
+
+	if got["SID"] != "sid-2" {
+		t.Fatalf("incoming must win for a shared key, got %q", got["SID"])
+	}
+	if got["LEARNED_BY_LIBGM"] != "keep-me" {
+		t.Fatal("a cookie only libgm knows about must survive the merge")
+	}
+	if got["SIDCC"] != "new" {
+		t.Fatal("a new incoming cookie must be added")
+	}
+	// The inputs must not be mutated — base is the Bridge's retained lastCookies.
+	if len(base) != 2 || base["SID"] != "sid-1" {
+		t.Fatalf("mergeCookies mutated its base argument: %v", base)
+	}
+}
+
+// The daemon budgets 35s for a sidecar request, but the auth ladder could legitimately run
+// 2.5 + 3x(8+30) = 116.5s. Everything past the caller's budget is work whose result nobody is
+// waiting for, while the operation stays open.
+func TestWithReauthRetryRespectsOverallBudget(t *testing.T) {
+	b := &Bridge{log: zerolog.Nop()}
+	b.reconnectFn = func() (bool, error) { return false, nil }
+	// A settle that burns more than the whole budget on its first call.
+	settles := 0
+	b.settleFn = func() bool {
+		settles++
+		time.Sleep(reauthLadderBudget + 50*time.Millisecond)
+		return false
+	}
+	calls := 0
+	start := time.Now()
+	err := b.withReauthRetry("budget-probe", func() error {
+		calls++
+		return errAuthProbe
+	})
+	elapsed := time.Since(start)
+
+	if err == nil {
+		t.Fatal("expected an error once the budget is exhausted")
+	}
+	// One initial call + at most one post-refresh attempt before the deadline check trips.
+	if calls > 2 {
+		t.Fatalf("ladder kept retrying past its budget: %d calls", calls)
+	}
+	if settles > 1 {
+		t.Fatalf("ladder settled %d times; the budget should stop it after the first", settles)
+	}
+	// Generous ceiling — the point is that it terminates, not that it is fast.
+	if elapsed > 3*reauthLadderBudget {
+		t.Fatalf("ladder ran %s, far beyond its %s budget", elapsed, reauthLadderBudget)
+	}
+}
+
+// reconnectForAuth's whole purpose is refreshing the tachyon token, but libgm skips the refresh
+// unless the token is within 1h of a 24h expiry — so for ~23h/day it refreshed nothing and the
+// ladder replayed identical credentials. Expiring our copy first is what makes it real.
+func TestReconnectForAuthForcesTokenRefresh(t *testing.T) {
+	sess := &libgm.AuthData{TachyonExpiry: time.Now().UTC().Add(20 * time.Hour)}
+	b := &Bridge{log: zerolog.Nop(), sess: sess}
+	before := sess.TachyonExpiry
+
+	// client() fails (no real client wired), which is fine: the expiry must already have been
+	// moved by the time we get there, and that is the property under test.
+	_, _ = b.reconnectForAuth()
+
+	if !sess.TachyonExpiry.Before(before) {
+		t.Fatalf("TachyonExpiry was not brought forward (%s -> %s); libgm's 1h guard would skip the refresh",
+			before, sess.TachyonExpiry)
+	}
+	if time.Until(sess.TachyonExpiry) > libgm.RefreshTachyonBuffer {
+		t.Fatalf("expiry %s is still outside the %s refresh window — the refresh would be a no-op",
+			sess.TachyonExpiry, libgm.RefreshTachyonBuffer)
+	}
+}
+
+var errAuthProbe = &authProbeErr{}
+
+type authProbeErr struct{}
+
+func (*authProbeErr) Error() string { return "HTTP 401: 16: Request had invalid authentication credentials" }
+
 func contains(s, sub string) bool {
 	for i := 0; i+len(sub) <= len(s); i++ {
 		if s[i:i+len(sub)] == sub {

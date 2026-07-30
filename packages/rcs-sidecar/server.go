@@ -152,7 +152,7 @@ func (s *Server) handleReauthCookies(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusConflict, err.Error())
 			return
 		}
-		writeErr(w, http.StatusBadGateway, err.Error())
+		writeBridgeErr(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "connected": connected})
@@ -184,7 +184,7 @@ func (s *Server) handleConversations(w http.ResponseWriter, r *http.Request) {
 	}
 	convs, err := s.bridge.ListConversations(count, folder)
 	if err != nil {
-		writeErr(w, http.StatusBadGateway, err.Error())
+		writeBridgeErr(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, convs)
@@ -226,7 +226,7 @@ func (s *Server) handleCreateConversation(w http.ResponseWriter, r *http.Request
 	conv, err := s.bridge.GetOrCreateConversation(body.Address)
 	if err != nil {
 		s.log.Warn().Err(err).Msg("RCS create-conversation failed")
-		writeErr(w, http.StatusBadGateway, err.Error())
+		writeBridgeErr(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, conv)
@@ -248,7 +248,7 @@ func (s *Server) handleMessages(w http.ResponseWriter, r *http.Request) {
 	}
 	msgs, next, total, err := s.bridge.FetchMessages(convID, count, cursorID, cursorTS)
 	if err != nil {
-		writeErr(w, http.StatusBadGateway, err.Error())
+		writeBridgeErr(w, err)
 		return
 	}
 	resp := map[string]any{"messages": msgs}
@@ -284,7 +284,7 @@ func (s *Server) handleSend(w http.ResponseWriter, r *http.Request) {
 	res, err := s.bridge.Send(body.ConversationID, body.Text, body.TmpID)
 	if err != nil {
 		s.log.Warn().Err(err).Str("conversationID", body.ConversationID).Int("textLen", len(body.Text)).Msg("RCS send failed")
-		writeErr(w, http.StatusBadGateway, err.Error())
+		writeBridgeErr(w, err)
 		return
 	}
 	s.log.Debug().Str("conversationID", body.ConversationID).Str("status", res.Status).Str("type", res.Type).Msg("RCS send accepted")
@@ -326,7 +326,7 @@ func (s *Server) handleSendMedia(w http.ResponseWriter, r *http.Request) {
 	res, err := s.bridge.SendMedia(body.ConversationID, body.Text, fileName, body.MimeType, data, body.TmpID)
 	if err != nil {
 		s.log.Warn().Err(err).Str("conversationID", body.ConversationID).Str("mimeType", body.MimeType).Int("bytes", len(data)).Msg("RCS send-media failed")
-		writeErr(w, http.StatusBadGateway, err.Error())
+		writeBridgeErr(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, res)
@@ -358,7 +358,7 @@ func (s *Server) handleSendReaction(w http.ResponseWriter, r *http.Request) {
 	res, err := s.bridge.SendReaction(body.ConversationID, body.MessageID, body.Emoji, body.Action)
 	if err != nil {
 		s.log.Warn().Err(err).Str("conversationID", body.ConversationID).Str("messageID", body.MessageID).Str("action", body.Action).Msg("RCS send-reaction failed")
-		writeErr(w, http.StatusBadGateway, err.Error())
+		writeBridgeErr(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, res)
@@ -379,7 +379,7 @@ func (s *Server) handleMarkRead(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := s.bridge.MarkRead(body.ConversationID, body.MessageID); err != nil {
 		s.log.Warn().Err(err).Str("conversationID", body.ConversationID).Msg("RCS mark-read failed")
-		writeErr(w, http.StatusBadGateway, err.Error())
+		writeBridgeErr(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
@@ -403,7 +403,7 @@ func (s *Server) handleTyping(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := s.bridge.SetTyping(body.ConversationID, *body.Typing); err != nil {
-		writeErr(w, http.StatusBadGateway, err.Error())
+		writeBridgeErr(w, err)
 		return
 	}
 	// NOTE: typing:false is a no-op (libgm has no stop-typing wire message).
@@ -432,7 +432,7 @@ func (s *Server) handleMedia(w http.ResponseWriter, r *http.Request) {
 	}
 	data, err := s.bridge.DownloadMedia(mediaID, key)
 	if err != nil {
-		writeErr(w, http.StatusBadGateway, err.Error())
+		writeBridgeErr(w, err)
 		return
 	}
 	ct := r.URL.Query().Get("mime")
@@ -508,6 +508,35 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(v)
+}
+
+// statusForBridgeErr maps a bridge failure to an HTTP status that says what actually went wrong.
+//
+// Every handler used to answer a blanket 502, which collapsed three very different conditions
+// into one indistinguishable response: an upstream timeout (retry me), rejected credentials (do
+// NOT retry — a human must re-auth), and "not paired yet" (a setup state, not a failure). The
+// daemon could not make a retry decision from that, so it made none.
+//
+//	504 — our RPC budget expired waiting on Google. Transient; the caller may retry.
+//	401 — Google rejected the credentials and an automatic refresh could not fix it.
+//	409 — the bridge is not paired; retrying cannot help until someone pairs it.
+//	502 — anything else upstream.
+func statusForBridgeErr(err error) int {
+	switch {
+	case errors.Is(err, errRPCTimeout):
+		return http.StatusGatewayTimeout
+	case errors.Is(err, errNotPaired):
+		return http.StatusConflict
+	case isAuthError(err):
+		return http.StatusUnauthorized
+	default:
+		return http.StatusBadGateway
+	}
+}
+
+// writeBridgeErr is writeErr with the status derived from the error.
+func writeBridgeErr(w http.ResponseWriter, err error) {
+	writeErr(w, statusForBridgeErr(err), err.Error())
 }
 
 func writeErr(w http.ResponseWriter, status int, msg string) {

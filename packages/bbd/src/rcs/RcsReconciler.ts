@@ -54,6 +54,29 @@ const DISCOVERY_COUNT = 100;
 const ARCHIVE_SWEEP_INTERVAL_MS = 24 * 60 * 60_000;
 /** How long a CAPPED conversation waits before resuming, so it cannot monopolise the queue. */
 const CAPPED_RETRY_MS = 5 * 60_000;
+
+/** Pause between a failed sidecar GET and its single retry. */
+const RETRY_PAUSE_MS = 750;
+
+/**
+ * A non-2xx (or timed-out) sidecar response, carrying the status so callers can tell a transient
+ * upstream hiccup from a request that will never succeed. Previously every failure collapsed into
+ * a bare Error, so the reconciler could not distinguish a 502 worth retrying from a 400 that
+ * would fail identically forever.
+ */
+export class SidecarHttpError extends Error {
+    readonly status: number;
+    constructor(status: number, path: string, message?: string) {
+        super(message ?? `sidecar responded ${status} for ${path}`);
+        this.name = "SidecarHttpError";
+        this.status = status;
+    }
+}
+
+/** Transient upstream failures worth exactly one retry. 4xx never is. */
+export function isRetryableSidecarError(e: unknown): boolean {
+    return e instanceof SidecarHttpError && (e.status === 502 || e.status === 503 || e.status === 504);
+}
 /** Longest the push-throttle latch may hold without an explicit _ENDED. See #throttleActive. */
 const THROTTLE_MAX_MS = 30 * 60_000;
 
@@ -198,7 +221,18 @@ export class RcsReconciler implements Service {
         // 1. IDENTITY. A different phone means a different message-id space entirely; comparing
         //    watermarks across a re-pair would suppress sweeps for conversations we hold nothing
         //    for. Reset rather than reason about incomparable numbers.
-        const status = await this.#json<{ phoneID?: string }>("/status");
+        // Each phase is isolated. Previously these awaits were bare, so a single 502 on the
+        // slowest, most failure-prone request in the system discarded identity checking,
+        // discovery AND all three sweeps for the tick — the whole pass, every time. Prod showed
+        // exactly that: zero sweep lines on every tick that logged `pass failed`.
+        let status: { phoneID?: string } | null = null;
+        try {
+            status = await this.#json<{ phoneID?: string }>("/status");
+        } catch (e) {
+            // An unknown phone id only disables the re-pair watermark reset below; sweeping the
+            // conversations we already know about is still worth doing.
+            this.#deps.logger.warn(`rcs-reconcile: /status failed, continuing without an identity check: ${(e as Error)?.message ?? e}`);
+        }
         const phoneId = typeof status?.phoneID === "string" ? status.phoneID : "";
         if (phoneId && this.#knownPhoneId && phoneId !== this.#knownPhoneId) {
             this.#deps.logger.warn(
@@ -211,17 +245,32 @@ export class RcsReconciler implements Service {
         // 2. DISCOVER, on its own slower cadence (or immediately on a hint).
         const discoveryEveryMs = (this.#deps.discoveryMinutes?.() ?? DEFAULT_DISCOVERY_MINUTES) * 60_000;
         const convs: RcsSidecarConversation[] = [];
+        let discovered = false;
         if (this.#discoveryHint || now - this.#lastDiscoveryAt >= discoveryEveryMs) {
             this.#discoveryHint = false;
-            this.#lastDiscoveryAt = now;
-            convs.push(...(await this.#discover("inbox", phoneId)));
+            try {
+                convs.push(...(await this.#discover("inbox", phoneId)));
+                // Only consume the interval on SUCCESS. Setting it first meant a failed discovery
+                // still pushed the next attempt a full cycle away.
+                this.#lastDiscoveryAt = now;
+                discovered = true;
+            } catch (e) {
+                this.#deps.logger.warn(`rcs-reconcile: inbox discovery failed, falling back to known conversations: ${(e as Error)?.message ?? e}`);
+            }
             // ARCHIVE is invisible to everything else in the system. Once a day is enough to stop
             // an archived-then-active thread being permanently unreachable.
             if (now - this.#lastArchiveAt >= ARCHIVE_SWEEP_INTERVAL_MS) {
-                this.#lastArchiveAt = now;
-                convs.push(...(await this.#discover("archive", phoneId)));
+                try {
+                    convs.push(...(await this.#discover("archive", phoneId)));
+                    // Likewise: a 502 here used to burn the 24-hour archive backstop for a whole
+                    // day, because the timestamp was assigned before the fetch.
+                    this.#lastArchiveAt = now;
+                } catch (e) {
+                    this.#deps.logger.warn(`rcs-reconcile: archive discovery failed, will retry next tick: ${(e as Error)?.message ?? e}`);
+                }
             }
-        } else {
+        }
+        if (!discovered) {
             // Between discoveries we still sweep, using what discovery last recorded — otherwise
             // the deep-sweep backstop would only ever fire on a discovery tick.
             for (const st of this.#deps.cache.listSyncStates()) {
@@ -240,9 +289,14 @@ export class RcsReconciler implements Service {
         }
 
         // 3-5. GATE + ORDER + CAP.
+        // Dedupe first: a partially-failed discovery (inbox threw, archive succeeded) contributes
+        // archive conversations AND the known-conversation fallback, which can overlap. Keep the
+        // first occurrence — discovery entries are richer than the sync-state stubs.
+        const seen = new Set<string>();
+        const unique = convs.filter(c => (seen.has(c.conversationID) ? false : (seen.add(c.conversationID), true)));
         const candidates: { conv: RcsSidecarConversation; decision: ReturnType<typeof needsSweep> }[] = [];
         let degraded = 0;
-        for (const conv of convs) {
+        for (const conv of unique) {
             const state = this.#deps.cache.getSyncState(conv.conversationID);
             if (state?.outcome === "cooldown" && now < state.nextAttemptAt) continue;
             const decision = needsSweep(conv, state, now);
@@ -541,18 +595,41 @@ export class RcsReconciler implements Service {
      * The body read is inside the try because the signal aborts the response stream too.
      */
     async #json<T>(path: string): Promise<T | null> {
+        // One retry for transient upstream failures. These are GETs — idempotent by construction —
+        // and the sidecar now distinguishes "upstream hiccup" (502/503/504) from "you asked wrong"
+        // (4xx), so we can retry the first class without masking a real bug. A 401 here would mean
+        // our bearer token is wrong, which retrying would only turn into a slower failure.
+        let lastErr: unknown;
+        for (let attempt = 0; attempt <= 1; attempt++) {
+            try {
+                return await this.#jsonOnce<T>(path);
+            } catch (e) {
+                lastErr = e;
+                if (attempt === 1 || !isRetryableSidecarError(e)) break;
+                // Small fixed pause; the failure mode we are covering is a brief reconnect
+                // window, not congestion, so there is nothing to back off from.
+                await new Promise(r => setTimeout(r, RETRY_PAUSE_MS));
+                this.#deps.logger.debug(`rcs-reconcile: retrying ${path} after ${(e as Error)?.message ?? e}`);
+            }
+        }
+        throw lastErr;
+    }
+
+    async #jsonOnce<T>(path: string): Promise<T | null> {
         const url = `${this.#deps.source.baseUrl()}${path}`;
         try {
             const res = await this.#fetch(url, {
                 headers: { Authorization: `Bearer ${this.#deps.source.secret}` },
                 signal: AbortSignal.timeout(this.#timeoutMs)
             });
-            if (!res.ok) throw new Error(`sidecar responded ${res.status} for ${path}`);
+            if (!res.ok) throw new SidecarHttpError(res.status, path);
             return (await res.json()) as T;
         } catch (e) {
             const name = (e as { name?: unknown } | null)?.name;
             if (name === "TimeoutError" || name === "AbortError") {
-                throw new Error(`sidecar ${path} timed out after ${this.#timeoutMs}ms`);
+                // Our own budget expired. Treated as retryable: the sidecar's per-RPC timeout is
+                // shorter than ours, so overrunning it means something transient upstream.
+                throw new SidecarHttpError(504, path, `sidecar ${path} timed out after ${this.#timeoutMs}ms`);
             }
             throw e;
         }

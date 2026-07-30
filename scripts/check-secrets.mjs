@@ -41,8 +41,23 @@ const RULES = [
 /** Obvious non-secrets that would otherwise trip the generic rule. */
 const PLACEHOLDER = /(?:example|placeholder|redacted|dummy|changeme|your[_-]?|xxx+|<[^>]+>|\{\{|\$\{|env\.)/i;
 
-/** Paths where a match is expected and harmless (docs describing the incident, this guard, tests). */
-const ALLOWED_PATHS = [/^SECURITY_AUDIT_[\d-]+\.md$/, /^scripts\/check-secrets\.(mjs|test\.mjs)$/, /^analysis\.md$/];
+/**
+ * Paths where a match is expected and harmless.
+ *
+ * Deliberately a short, specific list rather than a blanket "any test file" rule — tests are a
+ * perfectly good place to accidentally commit a real credential. `secretStore.test.ts` is here
+ * because its entire purpose is exercising secret storage, so it will always carry PEM-shaped
+ * fixtures; the audit docs are here because they describe the incident in detail.
+ */
+const ALLOWED_PATHS = [
+    /^SECURITY_AUDIT_[\d-]+\.md$/,
+    /^docs\/SECURITY_REMEDIATION_[\d-]+\.md$/,
+    /^scripts\/check-secrets\.(mjs|test\.mjs)$/,
+    /^analysis\.md$/,
+    /^packages\/bbd\/test\/secretStore\.test\.ts$/,
+    /^packages\/bbd\/test\/secretEnvelope\.test\.ts$/,
+    /^packages\/bbd\/test\/vaultedConfigStore\.test\.ts$/
+];
 
 /** Filenames that should never be committed at all, whatever their contents. */
 const BANNED_NAMES = [/(^|\/)cookies\.txt$/i, /(^|\/)session\.json$/i, /(^|\/)\.env$/, /\.(pem|p12|pfx|keystore)$/i];

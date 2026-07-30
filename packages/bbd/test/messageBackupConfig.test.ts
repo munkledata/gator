@@ -5,9 +5,18 @@ import { sanitizeConfig } from "../src/config/sanitize";
 import { InMemoryConfigStore } from "../src/data/config-db/ConfigStore";
 import { InMemorySecretStore } from "../src/data/config-db/SecretStore";
 import { VaultedConfigStore } from "../src/data/config-db/VaultedConfigStore";
+import { unwrap } from "../src/data/config-db/secretEnvelope";
 import { createConsoleLogger } from "../src/core/logger";
 
 const silent = createConsoleLogger("t", { level: "fatal" });
+
+/** Decrypt what is actually persisted for a secret (see vaultedConfigStore.test.ts for the model). */
+async function storedSecret(inner: InMemoryConfigStore, secrets: InMemorySecretStore, key: string): Promise<string | null> {
+    const envelope = inner.getSecretsBlob()[key];
+    if (envelope === undefined) return null;
+    const dataKey = await secrets.get("__bbd_secrets_data_key__");
+    return dataKey ? unwrap(envelope, dataKey) : null;
+}
 
 test("message backup config defaults: disabled, folder destination, daily, keep 7", () => {
     assert.equal(DEFAULT_CONFIG.messageBackupEnabled, false);
@@ -59,22 +68,23 @@ test("sanitizeConfig strips the SMB password but keeps the other backup settings
     assert.equal(safe.messageBackupEnabled, true);
 });
 
-test("the SMB password vaults to the keychain, is redacted on disk, and hydrates on restart", async () => {
+test("the SMB password is encrypted, redacted on disk, and hydrates on restart", async () => {
     const secrets = new InMemorySecretStore();
     const inner = new InMemoryConfigStore({ messageBackupSmbPassword: "hunter2" });
     const store = await VaultedConfigStore.create(inner, secrets, silent);
 
-    // Hydrated in memory, held in the keychain, gone from disk.
+    // Hydrated in memory, stored as ciphertext, gone from the config blob.
     assert.equal(store.getConfig().messageBackupSmbPassword, "hunter2");
-    assert.equal(await secrets.get("messageBackupSmbPassword"), "hunter2");
+    assert.equal(await storedSecret(inner, secrets, "messageBackupSmbPassword"), "hunter2");
     assert.notEqual((inner.getConfig() as Record<string, unknown>).messageBackupSmbPassword, "hunter2");
+    assert.ok(!JSON.stringify(inner.getSecretsBlob()).includes("hunter2"), "ciphertext only");
 
-    // Restart re-hydrates from the keychain.
+    // Restart re-hydrates from the envelope.
     const restarted = await VaultedConfigStore.create(inner, secrets, silent);
     assert.equal(restarted.getConfig().messageBackupSmbPassword, "hunter2");
 });
 
-test("setting the SMB password via setConfig vaults it and keeps it off disk", async () => {
+test("setting the SMB password via setConfig encrypts it and keeps it off disk", async () => {
     const secrets = new InMemorySecretStore();
     const inner = new InMemoryConfigStore({});
     const store = await VaultedConfigStore.create(inner, secrets, silent);
@@ -82,6 +92,6 @@ test("setting the SMB password via setConfig vaults it and keeps it off disk", a
     await store.setConfig({ messageBackupSmbPassword: "n3w-pass" } as never);
 
     assert.equal(store.getConfig().messageBackupSmbPassword, "n3w-pass");
-    assert.equal(await secrets.get("messageBackupSmbPassword"), "n3w-pass");
+    assert.equal(await storedSecret(inner, secrets, "messageBackupSmbPassword"), "n3w-pass");
     assert.notEqual((inner.getConfig() as Record<string, unknown>).messageBackupSmbPassword, "n3w-pass");
 });
