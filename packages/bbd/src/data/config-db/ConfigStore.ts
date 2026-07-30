@@ -17,6 +17,18 @@ export interface ConfigStore {
      * credential-redacting migration (audit F18) to purge the old plaintext secret from disk.
      */
     compact?(): Promise<void>;
+    /**
+     * Read the encrypted-secrets map: `{ [SecretSpec.key]: envelope }`, `{}` when absent.
+     *
+     * Kept in its OWN row, deliberately outside the config object. Secrets stored here are
+     * ciphertext (see `secretEnvelope.ts`), but keeping them off `Config` means the config schema
+     * is untouched, `sanitizeConfig` needs no new entry, and no read path — `GET /config`, admin
+     * `get-config`, the `config-update` broadcast — can ever serialize them by accident. The
+     * secret's own path stays blanked from the config blob exactly as before.
+     */
+    getSecretsBlob?(): Record<string, string>;
+    /** Replace the encrypted-secrets map wholesale. */
+    setSecretsBlob?(blob: Record<string, string>): Promise<void>;
     listDevices(): Promise<Device[]>;
     upsertDevice(device: Device): Promise<void>;
     removeDevice(id: string): Promise<void>;
@@ -25,6 +37,7 @@ export interface ConfigStore {
 /** In-memory store for tests and headless/no-DB contexts. */
 export class InMemoryConfigStore implements ConfigStore {
     #config: Config;
+    #secrets: Record<string, string> = {};
     readonly #devices = new Map<string, Device>();
 
     constructor(initial?: unknown) {
@@ -38,6 +51,14 @@ export class InMemoryConfigStore implements ConfigStore {
     async setConfig(patch: Partial<Config>): Promise<Config> {
         this.#config = parseConfig({ ...this.#config, ...patch });
         return this.#config;
+    }
+
+    getSecretsBlob(): Record<string, string> {
+        return { ...this.#secrets };
+    }
+
+    async setSecretsBlob(blob: Record<string, string>): Promise<void> {
+        this.#secrets = { ...blob };
     }
 
     async listDevices(): Promise<Device[]> {

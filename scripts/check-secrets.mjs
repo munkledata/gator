@@ -55,7 +55,8 @@ const ALLOWED_PATHS = [
     /^scripts\/check-secrets\.(mjs|test\.mjs)$/,
     /^analysis\.md$/,
     /^packages\/bbd\/test\/secretStore\.test\.ts$/,
-    /^packages\/bbd\/test\/secretEnvelope\.test\.ts$/
+    /^packages\/bbd\/test\/secretEnvelope\.test\.ts$/,
+    /^packages\/bbd\/test\/vaultedConfigStore\.test\.ts$/
 ];
 
 /** Filenames that should never be committed at all, whatever their contents. */
