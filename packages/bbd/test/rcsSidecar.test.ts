@@ -336,3 +336,48 @@ test("the slow ladder ESCALATES (5→10→20→40→60min) and never falls back 
     assert.ok(slow.every(d => d <= 60 * 60_000), `ladder must cap at 60min: ${JSON.stringify(slow)}`);
     await svc.stop();
 });
+
+// Every diagnostic the sidecar emitted about the recurring 502s was being discarded. zerolog logs
+// its auth-retry and reconnect messages at WRN, the level regex only matched FTL/ERR/fatal, so
+// they were routed to logger.info and dropped by persistLogs=false. On prod
+// `grep -c "rcs-sidecar" bbd.log` was literally 0 while the daemon logged hundreds of its OWN
+// warnings about the same failures — the incident had to be diagnosed without them.
+test("sidecar WRN lines are routed to warn so they survive persistLogs=false", async () => {
+    const captured: { level: string; line: string }[] = [];
+    const capturing = {
+        ...silent,
+        info: (m: string) => captured.push({ level: "info", line: m }),
+        warn: (m: string) => captured.push({ level: "warn", line: m }),
+        error: (m: string) => captured.push({ level: "error", line: m })
+    } as unknown as typeof silent;
+
+    const fc = fakeChild();
+    const svc = new RcsSidecarService({
+        onFault: () => undefined,
+        binPath: "gator-rcs",
+        sessionFile: "/tmp/rcs-session.json",
+        settings: () => ({ enabled: true }) as RcsSettings,
+        logger: capturing,
+        spawn: () => fc.child,
+        statusProbe: async () => null,
+        healthPollMs: 1_000_000,
+        restartDelayMs: () => 1_000_000
+    });
+    await svc.start();
+    try {
+        // Real zerolog console output shapes.
+        fc.emitStdout('2:31PM WRN RCS operation hit an auth error — refreshing token and retrying once op=send\n');
+        fc.emitStdout('2:31PM ERR Failed to reconnect error="boom"\n');
+        fc.emitStdout('2:31PM FTL could not start\n');
+        fc.emitStdout('2:31PM INF Successfully reconnected to server\n');
+
+        const at = (frag: string) => captured.find(c => c.line.includes(frag));
+        assert.equal(at("hit an auth error")?.level, "warn", "WRN must be durable — this is the regression");
+        assert.equal(at("Failed to reconnect")?.level, "warn", "ERR still routed to warn");
+        assert.equal(at("could not start")?.level, "warn", "FTL still routed to warn");
+        // Routine chatter must stay at info, or every healthy boot spams the durable log.
+        assert.equal(at("Successfully reconnected")?.level, "info", "INF stays at info");
+    } finally {
+        await svc.stop();
+    }
+});

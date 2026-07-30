@@ -215,6 +215,52 @@ rm -f /tmp/.e /tmp/.pat
 
 ---
 
+## 5. Secrets at rest (how the FCM key is stored)
+
+**The macOS Keychain cannot hold a secret larger than 96 bytes.** `security` reads the `-w` value
+with `getpass(3)`, which caps at 128 characters, discards the rest, and **still exits 0** — so an
+oversized write reports success while storing a truncated prefix. Measured:
+
+| raw bytes | base64 | exit | read back |
+|-----------|--------|------|-----------|
+| 96 | 128 | 0 | 96 — intact |
+| 97 | 132 | 0 | **96 — silently truncated** |
+| 1704 | 2272 | 0 | **96 — silently truncated** |
+
+So since 2.0.14: **the Keychain holds one 32-byte data key; `config.db` holds the ciphertext.**
+Secrets are AES-256-GCM envelopes in a `secrets` row, separate from the config blob.
+
+```bash
+# what is stored (values are ciphertext; nothing sensitive is printed)
+ssh bubbles@100.88.163.43 'python3 -c "
+import sqlite3,json,os
+p=os.path.expanduser(\"~/Library/Application Support/gator-server/config.db\")
+rows=dict(sqlite3.connect(\"file:%s?mode=ro\"%p,uri=True).execute(\"select key,value from config\"))
+print(sorted(json.loads(rows.get(\"secrets\",\"{}\"))))"'
+
+# there must be NO plaintext key on disk
+ssh bubbles@100.88.163.43 'cd ~/Library/Application\ Support/gator-server; \
+  cat config.db config.db-wal config.db-shm | strings | grep -c "BEGIN PRIVATE KEY"'   # want 0
+```
+
+**If you ever see a non-zero count**, the plaintext is lingering in stale pages. Purge it with the
+daemon STOPPED (a VACUUM in WAL mode needs a checkpoint *after* it, or the main file keeps the old
+bytes — this was a real bug fixed in 2.0.15):
+
+```bash
+osascript -e 'quit app "Gator"'      # stop first, then:
+sqlite3 ~/Library/Application\ Support/gator-server/config.db \
+  "PRAGMA wal_checkpoint(TRUNCATE); VACUUM; PRAGMA wal_checkpoint(TRUNCATE);"
+chmod 600 ~/Library/Application\ Support/gator-server/config.db*
+open -a Gator
+```
+
+> **Never delete the `__bbd_secrets_data_key__` Keychain item.** Every envelope is encrypted under
+> it. Losing it does not destroy the secrets — the daemon reports them unavailable and leaves the
+> ciphertext untouched — but they are unreadable until the key is restored.
+
+---
+
 ## Caddy reload cheatsheet
 
 Caddy's TLS uses a Cloudflare token from `~/caddy/.env`, so you must load that env before
