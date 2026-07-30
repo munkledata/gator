@@ -55,6 +55,31 @@ func parseCookies(raw string) (cookies map[string]string, missing []string, err 
 // cookiesEqual reports whether two cookie maps hold exactly the same name→value
 // pairs. Used by ReauthCookies to skip a redundant long-poll reconnect when a
 // scheduled scrape re-POSTs unchanged cookies. Nil and empty maps compare equal.
+// materialCookies are the identity-bearing cookies. A change in ANY of these means we are
+// talking to Google as a different session and the long-poll must be rebuilt.
+//
+// Everything else Google rotates for its own bookkeeping — notably __Secure-1PSIDTS/3PSIDTS and
+// SIDCC, which Firefox re-sets roughly every 10 minutes while a Google tab is open. Those rotate
+// far faster than the 15-minute reauth scrape, so comparing the WHOLE jar made "cookies changed"
+// true on essentially every scrape, and each one tore down a healthy long-poll. See
+// Bridge.ReauthCookies for why that was the dominant source of RCS 502s.
+var materialCookies = []string{"SID", "HSID", "SSID", "APISID", "SAPISID", "__Secure-1PSID", "__Secure-3PSID"}
+
+// materialCookiesEqual reports whether the identity-bearing cookies are unchanged. A rotation of
+// only the short-lived bookkeeping cookies returns true — those take effect on the next request
+// without a reconnect, because libgm reads the jar fresh (under CookiesLock) on every request and
+// recomputes the SAPISIDHASH from it.
+func materialCookiesEqual(a, b map[string]string) bool {
+	for _, name := range materialCookies {
+		av, aok := a[name]
+		bv, bok := b[name]
+		if aok != bok || av != bv {
+			return false
+		}
+	}
+	return true
+}
+
 func cookiesEqual(a, b map[string]string) bool {
 	if len(a) != len(b) {
 		return false
@@ -65,6 +90,22 @@ func cookiesEqual(a, b map[string]string) bool {
 		}
 	}
 	return true
+}
+
+// mergeCookies overlays `incoming` onto `base`, returning a new map.
+//
+// libgm's AuthData.SetCookies REPLACES the whole jar, so handing it a bare scrape would discard
+// any cookie libgm picked up from a Set-Cookie response header (UpdateCookiesFromResponse) that
+// the Firefox profile hasn't caught up with yet. Overlaying keeps both.
+func mergeCookies(base, incoming map[string]string) map[string]string {
+	out := make(map[string]string, len(base)+len(incoming))
+	for k, v := range base {
+		out[k] = v
+	}
+	for k, v := range incoming {
+		out[k] = v
+	}
+	return out
 }
 
 // cloneCookies returns a shallow copy so a stored reference can't be mutated by a

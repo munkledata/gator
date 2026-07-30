@@ -342,6 +342,77 @@ func TestCookiesEqual(t *testing.T) {
 	}
 }
 
+// The fix for the recurring RCS 502s. A cookie scrape that rotates only Google's short-lived
+// bookkeeping cookies must NOT be treated as a session change, because acting on it means
+// cli.Reconnect() -> closeLongPolling(), which orphans any in-flight RPC (libgm never drains its
+// responseWaiters) until our 30s rpcTimeout turns it into a 502.
+func TestMaterialCookiesEqual(t *testing.T) {
+	// A realistic jar: identity cookies plus the ones Firefox re-sets every ~10 minutes.
+	base := map[string]string{
+		"SID": "sid-1", "HSID": "hsid-1", "SSID": "ssid-1", "APISID": "apisid-1", "SAPISID": "sapisid-1",
+		"__Secure-1PSID": "1psid-1", "__Secure-3PSID": "3psid-1",
+		"__Secure-1PSIDTS": "ts-aaa", "__Secure-3PSIDTS": "ts-bbb", "SIDCC": "sidcc-aaa", "NID": "nid-1",
+	}
+	rotate := func(mut func(map[string]string)) map[string]string {
+		out := mergeCookies(base, nil)
+		mut(out)
+		return out
+	}
+
+	cases := []struct {
+		name string
+		b    map[string]string
+		want bool
+	}{
+		{"identical", mergeCookies(base, nil), true},
+		// THE case this exists for: the every-10-minute rotation, which must be a no-op.
+		{"only 1PSIDTS rotated", rotate(func(m map[string]string) { m["__Secure-1PSIDTS"] = "ts-zzz" }), true},
+		{"only 3PSIDTS rotated", rotate(func(m map[string]string) { m["__Secure-3PSIDTS"] = "ts-zzz" }), true},
+		{"only SIDCC rotated", rotate(func(m map[string]string) { m["SIDCC"] = "sidcc-zzz" }), true},
+		{"all bookkeeping rotated at once", rotate(func(m map[string]string) {
+			m["__Secure-1PSIDTS"] = "ts-z"
+			m["__Secure-3PSIDTS"] = "ts-y"
+			m["SIDCC"] = "sidcc-z"
+			m["NID"] = "nid-z"
+		}), true},
+		// A genuine session change MUST still force a reconnect.
+		{"SID changed (different login)", rotate(func(m map[string]string) { m["SID"] = "sid-2" }), false},
+		{"SAPISID changed", rotate(func(m map[string]string) { m["SAPISID"] = "sapisid-2" }), false},
+		{"__Secure-1PSID changed", rotate(func(m map[string]string) { m["__Secure-1PSID"] = "1psid-2" }), false},
+		{"an identity cookie disappeared (logged out)", rotate(func(m map[string]string) { delete(m, "SID") }), false},
+		{"empty jar vs populated", map[string]string{}, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := materialCookiesEqual(base, tc.b); got != tc.want {
+				t.Fatalf("materialCookiesEqual = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+// SetCookies replaces libgm's whole jar, so a bare scrape would drop cookies libgm learned from
+// Set-Cookie response headers. We overlay instead.
+func TestMergeCookies(t *testing.T) {
+	base := map[string]string{"SID": "sid-1", "LEARNED_BY_LIBGM": "keep-me"}
+	incoming := map[string]string{"SID": "sid-2", "SIDCC": "new"}
+	got := mergeCookies(base, incoming)
+
+	if got["SID"] != "sid-2" {
+		t.Fatalf("incoming must win for a shared key, got %q", got["SID"])
+	}
+	if got["LEARNED_BY_LIBGM"] != "keep-me" {
+		t.Fatal("a cookie only libgm knows about must survive the merge")
+	}
+	if got["SIDCC"] != "new" {
+		t.Fatal("a new incoming cookie must be added")
+	}
+	// The inputs must not be mutated — base is the Bridge's retained lastCookies.
+	if len(base) != 2 || base["SID"] != "sid-1" {
+		t.Fatalf("mergeCookies mutated its base argument: %v", base)
+	}
+}
+
 func contains(s, sub string) bool {
 	for i := 0; i+len(sub) <= len(s); i++ {
 		if s[i:i+len(sub)] == sub {

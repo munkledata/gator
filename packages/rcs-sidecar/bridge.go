@@ -452,28 +452,48 @@ func (b *Bridge) ReauthCookies(cookies map[string]string) (bool, error) {
 	}
 
 	// Serialize with the on-demand token-refresh reconnect (reconnectForAuth) so a
-	// SCHEDULED cookie refresh (the host's every-2h LaunchAgent) and an in-flight
+	// SCHEDULED cookie refresh (the host's every-15-minute LaunchAgent) and an in-flight
 	// send-triggered refresh can never run two overlapping libgm Reconnect()s.
 	b.reauthMu.Lock()
 	defer b.reauthMu.Unlock()
 
-	// Skip the reconnect when the scrape re-POSTs the SAME cookies we already applied AND the
-	// long-poll is currently up. cli.Reconnect() tears the long-poll down and rebuilds it, which
-	// opens a brief connected:false window where every send fails — pure churn if nothing changed.
-	// A frequent scheduled scrape usually re-POSTs identical cookies (Google rotates them over
-	// hours), so this is the common path. We DON'T skip when disconnected: an unchanged-cookie
-	// scrape is then exactly how a dead long-poll gets recovered.
+	// Apply the cookies WITHOUT reconnecting whenever we can.
+	//
+	// cli.Reconnect() calls closeLongPolling(), and libgm's session handler does not cancel or
+	// drain its responseWaiters when the poll dies — an RPC that was in flight simply never
+	// receives its response and blocks until our own 30s rpcTimeout fires. That surfaces as
+	// errRPCTimeout, which is not an auth error, so it is returned unretried as a 502.
+	//
+	// This used to compare the WHOLE cookie jar, on the assumption (see git history) that Google
+	// rotates cookies "over hours" so identical scrapes would be the common case. That is false:
+	// Firefox re-sets __Secure-1PSIDTS/SIDCC about every 10 minutes while a Google tab is open and
+	// the scrape runs every 15, so the jar practically never matched and we tore down a healthy
+	// long-poll ~96 times a day. With /conversations?count=100 taking 14-17s on a good day, roughly
+	// 15/900 of those teardowns landed on an in-flight discovery — which matched the observed 4-7
+	// `pass failed` per day almost exactly.
+	//
+	// A reconnect is only genuinely required when the long-poll is DOWN (an unchanged-cookie
+	// scrape is exactly how a dead poll gets recovered) or when an identity cookie changed, which
+	// means a different Google session. Bookkeeping rotations need nothing: libgm reads the jar
+	// fresh under CookiesLock on every request and recomputes the SAPISIDHASH from it.
 	b.mu.RLock()
 	connectedNow := b.connectedLocked()
 	b.mu.RUnlock()
-	if connectedNow && cookiesEqual(b.lastCookies, cookies) {
-		b.log.Debug().Msg("Cookie reauth: cookies unchanged and session already connected — skipping reconnect")
+	if connectedNow && materialCookiesEqual(b.lastCookies, cookies) {
+		// Merge rather than replace: SetCookies overwrites the whole map, which would discard
+		// anything libgm learned from Set-Cookie response headers (UpdateCookiesFromResponse).
+		merged := mergeCookies(b.lastCookies, cookies)
+		sess.SetCookies(merged)
+		b.lastCookies = cloneCookies(merged)
+		b.saveSession()
+		b.log.Debug().Msg("Cookie reauth: applied rotated cookies in place — no reconnect needed")
 		return true, nil
 	}
 
-	// Swap the cookies on the live AuthData (thread-safe via CookiesLock), then
-	// reconnect so the fresh cookies are used for the token refresh + long-poll.
-	sess.SetCookies(cookies)
+	// Identity changed, or the poll is down: swap the cookies on the live AuthData (thread-safe
+	// via CookiesLock), then reconnect so the fresh cookies are used for the token refresh +
+	// long-poll.
+	sess.SetCookies(mergeCookies(b.lastCookies, cookies))
 	if err := cli.Reconnect(); err != nil {
 		b.mu.Lock()
 		b.lastError = "cookie reauth reconnect failed: " + err.Error()
