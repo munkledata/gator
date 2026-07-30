@@ -193,6 +193,31 @@ export class VaultedConfigStore implements ConfigStore {
 
     /** Migrate-or-hydrate one secret during init. Returns its key if it must be redacted from disk
      *  (i.e. it is now safely in the keychain), else null. Mutates this.#config to hold the value. */
+    /**
+     * Remove a keychain item we wrote but could NOT verify, so a later run can never trust it.
+     *
+     * Closes a silent data-loss trap. A failed vault used to leave the bad item in place, and a
+     * truncated write (see `MacKeychainSecretStore`'s getpass ceiling) produces a prefix that
+     * round-trips *cleanly*. So if the plaintext were ever cleared from config.db — reasonably,
+     * believing the keychain held the real value — the next boot would hydrate the fragment, vault
+     * it successfully, redact disk, and destroy the credential for good. An unverified secret is
+     * worse than no secret: delete it and keep the plaintext, which the caller has already decided
+     * to preserve.
+     *
+     * Best-effort by design: this runs on an error path and must never mask the original failure.
+     */
+    async #discardUnverifiedSecret(spec: SecretSpec): Promise<void> {
+        try {
+            await this.#secrets.delete(spec.account);
+        } catch (e) {
+            this.#logger.warn(
+                `[config] could not remove the unverified ${spec.account} keychain item; ` +
+                    `do NOT clear its plaintext from the config DB until this is resolved`,
+                e
+            );
+        }
+    }
+
     async #initSpec(disk: Config, spec: SecretSpec): Promise<string | null> {
         const diskVal = getPath(disk, spec.path);
         if (isNonEmpty(diskVal)) {
@@ -205,6 +230,7 @@ export class VaultedConfigStore implements ConfigStore {
                 return spec.key;
             } catch (e) {
                 this.#logger.error(`[config] could not vault ${spec.account}; leaving it in the config DB`, e);
+                await this.#discardUnverifiedSecret(spec);
                 return null; // plaintext preserved on disk + in memory — no loss
             }
         }
@@ -266,6 +292,7 @@ export class VaultedConfigStore implements ConfigStore {
                     redactKeys.add(spec.key); // safe to remove from disk now
                 } catch (e) {
                     this.#logger.error(`[config] could not vault ${spec.account} on save; it will be written to the config DB`, e);
+                    await this.#discardUnverifiedSecret(spec);
                     // Not added to redactKeys → its plaintext value persists to disk. No loss.
                 }
             } else {

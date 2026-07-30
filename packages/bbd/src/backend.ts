@@ -217,6 +217,20 @@ export async function startBbdBackend(options: BackendOptions = {}): Promise<Run
     // out of Time Machine / iCloud backups (audit F18). Best-effort, non-blocking, macOS-only.
     void excludeFromBackups(userDataPath, logger);
 
+    // Attach the durable log sink BEFORE anything that can fail during construction.
+    //
+    // This used to be wired ~200 lines further down, AFTER VaultedConfigStore.create — so the
+    // boot-time secret migration's failures went only to the in-memory ring buffer and died with
+    // the process. The FCM vaulting failure was invisible on disk for that reason. Whether the
+    // user asked for verbose logs lives in config, which we cannot read until the store exists, so
+    // start with warn-and-above (always durable) and upgrade to everything once config is loaded.
+    const fileLog = createFileLogSink(options.logsDir ?? path.join(userDataPath, "logs"));
+    const PERSISTED_LEVELS = new Set(["warn", "error", "fatal"]);
+    let persistAll = false;
+    logBuffer.onPush = entry => {
+        if (persistAll || PERSISTED_LEVELS.has(entry.level)) fileLog?.write(entry);
+    };
+
     const dbPath = path.join(userDataPath, "config.db");
     // Keep long-lived cloud credentials (FCM service-account key, OAuth secret, Cloudflare/zrok
     // tokens, VAPID key) in the macOS Keychain instead of the plaintext config.db (audit F18).
@@ -416,9 +430,10 @@ export async function startBbdBackend(options: BackendOptions = {}): Promise<Run
     // by construction, so keeping it durable costs almost nothing and is the difference between
     // a diagnosable failure and a guess. Lines are already redaction-processed before reaching a
     // sink, so this writes no secrets.
-    const fileLog = createFileLogSink(options.logsDir ?? path.join(userDataPath, "logs"));
-    const persistAll = Boolean(config.persistLogs);
-    const PERSISTED_LEVELS = new Set(["warn", "error", "fatal"]);
+    // The file sink itself was attached far earlier (before the config store is built) so boot
+    // failures reach disk; here we only raise its verbosity to what the user configured and add
+    // the socket fan-out, which needs `emitToAuthed` and so cannot exist until now.
+    persistAll = Boolean(config.persistLogs);
     // Stream every buffered log line to authed clients as `new-log` — the Server Logs screen
     // listens for this event; without a producer it never populated. `level` maps to the UI's
     // `type` (it hides `debug` unless the debug toggle is on). Also tee to the file sink.

@@ -23,6 +23,15 @@ export interface SecretStore {
  *  CLI block indefinitely; since the store is built on the awaited boot path, we must never hang. */
 const SECURITY_TIMEOUT_MS = 5000;
 
+/**
+ * `getpass(3)`'s `_PASSWORD_LEN`: the CLI reads at most this many characters of the value and
+ * DISCARDS the rest (and the newline) without an error. See {@link MacKeychainSecretStore}.
+ */
+const MAX_B64_CHARS = 128;
+
+/** Largest raw secret that survives the base64 (4/3) expansion within {@link MAX_B64_CHARS}. */
+export const MAX_SECRET_BYTES = 96;
+
 /** Spawn `/usr/bin/security` with no shell; optionally feed `stdin`. Never throws, never hangs. */
 function runSecurity(args: string[], stdin?: string): Promise<{ code: number; stdout: string; stderr: string }> {
     return new Promise(resolve => {
@@ -77,6 +86,14 @@ function runSecurity(args: string[], stdin?: string): Promise<{ code: number; st
  *
  * Secrets are base64-encoded before storage so arbitrary bytes (PEM newlines, JSON) round-trip
  * cleanly through the CLI's newline-delimited `-w` output.
+ *
+ * HARD SIZE CEILING — {@link MAX_SECRET_BYTES}. `security` reads the `-w` value with `getpass(3)`,
+ * which caps at `_PASSWORD_LEN` (128) and, quoting `man 3 getpass`, "Any additional characters and
+ * the terminating newline character are discarded." It then exits **0**, because the two prompts
+ * ("enter" + "retype") each read the same truncated 128 chars of their own line and therefore
+ * match. So an oversized write reports SUCCESS while storing a silently truncated prefix. Since we
+ * base64 first (4/3 expansion), the real ceiling is 96 raw bytes. Anything larger must not come
+ * here at all — see `secretEnvelope.ts`, which keeps a small key here and the ciphertext elsewhere.
  */
 export class MacKeychainSecretStore implements SecretStore {
     readonly #service: string;
@@ -91,12 +108,20 @@ export class MacKeychainSecretStore implements SecretStore {
         // `list-keychains` exits 0 even on a LOCKED or pre-login login keychain, which would then
         // fail every real get() and silently drop credentials. Round-trip a sentinel instead; the
         // 5s spawn timeout means a locked keychain returns false rather than hanging boot.
+        //
+        // The sentinel is exactly MAX_SECRET_BYTES — the largest value this store PROMISES to
+        // handle — not the 2-byte "ok" it used to be. A tiny probe can never exercise the
+        // getpass(3) ceiling, so `available()` reported healthy on a host where every large write
+        // was being silently truncated. Probing at the boundary makes the answer mean something.
+        // (Probing ABOVE the boundary would be wrong: set() now rejects that by contract, so it
+        // would report the store unusable and send every secret to plaintext.)
         const probe = "__bbd_probe__";
+        const sentinel = "b".repeat(MAX_SECRET_BYTES);
         try {
-            await this.set(probe, "ok");
+            await this.set(probe, sentinel);
             const v = await this.get(probe);
             await this.delete(probe);
-            return v === "ok";
+            return v === sentinel;
         } catch {
             return false;
         }
@@ -117,6 +142,17 @@ export class MacKeychainSecretStore implements SecretStore {
 
     async set(account: string, secret: string): Promise<void> {
         const b64 = Buffer.from(secret, "utf8").toString("base64");
+        // Refuse rather than let `security` truncate to 128 base64 chars and report success (see
+        // the class doc). Without this the caller's readback check is the ONLY thing standing
+        // between a too-large secret and silent corruption — and if the truncated prefix happens
+        // to be exactly MAX_SECRET_BYTES it round-trips cleanly and the check passes too.
+        if (b64.length > MAX_B64_CHARS) {
+            throw new Error(
+                `secret too large for the macOS keychain CLI: ${secret.length} bytes ` +
+                    `(${b64.length} base64 chars) exceeds the getpass(3) limit of ${MAX_B64_CHARS} ` +
+                    `chars / ${MAX_SECRET_BYTES} bytes. Store large secrets with secretEnvelope instead.`
+            );
+        }
         // `-U` updates in place if the item already exists. Value fed twice via stdin
         // (enter + retype), so it never appears in argv/`ps`.
         const r = await runSecurity(

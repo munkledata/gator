@@ -311,10 +311,16 @@ export class RcsSidecarService implements Service {
         const onOut = (chunk: unknown): void => {
             const line = String(chunk).trimEnd();
             if (!line) return;
-            // Route the child's own FATAL/ERROR lines to warn so they survive a `persistLogs`
+            // Route the child's own FATAL/ERROR/WARN lines to warn so they survive a `persistLogs`
             // filter that drops info — the sidecar's fatal error from the 2026-07-23 outage was
             // logged at info and died with the process's in-memory ring buffer.
-            if (/\bFTL\b|\bERR\b|\bfatal\b/i.test(line)) this.#deps.logger.warn(`[rcs-sidecar] ${line}`);
+            //
+            // `WRN` matters as much as the other two: zerolog emits the sidecar's auth-retry and
+            // reconnect diagnostics ("hit an auth error — refreshing token and retrying once") at
+            // WARN, so omitting it sent every explanation of the recurring 502s to info, where
+            // persistLogs=false dropped them. `grep -c "rcs-sidecar" bbd.log` was literally 0 on
+            // prod while the daemon logged hundreds of its OWN warnings about those same failures.
+            if (/\bFTL\b|\bERR\b|\bWRN\b|\bfatal\b/i.test(line)) this.#deps.logger.warn(`[rcs-sidecar] ${line}`);
             else this.#deps.logger.info(`[rcs-sidecar] ${line}`);
         };
         child.stdout?.on("data", onOut);
