@@ -237,7 +237,15 @@ export async function startBbdBackend(options: BackendOptions = {}): Promise<Run
     // an OS-assigned free port (tests) and reflects the real port back to the shell.
     let boundPort = port;
     const auth = {
-        password: options.password ?? config.password,
+        // Read the password LIVE from the store on every check, never a boot-time snapshot
+        // (audit 2026-07-30). A snapshot means rotating the password leaves the running daemon
+        // still accepting the OLD one until the next restart — so an operator rotating a
+        // credential they believe is compromised has not actually revoked anything, and gets
+        // no signal that the change didn't take. Confirmed live on prod before the fix.
+        // An explicit `options.password` (tests, headless overrides) still wins.
+        get password(): string {
+            return options.password ?? configStore.getConfig().password;
+        },
         localToken: options.localAuthToken,
         // Brute-force lockout for the password path (audit S5): 10 failures / 60s per IP.
         rateLimiter: new RateLimiter()

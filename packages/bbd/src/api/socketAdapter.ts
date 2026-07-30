@@ -16,6 +16,12 @@ export interface SocketAdapterDeps {
  */
 export const AUTHED_ROOM = "authed";
 
+/**
+ * Operations whose REST path lives under this prefix are NOT mounted as socket events — see
+ * the filter in {@link mountSocket}. Kept in sync with the edge's `/api/v1/admin/*` rule.
+ */
+export const ADMIN_PATH_PREFIX = "/api/v1/admin/";
+
 function extractCredential(socket: Socket, data: unknown): string | undefined {
     const a = (socket.handshake.auth ?? {}) as Record<string, unknown>;
     const fromAuth = a["password"] ?? a["token"] ?? a["guid"];
@@ -86,6 +92,14 @@ export function mountSocket(io: Server, registry: OperationRegistry, deps: Socke
         void socket.join(AUTHED_ROOM);
 
         for (const op of registry.all()) {
+            // The socket surface must never be WIDER than the REST surface. A TLS-terminating
+            // reverse proxy can only filter by path, so an operator who 404s `/api/v1/admin/*`
+            // at the edge reasonably believes the admin surface is unreachable — but every op is
+            // also published here as an event name under `/socket.io/*`, which the same proxy
+            // forwards. Keeping admin-path ops off the socket makes the edge filter meaningful
+            // instead of cosmetic (audit 2026-07-30 #2). The local dashboard is unaffected: it
+            // drives admin exclusively over REST with `x-bbd-local-auth` and never emits.
+            if (op.path?.startsWith(ADMIN_PATH_PREFIX)) continue;
             const event = op.socketEvent ?? op.name;
             socket.on(event, async (data: unknown, ack?: (response: unknown) => void) => {
                 const envelope = await executeOperation(

@@ -87,6 +87,50 @@ test("composition root boots; ping/health open, password + local-token trusted, 
     }
 });
 
+// audit 2026-07-30. `auth.password` used to be a boot-time snapshot of config.password, so
+// rotating a compromised password left the RUNNING daemon still accepting the old one until the
+// next restart — silently, with no signal that the revocation hadn't taken. This was confirmed
+// live on production: after the rotation the leaked password still returned 200. Rotation must
+// be effective immediately, and the old credential must stop working.
+test("rotating the password takes effect immediately on the running daemon (no restart)", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-rotate-"));
+    const store = new DrizzleConfigStore(path.join(dir, "config.db"));
+    await store.setConfig({ password: "original-pass-123" });
+    const running = await startBbdBackend({
+        userDataPath: dir,
+        messagesDir: path.join(dir, "no-messages"),
+        port: 0,
+        // NOTE: no `password` option — the daemon must read it from the store, as in production.
+        localAuthToken: "rotate-local-token",
+        logger: silent
+    });
+    try {
+        const base = `http://127.0.0.1:${running.port}`;
+        const get = (pw: string) => fetch(`${base}/api/v1/config`, { headers: { authorization: `Bearer ${pw}` } });
+
+        assert.equal((await get("original-pass-123")).status, 200, "original password works");
+
+        // Rotate through the REAL production path: the local-trusted admin `set-config` channel,
+        // which is how the dashboard persists a new password.
+        const rotate = await fetch(`${base}/api/v1/admin/command`, {
+            method: "POST",
+            headers: { "content-type": "application/json", "x-bbd-local-auth": "rotate-local-token" },
+            body: JSON.stringify({ channel: "set-config", data: { password: "rotated-pass-456" } })
+        });
+        assert.equal(rotate.status, 200, "admin set-config accepted over the trusted local channel");
+
+        assert.equal((await get("rotated-pass-456")).status, 200, "new password works right away");
+        assert.equal(
+            (await get("original-pass-123")).status,
+            401,
+            "the OLD password must be revoked immediately — a stale snapshot would still accept it"
+        );
+    } finally {
+        await running.stop();
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+});
+
 test("misconfigured Let's Encrypt (no email) falls back to self-signed instead of crashing the daemon", { skip: hasOpenssl ? false : "openssl not available" }, async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-tlsfallback-"));
     const tlsPort = 18445;

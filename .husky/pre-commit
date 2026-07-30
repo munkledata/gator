@@ -1,1 +1,6 @@
+# Secret guard runs FIRST, from the repo root, and blocks the commit on a hit.
+# A pushed secret cannot be un-pushed (see scripts/check-secrets.mjs) — this is the only
+# point where it is still cheap to stop. Bypass with `git commit --no-verify`.
+node scripts/check-secrets.mjs || exit 1
+
 cd packages/server && npx lint-staged
