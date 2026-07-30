@@ -28,6 +28,14 @@ export function buildAdminOperations(deps: AdminOperationDeps): Operation[] {
             method: "POST",
             path: "/api/v1/admin/config",
             auth: true,
+            // The broad config lever: persists password, tokens, serverAddress, socketPort and
+            // proxyService (which flips the daemon to a 0.0.0.0 bind on next boot). It must be
+            // gated to the local channel exactly like the `set-config` admin-command that does
+            // the same job — otherwise the shared password is enough to rewrite the server's own
+            // credentials and lock the owner out. Reachable remotely because the Socket.IO
+            // transport re-exposes every operation as an event, and the edge proxy can only
+            // filter REST *paths* (audit 2026-07-30 #2).
+            adminOnly: true,
             input: UpdateConfigInput,
             summary: "Update server configuration (runs the reconcile loop)",
             handler: async (_ctx, input) => {

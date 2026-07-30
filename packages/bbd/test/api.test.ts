@@ -329,6 +329,36 @@ test("Socket.IO: the local admin UI (valid token) CAN call adminOnly ops", async
     assert.deepEqual(admin.data, { didAdmin: true });
 });
 
+// audit 2026-07-30 #2. The deployed edge proxy blocks `/api/v1/admin/*` with a static 404, but
+// forwards `/socket.io/*` — and the adapter used to mount EVERY operation as a socket event, so
+// the admin surface stayed fully reachable through the side door. The socket surface must never
+// be wider than the REST surface, or the edge filter is cosmetic.
+test("Socket.IO: ops under /api/v1/admin/ are not mounted as socket events at all", async () => {
+    const realAdminOp = defineOperation({
+        name: "admin-update-config",
+        method: "POST",
+        path: "/api/v1/admin/config",
+        auth: true,
+        adminOnly: true,
+        input: z.object({}).passthrough(),
+        handler: () => ({ wrote: true })
+    });
+    const registry = new OperationRegistry().registerAll([realAdminOp, plainAuthOp]);
+    // Even the fully-trusted local channel gets no admin socket event — admin is REST-only.
+    const t = fakeSocketIo({ auth: { localAuth: LOCAL_TOKEN } });
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    mountSocket(t.fakeIo as any, registry, { logger: silent, auth: { password: PASSWORD, localToken: LOCAL_TOKEN } });
+    assert.equal(t.joined, "authed");
+    assert.equal(
+        t.handlers["admin-update-config"],
+        undefined,
+        "an /api/v1/admin/ op must have NO socket handler — the edge can only filter REST paths"
+    );
+    // Non-admin ops are untouched, so the socket transport still works normally.
+    const user = await callSocket(t.handlers, "user-thing");
+    assert.equal(user.status, 200);
+});
+
 test("server-info returns version aliases and feature/proxy flags", async () => {
     const { registry } = setup();
     const app = fastifyApp(registry);

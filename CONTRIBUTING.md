@@ -71,6 +71,34 @@ npm run lint -w @bluebubbles/bbd
 
 CI runs these on every pull request and on pushes to `master`.
 
+## Secrets: the pre-commit guard
+
+A `pre-commit` hook (`.husky/pre-commit` → `scripts/check-secrets.mjs`) scans the **staged diff**
+and blocks the commit if it adds a credential — Google auth cookies, a PEM private key, AWS/GitHub/
+Google/Slack tokens, an assigned `api_token`/`password`-style value, or a banned filename
+(`cookies.txt`, `session.json`, `.env`, `*.pem`, `*.p12`).
+
+**Why it's strict:** in July 2026 a Google cookie jar was committed and pushed to what was then a
+public fork. Rewriting history did **not** undo it — GitHub keeps unreachable commit objects, and
+because the repo is a fork, the blob stayed downloadable through the *upstream* repository, which
+we don't control. There is no self-service fix once a secret is pushed; it has to be rotated. The
+only cheap moment to stop it is before the commit.
+
+Every rule requires an actual **value**, not just a well-known key name, so files that legitimately
+discuss these keys (`packages/bbd/src/config/sanitize.ts`, the audit reports, the tests) don't trip
+it. If you do hit a false positive:
+
+```bash
+git commit --no-verify
+```
+
+Please fix the pattern in `scripts/check-secrets.mjs` (and add a case to
+`scripts/check-secrets.test.mjs`) rather than making `--no-verify` a habit.
+
+**If you ever do push a secret:** rotate it immediately — assume it is compromised. Do not rely on
+a history rewrite. See `docs/SECURITY_REMEDIATION_2026-07-30.md` for the full procedure, including
+the GitHub Support request needed to purge the objects.
+
 ## Submitting changes
 
 1. Branch off `master`: `git checkout -b <your-name>/<feature>`

@@ -113,8 +113,28 @@ an outside visitor.**
 
 **What changed:** `gator.munkledata.com` used to serve the full admin dashboard to the internet.
 Now it serves a static landing page for `/` and every non-API path; only `/api/*` and
-`/socket.io/*` proxy to the backend (`localhost:1235`), and `/api/v1/admin/*` returns 404. The
-phone app is unaffected (it only uses `/api/*` + `/socket.io/*`).
+`/socket.io/*` proxy to the backend (`localhost:1235`). The phone app is unaffected (it only uses
+`/api/*` + `/socket.io/*`).
+
+> **Correction (2026-07-30):** this section previously claimed "`/api/v1/admin/*` returns 404".
+> That is **not** what the config does. Two admin routes are explicitly allowed *above* the 404
+> rule and ARE publicly reachable:
+>
+> | Route | Public? |
+> |-------|---------|
+> | `POST /api/v1/admin/command` | **proxied to :1235** |
+> | `GET /api/v1/admin/status` | **proxied to :1235** |
+> | any other `/api/v1/admin/*` | static 404 |
+>
+> Both allowed routes require the password (verified: 401 without one), and the genuinely
+> destructive `admin-command` channels additionally require the local `x-bbd-local-auth` token,
+> so this is not an open door — but do not rely on the edge 404 as the admin boundary.
+>
+> **The edge filter is path-only and cannot be the whole defence.** Every operation is also
+> published as a Socket.IO event under `/socket.io/*`, which Caddy *does* forward. As of
+> 2026-07-30 the daemon no longer mounts any `/api/v1/admin/` operation as a socket event
+> (`ADMIN_PATH_PREFIX` in `packages/bbd/src/api/socketAdapter.ts`), which is what makes the edge
+> rule meaningful. See `SECURITY_AUDIT_2026-07-30.md` finding #2.
 
 | Piece | Path |
 |-------|------|
@@ -128,6 +148,70 @@ phone app is unaffected (it only uses `/api/*` + `/socket.io/*`).
 
 **Revert to serving the dashboard publicly** (not recommended): restore a
 `~/caddy/caddyfile.json.bak-*` backup and reload.
+
+---
+
+## 4. Rotating the server password
+
+**Rotate whenever the password may have been exposed** — and it is exposed more easily than you'd
+expect: the API accepts the credential as a URL query parameter (`?password=` / `?guid=` /
+`?token=`), and Caddy logs full request URIs. A client using that form writes the live password
+into `~/caddy/logs/access.log` on every request. That is exactly how it leaked in July 2026
+(16,690 plaintext copies across the access archives and `caddy.err.log`).
+
+**Check whether the current password is in the logs:**
+```bash
+ssh bubbles@100.88.163.43 'cd ~/caddy/logs; { gzcat access*.gz; cat access.log caddy.err.log; } \
+  | grep -c "guid=\|password="'
+```
+> Use **`gzcat`**, not `zcat` — on macOS `zcat` expects `.Z` and fails on `.gz` (silently producing
+> nothing, which will make a scrub look like it succeeded when it did nothing).
+
+**Rotate it** (from the Gator dashboard on the Mac, or over SSH via the local admin channel):
+```bash
+ssh bubbles@100.88.163.43 'bash -s' <<'EOF'
+for p in $(pgrep -f Gator); do
+  t=$(ps eww -p "$p" -o command | tr " " "\n" | grep "^BBD_LOCAL_AUTH=" | head -1 | cut -d= -f2)
+  [ -n "$t" ] && TOKEN="$t" && break
+done
+# put the new password in a 0600 file first; never pass it on the command line
+curl -s -X POST http://127.0.0.1:1235/api/v1/admin/command \
+  -H "content-type: application/json" -H "x-bbd-local-auth: $TOKEN" \
+  -d @/tmp/newpw.json
+EOF
+```
+
+**Then verify the old one is actually dead:**
+```bash
+curl -s -o /dev/null -w "old: %{http_code}\n" -H "Authorization: Bearer <OLD>" \
+  https://gator.munkledata.com/api/v1/server/info    # want 401
+curl -s -o /dev/null -w "new: %{http_code}\n" -H "Authorization: Bearer <NEW>" \
+  https://gator.munkledata.com/api/v1/server/info    # want 200
+```
+Use the `Authorization` header for these checks, never `?password=` — Caddy redacts the header but
+logs the query string.
+
+> **On builds before 2.0.13 you MUST restart Gator after rotating.** The daemon captured
+> `auth.password` once at boot, so the old password kept working until restart — silently, with no
+> error. This was observed on prod: after the rotation the leaked password still returned 200. Fixed
+> in `packages/bbd/src/backend.ts` (the password is now read live from config on every check), so on
+> 2.0.13+ rotation takes effect immediately. If in doubt, run the verification above.
+
+**Scrub the old password from the logs afterwards** (rotate first — otherwise you destroy the
+evidence while the credential is still live):
+```bash
+# guard the replace: refuse unless the result is non-empty AND lost exactly the matching lines
+printf 'OLD-PASSWORD\n' > /tmp/.pat && chmod 600 /tmp/.pat
+for f in ~/caddy/logs/access*.gz; do
+  hits=$(gzcat "$f" | grep -c -F -f /tmp/.pat); [ "$hits" -eq 0 ] && continue
+  before=$(gzcat "$f" | wc -l); gzcat "$f" | grep -v -F -f /tmp/.pat | gzip > "$f.clean"
+  after=$(gzcat "$f.clean" | wc -l)
+  [ "$after" -gt 0 ] && [ "$after" -eq $((before - hits)) ] && mv "$f.clean" "$f" || rm -f "$f.clean"
+done
+# caddy.err.log: truncate-in-place keeps Caddy's open file descriptor valid
+grep -v -F -f /tmp/.pat ~/caddy/logs/caddy.err.log > /tmp/.e && cat /tmp/.e > ~/caddy/logs/caddy.err.log
+rm -f /tmp/.e /tmp/.pat
+```
 
 ---
 
