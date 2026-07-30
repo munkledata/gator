@@ -7,6 +7,7 @@ import Database from "better-sqlite3";
 import { DrizzleWebhookStore } from "../src/webhooks/DrizzleWebhookStore";
 import { DrizzleScheduledMessageStore } from "../src/scheduled/DrizzleScheduledMessageStore";
 import { DrizzleBackupStore } from "../src/backups/DrizzleBackupStore";
+import { DrizzleConfigStore } from "../src/data/config-db/DrizzleConfigStore";
 
 // Each store owns its own better-sqlite3 connection + table (new Database(dbPath)),
 // so every test gets a fresh temp dir with one DB file. withDb hands the callback the
@@ -512,3 +513,39 @@ test(
         assert.equal((await reopened.list("settings")).length, 1, "deleting a theme left settings untouched");
     })
 );
+
+// compact() exists to physically purge a just-redacted credential from the DB file (audit F18).
+// It had no test, and it was doing the OPPOSITE: in WAL mode a VACUUM rebuilds into the WAL, so
+// "checkpoint then VACUUM" pushed the old secret-bearing pages INTO the main file and left the
+// clean rebuild in a fresh WAL. Prod's config.db was 970 KB holding 15 live pages and a plaintext
+// FCM private key because of this.
+test("compact() physically removes a redacted secret from the database FILE", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-compact-"));
+    const dbPath = path.join(dir, "config.db");
+    try {
+        const secret = `-----BEGIN PRIVATE KEY-----${"A".repeat(50_000)}`;
+        const store = new DrizzleConfigStore(dbPath);
+        // Write a credential, then redact it — exactly what the secret migration does.
+        await store.setConfig({ messageBackupSmbPassword: secret } as never);
+        await store.setConfig({ messageBackupSmbPassword: "" } as never);
+
+        const onDisk = (): boolean =>
+            [dbPath, `${dbPath}-wal`, `${dbPath}-shm`].some(f => {
+                try {
+                    return fs.readFileSync(f).includes("BEGIN PRIVATE KEY");
+                } catch {
+                    return false;
+                }
+            });
+        assert.equal(onDisk(), true, "sanity: the redacted bytes are still somewhere on disk");
+
+        await store.compact();
+
+        assert.equal(onDisk(), false, "compact() must leave no trace of the secret in db/wal/shm");
+        // And the surviving config must still be readable — purging must not corrupt anything.
+        const reopened = new DrizzleConfigStore(dbPath);
+        assert.equal(reopened.getConfig().messageBackupSmbPassword, "");
+    } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+});

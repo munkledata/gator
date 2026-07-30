@@ -147,8 +147,20 @@ export class DrizzleConfigStore implements ConfigStore {
      * lingering until a future incidental vacuum. Re-applies the 0600 mode afterwards.
      */
     async compact(): Promise<void> {
+        // Checkpoint, VACUUM, then checkpoint AGAIN. The second one is not redundant — without it
+        // this method makes things strictly WORSE.
+        //
+        // In WAL mode a VACUUM rebuilds the database into the WAL, not the main file. So the
+        // sequence used to be: checkpoint pushes the old, secret-bearing pages INTO the main file;
+        // VACUUM writes the clean rebuild into a fresh WAL; and the main file is left holding the
+        // plaintext until some unrelated later checkpoint happens to truncate it. Measured on a
+        // scratch DB: after the redacting write the secret was absent from the main file (4 KB),
+        // after checkpoint+VACUUM it was PRESENT (208 KB), and only after a second checkpoint was
+        // it gone (12 KB). Prod matched that exactly — config.db was 970 KB holding 15 live pages
+        // and a plaintext FCM key.
         this.#sqlite.pragma("wal_checkpoint(TRUNCATE)");
         this.#sqlite.exec("VACUUM");
+        this.#sqlite.pragma("wal_checkpoint(TRUNCATE)");
         for (const f of [this.#dbPath, `${this.#dbPath}-wal`, `${this.#dbPath}-shm`]) {
             try {
                 fs.chmodSync(f, 0o600);

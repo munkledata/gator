@@ -56,7 +56,8 @@ const ALLOWED_PATHS = [
     /^analysis\.md$/,
     /^packages\/bbd\/test\/secretStore\.test\.ts$/,
     /^packages\/bbd\/test\/secretEnvelope\.test\.ts$/,
-    /^packages\/bbd\/test\/vaultedConfigStore\.test\.ts$/
+    /^packages\/bbd\/test\/vaultedConfigStore\.test\.ts$/,
+    /^packages\/bbd\/test\/drizzleStores\.test\.ts$/
 ];
 
 /** Filenames that should never be committed at all, whatever their contents. */
