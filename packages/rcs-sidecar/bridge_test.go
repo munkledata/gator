@@ -413,6 +413,71 @@ func TestMergeCookies(t *testing.T) {
 	}
 }
 
+// The daemon budgets 35s for a sidecar request, but the auth ladder could legitimately run
+// 2.5 + 3x(8+30) = 116.5s. Everything past the caller's budget is work whose result nobody is
+// waiting for, while the operation stays open.
+func TestWithReauthRetryRespectsOverallBudget(t *testing.T) {
+	b := &Bridge{log: zerolog.Nop()}
+	b.reconnectFn = func() (bool, error) { return false, nil }
+	// A settle that burns more than the whole budget on its first call.
+	settles := 0
+	b.settleFn = func() bool {
+		settles++
+		time.Sleep(reauthLadderBudget + 50*time.Millisecond)
+		return false
+	}
+	calls := 0
+	start := time.Now()
+	err := b.withReauthRetry("budget-probe", func() error {
+		calls++
+		return errAuthProbe
+	})
+	elapsed := time.Since(start)
+
+	if err == nil {
+		t.Fatal("expected an error once the budget is exhausted")
+	}
+	// One initial call + at most one post-refresh attempt before the deadline check trips.
+	if calls > 2 {
+		t.Fatalf("ladder kept retrying past its budget: %d calls", calls)
+	}
+	if settles > 1 {
+		t.Fatalf("ladder settled %d times; the budget should stop it after the first", settles)
+	}
+	// Generous ceiling — the point is that it terminates, not that it is fast.
+	if elapsed > 3*reauthLadderBudget {
+		t.Fatalf("ladder ran %s, far beyond its %s budget", elapsed, reauthLadderBudget)
+	}
+}
+
+// reconnectForAuth's whole purpose is refreshing the tachyon token, but libgm skips the refresh
+// unless the token is within 1h of a 24h expiry — so for ~23h/day it refreshed nothing and the
+// ladder replayed identical credentials. Expiring our copy first is what makes it real.
+func TestReconnectForAuthForcesTokenRefresh(t *testing.T) {
+	sess := &libgm.AuthData{TachyonExpiry: time.Now().UTC().Add(20 * time.Hour)}
+	b := &Bridge{log: zerolog.Nop(), sess: sess}
+	before := sess.TachyonExpiry
+
+	// client() fails (no real client wired), which is fine: the expiry must already have been
+	// moved by the time we get there, and that is the property under test.
+	_, _ = b.reconnectForAuth()
+
+	if !sess.TachyonExpiry.Before(before) {
+		t.Fatalf("TachyonExpiry was not brought forward (%s -> %s); libgm's 1h guard would skip the refresh",
+			before, sess.TachyonExpiry)
+	}
+	if time.Until(sess.TachyonExpiry) > libgm.RefreshTachyonBuffer {
+		t.Fatalf("expiry %s is still outside the %s refresh window — the refresh would be a no-op",
+			sess.TachyonExpiry, libgm.RefreshTachyonBuffer)
+	}
+}
+
+var errAuthProbe = &authProbeErr{}
+
+type authProbeErr struct{}
+
+func (*authProbeErr) Error() string { return "HTTP 401: 16: Request had invalid authentication credentials" }
+
 func contains(s, sub string) bool {
 	for i := 0; i+len(sub) <= len(s); i++ {
 		if s[i:i+len(sub)] == sub {

@@ -74,6 +74,17 @@ const retrySettleTimeout = 8 * time.Second
 // in the loop below) instead of hanging the send.
 const maxPostRefreshAttempts = 3
 
+// reauthLadderBudget caps the TOTAL wall time of the auth-retry ladder in withReauthRetry.
+//
+// Without it the ladder is unbounded in practice: reauthSettleTimeout + 3 x (retrySettleTimeout +
+// rpcTimeout) is 116.5s, plus an un-timeouted cli.Reconnect(). The daemon's own budget for a
+// sidecar request is 35s, so every attempt past ~35s is work whose result nobody is waiting for —
+// and the client has already recorded a failure. Observed on prod: regime-A failures arrived at
+// 27.0s +/- 0.03s intervals, exactly reauthSettleTimeout + 3 x retrySettleTimeout.
+//
+// 25s leaves the daemon's 35s budget room to receive the answer.
+const reauthLadderBudget = 25 * time.Second
+
 // rpcTimeout bounds one blocking libgm RPC (GetConversation/SendMessage/…).
 // libgm's sendMessageWithParams waits 5s for the phone's reply then blocks on the
 // response channel with NO hard timeout (session_handler.go), so a dead long-poll
@@ -649,6 +660,7 @@ func callRPCVoid(timeout time.Duration, fn func() error) error {
 // logged-out and broadcast the dashboard-reauth alert, and we return a clear,
 // actionable error instead of an opaque 500.
 func (b *Bridge) withReauthRetry(op string, fn func() error) error {
+	deadline := time.Now().Add(reauthLadderBudget)
 	err := fn()
 	if err == nil || !isAuthError(err) {
 		return err
@@ -675,6 +687,16 @@ func (b *Bridge) withReauthRetry(op string, fn func() error) error {
 	}
 	var lastErr error
 	for attempt := 1; attempt <= maxPostRefreshAttempts; attempt++ {
+		// Stop once the caller's budget is spent. Continuing past this point produces an answer
+		// nobody is waiting for while holding the operation open.
+		if !time.Now().Before(deadline) {
+			b.log.Warn().Str("op", op).Int("attempt", attempt).Dur("budget", reauthLadderBudget).
+				Msg("RCS auth-retry ladder hit its overall budget — giving up rather than outliving the caller")
+			if lastErr != nil {
+				return lastErr
+			}
+			return fmt.Errorf("%s failed: the RCS session did not recover within %s", op, reauthLadderBudget)
+		}
 		if !connected {
 			b.log.Info().Str("op", op).Int("attempt", attempt).Dur("maxWait", retrySettleTimeout).Msg("awaiting refreshed RCS session to settle before retry")
 			connected = settle()
@@ -713,6 +735,24 @@ func (b *Bridge) reconnectForAuth() (bool, error) {
 	if !b.lastReauth.IsZero() && time.Since(b.lastReauth) < reauthDebounce {
 		b.log.Debug().Msg("Skipping token refresh — session was reconnected moments ago")
 		return b.awaitConnected(reauthSettleTimeout), nil
+	}
+
+	// Force the token refresh that Reconnect would otherwise SKIP.
+	//
+	// libgm's refreshAuthToken early-returns unless the tachyon token is within
+	// RefreshTachyonBuffer (1 hour) of expiry — and that token is valid for 24 hours. So for ~23
+	// hours out of every 24 this function refreshed NOTHING: the ladder above simply replayed the
+	// identical credentials three times over ~27s and failed identically. That is precisely the
+	// 8.5-hour run of unrecoverable 401s observed on prod on 2026-07-28. Expiring our copy makes
+	// the guard pass so a genuine refresh happens.
+	//
+	// Done BEFORE client(): the point is to mark the token due for renewal regardless of whether
+	// this particular attempt gets that far. Safe, because TachyonExpiry is only ever read to
+	// decide whether to refresh, and a successful refresh overwrites it with the server-provided
+	// TTL (updateTachyonAuthToken). If the reconnect fails we have merely marked a token we
+	// already could not use as due for renewal.
+	if b.sess != nil {
+		b.sess.TachyonExpiry = time.Now().UTC()
 	}
 
 	cli, err := b.client()
