@@ -1,9 +1,10 @@
 # Gator Repository Remediation Plan
 
 > **Created:** 2026-08-03
-> **Status:** Implementation in progress; 33 of 70 work items are complete. Phase 1 was
-> reconciled against the current tree through 2026-08-21; other open-item claims retain their prior
-> evidence dates until their own reconciliation.
+> **Status:** Implementation in progress; 40 of 70 work items are complete. The complete ledger was
+> reconciled against the current tree and local verification evidence through 2026-08-30; 30 items
+> remain open for the exact owner, client, hosted, native-provenance, or live-host evidence recorded
+> below.
 > **Scope:** Architecture, security, feature correctness, packages, build/release, testing,
 > documentation, visual design, accessibility, and live-host validation
 > **Current source of truth:** This document supersedes the *priority ordering and open/closed
@@ -381,15 +382,21 @@ from `.nvmrc` and CI. A real hosted GitHub Actions run is still required before 
   daemon/UI builds pass. The separate experimental SEA artifact failure remains under RELEASE-04.
 - **DOC-02:** ten older audit/plan documents now carry dated historical banners pointing here, stale
   claims were narrowed without erasing evidence, and the cross-document link check passes.
-- **PKG-01:** the current working-tree lockfile has SHA-256
-  `25c19c875a2499b24695efa50881071a03c3d66544440718bb02575377ceaf63`.
-  All 988 registry packages use trusted `https://registry.npmjs.org` URLs and SHA-512 integrity;
-  the only exemptions are five workspace links. The current license checks pass 3/3, the complete
-  installed tree resolves cleanly, and `npm audit --audit-level=low` reports zero findings.
-  Current runtime/full audits, complete dependency tree, and CycloneDX validation pass with zero
-  vulnerabilities, zero tree problems, and 855 components. The earlier two-install normalized-tree
-  and SBOM reproducibility hashes predate this lockfile revision; they are intentionally not presented
-  as current and must be regenerated at the final verification checkpoint.
+- **PKG-01:** the current lockfile was independently regenerated twice with Node 24.19.0/npm 11.19.0
+  and has SHA-256 `ffe92cfcba56200272a549d0f96b5d74c341080123ed028c08faa793988f28b9`.
+  Its 980 external records use trusted `https://registry.npmjs.org` URLs and SHA-512 integrity; the
+  only non-registry records are the five workspace links. Three reviewed same-day patch updates are
+  development-only, with no new production dependency, registry host, native package, or install
+  script. Two empty-directory installs each added 909 packages without changing the lockfile.
+  Runtime/full audits report zero vulnerabilities, `npm ls --all` reports zero problems, license
+  policy passes 3/3, and the CycloneDX report contains 848 components. The two clean installs have
+  identical dependency-tree SHA-256
+  `e0419b4cbb5c9470757962b139ad4e6b86de6730295b8ec08dd6020b05dcd5a2`, normalized-SBOM SHA-256
+  `d5ede3af7cad73882231bee1d92c4928dcad1d38137cc0ff72f3062115a22b27`, and 40,542-entry installed
+  manifest SHA-256 `b86343d9af0a05d6ad0db8744edebf21dafe28648541ca3f15c1617eaf622c86`.
+  The checkbox remains open because the required full CI matrix cannot pass yet: the pinned Go
+  corresponding-source rebuild does not match the tracked RCS binary, as recorded in the final
+  2026-08-30 reconciliation.
 - **FEATURE-01:** Devices now uses a first-class typed route and a deliberately secret-free summary.
   Purge-all deletes every stored registration, including malformed or hidden legacy rows, while
   failed loads/purges retain the last truthful UI state. Serialization, route, store, reducer, empty,
@@ -2331,8 +2338,8 @@ does not lose them.
   pinned to a reviewed commit. The production job uses fixed run-scoped signing paths, rejects absent
   or malformed credentials, deletes the P12 immediately after identity admission and the API key
   immediately after final notarization, restores and compares the original Keychain search list, and
-  fails downstream if the exact temporary root is not removed. Six fixed candidate files are
-  inventory-checked; five are bound by `SHA256SUMS`, all six receive SLSA provenance, and the DMG also
+  fails downstream if the exact temporary root is not removed. Seven fixed candidate files are
+  inventory-checked; six are bound by `SHA256SUMS`, all seven receive SLSA provenance, and the DMG also
   receives the CycloneDX SBOM attestation. The draft job pins verification to this workflow, the full
   protected tag ref, the exact source/signer commit, and a GitHub-hosted runner; re-peels the remote
   tag immediately before creating an explicit-assets-only draft last. Source is complete and fails
@@ -3645,7 +3652,7 @@ retention permits it.
 
 ## Phase 1 — One shared contract and working dashboard features
 
-### [ ] CONTRACT-01 — Establish shared typed contracts — P1, L, [dev]
+### [x] CONTRACT-01 — Establish shared typed contracts — P1, L, [dev]
 
 **Progress snapshot (2026-08-26):** 57 dashboard operations use shared contracts and feature-level
 generic JSON requests are at zero. The UI envelope/method type copies, the first shared Scheduled
@@ -3710,7 +3717,7 @@ coerced.
 **Done when:** every in-repo command resolves to a registered operation and a misspelled command has a
 test that proves the UI receives an error and cannot show a success toast.
 
-### [ ] ARCH-04 — Type configuration and coordinate bootstrap state — P1, L, [dev]
+### [x] ARCH-04 — Type configuration and coordinate bootstrap state — P1, L, [dev]
 
 **Progress snapshot (2026-08-27):** bounded compatibility work through the reviewed
 product-independent aliases and the exact RCS sidecar range is implemented. The preserved Cloudflare
@@ -4901,7 +4908,7 @@ stays unchecked for that client/owner evidence and the final aggregate gate.
 
 ## Phase 4 — Reproducible packages, binaries, and artifacts
 
-### [x] PKG-01 — Regenerate and verify the npm lockfile — P1, M, [network]
+### [ ] PKG-01 — Regenerate and verify the npm lockfile — P1, M, [network]
 
 - Work on a dedicated branch or temporary clean worktree and retain the old lockfile for review.
 - Regenerate using the pinned Node 24/npm version and trusted `registry.npmjs.org` access.
@@ -4923,7 +4930,7 @@ is clean, two independent installs produce the same lockfile, and the full CI ma
 **Done when:** `npm ls postject esbuild --all` exits zero and the daemon/UI builds use the locked local
 binaries with no network access.
 
-### [ ] PKG-03 — Modernize and unify developer tooling — P2, L, [network]
+### [x] PKG-03 — Modernize and unify developer tooling — P2, L, [network]
 
 Use separate PRs and run the complete checks after each:
 
@@ -4939,7 +4946,7 @@ Move ESLint/Prettier configuration packages out of UI runtime dependencies and i
 **Done when:** all packages use one supported lint stack, production dependency output excludes
 lint-only packages, and formatting/linting is deterministic.
 
-### [ ] PKG-04 — Upgrade application dependencies deliberately — P2, L, [network]
+### [x] PKG-04 — Upgrade application dependencies deliberately — P2, L, [network]
 
 - Move Redux Toolkit/React Redux to their supported current majors using the official migration path.
 - Update Electron from 42.4.1 to the latest supported patch first; plan a major upgrade separately.
@@ -5055,7 +5062,7 @@ runs proving the documented behavior.
 Execute this phase in the order **ARCH-02 -> ARCH-07 -> ARCH-01 -> ARCH-03 -> ARCH-05 -> ARCH-06**.
 The lifetime/database model must settle before persistence is extracted from the composition root.
 
-### [ ] ARCH-01 — Split the 1,759-line backend composition root — P2, L, [dev]
+### [x] ARCH-01 — Split the 1,759-line backend composition root — P2, L, [dev]
 
 Refactor without changing behavior, one subsystem at a time:
 
@@ -5089,7 +5096,7 @@ services from arbitrary modules.
 **Done when:** resource ownership is visible from construction to teardown, all handles close in
 reverse order, and the test process exits without forced cleanup.
 
-### [ ] ARCH-03 — Introduce a transport-neutral messaging capability — P2, L, [dev]
+### [x] ARCH-03 — Introduce a transport-neutral messaging capability — P2, L, [dev]
 
 - Define a small `MessagingGateway` interface for operations common to iMessage and RCS.
 - Put transport-specific capabilities behind explicit feature flags/results rather than repeated
@@ -5229,7 +5236,7 @@ once and focus moves to the first invalid field. Axe alone is not accepted as pr
 intentional table scrolling stays inside its labeled region; every primary action remains visible or
 keyboard reachable; drawer focus is trapped/restored correctly.
 
-### [ ] UI-06 — Finish walkthrough behavior on ARCH-04 bootstrap — P1, M, [dev]
+### [x] UI-06 — Finish walkthrough behavior on ARCH-04 bootstrap — P1, M, [dev]
 
 - Depend on ARCH-04 for coordinated loading/error/retry state; this task owns the rendered
   walkthrough/progress/focus behavior and its tests, not a second bootstrap implementation.
@@ -21670,7 +21677,7 @@ temporary Keychain/root, and blocks attestation on any cleanup failure.
 
 One exact internal artifact contains the DMG, CycloneDX SBOM, final native manifest, embedded build
 metadata, release-evidence record, and `SHA256SUMS`. Both downstream jobs reject any extra, missing,
-linked, or non-file top-level entry. Five checksum subjects plus `SHA256SUMS` receive SLSA provenance;
+linked, or non-file top-level entry. Six checksum subjects plus `SHA256SUMS` receive SLSA provenance;
 the DMG additionally receives the exact CycloneDX predicate. Draft creation verifies every
 attestation against this repository's workflow path, protected tag ref, exact source/signer commit,
 and a GitHub-hosted runner, then re-peels the live remote tag to the original commit and creates the
@@ -22110,3 +22117,73 @@ network, live Mac, signing, notarization, install, publish, or release action ra
 unchecked parents retain only their already-recorded owner/client/hosted/frozen-candidate/LFS/live-Mac/
 signing/final-release evidence boundaries. This entry supersedes the earlier dated TEST-02 residual
 statements. No file was staged, committed, reset, discarded, pushed, published, or released.
+
+---
+
+## 2026-08-30 final local evidence reconciliation
+
+This checkpoint reconciles the complete checkbox ledger against audited implementation commit
+`8d5989be6372f2e4eae0f51c2f5246839c7d686e`; the following ledger-only commit changes no product
+source. The evidence supports **40 of 70** completed items and leaves **30 open**. `CONTRACT-01`,
+`ARCH-01`, `ARCH-03`, `ARCH-04`, `PKG-03`, `PKG-04`, and `UI-06` are newly checked. `PKG-01` is
+reopened because its two-install dependency evidence passes but its literal full-CI completion gate
+does not. `backend.ts` is currently 670 lines; `ARCH-01` closes on its functional composition and
+ownership boundaries rather than the historical intermediate line count. RELEASE-05 bookkeeping is
+also corrected to seven candidate assets, six checksum subjects, and provenance for all seven.
+
+The reproducible dependency checkpoint used Node 24.19.0 and npm 11.19.0 from two independent clean
+clones with the same leaf directory name and independent npm caches. Both clones hydrated the exact
+Git LFS payloads and excluded ignored local credentials. Two manifest-only regenerations produced
+the same lockfile, and two empty-directory `npm ci --ignore-scripts` installs each added 909 packages
+without lock mutation. Exact current SHA-256 evidence is:
+
+- lockfile: `ffe92cfcba56200272a549d0f96b5d74c341080123ed028c08faa793988f28b9`;
+- dependency tree: `e0419b4cbb5c9470757962b139ad4e6b86de6730295b8ec08dd6020b05dcd5a2`;
+- normalized CycloneDX SBOM: `d5ede3af7cad73882231bee1d92c4928dcad1d38137cc0ff72f3062115a22b27`;
+- 40,542-entry installed-tree manifest:
+  `b86343d9af0a05d6ad0db8744edebf21dafe28648541ca3f15c1617eaf622c86`.
+
+Runtime and complete npm audits contain zero vulnerabilities, the complete tree contains zero
+problems, license policy passes 3/3, lock provenance passes, and each SBOM contains 848 components.
+The 127-line reviewed lock diff has three development-only patch upgrades plus hoisting changes; it
+adds no production dependency, registry host, native package, or install script.
+
+The first literal `npm run check` attempt was terminated by macOS with exit 137 during the large BBD
+suite while the host had about 60 MiB free memory; it reported no failed assertion. Every component
+was then run in smaller bounded batches on the same commit. Results are: root 205 passed with the one
+expected missing-Electron graphical skip; protocol 15/15; admin contract 57/57; BBD 2,990/2,990 plus
+Keychain 4/4; server 86/86; UI 81 files and 1,211/1,211; and the Python refresh helper 9/9. UI
+coverage is 89.25% statements, 80.43% branches, 91.48% functions, and 91.85% lines. Every workspace
+typecheck, lint, and build passes. The production UI is 523.21/625 KiB initial and 846.88/850 KiB
+total. Main and spike Go tests pass under the pinned Go 1.25.14 toolchain.
+
+Two stronger release proofs found blockers that narrower structural tests did not detect:
+
+- RCS corresponding-source generation fails exact byte verification. Two independent vendored Go
+  1.25.14 builds agree at `b86661ad590ef4ad5b51659a39db2cd742fe35a84e56c9fbb3ba3ec9213f8929`,
+  while the tracked 13,901,730-byte payload is
+  `b882b773c484ddbc32bb1b62180dc6247e86c7651c49f8a0d4ee2a58024a4f31`. The manifest's direct
+  non-vendored build command produces a third hash,
+  `7ced115609b4cb9c720ae03aa316fe1e8abb3ff5ea5e5e2d89c3434a349aad0b`. The source, CI, manifest,
+  and corresponding-source build modes therefore require one separately reviewed canonical build
+  policy and a rebuilt, rehashed LFS payload.
+- `npm run build:equivalence` produces two individually valid ad-hoc ARM64 packages but fails the
+  equivalence comparison. Differences include `Contents/Info.plist`, `Contents/MacOS/Gator`,
+  `Contents/Resources/app.asar`, both packaged node-mac native add-ons in the app and BBD trees, and
+  `Contents/_CodeSignature/CodeResources`. PKG-05 remains open for deterministic normalization plus
+  exact tagged-commit and hosted Developer ID evidence.
+
+The exact 30 remaining parents are:
+
+- hosted/release: `REL-01`, `REL-02`, `CI-03`, `RELEASE-05`;
+- security/client/owner evidence: `SEC-03`, `SEC-04`, `SEC-06`, `SEC-08`, `SEC-09`, `SEC-10`,
+  `SEC-12`, `SEC-13`, `SEC-14`, `SEC-15`, `SEC-16`;
+- reproducibility/native: `PKG-01`, `PKG-05`, `PKG-06`;
+- architecture/product decisions: `ARCH-05`, `FEATURE-08`, `FEATURE-09`;
+- UI/live-host validation: `UI-03`, `UI-04`, `UI-05`, `UI-09`, `LIVE-01`, `LIVE-02`, `LIVE-03`;
+- documentation/drills: `DOC-03`, `DOC-04`.
+
+No production tag was created, no branch or artifact was pushed, and nothing was published or
+released. Owner credentials, client compatibility decisions, protected hosted runs, real Apple
+signing/notarization, physical-device/browser checks, and live packaged-Mac drills remain explicitly
+outside this local checkpoint.
