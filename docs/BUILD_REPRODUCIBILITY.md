@@ -2,6 +2,8 @@
 
 Gator treats version preparation and artifact creation as separate operations. Ordinary builds do
 not edit package manifests, and every packaging command in this repository remains nonpublishing.
+The reviewed build toolchain is Node 24.19.0 with npm 11.19.0, pinned by `.nvmrc` and
+`packageManager`; run `corepack enable npm` and `corepack install` before the locked install.
 
 ## Prepare a release version
 

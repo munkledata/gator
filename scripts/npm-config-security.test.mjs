@@ -3,6 +3,8 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 
 const npmConfig = readFileSync(new URL("../.npmrc", import.meta.url), "utf8");
+const nodeVersion = readFileSync(new URL("../.nvmrc", import.meta.url), "utf8").trim();
+const rootPackage = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"));
 
 function assertReviewedNpmConfig(source) {
     const activeSettings = source
@@ -27,4 +29,13 @@ test("repository npm configuration cannot alter script execution", () => {
     ]) {
         assert.throws(() => assertReviewedNpmConfig(mutation));
     }
+});
+
+test("repository metadata pins the exact Node and npm toolchain", () => {
+    assert.equal(nodeVersion, "24.19.0");
+    assert.equal(rootPackage.packageManager, "npm@11.19.0");
+    assert.deepEqual(rootPackage.devEngines, {
+        runtime: { name: "node", version: nodeVersion, onFail: "error" },
+        packageManager: { name: "npm", version: "11.19.0", onFail: "error" }
+    });
 });

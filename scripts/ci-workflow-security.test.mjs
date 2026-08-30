@@ -5,6 +5,16 @@ import { parse } from "yaml";
 
 const workflow = readFileSync(new URL("../.github/workflows/ci.yml", import.meta.url), "utf8");
 const localNodeVersion = readFileSync(new URL("../.nvmrc", import.meta.url), "utf8").trim();
+const rootPackage = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"));
+const pinnedNpmVersion = rootPackage.devEngines.packageManager.version;
+const activatePinnedNpm = {
+    name: "Activate pinned npm",
+    run:
+        `test "$(node -p 'require("./package.json").packageManager')" = "npm@${pinnedNpmVersion}"\n` +
+        "corepack enable npm\n" +
+        "corepack install\n" +
+        `test "$(npm --version)" = "${pinnedNpmVersion}"\n`
+};
 
 function jobBlock(name, source = workflow) {
     const marker = `  ${name}:\n`;
@@ -44,11 +54,7 @@ function assertNoInheritedRunDefaults(source) {
     for (const [name, job] of Object.entries(parsed.jobs)) {
         if (isRecord(job) && Object.hasOwn(job, "defaults")) owners.push(`job:${name}`);
     }
-    assert.deepEqual(
-        owners,
-        [],
-        "CI commands must not inherit a shell or working-directory override"
-    );
+    assert.deepEqual(owners, [], "CI commands must not inherit a shell or working-directory override");
 }
 
 function assertNpmJobPolicy(source) {
@@ -66,13 +72,19 @@ function assertNpmJobPolicy(source) {
         );
         assert.ok(Array.isArray(job.steps), `${name} must declare a steps sequence`);
 
-        const installSteps = job.steps.filter(step =>
-            isRecord(step) && step.name === "Install locked workspace dependencies"
+        const installSteps = job.steps.filter(
+            step => isRecord(step) && step.name === "Install locked workspace dependencies"
         );
         assert.deepEqual(
             installSteps,
             [{ name: "Install locked workspace dependencies", run: "npm ci --ignore-scripts" }],
             `${name} must contain one exact lifecycle-suppressed install step`
+        );
+        const activateSteps = job.steps.filter(step => isRecord(step) && step.name === "Activate pinned npm");
+        assert.deepEqual(activateSteps, [activatePinnedNpm], `${name} must activate one exact npm release`);
+        assert.ok(
+            job.steps.indexOf(activateSteps[0]) < job.steps.indexOf(installSteps[0]),
+            `${name} must activate pinned npm before installing dependencies`
         );
     }
 }
@@ -105,6 +117,7 @@ function assertRequiredNpmExecutionSteps(source) {
         [
             hydratedCheckout,
             setupNode,
+            activatePinnedNpm,
             {
                 uses: "actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065",
                 with: { "python-version": "3.12" }
@@ -121,26 +134,30 @@ function assertRequiredNpmExecutionSteps(source) {
             { name: "Test repository scripts", run: "npm run test:root" },
             {
                 name: "Check protocol",
-                run: "npm run -w @bluebubbles/protocol typecheck\n" +
+                run:
+                    "npm run -w @bluebubbles/protocol typecheck\n" +
                     "npm run -w @bluebubbles/protocol lint\n" +
                     "npm run -w @bluebubbles/protocol test\n"
             },
             {
                 name: "Check admin dashboard contracts",
-                run: "npm run -w @bluebubbles/admin-contract typecheck\n" +
+                run:
+                    "npm run -w @bluebubbles/admin-contract typecheck\n" +
                     "npm run -w @bluebubbles/admin-contract lint\n" +
                     "npm run -w @bluebubbles/admin-contract test\n"
             },
             {
                 name: "Check and build daemon",
-                run: "npm run -w @bluebubbles/bbd typecheck\n" +
+                run:
+                    "npm run -w @bluebubbles/bbd typecheck\n" +
                     "npm run -w @bluebubbles/bbd lint\n" +
                     "npm run -w @bluebubbles/bbd test\n" +
                     "npm run -w @bluebubbles/bbd build\n"
             },
             {
                 name: "Check and build UI",
-                run: "npm run -w @bluebubbles/ui typecheck\n" +
+                run:
+                    "npm run -w @bluebubbles/ui typecheck\n" +
                     "npm run -w @bluebubbles/ui lint\n" +
                     "npm run -w @bluebubbles/ui test\n" +
                     "npm run -w @bluebubbles/ui test:coverage\n" +
@@ -149,7 +166,8 @@ function assertRequiredNpmExecutionSteps(source) {
             },
             {
                 name: "Check and build Electron shell",
-                run: "npm run -w @bluebubbles/server test\n" +
+                run:
+                    "npm run -w @bluebubbles/server test\n" +
                     "npm run -w @bluebubbles/server typecheck\n" +
                     "npm run -w @bluebubbles/server lint\n" +
                     "npm run -w @bluebubbles/server build\n"
@@ -162,10 +180,11 @@ function assertRequiredNpmExecutionSteps(source) {
         "the Node job must retain only the reviewed build and test steps in order"
     );
     assert.deepEqual(
-        browserJob.steps.slice(0, 7),
+        browserJob.steps.slice(0, 8),
         [
             checkout,
             setupNode,
+            activatePinnedNpm,
             { name: "Report tool versions", run: "node --version\nnpm --version\n" },
             install,
             {
@@ -193,31 +212,23 @@ function assertPackageEquivalenceGate(source) {
 
     assert.ok(isRecord(packageJob), "CI must declare the package job as a mapping");
     assert.equal(packageJob["runs-on"], "macos-15", "the package job must use the reviewed runner");
-    assert.equal(
-        packageJob["timeout-minutes"],
-        45,
-        "the package job must retain its reviewed finite timeout"
-    );
+    assert.equal(packageJob["timeout-minutes"], 45, "the package job must retain its reviewed finite timeout");
     assert.equal(Object.hasOwn(packageJob, "if"), false, "the package job must not be conditional");
 
-    for (const [owner, value] of [["workflow", parsed], ["package job", packageJob]]) {
+    for (const [owner, value] of [
+        ["workflow", parsed],
+        ["package job", packageJob]
+    ]) {
         assert.equal(
             Object.hasOwn(value, "defaults"),
             false,
             `${owner} must not override the package commands' shell or working directory`
         );
-        assert.equal(
-            Object.hasOwn(value, "env"),
-            false,
-            `${owner} must not override npm or its execution environment`
-        );
+        assert.equal(Object.hasOwn(value, "env"), false, `${owner} must not override npm or its execution environment`);
     }
 
     assert.ok(Array.isArray(packageJob.steps), "the package job must declare a steps sequence");
-    assert.ok(
-        packageJob.steps.every(isRecord),
-        "every package step must parse as a YAML mapping"
-    );
+    assert.ok(packageJob.steps.every(isRecord), "every package step must parse as a YAML mapping");
     assert.deepEqual(
         Object.keys(packageJob).sort(),
         ["name", "runs-on", "steps", "timeout-minutes"].sort(),
@@ -239,18 +250,20 @@ function assertPackageEquivalenceGate(source) {
                 uses: "actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020",
                 with: { "node-version": localNodeVersion, cache: "npm" }
             },
+            activatePinnedNpm,
             {
                 name: "Report tool versions",
                 run: "node --version\nnpm --version\n"
             },
             {
                 name: "Require the ARM64 package host",
-                run: "if [ \"$(uname -s)\" != \"Darwin\" ] || [ \"$(uname -m)\" != \"arm64\" ]; then\n" +
-                    "  echo \"The package gate requires an ARM64 macOS runner.\"\n" +
+                run:
+                    'if [ "$(uname -s)" != "Darwin" ] || [ "$(uname -m)" != "arm64" ]; then\n' +
+                    '  echo "The package gate requires an ARM64 macOS runner."\n' +
                     "  exit 1\n" +
                     "fi\n" +
-                    "if [ \"$(node -p 'process.platform')\" != \"darwin\" ] || [ \"$(node -p 'process.arch')\" != \"arm64\" ]; then\n" +
-                    "  echo \"The package gate requires an ARM64 macOS Node runtime.\"\n" +
+                    'if [ "$(node -p \'process.platform\')" != "darwin" ] || [ "$(node -p \'process.arch\')" != "arm64" ]; then\n' +
+                    '  echo "The package gate requires an ARM64 macOS Node runtime."\n' +
                     "  exit 1\n" +
                     "fi\n"
             },
@@ -260,9 +273,7 @@ function assertPackageEquivalenceGate(source) {
         "the package job must contain only the reviewed steps, fields, and commands in order"
     );
 
-    const namedStepIndices = name => packageJob.steps.flatMap((step, index) =>
-        step.name === name ? [index] : []
-    );
+    const namedStepIndices = name => packageJob.steps.flatMap((step, index) => (step.name === name ? [index] : []));
     const installIndices = namedStepIndices(installName);
     const proofIndices = namedStepIndices(proofName);
     assert.equal(installIndices.length, 1, "the package job must contain one real locked install step");
@@ -333,7 +344,11 @@ function assertPackageEquivalenceGate(source) {
 
 test("CI uses read-only repository permissions and never consumes production credentials", () => {
     assert.match(workflow, /permissions:\n\s+contents: read\b/);
-    assert.equal([...workflow.matchAll(/^\s*permissions:/gm)].length, 1, "jobs must not override read-only permissions");
+    assert.equal(
+        [...workflow.matchAll(/^\s*permissions:/gm)].length,
+        1,
+        "jobs must not override read-only permissions"
+    );
     assert.doesNotMatch(workflow, /secrets\./, "test-only CI must not read repository secrets");
     assert.doesNotMatch(workflow, /npm\s+run\s+release\b|--publish\s+(?!never\b)/, "CI must not publish");
 });
@@ -342,30 +357,15 @@ test("CI commands cannot inherit a custom shell or working directory", () => {
     assertNoInheritedRunDefaults(workflow);
 
     for (const mutation of [
-        workflow.replace(
-            "jobs:\n",
-            "defaults:\n  run:\n    shell: echo {0}\njobs:\n"
-        ),
+        workflow.replace("jobs:\n", "defaults:\n  run:\n    shell: echo {0}\njobs:\n"),
         workflow.replace(
             "    timeout-minutes: 45\n    steps:",
             "    timeout-minutes: 45\n    defaults:\n      run:\n        working-directory: decoy\n    steps:"
         ),
-        workflow.replace(
-            "jobs:\n",
-            "\"defaults\":\n  run:\n    shell: echo {0}\njobs:\n"
-        ),
-        workflow.replace(
-            "jobs:\n",
-            "'defaults':\n  run:\n    shell: echo {0}\njobs:\n"
-        ),
-        workflow.replace(
-            "jobs:\n",
-            "\"defaults\": { run: { shell: \"echo {0}\" } }\njobs:\n"
-        ),
-        workflow.replace(
-            "jobs:\n",
-            "? \"defaults\"\n: { run: { shell: \"echo {0}\" } }\njobs:\n"
-        )
+        workflow.replace("jobs:\n", '"defaults":\n  run:\n    shell: echo {0}\njobs:\n'),
+        workflow.replace("jobs:\n", "'defaults':\n  run:\n    shell: echo {0}\njobs:\n"),
+        workflow.replace("jobs:\n", '"defaults": { run: { shell: "echo {0}" } }\njobs:\n'),
+        workflow.replace("jobs:\n", '? "defaults"\n: { run: { shell: "echo {0}" } }\njobs:\n')
     ]) {
         assert.notEqual(mutation, workflow, "the inherited-default mutation must alter the workflow");
         assert.throws(() => assertNoInheritedRunDefaults(mutation));
@@ -383,8 +383,8 @@ test("npm and workflow policies run directly around the locked install", () => {
         "the dependency job must not inherit an execution-changing environment"
     );
 
-    const installIndex = dependencyJob.steps.findIndex(step =>
-        isRecord(step) && step.name === "Install locked workspace dependencies"
+    const installIndex = dependencyJob.steps.findIndex(
+        step => isRecord(step) && step.name === "Install locked workspace dependencies"
     );
     const npmPolicyIndices = dependencyJob.steps.flatMap((step, index) =>
         isRecord(step) && step.name === "Validate npm execution policy" ? [index] : []
@@ -396,7 +396,7 @@ test("npm and workflow policies run directly around the locked install", () => {
     assert.equal(npmPolicyIndices.length, 1, "the dependency job must run one npm policy check");
     assert.equal(workflowPolicyIndices.length, 1, "the dependency job must run one CI policy check");
     assert.deepEqual(
-        dependencyJob.steps.slice(0, 6),
+        dependencyJob.steps.slice(0, 7),
         [
             {
                 uses: "actions/checkout@11d5960a326750d5838078e36cf38b85af677262",
@@ -406,6 +406,7 @@ test("npm and workflow policies run directly around the locked install", () => {
                 uses: "actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020",
                 with: { "node-version": localNodeVersion, cache: "npm" }
             },
+            activatePinnedNpm,
             {
                 name: "Report tool versions",
                 run: "node --version\nnpm --version\n"
@@ -479,11 +480,7 @@ test("npm-consuming jobs use fixed installs without inherited environments", () 
         "  browser:\n    name: Dashboard browser smoke\n",
         "  browser:\n    name: Dashboard browser smoke\n    continue-on-error: true\n"
     );
-    assert.notEqual(
-        browserFailureOverrideMutation,
-        workflow,
-        "the browser failure-override canary must alter CI"
-    );
+    assert.notEqual(browserFailureOverrideMutation, workflow, "the browser failure-override canary must alter CI");
     assert.throws(() => assertNpmJobPolicy(browserFailureOverrideMutation));
 
     const unsafeInstallMutation = workflow.replace(
@@ -579,15 +576,11 @@ test("every third-party action is pinned to a reviewed commit", () => {
 
 test("test-job checkouts do not retain a writable credential", () => {
     const lines = workflow.split("\n");
-    const checkoutLines = lines.flatMap((line, index) =>
-        line.includes("uses: actions/checkout@") ? [index] : []
-    );
+    const checkoutLines = lines.flatMap((line, index) => (line.includes("uses: actions/checkout@") ? [index] : []));
     assert.ok(checkoutLines.length > 0, "expected at least one checkout step");
     for (const index of checkoutLines) {
         const stepIndent = lines[index].match(/^(\s*)-/)?.[1];
-        const nextStep = lines.findIndex(
-            (line, candidate) => candidate > index && line.startsWith(`${stepIndent}- `)
-        );
+        const nextStep = lines.findIndex((line, candidate) => candidate > index && line.startsWith(`${stepIndent}- `));
         const checkoutBlock = lines.slice(index, nextStep === -1 ? lines.length : nextStep).join("\n");
         assert.match(checkoutBlock, /persist-credentials:\s*false\b/);
     }
@@ -598,8 +591,8 @@ test("jobs that consume native payloads hydrate Git LFS", () => {
     for (const name of ["dependencies", "node", "go", "package"]) {
         const job = parsed.jobs[name];
         assert.ok(isRecord(job) && Array.isArray(job.steps), `${name} must declare steps`);
-        const checkout = job.steps.find(step =>
-            isRecord(step) && typeof step.uses === "string" && step.uses.startsWith("actions/checkout@")
+        const checkout = job.steps.find(
+            step => isRecord(step) && typeof step.uses === "string" && step.uses.startsWith("actions/checkout@")
         );
         assert.ok(isRecord(checkout?.with), `${name} checkout must declare options`);
         assert.equal(checkout.with.lfs, true, `${name} must hydrate reviewed native payloads`);
@@ -614,8 +607,8 @@ test("jobs that consume native payloads hydrate Git LFS", () => {
 
     const browser = parsed.jobs.browser;
     assert.ok(isRecord(browser) && Array.isArray(browser.steps));
-    const browserCheckout = browser.steps.find(step =>
-        isRecord(step) && typeof step.uses === "string" && step.uses.startsWith("actions/checkout@")
+    const browserCheckout = browser.steps.find(
+        step => isRecord(step) && typeof step.uses === "string" && step.uses.startsWith("actions/checkout@")
     );
     assert.ok(isRecord(browserCheckout?.with));
     assert.equal(
@@ -628,7 +621,8 @@ test("jobs that consume native payloads hydrate Git LFS", () => {
 test("dependency evidence is complete, strict, and isolated from workspace tests", () => {
     const dependencies = jobBlock("dependencies");
     const node = jobBlock("node");
-    const reportDirectory = "${{ runner.temp }}/bluebubbles-dependency-reports-${{ github.run_id }}-${{ github.run_attempt }}";
+    const reportDirectory =
+        "${{ runner.temp }}/bluebubbles-dependency-reports-${{ github.run_id }}-${{ github.run_attempt }}";
     const reportFiles = [
         "npm-audit-runtime.json",
         "npm-audit-full.json",
@@ -636,16 +630,10 @@ test("dependency evidence is complete, strict, and isolated from workspace tests
         "npm-sbom.cdx.json",
         "status.json"
     ];
-    const collectIndex = dependencies.indexOf(
-        'node scripts/collect-dependency-reports.mjs "$DEPENDENCY_REPORT_DIR"'
-    );
+    const collectIndex = dependencies.indexOf('node scripts/collect-dependency-reports.mjs "$DEPENDENCY_REPORT_DIR"');
     const installIndex = dependencies.indexOf("name: Install locked workspace dependencies");
-    const licenseIndex = dependencies.indexOf(
-        "node --test scripts/dependency-license-policy.test.mjs"
-    );
-    const nativeManifestIndex = dependencies.indexOf(
-        "node --test scripts/native-binary-manifest.test.mjs"
-    );
+    const licenseIndex = dependencies.indexOf("node --test scripts/dependency-license-policy.test.mjs");
+    const nativeManifestIndex = dependencies.indexOf("node --test scripts/native-binary-manifest.test.mjs");
     const uploadIndex = dependencies.indexOf("name: Upload complete dependency reports");
 
     assert.ok(licenseIndex > installIndex, "license policy must run after the locked install");
@@ -666,7 +654,10 @@ test("dependency evidence is complete, strict, and isolated from workspace tests
         .split("\n")
         .map(line => line.trim())
         .filter(Boolean);
-    assert.deepEqual(uploadPaths, reportFiles.map(file => `${reportDirectory}/${file}`));
+    assert.deepEqual(
+        uploadPaths,
+        reportFiles.map(file => `${reportDirectory}/${file}`)
+    );
     assert.doesNotMatch(uploadPathBlock, /[*?\[]/, "dependency artifact paths must not use globs");
     assert.doesNotMatch(dependencies, /collect-dependency-reports\.mjs\s+reports\b|\bpath:\s*reports\b/);
     assert.doesNotMatch(dependencies, /always\(\)|\btee\b/);
@@ -711,7 +702,8 @@ test("the package equivalence guard rejects skipped, inherited, and decoy proof 
     const withoutRealProofSteps = packageJob
         .replace("    name: Non-publishing macOS package smoke\n", "")
         .replace(`\n${exactInstall}\n\n${exactProof}\n`, "\n");
-    const blockScalarDecoy = `${withoutRealProofSteps.trimEnd()}\n\n` +
+    const blockScalarDecoy =
+        `${withoutRealProofSteps.trimEnd()}\n\n` +
         [
             "    name: |",
             "      Non-publishing macOS package smoke",
@@ -723,12 +715,7 @@ test("the package equivalence guard rejects skipped, inherited, and decoy proof 
         ].join("\n");
     const inheritedScriptShellOverride = packageJob.replace(
         "    timeout-minutes: 45\n",
-        [
-            "    timeout-minutes: 45",
-            "    env:",
-            "      NPM_CONFIG_SCRIPT_SHELL: /usr/bin/true",
-            ""
-        ].join("\n")
+        ["    timeout-minutes: 45", "    env:", "      NPM_CONFIG_SCRIPT_SHELL: /usr/bin/true", ""].join("\n")
     );
 
     const decoyJob = parseWorkflow(workflow.replace(packageJob, blockScalarDecoy)).jobs.package;
@@ -740,9 +727,7 @@ test("the package equivalence guard rejects skipped, inherited, and decoy proof 
     );
     assert.match(decoyJob.name, /run: npm run build:equivalence/);
 
-    const inheritedEnvJob = parseWorkflow(
-        workflow.replace(packageJob, inheritedScriptShellOverride)
-    ).jobs.package;
+    const inheritedEnvJob = parseWorkflow(workflow.replace(packageJob, inheritedScriptShellOverride)).jobs.package;
     assert.ok(isRecord(inheritedEnvJob));
     assert.deepEqual(inheritedEnvJob.env, { NPM_CONFIG_SCRIPT_SHELL: "/usr/bin/true" });
 
@@ -774,10 +759,7 @@ test("the package equivalence guard rejects skipped, inherited, and decoy proof 
                 "        run: npm run build:equivalence"
             ].join("\n")
         ),
-        packageJob.replace(
-            "    timeout-minutes: 45",
-            "    if: ${{ false }}\n    timeout-minutes: 45"
-        ),
+        packageJob.replace("    timeout-minutes: 45", "    if: ${{ false }}\n    timeout-minutes: 45"),
         packageJob.replace(
             exactProof,
             [
@@ -803,10 +785,12 @@ test("every toolchain job reports its active versions before running repository 
     for (const name of ["dependencies", "node", "browser", "package"]) {
         const job = jobBlock(name);
         const setup = job.indexOf("uses: actions/setup-node@");
+        const activate = job.indexOf("name: Activate pinned npm");
         const report = job.indexOf("name: Report tool versions");
         const install = job.indexOf("name: Install locked workspace dependencies");
         assert.ok(setup >= 0, `${name} is missing Node setup`);
-        assert.ok(report > setup, `${name} must report versions after selecting Node`);
+        assert.ok(activate > setup, `${name} must activate npm after selecting Node`);
+        assert.ok(report > activate, `${name} must report versions after activating npm`);
         assert.ok(install > report, `${name} must report versions before installing dependencies`);
         const reportBlock = job.slice(report, install);
         assert.match(reportBlock, /node --version/);
@@ -850,10 +834,7 @@ test("CI scans both complete Git history and the clean checkout tree for secrets
         go.slice(history, checkout),
         /"\$GITLEAKS_BIN" detect --source \. --redact --no-banner --log-opts=--all/
     );
-    assert.match(
-        go.slice(checkout, cleanup),
-        /"\$GITLEAKS_BIN" dir \. --redact --no-banner/
-    );
+    assert.match(go.slice(checkout, cleanup), /"\$GITLEAKS_BIN" dir \. --redact --no-banner/);
     assert.match(cleanupBlock, /if: \$\{\{ always\(\) \}\}/);
     assert.match(cleanupBlock, /unlink "\$GITLEAKS_CANARY_DIR\/canary\.txt"/);
     assert.match(cleanupBlock, /rmdir "\$GITLEAKS_CANARY_DIR"/);

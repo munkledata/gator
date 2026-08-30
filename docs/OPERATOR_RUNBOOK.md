@@ -47,12 +47,12 @@ Gator does not give every Electron subprocess the outer application's permission
 signer assigns an exact policy by process role, and package verification rejects a signed artifact
 whose outer app or reviewed nested code carries a different policy:
 
-| Signed role | Allowed entitlements | Feature reason | Security cost |
-| --- | --- | --- | --- |
-| Outer Gator app and generic Gator utility helper | JIT, Apple Events automation, Contacts | The outer app hosts Electron; the generic helper runs `bbd`, which owns the reviewed Contacts and plain-text Messages automation paths. | JIT permits generated executable code. Apple Events can command Messages. Contacts exposes the user's address book after macOS consent. |
-| Renderer and GPU helpers | JIT only | Their V8/Chromium work needs executable code generation, but they do not own Contacts or Apple Events access. | A compromised helper can generate executable code inside its own process. |
-| Plugin helper | None | Gator does not launch a utility process with Electron's `allowLoadingUnsignedLibraries` option and has no reviewed Plugin-helper feature. | No entitlement exception is accepted merely because Electron ships this dormant helper. |
-| Electron/framework libraries, crash handler, updater frameworks, native Node bindings, RCS sidecar, and zrok | None | They do not independently own a reviewed entitlement-dependent operation. | No entitlement-specific weakening is accepted. |
+| Signed role                                                                                                  | Allowed entitlements                   | Feature reason                                                                                                                            | Security cost                                                                                                                           |
+| ------------------------------------------------------------------------------------------------------------ | -------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------- |
+| Outer Gator app and generic Gator utility helper                                                             | JIT, Apple Events automation, Contacts | The outer app hosts Electron; the generic helper runs `bbd`, which owns the reviewed Contacts and plain-text Messages automation paths.   | JIT permits generated executable code. Apple Events can command Messages. Contacts exposes the user's address book after macOS consent. |
+| Renderer and GPU helpers                                                                                     | JIT only                               | Their V8/Chromium work needs executable code generation, but they do not own Contacts or Apple Events access.                             | A compromised helper can generate executable code inside its own process.                                                               |
+| Plugin helper                                                                                                | None                                   | Gator does not launch a utility process with Electron's `allowLoadingUnsignedLibraries` option and has no reviewed Plugin-helper feature. | No entitlement exception is accepted merely because Electron ships this dormant helper.                                                 |
+| Electron/framework libraries, crash handler, updater frameworks, native Node bindings, RCS sidecar, and zrok | None                                   | They do not independently own a reviewed entitlement-dependent operation.                                                                 | No entitlement-specific weakening is accepted.                                                                                          |
 
 Local ad-hoc packages use the `local-compatible` signing profile. It adds disabled library validation
 only to the outer app and generic utility helper because an ad-hoc identity may otherwise reject
@@ -80,15 +80,15 @@ helper has no accepted feature requirement or entitlement.
 
 ## Know which data you are handling
 
-| Data | Current boundary |
-| --- | --- |
-| Gator application state | `~/Library/Application Support/gator-server`. This includes configuration, cursors, RCS state/cache, idempotency databases, generated certificates, and caches. A production entrypoint asks macOS to apply a best-effort Time Machine exclusion, so an operator must not assume this state is backed up. |
-| Vaulted credentials | Ciphertext is stored in `config.db`; one data-encryption key is stored separately in the macOS login Keychain. Both are required. The server password and non-vaulted settings remain sensitive state in `config.db`. |
-| Custom certificate files | A custom certificate or private key may live outside Gator's state directory. Back it up and protect it according to the operator's certificate policy. |
-| Apple Messages data | `~/Library/Messages` is owned by macOS. Gator reads it; this runbook never replaces Apple's live `chat.db`. |
-| Gator message archive | The optional archive described in [MESSAGE_BACKUP.md](MESSAGE_BACKUP.md) contains snapshots, JSON exports, and copied attachments. It is not an application-state backup and has no in-app restore. |
-| Logs | In a packaged app, use **Server Logs → Manage → Open Log Location** to locate the rolling `bbd.log` files. They are separate from the application-state directory and receive their own best-effort exclusion. |
-| Imported Find My keys | New imports live under `~/Library/Application Support/gator-server/FindMyKeys`, inside Gator's owner-only state root. The former `bluebubbles-server/FindMyKeys` location is a shared BlueBubbles compatibility path: Gator neither imports from nor deletes it automatically. |
+| Data                      | Current boundary                                                                                                                                                                                                                                                                                                                                                                         |
+| ------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Gator application state   | `~/Library/Application Support/gator-server`. This includes configuration, cursors, RCS state/cache, idempotency databases, generated certificates, and caches. A production entrypoint asks macOS to apply a best-effort Time Machine exclusion, so an operator must not assume this state is backed up.                                                                                |
+| Vaulted credentials       | Ciphertext is stored in `config.db`; one data-encryption key is stored separately in the macOS login Keychain. Both are required. The server password and non-vaulted settings remain sensitive state in `config.db`.                                                                                                                                                                    |
+| Custom certificate files  | A custom certificate or private key may live outside Gator's state directory. Back it up and protect it according to the operator's certificate policy.                                                                                                                                                                                                                                  |
+| Apple Messages data       | `~/Library/Messages` is owned by macOS. Gator reads it; this runbook never replaces Apple's live `chat.db`.                                                                                                                                                                                                                                                                              |
+| Gator message archive     | The optional archive described in [MESSAGE_BACKUP.md](MESSAGE_BACKUP.md) contains snapshots, JSON exports, and copied attachments. It is not an application-state backup and has no in-app restore.                                                                                                                                                                                      |
+| Logs                      | In a packaged app, use **Server Logs → Manage → Open Log Location** to locate the rolling `bbd.log` files. They are separate from the application-state directory and receive their own best-effort exclusion.                                                                                                                                                                           |
+| Imported Find My keys     | New imports live under `~/Library/Application Support/gator-server/FindMyKeys`, inside Gator's owner-only state root. The former `bluebubbles-server/FindMyKeys` location is a shared BlueBubbles compatibility path: Gator neither imports from nor deletes it automatically.                                                                                                           |
 | Retired Private API state | Gator packages and injects no helper and does not bind the compatibility sockets or publish handshakes. Retained path-free role receipts live under Gator's private state so explicit privacy cleanup removes an older shared artifact only while its exact identity still matches. Attachment staging remains isolated under the exact `bluebubbles-helper/uploads/gator-server` child. |
 
 These are ordinary sticky `tmutil addexclusion` exclusions, not fixed-path `-p` exclusions. They are
@@ -591,13 +591,13 @@ be reliably scrubbed. Treat every log as sensitive.
    Preserve the originals unchanged.
 3. Search the copy for likely credentials without printing matching lines:
 
-   ```bash
-   GATOR_SUPPORT_DIR="$HOME/Desktop/gator-support-YYYYMMDD-HHMMSS"
-   chmod -R u+rwX,go-rwx "$GATOR_SUPPORT_DIR"
-   rg -l -i \
-     'authorization|bearer|password|token|secret|cookie|[?&](guid|password|token|downloadGrant)=' \
-     "$GATOR_SUPPORT_DIR"
-   ```
+    ```bash
+    GATOR_SUPPORT_DIR="$HOME/Desktop/gator-support-YYYYMMDD-HHMMSS"
+    chmod -R u+rwX,go-rwx "$GATOR_SUPPORT_DIR"
+    rg -l -i \
+      'authorization|bearer|password|token|secret|cookie|[?&](guid|password|token|downloadGrant)=' \
+      "$GATOR_SUPPORT_DIR"
+    ```
 
 4. In a local editor, redact credential values (including every `downloadGrant` query value), Google
    cookies, email addresses, phone numbers, message content, attachment names, filesystem paths,
@@ -664,7 +664,7 @@ its owner, reason, and expiry date; an unexplained or open-ended exception is a 
 ## Release verification checklist
 
 These commands are required evidence, not a claim that the current checkout passes. Run them on the
-exact reviewed commit with Node 24.19.0. Any failure blocks the artifact.
+exact reviewed commit with Node 24.19.0 and npm 11.19.0. Any failure blocks the artifact.
 
 Repository source keeps `.github/workflows/main.yml` manual-only. A dispatch rejects branches,
 unprotected tags, prerelease spellings, tags whose version differs from any reviewed manifest, and
@@ -676,13 +676,13 @@ attempts are serialized and never cancel an older attempt; an ordinary push cann
 
 Authority is deliberately split across jobs:
 
-| Job | Maximum GitHub token permission | Credentials or result |
-| --- | --- | --- |
-| Validate protected tag | `contents: read` | No secrets; exports only validated tag, version, and commit. |
-| Reusable complete CI | `contents: read` | No inherited release secrets. |
-| Build/sign/notarize | `contents: read` | Protected `production` environment owns the Apple material; uploads one seven-day internal candidate artifact. |
-| Attest | `contents: read`, `id-token: write`, `attestations: write`, `artifact-metadata: write` | Attests all six checksummed files plus `SHA256SUMS`, and binds the CycloneDX dependency SBOM to the DMG. |
-| Create draft | `contents: write`, `attestations: read` | Pins every attestation to this workflow, protected tag, exact commit, and a GitHub-hosted runner; re-peels the live tag; then creates a draft release last. It has no Apple credentials. |
+| Job                    | Maximum GitHub token permission                                                        | Credentials or result                                                                                                                                                                    |
+| ---------------------- | -------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Validate protected tag | `contents: read`                                                                       | No secrets; exports only validated tag, version, and commit.                                                                                                                             |
+| Reusable complete CI   | `contents: read`                                                                       | No inherited release secrets.                                                                                                                                                            |
+| Build/sign/notarize    | `contents: read`                                                                       | Protected `production` environment owns the Apple material; uploads one seven-day internal candidate artifact.                                                                           |
+| Attest                 | `contents: read`, `id-token: write`, `attestations: write`, `artifact-metadata: write` | Attests all six checksummed files plus `SHA256SUMS`, and binds the CycloneDX dependency SBOM to the DMG.                                                                                 |
+| Create draft           | `contents: write`, `attestations: read`                                                | Pins every attestation to this workflow, protected tag, exact commit, and a GitHub-hosted runner; re-peels the live tag; then creates a draft release last. It has no Apple credentials. |
 
 Electron Builder has no publishing provider and every package invocation says `--publish never`.
 The draft job uploads only the DMG, dependency SBOM, final native-binary manifest, embedded build
@@ -734,6 +734,9 @@ FP-002 still requires a reviewed, committed candidate containing every replaceme
 ```bash
 nvm use
 node --version
+corepack enable npm
+corepack install
+npm --version
 npm ci --ignore-scripts
 npm rebuild better-sqlite3 --ignore-scripts=false
 npm run check

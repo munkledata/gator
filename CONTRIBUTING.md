@@ -3,18 +3,18 @@
 Contributions to Gator are welcome! Gator is a fork of BlueBubbles Server, restructured into an
 npm workspace (`packages/{protocol,bbd,server,ui,rcs-sidecar}`). Please follow these basics:
 
-* Write clean, commented code
-* Follow TypeScript and React best practices
-* Keep the `@bluebubbles/protocol` v1 wire contract frozen — changes there must be additive and
+- Write clean, commented code
+- Follow TypeScript and React best practices
+- Keep the `@bluebubbles/protocol` v1 wire contract frozen — changes there must be additive and
   non-breaking (deployed clients depend on it byte-for-byte)
 
 ## Prerequisites
 
-* **Git** and **Git LFS** (`brew install git-lfs` on macOS)
-* **Node.js 24+** with **npm** (see `.nvmrc`). Use npm, not Yarn — Yarn can hit native-build
-  errors on this project.
-* **macOS** — the daemon reads the local Messages database and uses macOS-only native modules.
-* A code editor with TypeScript, ESLint, and Prettier support (e.g. VS Code).
+- **Git** and **Git LFS** (`brew install git-lfs` on macOS)
+- **Node.js 24.19.0** with **npm 11.19.0** (see `.nvmrc` and `packageManager`). Use npm, not
+  Yarn — Yarn can hit native-build errors on this project.
+- **macOS** — the daemon reads the local Messages database and uses macOS-only native modules.
+- A code editor with TypeScript, ESLint, and Prettier support (e.g. VS Code).
 
 ## Cloning & remotes
 
@@ -31,7 +31,7 @@ git fetch upstream
 
 Run `git lfs install --skip-repo` before cloning so Git LFS registers its global filters without
 replacing this repository's hooks. Install-time scripts are disabled, so run
-`npm run hooks:install` after `npm install` to activate the checked-in checkout, merge, commit,
+`npm run hooks:install` after `npm ci --ignore-scripts` to activate the checked-in checkout, merge, commit,
 and push bridges under `.husky`. They call the installed `git-lfs` hooks and fail clearly when
 Git LFS is missing.
 
@@ -41,7 +41,9 @@ The inherited `development` branch is **unused** — all work targets **`master`
 ## Building & running
 
 ```bash
-npm install                            # installs all workspaces; lifecycle scripts stay disabled
+corepack enable npm                    # make `npm` follow packageManager
+corepack install                       # install the pinned npm 11.19.0
+npm ci --ignore-scripts                # install the exact locked workspaces
 npm run hooks:install                  # explicitly activate the checked-in Git hooks
 npm rebuild better-sqlite3 --ignore-scripts=false  # build the Node ABI used by daemon tests
 
@@ -99,7 +101,7 @@ builds, so an unstaged edit is never rewritten and the slower checks remain in C
 
 **Why it's strict:** in July 2026 a Google cookie jar was committed and pushed to what was then a
 public fork. Rewriting history did **not** undo it — GitHub keeps unreachable commit objects, and
-because the repo is a fork, the blob stayed downloadable through the *upstream* repository, which
+because the repo is a fork, the blob stayed downloadable through the _upstream_ repository, which
 we don't control. There is no self-service fix once a secret is pushed; it has to be rotated. The
 only cheap moment to stop it is before the commit.
 

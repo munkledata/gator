@@ -32,6 +32,21 @@ test("production release candidate retains the enforced reusable-CI and draft-la
     assert.deepEqual(jobs["publish-draft"].needs, ["validate-release-tag", "build-sign-notarize", "attest-release"]);
     assert.deepEqual(jobs["publish-draft"].permissions, { contents: "write", attestations: "read" });
 
+    const buildSteps = jobs["build-sign-notarize"].steps;
+    const npmActivation = buildSteps.find(step => step.name === "Activate pinned npm");
+    const dependencyInstallIndex = buildSteps.findIndex(
+        step => step.name === "Install locked dependencies and build application source"
+    );
+    assert.deepEqual(npmActivation, {
+        name: "Activate pinned npm",
+        run:
+            'test "$(node -p \'require("./package.json").packageManager\')" = "npm@11.19.0"\n' +
+            "corepack enable npm\n" +
+            "corepack install\n" +
+            'test "$(npm --version)" = "11.19.0"\n'
+    });
+    assert.ok(buildSteps.indexOf(npmActivation) < dependencyInstallIndex);
+
     assert.match(releaseWorkflowSource, /gh release create "\$RELEASE_TAG"/);
     assert.match(releaseWorkflowSource, /^\s+--verify-tag \\\s*$/m);
     assert.match(releaseWorkflowSource, /^\s+--draft \\\s*$/m);

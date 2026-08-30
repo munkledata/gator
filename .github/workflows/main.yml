@@ -111,6 +111,13 @@ jobs:
                   node-version: 24.19.0
                   cache: npm
 
+            - name: Activate pinned npm
+              run: |
+                  test "$(node -p 'require("./package.json").packageManager')" = "npm@11.19.0"
+                  corepack enable npm
+                  corepack install
+                  test "$(npm --version)" = "11.19.0"
+
             - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
               with:
                   go-version-file: packages/rcs-sidecar/go.mod
