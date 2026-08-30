@@ -1,0 +1,214 @@
+# Dependency security policy
+
+This policy applies to every npm workspace in this repository. The CI dependency job is the source
+of truth; local checks are useful evidence, but they do not replace a clean CI run on the commit that
+will be merged or released.
+
+## Vulnerability thresholds
+
+Runtime dependencies and build/development dependencies are reported separately because they pose
+different risks. Both reports currently use a deliberately strict threshold: any known vulnerability
+of **low severity or higher fails CI**.
+
+- **Runtime policy:** `npm audit --omit=dev --audit-level=low --json` covers packages shipped with or
+  loaded by the application. Any finding blocks merge and release until the dependency is patched,
+  removed, or an explicitly reviewed, time-bounded exception is recorded.
+- **Build-tool policy:** `npm audit --audit-level=low --json` covers the full dependency graph,
+  including compilers, test tools, and packaging tools. These packages can execute while producing a
+  release, so any finding also blocks merge and release under the same exception rule.
+
+Do not lower either threshold merely to make CI pass. A proposed exception must identify the exact
+package and version, explain why the vulnerable code is unreachable here, name an owner, and include
+an expiry date and follow-up issue. There are currently no vulnerability exceptions.
+
+## Integrity, inventory, and licenses
+
+- `npm ls --all --json` must return a complete dependency tree with no reported problems. Missing,
+  invalid, extraneous, or peer-conflicted packages fail the dependency job.
+- `npm sbom --sbom-format cyclonedx` must produce a non-empty CycloneDX inventory of the npm package
+  graph. CI retains that machine-readable SBOM together with both audit reports, the tree, and a
+  sanitized status file. This npm inventory does not describe standalone native executables bundled
+  under `packages/server/appResources`.
+- `config/dependency-license-policy.json` is an exact allowlist, not a pattern match. A dependency
+  whose license expression is absent from that list fails CI. A package with missing registry
+  metadata is accepted only when its exact version, source URL, integrity value, and local license
+  hash match a reviewed exception.
+- `package-lock.json` is authoritative. Install and audit evidence must come from `npm ci`; normal CI
+  must never update the lockfile implicitly.
+
+## Native payload inventory and storage
+
+The npm CycloneDX SBOM and `packages/server/appResources/native-binary-manifest.json` are
+complementary inventories, not substitutes. The SBOM records packages resolved by npm. The signed
+native manifest records every approved executable copied from `appResources`, including its product
+version, architecture, exact bytes, source signature, provenance, and security-review status.
+Packaging and runtime checks use the native manifest to reject an undeclared or changed payload;
+package verification separately enforces the signing policy before release. Git LFS only changes
+how Git transfers and stores large files; it does not prove a binary's origin or safety, so the
+manifest and signing checks remain required.
+
+The zrok v2 payload has one explicit admission transform. Its original official archive is pinned by
+the release checksum, GitHub asset digest, and SLSA provenance attestation to the exact upstream tag,
+workflow, and source revision. The extracted upstream macOS binary reports a Developer ID Team ID but
+fails strict signature verification, so that metadata is recorded as invalid rather than trusted.
+Only after the original payload hash and build metadata match does the repository replace the broken
+seal with a valid no-timestamp ad-hoc hardened-runtime seal. Packaging then re-signs the copied
+payload with Gator's selected identity, refreshes the signed manifest copy, and requires strict
+nested-signature, same-Team Developer ID, and no-entitlement verification. This preserves upstream
+provenance without shipping or trusting a known-invalid code signature.
+
+`.gitattributes` applies Git LFS prospectively to exactly the ARM64 `gator-rcs` and `zrok` payloads.
+New revisions of those paths must be added with Git LFS available. This policy deliberately does not
+rewrite repository history: a history rewrite would change existing commit IDs and disrupt active
+branches and release evidence. Older commits and existing clones may therefore still contain the
+large blobs directly. That accepted storage residue is separate from the requirement that every
+current packaged payload match the native manifest.
+
+The former Private API dylibs are not an approved native-payload class. Their source revisions and
+reproducible build inputs are unavailable, so they have been retired rather than added to LFS or the
+native manifest. Product packaging excludes the entire `appResources/private-api` tree and package
+verification rejects it. Local historical copies may be retained only as ignored audit material;
+they are not runtime inputs and must not be committed or shipped. Reintroducing a helper requires a
+new source, build, protocol, signing, entitlement, and process-boundary review.
+
+## Direct dependency review — 2026-08-30
+
+This is the current direct-dependency decision record, not an `npm outdated` transcript. Registry
+metadata alone is insufficient: on this review date npm reported zero findings while official
+maintainer advisories already placed the installed Fastify and multipart versions inside affected
+ranges. A maintainer advisory, security policy, deprecation, archive notice, or supported-version
+statement therefore takes precedence over a lagging registry audit.
+
+### Changes applied by this review
+
+| Dependency | Previous lock | Reviewed result | Reason |
+|---|---:|---:|---|
+| `fastify` | 5.11.2 | **5.12.1 exact** | The official advisory range includes every version below 5.12.1. The advisory prose names an older patch inconsistently, so the stricter machine-readable patched range controls. |
+| `@fastify/multipart` | 9.4.0 | **10.1.1 exact** | Two high-severity unauthenticated denial-of-service advisories affect versions below 10.1.1. The application uses bounded `request.parts()` rather than the documented `saveRequestFiles()` exploit path, but policy does not permit retaining an affected release. |
+| `@noble/ciphers` | 1.3.0 | **2.4.0 exact** | Upstream supports only 2.4.0 and later. The ESM v2 migration changes the reviewed dynamic import to the required `@noble/ciphers/chacha.js` subpath; Node 24 satisfies its engine floor. |
+| Electron | 42.8.0 | **42.10.1 exact** | 42.10.1 is the latest patch in the already-approved 42 line. The verifier and packager use the same exact version. |
+| `@electron/asar` | 3.4.1 | **4.3.0 exact** | The current ESM-only release removes the default export and requires Node 22.12 or later, both compatible with this repository's Node 24 baseline. It also carries upstream archive-header, path, symlink, offset, and extraction hardening used directly by the package verifier. |
+| UI Emotion packages | direct runtime dependencies | **removed as direct dependencies** | No first-party source imports either package. The Babel plugin was already only a transitive implementation detail of Emotion; neither belongs in the application's direct runtime contract. |
+| Go toolchain | 1.25.0 | **1.25.14 exact** | 1.25.14 is the current 1.25 patch and includes a `net/http` fix. Both RCS modules pin the patch; CI selects the main module's pin and byte-compares a rebuilt ARM64 sidecar with the retained payload. |
+| `golang.org/x/crypto` | 0.51.0 | **0.55.0 exact** | GO-2026-6303 affects `x/crypto/ssh` before 0.55.0. The sidecar does not import that package, but the admitted module graph no longer retains the affected release. |
+
+The relevant primary records are the [Fastify advisory](https://github.com/fastify/fastify/security/advisories/GHSA-w2qp-rph6-63g4),
+the two multipart advisories ([temporary-file leak](https://github.com/fastify/fastify-multipart/security/advisories/GHSA-62qx-hpj5-j6hc)
+and [aborted upload](https://github.com/fastify/fastify-multipart/security/advisories/GHSA-vmph-573x-85f6)),
+the [noble-ciphers support policy](https://github.com/paulmillr/noble-ciphers/blob/main/SECURITY.md),
+the [ASAR v4 migration](https://github.com/electron/asar/releases/tag/v4.0.0),
+the [ASAR archive-hardening release](https://github.com/electron/asar/releases/tag/v4.2.1),
+the [Electron support schedule](https://releases.electronjs.org/schedule),
+the [Go release history](https://go.dev/doc/devel/release),
+and the [GO-2026-6303 report](https://pkg.go.dev/vuln/GO-2026-6303).
+
+### Direct npm runtime matrix
+
+| Package or coordinated group | Reviewed lock state | Decision and platform/support boundary |
+|---|---|---|
+| Internal `@bluebubbles/*` workspaces | Local 2.0.15 | Keep local workspace links; version all workspaces together. |
+| Fastify + multipart | 5.12.1 / 10.1.1 | Current patched releases; keep exact until the deferred upload/real-socket aggregate gate passes. |
+| `@noble/ciphers` | 2.4.0 | Current supported release; keep exact because it decrypts version-sensitive Find My cache material. |
+| `better-sqlite3` + Drizzle | 13.0.3 / 0.45.2 | Current stable lines. Keep SQLite exact because native rebuild, load, architecture, signing, and packaging are one reviewed set; do not adopt Drizzle 1.0 release candidates. |
+| `node-mac-contacts` + `node-mac-permissions` | 1.7.2 / 2.5.0 | Latest releases and exact-pinned. They are Darwin native wrappers; retain target-Mac load, entitlement, usage-description, signature, and packaging evidence. |
+| `bplist-parser` | 0.3.2 | Latest published package but an old, small-maintainer parser. Keep until plist 5 can prove binary-plist fixture equivalence. |
+| `jpeg-js` + `pngjs` | 0.4.4 / 7.0.0 | Latest published releases. Keep the application's hostile-input byte, dimension, decode, and timeout limits. |
+| `plist` | 5.0.0 | Current direct release. The named-export ESM migration preserves binary/XML-only Find My admission, covers XML key/cache `<data>` values, and exercises launch-agent/package metadata parse/build fixtures. Version 5 removes the prior exponential nested-dictionary parse path; Electron-builder-owned transitive 3.x copies remain isolated from these first-party parsers. |
+| Socket.IO server + client | 4.8.3 / 4.8.3 | Current and aligned. The lock also resolves patched `socket.io-parser`, Engine.IO, and `ws` versions. |
+| Zod + `zod-to-json-schema` | 3.25.76 / 3.25.2 | Coordinated hold. Move to Zod 4 native JSON Schema generation and remove the archived converter only after operation validation, OpenAPI examples, errors, and generated documents prove equivalent. |
+| React + React DOM | 19.2.8 / 19.2.8 | Current stable patch; keep aligned. |
+| Redux Toolkit + React Redux | 2.12.0 / 9.3.0 | Current supported releases; migration is complete. |
+| Mantine core/hooks/notifications | 7.17.8 | Deliberate two-major UI hold. Move 7→8→9 after the active semantic/accessibility work, with visual, keyboard, screen-reader, responsive, and packaged-browser evidence. |
+| `uqr` | 0.1.3 | Zero-dependency MIT encoder. The UI passes explicit UTF-8 bytes with level L, no border, and no error-correction boost so the connection QR keeps its reviewed byte-mode behavior. |
+
+`react-icons` is no longer a runtime dependency. The 46 glyphs actually used by the dashboard are
+static symbols in `packages/ui/index.html`: 36 rendered through one small local component and 10 used
+by navigation. Exact source families and license attribution are retained in
+`docs/UI_ICON_PROVENANCE.md`, and the complete notices ship in
+`packages/server/appResources/THIRD_PARTY_NOTICES.txt`.
+
+### Direct developer/build matrix
+
+| Tool group | Reviewed state | Decision |
+|---|---|---|
+| ESLint / TypeScript-ESLint / Prettier | ESLint 10.9.1, TypeScript-ESLint 8.68.0, Prettier 3.9.6 | Current supported flat-config stack, centrally owned by the root. ESLint 9 is registry-deprecated; the React/import/accessibility successors used here declare ESLint 10 support. Formatter execution stays separate from ESLint. |
+| TypeScript | 5.6.3 exact in every compiling workspace | Keep one compiler version until a separately reviewed language/toolchain migration. Root ownership is development-only. |
+| SQLite/DOM type-test adapters | `@types/better-sqlite3` 9.6.0, `@testing-library/jest-dom` 7.0.1 | Current direct releases. The SQLite declaration update preserves the package's current API shape; jest-dom 7's Node and DOM-library floors are satisfied by Node 24 and Testing Library DOM 10. Keep both behind workspace typecheck and focused UI behavior tests. |
+| Babel / Webpack shell compiler | Babel 7.29.7, babel-loader 10.1.1, Webpack 5.110.2, webpack-cli 7.2.3, fork checker 9.1.0 | Compatible Node 24 set. Babel 7 receives security support through June 2027, but no new fixes/features. Babel 8 is ESM-only and changes configuration/output defaults, so migrate the whole compiler group separately before that deadline; keep the explicit Electron 42 target. |
+| Electron packaging | `@electron/asar` 4.3.0, Electron Builder 26.15.3, notarize 3.1.1, rebuild 4.2.0 | Current resolved releases. The direct ASAR parser is exact-pinned because the release verifier consumes archive metadata and extracted content; keep the group coordinated with native and signing verification. |
+| Vite/Vitest/browser tools | Vite 7, Terser 5.51.2, React plugin 5.1.3, Vitest 4, Playwright 1 | Compatibility hold. Vite 8 replaces Rollup/esbuild internals with Rolldown/Oxc and deprecates the current `manualChunks` function; React plugin 6 belongs to that migration. Upgrade together only with bundle-equivalence, browser, accessibility, and packaged UI evidence. |
+| jsdom | 29.1.1 | Compatibility hold, not a supported-current claim. Version 30 changes computed-style behavior as well as its Node floor. Node 24.19.0 satisfies that floor, but the upgrade waits for a clean UI behavior baseline so DOM-semantic differences are reviewable. |
+| Repository hooks and verifier utilities | Husky 9.1.7, lint-staged 17.4.1, parse5 8.0.1, picomatch 4.0.7, YAML 2.9.0 | Current resolved releases. Keep the parsers and matcher coordinated with the bounded release/package verifiers that consume them. |
+| Local process orchestration | concurrently 7.6.0 | Development-only supported hold. Its newer majors provide no shipped-runtime benefit; move only with local dual-process startup, signal forwarding, child-exit, and shutdown evidence. |
+| Node ambient types | Node 24 | Matches the repository and CI runtime family. Move only with the supported runtime and clean-install/build matrix. |
+
+Prettier's automatic gate is deliberately limited to the root/shared lint and formatting
+configuration plus the changed main-process webpack configuration. The one root policy remains the
+default when a maintainer explicitly formats another file, but this remediation does not normalize
+the existing product, test, or specialized release-script trees: doing so would bury substantive
+changes in an unrelated repository-wide whitespace and quote rewrite.
+
+Electron Builder's current graph still carries nested `@electron/asar` 3.4.1 through
+`app-builder-lib`, `@electron/universal`, and `electron-winstaller`; its packaging utilities also
+retain deprecated `glob` 7, `inflight` 1, `rimraf` 2, and `boolean` 3 transitively. These are neither
+direct dependencies nor vulnerability exceptions, and overriding CommonJS consumers to the ESM-only
+ASAR 4 release would be unsafe. The direct verifier nevertheless uses ASAR 4.3.0. Revisit the residue
+when Electron Builder adopts ASAR 4, and then update the verifier's archive-range policy if the new
+packer emits multiple identical files at one deduplicated offset.
+
+The development-only ESLint React closure permits either Zod 3 or 4, so the root lock location now
+contains Zod 4.5.4. The admin-contract and bbd production workspaces retain their own Zod 3.25.76
+copies under their existing `^3.23.0` ranges. This valid hoist is not a product schema migration;
+the coordinated Zod 4 application change remains the explicit hold above.
+
+### Direct Go module matrix
+
+| Module or group | Reviewed state | Decision |
+|---|---|---|
+| `github.com/google/uuid` | 1.6.0 in both modules | Current; keep. |
+| `github.com/rs/zerolog` | 1.35.1 in both modules | Current; its Go floor is satisfied by the declared Go 1.25 baseline. |
+| `go.mau.fi/mautrix-gmessages` | 0.2605.0 in both modules | Supported pre-1.0 hold. Upstream requires reaching 0.2608 before later upgrades; move both modules together with RCS send, receive, media, avatar, and session compatibility evidence. |
+| `golang.org/x/sys` | 0.47.0 | Tidy-required companion to the admitted `x/crypto` release; the direct Darwin session-file calls remain covered by sidecar tests and vet. |
+| `x/text`, `x/net`, `x/crypto` | 0.41.0 / 0.57.0 / 0.55.0 | Both module graphs use the coordinated releases required by `x/crypto` 0.55.0; GO-2026-6303 no longer applies to the retained module version. |
+
+### Explicit support holds
+
+These are support decisions, not vulnerability waivers. A newly affected version is upgraded or
+removed immediately under the zero-exception security policy above.
+
+- **`zod-to-json-schema` 3.25.2 (archived upstream):** retained only as the current Zod 3/OpenAPI
+  bridge. Owner: release owner. Expiry: **2026-10-15**. Follow-up: migrate the shared contract model to
+  Zod 4 native JSON Schema and remove the converter. No further dependency may be added to it.
+- **Electron 42.10.1:** still within Electron's three-major support window, but scheduled to reach
+  end of support on **2026-10-20**. Complete the Electron 43 then 44 package/native/signing migration
+  before that date; do not release an unsupported Electron line.
+- **Babel 7.29.7:** Babel 7 receives security fixes only through **June 2027**. Owner: release owner.
+  Migrate the complete shell compiler to Babel 8 before that deadline, accounting for its ESM-only
+  packages and changed target/module/configuration defaults rather than mixing Babel 7 and 8 plugins.
+- **TypeScript 5.6.3:** the current TypeScript-ESLint peer range accepts TypeScript only below 6.1,
+  while TypeScript 7.0 ships no programmatic API and directs tools such as TypeScript-ESLint to the
+  TypeScript 6 compatibility package. Move through a tested TypeScript 6/tooling migration before
+  evaluating the different TypeScript 7.1 API; do not jump the compiler independently.
+- **Vite 7 / React plugin 5 / jsdom 29:** keep this browser-test/build baseline until the current UI
+  suite and package gate are clean. Then migrate Vite's Rolldown/Oxc and code-splitting behavior as a
+  dedicated change; review jsdom 30's computed-style changes separately so neither major can hide a
+  regression in the other.
+- **Mantine 7.17.8 (`legacy` npm tag):** no published security advisory or formal end-of-support date
+  was found. Its 7→8→9 migration remains coupled to the named UI accessibility/visual gate rather
+  than being hidden in this security batch.
+
+Primary migration records: [Babel 8 release and Babel 7 support window](https://babeljs.io/blog/2026/06/16/8.0.0/),
+[Babel 8 migration guide](https://babeljs.io/docs/v8-migration),
+[TypeScript 7 API transition](https://devblogs.microsoft.com/typescript/announcing-typescript-7-0/),
+[Vite 8 release](https://vite.dev/blog/announcing-vite8),
+[Vite 8 migration guide](https://vite.dev/guide/migration), and
+[jsdom 30 release notes](https://github.com/jsdom/jsdom/releases/tag/30.0.0).
+
+`npm outdated --workspaces --json` returning status 1 means updates exist; it is inventory evidence,
+not an install failure. No hold above can override a maintainer security advisory.
+
+## Responding to a failure
+
+Patch or remove the dependency in a small, reviewable change, regenerate the lockfile on the pinned
+Node/npm toolchain, and rerun the root checks. Keep runtime and full-graph findings distinct in the
+review so a clean runtime report cannot hide a compromised build tool, or vice versa.

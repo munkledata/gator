@@ -1,31 +1,7 @@
 import React from 'react';
+import { StatBox } from './index';
+import type { StatValue } from './types';
 
-import { UpdatableStatBox } from './index';
-
-export const BestFriendStatBox = (
-    {
-        autoUpdate = true,
-        updateInterval = 60000,
-        delay = 0,
-        pastDays = 0
-    }:
-    {
-        autoUpdate?: boolean,
-        updateInterval?: number,
-        delay?: number,
-        pastDays?: number
-    }
-): JSX.Element => {
-    return (
-        <UpdatableStatBox
-            title='Best Friend'
-            statName="best_friend"
-            ipcEvent="get-best-friend"
-            color="purple"
-            autoUpdate={autoUpdate}
-            updateInterval={updateInterval}
-            delay={delay}
-            pastDays={pastDays}
-        />
-    );
-};
+export const BestFriendStatBox = ({ value = null }: { value?: StatValue }): React.JSX.Element => (
+    <StatBox title="Best Friend" text={value} color="grape" />
+);

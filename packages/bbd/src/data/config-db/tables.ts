@@ -1,11 +1,11 @@
-import { sqliteTable, text, integer, primaryKey } from "drizzle-orm/sqlite-core";
+import { sqliteTable, text, integer, primaryKey, uniqueIndex } from "drizzle-orm/sqlite-core";
 
 /**
  * The writable config database (config.db) schema, in Drizzle.
  *
  * This replaces the legacy TypeORM `ServerRepository`. It is a *separate* connection
- * from the read-only Apple chat.db. Drizzle gives typed, code-first migrations for
- * the one DB the server actually owns and mutates.
+ * from the read-only Apple chat.db. These declarations give stores typed queries;
+ * ApplicationDatabase owns the connection and the ordered migration ledger.
  */
 
 /** Whole-config blob (a single row, key="config", value=JSON). */
@@ -27,8 +27,32 @@ export const devicesTable = sqliteTable("devices", {
     /** Provider-specific registration, JSON-encoded. */
     registration: text("registration").notNull(),
     createdAt: integer("created_at").notNull(),
-    lastActiveAt: integer("last_active_at")
+    lastActiveAt: integer("last_active_at"),
+    /** AES-GCM envelope around the device's random FCM key; the data key remains in Keychain. */
+    pushEncryptionKeyEnvelope: text("push_encryption_key_envelope")
 });
+
+/**
+ * Locally approved device credentials. `verifier` is a SHA-256 digest of a random 256-bit bearer;
+ * the usable bearer is returned once and is never persisted by the daemon.
+ */
+export const deviceCredentialsTable = sqliteTable(
+    "device_credentials",
+    {
+        id: text("id").primaryKey(),
+        deviceId: text("device_id").notNull(),
+        name: text("name").notNull(),
+        verifier: text("verifier").notNull(),
+        scopes: text("scopes").notNull(),
+        createdAt: integer("created_at").notNull(),
+        lastUsedAt: integer("last_used_at"),
+        revokedAt: integer("revoked_at")
+    },
+    table => ({
+        verifierUnique: uniqueIndex("device_credentials_verifier_unique").on(table.verifier),
+        deviceUnique: uniqueIndex("device_credentials_device_unique").on(table.deviceId)
+    })
+);
 
 /** Registered webhooks (URL + event filter + optional signing secret). */
 /**
@@ -52,8 +76,13 @@ export const webhooksTable = sqliteTable("webhooks", {
     url: text("url").notNull(),
     /** JSON array of event types, or ["*"]. */
     events: text("events").notNull(),
+    /** Legacy plaintext source retained only until the asynchronous vault migration commits. */
     secret: text("secret"),
-    createdAt: integer("created_at").notNull()
+    createdAt: integer("created_at").notNull(),
+    /** AES-GCM envelope; the data key remains in the macOS Keychain. */
+    secretEnvelope: text("secret_envelope"),
+    /** Approximate settlement time of the latest matched attempt, throttled to one write/minute. */
+    lastUsedAt: integer("last_used_at")
 });
 
 /**
@@ -87,7 +116,7 @@ export const scheduledMessagesTable = sqliteTable("scheduled_messages", {
     createdAt: integer("created_at").notNull(),
     error: text("error"),
     // Recurrence (JSON: { type, interval, intervalType }) + carried send fidelity. Added after the
-    // base table shipped, so DrizzleScheduledMessageStore ALTERs them in idempotently on open.
+    // base table shipped, so the versioned ApplicationDatabase migration adds them atomically.
     schedule: text("schedule"),
     subject: text("subject"),
     method: text("method"),
@@ -96,7 +125,7 @@ export const scheduledMessagesTable = sqliteTable("scheduled_messages", {
     partIndex: integer("part_index"),
     sentAt: integer("sent_at"),
     // Optional attachment (#557): the file name (also exposed on the wire) and its base64 bytes
-    // (kept server-side, fetched only at send time). Added after the base table shipped → ALTERed in.
+    // (kept server-side, fetched only at send time). The application migration adds both columns.
     attachmentName: text("attachment_name"),
     attachmentData: text("attachment_data")
 });

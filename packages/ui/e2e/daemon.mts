@@ -3,28 +3,121 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { startBbdBackend } from "../../bbd/src/backend";
+import { InMemorySecretStore } from "../../bbd/src/data/config-db/SecretStore";
+import type { AvatarSize, Contact, ContactsSource } from "../../bbd/src/contacts/ContactsService";
+import { MacPermissions, type MacPermissionStatus } from "../../bbd/src/host-platform/MacPermissions";
+import type { DdnsFetch } from "../../bbd/src/networking/CloudflareDdns";
+import { startAttachmentSecurityFixture } from "./attachment-security-fixture.mts";
+import { createStatsChatDbFixture } from "./stats-chat-db-fixture.mts";
+import { E2E_LOCAL_TOKEN, E2E_UI_SESSION } from "./auth-fixture.mts";
 
 /**
  * E2E daemon launcher — boots the REAL bbd composition root the way the Electron shell
  * does (env-injected paths), but against throwaway temp dirs so nothing touches the real
  * ~/Library. Run via tsx by playwright.config.ts's webServer; Playwright waits on /api/v1/ping.
  *
- * Auth mirrors the shell's preload contract: the daemon trusts E2E_LOCAL_TOKEN, and the
- * spec injects `window.bbShell = { localAuth }` before the app loads — so the browser
- * authenticates exactly like the Electron renderer, no password needed.
+ * Auth mirrors the hardened shell boundary: Playwright injects a separate unprivileged
+ * renderer session at the network layer, while privileged fixture calls receive the local-admin
+ * header from Node-side routing. Neither credential is exposed as a window property.
  */
 export const E2E_PORT = 43110;
-export const E2E_LOCAL_TOKEN = "e2e-local-token";
+
+const E2E_CONTACTS: readonly Contact[] = [
+    {
+        id: "e2e-contact-alice",
+        displayName: "Alice Browser Fixture",
+        firstName: "Alice",
+        lastName: "Browser Fixture",
+        phoneNumbers: ["+15551112222"],
+        emails: ["alice@example.test"],
+        hasAvatar: false,
+        avatarEtag: null
+    },
+    {
+        id: "e2e-contact-bob",
+        displayName: "Bob Browser Fixture",
+        firstName: "Bob",
+        lastName: "Browser Fixture",
+        phoneNumbers: ["+15553334444"],
+        emails: ["bob@example.test"],
+        hasAvatar: false,
+        avatarEtag: null
+    }
+];
+
+class E2eContactsSource implements ContactsSource {
+    async getAllContacts(): Promise<Contact[]> {
+        return E2E_CONTACTS.map(contact => ({
+            ...contact,
+            phoneNumbers: [...contact.phoneNumbers],
+            emails: [...contact.emails]
+        }));
+    }
+
+    async getAvatar(_id: string, _size: AvatarSize): Promise<Buffer | null> {
+        return null;
+    }
+}
+
+class E2ePermissions extends MacPermissions {
+    override status(_type: string): MacPermissionStatus {
+        return "not determined";
+    }
+
+    override async requestContacts(): Promise<MacPermissionStatus> {
+        return "authorized";
+    }
+}
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), "gator-e2e-"));
+const statsFixture = createStatsChatDbFixture(dir);
 
+const attachmentFixture = await startAttachmentSecurityFixture();
+const cloudflareDdnsFetch: DdnsFetch = async (url, init = {}) => {
+    let body: unknown;
+    if (url === "https://api.ipify.org?format=json") {
+        body = { ip: "8.8.4.4" };
+    } else if (url.includes("/zones?name=")) {
+        body = { success: true, result: [{ id: "e2e-zone" }] };
+    } else if (url.includes("/dns_records?") && (init.method ?? "GET") === "GET") {
+        body = { success: true, result: [] };
+    } else if (url.endsWith("/zones/e2e-zone/dns_records") && init.method === "POST") {
+        const request = JSON.parse(init.body ?? "{}") as {
+            type?: unknown;
+            name?: unknown;
+            content?: unknown;
+            proxied?: unknown;
+        };
+        body = { success: true, result: { id: "e2e-record", ...request } };
+    } else {
+        throw new Error("unexpected E2E Cloudflare request");
+    }
+    return new Response(JSON.stringify(body), {
+        status: 200,
+        headers: { "content-type": "application/json" }
+    }) as Awaited<ReturnType<DdnsFetch>>;
+};
 const running = await startBbdBackend({
     userDataPath: dir,
-    messagesDir: path.join(dir, "no-messages"), // absent chat.db -> read path degrades gracefully
+    messagesDir: statsFixture.messagesDir,
+    chatDbPath: statsFixture.chatDbPath,
     port: E2E_PORT,
     localAuthToken: E2E_LOCAL_TOKEN,
+    uiSessionToken: E2E_UI_SESSION,
+    contactsSource: new E2eContactsSource(),
+    permissions: new E2ePermissions(),
+    secretStore: new InMemorySecretStore(),
+    autoStartReconciler: {
+        apply: async () => undefined,
+        status: () => ({ configuredMethod: "unset", state: "disabled_next_login" })
+    },
+    cloudflareDdnsFetch,
+    getLanIpv4: () => "192.168.50.12",
+    zrokBinPath: path.join(dir, "missing-zrok"),
     serveUiFrom: path.join(here, "..", "build")
 });
 
-console.log(`e2e daemon ready on :${running.port} (userData: ${dir})`);
+console.log(
+    `e2e daemon ready on :${running.port}; attachment fixture on :${attachmentFixture.port} (userData: ${dir})`
+);

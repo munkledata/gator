@@ -1,62 +1,30 @@
 import { createSlice, PayloadAction } from '@reduxjs/toolkit';
-import { clearDevices } from '../utils/IpcUtils';
-import { showSuccessToast, showErrorToast } from '../utils/ToastUtils';
+import type { DeviceSummary } from '@bluebubbles/admin-contract';
 
-export interface DeviceItem {
-    id: string;
-    name: string;
-    lastActive: Date;
-}
+export type DeviceItem = DeviceSummary;
 
 interface DevicesState {
-    max: number;
     devices: Array<DeviceItem>;
 }
 
 const initialState: DevicesState = {
-    max: 25,
     devices: []
 };
-
-const deviceExists = (state: DevicesState, device: DeviceItem) => {
-    for (const d of state.devices) {
-        if (d.id === device.id && d.name === device.name) return true;
-    }
-
-    return false;
-};
-
 
 export const DevicesSlice = createSlice({
     name: 'devices',
     initialState,
     reducers: {
-        addAll: (state, action: PayloadAction<Array<DeviceItem>>) => {
-            for (const i of action.payload) {
-                if (deviceExists(state, i)) continue;
-                state.devices.push(i);
-            }
+        replaceAll: (state, action: PayloadAction<Array<DeviceItem>>) => {
+            state.devices = action.payload;
         },
         clear: (state) => {
             state.devices = [];
-            clearDevices().then(() => {
-                showSuccessToast({
-                    id: 'devices',
-                    description: 'Successfully cleared registered devices!'
-                });
-            }).catch(() => {
-                // The IPC round-trip can fail (transport down / main process error). Without a
-                // .catch this rejects unhandled and the user sees nothing; surface an error toast.
-                showErrorToast({
-                    id: 'devices',
-                    description: 'Failed to clear registered devices!'
-                });
-            });
         }
     }
 });
 
 // Action creators are generated for each case reducer function
-export const { addAll, clear } = DevicesSlice.actions;
+export const { replaceAll, clear } = DevicesSlice.actions;
 
 export default DevicesSlice.reducer;

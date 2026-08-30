@@ -1,48 +1,299 @@
 import { z } from "zod";
 import type { ContactCardV1 } from "@bluebubbles/protocol";
-import { defineOperation, type Operation } from "../Operation";
+import { defineContractOperation, type Operation, type OperationErrorContract } from "../Operation";
 import { BridgeUnavailableError, NotFoundError } from "../execute";
 import type { MessageSender, MultipartPart, SendResult } from "../../messaging/MessageSender";
-import type { IdempotencyCache } from "../../messaging/IdempotencyCache";
+import type { IdempotencyCache, IdempotencyLease } from "../../messaging/IdempotencyCache";
+import { idempotencyFingerprint } from "../../messaging/idempotencyFingerprint";
+import {
+    createMessagingGateway,
+    type MessagingAttachmentAdmission,
+    type MessagingEditResult,
+    type MessagingIMessageOnlyResult,
+    type MessagingMutationResult,
+    type MessagingNewChatAdmission,
+    type MessagingReactionResult,
+    type MessagingTextSendAdmission,
+    type UnsupportedRcsActionName
+} from "../../messaging/MessagingGateway";
 import { buildVCard, contactFileName } from "../../messaging/vcard";
 import { serializeChat } from "../../serialize/chatSerializer";
-import { isRetryableRcsSendError, rcsSendErrorCode, type RcsSender } from "../../rcs/RcsSender";
+import type { RcsSender } from "../../rcs/RcsSender";
 import type { RcsSidecarConversation } from "../../rcs/rcsTypes";
-import { isRcsChatGuid, rcsConversationIdFromGuid, mapRcsConversationToChat } from "../../rcs/rcsMapping";
-import { resolveOutboundReaction } from "../../rcs/rcsReactions";
+import type { RcsMediaDispatchGate } from "../attachmentUploadRoutes";
+import { RcsUnavailableError } from "./rcsOperations";
 
-/** The `rcs-` message-guid prefix (mints in rcsMapping.rcsMessageGuid); stripped to the sidecar id. */
-const RCS_MSG_GUID_PREFIX = "rcs-";
+const SendResultSchema = z
+    .object({
+        guid: z.string().min(1).optional(),
+        viaPrivateApi: z.boolean()
+    })
+    .strict();
+const NewChatResultSchema = z.object({ guid: z.string().min(1) }).strict();
+const StartedTypingResultSchema = z.object({ typing: z.literal(true) }).strict();
+const StoppedTypingResultSchema = z.object({ typing: z.literal(false) }).strict();
+const ReadResultSchema = z.object({ read: z.literal(true) }).strict();
+const UnsentResultSchema = z.object({ unsent: z.literal(true) }).strict();
+const LeftResultSchema = z.object({ left: z.literal(true) }).strict();
+const RemovedResultSchema = z.object({ removed: z.literal(true) }).strict();
+const UnreadResultSchema = z.object({ unread: z.literal(true) }).strict();
+const DeletedResultSchema = z.object({ deleted: z.literal(true) }).strict();
+const NullableFiniteNumber = z.number().finite().nullable();
+const ChatHandleSchema = z
+    .object({
+        address: z.string(),
+        country: z.string().nullable(),
+        uncanonicalizedId: z.string().nullable(),
+        service: z.string().nullable()
+    })
+    .strict();
+const ChatReadBackSchema = z
+    .object({
+        guid: z.string(),
+        chatIdentifier: z.string().nullable(),
+        displayName: z.string().nullable(),
+        style: NullableFiniteNumber,
+        isArchived: z.boolean(),
+        groupId: z.string().nullable(),
+        participants: z.array(ChatHandleSchema).optional(),
+        backgroundChannelGuid: z.string().nullable().optional(),
+        lastReadMessageTimestamp: NullableFiniteNumber.optional()
+    })
+    .strict();
+const ChatReadBackResultSchema = z.object({ chat: ChatReadBackSchema }).strict();
+const CHAT_READBACK_NOT_FOUND_ERROR = {
+    status: 404,
+    description: "The mutated chat could not be read back by guid.",
+    retryable: false,
+    exampleMessage: "no chat with guid iMessage;+;example-group"
+} as const;
+const UNSUPPORTED_RCS_REACTION_ERROR = {
+    status: 400,
+    type: "unsupported_rcs_reaction",
+    retryable: false,
+    description: "The selected tapback has no representation supported by RCS.",
+    exampleMessage: "This tapback is not supported for RCS."
+} as const satisfies OperationErrorContract;
 
-/** Minimal extension → MIME map for RCS media send (the sidecar requires a non-empty mimeType). */
-const MIME_BY_EXT: Readonly<Record<string, string>> = {
-    jpg: "image/jpeg",
-    jpeg: "image/jpeg",
-    png: "image/png",
-    gif: "image/gif",
-    webp: "image/webp",
-    heic: "image/heic",
-    mp4: "video/mp4",
-    mov: "video/quicktime",
-    m4v: "video/x-m4v",
-    "3gp": "video/3gpp",
-    mp3: "audio/mpeg",
-    m4a: "audio/mp4",
-    aac: "audio/aac",
-    ogg: "audio/ogg",
-    caf: "audio/x-caf",
-    amr: "audio/amr",
-    pdf: "application/pdf",
-    txt: "text/plain",
-    vcf: "text/vcard"
-};
+const UNSUPPORTED_RCS_STOP_TYPING_ERROR = {
+    status: 400,
+    type: "unsupported_rcs_action",
+    retryable: false,
+    description: "The RCS sidecar has no stop-typing capability.",
+    exampleMessage: "Stopping typing is not supported for RCS.",
+    fallbackMessage: "This action is not supported for RCS."
+} as const satisfies OperationErrorContract;
 
-/** Best-effort MIME from a file name; falls back to a generic binary type the sidecar accepts. */
-function mimeFromName(name: string): string {
-    const dot = name.lastIndexOf(".");
-    const ext = dot >= 0 ? name.slice(dot + 1).toLowerCase() : "";
-    return MIME_BY_EXT[ext] ?? "application/octet-stream";
+const UNSUPPORTED_RCS_MARK_UNREAD_ERROR = {
+    status: 400,
+    type: "unsupported_rcs_action",
+    retryable: false,
+    description: "The RCS sidecar has no mark-unread capability.",
+    exampleMessage: "Marking a chat unread is not supported for RCS.",
+    fallbackMessage: "This action is not supported for RCS."
+} as const satisfies OperationErrorContract;
+
+const UNSUPPORTED_RCS_MUTATION_ERROR = {
+    status: 400,
+    type: "unsupported_rcs_action",
+    retryable: false,
+    description: "The RCS sidecar has no edit, unsend, group-management, or delete capability for this action.",
+    exampleMessage: "This action is not supported for RCS.",
+    fallbackMessage: "This action is not supported for RCS."
+} as const satisfies OperationErrorContract;
+
+/**
+ * Complete inventory of action operations that must reject an RCS chat/message before any
+ * iMessage-helper dispatch. The operation descriptors, gateway result adapter, and OpenAPI
+ * regression share its exported action union so a newly classified unsupported action cannot
+ * silently omit its public error contract.
+ */
+export const UNSUPPORTED_RCS_ACTION_ERRORS = {
+    "stop-typing": UNSUPPORTED_RCS_STOP_TYPING_ERROR,
+    "mark-chat-unread": UNSUPPORTED_RCS_MARK_UNREAD_ERROR,
+    "edit-message": UNSUPPORTED_RCS_MUTATION_ERROR,
+    "unsend-message": UNSUPPORTED_RCS_MUTATION_ERROR,
+    "rename-chat": UNSUPPORTED_RCS_MUTATION_ERROR,
+    "update-participant": UNSUPPORTED_RCS_MUTATION_ERROR,
+    "leave-chat": UNSUPPORTED_RCS_MUTATION_ERROR,
+    "remove-group-icon": UNSUPPORTED_RCS_MUTATION_ERROR,
+    "delete-chat": UNSUPPORTED_RCS_MUTATION_ERROR,
+    "delete-message": UNSUPPORTED_RCS_MUTATION_ERROR
+} as const satisfies Record<UnsupportedRcsActionName, OperationErrorContract>;
+
+const RCS_UNAVAILABLE_OPERATION_ERROR = {
+    status: 503,
+    type: "rcs_unavailable",
+    retryable: true,
+    description: "The RCS bridge is disabled, unavailable, or not wired for this action.",
+    exampleMessage: "The RCS bridge is temporarily unavailable. Try again in a moment.",
+    fallbackMessage: "The RCS bridge is temporarily unavailable. Try again in a moment."
+} as const satisfies OperationErrorContract;
+
+const BRIDGE_UNAVAILABLE_OPERATION_ERROR = {
+    status: 503,
+    type: "bridge_unavailable",
+    retryable: true,
+    description: "The RCS bridge is restarting and cannot accept this action yet.",
+    exampleMessage: "the RCS bridge is restarting — retry shortly",
+    fallbackMessage: "the RCS bridge is restarting — retry shortly"
+} as const satisfies OperationErrorContract;
+
+const IDEMPOTENCY_OPERATION_ERRORS = [
+    {
+        status: 400,
+        type: "idempotency_key_invalid",
+        retryable: false,
+        description: "The supplied idempotency key is empty, oversized, or otherwise invalid.",
+        exampleMessage: "the idempotency key is invalid",
+        fallbackMessage: "the idempotency key is invalid"
+    },
+    {
+        status: 409,
+        type: "idempotency_key_reused",
+        retryable: false,
+        description: "The idempotency key was already reserved for a different request.",
+        exampleMessage: "the idempotency key was already used for a different request",
+        fallbackMessage: "the idempotency key was already used for a different request"
+    },
+    {
+        status: 503,
+        type: "idempotency_capacity_exhausted",
+        retryable: true,
+        description: "The bounded idempotency ledger has no capacity for another send.",
+        exampleMessage: "idempotency capacity is temporarily exhausted",
+        fallbackMessage: "idempotency capacity is temporarily exhausted"
+    },
+    {
+        status: 503,
+        type: "idempotency_persistence_unavailable",
+        retryable: true,
+        description: "The durable idempotency ledger is temporarily unavailable.",
+        exampleMessage: "idempotency persistence is temporarily unavailable",
+        fallbackMessage: "idempotency persistence is temporarily unavailable"
+    },
+    {
+        status: 500,
+        type: "idempotency_outcome_unknown",
+        retryable: false,
+        description: "The original send may have occurred, so this idempotency key is held fail-closed.",
+        exampleMessage: "the original send outcome is unknown; the same idempotency key was not dispatched again",
+        fallbackMessage: "the original send outcome is unknown; the same idempotency key was not dispatched again"
+    }
+] as const satisfies readonly OperationErrorContract[];
+
+/**
+ * Inventory of action handlers that can use the bridge-readiness or idempotency helpers below.
+ * Helper arguments are narrowed from this map, while operation metadata is generated from the
+ * same source. A newly capable action therefore cannot compile until it joins this inventory, and
+ * the contract regression test verifies that every inventoried action publishes the matching
+ * runtime/OpenAPI errors.
+ */
+export const ACTION_OPERATION_ERROR_CAPABILITIES = {
+    "send-message": { rcsUnavailable: true, bridgeUnavailable: true, idempotency: true },
+    "new-chat": { rcsUnavailable: true, bridgeUnavailable: true, idempotency: true },
+    "send-attachment": { rcsUnavailable: true, bridgeUnavailable: true, idempotency: true },
+    "send-contact": { rcsUnavailable: true, bridgeUnavailable: true, idempotency: true },
+    "send-reaction": { rcsUnavailable: true, bridgeUnavailable: true, idempotency: false },
+    "start-typing": { rcsUnavailable: true, bridgeUnavailable: true, idempotency: false },
+    "mark-chat-read": { rcsUnavailable: true, bridgeUnavailable: true, idempotency: false }
+} as const satisfies Record<
+    string,
+    { rcsUnavailable: boolean; bridgeUnavailable: boolean; idempotency: boolean }
+>;
+
+type ActionErrorCapabilityName = keyof typeof ACTION_OPERATION_ERROR_CAPABILITIES;
+type ActionNameWithCapability<Capability extends "rcsUnavailable" | "bridgeUnavailable" | "idempotency"> = {
+    [Name in ActionErrorCapabilityName]: (typeof ACTION_OPERATION_ERROR_CAPABILITIES)[Name][Capability] extends true
+        ? Name
+        : never;
+}[ActionErrorCapabilityName];
+type IdempotentActionName = ActionNameWithCapability<"idempotency">;
+
+function actionOperationErrors(
+    name: ActionErrorCapabilityName,
+    additional: readonly OperationErrorContract[] = []
+): readonly OperationErrorContract[] {
+    const capabilities = ACTION_OPERATION_ERROR_CAPABILITIES[name];
+    return [
+        ...(capabilities.rcsUnavailable ? [RCS_UNAVAILABLE_OPERATION_ERROR] : []),
+        ...(capabilities.bridgeUnavailable ? [BRIDGE_UNAVAILABLE_OPERATION_ERROR] : []),
+        ...(capabilities.idempotency ? IDEMPOTENCY_OPERATION_ERRORS : []),
+        ...additional
+    ];
 }
+
+class UnsupportedRcsReactionError extends Error {
+    readonly status = UNSUPPORTED_RCS_REACTION_ERROR.status;
+    readonly type = UNSUPPORTED_RCS_REACTION_ERROR.type;
+
+    constructor() {
+        super(UNSUPPORTED_RCS_REACTION_ERROR.exampleMessage);
+        this.name = "UnsupportedRcsReactionError";
+    }
+}
+
+class UnsupportedRcsActionError extends Error {
+    readonly status = 400;
+    readonly type = "unsupported_rcs_action";
+
+    constructor(action: UnsupportedRcsActionName) {
+        super(UNSUPPORTED_RCS_ACTION_ERRORS[action].exampleMessage);
+        this.name = "UnsupportedRcsActionError";
+    }
+}
+
+const ATTACHMENT_DISPATCH_ERRORS = [
+    {
+        status: 413,
+        description: "The decoded attachment exceeds the bounded staging request capacity.",
+        type: "staging_request_too_large",
+        retryable: false,
+        exampleMessage: "upload exceeds the maximum staging capacity"
+    },
+    {
+        status: 503,
+        description: "The aggregate attachment staging quota is temporarily exhausted.",
+        type: "staging_quota_exceeded",
+        retryable: true,
+        exampleMessage: "upload staging capacity is temporarily exhausted"
+    },
+    {
+        status: 503,
+        description: "The attachment staging object-count limit is temporarily exhausted.",
+        type: "staging_object_limit",
+        retryable: true,
+        exampleMessage: "too many attachment uploads are already in progress"
+    },
+    {
+        status: 503,
+        description: "Attachment staging cannot reserve enough free disk space.",
+        type: "staging_space_low",
+        retryable: true,
+        exampleMessage: "attachment staging disk has insufficient free space"
+    },
+    {
+        status: 503,
+        description: "Attachment staging capacity could not be checked safely.",
+        type: "staging_check_failed",
+        retryable: true,
+        exampleMessage: "upload staging capacity check failed"
+    },
+    {
+        status: 413,
+        description: "The RCS attachment exceeds the bounded background-dispatch byte budget.",
+        type: "rcs_dispatch_too_large",
+        retryable: false,
+        exampleMessage: "RCS media exceeds the background dispatch byte budget"
+    },
+    {
+        status: 503,
+        description: "RCS background attachment-dispatch capacity is temporarily exhausted.",
+        type: "rcs_dispatch_busy",
+        retryable: true,
+        exampleMessage: "RCS media dispatch capacity is temporarily exhausted"
+    }
+] as const satisfies readonly OperationErrorContract[];
 
 /**
  * The slice of {@link ChatReader} the group-management ops need to read an updated chat
@@ -64,10 +315,9 @@ export interface ActionOperationDeps {
     /** Read-only chat.db reader — used to return the updated chat after a group mutation. */
     chatReader: ChatBackReader;
     /**
-     * The RCS outbound router. When present AND {@link rcsEnabled} returns true, `send-message`,
-     * `mark-chat-read`, `start/stop-typing` on an `RCS;-;` guid — and `new-chat` with
-     * `service: "RCS"` — go through the sidecar instead of the iMessage {@link MessageSender}.
-     * Absent (or disabled) → every op behaves exactly as before (zero iMessage-send regression).
+     * The RCS outbound router. RCS identities are classified before this dependency is checked:
+     * when present and enabled they go through the sidecar; when absent or disabled they fail with
+     * a typed unavailable result and can never fall through to the iMessage {@link MessageSender}.
      */
     rcsSender?: RcsSender;
     /** Cache written when `new-chat` creates an RCS conversation, so the read path sees it. */
@@ -83,12 +333,18 @@ export interface ActionOperationDeps {
      */
     onRcsSendError?: (tempGuid: string, chatGuid: string, errorCode: number, retryable?: boolean) => void;
     /**
+     * Shared capacity for every in-memory RCS media relay, including the streamed upload route.
+     * RCS attachment dispatch fails closed when this is absent so a custom composition cannot
+     * silently restore unbounded background retention.
+     */
+    rcsMediaDispatchGate?: Pick<RcsMediaDispatchGate, "acquire">;
+    /**
      * Dedup cache for outbound sends, keyed by the client `tempGuid`. When present, a retried
      * `send-message`/`send-attachment` carrying a tempGuid the server has already handled replays
      * the first ack instead of sending the message twice. Optional — absent (or a request with no
      * tempGuid) behaves exactly as before (no dedup).
      */
-    idempotency?: IdempotencyCache<SendResult>;
+    idempotency?: IdempotencyCache<unknown>;
     /**
      * Live "is the sidecar CHILD PROCESS up" probe (`RcsSidecarService.isRunning`). The send
      * paths check it before dialing the sidecar so a send during a supervisor restart window
@@ -104,19 +360,25 @@ export interface ActionOperationDeps {
  * Wrap a send handler body so a retried request with the same `tempGuid` replays the first ack
  * rather than sending twice. No tempGuid (or no cache wired) → run the body directly, unchanged.
  */
-function withIdempotency(
+function withIdempotency<T>(
     deps: ActionOperationDeps,
     tempGuid: string | undefined,
-    run: () => Promise<SendResult>
-): Promise<SendResult> {
-    return tempGuid && deps.idempotency ? deps.idempotency.run(tempGuid, run) : run();
+    operation: IdempotentActionName,
+    payload: unknown,
+    run: (lease?: IdempotencyLease) => Promise<T>
+): Promise<T> {
+    if (!tempGuid || !deps.idempotency) return run(undefined);
+    return deps.idempotency.run(
+        tempGuid,
+        idempotencyFingerprint(operation, payload),
+        run as (lease: IdempotencyLease) => Promise<unknown>
+    ) as Promise<T>;
 }
 
 /**
- * After a group mutation (rename / participant change) the helper only acks — no chat is
- * returned — so we read the chat back from chat.db with its participants and return
- * `{ chat }` (the shape the RN client's `SingleChat` schema accepts). chat.db lags the
- * action slightly, so this is best-effort; the app re-syncs to the authoritative state.
+ * The retired group-mutation protocol returned only an acknowledgement, so this compatibility
+ * adapter retains its chat.db readback shape. Production never reaches the readback because the
+ * helper transport is unavailable.
  */
 function readChatBack(chatReader: ChatBackReader, guid: string): { chat: ReturnType<typeof serializeChat> } {
     const row = chatReader.getChatByGuid(guid);
@@ -130,7 +392,7 @@ function readChatBack(chatReader: ChatBackReader, guid: string): { chat: ReturnT
 export interface MentionRange {
     start: number;
     length: number;
-    /** The mentioned handle's address (phone/email) — the helper renders it as an @mention. */
+    /** The mentioned handle's address retained by the retired helper protocol. */
     address: string;
 }
 
@@ -161,101 +423,76 @@ export function buildMentionParts(text: string, mentions: MentionRange[]): Multi
 /**
  * The write/action operations — send, react, typing, mark-read, edit, unsend —
  * the legacy `actions.ts` / socket handlers, defined once on the Phase 4 layer and
- * routed through the {@link MessageSender} (Private API first, with the real GUID
- * ack; AppleScript fallback only for plain text). Fidelity actions error cleanly
- * when the helper isn't injected.
+ * routed through the messaging gateway. Production supports AppleScript for plain iMessage text
+ * and the reviewed RCS sidecar where applicable. Retained helper-only compatibility actions fail
+ * closed because the Private API transport is retired and never started.
  */
 export function buildActionOperations(deps: ActionOperationDeps): Operation[] {
-    // RCS routing is live only when the bridge is enabled AND a sender was injected. A guid-prefix
-    // check on top of this decides per-request whether an action targets the sidecar vs iMessage.
-    const rcsActive = (): boolean => Boolean(deps.rcsEnabled?.() && deps.rcsSender);
-    const routesToRcs = (guid: string): boolean => rcsActive() && isRcsChatGuid(guid);
-    // Fail FAST (typed 503, retryable) when the sidecar child is down/restarting — an RCS-routed
-    // send can never fall through to iMessage, so without this it dialed a dead loopback socket
-    // and surfaced an opaque ECONNREFUSED 500. Called at the top of every RCS send branch.
-    const assertBridgeReady = (): void => {
-        if (deps.rcsReady && !deps.rcsReady()) {
+    const messagingGateway = createMessagingGateway({
+        imessageTransport: () => deps.sender,
+        rcsTransport: () => deps.rcsSender,
+        rcsEnabled: () => deps.rcsEnabled?.() ?? false,
+        rcsReady: () => (deps.rcsReady ? deps.rcsReady() : true),
+        cacheRcsConversation: conversation => deps.rcsCache?.upsertConversation(conversation),
+        mediaDispatchGate: deps.rcsMediaDispatchGate,
+        onRcsSendError: deps.onRcsSendError
+    });
+    const requirePerformedMessagingMutation = (result: MessagingMutationResult): void => {
+        if (result.kind === "performed") return;
+        if (result.kind === "unsupported") {
+            throw new UnsupportedRcsActionError(result.action);
+        }
+        if (result.reason === "rcs-bridge-unavailable") {
             throw new BridgeUnavailableError();
         }
+        throw new RcsUnavailableError(RCS_UNAVAILABLE_OPERATION_ERROR.exampleMessage);
     };
-
-    /**
-     * The core attachment-send body — the exact pipeline `send-attachment` runs (iMessage Private
-     * API, or the RCS sidecar with its immediate-ack + async-failure path). Extracted so
-     * `send-contact` can build a .vcf and ship it through the SAME machinery instead of duplicating
-     * the send. The caller wraps this in {@link withIdempotency} by `tempGuid`.
-     */
-    const dispatchAttachment = async (att: {
-        chatGuid: string;
-        name: string;
-        /** Base64-encoded file bytes. */
-        data: string;
-        isAudioMessage?: boolean;
-        subject?: string;
-        effectId?: string;
-        selectedMessageGuid?: string;
-        partIndex?: number;
-        tempGuid?: string;
-    }): Promise<SendResult> => {
-        // RCS branch: base64 envelope → sidecar `POST /send-media` (UploadMedia + MediaContent).
-        // Same async-correlation contract as send-message: ack the tmpID, the real id arrives
-        // later on `/events`. `subject` doubles as the media caption (RCS has no subject line).
-        if (routesToRcs(att.chatGuid)) {
-            assertBridgeReady();
-            const rcsSender = deps.rcsSender!;
-            const convId = rcsConversationIdFromGuid(att.chatGuid);
-            const mime = mimeFromName(att.name);
-
-            // Immediate-ack when we have a tempGuid to correlate on AND a failure channel:
-            // ack NOW, relay in the background, and report a send-phase failure async via
-            // `message-send-error` (matched to the bubble by tempGuid). This keeps a slow
-            // photo from holding the request open long enough to surface as a false
-            // "connection refused" while the send actually completes. Mirrors the streamed
-            // upload route (attachmentUploadRoutes.ts).
-            if (att.tempGuid && deps.onRcsSendError) {
-                const tempGuid = att.tempGuid;
-                const onErr = deps.onRcsSendError;
-                const chatGuid = att.chatGuid;
-                void rcsSender
-                    .sendMedia(convId, att.subject ?? "", att.name, mime, att.data, tempGuid)
-                    .catch((err: unknown) => {
-                        // The idempotency cache holds this send's synthetic success ack (minted at
-                        // immediate-ack time) — evict it BEFORE reporting the failure, or the app's
-                        // same-tempGuid retry replays the stale "success" instead of re-sending.
-                        deps.idempotency?.evict(tempGuid);
-                        // Send-phase failure: nothing reached Google, so a retry can't duplicate —
-                        // mark transport/bridge-class failures retryable for the app's auto-retry.
-                        onErr(tempGuid, chatGuid, rcsSendErrorCode(err), isRetryableRcsSendError(err));
-                    });
-                return { guid: tempGuid, viaPrivateApi: false };
-            }
-
-            // No tempGuid (or no failure channel): stay synchronous so a failure still 500s.
-            const outcome = await rcsSender.sendMedia(
-                convId,
-                att.subject ?? "",
-                att.name,
-                mime,
-                att.data,
-                att.tempGuid
-            );
-            return { guid: outcome.tmpID, viaPrivateApi: false };
+    const requirePerformedMessagingReaction = (result: MessagingReactionResult): SendResult => {
+        if (result.kind === "performed") return result.result;
+        if (result.kind === "unsupported") throw new UnsupportedRcsReactionError();
+        if (result.reason === "rcs-bridge-unavailable") {
+            throw new BridgeUnavailableError();
         }
-        return deps.sender.sendAttachment({
-            chatGuid: att.chatGuid,
-            name: att.name,
-            dataBase64: att.data,
-            isAudioMessage: att.isAudioMessage,
-            subject: att.subject,
-            effectId: att.effectId,
-            selectedMessageGuid: att.selectedMessageGuid,
-            partIndex: att.partIndex,
-            tempGuid: att.tempGuid
-        });
+        throw new RcsUnavailableError(RCS_UNAVAILABLE_OPERATION_ERROR.exampleMessage);
+    };
+    const requireAdmittedMessagingTextSend = (
+        result: MessagingTextSendAdmission
+    ): Extract<MessagingTextSendAdmission, { kind: "ready" }> => {
+        if (result.kind === "ready") return result;
+        if (result.reason === "rcs-bridge-unavailable") {
+            throw new BridgeUnavailableError();
+        }
+        throw new RcsUnavailableError(RCS_UNAVAILABLE_OPERATION_ERROR.exampleMessage);
+    };
+    const requireAdmittedMessagingNewChat = (
+        result: MessagingNewChatAdmission
+    ): Extract<MessagingNewChatAdmission, { kind: "ready" }> => {
+        if (result.kind === "ready") return result;
+        if (result.reason === "rcs-bridge-unavailable") {
+            throw new BridgeUnavailableError();
+        }
+        throw new RcsUnavailableError(RCS_UNAVAILABLE_OPERATION_ERROR.exampleMessage);
+    };
+    const requireAdmittedMessagingAttachment = (
+        result: MessagingAttachmentAdmission
+    ): Extract<MessagingAttachmentAdmission, { kind: "ready" }> => {
+        if (result.kind === "ready") return result;
+        if (result.reason === "rcs-bridge-unavailable") {
+            throw new BridgeUnavailableError();
+        }
+        throw new RcsUnavailableError(RCS_UNAVAILABLE_OPERATION_ERROR.exampleMessage);
+    };
+    const requirePerformedIMessageOnlyMutation = (result: MessagingIMessageOnlyResult): void => {
+        if (result.kind === "performed") return;
+        throw new UnsupportedRcsActionError(result.action);
+    };
+    const requirePerformedMessagingEdit = (result: MessagingEditResult): SendResult => {
+        if (result.kind === "performed") return result.result;
+        throw new UnsupportedRcsActionError(result.action);
     };
 
     return [
-        defineOperation({
+        defineContractOperation({
             name: "send-message",
             method: "POST",
             path: "/api/v1/message/text",
@@ -270,11 +507,11 @@ export function buildActionOperations(deps: ActionOperationDeps): Operation[] {
                 ddScan: z.coerce.boolean().optional(),
                 tempGuid: z.string().optional(),
                 attributedBody: z.unknown().optional(),
-                // Explicit transport choice (send-method selector). "apple-script" forces plain-text
-                // GUI scripting; "private-api" requires the helper. Unset = prefer PA, fall back.
+                // "private-api" remains a compatibility spelling that returns the fixed unavailable
+                // failure in this retired-helper build. "apple-script" forces supported plain text.
                 method: z.enum(["private-api", "apple-script"]).optional(),
-                // @mention ranges over `text` (UTF-16 indices). When present + non-empty on a
-                // non-RCS chat, the send routes through the helper's `send-multipart` command.
+                // @mention ranges over `text` (UTF-16 indices). Non-RCS mentions retain the old
+                // multipart request shape but fail at the retired Private API transport.
                 mentions: z
                     .array(
                         z.object({
@@ -285,39 +522,34 @@ export function buildActionOperations(deps: ActionOperationDeps): Operation[] {
                     )
                     .optional()
             }),
-            summary: "Send a text message (effects, replies, @mentions, attributed body via Private API)",
+            outputSchema: SendResultSchema,
+            errors: actionOperationErrors("send-message"),
+            examples: [
+                {
+                    name: "sent-text",
+                    input: { chatGuid: "iMessage;-;example-chat", text: "Hello", method: "apple-script" },
+                    output: { guid: "example-message-guid", viaPrivateApi: false }
+                }
+            ],
+            summary: "Send a text message; retired Private API-only fidelity returns unavailable",
             handler: (_ctx, input) => {
-                const run = async (): Promise<SendResult> => {
-                    // RCS branch: route to the sidecar by guid prefix. The sidecar returns NO real
-                    // messageID synchronously (libgm gives a status enum only) — the real id lands
-                    // later on `/events` as a `new-message` (correlated by tmpID). So we ack with the
-                    // tmpID and `viaPrivateApi:false`, exactly like the iMessage AppleScript fallback
-                    // (guid absent), whose socket echo the app already reconciles by tempGuid.
-                    if (routesToRcs(input.chatGuid)) {
-                        assertBridgeReady();
-                        const convId = rcsConversationIdFromGuid(input.chatGuid);
-                        const outcome = await deps.rcsSender!.sendText(convId, input.text ?? "", input.tempGuid);
-                        return { guid: outcome.tmpID, viaPrivateApi: false };
-                    }
-                    // @mentions (iMessage only — the RCS branch returned above; RCS ignores mentions).
-                    // When the caller supplies mention ranges over a non-empty text, render them via the
-                    // helper's `send-multipart` command instead of the plain `send-message` text path.
-                    if (input.mentions && input.mentions.length > 0 && input.text) {
-                        return deps.sender.sendMultipart({
-                            chatGuid: input.chatGuid,
-                            parts: buildMentionParts(input.text, input.mentions),
-                            tempGuid: input.tempGuid,
-                            selectedMessageGuid: input.selectedMessageGuid,
-                            effectId: input.effectId
-                        });
-                    }
-                    return deps.sender.sendText(input);
-                };
+                const text = input.text;
+                const mentions = input.mentions;
+                const multipartParts = mentions && mentions.length > 0 && text
+                    ? () => buildMentionParts(text, mentions)
+                    : undefined;
+                // Classify and admit RCS before reserving the durable tempGuid. The returned
+                // dispatch is already bound to one transport and owns its uncertain-outcome rule.
+                const admitted = requireAdmittedMessagingTextSend(
+                    messagingGateway.admitTextSend(input, multipartParts)
+                );
                 // Dedup a retried send by tempGuid so the same message isn't sent twice.
-                return withIdempotency(deps, input.tempGuid, run);
+                return withIdempotency(deps, input.tempGuid, "send-message", input, lease =>
+                    admitted.dispatch(lease ? () => lease.retainRejection() : undefined)
+                );
             }
         }),
-        defineOperation({
+        defineContractOperation({
             name: "new-chat",
             method: "POST",
             path: "/api/v1/chat/new",
@@ -326,35 +558,32 @@ export function buildActionOperations(deps: ActionOperationDeps): Operation[] {
                 addresses: z.array(z.string().min(1)).min(1),
                 message: z.string().min(1),
                 service: z.string().optional(),
-                method: z.string().optional()
+                method: z.string().optional(),
+                tempGuid: z.string().optional()
             }),
-            summary: "Create a chat with addresses + an initial message (Private API / RCS sidecar)",
-            handler: async (_ctx, input) => {
-                // RCS branch: when the requested service is RCS, create the conversation via the
-                // sidecar (get-or-create for the first address), cache it so the read path sees it,
-                // send the initial message, and return the minted `RCS;-;` chat (a bare ChatV1 —
-                // the RN `SingleChat` schema accepts either `{ chat }` or a bare chat).
-                if (rcsActive() && (input.service ?? "").toUpperCase() === "RCS") {
-                    assertBridgeReady();
-                    const address = input.addresses[0];
-                    if (!address) throw new Error("new-chat: an address is required to start an RCS conversation");
-                    const conv = await deps.rcsSender!.getOrCreateConversation(address);
-                    deps.rcsCache?.upsertConversation(conv);
-                    // Send the initial message (new-chat's `message` is required); the resulting
-                    // `new-message` event fans out through the RcsListener like any other RCS send.
-                    if (input.message) await deps.rcsSender!.sendText(conv.conversationID, input.message);
-                    return mapRcsConversationToChat(conv, { withParticipants: true });
+            outputSchema: NewChatResultSchema,
+            errors: actionOperationErrors("new-chat"),
+            examples: [
+                {
+                    name: "created-rcs-chat",
+                    input: { addresses: ["+15551234567"], message: "Hello", service: "RCS" },
+                    output: { guid: "RCS;-;example-conversation" }
                 }
-                const { guid } = await deps.sender.createChat({
-                    addresses: input.addresses,
-                    service: input.service,
-                    message: input.message
-                });
-                // The RN Chat schema requires only `guid`; the rest hydrates from the chat sync.
-                return { guid };
+            ],
+            summary: "Create an RCS chat; iMessage chat creation requires the retired Private API",
+            handler: (_ctx, input) => {
+                // Service classification and bridge admission occur before the durable tempGuid
+                // reservation. The bound gateway dispatch owns conversation creation/caching and
+                // the initial message's uncertain-outcome rule.
+                const admitted = requireAdmittedMessagingNewChat(
+                    messagingGateway.admitNewChat(input)
+                );
+                return withIdempotency(deps, input.tempGuid, "new-chat", input, lease =>
+                    admitted.dispatch(lease ? () => lease.retainRejection() : undefined)
+                );
             }
         }),
-        defineOperation({
+        defineContractOperation({
             name: "send-attachment",
             method: "POST",
             path: "/api/v1/message/attachment",
@@ -371,24 +600,43 @@ export function buildActionOperations(deps: ActionOperationDeps): Operation[] {
                 partIndex: z.coerce.number().int().min(0).optional(),
                 tempGuid: z.string().optional()
             }),
-            summary: "Send a file attachment (Private API / RCS sidecar)",
-            handler: (_ctx, input) =>
+            outputSchema: SendResultSchema,
+            errors: actionOperationErrors("send-attachment", ATTACHMENT_DISPATCH_ERRORS),
+            examples: [
+                {
+                    name: "sent-rcs-attachment",
+                    input: {
+                        chatGuid: "RCS;-;example-conversation",
+                        name: "example.txt",
+                        data: "SGVsbG8="
+                    },
+                    output: { guid: "example-message-guid", viaPrivateApi: false }
+                }
+            ],
+            summary: "Send an RCS attachment; iMessage attachments require the retired Private API",
+            handler: (_ctx, input) => {
+                const admitted = requireAdmittedMessagingAttachment(
+                    messagingGateway.admitAttachmentSend(input.chatGuid)
+                );
                 // Dedup a retried attachment send by tempGuid so the same file isn't sent twice.
-                withIdempotency(deps, input.tempGuid, () =>
-                    dispatchAttachment({
-                        chatGuid: input.chatGuid,
-                        name: input.name,
-                        data: input.data,
-                        isAudioMessage: input.isAudioMessage,
-                        subject: input.subject,
-                        effectId: input.effectId,
-                        selectedMessageGuid: input.selectedMessageGuid,
-                        partIndex: input.partIndex,
-                        tempGuid: input.tempGuid
-                    })
-                )
+                return withIdempotency(deps, input.tempGuid, "send-attachment", input, lease =>
+                    admitted.dispatch(
+                        {
+                            name: input.name,
+                            dataBase64: input.data,
+                            isAudioMessage: input.isAudioMessage,
+                            subject: input.subject,
+                            effectId: input.effectId,
+                            selectedMessageGuid: input.selectedMessageGuid,
+                            partIndex: input.partIndex,
+                            tempGuid: input.tempGuid
+                        },
+                        lease
+                    )
+                );
+            }
         }),
-        defineOperation({
+        defineContractOperation({
             name: "send-contact",
             method: "POST",
             path: "/api/v1/message/contact",
@@ -399,12 +647,8 @@ export function buildActionOperations(deps: ActionOperationDeps): Operation[] {
                     firstName: z.string().optional(),
                     lastName: z.string().optional(),
                     organization: z.string().optional(),
-                    phones: z
-                        .array(z.object({ number: z.string().min(1), label: z.string().optional() }))
-                        .optional(),
-                    emails: z
-                        .array(z.object({ address: z.string().min(1), label: z.string().optional() }))
-                        .optional(),
+                    phones: z.array(z.object({ number: z.string().min(1), label: z.string().optional() })).optional(),
+                    emails: z.array(z.object({ address: z.string().min(1), label: z.string().optional() })).optional(),
                     // Send fidelity, carried through exactly like send-attachment.
                     subject: z.string().optional(),
                     effectId: z.string().optional(),
@@ -425,11 +669,28 @@ export function buildActionOperations(deps: ActionOperationDeps): Operation[] {
                         ),
                     { message: "a contact needs at least a name, organization, phone, or email" }
                 ),
-            summary: "Send a contact card — server builds a vCard 3.0 and sends it as an attachment",
+            outputSchema: SendResultSchema,
+            errors: actionOperationErrors("send-contact", ATTACHMENT_DISPATCH_ERRORS),
+            examples: [
+                {
+                    name: "sent-rcs-contact",
+                    input: {
+                        chatGuid: "RCS;-;example-conversation",
+                        firstName: "Example",
+                        lastName: "Person"
+                    },
+                    output: { guid: "example-message-guid", viaPrivateApi: false }
+                }
+            ],
+            summary: "Send an RCS contact card; iMessage contact attachments require the retired Private API",
             handler: (_ctx, input) => {
+                const admitted = requireAdmittedMessagingAttachment(
+                    messagingGateway.admitAttachmentSend(input.chatGuid)
+                );
                 // Server-side vCard assembly: the client sends structured fields, we build a
                 // standards-correct .vcf and route the bytes through the SAME attachment pipeline
-                // send-attachment uses (iMessage Private API, or the RCS sidecar by guid prefix).
+                // send-attachment uses. RCS remains live; the retained iMessage branch fails closed
+                // at the retired Private API transport.
                 const contact: ContactCardV1 = {
                     firstName: input.firstName,
                     lastName: input.lastName,
@@ -440,21 +701,23 @@ export function buildActionOperations(deps: ActionOperationDeps): Operation[] {
                 const data = Buffer.from(buildVCard(contact), "utf8").toString("base64");
                 const name = contactFileName(contact);
                 // Dedup a retried contact send by tempGuid so the same card isn't sent twice.
-                return withIdempotency(deps, input.tempGuid, () =>
-                    dispatchAttachment({
-                        chatGuid: input.chatGuid,
-                        name,
-                        data,
-                        subject: input.subject,
-                        effectId: input.effectId,
-                        selectedMessageGuid: input.selectedMessageGuid,
-                        partIndex: input.partIndex,
-                        tempGuid: input.tempGuid
-                    })
+                return withIdempotency(deps, input.tempGuid, "send-contact", input, lease =>
+                    admitted.dispatch(
+                        {
+                            name,
+                            dataBase64: data,
+                            subject: input.subject,
+                            effectId: input.effectId,
+                            selectedMessageGuid: input.selectedMessageGuid,
+                            partIndex: input.partIndex,
+                            tempGuid: input.tempGuid
+                        },
+                        lease
+                    )
                 );
             }
         }),
-        defineOperation({
+        defineContractOperation({
             name: "send-reaction",
             method: "POST",
             path: "/api/v1/message/react",
@@ -479,92 +742,87 @@ export function buildActionOperations(deps: ActionOperationDeps): Operation[] {
                     message: 'reactionEmoji is only valid when reactionType is "emoji" or "-emoji"',
                     path: ["reactionEmoji"]
                 }),
-            summary: "Send a tapback — classic or an arbitrary-emoji tapback (Private API / RCS sidecar)",
-            handler: async (_ctx, input) => {
-                // RCS branch: map the BB tapback → an emoji + add/remove, target the sidecar message id
-                // (strip the `rcs-` guid prefix). A tapback with no RCS-emoji representation (e.g. a
-                // sticker tapback) errors cleanly rather than silently no-op'ing.
-                if (routesToRcs(input.chatGuid)) {
-                    assertBridgeReady();
-                    const resolved = resolveOutboundReaction(input.reactionType, input.reactionEmoji);
-                    if (!resolved) {
-                        throw new Error(`RCS reactions cannot represent tapback "${input.reactionType}"`);
-                    }
-                    const targetId = input.messageGuid.startsWith(RCS_MSG_GUID_PREFIX)
-                        ? input.messageGuid.slice(RCS_MSG_GUID_PREFIX.length)
-                        : input.messageGuid;
-                    await deps.rcsSender!.sendReaction(
-                        rcsConversationIdFromGuid(input.chatGuid),
-                        targetId,
-                        resolved.emoji,
-                        resolved.action
-                    );
-                    // No synchronous reaction guid from Google Messages; ack the target guid (the app
-                    // reconciles its optimistic tapback on the `/events` echo). Mirrors send-message RCS.
-                    return { guid: input.messageGuid, viaPrivateApi: false };
+            outputSchema: SendResultSchema,
+            errors: actionOperationErrors("send-reaction", [UNSUPPORTED_RCS_REACTION_ERROR]),
+            examples: [
+                {
+                    name: "sent-rcs-reaction",
+                    input: {
+                        chatGuid: "RCS;-;example-conversation",
+                        reactionType: "love",
+                        messageGuid: "example-message-guid"
+                    },
+                    output: { guid: "example-message-guid", viaPrivateApi: false }
                 }
-                return deps.sender.sendReaction({
+            ],
+            summary: "Send an RCS reaction; iMessage reactions require the retired Private API",
+            handler: async (_ctx, input) => {
+                return requirePerformedMessagingReaction(await messagingGateway.sendReaction({
                     chatGuid: input.chatGuid,
                     messageGuid: input.messageGuid,
                     reactionType: input.reactionType,
-                    emoji: input.reactionEmoji,
+                    reactionEmoji: input.reactionEmoji,
                     partIndex: input.partIndex
-                });
+                }));
             }
         }),
-        defineOperation({
+        defineContractOperation({
             name: "start-typing",
             method: "POST",
             path: "/api/v1/chat/:guid/typing",
             auth: true,
             input: z.object({ guid: z.string().min(1) }),
-            summary: "Start the typing indicator (Private API)",
-            handler: async (_ctx, input) => {
-                if (routesToRcs(input.guid)) {
-                    // RCS: real sidecar `POST /typing` (start).
-                    await deps.rcsSender!.setTyping(rcsConversationIdFromGuid(input.guid), true);
-                    return { typing: true };
+            outputSchema: StartedTypingResultSchema,
+            errors: actionOperationErrors("start-typing"),
+            examples: [
+                {
+                    name: "rcs-typing-started",
+                    input: { guid: "RCS;-;example-conversation" },
+                    output: { typing: true }
                 }
-                await deps.sender.setTyping(input.guid, true);
-                return { typing: true };
+            ],
+            summary: "Start an RCS typing indicator; iMessage typing requires the retired Private API",
+            handler: async (_ctx, input) => {
+                requirePerformedMessagingMutation(await messagingGateway.setTyping(input.guid, true));
+                return { typing: true as const };
             }
         }),
-        defineOperation({
+        defineContractOperation({
             name: "stop-typing",
             method: "DELETE",
             path: "/api/v1/chat/:guid/typing",
             auth: true,
             input: z.object({ guid: z.string().min(1) }),
-            summary: "Stop the typing indicator (Private API)",
+            outputSchema: StoppedTypingResultSchema,
+            errors: [UNSUPPORTED_RCS_ACTION_ERRORS["stop-typing"]],
+            summary: "Retired iMessage compatibility route; RCS stop-typing is unsupported",
             handler: async (_ctx, input) => {
-                if (routesToRcs(input.guid)) {
-                    // RCS: the sidecar's typing route is START-ONLY — this POSTs typing:false but the
-                    // sidecar treats it as a no-op (the recipient indicator times out). See RcsSender.
-                    await deps.rcsSender!.setTyping(rcsConversationIdFromGuid(input.guid), false);
-                    return { typing: false };
-                }
-                await deps.sender.setTyping(input.guid, false);
-                return { typing: false };
+                requirePerformedMessagingMutation(await messagingGateway.setTyping(input.guid, false));
+                return { typing: false as const };
             }
         }),
-        defineOperation({
+        defineContractOperation({
             name: "mark-chat-read",
             method: "POST",
             path: "/api/v1/chat/:guid/read",
             auth: true,
             input: z.object({ guid: z.string().min(1) }),
-            summary: "Mark a chat read (Private API)",
-            handler: async (_ctx, input) => {
-                if (routesToRcs(input.guid)) {
-                    // RCS: real sidecar `POST /mark-read` (defaults to the conversation's latest message).
-                    await deps.rcsSender!.markRead(rcsConversationIdFromGuid(input.guid));
-                    return { read: true };
+            outputSchema: ReadResultSchema,
+            errors: actionOperationErrors("mark-chat-read"),
+            examples: [
+                {
+                    name: "rcs-marked-read",
+                    input: { guid: "RCS;-;example-conversation" },
+                    output: { read: true }
                 }
-                await deps.sender.markRead(input.guid);
-                return { read: true };
+            ],
+            summary: "Mark an RCS chat read; iMessage read mutation requires the retired Private API",
+            handler: async (_ctx, input) => {
+                requirePerformedMessagingMutation(await messagingGateway.setReadState(input.guid, true));
+                return { read: true as const };
             }
         }),
-        defineOperation({
+        defineContractOperation({
             name: "edit-message",
             method: "POST",
             path: "/api/v1/message/:guid/edit",
@@ -576,17 +834,20 @@ export function buildActionOperations(deps: ActionOperationDeps): Operation[] {
                 backwardsCompatText: z.string().optional(),
                 partIndex: z.coerce.number().int().min(0).optional()
             }),
-            summary: "Edit a sent message (Private API, macOS 13+)",
-            handler: (_ctx, input) =>
-                deps.sender.editMessage({
+            outputSchema: SendResultSchema,
+            errors: [UNSUPPORTED_RCS_ACTION_ERRORS["edit-message"]],
+            summary: "Retired Private API compatibility route; RCS message editing is unsupported",
+            handler: async (_ctx, input) => {
+                return requirePerformedMessagingEdit(await messagingGateway.editMessage({
                     chatGuid: input.chatGuid,
                     messageGuid: input.guid,
                     editedText: input.editedText,
                     backwardsCompatText: input.backwardsCompatText,
                     partIndex: input.partIndex
-                })
+                }));
+            }
         }),
-        defineOperation({
+        defineContractOperation({
             name: "unsend-message",
             method: "POST",
             path: "/api/v1/message/:guid/unsend",
@@ -596,27 +857,37 @@ export function buildActionOperations(deps: ActionOperationDeps): Operation[] {
                 chatGuid: z.string().min(1),
                 partIndex: z.coerce.number().int().min(0).optional()
             }),
-            summary: "Unsend a message (Private API, macOS 13+)",
+            outputSchema: UnsentResultSchema,
+            errors: [UNSUPPORTED_RCS_ACTION_ERRORS["unsend-message"]],
+            summary: "Retired Private API compatibility route; RCS unsend is unsupported",
             handler: async (_ctx, input) => {
-                await deps.sender.unsendMessage({ chatGuid: input.chatGuid, messageGuid: input.guid, partIndex: input.partIndex });
-                return { unsent: true };
+                requirePerformedIMessageOnlyMutation(await messagingGateway.unsendMessage({
+                    chatGuid: input.chatGuid,
+                    messageGuid: input.guid,
+                    partIndex: input.partIndex
+                }));
+                return { unsent: true as const };
             }
         }),
-        // ── Group management (Private API — helper drives IMChat directly) ─────────────
-        defineOperation({
+        // ── Retired Private API group-management compatibility routes ─────────────
+        defineContractOperation({
             name: "rename-chat",
             method: "PUT",
             path: "/api/v1/chat/:guid",
             auth: true,
             // displayName may be empty (clearing a group's custom name is valid in iMessage).
             input: z.object({ guid: z.string().min(1), displayName: z.string() }),
-            summary: "Rename a group chat (Private API)",
+            outputSchema: ChatReadBackResultSchema,
+            errors: [UNSUPPORTED_RCS_ACTION_ERRORS["rename-chat"], CHAT_READBACK_NOT_FOUND_ERROR],
+            summary: "Retired Private API compatibility route for renaming an iMessage group",
             handler: async (_ctx, input) => {
-                await deps.sender.renameChat(input.guid, input.displayName);
+                requirePerformedIMessageOnlyMutation(
+                    await messagingGateway.renameChat(input.guid, input.displayName)
+                );
                 return readChatBack(deps.chatReader, input.guid);
             }
         }),
-        defineOperation({
+        defineContractOperation({
             name: "update-participant",
             method: "POST",
             path: "/api/v1/chat/:guid/participant/:action",
@@ -626,26 +897,31 @@ export function buildActionOperations(deps: ActionOperationDeps): Operation[] {
                 action: z.enum(["add", "remove"]),
                 address: z.string().min(1)
             }),
-            summary: "Add or remove a group participant (Private API)",
+            outputSchema: ChatReadBackResultSchema,
+            errors: [UNSUPPORTED_RCS_ACTION_ERRORS["update-participant"], CHAT_READBACK_NOT_FOUND_ERROR],
+            summary: "Retired Private API compatibility route for iMessage group participants",
             handler: async (_ctx, input) => {
-                if (input.action === "add") await deps.sender.addParticipant(input.guid, input.address);
-                else await deps.sender.removeParticipant(input.guid, input.address);
+                requirePerformedIMessageOnlyMutation(
+                    await messagingGateway.updateParticipant(input.guid, input.action, input.address)
+                );
                 return readChatBack(deps.chatReader, input.guid);
             }
         }),
-        defineOperation({
+        defineContractOperation({
             name: "leave-chat",
             method: "POST",
             path: "/api/v1/chat/:guid/leave",
             auth: true,
             input: z.object({ guid: z.string().min(1) }),
-            summary: "Leave a group chat (Private API)",
+            outputSchema: LeftResultSchema,
+            errors: [UNSUPPORTED_RCS_ACTION_ERRORS["leave-chat"]],
+            summary: "Retired Private API compatibility route for leaving an iMessage group",
             handler: async (_ctx, input) => {
-                await deps.sender.leaveChat(input.guid);
-                return { left: true };
+                requirePerformedIMessageOnlyMutation(await messagingGateway.leaveChat(input.guid));
+                return { left: true as const };
             }
         }),
-        defineOperation({
+        defineContractOperation({
             // The SET counterpart is the multipart route in `groupIconRoutes.ts` (an uploaded image
             // can't ride the JSON operation layer); removal has no body, so it's a plain operation.
             name: "remove-group-icon",
@@ -653,56 +929,68 @@ export function buildActionOperations(deps: ActionOperationDeps): Operation[] {
             path: "/api/v1/chat/:guid/icon",
             auth: true,
             input: z.object({ guid: z.string().min(1) }),
-            summary: "Remove a group chat's photo (Private API)",
+            outputSchema: RemovedResultSchema,
+            errors: [UNSUPPORTED_RCS_ACTION_ERRORS["remove-group-icon"]],
+            summary: "Retired Private API compatibility route for removing an iMessage group photo",
             handler: async (_ctx, input) => {
-                // An empty filePath tells the helper's `update-group-photo` to clear the photo.
-                await deps.sender.setGroupPhoto(input.guid);
-                return { removed: true };
+                // Preserve the legacy empty-path request shape; the retired transport rejects it.
+                requirePerformedIMessageOnlyMutation(
+                    await messagingGateway.removeGroupIcon(input.guid)
+                );
+                return { removed: true as const };
             }
         }),
-        defineOperation({
+        defineContractOperation({
             name: "mark-chat-unread",
             method: "POST",
             path: "/api/v1/chat/:guid/unread",
             auth: true,
             input: z.object({ guid: z.string().min(1) }),
-            summary: "Mark a chat unread (Private API)",
-            // iMessage-only: the RCS sidecar has no unread endpoint, so (unlike mark-chat-read)
-            // there's no RCS branch — an RCS guid would surface a clean Private-API error.
+            outputSchema: UnreadResultSchema,
+            errors: [UNSUPPORTED_RCS_ACTION_ERRORS["mark-chat-unread"]],
+            summary: "Retired Private API compatibility route; RCS mark-unread is unsupported",
             handler: async (_ctx, input) => {
-                await deps.sender.markUnread(input.guid);
-                return { unread: true };
+                requirePerformedMessagingMutation(await messagingGateway.setReadState(input.guid, false));
+                return { unread: true as const };
             }
         }),
-        // ── Destructive deletes (Private API only; no AppleScript path, no undo) ────────────
-        defineOperation({
+        // ── Retired destructive Private API compatibility routes ────────────
+        defineContractOperation({
             name: "delete-chat",
             method: "DELETE",
             path: "/api/v1/chat/:guid",
             auth: true,
             input: z.object({ guid: z.string().min(1) }),
-            summary: "Delete a chat from Messages (Private API — DESTRUCTIVE, no undo)",
+            outputSchema: DeletedResultSchema,
+            errors: [UNSUPPORTED_RCS_ACTION_ERRORS["delete-chat"]],
+            summary: "Retired Private API compatibility route for deleting an iMessage chat",
             handler: async (_ctx, input) => {
-                await deps.sender.deleteChat(input.guid);
-                return { deleted: true };
+                requirePerformedIMessageOnlyMutation(await messagingGateway.deleteChat(input.guid));
+                return { deleted: true as const };
             }
         }),
-        defineOperation({
+        defineContractOperation({
             name: "delete-message",
             method: "DELETE",
             path: "/api/v1/message/:guid",
             auth: true,
-            // chatGuid is required (the helper locates the message within its chat, like unsend).
+            // chatGuid remains required by the frozen legacy route contract.
             // The client sends it in the body or as ?chatGuid= — the router merges both into input.
             input: z.object({
                 guid: z.string().min(1),
                 chatGuid: z.string().min(1),
                 partIndex: z.coerce.number().int().min(0).optional()
             }),
-            summary: "Delete a message from a conversation (Private API — DESTRUCTIVE, no undo)",
+            outputSchema: DeletedResultSchema,
+            errors: [UNSUPPORTED_RCS_ACTION_ERRORS["delete-message"]],
+            summary: "Retired Private API compatibility route for deleting an iMessage message",
             handler: async (_ctx, input) => {
-                await deps.sender.deleteMessage({ chatGuid: input.chatGuid, messageGuid: input.guid, partIndex: input.partIndex });
-                return { deleted: true };
+                requirePerformedIMessageOnlyMutation(await messagingGateway.deleteMessage({
+                    chatGuid: input.chatGuid,
+                    messageGuid: input.guid,
+                    partIndex: input.partIndex
+                }));
+                return { deleted: true as const };
             }
         })
     ];

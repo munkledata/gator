@@ -1,25 +1,70 @@
-import { ScheduledMessageItem } from 'app/components/tables/ScheduledMessagesTable';
-import { invoke } from 'lib/apiClient';
-import { MultiSelectValue } from '../types';
+import { ApiError, invoke, type ShellVoidResultChannel } from 'lib/apiClient';
+import { adminContractClient } from 'lib/adminContractClient';
+import {
+    type ActivateLanResult,
+    type AdminAlert,
+    type AttachmentCacheClearResult,
+    type AttachmentCacheInfo,
+    type Contact,
+    type ContactPermissionStatus,
+    type DeviceSummary,
+    DEFAULT_DEVICE_CREDENTIAL_SCOPES,
+    type DeviceCredentialSummary,
+    type EnvironmentInfo,
+    type FirebaseSetupState as ContractFirebaseSetupState,
+    type FcmStatus,
+    type FindMyKeysStatus,
+    type ImportFindMyKeysResult,
+    type IssueDeviceCredentialResult,
+    type GenerateVapidKeysResult,
+    type PrivateApiStatus,
+    type ReinjectHelperResult,
+    type SendTestNotificationResult,
+    type StartFirebaseSetupResult,
+    type WebPushMutationResult,
+    type WebPushStatus,
+    type ZrokStartResult
+} from '@bluebubbles/admin-contract';
+import {
+    parseLegacyConfigUpdate,
+    type ConfigState,
+    type ConfigValueMap
+} from '../configContract';
 
-export const getConfig = async () => {
-    return await invoke('get-config');
+export type {
+    AttachmentCacheClearResult,
+    AttachmentCacheInfo,
+    ContactPermissionStatus,
+    DeviceSummary,
+    EnvironmentInfo,
+    FcmStatus,
+    FindMyKeyStatus,
+    FindMyKeysStatus,
+    WebPushStatus
+} from '@bluebubbles/admin-contract';
+export type ContactSummary = Contact;
+export type ConfigPatch = Partial<ConfigValueMap>;
+
+export const getConfig = async (): Promise<unknown> => {
+    return await adminContractClient.getConfig();
 };
 
-export const getEnv = async () => {
-    return await invoke('get-env');
+export const updateConfig = async (patch: ConfigPatch): Promise<ConfigState> => {
+    const response = await adminContractClient.updateConfig(patch);
+    const parsed = parseLegacyConfigUpdate(response);
+    if (parsed.quarantinedKeys.length > 0) {
+        throw new Error('The server returned unsupported configuration fields');
+    }
+    return parsed.values;
+};
+
+export const getEnv = async (): Promise<EnvironmentInfo> => {
+    return await adminContractClient.getEnvironment();
 };
 
 // --- Find My decryption keys (macOS 14.4+) ---
-export type FindMyKeyStatus = { present: boolean; valid: boolean };
-export type FindMyKeysStatus = {
-    LocalStorage: FindMyKeyStatus;
-    FMIP: FindMyKeyStatus;
-    FMF: FindMyKeyStatus;
-};
-
 export const getFindMyKeysStatus = async (): Promise<FindMyKeysStatus> => {
-    return (await invoke('get-findmy-keys-status')) as FindMyKeysStatus;
+    return await adminContractClient.getFindMyKeyStatus();
 };
 
 /**
@@ -28,53 +73,57 @@ export const getFindMyKeysStatus = async (): Promise<FindMyKeysStatus> => {
  */
 export const importFindMyKeys = async (): Promise<{
     canceled: boolean;
-    result: Record<string, 'imported' | 'invalid' | 'missing'> | null;
+    result: ImportFindMyKeysResult | null;
 }> => {
-    const picked = (await invoke('pick-folder')) as { path: string | null };
-    if (!picked?.path) return { canceled: true, result: null };
-    const result = (await invoke('import-findmy-keys', { sourceDir: picked.path })) as Record<
-        string,
-        'imported' | 'invalid' | 'missing'
-    >;
-    return { canceled: false, result };
+    const sourceDir = await invoke('pick-folder');
+    if (sourceDir === null) return { canceled: true, result: null };
+    return {
+        canceled: false,
+        result: await adminContractClient.importFindMyKeys({ sourceDir })
+    };
 };
 
-export const getDevices = async () => {
-    return await invoke('get-devices');
+export const getDevices = async (): Promise<DeviceSummary[]> => {
+    return (await adminContractClient.listDevices()).devices;
 };
 
-export interface FcmStatus {
-    configured: boolean;
-    projectId: string | null;
-    clientEmail: string | null;
-    /** Whether a Google OAuth client is configured (so automatic setup is available). */
-    oauthClientConfigured?: boolean;
-}
+export const getDeviceCredentials = async (): Promise<DeviceCredentialSummary[]> => {
+    return (await adminContractClient.listDeviceCredentials()).credentials;
+};
+
+export const issueDeviceCredential = async (name: string): Promise<IssueDeviceCredentialResult> => {
+    return await adminContractClient.issueDeviceCredential({
+        name,
+        scopes: [...DEFAULT_DEVICE_CREDENTIAL_SCOPES]
+    });
+};
+
+export const revokeDeviceCredential = async (id: string) => {
+    return await adminContractClient.revokeDeviceCredential({ id });
+};
 
 /** Whether the Firebase service account is configured (and, if so, which project). */
 export const getFcmStatus = async (): Promise<FcmStatus> => {
-    return await invoke('get-fcm-status');
+    return await adminContractClient.getFcmStatus();
 };
 
 /** Save the user's own Google OAuth client (for the automatic Firebase setup). */
 export const setFcmOAuthClient = async (clientId: string, clientSecret?: string) => {
-    return await invoke('set-fcm-oauth-client', { clientId, clientSecret });
+    return await adminContractClient.setFcmOAuthClient({ clientId, clientSecret });
 };
 
 /** Begin the automatic setup; returns the Google consent URL to open in the browser. */
-export const startFirebaseSetup = async (): Promise<{ success: boolean; url?: string; message?: string }> => {
-    return await invoke('start-firebase-setup');
+export const startFirebaseSetup = async (): Promise<StartFirebaseSetupResult> => {
+    return await adminContractClient.startFirebaseSetup();
 };
 
-export interface FirebaseSetupState {
-    status: 'idle' | 'awaiting-consent' | 'provisioning' | 'completed' | 'error';
-    step?: string;
-    projectId?: string;
-    error?: string;
-}
+/** Renderer view state also permits one local optimistic label while opening Google consent. */
+export type FirebaseSetupState =
+    | Exclude<ContractFirebaseSetupState, { status: 'awaiting-consent' }>
+    | { status: 'awaiting-consent'; step?: string };
 
-export const getFirebaseSetupStatus = async (): Promise<FirebaseSetupState> => {
-    return await invoke('get-firebase-setup-status');
+export const getFirebaseSetupStatus = async (): Promise<ContractFirebaseSetupState> => {
+    return await adminContractClient.getFirebaseSetupStatus();
 };
 
 /** Open a URL in the user's default browser (Electron host only). */
@@ -82,155 +131,240 @@ export const openExternalUrl = async (url: string) => {
     return await invoke('open-external', url);
 };
 
-export interface WebPushStatus {
-    /** base64url VAPID public key (the browser's applicationServerKey). */
-    publicKey: string | null;
-    enabled: boolean;
-    configured: boolean;
-    subject: string;
-}
-
 /** Current Web Push (VAPID) status — public key, whether configured, and contact subject. */
 export const getVapidPublicKey = async (): Promise<WebPushStatus> => {
-    return await invoke('get-vapid-public-key');
+    return await adminContractClient.getWebPushStatus();
 };
 
 /** Generate (or regenerate) the VAPID key pair; returns the public key. */
-export const generateVapidKeys = async (subject?: string): Promise<{ success: boolean; publicKey?: string }> => {
-    return await invoke('generate-vapid-keys', subject ? { subject } : {});
+export const generateVapidKeys = async (subject?: string): Promise<GenerateVapidKeysResult> => {
+    return await adminContractClient.generateVapidKeys(subject);
 };
 
 /** Set the VAPID contact subject (mailto: or https:). */
-export const setWebPushSubject = async (subject: string) => {
-    return await invoke('set-webpush-subject', { subject });
+export const setWebPushSubject = async (subject: string): Promise<WebPushMutationResult> => {
+    return await adminContractClient.setWebPushSubject(subject);
 };
 
 /** Turn Web Push off (keys are kept). */
-export const disableWebPush = async () => {
-    return await invoke('disable-webpush');
+export const disableWebPush = async (): Promise<WebPushMutationResult> => {
+    return await adminContractClient.disableWebPush();
 };
 
-export const getAlerts = async () => {
-    return await invoke('get-alerts');
+export const getAlerts = async (): Promise<AdminAlert[]> => {
+    return (await adminContractClient.listAlerts()).alerts;
 };
 
-export const openLogLocation = async () => {
-    return await invoke('open-log-location');
+export const openLogLocation = (): Promise<string> => invoke('open-log-location');
+
+const invokeShellAction = async (channel: ShellVoidResultChannel): Promise<void> => {
+    await invoke(channel);
 };
 
-export const openAppLocation = async () => {
-    return await invoke('open-app-location');
-};
+export const openAppLocation = (): Promise<void> => invokeShellAction('open-app-location');
 
-export const restartViaTerminal = async () => {
-    return await invoke('restart-via-terminal');
-};
+export const restartViaTerminal = (): Promise<void> => invokeShellAction('restart-via-terminal');
 
-export const restartServices = async () => {
-    return await invoke('hot-restart');
-};
+export const restartServices = (): Promise<void> => invokeShellAction('hot-restart');
 
-export const fullRestart = async () => {
-    return await invoke('full-restart');
-};
+export const fullRestart = (): Promise<void> => invokeShellAction('full-restart');
 
 export const clearDevices = async () => {
-    return await invoke('purge-devices');
-};
-
-export const clearEventCache = async () => {
-    return await invoke('purge-event-cache');
+    return await adminContractClient.purgeDevices();
 };
 
 export const getPrivateApiRequirements = async () => {
-    return await invoke('get-private-api-requirements');
+    return await adminContractClient.getPrivateApiRequirements();
 };
 
 /** Send a test push to every registered device. Returns per-attempt counts (+ whether push is configured). */
-export const sendTestNotification = async (): Promise<{ total: number; sent: number; failed: number; configured: boolean }> => {
-    return (await invoke('send-test-notification')) as { total: number; sent: number; failed: number; configured: boolean };
+export const sendTestNotification = async (): Promise<SendTestNotificationResult> => {
+    return await adminContractClient.sendTestNotification();
 };
 
 export const checkPermissions = async () => {
-    return await invoke('check-permissions');
+    return await adminContractClient.getPermissions();
 };
 
-export const getWebhooks = async () => {
-    return await invoke('get-webhooks');
+export const getContacts = async (): Promise<ContactSummary[]> => {
+    return (await adminContractClient.listContacts()).contacts;
 };
 
-export const createWebhook = async (payload: { url: string, events: Array<MultiSelectValue>, secret?: string }) => {
-    return await invoke('create-webhook', payload);
+export const getContactPermissionStatus = async (): Promise<ContactPermissionStatus> => {
+    return (await adminContractClient.contactPermissionStatus()).status;
 };
 
-export const deleteWebhook = async ({ url = null, id = null }: { url?: string | null, id?: number | null }) => {
-    return await invoke('delete-webhook', { url, id });
+export const requestContactPermission = async (): Promise<ContactPermissionStatus> => {
+    return (await adminContractClient.requestContactPermission()).status;
 };
 
-export const updateWebhook = async ({ id, url, events, secret }: { id: number, url?: string, events?: Array<MultiSelectValue>, secret?: string }) => {
-    return await invoke('update-webhook', { id, url, events, secret });
+export const openFullDiskPrefs = (): Promise<void> => invokeShellAction('open-fulldisk-preferences');
+
+export const openAccessibilityPrefs = (): Promise<void> =>
+    invokeShellAction('open-accessibility-preferences');
+
+export const getPrivateApiStatus = async (): Promise<PrivateApiStatus> => {
+    return await adminContractClient.getPrivateApiStatus();
 };
 
-export const openFullDiskPrefs = async () => {
-    return await invoke('open-fulldisk-preferences');
+export const reinjectHelper = async (): Promise<ReinjectHelperResult> => {
+    return await adminContractClient.reinjectHelper();
 };
 
-export const openAccessibilityPrefs = async () => {
-    return await invoke('open-accessibility-preferences');
+export const getAttachmentCacheInfo = async (): Promise<AttachmentCacheInfo> => {
+    return await adminContractClient.getAttachmentCacheInfo();
 };
 
-export const getPrivateApiStatus = async () => {
-    return await invoke('get-private-api-status');
+export const clearAttachmentCache = async (): Promise<AttachmentCacheClearResult> => {
+    return await adminContractClient.clearAttachmentCache();
 };
 
-export const reinjectHelper = async () => {
-    return await invoke('reinject-helper');
+export const getBinaryPath = (): Promise<string> => invoke('get-binary-path');
+
+/** Stop any active Zrok share and atomically select the private LAN connection mode. */
+export const activateLan = async (): Promise<ActivateLanResult> => {
+    return await adminContractClient.activateLan();
 };
 
-export const getAttachmentCacheInfo = async () => {
-    return await invoke('get-attachment-cache-info');
+export type ZrokStatus = ZrokStartResult;
+
+export type ZrokActivationErrorCode =
+    | 'selection_failed'
+    | 'start_failed'
+    | 'shutdown_unconfirmed'
+    | 'binary_unavailable'
+    | 'readiness_timeout'
+    | 'disabled'
+    | 'stopped'
+    | 'share_failed';
+
+const ZROK_ACTIVATION_ERROR_MESSAGES: Record<ZrokActivationErrorCode, string> = {
+    selection_failed:
+        'The Zrok selection could not be confirmed and may already be saved. ' +
+        'Review the connection settings before trying again.',
+    start_failed:
+        'Zrok startup could not be confirmed. The saved Zrok selection may be active now or retry when ' +
+        'Gator restarts. Review the connection status before trying again.',
+    shutdown_unconfirmed:
+        'Zrok did not become ready, and Gator could not confirm it stopped. ' +
+        'The tunnel may still be publicly reachable; review the local zrok process before trying again.',
+    binary_unavailable: 'The zrok binary is not available. Restore the bundled zrok tool before trying again.',
+    readiness_timeout:
+        'Zrok did not provide a public URL before the deadline and was stopped. ' +
+        'Zrok remains selected and will try again when Gator restarts.',
+    disabled: 'Zrok is disabled. Save the zrok tunnel selection, then try again.',
+    stopped: 'Zrok stopped before it became ready. Try again.',
+    share_failed:
+        'Zrok did not confirm a new public share. Because Zrok remains selected, a tunnel may still be running ' +
+        'or may retry and become public. Review the connection status before continuing.'
 };
 
-export const clearAttachmentCache = async () => {
-    return await invoke('clear-attachment-caches');
+export const getZrokActivationErrorMessage = (code: unknown): string | null => {
+    if (
+        typeof code !== 'string' ||
+        !Object.prototype.hasOwnProperty.call(ZROK_ACTIVATION_ERROR_MESSAGES, code)
+    ) {
+        return null;
+    }
+    return ZROK_ACTIVATION_ERROR_MESSAGES[code as ZrokActivationErrorCode];
 };
 
-export const deleteScheduledMessage = async (id: number) => {
-    return await invoke('delete-scheduled-message', id);
+export class ZrokActivationError extends Error {
+    readonly code: ZrokActivationErrorCode;
+
+    constructor(code: ZrokActivationErrorCode) {
+        super(getZrokActivationErrorMessage(code) ?? 'Zrok setup could not be completed. Try again.');
+        this.name = 'ZrokActivationError';
+        this.code = code;
+    }
+}
+
+/** Save and confirm zrok selection before using the already-enrolled local profile. */
+const hasErrorType = (error: unknown, type: string): boolean => {
+    try {
+        return error instanceof ApiError && error.type === type;
+    } catch {
+        return false;
+    }
 };
 
-export const deleteScheduledMessages = async () => {
-    return await invoke('delete-scheduled-messages');
+const isConfirmedZrokSelection = (value: unknown): boolean => {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+    try {
+        const record = value as Record<PropertyKey, unknown>;
+        const proxyService = Reflect.getOwnPropertyDescriptor(record, 'proxy_service');
+        const tunnelProvider = Reflect.getOwnPropertyDescriptor(record, 'tunnel_provider');
+        return Boolean(
+            proxyService &&
+            Object.hasOwn(proxyService, 'value') &&
+            proxyService.value === 'Zrok' &&
+            tunnelProvider &&
+            Object.hasOwn(tunnelProvider, 'value') &&
+            tunnelProvider.value === 'zrok'
+        );
+    } catch {
+        return false;
+    }
 };
 
-export const createScheduledMessage = async (message: ScheduledMessageItem) => {
-    return await invoke('create-scheduled-message', message);
+const performZrokProfileActivation = async (
+    onSelectionAuthoritative: () => void | Promise<void>
+): Promise<ZrokStatus> => {
+    try {
+        const confirmed = await updateConfig({ proxy_service: 'Zrok', tunnel_provider: 'zrok' });
+        if (!isConfirmedZrokSelection(confirmed)) {
+            throw new Error('The server did not confirm the Zrok tunnel selection');
+        }
+        // The current dashboard waits for boot-scoped config authority here. Do not start a
+        // public share merely because the unversioned POST response confirmed its own fields.
+        await onSelectionAuthoritative();
+    } catch {
+        throw new ZrokActivationError('selection_failed');
+    }
+
+    let status: ZrokStatus;
+    try {
+        status = await adminContractClient.startZrok();
+    } catch (error) {
+        if (hasErrorType(error, 'zrok_timeout_stop_unconfirmed')) {
+            throw new ZrokActivationError('shutdown_unconfirmed');
+        }
+        throw new ZrokActivationError('start_failed');
+    }
+    if (status.readiness === 'ready') return status;
+    if (status.readiness === 'unavailable') {
+        throw new ZrokActivationError('binary_unavailable');
+    }
+    if (status.readiness === 'timed_out') {
+        throw new ZrokActivationError('readiness_timeout');
+    }
+    if (status.readiness === 'disabled') {
+        throw new ZrokActivationError('disabled');
+    }
+    if (status.readiness === 'stopped') {
+        throw new ZrokActivationError('stopped');
+    }
+    throw new ZrokActivationError('share_failed');
 };
 
-export const getBinaryPath = async () => {
-    return await invoke('get-binary-path');
-};
+let zrokProfileActivationTask: Promise<ZrokStatus> | null = null;
 
-export const getContactsOauthUrl = async () => {
-    return await invoke('get-contacts-oauth-url');
-};
+export const activateZrokProfile = (
+    onSelectionAuthoritative: () => void | Promise<void>
+): Promise<ZrokStatus> => {
+    if (zrokProfileActivationTask) return zrokProfileActivationTask;
 
-export const restartOauthService = async () => {
-    return await invoke('restart-oauth-service');
-};
-
-export const saveLanUrl = async () => {
-    return await invoke('save-lan-url');
-};
-
-export const registerZrokEmail = async (email: string) => {
-    return await invoke('register-zrok-email', email);
-};
-
-export const setZrokToken = async (token: string) => {
-    return await invoke('set-zrok-token', token);
-};
-
-export const disableZrok = async () => {
-    return await invoke('disable-zrok');
+    // Install the shared owner before any config or bridge work can begin. Concurrent callers,
+    // including a remounted dialog, join the first attempt and cannot replace its authority callback.
+    const task = Promise.resolve().then(() => performZrokProfileActivation(onSelectionAuthoritative));
+    zrokProfileActivationTask = task;
+    void task.then(
+        () => {
+            if (zrokProfileActivationTask === task) zrokProfileActivationTask = null;
+        },
+        () => {
+            if (zrokProfileActivationTask === task) zrokProfileActivationTask = null;
+        }
+    );
+    return task;
 };

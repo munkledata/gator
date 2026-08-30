@@ -1,9 +1,18 @@
-import os from "node:os";
 import path from "node:path";
+import type { ReadStream } from "node:fs";
 import fs from "node:fs/promises";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
+import { minimalChildProcessEnv } from "../../core/childProcessEnv";
 import type { Logger } from "../../core/logger";
+import {
+    assertOwnerOnlyDirectory,
+    ensureOwnerOnlyDirectory,
+    openOwnerOnlyFileReadStream,
+    removeOwnerOnlyFile,
+    type OwnerOnlyDirectory
+} from "../../core/ownerOnlyFs";
+import { formatSafeErrorMetadata } from "../../core/safeError";
 
 const execFileAsync = promisify(execFile);
 
@@ -13,11 +22,45 @@ const execFileAsync = promisify(execFile);
  * out to `sips` elsewhere (transcript backgrounds), and it's always present on macOS. Returns
  * stdout.
  */
-export type SipsRunner = (args: string[]) => Promise<string>;
+export interface SipsExecutionOptions {
+    readonly timeout: number;
+    readonly killSignal: NodeJS.Signals;
+    readonly shell: false;
+    readonly maxBuffer: number;
+}
 
-const realSips: SipsRunner = async args => {
-    const { stdout } = await execFileAsync("/usr/bin/sips", args, { maxBuffer: 8 * 1024 * 1024 });
+export type SipsRunner = (args: string[], options?: Readonly<SipsExecutionOptions>) => Promise<string>;
+
+/** Narrow filesystem seam for deterministic best-effort failure tests. */
+export interface ImageProcessingFs {
+    mkdtemp(prefix: string): Promise<string>;
+    rm(target: string, options: { recursive: boolean; force: boolean }): Promise<void>;
+    rmdir(target: string): Promise<void>;
+}
+
+const SIPS_EXECUTION_OPTIONS: Readonly<SipsExecutionOptions> = Object.freeze({
+    timeout: 30_000,
+    killSignal: "SIGKILL",
+    shell: false,
+    maxBuffer: 8 * 1024 * 1024
+});
+const MAX_CONCURRENT_SIPS_OPERATIONS = 6;
+
+const realSips: SipsRunner = async (args, options = SIPS_EXECUTION_OPTIONS) => {
+    const { stdout } = await execFileAsync("/usr/bin/sips", args, {
+        maxBuffer: options.maxBuffer,
+        env: minimalChildProcessEnv(),
+        shell: options.shell,
+        timeout: options.timeout,
+        killSignal: options.killSignal
+    });
     return stdout;
+};
+
+const realFileSystem: ImageProcessingFs = {
+    mkdtemp: prefix => fs.mkdtemp(prefix),
+    rm: (target, options) => fs.rm(target, options),
+    rmdir: target => fs.rmdir(target)
 };
 
 export interface TransformOptions {
@@ -29,11 +72,12 @@ export interface TransformOptions {
     quality?: number;
 }
 
-/** A produced, on-disk transformed image the caller must stream then delete. */
+/** A verified transformed image whose on-disk name has already been removed. */
 export interface TransformResult {
-    path: string;
-    /** The temp DIRECTORY holding {@link path} — the caller removes it (recursively) after streaming. */
-    dir: string;
+    /** Stream backed by the same descriptor that passed the owner/mode/link checks. */
+    stream: ReadStream;
+    /** Open descriptor used for signature checking; the stream owns and closes it. */
+    fd: number;
     mimeType: string;
 }
 
@@ -41,71 +85,194 @@ const FORMAT_MIME: Record<string, string> = { jpeg: "image/jpeg", png: "image/pn
 
 /**
  * Image operations backed by `sips`. Dimensions work for every format sips reads (incl. HEIC);
- * {@link transform} resizes/transcodes to a temp file the caller streams and removes.
+ * {@link transform} resizes/transcodes to a private temp file, verifies it, unlinks it, and returns
+ * the still-open verified stream.
  */
 export class ImageProcessor {
     readonly #sips: SipsRunner;
+    readonly #fileSystem: ImageProcessingFs;
     readonly #logger: Logger;
+    readonly #privateTemporaryDirectory: string;
+    #activeOperations = 0;
 
-    constructor(logger: Logger, sips: SipsRunner = realSips) {
+    constructor(
+        logger: Logger,
+        privateTemporaryDirectory: string,
+        sips: SipsRunner = realSips,
+        fileSystem: ImageProcessingFs = realFileSystem
+    ) {
         this.#sips = sips;
+        this.#fileSystem = fileSystem;
         this.#logger = logger.child({ component: "ImageProcessor" });
+        this.#privateTemporaryDirectory = privateTemporaryDirectory;
     }
 
     /** Read pixel dimensions via `sips -g`. Returns null if sips can't read the file. */
     async dimensions(filePath: string): Promise<{ width: number; height: number } | null> {
+        const release = this.#acquire("dimensions");
+        if (release === null) return null;
         try {
-            const out = await this.#sips(["-g", "pixelWidth", "-g", "pixelHeight", filePath]);
+            const out = await this.#sips(
+                ["-g", "pixelWidth", "-g", "pixelHeight", filePath],
+                SIPS_EXECUTION_OPTIONS
+            );
             const width = matchInt(out, "pixelWidth");
             const height = matchInt(out, "pixelHeight");
             return width != null && height != null ? { width, height } : null;
-        } catch (e) {
-            this.#logger.debug(`sips dimensions failed for ${filePath}`, e);
+        } catch (error) {
+            this.#logger.debug(
+                `image processing unavailable; operation=dimensions result=fallback; ${formatSafeErrorMetadata(error)}`
+            );
             return null;
+        } finally {
+            release();
         }
     }
 
     /**
-     * Produce a resized/transcoded copy at a temp path. Returns null when there's nothing to do
-     * (no opts) or sips fails — the caller then falls back to streaming the original. The caller
-     * OWNS the returned temp file and must delete it after streaming.
+     * Produce a resized/transcoded copy. Returns null when there's nothing to do (no opts), sips
+     * fails, or the private output cannot be safely opened and unlinked. The returned stream owns
+     * its descriptor; no output pathname or temp directory remains by the time bytes can be read.
      */
-    async transform(filePath: string, opts: TransformOptions, sourceMime?: string | null): Promise<TransformResult | null> {
-        const width = opts.width && Number.isFinite(opts.width) ? Math.max(1, Math.min(10_000, Math.floor(opts.width))) : undefined;
+    async transform(
+        filePath: string,
+        opts: TransformOptions,
+        sourceMime?: string | null
+    ): Promise<TransformResult | null> {
+        const width =
+            opts.width && Number.isFinite(opts.width)
+                ? Math.max(1, Math.min(10_000, Math.floor(opts.width)))
+                : undefined;
         const format = opts.format && FORMAT_MIME[opts.format] ? opts.format : undefined;
         const quality =
-            opts.quality != null && Number.isFinite(opts.quality) ? Math.max(1, Math.min(100, Math.floor(opts.quality))) : undefined;
+            opts.quality != null && Number.isFinite(opts.quality)
+                ? Math.max(1, Math.min(100, Math.floor(opts.quality)))
+                : undefined;
         if (width === undefined && format === undefined && quality === undefined) return null;
+
+        const release = this.#acquire("transform");
+        if (release === null) return null;
+        try {
+            return await this.#transformAdmitted(filePath, width, format, quality, sourceMime);
+        } finally {
+            release();
+        }
+    }
+
+    async #transformAdmitted(
+        filePath: string,
+        width: number | undefined,
+        format: TransformOptions["format"],
+        quality: number | undefined,
+        sourceMime?: string | null
+    ): Promise<TransformResult | null> {
 
         // The output mime: an explicit transcode changes it; otherwise the bytes stay in their
         // original format, so keep the ORIGINAL mime (never re-guess "jpg" -> octet-stream).
-        const outMime = format ? FORMAT_MIME[format]! : sourceMime || FORMAT_MIME[path.extname(filePath).replace(".", "").toLowerCase()] || "application/octet-stream";
+        const outMime = format
+            ? FORMAT_MIME[format]!
+            : sourceMime ||
+              FORMAT_MIME[path.extname(filePath).replace(".", "").toLowerCase()] ||
+              "application/octet-stream";
         const ext = format ?? (path.extname(filePath).replace(".", "").toLowerCase() || "jpg");
 
-        // mkdtemp is inside the try so any failure (temp, sips) degrades to null (serve the original).
-        let dir: string;
+        // mkdtemp stays beneath the injected owner-only userData scratch root and inside the try so
+        // any failure (temp, sips) degrades to null (serve the original).
+        let dir: string | undefined;
+        let preparedDir: OwnerOnlyDirectory;
         try {
-            dir = await fs.mkdtemp(path.join(os.tmpdir(), "gator-img-"));
-        } catch (e) {
-            this.#logger.debug(`sips transform: mkdtemp failed for ${filePath}`, e);
+            const privateTemporaryDirectory = ensureOwnerOnlyDirectory(this.#privateTemporaryDirectory);
+            dir = await this.#fileSystem.mkdtemp(path.join(privateTemporaryDirectory.path, "gator-img-"));
+            preparedDir = ensureOwnerOnlyDirectory(dir);
+        } catch (error) {
+            if (dir) {
+                await this.#removeUnverifiedDirectory(dir);
+            }
+            this.#logger.debug(
+                `image processing unavailable; operation=temp-directory result=fallback; ${formatSafeErrorMetadata(
+                    error
+                )}`
+            );
             return null;
         }
-        const outPath = path.join(dir, `out.${ext}`);
+        const outFileName = `out.${ext}`;
+        const outPath = path.join(preparedDir.path, outFileName);
         const args: string[] = [];
         if (format) args.push("-s", "format", format);
         if (quality !== undefined) args.push("-s", "formatOptions", String(quality));
         if (width !== undefined) args.push("-Z", String(width));
         args.push(filePath, "--out", outPath);
 
+        let opened: ReturnType<typeof openOwnerOnlyFileReadStream> = null;
         try {
-            await this.#sips(args);
-            return { path: outPath, dir, mimeType: outMime };
-        } catch (e) {
-            this.#logger.debug(`sips transform failed for ${filePath}`, e);
-            await fs.rm(dir, { recursive: true, force: true }).catch(() => undefined);
+            await this.#sips(args, SIPS_EXECUTION_OPTIONS);
+            opened = openOwnerOnlyFileReadStream(preparedDir, outFileName);
+            if (opened === null) {
+                throw Object.assign(new Error("image transform did not create an output file"), { code: "ENOENT" });
+            }
+
+            // Keep the verified descriptor open, but remove every pathname before returning it.
+            // rmdir is deliberately empty-only: an unexpected extra entry makes the transform fail
+            // instead of recursively deleting an unreviewed tree.
+            removeOwnerOnlyFile(preparedDir, outFileName);
+            assertOwnerOnlyDirectory(preparedDir);
+            await this.#fileSystem.rmdir(preparedDir.path);
+            return { stream: opened.stream, fd: opened.fd, mimeType: outMime };
+        } catch (error) {
+            if (opened !== null) await closeReadStream(opened.stream);
+            this.#logger.debug(
+                `image processing unavailable; operation=transform result=fallback; ${formatSafeErrorMetadata(error)}`
+            );
+            await this.#removePreparedDirectory(preparedDir);
             return null;
         }
     }
+
+    #acquire(operation: "dimensions" | "transform"): (() => void) | null {
+        if (this.#activeOperations >= MAX_CONCURRENT_SIPS_OPERATIONS) {
+            this.#logger.debug(
+                `image processing unavailable; operation=${operation} result=fallback; code=EBUSY`
+            );
+            return null;
+        }
+        this.#activeOperations++;
+        let active = true;
+        return () => {
+            if (!active) return;
+            active = false;
+            this.#activeOperations--;
+        };
+    }
+
+    async #removeUnverifiedDirectory(directoryPath: string): Promise<void> {
+        try {
+            await this.#fileSystem.rm(directoryPath, { recursive: true, force: true });
+        } catch (error) {
+            this.#logger.debug(
+                `image processing cleanup incomplete; operation=cleanup result=retained; ${formatSafeErrorMetadata(error)}`
+            );
+        }
+    }
+
+    async #removePreparedDirectory(directory: OwnerOnlyDirectory): Promise<void> {
+        try {
+            assertOwnerOnlyDirectory(directory);
+            await this.#fileSystem.rm(directory.path, { recursive: true, force: true });
+        } catch (error) {
+            this.#logger.debug(
+                `image processing cleanup incomplete; operation=cleanup result=retained; ${formatSafeErrorMetadata(error)}`
+            );
+        }
+    }
+}
+
+/** Close a verified stream before falling back, so failed cleanup can never leak transformed bytes. */
+async function closeReadStream(stream: ReadStream): Promise<void> {
+    if (stream.closed) return;
+    await new Promise<void>(resolve => {
+        stream.once("close", resolve);
+        stream.destroy();
+    });
 }
 
 /** Parse `  pixelWidth: 1234` out of sips -g output. */

@@ -1,4 +1,21 @@
 import { timingSafeEqual } from "node:crypto";
+import { isIP } from "node:net";
+import type { DeviceCredentialScope } from "@bluebubbles/admin-contract";
+import type {
+    AuthPrincipal,
+    DeviceAuthPrincipal,
+    DeviceCredentialAuthority,
+    DevicePrincipalAuthorization
+} from "./authPrincipal";
+
+/** Network-boundary header carrying the non-admin Electron renderer session. */
+export const UI_SESSION_HEADER = "x-bbd-ui-session";
+
+/** Exact loopback-address check for boundaries that must use the raw transport peer. */
+export function isLoopbackAddress(ip: string | undefined): boolean {
+    if (!ip) return false;
+    return ip === "127.0.0.1" || ip === "::1" || ip === "::ffff:127.0.0.1";
+}
 
 /**
  * Constant-time string comparison.
@@ -19,19 +36,23 @@ export function safeEqual(a: string, b: string): boolean {
 }
 
 /**
- * Whether a request is the trusted local admin UI.
+ * Whether a request came through Electron main's privileged local-admin channel.
  *
- * The local Electron window is granted password-free access — but **never** by
- * source IP. A same-host TLS-terminating reverse proxy makes every remote client
- * appear to come from 127.0.0.1, so an IP check would hand the full admin surface to
- * the internet (audit S1). Instead the shell mints a per-boot secret, injects it into
- * the daemon (env) and into its own renderer (preload), and the renderer presents it
- * on every call. A remote browser loading the same bundle has no way to learn the
- * token (it is never served over HTTP), so it falls back to the password.
+ * Trust is **never** inferred from source IP: a same-host reverse proxy can make a remote client
+ * appear loopback. Electron main owns this stronger per-boot secret and presents it only while
+ * servicing a closed, sender-validated privileged IPC allowlist. Renderer JavaScript receives
+ * neither this secret nor the server password; its separate network-injected UI session is always
+ * non-admin.
  */
 export function isTrustedLocal(presented: string | undefined, localToken: string | undefined): boolean {
     if (!localToken || !presented) return false;
     return safeEqual(presented, localToken);
+}
+
+/** Compare a network-injected renderer session without giving it any local-admin meaning. */
+export function isUiSession(presented: string | undefined, uiSessionToken: string | undefined): boolean {
+    if (!uiSessionToken || !presented) return false;
+    return safeEqual(presented, uiSessionToken);
 }
 
 interface FailureEntry {
@@ -41,6 +62,11 @@ interface FailureEntry {
     seenAt: number;
 }
 
+const RATE_LIMIT_KEY_MAX_BYTES = 128;
+const XFF_MAX_BYTES = 4_096;
+const XFF_MAX_HOPS = 32;
+const IP_TEXT_MAX_LENGTH = 64;
+
 /**
  * Failure-count lockout limiter, keyed by an identifier (e.g. client IP). The
  * legacy auth path has no brute-force protection at all.
@@ -48,10 +74,10 @@ interface FailureEntry {
  * Memory safety (audit F27): a naive map grows unboundedly because sub-threshold
  * entries (a single bad attempt that never reaches the lockout count) are never
  * removed — a stream of unique IPs would leak. We forgive a key once `lockoutMs`
- * has elapsed since its last failure (whether or not it ever locked), prune such
- * stale entries lazily on each `isLocked`/`recordFailure`, and cap the map size with
- * an opportunistic sweep so the worst case is bounded. The lockout behavior for an
- * actively-attacking key is unchanged.
+ * has elapsed since its last failure (whether or not it ever locked), and prune
+ * expired entries before admitting a new tracked key at the fixed map cap. Active
+ * entries are never evicted: every identity beyond the cap shares one additional
+ * overflow record, so memory stays bounded without reopening an active lockout.
  */
 export class RateLimiter {
     readonly #entries = new Map<string, FailureEntry>();
@@ -59,8 +85,21 @@ export class RateLimiter {
     readonly #lockoutMs: number;
     readonly #now: () => number;
     readonly #maxEntries: number;
+    /** Every new identity beyond the fixed map cap shares this one fail-closed record. */
+    #overflow: FailureEntry | undefined;
+    /** Last finite wall-clock observation, used only to recover bounded windows after rollback. */
+    #lastObservedNow: number | undefined;
 
     constructor(maxFailures = 10, lockoutMs = 60_000, now: () => number = () => Date.now(), maxEntries = 10_000) {
+        if (!Number.isSafeInteger(maxFailures) || maxFailures <= 0) {
+            throw new RangeError("maxFailures must be a positive safe integer");
+        }
+        if (!Number.isSafeInteger(lockoutMs) || lockoutMs <= 0) {
+            throw new RangeError("lockoutMs must be a positive safe integer");
+        }
+        if (!Number.isSafeInteger(maxEntries) || maxEntries <= 0) {
+            throw new RangeError("maxEntries must be a positive safe integer");
+        }
         this.#maxFailures = maxFailures;
         this.#lockoutMs = lockoutMs;
         this.#now = now;
@@ -75,51 +114,115 @@ export class RateLimiter {
     }
 
     isLocked(key: string): boolean {
-        const now = this.#now();
-        const entry = this.#entries.get(key);
-        if (!entry) return false;
-        if (this.#expired(entry, now)) {
-            // Lockout/forgiveness window elapsed — forget the key entirely (prevents the
-            // map from accumulating stale sub-threshold entries forever).
-            this.#entries.delete(key);
-            return false;
+        const now = this.#observeNow();
+        const boundedKey = this.#boundedKey(key);
+        if (boundedKey !== undefined) {
+            const entry = this.#entries.get(boundedKey);
+            if (entry) {
+                if (this.#expired(entry, now)) {
+                    // Lockout/forgiveness window elapsed — forget the key entirely (prevents the
+                    // map from accumulating stale sub-threshold entries forever).
+                    this.#entries.delete(boundedKey);
+                } else {
+                    return entry.count >= this.#maxFailures;
+                }
+            }
         }
-        return entry.count >= this.#maxFailures;
+
+        // An oversized/untracked identity belongs to the shared overflow record. Once that record
+        // locks, rotating source strings cannot reopen the password oracle before expiry.
+        const overflow = this.#activeOverflow(now);
+        return overflow !== undefined && overflow.count >= this.#maxFailures;
     }
 
     recordFailure(key: string): void {
-        const now = this.#now();
-        const existing = this.#entries.get(key);
-        // A stale entry (window elapsed) starts fresh rather than accumulating forever.
-        const entry =
-            existing && !this.#expired(existing, now) ? existing : { count: 0, lockedUntil: 0, seenAt: now };
-        entry.count += 1;
-        entry.seenAt = now;
-        if (entry.count >= this.#maxFailures) {
-            entry.lockedUntil = now + this.#lockoutMs;
+        const now = this.#observeNow();
+        const boundedKey = this.#boundedKey(key);
+        if (boundedKey !== undefined) {
+            const existing = this.#entries.get(boundedKey);
+            if (existing && !this.#expired(existing, now)) {
+                this.#increment(existing, now);
+                return;
+            }
+            if (existing) this.#entries.delete(boundedKey);
         }
-        this.#entries.set(key, entry);
-        if (this.#entries.size > this.#maxEntries) this.#sweep(now);
+
+        // Once overflow exists, every untracked identity keeps sharing it for the complete window.
+        // Letting a newly freed map slot escape that bucket would grant fresh guesses mid-flood.
+        const overflow = this.#activeOverflow(now);
+        if (overflow) {
+            this.#increment(overflow, now);
+            return;
+        }
+
+        if (boundedKey !== undefined) {
+            if (this.#entries.size >= this.#maxEntries) this.#pruneExpired(now);
+            if (this.#entries.size < this.#maxEntries) {
+                const entry = { count: 0, lockedUntil: 0, seenAt: now };
+                this.#increment(entry, now);
+                this.#entries.set(boundedKey, entry);
+                return;
+            }
+        }
+
+        const entry = { count: 0, lockedUntil: 0, seenAt: now };
+        this.#increment(entry, now);
+        this.#overflow = entry;
     }
 
     reset(key: string): void {
-        this.#entries.delete(key);
+        const boundedKey = this.#boundedKey(key);
+        if (boundedKey !== undefined) this.#entries.delete(boundedKey);
     }
 
-    /**
-     * Drop every forgiven (expired) entry. Runs only when the map exceeds its cap; if it's
-     * still over after pruning (a real flood of distinct, actively-failing keys), evict the
-     * oldest-seen entries down to the cap so memory stays bounded under adversarial load.
-     */
-    #sweep(now: number): void {
+    #boundedKey(key: string): string | undefined {
+        if (key.length === 0 || key.length > RATE_LIMIT_KEY_MAX_BYTES) return undefined;
+        return Buffer.byteLength(key, "utf8") <= RATE_LIMIT_KEY_MAX_BYTES ? key : undefined;
+    }
+
+    #increment(entry: FailureEntry, now: number): void {
+        entry.count += 1;
+        entry.seenAt = now;
+        if (entry.count >= this.#maxFailures) entry.lockedUntil = now + this.#lockoutMs;
+    }
+
+    #observeNow(): number {
+        const now = this.#now();
+        if (!Number.isFinite(now)) return now;
+        const previous = this.#lastObservedNow;
+        if (previous !== undefined && now < previous) this.#rebaseAfterRollback(now, previous);
+        this.#lastObservedNow = now;
+        return now;
+    }
+
+    #rebaseAfterRollback(now: number, previous: number): void {
+        for (const [key, entry] of this.#entries) {
+            if (this.#expired(entry, previous)) {
+                this.#entries.delete(key);
+                continue;
+            }
+            this.#rebaseEntry(entry, now);
+        }
+        if (this.#overflow) {
+            if (this.#expired(this.#overflow, previous)) this.#overflow = undefined;
+            else this.#rebaseEntry(this.#overflow, now);
+        }
+    }
+
+    #rebaseEntry(entry: FailureEntry, now: number): void {
+        entry.seenAt = now;
+        entry.lockedUntil = entry.count >= this.#maxFailures ? now + this.#lockoutMs : 0;
+    }
+
+    #activeOverflow(now: number): FailureEntry | undefined {
+        if (this.#overflow && this.#expired(this.#overflow, now)) this.#overflow = undefined;
+        return this.#overflow;
+    }
+
+    /** Free only expired records; an active lockout is never sacrificed to enforce the cap. */
+    #pruneExpired(now: number): void {
         for (const [key, entry] of this.#entries) {
             if (this.#expired(entry, now)) this.#entries.delete(key);
-        }
-        if (this.#entries.size <= this.#maxEntries) return;
-        const byAge = [...this.#entries.entries()].sort((a, b) => a[1].seenAt - b[1].seenAt);
-        for (const [key] of byAge) {
-            if (this.#entries.size <= this.#maxEntries) break;
-            this.#entries.delete(key);
         }
     }
 }
@@ -127,15 +230,21 @@ export class RateLimiter {
 /** The outcome of a rate-limited password check. */
 export type PasswordAuthResult = "ok" | "unauthorized" | "locked";
 
+export type ApiCredentialAuthResult =
+    | { result: "ok"; principal: Extract<AuthPrincipal, { kind: "shared-password" | "device" }> }
+    | { result: "unauthorized" | "locked" };
+
 /**
  * The single shared password-auth + lockout decision, so EVERY password surface enforces the
  * same brute-force protection (audit F8) — previously only {@link executeOperation} consulted
  * the limiter, leaving the attachment-download route and the Socket.IO handshake as
- * unthrottled password oracles. Mirrors executeOperation's order exactly:
+ * unthrottled password oracles. Credential-less traffic is rejected without consulting or
+ * mutating the password-guess budget; otherwise the decision order is:
  *   1. `locked` (limiter says too many recent failures for this key) — caller returns 403 /
  *      rejects the connection;
- *   2. verify the password constant-time; on mismatch `recordFailure(key)` → `unauthorized`;
- *   3. on success `reset(key)` → `ok`.
+ *   2. verify the presented password constant-time; on mismatch
+ *      `recordFailure(key)` -> `unauthorized`;
+ *   3. on success `reset(key)` -> `ok`.
  * An empty configured password never authenticates (matches executeOperation).
  */
 export function checkPasswordAuth(
@@ -144,8 +253,11 @@ export function checkPasswordAuth(
     key: string,
     rateLimiter?: RateLimiter
 ): PasswordAuthResult {
+    // Anonymous probes must not consume guesses or turn ordinary unauthenticated traffic into a
+    // lockout attack. An explicitly presented empty string is different and is checked below.
+    if (presented === undefined) return "unauthorized";
     if (rateLimiter?.isLocked(key)) return "locked";
-    const authed = presented != null && password.length > 0 && safeEqual(presented, password);
+    const authed = password.length > 0 && safeEqual(presented, password);
     if (!authed) {
         rateLimiter?.recordFailure(key);
         return "unauthorized";
@@ -154,14 +266,74 @@ export function checkPasswordAuth(
     return "ok";
 }
 
-/** Normalize an IP for comparison: lowercase, strip an IPv4-mapped IPv6 prefix + any zone id. */
+/**
+ * Authenticate a high-entropy device bearer before consulting the shared-password limiter. A
+ * valid device cannot be locked out by password guesses from the same network address; an invalid
+ * value still follows the established password path for backward compatibility.
+ */
+export function checkApiCredential(
+    presented: string | undefined,
+    password: string,
+    key: string,
+    rateLimiter?: RateLimiter,
+    deviceCredentials?: DeviceCredentialAuthority
+): ApiCredentialAuthResult {
+    const device = deviceCredentials?.authenticate(presented);
+    if (device) {
+        rateLimiter?.reset(key);
+        return { result: "ok", principal: { kind: "device", ...device } };
+    }
+    const passwordResult = checkPasswordAuth(presented, password, key, rateLimiter);
+    return passwordResult === "ok"
+        ? { result: "ok", principal: { kind: "shared-password" } }
+        : { result: passwordResult };
+}
+
+/** Absence of an operation scope is a deliberate denial, not a wildcard. */
+export function authorizeDevicePrincipal(
+    principal: DeviceAuthPrincipal,
+    requiredScopes: readonly DeviceCredentialScope[] | undefined,
+    authority: DeviceCredentialAuthority | undefined
+): DevicePrincipalAuthorization {
+    if (!authority) return "unauthorized";
+    if (!requiredScopes || requiredScopes.length === 0) return "insufficient_scope";
+    return authority.authorize(principal, requiredScopes).result;
+}
+
+/** Normalize an IP to one stable limiter identity, including mapped IPv4 and IPv6 aliases. */
 function normalizeIp(ip: string | undefined): string {
     if (!ip) return "";
     let s = ip.trim().toLowerCase();
-    if (s.startsWith("::ffff:")) s = s.slice(7); // "::ffff:127.0.0.1" -> "127.0.0.1"
+    if (s.length === 0 || s.length > IP_TEXT_MAX_LENGTH) return "";
     const pct = s.indexOf("%");
     if (pct !== -1) s = s.slice(0, pct); // drop "%en0" zone id
-    return s;
+    const family = isIP(s);
+    if (family === 0) return "";
+    if (family === 4) return s;
+
+    // WHATWG URL parsing gives one stable compressed spelling for every valid IPv6 address.
+    // Without this, equivalent expanded/compressed strings consume independent limiter keys.
+    let canonical: string;
+    try {
+        const hostname = new URL(`http://[${s}]/`).hostname;
+        if (!hostname.startsWith("[") || !hostname.endsWith("]")) return "";
+        canonical = hostname.slice(1, -1);
+    } catch {
+        return "";
+    }
+
+    // Node canonicalizes IPv4-mapped IPv6 to hexadecimal (for example,
+    // ::ffff:203.0.113.9 -> ::ffff:cb00:7109). Collapse it to the same IPv4 key.
+    const mapped = /^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(canonical);
+    if (mapped) {
+        const highText = mapped[1];
+        const lowText = mapped[2];
+        if (!highText || !lowText) return canonical;
+        const high = Number.parseInt(highText, 16);
+        const low = Number.parseInt(lowText, 16);
+        return `${high >>> 8}.${high & 0xff}.${low >>> 8}.${low & 0xff}`;
+    }
+    return canonical;
 }
 
 function isLoopbackIp(ip: string): boolean {
@@ -169,19 +341,19 @@ function isLoopbackIp(ip: string): boolean {
 }
 
 /**
- * The client IP to key the brute-force limiter on, honoring a trusted LOOPBACK reverse proxy
- * (Caddy / the zrok tunnel) that fronts the daemon on 127.0.0.1.
+ * The client IP to key the brute-force limiter on, while remaining compatible with a loopback
+ * reverse proxy (Caddy / the zrok tunnel) that fronts the daemon on 127.0.0.1.
  *
  * The daemon sits behind a same-host proxy, so the TCP peer is ALWAYS loopback for every remote
  * client. Keying the limiter on that peer collapses all remote traffic into ONE bucket — a single
  * attacker's failed passwords then lock out EVERY legitimate client, and distinct attackers can't
  * be told apart (audit S3). Instead key on the client IP the proxy records in `X-Forwarded-For`.
  *
- * Trust model: XFF is honored ONLY when the immediate peer is loopback (the request really came
- * through the local proxy). We scan XFF right-to-left and return the first NON-loopback hop — the
- * address the local proxy appended — so a client that pre-seeds a spoofed left-most `X-Forwarded-For`
- * cannot choose its own key (nor frame a victim's IP): the proxy always appends the true client to
- * the right of any client-sent value. A direct (non-loopback) peer is used as-is and its XFF ignored.
+ * Compatibility model: XFF is honored only when the immediate peer is loopback, where the reviewed
+ * deployment normally has a local proxy append the real client address. Loopback alone does not
+ * authenticate that proxy: another same-user local process could supply XFF. Bounded, strict parsing
+ * and the limiter's shared overflow record contain source-key rotation, while a direct non-loopback
+ * peer is always used as-is and its XFF is ignored.
  *
  * Deliberately NOT Fastify `trustProxy`, which would rewrite `request.ip` globally and break the
  * `isLoopback(request.ip)` auth guards (the OAuth/Firebase callbacks are loopback-only). This yields
@@ -191,9 +363,19 @@ export function clientIpForRateLimit(peer: string | undefined, xff: string | str
     const p = normalizeIp(peer);
     if (!p) return "global";
     if (!isLoopbackIp(p)) return p; // direct connection — the peer IS the client; ignore XFF.
-    const header = Array.isArray(xff) ? xff.join(",") : xff;
+    // Some adapters may expose repeated XFF fields as an array (Node's HTTP parser normally joins
+    // them). Never concatenate an array into an attacker-selected identity; a correct proxy supplies
+    // one bounded field. This is defensive handling, not proof that raw duplicate lines are rejected.
+    if (Array.isArray(xff)) return p;
+    const header = xff;
     if (header) {
-        const parts = header.split(",").map(normalizeIp).filter(Boolean);
+        if (Buffer.byteLength(header, "utf8") > XFF_MAX_BYTES) return p;
+        const rawParts = header.split(",");
+        if (rawParts.length > XFF_MAX_HOPS) return p;
+        const parts = rawParts.map(part => normalizeIp(part));
+        // One malformed/empty hop makes the chain untrustworthy; skipping it could change which
+        // value is considered the proxy-appended client address.
+        if (parts.some(part => part.length === 0)) return p;
         for (let i = parts.length - 1; i >= 0; i--) {
             const candidate = parts[i];
             if (candidate && !isLoopbackIp(candidate)) return candidate; // client the proxy saw

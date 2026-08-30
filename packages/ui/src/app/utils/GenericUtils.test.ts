@@ -1,54 +1,69 @@
 import { describe, it, expect, vi, afterEach } from "vitest";
+
+const toastMocks = vi.hoisted(() => ({
+    success: vi.fn(),
+    error: vi.fn()
+}));
+
+vi.mock("./ToastUtils", () => ({
+    showSuccessToast: toastMocks.success,
+    showErrorToast: toastMocks.error
+}));
+
 import {
-    testJson,
-    waitMs,
     readFile,
     getRandomInt,
-    hasKey,
     buildQrData,
-    webhookEventValueToLabel,
-    convertMultiSelectValues,
-    parseWebhookEvents
+    copyToClipboard,
+    webhookEventValueToLabel
 } from "./GenericUtils";
 
-describe("testJson", () => {
-    it("parses a valid JSON object string into an object", () => {
-        expect(testJson('{"a":1,"b":"two"}')).toEqual({ a: 1, b: "two" });
-    });
-
-    it("parses a JSON array string", () => {
-        expect(testJson("[1,2,3]")).toEqual([1, 2, 3]);
-    });
-
-    it("returns null for an invalid JSON string", () => {
-        expect(testJson("{not valid")).toBeNull();
-    });
-
-    it("returns null for an empty string", () => {
-        expect(testJson("")).toBeNull();
-    });
-});
-
-describe("waitMs", () => {
+describe("copyToClipboard", () => {
     afterEach(() => {
-        vi.useRealTimers();
+        toastMocks.success.mockReset();
+        toastMocks.error.mockReset();
+        vi.unstubAllGlobals();
     });
 
-    it("resolves only after the given number of ms has elapsed", async () => {
-        vi.useFakeTimers();
-        let resolved = false;
-        const p = waitMs(1000).then(() => {
-            resolved = true;
-        });
+    it("writes the requested text and preserves the existing success toast", async () => {
+        const writeText = vi.fn().mockResolvedValue(undefined);
+        vi.stubGlobal("navigator", { clipboard: { writeText } });
 
-        // Not enough time has passed yet.
-        await vi.advanceTimersByTimeAsync(999);
-        expect(resolved).toBe(false);
+        await expect(copyToClipboard("copied text")).resolves.toBeUndefined();
 
-        // Cross the threshold.
-        await vi.advanceTimersByTimeAsync(1);
-        await p;
-        expect(resolved).toBe(true);
+        expect(writeText).toHaveBeenCalledOnce();
+        expect(writeText).toHaveBeenCalledWith("copied text");
+        expect(toastMocks.success).toHaveBeenCalledOnce();
+        expect(toastMocks.success).toHaveBeenCalledWith({ description: "Copied to clipboard!" });
+        expect(toastMocks.error).not.toHaveBeenCalled();
+    });
+
+    it("handles a rejected clipboard write with one fixed error toast and a resolved promise", async () => {
+        const dataCanary = "PRIVATE_CLIPBOARD_DATA_CANARY_7c51";
+        const rejectionCanary = "/Users/private/Library/PRIVATE_CLIPBOARD_ERROR_CANARY_3d84";
+        const writeText = vi.fn().mockRejectedValue(new Error(rejectionCanary));
+        vi.stubGlobal("navigator", { clipboard: { writeText } });
+
+        await expect(copyToClipboard(dataCanary)).resolves.toBeUndefined();
+
+        expect(writeText).toHaveBeenCalledOnce();
+        expect(writeText).toHaveBeenCalledWith(dataCanary);
+        expect(toastMocks.success).not.toHaveBeenCalled();
+        expect(toastMocks.error).toHaveBeenCalledOnce();
+        expect(toastMocks.error).toHaveBeenCalledWith({ description: "Failed to copy to clipboard." });
+        const publicToast = JSON.stringify(toastMocks.error.mock.calls);
+        expect(publicToast).not.toContain(dataCanary);
+        expect(publicToast).not.toContain(rejectionCanary);
+    });
+
+    it("handles an unavailable clipboard with the same fixed error toast", async () => {
+        vi.stubGlobal("navigator", {});
+
+        await expect(copyToClipboard("unavailable clipboard data")).resolves.toBeUndefined();
+
+        expect(toastMocks.success).not.toHaveBeenCalled();
+        expect(toastMocks.error).toHaveBeenCalledOnce();
+        expect(toastMocks.error).toHaveBeenCalledWith({ description: "Failed to copy to clipboard." });
     });
 });
 
@@ -107,20 +122,6 @@ describe("getRandomInt", () => {
     });
 });
 
-describe("hasKey", () => {
-    it("returns true when the object has the key as an own enumerable key", () => {
-        expect(hasKey({ a: 1, b: 2 }, "a")).toBe(true);
-    });
-
-    it("returns true even when the value is undefined but the key exists", () => {
-        expect(hasKey({ a: undefined }, "a")).toBe(true);
-    });
-
-    it("returns false when the key is absent", () => {
-        expect(hasKey({ a: 1 }, "z")).toBe(false);
-    });
-});
-
 describe("buildQrData", () => {
     it("serializes [password, address] as a JSON array string", () => {
         expect(buildQrData("pw", "1.2.3.4")).toBe('["pw","1.2.3.4"]');
@@ -139,40 +140,5 @@ describe("webhookEventValueToLabel", () => {
 
     it("returns 'Unknown' for an unrecognized value", () => {
         expect(webhookEventValueToLabel("no-such-event")).toBe("Unknown");
-    });
-});
-
-describe("parseWebhookEvents", () => {
-    it("returns a string[] as-is (the backend shape)", () => {
-        expect(parseWebhookEvents(["new-message", "*"])).toEqual(["new-message", "*"]);
-    });
-
-    it("parses the legacy JSON-string shape", () => {
-        expect(parseWebhookEvents(JSON.stringify(["read"]))).toEqual(["read"]);
-    });
-
-    it("never throws on junk — returns []", () => {
-        expect(parseWebhookEvents("not json")).toEqual([]);
-        expect(parseWebhookEvents(undefined)).toEqual([]);
-        expect(parseWebhookEvents(null)).toEqual([]);
-        expect(parseWebhookEvents(42)).toEqual([]);
-        expect(parseWebhookEvents([1, "ok", null])).toEqual(["ok"]);
-    });
-});
-
-describe("convertMultiSelectValues", () => {
-    it("maps each value to a {value,label} pair", () => {
-        expect(convertMultiSelectValues(["*", "new-message"])).toEqual([
-            { value: "*", label: "All Events" },
-            { value: "new-message", label: "New Messages" }
-        ]);
-    });
-
-    it("labels unknown values as 'Unknown'", () => {
-        expect(convertMultiSelectValues(["nope"])).toEqual([{ value: "nope", label: "Unknown" }]);
-    });
-
-    it("returns an empty array for empty input", () => {
-        expect(convertMultiSelectValues([])).toEqual([]);
     });
 });

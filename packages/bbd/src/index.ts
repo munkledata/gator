@@ -1,22 +1,17 @@
 /**
- * @bluebubbles/bbd — public surface of the Phase-0 scaffold.
+ * @bluebubbles/bbd — public surface of the headless backend.
  *
- * This package is the foundation the legacy server is strangled into. It ships no
- * behavior yet; it provides the primitives (DI container, typed event bus,
- * logger abstraction, disposable registry, Result, lifecycle supervisor) and the
- * host-platform boundary, all dependency-free and unit-tested.
+ * The package contains the production daemon, API operations, persistence,
+ * messaging, notification, networking, backup, and RCS services as well as the
+ * dependency-light core primitives used to run and test them.
  */
 export * from "./core/result";
 export * from "./core/logger";
 export * from "./core/bus";
-export * from "./core/disposables";
-export * from "./core/container";
 export * from "./core/lifecycle";
 export * from "./host-platform/capabilities";
 export * from "./host-platform/electron-adapter";
 export * from "./events";
-export * from "./tokens";
-export { composeCore, type ComposeOptions } from "./compose";
 
 // Phase 2 — config + pluggable notifications
 export * from "./config/configSchema";
@@ -63,6 +58,8 @@ export * from "./api/operations/coreOperations";
 export * from "./api/fastifyAdapter";
 export * from "./api/socketAdapter";
 export * from "./api/openapi";
+export * from "./api/manualOpenApi";
+export * from "./api/openApiDocs";
 
 // Phase 5 — write path + hardened private-API transport (H1)
 export * from "./private-api/framing";
@@ -106,9 +103,8 @@ export * from "./networking/CloudflareDdns";
 export * from "./networking/webhook";
 export * from "./networking/oauthPkce";
 export * from "./api/operations/adminOperations";
-export * from "./api/operations/adminCommandOperations";
 
-// Phase 7 — de-Electron (headless daemon + launchd LaunchAgent)
+// Headless daemon lifecycle + launchd LaunchAgent support
 export * from "./host-platform/launchd";
 export * from "./bootstrap/daemon";
 

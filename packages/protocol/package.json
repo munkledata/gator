@@ -2,6 +2,7 @@
   "name": "@bluebubbles/protocol",
   "version": "2.0.15",
   "private": true,
+  "license": "Apache-2.0",
   "type": "module",
   "description": "Shared wire contracts for the BlueBubbles ecosystem. The v1 envelope is FROZEN — thousands of deployed clients depend on it byte-for-byte.",
   "main": "./src/index.ts",
@@ -11,7 +12,13 @@
     "./v1": "./src/v1/index.ts"
   },
   "scripts": {
-    "typecheck": "tsc --noEmit",
+    "typecheck": "tsc --project tsconfig.json --noEmit && tsc --project tsconfig.test.json --noEmit",
+    "lint": "eslint src test",
     "test": "tsx --test test/**/*.test.ts"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "tsx": "^4.22.4",
+    "typescript": "5.6.3"
   }
 }

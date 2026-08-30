@@ -1,88 +1,84 @@
-import { describe, it, expect, vi, beforeEach } from "vitest";
+import { describe, it, expect } from "vitest";
+import ConfigReducer, {
+    clearWriteOnlyConfig,
+    restoreConfigAfterFailure,
+    setConfig,
+    setConfigBulk
+} from "./ConfigSlice";
 
-// ConfigSlice reducers fire a network side-effect: `invoke('set-config', ...)` from
-// 'lib/apiClient' is called INSIDE the reducer when saveToDb !== false. Mock the exact
-// specifier the slice imports so no real socket traffic happens and we can assert calls.
-vi.mock("lib/apiClient", () => ({ invoke: vi.fn().mockResolvedValue(undefined) }));
-
-import { invoke } from "lib/apiClient";
-import ConfigReducer, { setConfig, setConfigBulk } from "./ConfigSlice";
-
-const mockInvoke = vi.mocked(invoke);
-
-beforeEach(() => {
-    vi.clearAllMocks();
-});
-
-describe("ConfigSlice.setConfig", () => {
-    it("writes the value into state and fires invoke('set-config') by default (saveToDb undefined)", () => {
-        const next = ConfigReducer({}, setConfig({ name: "foo", value: "bar" }));
-
-        expect(next.foo).toBe("bar");
-        // saveToDb ?? true -> true, so the change is pushed to the backend.
-        expect(mockInvoke).toHaveBeenCalledTimes(1);
-        expect(mockInvoke).toHaveBeenCalledWith("set-config", { foo: "bar" });
+describe("ConfigSlice", () => {
+    it("updates one value without performing side effects in the reducer", () => {
+        expect(ConfigReducer({}, setConfig({ name: "server_address", value: "bar" })))
+            .toEqual({ server_address: "bar" });
     });
 
-    it("writes the value but does NOT invoke when saveToDb is false (server-originated update)", () => {
-        const next = ConfigReducer({}, setConfig({ name: "foo", value: "bar", saveToDb: false }));
-
-        expect(next.foo).toBe("bar");
-        expect(mockInvoke).not.toHaveBeenCalled();
+    it("leaves an unchanged state object intact", () => {
+        const previous = { server_address: "bar" };
+        expect(ConfigReducer(previous, setConfig({ name: "server_address", value: "bar" }))).toBe(previous);
     });
 
-    it("short-circuits the state write when the value is unchanged (no mutation)", () => {
-        const prev = { foo: "bar" };
-        // saveToDb: false so invoke is not a factor; the early `return` skips the assignment.
-        const next = ConfigReducer(prev, setConfig({ name: "foo", value: "bar", saveToDb: false }));
-
-        // Immer returns the ORIGINAL state object when nothing is mutated.
-        expect(next).toBe(prev);
-        expect(mockInvoke).not.toHaveBeenCalled();
-    });
-
-    it("still invokes for an unchanged value when saveToDb is true, even though state is not rewritten", () => {
-        // Non-obvious ordering: the invoke() call happens BEFORE the `state === value` early return,
-        // so an unchanged value with saveToDb:true still pushes to the backend but skips the write.
-        const prev = { foo: "bar" };
-        const next = ConfigReducer(prev, setConfig({ name: "foo", value: "bar" }));
-
-        expect(next).toBe(prev); // no state mutation
-        expect(mockInvoke).toHaveBeenCalledExactlyOnceWith("set-config", { foo: "bar" });
-    });
-});
-
-describe("ConfigSlice.setConfigBulk", () => {
-    it("applies every item, invoking only for those with saveToDb !== false", () => {
+    it("applies bulk server and local values as pure state changes", () => {
         const next = ConfigReducer(
             {},
             setConfigBulk([
-                { name: "a", value: 1 }, // default -> invoke
-                { name: "b", value: 2, saveToDb: false }, // server-originated -> no invoke
-                { name: "c", value: 3, saveToDb: true } // explicit -> invoke
+                { name: "socket_port", value: 1234 },
+                { name: "auto_caffeinate", value: true, saveToDb: false }
             ])
         );
-
-        expect(next).toEqual({ a: 1, b: 2, c: 3 });
-        expect(mockInvoke).toHaveBeenCalledTimes(2);
-        expect(mockInvoke).toHaveBeenCalledWith("set-config", { a: 1 });
-        expect(mockInvoke).toHaveBeenCalledWith("set-config", { c: 3 });
-        expect(mockInvoke).not.toHaveBeenCalledWith("set-config", { b: 2 });
+        expect(next).toEqual({ socket_port: 1234, auto_caffeinate: true });
     });
 
-    it("skips the state write for an unchanged item via `continue` but still invokes it", () => {
-        // Non-obvious: the per-item invoke fires before the `state === value` continue,
-        // so an unchanged item is re-pushed to the backend while a changed sibling is written.
-        const prev = { a: 1 };
+    it("restores existing keys and removes keys introduced by failed writes", () => {
         const next = ConfigReducer(
-            prev,
-            setConfigBulk([
-                { name: "a", value: 1 }, // unchanged -> invoke, but no write
-                { name: "b", value: 2 } // new -> invoke + write
+            { server_address: "optimistic", auto_caffeinate: true },
+            restoreConfigAfterFailure([
+                { name: "server_address", value: "previous", existed: true },
+                { name: "auto_caffeinate", value: undefined, existed: false }
             ])
         );
+        expect(next).toEqual({ server_address: "previous" });
+    });
 
-        expect(next).toEqual({ a: 1, b: 2 });
-        expect(mockInvoke).toHaveBeenCalledTimes(2);
+    it("rejects invalid runtime payloads and non-persisting secret injection", () => {
+        const invalidPort = ConfigReducer(
+            {},
+            setConfig({ name: "socket_port", value: "1234", saveToDb: true } as never)
+        );
+        const unknownKey = ConfigReducer(
+            invalidPort,
+            setConfig({ name: "removed_plugin_setting", value: true, saveToDb: true } as never)
+        );
+        const injectedSecret = ConfigReducer(
+            unknownKey,
+            setConfig({ name: "password", value: "not-from-a-server", saveToDb: false })
+        );
+
+        expect(injectedSecret).toEqual({});
+    });
+
+    it("ignores malformed bulk arrays without throwing or discarding valid items", () => {
+        const malformedAction = {
+            type: setConfigBulk.type,
+            payload: [
+                null,
+                { name: "removed_plugin_setting", value: true },
+                { name: "socket_port", value: "not-a-number" },
+                { name: "auto_caffeinate", value: true }
+            ]
+        } as never;
+
+        expect(() => ConfigReducer({}, malformedAction)).not.toThrow();
+        expect(ConfigReducer({}, malformedAction)).toEqual({ auto_caffeinate: true });
+        expect(ConfigReducer({}, { type: setConfigBulk.type, payload: null } as never)).toEqual({});
+        expect(ConfigReducer({}, { type: setConfig.type, payload: null } as never)).toEqual({});
+    });
+
+    it("forgets only reviewed write-only values after a confirmed save", () => {
+        const next = ConfigReducer(
+            { password: "staged", server_address: "https://example.test" },
+            clearWriteOnlyConfig(["password", "server_address"])
+        );
+
+        expect(next).toEqual({ server_address: "https://example.test" });
     });
 });

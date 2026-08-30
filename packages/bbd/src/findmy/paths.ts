@@ -32,8 +32,22 @@ export const LOCAL_STORAGE_DB_PATH = path.join(
     "LocalStorage.db"
 );
 
-/** Where the user-imported Find My decryption keys live (BlueBubbles config dir). */
+/** Default Gator application-data root for a standalone headless daemon. */
+export const GATOR_USER_DATA_DIR = path.join(
+    home,
+    "Library",
+    "Application Support",
+    "gator-server"
+);
+
+/** Where a standalone daemon stores user-imported Find My decryption keys by default. */
 export const FIND_MY_KEYS_DIR = path.join(
+    GATOR_USER_DATA_DIR,
+    "FindMyKeys"
+);
+
+/** Read-only ownership boundary: Gator never deletes or automatically imports this shared path. */
+export const LEGACY_BLUEBUBBLES_FIND_MY_KEYS_DIR = path.join(
     home,
     "Library",
     "Application Support",

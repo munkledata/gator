@@ -6,10 +6,13 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/rs/zerolog"
 
@@ -40,14 +43,14 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /status", s.handleStatus)
 	mux.HandleFunc("GET /session", s.handleSession)
 	mux.HandleFunc("GET /conversations", s.handleConversations)
-	mux.HandleFunc("POST /conversations", s.handleCreateConversation)
+	mux.HandleFunc("POST /conversations", s.mutationMW(s.handleCreateConversation))
 	mux.HandleFunc("GET /conversations/{id}/messages", s.handleMessages)
-	mux.HandleFunc("POST /send", s.handleSend)
-	mux.HandleFunc("POST /send-media", s.handleSendMedia)
-	mux.HandleFunc("POST /send-reaction", s.handleSendReaction)
-	mux.HandleFunc("POST /mark-read", s.handleMarkRead)
-	mux.HandleFunc("POST /typing", s.handleTyping)
-	mux.HandleFunc("GET /media/{mediaID}", s.handleMedia)
+	mux.HandleFunc("POST /send", s.mutationMW(s.handleSend))
+	mux.HandleFunc("POST /send-media", s.mutationMW(s.handleSendMedia))
+	mux.HandleFunc("POST /send-reaction", s.mutationMW(s.handleSendReaction))
+	mux.HandleFunc("POST /mark-read", s.mutationMW(s.handleMarkRead))
+	mux.HandleFunc("POST /typing", s.mutationMW(s.handleTyping))
+	mux.HandleFunc("POST /media/{mediaID}", s.handleMedia)
 	mux.HandleFunc("GET /events", s.handleEvents)
 
 	return s.recoverMW(s.authMW(mux))
@@ -71,13 +74,28 @@ func (s *Server) authMW(next http.Handler) http.Handler {
 func (s *Server) recoverMW(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		defer func() {
-			if rec := recover(); rec != nil {
-				s.log.Error().Interface("panic", rec).Str("path", r.URL.Path).Msg("Recovered panic in handler")
+			if recover() != nil {
+				s.log.Error().Msg("Recovered panic in handler")
 				writeErr(w, http.StatusInternalServerError, "internal error")
 			}
 		}()
 		next.ServeHTTP(w, r)
 	})
+}
+
+// mutationMW acquires admission before reading a request body. A large media
+// request that was accepted before Unpair is therefore either fully accounted
+// for by the destructive barrier or rejected before any bridge mutation begins.
+func (s *Server) mutationMW(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		lease, err := s.bridge.beginMutation()
+		if err != nil {
+			writeBridgeErr(w, err)
+			return
+		}
+		defer lease.release()
+		next(w, r)
+	}
 }
 
 // ---- handlers ----
@@ -100,7 +118,7 @@ func (s *Server) handlePairStart(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if len(missing) > 0 {
-		s.log.Warn().Strs("missing", missing).Msg("Some required cookies missing; pairing may fail")
+		s.log.Warn().Int("missing_count", boundedLogCount(len(missing))).Msg("Some required cookies missing; pairing may fail")
 	}
 	if err := s.bridge.StartPairing(cookies); err != nil {
 		writeErr(w, http.StatusConflict, err.Error())
@@ -114,8 +132,12 @@ func (s *Server) handlePairStatus(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleUnpair(w http.ResponseWriter, r *http.Request) {
-	if err := s.bridge.Unpair(); err != nil {
-		writeErr(w, http.StatusInternalServerError, err.Error())
+	if err := s.bridge.UnpairContext(r.Context()); err != nil {
+		if errors.Is(err, errMutationAdmissionClosed) {
+			writeBridgeErr(w, err)
+		} else {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+		}
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
@@ -144,7 +166,7 @@ func (s *Server) handleReauthCookies(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if len(missing) > 0 {
-		s.log.Warn().Strs("missing", missing).Msg("Some required cookies missing; reauth may fail")
+		s.log.Warn().Int("missing_count", boundedLogCount(len(missing))).Msg("Some required cookies missing; reauth may fail")
 	}
 	connected, err := s.bridge.ReauthCookies(cookies)
 	if err != nil {
@@ -176,8 +198,17 @@ func (s *Server) handleSession(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleConversations(w http.ResponseWriter, r *http.Request) {
-	count := queryInt(r, "count", 25)
-	folder, ok := parseFolder(r.URL.Query().Get("folder"))
+	query, err := url.ParseQuery(r.URL.RawQuery)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "query parameters are malformed")
+		return
+	}
+	count, ok := queryInt(query, "count", 25)
+	if !ok {
+		writeErr(w, http.StatusBadRequest, "count must be a single positive integer")
+		return
+	}
+	folder, ok := parseFolder(query.Get("folder"))
 	if !ok {
 		writeErr(w, http.StatusBadRequest, "folder must be one of: inbox, archive, spam_blocked")
 		return
@@ -225,7 +256,10 @@ func (s *Server) handleCreateConversation(w http.ResponseWriter, r *http.Request
 	}
 	conv, err := s.bridge.GetOrCreateConversation(body.Address)
 	if err != nil {
-		s.log.Warn().Err(err).Msg("RCS create-conversation failed")
+		withSafeError(s.log.Warn(), err).
+			Str("operation", "create_conversation").
+			Int("status", statusForBridgeErr(err)).
+			Msg("RCS operation failed")
 		writeBridgeErr(w, err)
 		return
 	}
@@ -238,12 +272,31 @@ func (s *Server) handleMessages(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "conversation id is required")
 		return
 	}
-	count := int64(queryInt(r, "count", 50))
-	// cursor is opaque "lastItemID:lastItemTimestamp" (both from a prior page).
+	query, err := url.ParseQuery(r.URL.RawQuery)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "query parameters are malformed")
+		return
+	}
+	parsedCount, ok := queryInt(query, "count", 50)
+	if !ok {
+		writeErr(w, http.StatusBadRequest, "count must be a single positive integer")
+		return
+	}
+	count := int64(parsedCount)
+	// cursor is the opaque token emitted by a prior page.
 	var cursorID string
 	var cursorTS int64
-	if cur := r.URL.Query().Get("cursor"); cur != "" {
-		id, ts := parseCursor(cur)
+	cur, ok := singleQueryValue(query, "cursor")
+	if !ok {
+		writeErr(w, http.StatusBadRequest, "cursor must be a valid pagination cursor")
+		return
+	}
+	if cur != "" {
+		id, ts, valid := parseCursor(cur)
+		if !valid {
+			writeErr(w, http.StatusBadRequest, "cursor must be a valid pagination cursor")
+			return
+		}
 		cursorID, cursorTS = id, ts
 	}
 	msgs, next, total, err := s.bridge.FetchMessages(convID, count, cursorID, cursorTS)
@@ -283,11 +336,15 @@ func (s *Server) handleSend(w http.ResponseWriter, r *http.Request) {
 	}
 	res, err := s.bridge.Send(body.ConversationID, body.Text, body.TmpID)
 	if err != nil {
-		s.log.Warn().Err(err).Str("conversationID", body.ConversationID).Int("textLen", len(body.Text)).Msg("RCS send failed")
+		withSafeError(s.log.Warn(), err).
+			Str("operation", "send").
+			Int("status", statusForBridgeErr(err)).
+			Int("text_length", boundedLogCount(len(body.Text))).
+			Msg("RCS operation failed")
 		writeBridgeErr(w, err)
 		return
 	}
-	s.log.Debug().Str("conversationID", body.ConversationID).Str("status", res.Status).Str("type", res.Type).Msg("RCS send accepted")
+	s.log.Debug().Str("operation", "send").Msg("RCS operation accepted")
 	writeJSON(w, http.StatusOK, res)
 }
 
@@ -325,7 +382,11 @@ func (s *Server) handleSendMedia(w http.ResponseWriter, r *http.Request) {
 	}
 	res, err := s.bridge.SendMedia(body.ConversationID, body.Text, fileName, body.MimeType, data, body.TmpID)
 	if err != nil {
-		s.log.Warn().Err(err).Str("conversationID", body.ConversationID).Str("mimeType", body.MimeType).Int("bytes", len(data)).Msg("RCS send-media failed")
+		withSafeError(s.log.Warn(), err).
+			Str("operation", "send_media").
+			Int("status", statusForBridgeErr(err)).
+			Int("byte_count", boundedLogCount(len(data))).
+			Msg("RCS operation failed")
 		writeBridgeErr(w, err)
 		return
 	}
@@ -357,7 +418,10 @@ func (s *Server) handleSendReaction(w http.ResponseWriter, r *http.Request) {
 	}
 	res, err := s.bridge.SendReaction(body.ConversationID, body.MessageID, body.Emoji, body.Action)
 	if err != nil {
-		s.log.Warn().Err(err).Str("conversationID", body.ConversationID).Str("messageID", body.MessageID).Str("action", body.Action).Msg("RCS send-reaction failed")
+		withSafeError(s.log.Warn(), err).
+			Str("operation", "send_reaction").
+			Int("status", statusForBridgeErr(err)).
+			Msg("RCS operation failed")
 		writeBridgeErr(w, err)
 		return
 	}
@@ -378,7 +442,10 @@ func (s *Server) handleMarkRead(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := s.bridge.MarkRead(body.ConversationID, body.MessageID); err != nil {
-		s.log.Warn().Err(err).Str("conversationID", body.ConversationID).Msg("RCS mark-read failed")
+		withSafeError(s.log.Warn(), err).
+			Str("operation", "mark_read").
+			Int("status", statusForBridgeErr(err)).
+			Msg("RCS operation failed")
 		writeBridgeErr(w, err)
 		return
 	}
@@ -416,15 +483,24 @@ func (s *Server) handleMedia(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "mediaID is required")
 		return
 	}
-	keyB64 := r.URL.Query().Get("key")
-	if keyB64 == "" {
-		writeErr(w, http.StatusBadRequest, "key query param (std-base64 decryption key) is required")
+	var body struct {
+		Key      string `json:"key"`
+		MimeType string `json:"mimeType"`
+	}
+	// A decryption key and MIME label are tiny. Keep this secret-bearing route far below the
+	// shared JSON ceiling so a local peer cannot turn it into a large-body parsing surface.
+	if err := decodeJSONLimit(r, &body, 8<<10); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid JSON body")
 		return
 	}
-	key, err := base64.StdEncoding.DecodeString(keyB64)
+	if body.Key == "" {
+		writeErr(w, http.StatusBadRequest, "key field (std-base64 decryption key) is required")
+		return
+	}
+	key, err := base64.StdEncoding.DecodeString(body.Key)
 	if err != nil {
 		// tolerate url-safe base64 too
-		key, err = base64.URLEncoding.DecodeString(keyB64)
+		key, err = base64.URLEncoding.DecodeString(body.Key)
 		if err != nil {
 			writeErr(w, http.StatusBadRequest, "key is not valid base64")
 			return
@@ -435,7 +511,7 @@ func (s *Server) handleMedia(w http.ResponseWriter, r *http.Request) {
 		writeBridgeErr(w, err)
 		return
 	}
-	ct := r.URL.Query().Get("mime")
+	ct := body.MimeType
 	if ct == "" {
 		ct = "application/octet-stream"
 	}
@@ -501,7 +577,17 @@ func decodeJSONLimit(r *http.Request, dst any, limit int64) error {
 		return errors.New("empty body")
 	}
 	dec := json.NewDecoder(http.MaxBytesReader(nil, r.Body, limit))
-	return dec.Decode(dst)
+	if err := dec.Decode(dst); err != nil {
+		return err
+	}
+	var trailing any
+	if err := dec.Decode(&trailing); !errors.Is(err, io.EOF) {
+		if err == nil {
+			return errors.New("multiple JSON values")
+		}
+		return err
+	}
+	return nil
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {
@@ -513,20 +599,23 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 // statusForBridgeErr maps a bridge failure to an HTTP status that says what actually went wrong.
 //
 // Every handler used to answer a blanket 502, which collapsed three very different conditions
-// into one indistinguishable response: an upstream timeout (retry me), rejected credentials (do
+// into one indistinguishable response: an upstream timeout, rejected credentials (do
 // NOT retry — a human must re-auth), and "not paired yet" (a setup state, not a failure). The
 // daemon could not make a retry decision from that, so it made none.
 //
-//	504 — our RPC budget expired waiting on Google. Transient; the caller may retry.
+//	504 — our RPC budget expired waiting on Google. Ambiguous; the caller must not auto-retry.
 //	401 — Google rejected the credentials and an automatic refresh could not fix it.
-//	409 — the bridge is not paired; retrying cannot help until someone pairs it.
+//	409 — the bridge is not paired or its replacement pairing is not durably committed yet.
+//	503 — destructive unpair temporarily closed mutation admission.
 //	502 — anything else upstream.
 func statusForBridgeErr(err error) int {
 	switch {
 	case errors.Is(err, errRPCTimeout):
 		return http.StatusGatewayTimeout
-	case errors.Is(err, errNotPaired):
+	case errors.Is(err, errNotPaired), errors.Is(err, errPairingSessionUncommitted):
 		return http.StatusConflict
+	case errors.Is(err, errMutationAdmissionClosed):
+		return http.StatusServiceUnavailable
 	case isAuthError(err):
 		return http.StatusUnauthorized
 	default:
@@ -545,30 +634,57 @@ func writeErr(w http.ResponseWriter, status int, msg string) {
 	_ = json.NewEncoder(w).Encode(map[string]string{"error": msg})
 }
 
-func queryInt(r *http.Request, key string, def int) int {
-	if v := r.URL.Query().Get(key); v != "" {
-		if n, err := strconv.Atoi(v); err == nil && n > 0 {
-			return n
-		}
+func singleQueryValue(query url.Values, key string) (string, bool) {
+	values, present := query[key]
+	if !present {
+		return "", true
 	}
-	return def
+	if len(values) != 1 {
+		return "", false
+	}
+	return values[0], true
 }
 
-// cursor is encoded as base64("lastItemID\x1flastItemTimestamp").
+func queryInt(query url.Values, key string, def int) (int, bool) {
+	v, ok := singleQueryValue(query, key)
+	if !ok {
+		return 0, false
+	}
+	if v == "" {
+		return def, true
+	}
+	n, err := strconv.Atoi(v)
+	if err != nil || n <= 0 {
+		return 0, false
+	}
+	return n, true
+}
+
+// cursor is encoded as padded URL-base64("lastItemID\x1flastItemTimestamp").
 func encodeCursor(id string, ts int64) string {
 	raw := id + "\x1f" + strconv.FormatInt(ts, 10)
 	return base64.URLEncoding.EncodeToString([]byte(raw))
 }
 
-func parseCursor(cur string) (id string, ts int64) {
+func parseCursor(cur string) (id string, ts int64, ok bool) {
 	raw, err := base64.URLEncoding.DecodeString(cur)
-	if err != nil {
-		return "", 0
+	if err != nil || !utf8.Valid(raw) {
+		return "", 0, false
 	}
 	parts := strings.SplitN(string(raw), "\x1f", 2)
-	id = parts[0]
-	if len(parts) == 2 {
-		ts, _ = strconv.ParseInt(parts[1], 10, 64)
+	if len(parts) != 2 {
+		return "", 0, false
 	}
-	return id, ts
+	parsedTS, err := strconv.ParseInt(parts[1], 10, 64)
+	if err != nil || strconv.FormatInt(parsedTS, 10) != parts[1] {
+		return "", 0, false
+	}
+	id = parts[0]
+	if id == "" && parsedTS == 0 {
+		return "", 0, false
+	}
+	if encodeCursor(id, parsedTS) != cur {
+		return "", 0, false
+	}
+	return id, parsedTS, true
 }

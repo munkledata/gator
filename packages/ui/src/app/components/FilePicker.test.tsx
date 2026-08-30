@@ -13,12 +13,13 @@ afterEach(cleanup);
 describe("FilePicker", () => {
     const noop = () => undefined;
 
-    test("renders the placeholder input and a default Clear button", () => {
+    test("renders a visible input label and named choose and clear buttons", () => {
         renderWithProviders(
             <FilePicker placeholder="Pick a file" onFileChange={noop} onClear={noop} />
         );
 
-        expect(screen.getByPlaceholderText("Pick a file")).toBeInTheDocument();
+        expect(screen.getByLabelText("Pick a file")).toBeInTheDocument();
+        expect(screen.getByRole("button", { name: "Choose file" })).toBeInTheDocument();
         expect(screen.getByRole("button", { name: "Clear" })).toBeInTheDocument();
     });
 
@@ -74,7 +75,7 @@ describe("FilePicker", () => {
         expect(onFileChange.mock.calls[0][0]).toHaveLength(2);
     });
 
-    test("Clear empties the input and calls onClear", async () => {
+    test("Clear works from the keyboard, empties the input, and calls onClear", async () => {
         const onClear = vi.fn();
         renderWithProviders(
             <FilePicker placeholder="Pick a file" onFileChange={noop} onClear={onClear} />
@@ -84,13 +85,15 @@ describe("FilePicker", () => {
         await userEvent.upload(fileInput, new File(["x"], "x.txt", { type: "text/plain" }));
         expect(screen.getByPlaceholderText("Pick a file")).toHaveValue("x.txt");
 
-        await userEvent.click(screen.getByRole("button", { name: "Clear" }));
+        const clearButton = screen.getByRole("button", { name: "Clear" });
+        clearButton.focus();
+        await userEvent.keyboard("{Enter}");
 
         expect(onClear).toHaveBeenCalledTimes(1);
         expect(screen.getByPlaceholderText("Pick a file")).toHaveValue("");
     });
 
-    test("clicking the text input opens the hidden file picker", async () => {
+    test("the read-only filename input does not act as a second pointer-only trigger", async () => {
         renderWithProviders(
             <FilePicker placeholder="Pick a file" onFileChange={noop} onClear={noop} />
         );
@@ -99,6 +102,21 @@ describe("FilePicker", () => {
         const clickSpy = vi.spyOn(fileInput, "click");
 
         await userEvent.click(screen.getByPlaceholderText("Pick a file"));
+
+        expect(clickSpy).not.toHaveBeenCalled();
+    });
+
+    test("the named choose button opens the hidden file picker from the keyboard", async () => {
+        renderWithProviders(
+            <FilePicker placeholder="Pick a file" onFileChange={noop} onClear={noop} />
+        );
+
+        const fileInput = screen.getByTestId("Pick a file") as HTMLInputElement;
+        const clickSpy = vi.spyOn(fileInput, "click");
+        const chooseButton = screen.getByRole("button", { name: "Choose file" });
+        chooseButton.focus();
+
+        await userEvent.keyboard("{Enter}");
 
         expect(clickSpy).toHaveBeenCalledTimes(1);
     });

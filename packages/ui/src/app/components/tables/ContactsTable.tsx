@@ -1,28 +1,44 @@
-import React from 'react';
+import React, { useEffect, useState } from 'react';
 import {
     Table,
     Badge,
     Box
 } from '@mantine/core';
-import { ImageFromData } from '../ImageFromData';
+import { apiClient } from 'lib/apiClient';
+import type { Contact } from '@bluebubbles/admin-contract';
+import { TableScrollRegion } from '../TableScrollRegion';
 
+export type ContactItem = Contact;
 
-export interface ContactAddress {
-    address: string;
-    id?: number;
+const ContactAvatar = ({ contact }: { contact: ContactItem }): React.JSX.Element => {
+    const [src, setSrc] = useState<string | null>(null);
+
+    useEffect(() => {
+        if (!contact.hasAvatar || !contact.avatarEtag) {
+            setSrc(null);
+            return;
+        }
+        let active = true;
+        let objectUrl: string | null = null;
+        const query = new URLSearchParams({ size: 'thumb', etag: contact.avatarEtag });
+        const path = `/api/v1/contact/${encodeURIComponent(contact.id)}/avatar?${query.toString()}`;
+        void apiClient.requestBlob(path).then(blob => {
+            if (!active) return;
+            objectUrl = URL.createObjectURL(blob);
+            setSrc(objectUrl);
+        }).catch(() => {
+            if (active) setSrc(null);
+        });
+        return () => {
+            active = false;
+            if (objectUrl) URL.revokeObjectURL(objectUrl);
+        };
+    }, [contact.id, contact.hasAvatar, contact.avatarEtag]);
+
+    return src
+        ? <img src={src} height={24} width={24} style={{ borderRadius: 24 }} alt='' />
+        : <Badge color='gator' autoContrast>N/A</Badge>;
 };
-
-export interface ContactItem {
-    phoneNumbers: ContactAddress[];
-    emails: ContactAddress[];
-    firstName: string;
-    lastName: string;
-    displayName: string;
-    birthday: string;
-    avatar: string;
-    id: string;
-    sourceType: string;
-}
 
 
 // Read-only: Gator serves the Mac's address book but does not write to it, so this table
@@ -31,10 +47,11 @@ export const ContactsTable = ({
     contacts
 }: {
     contacts: Array<ContactItem>
-}): JSX.Element => {
+}): React.JSX.Element => {
     return (
-        <Box>
+        <TableScrollRegion label='Contacts table'>
             <Table>
+                <Table.Caption>Contacts available to connected Gator clients</Table.Caption>
                 <Table.Thead>
                     <Table.Tr>
                         <Table.Th>Avatar</Table.Th>
@@ -48,29 +65,27 @@ export const ContactsTable = ({
                             ? item.displayName
                             : [item?.firstName, item?.lastName].filter((e) => e && e.length > 0).join(' ');
                         const addresses = [
-                            ...(item.phoneNumbers ?? []).map(e => e.address),
-                            ...(item.emails ?? []).map(e => e.address)
+                            ...item.phoneNumbers,
+                            ...item.emails
                         ];
                         return (
-                            <Table.Tr key={`${item.sourceType}-${item.id}-${name}-${addresses.join('_')}`}>
+                            <Table.Tr key={item.id}>
                                 <Table.Td>
                                     <Box ml={12}>
-                                        {(item?.avatar && item.avatar.length > 0) ? (
-                                            <ImageFromData data={item.avatar} height={24} width={24} style={{ borderRadius: 24 }} />
-                                        ) : (
-                                            <Badge>N/A</Badge>
-                                        )}
+                                        <ContactAvatar contact={item} />
                                     </Box>
                                 </Table.Td>
-                                <Table.Td>{name}</Table.Td>
+                                <Table.Td>{name || 'Unnamed contact'}</Table.Td>
                                 <Table.Td>{addresses.map((addr) => (
-                                    <Badge ml={8} key={`${name}-${addr}-${addresses.length}`}>{addr}</Badge>
+                                    <Badge color='gator' autoContrast ml={8} key={`${name}-${addr}-${addresses.length}`}>
+                                        {addr}
+                                    </Badge>
                                 ))}</Table.Td>
                             </Table.Tr>
                         );
                     })}
                 </Table.Tbody>
             </Table>
-        </Box>
+        </TableScrollRegion>
     );
 };

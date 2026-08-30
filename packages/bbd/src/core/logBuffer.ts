@@ -1,6 +1,7 @@
 /**
- * A bounded in-memory ring buffer of recent log lines, so the app's "Server Logs" screen
- * can fetch them read-only over the password-authed API (there is no on-disk log file).
+ * A bounded in-memory ring buffer of recent log lines. The daemon uses one owned subscriber to
+ * sequence rotating-file output and, in the packaged app, live delivery through the closed Electron
+ * child/preload bridge. It is not a remote fetch or Socket.IO log channel.
  *
  * It plugs into {@link createConsoleLogger}'s `sink` option: wire {@link LogBuffer.sink} as
  * the logger sink (tee'd with the console write) and every emitted line is captured here.
@@ -8,7 +9,7 @@
  * replaced before the sink is called), so nothing sensitive is buffered.
  */
 
-import type { LogLevel } from "./logger";
+import { sanitizeLogText, type LogLevel } from "./logger";
 
 export interface LogBufferEntry {
     time: number;
@@ -22,10 +23,9 @@ export class LogBuffer {
     readonly #now: () => number;
 
     /**
-     * Optional real-time subscriber, called with each entry as it lands. The backend sets this
-     * to emit a `new-log` socket event so the app's Server Logs screen streams live (the screen
-     * listens for `new-log`; without a producer it stayed empty). A throwing subscriber must never
-     * break logging, so the call is guarded.
+     * Optional process-owned subscriber, called with each entry as it lands. Current composition
+     * writes the durable file first and can then forward a safe entry to the packaged renderer's
+     * closed bridge. A throwing subscriber must never break logging, so the call is guarded.
      */
     onPush?: (entry: LogBufferEntry) => void;
 
@@ -36,7 +36,10 @@ export class LogBuffer {
 
     /** Append a line, evicting the oldest once the cap is exceeded. */
     push(level: LogLevel, line: string): void {
-        const entry: LogBufferEntry = { time: this.#now(), level, line };
+        // Keep the sink safe even if a future caller bypasses createConsoleLogger and pushes a
+        // preformatted line directly. The sanitizer is idempotent, so normal logger traffic is
+        // unchanged apart from defense in depth.
+        const entry: LogBufferEntry = { time: this.#now(), level, line: sanitizeLogText(line) };
         this.#entries.push(entry);
         const overflow = this.#entries.length - this.#max;
         if (overflow > 0) this.#entries.splice(0, overflow);
@@ -60,6 +63,13 @@ export class LogBuffer {
         return this.recent(limit)
             .map(e => `${new Date(e.time).toISOString()} ${e.line}`)
             .join("\n");
+    }
+
+    /** Remove every retained entry and report the exact count. Clearing is not a new log event. */
+    clear(): number {
+        const removed = this.#entries.length;
+        this.#entries.splice(0, removed);
+        return removed;
     }
 
     /** A sink compatible with `createConsoleLogger({ sink })` — appends every line here. */

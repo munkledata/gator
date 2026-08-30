@@ -1,5 +1,9 @@
 # Message Backup
 
+This is a message-content archive, not a backup of Gator settings, credentials, RCS state, or
+idempotency records. See the [operator runbook](OPERATOR_RUNBOOK.md#know-which-data-you-are-handling)
+for application-state backup and restore boundaries.
+
 Automatic backup of iMessage history (the Messages database, readable per-conversation
 exports, and attachment files) to a local folder or a Windows/SMB network share.
 Configured in the dashboard under **Settings → Features → "Automatically back up
@@ -13,7 +17,8 @@ messages and attachments"**.
 
 ```
 <destination>/GatorMessageBackup/
-  snapshots/chat-2026-07-23T14-30-00.db   ← full standalone DB snapshot, one per run
+  snapshots/chat-2026-07-23T14-30-00.123-1a2b3c4d5e6f7890.db
+                                        ← full standalone DB snapshot, one per run
   conversations/<name>-<hash>.json        ← one readable JSON per conversation (latest)
   attachments/…                           ← attachment files, mirrors Apple's layout
   attachments-manifest.json               ← incremental-state manifest
@@ -74,11 +79,11 @@ every config read path; the dashboard never echoes it back.
 
 ## API (adminOnly — trusted local dashboard only)
 
-| Operation | REST | Purpose |
-|---|---|---|
-| `message-backup-run-now` | `POST /api/v1/message-backup/run` | Start a run (returns immediately) |
-| `message-backup-status` | `GET /api/v1/message-backup/status` | Running flag, next due time, recent runs |
-| `message-backup-test-connection` | `POST /api/v1/message-backup/test-connection` | Mount + write-probe without backing up |
+| Operation                        | REST                                          | Purpose                                  |
+| -------------------------------- | --------------------------------------------- | ---------------------------------------- |
+| `message-backup-run-now`         | `POST /api/v1/message-backup/run`             | Start a run (returns immediately)        |
+| `message-backup-status`          | `GET /api/v1/message-backup/status`           | Running flag, next due time, recent runs |
+| `message-backup-test-connection` | `POST /api/v1/message-backup/test-connection` | Mount + write-probe without backing up   |
 
 ## Restore notes
 
@@ -87,12 +92,16 @@ that reads Apple's schema, or for manual inspection with `sqlite3`); the JSON ex
 are readable anywhere; attachments are plain files. To recover a single attachment or
 conversation, browse the share directly.
 
+Never overwrite Apple's live `~/Library/Messages/chat.db` with one of these snapshots. Work on a
+copy with a read-only inspection tool, or use a separately reviewed Apple Messages recovery process.
+Restoring this archive does not restore Gator's configuration or its Keychain data key.
+
 ## Troubleshooting
 
 - **"Cannot open the Messages database — is Full Disk Access granted?"** — grant Full
   Disk Access to the app (System Settings → Privacy & Security), then retry.
 - **"Could not connect to smb://…"** — the OS error text is included (wrong password,
-  host unreachable). Use *Test connection* to check credentials without a full run.
+  host unreachable). Use _Test connection_ to check credentials without a full run.
 - **Backup seems to re-copy everything** — the destination's
   `attachments-manifest.json` was deleted/corrupted or the destination changed; this
   is by design and harmless (one slow run, then incremental again).

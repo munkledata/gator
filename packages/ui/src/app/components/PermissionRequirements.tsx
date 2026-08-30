@@ -1,110 +1,91 @@
 import React from 'react';
-import {
-    Box,
-    Text,
-    Group,
-    List,
-    Popover
-} from '@mantine/core';
-import { useDisclosure } from '@mantine/hooks';
-import { keyframes } from '@emotion/react';
-import { BiRefresh } from 'react-icons/bi';
-import { useAppSelector } from '../hooks';
-import { AiOutlineInfoCircle } from 'react-icons/ai';
+import { ActionIcon, Loader } from '@mantine/core';
+import { useAppDispatch, useAppSelector } from '../hooks';
 import { checkPermissions, openAccessibilityPrefs, openFullDiskPrefs } from '../utils/IpcUtils';
-import { store } from '../store';
-import { setConfig } from '../slices/ConfigSlice';
-import { BsGear } from 'react-icons/bs';
+import { replacePermissions, type RequirementStatus } from '../slices/RuntimeStatusSlice';
+import { BsGear } from 'app/components/UiIcon';
+import { RequirementsCard } from './RequirementsCard';
 
+export interface PermissionRequirementsProps {
+    headingLevel?: 2 | 3;
+}
 
-type RequirementsItem = {
-    name: string;
-    pass: boolean;
-    solution: string;
-};
+export const PermissionRequirements = ({ headingLevel = 2 }: PermissionRequirementsProps): React.JSX.Element => {
+    const dispatch = useAppDispatch();
+    const permissions: RequirementStatus[] = useAppSelector(state => state.runtimeStatus.permissions);
+    const [showProgress, setShowProgress] = React.useState(false);
+    const [openingPermission, setOpeningPermission] = React.useState<string | null>(null);
+    const [actionError, setActionError] = React.useState<string | null>(null);
+    const settingsOperationInFlight = React.useRef(false);
+    const cardBusy = showProgress || openingPermission !== null;
 
-const spin = keyframes`
-  from { transform: rotate(0deg); }
-  to { transform: rotate(360deg); }
-`;
+    const refreshRequirements = async (): Promise<void> => {
+        setShowProgress(true);
+        setActionError(null);
+        try {
+            const refreshedPermissions = await checkPermissions();
+            if (Array.isArray(refreshedPermissions)) {
+                dispatch(replacePermissions(refreshedPermissions));
+            }
+        } catch {
+            setActionError('Unable to check macOS permissions.');
+        } finally {
+            setShowProgress(false);
+        }
+    };
 
+    const openPermissionSettings = async (name: string): Promise<void> => {
+        const openPreferences = name === 'Accessibility'
+            ? openAccessibilityPrefs
+            : name === 'Full Disk Access'
+                ? openFullDiskPrefs
+                : null;
+        if (!openPreferences || settingsOperationInFlight.current) return;
 
-export const PermissionRequirements = (): JSX.Element => {
-    const permissions: Array<RequirementsItem> = (useAppSelector(state => state.config.permissions) ?? []);
-    const [showProgress, setShowProgress] = useDisclosure();
-    const [showAccessibilityProgress, setShowAccessibilityProgress] = useDisclosure();
-
-    const refreshRequirements = () => {
-        setShowProgress.open();
-        checkPermissions().then(permissions => {
-            // I like longer spinning
-            setTimeout(() => {
-                setShowProgress.close();
-            }, 1000);
-
-            if (!permissions) return;
-            store.dispatch(setConfig({ name: 'permissions', value: permissions }));
-        });
+        settingsOperationInFlight.current = true;
+        setOpeningPermission(name);
+        setActionError(null);
+        try {
+            await openPreferences();
+        } catch {
+            setActionError(`Unable to open ${name} settings.`);
+        } finally {
+            settingsOperationInFlight.current = false;
+            setOpeningPermission(null);
+        }
     };
 
     return (
-        <Box style={{ border: '1px solid var(--mantine-color-default-border)', borderRadius: 'var(--mantine-radius-md)' }} p={12} w='350px'>
-            <Group align='center'>
-                <Text fz='lg' fw='bold'>macOS Permissions</Text>
-                <Box
-                    style={{ animation: showProgress ? `${spin} infinite 1s linear` : undefined }}
-                    onClick={refreshRequirements}
-                >
-                    <BiRefresh />
-                </Box>
-            </Group>
-            <List mt={8} ml={32}>
-                {permissions.map(e => (
-                    <List.Item key={e.name}>
-                        <Group align='center'>
-                            <Text fz='md'><strong>{e.name}</strong>:&nbsp;
-                                <Box c={e.pass ? 'green' : 'red'}>{e.pass ? 'Pass' : 'Fail'}</Box>
-                            </Text>
-                            {(!e.pass) ? (
-                                <>
-                                    <Popover withArrow>
-                                        <Popover.Target>
-                                            <Box ml={8}>
-                                                <AiOutlineInfoCircle />
-                                            </Box>
-                                        </Popover.Target>
-                                        <Popover.Dropdown>
-                                            <Text fw={600} mb="xs">How to Fix</Text>
-                                            <Box>
-                                                <Text>
-                                                    {e.solution}
-                                                </Text>
-                                            </Box>
-                                        </Popover.Dropdown>
-                                    </Popover>
-                                    <Box
-                                        style={{ animation: showAccessibilityProgress ? `${spin} infinite 1s linear` : undefined }}
-                                        onClick={() => {
-                                            setShowAccessibilityProgress.open();
-                                            setTimeout(() => {
-                                                setShowAccessibilityProgress.close();
-                                            }, 1000);
-
-                                            if (e.name === 'Accessibility') {
-                                                openAccessibilityPrefs();
-                                            } else if (e.name === 'Full Disk Access') {
-                                                openFullDiskPrefs();
-                                            }
-                                        }}
-                                    >
-                                        <BsGear />
-                                    </Box>
-                                </>
-                            ): null}
-                        </Group>
-                    </List.Item>
-                ))}
-            </List>
-        </Box>
+        <RequirementsCard
+            title='macOS Permissions'
+            headingLevel={headingLevel}
+            maxWidth='350px'
+            items={permissions}
+            busy={cardBusy}
+            refreshing={showProgress}
+            error={actionError}
+            refreshLabel='Refresh macOS permissions'
+            onRefresh={() => void refreshRequirements()}
+            solutionFallback='Review this permission in System Settings.'
+            renderAction={permission => (
+                permission.name === 'Accessibility' || permission.name === 'Full Disk Access' ? (
+                    <ActionIcon
+                        type='button'
+                        variant='subtle'
+                        aria-label={`Open ${permission.name} settings`}
+                        aria-busy={openingPermission === permission.name}
+                        aria-disabled={openingPermission !== null}
+                        disabled={openingPermission !== null && openingPermission !== permission.name}
+                        onClick={() => void openPermissionSettings(permission.name)}
+                    >
+                        {openingPermission === permission.name ? (
+                            <Loader size='xs' aria-hidden={true} />
+                        ) : (
+                            <BsGear aria-hidden={true} />
+                        )}
+                    </ActionIcon>
+                ) : null
+            )}
+        />
     );
 };

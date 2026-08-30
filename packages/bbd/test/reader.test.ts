@@ -1,8 +1,11 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import Database from "better-sqlite3";
-import { introspectTable } from "../src/data/imessage/schema";
+import { ColumnSet, introspectTable } from "../src/data/imessage/schema";
 import { MessageReader } from "../src/data/imessage/MessageReader";
+import { HandleReader } from "../src/data/imessage/HandleReader";
+import { AttachmentReader } from "../src/data/imessage/AttachmentReader";
+import { ChatReader } from "../src/data/imessage/ChatReader";
 import { INITIAL_CURSOR } from "../src/data/imessage/cursor";
 
 function seed(): Database.Database {
@@ -108,4 +111,57 @@ test("byGuid hydrates specific messages", () => {
     assert.equal(rows.length, 1);
     assert.equal(rows[0]!["text"], "world");
     assert.deepEqual(reader.byGuid([]), []);
+});
+
+function chatIdentityReader(accountLogins: string[]): ChatReader {
+    const db = new Database(":memory:");
+    db.exec("CREATE TABLE chat(ROWID INTEGER PRIMARY KEY AUTOINCREMENT, account_login TEXT)");
+    const insert = db.prepare("INSERT INTO chat(account_login) VALUES (?)");
+    for (const accountLogin of accountLogins) insert.run(accountLogin);
+    return new ChatReader(db, {
+        chat: introspectTable(db, "chat"),
+        message: introspectTable(db, "message")
+    });
+}
+
+test("iMessage account detection returns the latest email without the E: prefix", () => {
+    const reader = chatIdentityReader(["E:older@example.test", "P:+15551234567", "E:newest@example.test"]);
+
+    assert.deepEqual(reader.detectImessageAccount(), {
+        status: "detected",
+        address: "newest@example.test"
+    });
+});
+
+test("iMessage account detection distinguishes a healthy query with no email account", () => {
+    const reader = chatIdentityReader(["P:+15551234567", "E:"]);
+
+    assert.deepEqual(reader.detectImessageAccount(), { status: "not_detected" });
+});
+
+test("iMessage account detection reports an unavailable database without exposing its error", () => {
+    const unavailableDb = {
+        prepare(): never {
+            throw new Error("private database failure details");
+        }
+    } as unknown as Database.Database;
+    const reader = new ChatReader(unavailableDb, {
+        chat: new ColumnSet(["ROWID", "account_login"]),
+        message: new ColumnSet([])
+    });
+
+    assert.deepEqual(reader.detectImessageAccount(), { status: "unavailable" });
+});
+
+test("readers return empty results when chat.db is unavailable and the fallback schema has no tables", () => {
+    const db = new Database(":memory:");
+    const message = new MessageReader(db, introspectTable(db, "message"));
+    const handles = new HandleReader(db, introspectTable(db, "handle"));
+    const attachments = new AttachmentReader(db, introspectTable(db, "attachment"));
+
+    assert.deepEqual(message.readSince(INITIAL_CURSOR), { rows: [], cursor: INITIAL_CURSOR });
+    assert.deepEqual(message.byGuid(["missing-guid"]), []);
+    assert.deepEqual(handles.getHandles(), []);
+    assert.equal(handles.getHandle("person@example.test"), undefined);
+    assert.deepEqual(attachments.getMessageAttachments("missing-guid"), []);
 });

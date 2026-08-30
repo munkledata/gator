@@ -3,15 +3,239 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { spawn, spawnSync } from "node:child_process";
 import Database from "better-sqlite3";
 import { RcsCacheStore } from "../src/rcs/RcsCacheStore";
-import type { RcsSidecarMessage } from "../src/rcs/rcsTypes";
+import type { RcsSidecarConversation, RcsSidecarMessage } from "../src/rcs/rcsTypes";
+
+interface NativeDatabasePrototype {
+    pragma: Database.Database["pragma"];
+    transaction: Database.Database["transaction"];
+    close: Database.Database["close"];
+}
+
+const WAL_SETUP_MAX_ATTEMPTS = 20;
+const WAL_SETUP_BUSY_TIMEOUT_MS = 100;
+const WAL_SETUP_RETRY_DELAY_MS = 10;
+
+const RCS_CACHE_STORE_WORKER_SOURCE = [
+    `import { RcsCacheStore } from ${JSON.stringify(new URL("../src/rcs/RcsCacheStore.ts", import.meta.url).href)};`,
+    "process.stdout.write('ready\\n');",
+    "await new Promise(resolve => process.stdin.once('data', resolve));",
+    "const store = new RcsCacheStore(process.argv[1], { now: () => 42_000 });",
+    "store.start();",
+    "const retention = store.runRetention();",
+    "if (retention.failed) throw new Error('RCS retention failed during concurrent startup');",
+    "process.stdout.write('started\\n');",
+    "await new Promise(resolve => process.stdin.once('data', resolve));",
+    "store.close();"
+].join("\n");
+
+interface PreparedRcsCacheStoreChild {
+    ready: Promise<void>;
+    start(): Promise<void>;
+    close(): Promise<void>;
+    terminate(): Promise<void>;
+}
+
+const SQLITE_WRITE_PROBE_SOURCE = [
+    'import Database from "better-sqlite3";',
+    "const database = new Database(process.argv[1], { timeout: 0 });",
+    "try {",
+    "  database.exec('BEGIN IMMEDIATE');",
+    "  database.exec('ROLLBACK');",
+    "  process.stdout.write('acquired');",
+    "} catch (error) {",
+    "  if (error instanceof Database.SqliteError && error.code.startsWith('SQLITE_BUSY')) {",
+    "    process.stdout.write('locked');",
+    "  } else {",
+    "    process.stderr.write(error instanceof Error ? error.name + ': ' + error.message : 'unknown error');",
+    "    process.exitCode = 2;",
+    "  }",
+    "} finally {",
+    "  database.close();",
+    "}"
+].join("\n");
+
+function nativeDatabasePrototype(): NativeDatabasePrototype {
+    const probe = new Database(":memory:");
+    try {
+        return Object.getPrototypeOf(probe) as NativeDatabasePrototype;
+    } finally {
+        probe.close();
+    }
+}
+
+function canonicalDatabasePath(dbPath: string): string {
+    return path.join(fs.realpathSync(path.dirname(dbPath)), path.basename(dbPath));
+}
+
+type TransactionMode = "default" | "deferred" | "immediate" | "exclusive";
+type UntypedTransaction = ((...args: unknown[]) => unknown) & Record<TransactionMode, (...args: unknown[]) => unknown>;
+
+function wrapTransaction(
+    transaction: (...args: unknown[]) => unknown,
+    observe: (mode: TransactionMode, invoke: () => unknown) => unknown
+): UntypedTransaction {
+    const invoke = (mode: TransactionMode, args: unknown[]): unknown => {
+        const target =
+            mode === "default" ? transaction : (Reflect.get(transaction, mode) as (...args: unknown[]) => unknown);
+        return observe(mode, () => Reflect.apply(target, transaction, args));
+    };
+    return Object.assign((...args: unknown[]) => invoke("default", args), {
+        default: (...args: unknown[]) => invoke("default", args),
+        deferred: (...args: unknown[]) => invoke("deferred", args),
+        immediate: (...args: unknown[]) => invoke("immediate", args),
+        exclusive: (...args: unknown[]) => invoke("exclusive", args)
+    });
+}
+
+function mode(filePath: string): number {
+    return fs.statSync(filePath).mode & 0o777;
+}
+
+function probeExternalWriteLock(dbPath: string): "acquired" | "locked" {
+    const result = spawnSync(process.execPath, ["--input-type=module", "-e", SQLITE_WRITE_PROBE_SOURCE, dbPath], {
+        cwd: process.cwd(),
+        encoding: "utf8",
+        timeout: 5_000
+    });
+    assert.equal(result.error, undefined);
+    assert.equal(result.signal, null);
+    assert.equal(result.status, 0, result.stderr);
+    assert.match(result.stdout, /^(acquired|locked)$/);
+    return result.stdout as "acquired" | "locked";
+}
+
+function prepareRcsCacheStoreChild(dbPath: string): PreparedRcsCacheStoreChild {
+    const child = spawn(
+        process.execPath,
+        ["--import", "tsx", "--input-type=module", "-e", RCS_CACHE_STORE_WORKER_SOURCE, dbPath],
+        { cwd: process.cwd(), stdio: ["pipe", "pipe", "pipe"] }
+    );
+    let stderr = "";
+    let stdout = "";
+    let startRequested = false;
+    let closeRequested = false;
+    let readySettled = false;
+    let startedSettled = false;
+    let resolveReady!: () => void;
+    let rejectReady!: (error: Error) => void;
+    let resolveStarted!: () => void;
+    let rejectStarted!: (error: Error) => void;
+    let resolveCompletion!: () => void;
+    let rejectCompletion!: (error: Error) => void;
+    let actionTimer: NodeJS.Timeout | undefined;
+    const closed = new Promise<void>(resolve => child.once("close", () => resolve()));
+    const ready = new Promise<void>((resolve, reject) => {
+        resolveReady = resolve;
+        rejectReady = reject;
+    });
+    const started = new Promise<void>((resolve, reject) => {
+        resolveStarted = resolve;
+        rejectStarted = reject;
+    });
+    const completion = new Promise<void>((resolve, reject) => {
+        resolveCompletion = resolve;
+        rejectCompletion = reject;
+    });
+    void started.catch(() => undefined);
+    void completion.catch(() => undefined);
+
+    const startupTimer = setTimeout(() => {
+        child.kill("SIGKILL");
+        if (!readySettled) {
+            readySettled = true;
+            rejectReady(new Error("concurrent RCS cache worker did not become ready"));
+        }
+    }, 10_000);
+
+    child.stdout.on("data", chunk => {
+        if (stdout.length < 128) stdout += String(chunk).slice(0, 128 - stdout.length);
+        if (!readySettled && stdout.includes("ready\n")) {
+            readySettled = true;
+            clearTimeout(startupTimer);
+            resolveReady();
+        }
+        if (!startedSettled && stdout.includes("started\n")) {
+            startedSettled = true;
+            if (actionTimer) clearTimeout(actionTimer);
+            resolveStarted();
+        }
+    });
+    child.stderr.on("data", chunk => {
+        if (stderr.length < 4_096) stderr += String(chunk).slice(0, 4_096 - stderr.length);
+    });
+    child.once("error", error => {
+        clearTimeout(startupTimer);
+        if (actionTimer) clearTimeout(actionTimer);
+        if (!readySettled) {
+            readySettled = true;
+            rejectReady(error);
+        }
+        if (!startedSettled) {
+            startedSettled = true;
+            rejectStarted(error);
+        }
+        rejectCompletion(error);
+    });
+    child.once("exit", (code, signal) => {
+        clearTimeout(startupTimer);
+        if (actionTimer) clearTimeout(actionTimer);
+        const failure = new Error(
+            `concurrent RCS cache worker exited code=${String(code)} signal=${String(signal)}: ${stderr}`
+        );
+        if (!readySettled) {
+            readySettled = true;
+            rejectReady(failure);
+        }
+        if (!startedSettled) {
+            startedSettled = true;
+            rejectStarted(failure);
+        }
+        if (code === 0) resolveCompletion();
+        else rejectCompletion(failure);
+    });
+
+    return {
+        ready,
+        start: () => {
+            if (!startRequested) {
+                startRequested = true;
+                actionTimer = setTimeout(() => {
+                    child.kill("SIGKILL");
+                    rejectStarted(new Error("concurrent RCS cache worker startup timed out"));
+                }, 10_000);
+                child.stdin.write("go\n");
+            }
+            return started;
+        },
+        close: () => {
+            if (!closeRequested) {
+                closeRequested = true;
+                actionTimer = setTimeout(() => {
+                    child.kill("SIGKILL");
+                    rejectCompletion(new Error("concurrent RCS cache worker close timed out"));
+                }, 10_000);
+                child.stdin.end("close\n");
+            }
+            return completion;
+        },
+        terminate: async () => {
+            if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+            await closed;
+        }
+    };
+}
 
 function withStore(fn: (store: RcsCacheStore) => void): void {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-rcs-"));
+    let store: RcsCacheStore | undefined;
     try {
-        fn(new RcsCacheStore(path.join(dir, "rcs.db")));
+        store = new RcsCacheStore(path.join(dir, "rcs.db"));
+        fn(store);
     } finally {
+        store?.close();
         fs.rmSync(dir, { recursive: true, force: true });
     }
 }
@@ -21,12 +245,31 @@ function withStore(fn: (store: RcsCacheStore) => void): void {
 function withStorePath(fn: (store: RcsCacheStore, dbPath: string) => void): void {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-rcs-"));
     const dbPath = path.join(dir, "rcs.db");
+    let store: RcsCacheStore | undefined;
     try {
-        fn(new RcsCacheStore(dbPath), dbPath);
+        store = new RcsCacheStore(dbPath);
+        fn(store, dbPath);
     } finally {
+        store?.close();
         fs.rmSync(dir, { recursive: true, force: true });
     }
 }
+
+test("RCS cache close is idempotent and rejects later database work", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-rcs-close-"));
+    const store = new RcsCacheStore(path.join(dir, "rcs.db"));
+    try {
+        store.start();
+        store.upsertMessage(msg());
+        store.stop();
+        store.stop();
+        assert.throws(() => store.countMessages("conv1"), /not open|closed/i);
+        assert.throws(() => store.start(), /closed/i);
+    } finally {
+        store.close();
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+});
 
 const msg = (over: Partial<RcsSidecarMessage> = {}): RcsSidecarMessage => ({
     messageID: "m1",
@@ -41,6 +284,447 @@ const msg = (over: Partial<RcsSidecarMessage> = {}): RcsSidecarMessage => ({
     isOld: false,
     attachments: [],
     ...over
+});
+
+test("RCS SQLite storage migrates to owner-only modes and creates private WAL/SHM companions", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-rcs-security-"));
+    const dbPath = path.join(dir, "rcs.db");
+    let store: RcsCacheStore | undefined;
+    try {
+        fs.chmodSync(dir, 0o755);
+        const legacy = new Database(dbPath);
+        legacy.exec("CREATE TABLE legacy_canary (value TEXT)");
+        legacy.close();
+        fs.chmodSync(dbPath, 0o644);
+
+        store = new RcsCacheStore(dbPath);
+        store.upsertMessage(msg());
+
+        assert.equal(fs.statSync(dir).mode & 0o777, 0o700);
+        for (const name of ["rcs.db", "rcs.db-wal", "rcs.db-shm"]) {
+            assert.equal(fs.statSync(path.join(dir, name)).mode & 0o777, 0o600, `${name} is private`);
+        }
+    } finally {
+        store?.close();
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+test(
+    "RCS cache retries transient WAL setup contention and restores the normal busy timeout",
+    { concurrency: false },
+    () => {
+        for (const code of [
+            "SQLITE_BUSY",
+            "SQLITE_BUSY_RECOVERY",
+            "SQLITE_BUSY_SNAPSHOT",
+            "SQLITE_BUSY_TIMEOUT"
+        ] as const) {
+            const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-rcs-wal-retry-"));
+            const dbPath = path.join(dir, "rcs.db");
+            const canonicalDbPath = canonicalDatabasePath(dbPath);
+            const nativePrototype = nativeDatabasePrototype();
+            const originalPragma = nativePrototype.pragma;
+            const originalAtomicsWait = Atomics.wait;
+            let store: RcsCacheStore | undefined;
+            let walAttempts = 0;
+            let normalTimeoutRestores = 0;
+            const observedBusyTimeouts: unknown[] = [];
+            const retryTimeouts: Array<number | undefined> = [];
+            nativePrototype.pragma = function (
+                this: Database.Database,
+                source: string,
+                options?: Database.PragmaOptions
+            ): unknown {
+                if (this.name === canonicalDbPath && source === "journal_mode = WAL") {
+                    walAttempts += 1;
+                    observedBusyTimeouts.push(originalPragma.call(this, "busy_timeout", { simple: true }));
+                    if (walAttempts <= 3) throw new Database.SqliteError("database is locked", code);
+                }
+                if (this.name === canonicalDbPath && source === "busy_timeout = 5000") normalTimeoutRestores += 1;
+                return originalPragma.call(this, source, options);
+            };
+            Atomics.wait = ((...args: Parameters<typeof Atomics.wait>) => {
+                retryTimeouts.push(args[3]);
+                return "timed-out";
+            }) as typeof Atomics.wait;
+
+            try {
+                store = new RcsCacheStore(dbPath);
+                assert.equal(walAttempts, 4, code);
+                assert.deepEqual(
+                    observedBusyTimeouts,
+                    Array.from({ length: 4 }, () => WAL_SETUP_BUSY_TIMEOUT_MS),
+                    code
+                );
+                assert.deepEqual(
+                    retryTimeouts,
+                    Array.from({ length: 3 }, () => WAL_SETUP_RETRY_DELAY_MS),
+                    code
+                );
+                assert.equal(normalTimeoutRestores, 1, code);
+                store.close();
+                store = undefined;
+                const inspected = new Database(dbPath, { readonly: true, fileMustExist: true });
+                try {
+                    assert.equal(inspected.pragma("journal_mode", { simple: true }), "wal", code);
+                } finally {
+                    inspected.close();
+                }
+            } finally {
+                nativePrototype.pragma = originalPragma;
+                Atomics.wait = originalAtomicsWait;
+                store?.close();
+                fs.rmSync(dir, { recursive: true, force: true });
+            }
+        }
+    }
+);
+
+test(
+    "RCS cache bounds persistent WAL setup contention and closes the failed connection",
+    { concurrency: false },
+    () => {
+        const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-rcs-wal-busy-"));
+        const dbPath = path.join(dir, "rcs.db");
+        const canonicalDbPath = canonicalDatabasePath(dbPath);
+        const nativePrototype = nativeDatabasePrototype();
+        const originalPragma = nativePrototype.pragma;
+        const originalClose = nativePrototype.close;
+        const busyError = new Database.SqliteError("database is locked", "SQLITE_BUSY");
+        let walAttempts = 0;
+        let closeCalls = 0;
+        nativePrototype.pragma = function (
+            this: Database.Database,
+            source: string,
+            options?: Database.PragmaOptions
+        ): unknown {
+            if (this.name === canonicalDbPath && source === "journal_mode = WAL") {
+                walAttempts += 1;
+                throw busyError;
+            }
+            return originalPragma.call(this, source, options);
+        };
+        nativePrototype.close = function (this: Database.Database): Database.Database {
+            if (this.name === canonicalDbPath) closeCalls += 1;
+            return originalClose.call(this);
+        };
+
+        try {
+            assert.throws(
+                () => new RcsCacheStore(dbPath),
+                error => error === busyError,
+                "the original BUSY error remains actionable after the bounded retry window"
+            );
+            assert.equal(walAttempts, WAL_SETUP_MAX_ATTEMPTS);
+            assert.equal(closeCalls, 1);
+        } finally {
+            nativePrototype.pragma = originalPragma;
+            nativePrototype.close = originalClose;
+            fs.rmSync(dir, { recursive: true, force: true });
+        }
+    }
+);
+
+test("RCS cache preserves a non-BUSY WAL setup error without retrying and closes once", { concurrency: false }, () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-rcs-wal-ioerr-"));
+    const dbPath = path.join(dir, "rcs.db");
+    const canonicalDbPath = canonicalDatabasePath(dbPath);
+    const nativePrototype = nativeDatabasePrototype();
+    const originalPragma = nativePrototype.pragma;
+    const originalClose = nativePrototype.close;
+    const ioError = new Database.SqliteError("disk input/output error", "SQLITE_IOERR");
+    let walAttempts = 0;
+    let closeCalls = 0;
+    nativePrototype.pragma = function (
+        this: Database.Database,
+        source: string,
+        options?: Database.PragmaOptions
+    ): unknown {
+        if (this.name === canonicalDbPath && source === "journal_mode = WAL") {
+            walAttempts += 1;
+            throw ioError;
+        }
+        return originalPragma.call(this, source, options);
+    };
+    nativePrototype.close = function (this: Database.Database): Database.Database {
+        if (this.name === canonicalDbPath) closeCalls += 1;
+        return originalClose.call(this);
+    };
+
+    try {
+        assert.throws(
+            () => new RcsCacheStore(dbPath),
+            error => error === ioError,
+            "non-lock SQLite failures must retain their original classification"
+        );
+        assert.equal(walAttempts, 1);
+        assert.equal(closeCalls, 1);
+    } finally {
+        nativePrototype.pragma = originalPragma;
+        nativePrototype.close = originalClose;
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+test("RCS cache fails closed when SQLite does not enter WAL mode", { concurrency: false }, () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-rcs-wal-mode-"));
+    const dbPath = path.join(dir, "rcs.db");
+    const canonicalDbPath = canonicalDatabasePath(dbPath);
+    const nativePrototype = nativeDatabasePrototype();
+    const originalPragma = nativePrototype.pragma;
+    const originalClose = nativePrototype.close;
+    let closeCalls = 0;
+    nativePrototype.pragma = function (
+        this: Database.Database,
+        source: string,
+        options?: Database.PragmaOptions
+    ): unknown {
+        if (this.name === canonicalDbPath && source === "journal_mode = WAL") return "delete";
+        return originalPragma.call(this, source, options);
+    };
+    nativePrototype.close = function (this: Database.Database): Database.Database {
+        if (this.name === canonicalDbPath) closeCalls += 1;
+        return originalClose.call(this);
+    };
+
+    try {
+        assert.throws(() => new RcsCacheStore(dbPath), /did not enter WAL mode/);
+        assert.equal(closeCalls, 1);
+    } finally {
+        nativePrototype.pragma = originalPragma;
+        nativePrototype.close = originalClose;
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+test("RCS live initialization opens, closes, and chmods no database-family descriptor", { concurrency: false }, () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-rcs-live-fd-"));
+    const dbPath = path.join(dir, "rcs.db");
+    const canonicalDbPath = canonicalDatabasePath(dbPath);
+    const nativePrototype = nativeDatabasePrototype();
+    const originalPragma = nativePrototype.pragma;
+    const originalOpenSync = fs.openSync;
+    const originalCloseSync = fs.closeSync;
+    const originalFchmodSync = fs.fchmodSync;
+    const trackedDescriptors = new Map<number, string>();
+    const observed = { opened: [] as string[], closed: [] as string[], chmodded: [] as string[] };
+    let sqliteLive = false;
+    let store: RcsCacheStore | undefined;
+
+    nativePrototype.pragma = function (
+        this: Database.Database,
+        source: string,
+        options?: Database.PragmaOptions
+    ): unknown {
+        const result = originalPragma.call(this, source, options);
+        if (this.name === canonicalDbPath && source === "journal_mode = WAL") sqliteLive = true;
+        return result;
+    };
+    fs.openSync = ((...args: Parameters<typeof fs.openSync>) => {
+        const descriptor = Reflect.apply(originalOpenSync, fs, args) as number;
+        const openedPath = path.resolve(String(args[0]));
+        if (sqliteLive && (openedPath === canonicalDbPath || openedPath.startsWith(`${canonicalDbPath}-`))) {
+            trackedDescriptors.set(descriptor, openedPath);
+            observed.opened.push(openedPath);
+        }
+        return descriptor;
+    }) as typeof fs.openSync;
+    fs.closeSync = ((descriptor: number) => {
+        const openedPath = trackedDescriptors.get(descriptor);
+        if (openedPath) {
+            observed.closed.push(openedPath);
+            trackedDescriptors.delete(descriptor);
+        }
+        originalCloseSync(descriptor);
+    }) as typeof fs.closeSync;
+    fs.fchmodSync = ((descriptor: number, modeValue: fs.Mode) => {
+        const openedPath = trackedDescriptors.get(descriptor);
+        if (openedPath) observed.chmodded.push(openedPath);
+        originalFchmodSync(descriptor, modeValue);
+    }) as typeof fs.fchmodSync;
+
+    try {
+        store = new RcsCacheStore(dbPath);
+        assert.deepEqual(observed, { opened: [], closed: [], chmodded: [] });
+    } finally {
+        nativePrototype.pragma = originalPragma;
+        fs.openSync = originalOpenSync;
+        fs.closeSync = originalCloseSync;
+        fs.fchmodSync = originalFchmodSync;
+        store?.close();
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+test(
+    "RCS startup schema, retention migration, and seed share one immediate transaction",
+    { concurrency: false },
+    () => {
+        const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-rcs-startup-transaction-"));
+        const dbPath = path.join(dir, "rcs.db");
+        const canonicalDbPath = canonicalDatabasePath(dbPath);
+        const nativePrototype = nativeDatabasePrototype();
+        const originalTransaction = nativePrototype.transaction;
+        const modes: string[] = [];
+        let store: RcsCacheStore | undefined;
+
+        nativePrototype.transaction = function (this: Database.Database, fn: (...args: unknown[]) => unknown) {
+            const transaction = Reflect.apply(originalTransaction, this, [fn]) as (...args: unknown[]) => unknown;
+            if (this.name !== canonicalDbPath) return transaction as never;
+            return wrapTransaction(transaction, (mode, invoke) => {
+                modes.push(mode);
+                return invoke();
+            }) as never;
+        } as Database.Database["transaction"];
+
+        try {
+            store = new RcsCacheStore(dbPath);
+            assert.deepEqual(modes, ["immediate"]);
+        } finally {
+            nativePrototype.transaction = originalTransaction;
+            store?.close();
+            fs.rmSync(dir, { recursive: true, force: true });
+        }
+    }
+);
+
+test("RCS live initialization preserves its SQLite write lock", { concurrency: false }, () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-rcs-live-lock-"));
+    const dbPath = path.join(dir, "rcs.db");
+    const canonicalDbPath = canonicalDatabasePath(dbPath);
+    const nativePrototype = nativeDatabasePrototype();
+    const originalTransaction = nativePrototype.transaction;
+    let heldSqlite: Database.Database | undefined;
+    let store: RcsCacheStore | undefined;
+
+    nativePrototype.transaction = function (this: Database.Database, fn: (...args: unknown[]) => unknown) {
+        const transaction = Reflect.apply(originalTransaction, this, [fn]) as (...args: unknown[]) => unknown;
+        if (this.name !== canonicalDbPath) return transaction as never;
+        // eslint-disable-next-line @typescript-eslint/no-this-alias -- The fixture callback needs the intercepted database receiver.
+        const sqlite = this;
+        return wrapTransaction(transaction, (_mode, invoke) => {
+            const result = invoke();
+            if (!heldSqlite) {
+                sqlite.exec("BEGIN IMMEDIATE");
+                heldSqlite = sqlite;
+            }
+            return result;
+        }) as never;
+    } as Database.Database["transaction"];
+
+    try {
+        store = new RcsCacheStore(dbPath);
+        nativePrototype.transaction = originalTransaction;
+        assert.equal(heldSqlite?.inTransaction, true);
+        assert.equal(probeExternalWriteLock(dbPath), "locked");
+    } finally {
+        nativePrototype.transaction = originalTransaction;
+        if (heldSqlite?.open && heldSqlite.inTransaction) {
+            try {
+                heldSqlite.exec("ROLLBACK");
+            } catch {
+                // The behavioral assertion above owns the result; cleanup must not replace it.
+            }
+        }
+        store?.close();
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+test("RCS live mode drift fails without mutation and a closed reopen repairs it", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-rcs-live-mode-"));
+    const dbPath = path.join(dir, "rcs.db");
+    const databaseFamily = [dbPath, `${dbPath}-wal`, `${dbPath}-shm`];
+    let store: RcsCacheStore | undefined;
+    let reopened: RcsCacheStore | undefined;
+    let liveError: unknown;
+    try {
+        store = new RcsCacheStore(dbPath);
+        for (const filePath of databaseFamily) fs.chmodSync(filePath, 0o644);
+
+        try {
+            store.start();
+        } catch (error) {
+            liveError = error;
+        }
+        for (const filePath of databaseFamily) assert.equal(mode(filePath), 0o644);
+
+        store.close();
+        store = undefined;
+        reopened = new RcsCacheStore(dbPath);
+        reopened.start();
+        for (const filePath of databaseFamily) assert.equal(mode(filePath), 0o600);
+
+        assert.ok(liveError instanceof Error);
+        assert.match(liveError.message, /owner-only mode 0600/);
+    } finally {
+        reopened?.close();
+        store?.close();
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+test("RCS SQLite rejects database and companion symlinks without touching their targets", () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-rcs-security-"));
+    const targetRoot = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-rcs-security-target-"));
+    try {
+        const targetDb = path.join(targetRoot, "target.db");
+        const target = new Database(targetDb);
+        target.exec("CREATE TABLE canary (value TEXT); INSERT INTO canary VALUES ('untouched')");
+        target.close();
+        fs.chmodSync(targetDb, 0o644);
+        fs.symlinkSync(targetDb, path.join(root, "linked.db"));
+
+        assert.throws(() => new RcsCacheStore(path.join(root, "linked.db")));
+        assert.equal(fs.statSync(targetDb).mode & 0o777, 0o644, "the symlink target was not chmodded");
+        const check = new Database(targetDb, { readonly: true });
+        assert.equal((check.prepare("SELECT value FROM canary").get() as { value: string }).value, "untouched");
+        check.close();
+
+        for (const [index, suffix] of ["-wal", "-shm", "-journal"].entries()) {
+            const canary = path.join(targetRoot, `companion-canary-${index}`);
+            fs.writeFileSync(canary, "untouched", { mode: 0o644 });
+            const dbPath = path.join(root, `companion-${index}.db`);
+            fs.symlinkSync(canary, `${dbPath}${suffix}`);
+
+            assert.throws(() => new RcsCacheStore(dbPath));
+            assert.equal(fs.readFileSync(canary, "utf8"), "untouched", `${suffix} target contents survived`);
+            assert.equal(fs.statSync(canary).mode & 0o777, 0o644, `${suffix} target was not chmodded`);
+            assert.equal(fs.existsSync(dbPath), false, "SQLite never opened when a companion was unsafe");
+        }
+    } finally {
+        fs.rmSync(root, { recursive: true, force: true });
+        fs.rmSync(targetRoot, { recursive: true, force: true });
+    }
+});
+
+test("RCS SQLite rejects a database reported as owned by another local user", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-rcs-security-"));
+    const dbPath = path.join(dir, "rcs.db");
+    const canonicalDbPath = path.join(fs.realpathSync(dir), "rcs.db");
+    fs.writeFileSync(dbPath, "", { mode: 0o600 });
+    const originalLstatSync = fs.lstatSync;
+    const originalLstatDescriptor = Object.getOwnPropertyDescriptor(fs, "lstatSync");
+    assert.ok(originalLstatDescriptor);
+    try {
+        Object.defineProperty(fs, "lstatSync", {
+            ...originalLstatDescriptor,
+            value: ((...args: Parameters<typeof fs.lstatSync>) => {
+                const stats = Reflect.apply(originalLstatSync, fs, args) as fs.Stats | fs.BigIntStats;
+                if (path.resolve(String(args[0])) === canonicalDbPath && typeof stats.uid === "bigint") {
+                    stats.uid += 1n;
+                }
+                return stats;
+            }) as typeof fs.lstatSync
+        });
+
+        assert.throws(() => new RcsCacheStore(dbPath), /not owned by the current user/);
+        assert.equal(fs.statSync(dbPath).size, 0, "SQLite never opened or initialized the foreign-owned path");
+    } finally {
+        Object.defineProperty(fs, "lstatSync", originalLstatDescriptor);
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
 });
 
 test("upsertMessage is idempotent by messageID: same id twice → one row, status/text advance", () => {
@@ -75,11 +759,7 @@ test("attachment MERGE: a keyless re-send of the same mediaID keeps the learned 
 
         // Frame 3: a text-only frame omits attachments entirely → media must NOT be dropped.
         store.upsertMessage(msg({ status: "read", text: "seen", attachments: [] }));
-        assert.equal(
-            store.getAttachmentByMediaId("a1")?.decryptionKey,
-            "a2V5",
-            "key survived a text-only re-delivery"
-        );
+        assert.equal(store.getAttachmentByMediaId("a1")?.decryptionKey, "a2V5", "key survived a text-only re-delivery");
     });
 });
 
@@ -128,7 +808,11 @@ test("conversations upsert + list most-recent-first; cursor round-trips", () => 
             unread: false
         });
         const list = store.listConversations();
-        assert.deepEqual(list.map(c => c.conversationID), ["c2", "c1"], "ordered by lastTsMs desc");
+        assert.deepEqual(
+            list.map(c => c.conversationID),
+            ["c2", "c1"],
+            "ordered by lastTsMs desc"
+        );
         assert.equal(list[0]?.isGroup, true);
         assert.deepEqual(list[0]?.participants, ["+2", "+3"]);
 
@@ -140,8 +824,200 @@ test("conversations upsert + list most-recent-first; cursor round-trips", () => 
     });
 });
 
-test("conversation read tolerates a corrupt participants_json → participants: [] (no throw)", () => {
+test("RcsCacheStore validates conversation snapshots before persistence authority", () => {
+    withStore(store => {
+        const privateCanary = "PRIVATE_RCS_CONVERSATION_CANARY_2fd8";
+        const valid = (overrides: Record<string, unknown> = {}): Record<string, unknown> => ({
+            conversationID: "kept",
+            type: "RCS",
+            name: "Original",
+            participants: ["+15550001"],
+            isGroup: false,
+            lastMessageSnippet: "original snippet",
+            lastMessageTimestampMs: 100,
+            unread: false,
+            ...overrides
+        });
+        const asConversation = (value: unknown): RcsSidecarConversation => value as RcsSidecarConversation;
+        const assertInvalid = (value: unknown): void => {
+            assert.throws(
+                () => store.upsertConversation(asConversation(value)),
+                error =>
+                    error instanceof Error &&
+                    error.message === "invalid RCS conversation snapshot" &&
+                    !error.message.includes(privateCanary)
+            );
+        };
+
+        store.upsertConversation(asConversation(valid()));
+        for (const malformed of [
+            null,
+            [],
+            valid({ conversationID: "" }),
+            valid({ type: 7 }),
+            valid({ name: { privateCanary } }),
+            valid({ participants: privateCanary }),
+            valid({ participants: ["+15550001", 7] }),
+            valid({ isGroup: 1 }),
+            valid({ lastMessageSnippet: { privateCanary } }),
+            valid({ lastMessageTimestampMs: -1 }),
+            valid({ lastMessageTimestampMs: Number.MAX_SAFE_INTEGER + 1 }),
+            valid({ unread: "false" })
+        ]) {
+            assertInvalid(malformed);
+        }
+
+        let knownAccessorReads = 0;
+        const knownAccessor = valid();
+        Object.defineProperty(knownAccessor, "participants", {
+            enumerable: true,
+            get: () => {
+                knownAccessorReads++;
+                throw new Error(privateCanary);
+            }
+        });
+        assertInvalid(knownAccessor);
+        assert.equal(knownAccessorReads, 0, "known accessors are rejected without evaluation");
+
+        let proxyReads = 0;
+        const proxy = new Proxy(valid(), {
+            get: () => {
+                proxyReads++;
+                throw new Error(privateCanary);
+            },
+            getPrototypeOf: () => {
+                proxyReads++;
+                throw new Error(privateCanary);
+            },
+            getOwnPropertyDescriptor: () => {
+                proxyReads++;
+                throw new Error(privateCanary);
+            }
+        });
+        assertInvalid(proxy);
+        assert.equal(proxyReads, 0, "Proxies are rejected before their traps can run");
+
+        assert.deepEqual(store.getConversation("kept"), {
+            conversationID: "kept",
+            type: "RCS",
+            name: "Original",
+            participants: ["+15550001"],
+            isGroup: false,
+            lastMessageSnippet: "original snippet",
+            lastMessageTimestampMs: 100,
+            unread: false
+        });
+
+        let additiveReads = 0;
+        const detachedParticipants = ["+15550002"];
+        const additive = valid({
+            conversationID: "additive",
+            type: "FUTURE_TYPE",
+            participants: detachedParticipants
+        });
+        Object.defineProperty(additive, "unrelated", {
+            enumerable: true,
+            get: () => {
+                additiveReads++;
+                throw new Error(privateCanary);
+            }
+        });
+        store.upsertConversation(asConversation(additive));
+        detachedParticipants.push(privateCanary);
+        assert.equal(additiveReads, 0, "unrelated additive fields are ignored without evaluation");
+        assert.deepEqual(store.getConversation("additive")?.participants, ["+15550002"]);
+        assert.equal(store.getConversation("additive")?.type, "FUTURE_TYPE", "type remains open-ended");
+
+        store.upsertConversation(asConversation({ conversationID: "defaults", type: "SMS" }));
+        assert.deepEqual(store.getConversation("defaults"), {
+            conversationID: "defaults",
+            type: "SMS",
+            name: "",
+            participants: [],
+            isGroup: false,
+            lastMessageSnippet: "",
+            lastMessageTimestampMs: 0,
+            unread: false
+        });
+
+        assert.throws(
+            () =>
+                store.upsertConversations([
+                    asConversation(valid({ conversationID: "bulk-valid" })),
+                    asConversation(valid({ conversationID: "bulk-invalid", unread: privateCanary }))
+                ]),
+            error => error instanceof Error && error.message === "invalid RCS conversation snapshot"
+        );
+        assert.equal(store.getConversation("bulk-valid"), undefined, "the batch validates before its first write");
+        assert.equal(store.getConversation("bulk-invalid"), undefined);
+    });
+});
+
+test("RcsCacheStore rolls back a bulk conversation snapshot when a later SQLite write fails", () => {
     withStorePath((store, dbPath) => {
+        const conversation = (
+            conversationID: string,
+            name: string,
+            lastMessageTimestampMs: number
+        ): RcsSidecarConversation => ({
+            conversationID,
+            type: "RCS",
+            name,
+            participants: [`+1555${lastMessageTimestampMs}`],
+            isGroup: false,
+            lastMessageSnippet: `${name} snippet`,
+            lastMessageTimestampMs,
+            unread: false
+        });
+        store.upsertConversation(conversation("existing-bulk", "Original", 100));
+
+        const snapshot = [
+            conversation("existing-bulk", "Updated", 200),
+            conversation("inserted-first", "Inserted", 300),
+            conversation("reject-later", "Rejected", 400)
+        ];
+        const raw = new Database(dbPath);
+        const readRaw = (id: string): unknown => raw.prepare("SELECT * FROM rcs_conversations WHERE id = ?").get(id);
+        const originalRow = readRaw("existing-bulk");
+
+        try {
+            raw.exec(`
+                CREATE TRIGGER reject_bulk_conversation
+                BEFORE INSERT ON rcs_conversations
+                WHEN NEW.id = 'reject-later'
+                BEGIN
+                    SELECT RAISE(ABORT, 'forced bulk conversation failure');
+                END
+            `);
+
+            assert.throws(() => store.upsertConversations(snapshot), /forced bulk conversation failure/);
+            assert.deepEqual(
+                readRaw("existing-bulk"),
+                originalRow,
+                "the earlier update rolls back while first-cache metadata remains unchanged"
+            );
+            assert.equal(readRaw("inserted-first"), undefined, "the earlier insert is rolled back");
+            assert.equal(readRaw("reject-later"), undefined, "the rejected row is absent");
+
+            raw.exec("DROP TRIGGER reject_bulk_conversation");
+            store.upsertConversations(snapshot);
+
+            assert.equal(store.getConversation("existing-bulk")?.name, "Updated");
+            assert.equal(store.getConversation("inserted-first")?.name, "Inserted");
+            assert.equal(store.getConversation("reject-later")?.name, "Rejected");
+            assert.deepEqual(
+                store.listConversations().map(item => item.conversationID),
+                ["reject-later", "inserted-first", "existing-bulk"]
+            );
+        } finally {
+            raw.close();
+        }
+    });
+});
+
+test("conversation read rejects non-string persisted participants without coercion", () => {
+    withStorePath((store, dbPath) => {
+        const privateCanary = "PRIVATE_PERSISTED_PARTICIPANT_28be";
         store.upsertConversation({
             conversationID: "c1",
             type: "RCS",
@@ -154,48 +1030,402 @@ test("conversation read tolerates a corrupt participants_json → participants: 
         });
         assert.deepEqual(store.getConversation("c1")?.participants, ["+1", "+2"], "sanity: well-formed round-trips");
 
-        // Corrupt the column past the typed API: unparseable JSON (hits the catch) and, for a
-        // second row, valid-but-non-array JSON (hits the Array.isArray guard). Both must degrade
-        // to [] rather than throw when the row is read back.
+        // Corrupt the column past the typed API. Every malformed representation must exclude the
+        // whole row instead of inventing identities through string coercion.
+        const malformedMembersJson = JSON.stringify([7, null, { privateCanary }, [privateCanary]]);
         const raw = new Database(dbPath);
         raw.prepare("UPDATE rcs_conversations SET participants_json = ? WHERE id = ?").run("{not json", "c1");
         raw.prepare(
             "INSERT INTO rcs_conversations (id, type, name, participants_json, is_group, last_ts_ms, unread) VALUES (?, ?, ?, ?, ?, ?, ?)"
-        ).run("c2", "RCS", "B", "{\"a\":1}", 0, 200, 0);
+        ).run("c2", "RCS", "B", '{"a":1}', 0, 200, 0);
+        raw.prepare(
+            "INSERT INTO rcs_conversations (id, type, name, participants_json, is_group, last_ts_ms, unread) VALUES (?, ?, ?, ?, ?, ?, ?)"
+        ).run("c3", "RCS", "C", malformedMembersJson, 1, 300, 0);
+        raw.prepare(
+            "INSERT INTO rcs_conversations (id, type, name, participants_json, is_group, last_ts_ms, unread) VALUES (?, ?, ?, ?, ?, ?, ?)"
+        ).run("c4", "RCS", "D", Buffer.from('[\"+15550004\"]'), 0, 400, 0);
         raw.close();
 
-        assert.deepEqual(
-            store.getConversation("c1")?.participants,
-            [],
-            "unparseable participants_json falls back to [] (catch branch)"
-        );
-        assert.deepEqual(
-            store.getConversation("c2")?.participants,
-            [],
-            "valid-but-non-array participants_json falls back to [] (Array.isArray guard)"
-        );
-        // listConversations shares the same rowToConversation mapper — it must not throw either.
+        assert.equal(store.getConversation("c1"), undefined, "unparseable participants_json excludes the row");
+        assert.equal(store.getConversation("c2"), undefined, "valid-but-non-array JSON excludes the row");
+        assert.equal(store.getConversation("c3"), undefined, "malformed members are not coerced");
+        assert.equal(store.getConversation("c4"), undefined, "a SQLite BLOB cannot gain text authority");
+        // listConversations shares the same classifier — it must skip malformed rows without throwing.
         const list = store.listConversations();
-        assert.deepEqual(list.find(c => c.conversationID === "c1")?.participants, []);
-        assert.deepEqual(list.find(c => c.conversationID === "c2")?.participants, []);
+        assert.equal(
+            list.some(c => c.conversationID === "c1"),
+            false
+        );
+        assert.equal(
+            list.some(c => c.conversationID === "c2"),
+            false
+        );
+        assert.equal(
+            list.some(c => c.conversationID === "c3"),
+            false
+        );
+        assert.equal(
+            list.some(c => c.conversationID === "c4"),
+            false
+        );
+
+        const correction = new Database(dbPath);
+        const retained = correction
+            .prepare("SELECT participants_json FROM rcs_conversations WHERE id = ?")
+            .pluck()
+            .get("c3");
+        assert.equal(retained, malformedMembersJson, "classification does not rewrite recoverable storage");
+        correction
+            .prepare("UPDATE rcs_conversations SET participants_json = ? WHERE id = ?")
+            .run('[\"+15550003\"]', "c3");
+        correction.close();
+        assert.deepEqual(store.getConversation("c3")?.participants, ["+15550003"]);
     });
 });
 
-test("upsertMessage silently drops an attachment with no mediaID (skip guard)", () => {
+test("RcsCacheStore validates attachment members before message persistence authority", () => {
     withStore(store => {
+        const privateCanary = "PRIVATE_RCS_ATTACHMENT_CANARY_42d8";
+        const validAttachment = (overrides: Record<string, unknown> = {}): Record<string, unknown> => ({
+            mediaID: "media-valid",
+            mimeType: "image/png",
+            fileName: "valid.png",
+            ...overrides
+        });
+        const asMessage = (value: unknown): RcsSidecarMessage => value as RcsSidecarMessage;
         store.upsertMessage(
             msg({
+                messageID: "kept",
+                text: "original",
+                attachments: [{ mediaID: "seed", mimeType: "image/jpeg", fileName: "seed.jpg", decryptionKey: "SEED" }]
+            })
+        );
+
+        const assertInvalid = (attachment: unknown): void => {
+            const candidate = asMessage({
+                ...msg({ messageID: "kept", text: "mutated" }),
+                attachments: [validAttachment({ mediaID: "would-write" }), attachment]
+            });
+            for (const apply of [
+                (message: RcsSidecarMessage) => store.upsertMessage(message),
+                (message: RcsSidecarMessage) => store.upsertMessageFromSweep(message)
+            ]) {
+                assert.throws(
+                    () => apply(candidate),
+                    error =>
+                        error instanceof Error &&
+                        error.message === "invalid RCS message snapshot" &&
+                        !error.message.includes(privateCanary)
+                );
+                assert.equal(store.getMessage("kept")?.text, "original", "the message row was not updated");
+                assert.deepEqual(
+                    store.getAttachments("kept").map(item => item.mediaID),
+                    ["seed"],
+                    "no earlier attachment from the rejected snapshot was written"
+                );
+            }
+        };
+
+        for (const malformed of [
+            null,
+            [],
+            validAttachment({ mediaID: "" }),
+            validAttachment({ mediaID: 7 }),
+            validAttachment({ mimeType: 7 }),
+            validAttachment({ fileName: 7 }),
+            validAttachment({ sizeBytes: -1 }),
+            validAttachment({ sizeBytes: 1.5 }),
+            validAttachment({ sizeBytes: Number.MAX_SAFE_INTEGER + 1 }),
+            validAttachment({ decryptionKey: 7 })
+        ]) {
+            assertInvalid(malformed);
+        }
+
+        assertInvalid(Object.create(validAttachment()));
+
+        let knownAccessorReads = 0;
+        const knownAccessor = validAttachment();
+        Object.defineProperty(knownAccessor, "mediaID", {
+            enumerable: true,
+            get: () => {
+                knownAccessorReads++;
+                throw new Error(privateCanary);
+            }
+        });
+        assertInvalid(knownAccessor);
+        assert.equal(knownAccessorReads, 0, "known accessors are rejected without evaluation");
+
+        let proxyReads = 0;
+        const proxy = new Proxy(validAttachment(), {
+            get: () => {
+                proxyReads++;
+                throw new Error(privateCanary);
+            },
+            getPrototypeOf: () => {
+                proxyReads++;
+                throw new Error(privateCanary);
+            },
+            getOwnPropertyDescriptor: () => {
+                proxyReads++;
+                throw new Error(privateCanary);
+            }
+        });
+        assertInvalid(proxy);
+        assert.equal(proxyReads, 0, "Proxies are rejected before their traps can run");
+
+        let additiveReads = 0;
+        const additive = validAttachment({ mediaID: "accepted", sizeBytes: 0, decryptionKey: "KEY" });
+        Object.defineProperty(additive, "unrelated", {
+            enumerable: true,
+            get: () => {
+                additiveReads++;
+                throw new Error(privateCanary);
+            }
+        });
+        store.upsertMessage(asMessage({ ...msg({ messageID: "accepted-message" }), attachments: [additive] }));
+        assert.equal(additiveReads, 0, "unrelated additive fields are ignored without evaluation");
+        assert.deepEqual(store.getAttachments("accepted-message"), [
+            { mediaID: "accepted", mimeType: "image/png", fileName: "valid.png", sizeBytes: 0, decryptionKey: "KEY" }
+        ]);
+
+        store.upsertMessage(
+            msg({
+                messageID: "accepted-message",
+                attachments: [{ mediaID: "accepted", mimeType: "image/png", fileName: "valid.png" }]
+            })
+        );
+        assert.equal(
+            store.getAttachmentByMediaId("accepted")?.decryptionKey,
+            "KEY",
+            "a keyless update preserves the learned key"
+        );
+    });
+});
+
+test("RcsCacheStore rolls back the message and every attachment when a later attachment write fails", () => {
+    withStorePath((store, dbPath) => {
+        store.upsertMessage(
+            msg({
+                messageID: "existing-atomic",
+                text: "original",
                 attachments: [
-                    { mediaID: "", mimeType: "image/png", fileName: "ghost.png", decryptionKey: "k" },
-                    { mediaID: "real1", mimeType: "image/jpeg", fileName: "b.jpg", decryptionKey: "k2" }
+                    {
+                        mediaID: "seed",
+                        mimeType: "image/png",
+                        fileName: "seed.png",
+                        decryptionKey: "KEPT-KEY"
+                    }
                 ]
             })
         );
-        const stored = store.getAttachments("m1");
-        assert.equal(stored.length, 1, "only the mediaID-bearing attachment is persisted");
-        assert.equal(stored[0]?.mediaID, "real1");
-        // The keyless/idless one must not have created a row (would be a null/empty-keyed orphan).
-        assert.equal(store.getAttachmentByMediaId("")?.mediaID, undefined, "no empty-mediaID row exists");
+        const originalMessage = store.getMessage("existing-atomic");
+        const originalAttachments = store.getAttachments("existing-atomic");
+        const newSnapshot = msg({
+            messageID: "new-atomic",
+            attachments: [
+                { mediaID: "new-first", mimeType: "image/png", fileName: "first.png" },
+                { mediaID: "reject-write", mimeType: "image/jpeg", fileName: "reject.jpg" }
+            ]
+        });
+        const updatedSnapshot = msg({
+            messageID: "existing-atomic",
+            status: "delivered",
+            text: "mutated",
+            attachments: [
+                { mediaID: "seed", mimeType: "image/jpeg", fileName: "updated.jpg" },
+                { mediaID: "existing-first", mimeType: "image/png", fileName: "first.png" },
+                { mediaID: "reject-write", mimeType: "image/jpeg", fileName: "reject.jpg" }
+            ]
+        });
+
+        const raw = new Database(dbPath);
+        try {
+            raw.exec(`
+                CREATE TRIGGER reject_atomic_attachment
+                BEFORE INSERT ON rcs_attachments
+                WHEN NEW.media_id = 'reject-write'
+                BEGIN
+                    SELECT RAISE(ABORT, 'forced attachment insert failure');
+                END
+            `);
+
+            assert.throws(() => store.upsertMessage(newSnapshot), /forced attachment insert failure/);
+            assert.equal(store.getMessage("new-atomic"), undefined, "a failed new snapshot leaves no message row");
+            assert.deepEqual(store.getAttachments("new-atomic"), [], "no earlier attachment remains committed");
+
+            assert.throws(() => store.upsertMessage(updatedSnapshot), /forced attachment insert failure/);
+            assert.deepEqual(store.getMessage("existing-atomic"), originalMessage, "the prior message is unchanged");
+            assert.deepEqual(
+                store.getAttachments("existing-atomic"),
+                originalAttachments,
+                "the prior attachment snapshot and key are unchanged"
+            );
+
+            raw.exec("DROP TRIGGER reject_atomic_attachment");
+        } finally {
+            raw.close();
+        }
+
+        assert.deepEqual(store.upsertMessage(newSnapshot), { isNew: true, changed: false });
+        assert.deepEqual(
+            store
+                .getAttachments("new-atomic")
+                .map(item => item.mediaID)
+                .sort(),
+            ["new-first", "reject-write"]
+        );
+
+        assert.deepEqual(store.upsertMessage(updatedSnapshot), { isNew: false, changed: true });
+        assert.equal(store.getMessage("existing-atomic")?.text, "mutated");
+        assert.deepEqual(
+            store
+                .getAttachments("existing-atomic")
+                .map(item => item.mediaID)
+                .sort(),
+            ["existing-first", "reject-write", "seed"]
+        );
+        assert.equal(
+            store.getAttachmentByMediaId("seed")?.decryptionKey,
+            "KEPT-KEY",
+            "a successful keyless retry preserves the learned key"
+        );
+    });
+});
+
+test("RcsCacheStore validates and atomically replaces reaction snapshots", () => {
+    withStorePath((store, dbPath) => {
+        const privateCanary = "PRIVATE_RCS_REACTION_CANARY_1a9c";
+        const validReaction = (overrides: Record<string, unknown> = {}): Record<string, unknown> => ({
+            sender: "+1555",
+            emoji: "👍",
+            ...overrides
+        });
+        const snapshot = (): string[] =>
+            store
+                .getReactions("kept")
+                .map(item => `${item.sender}:${item.emoji}`)
+                .sort();
+        const original = ["+1555:👍", "me:❤️"].sort();
+        store.replaceReactions("kept", [
+            { sender: "+1555", emoji: "👍" },
+            { sender: "me", emoji: "❤️" }
+        ]);
+
+        const assertInvalid = (messageId: unknown, reactions: unknown): void => {
+            assert.throws(
+                () => store.replaceReactions(messageId, reactions),
+                error =>
+                    error instanceof Error &&
+                    error.message === "invalid RCS reaction snapshot" &&
+                    !error.message.includes(privateCanary)
+            );
+            assert.deepEqual(snapshot(), original, "a rejected snapshot leaves the complete prior state intact");
+        };
+
+        for (const malformed of [
+            null,
+            {},
+            [null],
+            [[]],
+            [{ sender: "+1555" }],
+            [{ emoji: "👍" }],
+            [validReaction({ emoji: "" })],
+            [validReaction({ emoji: 7 })],
+            [validReaction({ sender: 7 })],
+            [validReaction({ emoji: "new" }), validReaction({ sender: 7 })]
+        ]) {
+            assertInvalid("kept", malformed);
+        }
+        assertInvalid("", [validReaction()]);
+        assertInvalid(7, [validReaction()]);
+        assertInvalid("kept", new Proxy([validReaction()], {}));
+        assertInvalid("kept", Object.assign(new Array(1), { length: 1 }));
+        assertInvalid("kept", [Object.create(validReaction())]);
+
+        let knownAccessorReads = 0;
+        const knownAccessor = validReaction();
+        Object.defineProperty(knownAccessor, "emoji", {
+            enumerable: true,
+            get: () => {
+                knownAccessorReads++;
+                throw new Error(privateCanary);
+            }
+        });
+        assertInvalid("kept", [knownAccessor]);
+        assert.equal(knownAccessorReads, 0, "known accessors are rejected without evaluation");
+
+        let memberProxyReads = 0;
+        const memberProxy = new Proxy(validReaction(), {
+            get: () => {
+                memberProxyReads++;
+                throw new Error(privateCanary);
+            },
+            getPrototypeOf: () => {
+                memberProxyReads++;
+                throw new Error(privateCanary);
+            },
+            getOwnPropertyDescriptor: () => {
+                memberProxyReads++;
+                throw new Error(privateCanary);
+            }
+        });
+        assertInvalid("kept", [memberProxy]);
+        assert.equal(memberProxyReads, 0, "member Proxies are rejected before their traps can run");
+
+        let arrayAccessorReads = 0;
+        const arrayAccessor: unknown[] = [];
+        Object.defineProperty(arrayAccessor, "0", {
+            enumerable: true,
+            get: () => {
+                arrayAccessorReads++;
+                throw new Error(privateCanary);
+            }
+        });
+        assertInvalid("kept", arrayAccessor);
+        assert.equal(arrayAccessorReads, 0, "array accessors are rejected without evaluation");
+
+        let additiveReads = 0;
+        const additive = validReaction({ sender: "me", emoji: "😂" });
+        Object.defineProperty(additive, "unrelated", {
+            enumerable: true,
+            get: () => {
+                additiveReads++;
+                throw new Error(privateCanary);
+            }
+        });
+        store.replaceReactions("kept", [additive, additive]);
+        assert.equal(additiveReads, 0, "unrelated additive fields are ignored without evaluation");
+        assert.deepEqual(snapshot(), ["me:😂"], "valid duplicate pairs retain the established collapse behavior");
+
+        store.replaceReactions("kept", []);
+        assert.deepEqual(snapshot(), [], "an empty complete snapshot still clears prior reactions");
+        store.replaceReactions("kept", [
+            { sender: "+1555", emoji: "👍" },
+            { sender: "me", emoji: "❤️" }
+        ]);
+
+        const raw = new Database(dbPath);
+        try {
+            raw.exec(`
+                CREATE TRIGGER reject_second_reaction
+                BEFORE INSERT ON rcs_reactions
+                WHEN NEW.emoji = '💥'
+                BEGIN
+                    SELECT RAISE(ABORT, 'forced reaction insert failure');
+                END
+            `);
+        } finally {
+            raw.close();
+        }
+        assert.throws(
+            () =>
+                store.replaceReactions("kept", [
+                    { sender: "+1666", emoji: "✅" },
+                    { sender: "+1777", emoji: "💥" }
+                ]),
+            /forced reaction insert failure/
+        );
+        assert.deepEqual(snapshot(), original, "SQLite failure rolls back both the delete and earlier insert");
     });
 });
 
@@ -205,7 +1435,11 @@ test("listMessages returns the most-recent N oldest→newest", () => {
             store.upsertMessage(msg({ messageID: `m${i}`, timestampMs: i * 100 }));
         }
         const recent = store.listMessages("conv1", 3);
-        assert.deepEqual(recent.map(m => m.messageID), ["m3", "m4", "m5"], "3 most recent, ascending");
+        assert.deepEqual(
+            recent.map(m => m.messageID),
+            ["m3", "m4", "m5"],
+            "3 most recent, ascending"
+        );
     });
 });
 
@@ -219,8 +1453,26 @@ test("listMessages returns the most-recent N oldest→newest", () => {
 test("repairOrphanedConversations rebuilds a chat row for a thread that only has messages", () => {
     withStore(store => {
         // Reproduce the prod shape: messages exist, no conversation was ever upserted.
-        store.upsertMessage(msg({ messageID: "o1", conversationID: "822", sender: "(302) 308-2950", senderIsMe: false, text: "Hi, is this Jeff?", timestampMs: 5000 }));
-        store.upsertMessage(msg({ messageID: "o2", conversationID: "822", sender: "me", senderIsMe: true, text: "Who are you?", timestampMs: 6000 }));
+        store.upsertMessage(
+            msg({
+                messageID: "o1",
+                conversationID: "822",
+                sender: "(302) 308-2950",
+                senderIsMe: false,
+                text: "Hi, is this Jeff?",
+                timestampMs: 5000
+            })
+        );
+        store.upsertMessage(
+            msg({
+                messageID: "o2",
+                conversationID: "822",
+                sender: "me",
+                senderIsMe: true,
+                text: "Who are you?",
+                timestampMs: 6000
+            })
+        );
         assert.equal(store.getConversation("822"), undefined, "precondition: no chat row");
         assert.equal(store.listConversations().length, 0, "so the thread is invisible to get-chats");
 
@@ -243,8 +1495,14 @@ test("repairOrphanedConversations rebuilds a chat row for a thread that only has
 test("repairOrphanedConversations is a no-op when every thread already has a chat row", () => {
     withStore(store => {
         store.upsertConversation({
-            conversationID: "conv1", type: "RCS", name: "Real", participants: ["+1555"],
-            isGroup: false, lastMessageSnippet: "real snippet", lastMessageTimestampMs: 9999, unread: false
+            conversationID: "conv1",
+            type: "RCS",
+            name: "Real",
+            participants: ["+1555"],
+            isGroup: false,
+            lastMessageSnippet: "real snippet",
+            lastMessageTimestampMs: 9999,
+            unread: false
         });
         store.upsertMessage(msg({ conversationID: "conv1" }));
         assert.deepEqual(store.repairOrphanedConversations(), [], "nothing to repair");
@@ -258,7 +1516,9 @@ test("repairOrphanedConversations is a no-op when every thread already has a cha
 
 test("repairOrphanedConversations handles a thread where every message is outbound", () => {
     withStore(store => {
-        store.upsertMessage(msg({ messageID: "s1", conversationID: "94", senderIsMe: true, text: "anyone?", timestampMs: 7000 }));
+        store.upsertMessage(
+            msg({ messageID: "s1", conversationID: "94", senderIsMe: true, text: "anyone?", timestampMs: 7000 })
+        );
         assert.deepEqual(store.repairOrphanedConversations(), ["94"]);
         const conv = store.getConversation("94");
         assert.ok(conv, "still gets a row — an unanswered thread must not vanish");
@@ -271,6 +1531,9 @@ test("repairOrphanedConversations handles a thread where every message is outbou
 test("seeding migrates an EXISTING pre-Phase-2 rcs.db exactly once", () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-rcs-seed-"));
     const dbPath = path.join(dir, "rcs.db");
+    let first: RcsCacheStore | undefined;
+    let second: RcsCacheStore | undefined;
+    let other: RcsCacheStore | undefined;
     try {
         // Build a database the way the PRE-Phase-2 server left prod: messages and a backfill
         // cursor, and none of the forward-currency tables. This is the actual upgrade moment —
@@ -284,11 +1547,9 @@ test("seeding migrates an EXISTING pre-Phase-2 rcs.db exactly once", () => {
                  status_raw TEXT, is_mms INTEGER NOT NULL
              );
              CREATE TABLE rcs_cursor (conv_id TEXT PRIMARY KEY, cursor TEXT, backfilled_complete INTEGER NOT NULL);
-             INSERT INTO rcs_cursor VALUES ('a', 'legacy-cursor', 1);`
+             INSERT INTO rcs_cursor VALUES ('a', 'legacy-cursor', 0);`
         );
-        const ins = legacy.prepare(
-            "INSERT INTO rcs_messages VALUES (?,?,'+1555',1,'hi',?,'RCS','sent',NULL,0)"
-        );
+        const ins = legacy.prepare("INSERT INTO rcs_messages VALUES (?,?,'+1555',1,'hi',?,'RCS','sent',NULL,0)");
         ins.run("100", "a", 10);
         ins.run("101", "a", 20);
         ins.run("50", "b", 5);
@@ -299,8 +1560,7 @@ test("seeding migrates an EXISTING pre-Phase-2 rcs.db exactly once", () => {
             const journal = (raw.prepare("SELECT COUNT(*) c FROM rcs_ingest_log").get() as { c: number }).c;
             const seqRow = raw.prepare("SELECT v FROM rcs_meta WHERE k='seq'").get() as { v: string } | undefined;
             const genRow = raw.prepare("SELECT v FROM rcs_meta WHERE k='generation'").get() as
-                | { v: string }
-                | undefined;
+                { v: string } | undefined;
             const wm: Record<string, number> = {};
             for (const r of raw.prepare("SELECT conv_id, hw_msg_id FROM rcs_sync_state").all() as {
                 conv_id: string;
@@ -313,7 +1573,7 @@ test("seeding migrates an EXISTING pre-Phase-2 rcs.db exactly once", () => {
         };
 
         // THE UPGRADE: new code opens the old file.
-        const first = new RcsCacheStore(dbPath);
+        first = new RcsCacheStore(dbPath);
         const seeded = readAll();
         assert.equal(seeded.journal, 3, "existing history is journalled once");
         assert.equal(seeded.seq, 3, "the counter starts at the journal head, not at 0");
@@ -321,20 +1581,98 @@ test("seeding migrates an EXISTING pre-Phase-2 rcs.db exactly once", () => {
         assert.deepEqual(seeded.wm, { a: 101, b: 50 }, "watermark per conversation = max numeric id");
         assert.equal(first.currentSeq(), 3);
         // The pre-existing backfill cursor must survive untouched — two tables, two jobs.
-        assert.deepEqual(first.getCursor("a"), { cursor: "legacy-cursor", backfilledComplete: true });
+        assert.deepEqual(first.getCursor("a"), { cursor: "legacy-cursor", backfilledComplete: false });
 
         // Re-opening must change absolutely nothing. The `seeded` marker makes this explicit
         // rather than relying on INSERT OR IGNORE, which would silently swallow a seq collision
         // for any message that reached rcs_messages without a journal entry.
-        const second = new RcsCacheStore(dbPath);
+        first.close();
+        first = undefined;
+        second = new RcsCacheStore(dbPath);
         assert.deepEqual(readAll(), seeded, "re-opening must not re-seed, renumber, or re-mint");
         assert.equal(second.generation(), seeded.gen, "the generation is stable, so a client cursor stays valid");
+        second.close();
+        second = undefined;
 
         // A DIFFERENT file mints a DIFFERENT generation — that is the whole point of the uuid:
         // a restored or recreated rcs.db must invalidate a client's cursor, not silently reuse it.
-        const other = new RcsCacheStore(path.join(dir, "other.db"));
+        other = new RcsCacheStore(path.join(dir, "other.db"));
         assert.notEqual(other.generation(), seeded.gen);
     } finally {
+        other?.close();
+        second?.close();
+        first?.close();
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+test("overlapping headless starts serialize legacy retention migration and forward-state seeding", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-rcs-concurrent-start-"));
+    const dbPath = path.join(dir, "rcs.db");
+    const legacy = new Database(dbPath);
+    try {
+        legacy.exec(
+            `CREATE TABLE rcs_conversations (
+                 id TEXT PRIMARY KEY, type TEXT NOT NULL, name TEXT, participants_json TEXT NOT NULL,
+                 is_group INTEGER NOT NULL, snippet TEXT, last_ts_ms INTEGER NOT NULL, unread INTEGER NOT NULL
+             );
+             CREATE TABLE rcs_messages (
+                 id TEXT PRIMARY KEY, conv_id TEXT NOT NULL, sender TEXT NOT NULL, sender_is_me INTEGER NOT NULL,
+                 text TEXT, ts_ms INTEGER NOT NULL, type TEXT NOT NULL, status TEXT NOT NULL,
+                 status_raw TEXT, is_mms INTEGER NOT NULL
+             );
+             INSERT INTO rcs_conversations VALUES
+                 ('legacy-conv','RCS','Legacy','["+1555"]',0,'hello',10,1);
+             INSERT INTO rcs_messages VALUES
+                 ('100','legacy-conv','+1555',0,'hello',10,'RCS','received',NULL,0);`
+        );
+    } finally {
+        legacy.close();
+    }
+
+    const workers = Array.from({ length: 8 }, () => prepareRcsCacheStoreChild(dbPath));
+    try {
+        await Promise.all(workers.map(worker => worker.ready));
+        await Promise.all(workers.map(worker => worker.start()));
+        await Promise.all(workers.map(worker => worker.close()));
+
+        const inspected = new Database(dbPath, { readonly: true, fileMustExist: true });
+        try {
+            const columns = (table: string): string[] =>
+                (inspected.pragma(`table_info(${table})`) as Array<{ name: string }>).map(row => row.name);
+            assert.equal(columns("rcs_conversations").filter(name => name === "cached_at_ms").length, 1);
+            assert.equal(columns("rcs_messages").filter(name => name === "cached_at_ms").length, 1);
+            assert.deepEqual(
+                inspected.prepare("SELECT id, cached_at_ms FROM rcs_conversations WHERE id = 'legacy-conv'").get(),
+                { id: "legacy-conv", cached_at_ms: 42_000 }
+            );
+            assert.deepEqual(inspected.prepare("SELECT id, cached_at_ms FROM rcs_messages WHERE id = '100'").get(), {
+                id: "100",
+                cached_at_ms: 42_000
+            });
+            assert.equal(
+                (inspected.prepare("SELECT COUNT(*) AS count FROM rcs_ingest_log").get() as { count: number }).count,
+                1
+            );
+            assert.equal((inspected.prepare("SELECT v FROM rcs_meta WHERE k = 'seq'").get() as { v: string }).v, "1");
+            assert.ok(
+                (inspected.prepare("SELECT v FROM rcs_meta WHERE k = 'generation'").get() as { v: string }).v.length > 0
+            );
+            assert.equal(
+                (
+                    inspected.prepare("SELECT COUNT(*) AS count FROM rcs_meta WHERE k = 'seeded'").get() as {
+                        count: number;
+                    }
+                ).count,
+                1
+            );
+            assert.equal(inspected.pragma("integrity_check", { simple: true }), "ok");
+            assert.equal(inspected.pragma("journal_mode", { simple: true }), "wal");
+        } finally {
+            inspected.close();
+        }
+    } finally {
+        await Promise.all(workers.map(worker => worker.terminate()));
         fs.rmSync(dir, { recursive: true, force: true });
     }
 });
@@ -349,6 +1687,8 @@ test("a fresh database seeds to an empty journal, not a bogus one", () => {
 
 test("bumpIngestSeq moves a message to the head without duplicating it", () => {
     withStore(store => {
+        store.upsertMessage(msg({ messageID: "m1" }));
+        store.upsertMessage(msg({ messageID: "m2" }));
         const s1 = store.bumpIngestSeq("m1");
         const s2 = store.bumpIngestSeq("m2");
         assert.equal(s1, 1);
@@ -372,7 +1712,10 @@ test("bumpIngestSeq moves a message to the head without duplicating it", () => {
 
 test("listIngestedSince pages forward with no gaps and no repeats", () => {
     withStore(store => {
-        for (let i = 1; i <= 10; i += 1) store.bumpIngestSeq(`m${i}`);
+        for (let i = 1; i <= 10; i += 1) {
+            store.upsertMessage(msg({ messageID: `m${i}` }));
+            store.bumpIngestSeq(`m${i}`);
+        }
 
         const seen: string[] = [];
         let cursor = 0;
@@ -387,7 +1730,11 @@ test("listIngestedSince pages forward with no gaps and no repeats", () => {
         }
         assert.equal(seen.length, 10, "every message surfaced exactly once across the pages");
         assert.equal(new Set(seen).size, 10, "no repeats");
-        assert.deepEqual(seen, Array.from({ length: 10 }, (_, i) => `m${i + 1}`), "in learn order");
+        assert.deepEqual(
+            seen,
+            Array.from({ length: 10 }, (_, i) => `m${i + 1}`),
+            "in learn order"
+        );
     });
 });
 
@@ -461,13 +1808,13 @@ test("resetWatermarksForPhone zeroes every conversation", () => {
 test("Phase 2 does not touch rcs_cursor — the two tables stay independent", () => {
     withStore(store => {
         // The original bug was conflating "how far back have we walked" with "are we current".
-        store.setCursor("conv1", "opaque-cursor", true);
+        store.setCursor("conv1", "opaque-cursor", false);
         store.advanceWatermark("conv1", "999", 1000);
         store.bumpIngestSeq("999");
 
         const cur = store.getCursor("conv1");
         assert.equal(cur?.cursor, "opaque-cursor", "forward bookkeeping must not disturb the backfill cursor");
-        assert.equal(cur?.backfilledComplete, true, "…including its completion flag");
+        assert.equal(cur?.backfilledComplete, false, "…including its completion flag");
         assert.equal(store.getSyncState("conv1")?.hwMsgId, 999);
     });
 });
@@ -506,6 +1853,119 @@ test("a conversation with no stored messages has NO sync_state row (Phase 3 must
     });
 });
 
+test("RcsCacheStore validates core message snapshots before persistence authority", () => {
+    withStore(store => {
+        const privateCanary = "PRIVATE_RCS_MESSAGE_CANARY_6e7b";
+        const valid = (overrides: Record<string, unknown> = {}): Record<string, unknown> => ({
+            ...msg({ messageID: "kept", text: "original", status: "sending" }),
+            ...overrides
+        });
+        const asMessage = (value: unknown): RcsSidecarMessage => value as RcsSidecarMessage;
+        const original = asMessage(valid());
+        store.upsertMessage(original);
+
+        const assertOriginalUnchanged = (): void => {
+            const kept = store.getMessage("kept");
+            assert.equal(store.countMessages(), 1);
+            assert.equal(kept?.text, "original");
+            assert.equal(kept?.status, "sending");
+            assert.equal(kept?.senderIsMe, true);
+            assert.equal(kept?.timestampMs, 1000);
+        };
+        const assertInvalid = (value: unknown): void => {
+            for (const apply of [
+                (candidate: RcsSidecarMessage) => store.upsertMessage(candidate),
+                (candidate: RcsSidecarMessage) => store.upsertMessageFromSweep(candidate)
+            ]) {
+                assert.throws(
+                    () => apply(asMessage(value)),
+                    error =>
+                        error instanceof Error &&
+                        error.message === "invalid RCS message snapshot" &&
+                        !error.message.includes(privateCanary)
+                );
+                assertOriginalUnchanged();
+            }
+        };
+
+        for (const malformed of [
+            null,
+            [],
+            valid({ messageID: "" }),
+            valid({ conversationID: "" }),
+            valid({ sender: 7 }),
+            valid({ senderIsMe: "true" }),
+            valid({ text: { privateCanary } }),
+            valid({ timestampMs: -1 }),
+            valid({ timestampMs: 1.5 }),
+            valid({ timestampMs: Number.MAX_SAFE_INTEGER + 1 }),
+            valid({ type: "UNKNOWN" }),
+            valid({ status: "unknown" }),
+            valid({ statusRaw: 7 }),
+            valid({ tmpID: 7 }),
+            valid({ isOld: 0 }),
+            valid({ attachments: {} }),
+            valid({ attachments: new Proxy([], {}) })
+        ]) {
+            assertInvalid(malformed);
+        }
+
+        const inherited = Object.create(valid()) as Record<string, unknown>;
+        assertInvalid(inherited);
+
+        let knownAccessorReads = 0;
+        const knownAccessor = valid();
+        Object.defineProperty(knownAccessor, "text", {
+            enumerable: true,
+            get: () => {
+                knownAccessorReads++;
+                throw new Error(privateCanary);
+            }
+        });
+        assertInvalid(knownAccessor);
+        assert.equal(knownAccessorReads, 0, "known accessors are rejected without evaluation");
+
+        let proxyReads = 0;
+        const proxy = new Proxy(valid(), {
+            get: () => {
+                proxyReads++;
+                throw new Error(privateCanary);
+            },
+            getPrototypeOf: () => {
+                proxyReads++;
+                throw new Error(privateCanary);
+            },
+            getOwnPropertyDescriptor: () => {
+                proxyReads++;
+                throw new Error(privateCanary);
+            }
+        });
+        assertInvalid(proxy);
+        assert.equal(proxyReads, 0, "Proxies are rejected before their traps can run");
+
+        let additiveReads = 0;
+        const additive = valid({
+            messageID: "additive",
+            text: "accepted",
+            status: "delivered",
+            statusRaw: "OUTGOING_DELIVERED"
+        });
+        Object.defineProperty(additive, "unrelated", {
+            enumerable: true,
+            get: () => {
+                additiveReads++;
+                throw new Error(privateCanary);
+            }
+        });
+        store.upsertMessage(asMessage(additive));
+        assert.equal(additiveReads, 0, "unrelated additive fields are ignored without evaluation");
+        assert.equal(store.getMessage("additive")?.text, "accepted");
+
+        store.upsertMessageFromSweep(asMessage(valid({ status: "delivered", statusRaw: "OUTGOING_DELIVERED" })));
+        assert.equal(store.getMessage("kept")?.status, "delivered", "a valid sweep can still advance status");
+    });
+});
+
 // ---- Phase 3: sweep-side store methods ----
 
 test("upsertMessageFromSweep can never move a message backward", () => {
@@ -515,13 +1975,17 @@ test("upsertMessageFromSweep can never move a message backward", () => {
 
         // A sweep page hands back a staler view — the phone's own history often lags. Applied
         // raw, the user would watch a read receipt disappear during a recovery.
-        store.upsertMessageFromSweep(msg({ messageID: "m1", status: "sent", statusRaw: "OUTGOING_COMPLETE", text: "hello" }));
+        store.upsertMessageFromSweep(
+            msg({ messageID: "m1", status: "sent", statusRaw: "OUTGOING_COMPLETE", text: "hello" })
+        );
         const after = store.getMessage("m1");
         assert.equal(after?.status, "read", "status must not regress");
         assert.equal(after?.statusRaw, "OUTGOING_DISPLAYED", "statusRaw must travel WITH status, or the two disagree");
 
         // Forward movement still works.
-        store.upsertMessageFromSweep(msg({ messageID: "m1", status: "failed", statusRaw: "OUTGOING_FAILED_GENERIC", text: "hello" }));
+        store.upsertMessageFromSweep(
+            msg({ messageID: "m1", status: "failed", statusRaw: "OUTGOING_FAILED_GENERIC", text: "hello" })
+        );
         assert.equal(store.getMessage("m1")?.status, "failed", "a genuine advance still applies");
     });
 });
@@ -550,11 +2014,16 @@ test("upsertMessageFromSweep inserts a brand-new message unchanged", () => {
 test("upsertMessageFromSweep keeps the attachment key-merge (a keyless page can't erase a key)", () => {
     withStore(store => {
         store.upsertMessage(
-            msg({ messageID: "m1", attachments: [{ mediaID: "a1", mimeType: "image/jpeg", fileName: "p.jpg", decryptionKey: "KEY" }] })
+            msg({
+                messageID: "m1",
+                attachments: [{ mediaID: "a1", mimeType: "image/jpeg", fileName: "p.jpg", decryptionKey: "KEY" }]
+            })
         );
         // A sweep page re-reports the attachment with no key — the common case, since media
         // decrypts asynchronously. Delegating to upsertMessage is what preserves the COALESCE.
-        store.upsertMessageFromSweep(msg({ messageID: "m1", attachments: [{ mediaID: "a1", mimeType: "image/jpeg", fileName: "p.jpg" }] }));
+        store.upsertMessageFromSweep(
+            msg({ messageID: "m1", attachments: [{ mediaID: "a1", mimeType: "image/jpeg", fileName: "p.jpg" }] })
+        );
         assert.equal(store.getAttachments("m1")[0]?.decryptionKey, "KEY", "the learned key must survive a sweep");
     });
 });
@@ -594,7 +2063,14 @@ test("recordSweep advances the watermark ONLY on a clean outcome", () => {
         assert.equal(store.getSyncState("c1")?.outcome, "capped");
 
         // error: same.
-        store.recordSweep("c1", { outcome: "error", newMax: 900, now: 6000, attempts: 1, nextAttemptAt: 6000 + 30_000, error: "boom" });
+        store.recordSweep("c1", {
+            outcome: "error",
+            newMax: 900,
+            now: 6000,
+            attempts: 1,
+            nextAttemptAt: 6000 + 30_000,
+            error: "boom"
+        });
         assert.equal(store.getSyncState("c1")?.hwMsgId, 100, "error must not advance the watermark");
         assert.equal(store.getSyncState("c1")?.attempts, 1);
         assert.equal(store.getSyncState("c1")?.lastError, "boom");
@@ -630,6 +2106,645 @@ test("recordSweep stamps deep_swept_at only for a deep sweep", () => {
         store.recordSweep("c1", { outcome: "clean", newMax: 30, now: 3000 });
         assert.equal(store.getSyncState("c1")?.deepSweptAt, 2000, "and it survives later shallow sweeps");
     });
+});
+
+test("legacy RCS metadata receives a full server-time grace window before retention", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-rcs-retention-migration-"));
+    const dbPath = path.join(dir, "rcs.db");
+    let now = 10_000;
+    let store: RcsCacheStore | undefined;
+    try {
+        const legacy = new Database(dbPath);
+        legacy.exec(
+            `CREATE TABLE rcs_conversations (
+                 id TEXT PRIMARY KEY, type TEXT NOT NULL, name TEXT, participants_json TEXT NOT NULL,
+                 is_group INTEGER NOT NULL, snippet TEXT, last_ts_ms INTEGER NOT NULL, unread INTEGER NOT NULL
+             );
+             CREATE TABLE rcs_messages (
+                 id TEXT PRIMARY KEY, conv_id TEXT NOT NULL, sender TEXT NOT NULL, sender_is_me INTEGER NOT NULL,
+                 text TEXT, ts_ms INTEGER NOT NULL, type TEXT NOT NULL, status TEXT NOT NULL,
+                 status_raw TEXT, is_mms INTEGER NOT NULL
+             );
+             INSERT INTO rcs_conversations VALUES ('legacy-conv','RCS','Legacy','[]',0,'old snippet',1,0);
+             INSERT INTO rcs_messages VALUES ('legacy-msg','legacy-conv','+1555',0,'old text',1,'RCS','received',NULL,0);`
+        );
+        legacy.close();
+
+        store = new RcsCacheStore(dbPath, {
+            now: () => now,
+            retentionMs: 100,
+            maxMessages: 10
+        });
+        const migrated = new Database(dbPath, { readonly: true });
+        assert.equal(
+            (migrated.prepare("SELECT cached_at_ms value FROM rcs_messages").get() as { value: number }).value,
+            10_000
+        );
+        assert.equal(
+            (migrated.prepare("SELECT cached_at_ms value FROM rcs_conversations").get() as { value: number }).value,
+            10_000
+        );
+        migrated.close();
+
+        assert.equal(store.runRetention().messagesRemoved, 0, "migration does not treat DEFAULT 0 as ancient");
+        assert.equal(store.getMessage("legacy-msg")?.text, "old text");
+        now = 10_101;
+        assert.equal(store.runRetention().ageRemoved, 1, "the row expires only after its full grace window");
+        assert.equal(store.getMessage("legacy-msg"), undefined);
+    } finally {
+        store?.close();
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+test("RCS unpair cleanup clears every local metadata table and removes canaries from SQLite files", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-rcs-unpair-clear-"));
+    const dbPath = path.join(dir, "rcs.db");
+    const unrelatedPath = path.join(dir, "config.db");
+    let store: RcsCacheStore | undefined;
+    const heldFiles: Array<{ name: string; fd: number; dev: bigint; ino: bigint }> = [];
+    const canaries = [
+        "UNPAIR_CONVERSATION_CANARY",
+        "UNPAIR_MESSAGE_TEXT_CANARY",
+        "UNPAIR_ATTACHMENT_KEY_CANARY",
+        "UNPAIR_REACTION_CANARY",
+        "UNPAIR_CURSOR_CANARY",
+        "UNPAIR_PHONE_ID_CANARY"
+    ];
+    const sqliteFiles = (): string[] =>
+        fs.readdirSync(dir).filter(name => name === "rcs.db" || name === "rcs.db-wal" || name === "rcs.db-shm");
+    try {
+        fs.writeFileSync(unrelatedPath, "UNRELATED_CONFIG_CANARY", { mode: 0o600 });
+        store = new RcsCacheStore(dbPath);
+        store.upsertConversation({
+            conversationID: "unpair-conv",
+            type: "RCS",
+            name: "UNPAIR_CONVERSATION_CANARY",
+            participants: ["+1555"],
+            isGroup: false,
+            lastMessageSnippet: "UNPAIR_MESSAGE_TEXT_CANARY",
+            lastMessageTimestampMs: 1,
+            unread: false
+        });
+        store.upsertMessage(
+            msg({
+                messageID: "unpair-message",
+                conversationID: "unpair-conv",
+                text: "UNPAIR_MESSAGE_TEXT_CANARY",
+                attachments: [
+                    {
+                        mediaID: "unpair-media",
+                        mimeType: "image/jpeg",
+                        fileName: "unpair.jpg",
+                        decryptionKey: "UNPAIR_ATTACHMENT_KEY_CANARY"
+                    }
+                ]
+            })
+        );
+        store.replaceReactions("unpair-message", [{ sender: "+1555", emoji: "UNPAIR_REACTION_CANARY" }]);
+        store.setCursor("unpair-conv", "UNPAIR_CURSOR_CANARY", false);
+        store.advanceWatermark("unpair-conv", "123", 1, "UNPAIR_PHONE_ID_CANARY");
+        store.bumpIngestSeq("unpair-message");
+
+        const before = Buffer.concat(sqliteFiles().map(name => fs.readFileSync(path.join(dir, name))));
+        assert.ok(
+            canaries.every(canary => before.includes(Buffer.from(canary))),
+            "every scanned canary must be persisted before cleanup so the absence check is meaningful"
+        );
+        for (const name of sqliteFiles()) {
+            const fd = fs.openSync(path.join(dir, name), "r");
+            const stats = fs.fstatSync(fd, { bigint: true });
+            heldFiles.push({ name, fd, dev: stats.dev, ino: stats.ino });
+        }
+        assert.deepEqual(
+            heldFiles.map(file => file.name).sort(),
+            ["rcs.db", "rcs.db-shm", "rcs.db-wal"],
+            "the test must hold every old live SQLite inode"
+        );
+        const oldMain = heldFiles.find(file => file.name === "rcs.db");
+        assert.ok(oldMain);
+        const generationBefore = store.generation();
+
+        assert.deepEqual(store.clearForUnpair(), {
+            conversationsRemoved: 1,
+            messagesRemoved: 1,
+            attachmentsRemoved: 1,
+            reactionsRemoved: 1,
+            journalRowsRemoved: 1,
+            cursorsRemoved: 1,
+            syncStatesRemoved: 1
+        });
+        assert.equal(store.getConversation("unpair-conv"), undefined);
+        assert.equal(store.getMessage("unpair-message"), undefined);
+        assert.equal(store.getAttachmentByMediaId("unpair-media"), undefined);
+        assert.deepEqual(store.getReactions("unpair-message"), []);
+        assert.equal(store.getCursor("unpair-conv"), undefined);
+        assert.equal(store.getSyncState("unpair-conv"), undefined);
+        assert.deepEqual(store.listIngestedSince(0), []);
+        assert.equal(store.currentSeq(), 0);
+        assert.notEqual(store.generation(), generationBefore);
+        assert.equal(fs.readFileSync(unrelatedPath, "utf8"), "UNRELATED_CONFIG_CANARY");
+
+        for (const file of heldFiles) {
+            assert.equal(
+                fs.fstatSync(file.fd, { bigint: true }).nlink,
+                0n,
+                `${file.name}'s old inode must be unlinked`
+            );
+        }
+        const scrubbedOldBytes = Buffer.concat(heldFiles.map(file => fs.readFileSync(file.fd)));
+        for (const canary of canaries) {
+            assert.equal(
+                scrubbedOldBytes.includes(Buffer.from(canary)),
+                false,
+                `${canary} remained in an unlinked old SQLite inode`
+            );
+        }
+        const newMain = fs.statSync(dbPath, { bigint: true });
+        assert.notDeepEqual(
+            { dev: newMain.dev, ino: newMain.ino },
+            { dev: oldMain.dev, ino: oldMain.ino },
+            "the canonical database must name a fresh inode"
+        );
+
+        for (const name of sqliteFiles()) {
+            const bytes = fs.readFileSync(path.join(dir, name));
+            for (const canary of canaries) {
+                assert.equal(bytes.includes(Buffer.from(canary)), false, `${canary} remained in ${name}`);
+            }
+        }
+        assert.equal(fs.statSync(`${dbPath}-wal`).size, 0, "explicit cleanup truncates the WAL");
+        assert.deepEqual(
+            fs.readdirSync(dir).filter(name => name.startsWith(".rcs.db-reset-")),
+            [],
+            "successful rotation leaves no replacement files"
+        );
+        for (const name of sqliteFiles()) {
+            assert.equal(fs.statSync(path.join(dir, name)).mode & 0o777, 0o600, `${name} remains private`);
+        }
+
+        store.upsertMessage(msg({ messageID: "post-unpair-message", text: "fresh pairing" }));
+        assert.equal(store.getMessage("post-unpair-message")?.text, "fresh pairing");
+    } finally {
+        for (const { fd } of heldFiles) fs.closeSync(fd);
+        store?.close();
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+test("RCS unpair database cleanup rolls every table and cursor back when one delete fails", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-rcs-unpair-rollback-"));
+    const dbPath = path.join(dir, "rcs.db");
+    let store: RcsCacheStore | undefined;
+    try {
+        store = new RcsCacheStore(dbPath);
+        store.upsertConversation({
+            conversationID: "rollback-conv",
+            type: "RCS",
+            name: "Rollback",
+            participants: ["+1555"],
+            isGroup: false,
+            lastMessageSnippet: "keep",
+            lastMessageTimestampMs: 1,
+            unread: false
+        });
+        store.upsertMessage(
+            msg({
+                messageID: "rollback-message",
+                conversationID: "rollback-conv",
+                attachments: [
+                    {
+                        mediaID: "rollback-media",
+                        mimeType: "image/jpeg",
+                        fileName: "rollback.jpg",
+                        decryptionKey: "ROLLBACK_KEY"
+                    }
+                ]
+            })
+        );
+        store.replaceReactions("rollback-message", [{ sender: "+1555", emoji: "👍" }]);
+        store.setCursor("rollback-conv", "rollback-cursor", false);
+        store.advanceWatermark("rollback-conv", "123", 1, "rollback-phone");
+        store.bumpIngestSeq("rollback-message");
+        const generationBefore = store.generation();
+        const identityBefore = fs.statSync(dbPath, { bigint: true });
+        const raw = new Database(dbPath);
+        raw.exec(
+            `CREATE TRIGGER reject_rcs_unpair_clear
+             BEFORE DELETE ON rcs_messages
+             BEGIN SELECT RAISE(ABORT, 'unpair cleanup blocked'); END;`
+        );
+        raw.close();
+
+        const activeStore = store;
+        assert.throws(() => activeStore.clearForUnpair(), /unpair cleanup blocked/);
+        assert.ok(store.getConversation("rollback-conv"));
+        assert.ok(store.getMessage("rollback-message"));
+        assert.ok(store.getAttachmentByMediaId("rollback-media"));
+        assert.deepEqual(store.getReactions("rollback-message"), [{ sender: "+1555", emoji: "👍" }]);
+        assert.deepEqual(store.getCursor("rollback-conv"), {
+            cursor: "rollback-cursor",
+            backfilledComplete: false
+        });
+        assert.equal(store.getSyncState("rollback-conv")?.phoneId, "rollback-phone");
+        assert.deepEqual(store.listIngestedSince(0), [{ msgId: "rollback-message", seq: 1 }]);
+        assert.equal(store.currentSeq(), 1);
+        assert.equal(store.generation(), generationBefore);
+        const identityAfter = fs.statSync(dbPath, { bigint: true });
+        assert.deepEqual(
+            { dev: identityAfter.dev, ino: identityAfter.ino, nlink: identityAfter.nlink },
+            { dev: identityBefore.dev, ino: identityBefore.ino, nlink: 1n },
+            "logical rollback must happen before any physical file rotation"
+        );
+
+        store.upsertMessage(msg({ messageID: "rollback-store-still-open" }));
+        assert.ok(store.getMessage("rollback-store-still-open"));
+    } finally {
+        store?.close();
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+test("RCS unpair cleanup recovers the same store when the atomic database swap fails", { concurrency: false }, () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-rcs-unpair-rename-failure-"));
+    const dbPath = path.join(dir, "rcs.db");
+    const canonicalDbPath = path.join(fs.realpathSync(dir), "rcs.db");
+    const originalRenameSync = fs.renameSync;
+    const originalRenameDescriptor = Object.getOwnPropertyDescriptor(fs, "renameSync");
+    assert.ok(originalRenameDescriptor);
+    let store: RcsCacheStore | undefined;
+
+    try {
+        store = new RcsCacheStore(dbPath);
+        store.upsertMessage(msg({ messageID: "rename-failure-message", text: "RENAME_FAILURE_SECRET_CANARY" }));
+        store.bumpIngestSeq("rename-failure-message");
+        const generationBefore = store.generation();
+        const identityBefore = fs.statSync(dbPath, { bigint: true });
+
+        Object.defineProperty(fs, "renameSync", {
+            ...originalRenameDescriptor,
+            value: ((...args: Parameters<typeof fs.renameSync>) => {
+                const source = path.basename(String(args[0]));
+                const destination = path.resolve(String(args[1]));
+                if (source.startsWith(".rcs.db-reset-") && destination === canonicalDbPath) {
+                    throw new Error("injected database rotation failure");
+                }
+                return Reflect.apply(originalRenameSync, fs, args);
+            }) as typeof fs.renameSync
+        });
+
+        assert.throws(() => store?.clearForUnpair(), /injected database rotation failure/);
+        const identityAfter = fs.statSync(dbPath, { bigint: true });
+        assert.deepEqual(
+            { dev: identityAfter.dev, ino: identityAfter.ino },
+            { dev: identityBefore.dev, ino: identityBefore.ino },
+            "a pre-rename failure must retain the scrubbed canonical database"
+        );
+        assert.equal(store.countMessages(), 0, "the committed logical cleanup remains explicit");
+        assert.equal(store.currentSeq(), 0);
+        assert.notEqual(store.generation(), generationBefore);
+        const persisted = Buffer.concat(
+            fs
+                .readdirSync(dir)
+                .filter(name => name === "rcs.db" || name === "rcs.db-wal" || name === "rcs.db-shm")
+                .map(name => fs.readFileSync(path.join(dir, name)))
+        );
+        assert.equal(
+            persisted.includes(Buffer.from("RENAME_FAILURE_SECRET_CANARY")),
+            false,
+            "the retained old inode is scrubbed before a pre-rename failure"
+        );
+        assert.deepEqual(
+            fs.readdirSync(dir).filter(name => name.startsWith(".rcs.db-reset-")),
+            [],
+            "failed replacement files are removed by exact name"
+        );
+
+        store.upsertMessage(msg({ messageID: "rename-recovery-message", text: "store recovered" }));
+        assert.equal(store.getMessage("rename-recovery-message")?.text, "store recovered");
+    } finally {
+        Object.defineProperty(fs, "renameSync", originalRenameDescriptor);
+        store?.close();
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+test("RCS unpair cleanup recovers when an error follows the completed atomic swap", { concurrency: false }, () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-rcs-unpair-post-rename-failure-"));
+    const dbPath = path.join(dir, "rcs.db");
+    const canonicalDbPath = path.join(fs.realpathSync(dir), "rcs.db");
+    const originalRenameSync = fs.renameSync;
+    const originalRenameDescriptor = Object.getOwnPropertyDescriptor(fs, "renameSync");
+    assert.ok(originalRenameDescriptor);
+    let store: RcsCacheStore | undefined;
+    let renameCompleted = false;
+
+    try {
+        store = new RcsCacheStore(dbPath);
+        store.upsertMessage(msg({ messageID: "post-rename-failure-message", text: "POST_RENAME_SECRET_CANARY" }));
+        store.bumpIngestSeq("post-rename-failure-message");
+        const generationBefore = store.generation();
+        const identityBefore = fs.statSync(dbPath, { bigint: true });
+
+        Object.defineProperty(fs, "renameSync", {
+            ...originalRenameDescriptor,
+            value: ((...args: Parameters<typeof fs.renameSync>) => {
+                const source = path.basename(String(args[0]));
+                const destination = path.resolve(String(args[1]));
+                const result = Reflect.apply(originalRenameSync, fs, args);
+                if (source.startsWith(".rcs.db-reset-") && destination === canonicalDbPath) {
+                    renameCompleted = true;
+                    throw new Error("injected post-rename verification failure");
+                }
+                return result;
+            }) as typeof fs.renameSync
+        });
+
+        assert.throws(() => store?.clearForUnpair(), /injected post-rename verification failure/);
+        assert.equal(renameCompleted, true, "the injected error occurs only after the real rename");
+        const identityAfter = fs.statSync(dbPath, { bigint: true });
+        assert.notDeepEqual(
+            { dev: identityAfter.dev, ino: identityAfter.ino },
+            { dev: identityBefore.dev, ino: identityBefore.ino },
+            "recovery must reopen the fresh canonical database after an ambiguous rename result"
+        );
+        assert.equal(store.countMessages(), 0);
+        assert.equal(store.currentSeq(), 0);
+        assert.notEqual(store.generation(), generationBefore);
+        assert.deepEqual(
+            fs.readdirSync(dir).filter(name => name.startsWith(".rcs.db-reset-")),
+            []
+        );
+        const persisted = Buffer.concat(
+            fs
+                .readdirSync(dir)
+                .filter(name => name === "rcs.db" || name === "rcs.db-wal" || name === "rcs.db-shm")
+                .map(name => fs.readFileSync(path.join(dir, name)))
+        );
+        assert.equal(persisted.includes(Buffer.from("POST_RENAME_SECRET_CANARY")), false);
+
+        store.upsertMessage(msg({ messageID: "post-rename-recovery", text: "store recovered" }));
+        assert.equal(store.getMessage("post-rename-recovery")?.text, "store recovered");
+    } finally {
+        Object.defineProperty(fs, "renameSync", originalRenameDescriptor);
+        store?.close();
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+test(
+    "RCS retention reports persistent immediate-write contention as a contained failure",
+    { concurrency: false },
+    () => {
+        const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-rcs-retention-busy-"));
+        const dbPath = path.join(dir, "rcs.db");
+        const canonicalDbPath = canonicalDatabasePath(dbPath);
+        const nativePrototype = nativeDatabasePrototype();
+        const originalTransaction = nativePrototype.transaction;
+        const busyError = new Database.SqliteError("database is locked", "SQLITE_BUSY");
+        let immediateCalls = 0;
+        let store: RcsCacheStore | undefined;
+
+        nativePrototype.transaction = function (this: Database.Database, fn: (...args: unknown[]) => unknown) {
+            const transaction = Reflect.apply(originalTransaction, this, [fn]) as (...args: unknown[]) => unknown;
+            if (this.name !== canonicalDbPath) return transaction as never;
+            return wrapTransaction(transaction, (mode, invoke) => {
+                if (mode === "immediate") {
+                    immediateCalls += 1;
+                    if (immediateCalls > 1) throw busyError;
+                }
+                return invoke();
+            }) as never;
+        } as Database.Database["transaction"];
+
+        try {
+            store = new RcsCacheStore(dbPath);
+            assert.deepEqual(store.runRetention(), {
+                ageRemoved: 0,
+                countRemoved: 0,
+                messagesRemoved: 0,
+                dependentRowsRemoved: 0,
+                conversationsRemoved: 0,
+                remainingMessages: 0,
+                generationRotated: false,
+                failed: true
+            });
+            assert.equal(immediateCalls, 2, "startup and retention each reserve the write lock up front");
+        } finally {
+            nativePrototype.transaction = originalTransaction;
+            store?.close();
+            fs.rmSync(dir, { recursive: true, force: true });
+        }
+    }
+);
+
+test("RCS retention applies strict age then count limits and removes sensitive dependent rows", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-rcs-retention-"));
+    const dbPath = path.join(dir, "rcs.db");
+    let now = 100;
+    let store: RcsCacheStore | undefined;
+    try {
+        store = new RcsCacheStore(dbPath, {
+            now: () => now,
+            retentionMs: 200,
+            maxMessages: 2
+        });
+        const activeStore = store;
+        const insert = (id: string, cachedAt: number, text: string): void => {
+            now = cachedAt;
+            activeStore.upsertMessage(
+                msg({
+                    messageID: id,
+                    text,
+                    timestampMs: cachedAt,
+                    attachments: [
+                        {
+                            mediaID: `media-${id}`,
+                            mimeType: "image/jpeg",
+                            fileName: `${id}.jpg`,
+                            decryptionKey: `KEY_${id}_RETENTION_CANARY`
+                        }
+                    ]
+                })
+            );
+            activeStore.replaceReactions(id, [{ sender: "+1555", emoji: "👍" }]);
+            activeStore.bumpIngestSeq(id);
+        };
+        insert("m1", 100, "DB_RETENTION_CANARY_M1");
+        insert("m2", 200, "DB_RETENTION_CANARY_M2");
+        insert("m3", 300, "keep three");
+        insert("m4", 400, "keep four");
+        store.setCursor("conv1", "opaque-backfill", false);
+        store.advanceWatermark("conv1", "4", 400, "phone-1");
+
+        now = 100;
+        store.upsertConversation({
+            conversationID: "old-empty",
+            type: "RCS",
+            name: "Old Empty",
+            participants: ["+100"],
+            isGroup: false,
+            lastMessageSnippet: "old",
+            lastMessageTimestampMs: 1,
+            unread: false
+        });
+        now = 200;
+        store.upsertConversation({
+            conversationID: "cutoff-empty",
+            type: "RCS",
+            name: "Cutoff Empty",
+            participants: ["+200"],
+            isGroup: false,
+            lastMessageSnippet: "boundary",
+            lastMessageTimestampMs: 2,
+            unread: false
+        });
+
+        // A duplicate at a much later time must not refresh first-receipt retention.
+        now = 400;
+        store.upsertMessage(msg({ messageID: "m1", status: "delivered", text: "DB_RETENTION_CANARY_M1" }));
+        const generationBefore = store.generation();
+        const result = store.runRetention();
+        assert.deepEqual(result, {
+            ageRemoved: 1,
+            countRemoved: 1,
+            messagesRemoved: 2,
+            dependentRowsRemoved: 6,
+            conversationsRemoved: 1,
+            remainingMessages: 2,
+            generationRotated: true,
+            failed: false
+        });
+        assert.deepEqual(
+            store.listMessages("conv1").map(item => item.messageID),
+            ["m3", "m4"],
+            "m1 is older than the cutoff; m2 is exactly at it but then loses the count tie-break"
+        );
+        assert.equal(store.getAttachmentByMediaId("media-m1"), undefined);
+        assert.equal(store.getAttachmentByMediaId("media-m2"), undefined);
+        assert.deepEqual(store.getReactions("m1"), []);
+        assert.notEqual(store.generation(), generationBefore, "retention rotates the internal journal generation once");
+        assert.equal(store.currentSeq(), 4, "the sequence head remains monotonic across retention");
+        assert.deepEqual(store.listIngestedSince(0), [
+            { msgId: "m3", seq: 3 },
+            { msgId: "m4", seq: 4 }
+        ]);
+        assert.deepEqual(store.getCursor("conv1"), { cursor: "opaque-backfill", backfilledComplete: false });
+        assert.equal(
+            store.getSyncState("conv1")?.hwMsgId,
+            4,
+            "forward state survives to prevent re-fetching expired history"
+        );
+        assert.equal(store.getConversation("old-empty"), undefined);
+        assert.ok(store.getConversation("cutoff-empty"), "an empty conversation exactly at the cutoff survives");
+
+        const stableGeneration = store.generation();
+        assert.equal(store.runRetention().messagesRemoved, 0);
+        assert.equal(store.generation(), stableGeneration, "a no-op pass does not invalidate cursors");
+
+        const persisted = fs
+            .readdirSync(dir)
+            .filter(name => name === "rcs.db" || name.startsWith("rcs.db-"))
+            .map(name => fs.readFileSync(path.join(dir, name)))
+            .reduce((all, part) => Buffer.concat([all, part]), Buffer.alloc(0))
+            .toString("utf8");
+        assert.doesNotMatch(persisted, /DB_RETENTION_CANARY_M[12]|KEY_m[12]_RETENTION_CANARY/);
+    } finally {
+        store?.close();
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+test("RCS retention truncates the WAL when only an old empty conversation is removed", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-rcs-retention-conversation-wal-"));
+    const dbPath = path.join(dir, "rcs.db");
+    const walPath = `${dbPath}-wal`;
+    let now = 1;
+    let store: RcsCacheStore | undefined;
+    try {
+        store = new RcsCacheStore(dbPath, {
+            now: () => now,
+            retentionMs: 10,
+            maxMessages: 10
+        });
+        store.upsertConversation({
+            conversationID: "old-empty",
+            type: "RCS",
+            name: "Old Empty",
+            participants: ["+100"],
+            isGroup: false,
+            lastMessageSnippet: "WAL_CONVERSATION_ONLY_CANARY",
+            lastMessageTimestampMs: 1,
+            unread: false
+        });
+        assert.ok(fs.statSync(walPath).size > 0, "the setup must leave committed bytes in the WAL");
+
+        now = 12;
+        assert.deepEqual(store.runRetention(), {
+            ageRemoved: 0,
+            countRemoved: 0,
+            messagesRemoved: 0,
+            dependentRowsRemoved: 0,
+            conversationsRemoved: 1,
+            remainingMessages: 0,
+            generationRotated: false,
+            failed: false
+        });
+        assert.equal(fs.existsSync(walPath) ? fs.statSync(walPath).size : 0, 0);
+    } finally {
+        store?.close();
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+test("RCS retention rolls back and reports failure when dependent deletion cannot complete", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-rcs-retention-failure-"));
+    const dbPath = path.join(dir, "rcs.db");
+    let now = 1;
+    let store: RcsCacheStore | undefined;
+    try {
+        store = new RcsCacheStore(dbPath, {
+            now: () => now,
+            retentionMs: 10,
+            maxMessages: 10
+        });
+        store.upsertMessage(
+            msg({
+                messageID: "blocked",
+                attachments: [
+                    {
+                        mediaID: "blocked-media",
+                        mimeType: "image/jpeg",
+                        fileName: "blocked.jpg",
+                        decryptionKey: "blocked-key"
+                    }
+                ]
+            })
+        );
+        store.replaceReactions("blocked", [{ sender: "+1", emoji: "❤️" }]);
+        store.bumpIngestSeq("blocked");
+        const generationBefore = store.generation();
+        const raw = new Database(dbPath);
+        raw.exec(
+            `CREATE TRIGGER reject_rcs_retention
+             BEFORE DELETE ON rcs_messages
+             BEGIN SELECT RAISE(ABORT, 'retention blocked'); END;`
+        );
+        raw.close();
+
+        now = 12;
+        const result = store.runRetention();
+        assert.equal(result.failed, true);
+        assert.equal(result.messagesRemoved, 0);
+        assert.ok(store.getMessage("blocked"), "the transaction kept the message");
+        assert.ok(store.getAttachmentByMediaId("blocked-media"), "the transaction kept the attachment key");
+        assert.deepEqual(store.getReactions("blocked"), [{ sender: "+1", emoji: "❤️" }]);
+        assert.deepEqual(store.listIngestedSince(0), [{ msgId: "blocked", seq: 1 }]);
+        assert.equal(store.generation(), generationBefore);
+    } finally {
+        store?.close();
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
 });
 
 // ---- regressions found by the adversarial review of Phase 3 (all previously shipping bugs) ----
@@ -710,11 +2825,27 @@ test("a clean sweep raises hw_ts_ms alongside the watermark", () => {
 test("upsertMessageFromSweep guards every field a partial page can degrade", () => {
     withStore(store => {
         store.upsertMessage(
-            msg({ messageID: "m1", sender: "+15551234567", senderIsMe: true, text: "hi", timestampMs: 9999, status: "read", statusRaw: "OUTGOING_DISPLAYED" })
+            msg({
+                messageID: "m1",
+                sender: "+15551234567",
+                senderIsMe: true,
+                text: "hi",
+                timestampMs: 9999,
+                status: "read",
+                statusRaw: "OUTGOING_DISPLAYED"
+            })
         );
         // A partial re-read: no text, no timestamp, no sender, senderIsMe absent, staler status.
         store.upsertMessageFromSweep(
-            msg({ messageID: "m1", sender: "", senderIsMe: false, text: "", timestampMs: 0, status: "sent", statusRaw: "OUTGOING_COMPLETE" })
+            msg({
+                messageID: "m1",
+                sender: "",
+                senderIsMe: false,
+                text: "",
+                timestampMs: 0,
+                status: "sent",
+                statusRaw: "OUTGOING_COMPLETE"
+            })
         );
         const m = store.getMessage("m1");
         assert.equal(m?.timestampMs, 9999, "a blank timestamp must not re-sort the message to 1970");

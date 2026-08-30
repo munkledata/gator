@@ -1,4 +1,9 @@
 import type DatabaseType from "better-sqlite3";
+import type { StatsSnapshotV1 } from "@bluebubbles/protocol";
+import { unixMsToAppleNanos } from "./appleConstants";
+
+/** The reader owns every snapshot field except the API's validated range label. */
+export type StatsSnapshot = Omit<StatsSnapshotV1, "range">;
 
 /**
  * Home-screen stat queries against the read-only chat.db. Each query degrades to a
@@ -20,9 +25,115 @@ export class StatsReader {
         }
     }
 
-    #count(sql: string): number {
-        const row = this.#db.prepare(sql).get() as { c?: number } | undefined;
+    #count(sql: string, params?: Record<string, number | string>): number {
+        const statement = this.#db.prepare(sql);
+        const row = (params ? statement.get(params) : statement.get()) as { c?: number } | undefined;
         return Number(row?.c ?? 0);
+    }
+
+    #snapshotMessageCount(afterAppleNanos: number | null): number {
+        return this.#safe(
+            () =>
+                afterAppleNanos == null
+                    ? this.#count("SELECT COUNT(*) c FROM message")
+                    : this.#count("SELECT COUNT(*) c FROM message WHERE message.date >= @after", {
+                          after: afterAppleNanos
+                      }),
+            0
+        );
+    }
+
+    /**
+     * Count media attached to at least one qualifying message. The correlated EXISTS keeps an
+     * attachment linked to multiple messages from being counted more than once.
+     */
+    #snapshotMediaCount(mimePattern: string, afterAppleNanos: number | null): number {
+        return this.#safe(() => {
+            const cutoff = afterAppleNanos == null ? "" : " AND message.date >= @after";
+            return this.#count(
+                `SELECT COUNT(*) c
+                 FROM attachment
+                 WHERE attachment.mime_type LIKE @mimePattern
+                   AND EXISTS (
+                       SELECT 1
+                       FROM message_attachment_join maj
+                       JOIN message ON message.ROWID = maj.message_id
+                       WHERE maj.attachment_id = attachment.ROWID${cutoff}
+                   )`,
+                {
+                    mimePattern,
+                    ...(afterAppleNanos == null ? {} : { after: afterAppleNanos })
+                }
+            );
+        }, 0);
+    }
+
+    #snapshotTopGroup(afterAppleNanos: number | null): string {
+        return this.#safe(() => {
+            const cutoff = afterAppleNanos == null ? "" : " AND message.date >= @after";
+            const row = this.#db
+                .prepare(
+                    `SELECT chat.display_name AS group_name, COUNT(DISTINCT message.ROWID) AS message_count
+                     FROM chat
+                     JOIN chat_message_join cmj ON cmj.chat_id = chat.ROWID
+                     JOIN message ON message.ROWID = cmj.message_id
+                     WHERE chat.display_name IS NOT NULL AND chat.display_name != ''${cutoff}
+                     GROUP BY chat.ROWID
+                     ORDER BY message_count DESC, chat.ROWID ASC
+                     LIMIT 1`
+                )
+                .get(afterAppleNanos == null ? {} : { after: afterAppleNanos }) as
+                | { group_name?: string }
+                | undefined;
+            return row?.group_name ?? "N/A";
+        }, "N/A");
+    }
+
+    #snapshotBestFriend(afterAppleNanos: number | null): string {
+        return this.#safe(() => {
+            const cutoff = afterAppleNanos == null ? "" : " AND message.date >= @after";
+            const row = this.#db
+                .prepare(
+                    `SELECT handle.id AS id, COUNT(message.ROWID) AS message_count
+                     FROM message
+                     JOIN handle ON handle.ROWID = message.handle_id
+                     WHERE message.is_from_me = 0${cutoff}
+                     GROUP BY handle.ROWID
+                     ORDER BY message_count DESC, handle.ROWID ASC
+                     LIMIT 1`
+                )
+                .get(afterAppleNanos == null ? {} : { after: afterAppleNanos }) as { id?: string } | undefined;
+            return row?.id ?? "N/A";
+        }, "N/A");
+    }
+
+    /**
+     * Read every dashboard statistic against one SQLite read transaction and one exact cutoff.
+     * `after` is Unix milliseconds at the API boundary; chat.db stores modern Apple/Cocoa
+     * nanoseconds, so it is converted once before any query runs. Each cutoff is passed as a bound
+     * parameter rather than interpolated into SQL.
+     */
+    snapshot(after: number | null = null): StatsSnapshot {
+        const afterAppleNanos = after == null ? null : unixMsToAppleNanos(after);
+        const fallback: StatsSnapshot = {
+            after,
+            messageCount: 0,
+            imageCount: 0,
+            videoCount: 0,
+            topGroup: "N/A",
+            bestFriend: "N/A"
+        };
+        const read = this.#db.transaction(
+            (): StatsSnapshot => ({
+                after,
+                messageCount: this.#snapshotMessageCount(afterAppleNanos),
+                imageCount: this.#snapshotMediaCount("image/%", afterAppleNanos),
+                videoCount: this.#snapshotMediaCount("video/%", afterAppleNanos),
+                topGroup: this.#snapshotTopGroup(afterAppleNanos),
+                bestFriend: this.#snapshotBestFriend(afterAppleNanos)
+            })
+        );
+        return this.#safe(() => read(), fallback);
     }
 
     /** Total message count — a plain number (the box renders it directly, no transform). */

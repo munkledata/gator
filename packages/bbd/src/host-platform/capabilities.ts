@@ -7,14 +7,14 @@
  * record, and let everything else read flags off it. Adding support for a new
  * macOS release becomes a one-table edit.
  *
- * Note the split of concerns: *version* gating lives here, but whether the
- * private-API dylib can actually be injected is a SIP/runtime fact supplied by
- * the host-platform adapter (`injectionViable`), not something derivable from the
- * version number.
+ * The legacy `injectionViable` field remains only for compatibility with retained callers. The
+ * Private API helper is retired and production composition must leave it false; an OS version or
+ * SIP state cannot promote the feature back to supported.
  */
 
 import os from "node:os";
 import { execFileSync } from "node:child_process";
+import { minimalChildProcessEnv } from "../core/childProcessEnv";
 
 export interface MacOSVersion {
     /** macOS product major (11, 12, …, 15, 26). */
@@ -67,10 +67,7 @@ export function detectMacOSVersion(darwinRelease: string = os.release()): MacOSV
     return { major, minor: major === 10 ? resolvedMinor : minor, patch, name };
 }
 
-/**
- * Which bundled-dylib directory matches this macOS major: the helper ships a `macos11`
- * build (Big Sur+) and a legacy `macos10` build. macOS 11+ → "macos11".
- */
+/** Historical path selector retained for compatibility; production packages no helper directory. */
 export function helperDylibDir(major: number = detectMacOSVersion().major): "macos11" | "macos10" {
     return major >= 11 ? "macos11" : "macos10";
 }
@@ -90,7 +87,11 @@ export function macOSVersionString(): string {
     let productVersion: string | undefined;
     if (process.platform === "darwin") {
         try {
-            productVersion = execFileSync("sw_vers", ["-productVersion"], { encoding: "utf8", timeout: 3000 }).trim();
+            productVersion = execFileSync("/usr/bin/sw_vers", ["-productVersion"], {
+                encoding: "utf8",
+                timeout: 3000,
+                env: minimalChildProcessEnv()
+            }).trim();
         } catch {
             productVersion = undefined;
         }
@@ -103,7 +104,7 @@ export function macOSVersionString(): string {
 
 export interface Capabilities {
     version: MacOSVersion;
-    /** Whether the private-API dylib can be injected (SIP/runtime fact, supplied by the adapter). */
+    /** Retired compatibility signal. Production must leave this false. */
     injectionViable: boolean;
 
     // Feature gates, derived purely from the macOS major version.
@@ -120,7 +121,7 @@ export interface Capabilities {
 
 export interface CapabilityInputs {
     version?: MacOSVersion;
-    /** Defaults to false (SIP enabled ⇒ injection blocked) until the adapter proves otherwise. */
+    /** Defaults to false and is not a supported production feature gate. */
     injectionViable?: boolean;
 }
 

@@ -1,17 +1,31 @@
 import fs from "node:fs";
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import { failure, ResponseMessage } from "@bluebubbles/protocol";
-import type { AttachmentStreamer, AttachmentLocation } from "../data/imessage/AttachmentStreamer";
-import type { ImageProcessor } from "../data/imessage/imageProcessing";
-import { checkPasswordAuth, clientIpForRateLimit, isTrustedLocal } from "./auth";
-import { extractCredential, extractLocalToken } from "./fastifyAdapter";
+import type { AttachmentStreamer, OpenAttachmentLocation } from "../data/imessage/AttachmentStreamer";
+import type { ImageProcessor, TransformResult } from "../data/imessage/imageProcessing";
+import { authenticateFastifyRequest, rejectFastifyAuth } from "./fastifyAdapter";
 import type { AuthConfig } from "./execute";
+import {
+    ATTACHMENT_CONTENT_SECURITY_POLICY,
+    applyAttachmentContentPolicy,
+    readAttachmentSignature
+} from "./attachmentContentPolicy";
 
 export interface AttachmentRoutesDeps {
     streamer: AttachmentStreamer;
     /** sips-backed resize/transcode + dimensions (optional; absent → no transforms/metadata dims). */
     imageProcessor?: ImageProcessor;
     auth: AuthConfig;
+}
+
+const ATTACHMENT_CACHE_CONTROL = "private, no-store";
+
+/** Apply private-response isolation before auth or filesystem work so every branch inherits it. */
+function applyAttachmentResponseHeaders(reply: FastifyReply): void {
+    reply.header("X-Content-Type-Options", "nosniff");
+    reply.header("Content-Security-Policy", ATTACHMENT_CONTENT_SECURITY_POLICY);
+    reply.header("Referrer-Policy", "no-referrer");
+    reply.header("Cache-Control", ATTACHMENT_CACHE_CONTROL);
 }
 
 /**
@@ -25,31 +39,14 @@ export interface AttachmentRoutesDeps {
  * `/metadata` endpoint (dimensions + byte size).
  */
 export function mountAttachmentRoutes(app: FastifyInstance, deps: AttachmentRoutesDeps): void {
-    /** Shared auth gate. Returns the resolved attachment, or null after sending the error reply. */
-    const authorizeAndResolve = (request: FastifyRequest, reply: FastifyReply): AttachmentLocation | null => {
-        const trusted = isTrustedLocal(extractLocalToken(request), deps.auth.localToken);
-        if (!trusted) {
-            const result = checkPasswordAuth(
-                extractCredential(request),
-                deps.auth.password,
-                clientIpForRateLimit(request.ip, request.headers["x-forwarded-for"]),
-                deps.auth.rateLimiter
-            );
-            if (result === "locked") {
-                reply
-                    .status(403)
-                    .send(failure(403, ResponseMessage.FORBIDDEN, { type: "rate_limit", message: "too many failed attempts" }));
-                return null;
-            }
-            // Collapse unauthorized into 404 (same as a missing attachment) so this route is NOT a
-            // password oracle — an attacker can't tell "wrong password" from "no such guid" (audit F8).
-            if (result === "unauthorized") {
-                reply.status(404).send(failure(404, ResponseMessage.NOT_FOUND));
-                return null;
-            }
-        }
+    /** Shared auth gate. Returns one verified descriptor, or null after sending the error reply. */
+    const authorizeAndOpen = (request: FastifyRequest, reply: FastifyReply): OpenAttachmentLocation | null => {
+        const requestAuth = authenticateFastifyRequest(request, deps.auth);
+        // Collapse unauthorized into 404 (same as a missing attachment) so this route is NOT a
+        // password oracle — an attacker can't tell "wrong password" from "no such guid" (audit F8).
+        if (rejectFastifyAuth(reply, requestAuth, { concealUnauthorized: true })) return null;
         const guid = (request.params as { guid: string }).guid;
-        const location = deps.streamer.resolve(guid);
+        const location = deps.streamer.openForRead(guid);
         if (!location) {
             reply.status(404).send(failure(404, ResponseMessage.NOT_FOUND));
             return null;
@@ -57,104 +54,180 @@ export function mountAttachmentRoutes(app: FastifyInstance, deps: AttachmentRout
         return location;
     };
 
-    app.get("/api/v1/attachment/:guid/download", async (request, reply) => {
-        const location = authorizeAndResolve(request, reply);
-        if (!location) return reply;
-
-        const query = request.query as Record<string, unknown>;
-        const wantsTransform =
-            query.width !== undefined || query.format !== undefined || query.quality !== undefined;
-
-        // Transform path: resize/transcode an IMAGE to a temp file and stream that (200, no Range —
-        // the transformed bytes are freshly generated). Non-images ignore transform params.
-        if (wantsTransform && deps.imageProcessor && (location.mimeType ?? "").startsWith("image/")) {
-            // transform() is written not to throw (it degrades to null), but guard anyway so a
-            // surprise rejection still falls through to serving the original rather than 500ing.
-            let result = null;
-            try {
-                result = await deps.imageProcessor.transform(
-                    location.path,
-                    { width: toInt(query.width), format: toFormat(query.format), quality: toInt(query.quality) },
-                    location.mimeType
-                );
-            } catch {
-                result = null;
+    app.get(
+        "/api/v1/attachment/:guid/download",
+        {
+            // Global authentication can end the request before the handler installs its response
+            // policy. Add only CSP here; the shared hook must retain authority over the exact
+            // no-store policy for one-time download-grant requests.
+            onSend: async (_request, reply, payload) => {
+                reply.header("Content-Security-Policy", ATTACHMENT_CONTENT_SECURITY_POLICY);
+                return payload;
             }
-            if (result) {
-                reply.type(result.mimeType);
-                const stream = fs.createReadStream(result.path);
-                // Remove the whole temp DIRECTORY once streamed (or on error) — not just the file,
-                // or the empty mkdtemp dir leaks one-per-request.
-                const cleanup = (): void => {
-                    fs.rm(result.dir, { recursive: true, force: true }, () => undefined);
-                };
-                stream.on("close", cleanup);
-                stream.on("error", cleanup);
-                return reply.send(stream);
-            }
-            // sips failed → fall through and serve the original untouched.
-        }
+        },
+        async (request, reply) => {
+            applyAttachmentResponseHeaders(reply);
 
-        if (location.transferName) {
-            reply.header("Content-Disposition", `inline; filename="${encodeURIComponent(location.transferName)}"`);
+            const location = authorizeAndOpen(request, reply);
+            if (!location) return reply;
+
+            const query = request.query as Record<string, unknown>;
+            const wantsTransform =
+                query.width !== undefined || query.format !== undefined || query.quality !== undefined;
+
+            // Transform path: resize/transcode an IMAGE to a temp file and stream that (200, no Range —
+            // the transformed bytes are freshly generated). The current ImageProcessor contract still
+            // consumes a pathname; the verified original descriptor remains open for fallback and is
+            // always closed below. Non-images ignore transform params.
+            if (wantsTransform && deps.imageProcessor && (location.mimeType ?? "").startsWith("image/")) {
+                // transform() is written not to throw (it degrades to null), but guard anyway so a
+                // surprise rejection still falls through to serving the original rather than 500ing.
+                let result: TransformResult | null;
+                try {
+                    result = await deps.imageProcessor.transform(
+                        location.path,
+                        { width: toInt(query.width), format: toFormat(query.format), quality: toInt(query.quality) },
+                        location.mimeType
+                    );
+                } catch {
+                    result = null;
+                }
+                if (result) {
+                    try {
+                        applyAttachmentContentPolicy(
+                            reply,
+                            result.mimeType,
+                            location.transferName,
+                            readAttachmentSignature(result.fd)
+                        );
+                        let response: FastifyReply;
+                        if (request.method === "HEAD") {
+                            await destroyReadStream(result.stream);
+                            response = reply.send();
+                        } else {
+                            response = reply.send(result.stream);
+                        }
+                        closeAttachment(location.fd);
+                        return response;
+                    } catch {
+                        // The temp name and directory are already gone. Close the descriptor before
+                        // falling back if header application or Fastify rejects the stream.
+                        await destroyReadStream(result.stream);
+                    }
+                }
+                // sips failed → fall through and serve the original untouched.
+            }
+
+            return sendWithRange(request, reply, location);
         }
-        return sendWithRange(request, reply, location);
-    });
+    );
 
     // Attachment metadata: byte size + pixel dimensions (for images), so a client can lay out a
     // media grid without downloading the bytes first.
-    app.get("/api/v1/attachment/:guid/metadata", async (request, reply) => {
-        const location = authorizeAndResolve(request, reply);
-        if (!location) return reply;
+    app.get(
+        "/api/v1/attachment/:guid/metadata",
+        {
+            onSend: async (_request, reply, payload) => {
+                reply.header("Content-Security-Policy", ATTACHMENT_CONTENT_SECURITY_POLICY);
+                return payload;
+            }
+        },
+        async (request, reply) => {
+            applyAttachmentResponseHeaders(reply);
 
-        let size: number | null = null;
-        try {
-            size = fs.statSync(location.path).size;
-        } catch {
-            size = null;
-        }
-        let width: number | null = null;
-        let height: number | null = null;
-        if (deps.imageProcessor && (location.mimeType ?? "").startsWith("image/")) {
-            const dims = await deps.imageProcessor.dimensions(location.path);
-            if (dims) {
-                width = dims.width;
-                height = dims.height;
+            const location = authorizeAndOpen(request, reply);
+            if (!location) return reply;
+
+            try {
+                let width: number | null = null;
+                let height: number | null = null;
+                if (deps.imageProcessor && (location.mimeType ?? "").startsWith("image/")) {
+                    const dims = await deps.imageProcessor.dimensions(location.path);
+                    if (dims) {
+                        width = dims.width;
+                        height = dims.height;
+                    }
+                }
+                return reply.send({
+                    status: 200,
+                    message: "Success",
+                    data: {
+                        mimeType: location.mimeType,
+                        transferName: location.transferName,
+                        size: location.size,
+                        width,
+                        height
+                    }
+                });
+            } finally {
+                closeAttachment(location.fd);
             }
         }
-        return reply.send({
-            status: 200,
-            message: "Success",
-            data: { mimeType: location.mimeType, transferName: location.transferName, size, width, height }
-        });
-    });
+    );
 }
 
 /** Stream a file, honoring a single `Range: bytes=start-end` request with a 206 response. */
-function sendWithRange(request: FastifyRequest, reply: FastifyReply, location: AttachmentLocation): FastifyReply {
-    if (location.mimeType) reply.type(location.mimeType);
-    reply.header("Accept-Ranges", "bytes");
-
-    let total: number;
+function sendWithRange(request: FastifyRequest, reply: FastifyReply, location: OpenAttachmentLocation): FastifyReply {
+    let ownsDescriptor = true;
     try {
-        total = fs.statSync(location.path).size;
-    } catch {
-        return reply.status(404).send(failure(404, ResponseMessage.NOT_FOUND));
-    }
+        reply.header("Accept-Ranges", "bytes");
+        const total = location.size;
 
-    const range = parseRange(request.headers["range"], total);
-    if (range === "invalid") {
-        // Unsatisfiable range → 416 with the valid extent, per RFC 7233.
-        return reply.status(416).header("Content-Range", `bytes */${total}`).send();
+        const range = parseRange(request.headers["range"], total);
+        if (range === "invalid") {
+            // Unsatisfiable range → 416 with the valid extent, per RFC 7233.
+            return reply.status(416).header("Content-Range", `bytes */${total}`).send();
+        }
+        applyAttachmentContentPolicy(
+            reply,
+            location.mimeType,
+            location.transferName,
+            readAttachmentSignature(location.fd)
+        );
+        if (range) {
+            reply.status(206);
+            reply.header("Content-Range", `bytes ${range.start}-${range.end}/${total}`);
+            reply.header("Content-Length", String(range.end - range.start + 1));
+        } else {
+            reply.header("Content-Length", String(total));
+        }
+
+        // Fastify's automatic HEAD route invokes this handler, but it does not need a stream. The
+        // finally block closes explicitly, independent of framework body suppression.
+        if (request.method === "HEAD") return reply.send();
+        if (total === 0) return reply.send(Buffer.alloc(0));
+
+        const stream = fs.createReadStream(location.path, {
+            fd: location.fd,
+            autoClose: true,
+            ...(range ? { start: range.start, end: range.end } : { start: 0, end: total - 1 })
+        });
+        ownsDescriptor = false;
+        try {
+            return reply.send(stream);
+        } catch (error) {
+            stream.destroy();
+            throw error;
+        }
+    } finally {
+        if (ownsDescriptor) closeAttachment(location.fd);
     }
-    if (range) {
-        reply.status(206);
-        reply.header("Content-Range", `bytes ${range.start}-${range.end}/${total}`);
-        reply.header("Content-Length", String(range.end - range.start + 1));
-        return reply.send(fs.createReadStream(location.path, { start: range.start, end: range.end }));
+}
+
+function closeAttachment(fd: number): void {
+    try {
+        fs.closeSync(fd);
+    } catch {
+        // Response cleanup must stay path-free and must not turn concealment into a new error.
     }
-    reply.header("Content-Length", String(total));
-    return reply.send(fs.createReadStream(location.path));
+}
+
+async function destroyReadStream(stream: fs.ReadStream): Promise<void> {
+    if (stream.closed) return;
+    await new Promise<void>(resolve => {
+        stream.once("close", resolve);
+        stream.destroy();
+    });
 }
 
 /**

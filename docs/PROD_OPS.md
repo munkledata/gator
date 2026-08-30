@@ -1,5 +1,11 @@
 # Gator prod ops runbook
 
+> **Historical, host-specific record:** this file preserves operational history for one deployment.
+> It is not the generic or current release procedure, and its embedded addresses, paths, and commands
+> must not be copied to another host without review. Use
+> [OPERATOR_RUNBOOK.md](OPERATOR_RUNBOOK.md) for the repository-controlled install, recovery,
+> containment, log-handling, and release boundaries.
+
 Operational notes for the production Gator host — the auto-relaunch watchdog, Caddy access
 logging, and the public landing page. These live **on the prod Mac**, not in the app build,
 so they survive DMG reinstalls and are managed here.
@@ -41,7 +47,7 @@ failures and restored a healthy daemon.
 | Piece | Path |
 |-------|------|
 | LaunchAgent | `~/Library/LaunchAgents/com.gator.watchdog.plist` |
-| Script | `~/bin/gator-watchdog.sh` (versioned copy: `docs/ops/gator-watchdog.sh` in this repo) |
+| Script | `~/bin/gator-watchdog.sh` (historical host file; the repository path is now a quarantined, non-installable marker) |
 | Log (one line per relaunch / probe failure) | `~/Library/Logs/gator-watchdog.log` |
 
 **Check it's active:**
@@ -117,18 +123,18 @@ Now it serves a static landing page for `/` and every non-API path; only `/api/*
 `/api/*` + `/socket.io/*`).
 
 > **Correction (2026-07-30):** this section previously claimed "`/api/v1/admin/*` returns 404".
-> That is **not** what the config does. Two admin routes are explicitly allowed *above* the 404
-> rule and ARE publicly reachable:
+> That is **not** what the edge config does. It still forwards two historical paths above the 404
+> rule, although the daemon no longer implements the command dispatcher:
 >
 > | Route | Public? |
 > |-------|---------|
-> | `POST /api/v1/admin/command` | **proxied to :1235** |
+> | `POST /api/v1/admin/command` | proxied, then returns **404** |
 > | `GET /api/v1/admin/status` | **proxied to :1235** |
 > | any other `/api/v1/admin/*` | static 404 |
 >
-> Both allowed routes require the password (verified: 401 without one), and the genuinely
-> destructive `admin-command` channels additionally require the local `x-bbd-local-auth` token,
-> so this is not an open door — but do not rely on the edge 404 as the admin boundary.
+> `GET /api/v1/admin/status` remains password-authenticated. First-class `/api/v1/admin/*`
+> operations enforce their own authentication and local-admin policy; do not rely on the edge
+> path filter as the admin boundary.
 >
 > **The edge filter is path-only and cannot be the whole defence.** Every operation is also
 > published as a Socket.IO event under `/socket.io/*`, which Caddy *does* forward. As of
@@ -153,16 +159,35 @@ Now it serves a static landing page for `/` and every non-API path; only `/api/*
 
 ## 4. Rotating the server password
 
-**Rotate whenever the password may have been exposed** — and it is exposed more easily than you'd
-expect: the API accepts the credential as a URL query parameter (`?password=` / `?guid=` /
-`?token=`), and Caddy logs full request URIs. A client using that form writes the live password
+**Rotate whenever the password may have been exposed.** Reusable query credentials are now off by
+default, but a Gator process explicitly launched with `BBD_LEGACY_QUERY_AUTH=1` accepts the credential
+as a URL query parameter (`?password=` / `?guid=` / `?token=`), and Caddy logs full request URIs. A
+legacy client using that form writes the live password
 into `~/caddy/logs/access.log` on every request. That is exactly how it leaked in July 2026
 (16,690 plaintext copies across the access archives and `caddy.err.log`).
+
+Every new password save requires at least 15 Unicode characters because this password is a single
+authentication factor. Prefer a long generated value or passphrase and do not add predictable
+character substitutions merely to satisfy composition rules. An existing shorter password remains
+usable after upgrade, but it cannot be replaced by another value below the current minimum. See
+[NIST SP 800-63B](https://pages.nist.gov/800-63-4/sp800-63b.html) for the current single-factor
+password requirements.
+
+The temporary compatibility switch is scheduled for removal on **2027-02-01**. The authenticated
+`server-info` response exposes the same value as `legacy_query_auth_removal_date`; migrate or retire
+every remaining query-auth client before that date rather than treating the opt-in as permanent.
+
+Short-lived `downloadGrant` URLs are safer than putting the reusable server password in a URL, but
+they are still credentials. A grant is a relative URL scoped to one resource for at most 120
+seconds, and may be replayed for `GET`, `HEAD`, or range reads until expiry. A Gator restart or
+server-password rotation invalidates it early. Never share the URL, and redact the `downloadGrant`
+query value from Caddy, proxy, and support logs. Clients should mint grants through authenticated
+`POST /api/v1/download-grants` using HTTP Bearer or Socket.IO handshake auth.
 
 **Check whether the current password is in the logs:**
 ```bash
 ssh bubbles@100.88.163.43 'cd ~/caddy/logs; { gzcat access*.gz; cat access.log caddy.err.log; } \
-  | grep -c "guid=\|password="'
+  | grep -c "guid=\|password=\|downloadGrant="'
 ```
 > Use **`gzcat`**, not `zcat` — on macOS `zcat` expects `.Z` and fails on `.gz` (silently producing
 > nothing, which will make a scrub look like it succeeded when it did nothing).
@@ -174,8 +199,8 @@ for p in $(pgrep -f Gator); do
   t=$(ps eww -p "$p" -o command | tr " " "\n" | grep "^BBD_LOCAL_AUTH=" | head -1 | cut -d= -f2)
   [ -n "$t" ] && TOKEN="$t" && break
 done
-# put the new password in a 0600 file first; never pass it on the command line
-curl -s -X POST http://127.0.0.1:1235/api/v1/admin/command \
+# put {"password":"<NEW>"} in a 0600 file first; never pass it on the command line
+curl -s -X POST http://127.0.0.1:1235/api/v1/admin/config \
   -H "content-type: application/json" -H "x-bbd-local-auth: $TOKEN" \
   -d @/tmp/newpw.json
 EOF

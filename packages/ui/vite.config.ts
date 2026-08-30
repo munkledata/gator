@@ -4,8 +4,9 @@ import react from "@vitejs/plugin-react";
 import { fileURLToPath, URL } from "node:url";
 
 // Vite is the UI build (replacing the former CRA / react-app-rewired + config-overrides.js
-// setup). Output dir stays "build" so the root "build-ui" static-copy step into the server's
-// dist/ is unchanged; the daemon serves the built SPA as static files. base is "./" (matching
+// setup). Output dir stays "build" so the root build step can copy only browser assets into the
+// server's dedicated dist/ui/ directory. The daemon never serves Electron's main/preload files.
+// base is "./" (matching
 // the old homepage:"./") — safe here because the app uses HashRouter, so the document path
 // never changes and relative asset URLs always resolve.
 export default defineConfig({
@@ -14,11 +15,42 @@ export default defineConfig({
     // Mirror the tsconfig `baseUrl: ./src` so `app/...` and `lib/...` imports resolve.
     resolve: {
         alias: {
+            "@bluebubbles/admin-contract": fileURLToPath(new URL("../admin-contract/src/index.ts", import.meta.url)),
             app: fileURLToPath(new URL("./src/app", import.meta.url)),
             lib: fileURLToPath(new URL("./src/lib", import.meta.url))
         }
     },
-    build: { outDir: "build" },
+    // The manifest identifies entry/static imports separately from lazy route chunks,
+    // allowing CI to enforce both initial-load and total JavaScript budgets.
+    build: {
+        outDir: "build",
+        manifest: true,
+        // Terser preserves the fixed total-JavaScript budget while retaining the
+        // reviewed Auto Start status and recovery behavior. It is a direct UI tool.
+        minify: "terser",
+        // A second safe compression pass removes cross-expression leftovers without
+        // enabling Terser's behavior-changing `unsafe` transforms.
+        terserOptions: {
+            compress: { passes: 2 }
+        },
+        rollupOptions: {
+            output: {
+                // React DOM is the largest module in the initial graph by a wide margin.
+                // Keep React, its renderer, and scheduler together so the app entry and
+                // every lazy route share one stable runtime chunk. This changes only the
+                // download boundary; the existing route-level dynamic imports stay lazy.
+                manualChunks(id) {
+                    if (
+                        id.includes("/node_modules/react/") ||
+                        id.includes("/node_modules/react-dom/") ||
+                        id.includes("/node_modules/scheduler/")
+                    ) {
+                        return "react-runtime";
+                    }
+                }
+            }
+        }
+    },
     server: { port: 3000 },
     // Vitest reads this same config, so the `resolve.alias` entries above keep
     // `app/...` and `lib/...` imports resolving in tests too. Explicit imports from

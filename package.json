@@ -7,15 +7,23 @@
     "packages/*"
   ],
   "scripts": {
-    "start": "concurrently \"cd ./packages/ui && npm run start\" \"cd ./packages/server && npm run start\"",
-    "build-ui": "cd ./packages/ui && npm run build && mkdir -p ../server/dist/static && rm -rf ../server/dist/static && cp -R ./build/** ../server/dist/ && cd ../../",
+    "start": "npm run start -w @bluebubbles/server",
+    "build-ui": "cd ./packages/ui && npm run build && rm -rf ../server/dist && mkdir -p ../server/dist/ui && cp -R ./build/. ../server/dist/ui/ && cd ../../",
     "build-bbd": "npm run build -w @bluebubbles/bbd",
     "build-server": "cd ./packages/server && npm run dist && cd ../../",
-    "release-server": "cd ./packages/server && npm run release && cd ../../",
-    "build": "node ./scripts/bump-version.mjs && npm run build-ui && npm run build-bbd && npm run build-server && rm -rf ./dist && mkdir -p ./dist && cp -R ./packages/server/releases/* ./dist/ && rm -rf ./packages/server/releases/ && rm -rf ./packages/ui/build/",
-    "build-x64": "bash ./packages/server/scripts/build-x64.sh",
-    "release": "node ./scripts/bump-version.mjs && npm run build-ui && npm run build-bbd && npm run release-server",
-    "test": "node --test \"scripts/**/*.test.mjs\"",
+    "release-server": "node ./scripts/release-disabled.mjs",
+    "build": "npm run build-ui && npm run build-bbd && npm run build-server && rm -rf ./dist && mkdir -p ./dist && cp -R ./packages/server/releases/* ./dist/ && rm -rf ./packages/server/releases/ && rm -rf ./packages/ui/build/",
+    "build:equivalence": "node ./scripts/build-equivalence.mjs",
+    "release:version": "node ./scripts/bump-version.mjs",
+    "release": "node ./scripts/release-disabled.mjs",
+    "lint": "npm run lint --workspaces --if-present",
+    "format": "prettier --write --ignore-path .prettierignore \"*.mjs\" \"config/**/*.mjs\" \"packages/*/eslint.config.mjs\" \"packages/server/scripts/webpack.main.config.js\"",
+    "format:check": "prettier --check --ignore-path .prettierignore \"*.mjs\" \"config/**/*.mjs\" \"packages/*/eslint.config.mjs\" \"packages/server/scripts/webpack.main.config.js\"",
+    "test:root": "node --test \"scripts/**/*.test.mjs\"",
+    "test": "npm run test:root && npm run -w @bluebubbles/protocol test && npm run -w @bluebubbles/admin-contract test && npm run -w @bluebubbles/bbd test && npm run -w @bluebubbles/server test && npm run -w @bluebubbles/ui test && (cd packages/rcs-sidecar && go test ./...) && (cd packages/rcs-sidecar/spike && go test ./...) && python3 packages/rcs-sidecar/ops/test_gator_rcs_refresh.py",
+    "check": "npm run format:check && npm test && npm run -w @bluebubbles/protocol typecheck && npm run -w @bluebubbles/protocol lint && npm run -w @bluebubbles/admin-contract typecheck && npm run -w @bluebubbles/admin-contract lint && npm run -w @bluebubbles/bbd typecheck && npm run -w @bluebubbles/bbd lint && npm run -w @bluebubbles/bbd build && npm run -w @bluebubbles/ui typecheck && npm run -w @bluebubbles/ui lint && npm run -w @bluebubbles/ui build && node scripts/check-ui-bundle.mjs packages/ui/build && npm run -w @bluebubbles/server typecheck && npm run -w @bluebubbles/server lint && npm run -w @bluebubbles/server build",
+    "package:smoke": "npm run build-ui && npm run build-bbd && npm run -w @bluebubbles/server rebuild && npm run -w @bluebubbles/server build && (cd packages/server && CSC_IDENTITY_AUTO_DISCOVERY=false GATOR_SIGN_ID=- ../../node_modules/.bin/electron-builder build --dir --mac --arm64 --publish never --config ./scripts/electron-builder-config.js) && node scripts/verify-packaged-app.mjs packages/server/releases",
+    "hooks:install": "husky",
     "prepare": "husky"
   },
   "repository": "https://github.com/munkledata/gator",
@@ -36,14 +44,23 @@
     }
   },
   "devDependencies": {
-    "concurrently": "^7.0.0",
-    "husky": "^9.1.7"
-  },
-  "dependencies": {
-    "typescript": "5.6.3"
-  },
-  "overrides": {
-    "node-addon-api": "^8.0.0",
-    "esbuild": "^0.28.0"
+    "@electron/asar": "4.3.0",
+    "@eslint-react/eslint-plugin": "5.18.6",
+    "@eslint/js": "10.0.1",
+    "eslint": "10.9.1",
+    "eslint-config-prettier": "10.1.8",
+    "eslint-import-resolver-typescript": "4.4.5",
+    "eslint-plugin-import-x": "4.17.1",
+    "eslint-plugin-jsx-a11y-x": "0.2.0",
+    "globals": "17.11.0",
+    "husky": "^9.1.7",
+    "lint-staged": "^17.0.0",
+    "parse5": "8.0.1",
+    "picomatch": "^4.0.5",
+    "plist": "5.0.0",
+    "prettier": "3.9.6",
+    "typescript": "5.6.3",
+    "typescript-eslint": "8.68.0",
+    "yaml": "2.9.0"
   }
 }

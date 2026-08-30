@@ -1,9 +1,16 @@
+import { types as utilTypes } from "node:util";
 import type { Logger } from "../core/logger";
 import type { HealthStatus, Service } from "../core/lifecycle";
+import { EventBus } from "../core/bus";
+import { formatSafeErrorMetadata } from "../core/safeError";
 import type { RcsCacheStore } from "./RcsCacheStore";
 import type { RcsSidecarConversation, RcsSidecarMessage, RcsSidecarReaction } from "./rcsTypes";
-import type { RcsMessagesPage } from "./rcsTypes";
 import type { ChatV1 } from "@bluebubbles/protocol";
+import {
+    classifyRcsSidecarMessageCore,
+    classifyRcsSidecarReactionSnapshot
+} from "./rcsMessageClassification";
+import { classifyRcsSidecarConversation } from "./rcsConversationClassification";
 import {
     mapRcsConversationToChat,
     mapRcsMessageToMessageV1,
@@ -44,13 +51,19 @@ const RECOVERY_ALERTS: ReadonlySet<string> = new Set<string>(["PHONE_RESPONDING_
 /** Human-readable push copy per down-alert (data-only push; the app renders title/body). */
 function describeBridgeDown(alertType: string): { title: string; body: string } {
     if (alertType === "PHONE_NOT_RESPONDING") {
-        return { title: "RCS bridge: phone offline", body: "Your phone stopped responding — check its connection and charge." };
+        return {
+            title: "RCS bridge: phone offline",
+            body: "Your phone stopped responding — check its connection and charge."
+        };
     }
     // GAIA_LOGGED_OUT / BROWSER_INACTIVE* / LISTEN_FATAL_ERROR all need a cookie refresh on the dashboard.
-    return { title: "RCS bridge disconnected", body: "Re-authenticate on the server dashboard to keep receiving RCS messages." };
+    return {
+        title: "RCS bridge disconnected",
+        body: "Re-authenticate on the server dashboard to keep receiving RCS messages."
+    };
 }
 
-/** How many most-recent messages we backfill per conversation on connect (bounded; see #backfill). */
+/** How many most-recent messages we backfill per conversation on connect (bounded; see #drainBackfillQueue). */
 const BACKFILL_MSGS_PER_CONV = 200;
 /** Page size for the backfill's `GET /conversations/:id/messages?count=` paging. */
 const BACKFILL_PAGE_SIZE = 50;
@@ -62,9 +75,9 @@ const BACKFILL_PAGE_SIZE = 50;
  * about to explain itself.
  *
  * This exists because `fetch` without a signal waits FOREVER. `#backfillOne` is awaited
- * inside the `#backfilling` guard below, whose `finally` cannot run if the await never
- * returns — so a single wedged page permanently disabled ALL history backfill for the life
- * of the process, with no error, no log, and no crash. This is the belt to the sidecar's
+ * inside the single owned worker below, whose cleanup cannot run if that await never
+ * returns — so a single wedged page would permanently disable ALL queued history backfill
+ * for the life of the process, with no error, no log, and no crash. This is the belt to the sidecar's
  * braces: it also covers the sidecar being killed mid-request or the socket going silent,
  * neither of which any Go-side timeout can help with.
  */
@@ -83,21 +96,209 @@ const SWEEP_HINT_ALERTS = new Set(["BROWSER_ACTIVE", "MOBILE_DATABASE_SYNC_COMPL
  * bubble + retry; it is not an HTTP status (there is no request behind a delivery-phase failure).
  */
 const RCS_DELIVERY_FAILED_CODE = 1;
+/** Finite shutdown budget for webhook/push work accepted from the RCS event stream. */
+const RCS_OWNED_TASK_DRAIN_TIMEOUT_MS = 5_000;
+const RCS_INGESTION_PAUSE_TIMEOUT_MS = 5_000;
+const RCS_EVENT_FRAME_MAX_BYTES = 16 * 1024 * 1024;
+const RCS_BACKFILL_PAGE_MAX_BYTES = 16 * 1024 * 1024;
+/** Upper bound for diagnostic counts retained in logs. */
+const RCS_RETAINED_LOG_COUNT_MAX = 10_000;
+/** Upper bound for timeout metadata retained in logs. */
+const RCS_RETAINED_LOG_TIMEOUT_MS_MAX = 60_000;
+const INVALID_BACKFILL_PAGE_MESSAGE = "messages page response was invalid";
+const INVALID_BACKFILL_REACTIONS_MESSAGE = "backfill message reactions were invalid";
+type BackfillAttemptResult = "success" | "failed" | "stale";
+
+interface OwnDataValue {
+    present: boolean;
+    value?: unknown;
+}
+
+interface UnclassifiedRcsMessagesPage {
+    messages: unknown[];
+    cursor?: string;
+}
+
+function ownDataValue(record: Record<string, unknown>, key: string): OwnDataValue | null {
+    const descriptor = Object.getOwnPropertyDescriptor(record, key);
+    if (!descriptor) return { present: false };
+    if (!Object.hasOwn(descriptor, "value")) return null;
+    return { present: true, value: descriptor.value };
+}
+
+function classifyBackfillPage(value: unknown): UnclassifiedRcsMessagesPage | undefined {
+    try {
+        if (typeof value !== "object" || value === null || Array.isArray(value) || utilTypes.isProxy(value)) {
+            return undefined;
+        }
+        const prototype = Object.getPrototypeOf(value) as unknown;
+        if (prototype !== Object.prototype && prototype !== null) return undefined;
+        const record = value as Record<string, unknown>;
+        const messages = ownDataValue(record, "messages");
+        const cursor = ownDataValue(record, "cursor");
+        if (!messages?.present || !Array.isArray(messages.value) || utilTypes.isProxy(messages.value)) {
+            return undefined;
+        }
+        if (!cursor || (cursor.present && (typeof cursor.value !== "string" || cursor.value.length === 0))) {
+            return undefined;
+        }
+
+        const copiedMessages: unknown[] = [];
+        for (let index = 0; index < messages.value.length; index += 1) {
+            const item = Object.getOwnPropertyDescriptor(messages.value, String(index));
+            if (!item || !Object.hasOwn(item, "value")) return undefined;
+            copiedMessages.push(item.value);
+        }
+        return {
+            messages: copiedMessages,
+            ...(cursor.present ? { cursor: cursor.value as string } : {})
+        };
+    } catch {
+        return undefined;
+    }
+}
+
+function classifyReadyConversations(record: Record<string, unknown>): RcsSidecarConversation[] | undefined {
+    try {
+        const field = ownDataValue(record, "conversations");
+        if (!field?.present || !Array.isArray(field.value) || utilTypes.isProxy(field.value)) return undefined;
+
+        const conversations: RcsSidecarConversation[] = [];
+        for (let index = 0; index < field.value.length; index += 1) {
+            const item = Object.getOwnPropertyDescriptor(field.value, String(index));
+            if (!item || !Object.hasOwn(item, "value")) return undefined;
+            const conversation = classifyRcsSidecarConversation(item.value);
+            if (!conversation) return undefined;
+            conversations.push(conversation);
+        }
+        return conversations;
+    } catch {
+        return undefined;
+    }
+}
+
+function cancelResponseBody(body: ReadableStream<Uint8Array> | null | undefined): void {
+    try {
+        void body?.cancel().catch(() => undefined);
+    } catch {
+        // Cancellation is best-effort; the request deadline remains active.
+    }
+}
+
+async function readBoundedBackfillText(response: Response, maxBytes: number): Promise<string> {
+    const declaredHeader = response.headers.get("content-length");
+    const declaredBytes = declaredHeader === null ? Number.NaN : Number(declaredHeader);
+    if (Number.isFinite(declaredBytes) && declaredBytes > maxBytes) {
+        cancelResponseBody(response.body);
+        throw new Error(INVALID_BACKFILL_PAGE_MESSAGE);
+    }
+    if (!response.body) throw new Error(INVALID_BACKFILL_PAGE_MESSAGE);
+
+    const reader = response.body.getReader();
+    let bytes = new Uint8Array(Math.min(maxBytes, 4096));
+    let length = 0;
+    try {
+        for (;;) {
+            const chunk = await reader.read();
+            if (chunk.done) break;
+            if (!chunk.value || chunk.value.length === 0) continue;
+            const nextLength = length + chunk.value.length;
+            if (nextLength > maxBytes) {
+                try {
+                    void reader.cancel().catch(() => undefined);
+                } catch {
+                    // The fixed size failure below remains authoritative.
+                }
+                throw new Error(INVALID_BACKFILL_PAGE_MESSAGE);
+            }
+            if (nextLength > bytes.length) {
+                const capacity = Math.min(maxBytes, Math.max(nextLength, bytes.length * 2));
+                const grown = new Uint8Array(capacity);
+                grown.set(bytes.subarray(0, length));
+                bytes = grown;
+            }
+            bytes.set(chunk.value, length);
+            length = nextLength;
+        }
+    } catch (error) {
+        try {
+            void reader.cancel().catch(() => undefined);
+        } catch {
+            // The caller reduces non-timeout read failures to one fixed classification.
+        }
+        throw error;
+    }
+    return new TextDecoder().decode(bytes.subarray(0, length));
+}
+
+interface RcsAlertFrame {
+    kind: "alert";
+    alertType: string;
+}
+
+function classifyAlertFrame(record: Record<string, unknown>): RcsAlertFrame | undefined {
+    try {
+        const kind = ownDataValue(record, "kind");
+        const alertType = ownDataValue(record, "alertType");
+        if (!kind?.present || kind.value !== "alert") return undefined;
+        if (!alertType?.present || typeof alertType.value !== "string" || alertType.value.length === 0) {
+            return undefined;
+        }
+        return { kind: "alert", alertType: alertType.value };
+    } catch {
+        return undefined;
+    }
+}
+
+interface RcsTypingFrame {
+    conversationID: string;
+    isTyping: boolean;
+}
+
+function classifyTypingFrame(record: Record<string, unknown>): RcsTypingFrame | undefined {
+    try {
+        const kind = ownDataValue(record, "kind");
+        const conversationID = ownDataValue(record, "conversationID");
+        const isTyping = ownDataValue(record, "isTyping");
+        if (!kind?.present || kind.value !== "typing") return undefined;
+        if (!conversationID?.present || typeof conversationID.value !== "string" || conversationID.value.length === 0) {
+            return undefined;
+        }
+        if (!isTyping?.present || typeof isTyping.value !== "boolean") return undefined;
+        return { conversationID: conversationID.value, isTyping: isTyping.value };
+    } catch {
+        return undefined;
+    }
+}
+
+type RcsMessageFanoutType = "new-message" | "updated-message";
+type RcsOwnedTaskSink = "bridge-push" | "webhook" | "push" | "event-relay";
+type RcsOwnedTaskEvent = RcsMessageFanoutType | "bridge-down" | "typing-indicator";
+
+interface RcsOwnedTask {
+    run: () => void | Promise<void>;
+    sink: RcsOwnedTaskSink;
+    event: RcsOwnedTaskEvent;
+}
+
+interface RcsOwnedTaskEvents {
+    run: RcsOwnedTask;
+}
 
 /** The serialize-once → three-sinks fanout, reusing the backend's real sink handles. */
 export interface RcsFanoutSinks {
     /** Push to authenticated socket clients (backend's `emitToAuthed`). Also carries `rcs-alert`. */
     emit: (event: string, data: unknown) => void;
     /** Hand a serialized message DTO to the webhook subscriber. */
-    webhook: (type: "new-message" | "updated-message", dto: unknown) => void | Promise<void>;
-    /** Deliver a push (FCM `AEAD_GCM_V1` etc.) for new messages. Optional. */
-    notify?: (type: "new-message" | "updated-message", dto: unknown) => void | Promise<void>;
+    webhook: (type: RcsMessageFanoutType, dto: unknown) => void | Promise<void>;
+    /** Deliver a versioned encrypted or metadata-only push for new messages. Optional. */
+    notify?: (type: RcsMessageFanoutType, dto: unknown) => void | Promise<void>;
     /**
      * Relay a NON-message live event (typing indicators) to socket + webhook clients — the exact
      * iMessage helper-event path (`forwardHelperEvent`: emitToAuthed + webhookSubscriber.onEvent).
      * Optional: when absent, {@link emit} (socket only) is used as the fallback.
      */
-    relayEvent?: (event: string, data: Record<string, unknown>) => void;
+    relayEvent?: (event: string, data: Record<string, unknown>) => void | Promise<void>;
     /**
      * Report a FAILED outbound (from-me) send to the app as `message-send-error`, keyed by the guid
      * its optimistic bubble is stored under — the app's `tempGuid` when libgm echoed it, else the
@@ -123,6 +324,12 @@ export interface RcsListenerDeps {
     backfillPerConversation?: number;
     /** Per-page hard timeout. Default {@link BACKFILL_PAGE_TIMEOUT_MS}; tests shorten it. */
     backfillPageTimeoutMs?: number;
+    /** Finite wait for accepted webhook/push tasks during stop. Defaults to five seconds. */
+    ownedTaskDrainTimeoutMs?: number;
+    /** Test-only lower NDJSON frame cap. Production remains fixed at 16 MiB. */
+    eventFrameMaxBytes?: number;
+    /** Test-only lower backfill response cap. Production remains fixed at 16 MiB. */
+    backfillPageMaxBytes?: number;
     /**
      * Fire ONE push when the bridge transitions to a down/auth-expired state (Prompt 10). The
      * listener de-dupes by alert type (a repeated same-type alert doesn't re-push; a recovery
@@ -163,7 +370,7 @@ export interface RcsReconcilerHooks {
  *                     + push, reusing the same sinks as the iMessage fanout.
  *  - `ready`        → upsert the conversation snapshot + kick a bounded backfill of recent history.
  *  - `conversation` → upsert the conversation.
- *  - `alert`        → forward to socket clients as `rcs-alert` (unchanged Prompt-4 behavior).
+ *  - `alert`        → forward the reviewed `{ kind, alertType }` shape as `rcs-alert`.
  *  - `typing`       → relay as the SAME `typing-indicator` event iMessage emits (Prompt 9).
  *  - `heartbeat`/unknown → ignored.
  *
@@ -185,12 +392,26 @@ export class RcsListener implements Service {
     readonly #reconnectMs: number;
     readonly #backfillPerConv: number;
     readonly #pageTimeoutMs: number;
+    readonly #ownedTaskDrainTimeoutMs: number;
+    readonly #eventFrameMaxBytes: number;
+    readonly #backfillPageMaxBytes: number;
+    readonly #ownedTasks: EventBus<RcsOwnedTaskEvents>;
     #reconciler: RcsReconcilerHooks | null = null;
     #stopped = false;
+    #acceptingFanout = true;
     #abort: AbortController | null = null;
     #connected = false;
     #loop: Promise<void> | null = null;
-    #backfilling = false;
+    #paused = false;
+    #ingestionGeneration = 0;
+    #consumeTask: Promise<void> | null = null;
+    #backfillTask: Promise<void> | null = null;
+    #backfillAbort: AbortController | null = null;
+    readonly #backfillQueue: string[] = [];
+    readonly #queuedBackfillIds = new Set<string>();
+    #activeBackfillId: string | null = null;
+    #activeBackfillRetryRequested = false;
+    #wakeLoop: (() => void) | null = null;
     /** The most recent `alertType` seen on the stream — surfaced in the server-health `rcs` block. */
     #lastAlert: string | null = null;
     /** The down-alert type we last pushed for, so we don't re-notify until a recovery clears it. */
@@ -206,10 +427,41 @@ export class RcsListener implements Service {
 
     constructor(deps: RcsListenerDeps) {
         this.#deps = deps;
-        this.#fetch = deps.fetchImpl ?? (globalThis.fetch as typeof fetch);
+        this.#fetch = deps.fetchImpl ?? globalThis.fetch;
         this.#reconnectMs = deps.reconnectDelayMs ?? 5000;
         this.#backfillPerConv = deps.backfillPerConversation ?? BACKFILL_MSGS_PER_CONV;
         this.#pageTimeoutMs = deps.backfillPageTimeoutMs ?? BACKFILL_PAGE_TIMEOUT_MS;
+        this.#ownedTaskDrainTimeoutMs = deps.ownedTaskDrainTimeoutMs ?? RCS_OWNED_TASK_DRAIN_TIMEOUT_MS;
+        this.#eventFrameMaxBytes = positiveSafeInteger(
+            deps.eventFrameMaxBytes ?? RCS_EVENT_FRAME_MAX_BYTES,
+            "RCS event frame byte cap"
+        );
+        if (this.#eventFrameMaxBytes > RCS_EVENT_FRAME_MAX_BYTES) {
+            throw new RangeError(`RCS event frame byte cap must be at most ${RCS_EVENT_FRAME_MAX_BYTES}`);
+        }
+        this.#backfillPageMaxBytes = positiveSafeInteger(
+            deps.backfillPageMaxBytes ?? RCS_BACKFILL_PAGE_MAX_BYTES,
+            "RCS backfill page byte cap"
+        );
+        if (this.#backfillPageMaxBytes > RCS_BACKFILL_PAGE_MAX_BYTES) {
+            throw new RangeError(`RCS backfill page byte cap must be at most ${RCS_BACKFILL_PAGE_MAX_BYTES}`);
+        }
+        this.#ownedTasks = new EventBus<RcsOwnedTaskEvents>((_event, error) =>
+            this.#deps.logger.error(`rcs-listener: owned-task error handler failed; ${formatSafeErrorMetadata(error)}`)
+        );
+        this.#ownedTasks.on("run", task => {
+            try {
+                return Promise.resolve(task.run()).catch(error => this.#logOwnedTaskFailure(task, error));
+            } catch (error) {
+                this.#logOwnedTaskFailure(task, error);
+            }
+        });
+    }
+
+    #logOwnedTaskFailure(task: Pick<RcsOwnedTask, "sink" | "event">, error: unknown): void {
+        this.#deps.logger.error(
+            `rcs-listener: owned task failed; sink=${task.sink}; event=${task.event}; ` + formatSafeErrorMetadata(error)
+        );
     }
 
     /** Wire the reconciler's alert hooks. Optional — without it the listener behaves as before. */
@@ -220,6 +472,8 @@ export class RcsListener implements Service {
     start(): void {
         if (this.#loop) return;
         this.#stopped = false;
+        this.#paused = false;
+        this.#acceptingFanout = true;
         // One-shot repair for threads that only ever existed as an in-memory DTO (see
         // #syntheticConv). Cheap — a single grouped anti-join — and a no-op once clean. Guarded
         // so a cache problem can never stop the listener from starting.
@@ -227,30 +481,152 @@ export class RcsListener implements Service {
             const repaired = this.#deps.cache.repairOrphanedConversations();
             if (repaired.length > 0) {
                 this.#deps.logger.warn(
-                    `rcs listener: rebuilt ${repaired.length} message-first conversation(s) missing a chat row: ${repaired.join(", ")}`
+                    `rcs-listener: orphan repair complete; repairedCount=${retainedLogCount(repaired.length)}`
                 );
             }
         } catch (e) {
-            this.#deps.logger.error("rcs listener: orphaned-conversation repair failed", e);
+            this.#deps.logger.error(`rcs-listener: orphan repair failed; ${formatSafeErrorMetadata(e)}`);
         }
         // Detached: never block the daemon's ordered startup on a long-lived stream.
-        this.#loop = this.#runForever().catch(e =>
-            this.#deps.logger.warn(`rcs listener loop crashed: ${(e as Error)?.message ?? e}`)
-        );
+        this.#loop = this.#runForever().catch(e => {
+            this.#deps.logger.warn(`rcs-listener: loop crashed; ${formatSafeErrorMetadata(e)}`);
+        });
     }
 
     async stop(): Promise<void> {
         this.#stopped = true;
+        this.#beginPause();
+        let incomplete = false;
+        const loop = this.#loop;
+        const drained = await settlesWithin(
+            [loop, this.#backfillTask].filter((task): task is Promise<void> => task !== null),
+            this.#ownedTaskDrainTimeoutMs
+        );
+        if (!drained) {
+            incomplete = true;
+            this.#deps.logger.warn(
+                `rcs-listener: shutdown ingestion drain timed out; ` +
+                    `timeoutMs=${retainedLogTimeoutMs(this.#ownedTaskDrainTimeoutMs)}`
+            );
+        }
+        if (loop && drained) this.#loop = null;
+        const result = await this.#ownedTasks.drain({ timeoutMs: this.#ownedTaskDrainTimeoutMs });
+        if (result.status !== "drained") {
+            incomplete = true;
+            this.#deps.logger.warn(
+                `rcs-listener: shutdown owned-task drain incomplete; status=${result.status}; ` +
+                    `pendingCount=${retainedLogCount(result.pending)}; ` +
+                    `timeoutMs=${retainedLogTimeoutMs(this.#ownedTaskDrainTimeoutMs)}`
+                );
+        }
+        if (incomplete) throw new Error("RCS listener shutdown did not complete");
+    }
+
+    /**
+     * Stop accepting cache writes, abort the stream/backfill, and wait a finite time for both to
+     * settle. Incrementing the generation is a second barrier: a test double or platform fetch
+     * that ignores abort may finish later, but its stale work can never write after resume.
+     */
+    async pauseIngestion(timeoutMs = RCS_INGESTION_PAUSE_TIMEOUT_MS): Promise<boolean> {
+        const boundedTimeout = positiveSafeInteger(timeoutMs, "RCS listener pause timeout");
+        this.#beginPause();
+        return await settlesWithin(
+            [this.#consumeTask, this.#backfillTask].filter((task): task is Promise<void> => task !== null),
+            boundedTimeout
+        );
+    }
+
+    /** Resume fresh-generation ingestion after an explicit local cleanup attempt. */
+    resumeIngestion(): boolean {
+        if (this.#stopped) return false;
+        if (!this.#paused) return true;
+        this.#paused = false;
+        this.#acceptingFanout = true;
+        this.#wakeLoop?.();
+        return true;
+    }
+
+    #beginPause(): void {
+        if (!this.#paused) {
+            this.#paused = true;
+            this.#ingestionGeneration += 1;
+        }
+        this.#backfillQueue.length = 0;
+        this.#queuedBackfillIds.clear();
+        this.#activeBackfillId = null;
+        this.#activeBackfillRetryRequested = false;
+        this.#acceptingFanout = false;
         this.#abort?.abort();
-        this.#abort = null;
+        this.#backfillAbort?.abort();
         this.#connected = false;
-        await this.#loop?.catch(() => undefined);
-        this.#loop = null;
+        this.#wakeLoop?.();
+    }
+
+    #canIngest(generation: number): boolean {
+        return !this.#stopped && !this.#paused && generation === this.#ingestionGeneration;
     }
 
     health(): HealthStatus {
-        if (!this.#deps.enabled()) return { ok: true, detail: "rcs listener disabled" };
-        return { ok: true, detail: this.#connected ? "rcs listener connected" : "rcs listener reconnecting" };
+        const enabled = this.#deps.enabled();
+        const requirement = enabled ? "required" : "optional";
+        const stopped = this.#stopped;
+        const paused = this.#paused;
+        const connected = this.#connected;
+        const ingestionActive = this.#consumeTask !== null || this.#backfillTask !== null;
+
+        if (!enabled) {
+            if (connected) {
+                return {
+                    ok: false,
+                    detail: "rcs listener disabled but event stream is still connected",
+                    classification: { state: "degraded", requirement }
+                };
+            }
+            if (ingestionActive) {
+                return {
+                    ok: false,
+                    detail: "rcs listener disabled but ingestion cleanup is incomplete",
+                    classification: { state: "degraded", requirement }
+                };
+            }
+            return {
+                ok: true,
+                detail: "rcs listener disabled",
+                classification: { state: "healthy", requirement }
+            };
+        }
+        if (stopped) {
+            return {
+                ok: false,
+                detail: "rcs listener is stopped",
+                classification: { state: "unhealthy", requirement }
+            };
+        }
+        if (paused) {
+            return {
+                ok: false,
+                detail: "rcs listener ingestion is paused",
+                classification: { state: "degraded", requirement }
+            };
+        }
+        if (!this.#deps.source.isRunning()) {
+            return {
+                ok: false,
+                detail: "rcs listener unavailable because the RCS sidecar is not running",
+                classification: { state: "unhealthy", requirement }
+            };
+        }
+        return connected
+            ? {
+                  ok: true,
+                  detail: "rcs listener connected",
+                  classification: { state: "healthy", requirement }
+              }
+            : {
+                  ok: false,
+                  detail: "rcs listener reconnecting",
+                  classification: { state: "degraded", requirement }
+              };
     }
 
     /** The most recent bridge alert type seen (e.g. `GAIA_LOGGED_OUT`), or null. For server-health. */
@@ -259,15 +635,14 @@ export class RcsListener implements Service {
     }
 
     /**
-     * Handle a sidecar `alert` line: relay it to socket clients (unchanged Prompt-4 behavior),
+     * Handle a classified sidecar `alert` line: relay its stable reviewed shape to socket clients,
      * record it for the server-health block, and — on a DOWN transition — fire ONE de-duplicated
      * push. A recovery alert clears the latch so a later drop re-notifies.
      */
-    #handleAlert(evt: Record<string, unknown>): void {
-        const alertType = typeof evt.alertType === "string" ? evt.alertType : "";
-        // Relay every alert to socket clients exactly as before (the pairing page listens on this).
+    #handleAlert(evt: RcsAlertFrame): void {
+        const { alertType } = evt;
+        // Preserve the established event name and fields the pairing page consumes.
         this.#deps.fanout.emit(RCS_ALERT_EVENT, evt);
-        if (!alertType) return;
         this.#lastAlert = alertType;
 
         // Forward the two alerts the reconciler acts on. Deliberately BEFORE the recovery/down
@@ -288,21 +663,29 @@ export class RcsListener implements Service {
         this.#pushedDownAlert = alertType;
         if (!this.#deps.notifyBridgeDown) return;
         const { title, body } = describeBridgeDown(alertType);
-        Promise.resolve(this.#deps.notifyBridgeDown({ alertType, title, body })).catch(e =>
-            this.#deps.logger.error("rcs bridge-down push failed", e)
+        this.#queueOwnedTask(
+            () => this.#deps.notifyBridgeDown?.({ alertType, title, body }),
+            "bridge-push",
+            "bridge-down"
         );
     }
 
     /** Reconnect loop: (re)open `/events` while enabled + running; back off between attempts. */
     async #runForever(): Promise<void> {
         while (!this.#stopped) {
-            if (this.#deps.enabled() && this.#deps.source.isRunning()) {
+            if (!this.#paused && this.#deps.enabled() && this.#deps.source.isRunning()) {
+                const generation = this.#ingestionGeneration;
+                const consumeTask = this.#consume(generation);
+                this.#consumeTask = consumeTask;
                 try {
-                    await this.#consume();
+                    await consumeTask;
                 } catch (e) {
-                    if (!this.#stopped) {
-                        this.#deps.logger.debug(`rcs listener stream ended: ${(e as Error)?.message ?? e}`);
+                    if (!this.#stopped && !this.#paused) {
+                        this.#deps.logger.debug(`rcs-listener: stream ended; ${formatSafeErrorMetadata(e)}`);
                     }
+                } finally {
+                    if (this.#consumeTask === consumeTask) this.#consumeTask = null;
+                    this.#abort = null;
                 }
             }
             this.#connected = false;
@@ -312,66 +695,140 @@ export class RcsListener implements Service {
     }
 
     /** Open one `/events` stream and process lines until it ends or is aborted. */
-    async #consume(): Promise<void> {
+    async #consume(generation: number): Promise<void> {
         const abort = new AbortController();
         this.#abort = abort;
         const res = await this.#fetch(`${this.#deps.source.baseUrl()}/events`, {
             headers: { Authorization: `Bearer ${this.#deps.source.secret}` },
+            redirect: "manual",
             signal: abort.signal
         });
-        if (!res.ok || !res.body) throw new Error(`/events responded ${res.status}`);
+        if (!res.ok) {
+            cancelResponseBody(res.body);
+            throw new Error(`/events responded ${res.status}`);
+        }
+        if (!res.body) throw new Error(`/events responded ${res.status}`);
         this.#connected = true;
-        this.#deps.logger.debug("rcs listener: /events stream open");
+        this.#deps.logger.debug("rcs-listener: stream opened; event=events");
 
         const reader = (res.body as ReadableStream<Uint8Array>).getReader();
         const decoder = new TextDecoder();
-        let buffer = "";
+        let pending = new Uint8Array(Math.min(this.#eventFrameMaxBytes, 4096));
+        let pendingBytes = 0;
+        const append = (bytes: Uint8Array): boolean => {
+            const nextLength = pendingBytes + bytes.length;
+            if (nextLength > this.#eventFrameMaxBytes) return false;
+            if (nextLength > pending.length) {
+                const nextCapacity = Math.min(
+                    this.#eventFrameMaxBytes,
+                    Math.max(nextLength, pending.length * 2)
+                );
+                const grown = new Uint8Array(nextCapacity);
+                grown.set(pending.subarray(0, pendingBytes));
+                pending = grown;
+            }
+            pending.set(bytes, pendingBytes);
+            pendingBytes = nextLength;
+            return true;
+        };
+        const rejectOversizedFrame = (): void => {
+            this.#deps.logger.warn("rcs-listener: stream frame rejected; classification=too-large");
+            try {
+                void reader.cancel().catch(() => undefined);
+            } catch {
+                // The exact fetch is also aborted below; cancellation diagnostics remain value-free.
+            }
+            abort.abort();
+        };
         for (;;) {
             const { value, done } = await reader.read();
             if (done) break;
-            buffer += decoder.decode(value, { stream: true });
-            let nl = buffer.indexOf("\n");
-            while (nl !== -1) {
-                const line = buffer.slice(0, nl).trim();
-                buffer = buffer.slice(nl + 1);
-                if (line) this.#handleLine(line);
-                nl = buffer.indexOf("\n");
+            if (!value || value.length === 0) continue;
+            let start = 0;
+            for (let index = 0; index < value.length; index += 1) {
+                if (value[index] !== 0x0a) continue;
+                if (!append(value.subarray(start, index))) {
+                    rejectOversizedFrame();
+                    return;
+                }
+                const line = decoder.decode(pending.subarray(0, pendingBytes)).trim();
+                pendingBytes = 0;
+                if (line && this.#canIngest(generation)) this.#handleLine(line, generation);
+                start = index + 1;
+            }
+            if (!append(value.subarray(start))) {
+                rejectOversizedFrame();
+                return;
             }
         }
     }
 
     /** Parse + dispatch one NDJSON line by its `kind`. */
-    #handleLine(line: string): void {
-        let evt: Record<string, unknown> | null = null;
+    #handleLine(line: string, generation: number): void {
+        if (!this.#canIngest(generation)) return;
+        let evt: Record<string, unknown> | null;
         try {
             evt = JSON.parse(line) as Record<string, unknown>;
         } catch {
-            this.#deps.logger.debug("rcs listener: skipped a non-JSON /events line");
+            this.#deps.logger.debug("rcs-listener: stream frame skipped; classification=invalid-json");
             return;
         }
         if (!evt || typeof evt.kind !== "string") return;
         switch (evt.kind) {
-            case "message":
-                this.#ingestMessage(evt as unknown as RcsSidecarMessage);
-                return;
-            case "conversation":
-                this.#deps.cache.upsertConversation(evt as unknown as RcsSidecarConversation);
-                return;
-            case "ready": {
-                const convs = Array.isArray(evt.conversations)
-                    ? (evt.conversations as RcsSidecarConversation[])
-                    : [];
-                this.#deps.cache.upsertConversations(convs);
-                // Backfill recent history for the snapshot's conversations (detached, bounded).
-                void this.#backfill(convs);
+            case "message": {
+                const reactionSnapshot = classifyRcsSidecarReactionSnapshot(evt);
+                if (!reactionSnapshot) {
+                    this.#deps.logger.debug("rcs-listener: stream frame skipped; classification=invalid-reactions");
+                    return;
+                }
+                const core = classifyRcsSidecarMessageCore(evt);
+                if (!core) {
+                    this.#deps.logger.debug("rcs-listener: stream frame skipped; classification=invalid-message");
+                    return;
+                }
+                this.#ingestMessage({ ...core, reactions: reactionSnapshot.reactions }, generation);
                 return;
             }
-            case "alert":
-                this.#handleAlert(evt);
+            case "conversation": {
+                const conversation = classifyRcsSidecarConversation(evt);
+                if (!conversation) {
+                    this.#deps.logger.debug(
+                        "rcs-listener: stream frame skipped; classification=invalid-conversation"
+                    );
+                    return;
+                }
+                this.#deps.cache.upsertConversation(conversation);
                 return;
-            case "typing":
-                this.#relayTyping(evt);
+            }
+            case "ready": {
+                const convs = classifyReadyConversations(evt);
+                if (!convs) {
+                    this.#deps.logger.debug("rcs-listener: stream frame skipped; classification=invalid-ready");
+                    return;
+                }
+                this.#deps.cache.upsertConversations(convs);
+                // Backfill recent history for the snapshot's conversations (detached, bounded).
+                this.#startBackfill(convs, generation);
                 return;
+            }
+            case "alert": {
+                const alert = classifyAlertFrame(evt);
+                if (!alert) {
+                    this.#deps.logger.debug("rcs-listener: stream frame skipped; classification=invalid-alert");
+                    return;
+                }
+                this.#handleAlert(alert);
+                return;
+            }
+            case "typing": {
+                const typing = classifyTypingFrame(evt);
+                if (!typing) {
+                    this.#deps.logger.debug("rcs-listener: stream frame skipped; classification=invalid-typing");
+                    return;
+                }
+                this.#relayTyping(typing);
+                return;
+            }
             default:
                 // heartbeat and anything unknown are ignored here.
                 return;
@@ -388,14 +845,14 @@ export class RcsListener implements Service {
     }
 
     /** Upsert a live message into the cache, then fan it out (new vs updated by first-sight). */
-    #ingestMessage(msg: RcsSidecarMessage): void {
-        if (!msg.messageID || !msg.conversationID) return;
-        let isNew = true;
-        let changed = false;
+    #ingestMessage(msg: RcsSidecarMessage, generation: number): void {
+        if (!this.#canIngest(generation) || !msg.messageID || !msg.conversationID) return;
+        let isNew: boolean;
+        let changed: boolean;
         try {
             ({ isNew, changed } = this.#deps.cache.upsertMessage(msg));
         } catch (e) {
-            this.#deps.logger.error("rcs listener: cache upsert failed", e);
+            this.#deps.logger.error(`rcs-listener: cache message upsert failed; ${formatSafeErrorMetadata(e)}`);
             return;
         }
 
@@ -417,15 +874,19 @@ export class RcsListener implements Service {
                 this.#deps.cache.advanceWatermark(msg.conversationID, msg.messageID, msg.timestampMs ?? 0);
                 this.#deps.cache.bumpIngestSeq(msg.messageID);
             } catch (e) {
-                this.#deps.logger.warn(`rcs listener: forward-currency bookkeeping failed: ${(e as Error)?.message ?? e}`);
+                this.#deps.logger.warn(
+                    `rcs-listener: forward-currency bookkeeping failed; ${formatSafeErrorMetadata(e)}`
+                );
             }
         }
-        // TEMP diagnostic (reaction-on-media investigation): log every incoming frame's shape. A
-        // reaction that surfaces as a NEW message-with-attachment (spurious file push + attachment
-        // bubble) will show here as `isNew=true atts>0`; a native reaction shows as a reaction diff.
+        // Keep only reviewed booleans and bounded shape counts. Message/conversation ids, the
+        // user-controlled frame type, text, reaction content, and media identifiers stay out.
         this.#deps.logger.info(
-            `rcs frame: id=${msg.messageID} isNew=${isNew} type=${msg.type} fromMe=${msg.senderIsMe ? 1 : 0} ` +
-                `atts=${msg.attachments?.length ?? 0} reactions=${msg.reactions?.length ?? 0} textLen=${(msg.text ?? "").length}`
+            `rcs-listener: frame processed; event=message; isNew=${isNew === true}; changed=${changed === true}; ` +
+                `fromMe=${msg.senderIsMe === true}; attachmentCount=${retainedLogCount(
+                    msg.attachments?.length ?? 0
+                )}; ` +
+                `reactionCount=${retainedLogCount(msg.reactions?.length ?? 0)}`
         );
 
         // Track the app's tmpID for this OUTBOUND message so a later status-only `failed` update
@@ -441,7 +902,11 @@ export class RcsListener implements Service {
             this.#tmpIdByMessageId.delete(msg.messageID); // terminal — stop tracking
             const failConv = this.#deps.cache.getConversation(msg.conversationID) ?? this.#syntheticConv(msg);
             const failChat = mapRcsConversationToChat(failConv);
-            this.#deps.fanout.sendError(tmpId ?? rcsMessageGuid(msg.messageID), failChat.guid, RCS_DELIVERY_FAILED_CODE);
+            this.#deps.fanout.sendError(
+                tmpId ?? rcsMessageGuid(msg.messageID),
+                failChat.guid,
+                RCS_DELIVERY_FAILED_CODE
+            );
             return; // failure surfaced; do NOT also fan it out as a normal (looks-sent) message
         }
         // A terminal success ends tracking too (keeps the tmpID map bounded to in-flight sends).
@@ -495,25 +960,27 @@ export class RcsListener implements Service {
             const dto = { ...mapRcsMessageToMessageV1(msg, chat), chatGuid: chat.guid };
             this.#fanoutMessage(isNew ? "new-message" : "updated-message", dto, { push: false });
         } catch (e) {
-            this.#deps.logger.debug(`rcs recovered-fanout failed for ${msg.messageID}: ${(e as Error)?.message ?? e}`);
+            this.#deps.logger.debug(`rcs-listener: recovered fanout failed; ${formatSafeErrorMetadata(e)}`);
         }
     }
 
     /** Serialize-once → socket + webhook (+ optional push) for one message-shaped DTO. */
-    #fanoutMessage(
-        type: "new-message" | "updated-message",
-        dto: Record<string, unknown>,
-        opts: { push: boolean }
-    ): void {
+    #fanoutMessage(type: RcsMessageFanoutType, dto: Record<string, unknown>, opts: { push: boolean }): void {
+        if (!this.#acceptingFanout) return;
         this.#deps.fanout.emit(type, dto);
-        Promise.resolve(this.#deps.fanout.webhook(type, dto)).catch(e =>
-            this.#deps.logger.error(`rcs webhook fanout (${type}) failed`, e)
-        );
+        // Queue each sink separately: both functions are invoked immediately, while the private
+        // EventBus observes their promises so one rejection never blocks the other and stop() can
+        // wait for everything accepted before shutdown began.
+        this.#queueOwnedTask(() => this.#deps.fanout.webhook(type, dto), "webhook", type);
         if (opts.push && this.#deps.fanout.notify) {
-            Promise.resolve(this.#deps.fanout.notify(type, dto)).catch(e =>
-                this.#deps.logger.error(`rcs push fanout (${type}) failed`, e)
-            );
+            this.#queueOwnedTask(() => this.#deps.fanout.notify?.(type, dto), "push", type);
         }
+    }
+
+    /** Start one owned task synchronously and make its settlement visible to stop(). */
+    #queueOwnedTask(run: RcsOwnedTask["run"], sink: RcsOwnedTaskSink, event: RcsOwnedTaskEvent): void {
+        if (!this.#acceptingFanout) return;
+        this.#ownedTasks.emit("run", { run, sink, event });
     }
 
     /**
@@ -524,20 +991,19 @@ export class RcsListener implements Service {
      */
     #relayReactions(msg: RcsSidecarMessage, chat: ChatV1): void {
         const next = msg.reactions ?? [];
-        let prev: RcsSidecarReaction[] = [];
+        let prev: RcsSidecarReaction[];
         try {
             prev = this.#deps.cache.getReactions(msg.messageID);
         } catch (e) {
-            this.#deps.logger.error("rcs listener: reaction snapshot read failed", e);
+            this.#deps.logger.error(`rcs-listener: reaction snapshot read failed; ${formatSafeErrorMetadata(e)}`);
             return;
         }
         const { added, removed } = diffReactions(prev, next);
-        // TEMP diagnostic (reaction-on-media investigation): confirms native reactions arrive as a
-        // snapshot diff (vs. a degraded reaction that would instead show up as a new message above).
+        // Keep only counts: reaction glyphs are user message content and do not belong in logs.
         if (added.length || removed.length) {
             this.#deps.logger.info(
-                `rcs reactions on ${msg.messageID}: +${added.length} -${removed.length} ` +
-                    `emojis=[${[...added, ...removed].map(r => r.emoji).join(",")}]`
+                `rcs-listener: reaction snapshot changed; addedCount=${retainedLogCount(added.length)}; ` +
+                    `removedCount=${retainedLogCount(removed.length)}`
             );
         }
         for (const r of added) this.#emitReaction(msg, chat, r, false);
@@ -546,7 +1012,7 @@ export class RcsListener implements Service {
             try {
                 this.#deps.cache.replaceReactions(msg.messageID, next);
             } catch (e) {
-                this.#deps.logger.error("rcs listener: reaction snapshot write failed", e);
+                this.#deps.logger.error(`rcs-listener: reaction snapshot write failed; ${formatSafeErrorMetadata(e)}`);
             }
         }
     }
@@ -591,15 +1057,24 @@ export class RcsListener implements Service {
     }
 
     /** Relay a sidecar `typing` line as the SAME `typing-indicator` event iMessage emits. */
-    #relayTyping(evt: Record<string, unknown>): void {
-        const convId = typeof evt.conversationID === "string" ? evt.conversationID : "";
-        if (!convId) return;
-        const display = evt.isTyping === true;
+    #relayTyping(evt: RcsTypingFrame): void {
+        const convId = evt.conversationID;
+        if (!this.#acceptingFanout) return;
+        const display = evt.isTyping;
         // The app reads `{ guid, display }` (src/core/realtime/events.ts TypingIndicatorPayload);
         // guid is the minted RCS chat guid so it routes to the right conversation.
         const data: Record<string, unknown> = { guid: rcsChatGuid(convId), display };
-        if (this.#deps.fanout.relayEvent) this.#deps.fanout.relayEvent("typing-indicator", data);
-        else this.#deps.fanout.emit("typing-indicator", data);
+        if (this.#deps.fanout.relayEvent) {
+            // The backend adapter emits to Socket.IO before returning its webhook promise, so
+            // delivery remains synchronous while the asynchronous remainder becomes stop-owned.
+            this.#queueOwnedTask(
+                () => this.#deps.fanout.relayEvent?.("typing-indicator", data),
+                "event-relay",
+                "typing-indicator"
+            );
+        } else {
+            this.#deps.fanout.emit("typing-indicator", data);
+        }
     }
 
     /**
@@ -631,7 +1106,9 @@ export class RcsListener implements Service {
             this.#deps.cache.upsertConversation(conv);
         } catch (e) {
             // Never let a cache write break message fanout — the DTO above still serves this frame.
-            this.#deps.logger.error("rcs listener: failed to persist a message-first conversation", e);
+            this.#deps.logger.error(
+                `rcs-listener: synthetic conversation persist failed; ${formatSafeErrorMetadata(e)}`
+            );
         }
         return conv;
     }
@@ -643,79 +1120,207 @@ export class RcsListener implements Service {
      * local history runs out. Historical rows are cached only — NOT fanned out (no push spam).
      * The cap is logged per the plan's no-silent-caps rule.
      */
-    async #backfill(convs: readonly RcsSidecarConversation[]): Promise<void> {
-        if (this.#backfilling) return; // one backfill sweep at a time
-        this.#backfilling = true;
-        try {
-            for (const conv of convs) {
-                if (this.#stopped) return;
-                const state = this.#deps.cache.getCursor(conv.conversationID);
-                if (state?.backfilledComplete) continue;
-                await this.#backfillOne(conv.conversationID, state?.cursor ?? undefined);
+    #startBackfill(convs: readonly RcsSidecarConversation[], generation: number): void {
+        if (!this.#canIngest(generation)) return;
+        for (const conv of convs) {
+            if (this.#queuedBackfillIds.has(conv.conversationID)) {
+                if (this.#activeBackfillId === conv.conversationID) {
+                    this.#activeBackfillRetryRequested = true;
+                }
+                continue;
             }
-        } finally {
-            this.#backfilling = false;
+            this.#queuedBackfillIds.add(conv.conversationID);
+            this.#backfillQueue.push(conv.conversationID);
+        }
+        this.#launchBackfillWorker(generation);
+    }
+
+    #launchBackfillWorker(generation: number): void {
+        if (this.#backfillTask || this.#backfillQueue.length === 0 || !this.#canIngest(generation)) return;
+        const abort = new AbortController();
+        this.#backfillAbort = abort;
+        const task = this.#drainBackfillQueue(generation, abort.signal)
+            .catch(error => {
+                if (this.#canIngest(generation)) {
+                    this.#deps.logger.error(`rcs-listener: backfill sweep failed; ${formatSafeErrorMetadata(error)}`);
+                }
+            })
+            .finally(() => {
+                if (this.#backfillTask === task) this.#backfillTask = null;
+                if (this.#backfillAbort === abort) this.#backfillAbort = null;
+                // A fresh generation can enqueue while an abort-ignoring stale request drains.
+                // Start that work only after the old worker settles, preserving serialization.
+                this.#launchBackfillWorker(this.#ingestionGeneration);
+            });
+        this.#backfillTask = task;
+    }
+
+    async #drainBackfillQueue(generation: number, signal: AbortSignal): Promise<void> {
+        while (this.#canIngest(generation) && !signal.aborted) {
+            const conversationId = this.#backfillQueue.shift();
+            if (conversationId === undefined) return;
+            this.#activeBackfillId = conversationId;
+            this.#activeBackfillRetryRequested = false;
+            let failed = false;
+            try {
+                const state = this.#deps.cache.getCursor(conversationId);
+                if (state?.backfilledComplete) continue;
+                failed = await this.#backfillOne(
+                    conversationId,
+                    state?.cursor ?? undefined,
+                    generation,
+                    signal
+                ) === "failed";
+            } catch (error) {
+                failed = true;
+                throw error;
+            } finally {
+                // Pause clears ownership synchronously. A stale worker must not delete ownership
+                // for the same ID if a fresh-generation ready frame queued it after resume.
+                if (generation === this.#ingestionGeneration) {
+                    const retry =
+                        failed &&
+                        this.#activeBackfillRetryRequested &&
+                        this.#canIngest(generation) &&
+                        !signal.aborted;
+                    if (this.#activeBackfillId === conversationId) {
+                        this.#activeBackfillId = null;
+                        this.#activeBackfillRetryRequested = false;
+                    }
+                    if (retry) this.#backfillQueue.push(conversationId);
+                    else this.#queuedBackfillIds.delete(conversationId);
+                }
+            }
         }
     }
 
-    async #backfillOne(convId: string, startCursor?: string): Promise<void> {
+    async #backfillOne(
+        convId: string,
+        startCursor: string | undefined,
+        generation: number,
+        signal: AbortSignal
+    ): Promise<BackfillAttemptResult> {
         let cursor = startCursor;
         let stored = 0;
         try {
             while (stored < this.#backfillPerConv) {
-                if (this.#stopped) return;
-                const page = await this.#fetchPage(convId, cursor);
-                for (const m of page.messages) {
+                if (!this.#canIngest(generation) || signal.aborted) return "stale";
+                const page = await this.#fetchPage(convId, cursor, signal);
+                if (!this.#canIngest(generation) || signal.aborted) return "stale";
+                for (const value of page.messages) {
+                    if (!this.#canIngest(generation) || signal.aborted) return "stale";
+                    const reactionSnapshot = classifyRcsSidecarReactionSnapshot(value);
+                    // Failing the surrounding page keeps its cursor retryable. Catching this as an
+                    // ordinary row error would advance past a message we deliberately did not store.
+                    if (!reactionSnapshot) throw new Error(INVALID_BACKFILL_REACTIONS_MESSAGE);
+                    const core = classifyRcsSidecarMessageCore(value);
+                    if (!core) throw new Error(INVALID_BACKFILL_PAGE_MESSAGE);
+                    const m: RcsSidecarMessage = {
+                        ...core,
+                        ...(reactionSnapshot.present ? { reactions: reactionSnapshot.reactions } : {})
+                    };
                     try {
                         this.#deps.cache.upsertMessage(m);
                         // Seed the reaction diff baseline for history WITHOUT emitting (no reaction
                         // spam for old messages). Only when non-empty, so a backfill sweep can't wipe
                         // a snapshot a live frame already recorded for the same message.
-                        if (m.reactions && m.reactions.length > 0) {
-                            this.#deps.cache.replaceReactions(m.messageID, m.reactions);
+                        if (reactionSnapshot.reactions.length > 0) {
+                            this.#deps.cache.replaceReactions(m.messageID, reactionSnapshot.reactions);
                         }
                         stored += 1;
                     } catch (e) {
-                        this.#deps.logger.debug(`rcs backfill upsert failed: ${(e as Error)?.message ?? e}`);
+                        this.#deps.logger.debug(
+                            `rcs-listener: backfill message upsert failed; ${formatSafeErrorMetadata(e)}`
+                        );
+                        // The page cannot advance past a row we failed to persist. Let the outer
+                        // containment leave its cursor untouched so a later ready/reconnect retries
+                        // this same page; successful earlier rows are safe to idempotently upsert.
+                        throw e;
                     }
                 }
                 cursor = page.cursor;
-                if (!cursor || page.messages.length === 0) {
+                if (page.messages.length === 0) {
+                    // The sidecar can advance over an empty history window while still returning a
+                    // continuation cursor. Preserve it for a later ready instead of either erasing
+                    // it or spinning through an unbounded run of zero-progress pages now.
+                    this.#deps.cache.setCursor(convId, cursor ?? null, !cursor);
+                    return "success";
+                }
+                if (!cursor) {
                     // Reached the end of the phone's local history for this conversation.
                     this.#deps.cache.setCursor(convId, null, true);
-                    return;
+                    return "success";
                 }
             }
             // Hit the per-conversation cap — persist the cursor so a later sweep can resume,
             // and log that we stopped short (more history remains on the phone).
             this.#deps.cache.setCursor(convId, cursor ?? null, false);
             this.#deps.logger.info(
-                `rcs backfill: capped conversation ${convId} at ${this.#backfillPerConv} most-recent messages; more history remains on the phone (resume cursor stored)`
+                `rcs-listener: backfill cap reached; storedCount=${retainedLogCount(stored)}; ` +
+                    `limit=${retainedLogCount(this.#backfillPerConv)}; cursorStored=true; complete=false`
             );
+            return "success";
         } catch (e) {
-            this.#deps.logger.warn(`rcs backfill for ${convId} failed: ${(e as Error)?.message ?? e}`);
+            if (this.#canIngest(generation) && !signal.aborted) {
+                this.#deps.logger.warn(
+                    `rcs-listener: conversation backfill failed; timeoutMs=${retainedLogTimeoutMs(
+                        this.#pageTimeoutMs
+                    )}; ` + formatSafeErrorMetadata(e)
+                );
+                return "failed";
+            }
+            return "stale";
         }
     }
 
-    /** One backfill page, bounded by {@link BACKFILL_PAGE_TIMEOUT_MS} — never an unbounded await. */
-    async #fetchPage(convId: string, cursor?: string): Promise<RcsMessagesPage> {
+    /** One backfill page, bounded by time and raw response bytes before JSON parsing. */
+    async #fetchPage(
+        convId: string,
+        cursor: string | undefined,
+        pauseSignal: AbortSignal
+    ): Promise<UnclassifiedRcsMessagesPage> {
         const base = this.#deps.source.baseUrl();
         const qs = new URLSearchParams({ count: String(BACKFILL_PAGE_SIZE) });
         if (cursor) qs.set("cursor", cursor);
         // The body read is INSIDE the try on purpose: the signal aborts the response stream
-        // too, so a page that stalls halfway rejects out of json(), not fetch().
+        // too, so a page that stalls halfway rejects from the bounded reader, not only fetch().
         try {
-            const res = await this.#fetch(`${base}/conversations/${encodeURIComponent(convId)}/messages?${qs.toString()}`, {
-                headers: { Authorization: `Bearer ${this.#deps.source.secret}` },
-                signal: AbortSignal.timeout(this.#pageTimeoutMs)
-            });
-            if (!res.ok) throw new Error(`messages page responded ${res.status}`);
-            const body = (await res.json()) as RcsMessagesPage;
-            return { messages: Array.isArray(body.messages) ? body.messages : [], cursor: body.cursor };
+            const res = await this.#fetch(
+                `${base}/conversations/${encodeURIComponent(convId)}/messages?${qs.toString()}`,
+                {
+                    headers: { Authorization: `Bearer ${this.#deps.source.secret}` },
+                    redirect: "manual",
+                    signal: AbortSignal.any([pauseSignal, AbortSignal.timeout(this.#pageTimeoutMs)])
+                }
+            );
+            if (!res.ok) {
+                cancelResponseBody(res.body);
+                throw new Error(`messages page responded ${res.status}`);
+            }
+            let value: unknown;
+            try {
+                if (res.body === undefined) {
+                    // Existing injected unit doubles predate standard Response bodies. Native fetch
+                    // responses always take the byte-bounded branch below.
+                    value = await res.json();
+                } else {
+                    const text = await readBoundedBackfillText(res, this.#backfillPageMaxBytes);
+                    value = JSON.parse(text.charCodeAt(0) === 0xfeff ? text.slice(1) : text) as unknown;
+                }
+            } catch (error) {
+                const name = (error as { name?: unknown } | null)?.name;
+                if (name === "TimeoutError" || name === "AbortError") throw error;
+                // eslint-disable-next-line preserve-caught-error -- Parser/stream causes may contain private sidecar payload details.
+                throw new Error(INVALID_BACKFILL_PAGE_MESSAGE);
+            }
+            const page = classifyBackfillPage(value);
+            if (!page) throw new Error(INVALID_BACKFILL_PAGE_MESSAGE);
+            return page;
         } catch (e) {
             // Re-tag our own abort so the caller's log says "wedged", not a bare "fetch failed".
             const name = (e as { name?: unknown } | null)?.name;
             if (name === "TimeoutError" || name === "AbortError") {
+                // eslint-disable-next-line preserve-caught-error -- Transport abort causes may expose URLs or private runtime details.
                 throw new Error(`messages page timed out after ${this.#pageTimeoutMs}ms — sidecar or phone wedged`);
             }
             throw e;
@@ -724,8 +1329,43 @@ export class RcsListener implements Service {
 
     #sleep(ms: number): Promise<void> {
         return new Promise(resolve => {
-            const t = setTimeout(resolve, ms);
-            (t as { unref?: () => void }).unref?.();
+            let timer: NodeJS.Timeout | null = null;
+            const finish = (): void => {
+                if (timer) clearTimeout(timer);
+                timer = null;
+                if (this.#wakeLoop === finish) this.#wakeLoop = null;
+                resolve();
+            };
+            timer = setTimeout(finish, ms);
+            timer.unref?.();
+            this.#wakeLoop = finish;
         });
     }
+}
+
+function positiveSafeInteger(value: number, name: string): number {
+    if (!Number.isSafeInteger(value) || value <= 0) throw new RangeError(`${name} must be a positive safe integer`);
+    return value;
+}
+
+function retainedLogCount(value: number): number {
+    if (!Number.isSafeInteger(value) || value <= 0) return 0;
+    return Math.min(value, RCS_RETAINED_LOG_COUNT_MAX);
+}
+
+function retainedLogTimeoutMs(value: number): number {
+    if (!Number.isSafeInteger(value) || value <= 0) return 0;
+    return Math.min(value, RCS_RETAINED_LOG_TIMEOUT_MS_MAX);
+}
+
+async function settlesWithin(tasks: readonly Promise<void>[], timeoutMs: number): Promise<boolean> {
+    if (tasks.length === 0) return true;
+    return await new Promise<boolean>(resolve => {
+        const timer = setTimeout(() => resolve(false), timeoutMs);
+        timer.unref?.();
+        void Promise.allSettled(tasks).then(() => {
+            clearTimeout(timer);
+            resolve(true);
+        });
+    });
 }

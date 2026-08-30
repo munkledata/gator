@@ -1,11 +1,24 @@
-.logo-small {
-    height: 48px;
+.skip-link {
+    position: fixed;
+    top: 8px;
+    left: 16px;
+    z-index: 1000;
+    padding: 8px 12px;
+    border: 2px solid var(--mantine-color-gator-4);
+    border-radius: var(--mantine-radius-sm);
+    color: var(--mantine-color-text);
+    background: var(--mantine-color-body);
+    transform: translateY(calc(-100% - 16px));
+    transition: transform 120ms ease;
+}
+
+.skip-link:focus {
+    transform: translateY(0);
 }
 
 /* The gator badge is a rounded square; clip the residual corner so it sits
    cleanly against the navy header. */
-.logo,
-.logo-small {
+.logo {
     border-radius: 22%;
 }
 
@@ -17,11 +30,8 @@
     background-color: var(--mantine-color-dark-6);
 }
 
-/* These elements belong to the mobile drawer / top bar only. Their original
-   responsive `display` props were Chakra-isms that don't work in Mantine, so
-   hide them on desktop where the fixed sidebar is always visible. */
-@media (min-width: 768px) {
-    .mobile-only {
-        display: none !important;
-    }
+/* Keep the current route recognizable without relying on its text color alone. */
+.nav-item-active {
+    box-shadow: inset 3px 0 0 currentColor;
+    font-weight: 700;
 }

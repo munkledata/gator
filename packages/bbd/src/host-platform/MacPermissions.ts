@@ -2,9 +2,11 @@ import { createRequire } from "node:module";
 
 const nodeRequire = createRequire(import.meta.url);
 
+export type MacPermissionStatus = "authorized" | "denied" | "restricted" | "not determined";
+
 interface NodeMacPermissions {
-    getAuthStatus(type: string): string;
-    askForContactsAccess?(): Promise<string>;
+    getAuthStatus(type: string): MacPermissionStatus;
+    askForContactsAccess?(): Promise<MacPermissionStatus>;
     askForFullDiskAccess?(): void;
     askForAccessibilityAccess?(): void;
 }
@@ -35,7 +37,7 @@ export class MacPermissions {
     }
 
     /** Raw status string ('authorized' | 'denied' | 'not determined' | 'restricted'). */
-    status(type: string): string {
+    status(type: string): MacPermissionStatus {
         const mod = this.#load();
         if (!mod) return "not determined";
         try {
@@ -54,11 +56,11 @@ export class MacPermissions {
         ];
     }
 
-    contactStatus(): string {
+    contactStatus(): MacPermissionStatus {
         return this.status("contacts");
     }
 
-    async requestContacts(): Promise<string> {
+    async requestContacts(): Promise<MacPermissionStatus> {
         const mod = this.#load();
         try {
             return mod?.askForContactsAccess ? await mod.askForContactsAccess() : this.status("contacts");

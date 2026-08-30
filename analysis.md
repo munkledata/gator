@@ -1,5 +1,9 @@
 # Gator vs. BlueBubbles: Fork Analysis
 
+> **Historical snapshot — superseded 2026-08-04.** This document preserves the dated fork analysis.
+> For current priorities and open/closed status, use
+> [`REMEDIATION_PLAN_2026-08-03.md`](REMEDIATION_PLAN_2026-08-03.md) for current repository-wide status.
+
 **Scope:** `cleanup/unused-code-vite-node24` @ `a7da6fa9` vs. upstream
 `BlueBubblesApp/bluebubbles-server@master` (merge-base `95204ac1`).
 Divergence: **51 commits, 472 files, +25,169 / −59,182**.
@@ -9,11 +13,14 @@ survived; 5 were rejected** as false-positives or "verified-clean" notes.
 
 ---
 
-## STATUS UPDATE — verified 2026-06-30
+## HISTORICAL STATUS UPDATE — verified 2026-06-30
 
 Everything from "## 1" down is the ORIGINAL fork-analysis snapshot (kept for the record). Since
-then the findings were re-verified against the current code on `master`; **most are remediated**.
-Current state:
+then the findings were re-verified against the code then on `master`; **most were remediated**.
+State recorded at that checkpoint:
+
+> Claims in the original snapshot below about missing UI/protocol tests or unauthenticated sockets
+> do not describe the current repository; they remain only as evidence of the audited commit.
 
 ### Security (S1–S18)
 - **Fixed + verified in code:** S1 (trust is now a per-boot local token via `isTrustedLocal`, NOT
@@ -205,7 +212,8 @@ the code suggests.
   allowlist.
 - **S15** — `BrowserWindow` `sandbox` not explicit; destructive shell IPC
   (`reset-app`, restarts) callable from renderer with no host-side confirmation.
-- **S16** — Lockfile pins `lodash@4.18.1`, a version that doesn't exist.
+- **S16** — Lockfile pinned `lodash@4.18.1` without registry provenance metadata. The original
+  audit incorrectly called this real npm release nonexistent.
 - **S17** — `bbd` imports `node-mac-permissions` without declaring it.
 - **S18** — EOL build toolchain (eslint 8, prettier 2, babel-loader 8, webpack-cli
   4) on the signing host. (Runtime deps are current.)
@@ -263,8 +271,8 @@ transfer, VCF, ~13/15 live socket events. `encrypted` field and `504` dropped.
 - **Daemon crash kills the whole app** — `main.ts` calls `app.quit()` on backend
   exit; no respawn/backoff/watchdog. LaunchAgent story is fiction (scaffold unwired).
 - **`config.db` boot self-heal silently DROPs legacy tables** — data loss on upgrade.
-- **Master CI runs zero tests/lint/typecheck**; `bbd` gate fires only on `bbd-v*`
-  tags; no `pull_request` trigger. No tests for `ui`/`server`/`protocol`. Tested
+- **At this snapshot, master CI ran zero tests/lint/typecheck**; the `bbd` gate fired only on `bbd-v*`
+  tags, with no `pull_request` trigger, and UI/protocol test suites had not yet been added. The tested
   artifact (SEA `dist/bbd`) isn't the shipped one (`daemon-entry.cjs` under Electron).
 - No health endpoint, metrics, or log rotation.
 - **electron-builder publishes to upstream `BlueBubblesApp` repo.**
@@ -306,10 +314,11 @@ but chain into critical impact for this data class).*
 
 **S10 / S16 — lockfile integrity (deferred to a trusted-registry machine).** In *this*
 build environment `registry.npmjs.org` is reached through a transparent proxy that
-strips Subresource-Integrity (`integrity`) hashes and returns a synthetic
-`lodash@4.18.1` (a version that does not exist upstream). As a result, a clean
+strips Subresource-Integrity (`integrity`) hashes and returned `lodash@4.18.1` without the expected
+provenance metadata. The earlier inference that this real npm release did not exist was incorrect.
+As a result, a clean
 `rm package-lock.json && npm install` *here* does NOT repopulate integrity — it just
-re-emits the same hash-less, synthetic-pinned lockfile. The real fix must be run on a
+re-emits the same hash-less lockfile. The real fix must be run on a
 machine with DIRECT npmjs.org access:
 
 ```bash
@@ -323,7 +332,8 @@ CI then enforces it with `npm ci` (done — `main.yml`, `bbd-daemon.yml`, and th
 
 _Status check 2026-07-17:_ 119 of 1,105 external deps now carry `integrity`/`resolved`
 (entries added later on direct-registry machines); the remaining ~986 — including the
-synthetic `lodash@4.18.1` pin — still have none. The from-scratch regen above is still owed.
+unverified `lodash@4.18.1` entry — still had none. The from-scratch regeneration was still owed at
+that checkpoint.
 
 **S18 — EOL build toolchain bump (deferred to the same trusted-registry machine).** The
 build toolchain (eslint 8, prettier 2, babel-loader 8, webpack-cli 4) is past EOL and

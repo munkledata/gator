@@ -1,9 +1,9 @@
 import type { FastifyReply } from "fastify";
 
 /**
- * Security response headers for the HTML the daemon serves (the admin SPA and the
- * OAuth callback page). Upstream loaded the UI from `file://`; the fork serves it over
- * HTTP, so a Content-Security-Policy is the replacement integrity control (audit S9).
+ * Security response headers for content the daemon serves (the admin SPA/assets and the
+ * OAuth callback page). Upstream loaded the UI from `file://`; the fork serves it over HTTP,
+ * so a Content-Security-Policy is the replacement integrity control (audit S9).
  *
  * The policy is tight: scripts only from our own origin (no inline/eval), styles allow
  * inline because Emotion/Mantine inject `<style>` at runtime, connections only to the
@@ -19,6 +19,7 @@ const CSP = [
     "connect-src 'self'",
     "object-src 'none'",
     "base-uri 'self'",
+    "form-action 'self'",
     "frame-ancestors 'none'"
 ].join("; ");
 

@@ -1,0 +1,104 @@
+import type { FastifyInstance } from "fastify";
+import type { Service } from "../core/lifecycle";
+import type { Logger } from "../core/logger";
+import { createMessagingGateway } from "../messaging/MessagingGateway";
+import {
+    mountAttachmentUploadRoute,
+    RcsMediaDispatchGate,
+    SecureBufferedAttachmentStager,
+    stagingSweepAgeMsForUploadTimeout,
+    type AttachmentUploadDeps,
+    UploadConcurrencyGate,
+    UploadStagingSweeper
+} from "./attachmentUploadRoutes";
+import { mountGroupIconRoute } from "./groupIconRoutes";
+
+export interface AttachmentWriteCompositionOptions {
+    /** Messages-container directory readable by the sandboxed helper. */
+    stagingDirectory: string;
+    uploadConcurrency: number;
+    uploadTimeoutMs: number;
+    logger: Logger;
+}
+
+export type AttachmentWriteRouteOptions = Pick<
+    AttachmentUploadDeps,
+    | "sender"
+    | "rcsSender"
+    | "rcsActive"
+    | "rcsReady"
+    | "onRcsSendError"
+    | "idempotency"
+    | "auth"
+>;
+
+export interface AttachmentWriteComposition {
+    stager: SecureBufferedAttachmentStager;
+    rcsMediaDispatchGate: RcsMediaDispatchGate;
+    sweeperService: Service;
+    mountRoutes(app: FastifyInstance, options: AttachmentWriteRouteOptions): void;
+}
+
+/** Own the shared staging and dispatch limits used by every attachment-write surface. */
+export function composeAttachmentWrites(
+    options: AttachmentWriteCompositionOptions
+): AttachmentWriteComposition {
+    const uploadGate = new UploadConcurrencyGate(options.uploadConcurrency);
+    const stager = new SecureBufferedAttachmentStager(options.stagingDirectory, uploadGate);
+    const rcsMediaDispatchGate = new RcsMediaDispatchGate();
+    const sweeper = new UploadStagingSweeper({
+        directory: options.stagingDirectory,
+        maxAgeMs: stagingSweepAgeMsForUploadTimeout(options.uploadTimeoutMs),
+        uploadGate,
+        logger: options.logger
+    });
+    const sweeperService: Service = {
+        name: "upload-staging-sweeper",
+        start: () => sweeper.start(),
+        stop: () => sweeper.stop(),
+        health: () =>
+            sweeper.isActive()
+                ? {
+                      ok: true,
+                      detail: "Upload staging cleanup scheduling is active",
+                      classification: { state: "healthy", requirement: "required" }
+                  }
+                : {
+                      ok: false,
+                      detail: "Upload staging cleanup scheduling is inactive",
+                      classification: { state: "unhealthy", requirement: "required" }
+                  }
+    };
+
+    return {
+        stager,
+        rcsMediaDispatchGate,
+        sweeperService,
+        mountRoutes(app, routeOptions) {
+            mountAttachmentUploadRoute(app, {
+                ...routeOptions,
+                logger: options.logger,
+                uploadGate,
+                rcsMediaDispatchGate,
+                uploadTimeoutMs: options.uploadTimeoutMs,
+                imessageStagingDir: options.stagingDirectory
+            });
+            const messagingGateway = createMessagingGateway({
+                imessageTransport: () => routeOptions.sender,
+                rcsTransport: () => routeOptions.rcsSender ?? undefined,
+                rcsEnabled: () => routeOptions.rcsActive(),
+                rcsReady: () => (routeOptions.rcsReady ? routeOptions.rcsReady() : true),
+                mediaDispatchGate: rcsMediaDispatchGate,
+                onRcsSendError: routeOptions.onRcsSendError
+            });
+            mountGroupIconRoute(app, {
+                messagingGateway,
+                auth: routeOptions.auth,
+                logger: options.logger,
+                uploadGate,
+                uploadTimeoutMs: options.uploadTimeoutMs,
+                imessageStagingDir: options.stagingDirectory
+            });
+        }
+    };
+}

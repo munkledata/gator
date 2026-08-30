@@ -1,6 +1,11 @@
 # Security remediation — 2026-07-30
 
-Companion to the findings report at `SECURITY_AUDIT_2026-07-30.md`. This file covers the three
+> **Historical snapshot — superseded 2026-08-04.** This document preserves the remediation evidence
+> recorded on 2026-07-30. For current priorities and open/closed status, use
+> [`REMEDIATION_PLAN_2026-08-03.md`](../REMEDIATION_PLAN_2026-08-03.md) for current repository-wide status.
+
+Companion to the findings report at
+[`SECURITY_AUDIT_2026-07-30.md`](../SECURITY_AUDIT_2026-07-30.md). This file covers the three
 items acted on, and the two steps that only you can complete (they need a browser).
 
 ---
@@ -9,14 +14,14 @@ items acted on, and the two steps that only you can complete (they need a browse
 
 | # | Item | State |
 |---|------|-------|
-| 1 | Google cookies public on GitHub | ⚠️ **Rotation still required — see §1.** Fork made private; upstream path still serves the file. |
-| 2 | Socket.IO bypassed the admin block | ✅ Fixed in code + tests. ⚠️ Not live until you build & deploy. |
+| 1 | Google cookies public on GitHub | At the 2026-07-30 checkpoint, rotation/purge proof remained required; current external status is tracked by SEC-12. |
+| 2 | Socket.IO bypassed the admin block | Fixed in code + tests; deployment was still pending at the 2026-07-30 checkpoint. |
 | 3 | Live password in Caddy logs | ✅ Password rotated and verified; logs scrubbed (0 occurrences remain). |
 | — | Recurrence prevention | ✅ Pre-commit secret guard installed (`scripts/check-secrets.mjs`). |
 
 ---
 
-## 1. The GitHub cookie leak — what's done and what you must still do
+## 1. The GitHub cookie leak — status and remaining actions recorded on 2026-07-30
 
 ### Why making the repo private wasn't enough
 
@@ -52,7 +57,7 @@ account. Cookies survive a password change unless you explicitly kill the sessio
    the refresh job recovers:
    ```bash
    ssh bubbles@100.88.163.43 'tail -5 ~/Library/Logs/gator-rcs-refresh.log'
-   # healthy line looks like: reauth OK (HTTP 200) ... connected:true
+   # upgraded helper: healthy line looks like: refresh result=applied stale=false
    ```
 
 Assume anything that was public between 2026-07-17 and 2026-07-30 has been scraped. Treat the old
@@ -76,7 +81,7 @@ Only GitHub staff can garbage-collect unreachable objects from a fork network. O
 > - Commit SHA: `557039c4fdc79b4c5c372f14fcaa47b1f3867f08`
 > - Affected paths: `packages/rcs-sidecar/spike/cookies.txt`, `packages/rcs-sidecar/spike/session.json`
 >
-> Both files are currently downloadable without authentication at:
+> Both files were downloadable without authentication when verified on 2026-07-30 at:
 > `https://raw.githubusercontent.com/BlueBubblesApp/bluebubbles-server/557039c4fdc79b4c5c372f14fcaa47b1f3867f08/packages/rcs-sidecar/spike/cookies.txt`
 >
 > Please garbage-collect the unreachable objects for this network so these blobs are no longer
@@ -96,7 +101,7 @@ done
 
 ---
 
-## 2. Socket.IO admin bypass — fixed, not yet deployed
+## 2. Socket.IO admin bypass — fixed; deployment pending at the 2026-07-30 checkpoint
 
 Three code changes, each covered by a test that fails without it:
 
@@ -106,13 +111,14 @@ Three code changes, each covered by a test that fails without it:
 | Admin-path ops are never mounted as socket events | `packages/bbd/src/api/socketAdapter.ts` |
 | Password read live from config, not a boot snapshot | `packages/bbd/src/backend.ts` |
 
-**The running server still has the old code.** Build and deploy to make it live — see the routine
-in the deploy notes; briefly:
+**At that checkpoint, the running server still had the old code.** The deployment routine recorded
+in the deploy notes was:
 
 ```bash
 cd /Users/munkle/github/BB/bluebubbles-server
 rm -rf dist packages/ui/build packages/server/releases packages/server/dist packages/bbd/dist
-npm run build                       # auto-bumps the patch version
+npm run release:version -- X.Y.Z   # run separately, then review/commit/tag the version diff
+npm run build                       # packages the already-versioned commit; no source mutation
 scp dist/Gator-*.dmg bubbles@100.88.163.43:/tmp/
 # then the watchdog-safe install: bootout watchdog -> quit Gator -> ditto the new app -> reopen -> bootstrap watchdog
 ```
@@ -145,7 +151,7 @@ caddy.err.log:          18153 -> 9722 lines (removed 8431)
 TOTAL REMAINING OCCURRENCES: 0
 ```
 
-### Still open: stop sending credentials in URLs
+### Open at the 2026-07-30 checkpoint: stop sending credentials in URLs
 
 The root cause is unfixed. `fastifyAdapter.ts` and `socketAdapter.ts` both accept the credential
 from `?password=` / `?guid=` / `?token=`, so any client using that form re-poisons the logs.

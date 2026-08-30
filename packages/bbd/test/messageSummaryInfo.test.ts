@@ -49,7 +49,8 @@ function binaryPlist(dictInnerXml: string): Buffer {
 
 const dataXml = (b: Buffer): string => `<data>${b.toString("base64")}</data>`;
 const revXml = (t: Buffer, d: number): string => `<dict><key>t</key>${dataXml(t)}<key>d</key><real>${d}</real></dict>`;
-const ecXml = (part: number, revs: string): string => `<key>ec</key><dict><key>${part}</key><array>${revs}</array></dict>`;
+const ecEntryXml = (part: string | number, revs: string): string => `<key>${part}</key><array>${revs}</array>`;
+const ecXml = (part: string | number, revs: string): string => `<key>ec</key><dict>${ecEntryXml(part, revs)}</dict>`;
 
 // Cocoa/Apple SECONDS since 2001 — the real unit of `ec[i].d`, verified against this Mac's
 // chat.db (the last revision's `d` lands on `date_edited`, the first on the original `date`).
@@ -94,12 +95,13 @@ test("parseMessageSummaryInfo: retracted (unsent) parts → retractedParts, edit
     assert.equal("editedParts" in parsed, false);
 });
 
-test("parseMessageSummaryInfo: rp with non-integer entries → only the true ints survive the filter", () => {
-    // Proves the `rp.filter(Number.isInteger)` guard (source line 66) actually drops bad
-    // entries: a string and a float must be discarded, the ints kept in order.
+test("parseMessageSummaryInfo: rp keeps only safe nonnegative integer part indexes", () => {
+    // Strings, floats, negative indexes, and integers outside JavaScript's safe range are not
+    // valid part indexes. The valid entries stay in their original order.
     const blob = binaryPlist(
         `<key>rp</key><array>` +
-            `<integer>0</integer><string>x</string><real>2.5</real><integer>3</integer>` +
+            `<integer>0</integer><string>x</string><real>2.5</real><integer>-1</integer>` +
+            `<real>9007199254740992</real><integer>3</integer>` +
             `</array>`
     );
     const parsed = parseMessageSummaryInfo(blob)!;
@@ -107,21 +109,61 @@ test("parseMessageSummaryInfo: rp with non-integer entries → only the true int
     assert.equal("editedParts" in parsed, false);
 });
 
-test("parseMessageSummaryInfo: an ec whose only entry is malformed (bad key or non-array value) → null", () => {
-    // Proves the ec part-index guards (source lines 52-53): a non-numeric key, a negative key,
-    // and a non-array value each `continue`, leaving editedParts empty → whole result is null.
-    const badKey = binaryPlist(
-        `<key>ec</key><dict><key>notanum</key><array>${revXml(typedStreamString("x"), D_EDIT)}</array></dict>`
-    );
-    assert.equal(parseMessageSummaryInfo(badKey), null);
+test("parseMessageSummaryInfo: ec accepts only canonical safe unsigned-decimal part keys", () => {
+    const revision = revXml(typedStreamString("x"), D_EDIT);
+    for (const key of [
+        "notanum",
+        "-1",
+        "-0",
+        "+1",
+        "00",
+        "01",
+        "1.0",
+        "1e0",
+        " 1",
+        "1 ",
+        "9007199254740992"
+    ]) {
+        assert.equal(parseMessageSummaryInfo(binaryPlist(ecXml(key, revision))), null, key);
+    }
 
-    const negKey = binaryPlist(
-        `<key>ec</key><dict><key>-1</key><array>${revXml(typedStreamString("x"), D_EDIT)}</array></dict>`
+    assert.deepEqual(parseMessageSummaryInfo(binaryPlist(ecXml(String(Number.MAX_SAFE_INTEGER), revision))), {
+        editedParts: {
+            [Number.MAX_SAFE_INTEGER]: [{ date: appleDateToUnixMs(D_EDIT, "seconds"), text: "x" }]
+        }
+    });
+});
+
+test("parseMessageSummaryInfo: malformed numeric aliases cannot overwrite a canonical ec key", () => {
+    const canonical = ecEntryXml("1", revXml(typedStreamString("canonical"), D_EDIT));
+    const alias = ecEntryXml("01", revXml(typedStreamString("alias"), D_ORIGINAL));
+    for (const entries of [alias + canonical, canonical + alias]) {
+        assert.deepEqual(parseMessageSummaryInfo(binaryPlist(`<key>ec</key><dict>${entries}</dict>`)), {
+            editedParts: {
+                1: [{ date: appleDateToUnixMs(D_EDIT, "seconds"), text: "canonical" }]
+            }
+        });
+    }
+
+    assert.deepEqual(
+        parseMessageSummaryInfo(
+            binaryPlist(
+                `<key>ec</key><dict>${alias}</dict>` +
+                    `<key>rp</key><array><integer>2</integer></array>`
+            )
+        ),
+        { retractedParts: [2] }
     );
-    assert.equal(parseMessageSummaryInfo(negKey), null);
+});
+
+test("parseMessageSummaryInfo: malformed or empty canonical ec values are omitted, leaving null", () => {
+    // A valid part key with a non-array value or empty revision array carries no edit evidence.
 
     const nonArrayValue = binaryPlist(`<key>ec</key><dict><key>0</key><integer>5</integer></dict>`);
     assert.equal(parseMessageSummaryInfo(nonArrayValue), null);
+
+    const emptyRevisions = binaryPlist(`<key>ec</key><dict><key>0</key><array/></dict>`);
+    assert.equal(parseMessageSummaryInfo(emptyRevisions), null);
 });
 
 test("parseMessageSummaryInfo: edit + retract together, on a non-zero part index", () => {

@@ -4,13 +4,70 @@ import Fastify from "fastify";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import ts from "typescript";
 import { mountRcsAttachmentRoutes, type RcsAttachmentLookup } from "../src/api/rcsAttachmentRoutes";
 import { RcsMediaCache, type RcsMediaSource } from "../src/rcs/RcsMediaCache";
 import type { StoredRcsAttachment } from "../src/rcs/RcsCacheStore";
 import { RateLimiter } from "../src/api/auth";
-import { createConsoleLogger } from "../src/core/logger";
+import { createConsoleLogger, type Logger, type LogLevel } from "../src/core/logger";
+import { assertGenericInternalError } from "./fixtures/assertInternalError";
 
 const logger = createConsoleLogger("t", { level: "fatal" });
+const PASSWORD_HEADERS = { authorization: "Bearer pw" };
+const JPEG_SIGNATURE = Buffer.from([0xff, 0xd8, 0xff]);
+const RCS_ATTACHMENT_PRIVATE_CANARIES = [
+    "PRIVATE-rcs-message-id-never-log",
+    "PRIVATE-rcs-media-id-never-log",
+    "PRIVATE-rcs-file-name-never-log.jpg",
+    "PRIVATE-rcs-payload-never-log",
+    "/Users/private/Library/Messages/Attachments/PRIVATE-rcs-never-log.jpg",
+    "https://private:credential@example.test/media?token=PRIVATE-rcs-token-never-log",
+    "Bearer PRIVATE-rcs-sidecar-credential-never-log",
+    "sidecar output contains PRIVATE-rcs-prose-never-log",
+    "SELECT PRIVATE_rcs_sql_never_log FROM messages"
+] as const;
+
+interface RcsAttachmentLogEntry {
+    level: LogLevel;
+    message: string;
+    args: unknown[];
+}
+
+function makeRcsAttachmentLogCapture(): { logger: Logger; entries: RcsAttachmentLogEntry[] } {
+    const entries: RcsAttachmentLogEntry[] = [];
+    const write =
+        (level: LogLevel) =>
+        (message: string, ...args: unknown[]): void => {
+            entries.push({ level, message, args });
+        };
+    const captureLogger: Logger = {
+        trace: write("trace"),
+        debug: write("debug"),
+        info: write("info"),
+        warn: write("warn"),
+        error: write("error"),
+        fatal: write("fatal"),
+        child: () => captureLogger
+    };
+    return { logger: captureLogger, entries };
+}
+
+function assertReviewedRcsAttachmentLogs(
+    capture: { entries: RcsAttachmentLogEntry[] },
+    expected: ReadonlyArray<{ level: LogLevel; message: string }>
+): void {
+    assert.deepEqual(
+        capture.entries,
+        expected.map(entry => ({ ...entry, args: [] }))
+    );
+    for (const entry of capture.entries) {
+        assert.equal(entry.message.includes("\n"), false, "reviewed logs stay on one line");
+        assert.deepEqual(entry.args, [], "each Logger call receives exactly one string");
+        for (const canary of RCS_ATTACHMENT_PRIVATE_CANARIES) {
+            assert.equal(entry.message.includes(canary), false, `private canary leaked into log: ${canary}`);
+        }
+    }
+}
 
 function tmpDir(): string {
     const dir = path.join(os.tmpdir(), `bbd-rcs-media-${process.pid}-${Date.now()}-${Math.floor(Math.random() * 1e6)}`);
@@ -33,13 +90,19 @@ function fakeCache(att: StoredRcsAttachment | null): RcsAttachmentLookup {
 const fakeSidecar: RcsMediaSource = { baseUrl: () => "http://127.0.0.1:9999", secret: "s3cr3t" };
 
 /** A fetch stub that records call count + the requested URL/headers, returning fixed bytes. */
-function stubFetch(bytes: string) {
-    const calls: { url: string; auth: string | null }[] = [];
+function stubFetch(bytes: string, includeJpegSignature = true) {
+    const calls: { url: string; auth: string | null; method: string | undefined; body: string | undefined }[] = [];
     const impl = (async (input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
         const url = String(input);
         const headers = (init?.headers ?? {}) as Record<string, string>;
-        calls.push({ url, auth: headers["Authorization"] ?? null });
-        return new Response(Buffer.from(bytes), { status: 200, headers: { "content-type": "image/jpeg" } });
+        calls.push({
+            url,
+            auth: headers["Authorization"] ?? null,
+            method: init?.method,
+            body: typeof init?.body === "string" ? init.body : undefined
+        });
+        const body = includeJpegSignature ? Buffer.concat([JPEG_SIGNATURE, Buffer.from(bytes)]) : Buffer.from(bytes);
+        return new Response(body, { status: 200, headers: { "content-type": "image/jpeg" } });
     }) as unknown as typeof fetch;
     return { impl, calls };
 }
@@ -55,6 +118,30 @@ function makeMediaCache(cacheDir: string, impl: typeof fetch, att: StoredRcsAtta
     });
 }
 
+class ClearAfterDiskHitCache extends RcsMediaCache {
+    clearedAfterOpen = false;
+    lastDiskFd: number | undefined;
+
+    override async ensureCached(att: StoredRcsAttachment) {
+        const result = await super.ensureCached(att);
+        if (result?.source === "disk") {
+            this.lastDiskFd = result.fd;
+            this.clear();
+            this.clearedAfterOpen = true;
+        }
+        return result;
+    }
+}
+
+function assertClosedDescriptor(fd: number | undefined): void {
+    assert.notEqual(fd, undefined, "the request used a cached descriptor");
+    assert.throws(
+        () => fs.fstatSync(fd!),
+        (error: unknown) => (error as NodeJS.ErrnoException).code === "EBADF",
+        "the response closed its cached descriptor"
+    );
+}
+
 test("rcs attachment route fetches via the sidecar, streams bytes, then serves the 2nd call FROM CACHE", async () => {
     const cacheDir = tmpDir();
     const { impl, calls } = stubFetch("MEDIA");
@@ -67,23 +154,243 @@ test("rcs attachment route fetches via the sidecar, streams bytes, then serves t
         logger
     });
     try {
-        const first = await app.inject({ method: "GET", url: "/api/v1/rcs/attachment/media-9/download?password=pw" });
+        const first = await app.inject({
+            method: "GET",
+            url: "/api/v1/rcs/attachment/media-9/download",
+            headers: PASSWORD_HEADERS
+        });
         assert.equal(first.statusCode, 200);
-        assert.equal(first.body, "MEDIA");
+        assert.equal(first.rawPayload.subarray(JPEG_SIGNATURE.length).toString(), "MEDIA");
         assert.match(first.headers["content-type"] as string, /image\/jpeg/);
+        assert.equal(first.headers["content-disposition"], 'inline; filename="pic.jpg"');
+        assert.equal(first.headers["x-content-type-options"], "nosniff");
+        assert.equal(first.headers["content-security-policy"], "default-src 'none'; sandbox");
+        assert.equal(first.headers["cache-control"], "private, no-store");
         assert.equal(calls.length, 1, "sidecar fetched once");
-        // The sidecar request carried the bearer + the decryptionKey (base64) + mime.
+        // The sidecar request carries the bearer while sensitive media metadata stays out of the URL.
         assert.equal(calls[0]!.auth, "Bearer s3cr3t");
-        assert.match(calls[0]!.url, /\/media\/media-9\?/);
-        assert.match(calls[0]!.url, /key=a2V5/);
-        assert.match(calls[0]!.url, /mime=image%2Fjpeg/);
+        assert.equal(calls[0]!.url, "http://127.0.0.1:9999/media/media-9");
+        assert.equal(calls[0]!.method, "POST");
+        assert.deepEqual(JSON.parse(calls[0]!.body!), { key: "a2V5", mimeType: "image/jpeg" });
         // The bytes were persisted to the on-disk cache.
         assert.equal(fs.readdirSync(cacheDir).length, 1);
 
-        const second = await app.inject({ method: "GET", url: "/api/v1/rcs/attachment/media-9/download?password=pw" });
+        const second = await app.inject({
+            method: "GET",
+            url: "/api/v1/rcs/attachment/media-9/download",
+            headers: PASSWORD_HEADERS
+        });
         assert.equal(second.statusCode, 200);
-        assert.equal(second.body, "MEDIA");
+        assert.equal(second.rawPayload.subarray(JPEG_SIGNATURE.length).toString(), "MEDIA");
+        assert.match(second.headers["content-type"] as string, /image\/jpeg/);
+        assert.equal(second.headers["content-disposition"], 'inline; filename="pic.jpg"');
+        assert.equal(second.headers["x-content-type-options"], "nosniff");
+        assert.equal(second.headers["content-security-policy"], "default-src 'none'; sandbox");
+        assert.equal(second.headers["cache-control"], "private, no-store");
         assert.equal(calls.length, 1, "second call served from cache — sidecar NOT re-hit");
+    } finally {
+        await app.close();
+        fs.rmSync(cacheDir, { recursive: true, force: true });
+    }
+});
+
+test("rcs active and unknown MIME types are forced to opaque, sanitized downloads", async () => {
+    const blockedMimeTypes = [
+        "text/html",
+        "image/svg+xml",
+        "application/xml",
+        "text/javascript",
+        "application/javascript",
+        "application/pdf",
+        "application/x-sender-chosen",
+        "not a mime"
+    ];
+
+    for (const [index, mimeType] of blockedMimeTypes.entries()) {
+        const cacheDir = tmpDir();
+        const { impl } = stubFetch("ACTIVE");
+        const fileName = '../../payload"\r\nX-Evil: yes.bin';
+        const att: StoredRcsAttachment = {
+            ...ATT,
+            mediaID: `blocked-${index}`,
+            mimeType,
+            fileName
+        };
+        const app = Fastify();
+        mountRcsAttachmentRoutes(app, {
+            cache: fakeCache(att),
+            mediaCache: makeMediaCache(cacheDir, impl, att),
+            enabled: () => true,
+            auth: { password: "pw" },
+            logger
+        });
+        try {
+            const response = await app.inject({
+                method: "GET",
+                url: `/api/v1/rcs/attachment/${att.mediaID}/download`,
+                headers: PASSWORD_HEADERS
+            });
+            assert.equal(response.statusCode, 200, mimeType);
+            assert.equal(response.rawPayload.subarray(JPEG_SIGNATURE.length).toString(), "ACTIVE", mimeType);
+            assert.equal(response.headers["content-type"], "application/octet-stream", mimeType);
+            assert.equal(
+                response.headers["content-disposition"],
+                `attachment; filename="${encodeURIComponent(fileName)}"`,
+                mimeType
+            );
+            assert.equal(response.headers["x-content-type-options"], "nosniff", mimeType);
+            assert.equal(response.headers["content-security-policy"], "default-src 'none'; sandbox", mimeType);
+            assert.equal(response.headers["cache-control"], "private, no-store", mimeType);
+            assert.equal(response.headers["x-evil"], undefined, "encoded filename cannot inject a header");
+        } finally {
+            await app.close();
+            fs.rmSync(cacheDir, { recursive: true, force: true });
+        }
+    }
+});
+
+test("rcs image MIME confusion is downloaded when active bytes lack the claimed signature", async () => {
+    const cacheDir = tmpDir();
+    const { impl } = stubFetch("<!doctype html><script>globalThis.pwned = true</script>", false);
+    const att: StoredRcsAttachment = {
+        ...ATT,
+        mediaID: "claimed-image",
+        mimeType: "image/jpeg",
+        fileName: "claimed.jpg"
+    };
+    const app = Fastify();
+    mountRcsAttachmentRoutes(app, {
+        cache: fakeCache(att),
+        mediaCache: makeMediaCache(cacheDir, impl, att),
+        enabled: () => true,
+        auth: { password: "pw" },
+        logger
+    });
+    try {
+        const response = await app.inject({
+            method: "GET",
+            url: "/api/v1/rcs/attachment/claimed-image/download",
+            headers: PASSWORD_HEADERS
+        });
+        assert.equal(response.statusCode, 200);
+        assert.equal(response.headers["content-type"], "application/octet-stream");
+        assert.equal(response.headers["content-disposition"], 'attachment; filename="claimed.jpg"');
+        assert.equal(response.headers["x-content-type-options"], "nosniff");
+        assert.equal(response.headers["content-security-policy"], "default-src 'none'; sandbox");
+        assert.equal(response.headers["cache-control"], "private, no-store");
+    } finally {
+        await app.close();
+        fs.rmSync(cacheDir, { recursive: true, force: true });
+    }
+});
+
+test("rcs attachment route revokes a disk hit when the cache is cleared after opening it", async () => {
+    const cacheDir = tmpDir();
+    const { impl, calls } = stubFetch("MEDIA");
+    const mediaCache = new ClearAfterDiskHitCache({
+        cacheDir,
+        sidecar: fakeSidecar,
+        lookup: id => (id === ATT.mediaID ? ATT : undefined),
+        fetchImpl: impl,
+        logger
+    });
+    const primed = await mediaCache.ensureCached(ATT);
+    assert.equal(primed?.source, "memory", "the setup request primes the on-disk cache");
+
+    const app = Fastify();
+    mountRcsAttachmentRoutes(app, {
+        cache: fakeCache(ATT),
+        mediaCache,
+        enabled: () => true,
+        auth: { password: "pw" },
+        logger
+    });
+    try {
+        const response = await app.inject({
+            method: "GET",
+            url: "/api/v1/rcs/attachment/media-9/download",
+            headers: PASSWORD_HEADERS
+        });
+
+        assert.equal(mediaCache.clearedAfterOpen, true, "the test cleared the file between cache hit and route send");
+        assert.equal(response.statusCode, 404);
+        assert.equal(calls.length, 1, "the route did not re-fetch the attachment");
+        assert.deepEqual(mediaCache.info(), { count: 0, size: 0 });
+        assertClosedDescriptor(mediaCache.lastDiskFd);
+    } finally {
+        await app.close();
+        fs.rmSync(cacheDir, { recursive: true, force: true });
+    }
+});
+
+test("rcs attachment route honors byte ranges on memory misses and descriptor-backed cache hits", async () => {
+    const cacheDir = tmpDir();
+    const { impl, calls } = stubFetch("0123456789");
+    const bytes = Buffer.concat([JPEG_SIGNATURE, Buffer.from("0123456789")]);
+    const mediaCache = new RcsMediaCache({
+        cacheDir,
+        sidecar: fakeSidecar,
+        lookup: id => (id === ATT.mediaID ? ATT : undefined),
+        fetchImpl: impl,
+        logger
+    });
+    const app = Fastify();
+    mountRcsAttachmentRoutes(app, {
+        cache: fakeCache(ATT),
+        mediaCache,
+        enabled: () => true,
+        auth: { password: "pw" },
+        logger
+    });
+    const request = (method: "GET" | "HEAD", range: string) =>
+        app.inject({
+            method,
+            url: "/api/v1/rcs/attachment/media-9/download",
+            headers: { ...PASSWORD_HEADERS, range }
+        });
+
+    try {
+        const memoryRange = await request("GET", "bytes=3-6");
+        assert.equal(memoryRange.statusCode, 206);
+        assert.equal(memoryRange.body, "0123");
+        assert.equal(memoryRange.headers["content-range"], `bytes 3-6/${bytes.length}`);
+        assert.equal(memoryRange.headers["content-length"], "4");
+        assert.equal(memoryRange.headers["accept-ranges"], "bytes");
+        assert.match(memoryRange.headers["content-type"] as string, /image\/jpeg/);
+        assert.equal(memoryRange.headers["content-disposition"], 'inline; filename="pic.jpg"');
+        assert.equal(memoryRange.headers["x-content-type-options"], "nosniff");
+        assert.equal(memoryRange.headers["content-security-policy"], "default-src 'none'; sandbox");
+        assert.equal(memoryRange.headers["cache-control"], "private, no-store");
+        assert.equal(calls.length, 1);
+
+        const diskSuffix = await request("GET", "bytes=-3");
+        assert.equal(diskSuffix.statusCode, 206);
+        assert.equal(diskSuffix.body, "789");
+        assert.equal(diskSuffix.headers["content-range"], `bytes 10-12/${bytes.length}`);
+        assert.equal(calls.length, 1, "a cached range does not re-fetch media");
+        assert.deepEqual(mediaCache.info(), { count: 1, size: bytes.length });
+
+        const openEnded = await request("GET", "bytes=8-");
+        assert.equal(openEnded.statusCode, 206);
+        assert.equal(openEnded.body, "56789");
+        assert.equal(openEnded.headers["content-range"], `bytes 8-12/${bytes.length}`);
+
+        const malformed = await request("GET", "bytes=0-1,3-4");
+        assert.equal(malformed.statusCode, 200);
+        assert.deepEqual(malformed.rawPayload, bytes, "unsupported multi-ranges fall back to the full body");
+        assert.equal(malformed.headers["content-length"], String(bytes.length));
+        assert.equal(calls.length, 1);
+
+        const unsatisfiable = await request("GET", "bytes=99-100");
+        assert.equal(unsatisfiable.statusCode, 416);
+        assert.equal(unsatisfiable.headers["content-range"], `bytes */${bytes.length}`);
+
+        const head = await request("HEAD", "bytes=3-6");
+        assert.equal(head.statusCode, 206);
+        assert.equal(head.headers["content-range"], `bytes 3-6/${bytes.length}`);
+        assert.equal(head.headers["content-length"], "4");
+        assert.equal(head.rawPayload.length, 0);
+        assert.equal(calls.length, 1);
     } finally {
         await app.close();
         fs.rmSync(cacheDir, { recursive: true, force: true });
@@ -103,10 +410,31 @@ test("rcs attachment route: 404 unauthorized (no oracle), 404 unknown media, 404
     });
     try {
         // No/ wrong password → 404 (indistinguishable from missing media).
-        assert.equal((await app.inject({ method: "GET", url: "/api/v1/rcs/attachment/media-9/download" })).statusCode, 404);
-        assert.equal((await app.inject({ method: "GET", url: "/api/v1/rcs/attachment/media-9/download?password=no" })).statusCode, 404);
+        assert.equal(
+            (await app.inject({ method: "GET", url: "/api/v1/rcs/attachment/media-9/download" })).statusCode,
+            404
+        );
+        assert.equal(
+            (
+                await app.inject({
+                    method: "GET",
+                    url: "/api/v1/rcs/attachment/media-9/download",
+                    headers: { authorization: "Bearer no" }
+                })
+            ).statusCode,
+            404
+        );
         // Unknown mediaID → 404.
-        assert.equal((await app.inject({ method: "GET", url: "/api/v1/rcs/attachment/nope/download?password=pw" })).statusCode, 404);
+        assert.equal(
+            (
+                await app.inject({
+                    method: "GET",
+                    url: "/api/v1/rcs/attachment/nope/download",
+                    headers: PASSWORD_HEADERS
+                })
+            ).statusCode,
+            404
+        );
         assert.equal(calls.length, 0, "no sidecar fetch for unauth/unknown");
     } finally {
         await app.close();
@@ -126,7 +454,16 @@ test("rcs attachment route: disabled bridge → 404 (media not exposed)", async 
         logger
     });
     try {
-        assert.equal((await app.inject({ method: "GET", url: "/api/v1/rcs/attachment/media-9/download?password=pw" })).statusCode, 404);
+        assert.equal(
+            (
+                await app.inject({
+                    method: "GET",
+                    url: "/api/v1/rcs/attachment/media-9/download",
+                    headers: PASSWORD_HEADERS
+                })
+            ).statusCode,
+            404
+        );
     } finally {
         await app.close();
         fs.rmSync(cacheDir, { recursive: true, force: true });
@@ -150,7 +487,11 @@ test("rcs attachment route: sidecar has no bytes (non-2xx) → 404, nothing pers
         logger
     });
     try {
-        const res = await app.inject({ method: "GET", url: "/api/v1/rcs/attachment/media-9/download?password=pw" });
+        const res = await app.inject({
+            method: "GET",
+            url: "/api/v1/rcs/attachment/media-9/download",
+            headers: PASSWORD_HEADERS
+        });
         assert.equal(res.statusCode, 404, "sidecar returned nothing → 404");
         assert.equal(calls.length, 1, "sidecar was actually consulted");
         // A non-2xx fetch must NOT poison the on-disk cache.
@@ -163,24 +504,75 @@ test("rcs attachment route: sidecar has no bytes (non-2xx) → 404, nothing pers
 
 test("rcs attachment route: sidecar fetch throws → 500 (error not leaked)", async () => {
     const cacheDir = tmpDir();
-    // A network-level failure (fetch rejects) propagates out of ensureCached → route 500s.
-    const impl = (async () => {
-        throw new Error("ECONNREFUSED");
+    const capture = makeRcsAttachmentLogCapture();
+    const privateAttachment: StoredRcsAttachment = {
+        messageId: RCS_ATTACHMENT_PRIVATE_CANARIES[0],
+        mediaID: RCS_ATTACHMENT_PRIVATE_CANARIES[1],
+        fileName: RCS_ATTACHMENT_PRIVATE_CANARIES[2],
+        mimeType: `image/jpeg; label=${RCS_ATTACHMENT_PRIVATE_CANARIES[3]}`,
+        sizeBytes: 42,
+        decryptionKey: RCS_ATTACHMENT_PRIVATE_CANARIES[6]
+    };
+    // A network-level failure propagates out of ensureCached. Its pre-sanitizer Error deliberately
+    // carries every private input the request assembled, proving the route retains metadata only.
+    const impl = (async (input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
+        const authorization = (init?.headers as Record<string, string> | undefined)?.["Authorization"] ?? "";
+        throw Object.assign(
+            new Error(
+                [
+                    String(input),
+                    authorization,
+                    privateAttachment.messageId,
+                    privateAttachment.fileName,
+                    RCS_ATTACHMENT_PRIVATE_CANARIES[4],
+                    RCS_ATTACHMENT_PRIVATE_CANARIES[7]
+                ].join(" | ")
+            ),
+            {
+                code: "ECONNRESET",
+                errno: 54,
+                status: 502,
+                path: RCS_ATTACHMENT_PRIVATE_CANARIES[4],
+                sql: RCS_ATTACHMENT_PRIVATE_CANARIES[8]
+            }
+        );
     }) as unknown as typeof fetch;
+    const mediaCache = new RcsMediaCache({
+        cacheDir,
+        sidecar: {
+            baseUrl: () => RCS_ATTACHMENT_PRIVATE_CANARIES[5],
+            secret: RCS_ATTACHMENT_PRIVATE_CANARIES[6]
+        },
+        lookup: id => (id === privateAttachment.mediaID ? privateAttachment : undefined),
+        fetchImpl: impl,
+        logger: capture.logger
+    });
     const app = Fastify();
     mountRcsAttachmentRoutes(app, {
-        cache: fakeCache(ATT),
-        mediaCache: makeMediaCache(cacheDir, impl, ATT),
+        cache: fakeCache(privateAttachment),
+        mediaCache,
         enabled: () => true,
         auth: { password: "pw" },
-        logger
+        logger: capture.logger
     });
     try {
-        const res = await app.inject({ method: "GET", url: "/api/v1/rcs/attachment/media-9/download?password=pw" });
+        const res = await app.inject({
+            method: "GET",
+            url: `/api/v1/rcs/attachment/${encodeURIComponent(privateAttachment.mediaID)}/download`,
+            headers: PASSWORD_HEADERS
+        });
         assert.equal(res.statusCode, 500, "fetch rejection surfaces as 500, not a hang or leak");
-        // The raw error text must not bleed into the response body.
-        assert.doesNotMatch(res.body, /ECONNREFUSED/, "internal error detail is not leaked to the client");
+        const requestId = assertGenericInternalError(res.json(), RCS_ATTACHMENT_PRIVATE_CANARIES);
+        for (const canary of RCS_ATTACHMENT_PRIVATE_CANARIES) {
+            assert.equal(res.body.includes(canary), false, `private canary leaked into response: ${canary}`);
+        }
         assert.equal(fs.readdirSync(cacheDir).length, 0, "nothing persisted when the fetch throws");
+        assertReviewedRcsAttachmentLogs(capture, [
+            {
+                level: "error",
+                message: `http request failed; requestId=${requestId}; ` + "code=ECONNRESET errno=54 status=502"
+            }
+        ]);
     } finally {
         await app.close();
         fs.rmSync(cacheDir, { recursive: true, force: true });
@@ -200,12 +592,51 @@ test("rcs attachment route locks out after repeated bad passwords (audit F8)", a
     });
     try {
         for (let i = 0; i < 3; i++) {
-            assert.equal((await app.inject({ method: "GET", url: "/api/v1/rcs/attachment/media-9/download?password=bad" })).statusCode, 404);
+            assert.equal(
+                (
+                    await app.inject({
+                        method: "GET",
+                        url: "/api/v1/rcs/attachment/media-9/download",
+                        headers: { authorization: "Bearer bad" }
+                    })
+                ).statusCode,
+                404
+            );
         }
-        const locked = await app.inject({ method: "GET", url: "/api/v1/rcs/attachment/media-9/download?password=pw" });
+        const locked = await app.inject({
+            method: "GET",
+            url: "/api/v1/rcs/attachment/media-9/download",
+            headers: PASSWORD_HEADERS
+        });
         assert.equal(locked.statusCode, 403, "locked out after too many failures");
     } finally {
         await app.close();
         fs.rmSync(cacheDir, { recursive: true, force: true });
+    }
+});
+
+test("RCS attachment route unexpected failures use correlated error boundaries", () => {
+    const sourcePath = new URL("../src/api/rcsAttachmentRoutes.ts", import.meta.url);
+    const source = fs.readFileSync(sourcePath, "utf8");
+    const sourceFile = ts.createSourceFile(sourcePath.pathname, source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
+    const calls: ts.CallExpression[] = [];
+    const visit = (node: ts.Node): void => {
+        if (
+            ts.isCallExpression(node) &&
+            ts.isIdentifier(node.expression) &&
+            node.expression.text === "createInternalErrorEnvelope"
+        ) {
+            calls.push(node);
+        }
+        ts.forEachChild(node, visit);
+    };
+    visit(sourceFile);
+
+    assert.equal(calls.length, 2, "audit both RCS attachment route unexpected-failure boundaries");
+    for (const call of calls) {
+        const [loggerArg, errorArg, contextArg] = call.arguments;
+        assert.equal(loggerArg?.getText(sourceFile), "deps.logger");
+        assert.equal(errorArg?.getText(sourceFile), "e");
+        assert.equal(contextArg?.getText(sourceFile), '{ kind: "http-request" }');
     }
 });

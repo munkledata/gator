@@ -1,0 +1,48 @@
+.gator-menu-item[data-hovered]:not(:disabled, [data-disabled]) {
+    color: var(--mantine-color-black);
+}
+
+.semantic-blue-note {
+    color: var(--mantine-color-blue-light-color);
+    background: var(--mantine-color-blue-light);
+}
+
+.semantic-yellow-note {
+    color: var(--mantine-color-yellow-light-color);
+    background: var(--mantine-color-yellow-light);
+}
+
+/* Preserve Mantine Card's layout and color while these panels use the smaller Paper primitive. */
+.gator-card-surface {
+    position: relative;
+    overflow: hidden;
+    display: flex;
+    flex-direction: column;
+    color: var(--mantine-color-text);
+}
+
+:where([data-mantine-color-scheme='light']) .gator-card-surface {
+    background-color: var(--mantine-color-white);
+}
+
+:where([data-mantine-color-scheme='dark']) .gator-card-surface {
+    background-color: var(--mantine-color-dark-6);
+}
+
+.gator-responsive-three-column-grid {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: var(--mantine-spacing-md);
+}
+
+@media (min-width: 48em) {
+    .gator-responsive-three-column-grid {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+}
+
+@media (min-width: 75em) {
+    .gator-responsive-three-column-grid {
+        grid-template-columns: repeat(3, minmax(0, 1fr));
+    }
+}

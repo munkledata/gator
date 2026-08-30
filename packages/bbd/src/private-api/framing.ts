@@ -10,10 +10,10 @@
 const LENGTH_BYTES = 4;
 
 /**
- * Hard cap on a single frame. A malicious local peer could otherwise send a u32
- * length prefix up to ~4 GB and dribble bytes to force unbounded buffering (this
- * decoder buffers *before* the handshake runs). 16 MiB is far above any legitimate
- * private-API frame; an oversized length is treated as a protocol violation.
+ * Hard cap on a single frame in either direction. A malicious local peer could otherwise send a
+ * u32 length prefix up to ~4 GB and dribble bytes to force unbounded buffering (the decoder buffers
+ * before the handshake runs), while an unchecked caller could allocate and send a frame outside
+ * the same wire contract. 16 MiB is far above any legitimate private-API frame.
  */
 export const MAX_FRAME_BYTES = 16 * 1024 * 1024;
 
@@ -25,9 +25,14 @@ export class FrameTooLargeError extends Error {
 }
 
 export function encodeFrame(value: unknown): Buffer {
-    const payload = Buffer.from(JSON.stringify(value), "utf8");
+    const serialized = JSON.stringify(value);
+    if (serialized === undefined) throw new TypeError("frame value did not serialize to JSON");
+    const length = Buffer.byteLength(serialized, "utf8");
+    if (length > MAX_FRAME_BYTES) throw new FrameTooLargeError(length);
+
+    const payload = Buffer.from(serialized, "utf8");
     const header = Buffer.allocUnsafe(LENGTH_BYTES);
-    header.writeUInt32LE(payload.length, 0);
+    header.writeUInt32LE(length, 0);
     return Buffer.concat([header, payload]);
 }
 

@@ -1,9 +1,19 @@
 # RCS bridge — operations runbook
 
+For general incident containment, password/device revocation, Keychain recovery, safe log handling,
+and release/rollback boundaries, use the [operator runbook](OPERATOR_RUNBOOK.md). Sections below
+explicitly labeled “prod” preserve host-specific operational history and are not generic install
+instructions.
+
 The RCS bridge relays SMS/RCS from Google Messages into the Gator server via a Go
 sidecar (`packages/rcs-sidecar/`) that embeds `libgm` and pairs as a companion device
 (the same mechanism as messages.google.com/web). This runbook covers pairing, the
 routine cookie refresh, failure modes, and keeping the protocol library current.
+
+The packaged app starts the reviewed `gator-rcs` executable directly. A source or headless launch
+must likewise build the sidecar and provide that executable through `BBD_RCS_BIN`; `go run` and
+other wrapper commands are intentionally unsupported because Gator could not prove that a wrapper's
+compiled child exited before a privacy erase.
 
 Design + phased build history: `bluebubbles-rn/docs/RCS_BRIDGE_PLAN.md`.
 
@@ -41,6 +51,22 @@ The paired session is one JSON blob (`libgm.AuthData`) persisted beside `config.
 with the saved Tachyon token, no re-pair needed. The Tachyon token auto-refreshes ~1h
 before expiry.
 
+## RCS cache at-rest decision
+
+Gator does not add a second application-level encryption layer to the refetchable RCS message and
+media cache in this remediation. The cache database and media remain plaintext to the Gator process
+inside its owner-only state boundary; use macOS FileVault when protection from offline disk access is
+required. Gator bounds message and media retention, securely replaces the logical SQLite cache and
+removes its WAL/SHM companions during unpair, and includes the complete Gator-owned cache/media roots
+in **Erase all local Gator data**.
+
+This is an explicit trade-off, not a claim that file permissions encrypt content. Adding SQLCipher or
+another page-encryption layer would introduce a new native database dependency, Keychain-coupled boot
+failure mode, and large migration that would need resumable recovery. Because this cache can be
+re-fetched after pairing, the supported recovery today is purge-and-refetch through Unpair or the
+full privacy erase. Revisit application-level cache encryption only as a separately designed,
+resumable storage migration with measured packaged-build and recovery evidence.
+
 ## Routine: cookie re-authentication (the #1 recurring task)
 
 Google cookies rotate/expire far faster than the pairing itself. The symptom is the
@@ -63,27 +89,31 @@ alert), and it surfaces as:
 If the bridge is fully **unpaired** (never paired, or you hit Unpair), re-auth returns
 `409 not paired` — run the full pairing flow instead.
 
-### Automated refresh (prod) + the token-decoy gotcha
+A password-authenticated client can also send an empty `POST /api/v1/rcs/reauth-now` request. The
+daemon then reads its own normal Firefox profile; no Google credential crosses the client boundary.
+This is a trigger, not a pairing bypass: disabled, explicitly unpaired, and incomplete Firefox
+sessions fail without changing the pairing policy.
 
-On the prod host a LaunchAgent (`com.gator.rcs-refresh`, every 15 min) runs
-`gator-rcs-refresh.py` to do the above automatically: scrape the Firefox cookies, read
-Gator's per-boot admin token from its process args, and `POST /reauth-cookies`. Both the
-script and the plist are versioned + tested under
-[`packages/rcs-sidecar/ops/`](../packages/rcs-sidecar/ops/).
+### Automated refresh (optional production-host job)
 
-**Gotcha — caused a silent prod outage on 2026-07-18:** Gator's command line carries
-short *decoy* `bbd-local-auth=` fragments *before* the real ~64-char token. The extractor
-MUST pick the **longest** `bbd-local-auth=<value>` match. An older `... | head -1` grabbed
-a 2-char decoy, logged `no Gator local-auth token`, and the cookie scrape silently stopped
-— so the bridge sat `connected:false` and every RCS send failed with no obvious cause. See
-`ops/README.md`; the fix is regression-tested in `ops/test_gator_rcs_refresh.py`.
+The versioned LaunchAgent (`com.gator.rcs-refresh`, every 15 minutes) runs a
+credential-blind helper. It sends one fixed request to Gator's owner-only
+`rcs-refresh.sock`; the daemon checks pairing policy, reads Firefox itself, and applies or
+stages the cookies. The helper receives only a fixed result and a `stale` boolean. It never
+reads a process list, admin token, cookie database, HTTP response, or caller argument, and
+there is no fallback to those legacy transports.
+
+The script, plist, migration order, permission checks, and hermetic tests live under
+[`packages/rcs-sidecar/ops/`](../packages/rcs-sidecar/ops/). They are not installed by an
+application build: deploy/reload and live-host verification remain explicit operator work.
 
 ## Failure modes
 
 | Symptom | Cause | Fix |
 |---|---|---|
 | `paired:true, connected:false`, auth-expired alert | Google cookies expired (most common) | Cookie re-auth (above) |
-| `connected:false` for a long time; refresh log says `no Gator local-auth token` | The auto-refresh couldn't read Gator's admin token (token-decoy bug, or Gator restarted) | Check `~/Library/Logs/gator-rcs-refresh.log`; ensure `ops/gator-rcs-refresh.py` picks the LONGEST `bbd-local-auth=` match; run it once by hand |
+| Refresh log says `result=unavailable` | Gator is stopped, the new socket is unavailable, or the helper/daemon versions were migrated out of order | Start/restart the upgraded app, verify `~/Library/Application Support/gator-server` is owner-only, then run the helper once by hand |
+| Refresh log says `result=unpaired`, `disabled`, or `missing-cookies` | The daemon intentionally refused a credential read or Firefox is not fully signed in | Enable/pair RCS as appropriate; keep a normal Firefox profile signed in to messages.google.com |
 | `connected:false` right after pairing, HTTP 401 on start | Cookies were stale/Chrome-DBSC-bound at capture | Re-capture in Firefox private, don't log out |
 | `ErrNoDevicesFound` during pairing | Phone not in "Google Account pairing" mode | Switch the phone's Device pairing mode, retry |
 | `ErrHadMultipleDevices` | Multiple phones on the Google account | Known libgm edge case; ensure the intended phone is the primary paired device |
@@ -97,6 +127,25 @@ Notes:
   (`rcs.db`) accretes forward from the pairing day.
 - **Typing is start-only** (libgm has no stop-typing wire message) and **reactions are
   full-state snapshots** the server diffs — both are libgm-level constraints, not bugs.
+
+## Corresponding Source and offline rebuild
+
+Every protected draft includes `gator-rcs-corresponding-source.tar.gz` beside the DMG. The archive
+contains the exact tagged main-module Go source, `go.mod`, `go.sum`, the AGPL-3.0-or-later license,
+build instructions, and vendored dependency source. It deliberately excludes retained binaries,
+`ops/`, and `spike/`.
+
+After extraction, use the Go patch version recorded in `SOURCE-MANIFEST.json` and run its exact
+offline command from the archive root:
+
+```bash
+GOTOOLCHAIN=local GOWORK=off GOPROXY=off GOSUMDB=off CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 \
+  go build -mod=vendor -trimpath -buildvcs=false -o gator-rcs .
+```
+
+The protected workflow performs this build before importing signing credentials, byte-compares the
+result with the tracked ARM64 sidecar, and then checksums and attests the archive with the other
+release subjects. Keep the source asset available for as long as its matching binary is distributed.
 
 ## Keeping libgm current (monthly)
 
@@ -118,11 +167,12 @@ back to the last-good version.
 
 ## Architecture quick map
 
-- **`packages/rcs-sidecar/`** — Go daemon embedding libgm (AGPL, separate program at
-  arm's-length IPC). Loopback HTTP + bearer. Routes: pairing, `/reauth-cookies`, `/status`,
+- **`packages/rcs-sidecar/`** — Go daemon embedding libgm (AGPL-3.0-or-later) as a separate
+  supervised process over loopback HTTP with a bearer credential. Routes: pairing, `/reauth-cookies`, `/status`,
   conversations/messages, `/send`, `/send-media`, `/send-reaction`, `/mark-read`, `/typing`,
   `/media`, and the `/events` NDJSON stream.
 - **`packages/bbd/src/rcs/`** — `RcsSidecarService` (spawn/health/restart supervision),
+  `RcsRefreshIpcService` (owner-only, single-capability scheduled-refresh socket),
   `RcsListener` (single `/events` consumer → `rcs.db` cache + fanout to socket/webhook/FCM),
   `RcsSender` (outbound routing), `rcsMapping`/`rcsReactions` (RCS ↔ v1/iMessage shapes),
   `RcsCacheStore`.
@@ -159,17 +209,46 @@ the ops-relevant summary of what the server half now does.
   envelope (new `BridgeUnavailableError` in execute.ts) instead of an ECONNREFUSED 500.
 - RCS media over 100 MB → `413 { type: "media_too_large", retryable: false }` BEFORE the
   whole-file base64 read (also an OOM guard; the 2 GiB multipart cap is for iMessage).
-- The streamed upload route is now idempotent by client `tempGuid` (shares the send ops'
-  `IdempotencyCache`, TTL raised to 10 min to cover the app's full retry-backoff ladder): a
-  retry whose first attempt actually dispatched replays the ack instead of sending the picture
-  twice.
-- `message-send-error` now carries **`retryable: true`** for SEND-PHASE failures (transport /
-  bridge-down / sidecar 5xx — nothing reached Google, so a client re-send can't duplicate);
-  delivery-phase `failed` frames from RcsListener stay non-retryable. On a background
-  send-phase failure the cached immediate-ack is **evicted** first, so the app's same-tempGuid
-  retry re-dispatches instead of replaying a stale success.
-- Protocol envelope additions (additive, backward-compatible): statuses 413 + 503, and an
+- The streamed upload route is idempotent by client `tempGuid` and shares the client-send ledger.
+  Reservations are committed to an owner-only SQLite file before dispatch. In-flight,
+  crash-interrupted, and ambiguous records do **not** expire; only a confirmed result receives the
+  15-minute replay TTL. A retry therefore replays a confirmed/provisional acknowledgement or returns
+  `idempotency_outcome_unknown` with `retryable: false` instead of sending the picture twice. A key
+  reused for different content returns `409 idempotency_key_reused`.
+- JSON attachment, contact-card, new-chat, and scheduled sends use the same fail-closed model.
+  Scheduled occurrences use a separate owner-only database, so a client-selected `tempGuid` cannot
+  collide with an internal scheduled-part key. If either database cannot be opened or validated at
+  startup, the daemon stops rather than forgetting a possibly dispatched send.
+- `message-send-error` carries **`retryable: true`** only for a proven pre-dispatch refusal
+  (currently loopback `ECONNREFUSED`). Timeouts, resets, and sidecar HTTP errors are ambiguous:
+  the send may have reached Google, so they are non-retryable and replace the provisional ack with
+  an outcome-unknown tombstone for future retries.
+  Synchronous RCS and iMessage/AppleScript sends similarly retain ambiguous failures. The dormant
+  Private API transport code retains its historical socket-close and acknowledgement-timeout
+  classification, but production starts no helper socket and cannot dispatch through that path.
+  Delivery-phase `failed` frames from RcsListener also stay non-retryable.
+- Detached RCS media dispatch is limited to one maximum-size encoded payload at a time. Additional
+  work receives a typed, retryable 503 instead of multiplying peak raw/base64/JSON memory.
+- Protocol envelope additions (additive, backward-compatible): statuses 409 + 413 + 503, and an
   optional `error.retryable` boolean.
+
+### Recovering idempotency capacity
+
+Unknown/crash records deliberately consume one of 4,096 bounded slots indefinitely. There is no
+automatic or public clear endpoint because deleting an unresolved record can send the same message
+twice. If the server reports `idempotency_capacity_exhausted`:
+
+1. Stop Gator and back up `send-idempotency.db` and `scheduled-send-idempotency.db` from the daemon's
+   application-data directory.
+2. Correlate the affected key with Messages/Google Messages history and the originating client's
+   outgoing queue. Keep any row whose delivery cannot be proved.
+3. Remove a row only when delivery is proven not to have happened, or after disabling every client
+   retry that could reuse it. For a scheduled key, also verify that its occurrence is already
+   terminal in the scheduled-message store.
+4. Restart Gator and retain the backup until normal sends have been verified.
+
+This is intentionally an expert recovery procedure. A future operator tool should perform the same
+checks rather than exposing an unsafe “clear all” button.
 
 **Diagnosing a send failure now:** a 503 `bridge_unavailable` = sidecar child restarting
 (supervisor relaunches with backoff); error code 503/504 on `message-send-error` = sidecar

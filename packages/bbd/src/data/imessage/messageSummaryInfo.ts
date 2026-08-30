@@ -2,6 +2,8 @@ import * as bplist from "bplist-parser";
 import { appleDateToUnixMs } from "./appleConstants";
 import { attributedBodyText } from "./attributedBody";
 
+const CANONICAL_PART_INDEX = /^(?:0|[1-9][0-9]*)$/;
+
 /**
  * Parse the chat.db `message.message_summary_info` BLOB (macOS 13+) — an edited or unsent
  * ("retracted") message's per-part history — into a small, client-ready wire shape.
@@ -38,7 +40,7 @@ export function parseMessageSummaryInfo(blob: unknown): MessageSummaryInfo | nul
     if (!Buffer.isBuffer(blob) || blob.length < 8) return null;
     if (blob.toString("utf8", 0, 6) !== "bplist") return null;
     try {
-        const res = (bplist as unknown as { parseBuffer: (b: Buffer) => unknown[] }).parseBuffer(blob);
+        const res = bplist.parseBuffer<unknown>(blob);
         const root = (Array.isArray(res) ? res[0] : res) as Record<string, unknown> | undefined;
         if (!root || typeof root !== "object") return null;
 
@@ -48,9 +50,10 @@ export function parseMessageSummaryInfo(blob: unknown): MessageSummaryInfo | nul
         if (ec && typeof ec === "object" && !Array.isArray(ec)) {
             const editedParts: Record<number, { date: number | null; text: string | null }[]> = {};
             for (const [key, value] of Object.entries(ec as Record<string, unknown>)) {
+                if (!CANONICAL_PART_INDEX.test(key)) continue;
                 const partIndex = Number(key);
-                if (!Number.isInteger(partIndex) || partIndex < 0) continue;
-                if (!Array.isArray(value)) continue;
+                if (!Number.isSafeInteger(partIndex)) continue;
+                if (!Array.isArray(value) || value.length === 0) continue;
                 editedParts[partIndex] = value.map(rev => {
                     const r = (rev ?? {}) as Record<string, unknown>;
                     // `d` is Cocoa SECONDS since 2001 — scale explicitly, never via the auto heuristic.
@@ -63,7 +66,9 @@ export function parseMessageSummaryInfo(blob: unknown): MessageSummaryInfo | nul
 
         const rp = root["rp"];
         if (Array.isArray(rp)) {
-            const retractedParts = rp.filter((n): n is number => Number.isInteger(n));
+            const retractedParts = rp.filter(
+                (n): n is number => typeof n === "number" && Number.isSafeInteger(n) && n >= 0
+            );
             if (retractedParts.length > 0) out.retractedParts = retractedParts;
         }
 

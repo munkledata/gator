@@ -1,4 +1,4 @@
-import { createECDH, createHmac, createCipheriv, randomBytes } from "node:crypto";
+import { createECDH, createHmac, createCipheriv, ECDH, randomBytes } from "node:crypto";
 
 /**
  * Web Push message encryption — RFC 8291 (aes128gcm content encoding, RFC 8188).
@@ -11,6 +11,60 @@ import { createECDH, createHmac, createCipheriv, randomBytes } from "node:crypto
 
 const hmac = (key: Buffer, data: Buffer): Buffer => createHmac("sha256", key).update(data).digest();
 const info = (label: string): Buffer => Buffer.from(label, "utf8"); // labels include their trailing NUL
+const BASE64URL_PATTERN = /^[A-Za-z0-9_-]+={0,2}$/u;
+const INVALID_P256DH_MESSAGE = "invalid Web Push p256dh key";
+const INVALID_AUTH_MESSAGE = "invalid Web Push auth secret";
+
+function decodeCanonicalBase64Url(value: string): Buffer | undefined {
+    if (!BASE64URL_PATTERN.test(value)) return undefined;
+    const paddingIndex = value.indexOf("=");
+    const unpadded = paddingIndex === -1 ? value : value.slice(0, paddingIndex);
+    const paddingLength = value.length - unpadded.length;
+    const remainder = unpadded.length % 4;
+    if (remainder === 1) return undefined;
+    const canonicalPaddingLength = (4 - remainder) % 4;
+    if (paddingLength !== 0 && paddingLength !== canonicalPaddingLength) return undefined;
+    const decoded = Buffer.from(unpadded, "base64url");
+    return decoded.toString("base64url") === unpadded ? decoded : undefined;
+}
+
+function decodeP256dh(value: string): Buffer | undefined {
+    const decoded = decodeCanonicalBase64Url(value);
+    if (!decoded || decoded.length !== 65 || decoded[0] !== 4) return undefined;
+    try {
+        const converted = Buffer.from(
+            ECDH.convertKey(decoded, "prime256v1", undefined, undefined, "uncompressed")
+        );
+        return converted.equals(decoded) ? decoded : undefined;
+    } catch {
+        return undefined;
+    }
+}
+
+function decodeAuth(value: string): Buffer | undefined {
+    const decoded = decodeCanonicalBase64Url(value);
+    return decoded?.length === 16 ? decoded : undefined;
+}
+
+export function isValidWebPushP256dh(value: string): boolean {
+    return decodeP256dh(value) !== undefined;
+}
+
+export function isValidWebPushAuth(value: string): boolean {
+    return decodeAuth(value) !== undefined;
+}
+
+/** Decode the exact browser key material accepted at registration and delivery time. */
+export function decodeWebPushSubscriptionKeys(
+    p256dh: string,
+    auth: string
+): { uaPublic: Buffer; authSecret: Buffer } {
+    const uaPublic = decodeP256dh(p256dh);
+    if (!uaPublic) throw new Error(INVALID_P256DH_MESSAGE);
+    const authSecret = decodeAuth(auth);
+    if (!authSecret) throw new Error(INVALID_AUTH_MESSAGE);
+    return { uaPublic, authSecret };
+}
 
 export interface EncryptResult {
     /** The full aes128gcm body: header (salt|rs|idlen|keyid) + encrypted record. */
@@ -32,8 +86,7 @@ export interface EncryptOptions {
 }
 
 export function encryptAes128gcm(plaintext: Buffer, p256dhB64: string, authB64: string, opts: EncryptOptions = {}): EncryptResult {
-    const uaPublic = Buffer.from(p256dhB64, "base64url"); // receiver public key (65-byte point)
-    const authSecret = Buffer.from(authB64, "base64url"); // 16-byte auth secret
+    const { uaPublic, authSecret } = decodeWebPushSubscriptionKeys(p256dhB64, authB64);
     const salt = opts.salt ?? randomBytes(16);
     const rs = opts.recordSize ?? 4096;
 

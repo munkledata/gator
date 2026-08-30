@@ -1,5 +1,6 @@
 import type { EventBus } from "../../core/bus";
 import type { Logger } from "../../core/logger";
+import { formatSafeErrorMetadata } from "../../core/safeError";
 import type { DomainEvents } from "../../events";
 import type { MessageReader } from "./MessageReader";
 import type { DeletedMessageReader } from "./DeletedMessageReader";
@@ -10,6 +11,13 @@ import { isPendingScheduled } from "./appleConstants";
 export interface CursorStore {
     load(): Promise<Cursor>;
     save(cursor: Cursor): Promise<void>;
+}
+
+export interface IMessageListenerStatus {
+    messageReadFailed: boolean;
+    deletionReadFailed: boolean;
+    pollFailed: boolean;
+    cursorSaveFailed: boolean;
 }
 
 const asNumber = (v: unknown): number => (typeof v === "number" ? v : 0);
@@ -36,6 +44,11 @@ export class IMessageListener {
     readonly #bus: EventBus<DomainEvents>;
     readonly #logger: Logger;
     #cursor: Cursor = INITIAL_CURSOR;
+    #pollTail: Promise<void> = Promise.resolve();
+    #messageReadFailed = false;
+    #deletionReadFailed = false;
+    #pollFailed = false;
+    #cursorSaveFailed = false;
 
     constructor(
         reader: MessageReader,
@@ -59,8 +72,43 @@ export class IMessageListener {
         return this.#cursor;
     }
 
+    /** Retained poll outcomes only; no database, cursor-store, or event-bus work. */
+    status(): IMessageListenerStatus {
+        return {
+            messageReadFailed: this.#messageReadFailed,
+            deletionReadFailed: this.#deletionReadFailed,
+            pollFailed: this.#pollFailed,
+            cursorSaveFailed: this.#cursorSaveFailed
+        };
+    }
+
     /** Read the delta since the cursor, emit events, advance + persist the cursor. */
-    async poll(): Promise<number> {
+    poll(): Promise<number> {
+        const result = this.#pollTail.then(() => this.#pollOnce());
+        const observed = result.then(
+            count => {
+                this.#pollFailed = false;
+                return count;
+            },
+            error => {
+                this.#pollFailed = true;
+                throw error;
+            }
+        );
+        // Preserve strict FIFO admission without letting one rejected save poison later polls.
+        this.#pollTail = observed.then(
+            () => undefined,
+            () => undefined
+        );
+        return observed;
+    }
+
+    /** Settle only after every poll admitted before watcher shutdown has finished its physical work. */
+    drain(): Promise<void> {
+        return this.#pollTail;
+    }
+
+    async #pollOnce(): Promise<number> {
         const previous = this.#cursor;
         // A transient chat.db read failure (SQLITE_BUSY/IOERR while Messages is writing) must degrade
         // to "no message changes this tick" + a log, never throw out of poll (audit F19). We do NOT
@@ -74,8 +122,12 @@ export class IMessageListener {
             const result = this.#reader.readSince(previous);
             rows = result.rows;
             cursor = result.cursor;
+            this.#messageReadFailed = false;
         } catch (e) {
-            this.#logger.error("readSince failed; skipping message changes this poll (message marks unchanged)", e);
+            this.#messageReadFailed = true;
+            this.#logger.error(
+                `imessage poll message read failed; message cursor unchanged; ${formatSafeErrorMetadata(e)}`
+            );
         }
 
         let suppressed = 0;
@@ -108,17 +160,30 @@ export class IMessageListener {
                 for (const d of del.rows) this.#bus.emit("message-deleted", d);
                 deletedCount = del.rows.length;
                 nextCursor = { ...nextCursor, maxDeleteDate: del.maxDeleteDate };
+                this.#deletionReadFailed = false;
             } catch (e) {
-                this.#logger.error("deletion read failed; skipping deletions this poll (cursor unchanged)", e);
+                this.#deletionReadFailed = true;
+                this.#logger.error(
+                    `imessage poll deletion read failed; deletion cursor unchanged; ${formatSafeErrorMetadata(e)}`
+                );
             }
         }
 
         if (rows.length > 0 || deletedCount > 0) {
+            // Publish the new in-memory mark only after its durable copy succeeds. If persistence
+            // fails, the caller logs the rejection and the next watcher tick rereads these rows;
+            // duplicate delivery is safer than suppressing them until the daemon restarts.
+            try {
+                await this.#cursorStore.save(nextCursor);
+                this.#cursorSaveFailed = false;
+            } catch (error) {
+                this.#cursorSaveFailed = true;
+                throw error;
+            }
             this.#cursor = nextCursor;
-            await this.#cursorStore.save(nextCursor);
             this.#logger.debug(
-                `emitted ${rows.length - suppressed} change(s) (${suppressed} pending Send-Later suppressed) + ` +
-                    `${deletedCount} deletion(s); cursor at ROWID ${nextCursor.lastRowId}`
+                `imessage poll completed; changes_emitted=${rows.length - suppressed} ` +
+                    `pending_suppressed=${suppressed} deletions_emitted=${deletedCount}`
             );
         }
         return rows.length + deletedCount;

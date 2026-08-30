@@ -1,8 +1,7 @@
 import { describe, test, expect, vi, beforeEach, afterEach } from "vitest";
-import { renderWithProviders, screen, userEvent, waitFor, cleanup } from "../../test/testUtils";
+import { act, renderWithProviders, screen, userEvent, waitFor, cleanup } from "../../test/testUtils";
 
-// The component imports the app store singleton (pulls in lib/apiClient) and one IPC
-// helper. Stub the socket layer and the IPC call.
+// Stub the transport layer and native requirements call used by the component.
 vi.mock("lib/apiClient", () => ({
     invoke: vi.fn().mockResolvedValue(undefined),
     onEvent: vi.fn(),
@@ -13,16 +12,18 @@ vi.mock("../utils/IpcUtils", () => ({
     getPrivateApiRequirements: vi.fn().mockResolvedValue([])
 }));
 
+import { invoke } from "lib/apiClient";
 import { getPrivateApiRequirements } from "../utils/IpcUtils";
 import { PrivateApiRequirements } from "./PrivateApiRequirements";
+import type { PrivateApiRequirementStatus } from "../slices/RuntimeStatusSlice";
 
 // globals:false disables Testing Library's automatic per-test cleanup, so do it here.
 afterEach(cleanup);
 beforeEach(() => vi.clearAllMocks());
 
-// The list is read from Redux (state.config.private_api_requirements).
-const withRequirements = (requirements: Array<Record<string, unknown>>) => ({
-    preloadedState: { config: { private_api_requirements: requirements } }
+// The list is live host status, separate from persisted configuration.
+const withRequirements = (requirements: PrivateApiRequirementStatus[]) => ({
+    preloadedState: { runtimeStatus: { permissions: [], privateApiRequirements: requirements } }
 });
 
 describe("PrivateApiRequirements", () => {
@@ -39,6 +40,13 @@ describe("PrivateApiRequirements", () => {
         expect(screen.getByText("Pass")).toBeInTheDocument();
         expect(screen.getByText("SIP Disabled")).toBeInTheDocument();
         expect(screen.getByText("Fail")).toBeInTheDocument();
+        const heading = screen.getByRole("heading", { level: 3, name: "Private API Requirements" });
+        const region = screen.getByRole("region", { name: "Private API Requirements" });
+        expect(region).toHaveAttribute("aria-labelledby", heading.id);
+        expect(region).toHaveAttribute("aria-busy", "false");
+        const styles = window.getComputedStyle(region);
+        expect(styles.width).toBe("100%");
+        expect(styles.maxWidth).toContain("20.3125rem");
     });
 
     test("renders no list items when there are no requirements", () => {
@@ -49,31 +57,130 @@ describe("PrivateApiRequirements", () => {
         expect(screen.queryByText("Fail")).not.toBeInTheDocument();
     });
 
-    test("clicking the refresh icon re-fetches the requirements", async () => {
-        const { container } = renderWithProviders(
+    test("the named refresh button re-fetches requirements from the keyboard", async () => {
+        renderWithProviders(
             <PrivateApiRequirements />,
             withRequirements([{ name: "Helper Installed", pass: true, solution: "" }])
         );
 
-        // Header refresh icon is the first svg on the page.
-        const icons = container.querySelectorAll("svg");
-        icons[0].dispatchEvent(new MouseEvent("click", { bubbles: true }));
+        const refreshButton = screen.getByRole("button", { name: "Refresh Private API requirements" });
+        expect(refreshButton.tagName).toBe("BUTTON");
+        expect(refreshButton).toHaveAttribute("type", "button");
+        expect(refreshButton.querySelector("svg")).toHaveAttribute("aria-hidden", "true");
+        expect(refreshButton.querySelector("svg")).toHaveAttribute("focusable", "false");
+        refreshButton.focus();
+        await userEvent.keyboard("{Enter}");
 
         await waitFor(() => expect(getPrivateApiRequirements).toHaveBeenCalledTimes(1));
     });
 
-    test("hovering the info icon on a failing row reveals its solution", async () => {
-        const { container } = renderWithProviders(
+    test("the help button reveals and closes a failing requirement's solution from the keyboard", async () => {
+        renderWithProviders(
             <PrivateApiRequirements />,
             withRequirements([{ name: "SIP Disabled", pass: false, solution: "Please disable SIP" }])
         );
 
-        // For a failing row the svgs are: [0] refresh, [1] info circle. It's a HoverCard.
-        const info = container.querySelectorAll("svg")[1];
-        await userEvent.hover(info);
+        const helpButton = screen.getByRole("button", { name: "How to fix SIP Disabled" });
+        expect(helpButton.tagName).toBe("BUTTON");
+        expect(helpButton).toHaveAttribute("type", "button");
+        expect(helpButton.querySelector("svg")).toHaveAttribute("aria-hidden", "true");
+        expect(helpButton.querySelector("svg")).toHaveAttribute("focusable", "false");
+        helpButton.focus();
+        await userEvent.keyboard("{Enter}");
 
-        // HoverCard dropdown renders into a portal at the document level.
-        expect(await screen.findByText("Please disable SIP")).toBeInTheDocument();
+        const solution = await screen.findByText("Please disable SIP");
+        expect(solution).toBeInTheDocument();
         expect(screen.getByText("How to Fix")).toBeInTheDocument();
+        expect(helpButton).toHaveAttribute("aria-expanded", "true");
+
+        await userEvent.keyboard("{Escape}");
+
+        await waitFor(() => expect(solution).not.toBeInTheDocument());
+        await waitFor(() => expect(helpButton).toHaveFocus());
+        expect(helpButton).toHaveAttribute("aria-expanded", "false");
+    });
+
+    test("requirements refresh preserves focus through progress, failure, and recovery", async () => {
+        const refreshedRequirements = [{ name: "Helper Installed", pass: true, solution: "" }];
+        const controlledRequest = () => {
+            let resolve!: (value: unknown) => void;
+            let reject!: (reason?: unknown) => void;
+            const promise = new Promise<unknown>((resolvePromise, rejectPromise) => {
+                resolve = resolvePromise;
+                reject = rejectPromise;
+            });
+            return { promise, resolve, reject };
+        };
+        const failedRequest = controlledRequest();
+        const successfulRequest = controlledRequest();
+        (getPrivateApiRequirements as ReturnType<typeof vi.fn>)
+            .mockReturnValueOnce(failedRequest.promise)
+            .mockReturnValueOnce(successfulRequest.promise);
+        const rendered = renderWithProviders(<>
+            <button type="button">Outside focus target</button>
+            <PrivateApiRequirements />
+        </>);
+
+        const region = screen.getByRole("region", { name: "Private API Requirements" });
+        const refreshButton = screen.getByRole("button", { name: "Refresh Private API requirements" });
+        await userEvent.click(refreshButton);
+        expect(region).toHaveFocus();
+        expect(region).toHaveAttribute("aria-busy", "true");
+        expect(refreshButton).toBeDisabled();
+
+        await act(async () => {
+            failedRequest.reject(new Error("sensitive IPC detail"));
+            await failedRequest.promise.catch(() => undefined);
+        });
+
+        expect(await screen.findByRole("alert"))
+            .toHaveTextContent("Unable to check Private API requirements.");
+        expect(screen.getAllByRole("alert")).toHaveLength(1);
+        expect(screen.queryByText(/sensitive IPC detail/i)).not.toBeInTheDocument();
+        expect(region).toHaveFocus();
+        expect(region).toHaveAttribute("aria-busy", "false");
+        await waitFor(() => expect(refreshButton).not.toBeDisabled());
+
+        await userEvent.click(refreshButton);
+        expect(region).toHaveFocus();
+        expect(region).toHaveAttribute("aria-busy", "true");
+        expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+
+        const outside = screen.getByRole("button", { name: "Outside focus target" });
+        outside.focus();
+        await act(async () => {
+            successfulRequest.resolve(refreshedRequirements);
+            await successfulRequest.promise;
+        });
+
+        await waitFor(() => expect(getPrivateApiRequirements).toHaveBeenCalledTimes(2));
+        await waitFor(() => expect(rendered.store.getState().runtimeStatus.privateApiRequirements)
+            .toEqual(refreshedRequirements));
+        expect(region).toHaveAttribute("aria-busy", "false");
+        expect(outside).toHaveFocus();
+        expect(invoke).not.toHaveBeenCalled();
+        expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    });
+
+    test("marks the named requirements region busy only while refresh is pending", async () => {
+        let resolveRefresh: (value: Array<Record<string, unknown>>) => void = () => undefined;
+        (getPrivateApiRequirements as ReturnType<typeof vi.fn>).mockReturnValueOnce(
+            new Promise(resolve => { resolveRefresh = resolve; })
+        );
+        renderWithProviders(<PrivateApiRequirements />);
+
+        const region = screen.getByRole("region", { name: "Private API Requirements" });
+        const refreshButton = screen.getByRole("button", { name: "Refresh Private API requirements" });
+        expect(region).toHaveAttribute("aria-busy", "false");
+
+        await userEvent.click(refreshButton);
+
+        expect(region).toHaveAttribute("aria-busy", "true");
+        expect(refreshButton).toBeDisabled();
+
+        await act(async () => resolveRefresh([]));
+
+        await waitFor(() => expect(region).toHaveAttribute("aria-busy", "false"));
+        expect(refreshButton).not.toBeDisabled();
     });
 });

@@ -1,0 +1,19 @@
+@keyframes private-api-status-refresh-spin {
+    from {
+        transform: rotate(0deg);
+    }
+
+    to {
+        transform: rotate(360deg);
+    }
+}
+
+.private-api-status-refresh-icon {
+    animation: private-api-status-refresh-spin 1s linear infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+    .private-api-status-refresh-icon {
+        animation: none;
+    }
+}

@@ -1,0 +1,92 @@
+{
+  "schemaVersion": 1,
+  "scope": "Git-tracked executable payloads copied from packages/server/appResources; sourceSignature and provenance.sourceBinarySha256 describe the tracked pre-packaging payload, provenance and securityReview describe its admitted source, while size and sha256 are refreshed after packaging re-signs the copied payload",
+  "files": [
+    {
+      "path": "packages/server/appResources/macos/daemons/gator-rcs/arm64/gator-rcs",
+      "product": "gator-rcs",
+      "version": "same-commit",
+      "size": 13901730,
+      "sha256": "b882b773c484ddbc32bb1b62180dc6247e86c7651c49f8a0d4ee2a58024a4f31",
+      "architectures": ["arm64"],
+      "sourceSignature": {
+        "kind": "linker-signed-adhoc"
+      },
+      "license": {
+        "spdx": "AGPL-3.0-or-later",
+        "sourceFile": "packages/rcs-sidecar/LICENSE",
+        "packagedPath": "licenses/gator-rcs-AGPL-3.0-or-later.txt",
+        "sha256": "0d96a4ff68ad6d4b6f1f30f713b18d5184912ba8dd389f86aa7710db079abcb0",
+        "correspondingSourceAsset": "gator-rcs-corresponding-source.tar.gz",
+        "sourceRevision": "same-commit"
+      },
+      "provenance": {
+        "status": "same-commit-source",
+        "sourceDirectory": "packages/rcs-sidecar",
+        "sourceRevision": "same-commit",
+        "sourceBinarySha256": "b882b773c484ddbc32bb1b62180dc6247e86c7651c49f8a0d4ee2a58024a4f31",
+        "goModSha256": "e0757c70ce8e3f4e2020280d69066b1fecc645d766febc5df7e146937f1a9575",
+        "goSumSha256": "170fbdb4342cd350980623533a8a9155096b863378417d7e936333246cad9a98",
+        "buildCommand": "GOTOOLCHAIN=go1.25.14 CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -trimpath -buildvcs=false -o <output> ."
+      },
+      "securityReview": {
+        "status": "source-scanned-in-ci",
+        "note": "go test, go vet, and govulncheck run against this same pinned module graph"
+      }
+    },
+    {
+      "path": "packages/server/appResources/macos/daemons/zrok/arm64/zrok",
+      "product": "zrok",
+      "version": "2.0.4",
+      "size": 91046448,
+      "sha256": "e33e92b5510bf7854e38548c5e2f54f535bac62af8db5996ec65152378787104",
+      "architectures": ["arm64"],
+      "sourceSignature": {
+        "kind": "adhoc",
+        "identifier": "zrok2",
+        "hardenedRuntime": true,
+        "entitlements": [],
+        "verification": "valid"
+      },
+      "license": {
+        "spdx": "Apache-2.0",
+        "sourceFile": "packages/server/appResources/licenses/zrok-2.0.4-Apache-2.0.txt",
+        "packagedPath": "licenses/zrok-2.0.4-Apache-2.0.txt",
+        "sha256": "a1ac6968b53d0542a930420fc9933ee1ec3644bcf4278c77e8909c1876349dee"
+      },
+      "provenance": {
+        "status": "verified-upstream-release",
+        "sourceRepository": "https://github.com/openziti/zrok",
+        "sourceRevision": "6ff920390e77bf04b8e64871a049400cc417d871",
+        "releaseUrl": "https://github.com/openziti/zrok/releases/tag/v2.0.4",
+        "archiveUrl": "https://github.com/openziti/zrok/releases/download/v2.0.4/zrok_2.0.4_darwin_arm64.tar.gz",
+        "archiveSha256": "ad90ee0730bdd066a0a95c1f57bb250bac1b2d5c474ba662043820ea0d2b7e86",
+        "archiveMember": "zrok2",
+        "upstreamPayloadSha256": "82fd31ae9f4c7e73dfd96f1206f4ec828a235c5ea1f9af3e9ed0131a11e1bb17",
+        "sourceArchiveUrl": "https://github.com/openziti/zrok/releases/download/v2.0.4/source-v2.0.4.tar.gz",
+        "sourceArchiveSha256": "4da44266316277b4f4b219dd22098534d273f52b08950fca1b22914aebf6f393",
+        "sbomUrl": "https://github.com/openziti/zrok/releases/download/v2.0.4/sbom-v2.0.4.spdx.json",
+        "sbomSha256": "ca672b464d946a166579a717e0951c12cf6435c379711e398d92cadf971d2bd6",
+        "attestation": {
+          "predicateType": "https://slsa.dev/provenance/v1",
+          "signerWorkflow": "https://github.com/openziti/zrok/.github/workflows/release.yml@refs/tags/v2.0.4",
+          "sourceRef": "refs/tags/v2.0.4",
+          "sourceRevision": "6ff920390e77bf04b8e64871a049400cc417d871",
+          "runnerEnvironment": "github-hosted",
+          "transparencyLog": "https://rekor.sigstore.dev"
+        },
+        "upstreamSourceSignature": {
+          "kind": "developer-id",
+          "teamIdentifier": "MN5S649TXM",
+          "verification": "invalid",
+          "note": "The checksum- and attestation-matched upstream payload reports this Team ID but fails macOS strict code-signature verification."
+        },
+        "admissionTransform": "codesign --force --sign - --identifier zrok2 --options runtime --timestamp=none <verified-upstream-payload>"
+      },
+      "securityReview": {
+        "status": "reviewed-v2-release",
+        "note": "The adapter uses only the reviewed v2 public-share path with explicit open, headless, and force-local flags. Package and live-tunnel verification remain final release gates."
+      }
+    }
+  ]
+}

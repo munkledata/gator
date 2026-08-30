@@ -1,4 +1,9 @@
 # Gator Production Security Report
+
+> **Historical snapshot — superseded 2026-08-04.** This report preserves evidence verified on
+> 2026-07-30. For current priorities and open/closed status, use
+> [`REMEDIATION_PLAN_2026-08-03.md`](REMEDIATION_PLAN_2026-08-03.md) for current repository-wide status.
+
 **Host:** bubbless-macbook-pro (`100.88.163.43` tailnet / `192.168.1.11` LAN) · **Repo:** `bluebubbles-server` @ master, v2.0.12 (deployed) · **Date:** 2026-07-30
 
 Every finding below was verified against the running system or the actual source. Items that did not survive verification have been dropped or downgraded and the reasoning is stated inline. Findings that appeared in more than one review pass have been merged into a single entry.
@@ -7,10 +12,13 @@ Every finding below was verified against the running system or the actual source
 
 ## Summary
 
+Every state in this table describes the 2026-07-30 audit checkpoint unless a later correction is
+stated explicitly.
+
 | # | Severity | Finding |
 |---|----------|---------|
-| 1 | **Critical** | Real Google account cookies are still anonymously downloadable from your public GitHub repo |
-| 2 | **High** | Socket.IO completely bypasses Caddy's admin-endpoint block — full config rewrite with just the password |
+| 1 | **Critical** | Google account cookies were anonymously downloadable during the 2026-07-30 verification; current rotation/purge evidence is tracked by SEC-12 |
+| 2 | **High** | Socket.IO bypassed Caddy's admin-endpoint block at the audit checkpoint; the isolation fix now has regression coverage |
 | 3 | **High** | 100 MB request bodies are buffered and parsed *before* any authentication check |
 | 4 | **Medium** | The live password sits in cleartext ~16,700 times in Caddy's logs, because the API accepts passwords in URLs |
 | 5 | **Medium** | SSH accepts passwords from the whole LAN and tailnet, and every SSH session inherits Full Disk Access |
@@ -26,9 +34,11 @@ Every finding below was verified against the running system or the actual source
 
 ---
 
-## 1. 🔴 CRITICAL — Real Google account cookies are still publicly downloadable from GitHub
+## 1. 🔴 CRITICAL — Google account cookies were publicly downloadable at the audit checkpoint
 
-**What:** The "history purge" on 2026-07-18 rewrote your branch, but GitHub kept the old commit objects. The leaked Google cookie jar is still served to anyone, with no GitHub account required.
+**What was verified on 2026-07-30:** The "history purge" on 2026-07-18 rewrote your branch, but
+GitHub kept the old commit objects. The leaked Google cookie jar was served without a GitHub account.
+Current external rotation and object-purge status cannot be proven from this repository; see SEC-12.
 
 **Where:**
 - `github.com/munkledata/gator` @ commit `557039c4fdc79b4c5c372f14fcaa47b1f3867f08`
@@ -67,7 +77,10 @@ gitleaks protect --staged   # wire this into a pre-commit hook
 
 ---
 
-## 2. 🟠 HIGH — Socket.IO bypasses Caddy's admin block entirely
+## 2. 🟠 HIGH — Socket.IO bypassed Caddy's admin block at the audit checkpoint
+
+> **Resolved-status note (2026-08-04):** The admin-isolation flaw described below was fixed in code
+> and covered by regression tests. The original live evidence remains here for the historical record.
 
 **What:** Caddy blocks `POST /api/v1/admin/config` with a 404, but the daemon re-exposes the exact same operation as a Socket.IO event on `/socket.io/*`, which Caddy *does* proxy. A remote caller with only the shared password can rewrite your entire server config.
 
@@ -590,4 +603,5 @@ Drop the `010-hardening.conf` from finding 5 in place and kickstart sshd. **Conf
 
 ---
 
-*Everything else in this report is real but can be scheduled. The items above are the ones where the gap between "someone could" and "someone can, right now" is smallest.*
+*At the 2026-07-30 checkpoint, the remaining findings were considered schedulable; the items above
+had the smallest gap between "someone could" and "someone can, right now."*

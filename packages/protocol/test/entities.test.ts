@@ -12,12 +12,11 @@ import type { ContactCardV1, MessageV1, ServerInfoV1 } from "../src/v1/index";
 // additive contact-card contract via typed object literals: a rename/removal of a field breaks the
 // package's `tsc --noEmit` typecheck, and the runtime asserts document the intended shape.
 //
-// The typed literals below document the shape, but the package's own `tsc` config only includes
-// `src` (not `test`), and `tsx --test` strips types at runtime — so those annotations alone are
-// never actually checked. `assertContract` closes that gap: it runs the real compiler over a
-// fixture of positive (must compile) + negative (`@ts-expect-error`, must be rejected) cases, so
-// this file FAILS at `tsx --test` time if a required field goes optional, a field's type changes,
-// or a new required field is added to the wire contract.
+// The package now typechecks these typed literals through `tsconfig.test.json`. `assertContract`
+// adds a separate runtime-test ratchet: it runs the real compiler over a fixture of positive
+// (must compile) + negative (`@ts-expect-error`, must be rejected) cases, so this file also FAILS
+// at `tsx --test` time if a required field goes optional, a field's type changes, or a new required
+// field is added to the wire contract.
 
 const here = dirname(fileURLToPath(import.meta.url));
 const entitiesModule = resolve(here, "../src/v1/index");
@@ -154,7 +153,7 @@ test("MessageV1.payloadData carries decoded rich-link metadata; the field is pre
     `);
 });
 
-test("ServerInfoV1 carries supports_send_contact as a boolean capability flag", () => {
+test("ServerInfoV1 carries required boolean capability flags", () => {
     const info: ServerInfoV1 = {
         version: "1",
         server_version: "1",
@@ -162,12 +161,19 @@ test("ServerInfoV1 carries supports_send_contact as a boolean capability flag", 
         private_api: false,
         proxy_service: null,
         supports_header_auth: true,
+        supports_socket_auth: true,
+        supports_download_grants: true,
+        legacy_query_auth: true,
+        legacy_query_auth_deprecated: true,
+        legacy_query_auth_removal_date: "2027-02-01",
         supports_message_deleted: false,
         supports_send_contact: true,
         supports_icloud_account: false
     };
     assert.equal(info.supports_send_contact, true);
     assert.equal(typeof info.supports_send_contact, "boolean");
+    assert.equal(info.supports_download_grants, true);
+    assert.equal(typeof info.supports_download_grants, "boolean");
     assert.equal(info.supports_icloud_account, false);
     assert.equal(typeof info.supports_icloud_account, "boolean");
 
@@ -184,5 +190,13 @@ test("ServerInfoV1 carries supports_send_contact as a boolean capability flag", 
         // @ts-expect-error supports_send_contact is required, not optional
         const missing: Pick<ServerInfoV1, "supports_send_contact"> = {};
         void missing;
+        const downloadGrants: Pick<ServerInfoV1, "supports_download_grants"> = { supports_download_grants: true };
+        void downloadGrants;
+        // @ts-expect-error supports_download_grants must be a boolean, not a string
+        const wrongDownloadGrantType: Pick<ServerInfoV1, "supports_download_grants"> = { supports_download_grants: "yes" };
+        void wrongDownloadGrantType;
+        // @ts-expect-error supports_download_grants is required, not optional
+        const missingDownloadGrants: Pick<ServerInfoV1, "supports_download_grants"> = {};
+        void missingDownloadGrants;
     `);
 });

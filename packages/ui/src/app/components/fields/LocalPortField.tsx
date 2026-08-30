@@ -1,30 +1,55 @@
-import React, { useEffect, useState } from 'react';
-import {
-    Box,
-    Text,
-    TextInput,
-    ActionIcon,
-    Flex
-} from '@mantine/core';
+import React, { useEffect, useRef, useState } from 'react';
+import { Box, Input, ActionIcon, Flex } from '@mantine/core';
 import { useAppDispatch, useAppSelector } from '../../hooks';
 import { showSuccessToast } from '../../utils/ToastUtils';
 import { setConfig } from '../../slices/ConfigSlice';
-import { AiOutlineSave } from 'react-icons/ai';
-
+import { AiOutlineSave } from 'app/components/UiIcon';
 
 export interface LocalPortFieldProps {
     helpText?: string;
 }
 
-export const LocalPortField = ({ helpText }: LocalPortFieldProps): JSX.Element => {
+export const LocalPortField = ({ helpText }: LocalPortFieldProps): React.JSX.Element => {
     const dispatch = useAppDispatch();
+    const portInputRef = useRef<HTMLInputElement>(null);
+    const activeSavePortRef = useRef<number | null>(null);
 
     const port: number = useAppSelector(state => state.config.socket_port) ?? 1234;
+    const portMutation = useAppSelector(state => state.configMutations.socket_port);
     const [newPort, setNewPort] = useState(port);
     const [portError, setPortError] = useState('');
-    const hasPortError: boolean = (portError?? '').length > 0;
+    const [saveAttemptActive, setSaveAttemptActive] = useState(false);
+    const hasPortError: boolean = (portError ?? '').length > 0;
 
-    useEffect(() => { setNewPort(port); }, [port]);
+    useEffect(() => {
+        setNewPort(port);
+    }, [port]);
+
+    useEffect(() => {
+        if (activeSavePortRef.current === null || !saveAttemptActive) return;
+        if (portMutation?.status !== 'confirmed' && portMutation?.status !== 'failed') return;
+
+        const submittedPort = activeSavePortRef.current;
+        activeSavePortRef.current = null;
+        setSaveAttemptActive(false);
+        if (portMutation.status === 'confirmed') {
+            if (port === submittedPort) {
+                showSuccessToast({
+                    id: 'settings',
+                    duration: 4000,
+                    description: 'Saved the new port. Restart Gator to use it.'
+                });
+            }
+            return;
+        }
+
+        setPortError(portMutation.error ?? 'The setting was not saved. The previous confirmed value was restored.');
+    }, [port, portMutation?.error, portMutation?.status, saveAttemptActive]);
+
+    const showPortError = (message: string): void => {
+        setPortError(message);
+        portInputRef.current?.focus();
+    };
 
     /**
      * A handler & validator for saving a new port.
@@ -32,55 +57,70 @@ export const LocalPortField = ({ helpText }: LocalPortFieldProps): JSX.Element =
      * @param theNewPort - The new port to save
      */
     const savePort = (theNewPort: number): void => {
+        if (activeSavePortRef.current !== null) return;
+
         // Validate the port
         if (Number.isNaN(theNewPort) || theNewPort < 1024 || theNewPort > 65535) {
-            setPortError('Port must be between 1,024 and 65,535');
+            showPortError('Port must be between 1,024 and 65,535');
             return;
         } else if (theNewPort === port) {
-            setPortError('You have not changed the port since your last save!');
+            showPortError('You have not changed the port since your last save!');
             return;
         }
 
+        activeSavePortRef.current = theNewPort;
+        portInputRef.current?.focus({ preventScroll: true });
+        setSaveAttemptActive(true);
+        setPortError('');
         dispatch(setConfig({ name: 'socket_port', value: theNewPort }));
-        if (hasPortError) setPortError('');
-        showSuccessToast({
-            id: 'settings',
-            duration: 4000,
-            description: 'Successfully saved new port! Restarting Proxy & HTTP services...'
-        });
     };
 
     return (
-        <Box>
-            <Text component="label" fw={500} fz="sm" mb={4} htmlFor='socket_port'>Local Port</Text>
-            <Flex direction='row' justify='flex-start' align='center'>
-                <TextInput
-                    id='socket_port'
-                    type='number'
-                    maw="5em"
-                    value={newPort}
-                    onChange={(e: any) => {
-                        if (hasPortError) setPortError('');
-                        setNewPort(Number.parseInt(e.target.value));
-                    }}
-                />
-                <ActionIcon
-                    ml={12}
-                    variant="subtle"
-                    style={{ verticalAlign: 'top' }}
-                    aria-label='Save port'
-                    onClick={() => savePort(newPort)}
-                >
-                    <AiOutlineSave />
-                </ActionIcon>
-            </Flex>
-            {!hasPortError ? (
-                <Text fz="xs" c="dimmed">
-                    {helpText ?? 'Enter the local port for the socket server to run on'}
-                </Text>
-            ) : (
-                <Text fz="xs" c="red">{portError}</Text>
-            )}
+        <Box
+            component="form"
+            aria-label="Local Port setting"
+            aria-busy={saveAttemptActive}
+            noValidate
+            onSubmit={event => {
+                event.preventDefault();
+                savePort(newPort);
+            }}
+        >
+            <Input.Wrapper
+                id="socket_port"
+                label="Local Port"
+                description={
+                    hasPortError ? undefined : (helpText ?? 'Enter the local port for the socket server to run on')
+                }
+                error={hasPortError ? portError : undefined}
+                errorProps={{ role: 'alert' }}
+                inputWrapperOrder={['label', 'input', 'description', 'error']}
+            >
+                <Flex direction="row" justify="flex-start" align="center">
+                    <Input
+                        ref={portInputRef}
+                        type="number"
+                        maw="5em"
+                        error={hasPortError}
+                        readOnly={saveAttemptActive}
+                        value={Number.isNaN(newPort) ? '' : newPort}
+                        onChange={event => {
+                            if (hasPortError) setPortError('');
+                            setNewPort(Number.parseInt(event.currentTarget.value));
+                        }}
+                    />
+                    <ActionIcon
+                        type="submit"
+                        ml={12}
+                        variant="subtle"
+                        style={{ verticalAlign: 'top' }}
+                        aria-label="Save port"
+                        disabled={saveAttemptActive}
+                    >
+                        <AiOutlineSave aria-hidden={true} focusable="false" />
+                    </ActionIcon>
+                </Flex>
+            </Input.Wrapper>
         </Box>
     );
 };

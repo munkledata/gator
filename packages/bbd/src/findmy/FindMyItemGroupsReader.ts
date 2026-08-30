@@ -1,6 +1,7 @@
 import { isMinSonoma14_4 } from "./macosVersion";
 import { ITEM_GROUPS_DATA_PATH } from "./paths";
 import { readFindMyCacheRaw } from "./cacheReader";
+import { FindMyKeyManager } from "./FindMyKeyManager";
 
 /**
  * Reads Find My *item groups* — how AirTags/accessories are grouped (e.g. "Keys", "Backpack"),
@@ -12,13 +13,19 @@ import { readFindMyCacheRaw } from "./cacheReader";
 export class FindMyItemGroupsReader {
     readonly #path: string;
     readonly #encrypted: boolean;
+    readonly #keys: Pick<FindMyKeyManager, "loadCacheKey">;
 
-    constructor(filePath: string = ITEM_GROUPS_DATA_PATH, encrypted: boolean = isMinSonoma14_4()) {
+    constructor(
+        filePath: string = ITEM_GROUPS_DATA_PATH,
+        encrypted: boolean = isMinSonoma14_4(),
+        keys: Pick<FindMyKeyManager, "loadCacheKey"> = FindMyKeyManager
+    ) {
         this.#path = filePath;
         this.#encrypted = encrypted;
+        this.#keys = keys;
     }
 
     read(): Promise<Record<string, unknown>[]> {
-        return readFindMyCacheRaw(this.#path, this.#encrypted);
+        return readFindMyCacheRaw(this.#path, this.#encrypted, this.#keys);
     }
 }

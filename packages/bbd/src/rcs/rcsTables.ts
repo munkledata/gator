@@ -22,7 +22,9 @@ export const rcsConversationsTable = sqliteTable("rcs_conversations", {
     isGroup: integer("is_group").notNull(),
     snippet: text("snippet"),
     lastTsMs: integer("last_ts_ms").notNull(),
-    unread: integer("unread").notNull()
+    unread: integer("unread").notNull(),
+    /** Server-controlled first-cache time; phone timestamps are not trusted for retention. */
+    cachedAtMs: integer("cached_at_ms").notNull().default(0)
 });
 
 /**
@@ -42,7 +44,9 @@ export const rcsMessagesTable = sqliteTable("rcs_messages", {
     status: text("status").notNull(),
     /** Raw libgm status name (diagnostics; the v1 contract has no error field). */
     statusRaw: text("status_raw"),
-    isMms: integer("is_mms").notNull()
+    isMms: integer("is_mms").notNull(),
+    /** Server-controlled first-cache time; duplicate/sweep delivery never extends retention. */
+    cachedAtMs: integer("cached_at_ms").notNull().default(0)
 });
 
 /** One media part. Keyed on (messageId, mediaID) — a message can carry several. */

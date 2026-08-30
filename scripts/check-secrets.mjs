@@ -45,9 +45,9 @@ const PLACEHOLDER = /(?:example|placeholder|redacted|dummy|changeme|your[_-]?|xx
  * Paths where a match is expected and harmless.
  *
  * Deliberately a short, specific list rather than a blanket "any test file" rule — tests are a
- * perfectly good place to accidentally commit a real credential. `secretStore.test.ts` is here
- * because its entire purpose is exercising secret storage, so it will always carry PEM-shaped
- * fixtures; the audit docs are here because they describe the incident in detail.
+ * perfectly good place to accidentally commit a real credential. The two exact secret-store test
+ * files are here because their entire purpose is exercising secret storage, so they will always
+ * carry PEM-shaped fixtures; the audit docs are here because they describe the incident in detail.
  */
 const ALLOWED_PATHS = [
     /^SECURITY_AUDIT_[\d-]+\.md$/,
@@ -55,6 +55,7 @@ const ALLOWED_PATHS = [
     /^scripts\/check-secrets\.(mjs|test\.mjs)$/,
     /^analysis\.md$/,
     /^packages\/bbd\/test\/secretStore\.test\.ts$/,
+    /^packages\/bbd\/test\/secretStore\.keychain\.integration\.ts$/,
     /^packages\/bbd\/test\/secretEnvelope\.test\.ts$/,
     /^packages\/bbd\/test\/vaultedConfigStore\.test\.ts$/,
     /^packages\/bbd\/test\/drizzleStores\.test\.ts$/

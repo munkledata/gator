@@ -7,7 +7,7 @@
 // HTTP API (pairing, conversations, messages, send, media, and an NDJSON event
 // stream) for the Node server to consume over arm's-length IPC.
 //
-// AGPL NOTICE: because it links libgm, this binary is a combined AGPL-3.0 work
+// AGPL NOTICE: because it links libgm, this binary is a combined AGPL-3.0-or-later work
 // (see the LICENSE file next to this source). It is a SEPARATE PROGRAM from the
 // Node server / RN app — it shares no code with them and communicates only over
 // HTTP. Keep it that way: never import this package into the Node/TS codebase,
@@ -23,6 +23,7 @@ import (
 	"os"
 	"os/signal"
 	"strconv"
+	"sync"
 	"syscall"
 	"time"
 
@@ -47,6 +48,66 @@ const (
 	envPingMinutes = "BBD_RCS_PING_MINUTES"
 )
 
+// shutdownAdmissionHandler closes application admission before http.Server shutdown and exposes
+// an exact join for every handler that crossed that boundary. The server's own connection drain is
+// still useful, but its context deadline alone cannot prove a non-context-aware handler returned.
+type shutdownAdmissionHandler struct {
+	next        http.Handler
+	mu          sync.Mutex
+	accepting   bool
+	active      int
+	drained     chan struct{}
+	drainClosed bool
+}
+
+func newShutdownAdmissionHandler(next http.Handler) *shutdownAdmissionHandler {
+	return &shutdownAdmissionHandler{
+		next:      next,
+		accepting: true,
+		drained:   make(chan struct{}),
+	}
+}
+
+func (h *shutdownAdmissionHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	h.mu.Lock()
+	if !h.accepting {
+		h.mu.Unlock()
+		writeErr(w, http.StatusServiceUnavailable, "server is shutting down")
+		return
+	}
+	h.active++
+	h.mu.Unlock()
+
+	defer h.release()
+	h.next.ServeHTTP(w, r)
+}
+
+func (h *shutdownAdmissionHandler) closeAdmission() <-chan struct{} {
+	h.mu.Lock()
+	h.accepting = false
+	if h.active == 0 && !h.drainClosed {
+		h.drainClosed = true
+		close(h.drained)
+	}
+	drained := h.drained
+	h.mu.Unlock()
+	return drained
+}
+
+func (h *shutdownAdmissionHandler) release() {
+	h.mu.Lock()
+	if h.active <= 0 {
+		h.mu.Unlock()
+		panic("RCS HTTP shutdown handler count underflow")
+	}
+	h.active--
+	if !h.accepting && h.active == 0 && !h.drainClosed {
+		h.drainClosed = true
+		close(h.drained)
+	}
+	h.mu.Unlock()
+}
+
 func main() {
 	log := newLogger(os.Getenv(envLogLevel))
 
@@ -59,9 +120,8 @@ func main() {
 			Bool("has_port", port != "").
 			Bool("has_secret", secret != "").
 			Bool("has_session_file", sessionFile != "").
-			Msgf("%s, %s, and %s are all required", envPort, envSecret, envSessionFile)
+			Msg("Required sidecar configuration is missing")
 	}
-
 	bridge := NewBridge(log, sessionFile)
 
 	// bbd has exported BBD_RCS_PING_MINUTES (config `rcsPingMinutes`, default 20) since the
@@ -69,10 +129,11 @@ func main() {
 	// the setting was inert: 1,440 phone round-trips a day instead of 72. Applied BEFORE
 	// bridge.Start(), which is where the client gets built.
 	if raw := os.Getenv(envPingMinutes); raw != "" {
-		minutes, err := strconv.Atoi(raw)
-		if err != nil || !bridge.SetPingInterval(time.Duration(minutes)*time.Minute) {
-			log.Warn().Str("value", raw).Msgf(
-				"%s must be a whole number of minutes in 1..239 — ignoring it and keeping libgm's default cadence", envPingMinutes)
+		minutes, ok := parsePingMinutes(raw)
+		if !ok {
+			log.Warn().Msg("Invalid liveness-ping cadence ignored; expected whole minutes in 1..239")
+		} else if !bridge.SetPingInterval(time.Duration(minutes) * time.Minute) {
+			log.Warn().Msg("Invalid liveness-ping cadence ignored; expected whole minutes in 1..239")
 		} else {
 			log.Info().Int("minutes", minutes).Msg("libgm liveness-ping cadence set from the environment")
 		}
@@ -95,18 +156,24 @@ func main() {
 	addr := net.JoinHostPort("127.0.0.1", port)
 	ln, err := net.Listen("tcp", addr)
 	if err != nil {
-		log.Fatal().Err(err).Str("addr", addr).Msg("Failed to bind loopback listener")
+		withSafeError(log.Fatal(), err).Msg("Failed to bind loopback listener")
 	}
+	requestRoot, cancelRequests := context.WithCancel(context.Background())
 
+	handler := newShutdownAdmissionHandler(srv.Handler())
 	httpSrv := &http.Server{
-		Handler:           srv.Handler(),
+		Handler:           handler,
 		ReadHeaderTimeout: 15 * time.Second,
+		BaseContext: func(net.Listener) context.Context {
+			return requestRoot
+		},
 		// No global write timeout: GET /events is a long-lived stream.
 	}
+	httpSrv.RegisterOnShutdown(cancelRequests)
 
 	serveErr := make(chan error, 1)
 	go func() {
-		log.Info().Str("addr", addr).Msg("gator-rcs listening (loopback only)")
+		log.Info().Msg("gator-rcs listening (loopback only)")
 		if err := httpSrv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			serveErr <- err
 		}
@@ -115,7 +182,8 @@ func main() {
 	// Now resume the session. A failure here is a RUNTIME state the HTTP surface reports
 	// and can repair — never a reason to exit.
 	if err := bridge.Start(); err != nil {
-		log.Error().Err(err).Msg("Bridge startup reported an error — staying up so it can be repaired over HTTP")
+		withSafeError(log.Error(), err).
+			Msg("Bridge startup reported an error — staying up so it can be repaired over HTTP")
 	}
 
 	sig := make(chan os.Signal, 1)
@@ -123,20 +191,38 @@ func main() {
 
 	select {
 	case err := <-serveErr:
-		log.Error().Err(err).Msg("HTTP server error")
+		withSafeError(log.Error(), err).Msg("HTTP server error")
 	case s := <-sig:
-		log.Info().Str("signal", s.String()).Msg("Shutting down")
+		log.Info().Str("signal", reviewedSignal(s)).Msg("Shutting down")
 	}
 
-	// Graceful shutdown: stop accepting, disconnect libgm, flush session, close
-	// event subscribers.
+	// Shutdown first closes listener admission, then its registered hook revokes every request
+	// context so the long-lived /events stream leaves instead of consuming the HTTP drain budget.
+	// The application gate closes before both steps, and its exact join keeps the bridge alive if a
+	// non-context-aware handler survives the server's finite connection deadline.
+	handlersDrained := handler.closeAdmission()
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	if err := httpSrv.Shutdown(shutdownCtx); err != nil {
-		log.Warn().Err(err).Msg("HTTP shutdown returned an error")
+		withSafeError(log.Warn(), err).Msg("HTTP shutdown returned an error")
+		if closeErr := httpSrv.Close(); closeErr != nil && !errors.Is(closeErr, http.ErrServerClosed) {
+			withSafeError(log.Warn(), closeErr).Msg("Forced HTTP connection close returned an error")
+		}
 	}
+	<-handlersDrained
 	bridge.Shutdown()
 	log.Info().Msg("Bye")
+}
+
+// parsePingMinutes validates the raw environment value before it can be
+// multiplied into a time.Duration. Large integers can overflow during that
+// conversion and otherwise appear to be an in-range duration.
+func parsePingMinutes(raw string) (int, bool) {
+	minutes, err := strconv.Atoi(raw)
+	if err != nil || minutes < 1 || minutes > 239 {
+		return 0, false
+	}
+	return minutes, true
 }
 
 func newLogger(level string) zerolog.Logger {
@@ -150,4 +236,56 @@ func newLogger(level string) zerolog.Logger {
 		w.Out = os.Stdout
 		w.TimeFormat = time.RFC3339
 	})).Level(lvl).With().Timestamp().Str("component", "gator-rcs").Logger()
+}
+
+// withSafeError deliberately records only a closed error class. Error() text is
+// frequently assembled from remote responses, file paths, or user-controlled
+// values and must never cross the stdout/stderr logging boundary.
+func withSafeError(event *zerolog.Event, err error) *zerolog.Event {
+	return event.Str("error_class", safeErrorClass(err))
+}
+
+func safeErrorClass(err error) string {
+	switch {
+	case err == nil:
+		return "none"
+	case errors.Is(err, context.Canceled):
+		return "cancelled"
+	case errors.Is(err, context.DeadlineExceeded), errors.Is(err, errRPCTimeout):
+		return "timeout"
+	case errors.Is(err, net.ErrClosed):
+		return "closed"
+	case errors.Is(err, os.ErrNotExist):
+		return "not_found"
+	case errors.Is(err, os.ErrPermission):
+		return "permission"
+	case isAuthError(err):
+		return "authentication"
+	default:
+		return "other"
+	}
+}
+
+// boundedLogCount prevents attacker-controlled sizes from becoming unbounded
+// observability cardinality while retaining useful coarse numeric diagnostics.
+func boundedLogCount(value int) int {
+	const maxLoggedCount = 1_000_000_000
+	if value < 0 {
+		return 0
+	}
+	if value > maxLoggedCount {
+		return maxLoggedCount
+	}
+	return value
+}
+
+func reviewedSignal(signal os.Signal) string {
+	switch signal {
+	case os.Interrupt:
+		return "interrupt"
+	case syscall.SIGTERM:
+		return "terminate"
+	default:
+		return "other"
+	}
 }

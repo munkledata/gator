@@ -13,11 +13,12 @@ export default defineConfig({
     workers: 1,
     use: {
         baseURL: "http://127.0.0.1:43110",
-        trace: "retain-on-failure"
+        trace: "retain-on-failure",
+        screenshot: "only-on-failure"
     },
     webServer: {
         // Fresh UI bundle + a daemon on temp dirs; ping tells Playwright it's up.
-        command: "npm run build && npx tsx e2e/daemon.mts",
+        command: "npm run build && tsx e2e/daemon.mts",
         url: "http://127.0.0.1:43110/api/v1/ping",
         reuseExistingServer: false,
         timeout: 180_000

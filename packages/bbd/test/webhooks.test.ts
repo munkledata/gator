@@ -6,18 +6,62 @@ import path from "node:path";
 import { InMemoryWebhookStore } from "../src/webhooks/Webhook";
 import { WebhookSubscriber } from "../src/webhooks/WebhookSubscriber";
 import { buildWebhookOperations } from "../src/api/operations/webhookOperations";
-import { WebhookDispatcher, isPublicHttpUrl, type WebhookFetch } from "../src/networking/webhook";
+import { WebhookDispatcher, isPublicHttpUrl, type TestOnlyWebhookFetch } from "../src/networking/webhook";
+import type { OutboundResolver } from "../src/networking/outboundRequest";
 import { wireMessageFanout } from "../src/serialize/messageFanout";
 import { FileCursorStore } from "../src/data/imessage/FileCursorStore";
 import { INITIAL_CURSOR } from "../src/data/imessage/cursor";
 import { EventBus } from "../src/core/bus";
 import { executeOperation } from "../src/api/execute";
-import { createConsoleLogger } from "../src/core/logger";
+import { createConsoleLogger, type Logger } from "../src/core/logger";
 import type { DomainEvents } from "../src/events";
 
 const silent = createConsoleLogger("t", { level: "fatal" });
 const ctx = { logger: silent };
 const auth = { password: "pw" };
+const resolvePublic: OutboundResolver = async () => [{ address: "93.184.216.34", family: 4 }];
+
+function deferred<T>() {
+    let resolve!: (value: T | PromiseLike<T>) => void;
+    let reject!: (error: unknown) => void;
+    const promise = new Promise<T>((res, rej) => {
+        resolve = res;
+        reject = rej;
+    });
+    return { promise, resolve, reject };
+}
+
+async function completesWithin<T>(promise: Promise<T>, timeoutMs = 200): Promise<T> {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+        return await Promise.race([
+            promise,
+            new Promise<never>((_resolve, reject) => {
+                timer = setTimeout(() => reject(new Error("operation exceeded deterministic test bound")), timeoutMs);
+            })
+        ]);
+    } finally {
+        if (timer) clearTimeout(timer);
+    }
+}
+
+function recordingLogger(): { logger: Logger; calls: Array<{ message: string; args: unknown[] }> } {
+    const calls: Array<{ message: string; args: unknown[] }> = [];
+    let logger!: Logger;
+    const record = (message: string, ...args: unknown[]): void => {
+        calls.push({ message, args });
+    };
+    logger = {
+        trace: record,
+        debug: record,
+        info: record,
+        warn: record,
+        error: record,
+        fatal: record,
+        child: () => logger
+    };
+    return { logger, calls };
+}
 
 test("webhook create/list/delete operations", async () => {
     const store = new InMemoryWebhookStore();
@@ -26,25 +70,45 @@ test("webhook create/list/delete operations", async () => {
 
     const created = await executeOperation(
         by("create-webhook"),
-        { input: { url: "https://hook.example.com", events: ["new-message"] }, credential: "pw" },
+        { input: { url: "https://hook.example.com", events: ["new-message"] }, trusted: true },
         ctx,
         auth
     );
     assert.equal(created.status, 200);
     const id = (created.data as { id: string }).id;
 
-    const listed = await executeOperation(by("list-webhooks"), { input: {}, credential: "pw" }, ctx, auth);
+    const listed = await executeOperation(by("list-webhooks"), { input: {}, trusted: true }, ctx, auth);
     assert.equal(listed.status, 200);
     const webhooks = (listed.data as { webhooks: Array<{ id: string; url: string }> }).webhooks;
     assert.equal(webhooks.length, 1);
     assert.equal(webhooks[0]!.id, id);
     assert.equal(webhooks[0]!.url, "https://hook.example.com");
 
-    const del = await executeOperation(by("delete-webhook"), { input: { id }, credential: "pw" }, ctx, auth);
+    const del = await executeOperation(by("delete-webhook"), { input: { id }, trusted: true }, ctx, auth);
     assert.equal((del.data as { removed: boolean }).removed, true);
 
-    const afterDelete = await executeOperation(by("list-webhooks"), { input: {}, credential: "pw" }, ctx, auth);
+    const afterDelete = await executeOperation(by("list-webhooks"), { input: {}, trusted: true }, ctx, auth);
     assert.equal((afterDelete.data as { webhooks: unknown[] }).webhooks.length, 0);
+});
+
+test("webhook creation rejects insecure, credential-bearing, and private endpoints", async () => {
+    const store = new InMemoryWebhookStore();
+    const create = buildWebhookOperations({ store }).find(operation => operation.name === "create-webhook")!;
+
+    for (const url of [
+        "http://93.184.216.34/hook",
+        "https://user:password@hooks.example.com/hook",
+        "https://127.0.0.1/hook"
+    ]) {
+        const response = await executeOperation(
+            create,
+            { input: { url, events: ["new-message"] }, trusted: true },
+            ctx,
+            auth
+        );
+        assert.equal(response.status, 400, `${url} must be refused`);
+    }
+    assert.equal((await store.list()).length, 0);
 });
 
 test("subscriber dispatches only to webhooks subscribed to the event (or '*')", async () => {
@@ -54,18 +118,26 @@ test("subscriber dispatches only to webhooks subscribed to the event (or '*')", 
     await store.create({ url: "https://other.example.com", events: ["typing-indicator"] });
 
     const hits: string[] = [];
-    const fetchImpl: WebhookFetch = async url => {
+    const fetchImpl: TestOnlyWebhookFetch = async url => {
         hits.push(url);
-        return { ok: true, status: 200 };
+        return { ok: true, status: 200, peerAddress: "93.184.216.34" };
     };
-    const dispatcher = new WebhookDispatcher({ logger: silent, fetch: fetchImpl, sleep: async () => {} });
+    const dispatcher = new WebhookDispatcher({
+        logger: silent,
+        testOnlyFetch: fetchImpl,
+        resolver: resolvePublic,
+        sleep: async () => {}
+    });
     const sub = new WebhookSubscriber(store, dispatcher, silent);
 
     await sub.onEvent("new-message", { guid: "g" });
-    assert.deepEqual(hits.sort(), ["https://all.example.com", "https://msg.example.com"]);
+    assert.deepEqual(hits.sort(), ["https://all.example.com/", "https://msg.example.com/"]);
 });
 
 test("subscriber degrades (no throw, no fanout) when the store read fails (audit F19)", async () => {
+    const privateCanary = "PRIVATE_WEBHOOK_STORE_2e9a";
+    const privatePath = "/Users/private-person/Library/webhooks.db";
+    const privateUrl = "https://user:password@example.invalid/hook?token=secret";
     // A transient store-read failure on the per-message path must not abort delivery.
     const failingStore = {
         async create() {
@@ -75,25 +147,48 @@ test("subscriber degrades (no throw, no fanout) when the store read fails (audit
             throw new Error("unused");
         },
         async list(): Promise<never> {
-            throw new Error("SQLITE_BUSY");
+            const error = new Error(`${privateCanary} ${privatePath} ${privateUrl}`) as Error & { code: string };
+            error.code = "EIO";
+            throw error;
         },
         async delete() {
+            throw new Error("unused");
+        },
+        async markUsed() {
             throw new Error("unused");
         }
     } satisfies import("../src/webhooks/Webhook").WebhookStore;
 
     let fetchCalls = 0;
-    const fetchImpl: WebhookFetch = async () => {
+    const fetchImpl: TestOnlyWebhookFetch = async () => {
         fetchCalls++;
-        return { ok: true, status: 200 };
+        return { ok: true, status: 200, peerAddress: "93.184.216.34" };
     };
-    const dispatcher = new WebhookDispatcher({ logger: silent, fetch: fetchImpl, sleep: async () => {} });
-    const sub = new WebhookSubscriber(failingStore, dispatcher, silent);
+    const dispatcher = new WebhookDispatcher({ logger: silent, testOnlyFetch: fetchImpl, sleep: async () => {} });
+    const logCalls: unknown[][] = [];
+    const record = (message: string, ...args: unknown[]): void => {
+        logCalls.push([message, ...args]);
+    };
+    const logger: Logger = {
+        trace: record,
+        debug: record,
+        info: record,
+        warn: record,
+        error: record,
+        fatal: record,
+        child: () => logger
+    };
+    const sub = new WebhookSubscriber(failingStore, dispatcher, logger);
 
     // Must resolve (not reject) despite the store rejecting...
-    await assert.doesNotReject(() => sub.onEvent("new-message", { guid: "g" }));
+    await assert.doesNotReject(() => sub.onEvent(`new-message-${privateCanary}`, { text: privateCanary }));
     // ...and must never dispatch when it couldn't read the subscriber list.
     assert.equal(fetchCalls, 0, "no webhook fetched when the store read failed");
+    assert.deepEqual(logCalls, [["webhook store list failed; fanout skipped; code=EIO"]]);
+    const rendered = JSON.stringify(logCalls);
+    for (const canary of [privateCanary, privatePath, privateUrl, "password", "token=secret"]) {
+        assert.ok(!rendered.includes(canary), `logger must omit private canary: ${canary}`);
+    }
 });
 
 test("message fanout serializes once and delivers to both sinks", () => {
@@ -108,6 +203,56 @@ test("message fanout serializes once and delivers to both sinks", () => {
     assert.equal(emitted[0]!.type, "new-message");
     assert.equal(emitted[0]!.dto.guid, "g1");
     assert.deepEqual(emitted[0]!.dto, hooked[0]!.dto, "same serialized DTO to both sinks");
+});
+
+test("domain-bus drain waits for webhook and push while isolating one rejected sink", async () => {
+    let rejectWebhook!: (error: Error) => void;
+    const webhookPending = new Promise<void>((_resolve, reject) => {
+        rejectWebhook = reject;
+    });
+    let resolvePush!: () => void;
+    const pushPending = new Promise<void>(resolve => {
+        resolvePush = resolve;
+    });
+    const lines: string[] = [];
+    const logger = createConsoleLogger("fanout-test", { sink: (_level, line) => lines.push(line) });
+    const busErrors: unknown[] = [];
+    const bus = new EventBus<DomainEvents>((_event, error) => busErrors.push(error));
+    const started: string[] = [];
+    const socketEvents: string[] = [];
+
+    wireMessageFanout(bus, {
+        emit: type => socketEvents.push(type),
+        webhook: () => {
+            started.push("webhook");
+            return webhookPending;
+        },
+        notify: () => {
+            started.push("push");
+            return pushPending;
+        },
+        logger
+    });
+
+    bus.emit("new-message", { guid: "g-drain", text: "hello" });
+    assert.deepEqual(socketEvents, ["new-message"], "socket delivery remains synchronous");
+    assert.deepEqual(started, ["webhook", "push"], "both independent sinks start immediately");
+
+    let finished = false;
+    const draining = bus.drain({ timeoutMs: 1_000 }).then(result => {
+        finished = true;
+        return result;
+    });
+    rejectWebhook(new Error("webhook unavailable"));
+    await Promise.resolve();
+    await Promise.resolve();
+
+    assert.equal(finished, false, "a failed webhook does not cancel the still-running push");
+    assert.equal(lines.filter(line => line.includes("webhook fanout (new-message) failed")).length, 1);
+    assert.deepEqual(busErrors, [], "the per-sink error was handled before the aggregate reached the bus");
+
+    resolvePush();
+    assert.deepEqual(await draining, { status: "drained", pending: 0 });
 });
 
 test("live fanout carries hydrated chats[]/handle + top-level chatGuid (audit F1)", async () => {
@@ -159,6 +304,50 @@ test("live fanout still emits (without chats[]) when hydration throws (audit F1/
     assert.equal(emitted[0]!.guid, "g-degraded", "event is not dropped");
     assert.equal(emitted[0]!.chatGuid, undefined, "no chatGuid when hydration failed");
     assert.equal("chats" in emitted[0]!, false, "no chats[] when hydration failed");
+});
+
+test("fanout failure logs retain only reviewed metadata before sanitizer processing", async () => {
+    const privateCanary = "FANOUT_PRIVATE_CANARY";
+    const privateError = Object.assign(
+        new Error(
+            `${privateCanary} /Users/private-person/Messages/chat.db https://hooks.example.test/private?token=secret`
+        ),
+        { code: "EIO", status: 502 }
+    );
+    const captured = recordingLogger();
+    const bus = new EventBus<DomainEvents>();
+    wireMessageFanout(bus, {
+        emit: () => {},
+        hydrate: () => {
+            throw privateError;
+        },
+        webhook: () => {
+            throw privateError;
+        },
+        notify: () => Promise.reject(privateError),
+        logger: captured.logger
+    });
+
+    bus.emit("new-message", { guid: privateCanary, text: privateCanary });
+    // The domain event always carries a numeric raw timestamp; zero is its nullable wire sentinel.
+    bus.emit("message-deleted", { guid: privateCanary, chatGuid: privateCanary, deleteDate: 0 });
+    assert.deepEqual(await bus.drain({ timeoutMs: 1_000 }), { status: "drained", pending: 0 });
+
+    assert.deepEqual(captured.calls, [
+        {
+            message:
+                "live message hydration failed; event=new-message; result=emitting-unhydrated; code=EIO status=502",
+            args: []
+        },
+        { message: "webhook fanout (new-message) failed; code=EIO status=502", args: [] },
+        { message: "webhook fanout (message-deleted) failed; code=EIO status=502", args: [] },
+        { message: "push fanout (new-message) failed; code=EIO status=502", args: [] },
+        { message: "push fanout (message-deleted) failed; code=EIO status=502", args: [] }
+    ]);
+    const retained = JSON.stringify(captured.calls);
+    for (const canary of [privateCanary, "/Users/private-person", "hooks.example.test", "token=secret"]) {
+        assert.equal(retained.includes(canary), false, `raw logger call leaked ${canary}`);
+    }
 });
 
 test("message-deleted fanout projects the DeletedMessageRow to MessageDeletedV1 across all sinks (P6)", async () => {
@@ -281,12 +470,244 @@ test("isPublicHttpUrl blocks SSRF targets and non-http schemes (audit S5)", () =
 
 test("WebhookDispatcher refuses a disallowed target when an allow guard is set (audit S5)", async () => {
     let calls = 0;
-    const fetch: WebhookFetch = async () => {
+    const fetch: TestOnlyWebhookFetch = async () => {
         calls++;
-        return { ok: true, status: 200 };
+        return { ok: true, status: 200, peerAddress: "93.184.216.34" };
     };
-    const d = new WebhookDispatcher({ logger: silent, fetch, allow: isPublicHttpUrl });
+    const d = new WebhookDispatcher({ logger: silent, testOnlyFetch: fetch, allow: isPublicHttpUrl });
     const ok = await d.dispatch({ url: "http://169.254.169.254/" }, { type: "new-message", data: {} });
     assert.equal(ok, false);
     assert.equal(calls, 0, "disallowed target is never fetched");
+});
+
+test("WebhookDispatcher stop aborts active work, cancels queued admission, and restarts with a fresh signal", async () => {
+    const firstFetchStarted = deferred<void>();
+    const signals: AbortSignal[] = [];
+    let fetchCalls = 0;
+    const fetch: TestOnlyWebhookFetch = async (_url, init) => {
+        fetchCalls += 1;
+        signals.push(init.signal);
+        if (fetchCalls === 1) {
+            firstFetchStarted.resolve();
+            return await new Promise((_resolve, reject) => {
+                init.signal.addEventListener(
+                    "abort",
+                    () => reject(Object.assign(new Error("transport aborted"), { name: "AbortError" })),
+                    { once: true }
+                );
+            });
+        }
+        return { ok: true, status: 200, peerAddress: "93.184.216.34" };
+    };
+    const dispatcher = new WebhookDispatcher({
+        logger: silent,
+        testOnlyFetch: fetch,
+        resolver: resolvePublic,
+        maxRetries: 0,
+        maxConcurrent: 1,
+        maxQueued: 1,
+        stopDrainMs: 100
+    });
+
+    const active = dispatcher.dispatch({ url: "https://hooks.example.com/a" }, { type: "one", data: {} });
+    await firstFetchStarted.promise;
+    const queued = dispatcher.dispatch({ url: "https://hooks.example.com/b" }, { type: "two", data: {} });
+    const stopping = dispatcher.stop();
+    assert.equal(dispatcher.stop(), stopping, "concurrent stops share the exact promise");
+    assert.equal(signals[0]?.aborted, true, "stop closes admission and aborts the active request synchronously");
+    assert.equal(
+        await dispatcher.dispatch({ url: "https://hooks.example.com/c" }, { type: "three", data: {} }),
+        false,
+        "post-stop dispatch fails closed"
+    );
+    await completesWithin(stopping);
+    assert.equal(await active, false);
+    assert.equal(await queued, false);
+    assert.equal(fetchCalls, 1, "queued and post-stop work perform zero fetches");
+
+    await dispatcher.start();
+    assert.equal(
+        await dispatcher.dispatch({ url: "https://hooks.example.com/fresh" }, { type: "fresh", data: {} }),
+        true
+    );
+    assert.equal(fetchCalls, 2);
+    assert.notEqual(signals[1], signals[0], "restart owns a fresh AbortSignal");
+    assert.equal(signals[1]?.aborted, false);
+    await dispatcher.stop();
+});
+
+test("WebhookDispatcher bounded stop lets B proceed while late A cannot log, retry, or poison B's breaker", async () => {
+    const firstFetchStarted = deferred<void>();
+    const firstResponse = deferred<{ ok: boolean; status: number; peerAddress: string }>();
+    const captured = recordingLogger();
+    let fetchCalls = 0;
+    let sleepCalls = 0;
+    const dispatcher = new WebhookDispatcher({
+        logger: captured.logger,
+        resolver: resolvePublic,
+        testOnlyFetch: async () => {
+            fetchCalls += 1;
+            if (fetchCalls === 1) {
+                firstFetchStarted.resolve();
+                return await firstResponse.promise;
+            }
+            return { ok: true, status: 200, peerAddress: "93.184.216.34" };
+        },
+        sleep: async () => {
+            sleepCalls += 1;
+        },
+        maxRetries: 1,
+        maxConcurrent: 1,
+        circuitFailureThreshold: 1,
+        stopDrainMs: 5
+    });
+
+    const oldDispatch = dispatcher.dispatch({ url: "https://hooks.example.com/same" }, { type: "old", data: {} });
+    await firstFetchStarted.promise;
+    await assert.rejects(() => completesWithin(dispatcher.stop()), {
+        message: "webhook dispatcher shutdown did not complete"
+    });
+    assert.deepEqual(captured.calls, [
+        { message: "webhook dispatcher stop drain expired; outcome=incomplete", args: [] }
+    ]);
+
+    await dispatcher.start();
+    assert.equal(
+        await dispatcher.dispatch({ url: "https://hooks.example.com/same" }, { type: "new", data: {} }),
+        true,
+        "the fresh generation is not blocked by A's gate or breaker"
+    );
+    const retainedAfterB = structuredClone(captured.calls);
+    firstResponse.resolve({ ok: false, status: 500, peerAddress: "93.184.216.34" });
+    assert.equal(await oldDispatch, false);
+    assert.deepEqual(captured.calls, retainedAfterB, "late A cannot add a response/failure/retry log to B");
+    assert.equal(sleepCalls, 0, "late A cannot schedule a retry");
+    assert.equal(fetchCalls, 2);
+    assert.equal(
+        await dispatcher.dispatch({ url: "https://hooks.example.com/same" }, { type: "newer", data: {} }),
+        true,
+        "late A cannot open B's generation-local breaker"
+    );
+    await dispatcher.stop();
+});
+
+test("WebhookDispatcher aborts a hostile retry sleep without dispatching another attempt", async () => {
+    const sleepStarted = deferred<void>();
+    let fetchCalls = 0;
+    const dispatcher = new WebhookDispatcher({
+        logger: silent,
+        resolver: resolvePublic,
+        testOnlyFetch: async () => {
+            fetchCalls += 1;
+            return { ok: false, status: 500, peerAddress: "93.184.216.34" };
+        },
+        sleep: async () => {
+            sleepStarted.resolve();
+            await new Promise<never>(() => undefined);
+        },
+        maxRetries: 2,
+        stopDrainMs: 100
+    });
+
+    const dispatching = dispatcher.dispatch(
+        { url: "https://hooks.example.com/backoff" },
+        { type: "backoff", data: {} }
+    );
+    await sleepStarted.promise;
+    await completesWithin(dispatcher.stop());
+    assert.equal(await dispatching, false);
+    assert.equal(fetchCalls, 1, "abort-aware backoff cannot start attempt two");
+});
+
+test("WebhookDispatcher fences an abort-ignoring resolver before fetch and isolates the restarted gate", async () => {
+    const firstResolveStarted = deferred<void>();
+    const firstResolve = deferred<readonly [{ address: string; family: 4 }]>();
+    let resolveCalls = 0;
+    let fetchCalls = 0;
+    const dispatcher = new WebhookDispatcher({
+        logger: silent,
+        resolver: async () => {
+            resolveCalls += 1;
+            if (resolveCalls === 1) {
+                firstResolveStarted.resolve();
+                return await firstResolve.promise;
+            }
+            return [{ address: "93.184.216.34", family: 4 }];
+        },
+        testOnlyFetch: async () => {
+            fetchCalls += 1;
+            return { ok: true, status: 200, peerAddress: "93.184.216.34" };
+        },
+        maxRetries: 0,
+        stopDrainMs: 5
+    });
+
+    const oldDispatch = dispatcher.dispatch({ url: "https://hooks.example.com/resolver" }, { type: "old", data: {} });
+    await firstResolveStarted.promise;
+    await assert.rejects(() => completesWithin(dispatcher.stop()), {
+        message: "webhook dispatcher shutdown did not complete"
+    });
+    await dispatcher.start();
+    assert.equal(
+        await dispatcher.dispatch({ url: "https://hooks.example.com/fresh" }, { type: "fresh", data: {} }),
+        true
+    );
+    assert.equal(fetchCalls, 1);
+    firstResolve.resolve([{ address: "93.184.216.34", family: 4 }]);
+    assert.equal(await oldDispatch, false);
+    assert.equal(fetchCalls, 1, "late DNS completion from A cannot invoke its transport after B starts");
+    await dispatcher.stop();
+});
+
+test("WebhookDispatcher final stop intent cancels a start queued behind the shared stop", async () => {
+    let fetchCalls = 0;
+    const dispatcher = new WebhookDispatcher({
+        logger: silent,
+        resolver: resolvePublic,
+        testOnlyFetch: async () => {
+            fetchCalls += 1;
+            return { ok: true, status: 200, peerAddress: "93.184.216.34" };
+        }
+    });
+
+    const stopping = dispatcher.stop();
+    const queuedStart = dispatcher.start();
+    assert.equal(dispatcher.stop(), stopping, "the final stop shares the in-flight stop promise");
+    await Promise.all([stopping, queuedStart]);
+    assert.equal(
+        await dispatcher.dispatch({ url: "https://hooks.example.com/cancelled" }, { type: "cancelled", data: {} }),
+        false
+    );
+    assert.equal(fetchCalls, 0);
+
+    await dispatcher.start();
+    assert.equal(
+        await dispatcher.dispatch({ url: "https://hooks.example.com/retry" }, { type: "retry", data: {} }),
+        true
+    );
+    await dispatcher.stop();
+});
+
+test("backend supervises webhook shutdown after producers but before the config database", () => {
+    const source = fs.readFileSync(new URL("../src/backend.ts", import.meta.url), "utf8");
+    const composition = fs.readFileSync(new URL("../src/webhooks/composeWebhooks.ts", import.meta.url), "utf8");
+    const services = source.slice(source.indexOf("services: ["), source.indexOf("hostPlatform: host"));
+    const sendIdempotency = services.indexOf("sendIdempotencyRuntime.service");
+    const webhook = services.indexOf("webhooks.service");
+    const transport = services.indexOf("httpService");
+    const domainDrain = services.indexOf("messageFanout.drainService");
+
+    assert.ok(
+        sendIdempotency >= 0 && webhook >= 0 && transport >= 0 && domainDrain >= 0,
+        "all lifecycle owners are supervised"
+    );
+    assert.ok(
+        sendIdempotency < webhook && webhook < transport && transport < domainDrain,
+        "forward order must place webhook before producer transports and the later domain drain"
+    );
+    assert.match(
+        composition,
+        /const dispatcher = new WebhookDispatcher[\s\S]*new WebhookSubscriber\(store, dispatcher,[\s\S]*start: \(\) => dispatcher\.start\(\)[\s\S]*stop: \(\) => dispatcher\.stop\(\)/,
+        "the subscriber and lifecycle service must retain the same dispatcher instance"
+    );
 });

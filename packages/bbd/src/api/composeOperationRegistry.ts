@@ -1,0 +1,76 @@
+import { withDeviceScopes, type Operation } from "./Operation";
+import { legacyQueryAuthEnabled } from "./authCompatibility";
+import type { AuthConfig } from "./execute";
+import {
+    buildActionOperations,
+    type ActionOperationDeps
+} from "./operations/actionOperations";
+import {
+    buildCoreOperations,
+    type CoreOperationDeps
+} from "./operations/coreOperations";
+import {
+    buildHandleOperations,
+    type HandleOperationDeps
+} from "./operations/handleOperations";
+import {
+    buildIcloudOperations,
+    type IcloudOperationDeps
+} from "./operations/icloudOperations";
+import {
+    buildReadOperations,
+    type ReadOperationDeps
+} from "./operations/readOperations";
+import { OperationRegistry } from "./registry";
+
+type CoreOperationCompositionDeps = Omit<CoreOperationDeps, "legacyQueryAuthEnabled">;
+
+export interface OperationRegistryCompositionOptions {
+    downloadGrantOperations: readonly Operation[];
+    core: CoreOperationCompositionDeps;
+    auth: Pick<AuthConfig, "legacyQueryAuth">;
+    diagnosticOperations: readonly Operation[];
+    deviceCredentialOperations: readonly Operation[];
+    alertOperations: readonly Operation[];
+    runtimeStatusOperations: readonly Operation[];
+    read: ReadOperationDeps;
+    statsOperations: readonly Operation[];
+    action: ActionOperationDeps;
+    handle: HandleOperationDeps;
+    icloud: IcloudOperationDeps;
+    contactOperations: readonly Operation[];
+    faceTimeOperations: readonly Operation[];
+    findMyOperations: readonly Operation[];
+}
+
+/**
+ * Builds the initial API operation surface in registration order and returns the same live
+ * registry that later-composed subsystems extend at their existing composition points.
+ */
+export function composeOperationRegistry(
+    options: OperationRegistryCompositionOptions
+): OperationRegistry {
+    return new OperationRegistry()
+        // One mint route covers both message media and contact avatars. Requiring both scopes is
+        // conservative for deliberately reduced credentials; the normal client profile has both.
+        .registerAll(withDeviceScopes(options.downloadGrantOperations, ["messages:read", "personal-data:read"]))
+        .registerAll(
+            buildCoreOperations({
+                ...options.core,
+                legacyQueryAuthEnabled: () =>
+                    legacyQueryAuthEnabled(options.auth.legacyQueryAuth)
+            })
+        )
+        .registerAll(options.deviceCredentialOperations)
+        .registerAll(options.diagnosticOperations)
+        .registerAll(options.alertOperations)
+        .registerAll(options.runtimeStatusOperations)
+        .registerAll(withDeviceScopes(buildReadOperations(options.read), ["messages:read"]))
+        .registerAll(withDeviceScopes(options.statsOperations, ["messages:read"]))
+        .registerAll(withDeviceScopes(buildActionOperations(options.action), ["messages:write"]))
+        .registerAll(withDeviceScopes(buildHandleOperations(options.handle), ["messages:write"]))
+        .registerAll(withDeviceScopes(buildIcloudOperations(options.icloud), ["messages:write"]))
+        .registerAll(withDeviceScopes(options.contactOperations, ["personal-data:read"]))
+        .registerAll(withDeviceScopes(options.faceTimeOperations, ["messages:write"]))
+        .registerAll(withDeviceScopes(options.findMyOperations, ["personal-data:read"]));
+}

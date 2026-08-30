@@ -1,3 +1,4 @@
+import { types as utilTypes } from "node:util";
 import type DatabaseType from "better-sqlite3";
 
 /**
@@ -36,10 +37,6 @@ export class ColumnSet {
     }
 }
 
-interface PragmaColumnInfo {
-    name: string;
-}
-
 function quoteIdent(ident: string): string {
     if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(ident)) {
         throw new Error(`unsafe SQL identifier: ${ident}`);
@@ -47,13 +44,37 @@ function quoteIdent(ident: string): string {
     return `"${ident}"`;
 }
 
+function pragmaColumnName(value: unknown): string | null {
+    try {
+        if (
+            value === null ||
+            typeof value !== "object" ||
+            Array.isArray(value) ||
+            utilTypes.isProxy(value)
+        ) {
+            return null;
+        }
+        const descriptor = Object.getOwnPropertyDescriptor(value, "name");
+        return descriptor && Object.hasOwn(descriptor, "value") && typeof descriptor.value === "string"
+            ? descriptor.value
+            : null;
+    } catch {
+        return null;
+    }
+}
+
 export function tableExists(db: DatabaseType.Database, table: string): boolean {
     return db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name = ?").get(table) != null;
 }
 
 export function introspectTable(db: DatabaseType.Database, table: string): ColumnSet {
-    const rows = db.prepare(`PRAGMA table_info(${quoteIdent(table)})`).all() as PragmaColumnInfo[];
-    return new ColumnSet(rows.map(r => r.name));
+    const rows: unknown[] = db.prepare(`PRAGMA table_info(${quoteIdent(table)})`).all();
+    const names: string[] = [];
+    for (const row of rows) {
+        const name = pragmaColumnName(row);
+        if (name !== null) names.push(name);
+    }
+    return new ColumnSet(names);
 }
 
 /** The introspected shape of a chat.db, with feature flags derived from columns. */

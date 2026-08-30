@@ -1,18 +1,8 @@
 import { notifications } from '@mantine/notifications';
-import { AnyAction } from '@reduxjs/toolkit';
-import { getRandomInt } from './GenericUtils';
 
 export type ToastId = string;
 
 export type ToastStatus = 'info' | 'warning' | 'success' | 'error';
-
-export type ConfirmationItems = {
-    [key: string]: {
-        message: string,
-        shouldDispatch?: boolean,
-        func: (args?: NodeJS.Dict<any>) => void | AnyAction | Promise<void>
-    }
-};
 
 export type ToastParams = {
     id?: ToastId,
@@ -30,6 +20,8 @@ const STATUS_COLOR: Record<ToastStatus, string> = {
     success: 'green',
     error: 'red'
 };
+
+let nextToastId = 0;
 
 export const showSuccessToast = ({
     id, title = 'Success', description, status = 'success', duration, isClosable, onCloseComplete
@@ -53,12 +45,16 @@ export const showToast = ({
     onCloseComplete
 }: ToastParams): void => {
     notifications.show({
-        id: `${id}-${String(getRandomInt(10000))}`,
+        id: `${id}-${String(nextToastId++)}`,
         title,
         message: description,
         color: STATUS_COLOR[status],
         autoClose: duration,
         withCloseButton: isClosable,
+        closeButtonProps: { 'aria-label': 'Dismiss notification' },
+        styles: {
+            description: { color: 'var(--mantine-color-dark-1)' }
+        },
         onClose: onCloseComplete
     });
 };

@@ -1,106 +1,197 @@
-import React, { useEffect, useState } from 'react';
-import { invoke } from 'lib/apiClient';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
     Box,
     Divider,
     Flex,
     Stack,
-    Group,
     Text,
     Popover,
     Loader,
     TextInput,
     Menu,
     Button,
-    Pagination
+    ActionIcon
 } from '@mantine/core';
-import { useDisclosure } from '@mantine/hooks';
-import { AiOutlineInfoCircle, AiOutlineSearch } from 'react-icons/ai';
-import { BsChevronDown, BsUnlockFill } from 'react-icons/bs';
-import { BiRefresh } from 'react-icons/bi';
+import {
+    AiOutlineInfoCircle,
+    AiOutlineSearch,
+    BiRefresh,
+    BsChevronDown,
+    BsUnlockFill
+} from 'app/components/UiIcon';
+import { ApiError, isAdminRouteBridgeAvailable } from 'lib/apiClient';
 import { ContactItem, ContactsTable } from 'app/components/tables/ContactsTable';
-import { showSuccessToast } from 'app/utils/ToastUtils';
-import { waitMs } from 'app/utils/GenericUtils';
+import { showErrorToast, showSuccessToast } from 'app/utils/ToastUtils';
+import {
+    getContactPermissionStatus,
+    getContacts,
+    requestContactPermission,
+    type ContactPermissionStatus
+} from 'app/utils/IpcUtils';
+import { PageTitle, SectionTitle } from 'app/components/PageHeading';
+import { PagePagination } from 'app/components/PagePagination';
 
 const perPage = 25;
 
 const buildIdentifier = (contact: ContactItem) => {
+    const addresses = [...contact.phoneNumbers, ...contact.emails];
     return [
         contact.firstName ?? '', contact.lastName ?? '',
-        (contact.phoneNumbers ?? []).map((e) => e.address.replaceAll(/[^a-zA-Z0-9_]/gi, '')).join('|'),
-        (contact.emails ?? []).map((e) => e.address.replaceAll(/[^a-zA-Z0-9_]/gi, '')).join('|'),
+        ...addresses,
+        ...addresses.map(address => address.replaceAll(/[^a-zA-Z0-9_]/gi, '')),
         contact.displayName ?? ''
     ].join(' ').toLowerCase();
 };
 
-const getPermissionColor = (status: string | null): string => {
+type PermissionViewStatus = ContactPermissionStatus | 'unknown' | null;
+
+const getPermissionColor = (status: PermissionViewStatus): string => {
     if (!status) return 'yellow';
-    if (status === 'Authorized') return 'green';
+    if (status === 'authorized') return 'green';
     return 'red';
 };
 
-export const ContactsLayout = (): JSX.Element => {
+const getPermissionLabel = (status: PermissionViewStatus): string => {
+    if (status === null) return 'Checking...';
+    if (status === 'not determined') return 'Not Determined';
+    return status.charAt(0).toUpperCase() + status.slice(1);
+};
+
+export const ContactsLayout = (): React.JSX.Element => {
+    const canRequestPermission = isAdminRouteBridgeAvailable();
     const [search, setSearch] = useState('' as string);
-    const [isLoading, { close: setLoadingOff }] = useDisclosure(true);
-    const [contacts, setContacts] = useState([] as any[]);
-    const [permission, setPermission] = useState((): string | null => {
+    const [isLoading, setIsLoading] = useState(true);
+    const activeLoads = useRef(0);
+    const loadGenerationRef = useRef(0);
+    const manualErrorFocusGenerationRef = useRef<number | null>(null);
+    const loadErrorRef = useRef<HTMLParagraphElement | null>(null);
+    const manageButtonRef = useRef<HTMLButtonElement | null>(null);
+    const permissionsButtonRef = useRef<HTMLButtonElement | null>(null);
+    const permissionGenerationRef = useRef(0);
+    const permissionMountedRef = useRef(true);
+    const [manageMenuOpen, setManageMenuOpen] = useState(false);
+    const [permissionsMenuOpen, setPermissionsMenuOpen] = useState(false);
+    const [contacts, setContacts] = useState<ContactItem[]>([]);
+    const [loadError, setLoadError] = useState<string | null>(null);
+    const [permission, setPermission] = useState((): PermissionViewStatus => {
         return null;
     });
 
     let filteredContacts = contacts;
     if (search && search.length > 0) {
-        filteredContacts = filteredContacts.filter((c) => buildIdentifier(c).includes(search.toLowerCase()));
+        const query = search.trim().toLowerCase();
+        const normalizedQuery = query.replaceAll(/[^a-zA-Z0-9_]/gi, '');
+        filteredContacts = filteredContacts.filter(contact => {
+            const identifier = buildIdentifier(contact);
+            return identifier.includes(query) || (normalizedQuery.length > 0 && identifier.includes(normalizedQuery));
+        });
     }
 
     const [currentPage, setCurrentPage] = useState(1);
     const pagesCount = Math.ceil(filteredContacts.length / perPage);
 
-    const refreshPermissionStatus = async (): Promise<void> => {
-        setPermission(null);
-        await waitMs(500);
-        invoke('contact-permission-status').then((status: string) => {
-            setPermission(status);
-        }).catch(() => {
-            setPermission('Unknown');
-        });
-    };
-
-    const requestContactPermission = async (): Promise<void> => {
-        setPermission(null);
-        invoke('request-contact-permission', true).then((status: string) => {
-            setPermission(status);
-        }).catch(() => {
-            setPermission('Unknown');
-        });
-    };
-
-    const loadContacts = (showToast = false, extraProps: string[] = ['contactThumbnailImage']) => {
-        invoke('get-contacts', extraProps).then((contactList: any[]) => {
-            setContacts(contactList.map((e: any) => {
-                // Patch the ID as a string
-                e.id = String(e.id);
-                return e;
-            }));
-            setLoadingOff();
-        }).catch(() => {
-            setLoadingOff();
-        });
-
-        if (showToast) {
-            showSuccessToast({
-                id: 'contacts',
-                description: 'Successfully refreshed Contacts!'
-            });
-        }
-    };
-
     useEffect(() => {
-        loadContacts();
-        refreshPermissionStatus();
+        const lastAvailablePage = Math.max(1, pagesCount);
+        setCurrentPage(page => Math.min(page, lastAvailablePage));
+    }, [pagesCount]);
+
+    const runPermissionRequest = useCallback(async (
+        request: () => Promise<ContactPermissionStatus>,
+        manual: boolean
+    ): Promise<void> => {
+        const generation = ++permissionGenerationRef.current;
+        if (manual) {
+            setPermissionsMenuOpen(false);
+            permissionsButtonRef.current?.focus({ preventScroll: true });
+        }
+        setPermission(null);
+        try {
+            const result = await request();
+            if (permissionMountedRef.current && permissionGenerationRef.current === generation) {
+                setPermission(result);
+            }
+        } catch {
+            if (permissionMountedRef.current && permissionGenerationRef.current === generation) {
+                setPermission('unknown');
+            }
+        }
     }, []);
 
+    const refreshPermissionStatus = useCallback((manual = false): Promise<void> => {
+        return runPermissionRequest(getContactPermissionStatus, manual);
+    }, [runPermissionRequest]);
+
+    const requestPermission = (): Promise<void> => {
+        if (!canRequestPermission) return Promise.resolve();
+        return runPermissionRequest(requestContactPermission, true);
+    };
+
+    const loadContacts = useCallback(async (
+        showToast = false,
+        focusManualError = false
+    ): Promise<void> => {
+        loadGenerationRef.current += 1;
+        const generation = loadGenerationRef.current;
+        manualErrorFocusGenerationRef.current = focusManualError ? generation : null;
+        if (focusManualError) {
+            setManageMenuOpen(false);
+            manageButtonRef.current?.focus({ preventScroll: true });
+        }
+        if (document.activeElement === loadErrorRef.current) {
+            manageButtonRef.current?.focus({ preventScroll: true });
+        }
+        activeLoads.current += 1;
+        setIsLoading(true);
+        setLoadError(null);
+        try {
+            const listed = await getContacts();
+            if (generation !== loadGenerationRef.current) return;
+            setContacts(listed);
+            if (showToast) {
+                showSuccessToast({ id: 'contacts', description: 'Successfully refreshed Contacts!' });
+            }
+            if (manualErrorFocusGenerationRef.current === generation) {
+                manualErrorFocusGenerationRef.current = null;
+            }
+        } catch (error: unknown) {
+            if (generation !== loadGenerationRef.current) return;
+            const checkedDescription = error instanceof ApiError ? error.message : null;
+            setLoadError(checkedDescription ?? 'The address book is temporarily unavailable');
+            if (showToast) {
+                showErrorToast({
+                    id: 'contacts',
+                    description: checkedDescription ?? 'Could not refresh Contacts. Try again.'
+                });
+            }
+        } finally {
+            activeLoads.current = Math.max(0, activeLoads.current - 1);
+            if (activeLoads.current === 0) setIsLoading(false);
+        }
+    }, []);
+
+    useEffect(() => {
+        if (
+            !isLoading &&
+            loadError &&
+            manualErrorFocusGenerationRef.current === loadGenerationRef.current
+        ) {
+            manualErrorFocusGenerationRef.current = null;
+            loadErrorRef.current?.focus({ preventScroll: true });
+        }
+    }, [isLoading, loadError]);
+
+    useEffect(() => {
+        permissionMountedRef.current = true;
+        void loadContacts();
+        void refreshPermissionStatus();
+        return () => {
+            permissionMountedRef.current = false;
+            permissionGenerationRef.current += 1;
+        };
+    }, [loadContacts, refreshPermissionStatus]);
+
     const getEmptyContent = () => {
-        const wrap = (child: JSX.Element) => {
+        const wrap = (child: React.JSX.Element) => {
             return (
                 <section style={{marginTop: 20}}>
                     {child}
@@ -112,6 +203,14 @@ export const ContactsLayout = (): JSX.Element => {
             return wrap(<Loader />);
         }
 
+        if (loadError) {
+            return wrap(
+                <Text ref={loadErrorRef} fz="md" c="red" role="alert" tabIndex={-1}>
+                    Could not load contacts: {loadError}. Use Refresh Contacts to try again.
+                </Text>
+            );
+        }
+
         if (contacts.length === 0) {
             return wrap(<Text fz="md">Gator found no contacts in your Mac's Address Book!</Text>);
         }
@@ -120,20 +219,28 @@ export const ContactsLayout = (): JSX.Element => {
     };
 
     const filterContacts = () => {
-        return filteredContacts.slice((currentPage - 1) * perPage, currentPage * perPage);
+        const visiblePage = Math.min(currentPage, Math.max(1, pagesCount));
+        return filteredContacts.slice((visiblePage - 1) * perPage, visiblePage * perPage);
     };
 
     return (
         <Box p={12} style={{ borderRadius: 10 }}>
-            <Stack p={20}>
-                <Text fz='2xl'>Controls</Text>
+            <Stack p={20} role='region' aria-label='Contacts directory' aria-busy={isLoading}>
+                <PageTitle>Contacts</PageTitle>
                 <Divider orientation='horizontal' />
                 <Box>
-                    <Menu>
+                    <Menu
+                        opened={manageMenuOpen}
+                        onChange={setManageMenuOpen}
+                        returnFocus={false}
+                        withInitialFocusPlaceholder={false}
+                    >
                         <Menu.Target>
                             <Button
+                                ref={manageButtonRef}
+                                type='button'
                                 variant="default"
-                                rightSection={<BsChevronDown />}
+                                rightSection={<BsChevronDown aria-hidden='true' focusable='false' />}
                                 w="12em"
                                 mr={20}
                             >
@@ -141,16 +248,27 @@ export const ContactsLayout = (): JSX.Element => {
                             </Button>
                         </Menu.Target>
                         <Menu.Dropdown>
-                            <Menu.Item leftSection={<BiRefresh />} onClick={() => loadContacts(true)}>
+                            <Menu.Item
+                                type='button'
+                                leftSection={<BiRefresh aria-hidden='true' focusable='false' />}
+                                onClick={() => void loadContacts(true, true)}
+                            >
                                 Refresh Contacts
                             </Menu.Item>
                         </Menu.Dropdown>
                     </Menu>
-                    <Menu>
+                    <Menu
+                        opened={permissionsMenuOpen}
+                        onChange={setPermissionsMenuOpen}
+                        returnFocus={false}
+                        withInitialFocusPlaceholder={false}
+                    >
                         <Menu.Target>
                             <Button
+                                ref={permissionsButtonRef}
+                                type='button'
                                 variant="default"
-                                rightSection={<BsChevronDown />}
+                                rightSection={<BsChevronDown aria-hidden='true' focusable='false' />}
                                 w="12em"
                                 mr={20}
                             >
@@ -158,31 +276,55 @@ export const ContactsLayout = (): JSX.Element => {
                             </Button>
                         </Menu.Target>
                         <Menu.Dropdown>
-                            <Menu.Item leftSection={<BiRefresh />} onClick={() => refreshPermissionStatus()}>
+                            <Menu.Item
+                                type='button'
+                                leftSection={<BiRefresh aria-hidden='true' focusable='false' />}
+                                onClick={() => void refreshPermissionStatus(true)}
+                            >
                                 Refresh Permission Status
                             </Menu.Item>
-                            {(permission !== null && permission !== 'Authorized') ? (
-                                <Menu.Item leftSection={<BsUnlockFill />} onClick={() => requestContactPermission()}>
+                            {(canRequestPermission && permission !== null && permission !== 'authorized') ? (
+                                <Menu.Item
+                                    type='button'
+                                    leftSection={<BsUnlockFill aria-hidden='true' focusable='false' />}
+                                    onClick={() => void requestPermission()}
+                                >
                                     Request Permission
                                 </Menu.Item>
                             ) : null}
                         </Menu.Dropdown>
                     </Menu>
-                    <Text style={{ verticalAlign: 'middle' }}>
-                        Status: <Text c={getPermissionColor(permission)}>
-                            {permission ? permission : 'Checking...'}
+                    <Text
+                        role='status'
+                        aria-live='polite'
+                        aria-atomic='true'
+                        style={{ verticalAlign: 'middle' }}
+                    >
+                        Status: <Text span c={getPermissionColor(permission)}>
+                            {getPermissionLabel(permission)}
                         </Text>
                     </Text>
+                    {!canRequestPermission && permission !== null && permission !== 'authorized' ? (
+                        <Text role='note' size='sm' c='dimmed' mt='xs'>
+                            Open this dashboard in the Gator desktop app on the server Mac to request Contacts
+                            permission.
+                        </Text>
+                    ) : null}
                 </Box>
             </Stack>
             <Stack p={20}>
                 <Flex direction='row' justify='flex-start' align='center'>
-                    <Text fz='2xl'>Contacts ({filteredContacts.length})</Text>
+                    <SectionTitle>Contacts ({filteredContacts.length})</SectionTitle>
                     <Popover withArrow>
                         <Popover.Target>
-                            <Box ml={8}>
-                                <AiOutlineInfoCircle />
-                            </Box>
+                            <ActionIcon
+                                type='button'
+                                variant='subtle'
+                                ml={8}
+                                aria-label='About contacts'
+                            >
+                                <AiOutlineInfoCircle aria-hidden='true' focusable='false' />
+                            </ActionIcon>
                         </Popover.Target>
                         <Popover.Dropdown>
                             <Text fw={600} mb="xs">Information</Text>
@@ -198,13 +340,18 @@ export const ContactsLayout = (): JSX.Element => {
                 </Flex>
                 <Divider orientation='horizontal' />
                 <Flex direction='row' justify='flex-end' align='center' pt={12}>
-                    <Box w="xxs">
+                    <Box w="100%" maw={350}>
                         <Box style={{ pointerEvents: 'none' }}>
-                            <AiOutlineSearch color='var(--mantine-color-dark-2)' />
+                            <AiOutlineSearch
+                                color='var(--mantine-color-dark-2)'
+                                aria-hidden='true'
+                                focusable='false'
+                            />
                         </Box>
                         <TextInput
+                            label='Search contacts'
                             placeholder='Search Contacts'
-                            onChange={(e: any) => {
+                            onChange={(e: React.ChangeEvent<HTMLInputElement>) => {
                                 if (currentPage > 1) {
                                     setCurrentPage(1);
                                 }
@@ -221,13 +368,12 @@ export const ContactsLayout = (): JSX.Element => {
                 {(contacts.length > 0) ? (
                     <ContactsTable contacts={filterContacts()} />
                 ) : null}
-                <Group justify="center" pt={2}>
-                    <Pagination
-                        total={pagesCount}
-                        value={currentPage}
-                        onChange={setCurrentPage}
-                    />
-                </Group>
+                <PagePagination
+                    total={pagesCount}
+                    value={currentPage}
+                    onChange={setCurrentPage}
+                    justify='center'
+                />
             </Stack>
         </Box>
     );

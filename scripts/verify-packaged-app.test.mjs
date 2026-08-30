@@ -1,0 +1,1066 @@
+import { afterEach, test } from "node:test";
+import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import * as asar from "@electron/asar";
+import { build as buildPlist, parse as parsePlist } from "plist";
+import {
+    ARCHITECTURE_FILES,
+    ARCHITECTURE_SPECIFIC_FILES,
+    ARCHITECTURE_SPECIFIC_RESOURCES,
+    ELECTRON_RUNTIME_FILES,
+    NATIVE_LICENSE_POLICIES,
+    PACKAGED_RUNTIME_PACKAGE_POLICIES,
+    REQUIRED_FILES,
+    REQUIRED_FRAMEWORK_SYMLINKS,
+    REQUIRED_NATIVE_PAYLOADS,
+    REVIEWED_NATIVE_PAYLOAD_ARCHITECTURES,
+    UNSUPPORTED_NATIVE_PAYLOADS,
+    verifyPackagedApp as verifyPackagedAppImpl
+} from "./verify-packaged-app.mjs";
+
+const temporaryRoots = [];
+const repositoryRoot = fileURLToPath(new URL("../", import.meta.url));
+const fakeApplications = new Map();
+const finalizedFakeApplications = new Set();
+const ASAR_INTEGRITY_BLOCK_BYTES = 4 * 1024 * 1024;
+const FIXTURE_APP_UNPACKED_NATIVE_FILES = [
+    "node_modules/better-sqlite3/prebuilds/darwin-arm64.node",
+    "node_modules/node-mac-contacts/build/Release/contacts.node",
+    "node_modules/node-mac-permissions/build/Release/permissions.node"
+].sort();
+const FIXTURE_APP_UNPACKED_NATIVE_FILE_SET = new Set(FIXTURE_APP_UNPACKED_NATIVE_FILES);
+const PRIVACY_ERASE_RESOURCE = "Contents/Resources/appResources/privacy-erase.sh";
+const SQLITE_PROBE_RESULT = JSON.stringify({
+    schemaVersion: 1,
+    trees: [
+        { name: "app", sqliteVersion: "3.53.4" },
+        { name: "bbd", sqliteVersion: "3.53.4" }
+    ]
+});
+const ELECTRON_FUSE_SENTINEL = Buffer.from("dL7pKGdnNz796PbbjQWNKmHXBZaB9tsX", "ascii");
+const EXPECTED_ENTITLEMENTS = {
+    "com.apple.security.automation.apple-events": true,
+    "com.apple.security.cs.allow-jit": true,
+    "com.apple.security.cs.disable-library-validation": true,
+    "com.apple.security.personal-information.addressbook": true
+};
+const EXPECTED_JIT_ENTITLEMENTS = {
+    "com.apple.security.cs.allow-jit": true
+};
+const NO_ENTITLEMENTS = {};
+const SIGNATURE_METADATA = [
+    "Identifier=com.gator.server",
+    "CodeDirectory v=20500 size=433 flags=0x10002(adhoc,runtime) hashes=3+7 location=embedded"
+].join("\n");
+
+function successfulSignatureCommand(command, args) {
+    if (command === "/bin/sh") return SIGNATURE_METADATA;
+    if (command !== "/usr/bin/codesign") return undefined;
+    if (args.includes("--entitlements")) {
+        const targetName = path.basename(String(args.at(-1) ?? ""));
+        if (targetName === "Gator.app" || targetName === "Gator Helper.app") {
+            return buildPlist(EXPECTED_ENTITLEMENTS);
+        }
+        if (targetName === "Gator Helper (Renderer).app" || targetName === "Gator Helper (GPU).app") {
+            return buildPlist(EXPECTED_JIT_ENTITLEMENTS);
+        }
+        return buildPlist(NO_ENTITLEMENTS);
+    }
+    return "";
+}
+
+function signatureOnlyRun(command, args) {
+    const signatureResult = successfulSignatureCommand(command, args);
+    if (signatureResult !== undefined) return signatureResult;
+    throw new Error(`unexpected external verification before fixture rejection: ${command}`);
+}
+
+// Keep fixtures deterministic when the guard suite runs on any host. Product packages are ARM64-only.
+function verifyPackagedApp(releasesDirectory, options = {}) {
+    const fakeApplication = fakeApplications.get(path.resolve(releasesDirectory));
+    if (fakeApplication) finalizeFakeAppArchive(fakeApplication);
+    return verifyPackagedAppImpl(releasesDirectory, {
+        hostArchitecture: "arm64",
+        ...options
+    });
+}
+
+function fixtureAsarIntegrity(contents) {
+    const blocks = [];
+    for (let offset = 0; offset < contents.length; offset += ASAR_INTEGRITY_BLOCK_BYTES) {
+        blocks.push(
+            createHash("sha256")
+                .update(contents.subarray(offset, offset + ASAR_INTEGRITY_BLOCK_BYTES))
+                .digest("hex")
+        );
+    }
+    if (blocks.length === 0) blocks.push(createHash("sha256").update(contents).digest("hex"));
+    return {
+        algorithm: "SHA256",
+        hash: createHash("sha256").update(contents).digest("hex"),
+        blockSize: ASAR_INTEGRITY_BLOCK_BYTES,
+        blocks
+    };
+}
+
+function buildFakeAsarDirectory(directory, relativeDirectory, state) {
+    const files = {};
+    for (const name of fs.readdirSync(directory).sort()) {
+        const absolute = path.join(directory, name);
+        const relative = relativeDirectory ? `${relativeDirectory}/${name}` : name;
+        const stat = fs.lstatSync(absolute);
+        if (stat.isSymbolicLink()) {
+            files[name] = { link: fs.readlinkSync(absolute) };
+            continue;
+        }
+        if (stat.isDirectory()) {
+            files[name] = buildFakeAsarDirectory(absolute, relative, state);
+            continue;
+        }
+        assert.ok(stat.isFile(), `fake app.asar staging contains a non-file entry: ${relative}`);
+        const contents = fs.readFileSync(absolute);
+        const unpacked = FIXTURE_APP_UNPACKED_NATIVE_FILE_SET.has(relative);
+        const entry = {
+            size: contents.length,
+            ...(unpacked ? { unpacked: true } : { offset: String(state.packedBytes) }),
+            ...(stat.mode & 0o100 ? { executable: true } : {}),
+            integrity: fixtureAsarIntegrity(contents)
+        };
+        files[name] = entry;
+        if (unpacked) {
+            const target = path.join(state.unpackedRoot, ...relative.split("/"));
+            fs.mkdirSync(path.dirname(target), { recursive: true });
+            fs.writeFileSync(target, contents, { mode: stat.mode & 0o777 });
+        } else {
+            state.packed.push(contents);
+            state.packedBytes += contents.length;
+        }
+    }
+    return { files };
+}
+
+function pickleAsarHeader(headerString) {
+    const source = Buffer.from(headerString, "utf8");
+    const paddedSourceLength = source.length + ((4 - (source.length % 4)) % 4);
+    const payloadSize = 4 + paddedSourceLength;
+    const pickle = Buffer.alloc(4 + payloadSize);
+    pickle.writeUInt32LE(payloadSize, 0);
+    pickle.writeInt32LE(source.length, 4);
+    source.copy(pickle, 8);
+    return pickle;
+}
+
+function finalizeFakeAppArchive(app) {
+    const resolvedApp = path.resolve(app);
+    if (finalizedFakeApplications.has(resolvedApp)) return;
+
+    const sourceRoot = path.join(app, "Contents/Resources/app");
+    const archive = path.join(app, "Contents/Resources/app.asar");
+    const unpackedRoot = `${archive}.unpacked`;
+    assert.ok(fs.statSync(sourceRoot).isDirectory(), "fake Electron app staging tree is missing");
+    fs.rmSync(archive, { force: true });
+    fs.rmSync(unpackedRoot, { recursive: true, force: true });
+    fs.mkdirSync(unpackedRoot, { recursive: true });
+
+    const state = { packed: [], packedBytes: 0, unpackedRoot };
+    const header = buildFakeAsarDirectory(sourceRoot, "", state);
+    const headerString = JSON.stringify(header);
+    const headerPickle = pickleAsarHeader(headerString);
+    const sizePickle = Buffer.alloc(8);
+    sizePickle.writeUInt32LE(4, 0);
+    sizePickle.writeUInt32LE(headerPickle.length, 4);
+    fs.writeFileSync(archive, Buffer.concat([sizePickle, headerPickle, ...state.packed]));
+
+    const rawHeader = asar.getRawHeader(archive);
+    assert.equal(rawHeader.headerString, headerString, "fake app.asar header did not round-trip");
+    const infoPath = path.join(app, "Contents/Info.plist");
+    const info = parsePlist(fs.readFileSync(infoPath, "utf8"));
+    info.ElectronAsarIntegrity = {
+        "Resources/app.asar": {
+            algorithm: "SHA256",
+            hash: createHash("sha256").update(rawHeader.headerString).digest("hex")
+        }
+    };
+    fs.writeFileSync(infoPath, buildPlist(info));
+    fs.rmSync(sourceRoot, { recursive: true });
+    finalizedFakeApplications.add(resolvedApp);
+}
+
+function fakeElectronBinary(overrides = {}) {
+    const states = Buffer.from([
+        48, // RunAsNode: disabled
+        48, // cookie encryption: unchanged/default disabled
+        48, // NODE_OPTIONS: disabled
+        48, // Node inspector arguments: disabled
+        49, // embedded ASAR integrity: enabled
+        49, // only-load-ASAR: enabled
+        48, // browser-process-specific V8 snapshot: unchanged
+        48, // extra file:// privileges: disabled
+        49 // WebAssembly trap handlers: enabled
+    ]);
+    for (const [index, value] of Object.entries(overrides)) states[Number(index)] = value;
+    return Buffer.concat([
+        Buffer.from("fixture-electron-prefix"),
+        ELECTRON_FUSE_SENTINEL,
+        Buffer.from([1, states.length]),
+        states,
+        Buffer.from("fixture-electron-suffix")
+    ]);
+}
+
+afterEach(() => {
+    for (const root of temporaryRoots.splice(0)) fs.rmSync(root, { recursive: true, force: true });
+    fakeApplications.clear();
+    finalizedFakeApplications.clear();
+});
+
+function fakePackage(outputDirectory = "mac-arm64") {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "gator-package-test-"));
+    temporaryRoots.push(root);
+    const app = path.join(root, outputDirectory, "Gator.app");
+    for (const relative of REQUIRED_FILES) {
+        const target = path.join(app, relative);
+        fs.mkdirSync(path.dirname(target), { recursive: true });
+        fs.writeFileSync(target, "fixture");
+    }
+    for (const policy of Object.values(NATIVE_LICENSE_POLICIES)) {
+        fs.copyFileSync(
+            path.join(repositoryRoot, ...policy.sourceFile.split("/")),
+            path.join(app, "Contents/Resources/appResources", ...policy.packagedPath.split("/"))
+        );
+    }
+    fs.copyFileSync(
+        path.join(repositoryRoot, "packages/server/appResources/THIRD_PARTY_NOTICES.txt"),
+        path.join(app, "Contents/Resources/appResources/THIRD_PARTY_NOTICES.txt")
+    );
+    for (const relative of ARCHITECTURE_SPECIFIC_FILES.arm64) {
+        const target = path.join(app, relative);
+        fs.mkdirSync(path.dirname(target), { recursive: true });
+        fs.writeFileSync(target, "fixture");
+    }
+    for (const relative of ARCHITECTURE_SPECIFIC_RESOURCES.arm64) {
+        const target = path.join(app, relative);
+        fs.mkdirSync(path.dirname(target), { recursive: true });
+        fs.writeFileSync(target, "fixture");
+    }
+    for (const relative of FIXTURE_APP_UNPACKED_NATIVE_FILES) {
+        const source = path.join(app, "Contents/Resources/app.asar.unpacked", relative);
+        const target = path.join(app, "Contents/Resources/app", relative);
+        fs.mkdirSync(path.dirname(target), { recursive: true });
+        fs.copyFileSync(source, target);
+    }
+    const uiRoot = path.join(app, "Contents/Resources/app/dist/ui");
+    const uiFiles = [
+        "favicon.ico",
+        "logo192.png",
+        "manifest.json",
+        "assets/index.js",
+        "assets/runtime.js",
+        "assets/index.css",
+        "assets/icon.png"
+    ];
+    for (const relative of uiFiles) {
+        const target = path.join(uiRoot, relative);
+        fs.mkdirSync(path.dirname(target), { recursive: true });
+        fs.writeFileSync(target, "fixture");
+    }
+    fs.writeFileSync(
+        path.join(uiRoot, "index.html"),
+        `<!doctype html><html><head>
+<link rel="icon" href="./favicon.ico">
+<link rel="apple-touch-icon" href="./logo192.png">
+<link rel="manifest" href="./manifest.json">
+<link rel="modulepreload" href="./assets/runtime.js">
+<link rel="stylesheet" href="./assets/index.css">
+<script type="module" src="./assets/index.js"></script>
+</head><body></body></html>`
+    );
+    fs.writeFileSync(
+        path.join(uiRoot, ".vite/manifest.json"),
+        JSON.stringify({
+            "_runtime.js": { file: "assets/runtime.js" },
+            "index.html": {
+                file: "assets/index.js",
+                src: "index.html",
+                isEntry: true,
+                imports: ["_runtime.js"],
+                css: ["assets/index.css"],
+                assets: ["assets/icon.png"]
+            }
+        })
+    );
+    fs.writeFileSync(
+        path.join(app, "Contents/Resources/app/package.json"),
+        JSON.stringify({
+            name: "@bluebubbles/server",
+            version: "2.0.15",
+            main: "./dist/main.js"
+        })
+    );
+    fs.writeFileSync(
+        path.join(app, "Contents/Info.plist"),
+        buildPlist({
+            CFBundleIdentifier: "com.gator.server",
+            CFBundleExecutable: "Gator",
+            LSMinimumSystemVersion: "15.0"
+        })
+    );
+    fs.writeFileSync(
+        path.join(app, "Contents/Frameworks/Electron Framework.framework/Versions/A/Resources/Info.plist"),
+        buildPlist({
+            CFBundleIdentifier: "com.github.Electron.framework",
+            CFBundleVersion: "42.10.1"
+        })
+    );
+    const trustedNodeModules = fileURLToPath(new URL("../node_modules", import.meta.url));
+    for (const tree of ["app", "bbd"]) {
+        for (const policy of PACKAGED_RUNTIME_PACKAGE_POLICIES) {
+            const packageRoot = path.join(app, `Contents/Resources/${tree}/node_modules/${policy.name}`);
+            fs.writeFileSync(
+                path.join(packageRoot, "package.json"),
+                JSON.stringify({
+                    name: policy.name,
+                    version: policy.version,
+                    main: policy.main
+                })
+            );
+            for (const entry of policy.entries) {
+                const destination = path.join(packageRoot, entry);
+                fs.mkdirSync(path.dirname(destination), { recursive: true });
+                fs.copyFileSync(path.join(trustedNodeModules, policy.name, entry), destination);
+            }
+        }
+    }
+    for (const [relative, policy] of Object.entries(REQUIRED_FRAMEWORK_SYMLINKS).sort(
+        ([left], [right]) => Number(right.endsWith("/Versions/Current")) - Number(left.endsWith("/Versions/Current"))
+    )) {
+        const alias = path.join(app, relative);
+        fs.mkdirSync(path.dirname(alias), { recursive: true });
+        fs.symlinkSync(policy.target, alias);
+    }
+    const appResources = path.join(app, "Contents/Resources/appResources");
+    const nativeManifest = {
+        schemaVersion: 1,
+        files: REQUIRED_NATIVE_PAYLOADS.map(relative => {
+            const target = path.join(appResources, ...relative.split("/"));
+            const contents = fs.readFileSync(target);
+            return {
+                path: `packages/server/appResources/${relative}`,
+                product: path.basename(target),
+                version: "fixture",
+                size: contents.length,
+                sha256: createHash("sha256").update(contents).digest("hex"),
+                license: structuredClone(NATIVE_LICENSE_POLICIES[path.basename(target)])
+            };
+        })
+    };
+    fs.writeFileSync(path.join(appResources, "native-binary-manifest.json"), JSON.stringify(nativeManifest));
+    const electronFramework = ELECTRON_RUNTIME_FILES.find(relative => relative.endsWith("/Electron Framework"));
+    assert.ok(electronFramework);
+    fs.writeFileSync(path.join(app, electronFramework), fakeElectronBinary());
+    fs.chmodSync(path.join(app, "Contents/MacOS/Gator"), 0o755);
+    for (const relative of ELECTRON_RUNTIME_FILES) {
+        fs.chmodSync(path.join(app, relative), 0o755);
+    }
+    for (const relative of REQUIRED_NATIVE_PAYLOADS.filter(
+        relative => relative.endsWith("/gator-rcs") || relative.endsWith("/zrok")
+    )) {
+        fs.chmodSync(path.join(appResources, relative), 0o755);
+    }
+    fakeApplications.set(path.resolve(root), app);
+    return { root, app };
+}
+
+function successfulRun(app, architecture = "arm64", calls = []) {
+    return (command, args, options) => {
+        calls.push({ command, args, options });
+        const signatureResult = successfulSignatureCommand(command, args);
+        if (signatureResult !== undefined) return signatureResult;
+        if (command === "/usr/bin/lipo") {
+            const relative = path.relative(app, args[1]);
+            if (Object.hasOwn(REVIEWED_NATIVE_PAYLOAD_ARCHITECTURES, relative)) {
+                return `${REVIEWED_NATIVE_PAYLOAD_ARCHITECTURES[relative].join(" ")}\n`;
+            }
+            return `${architecture}\n`;
+        }
+        if (command === process.execPath) {
+            assert.equal(options?.env?.ELECTRON_RUN_AS_NODE, undefined);
+            assert.equal(options?.env?.NODE_OPTIONS, undefined);
+            assert.equal(options?.timeout, 10_000);
+            assert.equal(options?.maxBuffer, 64 * 1024);
+            assert.equal(options?.killSignal, "SIGKILL");
+            assert.match(args[2], /node_modules\/better-sqlite3$/);
+            assert.deepEqual(
+                args.slice(3),
+                [
+                    "Contents/Resources/app.asar.unpacked/node_modules/better-sqlite3/prebuilds/" + "darwin-arm64.node",
+                    "Contents/Resources/bbd/node_modules/better-sqlite3/prebuilds/darwin-arm64.node"
+                ].map(relative => path.join(app, relative))
+            );
+            return SQLITE_PROBE_RESULT;
+        }
+        throw new Error(`unexpected command: ${command}`);
+    };
+}
+
+test("packaging smoke independently verifies the signature and curated runtime architectures", () => {
+    const { root, app } = fakePackage();
+    const calls = [];
+    const run = successfulRun(app, "arm64", calls);
+
+    assert.equal(verifyPackagedApp(root, { run }), app);
+    assert.ok(REQUIRED_FILES.includes("Contents/Resources/app/dist/ui/index.html"));
+    assert.ok(!REQUIRED_FILES.includes("Contents/Resources/app/dist/index.html"));
+    assert.ok(REQUIRED_FILES.includes("Contents/Resources/appResources/native-binary-manifest.json"));
+    assert.ok(REQUIRED_FILES.includes("Contents/Resources/appResources/THIRD_PARTY_NOTICES.txt"));
+    for (const policy of Object.values(NATIVE_LICENSE_POLICIES)) {
+        assert.ok(REQUIRED_FILES.includes(`Contents/Resources/appResources/${policy.packagedPath}`));
+    }
+    assert.deepEqual(
+        { command: calls[0].command, args: calls[0].args },
+        {
+            command: "/usr/bin/codesign",
+            args: ["--verify", "--deep", "--strict", "--verbose=2", app]
+        }
+    );
+    assert.deepEqual(
+        { command: calls[1].command, args: calls[1].args },
+        {
+            command: "/usr/bin/codesign",
+            args: ["--verify", "--deep", "--strict", '-R=identifier "com.gator.server"', app]
+        }
+    );
+    assert.deepEqual(
+        calls.filter(({ command }) => command === "/usr/bin/lipo").map(({ command, args }) => ({ command, args })),
+        [
+            ...ARCHITECTURE_FILES,
+            ...ARCHITECTURE_SPECIFIC_FILES.arm64,
+            ...Object.keys(REVIEWED_NATIVE_PAYLOAD_ARCHITECTURES)
+        ].map(relative => ({
+            command: "/usr/bin/lipo",
+            args: ["-archs", path.join(app, relative)]
+        }))
+    );
+    assert.equal(calls.at(-1).command, process.execPath);
+    assert.ok(ELECTRON_RUNTIME_FILES.some(relative => relative.includes("Electron Framework")));
+    assert.ok(ELECTRON_RUNTIME_FILES.some(relative => relative.includes("chrome_crashpad_handler")));
+});
+
+test("package verification rejects the retired x64 output before external inspection", () => {
+    const { root, app } = fakePackage("mac-x64");
+    const forbidden = () => {
+        throw new Error("retired architectures must fail before external inspection");
+    };
+    assert.throws(() => verifyPackagedApp(root, { run: forbidden }), /ARM64-only/);
+});
+
+test("package verification rejects universal output and explicit non-ARM expectations", () => {
+    const universal = fakePackage("mac-universal");
+    const forbidden = () => {
+        throw new Error("retired architectures must fail before external inspection");
+    };
+    assert.throws(() => verifyPackagedApp(universal.root, { run: forbidden }), /ARM64-only/);
+
+    const arm = fakePackage();
+    assert.throws(
+        () => verifyPackagedApp(arm.root, { run: forbidden, expectedArchitectures: ["x86_64"] }),
+        /accepts only one ARM64 architecture/
+    );
+});
+
+test("ARM64 packaging rejects every retired Intel daemon path", () => {
+    for (const retired of UNSUPPORTED_NATIVE_PAYLOADS) {
+        const { root, app } = fakePackage();
+        const unsupported = path.join(app, retired);
+        if (retired === "Contents/Resources/app") {
+            finalizeFakeAppArchive(app);
+            fs.mkdirSync(unsupported, { recursive: true });
+            fs.writeFileSync(path.join(unsupported, "retired-loose-app"), "retired application tree");
+        } else {
+            fs.mkdirSync(path.dirname(unsupported), { recursive: true });
+            fs.writeFileSync(unsupported, "retired-intel-payload");
+        }
+        assert.throws(
+            () => verifyPackagedApp(root, { run: successfulRun(app) }),
+            new RegExp(`unexpectedly contains an unsupported native payload: ${retired.replaceAll("/", "\\/")}`)
+        );
+    }
+});
+
+test("packaging smoke verification rejects an app missing a native runtime", () => {
+    const { root, app } = fakePackage();
+    fs.rmSync(path.join(app, "Contents/Resources/bbd/node_modules/better-sqlite3/prebuilds/darwin-arm64.node"));
+
+    assert.throws(
+        () => verifyPackagedApp(root, { run: signatureOnlyRun }),
+        /better-sqlite3\/prebuilds\/darwin-arm64\.node/
+    );
+});
+
+test("packaging smoke requires the non-executable privacy eraser resource", () => {
+    const { root, app } = fakePackage();
+    const privacyEraser = path.join(app, PRIVACY_ERASE_RESOURCE);
+
+    assert.ok(REQUIRED_FILES.includes(PRIVACY_ERASE_RESOURCE));
+    assert.equal(
+        fs.statSync(privacyEraser).mode & 0o100,
+        0,
+        "the privacy eraser is data for the absolute zsh launcher, not a directly executable runtime"
+    );
+    fs.rmSync(privacyEraser);
+
+    assert.throws(
+        () => verifyPackagedApp(root, { run: signatureOnlyRun }),
+        /missing a regular required file: .*privacy-erase\.sh/
+    );
+});
+
+test("packaging smoke rejects missing or changed native license evidence", () => {
+    for (const [product, policy] of Object.entries(NATIVE_LICENSE_POLICIES)) {
+        const missing = fakePackage();
+        fs.rmSync(path.join(missing.app, "Contents/Resources/appResources", policy.packagedPath));
+        assert.throws(
+            () => verifyPackagedApp(missing.root, { run: signatureOnlyRun }),
+            new RegExp(`missing a regular required file: .*${path.basename(policy.packagedPath)}`)
+        );
+
+        const changed = fakePackage();
+        fs.appendFileSync(
+            path.join(changed.app, "Contents/Resources/appResources", policy.packagedPath),
+            `changed-${product}`
+        );
+        assert.throws(
+            () => verifyPackagedApp(changed.root, { run: signatureOnlyRun }),
+            new RegExp(`${product} packaged license SHA-256`)
+        );
+    }
+});
+
+test("packaging smoke requires the native source-delivery notice markers", () => {
+    const { root, app } = fakePackage();
+    const notices = path.join(app, "Contents/Resources/appResources/THIRD_PARTY_NOTICES.txt");
+    fs.writeFileSync(notices, "Gator third-party notices\n");
+
+    assert.throws(
+        () => verifyPackagedApp(root, { run: signatureOnlyRun }),
+        /third-party notices are missing required native marker/
+    );
+});
+
+test("packaging smoke rejects a changed native payload after verifying the manifest seal", () => {
+    const { root, app } = fakePackage();
+    const payload = path.join(app, "Contents/Resources/appResources/macos/daemons/zrok/arm64/zrok");
+    fs.writeFileSync(payload, "changed");
+    const calls = [];
+    const run = (command, args) => {
+        calls.push({ command, args });
+        const signatureResult = successfulSignatureCommand(command, args);
+        if (signatureResult !== undefined) return signatureResult;
+        return command === "/usr/bin/lipo" ? "arm64\n" : "";
+    };
+
+    assert.throws(() => verifyPackagedApp(root, { run }), /PAYLOAD_(?:SIZE|HASH)_MISMATCH/);
+    assert.ok(calls.length > 4, "the complete signature policy runs before manifest inspection");
+    assert.ok(
+        calls.every(({ command }) => command === "/usr/bin/codesign" || command === "/bin/sh"),
+        "manifest rejection occurs before architecture or runtime probes"
+    );
+});
+
+test("packaging smoke verification rejects a symlinked runtime before external checks", () => {
+    const { root, app } = fakePackage();
+    const runtime = path.join(app, "Contents/Resources/app/node_modules/better-sqlite3/prebuilds/darwin-arm64.node");
+    const outside = path.join(root, "outside-better-sqlite3.node");
+    fs.writeFileSync(outside, "fixture");
+    fs.rmSync(runtime);
+    fs.symlinkSync(outside, runtime);
+    assert.throws(
+        () => verifyPackagedApp(root, { run: signatureOnlyRun }),
+        /app\.asar contains a symbolic link: .*better-sqlite3\/prebuilds\/darwin-arm64\.node/
+    );
+});
+
+test("packaging smoke requires the Electron framework and helper runtime", () => {
+    const { root, app } = fakePackage();
+    const framework = ELECTRON_RUNTIME_FILES.find(relative => relative.endsWith("/Electron Framework"));
+    fs.rmSync(path.join(app, framework));
+    assert.throws(
+        () => verifyPackagedApp(root, { run: signatureOnlyRun }),
+        /missing a regular required file: .*Electron Framework/
+    );
+});
+
+test("packaging smoke requires essential Electron data resources", () => {
+    const { root, app } = fakePackage();
+    fs.rmSync(path.join(app, "Contents/Frameworks/Electron Framework.framework/Versions/A/Resources/icudtl.dat"));
+
+    assert.throws(
+        () => verifyPackagedApp(root, { run: signatureOnlyRun }),
+        /missing a regular required file: .*icudtl\.dat/
+    );
+});
+
+test("packaging smoke requires the architecture-specific V8 snapshot", () => {
+    const { root, app } = fakePackage();
+    fs.rmSync(
+        path.join(
+            app,
+            "Contents/Frameworks/Electron Framework.framework/Versions/A/Resources/v8_context_snapshot.arm64.bin"
+        )
+    );
+
+    assert.throws(
+        () => verifyPackagedApp(root, { run: signatureOnlyRun }),
+        /missing a regular required file: .*v8_context_snapshot\.arm64\.bin/
+    );
+});
+
+test("packaging smoke verifies the exact framework loader symlinks", () => {
+    const { root, app } = fakePackage();
+    const current = path.join(app, "Contents/Frameworks/Electron Framework.framework/Versions/Current");
+    fs.rmSync(current);
+    fs.symlinkSync("../../../../outside-framework", current);
+
+    assert.throws(
+        () => verifyPackagedApp(root, { run: signatureOnlyRun }),
+        /framework symbolic link is broken: .*Electron Framework$/
+    );
+});
+
+test("packaging smoke rejects unreviewed framework symlinks", () => {
+    const { root, app } = fakePackage();
+    fs.symlinkSync("Versions/Current/Mantle", path.join(app, "Contents/Frameworks/Mantle.framework/Unexpected"));
+
+    assert.throws(
+        () => verifyPackagedApp(root, { run: signatureOnlyRun }),
+        /Frameworks tree contains an unexpected symbolic link: .*Unexpected/
+    );
+});
+
+test("packaging smoke verifies the Electron version and honest macOS floor", () => {
+    const versionFixture = fakePackage();
+    const electronInfo = path.join(
+        versionFixture.app,
+        "Contents/Frameworks/Electron Framework.framework/Versions/A/Resources/Info.plist"
+    );
+    fs.writeFileSync(
+        electronInfo,
+        buildPlist({
+            CFBundleIdentifier: "com.github.Electron.framework",
+            CFBundleVersion: "42.10.2"
+        })
+    );
+    assert.throws(
+        () => verifyPackagedApp(versionFixture.root, { run: signatureOnlyRun }),
+        /Electron Framework must be version 42\.10\.1/
+    );
+
+    const floorFixture = fakePackage();
+    const appInfo = path.join(floorFixture.app, "Contents/Info.plist");
+    fs.writeFileSync(
+        appInfo,
+        buildPlist({
+            CFBundleIdentifier: "com.gator.server",
+            CFBundleExecutable: "Gator",
+            LSMinimumSystemVersion: "14.0"
+        })
+    );
+    assert.throws(
+        () => verifyPackagedApp(floorFixture.root, { run: signatureOnlyRun }),
+        /application must require macOS 15\.0/
+    );
+});
+
+test("packaging smoke rejects enabled Electron command-execution fuses", () => {
+    const { root, app } = fakePackage();
+    const framework = ELECTRON_RUNTIME_FILES.find(relative => relative.endsWith("/Electron Framework"));
+    assert.ok(framework);
+    fs.writeFileSync(path.join(app, framework), fakeElectronBinary({ 0: 49 }));
+    const calls = [];
+    const run = (command, args) => {
+        calls.push({ command, args });
+        const signatureResult = successfulSignatureCommand(command, args);
+        if (signatureResult !== undefined) return signatureResult;
+        throw new Error("architecture/runtime checks must not run with unsafe Electron fuses");
+    };
+
+    assert.throws(() => verifyPackagedApp(root, { run }), /security fuse must be disabled: RunAsNode/);
+    assert.ok(calls.length > 4, "the complete signature policy runs before fuse inspection");
+    assert.ok(
+        calls.every(({ command }) => command === "/usr/bin/codesign" || command === "/bin/sh"),
+        "fuse rejection occurs before architecture or runtime probes"
+    );
+});
+
+test("packaging smoke rejects a signature without hardened runtime", () => {
+    const { root } = fakePackage();
+    const run = (command, args) => {
+        if (command === "/bin/sh") {
+            return "Identifier=com.gator.server\nCodeDirectory flags=0x2(adhoc)";
+        }
+        const signatureResult = successfulSignatureCommand(command, args);
+        if (signatureResult !== undefined) return signatureResult;
+        throw new Error(`unexpected command: ${command}`);
+    };
+
+    assert.throws(() => verifyPackagedApp(root, { run }), /packaged app must enable the hardened runtime/);
+});
+
+test("packaging smoke rejects changed app entitlements", () => {
+    const { root } = fakePackage();
+    const run = (command, args) => {
+        if (command === "/usr/bin/codesign" && args.includes("--entitlements")) {
+            return buildPlist({
+                ...EXPECTED_ENTITLEMENTS,
+                "com.apple.security.cs.disable-library-validation": false
+            });
+        }
+        const signatureResult = successfulSignatureCommand(command, args);
+        if (signatureResult !== undefined) return signatureResult;
+        throw new Error(`unexpected command: ${command}`);
+    };
+
+    assert.throws(() => verifyPackagedApp(root, { run }), /entitlements do not match the reviewed policy/);
+});
+
+test("packaging smoke checks every Electron fuse wire in one executable", () => {
+    const { root, app } = fakePackage();
+    const framework = ELECTRON_RUNTIME_FILES.find(relative => relative.endsWith("/Electron Framework"));
+    assert.ok(framework);
+    fs.writeFileSync(path.join(app, framework), Buffer.concat([fakeElectronBinary(), fakeElectronBinary({ 2: 49 })]));
+    const run = (command, args) => {
+        const signatureResult = successfulSignatureCommand(command, args);
+        return signatureResult !== undefined ? signatureResult : "arm64\n";
+    };
+
+    assert.throws(
+        () => verifyPackagedApp(root, { run }),
+        /security fuse must be disabled: EnableNodeOptionsEnvironmentVariable/
+    );
+});
+
+test("packaging smoke requires every UI asset referenced by index.html", () => {
+    const { root, app } = fakePackage();
+    fs.rmSync(path.join(app, "Contents/Resources/app/dist/ui/favicon.ico"));
+
+    assert.throws(
+        () => verifyPackagedApp(root, { run: signatureOnlyRun }),
+        /missing a regular required file: .*favicon\.ico/
+    );
+});
+
+test("packaging smoke rejects broken Vite chunk relationships", () => {
+    const { root, app } = fakePackage();
+    const manifestPath = path.join(app, "Contents/Resources/app/dist/ui/.vite/manifest.json");
+    const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
+    manifest["index.html"].dynamicImports = ["private/missing-entry.tsx"];
+    fs.writeFileSync(manifestPath, JSON.stringify(manifest));
+
+    assert.throws(
+        () => verifyPackagedApp(root, { run: signatureOnlyRun }),
+        /references unknown chunk: private\/missing-entry\.tsx/
+    );
+});
+
+test("packaging smoke uses tag-specific HTML attributes", () => {
+    const scriptFixture = fakePackage();
+    const scriptIndex = path.join(scriptFixture.app, "Contents/Resources/app/dist/ui/index.html");
+    fs.writeFileSync(
+        scriptIndex,
+        fs
+            .readFileSync(scriptIndex, "utf8")
+            .replace(
+                '<script type="module" src="./assets/index.js"></script>',
+                '<script type="module" href="./assets/index.js" src="https://outside.invalid/entry.js"></script>'
+            )
+    );
+    assert.throws(
+        () => verifyPackagedApp(scriptFixture.root, { run: signatureOnlyRun }),
+        /packaged UI script must not contain href/
+    );
+
+    const linkFixture = fakePackage();
+    const linkIndex = path.join(linkFixture.app, "Contents/Resources/app/dist/ui/index.html");
+    fs.writeFileSync(
+        linkIndex,
+        fs
+            .readFileSync(linkIndex, "utf8")
+            .replace(
+                '<link rel="stylesheet" href="./assets/index.css">',
+                '<link rel="stylesheet" src="./assets/index.css" href="https://outside.invalid/index.css">'
+            )
+    );
+    assert.throws(
+        () => verifyPackagedApp(linkFixture.root, { run: signatureOnlyRun }),
+        /packaged UI link must not contain src/
+    );
+});
+
+test("packaging smoke rejects base URL rewriting in the UI index", () => {
+    const { root, app } = fakePackage();
+    const index = path.join(app, "Contents/Resources/app/dist/ui/index.html");
+    fs.writeFileSync(
+        index,
+        fs.readFileSync(index, "utf8").replace("<head>", '<head><base href="https://outside.invalid/">')
+    );
+
+    assert.throws(() => verifyPackagedApp(root, { run: signatureOnlyRun }), /must not contain a base element/);
+});
+
+test("packaging smoke binds HTML entry assets to the Vite index entry", () => {
+    const { root, app } = fakePackage();
+    const manifestPath = path.join(app, "Contents/Resources/app/dist/ui/.vite/manifest.json");
+    const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
+    manifest["index.html"].file = "assets/runtime.js";
+    fs.writeFileSync(manifestPath, JSON.stringify(manifest));
+
+    assert.throws(
+        () => verifyPackagedApp(root, { run: signatureOnlyRun }),
+        /UI scripts do not match the Vite index entry/
+    );
+});
+
+test("packaging smoke requires a single canonical Vite index entry", () => {
+    const { root, app } = fakePackage();
+    const manifestPath = path.join(app, "Contents/Resources/app/dist/ui/.vite/manifest.json");
+    const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
+    delete manifest["index.html"].isEntry;
+    fs.writeFileSync(manifestPath, JSON.stringify(manifest));
+
+    assert.throws(
+        () => verifyPackagedApp(root, { run: signatureOnlyRun }),
+        /must contain exactly the index\.html entry/
+    );
+});
+
+test("packaging smoke requires fixed static assets used outside the Vite graph", () => {
+    const { root, app } = fakePackage();
+    fs.rmSync(path.join(app, "Contents/Resources/app/dist/ui/tray-icon-dark.png"));
+
+    assert.throws(
+        () => verifyPackagedApp(root, { run: signatureOnlyRun }),
+        /missing a regular required file: .*tray-icon-dark\.png/
+    );
+});
+
+test("packaging smoke rejects an Electron package that points at a different main entry", () => {
+    const { root, app } = fakePackage();
+    const packagePath = path.join(app, "Contents/Resources/app/package.json");
+    const metadata = JSON.parse(fs.readFileSync(packagePath, "utf8"));
+    metadata.main = "./private/other.js";
+    fs.writeFileSync(packagePath, JSON.stringify(metadata));
+
+    assert.throws(
+        () => verifyPackagedApp(root, { run: signatureOnlyRun }),
+        /main entry must be exactly \.\/dist\/main\.js/
+    );
+});
+
+test("packaging smoke rejects an absolute-looking Electron main entry", () => {
+    const { root, app } = fakePackage();
+    const packagePath = path.join(app, "Contents/Resources/app/package.json");
+    const metadata = JSON.parse(fs.readFileSync(packagePath, "utf8"));
+    metadata.main = "/dist/main.js";
+    fs.writeFileSync(packagePath, JSON.stringify(metadata));
+
+    assert.throws(
+        () => verifyPackagedApp(root, { run: signatureOnlyRun }),
+        /main entry must be exactly \.\/dist\/main\.js/
+    );
+});
+
+test("packaging smoke compares packaged runtime JavaScript with the locked dependency graph", () => {
+    const { root, app } = fakePackage();
+    const wrapper = path.join(app, "Contents/Resources/bbd/node_modules/bindings/bindings.js");
+    fs.appendFileSync(wrapper, "\nthrow new Error('unreviewed wrapper');\n");
+
+    assert.throws(
+        () => verifyPackagedApp(root, { run: signatureOnlyRun }),
+        /runtime JavaScript size differs from the locked dependency: .*bindings\.js/
+    );
+});
+
+test("packaging smoke rejects a linked parent directory in the app dependency tree", () => {
+    const { root, app } = fakePackage();
+    const nodeModules = path.join(app, "Contents/Resources/app/node_modules");
+    const moved = path.join(root, "outside-app-node-modules");
+    fs.renameSync(nodeModules, moved);
+    fs.symlinkSync(moved, nodeModules);
+    assert.throws(
+        () => verifyPackagedApp(root, { run: signatureOnlyRun }),
+        /app\.asar contains a symbolic link: node_modules/
+    );
+});
+
+test("packaging smoke rejects a linked appResources directory", () => {
+    const { root, app } = fakePackage();
+    const appResources = path.join(app, "Contents/Resources/appResources");
+    const moved = path.join(root, "outside-appResources");
+    fs.renameSync(appResources, moved);
+    fs.symlinkSync(moved, appResources);
+    assert.throws(
+        () => verifyPackagedApp(root, { run: signatureOnlyRun }),
+        /required file path contains a symbolic link: .*appResources/
+    );
+});
+
+test("packaging smoke rejects an otherwise-unused symlink in a runtime tree", () => {
+    const { root, app } = fakePackage();
+    const outside = path.join(root, "outside-runtime.js");
+    const linked = path.join(app, "Contents/Resources/app/node_modules/better-sqlite3/lib/unreviewed.js");
+    fs.writeFileSync(outside, "throw new Error('must never execute')");
+    fs.mkdirSync(path.dirname(linked), { recursive: true });
+    fs.symlinkSync(outside, linked);
+
+    assert.throws(
+        () => verifyPackagedApp(root, { run: signatureOnlyRun }),
+        /app\.asar contains a symbolic link: .*unreviewed\.js/
+    );
+});
+
+test("packaging smoke enforces the native manifest size bound before parsing", () => {
+    const { root, app } = fakePackage();
+    const manifest = path.join(app, "Contents/Resources/appResources/native-binary-manifest.json");
+    fs.writeFileSync(manifest, " ".repeat(1024 * 1024 + 1));
+    const run = (command, args) => {
+        const signatureResult = successfulSignatureCommand(command, args);
+        return signatureResult !== undefined ? signatureResult : "arm64\n";
+    };
+
+    assert.throws(() => verifyPackagedApp(root, { run }), /native binary manifest exceeds 1048576 bytes/);
+});
+
+test("packaging smoke requires owner-executable sidecars", () => {
+    const { root, app } = fakePackage();
+    const sidecar = path.join(app, "Contents/Resources/appResources/macos/daemons/gator-rcs/arm64/gator-rcs");
+    fs.chmodSync(sidecar, 0o011);
+
+    assert.throws(
+        () => verifyPackagedApp(root, { run: signatureOnlyRun }),
+        /packaged runtime is not executable: .*gator-rcs/
+    );
+});
+
+test("packaging smoke pins both packaged better-sqlite3 trees to version 13.0.3", () => {
+    const { root, app } = fakePackage();
+    const metadataPath = path.join(app, "Contents/Resources/bbd/node_modules/better-sqlite3/package.json");
+    fs.writeFileSync(metadataPath, JSON.stringify({ name: "better-sqlite3", version: "13.0.4" }));
+    const run = successfulRun(app);
+
+    assert.throws(() => verifyPackagedApp(root, { run }), /bbd dependency has the wrong version: better-sqlite3/);
+});
+
+test("packaging smoke rejects an invalid packaged SQLite runtime result", () => {
+    const { root, app } = fakePackage();
+    const run = (command, args) => {
+        const signatureResult = successfulSignatureCommand(command, args);
+        if (signatureResult !== undefined) return signatureResult;
+        if (command === "/usr/bin/lipo") {
+            const relative = path.relative(app, args[1]);
+            if (Object.hasOwn(REVIEWED_NATIVE_PAYLOAD_ARCHITECTURES, relative)) {
+                return `${REVIEWED_NATIVE_PAYLOAD_ARCHITECTURES[relative].join(" ")}\n`;
+            }
+            return "arm64\n";
+        }
+        if (command === process.execPath) {
+            return JSON.stringify({
+                schemaVersion: 1,
+                trees: [
+                    { name: "app", sqliteVersion: "3.53.4" },
+                    { name: "bbd", sqliteVersion: "private-path-canary" }
+                ]
+            });
+        }
+        throw new Error(`unexpected command: ${command} ${args.join(" ")}`);
+    };
+
+    assert.throws(() => verifyPackagedApp(root, { run }), /packaged SQLite probe returned an invalid SQLite version/);
+});
+
+test("packaging smoke verification rejects an invalid code signature", () => {
+    const { root } = fakePackage();
+    const calls = [];
+    const signatureError = Object.assign(new Error("codesign failed"), {
+        stderr: "code object is not signed at all"
+    });
+    const run = (command, args) => {
+        calls.push({ command, args });
+        throw signatureError;
+    };
+
+    assert.throws(
+        () => verifyPackagedApp(root, { run }),
+        /signature verification failed: code object is not signed at all/
+    );
+    assert.equal(calls.length, 1, "architecture checks must not mask a signature failure");
+});
+
+test("packaging smoke verification rejects a native binary for the wrong architecture", () => {
+    const { root, app } = fakePackage();
+    const wrongBinary =
+        "Contents/Resources/app.asar.unpacked/node_modules/node-mac-contacts/build/Release/contacts.node";
+    const run = (command, args) => {
+        const signatureResult = successfulSignatureCommand(command, args);
+        if (signatureResult !== undefined) return signatureResult;
+        const relative = path.relative(app, args[1]);
+        if (relative.endsWith(wrongBinary)) return "x86_64\n";
+        if (Object.hasOwn(REVIEWED_NATIVE_PAYLOAD_ARCHITECTURES, relative)) {
+            return `${REVIEWED_NATIVE_PAYLOAD_ARCHITECTURES[relative].join(" ")}\n`;
+        }
+        return "arm64\n";
+    };
+
+    assert.throws(
+        () => verifyPackagedApp(root, { run }),
+        /app\.asar\.unpacked\/node_modules\/node-mac-contacts\/build\/Release\/contacts\.node does not contain expected architecture arm64; found x86_64/
+    );
+});
+
+test("packaging smoke rejects unexpected architecture slices", () => {
+    const { root, app } = fakePackage();
+    const run = (command, args) => {
+        const signatureResult = successfulSignatureCommand(command, args);
+        if (signatureResult !== undefined) return signatureResult;
+        if (command === "/usr/bin/lipo") {
+            return args[1].endsWith("Contents/MacOS/Gator") ? "arm64 x86_64\n" : "arm64\n";
+        }
+        throw new Error(`runtime probe must not run: ${command}`);
+    };
+
+    assert.throws(
+        () => verifyPackagedApp(root, { run }),
+        /Contents\/MacOS\/Gator contains unexpected architecture slices/
+    );
+});
+
+test("packaging smoke rejects a reviewed native payload with the wrong architecture", () => {
+    const { root, app } = fakePackage();
+    const payload = "Contents/Resources/appResources/macos/daemons/gator-rcs/arm64/gator-rcs";
+    assert.deepEqual(REVIEWED_NATIVE_PAYLOAD_ARCHITECTURES[payload], ["arm64"]);
+    const base = successfulRun(app);
+    const run = (command, args, options) => {
+        if (command === "/usr/bin/lipo" && path.relative(app, args[1]) === payload) {
+            return "x86_64\n";
+        }
+        return base(command, args, options);
+    };
+
+    assert.throws(
+        () => verifyPackagedApp(root, { run }),
+        /gator-rcs does not contain expected architecture arm64; found x86_64/
+    );
+});
+
+test("packaging smoke verification rejects empty architecture output", () => {
+    const { root } = fakePackage();
+    const run = (command, args) => {
+        const signatureResult = successfulSignatureCommand(command, args);
+        return signatureResult !== undefined ? signatureResult : "\n";
+    };
+
+    assert.throws(() => verifyPackagedApp(root, { run }), /lipo returned no architectures for Contents\/MacOS\/Gator/);
+});

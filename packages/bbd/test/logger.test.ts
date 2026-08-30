@@ -1,6 +1,11 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { createConsoleLogger } from "../src/core/logger";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { createConsoleLogger, sanitizeLogText } from "../src/core/logger";
+import { createFileLogSink } from "../src/core/fileLogSink";
+import { LogBuffer } from "../src/core/logBuffer";
 
 function capture() {
     const lines: string[] = [];
@@ -29,35 +34,102 @@ test("logger redacts secret-keyed values in structured args (audit F26)", () => 
     assert.ok(!line.includes("Bearer abc"), "authorization redacted");
     assert.ok(line.includes("[redacted]"), "redaction placeholder present");
     // Non-secret fields preserved.
-    assert.ok(line.includes("https://example.com"), "non-secret serverAddress kept");
+    assert.ok(line.includes("scheme=https host=example.com"), "safe server host kept");
     assert.ok(line.includes("PUB"), "vapid PUBLIC key kept");
     assert.ok(line.includes('"project_id":"p"'), "non-secret nested field kept");
 });
 
-test("logger redaction is cycle-safe and leaves primitives/strings alone", () => {
+test("logger redaction is cycle-safe and scrubs already-flattened strings", () => {
     const { logger, lines } = capture();
     const obj: Record<string, unknown> = { a: 1 };
     obj.self = obj; // cycle
     logger.warn("cyclic", obj);
     assert.ok(lines[0]!.includes("[circular]"), "cycle handled without throwing");
 
-    // A plain string message with an embedded secret is already-flattened text — documented
-    // as NOT scrubbed (only structured args are). This asserts the boundary, not a regression.
+    // Interpolated text is sanitized before it reaches any sink.
     logger.info("token=plain-text-secret");
-    assert.ok(lines[1]!.includes("plain-text-secret"), "string interpolation is not scrubbed (by design)");
+    assert.ok(!lines[1]!.includes("plain-text-secret"), "string interpolation is scrubbed");
+    assert.ok(lines[1]!.includes("token=[redacted]"), "the useful key remains visible");
 });
 
-test("logger serializes Error args via stack and does NOT scrub secrets in them (boundary)", () => {
+test("logger sanitizes Error stacks without discarding useful error context", () => {
     const { logger, lines } = capture();
-    // Error args take the `v instanceof Error` branch in stringify() and are emitted as their
-    // stack/message BEFORE the redact() object path — so a secret in an Error message is NOT
-    // scrubbed. This pins that security-relevant boundary: were the Error branch removed, the
-    // Error would fall to the object path where its non-enumerable message/stack vanish (`{}`),
-    // and this assertion would fail.
     logger.error("boom", new Error("password=err-secret-123"));
     const line = lines[0]!;
-    assert.ok(line.includes("password=err-secret-123"), "Error message emitted (via stack) unscrubbed");
-    assert.ok(!line.includes("[redacted]"), "Error path does not run redaction");
+    assert.ok(!line.includes("err-secret-123"), "Error secret removed");
+    assert.ok(line.includes("Error: password=[redacted]"), "error type and redacted field remain useful");
+    assert.ok(line.includes("at TestContext"), "safe stack-frame context remains available");
+});
+
+test("credential and private-content canaries never reach memory, live, or disk log sinks", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-log-canary-"));
+    try {
+        const buffer = new LogBuffer(50, () => 1_800_000_000_000);
+        const disk = createFileLogSink(dir);
+        const live: string[] = [];
+        buffer.onPush = entry => {
+            live.push(entry.line);
+            disk.write(entry);
+        };
+        const logger = createConsoleLogger("canary", { level: "trace", sink: buffer.sink() });
+
+        const canaries = [
+            "PASSWORD-CANARY-4b1d",
+            "BEARER-CANARY-6ea2",
+            "BASIC-CANARY-dXNlcjpwYXNz",
+            "QUERY-CANARY-0d51",
+            "COOKIE-CANARY-9e30",
+            "GOOGLE-COOKIE-CANARY-a3f2",
+            "UNIX-PATH-CANARY-42ad",
+            "WINDOWS-PATH-CANARY-99cb",
+            "WEBHOOK-CANARY-a44c",
+            "PRIVATE-MESSAGE-CANARY-744e",
+            "SOCKET-QUERY-CANARY-26bf"
+        ] as const;
+
+        logger.info(`password=${canaries[0]} operation=pairing`);
+        logger.warn(`Authorization: Bearer ${canaries[1]}`);
+        logger.warn(`Proxy-Authorization: Basic ${canaries[2]}`);
+        logger.info(`callback https://alice:pw@example.test/private?password=${canaries[3]}&safe=diagnostic`);
+        logger.info(`socket wss://local:pw@socket.example.test/socket.io?token=${canaries[10]}&transport=websocket`);
+        logger.info(`Cookie: session=${canaries[4]}; safe=diagnostic`);
+        logger.info(`__Secure-1PSID=${canaries[5]}`);
+        logger.error(`read failed at /Users/alice/Library/Messages/${canaries[6]}/attachment.jpg`);
+        logger.error(`read failed at C:\\Users\\Alice\\Messages\\${canaries[7]}\\attachment.jpg`);
+        logger.info(`webhook_secret=${canaries[8]} endpoint=delivery`);
+        logger.info("received private content", { message: canaries[9], event: "new-message" });
+
+        const surfaces = [buffer.text(), live.join("\n"), fs.readFileSync(path.join(dir, "bbd.log"), "utf8")];
+        for (const surface of surfaces) {
+            for (const canary of canaries) assert.ok(!surface.includes(canary), `${canary} was removed`);
+            assert.ok(surface.includes("[redacted]"), "redaction is visible rather than silently dropping logs");
+            assert.ok(surface.includes("operation=pairing"), "safe operation context is retained");
+            assert.ok(surface.includes("scheme=https host=example.test"), "safe HTTP host is retained");
+            assert.ok(surface.includes("scheme=wss host=socket.example.test"), "safe socket host is retained");
+            assert.ok(surface.includes('event":"new-message'), "safe structured context is retained");
+        }
+    } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+test("sanitization is idempotent across the logger, buffer, and file-sink boundaries", () => {
+    const raw =
+        "password=PASSWORD-IDEMPOTENCE-CANARY Bearer AUTH-IDEMPOTENCE-CANARY " +
+        "__Secure-1PSID=COOKIE-IDEMPOTENCE-CANARY /Users/alice/private/message.txt " +
+        "wss://alice:secret@socket.example.test/private?token=SOCKET-IDEMPOTENCE-CANARY&transport=websocket";
+    const once = sanitizeLogText(raw);
+    assert.equal(sanitizeLogText(once), once);
+    assert.equal(sanitizeLogText(sanitizeLogText(once)), once);
+    for (const canary of [
+        "PASSWORD-IDEMPOTENCE-CANARY",
+        "AUTH-IDEMPOTENCE-CANARY",
+        "COOKIE-IDEMPOTENCE-CANARY",
+        "SOCKET-IDEMPOTENCE-CANARY"
+    ]) {
+        assert.ok(!once.includes(canary));
+    }
+    assert.equal(once.match(/<url /g)?.length, 1, "one URL produces exactly one stable safe label");
 });
 
 test("logger suppresses below-threshold levels", () => {

@@ -12,10 +12,31 @@ import { FileCursorStore } from "../src/data/imessage/FileCursorStore";
 import { INITIAL_CURSOR, type Cursor } from "../src/data/imessage/cursor";
 import { unixMsToAppleNanos } from "../src/data/imessage/appleConstants";
 import { EventBus } from "../src/core/bus";
-import { createConsoleLogger } from "../src/core/logger";
+import { createConsoleLogger, type Logger, type LogLevel } from "../src/core/logger";
 import type { DomainEvents } from "../src/events";
 
 const silent = createConsoleLogger("test", { level: "fatal" });
+
+type RecordedLog = { level: LogLevel; args: unknown[] };
+
+function recordingLogger(): { logger: Logger; calls: RecordedLog[] } {
+    const calls: RecordedLog[] = [];
+    const record =
+        (level: LogLevel) =>
+        (message: string, ...args: unknown[]): void => {
+            calls.push({ level, args: [message, ...args] });
+        };
+    const logger: Logger = {
+        trace: record("trace"),
+        debug: record("debug"),
+        info: record("info"),
+        warn: record("warn"),
+        error: record("error"),
+        fatal: record("fatal"),
+        child: () => logger
+    };
+    return { logger, calls };
+}
 
 class FakeCursorStore implements CursorStore {
     saved: Cursor = INITIAL_CURSOR;
@@ -24,6 +45,45 @@ class FakeCursorStore implements CursorStore {
     }
     async save(c: Cursor): Promise<void> {
         this.saved = c;
+    }
+}
+
+class FailOnceCursorStore extends FakeCursorStore {
+    attempts = 0;
+
+    override async save(cursor: Cursor): Promise<void> {
+        this.attempts += 1;
+        if (this.attempts === 1) throw new Error("simulated cursor persistence failure");
+        await super.save(cursor);
+    }
+}
+
+class BlockingFirstSaveCursorStore extends FakeCursorStore {
+    readonly firstSaveStarted: Promise<void>;
+    readonly saveCalls: Cursor[] = [];
+    #markFirstSaveStarted!: () => void;
+    #releaseFirstSave!: () => void;
+
+    constructor() {
+        super();
+        this.firstSaveStarted = new Promise(resolve => {
+            this.#markFirstSaveStarted = resolve;
+        });
+    }
+
+    releaseFirstSave(): void {
+        this.#releaseFirstSave?.();
+    }
+
+    override async save(cursor: Cursor): Promise<void> {
+        this.saveCalls.push(structuredClone(cursor));
+        if (this.saveCalls.length === 1) {
+            this.#markFirstSaveStarted();
+            await new Promise<void>(resolve => {
+                this.#releaseFirstSave = resolve;
+            });
+        }
+        await super.save(cursor);
     }
 }
 
@@ -43,7 +103,7 @@ function listenerFor(db: Database.Database, store: CursorStore) {
     const updates: unknown[] = [];
     bus.on("new-message", m => news.push(m));
     bus.on("updated-message", m => updates.push(m));
-    return { listener: new IMessageListener(reader, store, bus, silent), news, updates };
+    return { listener: new IMessageListener(reader, store, bus, silent), reader, news, updates };
 }
 
 test("poll emits new-message for inserts and persists the cursor", async () => {
@@ -58,6 +118,48 @@ test("poll emits new-message for inserts and persists the cursor", async () => {
     assert.equal(news.length, 1);
     assert.equal(updates.length, 0);
     assert.equal(store.saved.lastRowId, 1);
+});
+
+test("overlapping polls serialize through cursor persistence without duplicate delivery", async () => {
+    const db = seed();
+    const store = new BlockingFirstSaveCursorStore();
+    const { listener, reader, news, updates } = listenerFor(db, store);
+    const readSince = reader.readSince.bind(reader);
+    let readCalls = 0;
+    reader.readSince = cursor => {
+        readCalls += 1;
+        return readSince(cursor);
+    };
+    let firstPoll: Promise<number> | undefined;
+    let secondPoll: Promise<number> | undefined;
+
+    try {
+        await listener.init();
+        firstPoll = listener.poll();
+        await store.firstSaveStarted;
+        assert.equal(news.length, 1, "the first poll emits before its cursor save settles");
+        assert.equal(readCalls, 1);
+        assert.equal(store.saveCalls.length, 1);
+
+        secondPoll = listener.poll();
+        await Promise.resolve();
+        assert.equal(news.length, 1, "an overlapping poll cannot reread and re-emit the uncommitted cursor");
+        assert.equal(readCalls, 1, "the second poll body remains queued until the cursor commits");
+        assert.equal(store.saveCalls.length, 1, "the second poll waits behind the exact first save");
+
+        store.releaseFirstSave();
+        assert.deepEqual(await Promise.all([firstPoll, secondPoll]), [1, 0]);
+        assert.equal(readCalls, 2, "the second trigger runs after the commit rather than being dropped or coalesced");
+        assert.equal(news.length, 1);
+        assert.equal(updates.length, 0);
+        assert.equal(store.saveCalls.length, 1, "the empty second poll does not persist an unchanged cursor");
+        assert.deepEqual(listener.cursor, store.saved, "the in-memory and durable cursor agree");
+        assert.equal(store.saved.lastRowId, 1);
+    } finally {
+        store.releaseFirstSave();
+        await Promise.allSettled([firstPoll, secondPoll].filter((poll): poll is Promise<number> => poll !== undefined));
+        db.close();
+    }
 });
 
 test("poll emits updated-message when an existing row's date_edited advances", async () => {
@@ -233,6 +335,43 @@ function deletionListenerFor(db: Database.Database, store: CursorStore) {
     bus.on("message-deleted", d => deleted.push(d as DeletedMessageRow));
     return { listener: new IMessageListener(reader, store, bus, silent, deletedReader), deleted, deletedReader };
 }
+
+test("a failed cursor save retains message and deletion marks for the next poll", async () => {
+    const db = seedForDeletions();
+    try {
+        recover(db, 1, 1, 100);
+        const store = new FailOnceCursorStore();
+        const reader = new MessageReader(db, introspectTable(db, "message"));
+        const deletedReader = new DeletedMessageReader(db);
+        const bus = new EventBus<DomainEvents>();
+        const news: unknown[] = [];
+        const deleted: DeletedMessageRow[] = [];
+        bus.on("new-message", message => news.push(message));
+        bus.on("message-deleted", message => deleted.push(message as DeletedMessageRow));
+        const listener = new IMessageListener(reader, store, bus, silent, deletedReader);
+
+        await listener.init();
+        await assert.rejects(listener.poll(), /simulated cursor persistence failure/);
+        assert.deepEqual(listener.cursor, INITIAL_CURSOR, "a rejected save cannot advance the in-memory cursor");
+        assert.deepEqual(store.saved, INITIAL_CURSOR, "the failed store retains the durable cursor");
+        assert.equal(news.length, 3, "the first attempt emitted all message rows");
+        assert.equal(deleted.length, 1, "the first attempt emitted the deletion row");
+
+        assert.equal(await listener.poll(), 4, "the next poll rereads all uncommitted cursor work");
+        assert.equal(news.length, 6, "message rows are delivered again rather than silently lost");
+        assert.equal(deleted.length, 2, "the deletion is delivered again rather than silently lost");
+        assert.equal(store.attempts, 2);
+        assert.deepEqual(listener.cursor, store.saved, "memory advances only to the successfully persisted cursor");
+        assert.equal(store.saved.lastRowId, 3, "the message cursor dimension is durable");
+        assert.equal(store.saved.maxDeleteDate, 100, "the deletion cursor dimension is durable");
+
+        assert.equal(await listener.poll(), 0, "a committed cursor suppresses a third delivery");
+        assert.equal(news.length, 6);
+        assert.equal(deleted.length, 2);
+    } finally {
+        db.close();
+    }
+});
 
 test("poll emits message-deleted for a Recently-Deleted row, exactly once across polls", async () => {
     const db = seedForDeletions();
@@ -416,4 +555,69 @@ test("message events still flow when the deletion read throws (independent curso
     assert.equal(store.saved.maxDeleteDate, 0, "deletion mark unchanged (cursor left at previous)");
     assert.equal(store.saved.lastRowId, 1, "message marks advanced and persisted");
     assert.equal(n, 1, "one message counted; the faulted deletion contributes nothing");
+});
+
+test("iMessage poll logs safe failure metadata and aggregate success counts only", async () => {
+    const privateCanary = "PRIVATE_IMESSAGE_POLL_0bd7";
+    const privatePath = "/Users/private-person/Library/Messages/chat.db";
+    const privateMessage = `meet me at home ${privateCanary}`;
+    const { logger, calls } = recordingLogger();
+    const messageError = new Error(`${privateMessage} ${privatePath}`) as Error & { code: string };
+    messageError.code = "EIO";
+    const deletionError = new Error(`Bearer ${privateCanary}`) as Error & { code: string };
+    deletionError.code = "EACCES";
+    const throwingReader = {
+        readSince() {
+            throw messageError;
+        }
+    } as unknown as MessageReader;
+    const throwingDeletedReader = {
+        readSince() {
+            throw deletionError;
+        }
+    } as unknown as DeletedMessageReader;
+    const failed = new IMessageListener(
+        throwingReader,
+        new FakeCursorStore(),
+        new EventBus<DomainEvents>(),
+        logger,
+        throwingDeletedReader
+    );
+
+    await failed.init();
+    assert.equal(await failed.poll(), 0);
+    assert.deepEqual(calls, [
+        {
+            level: "error",
+            args: ["imessage poll message read failed; message cursor unchanged; code=EIO"]
+        },
+        {
+            level: "error",
+            args: ["imessage poll deletion read failed; deletion cursor unchanged; code=EACCES"]
+        }
+    ]);
+
+    const db = seed();
+    try {
+        const success = new IMessageListener(
+            new MessageReader(db, introspectTable(db, "message")),
+            new FakeCursorStore(),
+            new EventBus<DomainEvents>(),
+            logger
+        );
+        await success.init();
+        assert.equal(await success.poll(), 1);
+    } finally {
+        db.close();
+    }
+
+    assert.deepEqual(calls.at(-1), {
+        level: "debug",
+        args: ["imessage poll completed; changes_emitted=1 pending_suppressed=0 deletions_emitted=0"]
+    });
+    const rendered = JSON.stringify(calls);
+    for (const canary of [privateCanary, privatePath, privateMessage, "Bearer"]) {
+        assert.ok(!rendered.includes(canary), `logger must omit private canary: ${canary}`);
+    }
+    assert.ok(calls.every(call => call.args.length === 1 && typeof call.args[0] === "string"));
 });

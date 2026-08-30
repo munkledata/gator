@@ -50,6 +50,23 @@ test("topFrame handles V8 and Hermes frames, and empty stacks", () => {
     assert.equal(topFrame("just a message, no frames"), "");
 });
 
+test("email addresses in stack headers are not mistaken for Hermes frames", () => {
+    const alice = fingerprintReport({
+        level: "error",
+        message: "delivery failed",
+        stack: "Error for alice@example.com\n    at deliver (app.js:10:5)"
+    });
+    const bob = fingerprintReport({
+        level: "error",
+        message: "delivery failed",
+        stack: "Error for bob@example.com\n    at deliver (app.js:99:8)"
+    });
+
+    assert.equal(alice.topFrame, "at deliver (app.js:<pos>)");
+    assert.equal(bob.topFrame, "at deliver (app.js:<pos>)");
+    assert.equal(alice.fingerprint, bob.fingerprint);
+});
+
 test("fingerprint is deterministic 16-hex-char id", () => {
     const a = fingerprintReport({ level: "error", message: "same", stack: "at F" });
     const b = fingerprintReport({ level: "error", message: "same", stack: "at F" });

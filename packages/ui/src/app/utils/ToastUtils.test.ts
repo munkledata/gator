@@ -9,8 +9,8 @@ const mockShow = vi.mocked(notifications.show);
 
 beforeEach(() => {
     vi.clearAllMocks();
-    // getRandomInt(10000) = floor(Math.random() * 10000). Pin it so the id suffix is deterministic.
-    vi.spyOn(Math, "random").mockReturnValue(0.5); // -> 5000
+    // Repeating randomness reproduces the old duplicate-id bug; IDs must no longer depend on it.
+    vi.spyOn(Math, "random").mockReturnValue(0.5);
 });
 
 afterEach(() => {
@@ -18,16 +18,20 @@ afterEach(() => {
 });
 
 describe("showToast", () => {
-    it("applies defaults: global id, info/blue, 3000ms autoClose, closable, and the random suffix", () => {
+    it("applies defaults: global id, info/blue, 3000ms autoClose, closable, and a numeric suffix", () => {
         showToast({ description: "hello" });
         expect(mockShow).toHaveBeenCalledWith(
             expect.objectContaining({
-                id: "global-5000",
+                id: expect.stringMatching(/^global-\d+$/),
                 title: undefined,
                 message: "hello",
                 color: "blue",
                 autoClose: 3000,
                 withCloseButton: true,
+                closeButtonProps: { "aria-label": "Dismiss notification" },
+                styles: {
+                    description: { color: "var(--mantine-color-dark-1)" }
+                },
                 onClose: undefined
             })
         );
@@ -37,7 +41,7 @@ describe("showToast", () => {
         showToast({ id: "cfg", description: "d", status: "warning", duration: 1000, isClosable: false });
         expect(mockShow).toHaveBeenCalledWith(
             expect.objectContaining({
-                id: "cfg-5000",
+                id: expect.stringMatching(/^cfg-\d+$/),
                 message: "d",
                 color: "yellow",
                 autoClose: 1000,
@@ -52,9 +56,21 @@ describe("showToast", () => {
         expect(mockShow.mock.calls[0][0].onClose).toBe(onCloseComplete);
     });
 
-    it("includes the getRandomInt suffix in the id", () => {
+    it("includes a numeric suffix in the id", () => {
         showToast({ id: "abc", description: "d" });
-        expect(mockShow.mock.calls[0][0].id).toBe("abc-5000");
+        expect(mockShow.mock.calls[0][0].id).toMatch(/^abc-\d+$/);
+    });
+
+    it("assigns distinct ids to consecutive toasts with the same prefix", () => {
+        showToast({ id: "repeat", description: "first" });
+        showToast({ id: "repeat", description: "second" });
+
+        const firstId = mockShow.mock.calls[0][0].id;
+        const secondId = mockShow.mock.calls[1][0].id;
+        expect(firstId).toMatch(/^repeat-\d+$/);
+        expect(secondId).toMatch(/^repeat-\d+$/);
+        expect(secondId).not.toBe(firstId);
+        expect(Math.random).not.toHaveBeenCalled();
     });
 });
 
@@ -62,7 +78,7 @@ describe("showSuccessToast", () => {
     it("uses a Success title and green color", () => {
         showSuccessToast({ id: "s", description: "ok" });
         expect(mockShow).toHaveBeenCalledWith(
-            expect.objectContaining({ id: "s-5000", title: "Success", message: "ok", color: "green" })
+            expect.objectContaining({ id: expect.stringMatching(/^s-\d+$/), title: "Success", message: "ok", color: "green" })
         );
     });
 });
@@ -71,7 +87,7 @@ describe("showErrorToast", () => {
     it("uses an Error title and red color", () => {
         showErrorToast({ id: "e", description: "bad" });
         expect(mockShow).toHaveBeenCalledWith(
-            expect.objectContaining({ id: "e-5000", title: "Error", message: "bad", color: "red" })
+            expect.objectContaining({ id: expect.stringMatching(/^e-\d+$/), title: "Error", message: "bad", color: "red" })
         );
     });
 });

@@ -1,12 +1,14 @@
 import net from "node:net";
 import fs from "node:fs/promises";
-import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { HELPER_PROTOCOL_VERSION } from "@bluebubbles/protocol";
 import type { Logger } from "../core/logger";
+import { formatSafeErrorMetadata } from "../core/safeError";
 import { safeEqual } from "../api/auth";
 import { encodeFrame, FrameDecoder } from "./framing";
-import { TransactionManager } from "./transactionManager";
+import { parseHelperEvent } from "./eventValidation";
+import type { PrivateApiArtifactOwnership } from "./PrivateApiArtifactOwnership";
+import { TransactionCapacityError, TransactionManager } from "./transactionManager";
 
 export interface TransportRequest {
     action: string;
@@ -28,7 +30,26 @@ export interface TransportResponse {
     extra?: Record<string, unknown>;
 }
 
-export type EventHandler = (event: string, data: Record<string, unknown>) => void;
+export type PrivateApiDispatchState = "not_dispatched" | "outcome_unknown";
+
+/**
+ * A transport failure with an explicit side-effect boundary. `not_dispatched` means no frame was
+ * handed to the authenticated helper socket. `outcome_unknown` means the frame was written but its
+ * acknowledgement was lost or timed out, so the helper may already have performed the action.
+ */
+export class PrivateApiTransportError extends Error {
+    constructor(readonly dispatchState: PrivateApiDispatchState, message: string, cause?: unknown) {
+        super(message, { cause });
+        this.name = "PrivateApiTransportError";
+    }
+}
+
+export function privateApiDispatchMayHaveOccurred(error: unknown): boolean {
+    return error instanceof PrivateApiTransportError && error.dispatchState === "outcome_unknown";
+}
+
+/** Return values are ignored; async work is tracked, and the signal aborts when its transport stops. */
+export type EventHandler = (event: string, data: Record<string, unknown>, signal: AbortSignal) => unknown;
 
 export interface PrivateApiTransport {
     send(request: TransportRequest, timeoutMs?: number): Promise<TransportResponse>;
@@ -37,19 +58,122 @@ export interface PrivateApiTransport {
     stop(): Promise<void>;
 }
 
+export interface PrivateApiTransportStatus {
+    listening: boolean;
+    connected: boolean;
+}
+
 export interface FramedUdsTransportOptions {
     socketPath: string;
     /** Shared secret the dylib must present in its handshake. */
     secret: string;
-    /**
-     * Optional rendezvous file (0600) to write `{ socketPath, secret }` to, so an
-     * injected dylib — which runs in a separate process tree and does NOT inherit
-     * this process's env — can discover where to connect and what secret to present.
-     * The dylib reads this fixed path (env override aside). Removed on stop().
-     */
-    handshakeFilePath?: string;
+    /** Exact role-scoped authority for the shared generic socket + rendezvous paths. */
+    artifactOwnership: PrivateApiArtifactOwnership;
     logger: Logger;
     defaultTimeoutMs?: number;
+    /** Test-only lower admission limit. Production remains fixed at the manager's cap of 64. */
+    maxPendingTransactions?: number;
+    /** Test-only shorter pushed-event drain deadline. Production defaults to five seconds. */
+    eventDrainTimeoutMs?: number;
+    /** Bound caller wait without releasing ownership of unresolved physical lifecycle work. */
+    lifecycleDeadlineMs?: number;
+}
+
+const PRIVATE_API_CAPACITY_MESSAGE =
+    "the private API request was not dispatched because the helper is busy; retry shortly";
+const PRIVATE_API_INVALID_REPLY_MESSAGE = "helper returned an invalid reply; request outcome is unknown";
+const PRIVATE_API_START_CANCELLED_MESSAGE =
+    "private-api transport startup was cancelled because the transport is stopping";
+const PRIVATE_API_EVENT_DRAIN_INCOMPLETE_MESSAGE =
+    "private-api event handler shutdown did not complete";
+export const PRIVATE_API_HANDSHAKE_TIMEOUT_MS = 30_000;
+const PRIVATE_API_EVENT_DRAIN_TIMEOUT_MS = 5_000;
+const PRIVATE_API_LIFECYCLE_DEADLINE_MS = 30_000;
+const MAX_TIMER_DELAY_MS = 2_147_483_647;
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+    return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function hasOwn(record: Record<string, unknown>, key: string): boolean {
+    return Object.prototype.hasOwnProperty.call(record, key);
+}
+
+function classifyTransportResponse(message: Record<string, unknown>): TransportResponse | undefined {
+    const response: TransportResponse = {};
+    if (hasOwn(message, "data")) {
+        const data = message["data"];
+        if (!isRecord(data)) return undefined;
+        response.data = data;
+    }
+    if (hasOwn(message, "error")) {
+        const error = message["error"];
+        if (typeof error !== "string") return undefined;
+        response.error = error;
+    }
+    if (hasOwn(message, "identifier")) {
+        const identifier = message["identifier"];
+        if (typeof identifier !== "string") return undefined;
+        response.identifier = identifier;
+    }
+
+    const extra: Record<string, unknown> = {};
+    for (const [key, value] of Object.entries(message)) {
+        if (key !== "transactionId" && key !== "data" && key !== "error" && key !== "identifier") {
+            extra[key] = value;
+        }
+    }
+    if (Object.keys(extra).length > 0) response.extra = extra;
+    return response;
+}
+
+interface ClientConnection {
+    readonly socket: net.Socket;
+    readonly decoder: FrameDecoder;
+    authenticated: boolean;
+    handshakeTimer: ReturnType<typeof setTimeout> | null;
+}
+
+interface LifecycleCommandControl {
+    callerDeadlineExpired: boolean;
+    cancelled: boolean;
+}
+
+interface StartLifecycleCommand {
+    readonly kind: "start";
+    readonly lease: Promise<void>;
+    readonly physicalSettlement: Promise<void>;
+    readonly resolve: () => void;
+    readonly reject: (reason: unknown) => void;
+    readonly control: LifecycleCommandControl;
+}
+
+interface StopLifecycleCommand {
+    readonly kind: "stop";
+    readonly lease: Promise<void>;
+    readonly physicalSettlement: Promise<void>;
+    readonly resolve: () => void;
+    readonly reject: (reason: unknown) => void;
+    readonly control: LifecycleCommandControl;
+}
+
+type LifecycleCommand = StartLifecycleCommand | StopLifecycleCommand;
+
+interface EventLifecycleGeneration {
+    readonly controller: AbortController;
+    readonly tasks: Set<Promise<void>>;
+    accepting: boolean;
+}
+
+async function settlesWithin(tasks: readonly Promise<void>[], timeoutMs: number): Promise<boolean> {
+    if (tasks.length === 0) return true;
+    return await new Promise<boolean>(resolve => {
+        const timer = setTimeout(() => resolve(false), timeoutMs);
+        void Promise.allSettled(tasks).then(() => {
+            clearTimeout(timer);
+            resolve(true);
+        });
+    });
 }
 
 /**
@@ -63,153 +187,627 @@ export interface FramedUdsTransportOptions {
 export class FramedUdsTransport implements PrivateApiTransport {
     readonly #socketPath: string;
     readonly #secret: string;
-    readonly #handshakeFilePath: string | null;
+    readonly #artifactOwnership: PrivateApiArtifactOwnership;
     readonly #logger: Logger;
     readonly #txn: TransactionManager<TransportResponse>;
     readonly #eventHandlers: EventHandler[] = [];
+    readonly #eventDrainTimeoutMs: number;
+    readonly #lifecycleDeadlineMs: number;
 
     #server: net.Server | null = null;
-    #client: net.Socket | null = null;
-    #decoder = new FrameDecoder();
-    #authed = false;
+    #acceptingConnections = false;
+    #lifecycleTail: Promise<void> = Promise.resolve();
+    #latestLifecycle: LifecycleCommand | null = null;
+    #activeClient: ClientConnection | null = null;
+    #candidateClient: ClientConnection | null = null;
+    #eventGeneration: EventLifecycleGeneration | null = null;
 
     constructor(opts: FramedUdsTransportOptions) {
         this.#socketPath = opts.socketPath;
         this.#secret = opts.secret;
-        this.#handshakeFilePath = opts.handshakeFilePath ?? null;
+        this.#artifactOwnership = opts.artifactOwnership;
         this.#logger = opts.logger.child({ component: "FramedUdsTransport" });
-        this.#txn = new TransactionManager<TransportResponse>(opts.defaultTimeoutMs ?? 30_000);
-    }
-
-    async start(): Promise<void> {
-        await fs.rm(this.#socketPath, { force: true });
-        this.#server = net.createServer(sock => this.#onConnection(sock));
-        await new Promise<void>((resolve, reject) => {
-            this.#server!.once("error", reject);
-            this.#server!.listen(this.#socketPath, () => resolve());
-        });
-        await fs.chmod(this.#socketPath, 0o600);
-        this.#logger.info(`listening on ${this.#socketPath}`);
-        await this.#writeHandshakeFile();
-    }
-
-    /**
-     * Drop the socket path + secret into a 0600 rendezvous file the injected dylib
-     * reads (it can't inherit our env). Best-effort: a failure here only means the
-     * dylib must fall back to its env-var/default path, so we log and continue.
-     */
-    async #writeHandshakeFile(): Promise<void> {
-        if (!this.#handshakeFilePath) return;
-        try {
-            await fs.mkdir(path.dirname(this.#handshakeFilePath), { recursive: true });
-            await fs.writeFile(
-                this.#handshakeFilePath,
-                JSON.stringify({ socketPath: this.#socketPath, secret: this.#secret }),
-                { mode: 0o600 }
+        this.#eventDrainTimeoutMs = opts.eventDrainTimeoutMs ?? PRIVATE_API_EVENT_DRAIN_TIMEOUT_MS;
+        if (!Number.isSafeInteger(this.#eventDrainTimeoutMs) || this.#eventDrainTimeoutMs <= 0) {
+            throw new RangeError("private API event drain timeout must be a positive safe integer");
+        }
+        this.#lifecycleDeadlineMs = opts.lifecycleDeadlineMs ?? PRIVATE_API_LIFECYCLE_DEADLINE_MS;
+        if (
+            !Number.isSafeInteger(this.#lifecycleDeadlineMs) ||
+            this.#lifecycleDeadlineMs <= 0 ||
+            this.#lifecycleDeadlineMs > MAX_TIMER_DELAY_MS
+        ) {
+            throw new RangeError(
+                `private API lifecycle deadline must be an integer between 1 and ${MAX_TIMER_DELAY_MS}`
             );
-            await fs.chmod(this.#handshakeFilePath, 0o600);
-            this.#logger.info(`wrote helper handshake file ${this.#handshakeFilePath}`);
-        } catch (e) {
-            this.#logger.warn("failed to write helper handshake file", e);
+        }
+        this.#txn = new TransactionManager<TransportResponse>(
+            opts.defaultTimeoutMs ?? 30_000,
+            opts.maxPendingTransactions
+        );
+    }
+
+    start(): Promise<void> {
+        if (this.#latestLifecycle?.kind === "start") return this.#latestLifecycle.lease;
+
+        let resolveStart!: () => void;
+        let rejectStart!: (reason: unknown) => void;
+        const physicalSettlement = new Promise<void>((resolve, reject) => {
+            resolveStart = resolve;
+            rejectStart = reject;
+        });
+        const control: LifecycleCommandControl = {
+            callerDeadlineExpired: false,
+            cancelled: false
+        };
+        const lease = this.#createLifecycleLease("start", physicalSettlement, control);
+        const command: StartLifecycleCommand = {
+            kind: "start",
+            lease,
+            physicalSettlement,
+            resolve: resolveStart,
+            reject: rejectStart,
+            control
+        };
+        this.#latestLifecycle = command;
+        this.#enqueueLifecycle(command, () => this.#startPhysical(command));
+        return lease;
+    }
+
+    #createLifecycleLease(
+        kind: LifecycleCommand["kind"],
+        physicalSettlement: Promise<void>,
+        control: LifecycleCommandControl
+    ): Promise<void> {
+        return new Promise<void>((resolve, reject) => {
+            let callerSettled = false;
+            const timer = setTimeout(() => {
+                if (callerSettled) return;
+                callerSettled = true;
+                control.callerDeadlineExpired = true;
+                if (kind === "start") {
+                    // The unresolved physical operation remains the FIFO owner, but a caller that
+                    // received a startup failure must not later acquire live transport authority.
+                    control.cancelled = true;
+                    this.#revokeTransportAuthority("transport startup deadline expired");
+                }
+                this.#logSafely("warn", `private-api transport ${kind} deadline expired`);
+                reject(
+                    new Error(
+                        `private-api transport ${kind} deadline expired; physical lifecycle work remains fenced`
+                    )
+                );
+            }, this.#lifecycleDeadlineMs);
+
+            void physicalSettlement.then(
+                () => {
+                    if (callerSettled) return;
+                    callerSettled = true;
+                    clearTimeout(timer);
+                    resolve();
+                },
+                error => {
+                    if (callerSettled) return;
+                    callerSettled = true;
+                    clearTimeout(timer);
+                    reject(error);
+                }
+            );
+        });
+    }
+
+    #enqueueLifecycle(command: LifecycleCommand, action: () => Promise<void>): void {
+        const previous = this.#lifecycleTail;
+        this.#lifecycleTail = command.physicalSettlement.then(
+            () => undefined,
+            () => undefined
+        );
+        void previous.then(action).then(
+            () => {
+                if (command.control.callerDeadlineExpired) {
+                    this.#logSafely(
+                        "warn",
+                        `private-api transport ${command.kind} settled after caller deadline; outcome=succeeded`
+                    );
+                    if (this.#latestLifecycle === command) this.#latestLifecycle = null;
+                }
+                command.resolve();
+            },
+            error => {
+                if (this.#latestLifecycle === command) this.#latestLifecycle = null;
+                if (command.control.callerDeadlineExpired) {
+                    this.#logSafely(
+                        "warn",
+                        `private-api transport ${command.kind} settled after caller deadline; ` +
+                        `outcome=failed; ${formatSafeErrorMetadata(error)}`
+                    );
+                }
+                command.reject(error);
+            }
+        );
+        void command.physicalSettlement.catch(() => undefined);
+        void command.lease.catch(() => undefined);
+    }
+
+    #assertStartActive(command: StartLifecycleCommand): void {
+        if (command.control.cancelled) throw new Error(PRIVATE_API_START_CANCELLED_MESSAGE);
+    }
+
+    async #startPhysical(command: StartLifecycleCommand): Promise<void> {
+        let server: net.Server | null = null;
+        let eventGeneration: EventLifecycleGeneration | null = null;
+        let ownershipPublishAttempted = false;
+        try {
+            this.#assertStartActive(command);
+            this.#artifactOwnership.prepareForStart();
+            this.#assertStartActive(command);
+            server = net.createServer(sock => this.#onConnection(sock));
+            this.#server = server;
+            eventGeneration = this.#openEventGeneration();
+            this.#assertStartActive(command);
+            await new Promise<void>((resolve, reject) => {
+                server!.once("error", reject);
+                server!.listen(this.#socketPath, () => resolve());
+            });
+            this.#assertStartActive(command);
+            await fs.chmod(this.#socketPath, 0o600);
+            // Publish immediately after chmod even if cancellation arrived during that syscall.
+            // The receipt gives the unwind path exact authority to remove only this socket.
+            ownershipPublishAttempted = true;
+            this.#artifactOwnership.publishSocketOwnership();
+            this.#assertStartActive(command);
+            await this.#writeHandshakeFile();
+            this.#assertStartActive(command);
+            this.#acceptingConnections = true;
+            this.#logSafely("info", "private-api transport listening");
+        } catch (error) {
+            if (server && this.#server === server) this.#server = null;
+            this.#revokeTransportAuthority("transport startup failed", eventGeneration);
+            if (server) {
+                await this.#closeServerSafely(server);
+            }
+            if (ownershipPublishAttempted) {
+                try {
+                    this.#artifactOwnership.removeOwnedArtifacts();
+                } catch (cleanupError) {
+                    this.#logSafely(
+                        "warn",
+                        `private-api ownership cleanup failed; ${formatSafeErrorMetadata(cleanupError)}`
+                    );
+                }
+            }
+            if (eventGeneration) await this.#drainEventGeneration(eventGeneration);
+            throw error;
         }
     }
 
-    #onConnection(socket: net.Socket): void {
-        // Adopt the new client, closing any prior one first (reconnect race).
-        this.#client?.destroy();
-        this.#client = socket;
-        this.#authed = false;
-        this.#decoder = new FrameDecoder();
-        socket.on("data", chunk => {
+    #openEventGeneration(): EventLifecycleGeneration {
+        if (this.#eventGeneration) throw new Error("private API event generation was not drained");
+        const generation: EventLifecycleGeneration = {
+            controller: new AbortController(),
+            tasks: new Set(),
+            accepting: true
+        };
+        this.#eventGeneration = generation;
+        return generation;
+    }
+
+    #closeEventAdmission(generation: EventLifecycleGeneration | null = this.#eventGeneration): void {
+        if (!generation || !generation.accepting) return;
+        generation.accepting = false;
+        generation.controller.abort();
+    }
+
+    async #drainEventGeneration(generation: EventLifecycleGeneration): Promise<boolean> {
+        this.#closeEventAdmission(generation);
+        const settled = await settlesWithin([...generation.tasks], this.#eventDrainTimeoutMs);
+        if (!settled) {
+            // Keep the generation and its unsettled tasks as the physical owner. A later stop may
+            // retry the drain, while a later start is fenced by #openEventGeneration until the
+            // original work has actually settled.
+            this.#logSafely("warn", "private-api event handler drain timed out");
+            return false;
+        }
+        generation.tasks.clear();
+        if (this.#eventGeneration === generation) this.#eventGeneration = null;
+        return true;
+    }
+
+    #revokeClients(reason: string): void {
+        const active = this.#activeClient;
+        const candidate = this.#candidateClient;
+        this.#activeClient = null;
+        this.#candidateClient = null;
+        if (candidate) this.#clearHandshakeDeadline(candidate);
+        this.#txn.rejectAll(new Error(reason));
+        active?.socket.destroy();
+        candidate?.socket.destroy();
+    }
+
+    #revokeTransportAuthority(
+        reason: string,
+        generation: EventLifecycleGeneration | null = this.#eventGeneration
+    ): void {
+        this.#acceptingConnections = false;
+        try {
+            // Client ownership must disappear before abort listeners can synchronously re-enter
+            // send(); such re-entry then fails as not dispatched.
+            this.#revokeClients(reason);
+        } catch (error) {
+            this.#logSafely(
+                "warn",
+                `private-api client revocation failed; ${formatSafeErrorMetadata(error)}`
+            );
+        }
+        try {
+            this.#closeEventAdmission(generation);
+        } catch (error) {
+            this.#logSafely(
+                "warn",
+                `private-api event revocation failed; ${formatSafeErrorMetadata(error)}`
+            );
+        }
+    }
+
+    async #closeServerSafely(server: net.Server): Promise<void> {
+        await new Promise<void>((resolve, reject) => {
             try {
-                for (const message of this.#decoder.push(chunk)) this.#handle(message as Record<string, unknown>);
-            } catch (e) {
+                server.close(error => {
+                    if (error && server.listening) reject(error);
+                    else resolve();
+                });
+            } catch (error) {
+                if (server.listening) reject(error);
+                else resolve();
+            }
+        });
+        if (server.listening) throw new Error("private-api listener shutdown did not complete");
+    }
+
+    /**
+     * Commit the exact socket path + secret into the role's fixed 0600 rendezvous file. The
+     * ownership manager publishes only its metadata and SHA-256; receipt bytes never contain the
+     * path or secret. Failure is fatal so helper injection cannot start without owned rendezvous.
+     */
+    async #writeHandshakeFile(): Promise<void> {
+        this.#artifactOwnership.publishHandshake(
+            JSON.stringify({ socketPath: this.#socketPath, secret: this.#secret })
+        );
+        this.#logSafely("info", "private-api handshake file written");
+    }
+
+    #onConnection(socket: net.Socket): void {
+        if (!this.#acceptingConnections) {
+            socket.destroy();
+            return;
+        }
+        // A connection is only a candidate until it proves the handshake. Keep the authenticated
+        // client serving requests while one candidate is idle or invalid; a newer candidate may
+        // replace only the older unauthenticated candidate.
+        const connection: ClientConnection = {
+            socket,
+            decoder: new FrameDecoder(),
+            authenticated: false,
+            handshakeTimer: null
+        };
+        const previousCandidate = this.#candidateClient;
+        this.#candidateClient = connection;
+        if (previousCandidate) this.#discardCandidate(previousCandidate);
+        this.#armHandshakeDeadline(connection);
+
+        socket.on("data", (chunk) => {
+            if (!this.#ownsConnection(connection)) return;
+            try {
+                for (const message of connection.decoder.push(chunk)) {
+                    if (!this.#ownsConnection(connection)) return;
+                    this.#handle(connection, message);
+                }
+            } catch (error) {
+                if (!this.#ownsConnection(connection)) return;
                 // A framing/protocol violation (e.g. oversized frame) — drop the client.
-                this.#logger.warn("framing error; dropping client", e);
-                socket.destroy();
+                this.#discardCandidate(connection);
+                this.#logSafely("warn", `private-api client framing rejected; ${formatSafeErrorMetadata(error)}`);
             }
         });
         socket.on("close", () => {
-            // Ignore the close of a socket we've already replaced.
-            if (this.#client !== socket) return;
-            this.#client = null;
-            this.#authed = false;
+            this.#clearHandshakeDeadline(connection);
+            if (this.#candidateClient === connection) {
+                this.#candidateClient = null;
+                return;
+            }
+            // Ignore close from a candidate or active client that exact ownership already replaced.
+            if (this.#activeClient !== connection) return;
+            this.#activeClient = null;
             this.#txn.rejectAll(new Error("helper disconnected"));
         });
-        socket.on("error", err => this.#logger.debug("socket error", err));
+        socket.on("error", (error) => {
+            if (!this.#ownsConnection(connection)) return;
+            this.#logSafely("debug", `private-api client socket error; ${formatSafeErrorMetadata(error)}`);
+        });
     }
 
-    #handle(message: Record<string, unknown>): void {
-        if (!this.#authed) {
+    #armHandshakeDeadline(connection: ClientConnection): void {
+        const timer = setTimeout(() => {
+            connection.handshakeTimer = null;
+            if (this.#candidateClient !== connection || connection.authenticated) return;
+            this.#discardCandidate(connection);
+            this.#logSafely("warn", "private-api helper handshake timed out");
+        }, PRIVATE_API_HANDSHAKE_TIMEOUT_MS);
+        timer.unref();
+        connection.handshakeTimer = timer;
+    }
+
+    #clearHandshakeDeadline(connection: ClientConnection): void {
+        const timer = connection.handshakeTimer;
+        connection.handshakeTimer = null;
+        if (timer) clearTimeout(timer);
+    }
+
+    #discardCandidate(connection: ClientConnection): void {
+        this.#clearHandshakeDeadline(connection);
+        if (this.#candidateClient === connection) this.#candidateClient = null;
+        connection.socket.destroy();
+    }
+
+    #logSafely(level: "debug" | "info" | "warn", message: string): void {
+        try {
+            if (level === "debug") this.#logger.debug(message);
+            else if (level === "info") this.#logger.info(message);
+            else this.#logger.warn(message);
+        } catch {
+            // Transport ownership and physical socket cleanup must not depend on diagnostics.
+        }
+    }
+
+    #ownsConnection(connection: ClientConnection): boolean {
+        return this.#activeClient === connection || this.#candidateClient === connection;
+    }
+
+    #handle(connection: ClientConnection, value: unknown): void {
+        if (!isRecord(value)) {
+            if (!connection.authenticated) {
+                this.#discardCandidate(connection);
+                this.#logSafely("warn", "private-api helper handshake rejected");
+            }
+            return;
+        }
+        const message = value;
+        if (!connection.authenticated) {
+            if (this.#candidateClient !== connection) {
+                connection.socket.destroy();
+                return;
+            }
             const provided = message["secret"];
             const ok =
                 typeof provided === "string" &&
                 this.#secret.length > 0 &&
                 safeEqual(provided, this.#secret) &&
-                Number(message["protocolVersion"]) >= HELPER_PROTOCOL_VERSION;
+                message["protocolVersion"] === HELPER_PROTOCOL_VERSION;
             if (!ok) {
-                this.#logger.warn("rejecting helper: bad handshake");
-                this.#client?.destroy();
+                this.#discardCandidate(connection);
+                this.#logSafely("warn", "private-api helper handshake rejected");
                 return;
             }
-            this.#authed = true;
-            this.#write({ event: "handshake-ok" });
-            this.#logger.info("helper authenticated");
+            this.#promote(connection);
+            return;
+        }
+
+        // A replaced authenticated socket can still have manually queued EventEmitter callbacks.
+        // Only the exact current client may resolve transactions or publish application events.
+        if (this.#activeClient !== connection) {
+            connection.socket.destroy();
             return;
         }
 
         const transactionId = message["transactionId"];
         if (typeof transactionId === "string") {
-            // Carry any remaining top-level keys through as `extra` — some helper
-            // replies put their payload beside `transactionId` rather than under
-            // `data` (see TransportResponse.extra).
-            const extra: Record<string, unknown> = {};
-            for (const [k, v] of Object.entries(message)) {
-                if (k !== "transactionId" && k !== "data" && k !== "error" && k !== "identifier") extra[k] = v;
+            const response = classifyTransportResponse(message);
+            if (!response) {
+                this.#txn.reject(
+                    transactionId,
+                    new PrivateApiTransportError("outcome_unknown", PRIVATE_API_INVALID_REPLY_MESSAGE)
+                );
+                return;
             }
-            this.#txn.resolve(transactionId, {
-                data: message["data"] as Record<string, unknown> | undefined,
-                error: message["error"] as string | undefined,
-                identifier: message["identifier"] as string | undefined,
-                ...(Object.keys(extra).length > 0 ? { extra } : {})
-            });
+            this.#txn.resolve(transactionId, response);
             return;
         }
 
         const event = message["event"];
         if (typeof event === "string") {
-            for (const handler of this.#eventHandlers) handler(event, (message["data"] as Record<string, unknown>) ?? {});
+            const data = parseHelperEvent(event, hasOwn(message, "data") ? message["data"] : {});
+            if (!data) {
+                this.#logSafely("warn", "private-api event envelope rejected");
+                return;
+            }
+            const generation = this.#eventGeneration;
+            if (!generation?.accepting) return;
+            for (const handler of this.#eventHandlers) {
+                if (this.#eventGeneration !== generation || !generation.accepting) return;
+                try {
+                    const completion = handler(event, data, generation.controller.signal);
+                    if (completion) this.#trackEventCompletion(generation, completion);
+                } catch {
+                    this.#logEventHandlerFailure(generation);
+                }
+            }
         }
     }
 
-    #write(value: unknown): void {
-        this.#client?.write(encodeFrame(value));
+    #trackEventCompletion(generation: EventLifecycleGeneration, completion: unknown): void {
+        const task = Promise.resolve(completion).then(
+            () => undefined,
+            () => this.#logEventHandlerFailure(generation)
+        );
+        generation.tasks.add(task);
+        void task.then(() => generation.tasks.delete(task));
+    }
+
+    #logEventHandlerFailure(generation: EventLifecycleGeneration): void {
+        if (this.#eventGeneration === generation && generation.accepting) {
+            this.#logSafely("warn", "private-api event handler failed");
+        }
+    }
+
+    #promote(connection: ClientConnection): void {
+        if (this.#candidateClient !== connection) {
+            this.#discardCandidate(connection);
+            return;
+        }
+
+        try {
+            // Deliver acceptance to the exact candidate before it can displace a healthy active
+            // connection. A synchronous encode/write failure means B never completed the
+            // handshake, so only B is discarded and A retains its transactions.
+            connection.socket.write(encodeFrame({ event: "handshake-ok" }));
+        } catch {
+            this.#discardCandidate(connection);
+            return;
+        }
+        if (this.#candidateClient !== connection) {
+            this.#discardCandidate(connection);
+            return;
+        }
+
+        const previous = this.#activeClient;
+        this.#clearHandshakeDeadline(connection);
+        this.#candidateClient = null;
+        connection.authenticated = true;
+        this.#activeClient = connection;
+
+        if (previous) {
+            // Every pending transaction was dispatched through the previous authenticated socket.
+            // Promotion makes each outcome unknowable; reject once before destroying A so its later
+            // close or manually queued frames cannot affect B's newly available capacity.
+            this.#txn.rejectAll(new Error("helper connection replaced"));
+            previous.socket.destroy();
+        }
+
+        this.#logSafely("info", "private-api helper authenticated");
     }
 
     send(request: TransportRequest, timeoutMs?: number): Promise<TransportResponse> {
-        if (!this.isConnected()) return Promise.reject(new Error("helper not connected"));
+        const connection = this.#activeClient;
+        if (!connection?.authenticated) {
+            return Promise.reject(new PrivateApiTransportError("not_dispatched", "helper not connected"));
+        }
         const transactionId = randomUUID();
-        const promise = this.#txn.create(transactionId, timeoutMs);
-        this.#write({ transactionId, action: request.action, data: request.data ?? {} });
+        let pending: Promise<TransportResponse>;
+        try {
+            // Reserve capacity before encoding or writing. A rejected request therefore cannot
+            // consume a timer/Map slot or reach the helper as an untracked side effect.
+            pending = this.#txn.create(transactionId, timeoutMs);
+        } catch (error) {
+            if (error instanceof TransactionCapacityError) {
+                return Promise.reject(
+                    new PrivateApiTransportError("not_dispatched", PRIVATE_API_CAPACITY_MESSAGE)
+                );
+            }
+            return Promise.reject(
+                new PrivateApiTransportError("not_dispatched", "helper request could not be admitted", error)
+            );
+        }
+        const promise = pending.catch(error => {
+            if (error instanceof PrivateApiTransportError) throw error;
+            throw new PrivateApiTransportError(
+                "outcome_unknown",
+                error instanceof Error ? error.message : String(error),
+                error
+            );
+        });
+        let frame: Buffer;
+        try {
+            frame = encodeFrame({ transactionId, action: request.action, data: request.data ?? {} });
+        } catch (error) {
+            this.#txn.reject(
+                transactionId,
+                new PrivateApiTransportError("not_dispatched", "helper request could not be encoded", error)
+            );
+            return promise;
+        }
+        if (this.#activeClient !== connection || !connection.authenticated) {
+            this.#txn.reject(
+                transactionId,
+                new PrivateApiTransportError("not_dispatched", "helper disconnected before request dispatch")
+            );
+            return promise;
+        }
+        try {
+            // Once write() accepts this frame, a later timeout/close cannot tell us whether the
+            // helper performed the action before its acknowledgement was lost.
+            connection.socket.write(frame);
+        } catch (error) {
+            this.#txn.reject(
+                transactionId,
+                new PrivateApiTransportError("outcome_unknown", "helper request outcome is unknown", error)
+            );
+        }
         return promise;
     }
 
     isConnected(): boolean {
-        return this.#client != null && this.#authed;
+        return this.#activeClient?.authenticated === true;
+    }
+
+    /** Non-secret retained state for the owning lifecycle service's health reporter. */
+    status(): PrivateApiTransportStatus {
+        return {
+            listening: this.#acceptingConnections &&
+                this.#server?.listening === true &&
+                this.#artifactOwnership.ownsListeningSocket(),
+            connected: this.#activeClient?.authenticated === true
+        };
     }
 
     onEvent(handler: EventHandler): void {
         this.#eventHandlers.push(handler);
     }
 
-    async stop(): Promise<void> {
-        this.#txn.rejectAll(new Error("transport stopping"));
-        this.#client?.destroy();
-        await new Promise<void>(resolve => {
-            if (!this.#server) return resolve();
-            this.#server.close(() => resolve());
+    stop(): Promise<void> {
+        if (this.#latestLifecycle?.kind === "stop") return this.#latestLifecycle.lease;
+        if (this.#latestLifecycle?.kind === "start") this.#latestLifecycle.control.cancelled = true;
+
+        let resolveStop!: () => void;
+        let rejectStop!: (reason: unknown) => void;
+        const physicalSettlement = new Promise<void>((resolve, reject) => {
+            resolveStop = resolve;
+            rejectStop = reject;
         });
-        await fs.rm(this.#socketPath, { force: true });
-        if (this.#handshakeFilePath) await fs.rm(this.#handshakeFilePath, { force: true });
+        const control: LifecycleCommandControl = {
+            callerDeadlineExpired: false,
+            cancelled: false
+        };
+        const lease = this.#createLifecycleLease("stop", physicalSettlement, control);
+        const command: StopLifecycleCommand = {
+            kind: "stop",
+            lease,
+            physicalSettlement,
+            resolve: resolveStop,
+            reject: rejectStop,
+            control
+        };
+        this.#latestLifecycle = command;
+        this.#enqueueLifecycle(command, () => this.#stopPhysical());
+        this.#revokeTransportAuthority("transport stopping");
+        return lease;
+    }
+
+    async #stopPhysical(): Promise<void> {
+        const eventGeneration = this.#eventGeneration;
+        const server = this.#server;
+        this.#server = null;
+        this.#revokeTransportAuthority("transport stopping", eventGeneration);
+        let cleanupError: unknown;
+        let drained = true;
+        try {
+            if (server) await this.#closeServerSafely(server);
+            this.#artifactOwnership.removeOwnedArtifacts();
+        } catch (error) {
+            cleanupError = error;
+        } finally {
+            if (eventGeneration) drained = await this.#drainEventGeneration(eventGeneration);
+        }
+        if (cleanupError !== undefined) throw cleanupError;
+        if (!drained) throw new Error(PRIVATE_API_EVENT_DRAIN_INCOMPLETE_MESSAGE);
     }
 }

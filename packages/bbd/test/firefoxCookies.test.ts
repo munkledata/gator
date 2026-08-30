@@ -1,10 +1,14 @@
-import { test } from "node:test";
+import { after, test } from "node:test";
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import Database from "better-sqlite3";
 import {
     assessJar,
     buildCookieHeader,
     scoreJar,
-    readFirefoxGoogleCookies,
+    readFirefoxGoogleCookies as readFirefoxGoogleCookiesFromDisk,
     REQUIRED_COOKIES,
     ROTATING_COOKIE,
     STALE_AFTER_MS,
@@ -13,6 +17,21 @@ import {
 
 const NOW = 1_800_000_000_000; // fixed clock
 const usAgo = (ms: number): number => (NOW - ms) * 1000; // Firefox stores MICROseconds
+
+const TEST_PRIVATE_TEMPORARY_DIRECTORY = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-firefox-private-tmp-"));
+after(() => fs.rmSync(TEST_PRIVATE_TEMPORARY_DIRECTORY, { recursive: true, force: true }));
+
+type FirefoxCookieReadOptions = Omit<
+    Parameters<typeof readFirefoxGoogleCookiesFromDisk>[0],
+    "privateTemporaryDirectory"
+>;
+
+function readFirefoxGoogleCookies(options: FirefoxCookieReadOptions) {
+    return readFirefoxGoogleCookiesFromDisk({
+        ...options,
+        privateTemporaryDirectory: TEST_PRIVATE_TEMPORARY_DIRECTORY
+    });
+}
 
 const row = (name: string, value = "v", ageMs = 0): CookieRow => ({
     name,
@@ -90,4 +109,116 @@ test("readFirefoxGoogleCookies degrades quietly when there is no Firefox at all"
     assert.deepEqual(jar.missing, [...REQUIRED_COOKIES]);
     assert.equal(jar.profile, null);
     assert.equal(jar.stale, false);
+});
+
+test("readFirefoxGoogleCookies accepts only google.com and its real subdomains", () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-firefox-cookie-test-"));
+    const profile = path.join(root, "primary.default");
+    fs.mkdirSync(profile);
+    const db = new Database(path.join(profile, "cookies.sqlite"));
+    try {
+        db.exec(
+            "CREATE TABLE moz_cookies (" +
+                "id INTEGER PRIMARY KEY, name TEXT, value TEXT, host TEXT, " +
+                "lastAccessed INTEGER, creationTime INTEGER)"
+        );
+        const insert = db.prepare(
+            "INSERT INTO moz_cookies (name, value, host, lastAccessed, creationTime) VALUES (?, ?, ?, ?, ?)"
+        );
+        for (const name of REQUIRED_COOKIES) {
+            insert.run(name, `legitimate-${name}`, ".google.com", NOW * 1000, NOW * 1000);
+        }
+        insert.run(ROTATING_COOKIE, "legitimate-rotating", "accounts.google.com", NOW * 1000, NOW * 1000);
+        // A suffix match such as LIKE '%google.com' also accepts these attacker-controlled hosts.
+        // Insert them last so the former query would overwrite SID and expose EVIL_ONLY.
+        insert.run("SID", "hostile-sid", "notgoogle.com", NOW * 1000, NOW * 1000);
+        insert.run("EVIL_ONLY", "hostile-value", "attacker-google.com", NOW * 1000, NOW * 1000);
+        db.close();
+
+        const jar = readFirefoxGoogleCookies({ profilesDir: root, nowMs: NOW });
+        assert.equal(jar.cookies.SID, "legitimate-SID");
+        assert.equal(jar.cookies.EVIL_ONLY, undefined);
+        assert.deepEqual(jar.missing, []);
+    } finally {
+        if (db.open) db.close();
+        fs.rmSync(root, { recursive: true, force: true });
+    }
+});
+
+test("Firefox snapshots are owner-only and cleaned after corrupt and successful reads", { concurrency: false }, () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-firefox-snapshot-test-"));
+    const corruptProfile = path.join(root, "corrupt.default");
+    const healthyProfile = path.join(root, "healthy.default");
+    fs.mkdirSync(corruptProfile);
+    fs.mkdirSync(healthyProfile);
+
+    const corruptPath = path.join(corruptProfile, "cookies.sqlite");
+    fs.writeFileSync(corruptPath, "not a SQLite database", { mode: 0o644 });
+    fs.chmodSync(corruptPath, 0o644);
+
+    const healthyPath = path.join(healthyProfile, "cookies.sqlite");
+    const healthyDb = new Database(healthyPath);
+    const originalRmDescriptor = Object.getOwnPropertyDescriptor(fs, "rmSync");
+    assert.ok(originalRmDescriptor);
+    const originalRmSync = fs.rmSync;
+    const observedSnapshots: Array<{ path: string; names: string[]; modes: number[] }> = [];
+
+    try {
+        healthyDb.pragma("journal_mode = WAL");
+        healthyDb.pragma("wal_autocheckpoint = 0");
+        healthyDb.exec(
+            "CREATE TABLE moz_cookies (" +
+                "id INTEGER PRIMARY KEY, name TEXT, value TEXT, host TEXT, " +
+                "lastAccessed INTEGER, creationTime INTEGER)"
+        );
+        const insert = healthyDb.prepare(
+            "INSERT INTO moz_cookies (name, value, host, lastAccessed, creationTime) VALUES (?, ?, ?, ?, ?)"
+        );
+        const insertRows = healthyDb.transaction(() => {
+            for (const name of REQUIRED_COOKIES) {
+                insert.run(name, `fixture-${name}`, ".google.com", NOW * 1000, NOW * 1000);
+            }
+            insert.run(ROTATING_COOKIE, "fixture-rotating", "accounts.google.com", NOW * 1000, NOW * 1000);
+        });
+        insertRows();
+
+        const healthyFiles = [healthyPath, `${healthyPath}-wal`, `${healthyPath}-shm`];
+        for (const file of healthyFiles) {
+            assert.equal(fs.existsSync(file), true, `expected live WAL fixture ${path.basename(file)}`);
+            fs.chmodSync(file, 0o644);
+        }
+
+        Object.defineProperty(fs, "rmSync", {
+            ...originalRmDescriptor,
+            value: ((...args: Parameters<typeof fs.rmSync>): ReturnType<typeof fs.rmSync> => {
+                const snapshotPath = String(args[0]);
+                if (path.basename(snapshotPath).startsWith("gator-ffcookies-")) {
+                    const names = fs.readdirSync(snapshotPath).sort();
+                    observedSnapshots.push({
+                        path: snapshotPath,
+                        names,
+                        modes: names.map(name => fs.statSync(path.join(snapshotPath, name)).mode & 0o777)
+                    });
+                    assert.equal(fs.statSync(snapshotPath).mode & 0o777, 0o700);
+                }
+                return originalRmSync(...args);
+            }) as typeof fs.rmSync
+        });
+
+        const jar = readFirefoxGoogleCookies({ profilesDir: root, nowMs: NOW });
+
+        assert.deepEqual(jar.missing, []);
+        assert.equal(jar.profile, "healthy.default");
+        assert.equal(observedSnapshots.length, 2, "both the corrupt and healthy snapshots were cleaned");
+        const walSnapshot = observedSnapshots.find(snapshot => snapshot.names.length === 3);
+        assert.deepEqual(walSnapshot?.names, ["cookies.sqlite", "cookies.sqlite-shm", "cookies.sqlite-wal"]);
+        for (const snapshot of observedSnapshots) {
+            assert.equal(snapshot.modes.every(mode => mode === 0o600), true);
+            assert.equal(fs.existsSync(snapshot.path), false, "snapshot directory was removed after inspection");
+        }
+    } finally {
+        Object.defineProperty(fs, "rmSync", originalRmDescriptor);
+        if (healthyDb.open) healthyDb.close();
+        fs.rmSync(root, { recursive: true, force: true });
+    }
 });

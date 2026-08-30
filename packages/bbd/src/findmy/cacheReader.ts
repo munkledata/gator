@@ -2,6 +2,8 @@ import fs from "node:fs";
 import { FindMyKeyManager } from "./FindMyKeyManager";
 import { decryptCacheBuffer } from "./decrypt/cache";
 
+type FindMyCacheKeySource = Pick<FindMyKeyManager, "loadCacheKey">;
+
 /**
  * A located entry from an fmipcore cache (`Devices.data` = Apple devices, `Items.data` = items /
  * AirTags). Both files share this logical shape; the split is by source/endpoint, not field set.
@@ -82,8 +84,12 @@ function mapEntry(d: unknown): FindMyDevice {
  * (`encrypted`) it decrypts with the imported FMIP key (ChaCha20); below it reads plaintext JSON.
  * Best-effort: any failure (file absent, key not imported, wrong key, malformed) → empty list.
  */
-export async function readFindMyCache(filePath: string, encrypted: boolean): Promise<FindMyDevice[]> {
-    return (await readFindMyCacheRaw(filePath, encrypted)).map(mapEntry);
+export async function readFindMyCache(
+    filePath: string,
+    encrypted: boolean,
+    keys: FindMyCacheKeySource = FindMyKeyManager
+): Promise<FindMyDevice[]> {
+    return (await readFindMyCacheRaw(filePath, encrypted, keys)).map(mapEntry);
 }
 
 /**
@@ -91,7 +97,11 @@ export async function readFindMyCache(filePath: string, encrypted: boolean): Pro
  * for caches whose entries aren't located devices (e.g. `ItemGroups.data`, whose entries carry
  * group name / role / emoji / membership). Same decrypt + degrade-to-empty semantics.
  */
-export async function readFindMyCacheRaw(filePath: string, encrypted: boolean): Promise<Record<string, unknown>[]> {
+export async function readFindMyCacheRaw(
+    filePath: string,
+    encrypted: boolean,
+    keys: FindMyCacheKeySource = FindMyKeyManager
+): Promise<Record<string, unknown>[]> {
     let buffer: Buffer;
     try {
         buffer = fs.readFileSync(filePath);
@@ -101,12 +111,14 @@ export async function readFindMyCacheRaw(filePath: string, encrypted: boolean): 
 
     let parsed: unknown;
     if (encrypted) {
-        const key = await FindMyKeyManager.loadCacheKey("FMIP");
+        const key = await keys.loadCacheKey("FMIP");
         if (!key) return []; // keys not imported yet
         try {
             parsed = await decryptCacheBuffer(buffer, key);
         } catch {
             return [];
+        } finally {
+            key.fill(0);
         }
     } else {
         try {

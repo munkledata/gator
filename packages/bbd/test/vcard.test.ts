@@ -34,6 +34,22 @@ test("buildVCard uses CRLF line endings and a trailing CRLF", () => {
     assert.equal(vcf.replace(/\r\n/g, "").includes("\n"), false);
 });
 
+test("buildVCard folds long multibyte values at 75 UTF-8 octets without losing text", () => {
+    const name = "研究所".repeat(30);
+    const organization = "開発機構".repeat(30);
+    const vcf = buildVCard({ firstName: name, organization });
+    const physicalLines = vcf.split("\r\n").filter(line => line.length > 0);
+
+    for (const line of physicalLines) {
+        assert.ok(Buffer.byteLength(line, "utf8") <= 75, `physical line exceeds 75 octets: ${Buffer.byteLength(line, "utf8")}`);
+    }
+    assert.ok(physicalLines.some(line => line.startsWith(" ")), "long values produce at least one folded continuation");
+
+    const unfoldedLines = vcf.replace(/\r\n[ \t]/g, "").split("\r\n");
+    assert.ok(unfoldedLines.includes(`FN:${escapeVCardValue(name)}`));
+    assert.ok(unfoldedLines.includes(`ORG:${escapeVCardValue(organization)}`));
+});
+
 test("buildVCard renders N, FN, ORG, TEL;TYPE=, EMAIL;TYPE= for a full contact", () => {
     const vcf = buildVCard({
         firstName: "Ada",

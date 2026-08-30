@@ -20,6 +20,8 @@ const SQLITE_MAGIC = Buffer.from("SQLite format 3\0", "binary");
 
 const WAL_HEADER_SIZE = 32;
 const WAL_FRAME_HEADER_SIZE = 24;
+const WAL_FRAME_SIZE = WAL_FRAME_HEADER_SIZE + PAGE_SIZE;
+const INVALID_WAL_MESSAGE = "LocalStorage.db WAL is invalid";
 
 /** Decrypt a single 4096-byte page using AES-256-CBC keystream XOR. */
 const decryptPage = (key: Buffer, page: Buffer, pageIndex: number): Buffer => {
@@ -77,29 +79,54 @@ const decryptDatabaseBuffer = (key: Buffer, data: Buffer): Buffer => {
 const applyWal = (key: Buffer, walData: Buffer, dbPages: Buffer): Buffer => {
     if (walData.length < WAL_HEADER_SIZE) return dbPages;
 
-    let output = dbPages;
-    let offset = WAL_HEADER_SIZE;
-    while (offset + WAL_FRAME_HEADER_SIZE + PAGE_SIZE <= walData.length) {
-        // Frame header: pgno is a big-endian uint32 at offset 0
-        const pgno = walData.readUInt32BE(offset);
-        const pageIndex = pgno - 1;
-        const framePage = walData.subarray(
-            offset + WAL_FRAME_HEADER_SIZE,
-            offset + WAL_FRAME_HEADER_SIZE + PAGE_SIZE
-        );
-        const decrypted = decryptPage(key, framePage, pageIndex);
+    const completeFrameCount = Math.floor(
+        (walData.length - WAL_HEADER_SIZE) / WAL_FRAME_SIZE
+    );
+    const basePageCount = dbPages.length / PAGE_SIZE;
+    const maximumPageNumber = basePageCount + completeFrameCount;
+    let highestPageNumber = basePageCount;
 
-        // Grow the db if the WAL references pages beyond the current size
-        const needed = (pageIndex + 1) * PAGE_SIZE;
-        if (needed > output.length) {
-            output = Buffer.concat([output, Buffer.alloc(needed - output.length)]);
+    // Bound reconstruction span to the loaded database plus one page per complete frame. A sparse
+    // WAL outside that policy fails closed instead of letting four header bytes amplify allocation.
+    for (let frameIndex = 0; frameIndex < completeFrameCount; frameIndex += 1) {
+        const offset = WAL_HEADER_SIZE + frameIndex * WAL_FRAME_SIZE;
+        const pageNumber = walData.readUInt32BE(offset);
+        if (pageNumber === 0 || pageNumber > maximumPageNumber) {
+            throw new Error(INVALID_WAL_MESSAGE);
         }
-
-        decrypted.copy(output, pageIndex * PAGE_SIZE);
-        offset += WAL_FRAME_HEADER_SIZE + PAGE_SIZE;
+        highestPageNumber = Math.max(highestPageNumber, pageNumber);
     }
 
-    return output;
+    let output = dbPages;
+    let expandedOutput: Buffer | null = null;
+    try {
+        if (highestPageNumber > basePageCount) {
+            expandedOutput = Buffer.alloc(highestPageNumber * PAGE_SIZE);
+            dbPages.copy(expandedOutput);
+            dbPages.fill(0);
+            output = expandedOutput;
+        }
+
+        for (let frameIndex = 0; frameIndex < completeFrameCount; frameIndex += 1) {
+            const offset = WAL_HEADER_SIZE + frameIndex * WAL_FRAME_SIZE;
+            // Frame header: pgno is a big-endian uint32 at offset 0
+            const pageIndex = walData.readUInt32BE(offset) - 1;
+            const framePage = walData.subarray(
+                offset + WAL_FRAME_HEADER_SIZE,
+                offset + WAL_FRAME_SIZE
+            );
+            const decrypted = decryptPage(key, framePage, pageIndex);
+            try {
+                decrypted.copy(output, pageIndex * PAGE_SIZE);
+            } finally {
+                decrypted.fill(0);
+            }
+        }
+        return output;
+    } catch (error) {
+        expandedOutput?.fill(0);
+        throw error;
+    }
 };
 
 /**
@@ -116,11 +143,16 @@ export const decryptLocalStorageDb = (key: Buffer, dbPath: string, walPath?: str
     let output = decryptDatabaseBuffer(key, data);
 
     const resolvedWalPath = walPath ?? `${dbPath}-wal`;
-    if (fs.existsSync(resolvedWalPath)) {
-        const walData = fs.readFileSync(resolvedWalPath);
-        if (walData.length > WAL_HEADER_SIZE) {
-            output = applyWal(key, walData, output);
+    try {
+        if (fs.existsSync(resolvedWalPath)) {
+            const walData = fs.readFileSync(resolvedWalPath);
+            if (walData.length > WAL_HEADER_SIZE) {
+                output = applyWal(key, walData, output);
+            }
         }
+    } catch (error) {
+        output.fill(0);
+        throw error;
     }
 
     return output;

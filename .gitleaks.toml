@@ -1,0 +1,88 @@
+# Keep the pinned Gitleaks default rules, then narrow the reviewed exceptions below by
+# both rule and file/content shape. Do not add broad test-directory exclusions: tests
+# are still capable of accidentally containing real credentials.
+[extend]
+useDefault = true
+
+# These variables are deliberate high-entropy canaries used to prove that logs,
+# persistence, and UI flows do not expose private values.
+[[allowlists]]
+description = "Reviewed synthetic privacy canaries"
+targetRules = ["generic-api-key"]
+condition = "AND"
+regexTarget = "line"
+paths = [
+  '''^packages/bbd/test/errorReportStore\.test\.ts$''',
+  '''^packages/bbd/test/drizzleStores\.test\.ts$''',
+  '''^packages/bbd/test/rcsSender\.test\.ts$''',
+  '''^packages/ui/e2e/admin-pages\.e2e\.ts$''',
+]
+regexes = [
+  '''const vapid = compactJwt\(''',
+  '''const keyCanary = "''',
+  '''const privateSecretCanary = "''',
+  '''const privateKey = "''',
+]
+
+# RFC 8291 section 5 publishes this Web Push authentication test vector. These
+# two tests intentionally carry the same public vector so independent encryption
+# implementations can be checked against the standard.
+[[allowlists]]
+description = "Public RFC 8291 Web Push test vector"
+targetRules = ["generic-api-key"]
+condition = "AND"
+regexTarget = "line"
+paths = [
+  '''^packages/bbd/test/api\.test\.ts$''',
+  '''^packages/bbd/test/webpush\.test\.ts$''',
+]
+regexes = ['''^\s*auth:\s*"[A-Za-z0-9_-]+",?$''']
+
+# The scanner joins adjacent prose lines before evaluating entropy. This exact
+# non-secret sentence fragment in the remediation ledger is therefore reviewed.
+[[allowlists]]
+description = "Remediation ledger prose false positive"
+targetRules = ["generic-api-key"]
+condition = "AND"
+regexTarget = "match"
+paths = ['''^REMEDIATION_PLAN_2026-08-03\.md$''']
+regexes = ['''secret clearing,''']
+
+# Gitleaks' generic rule mistakes strongly typed Curve25519 parameter declarations
+# for assigned keys. These source/test declarations contain types, not key values.
+[[allowlists]]
+description = "Swift Curve25519 type declarations"
+targetRules = ["generic-api-key"]
+condition = "AND"
+regexTarget = "line"
+paths = [
+  '''^swift/Sources/BBUpdates/AppcastSigning\.swift$''',
+  '''^swift/Sources/BBEvents/SealedCodec\.swift$''',
+  '''^swift/Tests/BBAuthTests/TokenIssuerTests\.swift$''',
+]
+regexes = [
+  '''privateKey:\s*Curve25519\.Signing\.PrivateKey''',
+  '''privateKey:\s*Curve25519\.KeyAgreement\.PrivateKey''',
+  '''let key:\s*Curve25519\.Signing\.PrivateKey''',
+]
+
+# Exact fake-key construction sites used to test certificate and credential parsing.
+# Requiring both the reviewed path and the construction prefix keeps other PEM keys,
+# including other PEM-shaped text in these files, detectable.
+[[allowlists]]
+description = "Generated or synthetic PEM test fixtures"
+targetRules = ["private-key"]
+condition = "AND"
+regexTarget = "line"
+paths = [
+  '''^packages/bbd/test/certificate\.test\.ts$''',
+  '''^packages/bbd/test/vaultedConfigStore\.test\.ts$''',
+  '''^swift/Tests/BBPushKitTests/CredentialsAndSendTests\.swift$''',
+  '''^swift/Tests/BBPushKitTests/GoogleAuthTests\.swift$''',
+]
+regexes = [
+  '''fs\.writeFileSync\(args\[keyOutIndex \+ 1\]!, "-----BEGIN PRIVATE KEY-----''',
+  '''private_key:\s*`-----BEGIN PRIVATE KEY-----''',
+  '''"private_key":\s*"-----BEGIN PRIVATE KEY-----''',
+  '''return\s*"-----BEGIN PRIVATE KEY-----''',
+]

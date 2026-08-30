@@ -1,14 +1,11 @@
 /**
- * The host-platform boundary — and the ONLY file in bbd allowed to import
- * "electron" (enforced by the no-restricted-imports rule in eslint.config.mjs).
+ * The small host boundary used by the bbd lifecycle.
  *
- * Why this matters: in the legacy server, `import { app } from "electron"` is
- * sprinkled across dozens of files, fusing the backend to Electron. That single
- * fact is what turns the eventual headless (launchd `LaunchAgent`) extraction
- * into a rewrite. Here, the rest of the daemon depends only on {@link HostPlatform};
- * during migration we register the Electron-backed implementation, and the final
- * "de-Electron" phase swaps in {@link HeadlessHostPlatform} with zero changes
- * upstream.
+ * bbd is already Electron-free and runs through {@link HeadlessHostPlatform}.
+ * The separate `@bluebubbles/server` process owns Electron's app/window lifecycle,
+ * passes its paths and settings to `daemon-entry.ts`, and forks the built daemon.
+ * Keeping this interface prevents core services from depending on either process
+ * globals or Electron APIs.
  */
 
 import os from "node:os";
@@ -20,23 +17,21 @@ export interface HostPlatform {
     userDataPath(): string;
     /** Where logs are written. */
     logsPath(): string;
-    /** Register a hook to run during graceful shutdown (before the process exits). */
-    onBeforeQuit(handler: () => Promise<void> | void): void;
+    /** Register a graceful-shutdown hook and return its idempotent process-listener cleanup. */
+    onBeforeQuit(handler: () => Promise<void> | void): () => void;
     /** Request process termination. */
     quit(code?: number): void;
 }
 
-const APP_DIR = "bluebubbles-server";
+const APP_DIR = "gator-server";
 
-/**
- * The headless implementation — no Electron, suitable for a launchd LaunchAgent.
- * This is the *destination* of the strangler migration; it already works today
- * for headless/CI contexts and needs no GUI session.
- */
+/** The production host implementation for the forked daemon and launchd use. */
 export class HeadlessHostPlatform implements HostPlatform {
     readonly kind = "headless" as const;
-    readonly #quitHandlers: Array<() => Promise<void> | void> = [];
+    readonly #quitHandlers = new Set<() => Promise<void> | void>();
     #wired = false;
+    #sigtermHandler: (() => void) | null = null;
+    #sigintHandler: (() => void) | null = null;
 
     userDataPath(): string {
         return path.join(os.homedir(), "Library", "Application Support", APP_DIR);
@@ -46,21 +41,37 @@ export class HeadlessHostPlatform implements HostPlatform {
         return path.join(os.homedir(), "Library", "Logs", APP_DIR);
     }
 
-    onBeforeQuit(handler: () => Promise<void> | void): void {
-        this.#quitHandlers.push(handler);
-        if (this.#wired) return;
-        this.#wired = true;
-        const run = async (): Promise<void> => {
-            for (const h of this.#quitHandlers) {
-                try {
-                    await h();
-                } catch {
-                    /* a failing shutdown hook must not block the others */
+    onBeforeQuit(handler: () => Promise<void> | void): () => void {
+        this.#quitHandlers.add(handler);
+        if (!this.#wired) {
+            this.#wired = true;
+            const run = async (): Promise<void> => {
+                for (const h of [...this.#quitHandlers]) {
+                    try {
+                        await h();
+                    } catch {
+                        /* a failing shutdown hook must not block the others */
+                    }
                 }
-            }
+            };
+            this.#sigtermHandler = () => void run().finally(() => process.exit(0));
+            this.#sigintHandler = () => void run().finally(() => process.exit(0));
+            process.once("SIGTERM", this.#sigtermHandler);
+            process.once("SIGINT", this.#sigintHandler);
+        }
+
+        let removed = false;
+        return () => {
+            if (removed) return;
+            removed = true;
+            this.#quitHandlers.delete(handler);
+            if (this.#quitHandlers.size !== 0) return;
+            if (this.#sigtermHandler) process.removeListener("SIGTERM", this.#sigtermHandler);
+            if (this.#sigintHandler) process.removeListener("SIGINT", this.#sigintHandler);
+            this.#sigtermHandler = null;
+            this.#sigintHandler = null;
+            this.#wired = false;
         };
-        process.once("SIGTERM", () => void run().finally(() => process.exit(0)));
-        process.once("SIGINT", () => void run().finally(() => process.exit(0)));
     }
 
     quit(code = 0): void {
@@ -68,20 +79,6 @@ export class HeadlessHostPlatform implements HostPlatform {
     }
 }
 
-/**
- * The Electron-backed implementation lives in THIS file too (so it stays the only
- * place importing "electron"). It is intentionally not yet wired up — bbd is a
- * Phase-0 scaffold and Electron is not a dependency of this package. When the
- * legacy app begins delegating to bbd, add it here:
- *
- *   import { app } from "electron";                      // allowed only in this file
- *   export class ElectronHostPlatform implements HostPlatform {
- *       readonly kind = "electron" as const;
- *       userDataPath() { return app.getPath("userData"); }
- *       logsPath()     { return path.join(app.getPath("logs")); }
- *       onBeforeQuit(h) { app.on("before-quit", () => void h()); }
- *       quit(code = 0) { app.exit(code); }
- *   }
- *
- * Selecting which one to register is the host's single Electron decision point.
- */
+// `kind` retains "electron" for injected/test HostPlatform implementations and
+// backwards compatibility. Production bbd does not provide or need an Electron
+// adapter; the Electron shell remains outside this package.

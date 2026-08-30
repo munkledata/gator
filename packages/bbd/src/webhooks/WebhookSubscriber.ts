@@ -1,4 +1,5 @@
 import type { Logger } from "../core/logger";
+import { formatSafeErrorMetadata } from "../core/safeError";
 import type { WebhookDispatcher } from "../networking/webhook";
 import type { WebhookStore } from "./Webhook";
 
@@ -25,13 +26,29 @@ export class WebhookSubscriber {
         try {
             webhooks = await this.#store.list();
         } catch (e) {
-            this.#logger.error("webhook store list failed; skipping webhook fanout for this event", e);
+            this.#logger.error(
+                `webhook store list failed; fanout skipped; ${formatSafeErrorMetadata(e)}`
+            );
             return;
         }
         const matching = webhooks.filter(w => w.events.includes("*") || w.events.includes(type));
         if (matching.length === 0) return;
         await Promise.all(
-            matching.map(w => this.#dispatcher.dispatch({ url: w.url, secret: w.secret }, { type, data }))
+            matching.map(async webhook => {
+                await this.#dispatcher.dispatch(
+                    { url: webhook.url, secret: webhook.secret },
+                    { type, data }
+                );
+                const usedAt = Date.now();
+                if (webhook.lastUsedAt != null && usedAt - webhook.lastUsedAt < 60_000) return;
+                try {
+                    await this.#store.markUsed(webhook.id, usedAt);
+                } catch (error) {
+                    this.#logger.error(
+                        `webhook last-used update failed; ${formatSafeErrorMetadata(error)}`
+                    );
+                }
+            })
         );
     }
 }

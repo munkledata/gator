@@ -15,7 +15,7 @@ export interface FingerprintInput {
 }
 
 export interface Fingerprint {
-    /** 16-hex-char stable id (sha1 prefix). Also the on-disk `categories/<fingerprint>.jsonl` name. */
+    /** 16-hex-char stable id (sha1 prefix); also the index category key and legacy sample stem. */
     fingerprint: string;
     /** A human-readable sample (the original message, capped). */
     title: string;
@@ -27,6 +27,7 @@ export interface Fingerprint {
 
 const MAX_TITLE = 200;
 const MAX_NORM = 200;
+const HERMES_FRAME = /\S+@\S+:\d+:\d+$/;
 
 /**
  * Strip the volatile parts of a string so logically-identical errors normalize to the same text:
@@ -56,8 +57,8 @@ export function topFrame(stack: string | undefined): string {
     for (const raw of stack.split("\n")) {
         const line = raw.trim();
         if (!line) continue;
-        // Skip the leading message line(s) — a frame either starts with "at " or contains "@".
-        if (line.startsWith("at ") || /\S+@\S+/.test(line)) {
+        // Skip leading message lines. Hermes frames end with `name@source:line:column`.
+        if (line.startsWith("at ") || HERMES_FRAME.test(line)) {
             return normalize(line);
         }
     }

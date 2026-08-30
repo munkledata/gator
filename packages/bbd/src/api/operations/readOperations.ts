@@ -1,5 +1,6 @@
 import { z } from "zod";
-import { defineOperation, type Operation } from "../Operation";
+import { AdminDashboardOperations } from "@bluebubbles/admin-contract";
+import { defineContractOperation, type Operation } from "../Operation";
 import { NotFoundError } from "../execute";
 import type { ChatReader } from "../../data/imessage/ChatReader";
 import type { HandleReader } from "../../data/imessage/HandleReader";
@@ -14,17 +15,23 @@ import { serializeAttachment, type AttachmentDimensions } from "../../serialize/
 import type { AttachmentDimensionService } from "../../data/imessage/attachmentDimensions";
 import type { ChatV1, MessageDeletedV1 } from "@bluebubbles/protocol";
 import type { RcsSidecarConversation, RcsSidecarMessage } from "../../rcs/rcsTypes";
-import { mapRcsConversationToChat, mapRcsMessageToMessageV1, rcsHandle } from "../../rcs/rcsMapping";
+import {
+    isRcsChatGuid,
+    mapRcsConversationToChat,
+    mapRcsMessageToMessageV1,
+    rcsConversationIdFromGuid,
+    rcsHandle
+} from "../../rcs/rcsMapping";
 
 const Pagination = {
     limit: z.coerce.number().int().min(1).max(1000).optional(),
-    offset: z.coerce.number().int().min(0).optional()
+    offset: z.coerce.number().int().min(0).max(Number.MAX_SAFE_INTEGER).optional()
 };
+const DEFAULT_LIST_PAGE_LIMIT = 1000;
+const DEFAULT_CHAT_MESSAGE_PAGE_LIMIT = 25;
+const hasSafePaginationWindow = (input: { limit?: number; offset?: number }): boolean =>
+    input.limit === undefined || (input.offset ?? 0) <= Number.MAX_SAFE_INTEGER - input.limit;
 
-// `with` selects optional hydration the app requests for inbox rows, e.g.
-// ["participants", "lastMessage"]. Accepted leniently — unknown entries are ignored
-// by the handler, so it's forward-compatible with future hydration kinds.
-const GetChatsInput = z.object({ with: z.array(z.string()).optional(), ...Pagination });
 // `with` here is the app's comma-string query param (e.g.
 // "chats,chats.participants,attachments,attributedBody,..."); an array is also tolerated.
 // Normalized to a Set by {@link wantSet}; only the `attachments` token is acted on, the
@@ -33,8 +40,10 @@ const GetChatMessagesInput = z.object({
     guid: z.string().min(1),
     with: z.union([z.string(), z.array(z.string())]).optional(),
     ...Pagination
-});
-const GetHandlesInput = z.object({ ...Pagination });
+}).refine(hasSafePaginationWindow, "offset plus limit must be a safe integer");
+const GetHandlesInput = z
+    .object({ ...Pagination })
+    .refine(hasSafePaginationWindow, "offset plus limit must be a safe integer");
 const GetAttachmentsInput = z.object({ guid: z.string().min(1) });
 
 // Global incremental message query (app wake/reconnect sync). The app pages every
@@ -70,6 +79,130 @@ const GetDeletedMessagesInput = z.object({
      */
     after: z.coerce.number().finite().min(0)
 });
+const MessageDeletedSchema = z
+    .object({
+        guid: z.string(),
+        chatGuid: z.string().nullable(),
+        dateDeleted: z.number().finite().nullable()
+    })
+    .strict();
+const GetDeletedMessagesResult = z
+    .object({
+        deleted: z.array(MessageDeletedSchema)
+    })
+    .strict();
+const HandleSchema = z
+    .object({
+        address: z.string(),
+        country: z.string().nullable(),
+        uncanonicalizedId: z.string().nullable(),
+        service: z.string().nullable()
+    })
+    .strict();
+const GetHandlesResult = z.object({ handles: z.array(HandleSchema) }).strict();
+const AttachmentSchema = z
+    .object({
+        guid: z.string(),
+        uti: z.string().nullable(),
+        mimeType: z.string().nullable(),
+        transferName: z.string().nullable(),
+        totalBytes: z.number().finite().nullable(),
+        isSticker: z.boolean(),
+        hideAttachment: z.boolean(),
+        height: z.number().finite().nullable(),
+        width: z.number().finite().nullable(),
+        emojiImageContentIdentifier: z.string().optional(),
+        emojiImageShortDescription: z.string().optional()
+    })
+    .strict();
+const GetMessageAttachmentsResult = z.object({ attachments: z.array(AttachmentSchema) }).strict();
+const NullableFiniteNumber = z.number().finite().nullable();
+const MessageRevisionSchema = z
+    .object({
+        date: NullableFiniteNumber,
+        text: z.string().nullable()
+    })
+    .strict();
+const MessageSummaryInfoSchema = z
+    .object({
+        editedParts: z
+            .record(z.coerce.number().int().nonnegative(), z.array(MessageRevisionSchema))
+            .optional(),
+        retractedParts: z.array(z.number().int()).optional()
+    })
+    .strict();
+const UrlPreviewSchema = z
+    .object({
+        url: z.string().nullable(),
+        originalUrl: z.string().nullable(),
+        title: z.string().nullable(),
+        summary: z.string().nullable(),
+        siteName: z.string().nullable(),
+        itemType: z.string().nullable(),
+        imageUrl: z.string().nullable(),
+        iconUrl: z.string().nullable(),
+        videoUrl: z.string().nullable()
+    })
+    .strict();
+const PayloadDataSchema = z.object({ urlData: z.array(UrlPreviewSchema) }).strict();
+// `get-chat-messages` never hydrates a message's `chats` field. Keeping that key out of this
+// operation-specific schema avoids accepting a shape this endpoint cannot emit while still
+// covering every presence-driven field produced by serializeMessage and the RCS mapper.
+const ChatMessageSchema = z
+    .object({
+        guid: z.string(),
+        originalROWID: NullableFiniteNumber,
+        text: z.string().nullable(),
+        subject: z.string().nullable(),
+        dateCreated: NullableFiniteNumber,
+        dateRead: NullableFiniteNumber,
+        dateDelivered: NullableFiniteNumber,
+        dateEdited: NullableFiniteNumber,
+        dateRetracted: NullableFiniteNumber,
+        isFromMe: z.boolean(),
+        isDelivered: z.boolean(),
+        isRead: z.boolean(),
+        isSent: z.boolean(),
+        wasDeliveredQuietly: z.boolean(),
+        didNotifyRecipient: z.boolean(),
+        isAudioMessage: z.boolean(),
+        itemType: NullableFiniteNumber,
+        groupTitle: z.string().nullable(),
+        groupActionType: NullableFiniteNumber,
+        associatedMessageGuid: z.string().nullable(),
+        associatedMessageType: z.string().nullable(),
+        associatedMessageEmoji: z.string().nullable(),
+        balloonBundleId: z.string().nullable(),
+        expressiveSendStyleId: z.string().nullable(),
+        threadOriginatorGuid: z.string().nullable(),
+        partCount: NullableFiniteNumber,
+        messageSummaryInfo: MessageSummaryInfoSchema.optional(),
+        isScheduled: z.boolean().optional(),
+        payloadData: PayloadDataSchema.optional(),
+        attachments: z.array(AttachmentSchema).optional(),
+        handle: HandleSchema.nullable().optional()
+    })
+    .strict();
+const GetChatMessagesResult = z.object({ messages: z.array(ChatMessageSchema) }).strict();
+const ChatSchema = z
+    .object({
+        guid: z.string(),
+        chatIdentifier: z.string().nullable(),
+        displayName: z.string().nullable(),
+        style: NullableFiniteNumber,
+        isArchived: z.boolean(),
+        groupId: z.string().nullable(),
+        participants: z.array(HandleSchema).optional(),
+        lastMessage: ChatMessageSchema.nullable().optional(),
+        backgroundChannelGuid: z.string().nullable().optional(),
+        lastReadMessageTimestamp: NullableFiniteNumber.optional()
+    })
+    .strict();
+const GetChatResult = z.object({ chat: ChatSchema }).strict();
+const HydratedMessageSchema = ChatMessageSchema.extend({
+    chats: z.array(ChatSchema).optional()
+}).strict();
+const MessagePageResult = z.object({ messages: z.array(HydratedMessageSchema) }).strict();
 
 const SEARCH_MESSAGES_DEFAULT_LIMIT = 100;
 // Distinct from the sync cursor (query-messages): a real filtered search over chat.db. All
@@ -125,12 +258,20 @@ export interface ReadOperationDeps {
     attachmentDimensions?: AttachmentDimensionService;
 }
 
-/** BlueBubbles chat-guid prefix minted for RCS conversations (`RCS;-;<conversationID>`). */
-const RCS_GUID_PREFIX = "RCS;-;";
+/** Capture the one cache instance used by a read when the live RCS gate is on. */
+function activeRcsStore(deps: ReadOperationDeps): RcsReadStore | undefined {
+    const store = deps.rcsCacheStore;
+    return store != null && (deps.rcsEnabled?.() ?? false) ? store : undefined;
+}
 
-/** True only when a cache is wired AND the live `rcsEnabled` gate is on. */
-function rcsIsActive(deps: ReadOperationDeps): boolean {
-    return deps.rcsCacheStore != null && (deps.rcsEnabled?.() ?? false);
+/** Resolve an RCS chat target without letting GUID casing select a different transport. */
+function activeRcsTarget(
+    deps: ReadOperationDeps,
+    chatGuid: string
+): { store: RcsReadStore; conversationId: string } | undefined {
+    if (!isRcsChatGuid(chatGuid)) return undefined;
+    const store = activeRcsStore(deps);
+    return store ? { store, conversationId: rcsConversationIdFromGuid(chatGuid) } : undefined;
 }
 
 /**
@@ -199,22 +340,41 @@ async function resolveDimensions(
  * `get-chat-messages` socket/REST handlers, now defined once on the Phase 4 layer
  * and served on both transports. Rows come from the read-only chat.db reader and go
  * through the wire-compatible serializers. Adding the rest of the ~37 legacy
- * handlers is the same shape: read -> serialize -> defineOperation.
+ * handlers is the same shape: read -> serialize -> defineContractOperation.
  */
 export function buildReadOperations(deps: ReadOperationDeps): Operation[] {
+    const queryChatsContract = AdminDashboardOperations.queryChats;
     return [
-        defineOperation({
-            name: "get-chats",
-            method: "POST",
-            path: "/api/v1/chat/query",
+        defineContractOperation({
+            ...queryChatsContract,
             auth: true,
-            input: GetChatsInput,
+            input: queryChatsContract.inputSchema,
+            outputSchema: queryChatsContract.outputSchema,
+            examples: [
+                {
+                    name: "chat-page",
+                    input: { limit: 25, offset: 0 },
+                    output: {
+                        chats: [
+                            {
+                                guid: "iMessage;-;+15551234567",
+                                chatIdentifier: "+15551234567",
+                                displayName: "Example Chat",
+                                style: 45,
+                                isArchived: false,
+                                groupId: null
+                            }
+                        ]
+                    }
+                }
+            ],
             summary: "List chats",
             handler: (_ctx, input) => {
                 const want = new Set(input.with ?? []);
+                const rcsStore = activeRcsStore(deps);
 
                 // No RCS (disabled or unwired) → the original path, byte-identical to before.
-                if (!rcsIsActive(deps)) {
+                if (!rcsStore) {
                     return {
                         chats: serializeChatPage(
                             deps.chatReader.getChats({ limit: input.limit, offset: input.offset }),
@@ -231,17 +391,19 @@ export function buildReadOperations(deps: ReadOperationDeps): Operation[] {
                 // over `[...rcs, ...imessage]` reproduces the EXACT page the no-RCS path returns
                 // when the RCS store is empty (byte-identical; asserted in the regression test).
                 const reqOffset = input.offset ?? 0;
-                const window = input.limit != null ? reqOffset + input.limit : undefined;
+                const effectiveLimit = input.limit ?? DEFAULT_LIST_PAGE_LIMIT;
+                if (!hasSafePaginationWindow({ limit: effectiveLimit, offset: reqOffset })) return { chats: [] };
+                const window = reqOffset + effectiveLimit;
                 const imChats = serializeChatPage(deps.chatReader.getChats({ limit: window, offset: 0 }), want, deps);
                 const wantParticipants = want.has("participants");
                 const wantLastMessage = want.has("lastMessage");
-                const rcsChats = deps
-                    .rcsCacheStore!.listConversations()
-                    .map(conv => serializeRcsChat(conv, deps.rcsCacheStore!, wantParticipants, wantLastMessage));
+                const rcsChats = rcsStore
+                    .listConversations()
+                    .map(conv => serializeRcsChat(conv, rcsStore, wantParticipants, wantLastMessage));
                 return { chats: [...rcsChats, ...imChats].slice(reqOffset, window) };
             }
         }),
-        defineOperation({
+        defineContractOperation({
             name: "get-chat",
             method: "GET",
             path: "/api/v1/chat/:guid",
@@ -250,19 +412,52 @@ export function buildReadOperations(deps: ReadOperationDeps): Operation[] {
                 guid: z.string().min(1),
                 with: z.union([z.string(), z.array(z.string())]).optional()
             }),
+            outputSchema: GetChatResult,
+            examples: [
+                {
+                    name: "chat-with-participant",
+                    input: { guid: "iMessage;-;+15551234567", with: ["participants"] },
+                    output: {
+                        chat: {
+                            guid: "iMessage;-;+15551234567",
+                            chatIdentifier: "+15551234567",
+                            displayName: "Example Chat",
+                            style: 45,
+                            isArchived: false,
+                            groupId: null,
+                            participants: [
+                                {
+                                    address: "+15551234567",
+                                    country: "US",
+                                    uncanonicalizedId: null,
+                                    service: "iMessage"
+                                }
+                            ]
+                        }
+                    }
+                }
+            ],
+            errors: [
+                {
+                    status: 404,
+                    description: "No chat has the requested guid.",
+                    retryable: false,
+                    exampleMessage: "no chat with guid iMessage;-;+15551234567"
+                }
+            ],
             summary: "Get a single chat by guid (optionally with participants / lastMessage)",
             handler: (_ctx, input) => {
                 // RCS guid (`RCS;-;<id>`) served from the cache when the bridge is active. When
                 // disabled the guid falls through to chat.db → NotFoundError (same as today).
-                if (rcsIsActive(deps) && input.guid.startsWith(RCS_GUID_PREFIX)) {
-                    const convId = input.guid.slice(RCS_GUID_PREFIX.length);
-                    const conv = deps.rcsCacheStore!.getConversation(convId);
+                const rcsTarget = activeRcsTarget(deps, input.guid);
+                if (rcsTarget) {
+                    const conv = rcsTarget.store.getConversation(rcsTarget.conversationId);
                     if (!conv) throw new NotFoundError(`no chat with guid ${input.guid}`);
                     const want = new Set([...wantSet(input.with)].map(t => t.toLowerCase()));
                     // Single-chat reads always carry participants (mirrors withParticipters:true
                     // in the plan); lastMessage is opt-in via the app's lowercased `lastmessage`.
                     return {
-                        chat: serializeRcsChat(conv, deps.rcsCacheStore!, true, want.has("lastmessage"))
+                        chat: serializeRcsChat(conv, rcsTarget.store, true, want.has("lastmessage"))
                     };
                 }
 
@@ -281,12 +476,51 @@ export function buildReadOperations(deps: ReadOperationDeps): Operation[] {
                 return { chat: serializeChat(row, extra) };
             }
         }),
-        defineOperation({
+        defineContractOperation({
             name: "get-chat-messages",
             method: "GET",
             path: "/api/v1/chat/:guid/message",
             auth: true,
             input: GetChatMessagesInput,
+            outputSchema: GetChatMessagesResult,
+            examples: [
+                {
+                    name: "chat-message-page",
+                    input: { guid: "iMessage;-;+15551234567" },
+                    output: {
+                        messages: [
+                            {
+                                guid: "message-guid-1",
+                                originalROWID: 1,
+                                text: "Hello",
+                                subject: null,
+                                dateCreated: 1_800_000_000_000,
+                                dateRead: null,
+                                dateDelivered: null,
+                                dateEdited: null,
+                                dateRetracted: null,
+                                isFromMe: false,
+                                isDelivered: true,
+                                isRead: false,
+                                isSent: false,
+                                wasDeliveredQuietly: false,
+                                didNotifyRecipient: false,
+                                isAudioMessage: false,
+                                itemType: 0,
+                                groupTitle: null,
+                                groupActionType: null,
+                                associatedMessageGuid: null,
+                                associatedMessageType: null,
+                                associatedMessageEmoji: null,
+                                balloonBundleId: null,
+                                expressiveSendStyleId: null,
+                                threadOriginatorGuid: null,
+                                partCount: null
+                            }
+                        ]
+                    }
+                }
+            ],
             summary: "Messages in a chat (newest first)",
             handler: async (_ctx, input) => {
                 // RCS chat (`RCS;-;<id>`) served from the cache. `listMessages` returns
@@ -294,11 +528,13 @@ export function buildReadOperations(deps: ReadOperationDeps): Operation[] {
                 // limit/offset over that reversed window. The mapped `MessageV1` always carries
                 // its attachments + sender handle, so the `with` param is a no-op here (the app
                 // gets media/sender regardless — a superset of what `with` would opt into).
-                if (rcsIsActive(deps) && input.guid.startsWith(RCS_GUID_PREFIX)) {
-                    const convId = input.guid.slice(RCS_GUID_PREFIX.length);
+                const rcsTarget = activeRcsTarget(deps, input.guid);
+                if (rcsTarget) {
                     const off = input.offset ?? 0;
-                    const window = input.limit != null ? off + input.limit : undefined;
-                    const rows = deps.rcsCacheStore!.listMessages(convId, window);
+                    const effectiveLimit = input.limit ?? DEFAULT_CHAT_MESSAGE_PAGE_LIMIT;
+                    if (!hasSafePaginationWindow({ limit: effectiveLimit, offset: off })) return { messages: [] };
+                    const window = off + effectiveLimit;
+                    const rows = rcsTarget.store.listMessages(rcsTarget.conversationId, window);
                     const newestFirst = rows.slice().reverse();
                     return { messages: newestFirst.slice(off, window).map(m => mapRcsMessageToMessageV1(m)) };
                 }
@@ -347,12 +583,51 @@ export function buildReadOperations(deps: ReadOperationDeps): Operation[] {
                 };
             }
         }),
-        defineOperation({
+        defineContractOperation({
             name: "query-messages",
             method: "POST",
             path: "/api/v1/message/query",
             auth: true,
             input: QueryMessagesInput,
+            outputSchema: MessagePageResult,
+            examples: [
+                {
+                    name: "incremental-message-page",
+                    input: { afterRowId: 40, limit: 100 },
+                    output: {
+                        messages: [
+                            {
+                                guid: "message-guid-41",
+                                originalROWID: 41,
+                                text: "Hello",
+                                subject: null,
+                                dateCreated: 1_800_000_000_000,
+                                dateRead: null,
+                                dateDelivered: null,
+                                dateEdited: null,
+                                dateRetracted: null,
+                                isFromMe: false,
+                                isDelivered: true,
+                                isRead: false,
+                                isSent: false,
+                                wasDeliveredQuietly: false,
+                                didNotifyRecipient: false,
+                                isAudioMessage: false,
+                                itemType: 0,
+                                groupTitle: null,
+                                groupActionType: null,
+                                associatedMessageGuid: null,
+                                associatedMessageType: null,
+                                associatedMessageEmoji: null,
+                                balloonBundleId: null,
+                                expressiveSendStyleId: null,
+                                threadOriginatorGuid: null,
+                                partCount: null
+                            }
+                        ]
+                    }
+                }
+            ],
             summary: "Global incremental message query (oldest-first, after a cursor)",
             // DELIBERATELY NOT merged with RCS. This is the app's incremental-sync cursor
             // endpoint: it pages the chat.db message table by `afterRowId` (a chat.db ROWID) or
@@ -416,12 +691,51 @@ export function buildReadOperations(deps: ReadOperationDeps): Operation[] {
                 };
             }
         }),
-        defineOperation({
+        defineContractOperation({
             name: "search-messages",
             method: "POST",
             path: "/api/v1/message/search",
             auth: true,
             input: SearchMessagesInput,
+            outputSchema: MessagePageResult,
+            examples: [
+                {
+                    name: "filtered-message-page",
+                    input: { text: "meeting", limit: 25, offset: 0, sort: "desc" },
+                    output: {
+                        messages: [
+                            {
+                                guid: "message-guid-42",
+                                originalROWID: 42,
+                                text: "Meeting at 3",
+                                subject: null,
+                                dateCreated: 1_800_000_000_000,
+                                dateRead: null,
+                                dateDelivered: null,
+                                dateEdited: null,
+                                dateRetracted: null,
+                                isFromMe: false,
+                                isDelivered: true,
+                                isRead: false,
+                                isSent: false,
+                                wasDeliveredQuietly: false,
+                                didNotifyRecipient: false,
+                                isAudioMessage: false,
+                                itemType: 0,
+                                groupTitle: null,
+                                groupActionType: null,
+                                associatedMessageGuid: null,
+                                associatedMessageType: null,
+                                associatedMessageEmoji: null,
+                                balloonBundleId: null,
+                                expressiveSendStyleId: null,
+                                threadOriginatorGuid: null,
+                                partCount: null
+                            }
+                        ]
+                    }
+                }
+            ],
             summary: "Search messages by text / chat / sender / time (newest-first)",
             handler: async (_ctx, input) => {
                 const limit = Math.min(input.limit ?? SEARCH_MESSAGES_DEFAULT_LIMIT, QUERY_MESSAGES_MAX_LIMIT);
@@ -470,12 +784,28 @@ export function buildReadOperations(deps: ReadOperationDeps): Operation[] {
                 };
             }
         }),
-        defineOperation({
+        defineContractOperation({
             name: "get-deleted-messages",
             method: "GET",
             path: "/api/v1/message/deleted",
             auth: true,
             input: GetDeletedMessagesInput,
+            outputSchema: GetDeletedMessagesResult,
+            examples: [
+                {
+                    name: "deletion-page",
+                    input: { after: 0 },
+                    output: {
+                        deleted: [
+                            {
+                                guid: "message-guid-1",
+                                chatGuid: "iMessage;-;+15551234567",
+                                dateDeleted: 1_800_000_000_000.5
+                            }
+                        ]
+                    }
+                }
+            ],
             summary: "Deletions since a Unix-ms watermark (catch-up sync for missed message-deleted events)",
             // Same wire DTO as the `message-deleted` event (MessageDeletedV1), so the app applies
             // both through one code path. Watermark semantics: `after` is the max `dateDeleted` the
@@ -496,16 +826,34 @@ export function buildReadOperations(deps: ReadOperationDeps): Operation[] {
                 return { deleted };
             }
         }),
-        defineOperation({
+        defineContractOperation({
             name: "get-handles",
             method: "POST",
             path: "/api/v1/handle/query",
             auth: true,
             input: GetHandlesInput,
+            outputSchema: GetHandlesResult,
+            examples: [
+                {
+                    name: "handle-page",
+                    input: {},
+                    output: {
+                        handles: [
+                            {
+                                address: "+15551234567",
+                                country: "US",
+                                uncanonicalizedId: null,
+                                service: "iMessage"
+                            }
+                        ]
+                    }
+                }
+            ],
             summary: "List handles (addresses)",
             handler: (_ctx, input) => {
+                const rcsStore = activeRcsStore(deps);
                 // No RCS → original path, byte-identical.
-                if (!rcsIsActive(deps)) {
+                if (!rcsStore) {
                     return {
                         handles: deps.handleReader
                             .getHandles({ limit: input.limit, offset: input.offset })
@@ -519,23 +867,47 @@ export function buildReadOperations(deps: ReadOperationDeps): Operation[] {
                 // address that lives outside the requested window could double — harmless here
                 // because the app fetches all handles in one large-limit call.
                 const reqOffset = input.offset ?? 0;
-                const window = input.limit != null ? reqOffset + input.limit : undefined;
+                const effectiveLimit = input.limit ?? DEFAULT_LIST_PAGE_LIMIT;
+                if (!hasSafePaginationWindow({ limit: effectiveLimit, offset: reqOffset })) return { handles: [] };
+                const window = reqOffset + effectiveLimit;
                 const imHandles = deps.handleReader.getHandles({ limit: window, offset: 0 }).map(serializeHandle);
                 const seen = new Set(imHandles.map(h => h.address));
                 const rcsAddrs = new Set<string>();
-                for (const conv of deps.rcsCacheStore!.listConversations()) {
+                for (const conv of rcsStore.listConversations()) {
                     for (const addr of conv.participants) if (addr) rcsAddrs.add(addr);
                 }
                 const rcsHandles = [...rcsAddrs].filter(a => !seen.has(a)).map(rcsHandle);
                 return { handles: [...imHandles, ...rcsHandles].slice(reqOffset, window) };
             }
         }),
-        defineOperation({
+        defineContractOperation({
             name: "get-message-attachments",
             method: "GET",
             path: "/api/v1/message/:guid/attachment",
             auth: true,
             input: GetAttachmentsInput,
+            outputSchema: GetMessageAttachmentsResult,
+            examples: [
+                {
+                    name: "attachment-metadata",
+                    input: { guid: "message-guid-1" },
+                    output: {
+                        attachments: [
+                            {
+                                guid: "attachment-guid-1",
+                                uti: "public.png",
+                                mimeType: "image/png",
+                                transferName: "photo.png",
+                                totalBytes: 4096,
+                                isSticker: false,
+                                hideAttachment: false,
+                                height: 1080,
+                                width: 1920
+                            }
+                        ]
+                    }
+                }
+            ],
             summary: "Attachment metadata for a message",
             handler: async (_ctx, input) => {
                 const rows = deps.attachmentReader.getMessageAttachments(input.guid);

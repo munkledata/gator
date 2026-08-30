@@ -1,10 +1,8 @@
 import { createSlice, PayloadAction } from '@reduxjs/toolkit';
-import { showSuccessToast } from '../utils/ToastUtils';
+import type { RendererLogEntry } from '@bluebubbles/admin-contract';
 
-export interface LogItem {
+export interface LogItem extends RendererLogEntry {
     id: string;
-    message: string;
-    type: string;
     timestamp: Date;
 }
 
@@ -41,10 +39,6 @@ export const LogsSlice = createSlice({
         },
         clear: (state) => {
             state.logs = [];
-            showSuccessToast({
-                id: 'logs',
-                description: 'Successfully cleared logs!'
-            });
         }
     }
 });

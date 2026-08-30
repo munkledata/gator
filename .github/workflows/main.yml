@@ -1,61 +1,513 @@
-name: Build-BlueBubbles-Server
+name: Production release candidate
 
 on:
-  push:
-    branches: [ master ]
+    workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+    group: production-release-${{ github.ref }}
+    cancel-in-progress: false
 
 jobs:
-  build:
-    runs-on: ${{ matrix.os }}
-    strategy:
-      matrix:
-        os: [macOS-13]
-        python-version: ["3.10"]
+    validate-release-tag:
+        name: Validate protected release tag
+        runs-on: ubuntu-latest
+        timeout-minutes: 10
+        permissions:
+            contents: read
+        outputs:
+            tag: ${{ steps.release-ref.outputs.tag }}
+            version: ${{ steps.release-ref.outputs.version }}
+            commit: ${{ steps.release-ref.outputs.commit }}
+        steps:
+            - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+              with:
+                  ref: ${{ github.sha }}
+                  fetch-depth: 0
+                  fetch-tags: true
+                  persist-credentials: false
 
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 1
-      - name: Install Python ${{ matrix.python-version }}
-        uses: actions/setup-python@v5
-        with:
-          python-version: ${{ matrix.python-version }}
-      - name: Setup Node.js 24
-        uses: actions/setup-node@v4
-        with:
-          node-version: '24'
-      - name: Install Dependencies
-        run: npm ci  # npm ci installs strictly from package-lock.json (fails on drift)
-      - name: Install the Apple certificate and provisioning profile
+            - name: Validate immutable release source
+              id: release-ref
+              env:
+                  DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+                  EXPECTED_COMMIT: ${{ github.sha }}
+                  REF_IS_PROTECTED: ${{ github.ref_protected }}
+                  SELECTED_REF: ${{ github.ref }}
+                  SELECTED_REF_TYPE: ${{ github.ref_type }}
+                  SELECTED_TAG: ${{ github.ref_name }}
+              run: |
+                  set -euo pipefail
+                  if [ "$SELECTED_REF_TYPE" != "tag" ] || [ "$REF_IS_PROTECTED" != "true" ]; then
+                    echo "Production candidates require a protected tag selected in workflow_dispatch."
+                    exit 1
+                  fi
+                  if ! [[ "$SELECTED_TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+                    echo "Release tags must use the exact stable form vX.Y.Z."
+                    exit 1
+                  fi
+                  if [ "$SELECTED_REF" != "refs/tags/$SELECTED_TAG" ]; then
+                    echo "The selected release ref is inconsistent."
+                    exit 1
+                  fi
+
+                  commit="$(git rev-parse --verify HEAD)"
+                  tag_commit="$(git rev-parse --verify "refs/tags/$SELECTED_TAG^{commit}")"
+                  if ! [[ "$commit" =~ ^[0-9a-f]{40}$ ]] || [ "$commit" != "$EXPECTED_COMMIT" ] || [ "$commit" != "$tag_commit" ]; then
+                    echo "The checked-out commit does not match the selected tag event."
+                    exit 1
+                  fi
+                  if ! git merge-base --is-ancestor "$commit" "origin/$DEFAULT_BRANCH"; then
+                    echo "The release commit must already be reachable from the protected default branch."
+                    exit 1
+                  fi
+
+                  version="${SELECTED_TAG#v}"
+                  RELEASE_VERSION="$version" node - <<'NODE'
+                  const { loadReviewedBuildInputs } = require("./packages/server/scripts/build-metadata.js");
+                  const reviewed = loadReviewedBuildInputs();
+                  if (reviewed.version !== process.env.RELEASE_VERSION) {
+                    throw new Error("release tag differs from the lockstep workspace version");
+                  }
+                  NODE
+
+                  {
+                    echo "tag=$SELECTED_TAG"
+                    echo "version=$version"
+                    echo "commit=$commit"
+                  } >> "$GITHUB_OUTPUT"
+
+    verified-ci:
+        name: Verify the exact tagged commit
+        needs: validate-release-tag
+        uses: ./.github/workflows/ci.yml
+        permissions:
+            contents: read
+
+    build-sign-notarize:
+        name: Build, sign, notarize, and stage evidence
+        needs: [validate-release-tag, verified-ci]
+        runs-on: macos-15
+        timeout-minutes: 90
+        environment: production
+        permissions:
+            contents: read
         env:
-          BUILD_CERTIFICATE_BASE64: ${{ secrets.BUILD_CERTIFICATE_BASE64 }}
-          P12_PASSWORD: ${{ secrets.P12_PASSWORD }}
-          BUILD_PROVISION_PROFILE_BASE64: ${{ secrets.BUILD_PROVISION_PROFILE_BASE64 }}
-          KEYCHAIN_PASSWORD: ${{ secrets.KEYCHAIN_PASSWORD }}
-        run: |
-          # create variables
-          CERTIFICATE_PATH=$RUNNER_TEMP/build_certificate.p12
-          PP_PATH=$RUNNER_TEMP/build_pp.mobileprovision
-          KEYCHAIN_PATH=$RUNNER_TEMP/app-signing.keychain-db
+            CSC_IDENTITY_AUTO_DISCOVERY: "false"
+        outputs:
+            artifact-id: ${{ steps.upload.outputs.artifact-id }}
+            artifact-digest: ${{ steps.upload.outputs.artifact-digest }}
+        steps:
+            - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+              with:
+                  ref: ${{ needs.validate-release-tag.outputs.commit }}
+                  fetch-depth: 0
+                  lfs: true
+                  persist-credentials: false
 
-          # import certificate and provisioning profile from secrets
-          echo -n "$BUILD_CERTIFICATE_BASE64" | base64 --decode -o $CERTIFICATE_PATH
-          echo -n "$BUILD_PROVISION_PROFILE_BASE64" | base64 --decode -o $PP_PATH
+            - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+              with:
+                  node-version: 24.19.0
+                  cache: npm
 
-          # create temporary keychain
-          security create-keychain -p "$KEYCHAIN_PASSWORD" $KEYCHAIN_PATH
-          security set-keychain-settings -lut 21600 $KEYCHAIN_PATH
-          security unlock-keychain -p "$KEYCHAIN_PASSWORD" $KEYCHAIN_PATH
+            - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+              with:
+                  go-version-file: packages/rcs-sidecar/go.mod
+                  cache-dependency-path: packages/rcs-sidecar/go.sum
 
-          # import certificate to keychain
-          security import $CERTIFICATE_PATH -P "$P12_PASSWORD" -A -t cert -f pkcs12 -k $KEYCHAIN_PATH
-          security set-key-partition-list -S apple-tool:,apple: -k "$KEYCHAIN_PASSWORD" $KEYCHAIN_PATH
-          security list-keychain -d user -s $KEYCHAIN_PATH
+            - name: Define fixed release paths
+              env:
+                  EXPECTED_COMMIT: ${{ needs.validate-release-tag.outputs.commit }}
+              run: |
+                  set -euo pipefail
+                  signing_root="$RUNNER_TEMP/gator-release-signing-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+                  evidence_dir="$RUNNER_TEMP/gator-release-evidence-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+                  release_sbom="$RUNNER_TEMP/gator-release-sbom-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT.json"
+                  rcs_source="$RUNNER_TEMP/gator-rcs-source-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT/gator-rcs-corresponding-source.tar.gz"
+                  source_date_epoch="$(git show -s --format=%ct "$EXPECTED_COMMIT")"
+                  if ! [[ "$source_date_epoch" =~ ^(0|[1-9][0-9]*)$ ]]; then
+                    echo "Git returned an invalid source timestamp."
+                    exit 1
+                  fi
+                  {
+                    echo "SIGNING_ROOT=$signing_root"
+                    echo "KEYCHAIN_PATH=$signing_root/release.keychain-db"
+                    echo "P12_PATH=$signing_root/developer-id.p12"
+                    echo "APPLE_API_KEY_PATH=$signing_root/notary-api-key.p8"
+                    echo "ORIGINAL_KEYCHAINS=$signing_root/original-keychains.txt"
+                    echo "EVIDENCE_DIR=$evidence_dir"
+                    echo "RELEASE_SBOM=$release_sbom"
+                    echo "RCS_SOURCE=$rcs_source"
+                    echo "SOURCE_DATE_EPOCH=$source_date_epoch"
+                  } >> "$GITHUB_ENV"
 
-          # apply provisioning profile
-          mkdir -p ~/Library/MobileDevice/Provisioning\ Profiles
-          cp $PP_PATH ~/Library/MobileDevice/Provisioning\ Profiles
-      - name: Build & Publish BlueBubbles
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: npm run release
+            - name: Verify runner and exact source
+              env:
+                  EXPECTED_COMMIT: ${{ needs.validate-release-tag.outputs.commit }}
+                  EXPECTED_VERSION: ${{ needs.validate-release-tag.outputs.version }}
+              run: |
+                  set -euo pipefail
+                  [ "$(uname -m)" = "arm64" ]
+                  [ "$(node -p 'process.platform')" = "darwin" ]
+                  [ "$(node -p 'process.arch')" = "arm64" ]
+                  [ "$(node -p 'process.versions.node')" = "24.19.0" ]
+                  [ "$(git rev-parse --verify HEAD)" = "$EXPECTED_COMMIT" ]
+                  [ "$(node -p 'require("./package.json").version')" = "$EXPECTED_VERSION" ]
+                  git diff --quiet
+                  git diff --cached --quiet
+                  echo "runner=$(sw_vers -productVersion) architecture=$(uname -m)"
+                  node --version
+                  npm --version
+                  xcrun notarytool --version
+                  gh --version | head -n 1
+
+            - name: Install locked dependencies and build application source
+              run: |
+                  set -euo pipefail
+                  npm ci --ignore-scripts
+                  npm rebuild better-sqlite3 --ignore-scripts=false
+                  npm run build-ui
+                  npm run build-bbd
+                  npm run -w @bluebubbles/server rebuild
+                  npm run -w @bluebubbles/server build
+                  npm sbom --omit=dev --sbom-format cyclonedx > "$RELEASE_SBOM"
+
+            - name: Prepare and verify RCS Corresponding Source
+              id: rcs-source
+              env:
+                  EXPECTED_COMMIT: ${{ needs.validate-release-tag.outputs.commit }}
+                  RELEASE_TAG: ${{ needs.validate-release-tag.outputs.tag }}
+              run: |
+                  set -euo pipefail
+                  [ "$(go version | awk '{print $3}')" = "go1.25.14" ]
+                  node scripts/prepare-rcs-corresponding-source.mjs \
+                    --output "$RCS_SOURCE" \
+                    --tag "$RELEASE_TAG" \
+                    --commit "$EXPECTED_COMMIT" \
+                    --source-date-epoch "$SOURCE_DATE_EPOCH"
+                  rcs_source_sha256="$(/usr/bin/shasum -a 256 "$RCS_SOURCE" | awk '{print $1}')"
+                  [[ "$rcs_source_sha256" =~ ^[0-9a-f]{64}$ ]]
+                  printf 'sha256=%s\n' "$rcs_source_sha256" >> "$GITHUB_OUTPUT"
+
+            - name: Import one temporary Developer ID identity
+              env:
+                  APPLE_ISSUER_ID: ${{ vars.GATOR_NOTARY_ISSUER_ID }}
+                  APPLE_KEY_ID: ${{ vars.GATOR_NOTARY_KEY_ID }}
+                  APPLE_TEAM_ID_VALUE: ${{ vars.GATOR_APPLE_TEAM_ID }}
+                  NOTARY_KEY_BASE64: ${{ secrets.GATOR_NOTARY_API_KEY_P8_BASE64 }}
+                  P12_BASE64: ${{ secrets.GATOR_DEVELOPER_ID_P12_BASE64 }}
+                  P12_PASSWORD: ${{ secrets.GATOR_DEVELOPER_ID_P12_PASSWORD }}
+              run: |
+                  set -euo pipefail
+                  umask 077
+                  for required in P12_BASE64 P12_PASSWORD NOTARY_KEY_BASE64 APPLE_TEAM_ID_VALUE APPLE_KEY_ID APPLE_ISSUER_ID; do
+                    if [ -z "${!required:-}" ]; then
+                      echo "Protected production signing configuration is incomplete."
+                      exit 1
+                    fi
+                  done
+                  [[ "$APPLE_TEAM_ID_VALUE" =~ ^[A-Z0-9]{10}$ ]]
+                  [[ "$APPLE_KEY_ID" =~ ^[A-Z0-9]{10}$ ]]
+                  [[ "$APPLE_ISSUER_ID" =~ ^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$ ]]
+                  if [ -e "$SIGNING_ROOT" ] || [ -L "$SIGNING_ROOT" ]; then
+                    echo "Temporary signing root already exists."
+                    exit 1
+                  fi
+                  mkdir -m 700 "$SIGNING_ROOT"
+                  security list-keychains -d user |
+                    sed -E 's/^[[:space:]]*"//; s/"[[:space:]]*$//' > "$ORIGINAL_KEYCHAINS"
+                  if [ ! -s "$ORIGINAL_KEYCHAINS" ]; then
+                    echo "Could not capture the original user keychain search list."
+                    exit 1
+                  fi
+                  printf '%s' "$P12_BASE64" | /usr/bin/base64 -D > "$P12_PATH"
+                  printf '%s' "$NOTARY_KEY_BASE64" | /usr/bin/base64 -D > "$APPLE_API_KEY_PATH"
+                  chmod 600 "$P12_PATH" "$APPLE_API_KEY_PATH" "$ORIGINAL_KEYCHAINS"
+                  grep -q '^-----BEGIN PRIVATE KEY-----$' "$APPLE_API_KEY_PATH" # gitleaks:allow -- validates a marker, not key material
+                  grep -q '^-----END PRIVATE KEY-----$' "$APPLE_API_KEY_PATH"
+
+                  keychain_password="$(openssl rand -hex 32)"
+                  echo "::add-mask::$keychain_password"
+                  security create-keychain -p "$keychain_password" "$KEYCHAIN_PATH"
+                  security set-keychain-settings -lut 3600 "$KEYCHAIN_PATH"
+                  security unlock-keychain -p "$keychain_password" "$KEYCHAIN_PATH"
+                  security import "$P12_PATH" -k "$KEYCHAIN_PATH" -P "$P12_PASSWORD" -T /usr/bin/codesign
+                  security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$keychain_password" "$KEYCHAIN_PATH"
+
+                  keychains=("$KEYCHAIN_PATH")
+                  while IFS= read -r keychain; do
+                    if [ -n "$keychain" ]; then keychains+=("$keychain"); fi
+                  done < "$ORIGINAL_KEYCHAINS"
+                  : > "$SIGNING_ROOT/keychain-list-mutation-started"
+                  security list-keychains -d user -s "${keychains[@]}"
+
+                  sign_id="$(security find-identity -v -p codesigning "$KEYCHAIN_PATH" |
+                    awk -v team="$APPLE_TEAM_ID_VALUE" 'index($0, "Developer ID Application:") && index($0, "(" team ")") { print $2 }')"
+                  if ! [[ "$sign_id" =~ ^[0-9A-Fa-f]{40}$ ]]; then
+                    echo "Temporary keychain must contain exactly one approved Developer ID Application identity."
+                    exit 1
+                  fi
+                  sign_id="$(printf '%s' "$sign_id" | tr '[:lower:]' '[:upper:]')"
+                  /bin/unlink "$P12_PATH"
+
+                  {
+                    echo "APPLE_API_KEY=$APPLE_API_KEY_PATH"
+                    echo "APPLE_API_KEY_ID=$APPLE_KEY_ID"
+                    echo "APPLE_API_ISSUER=$APPLE_ISSUER_ID"
+                    echo "APPLE_TEAM_ID=$APPLE_TEAM_ID_VALUE"
+                    echo "CSC_KEYCHAIN=$KEYCHAIN_PATH"
+                    echo "GATOR_SIGN_ID=$sign_id"
+                    echo "GATOR_SIGNING_PROFILE=developer-id"
+                  } >> "$GITHUB_ENV"
+
+            - name: Package without publishing and notarize both layers
+              env:
+                  RELEASE_VERSION: ${{ needs.validate-release-tag.outputs.version }}
+              run: |
+                  set -euo pipefail
+                  (
+                    cd packages/server
+                    ../../node_modules/.bin/electron-builder build --mac --arm64 --publish never \
+                      --config ./scripts/electron-builder-config.js
+                  )
+                  dmg="$GITHUB_WORKSPACE/packages/server/releases/Gator-$RELEASE_VERSION-arm64.dmg"
+                  bash packages/server/scripts/notarize-dmg.sh "$dmg"
+                  /bin/unlink "$APPLE_API_KEY_PATH"
+
+            - name: Verify final package and prepare exact release evidence
+              env:
+                  EXPECTED_COMMIT: ${{ needs.validate-release-tag.outputs.commit }}
+                  EXPECTED_RCS_SOURCE_SHA256: ${{ steps.rcs-source.outputs.sha256 }}
+                  RELEASE_TAG: ${{ needs.validate-release-tag.outputs.tag }}
+                  RELEASE_VERSION: ${{ needs.validate-release-tag.outputs.version }}
+              run: |
+                  set -euo pipefail
+                  releases="$GITHUB_WORKSPACE/packages/server/releases"
+                  app="$releases/mac-arm64/Gator.app"
+                  dmg="$releases/Gator-$RELEASE_VERSION-arm64.dmg"
+                  node scripts/verify-packaged-app.mjs "$releases" --production --team-id "$APPLE_TEAM_ID"
+                  node scripts/prepare-release-evidence.mjs \
+                    --dmg "$dmg" \
+                    --app "$app" \
+                    --sbom "$RELEASE_SBOM" \
+                    --rcs-source "$RCS_SOURCE" \
+                    --rcs-source-sha256 "$EXPECTED_RCS_SOURCE_SHA256" \
+                    --output "$EVIDENCE_DIR" \
+                    --tag "$RELEASE_TAG" \
+                    --commit "$EXPECTED_COMMIT"
+
+            - name: Upload fixed release-candidate bytes
+              id: upload
+              uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+              with:
+                  name: production-release-${{ github.run_id }}-${{ github.run_attempt }}
+                  path: |
+                      ${{ runner.temp }}/gator-release-evidence-${{ github.run_id }}-${{ github.run_attempt }}/Gator-${{ needs.validate-release-tag.outputs.tag }}-arm64.dmg
+                      ${{ runner.temp }}/gator-release-evidence-${{ github.run_id }}-${{ github.run_attempt }}/Gator-${{ needs.validate-release-tag.outputs.tag }}-arm64.sbom.cdx.json
+                      ${{ runner.temp }}/gator-release-evidence-${{ github.run_id }}-${{ github.run_attempt }}/Gator-${{ needs.validate-release-tag.outputs.tag }}-arm64.native-binary-manifest.json
+                      ${{ runner.temp }}/gator-release-evidence-${{ github.run_id }}-${{ github.run_attempt }}/Gator-${{ needs.validate-release-tag.outputs.tag }}-arm64.build-metadata.json
+                      ${{ runner.temp }}/gator-release-evidence-${{ github.run_id }}-${{ github.run_attempt }}/Gator-${{ needs.validate-release-tag.outputs.tag }}-arm64.release-evidence.json
+                      ${{ runner.temp }}/gator-release-evidence-${{ github.run_id }}-${{ github.run_attempt }}/gator-rcs-corresponding-source.tar.gz
+                      ${{ runner.temp }}/gator-release-evidence-${{ github.run_id }}-${{ github.run_attempt }}/SHA256SUMS
+                  if-no-files-found: error
+                  include-hidden-files: false
+                  retention-days: 7
+
+            - name: Remove temporary signing material
+              if: ${{ always() }}
+              run: |
+                  set +e
+                  cleanup_failed=0
+                  signing_root="$RUNNER_TEMP/gator-release-signing-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+                  keychain_path="$signing_root/release.keychain-db"
+                  p12_path="$signing_root/developer-id.p12"
+                  api_key_path="$signing_root/notary-api-key.p8"
+                  original_keychains_path="$signing_root/original-keychains.txt"
+                  mutation_marker="$signing_root/keychain-list-mutation-started"
+
+                  [ "${SIGNING_ROOT:-}" = "$signing_root" ] || cleanup_failed=1
+                  [ "${KEYCHAIN_PATH:-}" = "$keychain_path" ] || cleanup_failed=1
+                  [ "${P12_PATH:-}" = "$p12_path" ] || cleanup_failed=1
+                  [ "${APPLE_API_KEY_PATH:-}" = "$api_key_path" ] || cleanup_failed=1
+                  [ "${ORIGINAL_KEYCHAINS:-}" = "$original_keychains_path" ] || cleanup_failed=1
+
+                  if [ -f "$original_keychains_path" ]; then
+                    original_keychains=()
+                    while IFS= read -r keychain; do
+                      if [ -n "$keychain" ]; then original_keychains+=("$keychain"); fi
+                    done < "$signing_root/original-keychains.txt"
+                    if [ "${#original_keychains[@]}" -eq 0 ]; then
+                      cleanup_failed=1
+                    else
+                      security list-keychains -d user -s "${original_keychains[@]}" || cleanup_failed=1
+                      expected_keychains="$(printf '%s\n' "${original_keychains[@]}")"
+                      current_keychains="$(security list-keychains -d user |
+                        sed -E 's/^[[:space:]]*"//; s/"[[:space:]]*$//')" || cleanup_failed=1
+                      [ "$current_keychains" = "$expected_keychains" ] || cleanup_failed=1
+                    fi
+                  elif [ -e "$mutation_marker" ] || [ -e "$keychain_path" ]; then
+                    cleanup_failed=1
+                  fi
+                  if [ -e "$keychain_path" ]; then
+                    security lock-keychain "$keychain_path" || cleanup_failed=1
+                    security delete-keychain "$keychain_path" || cleanup_failed=1
+                  fi
+                  for secret_file in "$p12_path" "$api_key_path" "$signing_root/original-keychains.txt"; do
+                    if [ -f "$secret_file" ]; then
+                      /bin/unlink "$secret_file" || cleanup_failed=1
+                    fi
+                  done
+                  if [ -e "$signing_root" ] || [ -L "$signing_root" ]; then
+                    /bin/rm -rf "$signing_root" || cleanup_failed=1
+                  fi
+                  if [ -e "$signing_root" ] || [ -L "$signing_root" ]; then
+                    cleanup_failed=1
+                  fi
+                  if [ "$cleanup_failed" -ne 0 ]; then
+                    echo "Temporary signing-material cleanup failed."
+                    exit 1
+                  fi
+
+    attest-release:
+        name: Attest fixed candidate bytes
+        needs: [validate-release-tag, build-sign-notarize]
+        runs-on: ubuntu-latest
+        timeout-minutes: 15
+        permissions:
+            contents: read
+            id-token: write
+            attestations: write
+            artifact-metadata: write
+        steps:
+            - name: Download exact build artifact
+              uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+              with:
+                  artifact-ids: ${{ needs.build-sign-notarize.outputs.artifact-id }}
+                  path: ${{ runner.temp }}/candidate
+
+            - name: Verify checksums and fixed file inventory
+              env:
+                  RELEASE_TAG: ${{ needs.validate-release-tag.outputs.tag }}
+              run: |
+                  set -euo pipefail
+                  cd "$RUNNER_TEMP/candidate"
+                  expected="$(printf '%s\n' \
+                    "Gator-$RELEASE_TAG-arm64.build-metadata.json" \
+                    "Gator-$RELEASE_TAG-arm64.dmg" \
+                    "Gator-$RELEASE_TAG-arm64.native-binary-manifest.json" \
+                    "Gator-$RELEASE_TAG-arm64.release-evidence.json" \
+                    "Gator-$RELEASE_TAG-arm64.sbom.cdx.json" \
+                    "gator-rcs-corresponding-source.tar.gz" \
+                    "SHA256SUMS" | sort)"
+                  actual="$(find . -mindepth 1 -maxdepth 1 -print | sed 's#^./##' | sort)"
+                  [ "$actual" = "$expected" ]
+                  while IFS= read -r entry; do
+                    [ -f "$entry" ] && [ ! -L "$entry" ]
+                  done <<< "$expected"
+                  sha256sum -c SHA256SUMS
+
+            - name: Attest checksummed release subjects
+              uses: actions/attest@59d89421af93a897026c735860bf21b6eb4f7b26 # v4.1.0
+              with:
+                  subject-checksums: ${{ runner.temp }}/candidate/SHA256SUMS
+
+            - name: Attest the checksum manifest
+              uses: actions/attest@59d89421af93a897026c735860bf21b6eb4f7b26 # v4.1.0
+              with:
+                  subject-path: ${{ runner.temp }}/candidate/SHA256SUMS
+
+            - name: Bind the CycloneDX SBOM to the DMG
+              uses: actions/attest@59d89421af93a897026c735860bf21b6eb4f7b26 # v4.1.0
+              with:
+                  subject-path: ${{ runner.temp }}/candidate/Gator-${{ needs.validate-release-tag.outputs.tag }}-arm64.dmg
+                  sbom-path: ${{ runner.temp }}/candidate/Gator-${{ needs.validate-release-tag.outputs.tag }}-arm64.sbom.cdx.json
+
+    publish-draft:
+        name: Create verified draft release
+        needs: [validate-release-tag, build-sign-notarize, attest-release]
+        runs-on: ubuntu-latest
+        timeout-minutes: 15
+        permissions:
+            contents: write
+            attestations: read
+        steps:
+            - name: Download exact attested candidate
+              uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+              with:
+                  artifact-ids: ${{ needs.build-sign-notarize.outputs.artifact-id }}
+                  path: ${{ runner.temp }}/candidate
+
+            - name: Verify attestations and create draft last
+              env:
+                  EXPECTED_COMMIT: ${{ needs.validate-release-tag.outputs.commit }}
+                  GH_TOKEN: ${{ github.token }}
+                  RELEASE_TAG: ${{ needs.validate-release-tag.outputs.tag }}
+              run: |
+                  set -euo pipefail
+                  cd "$RUNNER_TEMP/candidate"
+                  expected="$(printf '%s\n' \
+                    "Gator-$RELEASE_TAG-arm64.build-metadata.json" \
+                    "Gator-$RELEASE_TAG-arm64.dmg" \
+                    "Gator-$RELEASE_TAG-arm64.native-binary-manifest.json" \
+                    "Gator-$RELEASE_TAG-arm64.release-evidence.json" \
+                    "Gator-$RELEASE_TAG-arm64.sbom.cdx.json" \
+                    "gator-rcs-corresponding-source.tar.gz" \
+                    "SHA256SUMS" | sort)"
+                  actual="$(find . -mindepth 1 -maxdepth 1 -print | sed 's#^./##' | sort)"
+                  [ "$actual" = "$expected" ]
+                  while IFS= read -r entry; do
+                    [ -f "$entry" ] && [ ! -L "$entry" ]
+                  done <<< "$expected"
+                  sha256sum -c SHA256SUMS
+
+                  attestation_policy=(
+                    --repo "$GITHUB_REPOSITORY"
+                    --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/main.yml"
+                    --signer-digest "$EXPECTED_COMMIT"
+                    --source-ref "refs/tags/$RELEASE_TAG"
+                    --source-digest "$EXPECTED_COMMIT"
+                    --deny-self-hosted-runners
+                  )
+                  while read -r digest subject; do
+                    [ -n "$digest" ] && [ -f "$subject" ]
+                    gh attestation verify "$subject" "${attestation_policy[@]}" \
+                      --predicate-type 'https://slsa.dev/provenance/v1'
+                  done < SHA256SUMS
+                  gh attestation verify SHA256SUMS "${attestation_policy[@]}" \
+                    --predicate-type 'https://slsa.dev/provenance/v1'
+                  dmg="Gator-$RELEASE_TAG-arm64.dmg"
+                  gh attestation verify "$dmg" "${attestation_policy[@]}" \
+                    --predicate-type 'https://cyclonedx.org/bom'
+
+                  ref_payload="$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$RELEASE_TAG")"
+                  object_type="$(jq -r '.object.type // empty' <<< "$ref_payload")"
+                  object_sha="$(jq -r '.object.sha // empty' <<< "$ref_payload")"
+                  for _ in 1 2 3 4 5 6 7 8; do
+                    if [ "$object_type" = "commit" ]; then break; fi
+                    if [ "$object_type" != "tag" ] || ! [[ "$object_sha" =~ ^[0-9a-f]{40}$ ]]; then
+                      echo "The protected release tag has an invalid Git object chain."
+                      exit 1
+                    fi
+                    tag_payload="$(gh api "repos/$GITHUB_REPOSITORY/git/tags/$object_sha")"
+                    object_type="$(jq -r '.object.type // empty' <<< "$tag_payload")"
+                    object_sha="$(jq -r '.object.sha // empty' <<< "$tag_payload")"
+                  done
+                  if [ "$object_type" != "commit" ] || [ "$object_sha" != "$EXPECTED_COMMIT" ]; then
+                    echo "The protected release tag moved after candidate validation."
+                    exit 1
+                  fi
+
+                  gh release create "$RELEASE_TAG" \
+                    --repo "$GITHUB_REPOSITORY" \
+                    --verify-tag \
+                    --draft \
+                    --generate-notes \
+                    --title "Gator $RELEASE_TAG" \
+                    "Gator-$RELEASE_TAG-arm64.dmg" \
+                    "Gator-$RELEASE_TAG-arm64.sbom.cdx.json" \
+                    "Gator-$RELEASE_TAG-arm64.native-binary-manifest.json" \
+                    "Gator-$RELEASE_TAG-arm64.build-metadata.json" \
+                    "Gator-$RELEASE_TAG-arm64.release-evidence.json" \
+                    "gator-rcs-corresponding-source.tar.gz" \
+                    "SHA256SUMS"

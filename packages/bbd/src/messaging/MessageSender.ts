@@ -1,9 +1,34 @@
-import os from "node:os";
 import path from "node:path";
-import fs from "node:fs/promises";
 import type { Logger } from "../core/logger";
-import type { PrivateApiTransport } from "../private-api/PrivateApiTransport";
+import { formatSafeErrorMetadata } from "../core/safeError";
+import {
+    privateApiDispatchMayHaveOccurred,
+    PrivateApiTransportError,
+    type PrivateApiTransport,
+    type TransportRequest,
+    type TransportResponse
+} from "../private-api/PrivateApiTransport";
 import type { AppleScriptFallback } from "./appleScriptFallback";
+
+const INVALID_IMESSAGE_AVAILABILITY_RESPONSE_MESSAGE = "iMessage availability response was invalid";
+
+/** A non-Private-API send command ran, but its acknowledgement did not prove the outcome. */
+export class MessageDispatchError extends Error {
+    constructor(message: string, cause?: unknown) {
+        super(message, { cause });
+        this.name = "MessageDispatchError";
+    }
+}
+
+/** True only when a failed send may already have performed its external side effect. */
+export function messageDispatchMayHaveOccurred(error: unknown): boolean {
+    return error instanceof MessageDispatchError || privateApiDispatchMayHaveOccurred(error);
+}
+
+function unknownDispatchError(error: unknown): MessageDispatchError {
+    if (error instanceof MessageDispatchError) return error;
+    return new MessageDispatchError(error instanceof Error ? error.message : String(error), error);
+}
 
 export interface SendTextInput {
     chatGuid: string;
@@ -29,6 +54,15 @@ export interface SendTextInput {
      *  - unset — the default: prefer the Private API, fall back to AppleScript when disconnected.
      */
     method?: "private-api" | "apple-script";
+}
+
+function requiresPrivateApiTextFidelity(input: Readonly<SendTextInput>): boolean {
+    return input.subject !== undefined ||
+        input.effectId !== undefined ||
+        input.selectedMessageGuid !== undefined ||
+        input.partIndex !== undefined ||
+        input.ddScan === true ||
+        input.attributedBody !== undefined;
 }
 
 export interface SendAttachmentInput {
@@ -107,36 +141,59 @@ export interface SendResult {
     viaPrivateApi: boolean;
 }
 
+/** A securely staged legacy JSON attachment whose lifecycle outlives the helper acknowledgement. */
+export interface AttachmentStagingLease {
+    readonly filePath: string;
+    /** Persist deferred ownership before the helper can observe the path. */
+    prepareForHandoff(): Promise<void>;
+    /** Keep the path for imagent's asynchronous copy; cleanup is owned by the staging sweeper. */
+    preserve(): Promise<void>;
+    /** Remove a path that was proven not to have been dispatched. */
+    discard(): Promise<void>;
+}
+
+export interface AttachmentStager {
+    stage(name: string, data: Buffer): Promise<AttachmentStagingLease>;
+}
+
 /**
  * The single send entry point, replacing the legacy fork scattered across
- * `actions.ts` and `outgoingMessageManager`. Prefers the Private API (full
- * fidelity + a real GUID ack) and falls back to AppleScript only for plain text
- * when the helper isn't injected. Fidelity features (reactions, effects, edits)
- * require the Private API and error clearly without it — no silent GUI-scripting.
+ * `actions.ts` and `outgoingMessageManager`. Production uses AppleScript for plain text because the
+ * Private API transport is retired. Retained fidelity calls fail closed instead of silently sending
+ * a downgraded message.
  */
 export class MessageSender {
     readonly #transport: PrivateApiTransport;
     readonly #fallback: AppleScriptFallback;
     readonly #logger: Logger;
+    readonly #attachmentStager?: AttachmentStager;
 
-    constructor(transport: PrivateApiTransport, fallback: AppleScriptFallback, logger: Logger) {
+    constructor(
+        transport: PrivateApiTransport,
+        fallback: AppleScriptFallback,
+        logger: Logger,
+        attachmentStager?: AttachmentStager
+    ) {
         this.#transport = transport;
         this.#fallback = fallback;
         this.#logger = logger.child({ component: "MessageSender" });
+        this.#attachmentStager = attachmentStager;
     }
 
     async sendText(input: SendTextInput): Promise<SendResult> {
-        // Honor an explicit transport choice (the send-method selector). Forcing AppleScript sends
-        // plain text via GUI scripting even when the helper is up; forcing the Private API errors
-        // clearly rather than silently downgrading to plain text. Unset = prefer PA, fall back.
+        // Retain the historical selector shape while enforcing the current plain-text-only fallback.
         const forceAppleScript = input.method === "apple-script";
         const forcePrivateApi = input.method === "private-api";
+        const privateApiConnected = this.#transport.isConnected();
 
-        if (forcePrivateApi && !this.#transport.isConnected()) {
+        if (forcePrivateApi && !privateApiConnected) {
             throw new Error('"send-message" requires the Private API (helper not connected)');
         }
-        if (!forceAppleScript && this.#transport.isConnected()) {
-            const res = await this.#transport.send({
+        if ((forceAppleScript || !privateApiConnected) && requiresPrivateApiTextFidelity(input)) {
+            throw new Error('"send-message" fidelity requires the retired Private API');
+        }
+        if (!forceAppleScript && privateApiConnected) {
+            const res = await this.#dispatchPrivateApi({
                 action: "send-message",
                 data: compact({
                     chatGuid: input.chatGuid,
@@ -150,17 +207,22 @@ export class MessageSender {
                     attributedBody: input.attributedBody
                 })
             });
-            if (res.error) throw new Error(res.error);
+            if (res.error) throw new MessageDispatchError(res.error);
             return { guid: res.identifier, viaPrivateApi: true };
         }
-        // Fidelity fields (effects, replies, attributed text, subject) need the Private
-        // API; the AppleScript fallback can only send plain text.
+        // The guard above proves this fallback is plain text only.
         this.#logger.debug(
             forceAppleScript
-                ? "send-method forced AppleScript; sending plain text only"
-                : "helper not connected; using AppleScript fallback (plain text only)"
+                ? "message-sender: fallback selected; method=apple-script; reason=explicit"
+                : "message-sender: fallback selected; method=apple-script; reason=helper-unavailable"
         );
-        await this.#fallback.sendText({ chatGuid: input.chatGuid, text: input.text });
+        try {
+            await this.#fallback.sendText({ chatGuid: input.chatGuid, text: input.text });
+        } catch (error) {
+            // osascript does not expose a stage-aware acknowledgement. Once launched, a failure
+            // cannot prove that Messages did not perform the send.
+            throw unknownDispatchError(error);
+        }
         return { viaPrivateApi: false };
     }
 
@@ -185,33 +247,67 @@ export class MessageSender {
     }
 
     /**
-     * Send a file as an attachment via the Private API. The bytes arrive base64-encoded
-     * over the JSON API; we materialize them to a temp file the helper can read, then
-     * remove it once the send is acked. Restores the attachment-send capability the fork
-     * had dropped entirely.
+     * Send a file as an attachment via the Private API. The bytes arrive base64-encoded over the
+     * legacy JSON API and are materialized through the same bounded, crash-recoverable staging
+     * lifecycle as multipart uploads. A helper acknowledgement is only a handoff: imagent reads
+     * the path asynchronously, so success and outcome-unknown failures must preserve it.
      */
     async sendAttachment(input: SendAttachmentInput): Promise<SendResult> {
-        // Base64 transport (legacy JSON path): materialize the bytes to a temp file and send by
-        // path, then clean up. Large files should use the streamed multipart route, which calls
-        // sendAttachmentFile directly with an already-on-disk file so nothing is held in memory.
-        const dir = await fs.mkdtemp(path.join(os.tmpdir(), "gator-att-"));
+        if (!this.#attachmentStager) {
+            throw new Error("secure attachment staging is unavailable");
+        }
         const safeName = path.basename(input.name || "attachment");
-        const filePath = path.join(dir, safeName);
-        await fs.writeFile(filePath, Buffer.from(input.dataBase64, "base64"));
+        const staged = await this.#attachmentStager.stage(
+            safeName,
+            Buffer.from(input.dataBase64, "base64")
+        );
+        let preserve = false;
         try {
-            return await this.sendAttachmentFile({
-                chatGuid: input.chatGuid,
-                filePath,
-                name: safeName,
-                isAudioMessage: input.isAudioMessage,
-                subject: input.subject,
-                effectId: input.effectId,
-                selectedMessageGuid: input.selectedMessageGuid,
-                partIndex: input.partIndex,
-                tempGuid: input.tempGuid
-            });
+            // The durable deferred marker must exist before the helper sees the path. A crash from
+            // this point onward therefore leaves a sweepable, quota-accounted handoff instead of
+            // deleting bytes imagent may still need.
+            await staged.prepareForHandoff();
+            try {
+                const result = await this.sendAttachmentFile({
+                    chatGuid: input.chatGuid,
+                    filePath: staged.filePath,
+                    name: safeName,
+                    isAudioMessage: input.isAudioMessage,
+                    subject: input.subject,
+                    effectId: input.effectId,
+                    selectedMessageGuid: input.selectedMessageGuid,
+                    partIndex: input.partIndex,
+                    tempGuid: input.tempGuid
+                });
+                preserve = true;
+                await staged.preserve().catch(error =>
+                    this.#logger.warn(
+                        `message-sender: attachment cleanup registration failed; dispatch=acknowledged; ${formatSafeErrorMetadata(error)}`
+                    )
+                );
+                return result;
+            } catch (error) {
+                if (messageDispatchMayHaveOccurred(error)) {
+                    preserve = true;
+                    await staged.preserve().catch(cleanupError =>
+                        this.#logger.warn(
+                            `message-sender: attachment cleanup registration failed; dispatch=outcome-unknown; ${formatSafeErrorMetadata(cleanupError)}`
+                        )
+                    );
+                }
+                throw error;
+            }
         } finally {
-            await fs.rm(dir, { recursive: true, force: true });
+            if (!preserve) {
+                // Cleanup is best-effort and may never replace the dispatch classification. The
+                // persisted receiving/deferred record lets the lifecycle sweeper retry after an
+                // I/O failure or crash.
+                await staged.discard().catch(error =>
+                    this.#logger.warn(
+                        `message-sender: staged attachment discard failed; dispatch=not-dispatched; ${formatSafeErrorMetadata(error)}`
+                    )
+                );
+            }
         }
     }
 
@@ -226,7 +322,7 @@ export class MessageSender {
             throw new Error('"send-attachment" requires the Private API (helper not connected)');
         }
         const safeName = path.basename(input.name || "attachment");
-        const res = await this.#transport.send({
+        const res = await this.#dispatchPrivateApi({
             action: "send-attachment",
             data: compact({
                 chatGuid: input.chatGuid,
@@ -242,7 +338,7 @@ export class MessageSender {
                 tempGuid: input.tempGuid
             })
         });
-        if (res.error) throw new Error(res.error);
+        if (res.error) throw new MessageDispatchError(res.error);
         return { guid: res.identifier, viaPrivateApi: true };
     }
 
@@ -265,23 +361,31 @@ export class MessageSender {
      * GUID (not just the message ack) so the client can open the thread. Requires the
      * Private API — there's no AppleScript path for starting a brand-new conversation.
      */
-    async createChat(input: { addresses: string[]; service?: string; message: string }): Promise<{ guid: string }> {
+    async createChat(input: {
+        addresses: string[];
+        service?: string;
+        message: string;
+        tempGuid?: string;
+    }): Promise<{ guid: string }> {
         if (!this.#transport.isConnected()) {
             throw new Error('"new-chat" requires the Private API (helper not connected)');
         }
-        const res = await this.#transport.send({
+        const res = await this.#dispatchPrivateApi({
             action: "create-chat",
             data: compact({
                 addresses: input.addresses,
                 service: input.service ?? "iMessage",
                 // The helper reads the initial message text under `message` (same key send uses).
-                message: input.message
+                message: input.message,
+                tempGuid: input.tempGuid
             })
         });
-        if (res.error) throw new Error(res.error);
+        if (res.error) throw new MessageDispatchError(res.error);
         const guid = res.data?.["chatGuid"];
         if (typeof guid !== "string" || guid.length === 0) {
-            throw new Error("create-chat: helper returned no chat guid");
+            // The helper processed create-chat but its acknowledgement is incomplete; creating or
+            // sending may already have happened, so a same-key retry must fail closed.
+            throw new MessageDispatchError("create-chat: helper returned no chat guid");
         }
         return { guid };
     }
@@ -398,9 +502,15 @@ export class MessageSender {
         const aliasType = address.includes("@") ? "email" : "phone";
         const res = await this.#transport.send({ action, data: { address, aliasType } });
         if (res.error) throw new Error(res.error);
-        const raw = res.extra?.["available"] ?? res.data?.["available"];
-        // Normalize: NSNumber bools serialize as true/false, but tolerate 1/0 too.
-        return raw === true || raw === 1;
+        const raw = res.extra && Object.hasOwn(res.extra, "available")
+            ? res.extra["available"]
+            : res.data && Object.hasOwn(res.data, "available")
+              ? res.data["available"]
+              : undefined;
+        // NSNumber bools serialize as true/false, but some helper versions emit numeric 1/0.
+        if (raw === true || raw === 1) return true;
+        if (raw === false || raw === 0) return false;
+        throw new Error(INVALID_IMESSAGE_AVAILABILITY_RESPONSE_MESSAGE);
     }
 
     /** Shared Private-API call: requires the helper, surfaces errors, returns the GUID ack. */
@@ -408,9 +518,20 @@ export class MessageSender {
         if (!this.#transport.isConnected()) {
             throw new Error(`"${action}" requires the Private API (helper not connected)`);
         }
-        const res = await this.#transport.send({ action, data });
-        if (res.error) throw new Error(res.error);
+        const res = await this.#dispatchPrivateApi({ action, data });
+        if (res.error) throw new MessageDispatchError(res.error);
         return { guid: res.identifier, viaPrivateApi: true };
+    }
+
+    async #dispatchPrivateApi(request: TransportRequest): Promise<TransportResponse> {
+        try {
+            return await this.#transport.send(request);
+        } catch (error) {
+            // The real transport identifies its pre-dispatch race explicitly. An untyped injected
+            // transport error happened after this method attempted dispatch, so treat it as unknown.
+            if (error instanceof PrivateApiTransportError) throw error;
+            throw unknownDispatchError(error);
+        }
     }
 
     /**
@@ -428,7 +549,7 @@ export class MessageSender {
         }
         const res = await this.#transport.send({ action, data: {} });
         if (res.error) throw new Error(res.error);
-        return (res.data ?? res.extra ?? {}) as Record<string, unknown>;
+        return res.data ?? res.extra ?? {};
     }
 
     /**

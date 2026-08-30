@@ -17,9 +17,18 @@ export const RCS_SERVICE = "RCS";
 /** The minted-guid prefix every RCS chat carries (`RCS;-;<conversationID>`). */
 export const RCS_CHAT_GUID_PREFIX = "RCS;-;";
 
-/** True when a chat guid targets the RCS bridge — the send/typing/read routing switch. */
+/** True when a chat guid targets the RCS bridge; ASCII casing cannot change the selected transport. */
 export function isRcsChatGuid(guid: string): boolean {
-    return guid.startsWith(RCS_CHAT_GUID_PREFIX);
+    if (guid.length < RCS_CHAT_GUID_PREFIX.length) return false;
+    for (let index = 0; index < RCS_CHAT_GUID_PREFIX.length; index += 1) {
+        const actual = guid.charCodeAt(index);
+        const expected = RCS_CHAT_GUID_PREFIX.charCodeAt(index);
+        if (actual === expected) continue;
+        // Only fold ASCII A-Z. Unicode lookalikes must never become transport selectors.
+        if (expected >= 0x41 && expected <= 0x5a && actual === expected + 0x20) continue;
+        return false;
+    }
+    return true;
 }
 
 /** Recover the sidecar conversationID from a minted `RCS;-;<conversationID>` chat guid. */

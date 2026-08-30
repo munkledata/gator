@@ -2,6 +2,7 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net/http"
@@ -476,7 +477,9 @@ var errAuthProbe = &authProbeErr{}
 
 type authProbeErr struct{}
 
-func (*authProbeErr) Error() string { return "HTTP 401: 16: Request had invalid authentication credentials" }
+func (*authProbeErr) Error() string {
+	return "HTTP 401: 16: Request had invalid authentication credentials"
+}
 
 func contains(s, sub string) bool {
 	for i := 0; i+len(sub) <= len(s); i++ {
@@ -485,6 +488,15 @@ func contains(s, sub string) bool {
 		}
 	}
 	return false
+}
+
+func privateBridgeTestDir(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	return dir
 }
 
 // TestStartNeverFatalOnBadSession pins the fix for the 2026-07-23 four-day RCS outage.
@@ -501,7 +513,7 @@ func TestStartNeverFatalOnBadSession(t *testing.T) {
 	log := zerolog.Nop()
 
 	t.Run("missing session file comes up unpaired", func(t *testing.T) {
-		b := NewBridge(log, filepath.Join(t.TempDir(), "does-not-exist.json"))
+		b := NewBridge(log, filepath.Join(privateBridgeTestDir(t), "does-not-exist.json"))
 		if err := b.Start(); err != nil {
 			t.Fatalf("Start() must not error on a missing session file, got %v", err)
 		}
@@ -511,7 +523,7 @@ func TestStartNeverFatalOnBadSession(t *testing.T) {
 	})
 
 	t.Run("corrupt session file stays up so it can be repaired", func(t *testing.T) {
-		p := filepath.Join(t.TempDir(), "rcs-session.json")
+		p := filepath.Join(privateBridgeTestDir(t), "rcs-session.json")
 		if err := os.WriteFile(p, []byte("{ this is not json"), 0o600); err != nil {
 			t.Fatal(err)
 		}
@@ -532,6 +544,275 @@ func TestStartNeverFatalOnBadSession(t *testing.T) {
 			t.Fatalf("session file must not be deleted or moved: %v", err)
 		}
 	})
+}
+
+// TestUnpairWaitsForHeldStartLoad closes the startup variant of the same lifecycle
+// race. main starts the HTTP server before Bridge.Start, so Unpair can arrive while
+// the session file is being read. Start must own sessionMu before that read; otherwise
+// it could install the stale snapshot after Unpair had deleted the file.
+func TestUnpairWaitsForHeldStartLoad(t *testing.T) {
+	sessionFile := filepath.Join(privateBridgeTestDir(t), "rcs-session.json")
+	if err := os.WriteFile(sessionFile, []byte(`{"startupSessionCanary":true}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	b := NewBridge(zerolog.Nop(), sessionFile)
+	loadStarted := make(chan struct{})
+	releaseLoad := make(chan struct{})
+	b.loadSessionFn = func() (*libgm.AuthData, error) {
+		close(loadStarted)
+		<-releaseLoad
+		// Browser makes this a paired-looking session, while the absent auth token
+		// keeps safeConnect deterministic and offline (it fails closed immediately).
+		return &libgm.AuthData{Browser: &gmproto.Device{}}, nil
+	}
+
+	startDone := make(chan error, 1)
+	go func() { startDone <- b.Start() }()
+	select {
+	case <-loadStarted:
+	case <-time.After(time.Second):
+		t.Fatal("held session load did not start")
+	}
+
+	unpairDone := make(chan error, 1)
+	go func() { unpairDone <- b.Unpair() }()
+	select {
+	case err := <-unpairDone:
+		t.Fatalf("Unpair returned before the held startup load released sessionMu: %v", err)
+	case <-time.After(50 * time.Millisecond):
+		// Expected: Start owns the complete load/install lifecycle.
+	}
+
+	close(releaseLoad)
+	if err := <-startDone; err != nil {
+		t.Fatalf("Start() returned an unexpected process-fatal error: %v", err)
+	}
+	if err := <-unpairDone; err != nil {
+		t.Fatalf("Unpair() failed: %v", err)
+	}
+
+	if _, err := os.Stat(sessionFile); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("startup snapshot survived ordered Unpair: %v", err)
+	}
+	if _, err := b.SessionBytes(); err == nil {
+		t.Fatal("Start repopulated the in-memory session after Unpair")
+	}
+	if status := b.PairStatus(); status.State != string(StateAwaitingCookies) {
+		t.Fatalf("final state = %q, want %q", status.State, StateAwaitingCookies)
+	}
+}
+
+// TestUnpairInvalidatesHeldPairing is the regression guard for the destructive
+// lifecycle race: a pairing request may finish after POST /unpair has deleted the
+// session. The pairing seam deliberately ignores cancellation and invokes both its
+// emoji and success paths late, proving the generation check—not cooperative network
+// cancellation alone—prevents the session file and in-memory state from returning.
+func TestUnpairInvalidatesHeldPairing(t *testing.T) {
+	sessionFile := filepath.Join(privateBridgeTestDir(t), "rcs-session.json")
+	if err := os.WriteFile(sessionFile, []byte(`{"oldSessionCanary":true}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	b := NewBridge(zerolog.Nop(), sessionFile)
+	started := make(chan context.Context, 1)
+	release := make(chan struct{})
+	finished := make(chan struct{})
+	b.pairFn = func(ctx context.Context, _ *libgm.Client, emojiCallback func(string)) error {
+		started <- ctx
+		<-release
+		// Simulate a dependency that reports late progress and success even after
+		// its context was canceled. Both callbacks must be harmless.
+		emojiCallback("late-emoji-canary")
+		return nil
+	}
+	b.pairingFinishedFn = func() { close(finished) }
+
+	if err := b.StartPairing(map[string]string{"SID": "pair-cookie-canary"}); err != nil {
+		t.Fatalf("StartPairing() failed: %v", err)
+	}
+	var pairCtx context.Context
+	select {
+	case pairCtx = <-started:
+	case <-time.After(time.Second):
+		t.Fatal("pairing seam did not start")
+	}
+	b.mu.RLock()
+	staleGeneration := b.sessionGeneration
+	b.mu.RUnlock()
+	subID, eventsCh := b.Subscribe()
+	defer b.Unsubscribe(subID)
+
+	unpairDone := make(chan error, 1)
+	go func() { unpairDone <- b.Unpair() }()
+	select {
+	case <-pairCtx.Done():
+	case <-time.After(time.Second):
+		t.Fatal("Unpair did not cancel the in-flight pairing context")
+	}
+	deadline := time.Now().Add(time.Second)
+	for {
+		b.mu.RLock()
+		invalidated := b.sessionGeneration != staleGeneration
+		b.mu.RUnlock()
+		if invalidated {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("Unpair did not invalidate the in-flight pairing generation")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if _, err := os.Stat(sessionFile); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("session file still exists immediately after Unpair: %v", err)
+	}
+	// Simulate callbacks already queued by the old libgm client. They must neither
+	// mutate status nor leak an event into a resumed host listener.
+	b.handleEvent(staleGeneration, &events.PairSuccessful{PhoneID: "late-phone-canary"})
+	b.handleEvent(staleGeneration, &gmproto.Conversation{})
+	select {
+	case evt := <-eventsCh:
+		t.Fatalf("stale client callback was broadcast after Unpair: %s", evt)
+	default:
+	}
+	select {
+	case err := <-unpairDone:
+		t.Fatalf("Unpair returned before the held pairing call finished: %v", err)
+	case <-time.After(50 * time.Millisecond):
+		// Expected: Unpair invalidates publication first, then joins the physical call.
+	}
+
+	close(release)
+	select {
+	case err := <-unpairDone:
+		if err != nil {
+			t.Fatalf("Unpair() failed: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("Unpair did not return after the held pairing call released")
+	}
+	select {
+	case <-finished:
+	case <-time.After(time.Second):
+		t.Fatal("held pairing did not finish after release")
+	}
+
+	if _, err := os.Stat(sessionFile); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("late pairing completion recreated the session file: %v", err)
+	}
+	if _, err := b.SessionBytes(); err == nil {
+		t.Fatal("late pairing completion repopulated the in-memory session")
+	}
+	status := b.PairStatus()
+	if status.State != string(StateAwaitingCookies) || status.Emoji != "" || status.LastError != "" {
+		t.Fatalf("late pairing changed cleared state: %+v", status)
+	}
+}
+
+// TestUnpairWaitsForHeldReauthSave proves the other valid ordering: if a reauth
+// already owns the lifecycle barrier, it may persist first, but Unpair must wait and
+// then remove that exact file before returning. No completion can save afterwards.
+func TestUnpairWaitsForHeldReauthSave(t *testing.T) {
+	sessionFile := filepath.Join(privateBridgeTestDir(t), "rcs-session.json")
+	b := NewBridge(zerolog.Nop(), sessionFile)
+	sess := &libgm.AuthData{Browser: &gmproto.Device{}}
+	b.mu.Lock()
+	b.sessionGeneration = 1
+	b.sess = sess
+	b.cli = b.newClient(sess, b.sessionGeneration)
+	b.state = StatePaired
+	b.mu.Unlock()
+
+	started := make(chan struct{})
+	release := make(chan struct{})
+	b.reauthCookiesFn = func(_ *libgm.Client, _ *libgm.AuthData, _ map[string]string) (bool, error) {
+		close(started)
+		<-release
+		b.saveSession()
+		if _, err := os.Stat(sessionFile); err != nil {
+			return false, fmt.Errorf("held reauth did not persist its session: %w", err)
+		}
+		return true, nil
+	}
+
+	reauthDone := make(chan error, 1)
+	go func() {
+		_, err := b.ReauthCookies(map[string]string{"SID": "reauth-cookie-canary"})
+		reauthDone <- err
+	}()
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("reauth seam did not start")
+	}
+
+	unpairDone := make(chan error, 1)
+	go func() { unpairDone <- b.Unpair() }()
+	select {
+	case err := <-unpairDone:
+		t.Fatalf("Unpair returned before held reauth released its session lock: %v", err)
+	case <-time.After(50 * time.Millisecond):
+		// Expected: the session mutation barrier is still held by ReauthCookies.
+	}
+
+	close(release)
+	if err := <-reauthDone; err != nil {
+		t.Fatalf("ReauthCookies() failed: %v", err)
+	}
+	if err := <-unpairDone; err != nil {
+		t.Fatalf("Unpair() failed: %v", err)
+	}
+	if _, err := os.Stat(sessionFile); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("session file survived ordered reauth then unpair: %v", err)
+	}
+	if _, err := b.SessionBytes(); err == nil {
+		t.Fatal("Unpair left the reauthenticated session in memory")
+	}
+}
+
+// TestUnpairIsIdempotentWithoutSessionFile ensures cleanup remains safe to retry
+// after a previous request (or operator action) already removed the file.
+func TestUnpairIsIdempotentWithoutSessionFile(t *testing.T) {
+	sessionFile := filepath.Join(privateBridgeTestDir(t), "missing-session.json")
+	b := NewBridge(zerolog.Nop(), sessionFile)
+	ctx, cancel := context.WithCancel(context.Background())
+	b.pairCancel = cancel
+	b.lastCookies = map[string]string{"SID": "memory-only-canary"}
+	b.lastReauth = time.Now()
+	b.mu.Lock()
+	b.state = StateFailed
+	b.emoji = "stale-emoji"
+	b.lastError = "stale error"
+	b.phoneID = "stale-phone"
+	b.browserActive = true
+	b.phoneResponding = true
+	b.lastPhoneResponse = time.Now()
+	b.mu.Unlock()
+
+	if err := b.Unpair(); err != nil {
+		t.Fatalf("first Unpair() on missing file failed: %v", err)
+	}
+	if err := b.Unpair(); err != nil {
+		t.Fatalf("second Unpair() on missing file failed: %v", err)
+	}
+	select {
+	case <-ctx.Done():
+	default:
+		t.Fatal("Unpair did not cancel the retained pairing context")
+	}
+	if b.lastCookies != nil || !b.lastReauth.IsZero() || b.pairCancel != nil {
+		t.Fatalf("Unpair retained session metadata: cookies=%v lastReauth=%v cancelSet=%v",
+			b.lastCookies, b.lastReauth, b.pairCancel != nil)
+	}
+	status := b.Status()
+	if status.Paired || status.State != string(StateAwaitingCookies) || status.PhoneID != "" ||
+		status.BrowserActive || status.PhoneResponding || status.LastPhoneResponse != "" {
+		t.Fatalf("Unpair did not fully reset status: %+v", status)
+	}
+	pairStatus := b.PairStatus()
+	if pairStatus.Emoji != "" || pairStatus.LastError != "" {
+		t.Fatalf("Unpair retained pairing metadata: %+v", pairStatus)
+	}
 }
 
 // TestPagingRPCsAreTimeoutBounded is the regression guard for Phase 1 of the forward-

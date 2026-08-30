@@ -9,9 +9,9 @@ It is the productized successor to `spike/` (which stays as the throwaway
 Phase-0 reference). This binary is supervised by bbd (Prompt 3); it holds no
 config beyond env vars and does no DB work.
 
-## AGPL-3.0
+## AGPL-3.0-or-later
 
-This binary links libgm, so the combined program is **AGPL-3.0** (see `LICENSE`).
+This binary links libgm, so the combined program is **AGPL-3.0-or-later** (see `LICENSE`).
 It is a **separate program** from the Node server / RN app — it shares no code and
 talks only over HTTP (arm's-length IPC). Never import this package into the TS code.
 
@@ -21,7 +21,7 @@ talks only over HTTP (arm's-length IPC). Never import this package into the TS c
 |---|---|---|
 | `BBD_RCS_PORT` | yes | TCP port to bind on `127.0.0.1` |
 | `BBD_RCS_SECRET` | yes | Bearer token required on **every** request (constant-time compared) |
-| `BBD_RCS_SESSION_FILE` | yes | Path to the `AuthData` JSON session. May not exist yet (boots unpaired). Persisted atomically at mode `0600` whenever libgm updates it. |
+| `BBD_RCS_SESSION_FILE` | yes | Absolute, clean path to the `AuthData` JSON session. Its real, current-user-owned parent must be `0700`; no path component may be an untrusted symlink. The file may not exist yet (boots unpaired) and is durably replaced at `0600`. |
 | `BBD_RCS_LOG_LEVEL` | no | `trace\|debug\|info\|warn\|error` (default `info`) |
 
 Binds **loopback only** (127.0.0.1) by listen address, not just a check. Graceful
@@ -30,9 +30,10 @@ close `/events` subscribers.
 
 ## HTTP API
 
-All routes require `Authorization: Bearer $BBD_RCS_SECRET`; JSON in/out; errors are
-`{"error": "..."}` with a proper status code (400 validation, 401 auth, 404 not
-found, 409 conflict, 500 panic, 502 upstream libgm/phone error).
+All routes require `Authorization: Bearer $BBD_RCS_SECRET`. Requests and responses are JSON except
+for the raw-byte media response and the NDJSON event stream; errors are `{"error": "..."}` with a
+proper status code (400 validation, 401 auth, 404 not found, 409 conflict, 500 panic, 502 upstream
+libgm/phone error).
 
 | Method + path | Purpose |
 |---|---|
@@ -50,7 +51,7 @@ found, 409 conflict, 500 panic, 502 upstream libgm/phone error).
 | `POST /send-reaction` | body `{"conversationID","messageID","emoji","action":"add\|remove\|switch"}` → `{"ok","success"}`. Maps `emoji` through libgm `MakeReactionData` (unicode→GM `EmojiType`, else `CUSTOM`). SIM attached for add/switch, omitted for remove (matches connector). |
 | `POST /mark-read` | body `{"conversationID","messageID"?}` → `{"ok":true}`. `messageID` optional — defaults to the conversation's latest message (libgm `MarkRead(convID, msgID)` needs a concrete id). |
 | `POST /typing` | body `{"conversationID","typing":bool}` → `{"ok":true}`. **`typing:false` is a no-op** — libgm has no stop-typing wire message (`SetTyping` hard-codes started); GM auto-expires the indicator recipient-side. |
-| `GET /media/{mediaID}?key=<b64>&mime=<type>` | streams decrypted attachment bytes |
+| `POST /media/{mediaID}` | body `{"key":"<padded standard-or-URL-safe base64>","mimeType":"<optional type>"}` → streams decrypted attachment bytes without putting the key in a URL; MIME defaults to `application/octet-stream` |
 | `GET /events` | long-lived **NDJSON** stream; one normalized event per line + a heartbeat every ~20s |
 
 ### Normalized shapes (the stable contract — see `normalize.go`)
@@ -156,9 +157,11 @@ is unchanged (both conditions already hold), so the bbd health-poll is unaffecte
 ## Smoke test (no re-pair needed — reuse a paired session)
 
 ```bash
-cp spike/session.json /tmp/rcs-session.json        # never mutate spike/session.json
+rcs_test_dir="$(mktemp -d)"                        # mktemp creates a private 0700 directory
+cp spike/session.json "$rcs_test_dir/rcs-session.json" # never mutate spike/session.json
+chmod 600 "$rcs_test_dir/rcs-session.json"
 BBD_RCS_PORT=8099 BBD_RCS_SECRET=testsecret \
-  BBD_RCS_SESSION_FILE=/tmp/rcs-session.json go run .
+  BBD_RCS_SESSION_FILE="$rcs_test_dir/rcs-session.json" go run .
 # then, in another shell:
 curl -H 'Authorization: Bearer testsecret' localhost:8099/status
 curl -H 'Authorization: Bearer testsecret' 'localhost:8099/conversations?count=10'

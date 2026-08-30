@@ -5,9 +5,9 @@
  * this forks the headless `@bluebubbles/bbd` daemon as a child (`utilityProcess`),
  * lets it own all backend logic (the unified API, read/write paths, scheduler,
  * webhooks) and serve the bundled UI, then opens a window pointed at that local
- * server. The renderer talks to the daemon over HTTP/Socket exactly as a phone or a
- * browser would — so the eventual fully-headless extraction is just "stop forking,
- * start as a LaunchAgent."
+ * server. The packaged renderer talks to the daemon over HTTP/Socket while Electron
+ * injects a short-lived session credential at the network boundary. It is not a
+ * standalone browser dashboard.
  */
 import {
     app,
@@ -18,31 +18,82 @@ import {
     shell,
     ipcMain,
     dialog,
+    MessageChannelMain,
+    net,
+    session,
     utilityProcess,
+    type IpcMainInvokeEvent,
     type UtilityProcess
 } from "electron";
 import path from "path";
 import fs from "fs";
 import { randomBytes } from "crypto";
-import { execFile } from "child_process";
+import { execFile, spawn } from "child_process";
+import {
+    createDaemonPrivacyEraseShutdownRequest,
+    parseDaemonPrivacyEraseShutdownResult,
+    type AdminShellInputByChannel,
+    type AdminShellResultByChannel
+} from "@bluebubbles/admin-contract";
+import { installRendererNavigationGuards } from "./navigationPolicy";
+import { createShellFatalProcessErrorHandlers, formatSafeShellError } from "./processErrors";
+import {
+    createNativeBinaryVerificationGeneration,
+    NativeBinaryIntegrityError,
+    type NativeBinaryVerificationGeneration
+} from "./nativeBinaryPolicy";
+import { minimalChildProcessEnv } from "./childProcessEnv";
+import { createStartupErrorLogger } from "./startupErrorLog";
+import {
+    ConfigurationResetError,
+    performConfigurationReset,
+    waitForBackendExitForConfigurationReset
+} from "./configurationReset";
+import {
+    buildGatorPrivacyErasePlan,
+    buildGatorPrivacyEraseExternalLaunch,
+    commitGatorPrivacyErase,
+    hasCommittedGatorPrivacyErase,
+    preflightGatorPrivacyErase,
+    prepareCommittedGatorPrivacyEraseForExternalCompletion,
+    PrivacyEraseError,
+    type GatorPrivacyErasePlan
+} from "./privacyErase";
+import { openExternalUrl } from "./openExternalUrl";
+import { settleShellAction } from "./settleShellAction";
+import { RENDERER_BRIDGE_CHANNELS } from "./rendererBridgeChannels";
+import type { RendererLogEntry } from "./rendererLogPolicy";
+import {
+    DAEMON_BOOTSTRAP_TIMEOUT_MS,
+    createDaemonBootstrapPortTransfer,
+    runDaemonPrivateBootstrapHandshake
+} from "./daemonBootstrap";
+import {
+    MAX_BRIDGE_RESPONSE_BYTES,
+    applyRendererSessionHeader,
+    createGenerationScopedSingleFlight,
+    isBoundedBridgePayload,
+    isExactEmptyBridgeRecord,
+    isPrivilegedRoute,
+    isSafeRendererUrl,
+    isShellChannel,
+    isTrustedRendererSender,
+    nativeConfirmationFor,
+    parseDaemonLogMessage,
+    readBoundedResponseBytes,
+    runAuthorityBoundTask,
+    stripRendererSessionHeader,
+    type BridgeHttpResponse,
+    type PrivilegedCall,
+    type PrivilegedRouteMethod,
+    type ShellChannel
+} from "./rendererBridgePolicy";
 
-// Per-boot secret shared only between this shell and the daemon it forks (env) and
-// this shell's own renderer (preload, via additionalArguments). It marks the local
-// admin UI as trusted without a password — and, crucially, without trusting the
-// source IP, which a same-host reverse proxy would forge for the whole internet
-// (audit S1). It is never sent over HTTP, so a remote browser can't learn it.
-const localAuthToken = randomBytes(32).toString("hex");
-
-// A fatal startup failure should leave a trace instead of silently closing the app:
-// append to a log the user can find, and (once Electron is ready) show a dialog.
-const logStartupError = (m: string): void => {
-    try {
-        fs.appendFileSync(path.join(app.getPath("logs"), "startup-error.log"), `[${new Date().toISOString()}] ${m}\n`);
-    } catch {
-        /* noop */
-    }
-};
-process.on("uncaughtException", e => logStartupError(`uncaughtException: ${(e as Error)?.stack ?? e}`));
+// These capabilities are regenerated for every daemon child. Renderer JavaScript never receives
+// either value: reviewed admin actions stay in main, while ordinary renderer authentication is
+// injected at the network boundary. Clearing them on child exit also closes the vacant-port window.
+let localAuthToken = "";
+let uiSessionToken = "";
 
 // Gator uses its OWN userData dir (not the stock "bluebubbles-server") so it coexists
 // with a running BlueBubbles.app: separate config.db AND a separate Electron
@@ -55,10 +106,83 @@ app.setPath("userData", path.join(app.getPath("appData"), "gator-server"));
 // "bluebubbles" in the menu. Force it to the brand so the app/Quit menu says "Gator".
 app.setName("Gator");
 
+// Capture Electron's process-owned storage roots once, before any renderer or daemon exists. The
+// privacy eraser accepts no renderer/config/environment paths and validates these against its fixed
+// Gator allowlist again before deleting anything.
+const capturedGatorPrivacyErasePaths = Object.freeze({
+    homePath: app.getPath("home"),
+    appDataPath: app.getPath("appData"),
+    userDataPath: app.getPath("userData"),
+    logsPath: app.getPath("logs"),
+    sessionDataPath: app.getPath("sessionData"),
+    crashDumpsPath: app.getPath("crashDumps")
+});
+let gatorPrivacyErasePlan: GatorPrivacyErasePlan | null = null;
+
+function getGatorPrivacyErasePlan(): GatorPrivacyErasePlan {
+    gatorPrivacyErasePlan ??= buildGatorPrivacyErasePlan(capturedGatorPrivacyErasePaths);
+    return gatorPrivacyErasePlan;
+}
+
+// A fatal startup failure should leave a trace instead of silently closing the app:
+// append to a log the user can find, and (once Electron is ready) show a dialog.
+// Initialize after setName so Electron resolves Gator's log directory, not the package fallback.
+const logStartupError = createStartupErrorLogger(app.getPath("logs"));
+const fatalProcessErrors = createShellFatalProcessErrorHandlers({
+    log: logStartupError,
+    exit: code => process.exit(code)
+});
+process.on("unhandledRejection", fatalProcessErrors.unhandledRejection);
+process.on("uncaughtException", fatalProcessErrors.uncaughtException);
+
 let backend: UtilityProcess | null = null;
 let win: BrowserWindow | null = null;
 let tray: Tray | null = null;
 let isQuitting = false;
+let backendOrigin: string | null = null;
+let backendPort: number | null = null;
+let nativeConfirmationQueue: Promise<void> = Promise.resolve();
+let rendererLoadGeneration = 0;
+let backendAuthorityGeneration = 0;
+let backendRequestAbortController: AbortController | null = null;
+const keepAwakeReconcileTaskLease = createGenerationScopedSingleFlight<BridgeHttpResponse>();
+const autoStartReconcileTaskLease = createGenerationScopedSingleFlight<BridgeHttpResponse>();
+const PRIVACY_ERASE_BACKEND_TIMEOUT_MS = 180_000;
+let privacyEraseTask: Promise<void> | null = null;
+
+function invalidateBackendAuthority(owner: UtilityProcess): boolean {
+    if (backend !== owner) return false;
+    const requestAbortController = backendRequestAbortController;
+    backend = null;
+    backendAuthorityGeneration += 1;
+    backendOrigin = null;
+    backendPort = null;
+    localAuthToken = "";
+    uiSessionToken = "";
+    backendRequestAbortController = null;
+    try {
+        requestAbortController?.abort(new Error("backend authority changed"));
+    } catch {
+        // Authority was already revoked; cancellation is best-effort transport cleanup.
+    }
+    return true;
+}
+
+function forwardDaemonLog(entry: RendererLogEntry): void {
+    try {
+        if (
+            win &&
+            backendOrigin &&
+            !win.isDestroyed() &&
+            !win.webContents.isDestroyed() &&
+            isSafeRendererUrl(win.webContents.mainFrame.url, backendOrigin)
+        ) {
+            win.webContents.send(RENDERER_BRIDGE_CHANNELS.newLog, entry);
+        }
+    } catch {
+        // The renderer may close or navigate between checks; dropping one log is safe.
+    }
+}
 
 // Shell-only behaviors the daemon reports in its `ready` message (from config.db, which the
 // shell doesn't read). Applied at launch; `hideDockIcon` is ALSO applied live — the daemon pushes
@@ -77,12 +201,12 @@ function applyDockVisibility(hide: boolean | undefined): void {
     else app.dock?.show();
 }
 
-/** Lock the macOS screen once (best-effort). Used by the "Auto Lock Mac After Login" toggle. */
+/** Lock the macOS screen once (best-effort). Used by the "Lock Mac When Gator Starts" setting. */
 function lockMacScreen(): void {
     // CGSession -suspend is the documented way to lock the screen without sleeping the machine.
     const cgSession = "/System/Library/CoreServices/Menu Extras/User.menu/Contents/Resources/CGSession";
-    execFile(cgSession, ["-suspend"], err => {
-        if (err) logStartupError(`auto-lock: could not lock the screen: ${err.message}`);
+    execFile(cgSession, ["-suspend"], { env: minimalChildProcessEnv() }, err => {
+        if (err) logStartupError(formatSafeShellError("autoLockFailed", err));
     });
 }
 
@@ -91,30 +215,69 @@ const backendEntry = (): string =>
         ? path.join(process.resourcesPath, "bbd", "daemon-entry.cjs")
         : path.resolve(__dirname, "../../bbd/dist/daemon-entry.cjs");
 
-/** The built UI bundle (index.html + static) sits next to this main bundle in dist/. */
-const uiDir = (): string => __dirname;
+/** Keep browser-served UI assets separate from Electron main/preload bundles and source maps. */
+const uiDir = (): string => path.join(__dirname, "ui");
 
-/** Resolve the bundled zrok binary for this arch (used by the daemon's tunnel feature). */
-const zrokBinPath = (): string | undefined => {
-    const arch = process.arch === "arm64" ? "arm64" : "x86";
-    const p = app.isPackaged
-        ? path.join(process.resourcesPath, "appResources", "macos", "daemons", "zrok", arch, "zrok")
-        : path.resolve(__dirname, "../appResources/macos/daemons/zrok", arch, "zrok");
-    return fs.existsSync(p) ? p : undefined;
+const appResourcesDir = (): string =>
+    app.isPackaged ? path.join(process.resourcesPath, "appResources") : path.resolve(__dirname, "../appResources");
+
+const verifiedBundledBinary = (
+    verification: NativeBinaryVerificationGeneration,
+    resourcesRoot: string,
+    relative: string
+): string | undefined => {
+    const binary = path.join(resourcesRoot, relative);
+    try {
+        verification.verifyNativeBinary(binary);
+        return binary;
+    } catch (error) {
+        const code = error instanceof NativeBinaryIntegrityError ? error.code : "VERIFY_FAILED";
+        logStartupError(`native-integrity: rejected ${relative} (${code})`);
+        return undefined;
+    }
 };
 
-/** Resolve the bundled gator-rcs sidecar binary for this arch (the RCS bridge). Unset →
- *  the daemon's RcsSidecarService falls back to `go run .` (dev machines only). */
-const rcsBinPath = (): string | undefined => {
-    const arch = process.arch === "arm64" ? "arm64" : "x86";
-    const p = app.isPackaged
-        ? path.join(process.resourcesPath, "appResources", "macos", "daemons", "gator-rcs", arch, "gator-rcs")
-        : path.resolve(__dirname, "../appResources/macos/daemons/gator-rcs", arch, "gator-rcs");
-    return fs.existsSync(p) ? p : undefined;
+/** Resolve the supported bundled ARM64 zrok binary. Other architectures receive no runtime path. */
+const zrokBinPath = (verification: NativeBinaryVerificationGeneration, resourcesRoot: string): string | undefined => {
+    if (process.arch !== "arm64") return undefined;
+    return verifiedBundledBinary(verification, resourcesRoot, path.join("macos", "daemons", "zrok", "arm64", "zrok"));
 };
 
-/** Dir CONTAINING appResources/ — the daemon joins on it to locate the helper dylibs. */
-const resourcesDir = (): string => (app.isPackaged ? process.resourcesPath : path.resolve(__dirname, ".."));
+/** Resolve the supported bundled ARM64 gator-rcs sidecar. Other architectures receive no runtime
+ * path. The daemon owns this binary directly so strict shutdown can prove the sidecar exited. */
+const rcsBinPath = (verification: NativeBinaryVerificationGeneration, resourcesRoot: string): string | undefined => {
+    if (process.arch !== "arm64") return undefined;
+    return verifiedBundledBinary(
+        verification,
+        resourcesRoot,
+        path.join("macos", "daemons", "gator-rcs", "arm64", "gator-rcs")
+    );
+};
+
+interface VerifiedBundledNativeResources {
+    zrokBinary?: string;
+    rcsBinary?: string;
+}
+
+/** Verify every native capability against one immutable manifest snapshot for this daemon child. */
+const verifiedBundledNativeResources = (): VerifiedBundledNativeResources => {
+    const resourcesRoot = appResourcesDir();
+    let verification: NativeBinaryVerificationGeneration;
+    try {
+        verification = createNativeBinaryVerificationGeneration(
+            path.join(resourcesRoot, "native-binary-manifest.json")
+        );
+    } catch (error) {
+        const code = error instanceof NativeBinaryIntegrityError ? error.code : "VERIFY_FAILED";
+        logStartupError(`native-integrity: rejected manifest (${code})`);
+        return {};
+    }
+
+    return {
+        zrokBinary: zrokBinPath(verification, resourcesRoot),
+        rcsBinary: rcsBinPath(verification, resourcesRoot)
+    };
+};
 
 // Crash-respawn policy: a transient backend crash should self-heal, not take the whole
 // app offline (audit "daemon crash kills the app"). We allow a burst of restarts with
@@ -133,51 +296,163 @@ function forkBackend(): Promise<number> {
             reject(new Error(`bbd backend not found at ${entry} — run "npm run build" in packages/bbd`));
             return;
         }
-        backend = utilityProcess.fork(entry, [], {
+        // A capability observed from an earlier crashed child must not authenticate to its
+        // replacement. Generate both immediately before this child receives them.
+        backendAuthorityGeneration += 1;
+        localAuthToken = randomBytes(32).toString("hex");
+        uiSessionToken = randomBytes(32).toString("hex");
+        const { zrokBinary, rcsBinary } = verifiedBundledNativeResources();
+        const requestAbortController = new AbortController();
+        const child = utilityProcess.fork(entry, [], {
             stdio: "inherit",
-            env: {
-                ...process.env,
+            env: minimalChildProcessEnv(process.env, {
+                BBD_DEPLOYMENT_MODE: app.isPackaged ? "packaged" : "electron_development",
                 BBD_USER_DATA: app.getPath("userData"),
                 BBD_UI_DIR: uiDir(),
-                // The folder "Open Log Location" opens, so the daemon's opt-in file logger writes here.
+                // The folder "Open Log Location" opens, so the daemon's rolling file logger writes here.
                 BBD_LOGS_DIR: app.getPath("logs"),
                 BBD_MESSAGES_DIR: path.join(app.getPath("home"), "Library", "Messages"),
-                BBD_LOCAL_AUTH: localAuthToken,
-                BBD_RESOURCES_DIR: resourcesDir(),
+                // Temporary SEC-03 migration switch. Only the exact non-secret owner setting is
+                // forwarded; the rest of the shell environment remains excluded.
+                BBD_LEGACY_QUERY_AUTH: process.env.BBD_LEGACY_QUERY_AUTH,
                 // The app executable the "Auto Start" LaunchAgent should relaunch at login (only
-                // the shell knows its own bundle path). The daemon's AutoStartService reads this.
-                BBD_APP_EXE: app.getPath("exe"),
-                ...(zrokBinPath() ? { BBD_ZROK_BIN: zrokBinPath()! } : {}),
-                ...(rcsBinPath() ? { BBD_RCS_BIN: rcsBinPath()! } : {})
+                // the shell knows its own bundle path). A development Electron executable cannot
+                // relaunch this app without source argv, so the capability is packaged-only.
+                ...(app.isPackaged ? { BBD_APP_EXE: app.getPath("exe") } : {}),
+                ...(zrokBinary ? { BBD_ZROK_BIN: zrokBinary } : {}),
+                ...(rcsBinary ? { BBD_RCS_BIN: rcsBinary } : {})
+            })
+        });
+        backend = child;
+        backendRequestAbortController = requestAbortController;
+
+        // The two capabilities never enter argv, env, or the long-lived parentPort stream.
+        // parentPort transfers one dedicated port using a fixed non-secret notice; the
+        // capabilities, acknowledgement, and completion signal all stay on that port.
+        const bootstrapChannel = new MessageChannelMain();
+        let bootstrapPortTransferred = false;
+        let bootstrapAccepted = false;
+        let becameReady = false;
+        let promiseSettled = false;
+        let bootstrapTimer: ReturnType<typeof setTimeout> | undefined;
+
+        const closeBootstrapChannel = (): void => {
+            if (bootstrapTimer) {
+                clearTimeout(bootstrapTimer);
+                bootstrapTimer = undefined;
+            }
+            try {
+                bootstrapChannel.port1.close();
+            } catch {
+                // A transferred/closed port is already unusable, which is the desired state.
+            }
+            if (!bootstrapPortTransferred) {
+                try {
+                    bootstrapChannel.port2.close();
+                } catch {
+                    // A failed transfer may already have detached the port.
+                }
+            }
+        };
+
+        const failBeforeReady = (message: string): void => {
+            if (promiseSettled || becameReady) return;
+            promiseSettled = true;
+            closeBootstrapChannel();
+            child.kill();
+            reject(new Error(message));
+        };
+
+        child.once("spawn", () => {
+            if (promiseSettled) return;
+            try {
+                const notice = createDaemonBootstrapPortTransfer();
+                child.postMessage(notice, [bootstrapChannel.port2]);
+                bootstrapPortTransferred = true;
+                void runDaemonPrivateBootstrapHandshake(
+                    {
+                        addMessageListener: listener => bootstrapChannel.port1.on("message", listener),
+                        removeMessageListener: listener => bootstrapChannel.port1.off("message", listener),
+                        addCloseListener: listener => bootstrapChannel.port1.on("close", listener),
+                        removeCloseListener: listener => bootstrapChannel.port1.off("close", listener),
+                        start: () => bootstrapChannel.port1.start(),
+                        postMessage: message => bootstrapChannel.port1.postMessage(message),
+                        close: () => bootstrapChannel.port1.close()
+                    },
+                    localAuthToken,
+                    uiSessionToken,
+                    {
+                        timeoutMs: DAEMON_BOOTSTRAP_TIMEOUT_MS,
+                        onAccepted: () => {
+                            if (promiseSettled || bootstrapAccepted) {
+                                throw new Error("private bootstrap state was invalid");
+                            }
+                            // The child waits for our dedicated-port completion signal before
+                            // closing its port and starting the backend. Set this synchronously
+                            // first so a `ready` message can never win a cross-channel race.
+                            bootstrapAccepted = true;
+                        }
+                    }
+                )
+                    .then(() => closeBootstrapChannel())
+                    .catch(() => failBeforeReady("bbd backend private bootstrap could not be completed"));
+            } catch {
+                failBeforeReady("bbd backend private bootstrap could not be delivered");
             }
         });
+        bootstrapTimer = setTimeout(
+            () => failBeforeReady("bbd backend private bootstrap timed out"),
+            DAEMON_BOOTSTRAP_TIMEOUT_MS
+        );
 
-        let settled = false;
-        type ReadyMsg = { type?: string; port?: number; message?: string; shellSettings?: ShellSettings };
-        backend.on("message", (msg: ReadyMsg) => {
-            if (settled) return;
-            if (msg?.type === "ready" && typeof msg.port === "number") {
-                settled = true;
+        type ReadyMsg = {
+            type?: string;
+            port?: number;
+            message?: string;
+            shellSettings?: ShellSettings;
+            data?: unknown;
+            entry?: unknown;
+        };
+        child.on("message", (msg: ReadyMsg) => {
+            // Bootstrap control messages belong only on the one-shot private port. Treat
+            // one observed on the long-lived parent channel as a protocol violation.
+            if (typeof msg?.type === "string" && msg.type.startsWith("private-bootstrap")) {
+                failBeforeReady("bbd backend used the wrong private bootstrap channel");
+                return;
+            }
+            if (msg?.type === "ready") {
+                if (!bootstrapAccepted || typeof msg.port !== "number") {
+                    failBeforeReady("bbd backend became ready before completing private bootstrap");
+                    return;
+                }
+                if (promiseSettled) return;
+                promiseSettled = true;
+                becameReady = true;
                 if (msg.shellSettings) shellSettings = msg.shellSettings;
                 resolve(msg.port);
             } else if (msg?.type === "error") {
-                settled = true;
-                reject(new Error(msg.message ?? "backend failed to start"));
+                failBeforeReady("bbd backend failed to start");
             }
         });
         // A SECOND, always-on listener for post-`ready` messages (the handler above stops at the
         // first message via `settled`). The daemon posts `shell-settings` when "Hide Dock Icon"
         // flips at runtime, so the Dock is shown/hidden live without a relaunch (#105).
-        backend.on("message", (msg: ReadyMsg) => {
+        child.on("message", (msg: ReadyMsg) => {
             if (msg?.type === "shell-settings" && msg.shellSettings) {
                 shellSettings = { ...shellSettings, ...msg.shellSettings };
                 applyDockVisibility(shellSettings.hideDockIcon);
             }
+            const logMessage = parseDaemonLogMessage(msg);
+            if (logMessage) forwardDaemonLog(logMessage.entry);
         });
-        backend.on("exit", code => {
-            backend = null;
-            if (!settled) {
-                settled = true;
+        child.on("exit", code => {
+            closeBootstrapChannel();
+            // Stop header injection and privileged proxying while the localhost port is vacant.
+            // A stale child's late exit cannot clear or respawn over its replacement authority.
+            if (!invalidateBackendAuthority(child)) return;
+            if (!becameReady) {
+                if (promiseSettled) return;
+                promiseSettled = true;
                 reject(new Error(`bbd backend exited with code ${code} before becoming ready`));
             } else if (!isQuitting) {
                 onUnexpectedExit(code);
@@ -208,9 +483,19 @@ function onUnexpectedExit(code: number | undefined): void {
     setTimeout(() => {
         if (isQuitting) return;
         forkBackend()
-            .then(port => win?.loadURL(`http://localhost:${port}`))
+            .then(port => {
+                backendPort = port;
+                const origin = `http://localhost:${port}`;
+                backendOrigin = origin;
+                const currentWindow = win;
+                if (currentWindow) {
+                    // A healthy replacement daemon must not enter the backend crash loop merely
+                    // because Chromium could not reload its renderer.
+                    loadRendererWindow(currentWindow, origin);
+                }
+            })
             .catch(err => {
-                logStartupError(`backend respawn failed: ${(err as Error)?.message ?? err}`);
+                logStartupError(formatSafeShellError("backendRespawnFailed", err));
                 onUnexpectedExit(undefined);
             });
     }, delay);
@@ -221,9 +506,85 @@ function startBackend(): Promise<number> {
     return forkBackend();
 }
 
+/**
+ * Install the one network-boundary credential hook used by the renderer. Every
+ * request first loses any renderer-supplied x-bbd-ui-session value. The genuine
+ * main frame then receives the unprivileged token only for the current daemon's API
+ * and Socket.IO paths; redirects and every other destination stay credential-free.
+ */
+function installRendererSessionBoundary(): void {
+    session.defaultSession.webRequest.onBeforeSendHeaders({ urls: ["<all_urls>"] }, (details, callback) => {
+        let requestHeaders = stripRendererSessionHeader(details.requestHeaders);
+        try {
+            const currentWindow = win;
+            const windowAlive = Boolean(currentWindow && !currentWindow.isDestroyed());
+            const contents = windowAlive ? currentWindow!.webContents : null;
+            const contentsAlive = Boolean(contents && !contents.isDestroyed());
+            const frame = details.frame ?? null;
+            requestHeaders = applyRendererSessionHeader({
+                url: details.url,
+                requestHeaders,
+                expectedOrigin: backendOrigin,
+                expectedWebContentsId: contentsAlive ? contents!.id : null,
+                requestWebContentsId: details.webContentsId ?? null,
+                requesterMatchesWindow: Boolean(contentsAlive && details.webContents === contents),
+                windowAlive: windowAlive && contentsAlive,
+                frameIsMain: Boolean(contentsAlive && frame && frame === contents!.mainFrame && frame.parent === null),
+                frameUrl: frame?.url ?? null,
+                uiSessionToken
+            }).requestHeaders;
+        } catch {
+            // A frame may disappear during this callback. The forged header is already
+            // stripped above, and callback still runs so Chromium cannot hang the request.
+        }
+        callback({ requestHeaders });
+    });
+}
+
+function loadRendererWindow(targetWindow: BrowserWindow, origin: string): void {
+    const generation = ++rendererLoadGeneration;
+    void settleShellAction(
+        () => targetWindow.loadURL(origin),
+        () => {
+            // A newer navigation supersedes this result. In particular, Electron may reject an
+            // older load with ERR_ABORTED after a respawn has already started the replacement.
+            if (generation !== rendererLoadGeneration || win !== targetWindow) return;
+            discardFailedRendererWindow(targetWindow);
+        }
+    );
+}
+
+function reportRendererLoadFailure(): void {
+    try {
+        logStartupError("renderer load failed; details=omitted");
+    } catch {
+        // The fixed dialog and retry state remain useful when the startup log is unavailable.
+    }
+    try {
+        dialog.showErrorBox(
+            "Gator couldn't load the dashboard",
+            "The local dashboard could not be loaded. Use Open Gator in the menu bar to try again."
+        );
+    } catch {
+        // Failure to display diagnostics must not escape the settlement boundary.
+    }
+}
+
+function discardFailedRendererWindow(failedWindow: BrowserWindow): void {
+    if (win === failedWindow) win = null;
+    try {
+        if (!failedWindow.isDestroyed()) failedWindow.destroy();
+    } catch {
+        // Clearing the owned reference above is sufficient to permit an explicit retry.
+    }
+    reportRendererLoadFailure();
+}
+
 function createWindow(port: number): void {
     const origin = `http://localhost:${port}`;
-    win = new BrowserWindow({
+    backendPort = port;
+    backendOrigin = origin;
+    const createdWindow = new BrowserWindow({
         width: 1100,
         height: 800,
         minWidth: 900,
@@ -237,45 +598,35 @@ function createWindow(port: number): void {
             // The renderer loads a network HTTP origin, so the OS-level sandbox is a
             // load-bearing control — make it explicit, not an Electron default (audit S15).
             sandbox: true,
-            preload: path.join(__dirname, "preload.js"),
-            // Hand the per-boot local-trust token to the preload via argv (never over
-            // HTTP); the renderer presents it as the x-bbd-local-auth header (audit S1).
-            additionalArguments: [`--bbd-local-auth=${localAuthToken}`]
+            preload: path.join(__dirname, "preload.js")
         }
     });
-    // Keep the window pinned to the local daemon origin: deny in-app navigation and
-    // window.open elsewhere, routing external links to the system browser (audit S9).
-    const denyOffOrigin = (url: string): boolean => {
-        try {
-            return new URL(url).origin !== origin;
-        } catch {
-            return true;
-        }
-    };
-    win.webContents.on("will-navigate", (evt, url) => {
-        if (denyOffOrigin(url)) {
-            evt.preventDefault();
-            if (/^https?:\/\//i.test(url)) void shell.openExternal(url).catch(() => undefined);
-        }
-    });
-    win.webContents.setWindowOpenHandler(({ url }) => {
-        if (/^https?:\/\//i.test(url)) void shell.openExternal(url).catch(() => undefined);
-        return { action: "deny" };
-    });
+    win = createdWindow;
+    // Keep the window pinned to harmless SPA routes on the local daemon origin. API
+    // and attachment responses share that origin, so they must never become a
+    // top-level renderer document. Server redirects receive the same decision.
+    installRendererNavigationGuards(
+        createdWindow.webContents,
+        () => backendOrigin,
+        url => shell.openExternal(url)
+    );
     // With show:false above, reveal the window only once it has content — minimized to the
     // Dock if the user chose "Start Minimized", otherwise shown normally.
-    win.once("ready-to-show", () => {
-        if (!win) return;
-        if (shellSettings.startMinimized) win.minimize();
-        else win.show();
+    createdWindow.once("ready-to-show", () => {
+        if (createdWindow.isDestroyed()) return;
+        if (shellSettings.startMinimized) createdWindow.minimize();
+        else createdWindow.show();
     });
-    void win.loadURL(origin);
-    win.on("closed", () => {
-        win = null;
+    loadRendererWindow(createdWindow, origin);
+    createdWindow.on("close", () => {
+        if (win === createdWindow) rendererLoadGeneration += 1;
+    });
+    createdWindow.on("closed", () => {
+        if (win === createdWindow) win = null;
     });
 }
 
-function createTray(port: number): void {
+function createTray(): void {
     // The purpose-drawn gator menu-bar silhouette, as a macOS template image so it adapts
     // to the light/dark menu bar. Falls back to the app logo if the asset is missing.
     let image = nativeImage.createFromPath(path.join(uiDir(), "tray-icon-dark.png"));
@@ -298,10 +649,9 @@ function createTray(port: number): void {
                 label: "Open Gator",
                 click: () => {
                     if (win) win.show();
-                    else createWindow(port);
+                    else if (backendPort !== null) createWindow(backendPort);
                 }
             },
-            { label: "Open in Browser", click: () => void shell.openExternal(`http://localhost:${port}`) },
             { type: "separator" },
             { label: "Quit", click: () => app.quit() }
         ])
@@ -309,34 +659,434 @@ function createTray(port: number): void {
 }
 
 const stopBackend = (): void => {
-    if (backend) {
-        backend.kill();
-        backend = null;
-    }
+    const currentBackend = backend;
+    if (!currentBackend) return;
+    invalidateBackendAuthority(currentBackend);
+    currentBackend.kill();
 };
 
-/** Host-side channels the renderer reaches via the `window.bbShell` preload bridge. */
-function registerShellHandlers(): void {
+async function closeElectronDataWritersForPrivacyErase(): Promise<void> {
+    const currentWindow = win;
+    win = null;
+    rendererLoadGeneration += 1;
+    try {
+        if (currentWindow && !currentWindow.isDestroyed()) currentWindow.destroy();
+        if (tray && !tray.isDestroyed()) tray.destroy();
+        tray = null;
+        const currentSession = session.defaultSession;
+        await currentSession.closeAllConnections();
+        await currentSession.clearCache();
+        await currentSession.clearStorageData();
+        currentSession.flushStorageData();
+    } catch {
+        throw new PrivacyEraseError();
+    }
+}
+
+function privacyEraseScriptPath(): string {
+    const candidate = app.isPackaged
+        ? path.join(process.resourcesPath, "appResources", "privacy-erase.sh")
+        : path.resolve(__dirname, "..", "appResources", "privacy-erase.sh");
+    try {
+        const stats = fs.lstatSync(candidate);
+        if (stats.isSymbolicLink() || !stats.isFile() || stats.nlink !== 1) throw new Error();
+        return candidate;
+    } catch {
+        throw new PrivacyEraseError("filesystem");
+    }
+}
+
+function capturedElectronProcessIds(): string {
+    const helperPids = new Set<number>();
+    try {
+        for (const metric of app.getAppMetrics()) {
+            if (Number.isSafeInteger(metric.pid) && metric.pid > 1 && metric.pid !== process.pid) {
+                helperPids.add(metric.pid);
+            }
+        }
+    } catch {
+        throw new PrivacyEraseError("shutdown");
+    }
+    // Parent first: only after it is gone do we wait for the exact helper set it captured.
+    const values = [process.pid, ...[...helperPids].sort((left, right) => left - right)];
+    if (values.length === 0 || values.some(pid => !Number.isSafeInteger(pid) || pid <= 1)) {
+        throw new PrivacyEraseError("shutdown");
+    }
+    return values.join(",");
+}
+
+function launchPostElectronPrivacyEraser(plan: GatorPrivacyErasePlan, markerSha256: string): Promise<void> {
+    const script = privacyEraseScriptPath();
+    const observedPids = capturedElectronProcessIds();
+    const launch = buildGatorPrivacyEraseExternalLaunch(
+        script,
+        observedPids,
+        markerSha256,
+        plan.homePath,
+        app.getPath("temp"),
+        process.env
+    );
+    return new Promise<void>((resolve, reject) => {
+        let child;
+        try {
+            child = spawn(launch.command, [...launch.args], launch.options);
+        } catch {
+            reject(new PrivacyEraseError("filesystem"));
+            return;
+        }
+        let settled = false;
+        const failLaunch = (): void => {
+            if (settled) return;
+            settled = true;
+            reject(new PrivacyEraseError("filesystem"));
+        };
+        child.once("error", failLaunch);
+        child.once("spawn", () => {
+            if (settled) return;
+            settled = true;
+            child.removeListener("error", failLaunch);
+            child.unref();
+            resolve();
+        });
+    });
+}
+
+async function handOffCommittedPrivacyErase(plan: GatorPrivacyErasePlan): Promise<void> {
+    const markerSha256 = await prepareCommittedGatorPrivacyEraseForExternalCompletion(plan);
+    await launchPostElectronPrivacyEraser(plan, markerSha256);
+    // The detached eraser waits for this browser process and every currently observed helper PID.
+    // It alone removes the marker after fixed-root and Keychain absence checks succeed.
+    app.exit(0);
+}
+
+function requestStrictBackendShutdownForPrivacyErase(
+    authority: BackendAuthoritySnapshot,
+    timeoutMs: number
+): Promise<void> {
+    let nonce: string;
+    try {
+        if (!Number.isSafeInteger(timeoutMs) || timeoutMs <= 0 || timeoutMs > 300_000) {
+            throw new Error("privacy shutdown deadline is invalid");
+        }
+        assertBackendAuthority(authority);
+        nonce = randomBytes(32).toString("hex");
+    } catch {
+        throw new PrivacyEraseError("shutdown");
+    }
+    const request = createDaemonPrivacyEraseShutdownRequest(nonce);
+    const child = authority.child;
+    if (!invalidateBackendAuthority(child)) {
+        return Promise.reject(new PrivacyEraseError("shutdown"));
+    }
+
+    return new Promise<void>((resolve, reject) => {
+        let settled = false;
+        let receivedCompleteReceipt = false;
+        let childExited = false;
+        const cleanup = (): void => {
+            if (timer) clearTimeout(timer);
+            child.off("message", onMessage);
+            child.off("exit", onExit);
+        };
+        const stopChild = (): void => {
+            try {
+                child.kill();
+            } catch {
+                // A concurrent exit is observed by the exact listener below.
+            }
+        };
+        const fail = (): void => {
+            if (settled) return;
+            settled = true;
+            cleanup();
+            stopChild();
+            reject(new PrivacyEraseError("shutdown"));
+        };
+        const succeedIfComplete = (): void => {
+            if (settled || !receivedCompleteReceipt || !childExited) return;
+            settled = true;
+            cleanup();
+            resolve();
+        };
+        const onMessage = (message: unknown): void => {
+            const result = parseDaemonPrivacyEraseShutdownResult(message);
+            if (!result || result.nonce !== nonce) return;
+            if (result.outcome !== "complete") {
+                fail();
+                return;
+            }
+            receivedCompleteReceipt = true;
+            stopChild();
+            succeedIfComplete();
+        };
+        const onExit = (): void => {
+            childExited = true;
+            // A receipt posted immediately before exit can be delivered after this callback.
+            // Keep both listeners until the matching receipt arrives or the deadline fails closed.
+            succeedIfComplete();
+        };
+        const timer = setTimeout(fail, timeoutMs);
+        child.on("message", onMessage);
+        child.on("exit", onExit);
+        try {
+            child.postMessage(request);
+        } catch {
+            fail();
+        }
+    });
+}
+
+async function performNativeConfirmedPrivacyErase(authority: BackendAuthoritySnapshot): Promise<void> {
+    isQuitting = true;
+    try {
+        const plan = getGatorPrivacyErasePlan();
+        await requestStrictBackendShutdownForPrivacyErase(authority, PRIVACY_ERASE_BACKEND_TIMEOUT_MS);
+        const snapshot = await preflightGatorPrivacyErase(plan);
+        await commitGatorPrivacyErase(plan, snapshot);
+        await closeElectronDataWritersForPrivacyErase();
+        await handOffCommittedPrivacyErase(plan);
+    } catch (error) {
+        const failure = error instanceof PrivacyEraseError ? error : new PrivacyEraseError("filesystem");
+        try {
+            dialog.showErrorBox("Gator local-data erase is incomplete", failure.message);
+        } catch {
+            // The fixed failure and process exit remain authoritative without a dialog.
+        }
+        app.exit(1);
+        throw failure;
+    }
+}
+
+/** Resume only a durable erase that already crossed the native-confirmation commit point. */
+async function resumeCommittedPrivacyEraseAtStartup(): Promise<boolean> {
+    const plan = getGatorPrivacyErasePlan();
+    let committed: boolean;
+    try {
+        committed = await hasCommittedGatorPrivacyErase(plan);
+    } catch {
+        committed = true;
+    }
+    if (!committed) return false;
+    isQuitting = true;
+    try {
+        await preflightGatorPrivacyErase(plan);
+        await handOffCommittedPrivacyErase(plan);
+    } catch (error) {
+        const failure = error instanceof PrivacyEraseError ? error : new PrivacyEraseError("filesystem");
+        try {
+            dialog.showErrorBox("Gator local-data erase is incomplete", failure.message);
+        } catch {
+            // Startup remains fenced and exits without creating a replacement daemon.
+        }
+        app.exit(1);
+    }
+    return true;
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+    return Boolean(
+        value && typeof value === "object" && !Array.isArray(value) && Object.getPrototypeOf(value) === Object.prototype
+    );
+}
+
+function isExactRecord(value: unknown, keys: readonly string[]): value is Record<string, unknown> {
+    if (!isPlainRecord(value)) return false;
+    const actual = Object.keys(value as Record<string, unknown>);
+    return actual.every(key => keys.includes(key));
+}
+
+/** Validate a live, top-level renderer on the exact mutable backend origin. */
+function assertTrustedRenderer(event: IpcMainInvokeEvent): void {
+    const currentWindow = win;
+    let allowed = false;
+    try {
+        const frame = event.senderFrame;
+        const windowAlive = Boolean(currentWindow && !currentWindow.isDestroyed());
+        allowed = isTrustedRendererSender({
+            expectedOrigin: backendOrigin,
+            windowAlive,
+            senderMatchesWindow: Boolean(windowAlive && event.sender === currentWindow!.webContents),
+            senderDestroyed: event.sender.isDestroyed(),
+            frameExists: Boolean(frame),
+            frameIsMain: Boolean(frame && frame === event.sender.mainFrame && frame.parent === null),
+            frameUrl: frame?.url ?? null
+        });
+    } catch {
+        // A frame can disappear while an asynchronous IPC call is in flight. Fail closed.
+    }
+    if (!allowed) throw new Error("renderer bridge request denied");
+}
+
+interface BackendAuthoritySnapshot {
+    generation: number;
+    child: UtilityProcess;
+    origin: string;
+    port: number;
+    localAuthToken: string;
+    uiSessionToken: string;
+    requestAbortController: AbortController;
+}
+
+function captureBackendAuthority(): BackendAuthoritySnapshot {
+    if (
+        !backend ||
+        !backendOrigin ||
+        backendPort === null ||
+        !localAuthToken ||
+        !uiSessionToken ||
+        !backendRequestAbortController ||
+        backendRequestAbortController.signal.aborted ||
+        backendAuthorityGeneration < 1
+    ) {
+        throw new Error("backend authority changed");
+    }
+    return {
+        generation: backendAuthorityGeneration,
+        child: backend,
+        origin: backendOrigin,
+        port: backendPort,
+        localAuthToken,
+        uiSessionToken,
+        requestAbortController: backendRequestAbortController
+    };
+}
+
+function assertBackendAuthority(expected: BackendAuthoritySnapshot): void {
+    if (
+        backendAuthorityGeneration !== expected.generation ||
+        backend !== expected.child ||
+        backendOrigin !== expected.origin ||
+        backendPort !== expected.port ||
+        localAuthToken !== expected.localAuthToken ||
+        uiSessionToken !== expected.uiSessionToken ||
+        backendRequestAbortController !== expected.requestAbortController ||
+        expected.requestAbortController.signal.aborted
+    ) {
+        throw new Error("backend authority changed");
+    }
+}
+
+async function confirmPrivilegedCall(
+    event: IpcMainInvokeEvent,
+    call: PrivilegedCall,
+    expectedBackendAuthority?: BackendAuthoritySnapshot
+): Promise<void> {
+    const confirmation = nativeConfirmationFor(call);
+    if (!confirmation) return;
+    const assertCurrentBackendAuthority = (): void => {
+        if (expectedBackendAuthority !== undefined) {
+            assertBackendAuthority(expectedBackendAuthority);
+        }
+    };
+    const pending = nativeConfirmationQueue.then(async () => {
+        // A request may have waited behind another native prompt; validate immediately
+        // before showing this one as well as after the user responds.
+        assertCurrentBackendAuthority();
+        assertTrustedRenderer(event);
+        const currentWindow = win;
+        if (!currentWindow || currentWindow.isDestroyed()) throw new Error("renderer bridge request denied");
+        assertCurrentBackendAuthority();
+        const result = await dialog.showMessageBox(currentWindow, {
+            type: "warning",
+            buttons: ["Cancel", confirmation.confirmLabel],
+            defaultId: 0,
+            cancelId: 0,
+            noLink: true,
+            title: confirmation.title,
+            message: confirmation.message,
+            detail: confirmation.detail
+        });
+        // The window/frame may have navigated while the native dialog was open.
+        assertCurrentBackendAuthority();
+        assertTrustedRenderer(event);
+        if (result.response !== 1) throw new Error("administrator action cancelled");
+    });
+    nativeConfirmationQueue = pending.catch(() => undefined);
+    return pending;
+}
+
+async function proxyPrivilegedRequest(
+    method: PrivilegedRouteMethod,
+    routePath: string,
+    data: unknown,
+    expectedBackendAuthority: BackendAuthoritySnapshot
+): Promise<BridgeHttpResponse> {
+    assertBackendAuthority(expectedBackendAuthority);
+    const origin = expectedBackendAuthority.origin;
+    const requestLocalAuthToken = expectedBackendAuthority.localAuthToken;
+    if (!origin || !isPrivilegedRoute(method, routePath)) {
+        throw new Error("privileged route denied");
+    }
+    const target = new URL(routePath, origin);
+    if (target.origin !== origin) throw new Error("privileged route denied");
+
+    const hasBody = method === "POST" || method === "PUT";
+    const response = await net.fetch(target.toString(), {
+        method,
+        headers: {
+            "x-bbd-local-auth": requestLocalAuthToken,
+            ...(hasBody ? { "Content-Type": "application/json" } : {})
+        },
+        redirect: "error",
+        signal: expectedBackendAuthority.requestAbortController.signal,
+        ...(hasBody ? { body: JSON.stringify(data ?? {}) } : {})
+    });
+    const lengthHeader = response.headers.get("content-length");
+    const declaredLength = lengthHeader === null ? null : Number(lengthHeader);
+    const bytes = await readBoundedResponseBytes(response.body, declaredLength, MAX_BRIDGE_RESPONSE_BYTES);
+    const text = new TextDecoder().decode(bytes);
+    let body: unknown = null;
+    if (text) {
+        try {
+            body = JSON.parse(text) as unknown;
+        } catch {
+            throw new Error("privileged response was not valid JSON");
+        }
+    }
+    return { status: response.status, body };
+}
+
+type ShellHandlerMap = {
+    [Channel in ShellChannel]: (
+        data: AdminShellInputByChannel[Channel],
+        authority?: BackendAuthoritySnapshot
+    ) => AdminShellResultByChannel[Channel] | Promise<AdminShellResultByChannel[Channel]>;
+};
+
+function invokeShellHandler<Channel extends ShellChannel>(
+    handlers: ShellHandlerMap,
+    channel: Channel,
+    data: AdminShellInputByChannel[Channel],
+    authority?: BackendAuthoritySnapshot
+): AdminShellResultByChannel[Channel] | Promise<AdminShellResultByChannel[Channel]> {
+    return handlers[channel](data, authority);
+}
+
+/** Host-side actions plus the closed local-admin route proxy exposed by preload. */
+function registerRendererBridgeHandlers(): void {
     const sysPref = (pane: string): Promise<void> =>
         shell.openExternal(`x-apple.systempreferences:com.apple.preference.security?${pane}`);
+    const openLogLocation = async (): Promise<""> => {
+        try {
+            const result: unknown = await shell.openPath(app.getPath("logs"));
+            if (result === "") return result;
+        } catch {
+            // Host paths and platform error details never cross the renderer bridge.
+        }
+        throw new Error("Log folder could not be opened");
+    };
     const relaunch = (): void => {
         isQuitting = true;
         stopBackend();
         app.relaunch();
         app.exit(0);
     };
-    const handlers: Record<string, (data?: unknown) => unknown> = {
-        "open-log-location": () => shell.openPath(app.getPath("logs")),
+    const handlers: ShellHandlerMap = {
+        "open-log-location": openLogLocation,
         "open-app-location": () => shell.showItemInFolder(app.getPath("exe")),
-        // Open a URL in the user's default browser (used by the Firebase OAuth flow).
-        // Only http/https — never file:// or custom app schemes that openExternal would
-        // hand to an OS protocol handler from renderer-supplied input (audit S14).
-        "open-external": data => {
-            const url = String(data ?? "");
-            if (!/^https?:\/\//i.test(url)) return { success: false, message: "Only http(s) URLs may be opened" };
-            void shell.openExternal(url).catch(() => undefined);
-            return { success: true };
-        },
+        // The helper validates renderer input and reports success only after Electron confirms
+        // that it handed the canonical URL to the operating system.
+        "open-external": data => openExternalUrl(data, url => shell.openExternal(url)),
         "open-fulldisk-preferences": () => sysPref("Privacy_AllFiles"),
         "open-accessibility-preferences": () => sysPref("Privacy_Accessibility"),
         // Native folder picker (used by the Find My key-import card). Returns the chosen path or null.
@@ -348,40 +1098,126 @@ function registerShellHandlers(): void {
         "restart-via-terminal": relaunch,
         "hot-restart": relaunch,
         "full-restart": relaunch,
-        "install-update": () => ({ success: false, message: "Auto-update is not available in this build" }),
-        "reset-app": () => {
-            // Destructive: wipes the password, FCM/OAuth credentials, and all config.
-            // Confirm in the main process rather than trusting the renderer (audit S15).
-            const choice = dialog.showMessageBoxSync({
-                type: "warning",
-                buttons: ["Cancel", "Erase and restart"],
-                defaultId: 0,
-                cancelId: 0,
-                title: "Reset Gator",
-                message: "Erase all server settings?",
-                detail:
-                    "This deletes your password, push-notification setup, and all configuration, then restarts " +
-                    "into first-run setup. This cannot be undone."
-            });
-            if (choice !== 1) return { success: false, message: "cancelled" };
-            // Full reset: stop the daemon, wipe its persisted state, and relaunch into first-run setup.
-            stopBackend();
-            const userData = app.getPath("userData");
-            for (const file of ["config.db", "config.db-wal", "config.db-shm", "cursor.json"]) {
+        "reset-app": async () => {
+            // Suppress crash-respawn while the reset waits for a real daemon exit. A failed reset
+            // restores the prior lifecycle state and surfaces its fixed, path-free error instead
+            // of relaunching and falsely claiming the configuration was removed.
+            const wasQuitting = isQuitting;
+            isQuitting = true;
+            try {
+                await performConfigurationReset({
+                    backend,
+                    userDataPath: app.getPath("userData"),
+                    relaunch
+                });
+                return { success: true };
+            } catch (error) {
+                isQuitting = wasQuitting;
+                const failure =
+                    error instanceof ConfigurationResetError ? error : new ConfigurationResetError("delete");
+                // Renderer delivery is best-effort across reset/relaunch, and a failed reset can
+                // leave the daemon stopped. Show the same fixed failure in the trusted main process
+                // as well as rejecting IPC; never reflect a path or raw cause.
                 try {
-                    fs.unlinkSync(path.join(userData, file));
+                    dialog.showErrorBox("Gator configuration was not reset", failure.message);
                 } catch {
-                    /* noop (missing file is fine) */
+                    // Losing an error dialog must not convert failure into relaunch/success.
                 }
+                throw failure;
             }
-            relaunch();
-            return { success: true };
         },
-        "reinstall-helper-bundle": () => ({ success: false, message: "Helper reinstall is not available yet" })
+        "erase-all-local-data": async (_data, authority) => {
+            if (!authority) throw new PrivacyEraseError("shutdown");
+            const active = privacyEraseTask;
+            if (active) {
+                await active;
+                return { success: true };
+            }
+            const task = performNativeConfirmedPrivacyErase(authority);
+            privacyEraseTask = task;
+            try {
+                await task;
+            } finally {
+                if (privacyEraseTask === task) privacyEraseTask = null;
+            }
+            return { success: true };
+        }
     };
-    for (const [channel, fn] of Object.entries(handlers)) {
-        ipcMain.handle(`shell:${channel}`, async (_evt, data) => fn(data));
-    }
+
+    ipcMain.handle(RENDERER_BRIDGE_CHANNELS.shell, async (event, request: unknown) => {
+        assertTrustedRenderer(event);
+        if (!isExactRecord(request, ["channel", "data"]) || !isShellChannel(request.channel)) {
+            throw new Error("shell action denied");
+        }
+        if (!isBoundedBridgePayload(request.data)) throw new Error("shell payload denied");
+        if (request.channel === "open-external") {
+            if (typeof request.data !== "string") throw new Error("shell payload denied");
+        } else if (request.data !== undefined) {
+            throw new Error("shell payload denied");
+        }
+        const call: PrivilegedCall = { kind: "shell", channel: request.channel, data: request.data };
+        const privacyEraseAuthority =
+            request.channel === "erase-all-local-data" ? captureBackendAuthority() : undefined;
+        await confirmPrivilegedCall(event, call, privacyEraseAuthority);
+        assertTrustedRenderer(event);
+        return invokeShellHandler(
+            handlers,
+            request.channel,
+            request.data as AdminShellInputByChannel[typeof request.channel],
+            privacyEraseAuthority
+        );
+    });
+
+    ipcMain.handle(RENDERER_BRIDGE_CHANNELS.adminRoute, async (event, request: unknown) => {
+        assertTrustedRenderer(event);
+        if (
+            !isExactRecord(request, ["method", "path", "data"]) ||
+            !isPrivilegedRoute(request.method, request.path) ||
+            !isBoundedBridgePayload(request.data)
+        ) {
+            throw new Error("admin route denied");
+        }
+        const method = request.method as PrivilegedRouteMethod;
+        const pathValue = request.path as string;
+        if ((method === "GET" || method === "DELETE") && request.data !== undefined) {
+            throw new Error("admin route payload denied");
+        }
+        const call: PrivilegedCall = { kind: "admin-route", method, path: pathValue, data: request.data };
+        const isKeepAwakeReconcile = method === "POST" && pathValue === "/api/v1/admin/system/keep-awake/reconcile";
+        const isAutoStartReconcile = method === "POST" && pathValue === "/api/v1/admin/system/auto-start/reconcile";
+        const reconcileTaskLease = isKeepAwakeReconcile
+            ? keepAwakeReconcileTaskLease
+            : isAutoStartReconcile
+              ? autoStartReconcileTaskLease
+              : null;
+        if (reconcileTaskLease && !isExactEmptyBridgeRecord(request.data)) {
+            throw new Error("admin route payload denied");
+        }
+        const authority = captureBackendAuthority();
+        if (reconcileTaskLease) {
+            try {
+                return await reconcileTaskLease.run(authority.generation, () =>
+                    runAuthorityBoundTask({
+                        assertAuthority: () => assertBackendAuthority(authority),
+                        confirm: () => confirmPrivilegedCall(event, call, authority),
+                        assertOwner: () => assertTrustedRenderer(event),
+                        perform: () => proxyPrivilegedRequest(method, pathValue, request.data, authority)
+                    })
+                );
+            } finally {
+                // A replacement renderer may wait on the same physical task, but it never inherits
+                // the initiating frame's authorization or any settlement from it.
+                assertBackendAuthority(authority);
+                assertTrustedRenderer(event);
+            }
+        }
+        return await runAuthorityBoundTask({
+            assertAuthority: () => assertBackendAuthority(authority),
+            confirm: () => confirmPrivilegedCall(event, call, authority),
+            assertOwner: () => assertTrustedRenderer(event),
+            perform: () => proxyPrivilegedRequest(method, pathValue, request.data, authority)
+        });
+    });
 }
 
 // Single-instance: focus the existing window instead of launching a second backend.
@@ -397,19 +1233,21 @@ if (!app.requestSingleInstanceLock()) {
 
     app.whenReady().then(async () => {
         try {
-            registerShellHandlers();
+            getGatorPrivacyErasePlan();
+            if (await resumeCommittedPrivacyEraseAtStartup()) return;
+            installRendererSessionBoundary();
+            registerRendererBridgeHandlers();
             const port = await startBackend();
             // Apply the shell-only settings the daemon reported (from config.db).
             applyDockVisibility(shellSettings.hideDockIcon);
             createWindow(port); // honors shellSettings.startMinimized
-            createTray(port);
+            createTray();
             if (shellSettings.autoLockMac) lockMacScreen();
             app.on("activate", () => {
-                if (win == null) createWindow(port);
+                if (win == null && backendPort !== null) createWindow(backendPort);
             });
         } catch (err) {
-            const msg = (err as Error)?.stack ?? String(err);
-            logStartupError(`Failed to start backend: ${msg}`);
+            logStartupError(formatSafeShellError("backendStartupFailed", err));
             dialog.showErrorBox(
                 "Gator couldn't start",
                 `The backend failed to start, so the app will close.\n\n${

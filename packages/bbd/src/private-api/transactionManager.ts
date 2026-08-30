@@ -2,20 +2,38 @@
  * Correlates request transaction ids with their responses.
  *
  * The legacy server keeps an unbounded, never-pruned `promises` array scanned
- * O(n) per response — a memory leak and a slowdown. This is a `Map` with eviction
- * on resolve/reject/timeout, and a hard per-transaction timeout (the legacy used a
- * single hardcoded 2-minute window).
+ * O(n) per response — a memory leak and a slowdown. This is a bounded `Map` with
+ * eviction on resolve/reject/timeout and a hard per-transaction timeout (the legacy
+ * used a single hardcoded 2-minute window).
  */
+export const MAX_PENDING_TRANSACTIONS = 64;
+
+/** Admission failed before a request was registered or dispatched. */
+export class TransactionCapacityError extends Error {
+    constructor() {
+        super("transaction capacity is temporarily exhausted");
+        this.name = "TransactionCapacityError";
+    }
+}
+
 export class TransactionManager<T = unknown> {
     readonly #pending = new Map<string, { resolve: (v: T) => void; reject: (e: Error) => void; timer: NodeJS.Timeout }>();
     readonly #defaultTimeoutMs: number;
+    readonly #maxPending: number;
 
-    constructor(defaultTimeoutMs = 30_000) {
+    constructor(defaultTimeoutMs = 30_000, maxPending = MAX_PENDING_TRANSACTIONS) {
+        if (!Number.isSafeInteger(maxPending) || maxPending < 1 || maxPending > MAX_PENDING_TRANSACTIONS) {
+            throw new Error(`transaction capacity must be an integer between 1 and ${MAX_PENDING_TRANSACTIONS}`);
+        }
         this.#defaultTimeoutMs = defaultTimeoutMs;
+        this.#maxPending = maxPending;
     }
 
     /** Register a transaction and return a promise that settles on resolve/reject/timeout. */
     create(id: string, timeoutMs = this.#defaultTimeoutMs): Promise<T> {
+        // This check deliberately occurs before allocating a Promise, timer, or Map entry. Existing
+        // transactions keep their full lifetime; overload rejects only the new, undispatched work.
+        if (this.#pending.size >= this.#maxPending) throw new TransactionCapacityError();
         return new Promise<T>((resolve, reject) => {
             const timer = setTimeout(() => {
                 this.#pending.delete(id);

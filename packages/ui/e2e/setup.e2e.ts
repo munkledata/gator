@@ -1,25 +1,14 @@
-import { test, expect } from "@playwright/test";
+import { test, expect } from "./renderer-bridge-fixture.mts";
 
 /**
  * First-run smoke: the real daemon serves the real bundle; a fresh config means the app
  * opens on the setup walkthrough. Walk it to the end and land on the dashboard.
  *
  * This is the only test that exercises the layers TOGETHER: static serving, the
- * local-trust auth header, the admin-command dispatcher, config persistence in
+ * renderer session boundary, typed admin bridge, config persistence in
  * config.db, and the config-update Socket.IO push (Finish flips the screen via the
  * socket event, not a page reload).
  */
-
-test.beforeEach(async ({ page }) => {
-    // Mimic the Electron preload's contextBridge: the renderer presents the per-boot
-    // local token; shell-owned channels (open Finder, ...) resolve as harmless no-ops.
-    await page.addInitScript(() => {
-        (window as unknown as { bbShell: unknown }).bbShell = {
-            localAuth: "e2e-local-token",
-            invoke: async () => ({})
-        };
-    });
-});
 
 test("first-run setup walkthrough completes and lands on the dashboard", async ({ page }) => {
     await page.goto("/");
@@ -27,33 +16,68 @@ test("first-run setup walkthrough completes and lands on the dashboard", async (
     // Step 0 — intro.
     await expect(page.getByText("Welcome to Gator!")).toBeVisible();
     const next = page.getByRole("button", { name: "Next >" });
-    await next.click();
+    await next.press("Enter");
 
     // Steps 1-2 — permissions, notifications (informational; Next is ungated).
-    await next.click();
-    await next.click();
+    await next.press("Enter");
+    await next.press("Enter");
 
     // Step 3 — connection: Next is gated on a saved password AND a chosen proxy service.
     await expect(page.getByText("Connection Setup")).toBeVisible();
     await expect(next).toBeDisabled();
 
-    await page.locator("#password").fill("e2e-strong-password");
-    await page.getByRole("button", { name: "Save password" }).click();
+    await page.getByLabel("Server Password", { exact: true }).fill("e2e-strong-password");
+    await page.getByRole("button", { name: "Save password" }).press("Enter");
+    const lanActivation = page.waitForResponse(
+        response =>
+            response.url().endsWith("/api/v1/admin/network/lan/activate") && response.request().method() === "POST"
+    );
     await page.locator("#proxy_service").selectOption("lan-url");
+    const lanResponse = await lanActivation;
+    expect(lanResponse.status()).toBe(200);
+    const lanEnvelope = (await lanResponse.json()) as {
+        data: {
+            success: boolean;
+            serverAddress: string;
+            proxyService: string;
+            tunnelProvider: string;
+            restartRequired: boolean;
+        };
+    };
+    expect(lanEnvelope.data).toEqual({
+        success: true,
+        serverAddress: "http://192.168.50.12:1234",
+        proxyService: "lan-url",
+        tunnelProvider: "none",
+        restartRequired: true
+    });
+    await expect(
+        page.getByText("Restart Gator before other devices connect using this LAN URL.", { exact: true })
+    ).toBeVisible();
     await expect(next).toBeEnabled();
-    await next.click();
+    await next.press("Enter");
 
     // Step 4 — private API.
-    await next.click();
+    await next.press("Enter");
 
     // Step 5 — finish. The screen flips when the daemon's config-update event arrives
-    // over the socket (tutorial_is_done -> true), not via any client-side navigation.
-    await page.getByRole("button", { name: "Finish >" }).click();
+    // over the socket (setup_state -> complete), not via any client-side navigation.
+    await page.getByRole("button", { name: "Finish >" }).press("Enter");
     await expect(page.getByText("Server Information")).toBeVisible({ timeout: 15_000 });
 
-    // Persistence: tutorial_is_done lives in config.db now, so a fresh page load must
+    // Persistence: the authoritative setupState lives in config.db, so a fresh page load must
     // land straight on the dashboard, not the walkthrough.
     await page.reload();
     await expect(page.getByText("Server Information")).toBeVisible({ timeout: 15_000 });
     await expect(page.getByText("Welcome to Gator!")).not.toBeVisible();
+
+    const durableConfig = await page.evaluate(async () => {
+        const response = await fetch("/api/v1/config");
+        return (await response.json()) as { data: Record<string, unknown> };
+    });
+    expect(durableConfig.data).toMatchObject({
+        serverAddress: "http://192.168.50.12:1234",
+        proxyService: "lan-url",
+        tunnelProvider: "none"
+    });
 });

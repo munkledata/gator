@@ -2,17 +2,17 @@ import React from 'react';
 import {
     Divider,
     Stack,
-    Text,
     Box
 } from '@mantine/core';
 import { PrivateApiField } from '../../../components/fields/PrivateApiField';
+import { SectionTitle } from '../../../components/PageHeading';
 
 
-export const PrivateApiSettings = (): JSX.Element => {
+export const PrivateApiSettings = (): React.JSX.Element => {
     return (
         <section>
             <Stack p={20}>
-                <Text fz='2xl'>Private API</Text>
+                <SectionTitle>Private API</SectionTitle>
                 <Divider orientation='horizontal' />
                 <Box style={{ flex: 1 }} />
                 <PrivateApiField />

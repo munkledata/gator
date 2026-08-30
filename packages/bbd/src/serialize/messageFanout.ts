@@ -1,10 +1,15 @@
 import type { EventBus } from "../core/bus";
 import type { DomainEvents } from "../events";
 import type { Logger } from "../core/logger";
+import { formatSafeErrorMetadata } from "../core/safeError";
 import type { MessageDeletedV1 } from "@bluebubbles/protocol";
 import { appleDateToUnixMs } from "../data/imessage/appleConstants";
-import type { DeletedMessageRow } from "../data/imessage/DeletedMessageReader";
 import { serializeMessage, type MessageExtra } from "./messageSerializer";
+
+export type MessageFanoutEvent = keyof Pick<
+    DomainEvents,
+    "new-message" | "updated-message" | "message-deleted"
+>;
 
 /**
  * Hydration the fanout resolves per live message so the emitted DTO carries the same
@@ -25,7 +30,7 @@ export interface MessageFanoutDeps {
     /** Hand off to the webhook subscriber. */
     webhook: (type: string, dto: unknown) => void | Promise<void>;
     /** Deliver a push notification to registered devices (optional sink). */
-    notify?: (type: "new-message" | "updated-message" | "message-deleted", dto: unknown) => void | Promise<void>;
+    notify?: (type: MessageFanoutEvent, dto: unknown) => void | Promise<void>;
     /**
      * Resolve the message's chats[] + sender handle from the raw row (by ROWID / handle_id).
      * Injected so this module stays free of the chat.db readers. Optional: when absent the
@@ -42,6 +47,23 @@ function firstChatGuid(chats: Record<string, unknown>[]): string | null {
     return typeof guid === "string" ? guid : null;
 }
 
+/** Start one sink immediately, isolate either a sync throw or async rejection, and make it awaitable. */
+function settleSink(run: () => void | Promise<void>, report: (error: unknown) => void): Promise<void> {
+    const reportSafely = (error: unknown): void => {
+        try {
+            report(error);
+        } catch {
+            // A broken logger must not turn an isolated sink failure into a second rejection.
+        }
+    };
+    try {
+        return Promise.resolve(run()).then(undefined, reportSafely);
+    } catch (error) {
+        reportSafely(error);
+        return Promise.resolve();
+    }
+}
+
 /**
  * The "serialize once → fan out to sinks" flow, wired live: subscribe the new/updated
  * message domain events, hydrate the raw row's chat association + sender handle, serialize
@@ -51,8 +73,8 @@ function firstChatGuid(chats: Record<string, unknown>[]): string | null {
  * stays oblivious to the sinks.
  */
 export function wireMessageFanout(bus: EventBus<DomainEvents>, deps: MessageFanoutDeps): void {
-    const handler = (type: "new-message" | "updated-message") => (raw: unknown) => {
-        const row = (raw ?? {}) as Record<string, unknown>;
+    const handler = (type: "new-message" | "updated-message") => (raw: DomainEvents["new-message"]) => {
+        const row = raw ?? {};
 
         // Hydrate chats[]/handle so the live DTO carries the chat association (audit F1). A
         // hydration failure must not drop the event — degrade to an unhydrated DTO and log.
@@ -64,7 +86,9 @@ export function wireMessageFanout(bus: EventBus<DomainEvents>, deps: MessageFano
                 extra = { chats: h.chats, handle: h.handle };
                 chatGuid = firstChatGuid(h.chats);
             } catch (e) {
-                deps.logger?.error("live message hydration failed; emitting without chats[]/handle", e);
+                deps.logger?.error(
+                    `live message hydration failed; event=${type}; result=emitting-unhydrated; ${formatSafeErrorMetadata(e)}`
+                );
             }
         }
 
@@ -74,11 +98,25 @@ export function wireMessageFanout(bus: EventBus<DomainEvents>, deps: MessageFano
         const dto: Record<string, unknown> = chatGuid != null ? { ...message, chatGuid } : { ...message };
 
         deps.emit(type, dto);
-        // Fire-and-forget sinks must not surface as unhandled rejections (audit F19).
-        Promise.resolve(deps.webhook(type, dto)).catch(e => deps.logger?.error(`webhook fanout (${type}) failed`, e));
-        if (deps.notify) {
-            Promise.resolve(deps.notify(type, dto)).catch(e => deps.logger?.error(`push fanout (${type}) failed`, e));
+        // Start every independent async sink before awaiting either one. Returning the aggregate
+        // lets EventBus.drain() supervise accepted work during shutdown; each sink still owns its
+        // exact legacy error log and resolves after reporting, so one failure never blocks another.
+        const pending = [
+            settleSink(
+                () => deps.webhook(type, dto),
+                e => deps.logger?.error(`webhook fanout (${type}) failed; ${formatSafeErrorMetadata(e)}`)
+            )
+        ];
+        const notify = deps.notify;
+        if (notify) {
+            pending.push(
+                settleSink(
+                    () => notify(type, dto),
+                    e => deps.logger?.error(`push fanout (${type}) failed; ${formatSafeErrorMetadata(e)}`)
+                )
+            );
         }
+        return Promise.all(pending).then(() => undefined);
     };
     bus.on("new-message", handler("new-message"));
     bus.on("updated-message", handler("updated-message"));
@@ -88,21 +126,35 @@ export function wireMessageFanout(bus: EventBus<DomainEvents>, deps: MessageFano
     // DTO (dateDeleted in Unix ms) and deliver to the SAME three sinks, following the exact
     // socket/webhook/push registration pattern above. The push is a data-only sync — the app
     // removes the message from its store — never a display notification.
-    bus.on("message-deleted", (raw: unknown) => {
-        const row = (raw ?? {}) as Partial<DeletedMessageRow>;
+    bus.on("message-deleted", (raw: DomainEvents["message-deleted"]) => {
+        const row = raw ?? {};
         const dto: MessageDeletedV1 = {
             guid: typeof row.guid === "string" ? row.guid : "",
             chatGuid: typeof row.chatGuid === "string" ? row.chatGuid : null,
             dateDeleted: appleDateToUnixMs(typeof row.deleteDate === "number" ? row.deleteDate : null, "nanoseconds")
         };
         deps.emit("message-deleted", dto);
-        Promise.resolve(deps.webhook("message-deleted", dto)).catch(e =>
-            deps.logger?.error("webhook fanout (message-deleted) failed", e)
-        );
-        if (deps.notify) {
-            Promise.resolve(deps.notify("message-deleted", dto)).catch(e =>
-                deps.logger?.error("push fanout (message-deleted) failed", e)
+        const pending = [
+            settleSink(
+                () => deps.webhook("message-deleted", dto),
+                e =>
+                    deps.logger?.error(
+                        `webhook fanout (message-deleted) failed; ${formatSafeErrorMetadata(e)}`
+                    )
+            )
+        ];
+        const notify = deps.notify;
+        if (notify) {
+            pending.push(
+                settleSink(
+                    () => notify("message-deleted", dto),
+                    e =>
+                        deps.logger?.error(
+                            `push fanout (message-deleted) failed; ${formatSafeErrorMetadata(e)}`
+                        )
+                )
             );
         }
+        return Promise.all(pending).then(() => undefined);
     });
 }

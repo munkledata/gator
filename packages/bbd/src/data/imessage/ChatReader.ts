@@ -35,6 +35,11 @@ export interface GetChatMessagesParams {
     offset?: number;
 }
 
+export type ImessageAccountDetection =
+    | { status: "detected"; address: string }
+    | { status: "not_detected" }
+    | { status: "unavailable" };
+
 /**
  * Read-only chat/message queries over chat.db, the read counterpart used by the
  * migrated `get-chats` / `get-chat-messages` operations. Like {@link MessageReader}:
@@ -60,13 +65,8 @@ export class ChatReader {
         this.#handleCols = this.#handle ? this.#handle.project(WANTED_HANDLE_COLUMNS) : [];
     }
 
-    /**
-     * The Mac's own registered iMessage email (the Apple ID it sends as), for the server-info
-     * display ("iMessage Email"). chat.db stores it as the `E:`-prefixed `account_login`; we
-     * strip the prefix. Returns null when no email account is registered (SMS/phone-only).
-     * Static (the closed query string is a compile-time literal; no user input).
-     */
-    detectOwnEmail(): string | null {
+    /** Read the Mac's current iMessage account identity without changing persisted config. */
+    detectImessageAccount(): ImessageAccountDetection {
         try {
             const row = this.#db
                 .prepare(
@@ -74,10 +74,10 @@ export class ChatReader {
                 )
                 .get() as { account_login?: string } | undefined;
             const v = row?.account_login;
-            if (!v) return null;
-            return v.startsWith("E:") ? v.slice(2) : v;
+            if (!v) return { status: "not_detected" };
+            return { status: "detected", address: v.startsWith("E:") ? v.slice(2) : v };
         } catch {
-            return null;
+            return { status: "unavailable" };
         }
     }
 
@@ -110,15 +110,12 @@ export class ChatReader {
      * which extracts `backgroundChannelGUID` from it. The guid is bound as `@guid`.
      */
     getPropertiesBlob(guid: string): Buffer | null {
-        try {
-            const row = this.#db
-                .prepare("SELECT properties FROM chat WHERE guid = @guid LIMIT 1")
-                .get({ guid }) as { properties?: Buffer | null } | undefined;
-            const p = row?.properties;
-            return Buffer.isBuffer(p) ? p : null;
-        } catch {
-            return null;
-        }
+        if (!this.#chat.has("properties")) return null;
+        const row = this.#db
+            .prepare("SELECT properties FROM chat WHERE guid = @guid LIMIT 1")
+            .get({ guid }) as { properties?: unknown } | undefined;
+        const p = row?.properties;
+        return Buffer.isBuffer(p) ? p : null;
     }
 
     getChatMessages(params: GetChatMessagesParams): Record<string, unknown>[] {

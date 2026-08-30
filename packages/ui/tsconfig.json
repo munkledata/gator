@@ -2,7 +2,11 @@
   "extends": "../../tsconfig.base.json",
   "compilerOptions": {
     "baseUrl": "./src",
+    "paths": {
+      "@bluebubbles/admin-contract": ["../../admin-contract/src/index.ts"]
+    },
     "jsx": "react-jsx",
+    "moduleResolution": "Bundler",
     "allowJs": true,
     "noFallthroughCasesInSwitch": true
   },

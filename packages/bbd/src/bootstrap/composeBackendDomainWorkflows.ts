@@ -1,0 +1,145 @@
+import path from "node:path";
+import { withDeviceScopes } from "../api/Operation";
+import { AdminDashboardEvents } from "@bluebubbles/admin-contract";
+import type { AuthenticatedSocketHub } from "../api/composeAuthenticatedSocketHub";
+import type { OperationRegistry } from "../api/registry";
+import {
+    composeBackups,
+    type BackupComposition
+} from "../backups/composeBackups";
+import type { Logger } from "../core/logger";
+import { formatSafeErrorMetadata } from "../core/safeError";
+import type { ConfigStore } from "../data/config-db/ConfigStore";
+import type { ErrorReportsComposition } from "../errors/composeErrorReports";
+import type { NotificationsComposition } from "../notifications/composeNotifications";
+import {
+    composeHelperEventRelay,
+    type HelperEventRelayComposition,
+    type HelperEventRelayCompositionOptions
+} from "../private-api/composeHelperEventRelay";
+import {
+    composeScheduledMessages,
+    type ScheduledMessagesComposition,
+    type ScheduledMessagesCompositionDeps
+} from "../scheduled/composeScheduledMessages";
+import {
+    composeMessageFanout,
+    type MessageFanoutComposition,
+    type MessageFanoutCompositionOptions
+} from "../serialize/composeMessageFanout";
+import type { WebhookComposition } from "../webhooks/composeWebhooks";
+
+const DOMAIN_EVENT_DRAIN_TIMEOUT_MS = 5_000;
+
+export interface BackendDomainWorkflowsOptions {
+    registry: Pick<OperationRegistry, "registerAll">;
+    connection: ScheduledMessagesCompositionDeps["connection"];
+    sender: ScheduledMessagesCompositionDeps["sender"];
+    logger: Logger;
+    scheduledSendIdempotency: ScheduledMessagesCompositionDeps["idempotency"];
+    emitToAuthed: MessageFanoutCompositionOptions["emit"];
+    emitToDeviceScopes: AuthenticatedSocketHub["emitToDeviceScopes"];
+    schedulerIntervalMs?: number;
+    scheduledMessageNow?: () => number;
+    attachScheduledMessageRevoker: (revoke: () => void) => void;
+    captureScheduledMessageTick?: (tick: () => Promise<number>) => void;
+    chatReader: MessageFanoutCompositionOptions["chatReader"];
+    handleReader: MessageFanoutCompositionOptions["handleReader"];
+    webhooks: Pick<WebhookComposition, "operations" | "subscriber">;
+    notifications: Pick<NotificationsComposition, "pushMessage">;
+    errorReports: Pick<ErrorReportsComposition, "ingestionOperations">;
+    configStore: Pick<ConfigStore, "getConfig">;
+    chatDbPath: string;
+    messagesDirectory: string;
+    userDataDirectory: string;
+    readHelperTransports: () => HelperEventRelayCompositionOptions["transports"];
+}
+
+export interface BackendDomainWorkflowsComposition {
+    scheduledMessages: ScheduledMessagesComposition;
+    messageFanout: MessageFanoutComposition;
+    domainBus: MessageFanoutComposition["bus"];
+    backups: BackupComposition;
+    helperEvents: HelperEventRelayComposition;
+}
+
+/** Compose the post-registry scheduled, fanout, backup, and helper-event workflows in fixed order. */
+export function composeBackendDomainWorkflows(
+    options: BackendDomainWorkflowsOptions
+): BackendDomainWorkflowsComposition {
+    const registry = options.registry;
+    const logger = options.logger;
+    const emitToAuthed = options.emitToAuthed;
+    const emitMessagesRead = (event: string, data: unknown): void =>
+        options.emitToDeviceScopes(["messages:read"], event, data);
+    const emitMessagesWrite = (event: string, data: unknown): void =>
+        options.emitToDeviceScopes(["messages:write"], event, data);
+    const emitClientState = (event: string, data: unknown): void =>
+        options.emitToDeviceScopes(["client-state:read-write"], event, data);
+    const captureScheduledMessageTick = options.captureScheduledMessageTick;
+    const scheduledMessageNow = options.scheduledMessageNow ?? Date.now;
+    const emitScheduledMessageUpdate = (): void => emitMessagesWrite(
+        AdminDashboardEvents.scheduledMessageUpdate.name,
+        AdminDashboardEvents.scheduledMessageUpdate.payload
+    );
+    const scheduledMessages = composeScheduledMessages({
+        connection: options.connection,
+        sender: options.sender,
+        logger,
+        idempotency: options.scheduledSendIdempotency,
+        onChange: emitScheduledMessageUpdate,
+        intervalMs: options.schedulerIntervalMs,
+        now: scheduledMessageNow
+    });
+    options.attachScheduledMessageRevoker(scheduledMessages.revokeManualTick);
+    registry.registerAll(withDeviceScopes(scheduledMessages.operations, ["messages:write"]));
+    captureScheduledMessageTick?.(scheduledMessages.manualTick);
+
+    // Webhooks + the live read -> serialize-once -> socket + webhook + push fanout.
+    const messageFanout = composeMessageFanout({
+        chatReader: options.chatReader,
+        handleReader: options.handleReader,
+        emit: emitMessagesRead,
+        webhook: (type, dto) => options.webhooks.subscriber.onEvent(type, dto),
+        notify: options.notifications.pushMessage,
+        logger,
+        drainTimeoutMs: DOMAIN_EVENT_DRAIN_TIMEOUT_MS
+    });
+    const domainBus = messageFanout.bus;
+    registry.registerAll(options.webhooks.operations);
+    // Client error-report ingestion remains after Webhooks and before Backups.
+    registry.registerAll(withDeviceScopes(options.errorReports.ingestionOperations, ["error-reports:write"]));
+
+    // Client theme/settings backups emit to sockets first, then independently dispatch Webhooks.
+    const emitDomain = (event: string, data: unknown): void => {
+        emitClientState(event, data);
+        options.webhooks.subscriber
+            .onEvent(event, data)
+            .catch(error =>
+                logger.error(
+                    `backend: webhook delivery failed; source=backup-domain; ${formatSafeErrorMetadata(error)}`
+                )
+            );
+    };
+    const backups = composeBackups({
+        connection: options.connection,
+        emitClientBackupEvent: emitDomain,
+        configStore: options.configStore,
+        chatDbPath: options.chatDbPath,
+        attachmentRoot: path.join(options.messagesDirectory, "Attachments"),
+        temporaryDirectory: path.join(options.userDataDirectory, "cache", "message-backup"),
+        emitMessageBackupEvent: emitToAuthed,
+        logger
+    });
+    registry.registerAll(withDeviceScopes(backups.operations, ["client-state:read-write"]));
+
+    // Preserve the established attachment order: Messages first, then FaceTime, after backups.
+    const helperEvents = composeHelperEventRelay({
+        transports: options.readHelperTransports(),
+        emitToAuthed: emitMessagesRead,
+        webhook: options.webhooks.subscriber,
+        logger
+    });
+
+    return { scheduledMessages, messageFanout, domainBus, backups, helperEvents };
+}

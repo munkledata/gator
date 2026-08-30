@@ -1,6 +1,8 @@
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
+import fs from "node:fs";
 import fsp from "node:fs/promises";
 import path from "node:path";
+import { types as utilTypes } from "node:util";
 import type DatabaseType from "better-sqlite3";
 import { ChatReader } from "../data/imessage/ChatReader";
 import { AttachmentReader } from "../data/imessage/AttachmentReader";
@@ -15,6 +17,86 @@ export interface ExportResult {
 }
 
 const MESSAGE_PAGE = 500;
+const CONVERSATION_FILE_MODE = 0o600;
+const MACOS_O_NOFOLLOW_ANY = 0x20000000;
+const EXPORT_SAVE_ERROR = "Conversation export could not be safely saved.";
+const EXPORT_OUTCOME_UNKNOWN_ERROR =
+    "Conversation export save outcome could not be confirmed.";
+const INVALID_CHAT_STATE_ROW_ERROR = "Conversation export chat state is invalid.";
+
+type FileHandle = Awaited<ReturnType<typeof fsp.open>>;
+
+interface PathIdentity {
+    dev: string;
+    ino: string;
+}
+
+interface PinnedDirectory {
+    requestedPath: string;
+    canonicalPath: string;
+    identity: PathIdentity;
+    handle: FileHandle;
+}
+
+interface ConversationDestination {
+    root: PinnedDirectory;
+    conversations: PinnedDirectory;
+}
+
+class ConversationExportOutcomeUnknownError extends Error {}
+
+function admitChatStateRow(
+    value: unknown
+): { maxMessageDate: number; messageCount: number } {
+    try {
+        if (
+            value === null ||
+            typeof value !== "object" ||
+            utilTypes.isProxy(value) ||
+            Array.isArray(value)
+        ) {
+            throw new Error(INVALID_CHAT_STATE_ROW_ERROR);
+        }
+        const prototype = Object.getPrototypeOf(value);
+        if (prototype !== Object.prototype && prototype !== null) {
+            throw new Error(INVALID_CHAT_STATE_ROW_ERROR);
+        }
+
+        const keys = Reflect.ownKeys(value);
+        if (
+            keys.length !== 2 ||
+            !keys.includes("maxDate") ||
+            !keys.includes("n")
+        ) {
+            throw new Error(INVALID_CHAT_STATE_ROW_ERROR);
+        }
+        const maxDateDescriptor = Object.getOwnPropertyDescriptor(value, "maxDate");
+        const countDescriptor = Object.getOwnPropertyDescriptor(value, "n");
+        if (
+            !maxDateDescriptor ||
+            !Object.hasOwn(maxDateDescriptor, "value") ||
+            !countDescriptor ||
+            !Object.hasOwn(countDescriptor, "value")
+        ) {
+            throw new Error(INVALID_CHAT_STATE_ROW_ERROR);
+        }
+
+        const maxMessageDate = maxDateDescriptor.value;
+        const messageCount = countDescriptor.value;
+        if (
+            typeof maxMessageDate !== "number" ||
+            !Number.isFinite(maxMessageDate) ||
+            typeof messageCount !== "number" ||
+            !Number.isSafeInteger(messageCount) ||
+            messageCount < 0
+        ) {
+            throw new Error(INVALID_CHAT_STATE_ROW_ERROR);
+        }
+        return { maxMessageDate, messageCount };
+    } catch {
+        throw new Error(INVALID_CHAT_STATE_ROW_ERROR);
+    }
+}
 
 /**
  * Writes one human-readable JSON file per conversation into
@@ -23,9 +105,9 @@ const MESSAGE_PAGE = 500;
  * attachment metadata whose `guid` locates the file under `attachments/`).
  *
  * Incrementality is skip-unchanged: each chat's `{maxMessageDate, messageCount}` is
- * recorded in the destination manifest, and a chat is re-exported (full rewrite of its
- * one file) only when either differs. Idempotent and self-healing — deleting a JSON on
- * the share just means it's rebuilt next time the chat changes or the manifest resets.
+ * recorded in the destination manifest. A matching fingerprint is only a skip candidate:
+ * the expected nonempty export must also be a stable, safe file. Missing and zero-byte
+ * outputs are rebuilt immediately. This deliberately does not parse unchanged JSON.
  */
 export class ConversationExporter {
     readonly #db: DatabaseType.Database;
@@ -45,26 +127,69 @@ export class ConversationExporter {
         manifest: BackupManifest,
         opts: { nowMs?: number } = {}
     ): Promise<ExportResult> {
-        const destDir = path.join(backupRoot, "conversations");
-        await fsp.mkdir(destDir, { recursive: true });
+        let destination: ConversationDestination | undefined;
+        const pendingStates = new Map<
+            string,
+            { maxMessageDate: number; messageCount: number }
+        >();
+        let exported = 0;
+        let skipped = 0;
+        let primaryError: unknown;
+        try {
+            destination = await openConversationDestination(backupRoot);
+            for (const chatRow of this.#allChats()) {
+                const guid = typeof chatRow["guid"] === "string" ? (chatRow["guid"] as string) : null;
+                if (!guid) continue;
 
-        const result: ExportResult = { exported: 0, skipped: 0 };
-        for (const chatRow of this.#allChats()) {
-            const guid = typeof chatRow["guid"] === "string" ? (chatRow["guid"] as string) : null;
-            if (!guid) continue;
+                const state = this.#chatState(guid);
+                const known = pendingStates.has(guid)
+                    ? pendingStates.get(guid)
+                    : Object.hasOwn(manifest.chats, guid)
+                      ? manifest.chats[guid]
+                      : undefined;
+                const targetPath = path.join(
+                    destination.conversations.canonicalPath,
+                    chatFileName(chatRow, guid)
+                );
+                if (
+                    known &&
+                    known.maxMessageDate === state.maxMessageDate &&
+                    known.messageCount === state.messageCount &&
+                    (await hasVerifiedConversationFile(destination, targetPath))
+                ) {
+                    skipped++;
+                    continue;
+                }
 
-            const state = this.#chatState(guid);
-            const known = manifest.chats[guid];
-            if (known && known.maxMessageDate === state.maxMessageDate && known.messageCount === state.messageCount) {
-                result.skipped++;
-                continue;
+                await this.#exportChat(destination, targetPath, chatRow, guid, opts.nowMs ?? Date.now());
+                pendingStates.set(guid, state);
+                exported++;
             }
-
-            await this.#exportChat(destDir, chatRow, guid, opts.nowMs ?? Date.now());
-            manifest.chats[guid] = state;
-            result.exported++;
+        } catch (error) {
+            primaryError = error;
         }
-        return result;
+
+        if (destination) {
+            try {
+                await closeConversationDestination(destination);
+            } catch (error) {
+                primaryError ??= error;
+            }
+        }
+        if (primaryError !== undefined) throw publicExportError(primaryError);
+        try {
+            for (const [guid, state] of pendingStates) {
+                Object.defineProperty(manifest.chats, guid, {
+                    configurable: true,
+                    enumerable: true,
+                    writable: true,
+                    value: state
+                });
+            }
+        } catch (error) {
+            throw publicExportError(error);
+        }
+        return { exported, skipped };
     }
 
     #allChats(): Record<string, unknown>[] {
@@ -86,11 +211,17 @@ export class ConversationExporter {
                     `JOIN chat_message_join cmj ON cmj.message_id = message.ROWID ` +
                     `JOIN chat ON chat.ROWID = cmj.chat_id WHERE chat.guid = @guid`
             )
-            .get({ guid }) as { n: number; maxDate: number };
-        return { maxMessageDate: Number(row.maxDate), messageCount: Number(row.n) };
+            .get({ guid });
+        return admitChatStateRow(row);
     }
 
-    async #exportChat(destDir: string, chatRow: Record<string, unknown>, guid: string, nowMs: number): Promise<void> {
+    async #exportChat(
+        destination: ConversationDestination,
+        targetPath: string,
+        chatRow: Record<string, unknown>,
+        guid: string,
+        nowMs: number
+    ): Promise<void> {
         const rowId = Number(chatRow["ROWID"]);
         const participants = this.#reader.getParticipants([rowId]).get(rowId) ?? [];
 
@@ -117,17 +248,423 @@ export class ConversationExporter {
             messages
         };
 
-        const target = path.join(destDir, chatFileName(chatRow, guid));
-        const partial = `${target}.partial`;
-        await fsp.writeFile(partial, JSON.stringify(doc, null, 2), "utf8");
-        await fsp.rename(partial, target);
+        const payload = Buffer.from(JSON.stringify(doc, null, 2), "utf8");
+        await commitConversationFile(destination, targetPath, payload);
     }
+}
+
+async function openConversationDestination(backupRoot: string): Promise<ConversationDestination> {
+    const requestedRoot = path.resolve(backupRoot);
+    await fsp.mkdir(requestedRoot, { recursive: true });
+    const root = await openPinnedDirectory(requestedRoot, true);
+    let conversations: PinnedDirectory | undefined;
+    try {
+        await assertPinnedDirectory(root);
+        const conversationsPath = path.join(root.canonicalPath, "conversations");
+        let createdConversations = false;
+        try {
+            await fsp.mkdir(conversationsPath);
+            createdConversations = true;
+        } catch (error) {
+            if (!isAlreadyExists(error)) throw error;
+        }
+        await assertPinnedDirectory(root);
+        conversations = await openPinnedDirectory(conversationsPath, false);
+        if (path.dirname(conversations.canonicalPath) !== root.canonicalPath) {
+            throw new Error("Conversation destination is outside the backup root.");
+        }
+        const destination = { root, conversations };
+        await assertConversationDestination(destination);
+        if (createdConversations) {
+            await root.handle.sync();
+            await assertConversationDestination(destination);
+        }
+        return destination;
+    } catch (error) {
+        if (conversations) await conversations.handle.close().catch(() => undefined);
+        await root.handle.close().catch(() => undefined);
+        throw error;
+    }
+}
+
+async function closeConversationDestination(destination: ConversationDestination): Promise<void> {
+    let closeError: unknown;
+    try {
+        await destination.conversations.handle.close();
+    } catch (error) {
+        closeError ??= error;
+    }
+    try {
+        await destination.root.handle.close();
+    } catch (error) {
+        closeError ??= error;
+    }
+    if (closeError !== undefined) throw closeError;
+}
+
+async function openPinnedDirectory(
+    requestedPath: string,
+    allowRequestedAlias: boolean
+): Promise<PinnedDirectory> {
+    const canonicalPath = await fsp.realpath(requestedPath);
+    if (!allowRequestedAlias) {
+        const requestedStats = await fsp.lstat(requestedPath, { bigint: true });
+        if (
+            !requestedStats.isDirectory() ||
+            requestedStats.isSymbolicLink() ||
+            canonicalPath !== path.resolve(requestedPath)
+        ) {
+            throw new Error("Conversation destination directory is not a real direct child.");
+        }
+    }
+    const handle = await fsp.open(
+        canonicalPath,
+        noFollowFlags(fs.constants.O_RDONLY | (fs.constants.O_DIRECTORY ?? 0))
+    );
+    try {
+        const [descriptorStats, pathStats, currentCanonicalPath] = await Promise.all([
+            handle.stat({ bigint: true }),
+            fsp.lstat(canonicalPath, { bigint: true }),
+            fsp.realpath(requestedPath)
+        ]);
+        assertDirectory(descriptorStats);
+        assertDirectory(pathStats);
+        const identity = identityOf(descriptorStats);
+        if (
+            currentCanonicalPath !== canonicalPath ||
+            !sameIdentity(identity, identityOf(pathStats))
+        ) {
+            throw new Error("Conversation destination directory changed identity.");
+        }
+        return { requestedPath, canonicalPath, identity, handle };
+    } catch (error) {
+        await handle.close().catch(() => undefined);
+        throw error;
+    }
+}
+
+async function assertPinnedDirectory(directory: PinnedDirectory): Promise<void> {
+    const [descriptorStats, pathStats, currentCanonicalPath] = await Promise.all([
+        directory.handle.stat({ bigint: true }),
+        fsp.lstat(directory.canonicalPath, { bigint: true }),
+        fsp.realpath(directory.requestedPath)
+    ]);
+    assertDirectory(descriptorStats);
+    assertDirectory(pathStats);
+    if (
+        currentCanonicalPath !== directory.canonicalPath ||
+        !sameIdentity(directory.identity, identityOf(descriptorStats)) ||
+        !sameIdentity(directory.identity, identityOf(pathStats))
+    ) {
+        throw new Error("Conversation destination directory changed identity.");
+    }
+}
+
+async function assertConversationDestination(destination: ConversationDestination): Promise<void> {
+    await assertPinnedDirectory(destination.root);
+    await assertPinnedDirectory(destination.conversations);
+    if (path.dirname(destination.conversations.canonicalPath) !== destination.root.canonicalPath) {
+        throw new Error("Conversation destination left the backup root.");
+    }
+    await assertPinnedDirectory(destination.root);
+}
+
+async function hasVerifiedConversationFile(
+    destination: ConversationDestination,
+    targetPath: string
+): Promise<boolean> {
+    await assertConversationDestination(destination);
+
+    let handle: FileHandle;
+    try {
+        handle = await fsp.open(
+            targetPath,
+            noFollowFlags(fs.constants.O_RDONLY | fs.constants.O_NONBLOCK)
+        );
+    } catch (error) {
+        if (isMissing(error)) {
+            await assertConversationDestination(destination);
+            return false;
+        }
+        throw error;
+    }
+
+    let expectedIdentity: PathIdentity | undefined;
+    let expectedSize: bigint | undefined;
+    let primaryError: unknown;
+    try {
+        const openedStats = await handle.stat({ bigint: true });
+        assertSafeRegularFile(openedStats);
+        expectedIdentity = identityOf(openedStats);
+        expectedSize = openedStats.size;
+        await assertSafeFilePath(targetPath, handle, expectedIdentity, expectedSize);
+        await assertConversationDestination(destination);
+        await assertSafeFilePath(targetPath, handle, expectedIdentity, expectedSize);
+    } catch (error) {
+        primaryError = error;
+    }
+
+    try {
+        await handle.close();
+    } catch (error) {
+        primaryError ??= error;
+    }
+    if (primaryError !== undefined) throw primaryError;
+    if (!expectedIdentity || expectedSize === undefined) {
+        throw new Error("Conversation export identity was not established.");
+    }
+
+    await assertOwnedPath(targetPath, expectedIdentity, expectedSize);
+    await assertConversationDestination(destination);
+    return expectedSize > 0n;
+}
+
+async function commitConversationFile(
+    destination: ConversationDestination,
+    targetPath: string,
+    payload: Buffer
+): Promise<void> {
+    let temporaryHandle: FileHandle | undefined;
+    let temporaryPath = "";
+    let temporaryIdentity: PathIdentity | undefined;
+    let renamed = false;
+    let primaryError: unknown;
+    let closeError: unknown;
+
+    try {
+        await assertConversationDestination(destination);
+        const existingIdentity = await replaceableFinalIdentity(targetPath);
+        temporaryPath = path.join(
+            destination.conversations.canonicalPath,
+            `.${path.basename(targetPath)}.${process.pid}.${randomUUID()}.partial`
+        );
+        temporaryHandle = await fsp.open(
+            temporaryPath,
+            noFollowFlags(
+                fs.constants.O_WRONLY |
+                    fs.constants.O_CREAT |
+                    fs.constants.O_EXCL |
+                    fs.constants.O_NONBLOCK
+            ),
+            CONVERSATION_FILE_MODE
+        );
+        const openedStats = await temporaryHandle.stat({ bigint: true });
+        assertSafeRegularFile(openedStats);
+        if (openedStats.size !== 0n) throw new Error("Conversation stage was not empty.");
+        temporaryIdentity = identityOf(openedStats);
+        await assertSafeFilePath(temporaryPath, temporaryHandle, temporaryIdentity, 0n);
+
+        await writeComplete(temporaryHandle, payload);
+        await assertSafeFilePath(
+            temporaryPath,
+            temporaryHandle,
+            temporaryIdentity,
+            BigInt(payload.byteLength)
+        );
+        await assertConversationDestination(destination);
+        await temporaryHandle.sync();
+        await assertSafeFilePath(
+            temporaryPath,
+            temporaryHandle,
+            temporaryIdentity,
+            BigInt(payload.byteLength)
+        );
+        await assertConversationDestination(destination);
+
+        const completedHandle = temporaryHandle;
+        temporaryHandle = undefined;
+        await completedHandle.close();
+
+        await assertConversationDestination(destination);
+        await assertOwnedPath(temporaryPath, temporaryIdentity, BigInt(payload.byteLength));
+        await assertFinalUnchanged(targetPath, existingIdentity);
+        try {
+            await fsp.rename(temporaryPath, targetPath);
+        } catch {
+            throw new ConversationExportOutcomeUnknownError();
+        }
+        renamed = true;
+
+        try {
+            await assertOwnedPath(targetPath, temporaryIdentity, BigInt(payload.byteLength));
+            await assertConversationDestination(destination);
+            await destination.conversations.handle.sync();
+            await assertOwnedPath(targetPath, temporaryIdentity, BigInt(payload.byteLength));
+            await assertConversationDestination(destination);
+        } catch {
+            throw new ConversationExportOutcomeUnknownError();
+        }
+    } catch (error) {
+        primaryError = error;
+    }
+
+    if (temporaryHandle) {
+        const ownedHandle = temporaryHandle;
+        // The local now owns the sole close; invalidate the outer cleanup slot first.
+        // eslint-disable-next-line no-useless-assignment
+        temporaryHandle = undefined;
+        try {
+            await ownedHandle.close();
+        } catch (error) {
+            closeError ??= error;
+        }
+    }
+    if (!renamed && temporaryIdentity) {
+        try {
+            await removeIfOwned(temporaryPath, temporaryIdentity);
+        } catch (error) {
+            closeError ??= error;
+        }
+    }
+    if (primaryError !== undefined) throw primaryError;
+    if (closeError !== undefined) {
+        if (renamed) throw new ConversationExportOutcomeUnknownError();
+        throw closeError;
+    }
+}
+
+async function writeComplete(handle: FileHandle, payload: Buffer): Promise<void> {
+    let offset = 0;
+    while (offset < payload.byteLength) {
+        const { bytesWritten } = await handle.write(
+            payload,
+            offset,
+            payload.byteLength - offset,
+            offset
+        );
+        if (
+            !Number.isSafeInteger(bytesWritten) ||
+            bytesWritten <= 0 ||
+            bytesWritten > payload.byteLength - offset
+        ) {
+            throw new Error("Conversation write did not make valid progress.");
+        }
+        offset += bytesWritten;
+    }
+}
+
+async function replaceableFinalIdentity(targetPath: string): Promise<PathIdentity | null> {
+    try {
+        const stats = await fsp.lstat(targetPath, { bigint: true });
+        assertSafeRegularFile(stats);
+        return identityOf(stats);
+    } catch (error) {
+        if (isMissing(error)) return null;
+        throw error;
+    }
+}
+
+async function assertFinalUnchanged(
+    targetPath: string,
+    expected: PathIdentity | null
+): Promise<void> {
+    try {
+        const stats = await fsp.lstat(targetPath, { bigint: true });
+        assertSafeRegularFile(stats);
+        if (expected === null || !sameIdentity(expected, identityOf(stats))) {
+            throw new Error("Conversation final changed identity.");
+        }
+    } catch (error) {
+        if (isMissing(error) && expected === null) return;
+        throw error;
+    }
+}
+
+async function assertSafeFilePath(
+    filePath: string,
+    handle: FileHandle,
+    expected: PathIdentity,
+    expectedSize: bigint
+): Promise<void> {
+    const [descriptorStats, pathStats] = await Promise.all([
+        handle.stat({ bigint: true }),
+        fsp.lstat(filePath, { bigint: true })
+    ]);
+    assertSafeRegularFile(descriptorStats);
+    assertSafeRegularFile(pathStats);
+    if (
+        !sameIdentity(expected, identityOf(descriptorStats)) ||
+        !sameIdentity(expected, identityOf(pathStats)) ||
+        descriptorStats.size !== expectedSize ||
+        pathStats.size !== expectedSize
+    ) {
+        throw new Error("Conversation stage changed identity.");
+    }
+}
+
+async function assertOwnedPath(
+    filePath: string,
+    expected: PathIdentity,
+    expectedSize: bigint
+): Promise<void> {
+    const stats = await fsp.lstat(filePath, { bigint: true });
+    assertSafeRegularFile(stats);
+    if (!sameIdentity(expected, identityOf(stats)) || stats.size !== expectedSize) {
+        throw new Error("Conversation file changed identity.");
+    }
+}
+
+async function removeIfOwned(filePath: string, expected: PathIdentity): Promise<void> {
+    try {
+        const stats = await fsp.lstat(filePath, { bigint: true });
+        if (
+            stats.isFile() &&
+            !stats.isSymbolicLink() &&
+            stats.nlink === 1n &&
+            sameIdentity(expected, identityOf(stats))
+        ) {
+            await fsp.unlink(filePath);
+        }
+    } catch (error) {
+        if (!isMissing(error)) throw error;
+    }
+}
+
+function assertDirectory(stats: fs.BigIntStats): void {
+    if (!stats.isDirectory() || stats.isSymbolicLink()) {
+        throw new Error("Conversation destination is not a real directory.");
+    }
+}
+
+function assertSafeRegularFile(stats: fs.BigIntStats): void {
+    if (!stats.isFile() || stats.isSymbolicLink() || stats.nlink !== 1n) {
+        throw new Error("Conversation file is not a regular single-link file.");
+    }
+}
+
+function noFollowFlags(flags: number): number {
+    if (typeof fs.constants.O_NOFOLLOW !== "number") {
+        throw new Error("No-follow file opens are unavailable.");
+    }
+    return flags | (process.platform === "darwin" ? MACOS_O_NOFOLLOW_ANY : fs.constants.O_NOFOLLOW);
+}
+
+function identityOf(stats: { dev: bigint | number; ino: bigint | number }): PathIdentity {
+    return { dev: String(stats.dev), ino: String(stats.ino) };
+}
+
+function sameIdentity(left: PathIdentity, right: PathIdentity): boolean {
+    return left.dev === right.dev && left.ino === right.ino;
+}
+
+function isMissing(error: unknown): boolean {
+    return (error as NodeJS.ErrnoException).code === "ENOENT";
+}
+
+function isAlreadyExists(error: unknown): boolean {
+    return (error as NodeJS.ErrnoException).code === "EEXIST";
+}
+
+function publicExportError(error: unknown): Error {
+    return error instanceof ConversationExportOutcomeUnknownError
+        ? new Error(EXPORT_OUTCOME_UNKNOWN_ERROR)
+        : new Error(EXPORT_SAVE_ERROR);
 }
 
 /**
  * A readable, filesystem-safe file name: the display name or chat identifier with
- * anything outside [A-Za-z0-9._-] replaced by "_", plus a short guid hash so two
- * chats with the same name can never collide.
+ * anything outside [A-Za-z0-9._-] replaced by "_", plus a short guid hash to make
+ * collisions between chats with the same name unlikely.
  */
 export function chatFileName(chatRow: Record<string, unknown>, guid: string): string {
     const base =

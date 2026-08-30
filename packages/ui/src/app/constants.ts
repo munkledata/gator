@@ -1,7 +1,16 @@
+import type { ScheduledMessageScheduleInput } from '@bluebubbles/admin-contract';
+
+type ScheduleType = ScheduledMessageScheduleInput['type'];
+type IntervalType = Extract<
+    ScheduledMessageScheduleInput,
+    { type: 'recurring' }
+>['intervalType'];
+type LabeledOption<Value extends string> = { label: string; value: Value };
+
 // The webhook events a user can subscribe to. This list is HONEST: every value below is
 // actually emitted by the server today — either from the chat.db watcher (new-message /
-// updated-message), an explicit backend emit (message-send-error / new-server), or a live
-// Private-API helper event forwarded to socket + webhook sinks (group / participant / typing /
+// updated-message / message-deleted), an explicit backend emit (message-send-error / new-server),
+// or a live Private-API helper event forwarded to socket + webhook sinks (group / participant / typing /
 // read-status / FaceTime). Events with no producer were removed so the UI can't advertise a
 // subscription that never fires. When a new producer lands (e.g. theme/settings backups in a
 // later batch), add its event back here alongside the emitter — see the guard in
@@ -18,6 +27,10 @@ export const webhookEventOptions = [
     {
         label: 'Message Updates',
         value: 'updated-message'
+    },
+    {
+        label: 'Message Deletions',
+        value: 'message-deleted'
     },
     {
         label: 'Message Send Errors',
@@ -94,13 +107,6 @@ export const webhookEventOptions = [
     }
 ];
 
-export const scheduledMessageTypeOptions = [
-    {
-        label: 'Send Message',
-        value: 'send-message'
-    }
-];
-
 export const scheduleTypeOptions = [
     {
         label: 'One-Time',
@@ -110,7 +116,7 @@ export const scheduleTypeOptions = [
         label: 'Recurring',
         value: 'recurring'
     }
-];
+] satisfies ReadonlyArray<LabeledOption<ScheduleType>>;
 
 export const intervalTypeOpts = [
     {
@@ -133,12 +139,12 @@ export const intervalTypeOpts = [
         label: 'Year(s)',
         value: 'yearly'
     }
-];
+] satisfies ReadonlyArray<LabeledOption<IntervalType>>;
 
-export const intervalTypeToLabel: Record<string, string> = {
+export const intervalTypeToLabel = {
     'hourly': 'Hour(s)',
     'daily': 'Day(s)',
     'weekly': 'Week(s)',
     'monthly': 'Month(s)',
     'yearly': 'Year(s)'
-};
+} satisfies Record<IntervalType, string>;

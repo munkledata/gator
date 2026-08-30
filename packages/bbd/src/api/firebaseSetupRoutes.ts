@@ -25,21 +25,58 @@ export function mountFirebaseSetupRoutes(app: FastifyInstance, service: Firebase
         if (!isLoopback(request.ip)) {
             return reply.status(404).type("text/plain").send("Not found");
         }
-        const q = (request.query ?? {}) as { code?: string; state?: string; error?: string };
+        const q = (request.query ?? {}) as Record<string, unknown>;
+        const code = typeof q.code === "string" && q.code.length > 0 ? q.code : undefined;
+        const state = typeof q.state === "string" && q.state.length > 0 ? q.state : undefined;
+        const providerReturnedError = Object.hasOwn(q, "error");
         reply.header("Content-Type", "text/html; charset=utf-8");
+        reply.header("Cache-Control", "no-store");
         setSecurityHeaders(reply);
 
-        if (q.error) {
-            service.markError(`Google sign-in was cancelled or denied (${q.error}).`);
+        if (providerReturnedError) {
+            if (!state) {
+                return reply
+                    .status(400)
+                    .send(page("Something went wrong", "This sign-in response could not be verified. Close this window and restart setup."));
+            }
+            try {
+                service.cancel(state);
+            } catch {
+                return reply
+                    .status(400)
+                    .send(page("Something went wrong", "This sign-in response could not be verified. Close this window and restart setup."));
+            }
             return reply.send(page("Setup cancelled", "You can close this window and try again from Gator."));
         }
-        if (!q.code || !q.state) {
-            return reply.send(page("Something went wrong", "No authorization code was returned. Close this window and retry."));
+        if (!code || !state) {
+            // A state-bearing callback is an attempted use even when the provider omits the
+            // authorization code. Validate and consume it so it cannot be replayed later.
+            if (state) {
+                try {
+                    service.cancel(state);
+                } catch {
+                    return reply
+                        .status(400)
+                        .send(page("Something went wrong", "This sign-in response could not be verified. Close this window and restart setup."));
+                }
+            }
+            return reply
+                .status(400)
+                .send(page("Something went wrong", "No authorization code was returned. Close this window and retry."));
         }
 
         // Provisioning runs for minutes; don't block the response on it. Errors are
-        // captured into the service's status (surfaced in the app), so swallow here.
-        void service.complete(q.code, q.state).catch(() => undefined);
+        // captured into the service's status (surfaced in the app), so swallow only
+        // failures from work that passed the synchronous state-admission boundary.
+        let completion: Promise<void>;
+        try {
+            completion = service.complete(code, state);
+        } catch {
+            return reply
+                .status(400)
+                .send(page("Something went wrong", "This sign-in response could not be verified. Close this window and restart setup."));
+        }
+        void completion.catch(() => undefined);
         return reply.send(page("Gator is setting up Firebase…", "You can close this window and return to the app to watch progress."));
     });
 }

@@ -44,5 +44,6 @@ test("the CSP is tight: no inline/eval scripts, no framing, no foreign connects"
     assert.equal(directives.get("connect-src"), "'self'");
     assert.equal(directives.get("object-src"), "'none'");
     assert.equal(directives.get("base-uri"), "'self'");
+    assert.equal(directives.get("form-action"), "'self'");
     assert.equal(directives.get("frame-ancestors"), "'none'");
 });

@@ -1,47 +1,67 @@
-# rcs-sidecar/ops — prod host cookie-refresh
+# RCS scheduled refresh artifacts
 
-These are the **prod-host** artifacts that keep the RCS bridge's Google auth alive
-automatically (no manual cookie paste). They live here so the fix below is versioned
-and testable; on the prod Mac they are deployed to the paths shown.
+These files define the optional production-host job that asks Gator to refresh its RCS Google
+session every 15 minutes. They are versioned and tested here, but they are not installed or reloaded
+automatically by an application build.
 
-| Repo file | Deployed to (prod host) |
+| Repository file | Operator-installed path |
 |---|---|
 | `gator-rcs-refresh.py` | `~/bin/gator-rcs-refresh.py` |
 | `com.gator.rcs-refresh.plist` | `~/Library/LaunchAgents/com.gator.rcs-refresh.plist` |
 
-## What it does
+## Security and data flow
 
-The LaunchAgent runs the script on a `StartInterval` (900s / 15 min). Each run:
-1. reads the Google cookies from the logged-in **Firefox** profile (`cookies.sqlite`,
-   copied to dodge the WAL lock),
-2. reads Gator's per-boot admin token from its process args (never on disk), and
-3. `POST`s the cookies to the sidecar's `/api/v1/rcs/reauth-cookies`, which swaps the
-   live cookies and reconnects — keeping the bridge `connected:true`.
+The helper is intentionally credential-blind:
 
-Requires Firefox running with a **normal (non-private)** window logged into
-messages.google.com. Healthy log line (`~/Library/Logs/gator-rcs-refresh.log`):
-`reauth OK (HTTP 200) ...connected:true`.
+1. It validates and connects to the current user's
+   `~/Library/Application Support/gator-server/rcs-refresh.sock` Unix socket.
+2. It sends exactly `RCS-REFRESH/1` and no caller-supplied data.
+3. The daemon checks the enabled/pairing policy, reads only `google.com` and true Google-subdomain
+   cookies from Firefox, and either applies them to the running sidecar or stages them for recovery.
+4. The daemon returns only a version, a result from a fixed vocabulary, and a `stale` boolean.
 
-## The token-decoy bug (fixed 2026-07-18)
+The socket's directory is owner-only (`0700`) and the socket is `0600`. The helper validates type,
+owner, mode, and inode before using it. There is deliberately no process-list, HTTP, admin-token,
+cookie, or fallback transport. An older daemon therefore produces a safe `unavailable` result
+instead of making the helper search for a broader credential.
 
-Gator's command line carries **short decoy `bbd-local-auth=` fragments before the real
-~64-char token**. The old extractor took the *first* match
-(`grep -o 'bbd-local-auth=[a-f0-9]*' | head -1`), so it returned a 2-char decoy →
-`"no Gator local-auth token"` → cookies stopped refreshing → the bridge silently went
-`connected:false` and **all RCS sends failed**. The fix (`gator_local_auth_token`) takes
-the **longest** `bbd-local-auth=<value>` match. Regression test:
-`test_gator_rcs_refresh.py` (hermetic — mocks `ps`).
+When the daemon reports stale Firefox cookies, the helper preserves the existing best-effort
+Firefox reload. Its cooldown marker now lives under `~/Library/Caches/Gator`, with a `0700`
+directory and `0600` no-follow file. Logs contain only fixed results and live in the owner's
+`~/Library/Logs/gator-rcs-refresh.log` file with mode `0600`; launchd output goes to `/dev/null`.
+
+Routine refresh requires a normal (non-private) Firefox profile signed in to
+`messages.google.com`. Private windows do not persist the cookie database that the daemon reads.
+
+## Test locally
 
 ```bash
-python3 test_gator_rcs_refresh.py          # or: python3 -m pytest
+python3 packages/rcs-sidecar/ops/test_gator_rcs_refresh.py
+node --test scripts/rcs-refresh-boundary.test.mjs
 ```
 
-## Deploy / reload on the prod host
+The Python suite uses temporary local sockets and files. It does not read a real Firefox profile,
+contact a daemon, or invoke AppleScript.
+
+## Operator-controlled migration
+
+First install and restart a Gator build that provides the owner-only socket. Then inspect the plist:
+its checked-in `ProgramArguments` path targets the production account `/Users/bubbles`; change that
+single argument when installing for a different account. `ProgramArguments` is an argument array,
+so paths containing spaces are passed directly without shell parsing.
 
 ```bash
-cp gator-rcs-refresh.py ~/bin/gator-rcs-refresh.py
-cp com.gator.rcs-refresh.plist ~/Library/LaunchAgents/
-launchctl bootout  gui/$(id -u)/com.gator.rcs-refresh 2>/dev/null || true
+install -m 0700 packages/rcs-sidecar/ops/gator-rcs-refresh.py ~/bin/gator-rcs-refresh.py
+install -m 0600 packages/rcs-sidecar/ops/com.gator.rcs-refresh.plist \
+  ~/Library/LaunchAgents/com.gator.rcs-refresh.plist
+plutil -lint ~/Library/LaunchAgents/com.gator.rcs-refresh.plist
+launchctl bootout gui/$(id -u)/com.gator.rcs-refresh 2>/dev/null || true
 launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.gator.rcs-refresh.plist
-python3 ~/bin/gator-rcs-refresh.py         # run once now; expect "reauth OK ... connected:true"
+python3 ~/bin/gator-rcs-refresh.py
+tail -5 ~/Library/Logs/gator-rcs-refresh.log
 ```
+
+A healthy live refresh ends with `refresh result=applied stale=false` (or `staged` while the RCS
+sidecar is restarting). `disabled`, `unpaired`, `missing-cookies`, and `unavailable` are safe failure
+states to diagnose in the dashboard. No deployment or LaunchAgent reload is performed by the test
+suite or repository changes; production verification remains an explicit operator step.

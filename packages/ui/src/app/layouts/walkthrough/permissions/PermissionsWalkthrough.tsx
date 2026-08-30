@@ -1,38 +1,36 @@
 import React from 'react';
 import {
     Box,
-    Text,
-    Image
+    Text
 } from '@mantine/core';
 import { PermissionRequirements } from '../../../components/PermissionRequirements';
-import FullDiskImage from '../../../../images/walkthrough/full-disk-access.png';
-import SystemPreferencesImage from '../../../../images/walkthrough/system-preferences.png';
+import { PageTitle, SectionTitle } from '../../../components/PageHeading';
 
-export const PermissionsWalkthrough = (): JSX.Element => {
+export const PermissionsWalkthrough = (): React.JSX.Element => {
     return (
         <Box>
             <Box px={20}>
-                <Text fz='4xl'>Permissions</Text>
+                <PageTitle>Permissions</PageTitle>
                 <Text fz='md' mt={20}>
-                    Before setting up Gator, we need to make sure that the app is given the correct permissions
-                    so that it can operate. The main permission that is required is the <strong>Full Disk Access</strong>&nbsp;
-                    permission. This will allow Gator to read the iMessage database and provide notifications for
-                    new messages. Accessibility permissions are optional and are not required for the base Gator functionality.
+                    Gator requires <strong>Full Disk Access</strong> to read the Messages database and detect new iMessage
+                    activity. Accessibility is optional and is not required for basic messaging.
                 </Text>
                 <Text fz='md' mt={20}>
-                    Here is an evaluation of your current permissions. If Full Disk Access is not enabled, you will not be
-                    able to use Gator
+                    The permission check below reports this Mac&apos;s current status. Full Disk Access must pass before
+                    Gator can read or serve iMessage data.
                 </Text>
                 <Box my={12} />
                 <PermissionRequirements />
-                <Text fz='lg' my={20}><b>Quick Guide</b></Text>
+                <SectionTitle my={20}>Quick Guide</SectionTitle>
                 <Text fz='md' mt={20}>
-                    Use the gear icon next to a permission failure above to open System Preferences,
-                    then add/enable Gator:
+                    Use the gear button next to Full Disk Access or Accessibility to open that permission in System
+                    Settings. Turn on Gator in the app list. If Gator is not listed, use the add button and choose Gator
+                    from Applications.
                 </Text>
-                <Image src={SystemPreferencesImage} style={{ borderRadius: 'var(--mantine-radius-md)' }} my={8} />
-                <Image src={FullDiskImage} style={{ borderRadius: 'var(--mantine-radius-md)' }} my={8} />
-
+                <Text fz='md' mt={12}>
+                    Return to Gator and choose Refresh macOS permissions. If macOS asks you to quit and reopen Gator
+                    after changing Full Disk Access, do so before continuing.
+                </Text>
             </Box>
         </Box>
     );

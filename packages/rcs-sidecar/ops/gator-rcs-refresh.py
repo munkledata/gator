@@ -1,178 +1,308 @@
 #!/usr/bin/env python3
-"""
-Gator RCS cookie auto-refresh.
+# SPDX-License-Identifier: AGPL-3.0-or-later
+"""Ask the local Gator daemon to refresh RCS credentials.
 
-Reads the Google session cookies from a logged-in Firefox profile and hands them to
-Gator's RCS "re-authenticate" endpoint, so the RCS bridge stays connected without any
-manual copy/paste. Runs on a schedule (via a LaunchAgent) and is a no-op-safe when
-Firefox isn't logged in or Gator isn't running.
-
-Requires: a NORMAL (non-private) Firefox window logged into messages.google.com, kept
-open. Private windows never persist cookies to disk, so they can't be read here.
+This scheduled helper is deliberately credential-blind. It sends one fixed request to an
+owner-only Unix socket and accepts one small, fixed-shape result. The Gator daemon—not this
+process—reads Firefox, builds the cookie header, and talks to the RCS sidecar.
 """
+
 import datetime
-import glob
 import json
 import os
-import re
-import shutil
-import sqlite3
+import socket
+import stat
 import subprocess
 import sys
-import tempfile
-import urllib.error
-import urllib.request
+import time
 
 HOME = os.path.expanduser("~")
-PROFILE_GLOB = f"{HOME}/Library/Application Support/Firefox/Profiles/*/cookies.sqlite"
-GATOR = "http://127.0.0.1:1235"
-LOG = f"{HOME}/Library/Logs/gator-rcs-refresh.log"
-REQUIRED = ("SID", "HSID", "SSID", "APISID", "SAPISID")
+SOCKET_PATH = os.path.join(HOME, "Library", "Application Support", "gator-server", "rcs-refresh.sock")
+LOG = os.path.join(HOME, "Library", "Logs", "gator-rcs-refresh.log")
+NUDGE_STAMP = os.path.join(HOME, "Library", "Caches", "Gator", "rcs-firefox-nudge")
 
-# The ONE cookie whose staleness actually breaks the bridge. Firefox re-sets it roughly every
-# 10 minutes while a Google tab is live, and libgm has no code to rotate it itself — so if that
-# tab wedges (observed 2026-07-27: the page "appeared stuck"), the jar stops moving and every
-# scrape after that ships a superseded value. The jar still looks COMPLETE, which is why
-# completeness alone was never a sufficient health check.
-ROTATING = "__Secure-1PSIDTS"
-STALE_AFTER_S = 45 * 60          # several missed rotations of slack, so a slept laptop is fine
-NUDGE_COOLDOWN_S = 30 * 60       # never reload the tab more than twice an hour
-NUDGE_STAMP = "/tmp/gator-rcs-firefox-nudge"
+REQUEST = b"RCS-REFRESH/1\n"
+RESPONSE_VERSION = 1
+MAX_RESPONSE_BYTES = 1_024
+SOCKET_TIMEOUT_S = 70
+NUDGE_COOLDOWN_S = 30 * 60
+MAX_LOG_BYTES = 1024 * 1024
 
-
-def log(msg: str) -> None:
-    os.makedirs(os.path.dirname(LOG), exist_ok=True)
-    with open(LOG, "a") as f:
-        f.write(f"[{datetime.datetime.now():%Y-%m-%d %H:%M:%S}] {msg}\n")
-
-
-def read_google_cookies() -> dict:
-    """Return {name: value} for all *.google.com cookies across Firefox profiles.
-
-    Also records the age of ROTATING (seconds) on the returned dict via `_rotating_age`, so the
-    caller can tell a wedged-but-complete jar from a healthy one."""
-    best: dict = {}
-    best_age = None
-    for db in glob.glob(PROFILE_GLOB):
-        tmp = tempfile.mkdtemp()
-        try:
-            dst = os.path.join(tmp, "c.sqlite")
-            shutil.copy(db, dst)  # copy so Firefox's live lock/WAL doesn't block us
-            for ext in ("-wal", "-shm"):
-                if os.path.exists(db + ext):
-                    shutil.copy(db + ext, dst + ext)
-            con = sqlite3.connect(dst)
-            rows = con.execute(
-                "SELECT name, value, lastAccessed, creationTime FROM moz_cookies "
-                "WHERE host LIKE '%google.com'"
-            ).fetchall()
-            con.close()
-            cmap = {name: value for name, value, _la, _ct in rows}  # last write wins per name
-            # Newest of lastAccessed/creationTime (microseconds): a re-set cookie gets a new
-            # creationTime, a plain read only moves lastAccessed — so neither alone is reliable.
-            rot = [max(la or 0, ct or 0) for name, _v, la, ct in rows if name == ROTATING]
-            age = (datetime.datetime.now().timestamp() - max(rot) / 1_000_000) if rot else None
-            # Prefer the profile that actually holds the auth cookies.
-            if sum(c in cmap for c in REQUIRED) > sum(c in best for c in REQUIRED):
-                best = cmap
-                best_age = age
-        except Exception as e:  # a locked/corrupt profile shouldn't kill the run
-            log(f"skip profile {db}: {e}")
-        finally:
-            shutil.rmtree(tmp, ignore_errors=True)
-    if best:
-        best["_rotating_age"] = best_age  # popped by main() before the cookies are sent
-    return best
+RESULTS = frozenset(
+    (
+        "applied",
+        "staged",
+        "disabled",
+        "unpaired",
+        "missing-cookies",
+        "unavailable",
+        "busy",
+        "invalid-request",
+        "shutting-down",
+    )
+)
+SUCCESS_RESULTS = frozenset(("applied", "staged"))
 
 
-def nudge_firefox() -> None:
-    """Reload messages.google.com in Firefox, so a wedged tab starts rotating cookies again.
+class RefreshProtocolError(Exception):
+    """Internal fixed-protocol failure. Its prose is never written to logs."""
 
-    Rate-limited: a genuinely logged-out Firefox would otherwise be reloaded every 15 minutes
-    forever. Best-effort and always non-fatal — the refresh itself still runs either way."""
+
+def _current_uid():
+    if not hasattr(os, "geteuid"):
+        raise RefreshProtocolError("ownership checks unavailable")
+    return os.geteuid()
+
+
+def _no_follow_flags(flags):
+    no_follow = getattr(os, "O_NOFOLLOW", None)
+    if no_follow is None:
+        raise RefreshProtocolError("no-follow file opens unavailable")
+    return flags | no_follow | getattr(os, "O_CLOEXEC", 0)
+
+
+def _same_identity(left, right):
+    return left.st_dev == right.st_dev and left.st_ino == right.st_ino
+
+
+def _assert_owned_directory(info, private):
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != _current_uid():
+        raise RefreshProtocolError("directory ownership rejected")
+    if private and stat.S_IMODE(info.st_mode) != 0o700:
+        raise RefreshProtocolError("directory mode rejected")
+
+
+def _assert_owned_file(info):
+    if not stat.S_ISREG(info.st_mode) or info.st_uid != _current_uid() or info.st_nlink != 1:
+        raise RefreshProtocolError("file ownership rejected")
+
+
+def _open_verified_directory(directory, create=False, private=False):
+    if create:
+        os.makedirs(directory, mode=0o700, exist_ok=True)
+    before = os.lstat(directory)
+    _assert_owned_directory(before, False)
+    descriptor = os.open(
+        directory,
+        _no_follow_flags(os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)),
+    )
     try:
-        last = os.path.getmtime(NUDGE_STAMP)
-        if datetime.datetime.now().timestamp() - last < NUDGE_COOLDOWN_S:
-            return
-    except OSError:
-        pass  # no stamp yet → first nudge is allowed
+        opened = os.fstat(descriptor)
+        after = os.lstat(directory)
+        _assert_owned_directory(opened, False)
+        _assert_owned_directory(after, False)
+        if not _same_identity(before, opened) or not _same_identity(opened, after):
+            raise RefreshProtocolError("directory identity changed")
+        if private:
+            os.fchmod(descriptor, 0o700)
+            _assert_owned_directory(os.fstat(descriptor), True)
+        return descriptor
+    except Exception:
+        os.close(descriptor)
+        raise
+
+
+def log(message):
+    """Append one internally-generated line without following a planted log symlink."""
+    descriptor = None
+    directory_descriptor = None
     try:
-        open(NUDGE_STAMP, "w").close()
-    except OSError:
+        directory = os.path.dirname(LOG)
+        directory_descriptor = _open_verified_directory(directory, create=True)
+        descriptor = os.open(
+            os.path.basename(LOG),
+            _no_follow_flags(os.O_WRONLY | os.O_APPEND | os.O_CREAT),
+            0o600,
+            dir_fd=directory_descriptor,
+        )
+        info = os.fstat(descriptor)
+        _assert_owned_file(info)
+        os.fchmod(descriptor, 0o600)
+        if info.st_size > MAX_LOG_BYTES:
+            os.ftruncate(descriptor, 0)
+        stamp = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        os.write(descriptor, "[{}] {}\n".format(stamp, message).encode("utf-8", "strict"))
+    except Exception:
+        # launchd captures no output. Logging is best-effort and never weakens the refresh boundary.
         pass
-    # `tell application "Firefox"` has no tab API, so drive it through the UI: focus the app and
-    # reload the front window. Harmless if the front tab isn't Google — it just reloads a page.
+    finally:
+        if descriptor is not None:
+            os.close(descriptor)
+        if directory_descriptor is not None:
+            os.close(directory_descriptor)
+
+
+def _validated_socket_identity(socket_path):
+    directory = os.path.dirname(socket_path)
+    directory_descriptor = _open_verified_directory(directory, private=True)
+    try:
+        before = os.lstat(socket_path)
+        if (
+            not stat.S_ISSOCK(before.st_mode)
+            or before.st_uid != _current_uid()
+            or stat.S_IMODE(before.st_mode) != 0o600
+        ):
+            raise RefreshProtocolError("socket ownership rejected")
+        return before
+    finally:
+        os.close(directory_descriptor)
+
+
+def _unique_json_object(pairs):
+    value = {}
+    for key, item in pairs:
+        if key in value:
+            raise RefreshProtocolError("duplicate response field rejected")
+        value[key] = item
+    return value
+
+
+def _validate_response(raw):
+    try:
+        payload = json.loads(
+            raw.decode("utf-8", "strict"),
+            object_pairs_hook=_unique_json_object,
+        )
+    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise RefreshProtocolError("response encoding rejected") from error
+    if not isinstance(payload, dict) or set(payload) != {"version", "result", "stale"}:
+        raise RefreshProtocolError("response shape rejected")
+    if type(payload["version"]) is not int or payload["version"] != RESPONSE_VERSION:
+        raise RefreshProtocolError("response version rejected")
+    if not isinstance(payload["result"], str) or payload["result"] not in RESULTS:
+        raise RefreshProtocolError("response value rejected")
+    if type(payload["stale"]) is not bool:
+        raise RefreshProtocolError("response stale flag rejected")
+    return payload
+
+
+def trigger_refresh():
+    """Send the fixed request and return a validated fixed-vocabulary response."""
+    before = _validated_socket_identity(SOCKET_PATH)
+    client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        client.settimeout(SOCKET_TIMEOUT_S)
+        client.connect(SOCKET_PATH)
+        after = os.lstat(SOCKET_PATH)
+        if not _same_identity(before, after):
+            raise RefreshProtocolError("socket identity changed")
+        client.sendall(REQUEST)
+        client.shutdown(socket.SHUT_WR)
+        chunks = []
+        total = 0
+        while True:
+            chunk = client.recv(min(4_096, MAX_RESPONSE_BYTES + 1 - total))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+            if total > MAX_RESPONSE_BYTES:
+                raise RefreshProtocolError("response too large")
+        return _validate_response(b"".join(chunks))
+    finally:
+        client.close()
+
+
+def _marker_age_seconds():
+    directory = os.path.dirname(NUDGE_STAMP)
+    directory_descriptor = _open_verified_directory(directory, create=True, private=True)
+    descriptor = None
+    try:
+        try:
+            descriptor = os.open(
+                os.path.basename(NUDGE_STAMP),
+                _no_follow_flags(os.O_RDONLY),
+                dir_fd=directory_descriptor,
+            )
+        except FileNotFoundError:
+            return None
+        info = os.fstat(descriptor)
+        _assert_owned_file(info)
+        os.fchmod(descriptor, 0o600)
+        info = os.fstat(descriptor)
+        if stat.S_IMODE(info.st_mode) != 0o600:
+            raise RefreshProtocolError("marker mode rejected")
+        return max(0, time.time() - info.st_mtime)
+    finally:
+        if descriptor is not None:
+            os.close(descriptor)
+        os.close(directory_descriptor)
+
+
+def _record_nudge():
+    directory = os.path.dirname(NUDGE_STAMP)
+    directory_descriptor = _open_verified_directory(directory, create=True, private=True)
+    descriptor = None
+    try:
+        descriptor = os.open(
+            os.path.basename(NUDGE_STAMP),
+            _no_follow_flags(os.O_WRONLY | os.O_CREAT),
+            0o600,
+            dir_fd=directory_descriptor,
+        )
+        info = os.fstat(descriptor)
+        _assert_owned_file(info)
+        os.fchmod(descriptor, 0o600)
+        os.utime(descriptor, None)
+        return True
+    except Exception:
+        return False
+    finally:
+        if descriptor is not None:
+            os.close(descriptor)
+        os.close(directory_descriptor)
+
+
+def nudge_firefox():
+    """Rate-limited, best-effort reload of Firefox's front tab after bbd reports staleness."""
+    try:
+        age = _marker_age_seconds()
+    except Exception:
+        log("firefox nudge result=unavailable")
+        return
+    if age is not None and age < NUDGE_COOLDOWN_S:
+        return
+    try:
+        recorded = _record_nudge()
+    except Exception:
+        recorded = False
+    if not recorded:
+        log("firefox nudge result=unavailable")
+        return
+
     script = (
         'tell application "System Events" to tell process "Firefox" '
         'to keystroke "r" using command down'
     )
     try:
-        r = subprocess.run(["osascript", "-e", script], capture_output=True, text=True, timeout=15)
-        if r.returncode == 0:
-            log("firefox looked wedged — reloaded its front tab to restart cookie rotation")
-        else:
-            log(f"firefox nudge failed (needs Accessibility permission for the script runner?): {r.stderr.strip()[:120]}")
-    except Exception as e:
-        log(f"firefox nudge error: {e}")
+        result = subprocess.run(
+            ["/usr/bin/osascript", "-e", script],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=15,
+            check=False,
+        )
+        log("firefox nudge result={}".format("applied" if result.returncode == 0 else "unavailable"))
+    except Exception:
+        log("firefox nudge result=unavailable")
 
 
-def gator_local_auth_token() -> str:
-    """The per-boot admin token, read from Gator's own process args (never on disk).
-
-    Gator's command line carries SHORT decoy 'bbd-local-auth=' fragments alongside the
-    real token, so grabbing the first match (head -1) returned a 2-char decoy and the
-    reauth POST failed with 'no Gator local-auth token'. Match every occurrence and pick
-    the LONGEST value (the real ~64-char token) — robust to ordering and token charset."""
-    out = subprocess.run(
-        "ps -Aww -o command",
-        shell=True, capture_output=True, text=True,
-    ).stdout
-    tokens = re.findall(r"bbd-local-auth=(\S+)", out)
-    return max(tokens, key=len) if tokens else ""
-
-
-def main() -> int:
-    cookies = read_google_cookies()
-    if not cookies:
-        log("no google cookies found — is Firefox open + logged into messages.google.com (normal window)?")
-        return 1
-    rotating_age = cookies.pop("_rotating_age", None)
-
-    missing = [c for c in REQUIRED if c not in cookies]
-    if missing:
-        log(f"missing required cookies {missing} — Firefox not fully logged into Google")
-        return 1
-
-    # A COMPLETE but frozen jar is the failure mode a completeness check cannot see. Nudge the
-    # tab, then send the cookies anyway: stale ones are often still accepted, and refusing to
-    # try would turn a maybe into a certain failure.
-    if rotating_age is not None and rotating_age > STALE_AFTER_S:
-        log(f"{ROTATING} is {int(rotating_age / 60)}min old (> {STALE_AFTER_S // 60}min) — firefox tab looks stuck")
-        nudge_firefox()
-
-    token = gator_local_auth_token()
-    if not token:
-        log("no Gator local-auth token — is Gator running (launched from Finder)?")
-        return 1
-
-    header = "; ".join(f"{k}={v}" for k, v in cookies.items())
-    body = json.dumps({"cookies": header}).encode()
-    req = urllib.request.Request(
-        f"{GATOR}/api/v1/rcs/reauth-cookies",
-        data=body, method="POST",
-        headers={"x-bbd-local-auth": token, "Content-Type": "application/json"},
-    )
+def main():
     try:
-        resp = urllib.request.urlopen(req, timeout=25)
-        payload = resp.read().decode()[:200]
-        log(f"reauth OK (HTTP {resp.status}) {payload}")
-        return 0
-    except urllib.error.HTTPError as e:
-        log(f"reauth FAILED (HTTP {e.code}): {e.read().decode()[:200]}")
-        return 1
-    except Exception as e:
-        log(f"reauth error: {e}")
-        return 1
+        outcome = trigger_refresh()
+    except Exception:
+        outcome = {"result": "unavailable", "stale": False}
+
+    if outcome["stale"]:
+        nudge_firefox()
+    log(
+        "refresh result={} stale={}".format(
+            outcome["result"],
+            "true" if outcome["stale"] else "false",
+        )
+    )
+    return 0 if outcome["result"] in SUCCESS_RESULTS else 1
 
 
 if __name__ == "__main__":

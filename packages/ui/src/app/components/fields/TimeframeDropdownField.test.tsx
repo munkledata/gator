@@ -1,35 +1,41 @@
-import { describe, test, expect, vi, afterEach } from "vitest";
-import { renderWithProviders, screen, userEvent, cleanup } from "../../../test/testUtils";
-
+import { afterEach, describe, expect, test, vi } from "vitest";
+import { cleanup, renderWithProviders, screen, userEvent } from "../../../test/testUtils";
 import { TimeframeDropdownField } from "./TimeframeDropdownField";
 
-// globals:false disables Testing Library's automatic per-test cleanup, so do it here.
 afterEach(cleanup);
 
-// TimeframeDropdownField wraps a Mantine NativeSelect (a real <select>) with four
-// timeframe options and calls onChange with the option's numeric day value.
 describe("TimeframeDropdownField", () => {
-    test("renders all four timeframe options", () => {
-        renderWithProviders(<TimeframeDropdownField selectedDays={180} />);
+    test("renders all five truthful calendar ranges", () => {
+        renderWithProviders(<TimeframeDropdownField selectedRange="30-days" />);
 
-        for (const label of ["All Time", "Past Year", "Past 6 Months", "Past Month"]) {
+        for (const label of [
+            "All Time",
+            "Today",
+            "Last 7 Calendar Days",
+            "Last 30 Calendar Days",
+            "Last 365 Calendar Days"
+        ]) {
             expect(screen.getByRole("option", { name: label })).toBeInTheDocument();
         }
     });
 
-    test("reflects selectedDays as the currently selected value", () => {
-        renderWithProviders(<TimeframeDropdownField selectedDays={365} />);
-
-        expect(screen.getByRole("combobox")).toHaveValue("365");
+    test("reflects the selected range", () => {
+        renderWithProviders(<TimeframeDropdownField selectedRange="365-days" />);
+        expect(screen.getByRole("combobox", { name: "Statistics timeframe" })).toHaveValue("365-days");
     });
 
-    test("calls onChange with the numeric value of the chosen option", async () => {
+    test("returns the validated wire enum value selected by the user", async () => {
         const onChange = vi.fn();
-        renderWithProviders(<TimeframeDropdownField selectedDays={180} onChange={onChange} />);
+        renderWithProviders(
+            <TimeframeDropdownField selectedRange="30-days" onChange={onChange} />
+        );
 
-        await userEvent.selectOptions(screen.getByRole("combobox"), "365");
+        await userEvent.selectOptions(
+            screen.getByRole("combobox", { name: "Statistics timeframe" }),
+            "7-days"
+        );
 
-        expect(onChange).toHaveBeenCalledWith(365);
-        expect(onChange).toHaveBeenCalledTimes(1);
+        expect(onChange).toHaveBeenCalledOnce();
+        expect(onChange).toHaveBeenCalledWith("7-days");
     });
 });

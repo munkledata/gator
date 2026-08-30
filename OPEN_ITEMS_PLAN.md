@@ -1,5 +1,9 @@
 # Open Items Plan
 
+> **Historical snapshot — superseded 2026-08-04.** This document preserves dated planning evidence.
+> For current priorities and open/closed status, use
+> [`REMEDIATION_PLAN_2026-08-03.md`](REMEDIATION_PLAN_2026-08-03.md) for current repository-wide status.
+
 > **STATUS: Phase 1 COMPLETE (2026-07-17) — 1.1 and 1.2 both shipped and verified. Also done the
 > same day (pulled forward from the backlog / added by owner request): first-class VCF
 > contact-card send (`send-contact` + `supports_send_contact`, bbd 688 → 702 tests, protocol
@@ -7,10 +11,11 @@
 > wired into root `build`, `release`, and `build-x64.sh`; keeps root + server + ui `package.json`
 > in lockstep, covered by `npm test` at the repo root). Gator **2.0.1 built and deployed to the prod
 > MacBook** (verified: version + `send-contact` marker flipped, daemon on 1235, local + public
-> ping green). Phases 2–5 remain open.** This plan collects everything still open after
+> ping green). Phases 2–5 remained open at that checkpoint.** This plan collected the items open after
 > the full documentation audit of 2026-07-17, which verified that all items marked complete in
 > `SCHEMA_GAPS_PLAN.md`, `TEST_COVERAGE_PLAN.md`, `UI_COVERAGE_PLAN.md`, and `analysis.md` /
-> `AUDIT_FOLLOWUPS.md` are genuinely done (zero false claims). What follows is the remainder,
+> `AUDIT_FOLLOWUPS.md` were reported complete with no false completion claims at that checkpoint.
+> That result is dated evidence, not a current all-clear. What follows is the historical remainder,
 > ordered by what can be done here and now first. Tasks are written to be executable
 > independently; each has done-criteria.
 
@@ -121,8 +126,9 @@ N × interval; `docs/PROD_OPS.md` updated to describe the new behavior.
 
 ## Phase 4 — lockfile regeneration (S10/S16) [trusted-registry]
 
-Current state (measured 2026-07-17): 119 of 1,105 external deps carry `integrity`; ~986 do
-not, and the lockfile still pins the non-existent `lodash@4.18.1`. On a machine with direct
+Historical state (measured 2026-07-17): 119 of 1,105 external deps carried `integrity`; ~986 did
+not. This plan incorrectly described `lodash@4.18.1` as nonexistent; it is a real npm release.
+The actual unresolved concern was missing lockfile provenance metadata. On a machine with direct
 npmjs.org access:
 
 ```bash
@@ -133,8 +139,8 @@ npm test -w @bluebubbles/bbd && npm test -w @bluebubbles/protocol && npm test -w
 # commit the regenerated lockfile
 ```
 
-**Done when:** every external dep in `package-lock.json` has `integrity` + `resolved`, lodash
-resolves to a real version, all three suites pass, CI (`npm ci`) is green.
+**Done when:** every external dep in `package-lock.json` has `integrity` + `resolved`, registry
+provenance is verified, all three suites pass, CI (`npm ci`) is green.
 **Effort:** ~1 hour on the right machine. Blocked until one is available.
 
 ## Phase 5 — EOL toolchain bump (S18) [trusted-registry]

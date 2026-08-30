@@ -30,7 +30,7 @@ export class AppleScriptFallback {
     }
 
     async sendText(input: AppleScriptSendInput): Promise<void> {
-        this.#logger.debug(`AppleScript send to ${input.chatGuid}`);
+        this.#logger.debug("AppleScript send started");
         await this.#runner.run(SEND_TEXT_SCRIPT, [input.chatGuid, input.text ?? ""]);
     }
 }

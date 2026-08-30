@@ -1,0 +1,86 @@
+import type { Logger } from "../core/logger";
+import { formatSafeErrorMetadata } from "../core/safeError";
+import type { WebhookSubscriber } from "../webhooks/WebhookSubscriber";
+import { RcsSender, type RcsSidecarSource } from "./RcsSender";
+
+export interface RcsOutboundSidecar extends RcsSidecarSource {
+    isAvailable(): boolean;
+    isRunning(): boolean;
+}
+
+export interface RcsOutboundCompositionOptions {
+    enabled: () => boolean;
+    emitToAuthed: (event: string, data: unknown) => void;
+    webhook: Pick<WebhookSubscriber, "onEvent">;
+    logger: Logger;
+}
+
+export interface RcsOutboundComposition {
+    sender: RcsSender;
+    attachSidecar(sidecar: RcsOutboundSidecar): void;
+    isAvailable(): boolean;
+    isReady(): boolean;
+    isActive(): boolean;
+    emitSendError(
+        tempGuid: string,
+        chatGuid: string,
+        errorCode: number,
+        retryable?: boolean
+    ): void;
+}
+
+/** Compose outbound RCS routing and its socket/webhook failure publisher around one late-bound child. */
+export function composeRcsOutbound(
+    options: RcsOutboundCompositionOptions
+): RcsOutboundComposition {
+    let sidecar: RcsOutboundSidecar | null = null;
+    const sender = new RcsSender({
+        source: () => {
+            if (!sidecar) throw new Error("RCS sidecar is unavailable");
+            return sidecar;
+        },
+        logger: options.logger,
+        // Backend composition registers this same singleton as its final supervised service.
+        // Keep admission closed until every earlier dependency has started successfully.
+        startClosed: true
+    });
+
+    return {
+        sender,
+        attachSidecar(candidate) {
+            if (sidecar !== null) {
+                throw new Error("RCS outbound sidecar is already attached");
+            }
+            sidecar = candidate;
+        },
+        isAvailable: () => sidecar?.isAvailable() ?? false,
+        isReady: () => sidecar?.isRunning() ?? false,
+        isActive: () => Boolean(options.enabled() && sender),
+        emitSendError(tempGuid, chatGuid, errorCode, retryable = false) {
+            // `retryable` is true only when dispatch provably never began. Ambiguous send failures
+            // and delivery-phase failures remain false so callers retain their idempotency entry.
+            const dto = {
+                guid: tempGuid,
+                tempGuid,
+                chatGuid,
+                error: errorCode || 1,
+                isFromMe: true,
+                retryable
+            };
+            // Preserve the established fanout boundary: the socket gets this exact object first;
+            // a synchronous socket failure prevents webhook delivery rather than changing order.
+            options.emitToAuthed("message-send-error", dto);
+            void options.webhook
+                .onEvent("message-send-error", dto)
+                .catch(error => {
+                    try {
+                        options.logger.error(
+                            `backend: webhook delivery failed; source=rcs-send-error; ${formatSafeErrorMetadata(error)}`
+                        );
+                    } catch {
+                        // Broken diagnostics cannot create a second, unobserved fanout failure.
+                    }
+                });
+        }
+    };
+}

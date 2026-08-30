@@ -1,18 +1,52 @@
-import type { Config } from "./configSchema";
-import { SECRET_TOP_LEVEL_KEYS } from "./sanitize";
+import { randomUUID } from "node:crypto";
+import { z } from "zod";
+import {
+    hasOnlyAcceptedConfigPatchKeys,
+    SERVER_PASSWORD_MINIMUM_MESSAGE,
+    serverPasswordMeetsMinimum,
+    type ConfigAuthority
+} from "@bluebubbles/admin-contract";
+import {
+    assertNoRetiredConfigFields,
+    type Config,
+    ProxyServiceSchema
+} from "./configSchema";
+import { isSecureServerAddress } from "./serverAddress";
+import { normalizeCredentialFreeSmbUrl } from "./sanitize";
 import type { ConfigStore } from "../data/config-db/ConfigStore";
 import type { EventBus } from "../core/bus";
 import type { Logger } from "../core/logger";
 
-// Keys whose value must NOT ride along in a config-changed payload (the bus is in-process and
-// currently has no subscribers, but a future socket/log forwarder would otherwise leak the
-// hydrated secret). `notifications` is included because it nests the FCM/VAPID secrets.
-const REDACTED_CHANGE_KEYS = new Set<string>([...SECRET_TOP_LEVEL_KEYS, "notifications"]);
+const SMB_URL_PATCH_KEYS = ["messageBackupSmbUrl", "message_backup_smb_url"] as const;
+const PROXY_SERVICE_PATCH_KEYS = ["proxyService", "proxy_service"] as const;
+const SERVER_ADDRESS_PATCH_KEYS = ["serverAddress", "server_address"] as const;
+const SERVER_PASSWORD_PATCH_KEY = "password" as const;
+const CredentialFreeSmbUrlSchema = z.unknown().refine(
+    value => normalizeCredentialFreeSmbUrl(value) !== null,
+    "configured SMB share address is invalid"
+);
+const ProxyServicePatchValueSchema = ProxyServiceSchema.optional();
+const SecureServerAddressSchema = z.unknown().refine(
+    isSecureServerAddress,
+    "configured server address is invalid"
+);
+const ServerPasswordPatchValueSchema = z.unknown().refine(
+    serverPasswordMeetsMinimum,
+    SERVER_PASSWORD_MINIMUM_MESSAGE
+);
+const UNSUPPORTED_CONFIG_PATCH_MESSAGE = "Unsupported fields cannot be updated through configuration";
+const CONFIG_REVISION_EXHAUSTED_MESSAGE = "Configuration revision space is exhausted";
+
+function unsupportedConfigPatchError(): z.ZodError {
+    return new z.ZodError([{
+        code: z.ZodIssueCode.custom,
+        path: [],
+        message: UNSUPPORTED_CONFIG_PATCH_MESSAGE
+    }]);
+}
 
 export interface ConfigChange {
     key: string;
-    previous: unknown;
-    next: unknown;
 }
 
 /** The bus channel ConfigService publishes on. */
@@ -20,38 +54,176 @@ export interface ConfigEvents {
     "config-changed": ConfigChange[];
 }
 
+export interface ConfigServiceSnapshot {
+    readonly authority: Readonly<ConfigAuthority>;
+    /** Detached from both the persistence store and ConfigService's retained committed value. */
+    readonly config: Config;
+}
+
+export type ConfigPostCommit = (
+    committed: Config,
+    authority: Readonly<ConfigAuthority>
+) => void;
+
 /**
  * The reconcile loop.
  *
  * Applies a config patch through the store, diffs old vs new, and broadcasts the
- * changed keys on the event bus. Subscribers (the tunnel, the notification registry,
- * the private-api toggle, …) react only to the keys they care about — replacing the
+ * changed keys on the event bus. Subscribers (the tunnel, notification registry, and retained
+ * compatibility observers) react only to the keys they care about — replacing the
  * legacy monolithic `handleConfigUpdate` chain that knew about every consumer.
  */
 export class ConfigService {
     readonly #store: ConfigStore;
     readonly #bus: EventBus<ConfigEvents>;
     readonly #logger: Logger;
+    readonly #generation: string;
+    #revision = 0;
+    #committedConfig: Config;
+    #writeChain: Promise<void> = Promise.resolve();
 
-    constructor(store: ConfigStore, bus: EventBus<ConfigEvents>, logger: Logger) {
+    constructor(
+        store: ConfigStore,
+        bus: EventBus<ConfigEvents>,
+        logger: Logger,
+        generateAuthority: () => string = randomUUID
+    ) {
         this.#store = store;
         this.#bus = bus;
         this.#logger = logger.child({ component: "ConfigService" });
+        this.#generation = generateAuthority();
+        this.#committedConfig = structuredClone(store.getConfig());
     }
 
     get(): Config {
         return this.#store.getConfig();
     }
 
-    async update(patch: Partial<Config>): Promise<Config> {
+    /** Read one internally consistent, boot-scoped authority and committed config snapshot. */
+    snapshot(): ConfigServiceSnapshot {
+        return Object.freeze({
+            authority: this.#authoritySnapshot(),
+            config: structuredClone(this.#committedConfig)
+        });
+    }
+
+    async update(
+        patch: Partial<Config>,
+        postCommit?: ConfigPostCommit
+    ): Promise<Config> {
+        // A fixed patch can be checked immediately. Keep invalid input out of the queue so it
+        // neither waits behind an unrelated write nor delays a later valid mutation.
+        this.#validatePatchKeys(patch);
+        const ownedPatch = structuredClone(patch);
+        this.#validatePatch(ownedPatch);
+        return this.#enqueue(() => this.#apply(ownedPatch, postCommit));
+    }
+
+    /**
+     * Build a patch from the latest committed configuration inside the shared write turn.
+     * The builder is deliberately synchronous: it cannot hold the persistence queue across
+     * unrelated I/O, and its detached snapshot cannot mutate the store by reference.
+     */
+    async updateFromCurrent(
+        builder: (current: Config) => Partial<Config>,
+        postCommit?: ConfigPostCommit
+    ): Promise<Config> {
+        return this.#enqueue(() => {
+            const builtPatch = builder(structuredClone(this.#store.getConfig()));
+            this.#validatePatchKeys(builtPatch);
+            const patch = structuredClone(builtPatch);
+            this.#validatePatch(patch);
+            return this.#apply(patch, postCommit);
+        });
+    }
+
+    #enqueue<T>(write: () => Promise<T>): Promise<T> {
+        const task = this.#writeChain.then(write, write);
+        // A failed validation, builder, or persistence attempt belongs only to its caller. The
+        // neutral tail keeps every later accepted write moving in FIFO order.
+        this.#writeChain = task.then(
+            () => undefined,
+            () => undefined
+        );
+        return task;
+    }
+
+    #validatePatchKeys(patch: unknown): void {
+        // Inspect the caller-owned object before structuredClone: that clone omits symbols and
+        // non-enumerable properties, and those hostile own keys must be rejected rather than erased.
+        if (!hasOnlyAcceptedConfigPatchKeys(patch)) throw unsupportedConfigPatchError();
+    }
+
+    #validatePatch(patch: Partial<Config>): void {
+        const patchRecord = patch as Record<string, unknown>;
+        // Retired fields are read-only or removed. Reject even explicit undefined leaves so the
+        // reviewed compatibility/tombstone boundary cannot make them writable again.
+        assertNoRetiredConfigFields(patchRecord);
+        if (Object.prototype.hasOwnProperty.call(patchRecord, SERVER_PASSWORD_PATCH_KEY)) {
+            // Validate only a new write. Older installations with a shorter stored password remain
+            // bootable and can update unrelated settings, but cannot save another weak password.
+            ServerPasswordPatchValueSchema.parse(patchRecord[SERVER_PASSWORD_PATCH_KEY]);
+        }
+        for (const key of SERVER_ADDRESS_PATCH_KEYS) {
+            if (Object.prototype.hasOwnProperty.call(patchRecord, key)) {
+                // Keep URL policy at the persistence boundary. A ZodError is intentional: admin
+                // config surfaces map it to their fixed validation response without reflecting the URL.
+                SecureServerAddressSchema.parse(patchRecord[key]);
+            }
+        }
+        for (const key of PROXY_SERVICE_PATCH_KEYS) {
+            if (Object.prototype.hasOwnProperty.call(patchRecord, key)) {
+                // Historical provider labels remain open-ended strings; null clears the setting,
+                // and undefined is the internal tombstone used to retire a snake_case alias. Keep
+                // new writes strict here while an older malformed passthrough row remains repairable.
+                ProxyServicePatchValueSchema.parse(patchRecord[key]);
+            }
+        }
+        for (const key of SMB_URL_PATCH_KEYS) {
+            if (Object.prototype.hasOwnProperty.call(patchRecord, key) && patchRecord[key] !== undefined) {
+                // A ZodError is intentional: both admin config surfaces already map that reviewed
+                // class to their fixed 400 validation response without reflecting the submitted URL.
+                CredentialFreeSmbUrlSchema.parse(patchRecord[key]);
+            }
+        }
+    }
+
+    async #apply(patch: Partial<Config>, postCommit?: ConfigPostCommit): Promise<Config> {
+        // Revision exhaustion is a pre-write failure. Never commit a value that cannot receive a
+        // unique authority within this boot generation.
+        if (this.#revision >= Number.MAX_SAFE_INTEGER) {
+            throw new RangeError(CONFIG_REVISION_EXHAUSTED_MESSAGE);
+        }
         const before = this.#store.getConfig();
         const after = await this.#store.setConfig(patch);
+        // Persistence is authoritative. Advance exactly once after its successful return, then
+        // publish the matching retained config before any bus listener or post-commit callback can
+        // observe the new authority.
+        this.#revision += 1;
+        this.#committedConfig = structuredClone(after);
+        const authority = this.#authoritySnapshot();
         const changes = diffConfig(before, after);
         if (changes.length > 0) {
-            this.#logger.info(`config changed: ${changes.map(c => c.key).join(", ")}`);
+            try {
+                // Storage has already committed. Aggregate logging is best-effort and cannot
+                // interrupt the authoritative bus or post-commit publication that follows.
+                this.#logger.info(`config changed; changed_count=${Math.min(changes.length, 100)}`);
+            } catch {
+                // A logger failure is contained here only; bus and postCommit errors still surface.
+            }
             this.#bus.emit("config-changed", changes);
         }
+        // Compatibility snapshots are synchronous projections of this exact commit. Publishing
+        // before the FIFO turn resolves prevents a later eventless write from overtaking them.
+        postCommit?.(after, authority);
         return after;
+    }
+
+    #authoritySnapshot(): Readonly<ConfigAuthority> {
+        return Object.freeze({
+            generation: this.#generation,
+            revision: this.#revision
+        });
     }
 }
 
@@ -65,12 +237,7 @@ function diffConfig(before: Config, after: Config): ConfigChange[] {
         const previous = before[key];
         const next = after[key];
         if (JSON.stringify(previous) !== JSON.stringify(next)) {
-            const redact = REDACTED_CHANGE_KEYS.has(String(key));
-            changes.push({
-                key: String(key),
-                previous: redact ? "[redacted]" : previous,
-                next: redact ? "[redacted]" : next
-            });
+            changes.push({ key: String(key) });
         }
     }
     return changes;

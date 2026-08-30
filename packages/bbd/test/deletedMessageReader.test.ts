@@ -152,6 +152,28 @@ test("readAfterMark caps a page at `limit`, oldest-first, and reports the PAGE's
     );
 });
 
+test("readAfterMark keeps every deletion tied at the page boundary", () => {
+    const db = seedWithJoinTable();
+    db.prepare("INSERT INTO message(guid, date) VALUES (?, ?)").run("msg-guid-3", 700); // ROWID 3
+    recover(db, 1, 1, 100);
+    recover(db, 1, 2, 100);
+    recover(db, 1, 3, 100);
+    const reader = new DeletedMessageReader(db);
+
+    const first = reader.readAfterMark(0, 2);
+    assert.equal(first.rows.length, 3, "the cap expands to include every row sharing its boundary timestamp");
+    assert.deepEqual(
+        new Set(first.rows.map(row => row.guid)),
+        new Set(["msg-guid-1", "msg-guid-2", "msg-guid-3"])
+    );
+    assert.deepEqual(first.rows.map(row => row.deleteDate), [100, 100, 100]);
+    assert.equal(first.maxDeleteDate, 100);
+
+    const second = reader.readAfterMark(first.maxDeleteDate, 2);
+    assert.deepEqual(second.rows, []);
+    assert.equal(second.maxDeleteDate, 100);
+});
+
 test("a recoverable row for a message with a NULL guid is defensively skipped; well-formed peers still emit", () => {
     // The INNER JOIN on `message` can match a row whose guid is NULL (guid is a nullable TEXT
     // column), and we can't emit a `message-deleted` for a message we can't name — readAfterMark

@@ -1,19 +1,39 @@
-import { describe, test, expect, vi, afterEach } from "vitest";
-import { renderWithProviders, screen, cleanup } from "../../../test/testUtils";
+import { describe, test, expect, vi, afterEach, beforeEach } from "vitest";
+import { renderWithProviders, screen, cleanup, waitFor } from "../../../test/testUtils";
 
-// testUtils transitively loads lib/apiClient (slice -> IpcUtils); mock it so importing
-// never touches the network/socket at module load.
+const { requestBlob, createObjectURL, revokeObjectURL } = vi.hoisted(() => ({
+    requestBlob: vi.fn(),
+    createObjectURL: vi.fn(() => "blob:contact-avatar"),
+    revokeObjectURL: vi.fn()
+}));
 vi.mock("lib/apiClient", () => ({
-    invoke: vi.fn(() => new Promise(() => {})),
+    invoke: vi.fn(),
     onEvent: vi.fn(),
     offEvent: vi.fn(),
-    apiClient: {}
+    apiClient: { request: vi.fn(), requestBlob }
 }));
 
-import { ContactsTable } from "./ContactsTable";
-import type { ContactItem } from "./ContactsTable";
+import { ContactsTable, type ContactItem } from "./ContactsTable";
 
-afterEach(cleanup);
+const originalCreateObjectUrl = Object.getOwnPropertyDescriptor(URL, "createObjectURL");
+const originalRevokeObjectUrl = Object.getOwnPropertyDescriptor(URL, "revokeObjectURL");
+
+const restoreUrlMethod = (name: "createObjectURL" | "revokeObjectURL", descriptor?: PropertyDescriptor): void => {
+    if (descriptor) Object.defineProperty(URL, name, descriptor);
+    else Reflect.deleteProperty(URL, name);
+};
+
+afterEach(() => {
+    cleanup();
+    restoreUrlMethod("createObjectURL", originalCreateObjectUrl);
+    restoreUrlMethod("revokeObjectURL", originalRevokeObjectUrl);
+});
+beforeEach(() => {
+    vi.clearAllMocks();
+    requestBlob.mockResolvedValue(new Blob(["avatar"]));
+    Object.defineProperty(URL, "createObjectURL", { configurable: true, value: createObjectURL });
+    Object.defineProperty(URL, "revokeObjectURL", { configurable: true, value: revokeObjectURL });
+});
 
 const makeContacts = (): ContactItem[] => [
     {
@@ -21,30 +41,30 @@ const makeContacts = (): ContactItem[] => [
         firstName: "Tim",
         lastName: "Apple",
         displayName: "Tim Apple",
-        phoneNumbers: [{ address: "+15551234567" }],
-        emails: [{ address: "tim@apple.com" }],
-        birthday: "",
-        avatar: "",
-        sourceType: "db"
+        phoneNumbers: ["+15551234567"],
+        emails: ["tim@apple.com"],
+        hasAvatar: false,
+        avatarEtag: null
     },
     {
         id: "api-9",
         firstName: "Read",
         lastName: "Only",
         displayName: "",
-        phoneNumbers: [{ address: "+15559998888" }],
+        phoneNumbers: ["+15559998888"],
         emails: [],
-        birthday: "",
-        avatar: "",
-        sourceType: "api"
+        hasAvatar: false,
+        avatarEtag: null
     }
 ];
 
 describe("ContactsTable", () => {
-    test("renders a row per contact with the resolved name and address badges", () => {
+    test("renders string-array addresses and a safe fallback name", () => {
         renderWithProviders(<ContactsTable contacts={makeContacts()} />);
 
-        // db contact uses its displayName; api contact (no displayName) falls back to first+last.
+        expect(screen.getByRole("region", { name: "Contacts table" }))
+            .toHaveAttribute("tabindex", "0");
+        expect(screen.getByText("Contacts available to connected Gator clients")).toBeInTheDocument();
         expect(screen.getByText("Tim Apple")).toBeInTheDocument();
         expect(screen.getByText("Read Only")).toBeInTheDocument();
         expect(screen.getByText("+15551234567")).toBeInTheDocument();
@@ -52,32 +72,53 @@ describe("ContactsTable", () => {
         expect(screen.getByText("+15559998888")).toBeInTheDocument();
     });
 
-    test("is read-only: no Edit column or edit affordance (Gator does not write the address book)", () => {
+    test("is read-only and shows placeholders for absent avatars", () => {
         renderWithProviders(<ContactsTable contacts={makeContacts()} />);
-
         expect(screen.queryByText("Edit")).not.toBeInTheDocument();
-        // The header is Avatar / Display Name / Addresses only.
-        const headers = screen.getAllByRole("columnheader").map(h => h.textContent);
-        expect(headers).toEqual(["Avatar", "Display Name", "Addresses"]);
+        expect(screen.getAllByRole("columnheader").map(header => header.textContent)).toEqual([
+            "Avatar", "Display Name", "Addresses"
+        ]);
+        expect(screen.getAllByText("N/A")).toHaveLength(2);
+        expect(requestBlob).not.toHaveBeenCalled();
     });
 
-    test("shows an N/A badge when a contact has no avatar", () => {
+    test("opts placeholder and address badges into Gator's automatic contrast styles", () => {
         renderWithProviders(<ContactsTable contacts={makeContacts()} />);
-        // Both fixtures have empty avatars → each row shows the N/A placeholder.
-        expect(screen.getAllByText("N/A").length).toBe(2);
+
+        const placeholderBadge = screen.getAllByText("N/A")[0].closest(".mantine-Badge-root");
+        const addressBadge = screen.getByText("+15551234567").closest(".mantine-Badge-root");
+
+        for (const badge of [placeholderBadge, addressBadge]) {
+            expect(badge).toHaveStyle({
+                "--badge-bg": "var(--mantine-color-gator-filled)",
+                "--badge-color": "var(--mantine-color-black)"
+            });
+        }
     });
 
-    test("renders the avatar image (not the N/A badge) when a contact has avatar data", () => {
-        // base64 of "avatardata" — a non-empty avatar string exercises the truthy branch.
-        const avatarData = "YXZhdGFyZGF0YQ==";
-        const [withAvatar] = makeContacts();
-        renderWithProviders(<ContactsTable contacts={[{ ...withAvatar, avatar: avatarData }]} />);
+    test("loads an avatar through the authenticated blob client and revokes its object URL", async () => {
+        const [contact] = makeContacts();
+        const { unmount } = renderWithProviders(
+            <ContactsTable contacts={[{ ...contact, hasAvatar: true, avatarEtag: "photo-v2" }]} />
+        );
 
-        // The image branch renders an <img> with the base64 data URI...
-        const img = document.querySelector("img") as HTMLImageElement | null;
-        expect(img).not.toBeNull();
-        expect(img?.getAttribute("src")).toBe(`data:image/jpeg;base64,${avatarData}`);
-        // ...and NOT the N/A placeholder for that row.
+        await waitFor(() => expect(document.querySelector("img")?.getAttribute("src")).toBe("blob:contact-avatar"));
+        const avatar = document.querySelector('img[src="blob:contact-avatar"]');
+        expect(avatar).toHaveAttribute("alt", "");
+        expect(screen.queryByRole("img")).not.toBeInTheDocument();
+        expect(requestBlob).toHaveBeenCalledWith("/api/v1/contact/5/avatar?size=thumb&etag=photo-v2");
         expect(screen.queryByText("N/A")).not.toBeInTheDocument();
+
+        unmount();
+        expect(revokeObjectURL).toHaveBeenCalledWith("blob:contact-avatar");
+    });
+
+    test("keeps the placeholder when an advertised avatar cannot be loaded", async () => {
+        requestBlob.mockRejectedValue(new Error("avatar unavailable"));
+        const [contact] = makeContacts();
+        renderWithProviders(<ContactsTable contacts={[{ ...contact, hasAvatar: true, avatarEtag: "photo-v3" }]} />);
+
+        await waitFor(() => expect(requestBlob).toHaveBeenCalled());
+        expect(screen.getByText("N/A")).toBeInTheDocument();
     });
 });

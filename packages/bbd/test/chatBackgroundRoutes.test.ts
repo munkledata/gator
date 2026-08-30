@@ -10,6 +10,7 @@ import type { ChatReader } from "../src/data/imessage/ChatReader";
 import { RateLimiter } from "../src/api/auth";
 
 const BG_GUID = "A2EA440B-8005-460A-A0DC-3E5CC25F0DEB";
+const PASSWORD_HEADERS = { authorization: "Bearer pw" };
 
 function tmpDir(): string {
     const dir = path.join(os.tmpdir(), `bbd-chatbg-${process.pid}-${Date.now()}-${Math.floor(Math.random() * 1e6)}`);
@@ -61,11 +62,14 @@ function appWithBackground(opts?: { blob?: Buffer | null; jpegBytes?: string; ra
 test("serves the cached background JPEG with the channel GUID as ETag", async () => {
     const app = appWithBackground({ jpegBytes: "JPEG-BYTES" });
     try {
-        const res = await app.inject({ method: "GET", url: "/api/v1/chat/any-chat/background?password=pw" });
+        const res = await app.inject({ method: "GET", url: "/api/v1/chat/any-chat/background", headers: PASSWORD_HEADERS });
         assert.equal(res.statusCode, 200);
         assert.match(res.headers["content-type"] as string, /image\/jpeg/);
         assert.equal(res.headers["etag"], `"${BG_GUID}"`);
         assert.match(res.headers["cache-control"] as string, /must-revalidate/);
+        assert.equal(res.headers["x-content-type-options"], "nosniff");
+        assert.equal(res.headers["referrer-policy"], "no-referrer");
+        assert.equal(res.headers["content-security-policy"], "default-src 'none'; sandbox");
         assert.equal(res.body, "JPEG-BYTES");
     } finally {
         await app.close();
@@ -83,8 +87,8 @@ test("If-None-Match on the channel GUID → 304 with no body (strong and weak fo
         ]) {
             const res = await app.inject({
                 method: "GET",
-                url: "/api/v1/chat/any-chat/background?password=pw",
-                headers: { "if-none-match": inm }
+                url: "/api/v1/chat/any-chat/background",
+                headers: { ...PASSWORD_HEADERS, "if-none-match": inm }
             });
             assert.equal(res.statusCode, 304, `for If-None-Match: ${inm}`);
             assert.equal(res.headers["etag"], `"${BG_GUID}"`);
@@ -93,8 +97,8 @@ test("If-None-Match on the channel GUID → 304 with no body (strong and weak fo
         // A stale ETag still gets the full body.
         const res = await app.inject({
             method: "GET",
-            url: "/api/v1/chat/any-chat/background?password=pw",
-            headers: { "if-none-match": `"old-guid"` }
+            url: "/api/v1/chat/any-chat/background",
+            headers: { ...PASSWORD_HEADERS, "if-none-match": `"old-guid"` }
         });
         assert.equal(res.statusCode, 200);
     } finally {
@@ -105,8 +109,8 @@ test("If-None-Match on the channel GUID → 304 with no body (strong and weak fo
 test("bad password → 404 (not 401: no password/guid oracle, audit F8)", async () => {
     const app = appWithBackground({ jpegBytes: "JPEG-BYTES" });
     try {
-        for (const url of ["/api/v1/chat/any-chat/background", "/api/v1/chat/any-chat/background?password=wrong"]) {
-            const res = await app.inject({ method: "GET", url });
+        for (const headers of [undefined, { authorization: "Bearer wrong" }]) {
+            const res = await app.inject({ method: "GET", url: "/api/v1/chat/any-chat/background", headers });
             assert.equal(res.statusCode, 404);
         }
     } finally {
@@ -117,12 +121,24 @@ test("bad password → 404 (not 401: no password/guid oracle, audit F8)", async 
 test("repeated bad passwords lock out with 403 (audit F8)", async () => {
     const app = appWithBackground({ jpegBytes: "JPEG-BYTES", rateLimiter: new RateLimiter(1, 60_000) });
     try {
-        const first = await app.inject({ method: "GET", url: "/api/v1/chat/any-chat/background?password=wrong" });
+        const first = await app.inject({
+            method: "GET",
+            url: "/api/v1/chat/any-chat/background",
+            headers: { authorization: "Bearer wrong" }
+        });
         assert.equal(first.statusCode, 404);
-        const locked = await app.inject({ method: "GET", url: "/api/v1/chat/any-chat/background?password=wrong" });
+        const locked = await app.inject({
+            method: "GET",
+            url: "/api/v1/chat/any-chat/background",
+            headers: { authorization: "Bearer wrong" }
+        });
         assert.equal(locked.statusCode, 403);
         // The lockout applies even with the RIGHT password (it is keyed on the client, not the guess).
-        const stillLocked = await app.inject({ method: "GET", url: "/api/v1/chat/any-chat/background?password=pw" });
+        const stillLocked = await app.inject({
+            method: "GET",
+            url: "/api/v1/chat/any-chat/background",
+            headers: PASSWORD_HEADERS
+        });
         assert.equal(stillLocked.statusCode, 403);
     } finally {
         await app.close();
@@ -134,7 +150,11 @@ test("404 when the chat has no background, and when the asset is not extractable
     for (const blob of [binaryPlist(`<key>pv</key><integer>34</integer>`), null]) {
         const app = appWithBackground({ blob, jpegBytes: "JPEG-BYTES" });
         try {
-            const res = await app.inject({ method: "GET", url: "/api/v1/chat/any-chat/background?password=pw" });
+            const res = await app.inject({
+                method: "GET",
+                url: "/api/v1/chat/any-chat/background",
+                headers: PASSWORD_HEADERS
+            });
             assert.equal(res.statusCode, 404);
         } finally {
             await app.close();
@@ -143,7 +163,7 @@ test("404 when the chat has no background, and when the asset is not extractable
     // Background set, but no cached JPEG and no source archive → 404 (asset not available yet).
     const app = appWithBackground();
     try {
-        const res = await app.inject({ method: "GET", url: "/api/v1/chat/any-chat/background?password=pw" });
+        const res = await app.inject({ method: "GET", url: "/api/v1/chat/any-chat/background", headers: PASSWORD_HEADERS });
         assert.equal(res.statusCode, 404);
     } finally {
         await app.close();

@@ -1,40 +1,7 @@
 import React from 'react';
-import { UpdatableStatBox } from './index';
+import { StatBox } from './index';
+import type { StatValue } from './types';
 
-export const TotalVideosStatBox = (
-    {
-        autoUpdate = true,
-        updateInterval = 60000,
-        delay = 0,
-        pastDays = 0
-    }:
-    {
-        autoUpdate?: boolean,
-        updateInterval?: number,
-        delay?: number,
-        pastDays?: number
-    }
-): JSX.Element => {
-    const transform = (value: any): string | number | null => {
-        let total = 0;
-        value.forEach((item: any) => {
-            total += item.media_count ?? 0;
-        });
-
-        return total;
-    };
-
-    return (
-        <UpdatableStatBox
-            title='Total Videos'
-            statName="total_videos"
-            ipcEvent="get-chat-video-count"
-            color="green"
-            transform={transform}
-            autoUpdate={autoUpdate}
-            updateInterval={updateInterval}
-            delay={delay}
-            pastDays={pastDays}
-        />
-    );
-};
+export const TotalVideosStatBox = ({ value = null }: { value?: StatValue }): React.JSX.Element => (
+    <StatBox title="Total Videos" text={value} color="green" />
+);

@@ -49,7 +49,7 @@ export interface RcsSidecarAttachment {
     fileName: string;
     /** Omitted (0) by the sidecar when unknown. */
     sizeBytes?: number;
-    /** std-base64; required to download+decrypt via `GET /media/{mediaID}?key=`. Absent for SMS. */
+    /** std-base64; sent in the bounded `POST /media/{mediaID}` body. Absent for SMS. */
     decryptionKey?: string;
 }
 

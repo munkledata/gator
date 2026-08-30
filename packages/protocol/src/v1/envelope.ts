@@ -9,11 +9,10 @@
  * fields (e.g. a v2 capability object) are allowed; renames/removals are not.
  */
 
-/** HTTP-style status codes the server is allowed to emit on the wire. 413/503 are additive
- *  (2026-07): 413 = an upload over a hard media limit (permanent — don't retry the same file);
- *  503 = the RCS bridge is temporarily unavailable (transient — retry shortly). Clients treat
- *  unknown 4xx/5xx by range, so the additions are backward-compatible. */
-export type ValidStatus = 200 | 201 | 400 | 401 | 403 | 404 | 413 | 500 | 503;
+/** HTTP-style status codes the server is allowed to emit on the wire. 409/413/503 are additive:
+ *  409 = an idempotency key reused for a different send; 413 = an upload over a hard media limit;
+ *  503 = a transient service boundary failure. Clients treat unknown 4xx/5xx by range. */
+export type ValidStatus = 200 | 201 | 400 | 401 | 403 | 404 | 409 | 413 | 500 | 503;
 
 /** Human-readable status strings paired with {@link ValidStatus}. */
 export enum ResponseMessage {
@@ -24,6 +23,7 @@ export enum ResponseMessage {
     UNAUTHORIZED = "Unauthorized",
     FORBIDDEN = "Forbidden",
     NOT_FOUND = "Not Found",
+    CONFLICT = "Conflict",
     NO_DATA = "No Data",
     PAYLOAD_TOO_LARGE = "Payload Too Large",
     SERVICE_UNAVAILABLE = "Service Unavailable"
@@ -36,6 +36,9 @@ export interface ResponseError {
     /** When present, tells the client whether retrying the SAME request can succeed
      *  (true: transient bridge outage; false/absent: caller judgment). */
     retryable?: boolean;
+    /** Opaque correlation ID for an unexpected server error. Clients may include it in support
+     *  reports; it contains no user, request, or machine data. */
+    requestId?: string;
 }
 
 /**

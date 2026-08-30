@@ -1,180 +1,122 @@
-import React, { useState } from 'react';
+import React, { useRef, useState } from 'react';
 import {
-    Modal,
+    Alert,
     Box,
-    Group,
     Button,
-    TextInput,
-    Text,
-    ActionIcon
+    Group,
+    Modal,
+    Text
 } from '@mantine/core';
-import { useDisclosure } from '@mantine/hooks';
-import { useAppSelector } from '../../hooks';
-type FocusableElement = HTMLElement;
-import { registerZrokEmail, setZrokToken } from 'app/utils/IpcUtils';
-import { showSuccessToast } from 'app/utils/ToastUtils';
-import { AiFillEye, AiFillEyeInvisible } from 'react-icons/ai';
+import { getZrokActivationErrorMessage, ZrokActivationError } from '../../utils/IpcUtils';
 
+const ZROK_SETUP_ERROR = 'Zrok setup could not be completed. Try again.';
+
+type FocusableElement = HTMLElement;
 
 interface ZrokSetupDialogProps {
     onCancel?: () => void;
-    onConfirm?: (token: string) => void;
+    onConfirm: () => void | Promise<void>;
     isOpen: boolean;
-    modalRef: React.RefObject<FocusableElement>;
+    modalRef: React.RefObject<FocusableElement | null>;
     onClose: () => void;
+    onExitTransitionEnd?: () => void;
 }
 
+/**
+ * Confirms use of a zrok profile that the operator enrolled outside Gator.
+ *
+ * zrok's supported enrollment command accepts its token as a command-line argument, so Gator
+ * deliberately does not collect or run that credential-bearing step. This dialog only enables a
+ * share after the operator confirms the local profile already exists.
+ */
 export const ZrokSetupDialog = ({
     onCancel,
     onConfirm,
     isOpen,
     modalRef,
     onClose,
-}: ZrokSetupDialogProps): JSX.Element => {
-    const zrokToken: string = (useAppSelector(state => state.config.zrok_token) ?? '');
-    const [email, setEmail] = useState('');
-    const [token, setToken] = useState(zrokToken);
-    const [emailError, setEmailError] = useState('');
-    const [tokenError, setTokenError] = useState('');
-    const [showToken, setShowToken] = useDisclosure();
-    const [registerDisabled, setRegisterDisabled] = useState(false);
-    const isEmailInvalid = (emailError ?? '').length > 0;
-    const isTokenInvalid = (tokenError ?? '').length > 0;
+    onExitTransitionEnd,
+}: ZrokSetupDialogProps): React.JSX.Element => {
+    const [isConfirming, setIsConfirming] = useState(false);
+    const [error, setError] = useState('');
+    const confirmInFlightRef = useRef(false);
 
-    const closeProxy = () => {
-        setRegisterDisabled(false);
+    const close = (): void => {
+        setError('');
         onClose();
+    };
+
+    const confirm = async (): Promise<void> => {
+        if (confirmInFlightRef.current) return;
+        confirmInFlightRef.current = true;
+        setError('');
+        setIsConfirming(true);
+        try {
+            await onConfirm();
+            close();
+        } catch (ex: unknown) {
+            const trustedMessage = ex instanceof ZrokActivationError
+                ? getZrokActivationErrorMessage(ex.code)
+                : null;
+            setError(trustedMessage ?? ZROK_SETUP_ERROR);
+        } finally {
+            confirmInFlightRef.current = false;
+            setIsConfirming(false);
+        }
     };
 
     return (
         <Modal
             opened={isOpen}
             withCloseButton={false}
-            onClose={() => closeProxy()}
+            closeOnClickOutside={!isConfirming}
+            closeOnEscape={!isConfirming}
+            onClose={close}
+            onExitTransitionEnd={onExitTransitionEnd}
+            returnFocus={onExitTransitionEnd === undefined}
+            title={<Text span fw="bold" fz="lg">Use an existing zrok enrollment</Text>}
         >
-            <Text fw="bold" fz="lg">
-                Register Your Zrok Account
-            </Text>
-
-            <Box>
-                <Text>In order to use Zrok, you must create a <i>free</i> account, which will generate a token for you.</Text>
-                <br />
+            <Box
+                role="note"
+                p="md"
+                className="semantic-yellow-note"
+            >
+                <Text fw={600}>Enroll this Mac first</Text>
                 <Text>
-                    If you have not done so yet, enter your email address below to create an account. <b>You will receive an Email
-                    giving you a link to register your account.</b> Use it to create an account and get your token.
+                    Zrok enrollment must be completed outside Gator with zrok&apos;s own command-line
+                    tool. This activation flow does not request, use, forward, or register an
+                    enrollment token.
                 </Text>
-                <br />
-                <Box>
-                    <Text component="label" fw={500} fz="sm" mb={4} htmlFor='zrok_email'>Email Address</Text>
-
-                    <TextInput
-                        id='zrok_email'
-                        type='email'
-                        placeholder="tim.apple@gmail.com"
-                        maw="16em"
-                        mr={12}
-                        value={email}
-                        onChange={(e: any) => {
-                            setEmailError('');
-                            setEmail(e.target.value);
-                        }}
-                    />
-                    <Button
-                        mt={'-2px'}
-                        disabled={registerDisabled}
-                        onClick={async () => {
-                            setEmailError('');
-                            if (email.trim().length === 0) {
-                                return setEmailError('Please enter an email address!');
-                            }
-
-                            // Validate that it's a valid email
-                            const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
-                            if (!emailRegex.test(email)) {
-                                return setEmailError('Please enter a valid email address!');
-                            }
-
-                            try {
-                                await registerZrokEmail(email);
-                                showSuccessToast({
-                                    title: 'Success',
-                                    description: 'Successully registered your email! Check your inbox for the registration link.'
-                                });
-                                setRegisterDisabled(true);
-                            } catch (ex: any) {
-                                const err = ex?.message ?? String(ex);
-                                setEmailError(err.substring(err.indexOf(':') + 1).trim());
-                            }
-                        }}
-                    >Register</Button>
-                    {isEmailInvalid ? (
-                        <Text fz="xs" c="red">{emailError}</Text>
-                    ) : null}
-                </Box>
-                <br />
-                <Text>Save your token somewhere safe, then paste it into the field below.</Text>
-                <br />
-                <Box>
-                    <Text component="label" fw={500} fz="sm" mb={4} htmlFor='zrok_token'>Token</Text>
-
-                    <TextInput
-                        id='zrok_token'
-                        maw="16em"
-                        type={showToken ? 'text' : 'password'}
-                        mr={12}
-                        value={token}
-                        onChange={(e: any) => {
-                            setTokenError('');
-                            setToken(e.target.value);
-                        }}
-                    />
-                    <ActionIcon
-                        variant="subtle"
-                        style={{ verticalAlign: 'top' }}
-                        aria-label='View token'
-                        onClick={() => setShowToken.toggle()}
-                    >
-                        {showToken ? <AiFillEye /> : <AiFillEyeInvisible />}
-                    </ActionIcon>
-                    {isTokenInvalid ? (
-                        <Text fz="xs" c="red">{tokenError}</Text>
-                    ) : null}
-                </Box>
-                <br />
             </Box>
+            <Text mt="md">
+                Continue only if this Mac already has a working local zrok profile. Gator will start
+                a share using that profile. Any legacy credential already stored by an older Gator
+                version will be left unchanged.
+            </Text>
+            {error ? <Alert color="red" mt="md" role="alert">{error}</Alert> : null}
 
             <Group justify="flex-end" mt="md">
                 <Button
-                    ref={modalRef as React.Ref<HTMLButtonElement>}
+                    type="button"
+                    data-autofocus
+                    disabled={isConfirming}
                     onClick={() => {
                         if (onCancel) onCancel();
-                        closeProxy();
+                        close();
                     }}
                 >
                     Cancel
                 </Button>
                 <Button
                     ml={12}
-                    bg='brand'
+                    bg="brand"
+                    type="button"
+                    loading={isConfirming}
+                    disabled={isConfirming}
                     ref={modalRef as React.Ref<HTMLButtonElement>}
-                    onClick={async () => {
-                        setTokenError('');
-                        if (token.length === 0) {
-                            setTokenError('Please enter an Auth Token!');
-                            return;
-                        }
-
-                        try {
-                            await setZrokToken(token);
-                            if (onConfirm) onConfirm(token);
-                            closeProxy();
-                        } catch (ex: any) {
-                            const err = ex?.message ?? String(ex);
-                            setTokenError(err.substring(err.indexOf(':') + 1).trim());
-                        }
-                    }}
+                    onClick={() => void confirm()}
                 >
-                    Save
+                    Use enrolled profile
                 </Button>
             </Group>
         </Modal>

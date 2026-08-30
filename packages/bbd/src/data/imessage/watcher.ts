@@ -69,6 +69,11 @@ export interface WatcherOptions {
     watch?: ChatDbWatchFn;
 }
 
+export interface ChatDbWatcherStatus {
+    filesystemWatcherOwned: boolean;
+    reconcileTimerOwned: boolean;
+}
+
 /**
  * Watches `~/Library/Messages` for chat.db / chat.db-wal commits and fires
  * `onChange` (debounced). `node:fs.watch` is FSEvents-backed on macOS — event-driven
@@ -84,6 +89,7 @@ export class ChatDbWatcher {
     readonly #watch: ChatDbWatchFn;
     #watcher: { close(): void } | undefined;
     #reconcile: NodeJS.Timeout | undefined;
+    #generation = 0;
 
     constructor(dir: string, onChange: () => void, opts: WatcherOptions = {}) {
         this.#dir = dir;
@@ -94,19 +100,35 @@ export class ChatDbWatcher {
     }
 
     start(): void {
+        if (this.#watcher || this.#reconcile) return;
+        const generation = ++this.#generation;
         this.#watcher = this.#watch(this.#dir, (_event, filename) => {
+            if (generation !== this.#generation) return;
             // Only react to the chat.db family (chat.db, -wal, -shm).
             if (filename && !filename.startsWith("chat.db")) return;
             this.#debouncer.trigger();
         });
-        this.#reconcile = setInterval(this.#onChange, this.#reconcileMs);
+        this.#reconcile = setInterval(() => {
+            if (generation === this.#generation) this.#onChange();
+        }, this.#reconcileMs);
     }
 
     stop(): void {
-        this.#watcher?.close();
+        this.#generation += 1;
+        const watcher = this.#watcher;
+        const reconcile = this.#reconcile;
         this.#watcher = undefined;
-        this.#debouncer.cancel();
-        if (this.#reconcile) clearInterval(this.#reconcile);
         this.#reconcile = undefined;
+        this.#debouncer.cancel();
+        if (reconcile) clearInterval(reconcile);
+        watcher?.close();
+    }
+
+    /** Retained ownership only; does not touch the filesystem or trigger reconciliation. */
+    status(): ChatDbWatcherStatus {
+        return {
+            filesystemWatcherOwned: this.#watcher !== undefined,
+            reconcileTimerOwned: this.#reconcile !== undefined
+        };
     }
 }

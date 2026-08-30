@@ -3,10 +3,26 @@ import path from "node:path";
 import fs from "node:fs";
 import type DatabaseType from "better-sqlite3";
 
+// Darwin's O_NOFOLLOW_ANY rejects symlinks in every path component. Node exposes only
+// O_NOFOLLOW, which protects the final component, so use the macOS SDK value already reviewed in
+// ownerOnlyFs/attachmentUploadRoutes. macOS rejects combining O_NOFOLLOW_ANY with O_NOFOLLOW.
+const MACOS_O_NOFOLLOW_ANY = 0x20000000;
+
 export interface AttachmentLocation {
     path: string;
     mimeType: string | null;
     transferName: string | null;
+}
+
+/** An HTTP attachment opened once and verified before any response consumes it. */
+export interface OpenAttachmentLocation extends AttachmentLocation {
+    fd: number;
+    size: number;
+}
+
+/** Narrow filesystem seam used to exercise races at the actual open boundary. */
+export interface AttachmentStreamerOptions {
+    openFileForRead?: (filePath: string, flags: number) => number;
 }
 
 /**
@@ -20,12 +36,15 @@ export interface AttachmentLocation {
 export class AttachmentStreamer {
     readonly #db: DatabaseType.Database;
     readonly #root: string;
+    readonly #openFileForRead: (filePath: string, flags: number) => number;
 
     constructor(
         db: DatabaseType.Database,
-        attachmentRoot: string = path.join(os.homedir(), "Library", "Messages", "Attachments")
+        attachmentRoot: string = path.join(os.homedir(), "Library", "Messages", "Attachments"),
+        options: AttachmentStreamerOptions = {}
     ) {
         this.#db = db;
+        this.#openFileForRead = options.openFileForRead ?? ((filePath, flags) => fs.openSync(filePath, flags));
         // Canonicalize the root through realpath so the post-symlink containment check
         // below compares like-for-like (e.g. on macOS the temp/Messages dir may itself be a
         // symlink — /var -> /private/var — and a resolved file path would otherwise never
@@ -76,5 +95,63 @@ export class AttachmentStreamer {
             mimeType: typeof row.mime_type === "string" ? row.mime_type : null,
             transferName: typeof row.transfer_name === "string" ? row.transfer_name : null
         };
+    }
+
+    /**
+     * Open the resolved attachment once for descriptor-owned reads. The returned descriptor,
+     * rather than the pathname, remains the authority for HTTP streaming and backup copying.
+     */
+    openForRead(guid: string): OpenAttachmentLocation | null {
+        const location = this.resolve(guid);
+        if (!location || typeof process.geteuid !== "function") return null;
+
+        const noFollow = process.platform === "darwin" ? MACOS_O_NOFOLLOW_ANY : fs.constants.O_NOFOLLOW;
+        const nonBlocking = fs.constants.O_NONBLOCK;
+        if (!Number.isInteger(noFollow) || noFollow === 0 || !Number.isInteger(nonBlocking) || nonBlocking === 0) {
+            return null;
+        }
+
+        let fd: number | null = null;
+        try {
+            const expectedOwner = BigInt(process.geteuid());
+            const before = fs.lstatSync(location.path, { bigint: true });
+            if (!isSafeAttachmentFile(before, expectedOwner)) return null;
+
+            fd = this.#openFileForRead(location.path, fs.constants.O_RDONLY | noFollow | nonBlocking);
+            const opened = fs.fstatSync(fd, { bigint: true });
+            if (!isSafeAttachmentFile(opened, expectedOwner) || !sameFile(before, opened)) return null;
+
+            // Re-read the name after open so a final-component swap cannot make validation describe
+            // one inode while the response consumes another. Later swaps are harmless to the fd.
+            const after = fs.lstatSync(location.path, { bigint: true });
+            if (!isSafeAttachmentFile(after, expectedOwner) || !sameFile(opened, after)) return null;
+
+            const size = Number(opened.size);
+            if (!Number.isSafeInteger(size) || size < 0) return null;
+
+            const result = { ...location, fd, size };
+            fd = null;
+            return result;
+        } catch {
+            return null;
+        } finally {
+            if (fd !== null) closeQuietly(fd);
+        }
+    }
+}
+
+function isSafeAttachmentFile(stats: fs.BigIntStats, expectedOwner: bigint): boolean {
+    return stats.isFile() && stats.uid === expectedOwner && stats.nlink === 1n;
+}
+
+function sameFile(left: fs.BigIntStats, right: fs.BigIntStats): boolean {
+    return left.dev === right.dev && left.ino === right.ino;
+}
+
+function closeQuietly(fd: number): void {
+    try {
+        fs.closeSync(fd);
+    } catch {
+        // The caller receives only verified, live descriptors; rejected candidates stay concealed.
     }
 }

@@ -11,10 +11,31 @@ import type { ContactCardV1 } from "@bluebubbles/protocol";
  *  - within a property value, `\`, `,`, `;` and newlines are escaped (`\\`, `\,`, `\;`, `\n`);
  *  - the structured `N` field's five components are separated by *unescaped* semicolons, so each
  *    component is escaped on its own before being joined.
+ *  - logical lines are folded to at most 75 UTF-8 octets, with a single-space continuation prefix.
  */
 
 /** Line separator per RFC 2426 — vCard is a CRLF-delimited format. */
 const CRLF = "\r\n";
+
+/** Fold one logical line without splitting a Unicode code point. */
+function foldLine(line: string): string[] {
+    const folded: string[] = [];
+    let current = "";
+    let currentBytes = 0;
+    for (const codePoint of line) {
+        const codePointBytes = Buffer.byteLength(codePoint, "utf8");
+        if (currentBytes + codePointBytes > 75) {
+            folded.push(current);
+            current = ` ${codePoint}`;
+            currentBytes = 1 + codePointBytes;
+        } else {
+            current += codePoint;
+            currentBytes += codePointBytes;
+        }
+    }
+    folded.push(current);
+    return folded;
+}
 
 /**
  * Escape a single vCard property VALUE (not a component separator). Backslash is escaped first so
@@ -86,7 +107,7 @@ export function buildVCard(contact: ContactCardV1): string {
         lines.push(`EMAIL;TYPE=${typeParam(e.label, "INTERNET")}:${escapeVCardValue(addr)}`);
     }
     lines.push("END:VCARD");
-    return lines.join(CRLF) + CRLF;
+    return lines.flatMap(foldLine).join(CRLF) + CRLF;
 }
 
 /**

@@ -1,12 +1,55 @@
 import type { Logger } from "../core/logger";
-import type { MessageSender } from "../messaging/MessageSender";
-import { nextScheduledFor, type ScheduledMessageStore } from "./ScheduledMessage";
+import type { HealthStatus } from "../core/lifecycle";
+import { formatSafeErrorMetadata } from "../core/safeError";
+import { messageDispatchMayHaveOccurred, type MessageSender } from "../messaging/MessageSender";
+import type { IdempotencyCache, IdempotencyLease } from "../messaging/IdempotencyCache";
+import { idempotencyFingerprint } from "../messaging/idempotencyFingerprint";
+import {
+    appleScriptCannotHonor,
+    nextScheduledFor,
+    SCHEDULED_DELIVERY_UNCONFIRMED_MESSAGE,
+    type ScheduledMessage,
+    type ScheduledMessageStore
+} from "./ScheduledMessage";
 
 export interface SchedulerOptions {
     /** How often to check for due messages. */
     intervalMs?: number;
     now?: () => number;
+    /** Production's durable send ledger; optional only for isolated/unit compositions. */
+    idempotency?: IdempotencyCache<unknown>;
+    /** Notify live clients after (and only after) a scheduler lifecycle write succeeds. */
+    onChange?: () => void | Promise<void>;
 }
+
+interface CompletedScheduledPart {
+    key: string;
+    fingerprint: string;
+}
+
+interface SchedulerStartCommand {
+    readonly kind: "start";
+    readonly lease: Promise<void>;
+    readonly resolve: () => void;
+    readonly reject: (reason: unknown) => void;
+    cancelled: boolean;
+}
+
+interface SchedulerStopCommand {
+    readonly kind: "stop";
+    readonly lease: Promise<void>;
+    readonly resolve: () => void;
+    readonly reject: (reason: unknown) => void;
+}
+
+type SchedulerLifecycleCommand = SchedulerStartCommand | SchedulerStopCommand;
+
+type TerminalIntent =
+    | { kind: "sent"; sentAt: number }
+    | { kind: "rescheduled"; nextScheduledFor: number; sentAt: number }
+    | { kind: "failed"; error: string };
+
+type TerminalPersistenceOutcome = "committed" | "reconciled" | "not-current" | "unresolved";
 
 /**
  * Sends scheduled messages when their time comes. A supervised service: `start()`
@@ -21,7 +64,18 @@ export class Scheduler {
     readonly #logger: Logger;
     readonly #intervalMs: number;
     readonly #now: () => number;
-    #timer: NodeJS.Timeout | undefined;
+    readonly #idempotency?: IdempotencyCache<unknown>;
+    readonly #onChange?: () => void | Promise<void>;
+    #timer: { handle: NodeJS.Timeout; owner: SchedulerStartCommand } | undefined;
+    #stopping = false;
+    #lifecycleTail: Promise<void> = Promise.resolve();
+    #latestLifecycle: SchedulerLifecycleCommand | null = null;
+    #activeGeneration: SchedulerStartCommand | null = null;
+    #readyGeneration: SchedulerStartCommand | null = null;
+    readonly #activeWork = new Set<Promise<unknown>>();
+    #nextTimerTickRevision = 0;
+    #timerTickFailureRevision: number | null = null;
+    #terminalWriteUnconfirmed = false;
 
     constructor(store: ScheduledMessageStore, sender: MessageSender, logger: Logger, opts: SchedulerOptions = {}) {
         this.#store = store;
@@ -29,24 +83,232 @@ export class Scheduler {
         this.#logger = logger.child({ component: "Scheduler" });
         this.#intervalMs = opts.intervalMs ?? 15_000;
         this.#now = opts.now ?? (() => Date.now());
+        this.#idempotency = opts.idempotency;
+        this.#onChange = opts.onChange;
     }
 
-    async start(): Promise<void> {
+    start(): Promise<void> {
+        if (this.#latestLifecycle?.kind === "start") return this.#latestLifecycle.lease;
+
+        let resolveStart!: () => void;
+        let rejectStart!: (reason: unknown) => void;
+        const lease = new Promise<void>((resolve, reject) => {
+            resolveStart = resolve;
+            rejectStart = reject;
+        });
+        const command: SchedulerStartCommand = {
+            kind: "start",
+            lease,
+            resolve: resolveStart,
+            reject: rejectStart,
+            cancelled: false
+        };
+        this.#latestLifecycle = command;
+        this.#enqueueLifecycle(command, () => this.#start(command));
+        return lease;
+    }
+
+    #enqueueLifecycle(command: SchedulerLifecycleCommand, action: () => Promise<void>): void {
+        const previous = this.#lifecycleTail;
+        this.#lifecycleTail = command.lease.then(
+            () => undefined,
+            () => undefined
+        );
+        void previous.then(action).then(
+            () => command.resolve(),
+            error => {
+                if (command.kind === "start") this.#releaseFailedStart(command);
+                if (this.#latestLifecycle === command) this.#latestLifecycle = null;
+                command.reject(error);
+            }
+        );
+        void command.lease.catch(() => undefined);
+    }
+
+    #releaseFailedStart(command: SchedulerStartCommand): void {
+        if (this.#activeGeneration === command) this.#activeGeneration = null;
+        if (this.#readyGeneration === command) this.#readyGeneration = null;
+        if (this.#timer?.owner === command) {
+            const timer = this.#timer.handle;
+            this.#timer = undefined;
+            clearInterval(timer);
+        }
+    }
+
+    #ownsGeneration(command: SchedulerStartCommand): boolean {
+        return !command.cancelled && !this.#stopping && this.#activeGeneration === command;
+    }
+
+    async #start(command: SchedulerStartCommand): Promise<void> {
+        if (command.cancelled) return;
+        this.#activeGeneration = command;
+        this.#readyGeneration = null;
+        this.#stopping = false;
         // Recover any rows orphaned mid-send by a previous crash (sending -> pending) BEFORE
         // the first tick, so they're eligible to be re-claimed (audit F11).
         try {
             const recovered = await this.#store.resetStuck();
-            if (recovered > 0) this.#logger.info(`reset ${recovered} crash-orphaned scheduled message(s) to pending`);
+            if (recovered > 0) {
+                this.#logSafely("info", () => `scheduler: startup recovery complete; recoveredCount=${recovered}`);
+            }
         } catch (e) {
-            this.#logger.error("failed to reset stuck scheduled messages on startup", e);
+            this.#logSafely("error", () => `scheduler: startup recovery failed; ${formatSafeErrorMetadata(e)}`);
+            // The public error stays fixed; the database cause may contain private paths or SQL.
+            // eslint-disable-next-line preserve-caught-error
+            throw new Error("Scheduler startup recovery failed.");
         }
-        this.#timer = setInterval(() => void this.tick(), this.#intervalMs);
-        this.#timer.unref?.();
+        // Successful recovery is the only authority that proves a previously uncertain terminal
+        // write can no longer leave an occurrence stranded in `sending`.
+        this.#terminalWriteUnconfirmed = false;
+        this.#timerTickFailureRevision = null;
+        if (!this.#ownsGeneration(command)) return;
+        const timer = setInterval(() => {
+            if (this.#timer?.owner !== command || !this.#ownsGeneration(command)) return;
+            // Timer callbacks cannot return their Promise to an owner. Report a failed tick here
+            // instead of leaving #trackWork's rejection cleanup as the only observer.
+            const revision = ++this.#nextTimerTickRevision;
+            void this.tick().then(
+                () => this.#recordTimerTickSettlement(command, revision, false),
+                error => {
+                    this.#recordTimerTickSettlement(command, revision, true);
+                    this.#logTimerTickFailure(error);
+                }
+            );
+        }, this.#intervalMs);
+        if (!this.#ownsGeneration(command)) {
+            clearInterval(timer);
+            return;
+        }
+        this.#timer = { handle: timer, owner: command };
+        this.#readyGeneration = command;
+        timer.unref?.();
     }
 
-    stop(): void {
-        if (this.#timer) clearInterval(this.#timer);
+    #logSafely(level: "info" | "error", buildMessage: () => string): void {
+        try {
+            const message = buildMessage();
+            if (level === "info") this.#logger.info(message);
+            else this.#logger.error(message);
+        } catch {
+            // Diagnostics are best-effort: a synchronous formatter or sink failure must not
+            // control Scheduler readiness or scheduled-message lifecycle persistence.
+        }
+    }
+
+    #logTimerTickFailure(error: unknown): void {
+        this.#logSafely("error", () => `scheduler: timer tick failed; ${formatSafeErrorMetadata(error)}`);
+    }
+
+    #recordTimerTickSettlement(
+        owner: SchedulerStartCommand,
+        revision: number,
+        failed: boolean
+    ): void {
+        if (!this.#ownsGeneration(owner) || this.#timer?.owner !== owner) return;
+        if (failed) {
+            this.#timerTickFailureRevision = Math.max(
+                this.#timerTickFailureRevision ?? revision,
+                revision
+            );
+            return;
+        }
+        if (
+            this.#timerTickFailureRevision !== null &&
+            revision > this.#timerTickFailureRevision
+        ) {
+            this.#timerTickFailureRevision = null;
+        }
+    }
+
+    health(): HealthStatus {
+        const generation = this.#activeGeneration;
+        const running =
+            !this.#stopping &&
+            generation !== null &&
+            this.#readyGeneration === generation &&
+            this.#timer?.owner === generation;
+        if (running) {
+            if (this.#terminalWriteUnconfirmed) {
+                return {
+                    ok: false,
+                    detail: "scheduled-message scheduler has an unconfirmed terminal write",
+                    classification: { state: "degraded", requirement: "required" }
+                };
+            }
+            if (this.#timerTickFailureRevision !== null) {
+                return {
+                    ok: false,
+                    detail: "scheduled-message scheduler tick failed; automatic retry is active",
+                    classification: { state: "degraded", requirement: "required" }
+                };
+            }
+            return {
+                ok: true,
+                detail: "scheduled-message scheduler is running",
+                classification: { state: "healthy", requirement: "required" }
+            };
+        }
+        if (
+            !this.#stopping &&
+            this.#latestLifecycle?.kind === "start" &&
+            this.#readyGeneration !== this.#latestLifecycle
+        ) {
+            return {
+                ok: false,
+                detail: "scheduled-message scheduler is starting",
+                classification: { state: "degraded", requirement: "required" }
+            };
+        }
+        return {
+            ok: false,
+            detail: "scheduled-message scheduler is not running",
+            classification: { state: "unhealthy", requirement: "required" }
+        };
+    }
+
+    stop(): Promise<void> {
+        if (this.#latestLifecycle?.kind === "stop") return this.#latestLifecycle.lease;
+        if (this.#latestLifecycle?.kind === "start") this.#latestLifecycle.cancelled = true;
+
+        let resolveStop!: () => void;
+        let rejectStop!: (reason: unknown) => void;
+        const lease = new Promise<void>((resolve, reject) => {
+            resolveStop = resolve;
+            rejectStop = reject;
+        });
+        const command: SchedulerStopCommand = {
+            kind: "stop",
+            lease,
+            resolve: resolveStop,
+            reject: rejectStop
+        };
+        this.#latestLifecycle = command;
+        this.#enqueueLifecycle(command, () => this.#drainActiveWork());
+
+        this.#stopping = true;
+        this.#activeGeneration = null;
+        this.#readyGeneration = null;
+        const timer = this.#timer?.handle;
         this.#timer = undefined;
+        if (timer) clearInterval(timer);
+        return lease;
+    }
+
+    #trackWork<T>(work: Promise<T>): Promise<T> {
+        this.#activeWork.add(work);
+        void work.then(
+            () => this.#activeWork.delete(work),
+            () => this.#activeWork.delete(work)
+        );
+        return work;
+    }
+
+    async #drainActiveWork(): Promise<void> {
+        // Accepted work can register more accepted work before it settles. Re-snapshot until the
+        // set is empty so stop() is a real persistence boundary rather than a best-effort timer stop.
+        while (this.#activeWork.size > 0) {
+            await Promise.allSettled([...this.#activeWork]);
+        }
     }
 
     /**
@@ -54,77 +316,319 @@ export class Scheduler {
      * If the server was off and several occurrences are past-due, skip forward to the next FUTURE
      * one (bounded) so we don't fire a backlog burst.
      */
-    #nextFuture(from: number, schedule: Parameters<typeof nextScheduledFor>[1]): number | null {
-        const now = this.#now();
+    #nextFuture(from: number, schedule: Parameters<typeof nextScheduledFor>[1], now: number): number | null {
+        if (!schedule || schedule.type !== "recurring") return null;
         let at = nextScheduledFor(from, schedule);
-        for (let i = 0; at != null && at <= now && i < 10_000; i++) {
+        if (at == null) {
+            this.#logSafely("error", () => "scheduler: recurrence invalid; terminal=true");
+            return null;
+        }
+        for (let advances = 0; at <= now; advances++) {
+            if (advances >= 10_000) {
+                // Returning an overdue time here would make every later tick dispatch this row
+                // again. The occurrence was already delivered, so stop recurrence fail-closed.
+                this.#logSafely(
+                    "error",
+                    () => "scheduler: recurrence catch-up cap reached; advances=10000; terminal=true"
+                );
+                return null;
+            }
             const advanced = nextScheduledFor(at, schedule);
-            if (advanced == null || advanced <= at) break; // guard against a non-advancing schedule
+            if (advanced == null || advanced <= at) {
+                this.#logSafely("error", () => "scheduler: recurrence non-advancing; terminal=true");
+                return null;
+            }
             at = advanced;
         }
         return at;
     }
 
-    /** Send every currently-due message; returns the count sent. */
-    async tick(): Promise<number> {
-        const due = await this.#store.due(this.#now());
-        let sent = 0;
-        for (const msg of due) {
-            // Atomically claim the row (pending -> sending) before sending. If a concurrent
-            // tick already claimed it (claim() === false), skip — this is the lock that
-            // prevents the double-send the bare `due()` loop allowed (audit F11). The row is
-            // not `pending` for the await window, so an overlapping tick's `due()` won't even
-            // return it; claim() closes the residual race between due() and claim().
-            if (!(await this.#store.claim(msg.id))) continue;
+    async #sendPart(
+        key: string,
+        operation: string,
+        payload: unknown,
+        send: (tempGuid: string) => Promise<unknown>
+    ): Promise<CompletedScheduledPart | undefined> {
+        const fingerprint = idempotencyFingerprint(operation, payload);
+        if (!this.#idempotency) {
+            await send(key);
+            return undefined;
+        }
+        const work = async (lease: IdempotencyLease): Promise<{ accepted: true }> => {
             try {
-                // Carry the stored send fidelity (subject/effect/reply/partIndex) AND the chosen
-                // transport (the dialog's Private API toggle) into the send. `method` is a free-form
-                // string in storage, so narrow it to the two the sender honors — any other value
-                // falls back to the default prefer-PA behavior.
-                const method =
-                    msg.method === "private-api" || msg.method === "apple-script" ? msg.method : undefined;
+                await send(key);
+                // Do not age this success out until the scheduled row is durably terminal. A crash
+                // between helper acknowledgement and markSent()/reschedule() can then replay this
+                // provisional result without dispatching the same occurrence again.
+                lease.deferSettlement();
+                return { accepted: true };
+            } catch (error) {
+                if (messageDispatchMayHaveOccurred(error)) lease.retainRejection();
+                throw error;
+            }
+        };
+        await this.#idempotency.run(key, fingerprint, work);
+        return { key, fingerprint };
+    }
+
+    #confirmCompleted(parts: CompletedScheduledPart[]): void {
+        for (const part of parts) {
+            try {
+                this.#idempotency?.confirmProvisionalSuccess(part.key, part.fingerprint);
+            } catch (error) {
+                // The scheduled row is already terminal. Leaving a provisional record in place is
+                // a conservative capacity leak, never permission to redispatch the message.
+                this.#logSafely(
+                    "error",
+                    () =>
+                        `scheduler: ledger finalization failed; provisional=true; ${formatSafeErrorMetadata(error)}`
+                );
+            }
+        }
+    }
+
+    /** Notification is best-effort because the lifecycle write has already committed. */
+    async #notifyChange(): Promise<void> {
+        if (!this.#onChange) return;
+        try {
+            await this.#onChange();
+        } catch (error) {
+            this.#logSafely(
+                "error",
+                () => `scheduler: change notification failed; persisted=true; ${formatSafeErrorMetadata(error)}`
+            );
+        }
+    }
+
+    #matchesTerminalIntent(current: ScheduledMessage | undefined, claimed: ScheduledMessage, intent: TerminalIntent): boolean {
+        if (!current || current.id !== claimed.id) return false;
+        if (intent.kind === "sent") {
+            return (
+                current.status === "sent" &&
+                current.scheduledFor === claimed.scheduledFor &&
+                current.sentAt === intent.sentAt
+            );
+        }
+        if (intent.kind === "rescheduled") {
+            return (
+                current.status === "pending" &&
+                current.scheduledFor === intent.nextScheduledFor &&
+                current.sentAt === intent.sentAt &&
+                current.error === undefined
+            );
+        }
+        return (
+            current.status === "failed" &&
+            current.scheduledFor === claimed.scheduledFor &&
+            current.error === intent.error
+        );
+    }
+
+    async #persistTerminal(
+        claimed: ScheduledMessage,
+        intent: TerminalIntent
+    ): Promise<TerminalPersistenceOutcome> {
+        let applied: ScheduledMessage | null;
+        try {
+            if (intent.kind === "sent") {
+                applied = await this.#store.markSent(claimed.id, claimed.scheduledFor, intent.sentAt);
+            } else if (intent.kind === "rescheduled") {
+                applied = await this.#store.reschedule(
+                    claimed.id,
+                    claimed.scheduledFor,
+                    intent.nextScheduledFor,
+                    intent.sentAt
+                );
+            } else {
+                applied = await this.#store.markFailed(claimed.id, claimed.scheduledFor, intent.error);
+            }
+        } catch (error) {
+            // A synchronous SQLite commit can succeed even when its surrounding adapter later
+            // rejects. Read once and accept only the exact intended durable state. A read-back
+            // `sending` row is deliberately not rewritten: without a durable claim token, it may
+            // belong to a reset-and-reclaimed generation rather than this tick.
+            this.#logSafely(
+                "error",
+                () =>
+                    `scheduler: terminal persistence response uncertain; intent=${intent.kind}; ` +
+                    formatSafeErrorMetadata(error)
+            );
+            try {
+                const current = await this.#store.get(claimed.id);
+                return this.#matchesTerminalIntent(current, claimed, intent) ? "reconciled" : "unresolved";
+            } catch (readError) {
+                this.#logSafely(
+                    "error",
+                    () =>
+                        `scheduler: terminal persistence reconciliation failed; intent=${intent.kind}; ` +
+                        formatSafeErrorMetadata(readError)
+                );
+                return "unresolved";
+            }
+        }
+
+        if (applied === null) return "not-current";
+        if (this.#matchesTerminalIntent(applied, claimed, intent)) return "committed";
+        this.#logSafely(
+            "error",
+            () => `scheduler: terminal persistence returned unexpected state; intent=${intent.kind}`
+        );
+        return "unresolved";
+    }
+
+    async #recordFailure(
+        claimed: ScheduledMessage,
+        completedParts: CompletedScheduledPart[],
+        cause: unknown
+    ): Promise<void> {
+        this.#logSafely(
+            "error",
+            () =>
+                `scheduler: send failed; terminalIntent=failed; completedParts=${completedParts.length}; ` +
+                formatSafeErrorMetadata(cause)
+        );
+        const outcome = await this.#persistTerminal(claimed, {
+            kind: "failed",
+            error: SCHEDULED_DELIVERY_UNCONFIRMED_MESSAGE
+        });
+        if (outcome !== "committed" && outcome !== "reconciled") {
+            this.#terminalWriteUnconfirmed = true;
+            throw new Error(SCHEDULED_DELIVERY_UNCONFIRMED_MESSAGE);
+        }
+        await this.#notifyChange();
+        this.#confirmCompleted(completedParts);
+    }
+
+    /** Send every currently-due message; returns the count sent. */
+    tick(): Promise<number> {
+        if (this.#stopping) return Promise.resolve(0);
+        // Publish the complete tick lease before the clock or store can run. An injected dependency
+        // may re-enter stop() synchronously; the shutdown drain must already own this accepted work.
+        return this.#trackWork(Promise.resolve().then(() => this.#tick()));
+    }
+
+    async #tick(): Promise<number> {
+        const dueAt = this.#now();
+        const due = await this.#store.due(dueAt);
+        let sent = 0;
+        for (const candidate of due) {
+            // Claim returns the CURRENT due row, not the earlier due() snapshot. If an edit changed
+            // its content, this send uses the edit; if it moved scheduledFor past the cutoff, claim
+            // returns null. A concurrent tick also gets null after the first pending->sending win.
+            const claim = await this.#store.claim(candidate.id, dueAt);
+            if (!claim) continue;
+            const { message: msg, attachmentData } = claim;
+            const completedParts: CompletedScheduledPart[] = [];
+            let terminalIntent: TerminalIntent;
+            try {
+                // New API writes reject this combination. Keep the dispatch boundary defensive for
+                // legacy/corrupt rows too: silently switching an AppleScript request to Private API,
+                // or dropping subject/effect/reply fidelity, would send something the user did not
+                // authorize.
+                if (msg.method === "apple-script" && appleScriptCannotHonor(msg)) {
+                    throw new Error(
+                        "scheduled apple-script message contains unsupported attachment or subject/effect/reply fidelity"
+                    );
+                }
+                const occurrence = {
+                    id: msg.id,
+                    chatGuid: msg.chatGuid,
+                    text: msg.text,
+                    scheduledFor: msg.scheduledFor,
+                    schedule: msg.schedule,
+                    subject: msg.subject,
+                    method: msg.method,
+                    effectId: msg.effectId,
+                    selectedMessageGuid: msg.selectedMessageGuid,
+                    partIndex: msg.partIndex,
+                    attachmentName: msg.attachmentName
+                };
+                // Carry the stored send fidelity (subject/effect/reply/partIndex) and chosen
+                // transport into the send. The store rejects unknown persisted method values before
+                // dispatch; a genuinely absent method keeps the sender's normal Private-API-first behavior.
+                const method = msg.method;
                 if (msg.attachmentName) {
-                    // Attachment (#557): fetch the base64 bytes now (they're kept out of the row's
-                    // domain object) and send the file. subject/effect/reply ride WITH the attachment;
-                    // a non-empty `text` follows as a plain caption bubble. sendAttachment is Private
-                    // API-only, so an attachment send ignores an "apple-script" method (which then
-                    // only applies to the caption).
-                    const data = await this.#store.getAttachmentData(msg.id);
-                    if (data) {
-                        await this.#sender.sendAttachment({
+                    // Attachment (#557): claim captured the base64 bytes with the exact row that
+                    // became `sending`; they remain outside the public domain object. Subject/effect/
+                    // reply ride WITH the attachment; a non-empty `text` follows as a plain caption
+                    // bubble. The validation above ensures this Private-API-only path never overrides
+                    // an AppleScript request.
+                    const data = attachmentData;
+                    if (!data) throw new Error("scheduled attachment data is missing or empty");
+                    const key = `scheduled:${msg.id}:${msg.scheduledFor}:attachment`;
+                    const completed = await this.#sendPart(
+                        key,
+                        "scheduled-attachment",
+                        { ...occurrence, data },
+                        tempGuid =>
+                            this.#sender.sendAttachment({
+                                chatGuid: msg.chatGuid,
+                                name: msg.attachmentName!,
+                                dataBase64: data,
+                                subject: msg.subject,
+                                effectId: msg.effectId,
+                                selectedMessageGuid: msg.selectedMessageGuid,
+                                partIndex: msg.partIndex,
+                                tempGuid
+                            })
+                    );
+                    if (completed) completedParts.push(completed);
+                    if (msg.text.length > 0) {
+                        const key = `scheduled:${msg.id}:${msg.scheduledFor}:caption`;
+                        const completed = await this.#sendPart(
+                            key,
+                            "scheduled-caption",
+                            { ...occurrence, attachmentName: undefined },
+                            tempGuid =>
+                                this.#sender.sendText({
+                                    chatGuid: msg.chatGuid,
+                                    text: msg.text,
+                                    method,
+                                    tempGuid
+                                })
+                        );
+                        if (completed) completedParts.push(completed);
+                    }
+                } else {
+                    const key = `scheduled:${msg.id}:${msg.scheduledFor}:text`;
+                    const completed = await this.#sendPart(key, "scheduled-text", occurrence, tempGuid =>
+                        this.#sender.sendText({
                             chatGuid: msg.chatGuid,
-                            name: msg.attachmentName,
-                            dataBase64: data,
+                            text: msg.text,
                             subject: msg.subject,
                             effectId: msg.effectId,
                             selectedMessageGuid: msg.selectedMessageGuid,
-                            partIndex: msg.partIndex
-                        });
-                    }
-                    if (msg.text.length > 0) {
-                        await this.#sender.sendText({ chatGuid: msg.chatGuid, text: msg.text, method });
-                    }
-                } else {
-                    await this.#sender.sendText({
-                        chatGuid: msg.chatGuid,
-                        text: msg.text,
-                        subject: msg.subject,
-                        effectId: msg.effectId,
-                        selectedMessageGuid: msg.selectedMessageGuid,
-                        partIndex: msg.partIndex,
-                        method
-                    });
+                            partIndex: msg.partIndex,
+                            method,
+                            tempGuid
+                        })
+                    );
+                    if (completed) completedParts.push(completed);
                 }
-                // Recurring: advance to the NEXT occurrence and re-arm as pending (past-due catch-up
-                // is bounded so a server that was off doesn't fire a burst). One-time: mark sent.
-                const next = this.#nextFuture(msg.scheduledFor, msg.schedule);
-                if (next != null) await this.#store.reschedule(msg.id, next, this.#now());
-                else await this.#store.markSent(msg.id);
-                sent++;
+                // Capture one completion time and reuse it in the conditional write and any
+                // read-after-error proof. Recurrence catch-up uses that same instant.
+                const sentAt = this.#now();
+                const next = this.#nextFuture(msg.scheduledFor, msg.schedule, sentAt);
+                terminalIntent =
+                    next == null
+                        ? { kind: "sent", sentAt }
+                        : { kind: "rescheduled", nextScheduledFor: next, sentAt };
             } catch (e) {
-                this.#logger.error(`scheduled message ${msg.id} failed`, e);
-                await this.#store.markFailed(msg.id, e instanceof Error ? e.message : String(e));
+                await this.#recordFailure(msg, completedParts, e);
+                continue;
             }
+
+            // Terminal persistence is outside the delivery catch. A lost markSent/reschedule
+            // response can be reconciled, but an unproved outcome must never be overwritten by a
+            // broad id-only markFailed fallback.
+            const outcome = await this.#persistTerminal(msg, terminalIntent);
+            if (outcome !== "committed" && outcome !== "reconciled") {
+                this.#terminalWriteUnconfirmed = true;
+                throw new Error(SCHEDULED_DELIVERY_UNCONFIRMED_MESSAGE);
+            }
+            await this.#notifyChange();
+            this.#confirmCompleted(completedParts);
+            sent++;
         }
         return sent;
     }

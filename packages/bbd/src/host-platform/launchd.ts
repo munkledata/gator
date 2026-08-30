@@ -21,6 +21,8 @@ export interface LaunchAgentConfig {
     environment?: Record<string, string>;
 }
 
+const INVALID_XML_ERROR = "LaunchAgent configuration contains invalid XML characters.";
+
 function plistArray(values: readonly string[]): string {
     return ["<array>", ...values.map(v => `        <string>${escapeXml(v)}</string>`), "    </array>"].join("\n");
 }
@@ -34,6 +36,17 @@ function plistDict(entries: Record<string, string>): string {
 }
 
 function escapeXml(s: string): string {
+    for (const character of s) {
+        const codePoint = character.codePointAt(0)!;
+        const valid =
+            codePoint === 0x09 ||
+            codePoint === 0x0a ||
+            codePoint === 0x0d ||
+            (codePoint >= 0x20 && codePoint <= 0xd7ff) ||
+            (codePoint >= 0xe000 && codePoint <= 0xfffd) ||
+            (codePoint >= 0x10000 && codePoint <= 0x10ffff);
+        if (!valid) throw new Error(INVALID_XML_ERROR);
+    }
     return s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 }
 

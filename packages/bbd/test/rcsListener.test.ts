@@ -5,10 +5,87 @@ import os from "node:os";
 import path from "node:path";
 import { RcsListener, RCS_ALERT_EVENT } from "../src/rcs/RcsListener";
 import { RcsCacheStore } from "../src/rcs/RcsCacheStore";
-import { createConsoleLogger } from "../src/core/logger";
+import { createConsoleLogger, type Logger, type LogLevel } from "../src/core/logger";
+import { Supervisor, type Service } from "../src/core/lifecycle";
 
 const silent = createConsoleLogger("t", { level: "fatal" });
 const encoder = new TextEncoder();
+
+interface CapturedRcsLog {
+    level: LogLevel;
+    message: string;
+    args: unknown[];
+}
+
+interface RcsLogCapture {
+    logger: Logger;
+    entries: CapturedRcsLog[];
+    childBindings: Record<string, unknown>[];
+}
+
+const RCS_PRIVATE_LOG_CANARIES = [
+    "UNLABELED_RCS_PRIVATE_PROSE",
+    "rcs-message-private-id-01J9PRIVATE",
+    "rcs-conversation-private-id-01J9PRIVATE",
+    "+15551239999",
+    "PRIVATE_RCS_MESSAGE_TEXT",
+    "PRIVATE_REACTION_CONTENT",
+    "rcs-media-private-id-01J9PRIVATE",
+    "rcs-cursor-private-01J9PRIVATE",
+    "https://private-user:private-pass@rcs-private.invalid/media/private",
+    "/Users/private/Library/Messages/Attachments/rcs-private.bin",
+    "Bearer rcs-private-bearer",
+    "token=rcs-private-token",
+    "USER_CONTROLLED_TYPE_CANARY",
+    "rcs-private-bearer",
+    "rcs-private-token"
+] as const;
+
+function rcsPrivateError(label: string, code: string = RCS_PRIVATE_LOG_CANARIES[1]): Error {
+    return Object.assign(new Error(`${label}: ${RCS_PRIVATE_LOG_CANARIES.join(" | ")}`), { code, errno: 5 });
+}
+
+function makeRcsLogCapture(): RcsLogCapture {
+    const entries: CapturedRcsLog[] = [];
+    const childBindings: Record<string, unknown>[] = [];
+    const record = (level: LogLevel, message: string, args: unknown[]): void => {
+        entries.push({ level, message, args });
+    };
+    const logger: Logger = {
+        trace: (message, ...args) => record("trace", message, args),
+        debug: (message, ...args) => record("debug", message, args),
+        info: (message, ...args) => record("info", message, args),
+        warn: (message, ...args) => record("warn", message, args),
+        error: (message, ...args) => record("error", message, args),
+        fatal: (message, ...args) => record("fatal", message, args),
+        child: bindings => {
+            childBindings.push(bindings);
+            return logger;
+        }
+    };
+    return { logger, entries, childBindings };
+}
+
+function assertReviewedRcsLogs(
+    capture: RcsLogCapture,
+    expected: { level: LogLevel; message: string }[],
+    forbidden: readonly string[] = []
+): void {
+    assert.deepEqual(capture.childBindings, [], "RcsListener does not add dynamic logger bindings");
+    assert.deepEqual(
+        capture.entries.map(({ level, message }) => ({ level, message })),
+        expected
+    );
+    for (const entry of capture.entries) {
+        assert.equal(typeof entry.message, "string", "the reviewed message must be the sole string argument");
+        assert.deepEqual(entry.args, [], "RcsListener Logger calls must receive exactly one reviewed string");
+        assert.doesNotMatch(entry.message, /[\r\n]/, "reviewed listener logs remain single-line");
+    }
+    const retained = capture.entries.map(entry => entry.message).join("\n");
+    for (const canary of [...RCS_PRIVATE_LOG_CANARIES, ...forbidden]) {
+        assert.equal(retained.includes(canary), false, `retained RCS logs must omit: ${canary}`);
+    }
+}
 
 /** A stream that emits the fixture lines then closes (simulates one `/events` connection). */
 function fixtureStream(lines: string[]): ReadableStream<Uint8Array> {
@@ -82,8 +159,16 @@ async function waitFor(pred: () => boolean, ms = 1000): Promise<void> {
     while (!pred() && Date.now() - start < ms) await new Promise(r => setTimeout(r, 5));
 }
 
+function deferred(): { promise: Promise<void>; resolve: () => void } {
+    let resolve!: () => void;
+    const promise = new Promise<void>(done => {
+        resolve = done;
+    });
+    return { promise, resolve };
+}
+
 /** Build a listener over a one-shot fixture stream; returns the captured sinks + a stop(). */
-function runFixture(lines: string[], dir: string) {
+function runFixture(lines: string[], dir: string, logger: Logger = silent) {
     const cache = new RcsCacheStore(path.join(dir, "rcs.db"));
     const emitted: Array<{ event: string; data: unknown }> = [];
     const relayed: Array<{ event: string; data: unknown }> = [];
@@ -124,7 +209,7 @@ function runFixture(lines: string[], dir: string) {
             bridgeDown.push(info);
         },
         prefetchMedia: id => prefetched.push(id),
-        logger: silent,
+        logger,
         fetchImpl,
         reconnectDelayMs: 5
     });
@@ -150,6 +235,248 @@ function msgLine(over: Record<string, unknown>): string {
     });
 }
 
+test("RcsListener startup repair and stream logs retain only counts and fixed classifications", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-rcs-log-start-"));
+    const cache = new RcsCacheStore(path.join(dir, "rcs.db"));
+    cache.upsertMessage(
+        JSON.parse(
+            msgLine({
+                messageID: RCS_PRIVATE_LOG_CANARIES[1],
+                conversationID: RCS_PRIVATE_LOG_CANARIES[2],
+                sender: RCS_PRIVATE_LOG_CANARIES[3],
+                text: RCS_PRIVATE_LOG_CANARIES[4],
+                type: "RCS"
+            })
+        )
+    );
+    const capture = makeRcsLogCapture();
+    let eventCalls = 0;
+    const fetchImpl = (async (_url: unknown, opts?: { signal?: AbortSignal }) => {
+        eventCalls += 1;
+        return {
+            ok: true,
+            body: eventCalls === 1 ? fixtureStream(["NOT_PRIVATE_JSON_FRAME"]) : pendingStream(opts?.signal)
+        } as unknown as Response;
+    }) as unknown as typeof fetch;
+    const listener = new RcsListener({
+        source: {
+            baseUrl: () => RCS_PRIVATE_LOG_CANARIES[8],
+            secret: RCS_PRIVATE_LOG_CANARIES[14],
+            isRunning: () => true
+        },
+        enabled: () => true,
+        cache,
+        fanout: { emit: () => {}, webhook: () => {} },
+        logger: capture.logger,
+        fetchImpl,
+        reconnectDelayMs: 10_000
+    });
+
+    try {
+        listener.start();
+        await waitFor(() => capture.entries.some(entry => entry.message.includes("classification=invalid-json")));
+        const repaired = cache.getConversation(RCS_PRIVATE_LOG_CANARIES[2]);
+        assert.ok(repaired, "startup repaired the orphaned message's conversation");
+        assert.equal(repaired!.lastMessageSnippet, RCS_PRIVATE_LOG_CANARIES[4], "repair behavior remains unchanged");
+        assertReviewedRcsLogs(capture, [
+            { level: "warn", message: "rcs-listener: orphan repair complete; repairedCount=1" },
+            { level: "debug", message: "rcs-listener: stream opened; event=events" },
+            { level: "debug", message: "rcs-listener: stream frame skipped; classification=invalid-json" }
+        ]);
+    } finally {
+        await listener.stop();
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+test("RcsListener startup repair and outer-loop failures retain only safe error metadata", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-rcs-log-loop-"));
+    const cache = new RcsCacheStore(path.join(dir, "rcs.db"));
+    const capture = makeRcsLogCapture();
+    cache.repairOrphanedConversations = () => {
+        throw rcsPrivateError("orphan repair private failure");
+    };
+    const listener = new RcsListener({
+        source: {
+            baseUrl: () => RCS_PRIVATE_LOG_CANARIES[8],
+            secret: RCS_PRIVATE_LOG_CANARIES[14],
+            isRunning: () => true
+        },
+        enabled: () => {
+            throw rcsPrivateError("outer loop private failure", "EIO");
+        },
+        cache,
+        fanout: { emit: () => {}, webhook: () => {} },
+        logger: capture.logger
+    });
+
+    try {
+        listener.start();
+        await waitFor(() => capture.entries.some(entry => entry.message.includes("loop crashed")));
+        assertReviewedRcsLogs(capture, [
+            { level: "error", message: "rcs-listener: orphan repair failed; errno=5" },
+            { level: "warn", message: "rcs-listener: loop crashed; code=EIO errno=5" }
+        ]);
+    } finally {
+        await listener.stop();
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+test("RcsListener stream failures never retain URLs, tokens, or arbitrary fetch prose", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-rcs-log-stream-"));
+    const cache = new RcsCacheStore(path.join(dir, "rcs.db"));
+    const capture = makeRcsLogCapture();
+    let fetchAttempts = 0;
+    const fetchImpl = (async () => {
+        fetchAttempts += 1;
+        throw rcsPrivateError("stream fetch private failure", "ECONNRESET");
+    }) as unknown as typeof fetch;
+    const listener = new RcsListener({
+        source: {
+            baseUrl: () => RCS_PRIVATE_LOG_CANARIES[8],
+            secret: RCS_PRIVATE_LOG_CANARIES[14],
+            isRunning: () => true
+        },
+        enabled: () => true,
+        cache,
+        fanout: { emit: () => {}, webhook: () => {} },
+        logger: capture.logger,
+        fetchImpl,
+        reconnectDelayMs: 10_000
+    });
+
+    try {
+        listener.start();
+        await waitFor(() => capture.entries.some(entry => entry.message.includes("stream ended")));
+        assert.equal(fetchAttempts, 1, "the stream connection path was reached once before backoff");
+        assertReviewedRcsLogs(capture, [
+            { level: "debug", message: "rcs-listener: stream ended; code=ECONNRESET errno=5" }
+        ]);
+    } finally {
+        await listener.stop();
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+test("RcsListener bounds incomplete NDJSON frames and recovers on reconnect", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-rcs-event-frame-bound-"));
+    const cache = new RcsCacheStore(path.join(dir, "rcs.db"));
+    const capture = makeRcsLogCapture();
+    const privateCanary = "PRIVATE_OVERSIZED_RCS_FRAME_94cd";
+    const frameMaxBytes = 256;
+    const oversizedPrefix = privateCanary + "x".repeat(frameMaxBytes - Buffer.byteLength(privateCanary, "utf8"));
+    const releaseReconnect = deferred();
+    const emitted: Array<{ event: string; data: unknown }> = [];
+    const pushed: string[] = [];
+    const prefetched: string[] = [];
+    const reconcileEffects: string[] = [];
+    let firstStreamCancelCount = 0;
+    let eventCalls = 0;
+
+    const exactAlertJson = JSON.stringify({
+        kind: "alert",
+        alertType: "PHONE_NOT_RESPONDING",
+        additive: "💙"
+    });
+    const exactAlertBytes = encoder.encode(
+        exactAlertJson + " ".repeat(frameMaxBytes - Buffer.byteLength(exactAlertJson, "utf8")) + "\n"
+    );
+    assert.equal(exactAlertBytes.length, frameMaxBytes + 1);
+    const emojiBytes = encoder.encode("💙");
+    const emojiStart = exactAlertBytes.findIndex(
+        (byte, index) =>
+            byte === emojiBytes[0] &&
+            emojiBytes.every((emojiByte, offset) => exactAlertBytes[index + offset] === emojiByte)
+    );
+    assert.ok(emojiStart > 0, "the exact-limit fixture contains the multibyte split point");
+
+    const fetchImpl = (async (_url: unknown, opts?: { signal?: AbortSignal }) => {
+        eventCalls += 1;
+        if (eventCalls === 1) {
+            return {
+                ok: true,
+                body: new ReadableStream<Uint8Array>({
+                    start(controller) {
+                        controller.enqueue(encoder.encode(oversizedPrefix));
+                        controller.enqueue(encoder.encode("!"));
+                    },
+                    cancel() {
+                        firstStreamCancelCount += 1;
+                    }
+                })
+            } as unknown as Response;
+        }
+
+        await releaseReconnect.promise;
+        return {
+            ok: true,
+            body: new ReadableStream<Uint8Array>({
+                start(controller) {
+                    controller.enqueue(exactAlertBytes.slice(0, emojiStart + 1));
+                    controller.enqueue(exactAlertBytes.slice(emojiStart + 1, emojiStart + 3));
+                    controller.enqueue(exactAlertBytes.slice(emojiStart + 3));
+                    opts?.signal?.addEventListener("abort", () => controller.error(new Error("aborted")));
+                }
+            })
+        } as unknown as Response;
+    }) as unknown as typeof fetch;
+    const listener = new RcsListener({
+        source: { baseUrl: () => "http://127.0.0.1:8099", secret: "secret", isRunning: () => true },
+        enabled: () => true,
+        cache,
+        fanout: {
+            emit: (event, data) => emitted.push({ event, data }),
+            webhook: () => {}
+        },
+        notifyBridgeDown: info => {
+            pushed.push(info.alertType);
+        },
+        prefetchMedia: mediaID => prefetched.push(mediaID),
+        logger: capture.logger,
+        fetchImpl,
+        reconnectDelayMs: 5,
+        eventFrameMaxBytes: frameMaxBytes
+    });
+    listener.setReconcilerHooks({
+        hintDiscovery: () => reconcileEffects.push("hint"),
+        setThrottled: on => reconcileEffects.push(`throttled:${on}`)
+    });
+
+    try {
+        listener.start();
+        await waitFor(() => firstStreamCancelCount === 1 && eventCalls === 2);
+        assert.equal(firstStreamCancelCount, 1, "overflow cancels the exact stream");
+        assert.equal(emitted.length, 0);
+        assert.equal(pushed.length, 0);
+        assert.equal(prefetched.length, 0);
+        assert.equal(reconcileEffects.length, 0);
+        assert.equal(cache.listConversations().length, 0);
+        assert.equal(cache.countMessages("overflow"), 0);
+
+        releaseReconnect.resolve();
+        await waitFor(() => emitted.length === 1 && pushed.length === 1);
+        assert.deepEqual(emitted, [
+            { event: RCS_ALERT_EVENT, data: { kind: "alert", alertType: "PHONE_NOT_RESPONDING" } }
+        ]);
+        assert.deepEqual(pushed, ["PHONE_NOT_RESPONDING"]);
+        assert.equal(eventCalls, 2, "the exact-limit replacement stream stays connected");
+        assertReviewedRcsLogs(
+            capture,
+            [
+                { level: "debug", message: "rcs-listener: stream opened; event=events" },
+                { level: "warn", message: "rcs-listener: stream frame rejected; classification=too-large" },
+                { level: "debug", message: "rcs-listener: stream opened; event=events" }
+            ],
+            [privateCanary]
+        );
+    } finally {
+        releaseReconnect.resolve();
+        await listener.stop();
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+});
+
 test("RcsListener: reaction snapshots diff into add + remove reaction messages (iMessage assoc shape)", async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-rcs-react-"));
     const lines = [
@@ -159,10 +486,21 @@ test("RcsListener: reaction snapshots diff into add + remove reaction messages (
     ];
     const h = runFixture(lines, dir);
     try {
-        await waitFor(() => h.emitted.filter(e => (e.data as { associatedMessageType?: string }).associatedMessageType).length >= 2);
+        await waitFor(
+            () =>
+                h.emitted.filter(e => (e.data as { associatedMessageType?: string }).associatedMessageType).length >= 2
+        );
         const reactions = h.emitted
             .filter(e => e.event === "new-message")
-            .map(e => e.data as { associatedMessageGuid?: string; associatedMessageType?: string; guid: string; handle?: { address: string } | null })
+            .map(
+                e =>
+                    e.data as {
+                        associatedMessageGuid?: string;
+                        associatedMessageType?: string;
+                        guid: string;
+                        handle?: { address: string } | null;
+                    }
+            )
             .filter(d => d.associatedMessageType);
         assert.equal(reactions.length, 2, "one add, one remove reaction fanned out");
         // ADD: love, targeting rcs-m1, with the reactor handle.
@@ -174,6 +512,113 @@ test("RcsListener: reaction snapshots diff into add + remove reaction messages (
         assert.equal(reactions[1]!.guid, reactions[0]!.guid, "stable reaction guid across add→remove");
         // Reactions never push.
         assert.deepEqual(h.notifyCalls, ["new-message"], "only the base message pushed, not the reactions");
+    } finally {
+        await h.stop();
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+test("RcsListener classifies reaction snapshots before live message side effects", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-rcs-live-reaction-classification-"));
+    const capture = makeRcsLogCapture();
+    const privateCanary = "PRIVATE_LIVE_REACTION_CANARY_bf21";
+    const validReaction = { emoji: "👍", sender: "+1555" };
+    const malformedSnapshots: unknown[] = [
+        null,
+        {},
+        "not-an-array",
+        [null],
+        [[]],
+        [{ sender: "+1555" }],
+        [{ emoji: "👍" }],
+        [{ emoji: "", sender: "+1555" }],
+        [{ emoji: 7, sender: "+1555" }],
+        [{ emoji: "👍", sender: 7 }],
+        [validReaction, { emoji: { privateCanary }, sender: "+1666" }],
+        new Array(1)
+    ];
+    const malformedLines = malformedSnapshots.map((reactions, index) =>
+        msgLine({
+            messageID: index === malformedSnapshots.length - 2 ? "kept" : `bad-reaction-${index}`,
+            text: privateCanary,
+            reactions,
+            attachments: [
+                {
+                    mediaID: `bad-media-${index}`,
+                    mimeType: "image/png",
+                    fileName: "bad.png"
+                }
+            ]
+        })
+    );
+    const lines = [
+        msgLine({
+            messageID: "kept",
+            text: "original",
+            reactions: [{ emoji: "❤️", sender: "+15551234567" }]
+        }),
+        ...malformedLines,
+        msgLine({
+            messageID: "after",
+            text: "after malformed frames",
+            reactions: [{ emoji: "😂", sender: "  peer  ", unrelated: privateCanary }]
+        }),
+        msgLine({ messageID: "kept", text: "removed reaction" })
+    ];
+    const h = runFixture(lines, dir, capture.logger);
+    try {
+        await waitFor(() => h.cache.getMessage("kept")?.text === "removed reaction", 3_000);
+        await waitFor(
+            () =>
+                h.emitted.filter(
+                    entry =>
+                        typeof (entry.data as { associatedMessageType?: unknown }).associatedMessageType === "string"
+                ).length >= 3,
+            3_000
+        );
+
+        assert.equal(h.cache.getMessage("kept")?.text, "removed reaction");
+        assert.equal(h.cache.getMessage("after")?.text, "after malformed frames");
+        assert.equal(h.cache.countMessages("conv1"), 2, "malformed reaction frames never persist their base message");
+        for (let index = 0; index < malformedSnapshots.length; index += 1) {
+            if (index !== malformedSnapshots.length - 2) {
+                assert.equal(h.cache.getMessage(`bad-reaction-${index}`), undefined);
+            }
+        }
+        assert.deepEqual(h.prefetched, [], "malformed frames cannot begin media prefetch");
+
+        const baseEvents = h.emitted.filter(
+            entry => typeof (entry.data as { associatedMessageType?: unknown }).associatedMessageType !== "string"
+        );
+        assert.deepEqual(
+            baseEvents.map(entry => entry.event),
+            ["new-message", "new-message", "updated-message"]
+        );
+        const reactionEvents = h.emitted.filter(
+            entry => typeof (entry.data as { associatedMessageType?: unknown }).associatedMessageType === "string"
+        );
+        assert.deepEqual(
+            reactionEvents.map(entry => (entry.data as { associatedMessageType: string }).associatedMessageType),
+            ["love", "laugh", "-love"],
+            "only the two valid snapshots and the missing-field removal produce reaction fanout"
+        );
+        assert.deepEqual(h.cache.getReactions("kept"), [], "missing reactions retain empty-snapshot semantics");
+        assert.deepEqual(h.cache.getReactions("after"), [{ emoji: "😂", sender: "  peer  " }]);
+        assert.deepEqual(h.notifyCalls, ["new-message", "new-message", "updated-message"]);
+
+        const skipped = capture.entries.filter(
+            entry => entry.message === "rcs-listener: stream frame skipped; classification=invalid-reactions"
+        );
+        assert.equal(skipped.length, malformedSnapshots.length, "each malformed frame has one fixed diagnostic");
+        assert.equal(
+            JSON.stringify({
+                emitted: h.emitted,
+                logs: capture.entries,
+                after: h.cache.getReactions("after")
+            }).includes(privateCanary),
+            false,
+            "malformed and additive reaction data is not reflected"
+        );
     } finally {
         await h.stop();
         fs.rmSync(dir, { recursive: true, force: true });
@@ -239,10 +684,106 @@ test("RcsListener: a typing line relays as the iMessage-shaped typing-indicator 
     }
 });
 
+test("RcsListener classifies alert and typing frames before public side effects", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-rcs-alert-typing-classification-"));
+    const capture = makeRcsLogCapture();
+    const privateCanary = "PRIVATE_RCS_EVENT_CANARY_5c3a";
+    const malformedAlerts = [
+        { kind: "alert" },
+        { kind: "alert", alertType: "" },
+        { kind: "alert", alertType: 7 },
+        { kind: "alert", alertType: { privateCanary } }
+    ];
+    const malformedTyping = [
+        { kind: "typing", isTyping: true },
+        { kind: "typing", conversationID: "", isTyping: true },
+        { kind: "typing", conversationID: 7, isTyping: true },
+        { kind: "typing", conversationID: "conv1" },
+        { kind: "typing", conversationID: "conv1", isTyping: null },
+        { kind: "typing", conversationID: "conv1", isTyping: "true" },
+        { kind: "typing", conversationID: "conv1", isTyping: 1 }
+    ];
+    const lines = [
+        ...malformedAlerts.map(frame => JSON.stringify(frame)),
+        ...malformedTyping.map(frame => JSON.stringify(frame)),
+        JSON.stringify({ kind: "alert", alertType: "FUTURE_ALERT", unrelated: privateCanary }),
+        JSON.stringify({ kind: "alert", alertType: "GAIA_LOGGED_OUT", unrelated: privateCanary }),
+        JSON.stringify({
+            kind: "typing",
+            conversationID: "conv1",
+            isTyping: true,
+            typingType: "STARTED_TYPING",
+            sender: privateCanary
+        }),
+        JSON.stringify({
+            kind: "typing",
+            conversationID: "conv1",
+            isTyping: false,
+            typingType: "STOPPED_TYPING",
+            sender: privateCanary
+        })
+    ];
+    const h = runFixture(lines, dir, capture.logger);
+    try {
+        await waitFor(() => h.relayed.length >= 2 && h.bridgeDown.length >= 1, 3_000);
+
+        assert.deepEqual(
+            h.emitted.filter(entry => entry.event === RCS_ALERT_EVENT).map(entry => entry.data),
+            [
+                { kind: "alert", alertType: "FUTURE_ALERT" },
+                { kind: "alert", alertType: "GAIA_LOGGED_OUT" }
+            ],
+            "only detached valid alert fields reach authenticated clients"
+        );
+        assert.deepEqual(
+            h.bridgeDown.map(item => item.alertType),
+            ["GAIA_LOGGED_OUT"]
+        );
+        assert.deepEqual(h.relayed, [
+            { event: "typing-indicator", data: { guid: "RCS;-;conv1", display: true } },
+            { event: "typing-indicator", data: { guid: "RCS;-;conv1", display: false } }
+        ]);
+        assert.deepEqual(h.notifyCalls, []);
+        assert.equal(h.cache.countMessages(), 0);
+
+        assert.equal(
+            capture.entries.filter(
+                entry => entry.message === "rcs-listener: stream frame skipped; classification=invalid-alert"
+            ).length,
+            malformedAlerts.length
+        );
+        assert.equal(
+            capture.entries.filter(
+                entry => entry.message === "rcs-listener: stream frame skipped; classification=invalid-typing"
+            ).length,
+            malformedTyping.length
+        );
+        assert.equal(
+            JSON.stringify({
+                emitted: h.emitted,
+                relayed: h.relayed,
+                bridgeDown: h.bridgeDown,
+                logs: capture.entries
+            }).includes(privateCanary),
+            false,
+            "malformed and additive event data is not reflected"
+        );
+    } finally {
+        await h.stop();
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+});
+
 test("RcsListener: an OUTBOUND message reaching 'read' fans out updated-message with dateRead/isRead", async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-rcs-read-"));
     const lines = [
-        msgLine({ messageID: "out1", senderIsMe: true, sender: "me", status: "delivered", statusRaw: "OUTGOING_DELIVERED" }),
+        msgLine({
+            messageID: "out1",
+            senderIsMe: true,
+            sender: "me",
+            status: "delivered",
+            statusRaw: "OUTGOING_DELIVERED"
+        }),
         msgLine({ messageID: "out1", senderIsMe: true, sender: "me", status: "read", statusRaw: "OUTGOING_DISPLAYED" })
     ];
     const h = runFixture(lines, dir);
@@ -276,7 +817,11 @@ test("RcsListener: an OUTBOUND 'failed' frame raises message-send-error (by tmpI
     try {
         await waitFor(() => h.sendErrors.length >= 1);
         assert.equal(h.sendErrors.length, 1, "exactly one send-error surfaced");
-        assert.equal(h.sendErrors[0]!.guid, "temp-photo-1", "keyed by the app's tmpID so the optimistic bubble matches");
+        assert.equal(
+            h.sendErrors[0]!.guid,
+            "temp-photo-1",
+            "keyed by the app's tmpID so the optimistic bubble matches"
+        );
         assert.ok(h.sendErrors[0]!.error > 0, "carries a non-zero error code");
         // Must NOT ALSO surface as a normal message (that would read as 'sent').
         const asMessage = h.emitted.filter(e => e.event === "new-message" || e.event === "updated-message");
@@ -291,9 +836,22 @@ test("RcsListener: a later 'failed' update with no tmpID resolves via the rememb
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-rcs-failmap-"));
     const lines = [
         // First frame carries the tmpID (libgm echoes it once); it is remembered.
-        msgLine({ messageID: "out-f2", senderIsMe: true, sender: "me", tmpID: "temp-photo-2", status: "sending", statusRaw: "OUTGOING_SENDING" }),
+        msgLine({
+            messageID: "out-f2",
+            senderIsMe: true,
+            sender: "me",
+            tmpID: "temp-photo-2",
+            status: "sending",
+            statusRaw: "OUTGOING_SENDING"
+        }),
         // Later status-only failure omits the tmpID — must still resolve to temp-photo-2.
-        msgLine({ messageID: "out-f2", senderIsMe: true, sender: "me", status: "failed", statusRaw: "OUTGOING_FAILED_TOO_LARGE" })
+        msgLine({
+            messageID: "out-f2",
+            senderIsMe: true,
+            sender: "me",
+            status: "failed",
+            statusRaw: "OUTGOING_FAILED_TOO_LARGE"
+        })
     ];
     const h = runFixture(lines, dir);
     try {
@@ -342,6 +900,337 @@ test("RcsListener: malformed lines (non-JSON, missing ids) are skipped without s
         assert.equal((newMsgs[0]!.data as { guid: string }).guid, "rcs-good-1");
     } finally {
         await h.stop();
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+test("RcsListener rejects malformed conversation and ready frames without dropping the stream", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-rcs-conversation-frame-"));
+    const cache = new RcsCacheStore(path.join(dir, "rcs.db"));
+    const capture = makeRcsLogCapture();
+    const privateCanary = "PRIVATE_INVALID_CONVERSATION_FRAME_CANARY";
+    const conversation = (id: string) => ({
+        conversationID: id,
+        type: "FUTURE_CONVERSATION_TYPE",
+        name: id,
+        participants: ["+15551234567"],
+        isGroup: false,
+        lastMessageSnippet: "hi",
+        lastMessageTimestampMs: 1_000,
+        unread: false,
+        latestMessageID: "500",
+        status: "FUTURE_CONVERSATION_STATUS",
+        futureField: { compatible: true }
+    });
+    let eventController: ReadableStreamDefaultController<Uint8Array> | null = null;
+    let eventCalls = 0;
+    let pageCalls = 0;
+    const fetchImpl = (async (url: unknown, opts?: { signal?: AbortSignal }) => {
+        if (String(url).includes("/events")) {
+            eventCalls += 1;
+            return {
+                ok: true,
+                body: new ReadableStream<Uint8Array>({
+                    start(controller) {
+                        eventController = controller;
+                        opts?.signal?.addEventListener("abort", () => {
+                            try {
+                                controller.error(new Error("aborted"));
+                            } catch {
+                                // The stream may already be closed while test cleanup aborts it.
+                            }
+                        });
+                    }
+                })
+            } as unknown as Response;
+        }
+        pageCalls += 1;
+        return { ok: true, json: async () => ({ messages: [] }) } as unknown as Response;
+    }) as unknown as typeof fetch;
+    const listener = new RcsListener({
+        source: { baseUrl: () => "http://127.0.0.1:8099", secret: "secret", isRunning: () => true },
+        enabled: () => true,
+        cache,
+        fanout: { emit: () => {}, webhook: () => {} },
+        logger: capture.logger,
+        fetchImpl,
+        reconnectDelayMs: 10_000
+    });
+
+    try {
+        listener.start();
+        await waitFor(() => eventController !== null);
+        const invalidConversation = { ...conversation("invalid-standalone"), participants: [privateCanary, 7] };
+        const invalidReady = {
+            kind: "ready",
+            conversations: [
+                conversation("partial-ready-must-not-commit"),
+                { ...conversation("invalid-ready"), unread: "false" }
+            ]
+        };
+        eventController!.enqueue(
+            encoder.encode(
+                [JSON.stringify({ kind: "conversation", ...invalidConversation }), JSON.stringify(invalidReady)].join(
+                    "\n"
+                ) + "\n"
+            )
+        );
+
+        await waitFor(
+            () => capture.entries.filter(entry => entry.message.includes("classification=invalid-")).length === 2
+        );
+        assert.equal(cache.getConversation("invalid-standalone"), undefined);
+        assert.equal(cache.getConversation("partial-ready-must-not-commit"), undefined);
+        assert.equal(cache.getConversation("invalid-ready"), undefined);
+        assert.equal(pageCalls, 0, "an invalid ready frame cannot start backfill");
+        assert.equal(eventCalls, 1, "invalid frames leave the current stream open");
+
+        eventController!.enqueue(
+            encoder.encode(
+                [
+                    JSON.stringify({ kind: "conversation", ...conversation("valid-standalone") }),
+                    JSON.stringify({ kind: "ready", conversations: [conversation("valid-ready")] })
+                ].join("\n") + "\n"
+            )
+        );
+
+        await waitFor(
+            () =>
+                cache.getConversation("valid-standalone") !== undefined &&
+                cache.getCursor("valid-ready")?.backfilledComplete === true
+        );
+        assert.equal(cache.getConversation("valid-standalone")?.type, "FUTURE_CONVERSATION_TYPE");
+        assert.equal(cache.getConversation("valid-ready")?.name, "valid-ready");
+        assert.equal(pageCalls, 1, "only the admitted ready conversation starts backfill");
+        assert.equal(eventCalls, 1, "later valid frames were processed on the same stream");
+        assert.deepEqual(
+            capture.entries
+                .filter(entry => entry.message.includes("classification=invalid-"))
+                .map(entry => entry.message),
+            [
+                "rcs-listener: stream frame skipped; classification=invalid-conversation",
+                "rcs-listener: stream frame skipped; classification=invalid-ready"
+            ]
+        );
+        assert.doesNotMatch(JSON.stringify(capture.entries), new RegExp(privateCanary));
+    } finally {
+        await listener.stop();
+        cache.close();
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+test("RcsListener logging omits private cache, bookkeeping, reaction, and synthetic-conversation details", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-rcs-log-cache-"));
+    const cache = new RcsCacheStore(path.join(dir, "rcs.db"));
+    const capture = makeRcsLogCapture();
+    const emitted: Array<{ event: string; data: Record<string, unknown> }> = [];
+    const conv = (suffix: string) => ({
+        conversationID: `${RCS_PRIVATE_LOG_CANARIES[2]}-${suffix}`,
+        type: RCS_PRIVATE_LOG_CANARIES[12],
+        name: RCS_PRIVATE_LOG_CANARIES[4],
+        participants: [RCS_PRIVATE_LOG_CANARIES[3]],
+        isGroup: false,
+        lastMessageSnippet: RCS_PRIVATE_LOG_CANARIES[4],
+        lastMessageTimestampMs: 1,
+        unread: false
+    });
+    for (const suffix of ["cache", "bookkeeping", "reaction-read", "reaction-write"]) {
+        cache.upsertConversation(conv(suffix));
+    }
+
+    const realUpsertMessage = cache.upsertMessage.bind(cache);
+    cache.upsertMessage = message => {
+        if (message.messageID.endsWith("-cache")) throw rcsPrivateError("cache upsert private failure", "EACCES");
+        return realUpsertMessage(message);
+    };
+    const realAdvanceWatermark = cache.advanceWatermark.bind(cache);
+    cache.advanceWatermark = (conversationId, messageId, timestampMs, phoneId) => {
+        if (messageId.endsWith("-bookkeeping")) throw rcsPrivateError("bookkeeping private failure");
+        realAdvanceWatermark(conversationId, messageId, timestampMs, phoneId);
+    };
+    const realGetReactions = cache.getReactions.bind(cache);
+    cache.getReactions = messageId => {
+        if (messageId.endsWith("-reaction-read")) throw rcsPrivateError("reaction read private failure", "EIO");
+        return realGetReactions(messageId);
+    };
+    const realReplaceReactions = cache.replaceReactions.bind(cache);
+    cache.replaceReactions = (messageId, reactions) => {
+        if (typeof messageId === "string" && messageId.endsWith("-reaction-write")) {
+            throw rcsPrivateError("reaction write private failure");
+        }
+        realReplaceReactions(messageId, reactions);
+    };
+    const realUpsertConversation = cache.upsertConversation.bind(cache);
+    cache.upsertConversation = conversation => {
+        if (conversation.conversationID.endsWith("-synthetic")) {
+            throw rcsPrivateError("synthetic conversation private failure", "EIO");
+        }
+        realUpsertConversation(conversation);
+    };
+
+    const privateMessage = (suffix: string, extra: Record<string, unknown> = {}) =>
+        msgLine({
+            messageID: `${RCS_PRIVATE_LOG_CANARIES[1]}-${suffix}`,
+            conversationID: `${RCS_PRIVATE_LOG_CANARIES[2]}-${suffix}`,
+            sender: RCS_PRIVATE_LOG_CANARIES[3],
+            text: RCS_PRIVATE_LOG_CANARIES[4],
+            type: "RCS",
+            ...extra
+        });
+    const lines = [
+        privateMessage("cache"),
+        privateMessage("bookkeeping", {
+            attachments: [
+                {
+                    mediaID: RCS_PRIVATE_LOG_CANARIES[6],
+                    mimeType: "application/octet-stream",
+                    fileName: RCS_PRIVATE_LOG_CANARIES[9],
+                    decryptionKey: RCS_PRIVATE_LOG_CANARIES[14]
+                }
+            ]
+        }),
+        privateMessage("reaction-read"),
+        privateMessage("reaction-write", {
+            reactions: [{ emoji: RCS_PRIVATE_LOG_CANARIES[5], sender: RCS_PRIVATE_LOG_CANARIES[3] }]
+        }),
+        privateMessage("synthetic")
+    ];
+    let eventCalls = 0;
+    const fetchImpl = (async (_url: unknown, opts?: { signal?: AbortSignal }) => {
+        eventCalls += 1;
+        return {
+            ok: true,
+            body: eventCalls === 1 ? fixtureStream(lines) : pendingStream(opts?.signal)
+        } as unknown as Response;
+    }) as unknown as typeof fetch;
+    const listener = new RcsListener({
+        source: {
+            baseUrl: () => RCS_PRIVATE_LOG_CANARIES[8],
+            secret: RCS_PRIVATE_LOG_CANARIES[14],
+            isRunning: () => true
+        },
+        enabled: () => true,
+        cache,
+        fanout: {
+            emit: (event, data) => emitted.push({ event, data: data as Record<string, unknown> }),
+            webhook: () => {}
+        },
+        logger: capture.logger,
+        fetchImpl,
+        reconnectDelayMs: 10_000
+    });
+
+    try {
+        listener.start();
+        await waitFor(() => capture.entries.some(entry => entry.message.includes("synthetic conversation persist")));
+        assert.ok(
+            emitted.some(entry => entry.data.text === RCS_PRIVATE_LOG_CANARIES[4]),
+            "bookkeeping and synthetic persistence failures do not change the fanned-out product DTO"
+        );
+        assert.ok(
+            emitted.some(entry => entry.data.associatedMessageGuid != null),
+            "the reaction is still fanned out before its snapshot write fails"
+        );
+        assertReviewedRcsLogs(capture, [
+            { level: "debug", message: "rcs-listener: stream opened; event=events" },
+            { level: "error", message: "rcs-listener: cache message upsert failed; code=EACCES errno=5" },
+            {
+                level: "warn",
+                message: "rcs-listener: forward-currency bookkeeping failed; errno=5"
+            },
+            {
+                level: "info",
+                message:
+                    "rcs-listener: frame processed; event=message; isNew=true; changed=false; fromMe=false; attachmentCount=1; reactionCount=0"
+            },
+            {
+                level: "info",
+                message:
+                    "rcs-listener: frame processed; event=message; isNew=true; changed=false; fromMe=false; attachmentCount=0; reactionCount=0"
+            },
+            { level: "error", message: "rcs-listener: reaction snapshot read failed; code=EIO errno=5" },
+            {
+                level: "info",
+                message:
+                    "rcs-listener: frame processed; event=message; isNew=true; changed=false; fromMe=false; attachmentCount=0; reactionCount=1"
+            },
+            {
+                level: "info",
+                message: "rcs-listener: reaction snapshot changed; addedCount=1; removedCount=0"
+            },
+            { level: "error", message: "rcs-listener: reaction snapshot write failed; errno=5" },
+            {
+                level: "info",
+                message:
+                    "rcs-listener: frame processed; event=message; isNew=true; changed=false; fromMe=false; attachmentCount=0; reactionCount=0"
+            },
+            {
+                level: "error",
+                message: "rcs-listener: synthetic conversation persist failed; code=EIO errno=5"
+            }
+        ]);
+    } finally {
+        await listener.stop();
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+test("RcsListener recovered-fanout failures omit message identifiers and preserve later fanout", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-rcs-log-recovered-"));
+    const cache = new RcsCacheStore(path.join(dir, "rcs.db"));
+    const capture = makeRcsLogCapture();
+    const emitted: Array<{ event: string; data: Record<string, unknown> }> = [];
+    const message = JSON.parse(
+        msgLine({
+            messageID: RCS_PRIVATE_LOG_CANARIES[1],
+            conversationID: RCS_PRIVATE_LOG_CANARIES[2],
+            sender: RCS_PRIVATE_LOG_CANARIES[3],
+            text: RCS_PRIVATE_LOG_CANARIES[4],
+            type: RCS_PRIVATE_LOG_CANARIES[12]
+        })
+    );
+    const realGetConversation = cache.getConversation.bind(cache);
+    cache.getConversation = () => {
+        throw rcsPrivateError("recovered fanout private failure");
+    };
+    const listener = new RcsListener({
+        source: {
+            baseUrl: () => RCS_PRIVATE_LOG_CANARIES[8],
+            secret: RCS_PRIVATE_LOG_CANARIES[14],
+            isRunning: () => true
+        },
+        enabled: () => true,
+        cache,
+        fanout: {
+            emit: (event, data) => emitted.push({ event, data: data as Record<string, unknown> }),
+            webhook: () => {}
+        },
+        logger: capture.logger
+    });
+
+    try {
+        listener.fanoutRecovered(message, true);
+        assert.equal(emitted.length, 0, "the failed mapping does not emit a partial DTO");
+
+        cache.getConversation = realGetConversation;
+        cache.upsertConversation({
+            conversationID: RCS_PRIVATE_LOG_CANARIES[2],
+            type: RCS_PRIVATE_LOG_CANARIES[12],
+            name: RCS_PRIVATE_LOG_CANARIES[4],
+            participants: [RCS_PRIVATE_LOG_CANARIES[3]],
+            isGroup: false,
+            lastMessageSnippet: RCS_PRIVATE_LOG_CANARIES[4],
+            lastMessageTimestampMs: 1,
+            unread: false
+        });
+        listener.fanoutRecovered(message, true);
+        assert.equal(emitted.length, 1);
+        assert.equal(emitted[0]!.event, "new-message");
+        assert.equal(emitted[0]!.data.text, RCS_PRIVATE_LOG_CANARIES[4], "the successful DTO is unchanged");
+        assertReviewedRcsLogs(capture, [{ level: "debug", message: "rcs-listener: recovered fanout failed; errno=5" }]);
+    } finally {
+        await listener.stop();
         fs.rmSync(dir, { recursive: true, force: true });
     }
 });
@@ -396,11 +1285,18 @@ test("RcsListener ingests a fixture /events sequence: cache upserts + fanout + r
 
         // (b) a fanout sink is invoked — new-message then updated-message, routed by chatGuid.
         const msgEvents = emitted.filter(e => e.event === "new-message" || e.event === "updated-message");
-        assert.deepEqual(msgEvents.map(e => e.event), ["new-message", "updated-message"], "first sight new, re-delivery update");
+        assert.deepEqual(
+            msgEvents.map(e => e.event),
+            ["new-message", "updated-message"],
+            "first sight new, re-delivery update"
+        );
         const first = msgEvents[0]?.data as { guid: string; chatGuid: string };
         assert.equal(first.guid, "rcs-m1");
         assert.equal(first.chatGuid, "RCS;-;conv1", "top-level chatGuid so the app can route");
-        assert.ok(webhookCalls.includes("new-message") && webhookCalls.includes("updated-message"), "webhook sink got both");
+        assert.ok(
+            webhookCalls.includes("new-message") && webhookCalls.includes("updated-message"),
+            "webhook sink got both"
+        );
         assert.deepEqual(
             notifyCalls,
             ["new-message", "updated-message"],
@@ -415,6 +1311,656 @@ test("RcsListener ingests a fixture /events sequence: cache upserts + fanout + r
         // backfill ran and marked the conversation complete (empty page = end of phone history).
         await waitFor(() => cache.getCursor("conv1")?.backfilledComplete === true);
         assert.equal(cache.getCursor("conv1")?.backfilledComplete, true, "backfill marked complete");
+    } finally {
+        await listener.stop();
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+test("RcsListener bounds backfill response bodies before JSON parsing and retries safely", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-rcs-backfill-body-bound-"));
+    const cache = new RcsCacheStore(path.join(dir, "rcs.db"));
+    const capture = makeRcsLogCapture();
+    const privateCanary = "PRIVATE_RCS_BACKFILL_BODY_CANARY_3a91";
+    const pageMaxBytes = 8 * 1024;
+    const conversation = {
+        conversationID: "bounded-page-conv",
+        type: "RCS",
+        name: "Bounded page",
+        participants: ["+1555"],
+        isGroup: false,
+        lastMessageSnippet: "",
+        lastMessageTimestampMs: 1,
+        unread: false
+    };
+    const readyBytes = encoder.encode(JSON.stringify({ kind: "ready", conversations: [conversation] }) + "\n");
+    const validMessage = JSON.parse(
+        msgLine({
+            messageID: "bounded-page-message",
+            conversationID: conversation.conversationID,
+            text: "bounded response accepted",
+            isOld: true
+        })
+    );
+    const paddingMarker = "BACKFILL_PADDING_MARKER";
+    const exactTemplate = "\uFEFF" + JSON.stringify({ messages: [validMessage], padding: paddingMarker });
+    const paddingBytes = pageMaxBytes - encoder.encode(exactTemplate).length + paddingMarker.length;
+    assert.ok(paddingBytes >= 0, "the exact-limit fixture has room for additive padding");
+    const exactPageText = exactTemplate.replace(paddingMarker, "x".repeat(paddingBytes));
+    assert.equal(encoder.encode(exactPageText).length, pageMaxBytes);
+
+    const streamedOversizeBytes = encoder.encode(
+        privateCanary + "x".repeat(pageMaxBytes + 1 - encoder.encode(privateCanary).length)
+    );
+    assert.equal(streamedOversizeBytes.length, pageMaxBytes + 1);
+
+    let eventController: ReadableStreamDefaultController<Uint8Array> | null = null;
+    let pageCalls = 0;
+    let declaredReads = 0;
+    let declaredCancels = 0;
+    let nonSuccessCancels = 0;
+    let streamedCancels = 0;
+    let unboundedJsonCalls = 0;
+    const emitted: string[] = [];
+    const prefetched: string[] = [];
+    const warningCount = (): number =>
+        capture.entries.filter(entry => entry.message.startsWith("rcs-listener: conversation backfill failed")).length;
+    const pushReady = (): void => {
+        if (!eventController) throw new Error("event stream was not opened");
+        eventController.enqueue(readyBytes);
+    };
+
+    const fetchImpl = (async (url: unknown, opts?: { signal?: AbortSignal }) => {
+        if (String(url).includes("/events")) {
+            return {
+                ok: true,
+                body: new ReadableStream<Uint8Array>({
+                    start(controller) {
+                        eventController = controller;
+                        opts?.signal?.addEventListener("abort", () => controller.error(new Error("aborted")));
+                    }
+                })
+            } as unknown as Response;
+        }
+
+        pageCalls += 1;
+        if (pageCalls === 1) {
+            const body = {
+                getReader() {
+                    declaredReads += 1;
+                    throw new Error("declared oversized body must not be read");
+                },
+                cancel() {
+                    declaredCancels += 1;
+                    return Promise.resolve();
+                }
+            } as unknown as ReadableStream<Uint8Array>;
+            return {
+                ok: true,
+                status: 200,
+                headers: new Headers({ "content-length": String(pageMaxBytes + 1) }),
+                body,
+                json: async () => {
+                    unboundedJsonCalls += 1;
+                    return { messages: [] };
+                }
+            } as unknown as Response;
+        }
+        if (pageCalls === 2) {
+            const body = {
+                cancel() {
+                    nonSuccessCancels += 1;
+                    return Promise.resolve();
+                }
+            } as unknown as ReadableStream<Uint8Array>;
+            return {
+                ok: false,
+                status: 503,
+                headers: new Headers(),
+                body,
+                json: async () => {
+                    unboundedJsonCalls += 1;
+                    return { privateCanary };
+                }
+            } as unknown as Response;
+        }
+        if (pageCalls === 3) {
+            return {
+                ok: true,
+                status: 200,
+                headers: new Headers({ "content-length": "1" }),
+                body: new ReadableStream<Uint8Array>({
+                    start(controller) {
+                        controller.enqueue(streamedOversizeBytes);
+                    },
+                    cancel() {
+                        streamedCancels += 1;
+                    }
+                }),
+                json: async () => {
+                    unboundedJsonCalls += 1;
+                    return { messages: [] };
+                }
+            } as unknown as Response;
+        }
+        return new Response(exactPageText, {
+            status: 200,
+            headers: { "content-length": String(pageMaxBytes) }
+        });
+    }) as unknown as typeof fetch;
+    const listener = new RcsListener({
+        source: { baseUrl: () => "http://127.0.0.1:8099", secret: "secret", isRunning: () => true },
+        enabled: () => true,
+        cache,
+        fanout: {
+            emit: event => emitted.push(event),
+            webhook: () => {}
+        },
+        prefetchMedia: mediaID => prefetched.push(mediaID),
+        logger: capture.logger,
+        fetchImpl,
+        reconnectDelayMs: 10_000,
+        backfillPageMaxBytes: pageMaxBytes
+    });
+
+    try {
+        listener.start();
+        await waitFor(() => eventController !== null);
+
+        pushReady();
+        await waitFor(() => warningCount() === 1 && declaredCancels === 1);
+        assert.equal(declaredReads, 0, "a declared oversized body is canceled before reader creation");
+        assert.equal(cache.countMessages(conversation.conversationID), 0);
+        assert.notEqual(cache.getCursor(conversation.conversationID)?.backfilledComplete, true);
+
+        pushReady();
+        await waitFor(() => warningCount() === 2 && nonSuccessCancels === 1);
+        assert.equal(cache.countMessages(conversation.conversationID), 0);
+        assert.notEqual(cache.getCursor(conversation.conversationID)?.backfilledComplete, true);
+
+        pushReady();
+        await waitFor(() => warningCount() === 3 && streamedCancels === 1);
+        assert.equal(cache.countMessages(conversation.conversationID), 0);
+        assert.notEqual(cache.getCursor(conversation.conversationID)?.backfilledComplete, true);
+        assert.deepEqual(emitted, []);
+        assert.deepEqual(prefetched, []);
+        assert.equal(unboundedJsonCalls, 0, "standard responses never call the unbounded json() path");
+
+        pushReady();
+        await waitFor(() => cache.getCursor(conversation.conversationID)?.backfilledComplete === true, 3_000);
+        assert.equal(cache.getMessage("bounded-page-message")?.text, "bounded response accepted");
+        assert.equal(pageCalls, 4, "each failed page remained retryable until the exact-limit page succeeded");
+        assert.equal(unboundedJsonCalls, 0);
+        assertReviewedRcsLogs(
+            capture,
+            [
+                { level: "debug", message: "rcs-listener: stream opened; event=events" },
+                ...Array.from({ length: 3 }, () => ({
+                    level: "warn" as const,
+                    message: "rcs-listener: conversation backfill failed; timeoutMs=35000; details=omitted"
+                }))
+            ],
+            [privateCanary]
+        );
+    } finally {
+        await listener.stop();
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+test("RcsListener rejects malformed backfill page envelopes without completing or mutating the cursor", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-rcs-page-envelope-"));
+    const cache = new RcsCacheStore(path.join(dir, "rcs.db"));
+    const capture = makeRcsLogCapture();
+    const privateCanary = "PRIVATE_RCS_PAGE_CANARY_70be";
+    const conversation = {
+        conversationID: "page-conv",
+        type: "RCS",
+        name: "Page",
+        participants: ["+1555"],
+        isGroup: false,
+        lastMessageSnippet: "",
+        lastMessageTimestampMs: 1,
+        unread: false
+    };
+    const validMessage = JSON.parse(
+        msgLine({ messageID: "valid-page-message", conversationID: "page-conv", isOld: true })
+    );
+
+    let rootAccessorReads = 0;
+    const rootAccessor: Record<string, unknown> = {};
+    Object.defineProperty(rootAccessor, "messages", {
+        enumerable: true,
+        get: () => {
+            rootAccessorReads++;
+            throw new Error(privateCanary);
+        }
+    });
+    let arrayAccessorReads = 0;
+    const arrayAccessor: unknown[] = [];
+    Object.defineProperty(arrayAccessor, "0", {
+        enumerable: true,
+        get: () => {
+            arrayAccessorReads++;
+            throw new Error(privateCanary);
+        }
+    });
+    let cursorAccessorReads = 0;
+    const cursorAccessor: Record<string, unknown> = { messages: [] };
+    Object.defineProperty(cursorAccessor, "cursor", {
+        enumerable: true,
+        get: () => {
+            cursorAccessorReads++;
+            throw new Error(privateCanary);
+        }
+    });
+    const invalidPages: unknown[] = [
+        null,
+        [],
+        {},
+        Object.create({ messages: [] }),
+        new Proxy({ messages: [] }, {}),
+        rootAccessor,
+        { messages: null },
+        { messages: {} },
+        { messages: new Proxy([], {}) },
+        { messages: new Array(1) },
+        { messages: arrayAccessor },
+        { messages: [], cursor: null },
+        { messages: [], cursor: "" },
+        { messages: [validMessage], cursor: 7 },
+        { messages: [validMessage], cursor: { privateCanary } },
+        cursorAccessor
+    ];
+
+    let additiveReads = 0;
+    const validPage: Record<string, unknown> = {
+        messages: [validMessage],
+        cursor: "opaque?+/="
+    };
+    Object.defineProperty(validPage, "unrelated", {
+        enumerable: true,
+        get: () => {
+            additiveReads++;
+            throw new Error(privateCanary);
+        }
+    });
+
+    const releaseValidPage = deferred();
+    const releaseFinalPage = deferred();
+    const pageUrls: string[] = [];
+    let eventsCalls = 0;
+    let pageCalls = 0;
+    const invalidConversations = invalidPages.map((_, index) => ({
+        ...conversation,
+        conversationID: `page-conv-invalid-${index}`
+    }));
+    const ready = JSON.stringify({
+        kind: "ready",
+        conversations: [...invalidConversations, conversation]
+    });
+    const fetchImpl = (async (url: unknown, opts?: { signal?: AbortSignal }) => {
+        if (String(url).includes("/events")) {
+            eventsCalls += 1;
+            return {
+                ok: true,
+                body: eventsCalls === 1 ? fixtureStream([ready]) : pendingStream(opts?.signal)
+            } as unknown as Response;
+        }
+        pageCalls += 1;
+        pageUrls.push(String(url));
+        if (pageCalls <= invalidPages.length) {
+            return { ok: true, json: async () => invalidPages[pageCalls - 1] } as unknown as Response;
+        }
+        if (pageCalls === invalidPages.length + 1) {
+            await releaseValidPage.promise;
+            return { ok: true, json: async () => validPage } as unknown as Response;
+        }
+        await releaseFinalPage.promise;
+        return { ok: true, json: async () => ({ messages: [] }) } as unknown as Response;
+    }) as unknown as typeof fetch;
+    const listener = new RcsListener({
+        source: { baseUrl: () => "http://127.0.0.1:8099", secret: "secret", isRunning: () => true },
+        enabled: () => true,
+        cache,
+        fanout: { emit: () => {}, webhook: () => {} },
+        logger: capture.logger,
+        fetchImpl,
+        reconnectDelayMs: 10_000
+    });
+
+    try {
+        listener.start();
+        await waitFor(() => pageCalls >= invalidPages.length + 1, 3_000);
+        assert.equal(pageCalls, invalidPages.length + 1);
+        assert.equal(cache.countMessages("page-conv"), 0, "malformed envelopes cannot publish page members");
+        assert.notEqual(cache.getCursor("page-conv")?.backfilledComplete, true, "history remains retryable");
+        assert.equal(rootAccessorReads, 0);
+        assert.equal(arrayAccessorReads, 0);
+        assert.equal(cursorAccessorReads, 0);
+        const malformedWarnings = capture.entries.filter(entry =>
+            entry.message.startsWith("rcs-listener: conversation backfill failed")
+        );
+        assert.equal(malformedWarnings.length, invalidPages.length);
+        assert.ok(
+            malformedWarnings.every(
+                entry =>
+                    entry.message === "rcs-listener: conversation backfill failed; timeoutMs=35000; details=omitted"
+            ),
+            "every malformed envelope has one fixed value-free diagnostic"
+        );
+
+        releaseValidPage.resolve();
+        await waitFor(() => pageCalls >= invalidPages.length + 2, 3_000);
+        assert.equal(pageCalls, invalidPages.length + 2, "the accepted cursor requested one following page");
+        assert.equal(cache.getMessage("valid-page-message")?.text, "hello", "a later valid page is retried normally");
+        assert.equal(additiveReads, 0, "unrelated page fields are ignored without evaluation");
+        assert.equal(
+            new URL(pageUrls.at(-1)!).searchParams.get("cursor"),
+            "opaque?+/=",
+            "a valid opaque cursor reaches the next request unchanged"
+        );
+        assert.notEqual(cache.getCursor("page-conv")?.backfilledComplete, true);
+
+        releaseFinalPage.resolve();
+        await waitFor(() => cache.getCursor("page-conv")?.backfilledComplete === true);
+        assert.equal(
+            cache.getCursor("page-conv")?.backfilledComplete,
+            true,
+            "a valid empty page still completes history"
+        );
+        assert.equal(
+            JSON.stringify(capture.entries).includes(privateCanary),
+            false,
+            "malformed data is never reflected"
+        );
+    } finally {
+        releaseValidPage.resolve();
+        releaseFinalPage.resolve();
+        await listener.stop();
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+test("RcsListener rejects malformed backfill reactions before persistence and retries a valid page", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-rcs-backfill-reactions-"));
+    const cache = new RcsCacheStore(path.join(dir, "rcs.db"));
+    const capture = makeRcsLogCapture();
+    const privateCanary = "PRIVATE_BACKFILL_REACTION_CANARY";
+    const conversation = {
+        conversationID: "reaction-conv",
+        type: "RCS",
+        name: "Reaction",
+        participants: ["+1555"],
+        isGroup: false,
+        lastMessageSnippet: "",
+        lastMessageTimestampMs: 1,
+        unread: false
+    };
+    const attachment = {
+        mediaID: "backfill-media",
+        mimeType: "image/jpeg",
+        fileName: "photo.jpg",
+        decryptionKey: "a2V5"
+    };
+    const malformedMessage = JSON.parse(
+        msgLine({ messageID: "backfill-message", conversationID: "reaction-conv", attachments: [attachment] })
+    ) as Record<string, unknown>;
+    let accessorReads = 0;
+    const malformedReaction = { emoji: "🔥" } as Record<string, unknown>;
+    Object.defineProperty(malformedReaction, "sender", {
+        enumerable: true,
+        get: () => {
+            accessorReads += 1;
+            throw new Error(privateCanary);
+        }
+    });
+    malformedMessage.reactions = [{ emoji: "👍", sender: "+15550001" }, malformedReaction];
+    const validMessage = JSON.parse(
+        msgLine({
+            messageID: "backfill-message",
+            conversationID: "reaction-conv",
+            attachments: [attachment],
+            reactions: [{ emoji: "👍", sender: "+15550001" }]
+        })
+    );
+    const ready = JSON.stringify({ kind: "ready", conversations: [conversation] });
+    const releaseRetry = deferred();
+    let eventCalls = 0;
+    let pageCalls = 0;
+    const fetchImpl = (async (url: unknown, opts?: { signal?: AbortSignal }) => {
+        if (String(url).includes("/events")) {
+            eventCalls += 1;
+            if (eventCalls === 1) return { ok: true, body: fixtureStream([ready]) } as unknown as Response;
+            await releaseRetry.promise;
+            return {
+                ok: true,
+                body: new ReadableStream<Uint8Array>({
+                    start(controller) {
+                        controller.enqueue(encoder.encode(ready + "\n"));
+                        opts?.signal?.addEventListener("abort", () => controller.error(new Error("aborted")));
+                    }
+                })
+            } as unknown as Response;
+        }
+        pageCalls += 1;
+        return {
+            ok: true,
+            json: async () => ({ messages: [pageCalls === 1 ? malformedMessage : validMessage] })
+        } as unknown as Response;
+    }) as unknown as typeof fetch;
+    const listener = new RcsListener({
+        source: { baseUrl: () => "http://127.0.0.1:8099", secret: "secret", isRunning: () => true },
+        enabled: () => true,
+        cache,
+        fanout: { emit: () => {}, webhook: () => {} },
+        logger: capture.logger,
+        fetchImpl,
+        reconnectDelayMs: 10
+    });
+
+    try {
+        listener.start();
+        await waitFor(() =>
+            capture.entries.some(entry => entry.message.startsWith("rcs-listener: conversation backfill failed"))
+        );
+        assert.equal(pageCalls, 1);
+        assert.equal(cache.getMessage("backfill-message"), undefined);
+        assert.equal(cache.getAttachmentByMediaId("backfill-media"), undefined);
+        assert.deepEqual(cache.getReactions("backfill-message"), []);
+        assert.notEqual(cache.getCursor("reaction-conv")?.backfilledComplete, true);
+        assert.equal(accessorReads, 0, "the invalid accessor was classified without evaluation");
+        assert.equal(JSON.stringify(capture.entries).includes(privateCanary), false);
+
+        releaseRetry.resolve();
+        await waitFor(() => cache.getCursor("reaction-conv")?.backfilledComplete === true, 3_000);
+        assert.equal(cache.getMessage("backfill-message")?.text, "hello");
+        assert.deepEqual(cache.getReactions("backfill-message"), [{ emoji: "👍", sender: "+15550001" }]);
+        assert.equal(cache.getAttachmentByMediaId("backfill-media")?.messageId, "backfill-message");
+        assert.equal(pageCalls, 2);
+    } finally {
+        releaseRetry.resolve();
+        await listener.stop();
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+test("RcsListener leaves a failed backfill page retryable before cursor or completion", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-rcs-backfill-write-retry-"));
+    const cache = new RcsCacheStore(path.join(dir, "rcs.db"));
+    const capture = makeRcsLogCapture();
+    const failedId = `${RCS_PRIVATE_LOG_CANARIES[1]}-backfill-failed`;
+    const storedId = `${RCS_PRIVATE_LOG_CANARIES[1]}-backfill-stored`;
+    const realUpsertMessage = cache.upsertMessage.bind(cache);
+    let rejectFailedMessage = true;
+    cache.upsertMessage = message => {
+        if (rejectFailedMessage && message.messageID === failedId) {
+            throw rcsPrivateError("backfill upsert private failure");
+        }
+        return realUpsertMessage(message);
+    };
+    const conversation = {
+        conversationID: RCS_PRIVATE_LOG_CANARIES[2],
+        type: RCS_PRIVATE_LOG_CANARIES[12],
+        name: RCS_PRIVATE_LOG_CANARIES[4],
+        participants: [RCS_PRIVATE_LOG_CANARIES[3]],
+        isGroup: false,
+        lastMessageSnippet: RCS_PRIVATE_LOG_CANARIES[4],
+        lastMessageTimestampMs: 1,
+        unread: false
+    };
+    const backfillMessage = (messageID: string) =>
+        JSON.parse(
+            msgLine({
+                messageID,
+                conversationID: RCS_PRIVATE_LOG_CANARIES[2],
+                sender: RCS_PRIVATE_LOG_CANARIES[3],
+                text: RCS_PRIVATE_LOG_CANARIES[4],
+                type: "RCS",
+                isOld: true
+            })
+        );
+    let eventCalls = 0;
+    let pageCalls = 0;
+    const pageUrls: string[] = [];
+    const releaseRetry = deferred();
+    const readyLine = JSON.stringify({ kind: "ready", conversations: [conversation] });
+    cache.setCursor(RCS_PRIVATE_LOG_CANARIES[2], RCS_PRIVATE_LOG_CANARIES[7], false);
+    const fetchImpl = (async (url: unknown, opts?: { signal?: AbortSignal }) => {
+        if (String(url).includes("/events")) {
+            eventCalls += 1;
+            if (eventCalls === 1) {
+                return { ok: true, body: fixtureStream([readyLine]) } as unknown as Response;
+            }
+            await releaseRetry.promise;
+            return {
+                ok: true,
+                body: new ReadableStream<Uint8Array>({
+                    start(controller) {
+                        controller.enqueue(encoder.encode(`${readyLine}\n`));
+                        opts?.signal?.addEventListener("abort", () => controller.error(new Error("aborted")));
+                    }
+                })
+            } as unknown as Response;
+        }
+        pageCalls += 1;
+        pageUrls.push(String(url));
+        return {
+            ok: true,
+            json: async () => ({
+                messages: [backfillMessage(failedId), backfillMessage(storedId)]
+            })
+        } as unknown as Response;
+    }) as unknown as typeof fetch;
+    const listener = new RcsListener({
+        source: {
+            baseUrl: () => RCS_PRIVATE_LOG_CANARIES[8],
+            secret: RCS_PRIVATE_LOG_CANARIES[14],
+            isRunning: () => true
+        },
+        enabled: () => true,
+        cache,
+        fanout: { emit: () => {}, webhook: () => {} },
+        logger: capture.logger,
+        fetchImpl,
+        reconnectDelayMs: 10
+    });
+
+    try {
+        listener.start();
+        await waitFor(() =>
+            capture.entries.some(entry => entry.message.startsWith("rcs-listener: conversation backfill failed"))
+        );
+        assert.equal(pageCalls, 1, "one bounded backfill page was requested");
+        assert.equal(cache.getMessage(failedId), undefined);
+        assert.equal(cache.getMessage(storedId), undefined, "later page rows stop after the failed write");
+        assert.equal(cache.getCursor(RCS_PRIVATE_LOG_CANARIES[2])?.cursor, RCS_PRIVATE_LOG_CANARIES[7]);
+        assert.notEqual(cache.getCursor(RCS_PRIVATE_LOG_CANARIES[2])?.backfilledComplete, true);
+
+        rejectFailedMessage = false;
+        releaseRetry.resolve();
+        await waitFor(() => cache.getCursor(RCS_PRIVATE_LOG_CANARIES[2])?.backfilledComplete === true, 3_000);
+        assert.equal(pageCalls, 2, "the same page is fetched again without an advanced cursor");
+        assert.deepEqual(
+            pageUrls.map(url => new URL(url).searchParams.get("cursor")),
+            [RCS_PRIVATE_LOG_CANARIES[7], RCS_PRIVATE_LOG_CANARIES[7]]
+        );
+        assert.equal(cache.getMessage(failedId)?.text, RCS_PRIVATE_LOG_CANARIES[4]);
+        assert.equal(cache.getMessage(storedId)?.text, RCS_PRIVATE_LOG_CANARIES[4]);
+        assertReviewedRcsLogs(capture, [
+            { level: "debug", message: "rcs-listener: stream opened; event=events" },
+            { level: "debug", message: "rcs-listener: backfill message upsert failed; errno=5" },
+            {
+                level: "warn",
+                message: "rcs-listener: conversation backfill failed; timeoutMs=35000; errno=5"
+            },
+            { level: "debug", message: "rcs-listener: stream opened; event=events" }
+        ]);
+    } finally {
+        releaseRetry.resolve();
+        await listener.stop();
+        cache.close();
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+test("RcsListener conversation backfill failures omit conversation, cursor, URL, and error prose", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-rcs-log-backfill-fail-"));
+    const cache = new RcsCacheStore(path.join(dir, "rcs.db"));
+    const capture = makeRcsLogCapture();
+    const conversation = {
+        conversationID: RCS_PRIVATE_LOG_CANARIES[2],
+        type: RCS_PRIVATE_LOG_CANARIES[12],
+        name: RCS_PRIVATE_LOG_CANARIES[4],
+        participants: [RCS_PRIVATE_LOG_CANARIES[3]],
+        isGroup: false,
+        lastMessageSnippet: RCS_PRIVATE_LOG_CANARIES[4],
+        lastMessageTimestampMs: 1,
+        unread: false
+    };
+    let eventCalls = 0;
+    let pageCalls = 0;
+    const fetchImpl = (async (url: unknown, opts?: { signal?: AbortSignal }) => {
+        if (String(url).includes("/events")) {
+            eventCalls += 1;
+            return {
+                ok: true,
+                body:
+                    eventCalls === 1
+                        ? fixtureStream([JSON.stringify({ kind: "ready", conversations: [conversation] })])
+                        : pendingStream(opts?.signal)
+            } as unknown as Response;
+        }
+        pageCalls += 1;
+        throw rcsPrivateError("conversation backfill private failure", "EIO");
+    }) as unknown as typeof fetch;
+    const listener = new RcsListener({
+        source: {
+            baseUrl: () => RCS_PRIVATE_LOG_CANARIES[8],
+            secret: RCS_PRIVATE_LOG_CANARIES[14],
+            isRunning: () => true
+        },
+        enabled: () => true,
+        cache,
+        fanout: { emit: () => {}, webhook: () => {} },
+        logger: capture.logger,
+        fetchImpl,
+        reconnectDelayMs: 10_000,
+        backfillPageTimeoutMs: 50
+    });
+
+    try {
+        listener.start();
+        await waitFor(() => capture.entries.some(entry => entry.message.includes("conversation backfill failed")));
+        assert.equal(pageCalls, 1, "the per-conversation page path was reached");
+        assert.notEqual(cache.getCursor(RCS_PRIVATE_LOG_CANARIES[2])?.backfilledComplete, true);
+        assertReviewedRcsLogs(capture, [
+            { level: "debug", message: "rcs-listener: stream opened; event=events" },
+            {
+                level: "warn",
+                message: "rcs-listener: conversation backfill failed; timeoutMs=50; code=EIO errno=5"
+            }
+        ]);
     } finally {
         await listener.stop();
         fs.rmSync(dir, { recursive: true, force: true });
@@ -458,7 +2004,10 @@ test("RcsListener: a hung backfill page times out instead of wedging the whole s
         const u = String(url);
         if (u.includes("/events")) {
             eventsCalls += 1;
-            return { ok: true, body: eventsCalls === 1 ? fixtureStream(ready) : pendingStream(opts?.signal) } as unknown as Response;
+            return {
+                ok: true,
+                body: eventsCalls === 1 ? fixtureStream(ready) : pendingStream(opts?.signal)
+            } as unknown as Response;
         }
         signalsSeen.push(opts?.signal);
         if (u.includes("hang1")) {
@@ -507,8 +2056,877 @@ test("RcsListener: a hung backfill page times out instead of wedging the whole s
         // The wedged conversation is left un-finalised (no `backfilledComplete`), so a later
         // sweep retries it. Marking it complete would be the same "give up permanently on a
         // transient failure" mistake the whole plan exists to remove.
-        assert.notEqual(cache.getCursor("hang1")?.backfilledComplete, true, "a timed-out conversation must stay retryable");
+        assert.notEqual(
+            cache.getCursor("hang1")?.backfilledComplete,
+            true,
+            "a timed-out conversation must stay retryable"
+        );
     } finally {
+        await listener.stop();
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+test("RcsListener drains a ready snapshot queued behind an active backfill", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-rcs-ready-queue-"));
+    const cache = new RcsCacheStore(path.join(dir, "rcs.db"));
+    const firstPageStarted = deferred();
+    const releaseFirstPage = deferred();
+    const conv = (conversationID: string) => ({
+        conversationID,
+        type: "RCS",
+        name: conversationID,
+        participants: ["+15551234567"],
+        isGroup: false,
+        lastMessageSnippet: "",
+        lastMessageTimestampMs: 1,
+        unread: false
+    });
+    const firstConversation = "queued-a";
+    const secondConversation = "queued-b";
+    const readyFrames = [
+        JSON.stringify({ kind: "ready", conversations: [conv(firstConversation)] }),
+        JSON.stringify({ kind: "ready", conversations: [conv(firstConversation), conv(secondConversation)] })
+    ];
+    const pageCalls: string[] = [];
+    let activePages = 0;
+    let maximumActivePages = 0;
+    let eventsCalls = 0;
+
+    const fetchImpl = (async (url: unknown, opts?: { signal?: AbortSignal }) => {
+        const requestUrl = String(url);
+        if (requestUrl.includes("/events")) {
+            eventsCalls += 1;
+            return {
+                ok: true,
+                body: new ReadableStream<Uint8Array>({
+                    start(controller) {
+                        controller.enqueue(encoder.encode(readyFrames.join("\n") + "\n"));
+                        opts?.signal?.addEventListener("abort", () => controller.error(new Error("aborted")));
+                    }
+                })
+            } as unknown as Response;
+        }
+
+        const conversationID = decodeURIComponent(new URL(requestUrl).pathname.split("/").at(-2)!);
+        pageCalls.push(conversationID);
+        activePages += 1;
+        maximumActivePages = Math.max(maximumActivePages, activePages);
+        try {
+            if (conversationID === firstConversation) {
+                firstPageStarted.resolve();
+                await releaseFirstPage.promise;
+            }
+            return { ok: true, json: async () => ({ messages: [] }) } as unknown as Response;
+        } finally {
+            activePages -= 1;
+        }
+    }) as unknown as typeof fetch;
+
+    const listener = new RcsListener({
+        source: { baseUrl: () => "http://127.0.0.1:8099", secret: "secret", isRunning: () => true },
+        enabled: () => true,
+        cache,
+        fanout: { emit: () => {}, webhook: () => {} },
+        logger: silent,
+        fetchImpl,
+        reconnectDelayMs: 5
+    });
+
+    try {
+        listener.start();
+        await firstPageStarted.promise;
+        await waitFor(() => cache.getConversation(secondConversation) !== undefined);
+
+        assert.deepEqual(pageCalls, [firstConversation], "the second ready frame queues without overlapping A");
+        assert.equal(activePages, 1);
+        assert.equal(eventsCalls, 1, "both ready snapshots were admitted on the same live stream");
+
+        releaseFirstPage.resolve();
+        await waitFor(() => cache.getCursor(secondConversation)?.backfilledComplete === true);
+
+        assert.deepEqual(pageCalls, [firstConversation, secondConversation], "duplicate A is coalesced before B");
+        assert.equal(maximumActivePages, 1, "one serialized worker owns every page request");
+        assert.equal(cache.getCursor(firstConversation)?.backfilledComplete, true);
+        assert.equal(cache.getCursor(secondConversation)?.backfilledComplete, true);
+        assert.equal(eventsCalls, 1, "queued work drains without reconnecting the event stream");
+    } finally {
+        releaseFirstPage.resolve();
+        await listener.stop();
+        cache.close();
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+test("RcsListener preserves an empty backfill page cursor for a later ready", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-rcs-empty-page-cursor-"));
+    const cache = new RcsCacheStore(path.join(dir, "rcs.db"));
+    const conversationID = "empty-page-cursor";
+    const ready = JSON.stringify({
+        kind: "ready",
+        conversations: [
+            {
+                conversationID,
+                type: "RCS",
+                name: "Empty page cursor",
+                participants: ["+15551234567"],
+                isGroup: false,
+                lastMessageSnippet: "",
+                lastMessageTimestampMs: 1,
+                unread: false
+            }
+        ]
+    });
+    let eventController!: ReadableStreamDefaultController<Uint8Array>;
+    let eventsCalls = 0;
+    const pageUrls: URL[] = [];
+    const fetchImpl = (async (url: unknown, opts?: { signal?: AbortSignal }) => {
+        const requestUrl = String(url);
+        if (requestUrl.includes("/events")) {
+            eventsCalls += 1;
+            return {
+                ok: true,
+                body: new ReadableStream<Uint8Array>({
+                    start(controller) {
+                        eventController = controller;
+                        controller.enqueue(encoder.encode(`${ready}\n`));
+                        opts?.signal?.addEventListener("abort", () => controller.error(new Error("aborted")));
+                    }
+                })
+            } as unknown as Response;
+        }
+
+        pageUrls.push(new URL(requestUrl));
+        return {
+            ok: true,
+            json: async () => (pageUrls.length === 1 ? { messages: [], cursor: "next-empty-page" } : { messages: [] })
+        } as unknown as Response;
+    }) as unknown as typeof fetch;
+
+    const listener = new RcsListener({
+        source: { baseUrl: () => "http://127.0.0.1:8099", secret: "secret", isRunning: () => true },
+        enabled: () => true,
+        cache,
+        fanout: { emit: () => {}, webhook: () => {} },
+        logger: silent,
+        fetchImpl,
+        reconnectDelayMs: 5
+    });
+
+    try {
+        listener.start();
+        await waitFor(() => cache.getCursor(conversationID)?.cursor === "next-empty-page");
+        assert.deepEqual(cache.getCursor(conversationID), {
+            cursor: "next-empty-page",
+            backfilledComplete: false
+        });
+        assert.equal(pageUrls.length, 1, "the listener stops the zero-progress attempt instead of looping");
+
+        eventController.enqueue(encoder.encode(`${ready}\n`));
+        await waitFor(() => cache.getCursor(conversationID)?.backfilledComplete === true);
+
+        assert.equal(pageUrls.length, 2);
+        assert.equal(pageUrls[0]!.searchParams.get("cursor"), null);
+        assert.equal(pageUrls[1]!.searchParams.get("cursor"), "next-empty-page");
+        assert.deepEqual(cache.getCursor(conversationID), { cursor: null, backfilledComplete: true });
+        assert.equal(eventsCalls, 1, "continuation uses the existing live stream");
+    } finally {
+        await listener.stop();
+        cache.close();
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+test("RcsListener retries one coalesced active duplicate after backfill failure", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-rcs-active-retry-"));
+    const cache = new RcsCacheStore(path.join(dir, "rcs.db"));
+    const firstPageStarted = deferred();
+    const releaseFailedPage = deferred();
+    const conversationID = "active-retry";
+    const conversation = {
+        conversationID,
+        type: "RCS",
+        name: "Active retry",
+        participants: ["+15551234567"],
+        isGroup: false,
+        lastMessageSnippet: "",
+        lastMessageTimestampMs: 1,
+        unread: false
+    };
+    const ready = JSON.stringify({ kind: "ready", conversations: [conversation] });
+    const realUpsertConversations = cache.upsertConversations.bind(cache);
+    let admittedReadySnapshots = 0;
+    cache.upsertConversations = conversations => {
+        admittedReadySnapshots += 1;
+        realUpsertConversations(conversations);
+    };
+
+    let eventController!: ReadableStreamDefaultController<Uint8Array>;
+    let eventsCalls = 0;
+    let activePages = 0;
+    let maximumActivePages = 0;
+    const pageCalls: string[] = [];
+    const fetchImpl = (async (url: unknown, opts?: { signal?: AbortSignal }) => {
+        const requestUrl = String(url);
+        if (requestUrl.includes("/events")) {
+            eventsCalls += 1;
+            return {
+                ok: true,
+                body: new ReadableStream<Uint8Array>({
+                    start(controller) {
+                        eventController = controller;
+                        controller.enqueue(encoder.encode(`${ready}\n`));
+                        opts?.signal?.addEventListener("abort", () => controller.error(new Error("aborted")));
+                    }
+                })
+            } as unknown as Response;
+        }
+
+        pageCalls.push(decodeURIComponent(new URL(requestUrl).pathname.split("/").at(-2)!));
+        activePages += 1;
+        maximumActivePages = Math.max(maximumActivePages, activePages);
+        try {
+            if (pageCalls.length === 1) {
+                firstPageStarted.resolve();
+                await releaseFailedPage.promise;
+                return { ok: false, status: 500, body: null } as unknown as Response;
+            }
+            return { ok: true, status: 200, json: async () => ({ messages: [] }) } as unknown as Response;
+        } finally {
+            activePages -= 1;
+        }
+    }) as unknown as typeof fetch;
+
+    const listener = new RcsListener({
+        source: { baseUrl: () => "http://127.0.0.1:8099", secret: "secret", isRunning: () => true },
+        enabled: () => true,
+        cache,
+        fanout: { emit: () => {}, webhook: () => {} },
+        logger: silent,
+        fetchImpl,
+        reconnectDelayMs: 5
+    });
+
+    try {
+        listener.start();
+        await firstPageStarted.promise;
+        eventController.enqueue(encoder.encode(`${ready}\n${ready}\n`));
+        await waitFor(() => admittedReadySnapshots === 3);
+
+        assert.equal(admittedReadySnapshots, 3, "both duplicate ready frames were admitted before failure");
+        assert.deepEqual(pageCalls, [conversationID], "duplicates do not overlap the active request");
+        assert.equal(activePages, 1);
+
+        releaseFailedPage.resolve();
+        await waitFor(() => cache.getCursor(conversationID)?.backfilledComplete === true);
+
+        assert.deepEqual(pageCalls, [conversationID, conversationID], "many active duplicates fund one retry");
+        assert.equal(maximumActivePages, 1, "the retry stays behind the failed request");
+        assert.equal(cache.getCursor(conversationID)?.backfilledComplete, true);
+        assert.equal(eventsCalls, 1, "the retry uses the still-open stream without reconnecting");
+    } finally {
+        releaseFailedPage.resolve();
+        await listener.stop();
+        cache.close();
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+test("RcsListener pause drains a pre-unpair backfill and rejects its stale completion after resume", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-rcs-pause-backfill-"));
+    const cache = new RcsCacheStore(path.join(dir, "rcs.db"));
+    const pageStarted = deferred();
+    const releasePage = deferred();
+    const ready = JSON.stringify({
+        kind: "ready",
+        conversations: [
+            {
+                conversationID: "pause-conv",
+                type: "RCS",
+                name: "Pause",
+                participants: ["+1555"],
+                isGroup: false,
+                lastMessageSnippet: "",
+                lastMessageTimestampMs: 1,
+                unread: false
+            }
+        ]
+    });
+    let eventsCalls = 0;
+    const fetchImpl = (async (url: unknown, opts?: { signal?: AbortSignal }) => {
+        if (String(url).includes("/events")) {
+            eventsCalls += 1;
+            return {
+                ok: true,
+                body: eventsCalls === 1 ? fixtureStream([ready]) : pendingStream(opts?.signal)
+            } as unknown as Response;
+        }
+        pageStarted.resolve();
+        // Deliberately ignore the abort signal. The pause must wait for this accepted request, and
+        // its generation barrier must reject the late body before any database write.
+        await releasePage.promise;
+        return {
+            ok: true,
+            json: async () => ({
+                messages: [
+                    {
+                        messageID: "late-backfill",
+                        conversationID: "pause-conv",
+                        sender: "+1555",
+                        senderIsMe: false,
+                        text: "MUST_NOT_REPOPULATE",
+                        timestampMs: 2,
+                        type: "RCS",
+                        status: "received",
+                        statusRaw: "INCOMING_COMPLETE",
+                        isOld: true,
+                        attachments: []
+                    }
+                ]
+            })
+        } as unknown as Response;
+    }) as unknown as typeof fetch;
+    const listener = new RcsListener({
+        source: { baseUrl: () => "http://127.0.0.1:8099", secret: "secret", isRunning: () => true },
+        enabled: () => true,
+        cache,
+        fanout: { emit: () => {}, webhook: () => {} },
+        logger: silent,
+        fetchImpl,
+        reconnectDelayMs: 5
+    });
+
+    try {
+        listener.start();
+        await pageStarted.promise;
+
+        let pauseSettled = false;
+        const pausing = listener.pauseIngestion(1_000).then(result => {
+            pauseSettled = true;
+            return result;
+        });
+        await new Promise<void>(resolve => setImmediate(resolve));
+        assert.equal(pauseSettled, false, "pause waits for the accepted backfill request to settle");
+
+        releasePage.resolve();
+        assert.equal(await pausing, true);
+        assert.equal(cache.getMessage("late-backfill"), undefined, "the stale page cannot write after pause");
+
+        cache.clearForUnpair();
+        listener.resumeIngestion();
+        await new Promise<void>(resolve => setImmediate(resolve));
+        assert.equal(cache.countMessages(), 0, "resuming a fresh generation cannot revive stale work");
+        assert.equal(cache.getConversation("pause-conv"), undefined);
+    } finally {
+        releasePage.resolve();
+        await listener.stop();
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+test("RcsListener contains an unexpected detached backfill rejection", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-rcs-backfill-reject-"));
+    const cache = new RcsCacheStore(path.join(dir, "rcs.db"));
+    const originalGetCursor = cache.getCursor.bind(cache);
+    cache.getCursor = conversationId => {
+        if (conversationId === RCS_PRIVATE_LOG_CANARIES[2]) throw rcsPrivateError("cursor store failed");
+        return originalGetCursor(conversationId);
+    };
+    const ready = JSON.stringify({
+        kind: "ready",
+        conversations: [
+            {
+                conversationID: RCS_PRIVATE_LOG_CANARIES[2],
+                type: RCS_PRIVATE_LOG_CANARIES[12],
+                name: RCS_PRIVATE_LOG_CANARIES[4],
+                participants: [RCS_PRIVATE_LOG_CANARIES[3]],
+                isGroup: false,
+                lastMessageSnippet: RCS_PRIVATE_LOG_CANARIES[4],
+                lastMessageTimestampMs: 1,
+                unread: false
+            }
+        ]
+    });
+    let eventCalls = 0;
+    const fetchImpl = (async (_url: unknown, opts?: { signal?: AbortSignal }) => {
+        eventCalls++;
+        return {
+            ok: true,
+            body: eventCalls === 1 ? fixtureStream([ready]) : pendingStream(opts?.signal)
+        } as unknown as Response;
+    }) as unknown as typeof fetch;
+    const capture = makeRcsLogCapture();
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => unhandled.push(reason);
+    const listener = new RcsListener({
+        source: { baseUrl: () => "http://127.0.0.1:8099", secret: "secret", isRunning: () => true },
+        enabled: () => true,
+        cache,
+        fanout: { emit: () => {}, webhook: () => {} },
+        logger: capture.logger,
+        fetchImpl,
+        reconnectDelayMs: 10_000
+    });
+    process.on("unhandledRejection", onUnhandled);
+    try {
+        listener.start();
+        await waitFor(() => capture.entries.some(entry => entry.message.includes("backfill sweep failed")));
+
+        assertReviewedRcsLogs(capture, [
+            { level: "debug", message: "rcs-listener: stream opened; event=events" },
+            { level: "error", message: "rcs-listener: backfill sweep failed; errno=5" }
+        ]);
+        assert.deepEqual(unhandled, []);
+    } finally {
+        process.off("unhandledRejection", onUnhandled);
+        await listener.stop();
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+test("RcsListener drains accepted message, typing, and bridge work before dependencies stop", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-rcs-owned-drain-"));
+    const cache = new RcsCacheStore(path.join(dir, "rcs.db"));
+    const pushGate = deferred();
+    const typingGate = deferred();
+    const bridgeGate = deferred();
+    const webhookFailure = rcsPrivateError("webhook unavailable");
+    const typingFailure = rcsPrivateError("typing webhook unavailable", "EIO");
+    const order: string[] = [];
+    const capture = makeRcsLogCapture();
+    let eventCalls = 0;
+    const fetchImpl = (async (_url: unknown, opts?: { signal?: AbortSignal }) => {
+        eventCalls += 1;
+        return {
+            ok: true,
+            body:
+                eventCalls === 1
+                    ? fixtureStream([
+                          msgLine({
+                              messageID: RCS_PRIVATE_LOG_CANARIES[1],
+                              conversationID: RCS_PRIVATE_LOG_CANARIES[2],
+                              sender: RCS_PRIVATE_LOG_CANARIES[3],
+                              text: RCS_PRIVATE_LOG_CANARIES[4],
+                              type: "RCS",
+                              attachments: [
+                                  {
+                                      mediaID: RCS_PRIVATE_LOG_CANARIES[6],
+                                      mimeType: "application/octet-stream",
+                                      fileName: RCS_PRIVATE_LOG_CANARIES[9],
+                                      decryptionKey: RCS_PRIVATE_LOG_CANARIES[14]
+                                  }
+                              ]
+                          }),
+                          JSON.stringify({
+                              kind: "typing",
+                              conversationID: RCS_PRIVATE_LOG_CANARIES[2],
+                              sender: RCS_PRIVATE_LOG_CANARIES[3],
+                              isTyping: true
+                          }),
+                          JSON.stringify({ kind: "alert", alertType: "PHONE_NOT_RESPONDING" })
+                      ])
+                    : pendingStream(opts?.signal)
+        } as unknown as Response;
+    }) as unknown as typeof fetch;
+    const listener = new RcsListener({
+        source: { baseUrl: () => "http://127.0.0.1:8099", secret: "secret", isRunning: () => true },
+        enabled: () => true,
+        cache,
+        fanout: {
+            emit: event => order.push(`socket:${event}`),
+            webhook: () => {
+                order.push("webhook:start");
+                return Promise.reject(webhookFailure);
+            },
+            notify: () => {
+                order.push("push:start");
+                return pushGate.promise.then(() => {
+                    order.push("push:finish");
+                });
+            },
+            relayEvent: event => {
+                order.push(`relay:${event}:start`);
+                return typingGate.promise.then(() => {
+                    order.push(`relay:${event}:finish`);
+                    throw typingFailure;
+                });
+            }
+        },
+        notifyBridgeDown: () => {
+            order.push("bridge:start");
+            return bridgeGate.promise.then(() => {
+                order.push("bridge:finish");
+            });
+        },
+        logger: capture.logger,
+        fetchImpl,
+        reconnectDelayMs: 5,
+        ownedTaskDrainTimeoutMs: 1_000
+    });
+    const dependency: Service = {
+        name: "fanout-dependency",
+        start: () => void order.push("dependency:start"),
+        stop: () => void order.push("dependency:stop")
+    };
+    const supervisor = new Supervisor([dependency, listener], silent);
+
+    try {
+        assert.equal((await supervisor.start()).ok, true);
+        await waitFor(
+            () =>
+                order.includes("push:start") &&
+                order.includes("relay:typing-indicator:start") &&
+                order.includes("bridge:start") &&
+                capture.entries.some(entry => entry.message.includes("sink=webhook; event=new-message"))
+        );
+
+        assert.deepEqual(
+            order.filter(entry => entry !== "dependency:start"),
+            [
+                "socket:new-message",
+                "webhook:start",
+                "push:start",
+                "relay:typing-indicator:start",
+                "socket:rcs-alert",
+                "bridge:start"
+            ],
+            "socket delivery stays synchronous and both independent message sinks start exactly once"
+        );
+        assert.equal(
+            capture.entries.filter(entry => entry.message.includes("sink=webhook; event=new-message")).length,
+            1
+        );
+
+        let stopped = false;
+        const stopping = supervisor.stop().then(() => {
+            stopped = true;
+        });
+        await new Promise<void>(resolve => setImmediate(resolve));
+        assert.equal(stopped, false, "accepted sink work keeps the dependency alive");
+        assert.equal(order.includes("dependency:stop"), false);
+
+        pushGate.resolve();
+        await new Promise<void>(resolve => setImmediate(resolve));
+        assert.equal(stopped, false, "typing and bridge-down work are owned by the same drain");
+        assert.equal(order.includes("dependency:stop"), false);
+
+        typingGate.resolve();
+        await new Promise<void>(resolve => setImmediate(resolve));
+        assert.equal(stopped, false, "the remaining bridge-down push still holds the dependency open");
+        assert.equal(
+            capture.entries.filter(entry => entry.message.includes("sink=event-relay; event=typing-indicator")).length,
+            1
+        );
+
+        bridgeGate.resolve();
+        await stopping;
+        assert.deepEqual(order.slice(-4), [
+            "push:finish",
+            "relay:typing-indicator:finish",
+            "bridge:finish",
+            "dependency:stop"
+        ]);
+        assertReviewedRcsLogs(capture, [
+            { level: "debug", message: "rcs-listener: stream opened; event=events" },
+            {
+                level: "info",
+                message:
+                    "rcs-listener: frame processed; event=message; isNew=true; changed=false; fromMe=false; attachmentCount=1; reactionCount=0"
+            },
+            {
+                level: "error",
+                message: "rcs-listener: owned task failed; sink=webhook; event=new-message; errno=5"
+            },
+            {
+                level: "error",
+                message: "rcs-listener: owned task failed; sink=event-relay; event=typing-indicator; code=EIO errno=5"
+            }
+        ]);
+    } finally {
+        pushGate.resolve();
+        typingGate.resolve();
+        bridgeGate.resolve();
+        await supervisor.stop();
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+test("RcsListener contains synchronous owned-task and error-handler failures without retaining prose", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-rcs-log-owned-handler-"));
+    const cache = new RcsCacheStore(path.join(dir, "rcs.db"));
+    const capture = makeRcsLogCapture();
+    const handlerError = rcsPrivateError("owned-task logger private failure", "EIO");
+    let injectedHandlerFailure = false;
+    const throwingLogger: Logger = {
+        ...capture.logger,
+        error: (message, ...args) => {
+            capture.logger.error(message, ...args);
+            if (!injectedHandlerFailure && message.startsWith("rcs-listener: owned task failed;")) {
+                injectedHandlerFailure = true;
+                throw handlerError;
+            }
+        }
+    };
+    const emitted: Array<{ event: string; data: Record<string, unknown> }> = [];
+    let eventCalls = 0;
+    const fetchImpl = (async (_url: unknown, opts?: { signal?: AbortSignal }) => {
+        eventCalls += 1;
+        return {
+            ok: true,
+            body:
+                eventCalls === 1
+                    ? fixtureStream([
+                          msgLine({
+                              messageID: RCS_PRIVATE_LOG_CANARIES[1],
+                              conversationID: RCS_PRIVATE_LOG_CANARIES[2],
+                              sender: RCS_PRIVATE_LOG_CANARIES[3],
+                              text: RCS_PRIVATE_LOG_CANARIES[4],
+                              type: "RCS"
+                          })
+                      ])
+                    : pendingStream(opts?.signal)
+        } as unknown as Response;
+    }) as unknown as typeof fetch;
+    const listener = new RcsListener({
+        source: {
+            baseUrl: () => RCS_PRIVATE_LOG_CANARIES[8],
+            secret: RCS_PRIVATE_LOG_CANARIES[14],
+            isRunning: () => true
+        },
+        enabled: () => true,
+        cache,
+        fanout: {
+            emit: (event, data) => emitted.push({ event, data: data as Record<string, unknown> }),
+            webhook: () => {
+                throw rcsPrivateError("synchronous webhook private failure");
+            }
+        },
+        logger: throwingLogger,
+        fetchImpl,
+        reconnectDelayMs: 10_000
+    });
+
+    try {
+        listener.start();
+        await waitFor(() => capture.entries.some(entry => entry.message.includes("owned-task error handler")));
+        assert.equal(injectedHandlerFailure, true, "the EventBus error-handler boundary was reached");
+        assert.equal(emitted.length, 1, "the synchronous socket fanout still precedes the failed webhook");
+        assert.equal(emitted[0]!.data.text, RCS_PRIVATE_LOG_CANARIES[4]);
+        assertReviewedRcsLogs(capture, [
+            { level: "debug", message: "rcs-listener: stream opened; event=events" },
+            {
+                level: "info",
+                message:
+                    "rcs-listener: frame processed; event=message; isNew=true; changed=false; fromMe=false; attachmentCount=0; reactionCount=0"
+            },
+            {
+                level: "error",
+                message: "rcs-listener: owned task failed; sink=webhook; event=new-message; errno=5"
+            },
+            {
+                level: "error",
+                message: "rcs-listener: owned-task error handler failed; code=EIO errno=5"
+            }
+        ]);
+    } finally {
+        await listener.stop();
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+test("RcsListener push and bridge owned-task failures retain fixed sink and event enums", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-rcs-log-owned-push-"));
+    const cache = new RcsCacheStore(path.join(dir, "rcs.db"));
+    const capture = makeRcsLogCapture();
+    const emitted: Array<{ event: string; data: unknown }> = [];
+    let pushAttempts = 0;
+    let bridgeAttempts = 0;
+    let eventCalls = 0;
+    const fetchImpl = (async (_url: unknown, opts?: { signal?: AbortSignal }) => {
+        eventCalls += 1;
+        return {
+            ok: true,
+            body:
+                eventCalls === 1
+                    ? fixtureStream([
+                          msgLine({
+                              messageID: RCS_PRIVATE_LOG_CANARIES[1],
+                              conversationID: RCS_PRIVATE_LOG_CANARIES[2],
+                              sender: RCS_PRIVATE_LOG_CANARIES[3],
+                              text: RCS_PRIVATE_LOG_CANARIES[4],
+                              type: "RCS"
+                          }),
+                          JSON.stringify({ kind: "alert", alertType: "PHONE_NOT_RESPONDING" })
+                      ])
+                    : pendingStream(opts?.signal)
+        } as unknown as Response;
+    }) as unknown as typeof fetch;
+    const listener = new RcsListener({
+        source: {
+            baseUrl: () => RCS_PRIVATE_LOG_CANARIES[8],
+            secret: RCS_PRIVATE_LOG_CANARIES[14],
+            isRunning: () => true
+        },
+        enabled: () => true,
+        cache,
+        fanout: {
+            emit: (event, data) => emitted.push({ event, data }),
+            webhook: () => {},
+            notify: () => {
+                pushAttempts += 1;
+                throw rcsPrivateError("message push private failure", "EIO");
+            }
+        },
+        notifyBridgeDown: () => {
+            bridgeAttempts += 1;
+            throw rcsPrivateError("bridge push private failure");
+        },
+        logger: capture.logger,
+        fetchImpl,
+        reconnectDelayMs: 10_000
+    });
+
+    try {
+        listener.start();
+        await waitFor(() => capture.entries.some(entry => entry.message.includes("sink=bridge-push")));
+        assert.equal(pushAttempts, 1);
+        assert.equal(bridgeAttempts, 1);
+        assert.ok(
+            emitted.some(entry => entry.event === "new-message"),
+            "socket message fanout remains synchronous"
+        );
+        assert.ok(
+            emitted.some(entry => entry.event === RCS_ALERT_EVENT),
+            "the bridge alert payload still relays"
+        );
+        assertReviewedRcsLogs(capture, [
+            { level: "debug", message: "rcs-listener: stream opened; event=events" },
+            {
+                level: "info",
+                message:
+                    "rcs-listener: frame processed; event=message; isNew=true; changed=false; fromMe=false; attachmentCount=0; reactionCount=0"
+            },
+            {
+                level: "error",
+                message: "rcs-listener: owned task failed; sink=push; event=new-message; code=EIO errno=5"
+            },
+            {
+                level: "error",
+                message: "rcs-listener: owned task failed; sink=bridge-push; event=bridge-down; errno=5"
+            }
+        ]);
+    } finally {
+        await listener.stop();
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+test("RcsListener pause and shutdown ingestion drains retain only the bounded timeout", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-rcs-log-ingestion-timeout-"));
+    const cache = new RcsCacheStore(path.join(dir, "rcs.db"));
+    const capture = makeRcsLogCapture();
+    let streamController!: ReadableStreamDefaultController<Uint8Array>;
+    const body = new ReadableStream<Uint8Array>({
+        start(controller) {
+            streamController = controller;
+        }
+    });
+    const fetchImpl = (async () => ({ ok: true, body }) as unknown as Response) as unknown as typeof fetch;
+    const listener = new RcsListener({
+        source: {
+            baseUrl: () => RCS_PRIVATE_LOG_CANARIES[8],
+            secret: RCS_PRIVATE_LOG_CANARIES[14],
+            isRunning: () => true
+        },
+        enabled: () => true,
+        cache,
+        fanout: { emit: () => {}, webhook: () => {} },
+        logger: capture.logger,
+        fetchImpl,
+        reconnectDelayMs: 10_000,
+        ownedTaskDrainTimeoutMs: 20
+    });
+
+    try {
+        listener.start();
+        await waitFor(() => capture.entries.some(entry => entry.message.includes("stream opened")));
+        assert.equal(await listener.pauseIngestion(20), false, "pause reports the still-running accepted read");
+        await assert.rejects(listener.stop(), /RCS listener shutdown did not complete/);
+        assertReviewedRcsLogs(capture, [
+            { level: "debug", message: "rcs-listener: stream opened; event=events" },
+            {
+                level: "warn",
+                message: "rcs-listener: shutdown ingestion drain timed out; timeoutMs=20"
+            }
+        ]);
+    } finally {
+        streamController.error(rcsPrivateError("late stream private failure"));
+        await new Promise<void>(resolve => setImmediate(resolve));
+        await listener.stop();
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+test("RcsListener bounds shutdown with one aggregate timeout for unfinished owned work", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-rcs-owned-timeout-"));
+    const cache = new RcsCacheStore(path.join(dir, "rcs.db"));
+    const bridgeGate = deferred();
+    const order: string[] = [];
+    const capture = makeRcsLogCapture();
+    let eventCalls = 0;
+    const fetchImpl = (async (_url: unknown, opts?: { signal?: AbortSignal }) => {
+        eventCalls += 1;
+        return {
+            ok: true,
+            body:
+                eventCalls === 1
+                    ? fixtureStream([JSON.stringify({ kind: "alert", alertType: "GAIA_LOGGED_OUT" })])
+                    : pendingStream(opts?.signal)
+        } as unknown as Response;
+    }) as unknown as typeof fetch;
+    const listener = new RcsListener({
+        source: {
+            baseUrl: () => RCS_PRIVATE_LOG_CANARIES[8],
+            secret: RCS_PRIVATE_LOG_CANARIES[14],
+            isRunning: () => true
+        },
+        enabled: () => true,
+        cache,
+        fanout: { emit: () => {}, webhook: () => {} },
+        notifyBridgeDown: () => {
+            order.push("bridge:start");
+            return bridgeGate.promise;
+        },
+        logger: capture.logger,
+        fetchImpl,
+        reconnectDelayMs: 5,
+        ownedTaskDrainTimeoutMs: 20
+    });
+    const dependency: Service = {
+        name: "fanout-dependency",
+        start() {},
+        stop: () => void order.push("dependency:stop")
+    };
+    const supervisor = new Supervisor([dependency, listener], silent);
+
+    try {
+        assert.equal((await supervisor.start()).ok, true);
+        await waitFor(() => order.includes("bridge:start"));
+
+        await supervisor.stop();
+
+        assert.deepEqual(order, ["bridge:start", "dependency:stop"]);
+        assertReviewedRcsLogs(capture, [
+            { level: "debug", message: "rcs-listener: stream opened; event=events" },
+            {
+                level: "warn",
+                message:
+                    "rcs-listener: shutdown owned-task drain incomplete; status=timed-out; pendingCount=1; timeoutMs=20"
+            }
+        ]);
+    } finally {
+        bridgeGate.resolve();
+        await new Promise<void>(resolve => setImmediate(resolve));
         await listener.stop();
         fs.rmSync(dir, { recursive: true, force: true });
     }

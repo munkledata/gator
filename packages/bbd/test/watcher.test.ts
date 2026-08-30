@@ -94,6 +94,101 @@ test("ChatDbWatcher filters to the chat.db family (and conservatively reacts to 
     assert.equal(closed, 1, "stop() closes the fs watcher");
 });
 
+test("ChatDbWatcher start is idempotent and stop leaves no leaked reconcile timer", (t) => {
+    t.mock.timers.enable();
+    const listeners: Array<(event: string, filename: string | null) => void> = [];
+    let closes = 0;
+    let calls = 0;
+    const w = new ChatDbWatcher("/dir", () => calls++, {
+        debounceMs: 10,
+        reconcileMs: 100,
+        watch: (_dir, listener) => {
+            listeners.push(listener);
+            return { close: () => void closes++ };
+        }
+    });
+
+    w.start();
+    w.start();
+    w.stop();
+    t.mock.timers.tick(500);
+
+    assert.equal(listeners.length, 1, "a second start cannot replace and leak the first fs watcher");
+    assert.equal(closes, 1);
+    assert.equal(calls, 0, "stop clears the only reconcile interval");
+});
+
+test("ChatDbWatcher ignores a stale captured callback after stop and restart", (t) => {
+    t.mock.timers.enable();
+    const listeners: Array<(event: string, filename: string | null) => void> = [];
+    let calls = 0;
+    const w = new ChatDbWatcher("/dir", () => calls++, {
+        debounceMs: 10,
+        reconcileMs: 10_000_000,
+        watch: (_dir, listener) => {
+            listeners.push(listener);
+            return { close: () => {} };
+        }
+    });
+
+    try {
+        w.start();
+        const staleA = listeners[0]!;
+        w.stop();
+        w.start();
+        const currentB = listeners[1]!;
+
+        staleA("change", "chat.db-wal");
+        t.mock.timers.tick(20);
+        assert.equal(calls, 0, "a callback captured by generation A cannot schedule work in B");
+
+        currentB("change", "chat.db-wal");
+        t.mock.timers.tick(20);
+        assert.equal(calls, 1, "the current generation callback still debounces exactly once");
+    } finally {
+        w.stop();
+    }
+});
+
+test("ChatDbWatcher resets timers and ownership before propagating a close error", (t) => {
+    t.mock.timers.enable();
+    const closeError = new Error("close failure sentinel");
+    const listeners: Array<(event: string, filename: string | null) => void> = [];
+    let closes = 0;
+    let calls = 0;
+    const w = new ChatDbWatcher("/dir", () => calls++, {
+        debounceMs: 10,
+        reconcileMs: 100,
+        watch: (_dir, listener) => {
+            listeners.push(listener);
+            const install = listeners.length;
+            return {
+                close: () => {
+                    closes += 1;
+                    if (install === 1) throw closeError;
+                }
+            };
+        }
+    });
+
+    w.start();
+    listeners[0]!("change", "chat.db");
+    assert.throws(
+        () => w.stop(),
+        error => error === closeError
+    );
+    t.mock.timers.tick(500);
+    assert.equal(calls, 0, "a close failure cannot retain debounce or reconcile work");
+
+    w.start();
+    listeners[1]!("change", "chat.db");
+    t.mock.timers.tick(20);
+    assert.equal(calls, 1, "the reset watcher can start a fresh generation after close failure");
+    w.stop();
+    assert.equal(listeners.length, 2);
+    assert.equal(closes, 2);
+});
+
 test("ChatDbWatcher runs a periodic reconcile backstop that stop() clears", (t) => {
     t.mock.timers.enable();
     let calls = 0;

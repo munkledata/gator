@@ -1,3 +1,5 @@
+import type { DeviceSummary } from "@bluebubbles/admin-contract";
+
 /**
  * Notification domain types.
  *
@@ -18,7 +20,7 @@ export interface NotificationPayload {
     priority: "normal" | "high";
 }
 
-interface DeviceBase {
+export interface DeviceBase {
     id: string;
     name: string;
     createdAt: number;
@@ -33,6 +35,11 @@ interface DeviceBase {
 export interface FcmDevice extends DeviceBase {
     provider: "fcm";
     token: string;
+    /**
+     * Process-memory copy of this device's canonical 32-byte base64url push key. Production
+     * persistence encrypts it with the Keychain-backed vault; public projections omit it.
+     */
+    pushEncryptionKey?: string;
 }
 
 /** Web Push (VAPID) for browser/PWA/desktop clients. */
@@ -47,3 +54,16 @@ export interface WebPushSubscription {
 }
 
 export type Device = FcmDevice | WebPushDevice;
+
+/** Safe dashboard/API projection: deliberately excludes every push target and encryption key. */
+export type { DeviceSummary } from "@bluebubbles/admin-contract";
+
+export function toDeviceSummary(device: Device): DeviceSummary {
+    return {
+        id: device.id,
+        name: device.name,
+        provider: device.provider,
+        createdAt: device.createdAt,
+        ...(device.lastActiveAt == null ? {} : { lastActiveAt: device.lastActiveAt })
+    };
+}

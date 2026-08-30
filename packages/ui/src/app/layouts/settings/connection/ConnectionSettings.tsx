@@ -1,40 +1,45 @@
-import React from 'react';
+import React, { useId, useState } from 'react';
 import {
     Divider,
     Stack,
     Text,
     Box,
     Flex,
-    Accordion,
+    Button,
+    ActionIcon,
     Popover,
 } from '@mantine/core';
-import {  AiOutlineInfoCircle } from 'react-icons/ai';
+import { AiOutlineInfoCircle } from 'app/components/UiIcon';
 import { useAppSelector } from '../../../hooks';
 import { ProxySetupField } from '../../../components/fields/ProxySetupField';
 import { ServerPasswordField } from '../../../components/fields/ServerPasswordField';
 import { LocalPortField } from '../../../components/fields/LocalPortField';
 import { TlsField } from '../../../components/fields/TlsField';
-import { ZrokTokenField } from 'app/components/fields/ZrokTokenField';
-import { ZrokReserveTunnelField } from 'app/components/fields/ZrokReserveTunnelField';
-import { ZrokReservedNameField } from 'app/components/fields/ZrokReservedNameField';
 import { ZrokDisableField } from 'app/components/fields/ZrokDisableField';
 import { CloudflareDdnsField } from 'app/components/fields/CloudflareDdnsField';
-// import { EncryptCommunicationsField } from '../../../components/fields/EncryptCommunicationsField';
+import { SectionTitle } from '../../../components/PageHeading';
 
 
-export const ConnectionSettings = (): JSX.Element => {
+export const ConnectionSettings = (): React.JSX.Element => {
     const proxyService: string = (useAppSelector(state => state.config.proxy_service) ?? '').toLowerCase().replace(' ', '-');
-    const zrokReserved: boolean = (useAppSelector(state => state.config.zrok_reserve_tunnel) ?? false);
+    const [tlsExpanded, setTlsExpanded] = useState(false);
+    const tlsControlId = useId();
+    const tlsPanelId = useId();
 
     return (
         <Stack p={20}>
             <Flex direction='row' justify='flex-start' align='center'>
-                <Text fz='2xl'>Connection Settings</Text>
+                <SectionTitle>Connection Settings</SectionTitle>
                 <Popover withArrow>
                     <Popover.Target>
-                        <Box ml={8}>
-                            <AiOutlineInfoCircle />
-                        </Box>
+                        <ActionIcon
+                            type='button'
+                            variant='subtle'
+                            ml={8}
+                            aria-label='About connection settings'
+                        >
+                            <AiOutlineInfoCircle aria-hidden='true' focusable='false' />
+                        </ActionIcon>
                     </Popover.Target>
                     <Popover.Dropdown>
                         <Text fw={600} mb="xs">Information</Text>
@@ -53,15 +58,18 @@ export const ConnectionSettings = (): JSX.Element => {
             {(proxyService === 'zrok') ? (
                 <>
                     <Box style={{ flex: 1 }} />
-                    <ZrokTokenField />
-                    <Box style={{ flex: 1 }} />
-                    <ZrokReserveTunnelField />
-                    {zrokReserved ? (
-                        <>
-                            <Box style={{ flex: 1 }} />
-                            <ZrokReservedNameField />
-                        </>
-                    ) : null}
+                    <Box
+                        role='note'
+                        p='md'
+                        className='semantic-blue-note'
+                    >
+                        <Text>
+                            Zrok uses the v2 profile already enrolled on this Mac. A v1 profile is not
+                            reused. Gator creates open public shares only. This activation flow does not
+                            request, use, or forward saved legacy enrollment tokens, and it does not alter
+                            names in your profile.
+                        </Text>
+                    </Box>
                     <ZrokDisableField />
                 </>
             ) : null}
@@ -80,18 +88,30 @@ export const ConnectionSettings = (): JSX.Element => {
             <LocalPortField />
 
             <Box style={{ flex: 1 }} />
-            <Accordion multiple>
-                <Accordion.Item value="tls-settings">
-                    <Accordion.Control>
-                        <Box ta="left" w="15em" style={{ flex: '1' }}>
-                            TLS / HTTPS
-                        </Box>
-                    </Accordion.Control>
-                    <Accordion.Panel pb={16}>
-                        <TlsField />
-                    </Accordion.Panel>
-                </Accordion.Item>
-            </Accordion>
+            <Button
+                type='button'
+                variant='default'
+                fullWidth
+                justify='space-between'
+                id={tlsControlId}
+                aria-controls={tlsPanelId}
+                aria-expanded={tlsExpanded}
+                onClick={() => setTlsExpanded(expanded => !expanded)}
+            >
+                <Box component='span' ta='left' w='15em' style={{ flex: 1 }}>
+                    TLS / HTTPS
+                </Box>
+                <Text component='span' aria-hidden='true'>{tlsExpanded ? '−' : '+'}</Text>
+            </Button>
+            <Box
+                id={tlsPanelId}
+                role='region'
+                aria-labelledby={tlsControlId}
+                hidden={!tlsExpanded}
+                pb={16}
+            >
+                <TlsField />
+            </Box>
         </Stack>
     );
 };

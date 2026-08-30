@@ -1,7 +1,15 @@
-import type { Service } from "../core/lifecycle";
+import { types as utilTypes } from "node:util";
+import { isBoundedRcsPhoneId } from "@bluebubbles/admin-contract";
+import type { HealthStatus, Service } from "../core/lifecycle";
 import type { Logger } from "../core/logger";
+import { formatSafeErrorMetadata } from "../core/safeError";
 import type { RcsCacheStore } from "./RcsCacheStore";
-import type { RcsSidecarConversation, RcsSidecarMessage, RcsMessagesPage } from "./rcsTypes";
+import type { RcsSidecarConversation, RcsSidecarMessage } from "./rcsTypes";
+import {
+    classifyRcsSidecarMessageCore,
+    classifyRcsSidecarReactionSnapshot
+} from "./rcsMessageClassification";
+import { classifyRcsSidecarConversation } from "./rcsConversationClassification";
 import {
     needsSweep,
     orderSweepQueue,
@@ -37,6 +45,7 @@ export interface RcsReconcilerDeps {
     onRecovered?: (msg: RcsSidecarMessage, isNew: boolean) => void;
     /** Eager media capture for a recovered attachment, while Google still serves the bytes. */
     prefetchMedia?: (mediaID: string) => void;
+    /** Injectable for tests; production uses native `fetch`. */
     fetchImpl?: typeof fetch;
     /** Tick cadence. Default 60s; tests drive `tick()` directly instead. */
     tickMs?: number;
@@ -44,19 +53,50 @@ export interface RcsReconcilerDeps {
     now?: () => number;
     /** Per-request hard timeout. Default 35s — just past the sidecar's own 30s rpcTimeout. */
     requestTimeoutMs?: number;
+    /** Test-only lower response cap. Production remains fixed at 16 MiB. */
+    responseMaxBytes?: number;
 }
 
 const DEFAULT_TICK_MS = 60_000;
 const DEFAULT_DISCOVERY_MINUTES = 5;
 const DEFAULT_REQUEST_TIMEOUT_MS = 35_000;
+const RCS_RECONCILER_RESPONSE_MAX_BYTES = 16 * 1024 * 1024;
 const DISCOVERY_COUNT = 100;
 /** Once a day the discovery pass also reads ARCHIVE, which is otherwise invisible entirely. */
 const ARCHIVE_SWEEP_INTERVAL_MS = 24 * 60 * 60_000;
 /** How long a CAPPED conversation waits before resuming, so it cannot monopolise the queue. */
 const CAPPED_RETRY_MS = 5 * 60_000;
+const RCS_RECONCILE_PAUSE_TIMEOUT_MS = 5_000;
+const INVALID_RECOVERY_REACTIONS_MESSAGE = "invalid RCS recovery reaction snapshot";
+const INVALID_RECOVERY_PAGE_MESSAGE = "invalid RCS recovery page";
+const INVALID_DISCOVERY_SNAPSHOT_MESSAGE = "invalid RCS discovery snapshot";
+const INVALID_SIDECAR_RESPONSE_MESSAGE = "invalid RCS sidecar response";
 
 /** Pause between a failed sidecar GET and its single retry. */
 const RETRY_PAUSE_MS = 750;
+
+type RcsReconcilePassOutcome = "clean" | "incomplete" | "failed";
+
+interface RcsReconcileHealthOutcome {
+    generation: number;
+    revision: number;
+    outcome: RcsReconcilePassOutcome;
+}
+
+interface RcsReconcileSweepResult {
+    recovered: number;
+    complete: boolean;
+}
+
+function rcsReconcilerHealth(
+    state: "healthy" | "degraded" | "unhealthy",
+    requirement: "required" | "optional",
+    detail: string
+): HealthStatus {
+    return state === "healthy"
+        ? { ok: true, detail, classification: { state, requirement } }
+        : { ok: false, detail, classification: { state, requirement } };
+}
 
 /**
  * A non-2xx (or timed-out) sidecar response, carrying the status so callers can tell a transient
@@ -73,9 +113,181 @@ export class SidecarHttpError extends Error {
     }
 }
 
+function positiveSafeInteger(value: number, name: string): number {
+    if (!Number.isSafeInteger(value) || value <= 0) throw new RangeError(`${name} must be a positive safe integer`);
+    return value;
+}
+
+function cancelResponseBody(body: ReadableStream<Uint8Array> | null | undefined): void {
+    try {
+        void body?.cancel().catch(() => undefined);
+    } catch {
+        // Cancellation is best-effort; the request deadline remains active.
+    }
+}
+
+function readErrorName(error: unknown): string | undefined {
+    try {
+        if ((typeof error !== "object" && typeof error !== "function") || error === null) return undefined;
+        const name: unknown = Reflect.get(error, "name");
+        return typeof name === "string" ? name : undefined;
+    } catch {
+        return undefined;
+    }
+}
+
+async function readBoundedResponseText(response: Response, maxBytes: number): Promise<string> {
+    const declaredHeader = response.headers.get("content-length");
+    const declaredBytes = declaredHeader === null ? Number.NaN : Number(declaredHeader);
+    if (Number.isFinite(declaredBytes) && declaredBytes > maxBytes) {
+        cancelResponseBody(response.body);
+        throw new Error(INVALID_SIDECAR_RESPONSE_MESSAGE);
+    }
+    if (!response.body) throw new Error(INVALID_SIDECAR_RESPONSE_MESSAGE);
+
+    const reader = response.body.getReader();
+    let bytes = new Uint8Array(Math.min(maxBytes, 4096));
+    let length = 0;
+    try {
+        for (;;) {
+            const chunk = await reader.read();
+            if (chunk.done) break;
+            if (!chunk.value || chunk.value.length === 0) continue;
+            const nextLength = length + chunk.value.length;
+            if (nextLength > maxBytes) {
+                try {
+                    void reader.cancel().catch(() => undefined);
+                } catch {
+                    // The fixed size failure below remains authoritative.
+                }
+                throw new Error(INVALID_SIDECAR_RESPONSE_MESSAGE);
+            }
+            if (nextLength > bytes.length) {
+                const capacity = Math.min(maxBytes, Math.max(nextLength, bytes.length * 2));
+                const grown = new Uint8Array(capacity);
+                grown.set(bytes.subarray(0, length));
+                bytes = grown;
+            }
+            bytes.set(chunk.value, length);
+            length = nextLength;
+        }
+    } catch (error) {
+        try {
+            void reader.cancel().catch(() => undefined);
+        } catch {
+            // The caller reduces non-timeout read failures to one fixed classification.
+        }
+        throw error;
+    }
+    return new TextDecoder().decode(bytes.subarray(0, length));
+}
+
+async function settlesWithin(tasks: readonly Promise<void>[], timeoutMs: number): Promise<boolean> {
+    if (tasks.length === 0) return true;
+    return await new Promise<boolean>(resolve => {
+        const timer = setTimeout(() => resolve(false), timeoutMs);
+        timer.unref?.();
+        void Promise.allSettled(tasks).then(() => {
+            clearTimeout(timer);
+            resolve(true);
+        });
+    });
+}
+
+function abortableDelay(ms: number, signal: AbortSignal): Promise<void> {
+    if (signal.aborted) return Promise.reject(new Error("RCS reconciliation paused"));
+    return new Promise<void>((resolve, reject) => {
+        const onAbort = (): void => {
+            clearTimeout(timer);
+            signal.removeEventListener("abort", onAbort);
+            reject(new Error("RCS reconciliation paused"));
+        };
+        const timer = setTimeout(() => {
+            signal.removeEventListener("abort", onAbort);
+            resolve();
+        }, ms);
+        timer.unref?.();
+        signal.addEventListener("abort", onAbort, { once: true });
+    });
+}
+
+interface UnclassifiedRcsMessagesPage {
+    messages: unknown[];
+    cursor?: string;
+}
+
+function classifyRecoveryPage(value: unknown): UnclassifiedRcsMessagesPage | undefined {
+    try {
+        if (typeof value !== "object" || value === null || Array.isArray(value) || utilTypes.isProxy(value)) {
+            return undefined;
+        }
+        const prototype: unknown = Object.getPrototypeOf(value);
+        if (prototype !== Object.prototype && prototype !== null) return undefined;
+
+        const messages = Object.getOwnPropertyDescriptor(value, "messages");
+        const cursor = Object.getOwnPropertyDescriptor(value, "cursor");
+        if (!messages || !Object.hasOwn(messages, "value") || !Array.isArray(messages.value) || utilTypes.isProxy(messages.value)) {
+            return undefined;
+        }
+        if (cursor && (!Object.hasOwn(cursor, "value") || typeof cursor.value !== "string" || cursor.value.length === 0)) {
+            return undefined;
+        }
+
+        const copiedMessages: unknown[] = [];
+        for (let index = 0; index < messages.value.length; index += 1) {
+            const item = Object.getOwnPropertyDescriptor(messages.value, String(index));
+            if (!item || !Object.hasOwn(item, "value")) return undefined;
+            copiedMessages.push(item.value);
+        }
+        return {
+            messages: copiedMessages,
+            ...(cursor ? { cursor: cursor.value as string } : {})
+        };
+    } catch {
+        return undefined;
+    }
+}
+
+function classifyDiscoverySnapshot(value: unknown): RcsSidecarConversation[] | undefined {
+    try {
+        if (!Array.isArray(value) || utilTypes.isProxy(value)) return undefined;
+        const conversations: RcsSidecarConversation[] = [];
+        for (let index = 0; index < value.length; index += 1) {
+            const item = Object.getOwnPropertyDescriptor(value, String(index));
+            if (!item || !Object.hasOwn(item, "value")) return undefined;
+            const conversation = classifyRcsSidecarConversation(item.value);
+            if (!conversation) return undefined;
+            conversations.push(conversation);
+        }
+        return conversations;
+    } catch {
+        return undefined;
+    }
+}
+
+function classifyStatusPhoneId(value: unknown): string {
+    try {
+        if (typeof value !== "object" || value === null || Array.isArray(value) || utilTypes.isProxy(value)) {
+            return "";
+        }
+        const prototype: unknown = Object.getPrototypeOf(value);
+        if (prototype !== Object.prototype && prototype !== null) return "";
+        const phoneId = Object.getOwnPropertyDescriptor(value, "phoneID");
+        if (!phoneId || !Object.hasOwn(phoneId, "value")) return "";
+        const phoneIdValue: unknown = phoneId.value;
+        return isBoundedRcsPhoneId(phoneIdValue) ? phoneIdValue : "";
+    } catch {
+        return "";
+    }
+}
+
 /** Transient upstream failures worth exactly one retry. 4xx never is. */
 export function isRetryableSidecarError(e: unknown): boolean {
-    return e instanceof SidecarHttpError && (e.status === 502 || e.status === 503 || e.status === 504);
+    try {
+        return e instanceof SidecarHttpError && (e.status === 502 || e.status === 503 || e.status === 504);
+    } catch {
+        return false;
+    }
 }
 /** Longest the push-throttle latch may hold without an explicit _ENDED. See #throttleActive. */
 const THROTTLE_MAX_MS = 30 * 60_000;
@@ -107,9 +319,21 @@ export class RcsReconciler implements Service {
     readonly #now: () => number;
     readonly #tickMs: number;
     readonly #timeoutMs: number;
+    readonly #responseMaxBytes: number;
 
     #timer: NodeJS.Timeout | null = null;
     #stopped = false;
+    #paused = false;
+    #reconcileGeneration = 0;
+    #healthRevision = 0;
+    #lastSettledHealthOutcome: RcsReconcileHealthOutcome | null = null;
+    #phaseHealth: Record<"identity" | "inbox" | "archive", boolean | null> = {
+        identity: null,
+        inbox: null,
+        archive: null
+    };
+    #activeTick: Promise<void> | null = null;
+    #requestAbort: AbortController | null = null;
     /**
      * The in-process sweep lock. One process, one synchronous better-sqlite3 handle, so a boolean
      * is genuinely enough — but ONLY because every await it guards is bounded (see #json). The
@@ -136,15 +360,26 @@ export class RcsReconciler implements Service {
 
     constructor(deps: RcsReconcilerDeps) {
         this.#deps = deps;
-        this.#fetch = deps.fetchImpl ?? (globalThis.fetch as typeof fetch);
+        this.#fetch = deps.fetchImpl ?? globalThis.fetch;
         this.#now = deps.now ?? Date.now;
         this.#tickMs = deps.tickMs ?? DEFAULT_TICK_MS;
         this.#timeoutMs = deps.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
+        this.#responseMaxBytes = positiveSafeInteger(
+            deps.responseMaxBytes ?? RCS_RECONCILER_RESPONSE_MAX_BYTES,
+            "RCS reconciler response byte cap"
+        );
+        if (this.#responseMaxBytes > RCS_RECONCILER_RESPONSE_MAX_BYTES) {
+            throw new RangeError(
+                `RCS reconciler response byte cap must be at most ${RCS_RECONCILER_RESPONSE_MAX_BYTES}`
+            );
+        }
     }
 
     start(): void {
         if (this.#timer) return;
         this.#stopped = false;
+        this.#paused = false;
+        this.#resetHealthEvidence();
         this.#timer = setInterval(() => {
             void this.tick();
         }, this.#tickMs);
@@ -152,10 +387,161 @@ export class RcsReconciler implements Service {
         this.#timer.unref?.();
     }
 
-    stop(): void {
+    async stop(): Promise<void> {
         this.#stopped = true;
+        this.#beginPause();
         if (this.#timer) clearInterval(this.#timer);
         this.#timer = null;
+        const drained = await settlesWithin(
+            this.#activeTick ? [this.#activeTick] : [],
+            RCS_RECONCILE_PAUSE_TIMEOUT_MS
+        );
+        if (!drained) throw new Error("RCS reconciler shutdown did not complete");
+    }
+
+    /** Pause new sweeps, abort the current request, and finitely drain the accepted pass. */
+    async pauseAndDrain(timeoutMs = RCS_RECONCILE_PAUSE_TIMEOUT_MS): Promise<boolean> {
+        const boundedTimeout = positiveSafeInteger(timeoutMs, "RCS reconciler pause timeout");
+        this.#beginPause();
+        return await settlesWithin(this.#activeTick ? [this.#activeTick] : [], boundedTimeout);
+    }
+
+    /** Resume with a fresh generation; a late pre-pause request remains permanently stale. */
+    resumeReconciliation(): boolean {
+        if (this.#stopped) return false;
+        if (!this.#paused) return true;
+        this.#paused = false;
+        return true;
+    }
+
+    health(): HealthStatus {
+        let enabled: boolean | null = null;
+        let reconcileEnabled: boolean | null = null;
+        try {
+            enabled = this.#deps.enabled() === true;
+        } catch {
+            // Fixed health output below remains independent of configuration error text.
+        }
+        try {
+            reconcileEnabled = this.#deps.reconcileEnabled() === true;
+        } catch {
+            // Read each authority once even when the other accessor is unavailable.
+        }
+        if (enabled === null || reconcileEnabled === null) {
+            return rcsReconcilerHealth(
+                "unhealthy",
+                "required",
+                "RCS reconciliation configuration is unavailable"
+            );
+        }
+
+        const required = enabled && reconcileEnabled;
+        const retainedWork = this.#activeTick !== null || this.#requestAbort !== null || this.#sweeping;
+        if (!required) {
+            return retainedWork
+                ? rcsReconcilerHealth("degraded", "optional", "RCS reconciliation is settling")
+                : rcsReconcilerHealth("healthy", "optional", "RCS reconciliation is disabled");
+        }
+        if (this.#stopped || this.#timer === null) {
+            return rcsReconcilerHealth(
+                "unhealthy",
+                "required",
+                "RCS reconciliation is unavailable"
+            );
+        }
+
+        let sidecarRunning = false;
+        try {
+            sidecarRunning = this.#deps.source.isRunning() === true;
+        } catch {
+            // A throwing availability boundary is unavailable, not public diagnostic text.
+        }
+        if (!sidecarRunning) {
+            return rcsReconcilerHealth(
+                "unhealthy",
+                "required",
+                "RCS reconciliation sidecar is unavailable"
+            );
+        }
+        if (this.#paused) {
+            return rcsReconcilerHealth("degraded", "required", "RCS reconciliation is paused");
+        }
+        if (this.#throttled) {
+            return rcsReconcilerHealth("degraded", "required", "RCS reconciliation is throttled");
+        }
+
+        const outcome = this.#lastSettledHealthOutcome;
+        if (outcome === null || outcome.generation !== this.#reconcileGeneration) {
+            return rcsReconcilerHealth("degraded", "required", "RCS reconciliation is pending");
+        }
+        if (outcome.outcome === "failed") {
+            return rcsReconcilerHealth(
+                "degraded",
+                "required",
+                "RCS reconciliation failed and will retry"
+            );
+        }
+        if (outcome.outcome === "incomplete") {
+            return rcsReconcilerHealth(
+                "degraded",
+                "required",
+                "RCS reconciliation is incomplete"
+            );
+        }
+        return rcsReconcilerHealth(
+            "healthy",
+            "required",
+            "RCS reconciliation pass completed"
+        );
+    }
+
+    #beginPause(): void {
+        if (!this.#paused) {
+            this.#paused = true;
+            this.#reconcileGeneration += 1;
+            this.#resetHealthEvidence();
+        }
+        this.#requestAbort?.abort();
+    }
+
+    #canReconcile(generation: number): boolean {
+        return !this.#stopped && !this.#paused && generation === this.#reconcileGeneration;
+    }
+
+    #invalidateHealthOutcome(): void {
+        this.#healthRevision += 1;
+        this.#lastSettledHealthOutcome = null;
+    }
+
+    #resetHealthEvidence(): void {
+        this.#invalidateHealthOutcome();
+        this.#phaseHealth = { identity: null, inbox: null, archive: null };
+    }
+
+    #recordHealthOutcome(
+        generation: number,
+        revision: number,
+        outcome: RcsReconcilePassOutcome
+    ): void {
+        if (!this.#canReconcile(generation) || revision !== this.#healthRevision) return;
+        this.#lastSettledHealthOutcome = { generation, revision, outcome };
+    }
+
+    #classifySettledPass(complete: boolean): Exclude<RcsReconcilePassOutcome, "failed"> {
+        if (!complete || Object.values(this.#phaseHealth).some(value => value === false)) {
+            return "incomplete";
+        }
+        return this.#deps.cache.listSyncStates().some(state => state.outcome !== "clean")
+            ? "incomplete"
+            : "clean";
+    }
+
+    #logPassFailure(error: unknown): void {
+        try {
+            this.#deps.logger.warn(`rcs-reconcile: pass failed; ${formatSafeErrorMetadata(error)}`);
+        } catch {
+            // Diagnostics never own the timer or its fixed health outcome.
+        }
     }
 
     /** A sidecar alert asked us to look sooner (browser woke, phone finished a DB sync). */
@@ -166,7 +552,11 @@ export class RcsReconciler implements Service {
     /** Google is throttling; stop paging entirely until it says otherwise. */
     setThrottled(on: boolean): void {
         if (this.#throttled !== on) {
+            this.#invalidateHealthOutcome();
+            this.#throttled = on;
+            this.#throttledAt = on ? this.#now() : 0;
             this.#deps.logger.info(`rcs-reconcile: push throttle ${on ? "STARTED — pausing sweeps" : "ENDED — resuming"}`);
+            return;
         }
         this.#throttled = on;
         this.#throttledAt = on ? this.#now() : 0;
@@ -199,24 +589,64 @@ export class RcsReconciler implements Service {
      * NEVER throws — a reconciler that can crash its own timer is worse than one that skips.
      */
     async tick(): Promise<void> {
-        if (this.#stopped) return;
-        if (!this.#deps.enabled() || !this.#deps.reconcileEnabled()) return;
-        if (!this.#deps.source.isRunning()) return;
-        if (this.#throttleActive()) return;
-        if (this.#sweeping) return; // a previous tick is still working; never overlap
-
-        this.#sweeping = true;
+        if (this.#stopped || this.#paused) return;
+        const generation = this.#reconcileGeneration;
         try {
-            await this.#runPass();
-        } catch (e) {
-            this.#deps.logger.warn(`rcs-reconcile: pass failed: ${(e as Error)?.message ?? e}`);
-        } finally {
-            this.#sweeping = false;
+            if (!this.#deps.enabled() || !this.#deps.reconcileEnabled()) {
+                this.#invalidateHealthOutcome();
+                return;
+            }
+            if (!this.#deps.source.isRunning()) {
+                this.#invalidateHealthOutcome();
+                return;
+            }
+            if (this.#throttleActive()) {
+                this.#invalidateHealthOutcome();
+                return;
+            }
+            if (!this.#canReconcile(generation)) return;
+            if (this.#activeTick) return; // a previous tick is still working; never overlap
+
+            const revision = ++this.#healthRevision;
+            const requestAbort = new AbortController();
+            this.#sweeping = true;
+            const task = (async (): Promise<void> => {
+                let outcome: RcsReconcilePassOutcome = "failed";
+                try {
+                    outcome = await this.#runPass(generation, requestAbort.signal);
+                } catch (error) {
+                    outcome = "failed";
+                    if (this.#canReconcile(generation) && !requestAbort.signal.aborted) {
+                        this.#logPassFailure(error);
+                    }
+                } finally {
+                    this.#sweeping = false;
+                    if (!requestAbort.signal.aborted) {
+                        this.#recordHealthOutcome(generation, revision, outcome);
+                    }
+                }
+            })();
+            this.#activeTick = task;
+            this.#requestAbort = requestAbort;
+            try {
+                await task;
+            } finally {
+                if (this.#activeTick === task) this.#activeTick = null;
+                if (this.#requestAbort === requestAbort) this.#requestAbort = null;
+            }
+        } catch (error) {
+            const revision = ++this.#healthRevision;
+            this.#recordHealthOutcome(generation, revision, "failed");
+            this.#logPassFailure(error);
         }
     }
 
-    async #runPass(): Promise<void> {
+    async #runPass(
+        generation: number,
+        signal: AbortSignal
+    ): Promise<Exclude<RcsReconcilePassOutcome, "failed">> {
         const now = this.#now();
+        let complete = true;
 
         // 1. IDENTITY. A different phone means a different message-id space entirely; comparing
         //    watermarks across a re-pair would suppress sweeps for conversations we hold nothing
@@ -225,48 +655,86 @@ export class RcsReconciler implements Service {
         // slowest, most failure-prone request in the system discarded identity checking,
         // discovery AND all three sweeps for the tick — the whole pass, every time. Prod showed
         // exactly that: zero sweep lines on every tick that logged `pass failed`.
-        let status: { phoneID?: string } | null = null;
+        let status: unknown = null;
         try {
-            status = await this.#json<{ phoneID?: string }>("/status");
-        } catch (e) {
+            status = await this.#json("/status", signal);
+        } catch (error) {
+            if (!this.#canReconcile(generation)) return "incomplete";
+            complete = false;
+            this.#phaseHealth.identity = false;
             // An unknown phone id only disables the re-pair watermark reset below; sweeping the
             // conversations we already know about is still worth doing.
-            this.#deps.logger.warn(`rcs-reconcile: /status failed, continuing without an identity check: ${(e as Error)?.message ?? e}`);
-        }
-        const phoneId = typeof status?.phoneID === "string" ? status.phoneID : "";
-        if (phoneId && this.#knownPhoneId && phoneId !== this.#knownPhoneId) {
             this.#deps.logger.warn(
-                `rcs-reconcile: phone identity changed (${this.#knownPhoneId} -> ${phoneId}) — resetting every watermark`
+                `rcs-reconcile: identity check failed; continuing without it; ${formatSafeErrorMetadata(error)}`
             );
-            this.#deps.cache.resetWatermarksForPhone(phoneId);
         }
-        if (phoneId) this.#knownPhoneId = phoneId;
+        if (!this.#canReconcile(generation)) return "incomplete";
+        const phoneId = classifyStatusPhoneId(status);
+        if (!phoneId) {
+            complete = false;
+            this.#phaseHealth.identity = false;
+        } else {
+            this.#phaseHealth.identity = true;
+        }
+        if (phoneId) {
+            const persistedIdentityChanged = this.#knownPhoneId === "" && this.#deps.cache
+                .listSyncStates()
+                .some(state => state.phoneId !== "" && (
+                    !isBoundedRcsPhoneId(state.phoneId) || state.phoneId !== phoneId
+                ));
+            if (persistedIdentityChanged || (this.#knownPhoneId !== "" && phoneId !== this.#knownPhoneId)) {
+                this.#deps.logger.warn("rcs-reconcile: phone identity changed; resetting every watermark");
+                this.#deps.cache.resetWatermarksForPhone(phoneId);
+            }
+            this.#knownPhoneId = phoneId;
+        }
 
         // 2. DISCOVER, on its own slower cadence (or immediately on a hint).
         const discoveryEveryMs = (this.#deps.discoveryMinutes?.() ?? DEFAULT_DISCOVERY_MINUTES) * 60_000;
         const convs: RcsSidecarConversation[] = [];
         let discovered = false;
         if (this.#discoveryHint || now - this.#lastDiscoveryAt >= discoveryEveryMs) {
+            const consumedDiscoveryHint = this.#discoveryHint;
+            // Clear before awaiting so a newer alert can independently request another pass.
             this.#discoveryHint = false;
             try {
-                convs.push(...(await this.#discover("inbox", phoneId)));
+                convs.push(...(await this.#discover("inbox", phoneId, generation, signal)));
+                if (!this.#canReconcile(generation)) return "incomplete";
+                this.#phaseHealth.inbox = true;
                 // Only consume the interval on SUCCESS. Setting it first meant a failed discovery
                 // still pushed the next attempt a full cycle away.
                 this.#lastDiscoveryAt = now;
                 discovered = true;
-            } catch (e) {
-                this.#deps.logger.warn(`rcs-reconcile: inbox discovery failed, falling back to known conversations: ${(e as Error)?.message ?? e}`);
+            } catch (error) {
+                if (!this.#canReconcile(generation)) return "incomplete";
+                complete = false;
+                this.#phaseHealth.inbox = false;
+                // A transient failure must not consume the alert that bypassed the normal cadence.
+                // Assignment (rather than toggling) also preserves any newer in-flight hint.
+                if (consumedDiscoveryHint) this.#discoveryHint = true;
+                this.#deps.logger.warn(
+                    `rcs-reconcile: inbox discovery failed; using known conversations; ${formatSafeErrorMetadata(
+                        error
+                    )}`
+                );
             }
             // ARCHIVE is invisible to everything else in the system. Once a day is enough to stop
             // an archived-then-active thread being permanently unreachable.
             if (now - this.#lastArchiveAt >= ARCHIVE_SWEEP_INTERVAL_MS) {
                 try {
-                    convs.push(...(await this.#discover("archive", phoneId)));
+                    convs.push(...(await this.#discover("archive", phoneId, generation, signal)));
+                    if (!this.#canReconcile(generation)) return "incomplete";
+                    this.#phaseHealth.archive = true;
                     // Likewise: a 502 here used to burn the 24-hour archive backstop for a whole
                     // day, because the timestamp was assigned before the fetch.
                     this.#lastArchiveAt = now;
-                } catch (e) {
-                    this.#deps.logger.warn(`rcs-reconcile: archive discovery failed, will retry next tick: ${(e as Error)?.message ?? e}`);
+                } catch (error) {
+                    if (!this.#canReconcile(generation)) return "incomplete";
+                    complete = false;
+                    this.#phaseHealth.archive = false;
+                    this.#deps.logger.warn(
+                        `rcs-reconcile: archive discovery failed; retrying next tick; ${formatSafeErrorMetadata(error)}`
+                    );
                 }
             }
         }
@@ -305,16 +773,21 @@ export class RcsReconciler implements Service {
             candidates.push({ conv, decision });
         }
         if (degraded > 0) {
+            complete = false;
             // Visible on purpose: a bridge permanently in this branch is not sending
             // latestMessageID and the gap gate is weaker than the design assumes.
             this.#deps.logger.warn(
                 `rcs-reconcile: gap gate fell back to timestamp for ${degraded} conversation(s) — latestMessageID missing`
             );
         }
-        if (candidates.length === 0) return;
+        if (candidates.length === 0) {
+            if (!this.#canReconcile(generation) || signal.aborted) return "incomplete";
+            return this.#classifySettledPass(complete);
+        }
 
         const queue = orderSweepQueue(candidates).slice(0, MAX_SWEEPS_PER_TICK);
         if (candidates.length > queue.length) {
+            complete = false;
             // No silent caps.
             this.#deps.logger.info(
                 `rcs-reconcile: ${candidates.length} conversation(s) need a sweep; taking ${queue.length} this tick`
@@ -323,32 +796,57 @@ export class RcsReconciler implements Service {
 
         let recoveredTotal = 0;
         for (const item of queue) {
-            if (this.#stopped || this.#throttleActive()) break;
-            recoveredTotal += await this.#sweepOne(item.conv, item.decision.deep, item.decision.reason);
+            if (!this.#canReconcile(generation)) return "incomplete";
+            if (this.#throttleActive()) {
+                complete = false;
+                break;
+            }
+            const result = await this.#sweepOne(
+                item.conv,
+                item.decision.deep,
+                item.decision.reason,
+                generation,
+                signal
+            );
+            recoveredTotal += result.recovered;
+            if (!result.complete) complete = false;
         }
-        if (recoveredTotal > 0) {
+        if (this.#canReconcile(generation) && recoveredTotal > 0) {
             this.#deps.logger.info(`rcs-reconcile: recovered ${recoveredTotal} message(s) this pass`);
         }
+        if (!this.#canReconcile(generation) || signal.aborted) return "incomplete";
+        return this.#classifySettledPass(complete);
     }
 
     /** Read one folder's conversation list and record what the phone claims for each. */
-    async #discover(folder: "inbox" | "archive", phoneId: string): Promise<RcsSidecarConversation[]> {
-        const rows = await this.#json<RcsSidecarConversation[]>(
-            `/conversations?count=${DISCOVERY_COUNT}&folder=${folder}`
+    async #discover(
+        folder: "inbox" | "archive",
+        phoneId: string,
+        generation: number,
+        signal: AbortSignal
+    ): Promise<RcsSidecarConversation[]> {
+        const value = await this.#json(
+            `/conversations?count=${DISCOVERY_COUNT}&folder=${folder}`,
+            signal
         );
-        if (!Array.isArray(rows)) return [];
+        if (!this.#canReconcile(generation)) return [];
+        const rows = classifyDiscoverySnapshot(value);
+        if (!rows) throw new Error(INVALID_DISCOVERY_SNAPSHOT_MESSAGE);
+        // Publish the classified folder as one snapshot. A later-row SQLite failure must roll the
+        // earlier rows back and escape to the cadence/hint retry path instead of looking successful.
+        this.#deps.cache.upsertConversations(rows);
         for (const conv of rows) {
-            if (!conv?.conversationID) continue;
+            if (!this.#canReconcile(generation)) return [];
             try {
-                this.#deps.cache.upsertConversation(conv);
                 this.#deps.cache.recordProbe(
                     conv.conversationID,
                     conv.latestMessageID ?? "",
                     conv.lastMessageTimestampMs ?? 0,
                     phoneId
                 );
-            } catch (e) {
-                this.#deps.logger.debug(`rcs-reconcile: probe write failed for ${conv.conversationID}: ${(e as Error)?.message ?? e}`);
+            } catch (error) {
+                this.#deps.logger.debug(`rcs-reconcile: probe write failed; ${formatSafeErrorMetadata(error)}`);
+                throw error;
             }
         }
         this.#deps.logger.debug(`rcs-reconcile: discovered ${rows.length} ${folder} conversation(s)`);
@@ -360,14 +858,16 @@ export class RcsReconciler implements Service {
      * we read back into ground we already hold.
      *
      * A nil cursor means "the newest N" — that is the only forward primitive the protocol offers,
-     * so a forward sweep is necessarily a backward walk from the head. Returns how many messages
-     * were newly stored.
+     * so a forward sweep is necessarily a backward walk from the head. Returns both the recovered
+     * count and whether this conversation reached a clean stopping point.
      */
     async #sweepOne(
         conv: RcsSidecarConversation,
         deep: boolean,
-        reason: SweepReason | undefined
-    ): Promise<number> {
+        reason: SweepReason | undefined,
+        generation: number,
+        signal: AbortSignal
+    ): Promise<RcsReconcileSweepResult> {
         const convId = conv.conversationID;
         const state = this.#deps.cache.getSyncState(convId);
         // A deep sweep ignores the watermark by definition — that is the only way to cross an
@@ -395,8 +895,8 @@ export class RcsReconciler implements Service {
         let recovered = 0;
         let newMax = state?.hwMsgId ?? 0;
         let newMaxTsMs = state?.hwTsMs ?? 0;
-        let outcome: "clean" | "capped" | "error" = "capped";
-        let error: string | null = null;
+        let outcome: "clean" | "capped" | "error";
+        let errorMetadata: string | null = null;
         // Did this walk actually PROVE we hold the ground — by reading back into the watermark, or
         // by reaching end-of-history? Budget exhaustion does not qualify even when it is reported
         // as `clean` (the deep-sweep case), and only a proof licenses the leap below.
@@ -404,7 +904,7 @@ export class RcsReconciler implements Service {
 
         try {
             for (;;) {
-                if (this.#stopped || this.#throttleActive()) {
+                if (!this.#canReconcile(generation) || signal.aborted || this.#throttleActive()) {
                     outcome = "capped";
                     break;
                 }
@@ -421,17 +921,39 @@ export class RcsReconciler implements Service {
 
                 const qs = new URLSearchParams({ count: String(SWEEP_PAGE_SIZE) });
                 if (cursor) qs.set("cursor", cursor);
-                const page = await this.#json<RcsMessagesPage>(
-                    `/conversations/${encodeURIComponent(convId)}/messages?${qs.toString()}`
+                const pageValue = await this.#json(
+                    `/conversations/${encodeURIComponent(convId)}/messages?${qs.toString()}`,
+                    signal
                 );
-                const messages = Array.isArray(page?.messages) ? page.messages : [];
+                if (!this.#canReconcile(generation) || signal.aborted) {
+                    return { recovered, complete: false };
+                }
+                const page = classifyRecoveryPage(pageValue);
+                if (!page) throw new Error(INVALID_RECOVERY_PAGE_MESSAGE);
+                const messages = page.messages;
                 pages += 1;
                 seenMessages += messages.length;
 
                 let insertedThisPage = 0;
-                for (const m of messages) {
-                    if (!m?.messageID) continue;
-                    const stored = this.#ingest(m);
+                const classifiedMessages: RcsSidecarMessage[] = [];
+                for (const value of messages) {
+                    if (!this.#canReconcile(generation) || signal.aborted) {
+                        return { recovered, complete: false };
+                    }
+                    const core = classifyRcsSidecarMessageCore(value);
+                    if (!core) throw new Error(INVALID_RECOVERY_PAGE_MESSAGE);
+                    let m: RcsSidecarMessage = core;
+                    // Keep tombstone handling ahead of reaction classification: a deleted row is
+                    // deliberately ignored even when its optional reaction field is malformed.
+                    if (core.statusRaw !== "MESSAGE_DELETED") {
+                        const reactionSnapshot = classifyRcsSidecarReactionSnapshot(value);
+                        if (!reactionSnapshot) throw new Error(INVALID_RECOVERY_REACTIONS_MESSAGE);
+                        if (reactionSnapshot.present) {
+                            m = { ...core, reactions: reactionSnapshot.reactions };
+                        }
+                    }
+                    classifiedMessages.push(m);
+                    const stored = this.#ingest(m, generation);
                     if (stored.isNew) {
                         insertedThisPage += 1;
                         recovered += 1;
@@ -443,7 +965,7 @@ export class RcsReconciler implements Service {
                     }
                 }
 
-                if (pageMeetsWatermark(messages, hw, insertedThisPage)) {
+                if (pageMeetsWatermark(classifiedMessages, hw, insertedThisPage)) {
                     outcome = "clean";
                     reachedGround = true;
                     break;
@@ -460,11 +982,17 @@ export class RcsReconciler implements Service {
                     break;
                 }
             }
-        } catch (e) {
+        } catch (error) {
+            if (!this.#canReconcile(generation) || signal.aborted) {
+                return { recovered, complete: false };
+            }
             outcome = "error";
-            error = (e as Error)?.message ?? String(e);
+            errorMetadata = formatSafeErrorMetadata(error);
         }
 
+        if (!this.#canReconcile(generation) || signal.aborted) {
+            return { recovered, complete: false };
+        }
         const now = this.#now();
         if (outcome === "error") {
             const attempts = (state?.attempts ?? 0) + 1;
@@ -474,12 +1002,17 @@ export class RcsReconciler implements Service {
                 now,
                 attempts,
                 nextAttemptAt: now + backoffMs(attempts),
-                error
+                error: errorMetadata,
+                // `cursor` still names the page that failed: it is updated only after every
+                // member on a page is accepted. Preserve it so retry cannot skip or restart it.
+                gapCursor: cursor ?? null
             });
             this.#deps.logger.warn(
-                `rcs-reconcile: sweep of ${convId} failed (attempt ${attempts}${cooling ? ", entering cooldown" : ""}): ${error}`
+                `rcs-reconcile: sweep failed; attempt=${attempts} cooldown=${cooling ? 1 : 0}; ${
+                    errorMetadata ?? "details=omitted"
+                }`
             );
-            return recovered;
+            return { recovered, complete: false };
         }
 
         // THE GATE TARGET MAY BE UNREACHABLE, AND `clean` IS OTHERWISE A FIXPOINT.
@@ -508,8 +1041,7 @@ export class RcsReconciler implements Service {
         const convLatest = numericId(conv.latestMessageID);
         if (outcome === "clean" && reachedGround && recovered === 0 && convLatest > newMax) {
             this.#deps.logger.debug(
-                `rcs-reconcile: ${convId} clean at ${newMax} but phone claims ${convLatest} — ` +
-                    `advancing watermark to the claim (unreachable id)`
+                "rcs-reconcile: clean sweep reached ground; advanced watermark to an unreachable phone claim"
             );
             newMax = convLatest;
             newMaxTsMs = Math.max(newMaxTsMs, conv.lastMessageTimestampMs ?? 0);
@@ -537,21 +1069,21 @@ export class RcsReconciler implements Service {
             // Loud on purpose: at prod's ~35 messages/day this should be unreachable for any
             // realistic outage. If it repeats, the design needs the resume cursor that was cut.
             this.#deps.logger.warn(
-                `rcs-reconcile: sweep of ${convId} CAPPED at ${pages} pages / ${seenMessages} messages ` +
-                    `(${resumed ? "resumed" : "fresh"}) — watermark deliberately NOT advanced; ` +
-                    `resuming from the stored cursor in ${Math.round(CAPPED_RETRY_MS / 1000)}s`
+                `rcs-reconcile: sweep capped; pages=${pages} messages=${seenMessages} resumed=${resumed ? 1 : 0} ` +
+                    `retryMs=${CAPPED_RETRY_MS}; watermark not advanced`
             );
         } else if (recovered > 0 || deep) {
             this.#deps.logger.info(
-                `rcs-reconcile: swept ${convId} reason=${reason ?? "?"} pages=${pages} stored=${recovered} ` +
+                `rcs-reconcile: sweep completed; reason=${reason ?? "unknown"} pages=${pages} stored=${recovered} ` +
                     `outcome=${outcome} deep=${deep ? 1 : 0} in ${now - startedAt}ms`
             );
         }
-        return recovered;
+        return { recovered, complete: outcome === "clean" };
     }
 
-    /** Store one swept message + its reactions, fan it out, and journal it. Never throws. */
-    #ingest(m: RcsSidecarMessage): { isNew: boolean; changed: boolean } {
+    /** Store one swept message + its reactions, fan it out, and journal it. */
+    #ingest(m: RcsSidecarMessage, generation: number): { isNew: boolean; changed: boolean } {
+        if (!this.#canReconcile(generation)) return { isNew: false, changed: false };
         // NEVER RESURRECT A DELETED MESSAGE. libgm's MESSAGE_DELETED (status 300) falls into
         // shortStatus's `>= 100 -> "received"` bucket, so a tombstone reaches us looking like an
         // ordinary received message whose text is usually empty. On the live path that is
@@ -581,9 +1113,11 @@ export class RcsReconciler implements Service {
                 if (att.mediaID && att.decryptionKey) this.#deps.prefetchMedia?.(att.mediaID);
             }
             return res;
-        } catch (e) {
-            this.#deps.logger.debug(`rcs-reconcile: ingest failed for ${m.messageID}: ${(e as Error)?.message ?? e}`);
-            return { isNew: false, changed: false };
+        } catch (error) {
+            this.#deps.logger.debug(`rcs-reconcile: ingest failed; ${formatSafeErrorMetadata(error)}`);
+            // The surrounding sweep must retain its watermark and current page cursor. Treating a
+            // rejected row as an unchanged row lets clean completion advance past data not stored.
+            throw error;
         }
     }
 
@@ -594,38 +1128,63 @@ export class RcsReconciler implements Service {
      *
      * The body read is inside the try because the signal aborts the response stream too.
      */
-    async #json<T>(path: string): Promise<T | null> {
+    async #json(path: string, pauseSignal: AbortSignal): Promise<unknown> {
         // One retry for transient upstream failures. These are GETs — idempotent by construction —
         // and the sidecar now distinguishes "upstream hiccup" (502/503/504) from "you asked wrong"
         // (4xx), so we can retry the first class without masking a real bug. A 401 here would mean
         // our bearer token is wrong, which retrying would only turn into a slower failure.
         let lastErr: unknown;
         for (let attempt = 0; attempt <= 1; attempt++) {
+            if (pauseSignal.aborted) throw new Error("RCS reconciliation paused");
             try {
-                return await this.#jsonOnce<T>(path);
-            } catch (e) {
-                lastErr = e;
-                if (attempt === 1 || !isRetryableSidecarError(e)) break;
+                return await this.#jsonOnce(path, pauseSignal);
+            } catch (error) {
+                if (pauseSignal.aborted) throw error;
+                lastErr = error;
+                if (attempt === 1 || !isRetryableSidecarError(error)) break;
                 // Small fixed pause; the failure mode we are covering is a brief reconnect
                 // window, not congestion, so there is nothing to back off from.
-                await new Promise(r => setTimeout(r, RETRY_PAUSE_MS));
-                this.#deps.logger.debug(`rcs-reconcile: retrying ${path} after ${(e as Error)?.message ?? e}`);
+                await abortableDelay(RETRY_PAUSE_MS, pauseSignal);
+                this.#deps.logger.debug(
+                    `rcs-reconcile: transient sidecar request failed; retrying once; ${formatSafeErrorMetadata(error)}`
+                );
             }
         }
         throw lastErr;
     }
 
-    async #jsonOnce<T>(path: string): Promise<T | null> {
+    async #jsonOnce(path: string, pauseSignal: AbortSignal): Promise<unknown> {
         const url = `${this.#deps.source.baseUrl()}${path}`;
         try {
             const res = await this.#fetch(url, {
                 headers: { Authorization: `Bearer ${this.#deps.source.secret}` },
-                signal: AbortSignal.timeout(this.#timeoutMs)
+                redirect: "manual",
+                signal: AbortSignal.any([pauseSignal, AbortSignal.timeout(this.#timeoutMs)])
             });
-            if (!res.ok) throw new SidecarHttpError(res.status, path);
-            return (await res.json()) as T;
+            if (!res.ok) {
+                cancelResponseBody(res.body);
+                throw new SidecarHttpError(res.status, path);
+            }
+            let value: unknown;
+            try {
+                if (res.body === undefined) {
+                    // Existing injected unit doubles predate standard Response bodies. Native
+                    // production responses always take the byte-bounded branch below.
+                    value = await res.json();
+                } else {
+                    const text = await readBoundedResponseText(res, this.#responseMaxBytes);
+                    value = JSON.parse(text.charCodeAt(0) === 0xfeff ? text.slice(1) : text) as unknown;
+                }
+            } catch (error) {
+                const name = readErrorName(error);
+                if (name === "TimeoutError" || name === "AbortError") throw error;
+                // eslint-disable-next-line preserve-caught-error -- Parser/stream causes may contain private sidecar payload details.
+                throw new Error(INVALID_SIDECAR_RESPONSE_MESSAGE);
+            }
+            return value;
         } catch (e) {
-            const name = (e as { name?: unknown } | null)?.name;
+            if (pauseSignal.aborted) throw e;
+            const name = readErrorName(e);
             if (name === "TimeoutError" || name === "AbortError") {
                 // Our own budget expired. Treated as retryable: the sidecar's per-RPC timeout is
                 // shorter than ours, so overrunning it means something transient upstream.

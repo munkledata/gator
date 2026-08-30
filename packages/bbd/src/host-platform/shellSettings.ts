@@ -1,3 +1,5 @@
+import type { Config } from "../config/configSchema";
+
 /**
  * The subset of config that only the Electron SHELL can act on (dock/window/OS behaviors the
  * headless daemon has no way to apply). The daemon reads these from its config and reports them
@@ -5,6 +7,7 @@
  * the window. Config keys are camelCase here (the admin `set-config` handler snake→camelCases the
  * UI's `hide_dock_icon` etc. before they land in the store).
  */
+
 export interface ShellSettings {
     /** Hide the app's Dock icon (menubar-only style). Applied at launch. */
     hideDockIcon: boolean;
@@ -15,7 +18,9 @@ export interface ShellSettings {
 }
 
 /** Read the shell-relevant flags from a config record, defaulting each to false. */
-export function readShellSettings(config: Record<string, unknown>): ShellSettings {
+export function readShellSettings(
+    config: Pick<Config, "hideDockIcon" | "startMinimized" | "autoLockMac">
+): ShellSettings {
     return {
         hideDockIcon: config.hideDockIcon === true,
         startMinimized: config.startMinimized === true,

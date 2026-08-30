@@ -1,6 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { InMemoryConfigStore } from "../src/data/config-db/ConfigStore";
+import type { Config } from "../src/config/configSchema";
 import type { FcmDevice, WebPushDevice } from "../src/notifications/types";
 
 test("getConfig returns defaults; setConfig merges + persists + re-validates", async () => {
@@ -15,6 +16,35 @@ test("getConfig returns defaults; setConfig merges + persists + re-validates", a
     await assert.rejects(() => store.setConfig({ socketPort: 99999 }));
     await assert.rejects(() => store.setConfig({ socketPort: 0 }));
     assert.equal(store.getConfig().socketPort, 9000);
+});
+
+test("direct config-store writes validate both proxy values and retire healthy canonical collisions", async () => {
+    assert.throws(
+        () => new InMemoryConfigStore({ proxyService: ["lan-url"] }),
+        "the in-memory constructor is a strict caller, not a persisted-row recovery seam"
+    );
+    const store = new InMemoryConfigStore({ proxyService: "Dynamic DNS", proxy_service: "legacy-label" });
+    assert.equal(store.getConfig().proxyService, "Dynamic DNS");
+    assert.equal(Object.hasOwn(store.getConfig(), "proxy_service"), false, "canonical wins at construction");
+
+    const accepted = await store.setConfig({ proxyService: null, proxy_service: "lan-url" });
+    assert.equal(accepted.proxyService, null);
+    assert.equal(Object.hasOwn(accepted, "proxy_service"), false, "canonical null retires the LAN alias");
+
+    const legacyOnly = new InMemoryConfigStore({ proxy_service: "Dynamic DNS" });
+    assert.equal(legacyOnly.getConfig().proxy_service, "Dynamic DNS", "alias-only fallback remains supported");
+    assert.equal(Object.hasOwn(legacyOnly.getConfig(), "proxyService"), false);
+
+    for (const key of ["proxyService", "proxy_service"] as const) {
+        for (const value of [42, true, ["lan-url"], { provider: "lan-url" }] as const) {
+            const before = structuredClone(store.getConfig());
+            await assert.rejects(() => store.setConfig({ [key]: value } as unknown as Partial<Config>));
+            assert.deepEqual(store.getConfig(), before, `${key}:${JSON.stringify(value)} leaves state unchanged`);
+        }
+    }
+
+    const retired = await store.setConfig({ proxy_service: undefined });
+    assert.equal(Object.hasOwn(retired, "proxy_service"), false, "the legacy alias tombstone still deletes the key");
 });
 
 test("device CRUD with the provider discriminator", async () => {

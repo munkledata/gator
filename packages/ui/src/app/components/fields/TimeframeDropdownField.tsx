@@ -1,37 +1,45 @@
 import React from 'react';
-import {
-    NativeSelect,
-    Flex,
-    Box,
-
-} from '@mantine/core';
-
+import { NativeSelect, Flex, Box } from '@mantine/core';
+import { STATS_RANGES, type StatsRangeV1 } from '@bluebubbles/protocol';
 
 export interface TimeframeDropdownFieldProps {
-    selectedDays: number;
-    onChange?: (days: number) => void;
+    selectedRange: StatsRangeV1;
+    onChange?: (range: StatsRangeV1) => void;
 }
 
-export const TimeframeDropdownField = ({ selectedDays = 30 * 6, onChange }: TimeframeDropdownFieldProps): JSX.Element => {
-    return (
-        <Box w="fit-content">
-            <Flex direction='row' justify='flex-start' align='center'>
-                <NativeSelect
-                    maw="16em"
-                    mr={12}
-                    value={String(selectedDays)}
-                    onChange={(e: any) => {
-                        if (onChange) {
-                            onChange(Number.parseInt(e.target.value));
-                        }
-                    }}
-                >
-                    <option value='0'>All Time</option>
-                    <option value='365'>Past Year</option>
-                    <option value='180'>Past 6 Months</option>
-                    <option value='30'>Past Month</option>
-                </NativeSelect>
-            </Flex>
-        </Box>
-    );
+const LABELS: Record<StatsRangeV1, string> = {
+    'all-time': 'All Time',
+    today: 'Today',
+    '7-days': 'Last 7 Calendar Days',
+    '30-days': 'Last 30 Calendar Days',
+    '365-days': 'Last 365 Calendar Days'
 };
+
+const isStatsRange = (value: string): value is StatsRangeV1 =>
+    STATS_RANGES.some(range => range === value);
+
+export const TimeframeDropdownField = ({
+    selectedRange = '30-days',
+    onChange
+}: TimeframeDropdownFieldProps): React.JSX.Element => (
+    <Box w="fit-content">
+        <Flex direction="row" justify="flex-start" align="center">
+            <NativeSelect
+                aria-label="Statistics timeframe"
+                maw="20em"
+                mr={12}
+                value={selectedRange}
+                onChange={event => {
+                    const value = event.currentTarget.value;
+                    if (isStatsRange(value)) onChange?.(value);
+                }}
+            >
+                {STATS_RANGES.map(range => (
+                    <option key={range} value={range}>
+                        {LABELS[range]}
+                    </option>
+                ))}
+            </NativeSelect>
+        </Flex>
+    </Box>
+);

@@ -28,6 +28,71 @@ test("openReadOnlyChatDb reads existing data but blocks writes", () => {
     }
 });
 
+test("post-open setup failure closes the handle once and preserves the original error", { concurrency: false }, () => {
+    const file = tmpDb();
+    const writer = new Database(file);
+    writer.exec("CREATE TABLE message(ROWID INTEGER PRIMARY KEY, guid TEXT)");
+    writer.close();
+
+    const originalClose = Database.prototype.close;
+    try {
+        for (const closeThrows of [false, true]) {
+            const setupError = new Error(`BUSY_TIMEOUT_GETTER_CANARY_${closeThrows ? "close-throws" : "close-ok"}`);
+            const closeError = new Error("CLOSE_FAILURE_CANARY_PRIVATE_PATH_/Users/alice/chat.db");
+            let closeCalls = 0;
+            Database.prototype.close = function patchedClose() {
+                closeCalls += 1;
+                const closed = originalClose.call(this);
+                if (closeThrows) throw closeError;
+                return closed;
+            };
+            const opts = Object.defineProperty({}, "busyTimeoutMs", {
+                get() {
+                    throw setupError;
+                }
+            });
+
+            assert.throws(
+                () => openReadOnlyChatDb(file, opts),
+                error => error === setupError
+            );
+            assert.equal(closeCalls, 1);
+        }
+    } finally {
+        Database.prototype.close = originalClose;
+        fs.rmSync(file, { force: true });
+    }
+});
+
+test("a successfully returned handle stays open and caller-owned", { concurrency: false }, () => {
+    const file = tmpDb();
+    const writer = new Database(file);
+    writer.exec("CREATE TABLE message(ROWID INTEGER PRIMARY KEY, guid TEXT)");
+    writer.close();
+
+    const originalClose = Database.prototype.close;
+    let closeCalls = 0;
+    let opened: Database.Database | undefined;
+    try {
+        Database.prototype.close = function patchedClose() {
+            closeCalls += 1;
+            return originalClose.call(this);
+        };
+
+        opened = openReadOnlyChatDb(file);
+        assert.equal(closeCalls, 0);
+        assert.deepEqual(opened.prepare("SELECT 1 AS value").get(), { value: 1 });
+
+        opened.close();
+        opened = undefined;
+        assert.equal(closeCalls, 1);
+    } finally {
+        Database.prototype.close = originalClose;
+        if (opened) originalClose.call(opened);
+        fs.rmSync(file, { force: true });
+    }
+});
+
 test("fileMustExist: opening a missing DB throws (never creates Apple's DB)", () => {
     assert.throws(() => openReadOnlyChatDb(path.join(os.tmpdir(), `bbd-missing-${Date.now()}.db`)));
 });

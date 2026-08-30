@@ -1,26 +1,25 @@
-// Flat ESLint config for @bluebubbles/bbd.
-//
 // The load-bearing rule here is the **Electron import boundary**. In the legacy
-// server, `import { app } from "electron"` appears across dozens of files, which
-// is exactly what fuses the backend to Electron and makes the eventual headless
-// (launchd) extraction a rewrite instead of a packaging change.
+// server, `import { app } from "electron"` appeared across backend files and fused
+// their behavior to the desktop shell.
 //
-// In bbd, ONLY `src/host-platform/electron-adapter.ts` may import "electron".
-// Everything else talks to the `HostPlatform` interface. This lint rule makes
-// that boundary mechanical from day one (Phase 0), so it can never erode.
+// bbd now runs as a headless child process. It contains no Electron imports; the
+// shell passes host-owned paths and settings to `daemon-entry.ts`. The adapter file
+// remains the only sanctioned escape hatch so that boundary cannot erode.
 
-import tseslint from "typescript-eslint";
+import { createTypeScriptBaseline, globals, prettierCompatibility } from "../../config/eslint/shared.mjs";
 
-export default tseslint.config(
+const lintFiles = ["src/**/*.ts", "test/**/*.{mjs,ts}"];
+const typescriptFiles = ["src/**/*.ts", "test/**/*.ts"];
+
+export default [
+    ...createTypeScriptBaseline({
+        files: lintFiles,
+        typescriptFiles,
+        environmentGlobals: globals.node
+    }),
     {
-        files: ["src/**/*.ts", "test/**/*.ts"],
-        // Register the typescript-eslint plugin so `@typescript-eslint/*` rules (referenced
-        // by inline eslint-disable comments) are defined under flat config.
-        plugins: { "@typescript-eslint": tseslint.plugin },
-        languageOptions: {
-            parser: tseslint.parser,
-            parserOptions: { sourceType: "module" }
-        },
+        name: "gator/bbd-electron-boundary",
+        files: lintFiles,
         rules: {
             "no-restricted-imports": [
                 "error",
@@ -38,8 +37,23 @@ export default tseslint.config(
         }
     },
     {
-        // The single sanctioned exception: the adapter that wraps Electron.
+        name: "gator/bbd-electron-adapter",
+        // Reserved escape hatch for a HostPlatform adapter; production bbd does not import Electron.
         files: ["src/host-platform/electron-adapter.ts"],
         rules: { "no-restricted-imports": "off" }
-    }
-);
+    },
+    {
+        name: "gator/bbd-test-typescript-exceptions",
+        files: ["test/**/*.ts"],
+        rules: {
+            // Test doubles sometimes need to cross an intentionally malformed or erased boundary.
+            // Production TypeScript retains the recommended no-explicit-any rule.
+            "@typescript-eslint/no-explicit-any": "off",
+            // These two rules are formatting preferences in stateful fixture setup. Correctness
+            // rules for ownership, caught errors, and dead assignments remain enabled in tests.
+            "no-useless-escape": "off",
+            "prefer-const": "off"
+        }
+    },
+    prettierCompatibility
+];

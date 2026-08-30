@@ -1,38 +1,58 @@
-import { describe, it, expect, vi, beforeEach } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 
-vi.mock("lib/apiClient", () => ({ invoke: vi.fn(), onEvent: vi.fn(), offEvent: vi.fn(), apiClient: {} }));
+const { clearAlertsRequest, markAlertsAsReadRequest } = vi.hoisted(() => ({
+    clearAlertsRequest: vi.fn(),
+    markAlertsAsReadRequest: vi.fn()
+}));
+vi.mock("lib/adminContractClient", () => ({
+    adminContractClient: {
+        clearAlerts: clearAlertsRequest,
+        markAlertsAsRead: markAlertsAsReadRequest
+    }
+}));
 vi.mock("../utils/ToastUtils", () => ({ showSuccessToast: vi.fn() }));
 
-import { invoke } from "lib/apiClient";
 import { showSuccessToast } from "../utils/ToastUtils";
 import { clearAlerts, markAlertsAsRead } from "./NotificationActions";
 
-const mockInvoke = vi.mocked(invoke);
 const mockSuccess = vi.mocked(showSuccessToast);
 
 beforeEach(() => {
     vi.clearAllMocks();
-    mockInvoke.mockResolvedValue(undefined);
+    clearAlertsRequest.mockResolvedValue(undefined);
+    markAlertsAsReadRequest.mockResolvedValue(undefined);
 });
 
 describe("clearAlerts", () => {
-    it("invokes clear-alerts and shows a success toast by default", async () => {
+    it("delegates to the contract client and shows a success toast", async () => {
         await clearAlerts();
-        expect(mockInvoke).toHaveBeenCalledWith("clear-alerts");
+        expect(clearAlertsRequest).toHaveBeenCalledExactlyOnceWith();
         expect(mockSuccess).toHaveBeenCalledWith({ id: "alerts", description: "Successfully cleared Alerts!" });
     });
 
-    it("suppresses the toast when showToast is false", async () => {
-        await clearAlerts(false);
-        expect(mockInvoke).toHaveBeenCalledWith("clear-alerts");
+    it("does not show success when the contract request fails", async () => {
+        const failure = new Error("clear alerts failed");
+        clearAlertsRequest.mockRejectedValueOnce(failure);
+
+        await expect(clearAlerts()).rejects.toBe(failure);
+        expect(clearAlertsRequest).toHaveBeenCalledExactlyOnceWith();
         expect(mockSuccess).not.toHaveBeenCalled();
     });
 });
 
 describe("markAlertsAsRead", () => {
-    it("invokes mark-alerts-as-read with the alert ids and shows no toast", async () => {
+    it("normalizes numeric ids before delegating to the contract client", async () => {
         await markAlertsAsRead([1, 2, 3]);
-        expect(mockInvoke).toHaveBeenCalledWith("mark-alerts-as-read", [1, 2, 3]);
+        expect(markAlertsAsReadRequest).toHaveBeenCalledExactlyOnceWith({ ids: ["1", "2", "3"] });
+        expect(mockSuccess).not.toHaveBeenCalled();
+    });
+
+    it("propagates contract-client failures without showing a success toast", async () => {
+        const failure = new Error("mark alerts read failed");
+        markAlertsAsReadRequest.mockRejectedValueOnce(failure);
+
+        await expect(markAlertsAsRead([1])).rejects.toBe(failure);
+        expect(markAlertsAsReadRequest).toHaveBeenCalledExactlyOnceWith({ ids: ["1"] });
         expect(mockSuccess).not.toHaveBeenCalled();
     });
 });

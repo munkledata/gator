@@ -1,93 +1,160 @@
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
-    Box,
+    ActionIcon,
     Text,
-    Group,
     List,
     Tooltip
 } from '@mantine/core';
-import { useDisclosure } from '@mantine/hooks';
-import { keyframes } from '@emotion/react';
-import { BiRefresh } from 'react-icons/bi';
+import { useDisclosure, useReducedMotion } from '@mantine/hooks';
+import { BiRefresh } from 'app/components/UiIcon';
 import { getPrivateApiStatus } from '../utils/IpcUtils';
+import { CardValue, RuntimeCardFrame } from './RequirementsCard';
+import './PrivateApiStatus.css';
 
-const spin = keyframes`
-  from { transform: rotate(0deg); }
-  to { transform: rotate(360deg); }
-`;
+const STATUS_REQUEST_TIMEOUT_MS = 4000;
+const STATUS_REFRESH_ERROR = 'Unable to refresh Private API status. Try again.';
 
-// How often to re-check the helper connection while this widget is on screen.
-// The helper dylib takes a few seconds to connect + authenticate after the
-// server boots, so a single check on mount often reports "No" before the helper
-// has finished connecting. Polling keeps the status accurate on its own — the
-// user no longer has to click refresh to see it flip to "Yes".
-const POLL_INTERVAL_MS = 5000;
+type PrivateApiStatusResult = Awaited<ReturnType<typeof getPrivateApiStatus>>;
 
+export type PrivateApiStatusSnapshot = Pick<
+    PrivateApiStatusResult,
+    'available' | 'connected' | 'enabled' | 'ft_available' | 'ft_connected' | 'ft_enabled'
+>;
 
-export const PrivateApiStatus = (): JSX.Element => {
-    const [showProgress, setShowProgress] = useDisclosure();
-    const [status, setStatus] = useState((): NodeJS.Dict<any> | null => {
-        return null;
-    });
+interface PrivateApiStatusProps {
+    onConfirmedStatus?: (status: PrivateApiStatusSnapshot) => void;
+}
 
-    // `manual` drives the spinner: only the user's click (and the very first
-    // load) spins the icon; the background polls every few seconds update the
-    // status silently so it isn't constantly spinning.
-    const refreshStatus = (manual = true) => {
-        if (manual) setShowProgress.open();
-        getPrivateApiStatus()
-            .then(status => {
-                if (status) setStatus(status);
+const confirmedStatusSnapshot = (value: PrivateApiStatusResult): PrivateApiStatusSnapshot => ({
+    available: value.available,
+    connected: value.connected,
+    enabled: value.enabled,
+    ft_available: value.ft_available,
+    ft_connected: value.ft_connected,
+    ft_enabled: value.ft_enabled
+});
+
+const getStatusWithTimeout = async (): Promise<PrivateApiStatusResult> => {
+    let timeoutId: ReturnType<typeof setTimeout> | null = null;
+    try {
+        return await Promise.race([
+            getPrivateApiStatus(),
+            new Promise<never>((_resolve, reject) => {
+                timeoutId = setTimeout(() => reject(), STATUS_REQUEST_TIMEOUT_MS);
             })
-            .catch(() => {
-                // A transient IPC hiccup — keep the last known status and let
-                // the next poll try again.
-            })
-            .finally(() => {
-                if (!manual) return;
-                // I like longer spinning
-                setTimeout(() => {
-                    setShowProgress.close();
-                }, 1000);
-            });
-    };
+        ]);
+    } finally {
+        if (timeoutId !== null) clearTimeout(timeoutId);
+    }
+};
+
+export const PrivateApiStatus = ({ onConfirmedStatus }: PrivateApiStatusProps): React.JSX.Element => {
+    const [showProgress, { open: openProgress, close: closeProgress }] = useDisclosure();
+    const [isRefreshing, setIsRefreshing] = useState(false);
+    const [refreshError, setRefreshError] = useState('');
+    const [status, setStatus] = useState<PrivateApiStatusSnapshot | null>(null);
+    const confirmedStatusCallback = useRef(onConfirmedStatus);
+    const cardRef = useRef<HTMLDivElement>(null);
+    const activeRequest = useRef<{ generation: number } | null>(null);
+    const requestGeneration = useRef(0);
+    const spinnerTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+    const reducedMotion = useReducedMotion();
 
     useEffect(() => {
-        refreshStatus();
-        const intervalId = setInterval(() => refreshStatus(false), POLL_INTERVAL_MS);
-        return () => clearInterval(intervalId);
-    }, []);
+        confirmedStatusCallback.current = onConfirmedStatus;
+    }, [onConfirmedStatus]);
+
+    // The retired capability cannot become available in the background. Load once and let an
+    // explicit refresh retry server reachability or pick up an older saved-toggle change.
+    const refreshStatus = useCallback(async (focusCard = false): Promise<void> => {
+        if (activeRequest.current) return;
+        if (focusCard) cardRef.current?.focus();
+        const generation = ++requestGeneration.current;
+        activeRequest.current = { generation };
+        setIsRefreshing(true);
+        setRefreshError('');
+        if (spinnerTimer.current) clearTimeout(spinnerTimer.current);
+        openProgress();
+
+        try {
+            const nextStatus = confirmedStatusSnapshot(await getStatusWithTimeout());
+            if (generation !== requestGeneration.current) return;
+            setStatus(nextStatus);
+            setRefreshError('');
+            confirmedStatusCallback.current?.(nextStatus);
+        } catch {
+            if (generation !== requestGeneration.current) return;
+            setRefreshError(STATUS_REFRESH_ERROR);
+        } finally {
+            if (generation === requestGeneration.current) {
+                activeRequest.current = null;
+                setIsRefreshing(false);
+                // Keep the existing minimum spin time without overstating aria-busy.
+                spinnerTimer.current = setTimeout(() => {
+                    closeProgress();
+                    spinnerTimer.current = null;
+                }, 1000);
+            }
+        }
+    }, [closeProgress, openProgress]);
+
+    useEffect(() => {
+        void refreshStatus();
+        return () => {
+            if (spinnerTimer.current) clearTimeout(spinnerTimer.current);
+            requestGeneration.current += 1;
+            activeRequest.current = null;
+        };
+    }, [refreshStatus]);
 
     // Until the first check comes back (status is still null), show a neutral
     // "…" instead of a scary "No" — the widget isn't reporting a failure yet,
     // it just hasn't checked. After that, report the real Yes/No.
-    const connected = status == null ? '...' : (status.connected ?? false) ? 'Yes' : 'No';
-    const ftConnected = status == null ? '...' : (status.ft_connected ?? false) ? 'Yes' : 'No';
+    const connected = status == null
+        ? '...'
+        : status.available === false
+            ? 'Unavailable'
+            : (status.connected ?? false) ? 'Yes' : 'No';
+    const ftConnected = status == null
+        ? '...'
+        : status.ft_available === false
+            ? 'Unavailable'
+            : (status.ft_connected ?? false) ? 'Yes' : 'No';
     return (
-        <Box p={12} w='325px' style={{ border: '1px solid var(--mantine-color-dark-4)', borderRadius: 'var(--mantine-radius-lg)' }}>
-            <Group align='center'>
-                <Text fz='lg' fw='bold'>Private API Status</Text>
-                <Tooltip label='Refresh status' withArrow aria-label='refresh private api status'>
-                    <Box
-                        style={{ cursor: 'pointer', animation: showProgress ? `${spin} infinite 1s linear` : undefined }}
-                        onClick={() => refreshStatus()}
+        <RuntimeCardFrame
+            title='Private API Status'
+            headingLevel={3}
+            maxWidth='325px'
+            busy={isRefreshing}
+            error={refreshError}
+            focusRef={cardRef}
+            dark={true}
+            actions={(
+                <Tooltip label='Refresh status' withArrow>
+                    <ActionIcon
+                        type='button'
+                        variant='subtle'
+                        aria-label='Refresh Private API status'
+                        disabled={isRefreshing}
+                        onClick={() => void refreshStatus(true)}
                     >
-                        <BiRefresh />
-                    </Box>
+                        <BiRefresh
+                            aria-hidden={true}
+                            className={showProgress && !reducedMotion
+                                ? 'private-api-status-refresh-icon'
+                                : undefined}
+                        />
+                    </ActionIcon>
                 </Tooltip>
-            </Group>
-            <List mt={8} ml={32}>
-                <List.Item>
-                    <Text fz='md'><strong>Messages</strong>:&nbsp;
-                        <Box>{connected}</Box>
-                    </Text>
-                </List.Item>
-                <List.Item>
-                    <Text fz='md'><strong>FaceTime</strong>:&nbsp;
-                        <Box>{ftConnected}</Box>
-                    </Text>
-                </List.Item>
-            </List>
-        </Box>
+            )}
+            notice={status?.available === false ? (
+                <Text role='status' c='orange' fz='sm' mt={8}>
+                    Private API helper injection is retired in this build.
+                </Text>
+            ) : null}
+        >
+            <List.Item><CardValue label='Messages' value={connected} /></List.Item>
+            <List.Item><CardValue label='FaceTime' value={ftConnected} /></List.Item>
+        </RuntimeCardFrame>
     );
 };

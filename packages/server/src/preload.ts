@@ -1,21 +1,60 @@
 /**
- * Preload bridge for the bbd-backed window.
+ * Closed preload bridge for the daemon-backed BrowserWindow.
  *
- * The renderer runs with contextIsolation on and nodeIntegration off (it's "just a
- * browser pointed at localhost"), so it can't touch Electron directly. This exposes a
- * single, minimal `window.bbShell.invoke(channel)` for the few genuinely host-side
- * actions — opening Finder/System Settings, relaunching, installing an update — that
- * the backend can't perform. Everything else goes over HTTP to the daemon.
+ * Renderer code receives no bearer/session credential and no arbitrary IPC channel.
+ * The main process validates these two typed request families again at runtime.
  */
 import { contextBridge, ipcRenderer } from "electron";
+import type {
+    AdminShellInputByChannel,
+    AdminShellResultByChannel
+} from "@bluebubbles/admin-contract";
+import { RENDERER_BRIDGE_CHANNELS } from "./rendererBridgeChannels";
+import type {
+    BridgeHttpResponse,
+    PrivilegedRouteMethod,
+    ShellChannel
+} from "./rendererBridgePolicy";
+import {
+    parseRendererLogEntry,
+    type RendererLogEntry
+} from "./rendererLogPolicy";
 
-// The per-boot local-trust token the main process passed via webPreferences
-// additionalArguments (`--bbd-local-auth=…`). Read it from argv here — it never
-// travels over HTTP, so only the genuine shell renderer can present it (audit S1).
-const localAuthArg = process.argv.find(a => a.startsWith("--bbd-local-auth="));
-const localAuth = localAuthArg ? localAuthArg.slice("--bbd-local-auth=".length) : undefined;
+type LogListener = (data: RendererLogEntry) => void;
+let activeLogListener: ((_event: Electron.IpcRendererEvent, data: unknown) => void) | null = null;
 
-contextBridge.exposeInMainWorld("bbShell", {
-    invoke: (channel: string, data?: unknown) => ipcRenderer.invoke(`shell:${channel}`, data),
-    localAuth
+const bridge = Object.freeze({
+    shell: <Channel extends ShellChannel>(
+        channel: Channel,
+        data: AdminShellInputByChannel[Channel]
+    ): Promise<AdminShellResultByChannel[Channel]> =>
+        ipcRenderer.invoke(RENDERER_BRIDGE_CHANNELS.shell, { channel, data }) as
+            Promise<AdminShellResultByChannel[Channel]>,
+    adminRoute: (
+        method: PrivilegedRouteMethod,
+        path: string,
+        data?: unknown
+    ): Promise<BridgeHttpResponse> => ipcRenderer.invoke(
+        RENDERER_BRIDGE_CHANNELS.adminRoute,
+        { method, path, data }
+    ),
+    onLog: (listener: LogListener): void => {
+        if (typeof listener !== "function") return;
+        if (activeLogListener) {
+            ipcRenderer.removeListener(RENDERER_BRIDGE_CHANNELS.newLog, activeLogListener);
+        }
+        const wrapped = (_event: Electron.IpcRendererEvent, data: unknown): void => {
+            const item = parseRendererLogEntry(data);
+            if (item) listener(item);
+        };
+        activeLogListener = wrapped;
+        ipcRenderer.on(RENDERER_BRIDGE_CHANNELS.newLog, wrapped);
+    },
+    offLog: (): void => {
+        if (!activeLogListener) return;
+        ipcRenderer.removeListener(RENDERER_BRIDGE_CHANNELS.newLog, activeLogListener);
+        activeLogListener = null;
+    }
 });
+
+contextBridge.exposeInMainWorld("bbShell", bridge);

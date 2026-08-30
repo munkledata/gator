@@ -1,3 +1,9 @@
+import { types as utilTypes } from "node:util";
+import {
+    parseFcmServiceAccountCredential,
+    type SetFcmServiceAccountInput
+} from "@bluebubbles/admin-contract";
+
 /**
  * The Firebase service-account credentials the FCM HTTP v1 sender needs.
  *
@@ -8,11 +14,7 @@
  * need the legacy `google-services.json` client config — that was an Android
  * artifact the old dual-upload flow asked for needlessly.
  */
-export interface FcmServiceAccount {
-    projectId: string;
-    clientEmail: string;
-    privateKey: string;
-}
+export type FcmServiceAccount = SetFcmServiceAccountInput;
 
 /**
  * Parse a service account from either the raw JSON string or an already-parsed
@@ -21,27 +23,6 @@ export interface FcmServiceAccount {
  * configured" and "FCM misconfigured" the same safe way — never throwing.
  */
 export function parseServiceAccount(input: unknown): FcmServiceAccount | null {
-    let obj: Record<string, unknown> | null = null;
-    if (typeof input === "string") {
-        if (input.trim() === "") return null;
-        try {
-            obj = JSON.parse(input) as Record<string, unknown>;
-        } catch {
-            return null;
-        }
-    } else if (input && typeof input === "object") {
-        obj = input as Record<string, unknown>;
-    }
-    if (!obj) return null;
-
-    // Accept snake_case (the file's native shape) or camelCase (defensive).
-    const projectId = obj.project_id ?? obj.projectId;
-    const clientEmail = obj.client_email ?? obj.clientEmail;
-    const privateKey = obj.private_key ?? obj.privateKey;
-
-    if (typeof projectId !== "string" || !projectId) return null;
-    if (typeof clientEmail !== "string" || !clientEmail) return null;
-    if (typeof privateKey !== "string" || !privateKey) return null;
-
-    return { projectId, clientEmail, privateKey };
+    if (typeof input === "object" && input !== null && utilTypes.isProxy(input)) return null;
+    return parseFcmServiceAccountCredential(input);
 }

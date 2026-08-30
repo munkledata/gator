@@ -9,11 +9,38 @@ import type {
     TransportRequest,
     TransportResponse
 } from "../src/private-api/PrivateApiTransport";
-import { createConsoleLogger } from "../src/core/logger";
+import { createConsoleLogger, type Logger } from "../src/core/logger";
+import { assertGenericInternalError } from "./fixtures/assertInternalError";
 
 const silent = createConsoleLogger("t", { level: "fatal" });
 const ctx = { logger: silent };
 const auth = { password: "pw" };
+const ICLOUD_ALIAS_NOT_VETTED_MESSAGE = "The selected alias is not enabled for this iCloud account.";
+const ICLOUD_ALIAS_NOT_VETTED_CONTRACT = {
+    status: 400,
+    description: "The selected send-from alias is not present in the account's vetted alias list.",
+    type: "icloud_alias_not_vetted",
+    retryable: false,
+    exampleMessage: ICLOUD_ALIAS_NOT_VETTED_MESSAGE,
+    fallbackMessage: ICLOUD_ALIAS_NOT_VETTED_MESSAGE
+} as const;
+
+function recordingLogger(): { logger: Logger; calls: unknown[][] } {
+    const calls: unknown[][] = [];
+    const record = (message: string, ...args: unknown[]): void => {
+        calls.push([message, ...args]);
+    };
+    const logger: Logger = {
+        trace: record,
+        debug: record,
+        info: record,
+        warn: record,
+        error: record,
+        fatal: record,
+        child: () => logger
+    };
+    return { logger, calls };
+}
 
 class FakeTransport implements PrivateApiTransport {
     connected = true;
@@ -43,6 +70,7 @@ function setup(connected = true) {
     transport.connected = connected;
     const sender = new MessageSender(transport, new AppleScriptFallback(new FakeRunner(), silent), silent);
     const ops = buildIcloudOperations({ sender });
+    assert.ok(ops.every(op => op.outputSchema), "every iCloud account response is runtime validated");
     return {
         transport,
         get: ops.find(o => o.name === "icloud-account-info")!,
@@ -103,8 +131,7 @@ test("GET account: errors cleanly when the helper isn't connected (500, no reque
 
     const r = await executeOperation(get, { input: {}, credential: "pw" }, ctx, auth);
 
-    assert.equal(r.status, 500);
-    assert.match(r.error?.message ?? "", /requires the Private API/);
+    assertGenericInternalError(r, ["requires the Private API"]);
     assert.equal(transport.requests.length, 0);
 });
 
@@ -114,8 +141,7 @@ test("GET account: a connected helper that returns an error surfaces it as a 500
 
     const r = await executeOperation(get, { input: {}, credential: "pw" }, ctx, auth);
 
-    assert.equal(r.status, 500);
-    assert.match(r.error?.message ?? "", /helper failed/);
+    assertGenericInternalError(r, ["helper failed"]);
     // Distinct from the disconnected case: the request WAS dispatched to the helper.
     assert.equal(transport.requests.length, 1);
     assert.equal(transport.requests[0]!.action, "get-account-info");
@@ -129,8 +155,7 @@ test("POST alias: the helper rejecting modify-active-alias surfaces as a 500 (af
 
     const r = await executeOperation(post, { input: { alias: "ada@icloud.com" }, credential: "pw" }, ctx, auth);
 
-    assert.equal(r.status, 500);
-    assert.match(r.error?.message ?? "", /alias change rejected on-device/);
+    assertGenericInternalError(r, ["alias change rejected on-device"]);
     // Both steps were attempted: the account read (to vet) then the rejected modify.
     assert.equal(transport.requests.length, 2);
     assert.equal(transport.requests[0]!.action, "get-account-info");
@@ -152,17 +177,55 @@ test("POST alias: a vetted alias is validated, set, and echoed back", async () =
     assert.deepEqual(transport.requests[1]!.data, { alias: "ada@icloud.com" });
 });
 
-test("POST alias: a non-vetted alias is rejected (500) and never sent to the helper", async () => {
-    const { transport, post } = setup();
-    transport.response = { data: HELPER_ACCOUNT };
+test("POST alias: a non-vetted alias returns the fixed declared 400 without dispatch or reflection", async () => {
+    const aliasCanary = "PRIVATE_UNVETTED_ALIAS_CANARY_7f3a@example.invalid";
+    const direct = setup();
+    direct.transport.response = { data: HELPER_ACCOUNT };
 
-    const r = await executeOperation(post, { input: { alias: "not-mine@example.com" }, credential: "pw" }, ctx, auth);
+    let admissionError: unknown;
+    try {
+        await direct.post.handler(
+            { logger: silent, rateLimitKey: "test", credential: "pw" },
+            { alias: aliasCanary }
+        );
+    } catch (error) {
+        admissionError = error;
+    }
+    assert.ok(admissionError instanceof Error);
+    assert.equal(admissionError.name, "IcloudAliasNotVettedError");
+    assert.equal(admissionError.message, ICLOUD_ALIAS_NOT_VETTED_MESSAGE);
+    assert.equal(Reflect.get(admissionError, "status"), 400);
+    assert.equal(Reflect.get(admissionError, "type"), "icloud_alias_not_vetted");
+    assert.equal(Reflect.get(admissionError, "retryable"), false);
+    assert.equal(JSON.stringify(admissionError).includes(aliasCanary), false);
+    assert.deepEqual(direct.transport.requests.map(request => request.action), ["get-account-info"]);
 
-    assert.equal(r.status, 500);
-    assert.match(r.error?.message ?? "", /not enabled/);
-    // Only the account read happened — no modify-active-alias was dispatched.
-    assert.equal(transport.requests.length, 1);
-    assert.equal(transport.requests[0]!.action, "get-account-info");
+    const executed = setup();
+    executed.transport.response = { data: HELPER_ACCOUNT };
+    const captured = recordingLogger();
+    const response = await executeOperation(
+        executed.post,
+        { input: { alias: aliasCanary }, credential: "pw" },
+        { logger: captured.logger },
+        auth
+    );
+
+    assert.deepEqual(
+        executed.post.errors?.find(error => error.type === "icloud_alias_not_vetted"),
+        ICLOUD_ALIAS_NOT_VETTED_CONTRACT
+    );
+    assert.deepEqual(response, {
+        status: 400,
+        message: "Bad Request",
+        error: {
+            message: ICLOUD_ALIAS_NOT_VETTED_MESSAGE,
+            type: "icloud_alias_not_vetted",
+            retryable: false
+        }
+    });
+    assert.deepEqual(executed.transport.requests.map(request => request.action), ["get-account-info"]);
+    assert.deepEqual(captured.calls, []);
+    assert.equal(JSON.stringify({ admissionError, response, logs: captured.calls }).includes(aliasCanary), false);
 });
 
 test("POST alias: an empty alias is a 400 (input validation)", async () => {

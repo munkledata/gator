@@ -10,6 +10,16 @@ vi.mock("../../utils/IpcUtils", () => ({
     getFindMyKeysStatus: (...a: any[]) => getFindMyKeysStatus(...a),
     importFindMyKeys: (...a: any[]) => importFindMyKeys(...a)
 }));
+vi.mock("../../capabilities", () => ({
+    useCapability: vi.fn(() => ({
+        status: "ready",
+        capability: { availability: "available" },
+        available: true
+    }))
+}));
+vi.mock("lib/apiClient", () => ({
+    isAdminRouteBridgeAvailable: vi.fn(() => true)
+}));
 vi.mock("../../utils/ToastUtils", () => ({
     showSuccessToast: vi.fn(),
     showErrorToast: vi.fn()
@@ -24,8 +34,8 @@ beforeEach(() => {
     getEnv.mockResolvedValue({ findmyNeedsKeys: true });
     getFindMyKeysStatus.mockResolvedValue({
         LocalStorage: { present: true, valid: true },
-        FMIP: { present: true, valid: false }
-        // FMF omitted -> "Missing"
+        FMIP: { present: true, valid: false },
+        FMF: { present: false, valid: false }
     });
     importFindMyKeys.mockResolvedValue({ canceled: true, result: null });
 });
@@ -35,34 +45,138 @@ describe("FindMyKeysField", () => {
         getEnv.mockResolvedValue({ findmyNeedsKeys: false });
         const { container } = renderWithProviders(<FindMyKeysField />);
 
-        // Allow the getEnv effect to resolve, then confirm nothing rendered.
-        await waitFor(() => expect(getEnv).toHaveBeenCalled());
+        await waitFor(() =>
+            expect(
+                screen.queryByRole("region", { name: "Find My decryption key requirements" })
+            ).not.toBeInTheDocument()
+        );
         expect(container.querySelector("button")).toBeNull();
         expect(screen.queryByText("Find My Decryption Keys")).not.toBeInTheDocument();
+        expect(getFindMyKeysStatus).not.toHaveBeenCalled();
     });
 
     test("renders per-key badges reflecting each key's status", async () => {
         renderWithProviders(<FindMyKeysField />);
 
-        expect(await screen.findByText("Find My Decryption Keys")).toBeInTheDocument();
+        expect(await screen.findByRole("heading", { level: 3, name: "Find My Decryption Keys" })).toBeInTheDocument();
         expect(await screen.findByText("Imported")).toBeInTheDocument(); // LocalStorage
         expect(screen.getByText("Invalid")).toBeInTheDocument(); // FMIP present but not valid
         expect(screen.getByText("Missing")).toBeInTheDocument(); // FMF absent
     });
 
-    test("a failed status fetch degrades gracefully to all 'Missing' badges with no toast", async () => {
-        getFindMyKeysStatus.mockRejectedValue(new Error("status blew up"));
+    test("uses Gator product wording and input-neutral import instructions", async () => {
         renderWithProviders(<FindMyKeysField />);
 
-        // The card still renders; the catch sets status to null so every key reads "Missing".
-        expect(await screen.findByText("Find My Decryption Keys")).toBeInTheDocument();
-        await waitFor(() => expect(getFindMyKeysStatus).toHaveBeenCalled());
-        await waitFor(() => expect(screen.getAllByText("Missing")).toHaveLength(3));
+        const region = await screen.findByRole("region", { name: "Find My Decryption Keys" });
+        expect(region).toHaveTextContent(
+            "Gator needs the three decryption keys to read device and friend locations without code injection."
+        );
+        expect(region).toHaveTextContent(
+            "then select Import Keys from Folder above and choose the generated keys folder."
+        );
+        expect(region).not.toHaveTextContent("BlueBubbles needs");
+        expect(region).not.toHaveTextContent("click the button above");
+    });
+
+    test("a failed initial status check shows fixed retry guidance instead of false Missing badges", async () => {
+        const rawFailure = "FIND_MY_STATUS_CANARY /Users/example/private/keys";
+        getFindMyKeysStatus.mockRejectedValueOnce(new Error(rawFailure));
+        renderWithProviders(<FindMyKeysField />);
+
+        const alert = await screen.findByRole("alert");
+        expect(screen.getAllByRole("alert")).toHaveLength(1);
+        expect(alert).toHaveTextContent("Could not check Find My decryption key status. Try again.");
+        expect(screen.queryByText("Missing")).not.toBeInTheDocument();
         expect(screen.queryByText("Imported")).not.toBeInTheDocument();
         expect(screen.queryByText("Invalid")).not.toBeInTheDocument();
-        // The failure is swallowed silently — no error surfaced to the user.
+        expect(document.body).not.toHaveTextContent(rawFailure);
         expect(showErrorToast).not.toHaveBeenCalled();
         expect(showSuccessToast).not.toHaveBeenCalled();
+
+        let finishRetry: ((status: Record<string, unknown>) => void) | undefined;
+        getFindMyKeysStatus.mockReturnValueOnce(
+            new Promise(resolve => {
+                finishRetry = resolve;
+            })
+        );
+        const region = screen.getByRole("region", { name: "Find My Decryption Keys" });
+        const retry = screen.getByRole("button", { name: "Retry key status check" });
+        await userEvent.click(retry);
+
+        expect(region).toHaveAttribute("aria-busy", "true");
+        expect(retry).toBeDisabled();
+        await userEvent.click(retry);
+        expect(getFindMyKeysStatus).toHaveBeenCalledTimes(2);
+
+        finishRetry?.({
+            LocalStorage: { present: true, valid: true },
+            FMIP: { present: true, valid: false },
+            FMF: { present: false, valid: false }
+        });
+
+        await waitFor(() => expect(region).toHaveAttribute("aria-busy", "false"));
+        expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+        expect(screen.getByText("Imported")).toBeInTheDocument();
+        expect(screen.getByText("Invalid")).toBeInTheDocument();
+        expect(screen.getByText("Missing")).toBeInTheDocument();
+        await waitFor(() => expect(screen.getByRole("button", { name: /Import Keys/i })).toHaveFocus());
+    });
+
+    test("contains an environment failure and retries without starting a premature key-status check", async () => {
+        const rawFailure = "FIND_MY_ENV_CANARY token=private";
+        getEnv.mockRejectedValueOnce(new Error(rawFailure));
+        renderWithProviders(<FindMyKeysField />);
+
+        const alert = await screen.findByRole("alert");
+        expect(screen.getAllByRole("alert")).toHaveLength(1);
+        expect(alert).toHaveTextContent("Could not determine whether Find My decryption keys are required. Try again.");
+        expect(document.body).not.toHaveTextContent(rawFailure);
+        expect(getFindMyKeysStatus).not.toHaveBeenCalled();
+
+        let finishRetry: ((environment: Record<string, unknown>) => void) | undefined;
+        getEnv.mockReturnValueOnce(
+            new Promise(resolve => {
+                finishRetry = resolve;
+            })
+        );
+        const region = screen.getByRole("region", { name: "Find My Decryption Keys" });
+        const retry = screen.getByRole("button", { name: "Retry requirement check" });
+        await userEvent.click(retry);
+
+        expect(region).toHaveAttribute("aria-busy", "true");
+        expect(retry).toBeDisabled();
+        await userEvent.click(retry);
+        expect(getEnv).toHaveBeenCalledTimes(2);
+        expect(getFindMyKeysStatus).not.toHaveBeenCalled();
+
+        finishRetry?.({ findmyNeedsKeys: true });
+
+        expect(await screen.findByText("Imported")).toBeInTheDocument();
+        expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+        expect(getFindMyKeysStatus).toHaveBeenCalledTimes(1);
+        await waitFor(() => expect(region).toHaveAttribute("aria-busy", "false"));
+        expect(screen.getByRole("button", { name: /Import Keys/i })).toHaveFocus();
+    });
+
+    test("an environment retry that confirms keys are unnecessary moves focus to the next setting", async () => {
+        getEnv.mockRejectedValueOnce(new Error("private environment failure"));
+        renderWithProviders(
+            <>
+                <FindMyKeysField />
+                <button id="auto_caffeinate" type="button">
+                    Keep macOS Awake
+                </button>
+            </>
+        );
+
+        const retry = await screen.findByRole("button", { name: "Retry requirement check" });
+        getEnv.mockResolvedValueOnce({ findmyNeedsKeys: false });
+        await userEvent.click(retry);
+
+        const fallback = screen.getByRole("button", { name: "Keep macOS Awake" });
+        await waitFor(() => expect(fallback).toHaveFocus());
+        expect(screen.queryByRole("button", { name: /Import Keys/i })).not.toBeInTheDocument();
+        expect(getFindMyKeysStatus).not.toHaveBeenCalled();
     });
 
     test("a cancelled import triggers no toast", async () => {
@@ -72,12 +186,13 @@ describe("FindMyKeysField", () => {
         await waitFor(() => expect(importFindMyKeys).toHaveBeenCalled());
         expect(showSuccessToast).not.toHaveBeenCalled();
         expect(showErrorToast).not.toHaveBeenCalled();
+        expect(getFindMyKeysStatus).toHaveBeenCalledTimes(1);
     });
 
     test("a partial import shows both a success and an error toast", async () => {
         importFindMyKeys.mockResolvedValue({
             canceled: false,
-            result: { LocalStorage: "imported", FMIP: "invalid" }
+            result: { LocalStorage: "imported", FMIP: "invalid", FMF: "missing" }
         });
         renderWithProviders(<FindMyKeysField />);
         await userEvent.click(await screen.findByRole("button", { name: /Import Keys/i }));
@@ -90,19 +205,113 @@ describe("FindMyKeysField", () => {
         expect(showErrorToast).toHaveBeenCalledWith(
             expect.objectContaining({ description: expect.stringContaining("FMIP (invalid)") })
         );
+        expect(showErrorToast).toHaveBeenCalledWith(
+            expect.objectContaining({ description: expect.stringContaining("FMF (missing)") })
+        );
         // Status is re-fetched after a successful import (mount + post-import).
         expect(getFindMyKeysStatus).toHaveBeenCalledTimes(2);
     });
 
-    test("a thrown import shows an error toast", async () => {
-        importFindMyKeys.mockRejectedValue(new Error("nope"));
+    test("keeps the last confirmed badges when the post-import status refresh fails", async () => {
+        const rawFailure = "FIND_MY_REFRESH_CANARY /Users/example/private/keys";
+        getFindMyKeysStatus
+            .mockResolvedValueOnce({
+                LocalStorage: { present: true, valid: true },
+                FMIP: { present: true, valid: false },
+                FMF: { present: false, valid: false }
+            })
+            .mockRejectedValueOnce(new Error(rawFailure));
+        importFindMyKeys.mockResolvedValue({
+            canceled: false,
+            result: { LocalStorage: "imported", FMIP: "invalid", FMF: "missing" }
+        });
         renderWithProviders(<FindMyKeysField />);
+
+        expect(await screen.findByText("Imported")).toBeInTheDocument();
+        expect(screen.getByText("Invalid")).toBeInTheDocument();
+        expect(screen.getByText("Missing")).toBeInTheDocument();
+        await userEvent.click(screen.getByRole("button", { name: /Import Keys/i }));
+
+        const alert = await screen.findByRole("alert");
+        expect(screen.getAllByRole("alert")).toHaveLength(1);
+        expect(alert).toHaveTextContent("Could not check Find My decryption key status. Try again.");
+        expect(screen.getByText("Imported")).toBeInTheDocument();
+        expect(screen.getByText("Invalid")).toBeInTheDocument();
+        expect(screen.getByText("Missing")).toBeInTheDocument();
+        expect(document.body).not.toHaveTextContent(rawFailure);
+        expect(getFindMyKeysStatus).toHaveBeenCalledTimes(2);
+    });
+
+    test("a thrown import shows a fixed error toast without backend details", async () => {
+        importFindMyKeys.mockRejectedValue(new Error("private key path /Users/example/findmy"));
+        getFindMyKeysStatus
+            .mockResolvedValueOnce({
+                LocalStorage: { present: false, valid: false },
+                FMIP: { present: false, valid: false },
+                FMF: { present: false, valid: false }
+            })
+            .mockResolvedValueOnce({
+                LocalStorage: { present: true, valid: true },
+                FMIP: { present: false, valid: false },
+                FMF: { present: false, valid: false }
+            });
+        renderWithProviders(<FindMyKeysField />);
+        expect(await screen.findAllByText("Missing")).toHaveLength(3);
         await userEvent.click(await screen.findByRole("button", { name: /Import Keys/i }));
 
         await waitFor(() =>
-            expect(showErrorToast).toHaveBeenCalledWith(
-                expect.objectContaining({ description: expect.stringContaining("nope") })
-            )
+            expect(showErrorToast).toHaveBeenCalledWith({
+                description: "Failed to import Find My keys. Try again."
+            })
         );
+        expect(showErrorToast).toHaveBeenCalledTimes(1);
+        await waitFor(() => expect(getFindMyKeysStatus).toHaveBeenCalledTimes(2));
+        expect(screen.getByText("Imported")).toBeInTheDocument();
+        expect(screen.getAllByText("Missing")).toHaveLength(2);
+        expect(screen.queryByText(/private key path|Users\/example/i)).not.toBeInTheDocument();
+    });
+
+    test("a rejected import with a failed refresh retains badges and marks them stale", async () => {
+        const initial = {
+            LocalStorage: { present: true, valid: true },
+            FMIP: { present: true, valid: false },
+            FMF: { present: false, valid: false }
+        };
+        getFindMyKeysStatus.mockResolvedValueOnce(initial).mockRejectedValueOnce(new Error("private refresh"));
+        importFindMyKeys.mockRejectedValue(new Error("private partial import"));
+        renderWithProviders(<FindMyKeysField />);
+        expect(await screen.findByText("Imported")).toBeInTheDocument();
+
+        await userEvent.click(screen.getByRole("button", { name: /Import Keys/i }));
+
+        expect(await screen.findByRole("alert")).toHaveTextContent(
+            "Could not check Find My decryption key status. Try again."
+        );
+        expect(screen.getByText("Imported")).toBeInTheDocument();
+        expect(screen.getByText("Invalid")).toBeInTheDocument();
+        expect(screen.getByText("Missing")).toBeInTheDocument();
+        expect(showErrorToast).toHaveBeenCalledWith({
+            description: "Failed to import Find My keys. Try again."
+        });
+        expect(getFindMyKeysStatus).toHaveBeenCalledTimes(2);
+    });
+
+    test("synchronously fences duplicate import clicks", async () => {
+        let finishImport!: (value: { canceled: boolean; result: null }) => void;
+        importFindMyKeys.mockReturnValue(
+            new Promise(resolve => {
+                finishImport = resolve;
+            })
+        );
+        renderWithProviders(<FindMyKeysField />);
+        const button = await screen.findByRole("button", { name: /Import Keys/i });
+
+        button.click();
+        button.click();
+        expect(importFindMyKeys).toHaveBeenCalledTimes(1);
+
+        finishImport({ canceled: true, result: null });
+        await waitFor(() => expect(button).not.toBeDisabled());
+        expect(getFindMyKeysStatus).toHaveBeenCalledTimes(1);
     });
 });

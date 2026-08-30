@@ -44,7 +44,7 @@ type NormConversation struct {
 }
 
 // NormAttachment describes one media part of a message. mediaID+decryptionKey
-// are what GET /media/{mediaID}?key= needs to fetch and decrypt the bytes.
+// are supplied to POST /media/{mediaID} to fetch and decrypt the bytes.
 type NormAttachment struct {
 	MediaID       string `json:"mediaID"`
 	MimeType      string `json:"mimeType"`

@@ -29,6 +29,7 @@ export function attributedBodyText(blob: unknown): string | null {
     if (plus < 0) return null;
 
     let p = plus + 1;
+    if (p >= blob.length) return null;
     const lead = blob.readInt8(p);
     p += 1;
     let len: number;

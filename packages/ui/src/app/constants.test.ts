@@ -22,6 +22,7 @@ describe("webhookEventOptions", () => {
         "*",
         "new-message", // chat.db watcher
         "updated-message", // chat.db watcher
+        "message-deleted", // Recently Deleted watcher
         "message-send-error", // explicit backend emit
         "group-name-change", // forwarded helper event
         "group-icon-changed", // forwarded helper event
@@ -64,6 +65,8 @@ describe("webhookEventOptions", () => {
         expect(values).toContain("*");
         // A representative live event from each producer path.
         expect(values).toContain("new-message"); // chat.db watcher
+        expect(values).toContain("message-deleted"); // Recently Deleted watcher
+        expect(webhookEventOptions).toContainEqual({ label: "Message Deletions", value: "message-deleted" });
         expect(values).toContain("message-send-error"); // explicit backend emit
         expect(values).toContain("typing-indicator"); // forwarded helper event
         expect(values).toContain("incoming-facetime"); // forwarded FaceTime helper event

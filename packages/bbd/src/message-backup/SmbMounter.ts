@@ -1,5 +1,7 @@
 import { execFile } from "node:child_process";
 import fsp from "node:fs/promises";
+import { normalizeCredentialFreeSmbUrl } from "../config/sanitize";
+import { minimalChildProcessEnv } from "../core/childProcessEnv";
 import type { AppleScriptRunner } from "../messaging/appleScriptFallback";
 
 /**
@@ -52,7 +54,7 @@ export interface SmbMounterIo {
 const defaultIo: SmbMounterIo = {
     exec: (cmd, args) =>
         new Promise((resolve, reject) => {
-            execFile(cmd, args, { timeout: 60_000 }, (err, stdout, stderr) => {
+            execFile(cmd, args, { timeout: 60_000, env: minimalChildProcessEnv() }, (err, stdout, stderr) => {
                 if (err) reject(new Error(stderr?.trim() || err.message));
                 else resolve(stdout);
             });
@@ -68,15 +70,15 @@ export function escapeAppleScriptString(value: string): string {
 }
 
 /**
- * Normalize the user's share address to an `smb://host/share` URL. Accepts
- * `smb://host/share`, `//host/share`, and Windows `\\host\share` forms.
+ * Normalize the user's share address to an `smb://host/share` URL. The shared config policy
+ * rejects credentials and URL side data before this value can reach mount probing or AppleScript.
+ * Existing `smb://`, UNC, Windows UNC, bare-host/path, and host-only spellings remain supported.
  */
 export function normalizeSmbUrl(input: string): string {
-    let s = input.trim().replace(/\\/g, "/");
-    s = s.replace(/^smb:\/\//i, "").replace(/^\/\//, "");
-    s = s.replace(/\/+$/, "");
-    if (!s) throw new Error("No SMB share address is configured.");
-    return `smb://${s}`;
+    const normalized = normalizeCredentialFreeSmbUrl(input);
+    if (normalized === "") throw new Error("No SMB share address is configured.");
+    if (normalized === null) throw new Error("The SMB share address is invalid.");
+    return normalized;
 }
 
 /**
@@ -140,7 +142,7 @@ export class SmbMounter implements Mounter {
     async #findExistingMount(): Promise<string | null> {
         let output: string;
         try {
-            output = await this.#io.exec("mount", []);
+            output = await this.#io.exec("/sbin/mount", []);
         } catch {
             return null;
         }
@@ -171,17 +173,22 @@ export class SmbMounter implements Mounter {
         let out: string;
         try {
             out = await this.#runner.run(script, []);
-        } catch (e) {
-            throw new Error(`Could not connect to ${this.#url}: ${(e as Error).message}`);
+        } catch {
+            // Provider errors can contain the URL, username, password, local paths, or arbitrary
+            // AppleScript prose. Keep them behind the local diagnostic boundary.
+            throw new Error("Could not connect to the configured SMB share.");
         }
         const root = out.trim().replace(/\/+$/, "");
-        if (!root.startsWith("/")) throw new Error(`Unexpected mount result for ${this.#url}: ${out.trim()}`);
+        if (!root.startsWith("/")) throw new Error("The SMB mount returned an invalid destination.");
         return root;
     }
 
     async #unmount(mountPoint: string, force: boolean): Promise<void> {
         try {
-            await this.#io.exec("diskutil", force ? ["unmount", "force", mountPoint] : ["unmount", mountPoint]);
+            await this.#io.exec(
+                "/usr/sbin/diskutil",
+                force ? ["unmount", "force", mountPoint] : ["unmount", mountPoint]
+            );
         } catch {
             // Best-effort: a busy volume (Finder window open) is not a backup failure.
         }

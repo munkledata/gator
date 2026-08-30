@@ -8,39 +8,32 @@ import {
 import { ProxySetupField } from '../../../components/fields/ProxySetupField';
 import { useAppSelector } from '../../../hooks';
 import { ServerPasswordField } from '../../../components/fields/ServerPasswordField';
-import { ZrokTokenField } from 'app/components/fields/ZrokTokenField';
-import { ZrokReservedNameField } from 'app/components/fields/ZrokReservedNameField';
-import { ZrokReserveTunnelField } from 'app/components/fields/ZrokReserveTunnelField';
 import { CloudflareDdnsField } from 'app/components/fields/CloudflareDdnsField';
+import { PageTitle, SectionTitle } from '../../../components/PageHeading';
 
-export const ConnectionWalkthrough = (): JSX.Element => {
+export const ConnectionWalkthrough = (): React.JSX.Element => {
     const proxyService: string = (useAppSelector(state => state.config.proxy_service) ?? '').toLowerCase().replace(' ', '-');
-    const zrokReserved: boolean = (useAppSelector(state => state.config.zrok_reserve_tunnel) ?? false);
 
     return (
         <Box>
             <Box px={20}>
-                <Text fz='4xl'>Connection Setup</Text>
+                <PageTitle>Connection Setup</PageTitle>
                 <Text fz='md' mt={20}>
-                    In order for you to be able to connect to this Gator server from the internet, you'll need
-                    to either setup a Dynamic DNS or use one of the integrated proxy services. Proxy services create
-                    a tunnel from your macOS device to your Gator clients. It does this by routing all communications
-                    from your Gator server, through the proxy service's servers, and to your Gator client. Without
-                    this, your Gator server will only be accessible on your local network.
+                    Choose how clients will connect to this Gator server. LAN URL keeps connections on your local
+                    network and does not require a public tunnel. For remote access, configure Dynamic DNS / Custom URL
+                    or use Zrok. Zrok creates a public tunnel and routes your server traffic through its service.
                 </Text>
                 <Text fz='md' mt={20}>
-                    Now, we also do not want anyone else to be able to access your Gator server except you, so we have
-                    setup password-based authentication. All clients will be required to provide the password in order to
-                    interact with the Gator Server's API.
+                    To protect your Gator server, we have set up password-based authentication. Each client must provide
+                    the password to use the Gator Server API.
                 </Text>
                 <Text fz='md' mt={20}>
-                    Below, you'll be asked to set a password, as well as select the proxy service that you would like to use.
-                    Just note, by
+                    Below, set a password and choose a connection mode.
                 </Text>
 
-                <Text fz='3xl' mt={20}>Configurations</Text>
+                <SectionTitle mt={20}>Configurations</SectionTitle>
                 <Alert color='blue' variant='light' mt={8}>
-                    You must&nbsp;<i>at minimum</i>&nbsp;set a password and a proxy service
+                    To continue, set a password and choose a connection mode.
                 </Alert>
 
                 <Stack p={20}>
@@ -49,15 +42,18 @@ export const ConnectionWalkthrough = (): JSX.Element => {
                     {(proxyService === 'zrok') ? (
                         <>
                             <Box style={{ flex: 1 }} />
-                            <ZrokTokenField />
-                            <Box style={{ flex: 1 }} />
-                            <ZrokReserveTunnelField />
-                            {zrokReserved ? (
-                                <>
-                                    <Box style={{ flex: 1 }} />
-                                    <ZrokReservedNameField />
-                                </>
-                            ) : null}
+                            <Box
+                                role='note'
+                                p='md'
+                                className='semantic-blue-note'
+                            >
+                                <Text>
+                                    Zrok uses the v2 profile already enrolled on this Mac. A v1 profile is not
+                                    reused. Gator creates open public shares only. This activation flow does
+                                    not request, use, or forward saved legacy enrollment tokens, and it does not
+                                    alter names in your profile.
+                                </Text>
+                            </Box>
                         </>
                     ) : null}
                     {(proxyService === 'dynamic-dns') ? (

@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { FcmProvider, type FcmFetch, type FcmResponse } from "../src/notifications/FcmProvider";
-import { parseServiceAccount } from "../src/notifications/fcm/serviceAccount";
+import { parseServiceAccount, type FcmServiceAccount } from "../src/notifications/fcm/serviceAccount";
 import { NotificationRegistry } from "../src/notifications/NotificationRegistry";
 import { buildNotificationRegistry } from "../src/notifications/buildNotificationRegistry";
 import { WebPushProvider } from "../src/notifications/WebPushProvider";
@@ -9,7 +9,8 @@ import { PushHttpError } from "../src/notifications/pushErrors";
 import { InMemoryConfigStore } from "../src/data/config-db/ConfigStore";
 import { NotificationsConfigSchema } from "../src/config/configSchema";
 import { createConsoleLogger, type Logger } from "../src/core/logger";
-import type { Device, FcmDevice, NotificationPayload } from "../src/notifications/types";
+import { err, ok } from "../src/core/result";
+import type { Device, FcmDevice, NotificationPayload, WebPushDevice } from "../src/notifications/types";
 
 const silent = createConsoleLogger("test", { level: "fatal" });
 const payload: NotificationPayload = { type: "new-message", data: { guid: "x" }, priority: "high" };
@@ -18,11 +19,93 @@ const ACCOUNT = { project_id: "proj-1", client_email: "svc@proj-1.iam.gserviceac
 const creds = () => parseServiceAccount(ACCOUNT);
 const fcmDevice: FcmDevice = { id: "d1", name: "Phone", provider: "fcm", token: "tok-123", createdAt: 0 };
 
+interface Deferred<T> {
+    promise: Promise<T>;
+    resolve(value: T): void;
+    reject(error: unknown): void;
+}
+
+function deferred<T>(): Deferred<T> {
+    let resolve!: (value: T) => void;
+    let reject!: (error: unknown) => void;
+    const promise = new Promise<T>((resolvePromise, rejectPromise) => {
+        resolve = resolvePromise;
+        reject = rejectPromise;
+    });
+    return { promise, resolve, reject };
+}
+
+const nextTurn = (): Promise<void> => new Promise(resolve => setImmediate(resolve));
+
+async function waitForNotificationCondition(predicate: () => boolean, message: string, turns = 100): Promise<void> {
+    for (let turn = 0; turn < turns; turn++) {
+        if (predicate()) return;
+        await nextTurn();
+    }
+    throw new Error(message);
+}
+
+function tokenResponse(token: string): FcmResponse {
+    return {
+        ok: true,
+        status: 200,
+        text: async () => JSON.stringify({ access_token: token, expires_in: 3600 })
+    };
+}
+
+type CapturedLogLevel = "trace" | "debug" | "info" | "warn" | "error" | "fatal";
+
+class CapturingLogger implements Logger {
+    readonly calls: { level: CapturedLogLevel; args: unknown[] }[] = [];
+
+    #record(level: CapturedLogLevel, msg: string, args: unknown[]): void {
+        this.calls.push({ level, args: [msg, ...args] });
+    }
+
+    trace(msg: string, ...args: unknown[]): void {
+        this.#record("trace", msg, args);
+    }
+    debug(msg: string, ...args: unknown[]): void {
+        this.#record("debug", msg, args);
+    }
+    info(msg: string, ...args: unknown[]): void {
+        this.#record("info", msg, args);
+    }
+    warn(msg: string, ...args: unknown[]): void {
+        this.#record("warn", msg, args);
+    }
+    error(msg: string, ...args: unknown[]): void {
+        this.#record("error", msg, args);
+    }
+    fatal(msg: string, ...args: unknown[]): void {
+        this.#record("fatal", msg, args);
+    }
+    child(_bindings: Record<string, unknown>): Logger {
+        return this;
+    }
+}
+
+function assertSafeLogCalls(logger: CapturingLogger, privateCanaries: readonly string[]): string {
+    assert.ok(logger.calls.length > 0, "the canary must traverse at least one retained log path");
+    for (const call of logger.calls) {
+        assert.equal(call.args.length, 1, `${call.level} must receive exactly one reviewed argument`);
+        assert.equal(typeof call.args[0], "string", `${call.level} must receive one reviewed string`);
+    }
+    const text = logger.calls.map(call => String(call.args[0])).join("\n");
+    for (const canary of privateCanaries) assert.equal(text.includes(canary), false, `log leaked ${canary}`);
+    return text;
+}
+
 /** A fake transport recording calls; returns a token for the OAuth endpoint and 200 for sends. */
 function fakeTransport(sendStatus = 200) {
     const calls: { url: string; body: string; headers: Record<string, string> }[] = [];
     let tokenMints = 0;
-    const json = (v: unknown): FcmResponse => ({ ok: true, status: 200, text: async () => "", json: async () => v });
+    const json = (v: unknown): FcmResponse => ({
+        ok: true,
+        status: 200,
+        text: async () => JSON.stringify(v),
+        json: async () => v
+    });
     const fetch: FcmFetch = async (url, init) => {
         calls.push({ url, body: init.body, headers: init.headers });
         if (url.includes("oauth2.googleapis.com/token")) {
@@ -50,8 +133,82 @@ test("FcmProvider mints an OAuth token then POSTs a v1 data message", async () =
     const sent = JSON.parse(send.body);
     assert.equal(sent.message.token, "tok-123");
     assert.equal(sent.message.android.priority, "high");
-    // Data-only message: legacy { type, data } shape, data stringified.
-    assert.deepEqual(sent.message.data, { type: "new-message", data: JSON.stringify({ guid: "x" }) });
+    // Without an encryptor, preserve the parseable legacy shape but never send message data.
+    assert.deepEqual(sent.message.data, { type: "new-message", data: "{}" });
+});
+
+test("FcmProvider does not serialize or send private payload data when no encryptor exists", async () => {
+    const privateCanaries = [
+        "PRIVATE_FCM_SENDER_CANARY_0f46",
+        "PRIVATE_FCM_BODY_CANARY_5df2",
+        "https://private.invalid/message?token=FCM_URL_CANARY_64be"
+    ];
+    let serialized = false;
+    const privatePayload: NotificationPayload = {
+        type: "new-message",
+        data: {
+            toJSON: () => {
+                serialized = true;
+                return {
+                    sender: privateCanaries[0],
+                    body: privateCanaries[1],
+                    attachment: { url: privateCanaries[2] }
+                };
+            }
+        },
+        priority: "high"
+    };
+    const t = fakeTransport();
+    const provider = new FcmProvider({ credentials: creds, fetch: t.fetch, sign: () => "SIG", now: () => 0 });
+
+    const result = await provider.send(fcmDevice, privatePayload);
+
+    assert.equal(result.ok, true);
+    assert.equal(serialized, false, "metadata-only fallback never evaluates the private payload");
+    const send = t.calls.find(call => call.url.includes(":send"))!;
+    assert.deepEqual(JSON.parse(send.body).message.data, { type: "new-message", data: "{}" });
+    for (const canary of privateCanaries) {
+        assert.equal(send.body.includes(canary), false, `FCM request leaked ${canary}`);
+    }
+});
+
+test("FcmProvider sends metadata only when the configured encryptor declines the payload", async () => {
+    const privateCanaries = [
+        "PRIVATE_FCM_NULL_SENDER_CANARY_a831",
+        "PRIVATE_FCM_NULL_BODY_CANARY_532e",
+        "https://private.invalid/null?credential=FCM_NULL_URL_CANARY_b1f7"
+    ];
+    const privateData = {
+        sender: privateCanaries[0],
+        body: privateCanaries[1],
+        attachment: { url: privateCanaries[2] }
+    };
+    let encryptorInput: { device: FcmDevice; payloadData: unknown; eventType: string } | undefined;
+    const t = fakeTransport();
+    const provider = new FcmProvider({
+        credentials: creds,
+        fetch: t.fetch,
+        sign: () => "SIG",
+        now: () => 0,
+        encryptData: (device, payloadData, eventType) => {
+            encryptorInput = { device, payloadData, eventType };
+            return null;
+        }
+    });
+
+    const result = await provider.send(fcmDevice, { type: "new-message", data: privateData, priority: "high" });
+
+    assert.equal(result.ok, true);
+    assert.deepEqual(
+        encryptorInput,
+        { device: fcmDevice, payloadData: privateData, eventType: "new-message" },
+        "the live encryptor receives the intended device, payload, and authenticated event type"
+    );
+    const send = t.calls.find(call => call.url.includes(":send"))!;
+    assert.deepEqual(JSON.parse(send.body).message.data, { type: "new-message", data: "{}" });
+    for (const canary of privateCanaries) {
+        assert.equal(send.body.includes(canary), false, `FCM request leaked ${canary}`);
+    }
 });
 
 test("FcmProvider caches the access token across sends until it nears expiry", async () => {
@@ -74,31 +231,72 @@ test("FcmProvider reports an unconfigured account and a non-2xx send as err", as
     assert.equal((await unconfigured.send(fcmDevice, payload)).ok, false);
 
     // sleep is stubbed so the transient-retry backoff doesn't add real delay to the test.
-    const failing = new FcmProvider({ credentials: creds, fetch: t.fetch, sign: () => "SIG", now: () => 0, sleep: async () => {} });
+    const failing = new FcmProvider({
+        credentials: creds,
+        fetch: t.fetch,
+        sign: () => "SIG",
+        now: () => 0,
+        sleep: async () => {}
+    });
     assert.equal((await failing.send(fcmDevice, payload)).ok, false);
 });
 
 test("FcmProvider retries a transient 5xx and succeeds when it clears", async () => {
     let attempts = 0;
+    const headerReads: string[] = [];
+    const sleeps: Array<{ ms: number; signalWasLive: boolean }> = [];
     const fetch: FcmFetch = async url => {
         if (url.includes("oauth2.googleapis.com/token")) {
-            return { ok: true, status: 200, text: async () => "", json: async () => ({ access_token: "a", expires_in: 3600 }) };
+            return {
+                ok: true,
+                status: 200,
+                text: async () => JSON.stringify({ access_token: "a", expires_in: 3600 }),
+                json: async () => ({ access_token: "a", expires_in: 3600 })
+            };
         }
         attempts++;
-        // Fail twice with 503, then succeed.
-        return attempts <= 2
-            ? { ok: false, status: 503, text: async () => "UNAVAILABLE", json: async () => ({}) }
-            : { ok: true, status: 200, text: async () => "", json: async () => ({}) };
+        if (attempts === 1) {
+            return {
+                ok: false,
+                status: 503,
+                headers: {
+                    get: name => {
+                        headerReads.push(name);
+                        return name === "retry-after" ? "0" : null;
+                    }
+                },
+                text: async () => "UNAVAILABLE",
+                json: async () => ({})
+            };
+        }
+        return { ok: true, status: 200, text: async () => "", json: async () => ({}) };
     };
-    const provider = new FcmProvider({ credentials: creds, fetch, sign: () => "SIG", now: () => 0, sleep: async () => {} });
+    const provider = new FcmProvider({
+        credentials: creds,
+        fetch,
+        sign: () => "SIG",
+        now: () => 0,
+        sleep: async (ms, signal) => {
+            sleeps.push({ ms, signalWasLive: !signal.aborted });
+        }
+    });
     const r = await provider.send(fcmDevice, payload);
     assert.equal(r.ok, true, "delivery succeeds after the transient failures clear");
-    assert.equal(attempts, 3, "two 503s were retried, the third attempt succeeded");
+    assert.deepEqual(headerReads, ["retry-after"], "the transient response exposes only the retry header read");
+    assert.deepEqual(sleeps, [{ ms: 0, signalWasLive: true }], "Retry-After zero schedules one live zero-delay sleep");
+    assert.equal(attempts, 2, "one 503 is retried once and the second attempt succeeds");
 });
 
 test("FcmProvider gives up after maxRetries on a persistent 5xx (bounded, still err)", async () => {
     const t = fakeTransport(500);
-    const provider = new FcmProvider({ credentials: creds, fetch: t.fetch, sign: () => "SIG", now: () => 0, sleep: async () => {}, maxRetries: 2 });
+    const provider = new FcmProvider({
+        credentials: creds,
+        fetch: t.fetch,
+        sign: () => "SIG",
+        now: () => 0,
+        sleep: async () => {},
+        maxRetries: 2
+    });
     const r = await provider.send(fcmDevice, payload);
     assert.equal(r.ok, false);
     const sends = t.calls.filter(c => c.url.includes(":send"));
@@ -107,7 +305,13 @@ test("FcmProvider gives up after maxRetries on a persistent 5xx (bounded, still 
 
 test("FcmProvider does NOT retry a permanent 400 (retrying would just re-fail)", async () => {
     const t = fakeTransport(400);
-    const provider = new FcmProvider({ credentials: creds, fetch: t.fetch, sign: () => "SIG", now: () => 0, sleep: async () => {} });
+    const provider = new FcmProvider({
+        credentials: creds,
+        fetch: t.fetch,
+        sign: () => "SIG",
+        now: () => 0,
+        sleep: async () => {}
+    });
     const r = await provider.send(fcmDevice, payload);
     assert.equal(r.ok, false);
     assert.equal(t.calls.filter(c => c.url.includes(":send")).length, 1, "a 400 is sent exactly once");
@@ -140,7 +344,12 @@ test("FcmProvider treats a token response missing access_token as an err (never 
     const fetch: FcmFetch = async url => {
         calls.push({ url });
         if (url.includes("oauth2.googleapis.com/token")) {
-            return { ok: true, status: 200, text: async () => "", json: async () => ({ expires_in: 3600 }) };
+            return {
+                ok: true,
+                status: 200,
+                text: async () => JSON.stringify({ expires_in: 3600 }),
+                json: async () => ({ expires_in: 3600 })
+            };
         }
         return { ok: true, status: 200, text: async () => "", json: async () => ({}) };
     };
@@ -151,21 +360,102 @@ test("FcmProvider treats a token response missing access_token as an err (never 
     assert.equal(calls.filter(c => c.url.includes(":send")).length, 0, "no send POST without a token");
 });
 
-test("FcmProvider retries a fetch that THROWS (network error) then gives up as err", async () => {
+test("FcmProvider classifies OAuth token JSON before cache and Bearer authority", async () => {
+    const privateCanary = "PRIVATE_OAUTH_RESPONSE_CANARY_51bf";
+    for (const body of [
+        "not-json",
+        "null",
+        "[]",
+        "1",
+        JSON.stringify({}),
+        JSON.stringify({ access_token: "" }),
+        JSON.stringify({ access_token: 7 }),
+        JSON.stringify({ access_token: [privateCanary] })
+    ]) {
+        const calls: string[] = [];
+        const fetch: FcmFetch = async url => {
+            calls.push(url);
+            return {
+                ok: true,
+                status: 200,
+                text: async () => body
+            };
+        };
+        const provider = new FcmProvider({ credentials: creds, fetch, sign: () => "SIG", now: () => 0 });
+        const result = await provider.send(fcmDevice, payload);
+        assert.equal(result.ok, false);
+        const message = (result as { error: Error }).error.message;
+        assert.match(message, /^Google OAuth token response (?:was invalid|missing access_token)$/);
+        assert.equal(message.includes(privateCanary), false);
+        assert.equal(calls.length, 1, "malformed token JSON cannot dispatch an FCM send");
+        assert.equal(
+            calls.some(url => url.includes(":send")),
+            false
+        );
+    }
+
+    let now = 0;
+    const calls: Array<{ url: string; authorization?: string }> = [];
+    const fetch: FcmFetch = async (url, init) => {
+        calls.push({ url, authorization: init.headers.Authorization });
+        if (url.includes("oauth2.googleapis.com/token")) {
+            return {
+                ok: true,
+                status: 200,
+                text: async () =>
+                    JSON.stringify({
+                        access_token: "classified-token",
+                        expires_in: "malformed-falls-back",
+                        unrelated: privateCanary
+                    })
+            };
+        }
+        return { ok: true, status: 200, text: async () => "" };
+    };
+    const provider = new FcmProvider({ credentials: creds, fetch, sign: () => "SIG", now: () => now });
+    assert.equal((await provider.send(fcmDevice, payload)).ok, true);
+    now = 30 * 60 * 1000;
+    assert.equal((await provider.send(fcmDevice, payload)).ok, true);
+    assert.equal(calls.filter(call => call.url.includes("oauth2.googleapis.com/token")).length, 1);
+    const sends = calls.filter(call => call.url.includes(":send"));
+    assert.equal(sends.length, 2, "malformed optional expiry retains the established one-hour fallback");
+    assert.deepEqual(
+        sends.map(call => call.authorization),
+        ["Bearer classified-token", "Bearer classified-token"]
+    );
+});
+
+test("FcmProvider retries a fetch that THROWS, then returns a closed network error", async () => {
     // Not an HTTP error response — the fetch itself rejects (DNS/ECONNRESET/timeout). It must be
     // retried until the budget is spent, then return { ok:false }.
     let sendAttempts = 0;
     const fetch: FcmFetch = async url => {
         if (url.includes("oauth2.googleapis.com/token")) {
-            return { ok: true, status: 200, text: async () => "", json: async () => ({ access_token: "a", expires_in: 3600 }) };
+            return {
+                ok: true,
+                status: 200,
+                text: async () => JSON.stringify({ access_token: "a", expires_in: 3600 }),
+                json: async () => ({ access_token: "a", expires_in: 3600 })
+            };
         }
         sendAttempts++;
-        throw new Error("ECONNRESET");
+        throw new Error("ECONNRESET violet password=/Users/alice/key.json https://example.test/?token=secret");
     };
-    const provider = new FcmProvider({ credentials: creds, fetch, sign: () => "SIG", now: () => 0, sleep: async () => {}, maxRetries: 2 });
+    const provider = new FcmProvider({
+        credentials: creds,
+        fetch,
+        sign: () => "SIG",
+        now: () => 0,
+        sleep: async () => {},
+        maxRetries: 2
+    });
     const r = await provider.send(fcmDevice, payload);
     assert.equal(r.ok, false);
-    assert.match((r as { error: Error }).error.message, /ECONNRESET/);
+    const message = (r as { error: Error }).error.message;
+    assert.equal(message, "FCM send failed; code=NETWORK_ERROR");
+    assert.equal(message.includes("ECONNRESET"), false);
+    assert.equal(message.includes("/Users/alice/key.json"), false);
+    assert.equal(message.includes("token=secret"), false);
     assert.equal(sendAttempts, 3, "first attempt + 2 retries = 3 throwing POSTs, then it stops");
 });
 
@@ -173,26 +463,244 @@ test("FcmProvider retries a fetch that THROWS once then succeeds", async () => {
     let sendAttempts = 0;
     const fetch: FcmFetch = async url => {
         if (url.includes("oauth2.googleapis.com/token")) {
-            return { ok: true, status: 200, text: async () => "", json: async () => ({ access_token: "a", expires_in: 3600 }) };
+            return {
+                ok: true,
+                status: 200,
+                text: async () => JSON.stringify({ access_token: "a", expires_in: 3600 }),
+                json: async () => ({ access_token: "a", expires_in: 3600 })
+            };
         }
         sendAttempts++;
         if (sendAttempts === 1) throw new Error("ETIMEDOUT");
         return { ok: true, status: 200, text: async () => "", json: async () => ({}) };
     };
-    const provider = new FcmProvider({ credentials: creds, fetch, sign: () => "SIG", now: () => 0, sleep: async () => {} });
+    const provider = new FcmProvider({
+        credentials: creds,
+        fetch,
+        sign: () => "SIG",
+        now: () => 0,
+        sleep: async () => {}
+    });
     const r = await provider.send(fcmDevice, payload);
     assert.equal(r.ok, true, "delivery succeeds after the network throw clears");
     assert.equal(sendAttempts, 2, "one throw, then the retry succeeded");
 });
 
+test("FcmProvider times out a stalled send, aborts it, and returns no hostile transport prose", async () => {
+    const privateCanary = "violet password=/Users/alice/fcm.json https://example.test/?token=secret";
+    let sendSignal: AbortSignal | undefined;
+    const fetch: FcmFetch = async (url, init) => {
+        if (url.includes("oauth2.googleapis.com/token")) {
+            return {
+                ok: true,
+                status: 200,
+                text: async () => JSON.stringify({ access_token: "ACCESS_TOKEN_CANARY", expires_in: 3600 })
+            };
+        }
+        sendSignal = init.signal;
+        return new Promise((_resolve, reject) => {
+            init.signal.addEventListener(
+                "abort",
+                () => reject(Object.assign(new Error(privateCanary), { name: "AbortError" })),
+                {
+                    once: true
+                }
+            );
+        });
+    };
+    const provider = new FcmProvider({
+        credentials: creds,
+        fetch,
+        sign: () => "SIG",
+        now: () => 0,
+        maxRetries: 0,
+        requestTimeoutMs: 5
+    });
+
+    const startedAt = Date.now();
+    const result = await provider.send(fcmDevice, payload);
+    assert.ok(Date.now() - startedAt < 1000, "the stalled request returns within a finite deadline");
+    assert.equal(sendSignal?.aborted, true);
+    assert.equal((result as { error: Error }).error.message, "FCM send failed; code=TIMEOUT");
+    assert.equal((result as { error: Error }).error.message.includes(privateCanary), false);
+    assert.equal((result as { error: Error }).error.message.includes("ACCESS_TOKEN_CANARY"), false);
+});
+
+test("FcmProvider bounds an abort-ignoring mint without blocking another identity or later recovery", async () => {
+    const accountA: FcmServiceAccount = {
+        projectId: "timeout-project-a",
+        clientEmail: "timeout-a@example.invalid",
+        privateKey: "TIMEOUT_KEY_A"
+    };
+    const accountB: FcmServiceAccount = {
+        projectId: "timeout-project-b",
+        clientEmail: "timeout-b@example.invalid",
+        privateKey: "TIMEOUT_KEY_B"
+    };
+    let tokenAttempts = 0;
+    let ignoredSignal: AbortSignal | undefined;
+    const firstMintStarted = deferred<void>();
+    let current = accountA;
+    const fetch: FcmFetch = async (url, init) => {
+        if (url.includes("oauth2.googleapis.com/token")) {
+            tokenAttempts++;
+            if (tokenAttempts === 1) {
+                ignoredSignal = init.signal;
+                firstMintStarted.resolve();
+                return new Promise(() => {
+                    // Deliberately broken seam: never settles, even when its signal is aborted.
+                });
+            }
+            return tokenResponse(tokenAttempts === 2 ? "TOKEN_B_CANARY" : "RECOVERED_A_TOKEN_CANARY");
+        }
+        return { ok: true, status: 200, text: async () => "" };
+    };
+    const provider = new FcmProvider({
+        credentials: () => current,
+        fetch,
+        sign: () => "SIG",
+        now: () => 0,
+        requestTimeoutMs: 5
+    });
+
+    const startedAt = Date.now();
+    const firstSend = provider.send(fcmDevice, payload);
+    await firstMintStarted.promise;
+    current = accountB;
+    const second = await provider.send(fcmDevice, payload);
+    assert.equal(second.ok, true, "identity B succeeds while identity A's mint remains physically stalled");
+    assert.equal(tokenAttempts, 2, "B gets an independent mint before A's timeout");
+
+    const first = await firstSend;
+    assert.ok(Date.now() - startedAt < 1500, "even an abort-ignoring seam has a finite fallback deadline");
+    assert.equal(ignoredSignal?.aborted, true);
+    assert.equal((first as { error: Error }).error.message, "Google OAuth token request failed; code=TIMEOUT");
+    assert.equal((first as { error: Error }).error.message.includes("TOKEN_B_CANARY"), false);
+
+    current = accountA;
+    const recovered = await provider.send(fcmDevice, payload);
+    assert.equal(recovered.ok, true, "the timed-out identity can recover without disturbing B");
+    assert.equal(tokenAttempts, 3);
+});
+
+test("FcmProvider bounds OAuth bodies and never returns a token or oversized provider payload", async () => {
+    const tokenCanary = "ACCESS_TOKEN_PRIVATE_CANARY";
+    const bodyCanary = `provider-body-${"x".repeat(256)}`;
+    const bytes = Buffer.from(JSON.stringify({ access_token: tokenCanary, detail: bodyCanary }));
+    let read = false;
+    let cancelled = false;
+    const fetch: FcmFetch = async () => ({
+        ok: true,
+        status: 200,
+        text: async () => {
+            throw new Error("unbounded text() must not be used when a stream is available");
+        },
+        closed: Promise.resolve(),
+        body: {
+            getReader: () => ({
+                read: async () => {
+                    if (read) return { done: true };
+                    read = true;
+                    return { done: false, value: bytes };
+                },
+                cancel: async () => {
+                    cancelled = true;
+                }
+            }),
+            cancel: async () => {
+                cancelled = true;
+            }
+        }
+    });
+    const provider = new FcmProvider({
+        credentials: creds,
+        fetch,
+        sign: () => "SIG",
+        now: () => 0,
+        maxResponseBytes: 32
+    });
+
+    const result = await provider.send(fcmDevice, payload);
+    const message = (result as { error: Error }).error.message;
+    assert.equal(message, "Google OAuth token request failed; code=RESPONSE_TOO_LARGE");
+    assert.equal(cancelled, true, "the oversized response stream is cancelled");
+    assert.equal(message.includes(tokenCanary), false);
+    assert.equal(message.includes(bodyCanary), false);
+});
+
+test("FcmProvider preserves dead-target typing without reading or exposing an FCM error body", async () => {
+    const responseCanary = "provider says token=PRIVATE /Users/alice/key.json https://example.test/private";
+    const accessTokenCanary = "ACCESS_TOKEN_PRIVATE_CANARY";
+    let errorBodyRead = false;
+    const fetch: FcmFetch = async url => {
+        if (url.includes("oauth2.googleapis.com/token")) {
+            return {
+                ok: true,
+                status: 200,
+                text: async () => JSON.stringify({ access_token: accessTokenCanary, expires_in: 3600 })
+            };
+        }
+        return {
+            ok: false,
+            status: 404,
+            text: async () => {
+                errorBodyRead = true;
+                return responseCanary;
+            }
+        };
+    };
+    const provider = new FcmProvider({ credentials: creds, fetch, sign: () => "SIG", now: () => 0 });
+
+    const result = await provider.send(fcmDevice, payload);
+    assert.equal(result.ok, false);
+    const failure = (result as { error: Error }).error;
+    assert.ok(failure instanceof PushHttpError);
+    assert.equal((failure as PushHttpError).status, 404);
+    assert.equal(failure.message, "FCM send failed; http_status=404");
+    assert.equal(errorBodyRead, false);
+    assert.equal(failure.message.includes(responseCanary), false);
+    assert.equal(failure.message.includes(accessTokenCanary), false);
+});
+
+test("FcmProvider closes forged signer HTTP failures without leaking or triggering dead-target pruning", async () => {
+    const privateCanary = "PRIVATE KEY /Users/alice/service-account.json https://example.test/?secret=x";
+    const provider = new FcmProvider({
+        credentials: creds,
+        fetch: async () => {
+            throw new Error("fetch must not be reached");
+        },
+        sign: () => {
+            throw new PushHttpError(privateCanary, 404);
+        },
+        now: () => 0
+    });
+
+    const result = await provider.send(fcmDevice, payload);
+    const failure = (result as { error: Error }).error;
+    assert.equal(failure.message, "FCM send failed; details=omitted");
+    assert.equal(failure.message.includes(privateCanary), false);
+    assert.equal(failure instanceof PushHttpError, false, "only a real FCM response may carry dead-target typing");
+});
+
 test("FcmProvider ships an ENCRYPTED data body when an encryptData dep returns a value", async () => {
-    // encryptComs on: the `data` field is ciphertext; `type` stays plaintext for client routing;
-    // encrypted:'true' + encryptionType are attached so the client knows to decrypt.
+    // A device-aware encryptor accepted this target: `data` is ciphertext, `type` stays plaintext
+    // for client routing, and encrypted:'true' + encryptionType tell the client how to decrypt.
     const t = fakeTransport();
-    const encryptData = (plaintextJson: string) => ({ data: `ENC(${plaintextJson})`, encryptionType: "aes-256-gcm" });
-    const provider = new FcmProvider({ credentials: creds, fetch: t.fetch, sign: () => "SIG", now: () => 0, encryptData });
+    const encryptorCalls: Array<{ device: FcmDevice; payloadData: unknown; eventType: string }> = [];
+    const encryptData = (device: FcmDevice, payloadData: unknown, eventType: string) => {
+        encryptorCalls.push({ device, payloadData, eventType });
+        return { data: `ENC(${JSON.stringify(payloadData)})`, encryptionType: "aes-256-gcm" };
+    };
+    const provider = new FcmProvider({
+        credentials: creds,
+        fetch: t.fetch,
+        sign: () => "SIG",
+        now: () => 0,
+        encryptData
+    });
     const r = await provider.send(fcmDevice, payload);
     assert.equal(r.ok, true);
+    assert.deepEqual(encryptorCalls, [{ device: fcmDevice, payloadData: payload.data, eventType: payload.type }]);
 
     const send = t.calls.find(c => c.url.includes(":send"))!;
     const sent = JSON.parse(send.body);
@@ -220,6 +728,316 @@ test("FcmProvider coalesces concurrent cold-cache token mints into ONE (no thund
     assert.equal(t.tokenMints(), 1, "the in-flight mint is shared by both concurrent sends");
 });
 
+test("FcmProvider keeps overlapping credential identities on their matching OAuth token and project", async () => {
+    const accountA: FcmServiceAccount = {
+        projectId: "project-a",
+        clientEmail: "service-a@example.invalid",
+        privateKey: "PRIVATE_KEY_A_CANARY"
+    };
+    const accountB: FcmServiceAccount = {
+        projectId: "project-b",
+        clientEmail: "service-b@example.invalid",
+        privateKey: "PRIVATE_KEY_B_CANARY"
+    };
+    const tokenA = "TOKEN_A_CANARY";
+    const tokenB = "TOKEN_B_CANARY";
+    const tokenBRemint = "TOKEN_B_REMINT_CANARY";
+    const gateA = deferred<FcmResponse>();
+    const gateB = deferred<FcmResponse>();
+    const firstMintStarted = deferred<void>();
+    let current = accountA;
+    let tokenMints = 0;
+    const sends: { url: string; authorization: string }[] = [];
+    const fetch: FcmFetch = async (url, init) => {
+        if (url.includes("oauth2.googleapis.com/token")) {
+            tokenMints += 1;
+            if (tokenMints === 1) {
+                firstMintStarted.resolve();
+                return gateA.promise;
+            }
+            if (tokenMints === 2) return gateB.promise;
+            return tokenResponse(tokenBRemint);
+        }
+        sends.push({ url, authorization: init.headers["Authorization"] ?? "" });
+        return { ok: true, status: 200, text: async () => "" };
+    };
+    const provider = new FcmProvider({
+        credentials: () => current,
+        fetch,
+        sign: (_input, privateKey) => `signature-${privateKey}`,
+        now: () => 0
+    });
+
+    const sendA = provider.send(fcmDevice, payload);
+    await firstMintStarted.promise;
+    current = accountB;
+    const sendB = provider.send(fcmDevice, payload);
+
+    try {
+        await nextTurn();
+        assert.equal(tokenMints, 2, "account B starts its own mint while account A is still pending");
+
+        gateB.resolve(tokenResponse(tokenB));
+        assert.equal((await sendB).ok, true, "the newer account can finish before the old mint");
+        gateA.resolve(tokenResponse(tokenA));
+        assert.equal((await sendA).ok, true);
+
+        current = accountB;
+        assert.equal((await provider.send(fcmDevice, payload)).ok, true, "late A settlement does not contaminate B");
+
+        const projectASends = sends.filter(call => call.url.includes("/projects/project-a/"));
+        const projectBSends = sends.filter(call => call.url.includes("/projects/project-b/"));
+        assert.deepEqual(
+            projectASends.map(call => call.authorization),
+            [`Bearer ${tokenA}`]
+        );
+        assert.equal(projectBSends.length, 2);
+        assert.ok(
+            projectBSends.every(
+                call => call.authorization === `Bearer ${tokenB}` || call.authorization === `Bearer ${tokenBRemint}`
+            ),
+            "project B never receives account A's bearer token"
+        );
+    } finally {
+        gateA.resolve(tokenResponse(tokenA));
+        gateB.resolve(tokenResponse(tokenB));
+        await Promise.allSettled([sendA, sendB]);
+    }
+});
+
+test("FcmProvider owns an immutable credential snapshot when the accessor reuses and mutates one object", async () => {
+    const account: FcmServiceAccount = {
+        projectId: "MUTABLE_PROJECT_A_CANARY",
+        clientEmail: "MUTABLE_EMAIL_A_CANARY@example.invalid",
+        privateKey: "MUTABLE_KEY_A_CANARY"
+    };
+    const original = { ...account };
+    const tokenA = "MUTABLE_TOKEN_A_CANARY";
+    const tokenGate = deferred<FcmResponse>();
+    const mintStarted = deferred<void>();
+    const signerKeys: string[] = [];
+    const assertions: string[] = [];
+    const sends: { url: string; authorization: string }[] = [];
+    const fetch: FcmFetch = async (url, init) => {
+        if (url.includes("oauth2.googleapis.com/token")) {
+            assertions.push(new URLSearchParams(init.body).get("assertion") ?? "");
+            mintStarted.resolve();
+            return tokenGate.promise;
+        }
+        sends.push({ url, authorization: init.headers["Authorization"] ?? "" });
+        return { ok: true, status: 200, text: async () => "" };
+    };
+    const provider = new FcmProvider({
+        credentials: () => account,
+        fetch,
+        sign: (_input, privateKey) => {
+            signerKeys.push(privateKey);
+            return `signature-${privateKey}`;
+        },
+        now: () => 0
+    });
+    const logger = new CapturingLogger();
+    const registry = new NotificationRegistry(logger);
+    registry.register(provider);
+    const delivery = registry.dispatch([fcmDevice], payload);
+
+    try {
+        await mintStarted.promise;
+        Object.assign(account, {
+            projectId: "MUTABLE_PROJECT_B_CANARY",
+            clientEmail: "MUTABLE_EMAIL_B_CANARY@example.invalid",
+            privateKey: "MUTABLE_KEY_B_CANARY"
+        });
+        tokenGate.resolve(tokenResponse(tokenA));
+
+        const [result] = await delivery;
+        assert.ok(result?.result.ok);
+        assert.deepEqual(signerKeys, [original.privateKey], "the JWT was signed from admitted identity A");
+        assert.equal(assertions.length, 1);
+        assert.match(assertions[0]!, new RegExp(`signature-${original.privateKey}$`));
+        assert.deepEqual(sends, [
+            {
+                url: `https://fcm.googleapis.com/v1/projects/${original.projectId}/messages:send`,
+                authorization: `Bearer ${tokenA}`
+            }
+        ]);
+
+        const retained = JSON.stringify({ result, logs: logger.calls });
+        for (const canary of [
+            original.projectId,
+            original.clientEmail,
+            original.privateKey,
+            tokenA,
+            account.projectId,
+            account.clientEmail,
+            account.privateKey
+        ]) {
+            assert.equal(retained.includes(canary), false, `returned result or logs leaked ${canary}`);
+        }
+    } finally {
+        tokenGate.resolve(tokenResponse(tokenA));
+        await Promise.allSettled([delivery]);
+    }
+});
+
+test("FcmProvider late identity-A cleanup cannot delete identity B's pending mint", async () => {
+    const accountA: FcmServiceAccount = {
+        projectId: "cleanup-a",
+        clientEmail: "cleanup-a@example.invalid",
+        privateKey: "CLEANUP_KEY_A"
+    };
+    const accountB: FcmServiceAccount = {
+        projectId: "cleanup-b",
+        clientEmail: "cleanup-b@example.invalid",
+        privateKey: "CLEANUP_KEY_B"
+    };
+    const gateA = deferred<FcmResponse>();
+    const gateB = deferred<FcmResponse>();
+    const firstMintStarted = deferred<void>();
+    let current = accountA;
+    let tokenMints = 0;
+    const fetch: FcmFetch = async url => {
+        if (!url.includes("oauth2.googleapis.com/token")) {
+            return { ok: true, status: 200, text: async () => "" };
+        }
+        tokenMints += 1;
+        if (tokenMints === 1) {
+            firstMintStarted.resolve();
+            return gateA.promise;
+        }
+        if (tokenMints === 2) return gateB.promise;
+        return tokenResponse("UNEXPECTED_DUPLICATE_B_TOKEN");
+    };
+    const provider = new FcmProvider({ credentials: () => current, fetch, sign: () => "SIG", now: () => 0 });
+
+    const sendA = provider.send(fcmDevice, payload);
+    await firstMintStarted.promise;
+    current = accountB;
+    const firstSendB = provider.send(fcmDevice, payload);
+
+    try {
+        await nextTurn();
+        assert.equal(tokenMints, 2);
+        gateA.resolve(tokenResponse("TOKEN_A"));
+        assert.equal((await sendA).ok, true);
+
+        const secondSendB = provider.send(fcmDevice, payload);
+        await nextTurn();
+        assert.equal(tokenMints, 2, "a second B caller joins B after A settles instead of minting again");
+
+        gateB.resolve(tokenResponse("TOKEN_B"));
+        const results = await Promise.all([firstSendB, secondSendB]);
+        assert.ok(results.every(result => result.ok));
+    } finally {
+        gateA.resolve(tokenResponse("TOKEN_A"));
+        gateB.resolve(tokenResponse("TOKEN_B"));
+        await Promise.allSettled([sendA, firstSendB]);
+    }
+});
+
+test("FcmProvider treats project, client email, and private-key changes as distinct cache identities", async () => {
+    const base: FcmServiceAccount = {
+        projectId: "identity-project",
+        clientEmail: "identity@example.invalid",
+        privateKey: "IDENTITY_KEY"
+    };
+    const variants: { label: string; account: FcmServiceAccount }[] = [
+        { label: "project", account: { ...base, projectId: "identity-project-rotated" } },
+        { label: "client email", account: { ...base, clientEmail: "identity-rotated@example.invalid" } },
+        { label: "private key", account: { ...base, privateKey: "IDENTITY_KEY_ROTATED" } }
+    ];
+
+    for (const variant of variants) {
+        let current = base;
+        let tokenMints = 0;
+        const fetch: FcmFetch = async url => {
+            if (url.includes("oauth2.googleapis.com/token")) {
+                tokenMints += 1;
+                return tokenResponse(`identity-token-${tokenMints}`);
+            }
+            return { ok: true, status: 200, text: async () => "" };
+        };
+        const provider = new FcmProvider({ credentials: () => current, fetch, sign: () => "SIG", now: () => 0 });
+
+        assert.equal((await provider.send(fcmDevice, payload)).ok, true);
+        current = variant.account;
+        assert.equal((await provider.send(fcmDevice, payload)).ok, true);
+        assert.equal(tokenMints, 2, `${variant.label} rotation must not reuse the prior identity's token`);
+    }
+});
+
+test("FcmProvider isolates a rejected old-identity mint and keeps returned errors and logs secret-free", async () => {
+    const privateCanaries = [
+        "PRIVATE_PROJECT_A_CANARY",
+        "PRIVATE_EMAIL_A_CANARY@example.invalid",
+        "PRIVATE_KEY_A_CANARY",
+        "PRIVATE_TOKEN_B_CANARY",
+        "PRIVATE_OAUTH_FAILURE_CANARY"
+    ];
+    const accountA: FcmServiceAccount = {
+        projectId: privateCanaries[0]!,
+        clientEmail: privateCanaries[1]!,
+        privateKey: privateCanaries[2]!
+    };
+    const accountB: FcmServiceAccount = {
+        projectId: "safe-project-b",
+        clientEmail: "safe-b@example.invalid",
+        privateKey: "SAFE_KEY_B"
+    };
+    const failureGate = deferred<FcmResponse>();
+    const firstMintStarted = deferred<void>();
+    let current = accountA;
+    let tokenMints = 0;
+    const fetch: FcmFetch = async url => {
+        if (!url.includes("oauth2.googleapis.com/token")) {
+            return { ok: true, status: 200, text: async () => "" };
+        }
+        tokenMints += 1;
+        if (tokenMints === 1) {
+            firstMintStarted.resolve();
+            return failureGate.promise;
+        }
+        if (tokenMints === 2) return tokenResponse(privateCanaries[3]!);
+        return tokenResponse("RECOVERED_A_TOKEN");
+    };
+    const provider = new FcmProvider({ credentials: () => current, fetch, sign: () => "SIG", now: () => 0 });
+    const logger = new CapturingLogger();
+    const registry = new NotificationRegistry(logger);
+    registry.register(provider);
+
+    const dispatchA = registry.dispatch([fcmDevice], payload);
+    await firstMintStarted.promise;
+    current = accountB;
+    const dispatchB = registry.dispatch([{ ...fcmDevice, id: "device-b", token: "token-b" }], payload);
+
+    try {
+        await nextTurn();
+        assert.equal(tokenMints, 2, "B does not join A's rejected mint");
+        assert.ok(
+            (await dispatchB).every(result => result.result.ok),
+            "B succeeds independently"
+        );
+
+        failureGate.reject(new Error(privateCanaries[4]));
+        const [failedA] = await dispatchA;
+        assert.ok(failedA && !failedA.result.ok);
+        if (!failedA || failedA.result.ok) assert.fail("A must retain an error result");
+        assert.equal(failedA.result.error.message, "Google OAuth token request failed; code=NETWORK_ERROR");
+
+        current = accountA;
+        assert.equal((await provider.send(fcmDevice, payload)).ok, true, "the rejected identity can retry later");
+        assert.equal(tokenMints, 3);
+
+        assertSafeLogCalls(logger, privateCanaries);
+        for (const canary of privateCanaries) {
+            assert.equal(failedA.result.error.message.includes(canary), false, `returned error leaked ${canary}`);
+        }
+    } finally {
+        failureGate.reject(new Error("fixed cleanup rejection"));
+        await Promise.allSettled([dispatchA, dispatchB]);
+    }
+});
+
 test("FcmProvider.warmUp pre-mints the token so the first send reuses it", async () => {
     const t = fakeTransport();
     const provider = new FcmProvider({ credentials: creds, fetch: t.fetch, sign: () => "SIG", now: () => 0 });
@@ -229,13 +1047,654 @@ test("FcmProvider.warmUp pre-mints the token so the first send reuses it", async
     assert.equal(t.tokenMints(), 1, "the send reused the warmed token (no second mint)");
 });
 
-test("parseServiceAccount accepts the JSON string or object, rejects junk", () => {
-    assert.deepEqual(parseServiceAccount(JSON.stringify(ACCOUNT))?.projectId, "proj-1");
-    assert.deepEqual(parseServiceAccount(ACCOUNT)?.clientEmail, ACCOUNT.client_email);
+test("FcmProvider stop closes admission synchronously, shares its barrier, and a fresh start reopens it", async () => {
+    const calls = {
+        credentials: 0,
+        payload: 0,
+        sign: 0,
+        encrypt: 0,
+        fetch: 0,
+        sleep: 0
+    };
+    const provider = new FcmProvider({
+        credentials: () => {
+            calls.credentials += 1;
+            return creds();
+        },
+        fetch: async (url, _init) => {
+            calls.fetch += 1;
+            return url.includes("oauth2.googleapis.com")
+                ? tokenResponse("fresh-token")
+                : { ok: true, status: 200, text: async () => "{}" };
+        },
+        sign: () => {
+            calls.sign += 1;
+            return "SIG";
+        },
+        encryptData: () => {
+            calls.encrypt += 1;
+            return null;
+        },
+        sleep: async () => {
+            calls.sleep += 1;
+        },
+        now: () => 0
+    });
+    const hostilePayload = Object.defineProperties(
+        {},
+        {
+            type: { get: () => ((calls.payload += 1), "new-message") },
+            data: { get: () => ((calls.payload += 1), { guid: "private" }) },
+            priority: { get: () => ((calls.payload += 1), "high") }
+        }
+    ) as NotificationPayload;
+
+    const firstStop = provider.stop();
+    const secondStop = provider.stop();
+    assert.equal(firstStop, secondStop, "concurrent stops retain one exact barrier");
+
+    const stoppedSend = await provider.send(fcmDevice, hostilePayload);
+    await provider.warmUp();
+    await firstStop;
+    assert.equal(stoppedSend.ok, false);
+    assert.deepEqual(calls, { credentials: 0, payload: 0, sign: 0, encrypt: 0, fetch: 0, sleep: 0 });
+
+    provider.start();
+    assert.equal((await provider.send(fcmDevice, payload)).ok, true, "a fresh generation can send");
+    assert.deepEqual(calls, { credentials: 1, payload: 0, sign: 1, encrypt: 1, fetch: 2, sleep: 0 });
+    await provider.stop();
+});
+
+test("FcmProvider bounds stop during an abort-ignoring mint and fences the stale generation", async () => {
+    const oldMint = deferred<FcmResponse>();
+    const tokenSignals: AbortSignal[] = [];
+    const authorization: string[] = [];
+    let tokenMints = 0;
+    const provider = new FcmProvider({
+        credentials: creds,
+        sign: () => "SIG",
+        now: () => 0,
+        stopTimeoutMs: 5,
+        fetch: async (url, init) => {
+            if (url.includes("oauth2.googleapis.com")) {
+                tokenMints += 1;
+                tokenSignals.push(init.signal);
+                if (tokenMints === 1) return oldMint.promise;
+                return tokenResponse(`new-token-${tokenMints}`);
+            }
+            authorization.push(init.headers.Authorization ?? "");
+            return { ok: true, status: 200, text: async () => "{}" };
+        }
+    });
+
+    const staleSend = provider.send(fcmDevice, payload);
+    await waitForNotificationCondition(() => tokenMints === 1, "the stale mint did not start");
+    const stopping = provider.stop();
+    assert.equal(tokenSignals[0]?.aborted, true, "stop aborts the exact admitted mint");
+    await assert.rejects(
+        Promise.race([
+            stopping,
+            new Promise<never>((_, reject) => setTimeout(() => reject(new Error("FCM stop did not stay bounded")), 100))
+        ]),
+        error => error instanceof Error && error.message === "FCM provider shutdown did not complete"
+    );
+
+    provider.start();
+    assert.equal((await provider.send(fcmDevice, payload)).ok, true);
+    assert.equal(tokenMints, 2);
+    oldMint.resolve(tokenResponse("stale-token"));
+    assert.equal((await staleSend).ok, false, "the stopped generation cannot become successful late");
+    assert.equal((await provider.send(fcmDevice, payload)).ok, true);
+    assert.equal(tokenMints, 2, "the stale token never replaces the fresh generation cache");
+    assert.deepEqual(authorization, ["Bearer new-token-2", "Bearer new-token-2"]);
+    await provider.stop();
+});
+
+test("FcmProvider stop aborts an admitted POST and cannot publish its late success", async () => {
+    const post = deferred<FcmResponse>();
+    let postSignal: AbortSignal | undefined;
+    let postCalls = 0;
+    const provider = new FcmProvider({
+        credentials: creds,
+        sign: () => "SIG",
+        now: () => 0,
+        stopTimeoutMs: 5,
+        fetch: async (url, init) => {
+            if (url.includes("oauth2.googleapis.com")) return tokenResponse("post-token");
+            postCalls += 1;
+            postSignal = init.signal;
+            return post.promise;
+        }
+    });
+
+    const sending = provider.send(fcmDevice, payload);
+    await waitForNotificationCondition(() => postCalls === 1, "the FCM POST did not start");
+    await assert.rejects(
+        provider.stop(),
+        error => error instanceof Error && error.message === "FCM provider shutdown did not complete"
+    );
+    assert.equal(postSignal?.aborted, true);
+    post.resolve({ ok: true, status: 200, text: async () => "{}" });
+    assert.equal((await sending).ok, false);
+    assert.equal(postCalls, 1, "a late success cannot schedule another POST");
+});
+
+test(
+    "FcmProvider stop cancels retry sleep, observes a late rejection, and never retries",
+    { concurrency: false },
+    async () => {
+        const sleepGate = deferred<void>();
+        const unhandled: unknown[] = [];
+        const onUnhandled = (reason: unknown): void => void unhandled.push(reason);
+        let sleepSignal: AbortSignal | undefined;
+        let postCalls = 0;
+        const provider = new FcmProvider({
+            credentials: creds,
+            sign: () => "SIG",
+            now: () => 0,
+            stopTimeoutMs: 5,
+            fetch: async url => {
+                if (url.includes("oauth2.googleapis.com")) return tokenResponse("sleep-token");
+                postCalls += 1;
+                return { ok: false, status: 503, text: async () => "retry" };
+            },
+            sleep: async (_ms, signal) => {
+                sleepSignal = signal;
+                return sleepGate.promise;
+            }
+        });
+        process.on("unhandledRejection", onUnhandled);
+        try {
+            const sending = provider.send(fcmDevice, payload);
+            await waitForNotificationCondition(() => sleepSignal !== undefined, "the retry sleep did not start");
+            await provider.stop();
+            assert.equal(sleepSignal?.aborted, true);
+            assert.equal((await sending).ok, false);
+            assert.equal(postCalls, 1, "stop prevents a retry after the interrupted sleep");
+
+            sleepGate.reject(new Error("PRIVATE_LATE_FCM_SLEEP_CANARY"));
+            await nextTurn();
+            await nextTurn();
+            assert.deepEqual(unhandled, [], "the abandoned dependency remains rejection-observed");
+        } finally {
+            process.off("unhandledRejection", onUnhandled);
+            sleepGate.resolve(undefined);
+            await provider.stop();
+        }
+    }
+);
+
+test("FcmProvider cancels warm-up and a later start cannot reuse its stale token", async () => {
+    const warmMint = deferred<FcmResponse>();
+    let tokenMints = 0;
+    const authorization: string[] = [];
+    const provider = new FcmProvider({
+        credentials: creds,
+        sign: () => "SIG",
+        now: () => 0,
+        stopTimeoutMs: 5,
+        fetch: async (url, init) => {
+            if (url.includes("oauth2.googleapis.com")) {
+                tokenMints += 1;
+                return tokenMints === 1 ? warmMint.promise : tokenResponse("post-restart-token");
+            }
+            authorization.push(init.headers.Authorization ?? "");
+            return { ok: true, status: 200, text: async () => "{}" };
+        }
+    });
+
+    const warming = provider.warmUp();
+    await waitForNotificationCondition(() => tokenMints === 1, "warm-up mint did not start");
+    const oldStop = provider.stop();
+    provider.start();
+    const finalStop = provider.stop();
+    assert.notEqual(oldStop, finalStop, "a later stop owns the newly started generation");
+    assert.equal(finalStop, provider.stop(), "the final stop remains idempotent");
+    await assert.rejects(
+        oldStop,
+        error => error instanceof Error && error.message === "FCM provider shutdown did not complete"
+    );
+    await finalStop;
+
+    provider.start();
+    warmMint.resolve(tokenResponse("stale-warm-token"));
+    await warming;
+    assert.equal((await provider.send(fcmDevice, payload)).ok, true);
+    assert.equal(tokenMints, 2, "the fresh generation mints instead of accepting stale warm-up state");
+    assert.deepEqual(authorization, ["Bearer post-restart-token"]);
+    await provider.stop();
+});
+
+test("FcmProvider final stop wins a start requested reentrantly by its abort listener", async () => {
+    const staleMint = deferred<FcmResponse>();
+    let provider!: FcmProvider;
+    let credentialReads = 0;
+    let tokenMints = 0;
+    let postCalls = 0;
+    provider = new FcmProvider({
+        credentials: () => {
+            credentialReads += 1;
+            return creds();
+        },
+        sign: () => "SIG",
+        now: () => 0,
+        stopTimeoutMs: 5,
+        fetch: async (url, init) => {
+            if (url.includes("oauth2.googleapis.com")) {
+                tokenMints += 1;
+                if (tokenMints === 1) {
+                    init.signal.addEventListener("abort", () => provider.start(), { once: true });
+                    return staleMint.promise;
+                }
+                return tokenResponse("unexpected-reentrant-token");
+            }
+            postCalls += 1;
+            return { ok: true, status: 200, text: async () => "{}" };
+        }
+    });
+
+    const staleSend = provider.send(fcmDevice, payload);
+    await waitForNotificationCondition(() => tokenMints === 1, "the reentrant-start mint did not begin");
+    await assert.rejects(
+        provider.stop(),
+        error => error instanceof Error && error.message === "FCM provider shutdown did not complete"
+    );
+
+    const stoppedSend = await provider.send(fcmDevice, payload);
+    assert.equal(stoppedSend.ok, false, "the abort-listener start cannot reopen final stop intent");
+    assert.equal(credentialReads, 1, "final stop keeps later admission away from credentials");
+    assert.equal(tokenMints, 1, "final stop keeps later admission away from signing and OAuth");
+    assert.equal(postCalls, 0);
+
+    staleMint.resolve(tokenResponse("stale-reentrant-token"));
+    assert.equal((await staleSend).ok, false);
+});
+
+test("NotificationRegistry stops every provider, logs fixed counts, and can restart cleanly", async () => {
+    const privateCanary = "PRIVATE_NOTIFICATION_STOP_CANARY_73ad";
+    const logger = new CapturingLogger();
+    const secondStop = deferred<void>();
+    const calls: string[] = [];
+    let sends = 0;
+    const registry = new NotificationRegistry(logger);
+    registry.register({
+        name: "fcm",
+        start: () => void calls.push("start-fcm"),
+        stop: () => {
+            calls.push("stop-fcm");
+            throw new Error(privateCanary);
+        },
+        send: async () => {
+            sends += 1;
+            return ok(undefined);
+        }
+    });
+    registry.register({
+        name: "webpush",
+        start: () => void calls.push("start-webpush"),
+        stop: () => {
+            calls.push("stop-webpush");
+            return secondStop.promise;
+        },
+        send: async () => ok(undefined)
+    });
+
+    let settled = false;
+    const stopping = registry.stop();
+    void stopping.then(
+        () => {
+            settled = true;
+        },
+        () => {
+            settled = true;
+        }
+    );
+    assert.deepEqual(calls, ["stop-fcm", "stop-webpush"], "both stop boundaries begin promptly");
+    await nextTurn();
+    assert.equal(settled, false, "registry waits for the delayed provider after another fails");
+    const [closed] = await registry.dispatch([fcmDevice], payload);
+    assert.equal(closed?.result.ok, false);
+    assert.equal(sends, 0, "closed registry admission reaches no provider");
+
+    secondStop.resolve(undefined);
+    await assert.rejects(
+        stopping,
+        error => error instanceof Error && error.message === "push provider shutdown did not complete"
+    );
+    assert.deepEqual(logger.calls, [
+        { level: "warn", args: ["push provider stop incomplete; failedCount=1; providerCount=2"] }
+    ]);
+    assert.equal(JSON.stringify(logger.calls).includes(privateCanary), false);
+
+    registry.start();
+    assert.deepEqual(calls, ["stop-fcm", "stop-webpush", "start-fcm", "start-webpush"]);
+    assert.equal((await registry.dispatch([fcmDevice], payload))[0]?.result.ok, true);
+    assert.equal(sends, 1);
+});
+
+test("NotificationRegistry stop owns an admitted duplicate prune and fences later rows", async () => {
+    const firstPrune = deferred<void>();
+    const deadError = new PushHttpError("dead registration", 404);
+    const events: string[] = [];
+    const pruneStarts: string[] = [];
+    const mutations: string[] = [];
+    const duplicates: FcmDevice[] = [
+        { ...fcmDevice, id: "dead-row-1", token: "shared-dead-token" },
+        { ...fcmDevice, id: "dead-row-2", token: "shared-dead-token", createdAt: 1 }
+    ];
+    const registry = new NotificationRegistry(silent, {
+        onDeadDevice: async device => {
+            pruneStarts.push(device.id);
+            if (device.id === "dead-row-1") await firstPrune.promise;
+            mutations.push(device.id);
+            events.push(`mutated:${device.id}`);
+        }
+    });
+    registry.register({ name: "fcm", send: async () => err(deadError) });
+
+    const dispatching = registry.dispatch(duplicates, payload);
+    await waitForNotificationCondition(() => pruneStarts.length === 1, "the first dead-row prune did not begin");
+
+    let stopSettled = false;
+    const stopBarrier = registry.stop();
+    const repeatedStop = registry.stop();
+    assert.equal(repeatedStop, stopBarrier, "all stop callers share the exact continuation barrier");
+    const stopping = stopBarrier.then(() => {
+        stopSettled = true;
+        events.push("stop-settled");
+    });
+    await nextTurn();
+    const settledBeforeRelease = stopSettled;
+    assert.deepEqual(pruneStarts, ["dead-row-1"], "stop prevents admission of the second row prune");
+
+    firstPrune.resolve(undefined);
+    await Promise.all([stopping, dispatching]);
+
+    assert.equal(settledBeforeRelease, false, "stop remains pending while the admitted prune can still mutate");
+    assert.deepEqual(pruneStarts, ["dead-row-1"], "a stale generation never starts another row prune");
+    assert.deepEqual(mutations, ["dead-row-1"]);
+    assert.deepEqual(events, ["mutated:dead-row-1", "stop-settled"], "stop owns the final admitted mutation");
+    await nextTurn();
+    assert.deepEqual(mutations, ["dead-row-1"], "no registry-owned mutation runs after stop settles");
+});
+
+test(
+    "NotificationRegistry bounds and observes a stalled prune without starting its duplicate",
+    { concurrency: false },
+    async () => {
+        const privateCanary = "PRIVATE_LATE_REGISTRY_PRUNE_6d91";
+        const firstPrune = deferred<void>();
+        const logger = new CapturingLogger();
+        const pruneStarts: string[] = [];
+        const unhandled: unknown[] = [];
+        const onUnhandled = (reason: unknown): void => void unhandled.push(reason);
+        const duplicates: FcmDevice[] = [
+            { ...fcmDevice, id: "stalled-dead-row-1", token: "stalled-shared-token" },
+            { ...fcmDevice, id: "stalled-dead-row-2", token: "stalled-shared-token", createdAt: 1 }
+        ];
+        const registry = new NotificationRegistry(logger, {
+            stopTimeoutMs: 5,
+            onDeadDevice: async device => {
+                pruneStarts.push(device.id);
+                if (device.id === "stalled-dead-row-1") await firstPrune.promise;
+            }
+        });
+        registry.register({
+            name: "fcm",
+            send: async () => err(new PushHttpError(`dead ${privateCanary}`, 404))
+        });
+
+        process.on("unhandledRejection", onUnhandled);
+        try {
+            const dispatching = registry.dispatch(duplicates, payload);
+            await waitForNotificationCondition(
+                () => pruneStarts.length === 1,
+                "the stalled dead-row prune did not begin"
+            );
+            await assert.rejects(
+                Promise.race([
+                    registry.stop(),
+                    new Promise<never>((_, reject) =>
+                        setTimeout(() => reject(new Error("registry stop did not stay bounded")), 100)
+                    )
+                ]),
+                error => error instanceof Error && error.message === "push registry shutdown did not complete"
+            );
+            assert.deepEqual(pruneStarts, ["stalled-dead-row-1"]);
+
+            firstPrune.reject(new Error(privateCanary));
+            await dispatching;
+            await nextTurn();
+            await nextTurn();
+
+            assert.deepEqual(pruneStarts, ["stalled-dead-row-1"], "late settlement cannot start the duplicate prune");
+            assert.deepEqual(unhandled, [], "the bounded drain keeps the late rejection observed");
+            const logs = assertSafeLogCalls(logger, [privateCanary]);
+            assert.equal(
+                logs.includes("push registry stop drain incomplete; providerCount=1; continuationCount=1"),
+                true,
+                "a bounded drain reports only fixed counts"
+            );
+        } finally {
+            process.off("unhandledRejection", onUnhandled);
+            firstPrune.resolve(undefined);
+        }
+    }
+);
+
+test("NotificationRegistry final stop wins reentrant provider lifecycle calls", async () => {
+    let registry!: NotificationRegistry;
+    let reentrantStop: Promise<void> | undefined;
+    let providerStarts = 0;
+    let sends = 0;
+    registry = new NotificationRegistry(silent);
+    registry.register({
+        name: "fcm",
+        start: () => {
+            providerStarts += 1;
+        },
+        stop: () => {
+            reentrantStop = registry.stop();
+            registry.start();
+        },
+        send: async () => {
+            sends += 1;
+            return ok(undefined);
+        }
+    });
+
+    const outerStop = registry.stop();
+    assert.equal(reentrantStop, outerStop, "provider reentry receives the already-published stop barrier");
+    await outerStop;
+
+    assert.equal(providerStarts, 0, "start cannot reopen admission from inside the synchronous stop boundary");
+    const [stopped] = await registry.dispatch([fcmDevice], payload);
+    assert.equal(stopped?.result.ok, false, "the outer stop leaves registry admission closed");
+    assert.equal(sends, 0, "a reentrant start never reaches provider delivery");
+});
+
+test("NotificationRegistry reentrant stop halts the remaining provider start loop", async () => {
+    let registry!: NotificationRegistry;
+    let reentrantStop: Promise<void> | undefined;
+    let firstStarts = 0;
+    let firstStops = 0;
+    let secondStarts = 0;
+    let secondStops = 0;
+    let secondResourceOpen = false;
+    let sends = 0;
+    registry = new NotificationRegistry(silent);
+    registry.register({
+        name: "fcm",
+        start: () => {
+            firstStarts += 1;
+            reentrantStop = registry.stop();
+        },
+        stop: () => {
+            firstStops += 1;
+        },
+        send: async () => {
+            sends += 1;
+            return ok(undefined);
+        }
+    });
+    registry.register({
+        name: "webpush",
+        start: () => {
+            secondStarts += 1;
+            secondResourceOpen = true;
+        },
+        stop: () => {
+            secondStops += 1;
+            secondResourceOpen = false;
+        },
+        send: async () => ok(undefined)
+    });
+
+    await registry.stop();
+    assert.deepEqual([firstStops, secondStops], [1, 1], "the setup stop closes both providers");
+
+    registry.start();
+    assert.ok(reentrantStop, "the first provider start synchronously requests the final stop");
+    assert.equal(registry.stop(), reentrantStop, "later stop callers share the reentrant stop barrier");
+    await reentrantStop;
+
+    assert.equal(firstStarts, 1, "the admitted first provider starts once before requesting stop");
+    assert.equal(secondStarts, 0, "the stale start loop never admits the later provider");
+    assert.equal(secondResourceOpen, false, "no later provider resource survives the reentrant stop");
+    assert.deepEqual([firstStops, secondStops], [2, 2], "the reentrant stop attempts every provider boundary");
+    const [stopped] = await registry.dispatch([fcmDevice], payload);
+    assert.equal(stopped?.result.ok, false, "the final stop leaves registry admission closed");
+    assert.equal(sends, 0);
+});
+
+test("parseServiceAccount admits only own data-backed credential fields without invoking hostile objects", () => {
+    const expected = {
+        projectId: ACCOUNT.project_id,
+        clientEmail: ACCOUNT.client_email,
+        privateKey: ACCOUNT.private_key
+    };
+    assert.deepEqual(parseServiceAccount(JSON.stringify(ACCOUNT)), expected);
+    assert.deepEqual(parseServiceAccount(ACCOUNT), expected);
+    assert.deepEqual(
+        parseServiceAccount({
+            projectId: "camel-project",
+            clientEmail: "camel@example.test",
+            privateKey: "CAMEL-PEM"
+        }),
+        {
+            projectId: "camel-project",
+            clientEmail: "camel@example.test",
+            privateKey: "CAMEL-PEM"
+        }
+    );
+    assert.deepEqual(
+        parseServiceAccount({
+            project_id: "snake-wins",
+            projectId: "camel-loses",
+            client_email: "snake@example.test",
+            clientEmail: "camel@example.test",
+            private_key: "SNAKE-PEM",
+            privateKey: "CAMEL-PEM"
+        }),
+        {
+            projectId: "snake-wins",
+            clientEmail: "snake@example.test",
+            privateKey: "SNAKE-PEM"
+        }
+    );
+    assert.deepEqual(
+        parseServiceAccount({
+            project_id: null,
+            projectId: "nullish-fallback",
+            client_email: undefined,
+            clientEmail: "fallback@example.test",
+            private_key: null,
+            privateKey: "FALLBACK-PEM"
+        }),
+        {
+            projectId: "nullish-fallback",
+            clientEmail: "fallback@example.test",
+            privateKey: "FALLBACK-PEM"
+        }
+    );
+    assert.equal(
+        parseServiceAccount({
+            project_id: 7,
+            projectId: "must-not-override-malformed-canonical",
+            client_email: ACCOUNT.client_email,
+            private_key: ACCOUNT.private_key
+        }),
+        null
+    );
+    assert.deepEqual(parseServiceAccount(Object.assign(Object.create(null), ACCOUNT)), expected);
+
     assert.equal(parseServiceAccount(null), null);
     assert.equal(parseServiceAccount(""), null);
     assert.equal(parseServiceAccount("{not json"), null);
+    assert.equal(parseServiceAccount("[]"), null);
     assert.equal(parseServiceAccount({ project_id: "p" }), null); // missing fields
+
+    let accessorReads = 0;
+    const accessorCredentials = {
+        projectId: "must-not-bypass-accessor",
+        client_email: ACCOUNT.client_email,
+        private_key: ACCOUNT.private_key
+    } as Record<string, unknown>;
+    Object.defineProperty(accessorCredentials, "project_id", {
+        enumerable: true,
+        get() {
+            accessorReads += 1;
+            throw new Error("credential getter must not run");
+        }
+    });
+    assert.equal(parseServiceAccount(accessorCredentials), null);
+    assert.equal(accessorReads, 0);
+
+    const inheritedCredentials = Object.create(ACCOUNT) as Record<string, unknown>;
+    assert.equal(parseServiceAccount(inheritedCredentials), null);
+    class ServiceAccountInstance {
+        project_id = ACCOUNT.project_id;
+        client_email = ACCOUNT.client_email;
+        private_key = ACCOUNT.private_key;
+    }
+    assert.equal(parseServiceAccount(new ServiceAccountInstance()), null);
+
+    let proxyTraps = 0;
+    const hostileProxy = new Proxy(
+        { ...ACCOUNT },
+        {
+            get() {
+                proxyTraps += 1;
+                throw new Error("proxy get trap must not run");
+            },
+            getPrototypeOf() {
+                proxyTraps += 1;
+                throw new Error("proxy prototype trap must not run");
+            },
+            getOwnPropertyDescriptor() {
+                proxyTraps += 1;
+                throw new Error("proxy descriptor trap must not run");
+            }
+        }
+    );
+    assert.equal(parseServiceAccount(hostileProxy), null);
+    assert.equal(proxyTraps, 0);
+
+    const revoked = Proxy.revocable({ ...ACCOUNT }, {});
+    revoked.revoke();
+    assert.equal(parseServiceAccount(revoked.proxy), null, "a revoked Proxy fails closed without throwing");
+
+    let unrelatedReads = 0;
+    const additiveCredentials = { ...ACCOUNT } as Record<string, unknown>;
+    Object.defineProperty(additiveCredentials, "unrelated_private_value", {
+        enumerable: true,
+        get() {
+            unrelatedReads += 1;
+            throw new Error("unrelated getter must not run");
+        }
+    });
+    assert.deepEqual(parseServiceAccount(additiveCredentials), expected);
+    assert.equal(unrelatedReads, 0);
 });
 
 test("registry routes each device to its provider; unknown provider is reported, not thrown", async () => {
@@ -246,7 +1705,13 @@ test("registry routes each device to its provider; unknown provider is reported,
     const devices: Device[] = [
         fcmDevice,
         // webpush isn't registered in this test, so device b can't be delivered
-        { id: "b", name: "b", provider: "webpush", subscription: { endpoint: "https://b", keys: { p256dh: "x", auth: "y" } }, createdAt: 0 }
+        {
+            id: "b",
+            name: "b",
+            provider: "webpush",
+            subscription: { endpoint: "https://b", keys: { p256dh: "x", auth: "y" } },
+            createdAt: 0
+        }
     ];
     const results = await registry.dispatch(devices, payload);
     assert.equal(results.find(r => r.device.id === "d1")!.result.ok, true);
@@ -281,7 +1746,61 @@ test("dispatch dedups by send target — one push per token even if registered u
     assert.equal(two.length, 2, "two different tokens → two deliveries");
 });
 
-test("dispatch prunes a DEAD FCM target (404) via onDeadDevice, but KEEPS a transient failure (500)", async () => {
+test("dispatch keeps first-target order across successful FCM and Web Push duplicate groups", async () => {
+    const logger = new CapturingLogger();
+    const sent: string[] = [];
+    const registry = new NotificationRegistry(logger);
+    registry.register({
+        name: "fcm",
+        send: async (device: FcmDevice) => {
+            sent.push(`fcm:${device.id}`);
+            return ok(undefined);
+        }
+    });
+    registry.register({
+        name: "webpush",
+        send: async (device: WebPushDevice) => {
+            sent.push(`webpush:${device.id}`);
+            return ok(undefined);
+        }
+    });
+
+    const devices: Device[] = [
+        { id: "fcm-a", name: "F A", provider: "fcm", token: "token-a", createdAt: 0 },
+        {
+            id: "web-a",
+            name: "W A",
+            provider: "webpush",
+            subscription: { endpoint: "https://push.example/a", keys: { p256dh: "p-a", auth: "a-a" } },
+            createdAt: 0
+        },
+        { id: "fcm-a-duplicate", name: "F A duplicate", provider: "fcm", token: "token-a", createdAt: 1 },
+        { id: "fcm-b", name: "F B", provider: "fcm", token: "token-b", createdAt: 2 },
+        {
+            id: "web-a-duplicate",
+            name: "W A duplicate",
+            provider: "webpush",
+            subscription: { endpoint: "https://push.example/a", keys: { p256dh: "p-new", auth: "a-new" } },
+            createdAt: 3
+        }
+    ];
+
+    const results = await registry.dispatch(devices, payload);
+
+    assert.deepEqual(
+        results.map(result => result.device.id),
+        ["fcm-a", "web-a", "fcm-b"],
+        "one result per target retains the first target's input position"
+    );
+    assert.deepEqual(sent, ["fcm:fcm-a", "webpush:web-a", "fcm:fcm-b"], "each target is sent once");
+    assert.ok(
+        results.every(result => result.result.ok),
+        "grouping preserves successful results"
+    );
+    assert.deepEqual(logger.calls, [], "successful delivery does not log target identifiers or subscription data");
+});
+
+test("dispatch prunes a DEAD FCM target (404), but keeps every duplicate after a transient failure (500)", async () => {
     // 404 UNREGISTERED → the token is gone → prune it.
     const dead = fakeTransport(404);
     const pruned: string[] = [];
@@ -292,12 +1811,54 @@ test("dispatch prunes a DEAD FCM target (404) via onDeadDevice, but KEEPS a tran
     assert.deepEqual(pruned, ["d1"], "a 404 token is pruned");
 
     // 500 is transient — pruning here would silently kill a LIVE device, so it must not happen.
-    const transient = fakeTransport(500);
     const wronglyPruned: string[] = [];
+    let transientSends = 0;
     const reg500 = new NotificationRegistry(silent, { onDeadDevice: d => void wronglyPruned.push(d.id) });
-    reg500.register(new FcmProvider({ credentials: creds, fetch: transient.fetch, sign: () => "SIG", now: () => 0, sleep: async () => {} }));
-    await reg500.dispatch([fcmDevice], payload);
+    reg500.register({
+        name: "fcm",
+        send: async () => {
+            transientSends++;
+            return err(new PushHttpError("temporary provider outage", 500));
+        }
+    });
+    const transientDuplicates: FcmDevice[] = [
+        { id: "transient-1", name: "Phone", provider: "fcm", token: "live-token", createdAt: 0 },
+        { id: "transient-2", name: "Phone", provider: "fcm", token: "live-token", createdAt: 1 },
+        { id: "transient-3", name: "Phone", provider: "fcm", token: "live-token", createdAt: 2 }
+    ];
+    const transientResults = await reg500.dispatch(transientDuplicates, payload);
+    assert.equal(transientSends, 1, "duplicate registrations still produce one provider send");
+    assert.equal(transientResults.length, 1, "duplicates still produce one DeliveryResult");
     assert.deepEqual(wronglyPruned, [], "a 5xx failure must NOT prune the device");
+});
+
+test("an unsupported provider returns its detailed error without leaking device or endpoint data", async () => {
+    const privateCanary = "PRIVATE_NOTIFICATION_UNSUPPORTED_67b2";
+    const logger = new CapturingLogger();
+    const registry = new NotificationRegistry(logger);
+    const privateEndpoint = `https://push.invalid/${privateCanary}`;
+    const unsupportedDevice = {
+        id: `id-${privateCanary}`,
+        name: `name-${privateCanary}`,
+        provider: `provider-${privateCanary}`,
+        subscription: { endpoint: privateEndpoint, keys: { p256dh: privateCanary, auth: privateCanary } },
+        createdAt: 0
+    } as unknown as Device;
+    const privatePayload: NotificationPayload = {
+        type: `type-${privateCanary}`,
+        data: { message: privateCanary, recipient: privateCanary },
+        priority: "high"
+    };
+
+    const [delivery] = await registry.dispatch([unsupportedDevice], privatePayload);
+    assert.ok(delivery && !delivery.result.ok);
+    if (delivery.result.ok) assert.fail("unsupported provider must return an error result");
+    assert.match(delivery.result.error.message, new RegExp(privateCanary), "the caller-facing error stays detailed");
+
+    const logs = assertSafeLogCalls(logger, [privateCanary, privateEndpoint]);
+    assert.equal(logger.calls.length, 1);
+    assert.equal(logger.calls[0]!.level, "warn");
+    assert.equal(logs, "push delivery unavailable; provider=unsupported target_state=live");
 });
 
 /**
@@ -309,78 +1870,233 @@ test("dispatch prunes a DEAD FCM target (404) via onDeadDevice, but KEEPS a tran
  * single message until the prune landed.
  */
 test("a delivery failure is logged at WARN, but a dead-target prune stays at debug", async () => {
-    const lines: { level: string; msg: string }[] = [];
-    const capturing = {
-        trace: () => {},
-        debug: (msg: string) => void lines.push({ level: "debug", msg }),
-        info: () => {},
-        warn: (msg: string) => void lines.push({ level: "warn", msg }),
-        error: () => {},
-        fatal: () => {},
-        child: () => capturing
-    } as unknown as Logger;
+    const privateCanary = "PRIVATE_NOTIFICATION_DELIVERY_d391";
+    const privatePayload: NotificationPayload = {
+        type: `type-${privateCanary}`,
+        data: { message: privateCanary, recipient: privateCanary },
+        priority: "high"
+    };
 
     // A 500 is a REAL outage signal (bad config / Google down) → must be visible at warn.
-    const transient = fakeTransport(500);
-    const reg = new NotificationRegistry(capturing);
-    reg.register(new FcmProvider({ credentials: creds, fetch: transient.fetch, sign: () => "SIG", now: () => 0, sleep: async () => {} }));
-    await reg.dispatch([fcmDevice], payload);
-    const warned = lines.filter(l => l.level === "warn");
+    const transientLogger = new CapturingLogger();
+    const transientDevice: FcmDevice = {
+        id: `id-${privateCanary}`,
+        name: `name-${privateCanary}`,
+        provider: "fcm",
+        token: `token-${privateCanary}`,
+        createdAt: 0
+    };
+    const transientError = Object.assign(new PushHttpError(`provider error ${privateCanary}`, 500), {
+        endpoint: `https://fcm.invalid/${privateCanary}`
+    });
+    const reg = new NotificationRegistry(transientLogger);
+    reg.register({
+        name: "fcm",
+        send: async (device, sentPayload) => {
+            assert.equal(device, transientDevice);
+            assert.equal(sentPayload, privatePayload);
+            return err(transientError);
+        }
+    });
+    const [transientResult] = await reg.dispatch([transientDevice], privatePayload);
+    assert.ok(transientResult && !transientResult.result.ok);
+    if (transientResult.result.ok) assert.fail("transient failure must remain an error result");
+    assert.equal(transientResult.result.error, transientError, "the provider error is returned unchanged");
+    const transientLogs = assertSafeLogCalls(transientLogger, [
+        privateCanary,
+        transientDevice.id,
+        transientDevice.name,
+        transientDevice.token,
+        transientError.message,
+        transientError.endpoint
+    ]);
+    const warned = transientLogger.calls.filter(call => call.level === "warn");
     assert.equal(warned.length, 1, "a transient/config delivery failure must warn");
-    assert.match(warned[0]!.msg, /FAILED/);
-    assert.match(warned[0]!.msg, /d1/, "the failing device is identified");
+    assert.equal(transientLogs, "push delivery failed; provider=fcm target_state=live; status=500");
 
     // A 404 is an expected dead token — noisy at warn, and the prune already handles it.
-    lines.length = 0;
-    const dead = fakeTransport(404);
-    const regDead = new NotificationRegistry(capturing, { onDeadDevice: () => {} });
-    regDead.register(new FcmProvider({ credentials: creds, fetch: dead.fetch, sign: () => "SIG", now: () => 0 }));
-    await regDead.dispatch([fcmDevice], payload);
-    assert.equal(lines.filter(l => l.level === "warn").length, 0, "a dead target must not warn");
-    assert.ok(lines.some(l => l.level === "debug" && /FAILED/.test(l.msg)), "it is still logged at debug");
+    const deadLogger = new CapturingLogger();
+    const deadDevice: WebPushDevice = {
+        id: `web-id-${privateCanary}`,
+        name: `web-name-${privateCanary}`,
+        provider: "webpush",
+        subscription: {
+            endpoint: `https://push.invalid/${privateCanary}`,
+            keys: { p256dh: privateCanary, auth: privateCanary }
+        },
+        createdAt: 0
+    };
+    const deadError = new PushHttpError(`gone ${privateCanary}`, 410);
+    const pruned: Device[] = [];
+    const regDead = new NotificationRegistry(deadLogger, { onDeadDevice: device => void pruned.push(device) });
+    regDead.register({ name: "webpush", send: async () => err(deadError) });
+    const [deadResult] = await regDead.dispatch([deadDevice], privatePayload);
+    assert.ok(deadResult && !deadResult.result.ok);
+    if (deadResult.result.ok) assert.fail("dead-target failure must remain an error result");
+    assert.equal(deadResult.result.error, deadError, "the dead-target provider error is returned unchanged");
+    assert.deepEqual(pruned, [deadDevice], "the exact dead target is still pruned");
+    const deadLogs = assertSafeLogCalls(deadLogger, [
+        privateCanary,
+        deadDevice.id,
+        deadDevice.name,
+        deadDevice.subscription.endpoint,
+        deadError.message
+    ]);
+    assert.equal(deadLogger.calls.filter(call => call.level === "warn").length, 0, "a dead target must not warn");
+    assert.deepEqual(
+        deadLogger.calls.map(call => call.level),
+        ["debug", "info"],
+        "dead delivery stays debug and prune start stays info"
+    );
+    assert.deepEqual(deadLogs.split("\n"), [
+        "push delivery failed; provider=webpush target_state=dead; status=410",
+        "push dead target prune started; provider=webpush target_state=dead; status=410"
+    ]);
 });
 
 test("dispatch prunes a DEAD Web Push subscription (410 Gone) end to end", async () => {
     const pruned: string[] = [];
     const reg = new NotificationRegistry(silent, { onDeadDevice: d => void pruned.push(d.id) });
     // A Web Push transport reporting the subscription is Gone (the sender throws PushHttpError(410)).
-    reg.register(new WebPushProvider(async () => { throw new PushHttpError("Web Push send failed: HTTP 410: gone", 410); }));
+    reg.register(
+        new WebPushProvider(async () => {
+            throw new PushHttpError("Web Push send failed: HTTP 410: gone", 410);
+        })
+    );
     const wpDevice: Device = {
-        id: "w1", name: "Browser", provider: "webpush",
-        subscription: { endpoint: "https://push.example/x", keys: { p256dh: "p", auth: "a" } }, createdAt: 0
+        id: "w1",
+        name: "Browser",
+        provider: "webpush",
+        subscription: { endpoint: "https://push.example/x", keys: { p256dh: "p", auth: "a" } },
+        createdAt: 0
     };
     const r = await reg.dispatch([wpDevice], payload);
     assert.equal(r[0]!.result.ok, false);
     assert.deepEqual(pruned, ["w1"], "a 410 Gone subscription is pruned");
 });
 
-test("wiring the prune callback to a real store actually removes the dead device row", async () => {
+test("one dead FCM send removes all three snapshotted duplicate rows from the real store", async () => {
     // Exercises the exact backend wiring: onDeadDevice = device => configStore.removeDevice(device.id).
     const store = new InMemoryConfigStore();
-    await store.upsertDevice(fcmDevice);
-    assert.equal((await store.listDevices()).length, 1);
+    const duplicates: FcmDevice[] = [
+        fcmDevice,
+        { ...fcmDevice, id: "d2", createdAt: 1 },
+        { ...fcmDevice, id: "d3", createdAt: 2 }
+    ];
+    for (const device of duplicates) await store.upsertDevice(device);
+    assert.equal((await store.listDevices()).length, 3);
 
     const dead = fakeTransport(404);
     const reg = new NotificationRegistry(silent, { onDeadDevice: d => store.removeDevice(d.id) });
     reg.register(new FcmProvider({ credentials: creds, fetch: dead.fetch, sign: () => "SIG", now: () => 0 }));
-    await reg.dispatch([fcmDevice], payload);
+    const results = await reg.dispatch(await store.listDevices(), payload);
 
-    assert.deepEqual(await store.listDevices(), [], "the dead device was removed from the store");
+    assert.equal(results.length, 1, "three rows for one target produce one DeliveryResult");
+    assert.equal(dead.calls.filter(call => call.url.includes(":send")).length, 1, "the target is contacted once");
+    assert.deepEqual(await store.listDevices(), [], "every snapshotted row for the dead target was removed");
 });
 
-test("an ASYNC prune-callback rejection is swallowed — delivery to the other devices still completes", async () => {
-    const dead = fakeTransport(404);
-    // Prod's callback returns a Promise (configStore.removeDevice), so model an async REJECTION.
-    const reg = new NotificationRegistry(silent, {
-        onDeadDevice: () => Promise.reject(new Error("device store is down"))
+test("one duplicate prune rejection does not block the remaining duplicates or another dead target", async () => {
+    const privateCanary = "PRIVATE_NOTIFICATION_PRUNE_FAILURE_a650";
+    const logger = new CapturingLogger();
+    const deadError = new PushHttpError(`dead provider response ${privateCanary}`, 404);
+    const pruneError = Object.assign(new Error(`device store path /private/${privateCanary}`), {
+        code: "EACCES",
+        endpoint: `https://store.invalid/${privateCanary}`
     });
-    reg.register(new FcmProvider({ credentials: creds, fetch: dead.fetch, sign: () => "SIG", now: () => 0 }));
-    const results = await reg.dispatch(
-        [fcmDevice, { id: "d2", name: "Phone2", provider: "fcm", token: "tok-2", createdAt: 0 }],
-        payload
-    );
-    assert.equal(results.length, 2, "both devices still get a DeliveryResult despite the rejecting prune");
+    const attempted: Device[] = [];
+    const removed: Device[] = [];
+    const failedId = `id-1-${privateCanary}`;
+    // Prod's callback returns a Promise (configStore.removeDevice), so reject one duplicate only.
+    const reg = new NotificationRegistry(logger, {
+        onDeadDevice: device => {
+            attempted.push(device);
+            if (device.id === failedId) return Promise.reject(pruneError);
+            removed.push(device);
+            return Promise.resolve();
+        }
+    });
+    const sent: Device[] = [];
+    reg.register({
+        name: "fcm",
+        send: async (device: FcmDevice) => {
+            sent.push(device);
+            return err(deadError);
+        }
+    });
+    const devices: FcmDevice[] = [
+        {
+            id: failedId,
+            name: `name-1-${privateCanary}`,
+            provider: "fcm",
+            token: `shared-${privateCanary}`,
+            createdAt: 0
+        },
+        {
+            id: `id-2-${privateCanary}`,
+            name: `name-2-${privateCanary}`,
+            provider: "fcm",
+            token: `shared-${privateCanary}`,
+            createdAt: 1
+        },
+        {
+            id: `id-3-${privateCanary}`,
+            name: `name-3-${privateCanary}`,
+            provider: "fcm",
+            token: `shared-${privateCanary}`,
+            createdAt: 2
+        },
+        {
+            id: `id-other-${privateCanary}`,
+            name: `name-other-${privateCanary}`,
+            provider: "fcm",
+            token: `other-${privateCanary}`,
+            createdAt: 3
+        }
+    ];
+    const privatePayload: NotificationPayload = {
+        type: `type-${privateCanary}`,
+        data: { message: privateCanary, recipient: privateCanary },
+        priority: "high"
+    };
+    const results = await reg.dispatch(devices, privatePayload);
+    assert.equal(results.length, 2, "both targets still get a DeliveryResult despite one rejecting row cleanup");
     assert.ok(results.every(r => !r.result.ok));
+    assert.ok(
+        results.every(r => !r.result.ok && r.result.error === deadError),
+        "provider errors are returned unchanged"
+    );
+    assert.deepEqual(sent, [devices[0], devices[3]], "the duplicate group and independent target are each sent once");
+    assert.deepEqual(
+        attempted.map(device => device.id).sort(),
+        devices.map(device => device.id).sort(),
+        "every snapshotted row reaches cleanup"
+    );
+    assert.deepEqual(
+        removed.map(device => device.id).sort(),
+        devices
+            .slice(1)
+            .map(device => device.id)
+            .sort(),
+        "one rejection does not block later duplicate rows or the independent target"
+    );
+
+    const logs = assertSafeLogCalls(logger, [
+        privateCanary,
+        deadError.message,
+        pruneError.message,
+        pruneError.endpoint,
+        ...devices.flatMap(device => [device.id, device.name, device.token])
+    ]);
+    assert.equal(
+        logger.calls.filter(call => call.level === "debug").length,
+        2,
+        "each dead target delivery stays debug"
+    );
+    assert.equal(logger.calls.filter(call => call.level === "info").length, 2, "each target prune starts once");
+    assert.equal(logger.calls.filter(call => call.level === "warn").length, 1, "only the rejected row cleanup warns");
+    assert.equal((logs.match(/provider=fcm target_state=dead; status=404/g) ?? []).length, 4);
+    assert.equal((logs.match(/provider=fcm target_state=dead; code=EACCES/g) ?? []).length, 1);
 });
 
 test("buildNotificationRegistry: FCM is the default and is registered", () => {
@@ -391,8 +2107,385 @@ test("buildNotificationRegistry: FCM is the default and is registered", () => {
     assert.equal(registry.has("webpush"), false);
 });
 
-test("buildNotificationRegistry: Web Push registered only when enabled AND a transport is supplied", () => {
+test("buildNotificationRegistry: live FCM credentials activate after a disabled boot and disable again", async () => {
+    const config = NotificationsConfigSchema.parse({ fcm: { enabled: false } });
+    const transport = fakeTransport();
+    let liveCredentials: FcmServiceAccount | null = null;
+    let credentialReads = 0;
+    let signatures = 0;
+    const registry = buildNotificationRegistry(config, silent, {
+        fcmCredentials: () => {
+            credentialReads++;
+            return liveCredentials;
+        },
+        fcmFetch: transport.fetch,
+        fcmSign: () => {
+            signatures++;
+            return "LIVE_FCM_SIGNATURE";
+        }
+    });
+
+    assert.equal(credentialReads, 0, "building the dormant provider does not read live credentials");
+    assert.equal(registry.has("fcm"), true, "the provider is ready for setup without a restart");
+
+    const [disabledAtBoot] = await registry.dispatch([fcmDevice], payload);
+    assert.ok(disabledAtBoot && !disabledAtBoot.result.ok);
+    if (disabledAtBoot.result.ok) assert.fail("disabled FCM must fail closed");
+    assert.equal(disabledAtBoot.result.error.message, "FCM is not configured (no service account)");
+    assert.equal(credentialReads, 1, "the current credential state is read at send admission");
+    assert.equal(signatures, 0, "disabled FCM performs no signing");
+    assert.deepEqual(transport.calls, [], "disabled FCM performs no network work");
+
+    liveCredentials = parseServiceAccount(ACCOUNT);
+    assert.ok(liveCredentials);
+    const [enabled] = await registry.dispatch([fcmDevice], payload);
+    assert.equal(enabled?.result.ok, true, "the same registry sends after credentials are saved");
+    assert.equal(credentialReads, 2, "the enabled send reads the new credential state");
+    assert.equal(signatures, 1);
+    assert.equal(transport.calls.length, 2, "one OAuth exchange and one FCM send occur");
+
+    liveCredentials = null;
+    const [disabledAgain] = await registry.dispatch([fcmDevice], payload);
+    assert.ok(disabledAgain && !disabledAgain.result.ok);
+    if (disabledAgain.result.ok) assert.fail("a later disable must fail closed");
+    assert.equal(disabledAgain.result.error.message, "FCM is not configured (no service account)");
+    assert.equal(credentialReads, 3, "the next send observes the later disable");
+    assert.equal(signatures, 1, "a later disable performs no additional signing");
+    assert.equal(transport.calls.length, 2, "a later disable performs no additional network work");
+});
+
+test("buildNotificationRegistry: owns its injected FCM functions after construction", async () => {
+    const config = NotificationsConfigSchema.parse({ fcm: { enabled: false } });
+    const originalTransport = fakeTransport();
+    const replacementTransport = fakeTransport();
+    let credentialPropertyReads = 0;
+    let fetchPropertyReads = 0;
+    let signPropertyReads = 0;
+    let originalSignatures = 0;
+    let replacementSignatures = 0;
+    const originalCredentials = () => parseServiceAccount(ACCOUNT);
+    const transports = {
+        get fcmCredentials() {
+            credentialPropertyReads++;
+            return originalCredentials;
+        },
+        get fcmFetch() {
+            fetchPropertyReads++;
+            return originalTransport.fetch;
+        },
+        get fcmSign() {
+            signPropertyReads++;
+            return () => {
+                originalSignatures++;
+                return "ORIGINAL_FCM_SIGNATURE";
+            };
+        }
+    };
+    const registry = buildNotificationRegistry(config, silent, transports);
+
+    Object.defineProperties(transports, {
+        fcmCredentials: { configurable: true, value: () => null },
+        fcmFetch: { configurable: true, value: replacementTransport.fetch },
+        fcmSign: {
+            configurable: true,
+            value: () => {
+                replacementSignatures++;
+                return "REPLACEMENT_FCM_SIGNATURE";
+            }
+        }
+    });
+    assert.equal((await registry.dispatch([fcmDevice], payload))[0]?.result.ok, true);
+    assert.equal(credentialPropertyReads, 1, "the credentials property is read exactly once during construction");
+    assert.equal(fetchPropertyReads, 1, "the fetch property is read exactly once during construction");
+    assert.equal(signPropertyReads, 1, "the signer property is read exactly once during construction");
+    assert.equal(originalSignatures, 1, "the originally admitted signer is used");
+    assert.equal(replacementSignatures, 0, "later options-object mutation cannot replace the signer");
+    assert.equal(originalTransport.calls.length, 2, "the originally admitted transport is used");
+    assert.deepEqual(replacementTransport.calls, [], "later options-object mutation cannot redirect FCM traffic");
+});
+
+test("buildNotificationRegistry: contains a hostile live FCM accessor and recovers on the next send", async () => {
+    const privateCanary = "PRIVATE_FCM_ACCESSOR_CANARY_408f";
+    const logger = new CapturingLogger();
+    let signatures = 0;
+    let accessorThrows = true;
+    const transport = fakeTransport();
+    const registry = buildNotificationRegistry(NotificationsConfigSchema.parse({ fcm: { enabled: false } }), logger, {
+        fcmCredentials: () => {
+            if (accessorThrows) throw new Error(`hostile ${privateCanary}`);
+            return parseServiceAccount(ACCOUNT);
+        },
+        fcmFetch: transport.fetch,
+        fcmSign: () => {
+            signatures++;
+            return "UNREACHABLE_SIGNATURE";
+        }
+    });
+
+    const [delivery] = await registry.dispatch([{ ...fcmDevice, token: privateCanary }], payload);
+    assert.ok(delivery && !delivery.result.ok);
+    if (delivery.result.ok) assert.fail("the hostile accessor must fail closed");
+    assert.equal(delivery.result.error.message, "FCM send failed; details=omitted");
+    assert.equal(signatures, 0, "accessor failure cannot reach signing");
+    assert.deepEqual(transport.calls, [], "accessor failure cannot reach the physical transport");
+    const logs = assertSafeLogCalls(logger, [privateCanary]);
+    assert.deepEqual(logs.split("\n"), [
+        "default notification provider unavailable; provider=fcm",
+        "push delivery failed; provider=fcm target_state=live; details=omitted"
+    ]);
+
+    accessorThrows = false;
+    assert.equal((await registry.dispatch([fcmDevice], payload))[0]?.result.ok, true);
+    assert.equal(signatures, 1, "a later valid accessor result reaches signing once");
+    assert.equal(transport.calls.length, 2, "the accessor recovers for one OAuth exchange and one FCM send");
+});
+
+test("buildNotificationRegistry: a disabled static FCM caller keeps startup registration semantics", () => {
+    const config = NotificationsConfigSchema.parse({ fcm: { enabled: false } });
+    assert.equal(buildNotificationRegistry(config, silent).has("fcm"), false);
+});
+
+test("buildNotificationRegistry: a static boot registration re-reads credential clear and rotation", async () => {
+    const config = NotificationsConfigSchema.parse({ fcm: { enabled: true, serviceAccount: ACCOUNT } });
+    const transport = fakeTransport();
+    let signatures = 0;
+    const registry = buildNotificationRegistry(config, silent, {
+        fcmFetch: transport.fetch,
+        fcmSign: () => {
+            signatures++;
+            return `STATIC_FCM_SIGNATURE_${signatures}`;
+        }
+    });
+
+    assert.equal((await registry.dispatch([fcmDevice], payload))[0]?.result.ok, true);
+    assert.equal(signatures, 1);
+    assert.equal(transport.calls.length, 2, "account A performs one OAuth exchange and one FCM send");
+
+    config.fcm.serviceAccount = undefined;
+    const [cleared] = await registry.dispatch([fcmDevice], payload);
+    assert.ok(cleared && !cleared.result.ok);
+    if (cleared.result.ok) assert.fail("clearing static credentials must fail closed");
+    assert.equal(cleared.result.error.message, "FCM is not configured (no service account)");
+    assert.equal(signatures, 1, "a clear performs no additional signing");
+    assert.equal(transport.calls.length, 2, "a clear performs no additional network work");
+
+    config.fcm.serviceAccount = {
+        project_id: "proj-2",
+        client_email: "svc@proj-2.iam.gserviceaccount.com",
+        private_key: "PEM-2"
+    };
+    assert.equal((await registry.dispatch([fcmDevice], payload))[0]?.result.ok, true);
+    assert.equal(signatures, 2, "account B mints under its distinct identity");
+    assert.equal(transport.calls.length, 4, "account B performs its own OAuth exchange and FCM send");
+    assert.equal(
+        transport.calls.at(-1)?.url,
+        "https://fcm.googleapis.com/v1/projects/proj-2/messages:send",
+        "the rotation reaches account B's project"
+    );
+});
+
+test("buildNotificationRegistry: poisoned truthy FCM enablement and live hooks register nothing", async () => {
+    const privateCanary = "PRIVATE_FCM_POISONED_ENABLEMENT_745a";
+    const config = NotificationsConfigSchema.parse({ fcm: { enabled: false, serviceAccount: ACCOUNT } });
+    (config.fcm as { enabled: unknown }).enabled = privateCanary;
+    const transport = fakeTransport();
+    let signatures = 0;
+    const logger = new CapturingLogger();
+    const registry = buildNotificationRegistry(config, logger, {
+        fcmFetch: transport.fetch,
+        fcmSign: () => {
+            signatures++;
+            return "POISONED_ENABLEMENT_SIGNATURE";
+        }
+    });
+
+    assert.equal(registry.has("fcm"), false, "only exact boolean true admits the static provider");
+    const [delivery] = await registry.dispatch([fcmDevice], payload);
+    assert.ok(delivery && !delivery.result.ok);
+    assert.equal(signatures, 0, "poisoned enablement performs no signing");
+    assert.deepEqual(transport.calls, [], "poisoned enablement performs no network work");
+    const logs = assertSafeLogCalls(logger, [privateCanary]);
+    assert.deepEqual(logs.split("\n"), [
+        "default notification provider unavailable; provider=fcm",
+        "push delivery unavailable; provider=fcm target_state=live"
+    ]);
+
+    const poisonedHookRegistry = buildNotificationRegistry(
+        NotificationsConfigSchema.parse({ fcm: { enabled: false } }),
+        silent,
+        { fcmCredentials: privateCanary as unknown as () => FcmServiceAccount | null }
+    );
+    assert.equal(poisonedHookRegistry.has("fcm"), false, "only a callable live hook admits the dormant provider");
+});
+
+test("buildNotificationRegistry: FCM startup diagnostics ignore dormant live availability", () => {
+    const logger = new CapturingLogger();
+    const registry = buildNotificationRegistry(
+        NotificationsConfigSchema.parse({ defaultProvider: "fcm", fcm: { enabled: false } }),
+        logger,
+        { fcmCredentials: () => parseServiceAccount(ACCOUNT) }
+    );
+
+    assert.equal(registry.has("fcm"), true, "the dormant provider is registered for later activation");
+    assert.deepEqual(logger.calls, [
+        { level: "warn", args: ["default notification provider unavailable; provider=fcm"] }
+    ]);
+});
+
+test("buildNotificationRegistry: a supplied live-gated Web Push transport activates after a disabled boot", async () => {
+    const config = NotificationsConfigSchema.parse({ webpush: { enabled: false } });
+    const device: WebPushDevice = {
+        id: "webpush-late-enable",
+        name: "Browser",
+        provider: "webpush",
+        subscription: {
+            endpoint: "https://push.example.test/late-enable",
+            keys: { p256dh: "p256dh", auth: "auth" }
+        },
+        createdAt: 0
+    };
+    let enabled = false;
+    let enabledReads = 0;
+    const sentBodies: string[] = [];
+    const registry = buildNotificationRegistry(config, silent, {
+        webpush: async (_subscription, body) => void sentBodies.push(body),
+        webpushEnabled: () => {
+            enabledReads++;
+            return enabled;
+        }
+    });
+
+    assert.equal(enabledReads, 0, "building the registry does not consume the live enabled state");
+    assert.equal(registry.has("webpush"), true, "the provider is ready for a later live-config enable");
+    assert.equal((await registry.dispatch([device], payload))[0]?.result.ok, false);
+    assert.equal(enabledReads, 1, "the current enabled state is read at send admission");
+    assert.deepEqual(sentBodies, [], "the registry never reaches the physical transport while disabled");
+
+    enabled = true;
+    assert.equal((await registry.dispatch([device], payload))[0]?.result.ok, true);
+    assert.equal(enabledReads, 2, "the next send reads the changed state instead of a boot snapshot");
+    assert.equal(sentBodies.length, 1, "the same registry delivers after setup without a restart");
+
+    enabled = false;
+    assert.equal((await registry.dispatch([device], payload))[0]?.result.ok, false);
+    assert.equal(enabledReads, 3, "disabling again is observed by the next admission");
+    assert.equal(sentBodies.length, 1, "a later disable cannot reach the physical transport");
+});
+
+test("buildNotificationRegistry: owns its injected Web Push functions after construction", async () => {
+    const config = NotificationsConfigSchema.parse({ webpush: { enabled: false } });
+    const device: WebPushDevice = {
+        id: "webpush-owned-functions",
+        name: "Browser",
+        provider: "webpush",
+        subscription: {
+            endpoint: "https://push.example.test/owned-functions",
+            keys: { p256dh: "p256dh", auth: "auth" }
+        },
+        createdAt: 0
+    };
+    let transportPropertyReads = 0;
+    let enabledPropertyReads = 0;
+    let originalSends = 0;
+    let replacementSends = 0;
+    const originalEnabled = () => true;
+    const transports = {
+        get webpush() {
+            transportPropertyReads++;
+            return async () => void originalSends++;
+        },
+        get webpushEnabled() {
+            enabledPropertyReads++;
+            return originalEnabled;
+        }
+    };
+    const registry = buildNotificationRegistry(config, silent, transports);
+
+    Object.defineProperties(transports, {
+        webpush: { configurable: true, value: async () => void replacementSends++ },
+        webpushEnabled: { configurable: true, value: () => false }
+    });
+    assert.equal((await registry.dispatch([device], payload))[0]?.result.ok, true);
+    assert.equal(transportPropertyReads, 1, "the transport property is read exactly once during construction");
+    assert.equal(enabledPropertyReads, 1, "the accessor property is read exactly once during construction");
+    assert.equal(originalSends, 1, "the registry owns the originally admitted transport");
+    assert.equal(replacementSends, 0, "later options-object mutation cannot redirect delivery");
+});
+
+test("buildNotificationRegistry: contains a hostile live-enabled accessor before transport admission", async () => {
+    const privateCanary = "PRIVATE_WEBPUSH_ENABLED_CANARY_819c";
+    const logger = new CapturingLogger();
+    let sends = 0;
+    const registry = buildNotificationRegistry(
+        NotificationsConfigSchema.parse({ webpush: { enabled: false } }),
+        logger,
+        {
+            webpush: async () => void sends++,
+            webpushEnabled: () => {
+                throw new Error(`hostile ${privateCanary}`);
+            }
+        }
+    );
+    const device: WebPushDevice = {
+        id: privateCanary,
+        name: privateCanary,
+        provider: "webpush",
+        subscription: {
+            endpoint: `https://push.example.test/${privateCanary}`,
+            keys: { p256dh: privateCanary, auth: privateCanary }
+        },
+        createdAt: 0
+    };
+
+    const [delivery] = await registry.dispatch([device], payload);
+    assert.ok(delivery && !delivery.result.ok);
+    if (delivery.result.ok) assert.fail("the hostile accessor must fail closed");
+    assert.equal(delivery.result.error.message, "Web Push availability check failed");
+    assert.equal(sends, 0, "accessor failure cannot reach the physical transport");
+    const logs = assertSafeLogCalls(logger, [privateCanary]);
+    assert.equal(logs, "push delivery failed; provider=webpush target_state=live; details=omitted");
+});
+
+test("buildNotificationRegistry: a supplied Web Push transport without a live accessor keeps startup registration", () => {
+    const config = NotificationsConfigSchema.parse({ webpush: { enabled: false } });
+    let sends = 0;
+    const registry = buildNotificationRegistry(config, silent, {
+        webpush: async () => void sends++
+    });
+
+    assert.equal(registry.has("webpush"), false, "an older static caller retains the disabled snapshot");
+    assert.equal(sends, 0);
+});
+
+test("buildNotificationRegistry: a static enabled caller keeps its startup decision after config mutation", async () => {
     const config = NotificationsConfigSchema.parse({ webpush: { enabled: true } });
-    assert.equal(buildNotificationRegistry(config, silent).has("webpush"), false);
+    let sends = 0;
+    const registry = buildNotificationRegistry(config, silent, {
+        webpush: async () => void sends++
+    });
+    const device: WebPushDevice = {
+        id: "webpush-static-enabled",
+        name: "Browser",
+        provider: "webpush",
+        subscription: {
+            endpoint: "https://push.example.test/static-enabled",
+            keys: { p256dh: "p256dh", auth: "auth" }
+        },
+        createdAt: 0
+    };
+
+    config.webpush.enabled = false;
+    assert.equal((await registry.dispatch([device], payload))[0]?.result.ok, true);
+    assert.equal(sends, 1, "without a live accessor, later object mutation cannot change startup behavior");
+});
+
+test("buildNotificationRegistry: enabled Web Push still requires a supplied transport", () => {
+    const config = NotificationsConfigSchema.parse({ defaultProvider: "webpush", webpush: { enabled: true } });
+    const logger = new CapturingLogger();
+    assert.equal(buildNotificationRegistry(config, logger).has("webpush"), false);
+    assert.deepEqual(logger.calls, [
+        { level: "warn", args: ["webpush.enabled but no Web Push transport supplied; skipping Web Push provider"] },
+        { level: "warn", args: ["default notification provider unavailable; provider=webpush"] }
+    ]);
     assert.equal(buildNotificationRegistry(config, silent, { webpush: async () => {} }).has("webpush"), true);
 });

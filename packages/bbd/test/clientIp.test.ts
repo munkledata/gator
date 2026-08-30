@@ -44,15 +44,61 @@ test("an XFF containing only loopback hops falls back to the loopback peer", () 
     assert.equal(clientIpForRateLimit("127.0.0.1", "::1, 127.0.0.1"), "127.0.0.1");
 });
 
-test("XFF surfaced as an array (multiple headers) is handled", () => {
-    assert.equal(clientIpForRateLimit("127.0.0.1", ["9.9.9.9", "203.0.113.9"]), "203.0.113.9");
+test("an array-form XFF value is ambiguous and falls back to the loopback peer", () => {
+    assert.equal(clientIpForRateLimit("127.0.0.1", ["9.9.9.9", "203.0.113.9"]), "127.0.0.1");
 });
 
 test("an IPv4-mapped IPv6 XFF entry is normalized", () => {
     assert.equal(clientIpForRateLimit("127.0.0.1", "::ffff:203.0.113.9"), "203.0.113.9");
 });
 
+test("equivalent IPv6 spellings collapse to one canonical limiter identity", () => {
+    assert.equal(clientIpForRateLimit("2001:db8::1", undefined), "2001:db8::1");
+    assert.equal(clientIpForRateLimit("2001:0db8:0:0:0:0:0:1", undefined), "2001:db8::1");
+});
+
+test("expanded loopback and hexadecimal IPv4-mapped addresses retain their network meaning", () => {
+    assert.equal(
+        clientIpForRateLimit("0:0:0:0:0:0:0:1", "203.0.113.19"),
+        "203.0.113.19",
+        "expanded IPv6 loopback still permits the bounded proxy chain"
+    );
+    assert.equal(clientIpForRateLimit("::1", "::ffff:cb00:7109"), "203.0.113.9");
+});
+
 test("missing/empty peer -> 'global', never throws", () => {
     assert.equal(clientIpForRateLimit(undefined, undefined), "global");
     assert.equal(clientIpForRateLimit("", "203.0.113.9"), "global");
+});
+
+test("malformed XFF syntax fails the whole chain closed to the loopback peer", () => {
+    for (const xff of [
+        "proxy.example.test",
+        "unknown",
+        "203.0.113.9:443",
+        "203.0.113.9,",
+        ", 203.0.113.9",
+        "203.0.113.9, PRIVATE_XFF_CANARY"
+    ]) {
+        assert.equal(clientIpForRateLimit("127.0.0.1", xff), "127.0.0.1");
+    }
+});
+
+test("XFF byte and hop limits reject source-key cardinality canaries", () => {
+    const oversizedCanary = `PRIVATE_OVERSIZED_XFF_CANARY_${"9".repeat(5_000)}`;
+    assert.equal(clientIpForRateLimit("127.0.0.1", oversizedCanary), "127.0.0.1");
+
+    const tooManyHops = Array.from({ length: 33 }, (_, index) => `203.0.113.${(index % 250) + 1}`).join(",");
+    assert.equal(clientIpForRateLimit("127.0.0.1", tooManyHops), "127.0.0.1");
+
+    const maximumReviewedChain = Array.from(
+        { length: 32 },
+        (_, index) => `203.0.113.${(index % 250) + 1}`
+    ).join(",");
+    assert.equal(clientIpForRateLimit("127.0.0.1", maximumReviewedChain), "203.0.113.32");
+});
+
+test("invalid direct peer text never becomes a retained attacker-selected key", () => {
+    assert.equal(clientIpForRateLimit("PRIVATE_DIRECT_PEER_CANARY", "203.0.113.9"), "global");
+    assert.equal(clientIpForRateLimit("203.0.113.9:443", undefined), "global");
 });

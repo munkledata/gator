@@ -1,24 +1,50 @@
-import { createSlice, PayloadAction } from '@reduxjs/toolkit';
+import { createSlice, type PayloadAction } from '@reduxjs/toolkit';
+import type { StatsRangeV1, StatsSnapshotV1 } from '@bluebubbles/protocol';
 
-const initialState: NodeJS.Dict<any> = {};
+export interface StatsState {
+    requestedRange: StatsRangeV1;
+    snapshot: StatsSnapshotV1 | null;
+    loading: boolean;
+    error: string | null;
+}
 
-export type StatItem = {
-    name: string,
-    value: any
+const initialState: StatsState = {
+    requestedRange: '30-days',
+    snapshot: null,
+    loading: false,
+    error: null
 };
 
 export const StatsSlice = createSlice({
     name: 'stats',
     initialState,
     reducers: {
-        setStat: (state, action: PayloadAction<StatItem>) => {
-            if (state[action.payload.name] === action.payload.value) return;
-            state[action.payload.name] = action.payload.value;
+        startStatsRequest: (state, action: PayloadAction<StatsRangeV1>) => {
+            state.requestedRange = action.payload;
+            state.snapshot = null;
+            state.loading = true;
+            state.error = null;
+        },
+        receiveStatsSnapshot: (state, action: PayloadAction<StatsSnapshotV1>) => {
+            // A slower response for the previous dropdown selection must never replace the newer
+            // selection. This also guarantees every visible card belongs to one snapshot/range.
+            if (action.payload.range !== state.requestedRange) return;
+            state.snapshot = action.payload;
+            state.loading = false;
+            state.error = null;
+        },
+        failStatsRequest: (
+            state,
+            action: PayloadAction<{ range: StatsRangeV1; message: string }>
+        ) => {
+            if (action.payload.range !== state.requestedRange) return;
+            state.snapshot = null;
+            state.loading = false;
+            state.error = action.payload.message;
         }
     }
 });
 
-// Action creators are generated for each case reducer function
-export const { setStat } = StatsSlice.actions;
+export const { startStatsRequest, receiveStatsSnapshot, failStatsRequest } = StatsSlice.actions;
 
 export default StatsSlice.reducer;

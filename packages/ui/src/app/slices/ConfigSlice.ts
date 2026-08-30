@@ -1,42 +1,72 @@
 import { createSlice, PayloadAction } from '@reduxjs/toolkit';
-import { invoke } from 'lib/apiClient';
+import {
+    isConfigKey,
+    parseConfigItem,
+    isConfigValue,
+    isWriteOnlyConfigKey,
+    type ConfigItem,
+    type ConfigKey,
+    type ConfigState,
+    type ConfigValue
+} from '../configContract';
 
-const initialState: NodeJS.Dict<any> = {};
+export type { ConfigItem, ConfigKey, ConfigState, ConfigValue, ConfigValueMap } from '../configContract';
 
-export type ConfigItem = {
-    name: string,
-    value: any,
-    saveToDb?: boolean
-};
+const initialState: ConfigState = {};
+
+export interface ConfigRestoreItem {
+    name: ConfigKey;
+    value: ConfigValue | undefined;
+    existed: boolean;
+}
 
 export const ConfigSlice = createSlice({
     name: 'config',
     initialState,
     reducers: {
         setConfig: (state, action: PayloadAction<ConfigItem>) => {
-            if (action.payload.saveToDb ?? true) {
-                invoke('set-config', { [action.payload.name]: action.payload.value });
-            }
-
-            if (state[action.payload.name] === action.payload.value) return;
-            state[action.payload.name] = action.payload.value;
+            const item = parseConfigItem(action.payload);
+            if (!item) return;
+            if (item.saveToDb === false && isWriteOnlyConfigKey(item.name)) return;
+            if (state[item.name] === item.value) return;
+            Object.assign(state, { [item.name]: item.value });
         },
         setConfigBulk: (state, action: PayloadAction<Array<ConfigItem>>) => {
-            for (const i of action.payload) {
-                // If the config already exists, we should send the update to the backend too.
-                // If it's new, it's probably coming _from_ the server, so no need to set it
-                if (i.saveToDb ?? true) {
-                    invoke('set-config', { [i.name]: i.value });
+            if (!Array.isArray(action.payload)) return;
+            for (const candidate of action.payload as unknown[]) {
+                const item = parseConfigItem(candidate);
+                if (!item) continue;
+                if (item.saveToDb === false && isWriteOnlyConfigKey(item.name)) continue;
+                if (state[item.name] === item.value) continue;
+                Object.assign(state, { [item.name]: item.value });
+            }
+        },
+        /** Internal rollback used by the persistence listener after a confirmed failed write. */
+        restoreConfigAfterFailure: (state, action: PayloadAction<Array<ConfigRestoreItem>>) => {
+            if (!Array.isArray(action.payload)) return;
+            for (const candidate of action.payload as unknown[]) {
+                if (!candidate || typeof candidate !== 'object' || Array.isArray(candidate)) continue;
+                const item = candidate as ConfigRestoreItem;
+                if (!isConfigKey(String(item.name)) || typeof item.existed !== 'boolean') continue;
+                if (item.existed && !isConfigValue(item.name, item.value)) continue;
+                if (item.existed) Object.assign(state, { [item.name]: item.value });
+                else delete state[item.name];
+            }
+        },
+        /** Remove successfully written secrets once the daemon has accepted them. */
+        clearWriteOnlyConfig: (state, action: PayloadAction<ConfigKey[]>) => {
+            if (!Array.isArray(action.payload)) return;
+            for (const key of action.payload as unknown[]) {
+                if (typeof key === 'string' && isConfigKey(key) && isWriteOnlyConfigKey(key)) {
+                    delete state[key];
                 }
-
-                if (state[i.name] === i.value) continue;
-                state[i.name] = i.value;
             }
         }
     }
 });
 
 // Action creators are generated for each case reducer function
-export const { setConfig, setConfigBulk } = ConfigSlice.actions;
+export const { clearWriteOnlyConfig, setConfig, setConfigBulk, restoreConfigAfterFailure } =
+    ConfigSlice.actions;
 
 export default ConfigSlice.reducer;

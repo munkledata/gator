@@ -1,0 +1,580 @@
+import {
+    AdminDashboardEvents,
+    type DeviceCredentialScope
+} from "@bluebubbles/admin-contract";
+import {
+    createFcmFirebaseMutationCoordinator,
+    createWebPushMutationCoordinator,
+    type FcmFirebaseMutationCoordinator,
+    type WebPushMutationCoordinator
+} from "../api/operations/adminOperations";
+import type { ConfigService } from "../config/ConfigService";
+import type { NotificationsConfig } from "../config/configSchema";
+import type { Logger } from "../core/logger";
+import { formatSafeErrorMetadata } from "../core/safeError";
+import type { HealthStatus, Service } from "../core/lifecycle";
+import type { ConfigStore } from "../data/config-db/ConfigStore";
+import { isPublicHttpsUrl } from "../networking/webhook";
+import type { OutboundResolver } from "../networking/outboundRequest";
+import type { MessageFanoutEvent } from "../serialize/messageFanout";
+import { capMessagePushPayload } from "../serialize/pushPayloadCap";
+import { buildNotificationRegistry } from "./buildNotificationRegistry";
+import type { FcmFetch } from "./FcmProvider";
+import type { NotificationRegistry } from "./NotificationRegistry";
+import { FirebaseSetupService } from "./fcm/FirebaseSetupService";
+import {
+    encryptFcmPayload,
+    FCM_ENCRYPTION_TYPE,
+    isCanonicalFcmPushEncryptionKey
+} from "./fcm/fcmPayloadCrypto";
+import type { OAuthFetch } from "./fcm/googleOAuth";
+import { parseServiceAccount, type FcmServiceAccount } from "./fcm/serviceAccount";
+import type { JwtSigner } from "./fcm/sign";
+import {
+    createWebPushTransport,
+    type ManagedWebPushTransport,
+    type TestOnlyWebPushFetch
+} from "./webpush/WebPushSender";
+
+const NOTIFICATION_RETAINED_LOG_COUNT_MAX = 10_000;
+const TEST_PUSH_FAILURE_MESSAGE =
+    "One or more test notifications could not be delivered. Check the local server logs.";
+
+export type PushMessageEvent = MessageFanoutEvent;
+
+const PUSH_MESSAGE_EVENT_LOG_LABELS: Record<PushMessageEvent, PushMessageEvent> = {
+    "new-message": "new-message",
+    "updated-message": "updated-message",
+    "message-deleted": "message-deleted"
+};
+
+export interface TestPushResult {
+    total: number;
+    sent: number;
+    failed: number;
+    errors: string[];
+    configured: boolean;
+}
+
+type NotificationConfigStore = Pick<ConfigStore, "getConfig" | "listDevices" | "removeDevice">;
+
+export interface NotificationsCompositionOptions {
+    configStore: NotificationConfigStore;
+    configService: ConfigService;
+    initialConfig: NotificationsConfig;
+    redirectUri: string;
+    /** Dashboard-only events such as the live OAuth setup state. */
+    emitToAuthed: (event: string, data: unknown) => void;
+    /** Credential-free config projections; production includes `server:read` device rooms. */
+    emitConfig?: (event: string, data: unknown) => void;
+    logger: Logger;
+    firebaseSetupFetch?: OAuthFetch;
+    fcmFetch?: FcmFetch;
+    fcmSign?: JwtSigner;
+    webPushTestFetch?: TestOnlyWebPushFetch;
+    webPushTestResolver?: OutboundResolver;
+    /** Bulk scoped authority; a read failure suppresses the complete fanout rather than leaking. */
+    readPushDeviceAuthority?: (requiredScopes: readonly DeviceCredentialScope[]) => {
+        managedDeviceIds: ReadonlySet<string>;
+        authorizedDeviceIds: ReadonlySet<string>;
+    };
+}
+
+export interface NotificationsComposition {
+    firebaseSetup: FirebaseSetupService;
+    webPushMutations: WebPushMutationCoordinator;
+    fcmFirebaseMutations: FcmFirebaseMutationCoordinator;
+    testPush: () => Promise<TestPushResult>;
+    pushMessage: (type: PushMessageEvent, dto: unknown) => Promise<void>;
+    pushBridgeAlert: (info: { alertType: string; title: string; body: string }) => Promise<void>;
+    pushNewServer: (url: string) => Promise<void>;
+    beginStop: () => Promise<void>;
+    services: {
+        warmup: Service;
+        webPushTransport: Service;
+    };
+}
+
+function retainedNotificationLogCount(value: number): number {
+    if (!Number.isSafeInteger(value) || value <= 0) return 0;
+    return Math.min(value, NOTIFICATION_RETAINED_LOG_COUNT_MAX);
+}
+
+function classifyWebPushTransportHealth(
+    configStore: NotificationConfigStore,
+    transport: Pick<ManagedWebPushTransport, "status">
+): HealthStatus {
+    let enabled: boolean;
+    let configured: boolean;
+    try {
+        // One live snapshot owns the complete decision. Values and failures never enter detail.
+        const webPush = configStore.getConfig().notifications.webpush;
+        enabled = webPush.enabled === true;
+        configured = Boolean(webPush.vapidPublicKey && webPush.vapidPrivateKey);
+    } catch {
+        return {
+            ok: false,
+            detail: "web push configuration is unavailable",
+            classification: { state: "unhealthy", requirement: "required" }
+        };
+    }
+
+    let runtime: ReturnType<ManagedWebPushTransport["status"]>;
+    try {
+        runtime = transport.status();
+    } catch {
+        return {
+            ok: false,
+            detail: "web push transport status is unavailable",
+            classification: { state: "unhealthy", requirement: enabled ? "required" : "optional" }
+        };
+    }
+
+    if (!enabled) {
+        if (runtime.phase === "stopping" || runtime.hasCurrentWork || runtime.hasRetiredWork) {
+            return {
+                ok: false,
+                detail: "web push transport is draining while disabled",
+                classification: { state: "degraded", requirement: "optional" }
+            };
+        }
+        return {
+            ok: true,
+            detail: "web push is disabled",
+            classification: { state: "healthy", requirement: "optional" }
+        };
+    }
+
+    if (!configured) {
+        return {
+            ok: false,
+            detail: "web push configuration is incomplete",
+            classification: { state: "unhealthy", requirement: "required" }
+        };
+    }
+    if (runtime.phase === "stopping") {
+        return {
+            ok: false,
+            detail: "web push transport is stopping",
+            classification: { state: "degraded", requirement: "required" }
+        };
+    }
+    if (runtime.phase === "stopped") {
+        return {
+            ok: false,
+            detail: "web push transport is unavailable",
+            classification: { state: "unhealthy", requirement: "required" }
+        };
+    }
+    if (runtime.hasRetiredWork) {
+        return {
+            ok: false,
+            detail: "previous web push work is still settling",
+            classification: { state: "degraded", requirement: "required" }
+        };
+    }
+    return {
+        ok: true,
+        detail: "web push transport is available",
+        classification: { state: "healthy", requirement: "required" }
+    };
+}
+
+function classifyNotificationRegistryHealth(
+    configStore: NotificationConfigStore,
+    registry: Pick<NotificationRegistry, "has" | "status" | "fcmStatus">
+): HealthStatus {
+    let fcmEnabled: boolean;
+    let webPushEnabled: boolean;
+    let fcmAccount: ReturnType<typeof parseServiceAccount> = null;
+    try {
+        // Parse from one live configuration snapshot. The bounded parser returns a fresh, owned
+        // three-field account or null; no credential value leaves this local comparison path.
+        const notifications = configStore.getConfig().notifications;
+        fcmEnabled = notifications.fcm.enabled === true;
+        webPushEnabled = notifications.webpush.enabled === true;
+        if (fcmEnabled) fcmAccount = parseServiceAccount(notifications.fcm.serviceAccount ?? null);
+    } catch {
+        return {
+            ok: false,
+            detail: "notification configuration is unavailable",
+            classification: { state: "unhealthy", requirement: "required" }
+        };
+    }
+
+    const required = fcmEnabled || webPushEnabled;
+    let registryStatus: ReturnType<NotificationRegistry["status"]>;
+    let fcmStatus: ReturnType<NotificationRegistry["fcmStatus"]> = null;
+    let fcmRegistered: boolean;
+    let webPushRegistered: boolean;
+    try {
+        registryStatus = registry.status();
+        fcmRegistered = registry.has("fcm");
+        webPushRegistered = registry.has("webpush");
+        if (fcmRegistered) fcmStatus = registry.fcmStatus(fcmEnabled ? fcmAccount : null);
+    } catch {
+        return {
+            ok: false,
+            detail: "notification registry status is unavailable",
+            classification: { state: "unhealthy", requirement: required ? "required" : "optional" }
+        };
+    }
+
+    if (!required) {
+        if (
+            registryStatus.phase === "stopping" ||
+            registryStatus.hasCurrentWork ||
+            registryStatus.hasRetiredWork ||
+            (fcmStatus !== null &&
+                (fcmStatus.phase === "stopping" ||
+                    fcmStatus.hasCurrentWork ||
+                    fcmStatus.hasRetiredWork))
+        ) {
+            return {
+                ok: false,
+                detail: "notification work is draining while disabled",
+                classification: { state: "degraded", requirement: "optional" }
+            };
+        }
+        return {
+            ok: true,
+            detail: "notifications are disabled",
+            classification: { state: "healthy", requirement: "optional" }
+        };
+    }
+
+    if (fcmEnabled && !fcmAccount) {
+        return {
+            ok: false,
+            detail: "FCM configuration is incomplete",
+            classification: { state: "unhealthy", requirement: "required" }
+        };
+    }
+    if ((fcmEnabled && !fcmRegistered) || (webPushEnabled && !webPushRegistered)) {
+        return {
+            ok: false,
+            detail: "an enabled notification provider is unavailable",
+            classification: { state: "unhealthy", requirement: "required" }
+        };
+    }
+    if (registryStatus.phase === "stopping") {
+        return {
+            ok: false,
+            detail: "notification registry is stopping",
+            classification: { state: "degraded", requirement: "required" }
+        };
+    }
+    if (registryStatus.phase === "stopped") {
+        return {
+            ok: false,
+            detail: "notification registry is unavailable",
+            classification: { state: "unhealthy", requirement: "required" }
+        };
+    }
+    if (registryStatus.hasRetiredWork) {
+        return {
+            ok: false,
+            detail: "previous notification work is still settling",
+            classification: { state: "degraded", requirement: "required" }
+        };
+    }
+
+    // Web-Push-only readiness is owned by the separate transport reporter. This service proves
+    // the shared registry and, when enabled, the FCM credential/token authority.
+    if (!fcmEnabled) {
+        if (
+            fcmStatus !== null &&
+            (fcmStatus.phase === "stopping" ||
+                fcmStatus.hasCurrentWork ||
+                fcmStatus.hasRetiredWork)
+        ) {
+            return {
+                ok: false,
+                detail: "disabled FCM work is still settling",
+                classification: { state: "degraded", requirement: "required" }
+            };
+        }
+        return {
+            ok: true,
+            detail: "notification registry is available",
+            classification: { state: "healthy", requirement: "required" }
+        };
+    }
+    if (!fcmStatus) {
+        return {
+            ok: false,
+            detail: "FCM provider status is unavailable",
+            classification: { state: "unhealthy", requirement: "required" }
+        };
+    }
+    if (fcmStatus.phase === "stopping") {
+        return {
+            ok: false,
+            detail: "FCM provider is stopping",
+            classification: { state: "degraded", requirement: "required" }
+        };
+    }
+    if (fcmStatus.phase === "stopped") {
+        return {
+            ok: false,
+            detail: "FCM provider is unavailable",
+            classification: { state: "unhealthy", requirement: "required" }
+        };
+    }
+    if (fcmStatus.hasRetiredWork) {
+        return {
+            ok: false,
+            detail: "previous FCM work is still settling",
+            classification: { state: "degraded", requirement: "required" }
+        };
+    }
+    switch (fcmStatus.readiness) {
+        case "ready":
+            return {
+                ok: true,
+                detail: "notification registry and FCM credentials are ready",
+                classification: { state: "healthy", requirement: "required" }
+            };
+        case "pending":
+            return {
+                ok: false,
+                detail: "FCM credential verification is in progress",
+                classification: { state: "degraded", requirement: "required" }
+            };
+        case "failed":
+            return {
+                ok: false,
+                detail: "FCM credential verification failed and will retry on demand",
+                classification: { state: "degraded", requirement: "required" }
+            };
+        case "unverified":
+            return {
+                ok: false,
+                detail: "FCM credentials have not been verified",
+                classification: { state: "degraded", requirement: "required" }
+            };
+        case "unconfigured":
+            return {
+                ok: false,
+                detail: "FCM configuration is incomplete",
+                classification: { state: "unhealthy", requirement: "required" }
+            };
+    }
+    return {
+        ok: false,
+        detail: "FCM provider status is unavailable",
+        classification: { state: "unhealthy", requirement: "required" }
+    };
+}
+
+/** Compose Firebase setup, push providers, sinks, and their independently ordered services. */
+export function composeNotifications(options: NotificationsCompositionOptions): NotificationsComposition {
+    const listAuthorizedDevices = async (requiredScopes: readonly DeviceCredentialScope[]) => {
+        const devices = await options.configStore.listDevices();
+        if (!options.readPushDeviceAuthority) return devices;
+        let authority: ReturnType<NonNullable<typeof options.readPushDeviceAuthority>>;
+        try {
+            authority = options.readPushDeviceAuthority(requiredScopes);
+        } catch {
+            return [];
+        }
+        return devices.filter(
+            device =>
+                !authority.managedDeviceIds.has(device.id) ||
+                authority.authorizedDeviceIds.has(device.id)
+        );
+    };
+    let saveProvisionedServiceAccount:
+        | ((account: FcmServiceAccount) => Promise<void>)
+        | null = null;
+    const firebaseSetup = new FirebaseSetupService({
+        fetch: options.firebaseSetupFetch ?? globalThis.fetch,
+        redirectUri: options.redirectUri,
+        saveServiceAccount: async account => {
+            const parsed = parseServiceAccount(account);
+            if (!parsed || !saveProvisionedServiceAccount) {
+                throw new Error("Firebase provisioning returned an invalid service account");
+            }
+            await saveProvisionedServiceAccount(parsed);
+        },
+        emit: state => options.emitToAuthed(AdminDashboardEvents.firebaseSetupStatus.name, state),
+        logger: options.logger
+    });
+    const fcmFirebaseMutations = createFcmFirebaseMutationCoordinator({
+        configService: options.configService,
+        firebaseSetup,
+        emit: options.emitConfig ?? options.emitToAuthed,
+        logger: options.logger
+    });
+    saveProvisionedServiceAccount = account =>
+        fcmFirebaseMutations.saveProvisionedServiceAccount(account);
+    const webPushMutations = createWebPushMutationCoordinator({
+        configService: options.configService,
+        emit: options.emitConfig ?? options.emitToAuthed
+    });
+
+    const webPushTransport = createWebPushTransport({
+        logger: options.logger,
+        testOnlyFetch: options.webPushTestFetch,
+        resolver: options.webPushTestResolver,
+        allow: isPublicHttpsUrl,
+        vapid: () => {
+            const webPush = options.configStore.getConfig().notifications.webpush;
+            if (webPush.enabled !== true || !webPush.vapidPublicKey || !webPush.vapidPrivateKey) {
+                return null;
+            }
+            return {
+                publicKey: webPush.vapidPublicKey,
+                privateKey: webPush.vapidPrivateKey,
+                subject: webPush.vapidSubject || "mailto:webpush@gator.local"
+            };
+        }
+    });
+    const registry = buildNotificationRegistry(options.initialConfig, options.logger, {
+        fcmFetch: options.fcmFetch,
+        fcmSign: options.fcmSign,
+        fcmCredentials: () => {
+            const fcm = options.configStore.getConfig().notifications.fcm;
+            return fcm.enabled === true ? parseServiceAccount(fcm.serviceAccount ?? null) : null;
+        },
+        encryptData: (device, payloadData, eventType) => {
+            const pushEncryptionKey = device.pushEncryptionKey;
+            if (!isCanonicalFcmPushEncryptionKey(pushEncryptionKey)) return null;
+            const json = JSON.stringify(payloadData);
+            if (typeof json !== "string") throw new Error("FCM payload is not JSON serializable");
+            return {
+                data: encryptFcmPayload(json, pushEncryptionKey, eventType),
+                encryptionType: FCM_ENCRYPTION_TYPE
+            };
+        },
+        webpush: webPushTransport,
+        webpushEnabled: () =>
+            options.configStore.getConfig().notifications.webpush.enabled === true,
+        onDeadDevice: device => options.configStore.removeDevice(device.id)
+    });
+
+    let warmupTask: Promise<void> | null = null;
+    let stopTask: Promise<void> | null = null;
+    const beginStop = (): Promise<void> => {
+        stopTask ??= registry.stop();
+        return stopTask;
+    };
+    const warmupService: Service = {
+        name: "notification-warm-up",
+        start: () => {
+            registry.start();
+            stopTask = null;
+            warmupTask ??= registry
+                .warmUp()
+                .catch(error =>
+                    options.logger.warn(
+                        `backend: notification warm-up failed; ${formatSafeErrorMetadata(error)}`
+                    )
+                );
+        },
+        stop: async () => {
+            const stopping = beginStop();
+            const outcomes = await Promise.allSettled([stopping, warmupTask ?? Promise.resolve()]);
+            warmupTask = null;
+            if (outcomes.some(outcome => outcome.status === "rejected")) {
+                throw new Error("notification shutdown did not complete");
+            }
+        },
+        health: () => classifyNotificationRegistryHealth(options.configStore, registry)
+    };
+    const webPushTransportService: Service = {
+        name: "web-push-transport",
+        start: () => webPushTransport.start(),
+        stop: () => webPushTransport.stop(),
+        health: () => classifyWebPushTransportHealth(options.configStore, webPushTransport)
+    };
+
+    const testPush = async (): Promise<TestPushResult> => {
+        const liveNotifications = options.configStore.getConfig().notifications;
+        const configured =
+            (registry.has("fcm") &&
+                liveNotifications.fcm.enabled === true &&
+                parseServiceAccount(liveNotifications.fcm.serviceAccount ?? null) !== null) ||
+            (registry.has("webpush") &&
+                liveNotifications.webpush.enabled === true &&
+                Boolean(
+                    liveNotifications.webpush.vapidPublicKey &&
+                    liveNotifications.webpush.vapidPrivateKey
+                ));
+        if (!configured) {
+            return { total: 0, sent: 0, failed: 0, errors: [], configured: false };
+        }
+
+        const devices = await listAuthorizedDevices(["push:self"]);
+        const results = await registry.dispatch(devices, {
+            type: "test-notification",
+            data: { title: "Gator", body: "Test notification from your Gator server 🐊" },
+            priority: "high"
+        });
+        const sent = results.filter(result => result.result.ok).length;
+        const failed = results.length - sent;
+        return {
+            total: results.length,
+            sent,
+            failed,
+            errors: failed === 0 ? [] : [TEST_PUSH_FAILURE_MESSAGE],
+            configured: true
+        };
+    };
+
+    const pushMessage = async (type: PushMessageEvent, dto: unknown): Promise<void> => {
+        const devices = await listAuthorizedDevices(["messages:read"]);
+        if (devices.length === 0) return;
+        const priority = type === "new-message" ? "high" : "normal";
+        const data =
+            type === "new-message" && dto !== null && typeof dto === "object"
+                ? capMessagePushPayload(dto as Record<string, unknown>)
+                : dto;
+        const results = await registry.dispatch(devices, { type, data, priority });
+        const failed = results.filter(result => !result.result.ok).length;
+        if (failed > 0) {
+            options.logger.warn(
+                `backend: push fanout incomplete; event=${PUSH_MESSAGE_EVENT_LOG_LABELS[type]}; ` +
+                    `failedCount=${retainedNotificationLogCount(failed)}; ` +
+                    `totalCount=${retainedNotificationLogCount(results.length)}`
+            );
+        }
+    };
+
+    const pushBridgeAlert = async (
+        info: { alertType: string; title: string; body: string }
+    ): Promise<void> => {
+        const devices = await listAuthorizedDevices(["server:read"]);
+        if (devices.length === 0) return;
+        await registry.dispatch(devices, {
+            type: "rcs-bridge-down",
+            data: { title: info.title, body: info.body, reason: info.alertType },
+            priority: "high"
+        });
+    };
+
+    const pushNewServer = async (url: string): Promise<void> => {
+        const devices = await listAuthorizedDevices(["server:read"]);
+        if (devices.length === 0) return;
+        await registry.dispatch(devices, {
+            type: "new-server",
+            data: { server_address: url },
+            priority: "high"
+        });
+    };
+
+    return {
+        firebaseSetup,
+        webPushMutations,
+        fcmFirebaseMutations,
+        testPush,
+        pushMessage,
+        pushBridgeAlert,
+        pushNewServer,
+        beginStop,
+        services: {
+            warmup: warmupService,
+            webPushTransport: webPushTransportService
+        }
+    };
+}

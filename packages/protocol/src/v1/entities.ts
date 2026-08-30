@@ -221,6 +221,19 @@ export interface AttachmentV1 {
     emojiImageShortDescription?: string;
 }
 
+/** Exact FCM wire-version marker shared by capability negotiation and device registration. */
+export const FCM_PUSH_ENCRYPTION_TYPE = "AEAD_GCM_V2_DEVICE" as const;
+
+/**
+ * Optional FCM registration extension for clients that own a random 256-bit push key.
+ * `key` is the canonical, unpadded base64url encoding of exactly 32 random bytes. The
+ * server acknowledges this exact `type` after it has protected the key at rest.
+ */
+export interface FcmPushEncryptionRegistrationV2 {
+    type: typeof FCM_PUSH_ENCRYPTION_TYPE;
+    key: string;
+}
+
 /**
  * The v1 `GET /api/v1/server/info` payload. `server_version` is the field upstream
  * (and the app) actually reads for the version; `version` is kept for parity.
@@ -234,6 +247,27 @@ export interface ServerInfoV1 {
     private_api: boolean;
     proxy_service: string | null;
     supports_header_auth: boolean;
+    /** Additive: Socket.IO accepts the credential in its handshake `auth` object. */
+    supports_socket_auth: boolean;
+    /** Additive: authenticated clients can mint short-lived, resource-scoped byte-route URLs. */
+    supports_download_grants: boolean;
+    /**
+     * Additive: FCM registration accepts {@link FcmPushEncryptionRegistrationV2}, stores its
+     * random device key behind the server's Keychain-backed vault, and acknowledges the exact
+     * version. Old servers omit this field, which clients must treat as unsupported.
+     */
+    supports_fcm_device_encryption?: boolean;
+    /**
+     * Additive: the local dashboard can issue a revocable per-device bearer whose access is
+     * limited to explicit non-admin scopes. Old servers omit this field.
+     */
+    supports_scoped_device_credentials?: boolean;
+    /** Temporary compatibility state: reusable query-string credentials are currently accepted. */
+    legacy_query_auth: boolean;
+    /** Always true while `legacy_query_auth` exists so clients know to migrate away from it. */
+    legacy_query_auth_deprecated: boolean;
+    /** ISO date after which the temporary query-credential compatibility switch is removed. */
+    legacy_query_auth_removal_date: string;
     /**
      * Additive (schema-gaps P6): true when the server can detect message deletions and emit the
      * `message-deleted` event — i.e. this macOS has the `chat_recoverable_message_join`
@@ -259,9 +293,10 @@ export interface ServerInfoV1 {
      */
     supports_icloud_account: boolean;
     /**
-     * Additive: true when the Google Messages RCS/SMS bridge is enabled (config `rcsEnabled`).
-     * The app gates RCS-chat visibility on this capability. Omitted when the server predates the
-     * flag — a client reads it as `undefined` (falsy), byte-identical to before for old servers.
+     * Additive: true when the Google Messages RCS/SMS bridge is enabled and this server build can
+     * launch its sidecar. The app gates RCS-chat visibility on this capability. Omitted when the
+     * server predates the flag — a client reads it as `undefined` (falsy), byte-identical to before
+     * for old servers.
      */
     rcs?: boolean;
     /**

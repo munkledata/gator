@@ -1,0 +1,507 @@
+import { ResponseMessage } from "@bluebubbles/protocol";
+import { z, type ZodType } from "zod";
+import type { OpenApiInfo } from "./openapi";
+import { generateOpenApi, schemaForOpenApi } from "./openapi";
+import type { OperationRegistry } from "./registry";
+
+type JsonObject = Record<string, unknown>;
+type ManualSecurity = "public" | "authenticated" | "local-admin" | "download-grant";
+type ManualNetworkScope = "all-api-listeners" | "primary-listener" | "loopback-oauth-callback";
+
+interface ManualParameterContract {
+    readonly name: string;
+    readonly in: "path" | "query" | "header";
+    readonly required: boolean;
+    readonly schema: ZodType;
+    readonly example?: unknown;
+}
+
+interface ManualBodyContract {
+    readonly mediaType: "multipart/form-data";
+    readonly schema: ZodType;
+    readonly binaryProperties: readonly string[];
+    readonly example: unknown;
+}
+
+interface ManualContentContract {
+    readonly mediaType: string;
+    readonly zodSchema?: ZodType;
+    readonly rawSchema?: JsonObject;
+    readonly example?: unknown;
+}
+
+interface ManualResponseContract {
+    readonly status: number;
+    readonly description: string;
+    readonly content?: readonly ManualContentContract[];
+    readonly headers?: JsonObject;
+}
+
+/**
+ * A deliberately manual Fastify route that cannot honestly use the JSON operation registry.
+ * Binary streams, multipart bodies, liveness JSON, and the OAuth HTML callback live here so the
+ * published document can be complete without pretending these routes return v1 JSON envelopes.
+ */
+export interface ManualRouteContract {
+    readonly operationId: string;
+    readonly method: "GET" | "POST";
+    readonly path: string;
+    readonly summary: string;
+    readonly description: string;
+    readonly security: ManualSecurity;
+    readonly networkScope: ManualNetworkScope;
+    readonly parameters?: readonly ManualParameterContract[];
+    readonly requestBody?: ManualBodyContract;
+    readonly responses: readonly ManualResponseContract[];
+}
+
+const IdentifierSchema = z.string().min(1);
+const BinarySchema: JsonObject = { type: "string", format: "binary" };
+const HtmlSchema: JsonObject = { type: "string" };
+const OpenApiDocumentSchema: JsonObject = {
+    type: "object",
+    required: ["openapi", "info", "paths"],
+    properties: {
+        openapi: { type: "string", enum: ["3.0.3"] },
+        info: { type: "object" },
+        paths: { type: "object" },
+        components: { type: "object" }
+    },
+    additionalProperties: true
+};
+
+const FailureErrorSchema = z.object({
+    type: z.string().optional(),
+    message: z.string(),
+    retryable: z.boolean().optional(),
+    requestId: z.string().uuid().optional()
+}).strict();
+
+const failureEnvelope = (status: number, message: ResponseMessage): ZodType => z.object({
+    status: z.literal(status),
+    message: z.literal(message),
+    error: FailureErrorSchema.optional()
+}).strict();
+
+const successEnvelope = (data: ZodType): ZodType => z.object({
+    status: z.literal(200),
+    message: z.literal(ResponseMessage.SUCCESS),
+    data
+}).strict();
+
+const standardJsonError = (status: 400 | 401 | 403 | 404 | 409 | 413 | 500 | 503, description: string): ManualResponseContract => {
+    const messages = {
+        400: ResponseMessage.BAD_REQUEST,
+        401: ResponseMessage.UNAUTHORIZED,
+        403: ResponseMessage.FORBIDDEN,
+        404: ResponseMessage.NOT_FOUND,
+        409: ResponseMessage.CONFLICT,
+        413: ResponseMessage.PAYLOAD_TOO_LARGE,
+        500: ResponseMessage.SERVER_ERROR,
+        503: ResponseMessage.SERVICE_UNAVAILABLE
+    } as const;
+    return {
+        status,
+        description,
+        content: [{ mediaType: "application/json", zodSchema: failureEnvelope(status, messages[status]) }]
+    };
+};
+
+const authenticatedErrors = [
+    standardJsonError(401, "The Authorization bearer password or local-admin token is missing or invalid."),
+    standardJsonError(403, "Authentication is rate-limited after repeated failures.")
+] as const;
+
+const concealedReadErrors = [
+    standardJsonError(403, "Authentication is rate-limited after repeated failures."),
+    standardJsonError(404, "The resource is absent, unavailable, or the caller is not authenticated.")
+] as const;
+
+const AttachmentMetadataSchema = successEnvelope(z.object({
+    mimeType: z.string().nullable(),
+    transferName: z.string().nullable(),
+    size: z.number().int().nonnegative().nullable(),
+    width: z.number().int().nonnegative().nullable(),
+    height: z.number().int().nonnegative().nullable()
+}).strict());
+
+const SendResultEnvelopeSchema = successEnvelope(z.object({
+    guid: z.string().min(1).optional(),
+    viaPrivateApi: z.boolean()
+}).strict());
+
+const GroupIconResultEnvelopeSchema = successEnvelope(z.object({ updated: z.literal(true) }).strict());
+
+export const HealthResponseSchema = z.object({
+    ok: z.literal(true)
+}).strict();
+
+const attachmentGuidParameter = (): ManualParameterContract => ({
+    name: "guid",
+    in: "path",
+    required: true,
+    schema: IdentifierSchema,
+    example: "at_0_12345678-1234-1234-1234-123456789abc"
+});
+
+const downloadGrantParameter = (): ManualParameterContract => ({
+    name: "downloadGrant",
+    in: "query",
+    required: false,
+    schema: z.string().min(1).max(64)
+});
+
+/** Complete reviewed inventory of Fastify routes mounted outside OperationRegistry. */
+export const MANUAL_ROUTE_CONTRACTS: readonly ManualRouteContract[] = [
+    {
+        operationId: "health",
+        method: "GET",
+        path: "/api/v1/health",
+        summary: "Read daemon liveness",
+        description: "Unauthenticated liveness only; it exposes no uptime or local subsystem state.",
+        security: "public",
+        networkScope: "all-api-listeners",
+        responses: [{
+            status: 200,
+            description: "The daemon is running.",
+            content: [{
+                mediaType: "application/json",
+                zodSchema: HealthResponseSchema,
+                example: { ok: true }
+            }]
+        }]
+    },
+    {
+        operationId: "download-attachment-bytes",
+        method: "GET",
+        path: "/api/v1/attachment/:guid/download",
+        summary: "Stream iMessage attachment bytes",
+        description: "Streams the original attachment, an optional image transform, or one byte range. This is a binary route, not a v1 JSON operation.",
+        security: "download-grant",
+        networkScope: "all-api-listeners",
+        parameters: [
+            attachmentGuidParameter(),
+            { name: "width", in: "query", required: false, schema: z.string(), example: "1024" },
+            { name: "format", in: "query", required: false, schema: z.enum(["jpeg", "png", "gif"]), example: "jpeg" },
+            { name: "quality", in: "query", required: false, schema: z.string(), example: "85" },
+            { name: "Range", in: "header", required: false, schema: z.string(), example: "bytes=0-1023" }
+        ],
+        responses: [
+            { status: 200, description: "Complete or transformed attachment bytes.", content: [{ mediaType: "application/octet-stream", rawSchema: BinarySchema }] },
+            {
+                status: 206,
+                description: "The requested byte range.",
+                content: [{ mediaType: "application/octet-stream", rawSchema: BinarySchema }],
+                headers: {
+                    "Content-Range": { schema: { type: "string" } },
+                    "Accept-Ranges": { schema: { type: "string", enum: ["bytes"] } }
+                }
+            },
+            ...concealedReadErrors,
+            { status: 416, description: "The requested byte range is outside the file." }
+        ]
+    },
+    {
+        operationId: "read-attachment-metadata",
+        method: "GET",
+        path: "/api/v1/attachment/:guid/metadata",
+        summary: "Read attachment metadata",
+        description: "Returns a v1 JSON envelope with byte size and image dimensions when available.",
+        security: "download-grant",
+        networkScope: "all-api-listeners",
+        parameters: [attachmentGuidParameter()],
+        responses: [
+            {
+                status: 200,
+                description: "Attachment metadata.",
+                content: [{
+                    mediaType: "application/json",
+                    zodSchema: AttachmentMetadataSchema,
+                    example: {
+                        status: 200,
+                        message: ResponseMessage.SUCCESS,
+                        data: { mimeType: "image/jpeg", transferName: "photo.jpg", size: 24576, width: 800, height: 600 }
+                    }
+                }]
+            },
+            ...concealedReadErrors
+        ]
+    },
+    {
+        operationId: "upload-message-attachment",
+        method: "POST",
+        path: "/api/v1/message/attachment/upload",
+        summary: "Send a streamed RCS attachment; the iMessage helper path is retired",
+        description: "Stages one multipart file to disk and dispatches it through the enabled RCS bridge. The retained iMessage compatibility path returns unavailable because the Private API helper is retired. Text fields must precede the file.",
+        security: "authenticated",
+        networkScope: "all-api-listeners",
+        requestBody: {
+            mediaType: "multipart/form-data",
+            schema: z.object({
+                chatGuid: IdentifierSchema,
+                tempGuid: z.string().min(1).optional(),
+                name: z.string().min(1).optional(),
+                subject: z.string().optional(),
+                file: z.string()
+            }).strict(),
+            binaryProperties: ["file"],
+            example: {
+                chatGuid: "RCS;-;example-conversation",
+                tempGuid: "client-generated-id",
+                name: "photo.jpg",
+                file: "(binary)"
+            }
+        },
+        responses: [
+            {
+                status: 200,
+                description: "The attachment was handed off for delivery.",
+                content: [{
+                    mediaType: "application/json",
+                    zodSchema: SendResultEnvelopeSchema,
+                    example: { status: 200, message: ResponseMessage.SUCCESS, data: { guid: "message-guid", viaPrivateApi: false } }
+                }]
+            },
+            standardJsonError(400, "The multipart request, routing fields, filename, or idempotency key is invalid."),
+            ...authenticatedErrors,
+            standardJsonError(409, "The idempotency key was already used for different content."),
+            standardJsonError(413, "The file or configured staging budget is too large."),
+            standardJsonError(500, "Attachment dispatch failed or has an unknown outcome."),
+            standardJsonError(503, "Upload capacity, staging, or the RCS sidecar is temporarily unavailable.")
+        ]
+    },
+    {
+        operationId: "set-chat-group-icon",
+        method: "POST",
+        path: "/api/v1/chat/:guid/icon",
+        summary: "Retired/unavailable: setting an iMessage group icon requires the Private API helper",
+        description: "Retains the authenticated multipart compatibility route, but the current product packages and starts no Private API helper and cannot apply the staged icon.",
+        security: "authenticated",
+        networkScope: "all-api-listeners",
+        parameters: [{ name: "guid", in: "path", required: true, schema: IdentifierSchema, example: "iMessage;+;chat123" }],
+        requestBody: {
+            mediaType: "multipart/form-data",
+            schema: z.object({ name: z.string().min(1).optional(), file: z.string() }).strict(),
+            binaryProperties: ["file"],
+            example: { name: "group.png", file: "(binary)" }
+        },
+        responses: [
+            {
+                status: 200,
+                description: "Legacy success schema retained for wire compatibility; unavailable in this build.",
+                content: [{
+                    mediaType: "application/json",
+                    zodSchema: GroupIconResultEnvelopeSchema
+                }]
+            },
+            standardJsonError(400, "The multipart request or decoded image is invalid."),
+            ...authenticatedErrors,
+            standardJsonError(413, "The image exceeds the configured size limit."),
+            standardJsonError(500, "The retired Private API helper is unavailable."),
+            standardJsonError(503, "Upload staging or capacity is temporarily unavailable.")
+        ]
+    },
+    {
+        operationId: "download-rcs-attachment-bytes",
+        method: "GET",
+        path: "/api/v1/rcs/attachment/:mediaID/download",
+        summary: "Stream RCS attachment bytes",
+        description: "Streams decrypted RCS media from the bounded local cache or loopback sidecar. This is a binary route, not a v1 JSON operation.",
+        security: "download-grant",
+        networkScope: "all-api-listeners",
+        parameters: [{ name: "mediaID", in: "path", required: true, schema: IdentifierSchema, example: "media-123" }],
+        responses: [
+            { status: 200, description: "Decrypted media bytes.", content: [{ mediaType: "application/octet-stream", rawSchema: BinarySchema }] },
+            ...concealedReadErrors,
+            standardJsonError(500, "The sidecar media fetch failed.")
+        ]
+    },
+    {
+        operationId: "download-contact-avatar",
+        method: "GET",
+        path: "/api/v1/contact/:id/avatar",
+        summary: "Read a contact avatar",
+        description: "Returns JPEG or PNG avatar bytes. Missing resources and unauthenticated callers are intentionally indistinguishable.",
+        security: "download-grant",
+        networkScope: "all-api-listeners",
+        parameters: [
+            { name: "id", in: "path", required: true, schema: IdentifierSchema, example: "contact-123" },
+            { name: "size", in: "query", required: false, schema: z.enum(["thumb", "full"]), example: "thumb" }
+        ],
+        responses: [
+            { status: 200, description: "JPEG or PNG avatar bytes.", content: [
+                { mediaType: "image/jpeg", rawSchema: BinarySchema },
+                { mediaType: "image/png", rawSchema: BinarySchema }
+            ] },
+            ...concealedReadErrors
+        ]
+    },
+    {
+        operationId: "download-chat-background",
+        method: "GET",
+        path: "/api/v1/chat/:guid/background",
+        summary: "Read a chat background",
+        description: "Returns the resolved macOS transcript background JPEG and supports conditional requests by ETag.",
+        security: "download-grant",
+        networkScope: "all-api-listeners",
+        parameters: [
+            { name: "guid", in: "path", required: true, schema: IdentifierSchema, example: "iMessage;+;chat123" },
+            { name: "If-None-Match", in: "header", required: false, schema: z.string(), example: "\"background-version\"" }
+        ],
+        responses: [
+            {
+                status: 200,
+                description: "The background JPEG.",
+                content: [{ mediaType: "image/jpeg", rawSchema: BinarySchema }],
+                headers: { ETag: { schema: { type: "string" } } }
+            },
+            { status: 304, description: "The caller already has the current background.", headers: { ETag: { schema: { type: "string" } } } },
+            ...concealedReadErrors
+        ]
+    },
+    {
+        operationId: "firebase-oauth-callback",
+        method: "GET",
+        path: "/oauth/callback",
+        summary: "Complete local Firebase OAuth setup",
+        description: "Google redirects the local browser here. The route is mounted only on the primary listener and rejects non-loopback peers; state validation is completed by the setup service.",
+        security: "public",
+        networkScope: "loopback-oauth-callback",
+        parameters: [
+            { name: "code", in: "query", required: false, schema: z.string(), example: "authorization-code" },
+            { name: "state", in: "query", required: false, schema: z.string(), example: "opaque-state" },
+            { name: "error", in: "query", required: false, schema: z.string(), example: "access_denied" }
+        ],
+        responses: [
+            { status: 200, description: "A local HTML status page; provisioning continues in the background.", content: [{ mediaType: "text/html", rawSchema: HtmlSchema }] },
+            { status: 404, description: "The peer is not loopback.", content: [{ mediaType: "text/plain", rawSchema: HtmlSchema }] }
+        ]
+    },
+    {
+        operationId: "download-local-openapi",
+        method: "GET",
+        path: "/api/v1/openapi.json",
+        summary: "Download this complete OpenAPI document",
+        description: "Available only through Electron main's privileged proxy on the primary listener. It is deliberately absent from public TLS and tunnel listeners.",
+        security: "local-admin",
+        networkScope: "primary-listener",
+        responses: [
+            { status: 200, description: "The current generated OpenAPI document.", content: [{ mediaType: "application/json", rawSchema: OpenApiDocumentSchema }] },
+            standardJsonError(401, "No valid credential was supplied."),
+            standardJsonError(403, "The caller did not use Electron main's privileged local proxy.")
+        ]
+    }
+];
+
+/** Registry operations plus every reviewed manual Fastify surface. */
+export function generateCompleteOpenApi(registry: OperationRegistry, info: OpenApiInfo): Record<string, unknown> {
+    const document = generateOpenApi(registry, info);
+    const paths = document["paths"] as Record<string, Record<string, unknown>>;
+    const components = document["components"] as JsonObject;
+    const schemas = components["schemas"] as JsonObject;
+    const responseError = schemas["ResponseError"] as JsonObject;
+    const responseErrorProperties = responseError["properties"] as JsonObject;
+
+    // The complete document is the runtime-published contract. `requestId` is additive so older
+    // clients remain compatible while new clients can correlate a generic 500 with its local log.
+    responseErrorProperties["requestId"] = {
+        type: "string",
+        format: "uuid",
+        description: "Opaque correlation ID for an unexpected server error."
+    };
+
+    for (const route of MANUAL_ROUTE_CONTRACTS) {
+        const path = route.path.replace(/:([A-Za-z0-9_]+)/g, "{$1}");
+        const method = route.method.toLowerCase();
+        const entry = (paths[path] ??= {});
+        if (entry[method]) {
+            throw new Error(`duplicate complete OpenAPI contract: ${route.method} ${route.path}`);
+        }
+        entry[method] = manualOperationObject(route);
+    }
+
+    document["x-gator-document-scope"] = "operation-registry-and-reviewed-manual-routes";
+    document["x-gator-docs-hosting"] = "local-admin-only on the primary listener";
+    return document;
+}
+
+function manualOperationObject(route: ManualRouteContract): JsonObject {
+    const parameters = [
+        ...(route.parameters ?? []),
+        ...(route.security === "download-grant" ? [downloadGrantParameter()] : [])
+    ];
+    return {
+        operationId: route.operationId,
+        summary: route.summary,
+        description: route.description,
+        security: route.security === "public"
+            ? []
+            : route.security === "local-admin"
+              ? [{ localAdmin: [] }]
+              : route.security === "download-grant"
+                ? [{ bearerAuth: [] }, { localAdmin: [] }, { downloadGrant: [] }]
+                : [{ bearerAuth: [] }, { localAdmin: [] }],
+        "x-gator-route-kind": "manual-fastify",
+        "x-gator-network-scope": route.networkScope,
+        ...(parameters.length > 0 ? { parameters: parameters.map(parameterObject) } : {}),
+        ...(route.requestBody ? { requestBody: requestBodyObject(route.requestBody) } : {}),
+        responses: Object.fromEntries(route.responses.map(response => [String(response.status), responseObject(route, response)]))
+    };
+}
+
+function parameterObject(parameter: ManualParameterContract): JsonObject {
+    return {
+        name: parameter.name,
+        in: parameter.in,
+        required: parameter.required,
+        schema: schemaForOpenApi(parameter.schema),
+        ...(parameter.example === undefined ? {} : { example: parseContractExample(parameter.schema, parameter.example, `parameter ${parameter.name}`) })
+    };
+}
+
+function requestBodyObject(body: ManualBodyContract): JsonObject {
+    const schema = schemaForOpenApi(body.schema);
+    const properties = schema["properties"];
+    if (!isObject(properties)) throw new Error("manual multipart contract must use an object schema");
+    const transformedProperties = { ...properties };
+    for (const name of body.binaryProperties) {
+        if (!(name in transformedProperties)) throw new Error(`manual multipart binary property "${name}" is absent`);
+        transformedProperties[name] = BinarySchema;
+    }
+    return {
+        required: true,
+        content: {
+            [body.mediaType]: {
+                schema: { ...schema, properties: transformedProperties },
+                example: parseContractExample(body.schema, body.example, "multipart request")
+            }
+        }
+    };
+}
+
+function responseObject(route: ManualRouteContract, response: ManualResponseContract): JsonObject {
+    return {
+        description: response.description,
+        ...(response.headers ? { headers: response.headers } : {}),
+        ...(response.content ? {
+            content: Object.fromEntries(response.content.map(content => [content.mediaType, {
+                schema: content.zodSchema ? schemaForOpenApi(content.zodSchema) : content.rawSchema ?? {},
+                ...(content.example === undefined ? {} : {
+                    example: content.zodSchema
+                        ? parseContractExample(content.zodSchema, content.example, `${route.operationId} response ${response.status}`)
+                        : content.example
+                })
+            }]))
+        } : {})
+    };
+}
+
+function parseContractExample(schema: ZodType, value: unknown, label: string): unknown {
+    const parsed = schema.safeParse(value);
+    if (!parsed.success) throw new Error(`invalid manual OpenAPI ${label} example`);
+    return parsed.data;
+}
+
+function isObject(value: unknown): value is JsonObject {
+    return value !== null && typeof value === "object" && !Array.isArray(value);
+}

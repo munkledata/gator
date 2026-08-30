@@ -1,141 +1,134 @@
 import React from 'react';
+import { ActionIcon, Box, Group, Table, Text, Tooltip } from '@mantine/core';
 import {
-    Table,
-    Text,
-    Box,
-    Tooltip
-} from '@mantine/core';
-import { AiOutlineCheck } from 'react-icons/ai';
-import { MdErrorOutline } from 'react-icons/md';
-import { IoIosTimer } from 'react-icons/io';
-import { VscDebugStart } from 'react-icons/vsc';
-import { IconType } from 'react-icons';
-import { BsTrash } from 'react-icons/bs';
+    AiOutlineCheck,
+    BsTrash,
+    FiEdit2,
+    IoIosTimer,
+    MdErrorOutline,
+    VscDebugStart,
+    type IconType
+} from 'app/components/UiIcon';
 import { intervalTypeToLabel } from 'app/constants';
+import type { ScheduledMessage } from 'app/utils/ScheduledMessagesApi';
+import { TableScrollRegion } from '../TableScrollRegion';
 
-
-export interface ScheduledMessageItem {
-    id: string | null,
-    type: string,
-    payload: {
-        chatGuid: string,
-        message: string,
-        method: string,
-        selectedMessageGuid?: string,
-        effectId?: string,
-        subject?: string,
-        attributedBody?: NodeJS.Dict<any>,
-        partIndex?: number,
-        // Optional attachment (#557): file name + base64 bytes sent to the server on create.
-        attachmentName?: string,
-        attachmentData?: string
-    },
-    scheduledFor: number;
-    schedule: {
-        type: string,
-        interval?: number,
-        intervalType?: 'hourly' | 'daily' | 'weekly' | 'monthly' | 'yearly'
-    },
-    error?: string,
-    status?: string,
-    created?: number,
-    sentAt?: number
-}
-
-// Keys are the backend's ScheduledMessageStatus values (pending | sending | sent | failed).
-// The legacy upstream names (in-progress/complete/error) are kept as aliases so either shape
-// renders, and UNKNOWN is the fallback so a new/unexpected status can never crash the table.
-const statusMap: {[key: string]: { icon: IconType, label: string }} = {
+const statusMap: Record<ScheduledMessage['status'], { icon: IconType; label: string }> = {
     pending: { icon: IoIosTimer, label: 'Pending' },
     sending: { icon: VscDebugStart, label: 'Sending' },
     sent: { icon: AiOutlineCheck, label: 'Sent' },
-    failed: { icon: MdErrorOutline, label: 'Failed' },
-    // legacy aliases
-    'in-progress': { icon: VscDebugStart, label: 'In Progress' },
-    complete: { icon: AiOutlineCheck, label: 'Complete' },
-    error: { icon: MdErrorOutline, label: 'Error' },
-    unknown: { icon: IoIosTimer, label: 'Unknown' }
+    failed: { icon: MdErrorOutline, label: 'Failed' }
 };
 
+function schedulePresentation(item: ScheduledMessage): { label: string; detail: string } {
+    if (!item.schedule || item.schedule.type === 'once') {
+        return { label: 'one-time', detail: 'Sends once' };
+    }
+    const interval = item.schedule.interval ?? 1;
+    const intervalLabel = item.schedule.intervalType
+        ? intervalTypeToLabel[item.schedule.intervalType]
+        : null;
+    return {
+        label: 'recurring',
+        detail: intervalLabel ? `Every ${interval} ${intervalLabel}` : 'Recurring schedule'
+    };
+}
 
 export const ScheduledMessagesTable = ({
     messages,
+    onEdit,
     onDelete
 }: {
-    messages: Array<ScheduledMessageItem>,
-    onDelete?: (contactId: number | string) => void
-}): JSX.Element => {
-    return (
-        <Box>
-            <Table>
-                <Table.Thead>
-                    <Table.Tr>
-                        <Table.Th style={{ alignContent: 'left' }}>Status</Table.Th>
-                        <Table.Th>Type</Table.Th>
-                        <Table.Th>Message</Table.Th>
-                        <Table.Th>Scheduled For</Table.Th>
-                        <Table.Th>Schedule Type</Table.Th>
-                        <Table.Th>Delete</Table.Th>
-                    </Table.Tr>
-                </Table.Thead>
-                <Table.Tbody>
-                    {messages.map(item => {
-                        const status = statusMap[item.status as string] ?? statusMap.unknown;
-                        const StatusIcon = status.icon;
-                        let label = status.label;
-                        if (item.error) {
-                            label = item.error;
-                        } else if ((item.status === 'sent' || item.status === 'complete') && item.sentAt) {
-                            const sentDate = new Date(item.sentAt);
-                            label = `Sent at ${sentDate.toLocaleString()}`;
-                        }
+    messages: ReadonlyArray<ScheduledMessage>;
+    onEdit?: (message: ScheduledMessage) => void;
+    onDelete?: (messageId: string) => void;
+}): React.JSX.Element => (
+    <TableScrollRegion label='Scheduled messages table'>
+        <Table>
+            <Table.Caption>Scheduled messages and their delivery status</Table.Caption>
+            <Table.Thead>
+                <Table.Tr>
+                    <Table.Th>Status</Table.Th>
+                    <Table.Th>Method</Table.Th>
+                    <Table.Th>Message</Table.Th>
+                    <Table.Th>Scheduled For</Table.Th>
+                    <Table.Th>Schedule Type</Table.Th>
+                    <Table.Th>Actions</Table.Th>
+                </Table.Tr>
+            </Table.Thead>
+            <Table.Tbody>
+                {messages.map(item => {
+                    const status = statusMap[item.status];
+                    const StatusIcon = status.icon;
+                    const statusLabel = status.label;
+                    const statusDetail = item.error ?? (
+                        item.status === 'sent' && item.sentAt
+                            ? `Sent at ${new Date(item.sentAt).toLocaleString()}`
+                            : null
+                    );
+                    const schedule = schedulePresentation(item);
+                    const messageText = item.text || (item.attachmentName ? `📎 ${item.attachmentName}` : 'No text');
 
-                        const date = new Date(item.scheduledFor);
-                        let freq = '';
-                        if (item.schedule.type === 'recurring') {
-                            freq = `Every ${item.schedule.interval} ${intervalTypeToLabel[item.schedule.intervalType as string]}`;
-                        }
-
-                        const chatText = `Sending to ${item.payload.chatGuid}`;
-                        return (
-                            <Table.Tr key={item.id}>
-                                <Table.Td style={{ alignContent: 'left' }}>
-                                    <Tooltip label={label} withArrow aria-label={label.toLowerCase()}>
-                                        <span>
-                                            <StatusIcon />
-                                        </span>
+                    return (
+                        <Table.Tr key={item.id}>
+                            <Table.Td>
+                                <Group gap='xs' wrap='nowrap' align='flex-start'>
+                                    <StatusIcon aria-hidden='true' />
+                                    <Box>
+                                        <Text>{statusLabel}</Text>
+                                        {statusDetail ? (
+                                            <Text fz='xs' c={item.error ? 'red' : 'dimmed'}>
+                                                {statusDetail}
+                                            </Text>
+                                        ) : null}
+                                    </Box>
+                                </Group>
+                            </Table.Td>
+                            <Table.Td>
+                                <Text>{item.method ?? 'default'}</Text>
+                            </Table.Td>
+                            <Table.Td>
+                                <Text>{messageText}</Text>
+                                <Text fz="xs" c="dimmed">To: {item.chatGuid}</Text>
+                            </Table.Td>
+                            <Table.Td>
+                                <Text>{new Date(item.scheduledFor).toLocaleString()}</Text>
+                            </Table.Td>
+                            <Table.Td>
+                                <Text>{schedule.label}</Text>
+                                <Text fz="xs" c="dimmed">{schedule.detail}</Text>
+                            </Table.Td>
+                            <Table.Td>
+                                <Group gap="xs" wrap="nowrap">
+                                    {item.status === 'pending' && onEdit ? (
+                                        <Tooltip label="Edit" withArrow>
+                                            <ActionIcon
+                                                type="button"
+                                                aria-label={`Edit scheduled message ${messageText}`}
+                                                variant="subtle"
+                                                onClick={() => onEdit(item)}
+                                            >
+                                                <FiEdit2 aria-hidden={true} focusable="false" />
+                                            </ActionIcon>
+                                        </Tooltip>
+                                    ) : null}
+                                    <Tooltip label="Delete" withArrow>
+                                        <ActionIcon
+                                            type="button"
+                                            aria-label={`Delete scheduled message ${messageText}`}
+                                            variant="subtle"
+                                            disabled={!onDelete}
+                                            onClick={() => onDelete?.(item.id)}
+                                        >
+                                            <BsTrash aria-hidden={true} focusable="false" />
+                                        </ActionIcon>
                                     </Tooltip>
-                                </Table.Td>
-                                <Table.Td>
-                                    <Text>{item.type}</Text>
-                                </Table.Td>
-                                <Table.Td>
-                                    <Tooltip label={chatText} withArrow aria-label={chatText.toLowerCase()}>
-                                        <Text>{item.payload.message}</Text>
-                                    </Tooltip>
-                                </Table.Td>
-                                <Table.Td><Text>{date.toLocaleString()}</Text></Table.Td>
-                                <Table.Td style={{ alignContent: 'left' }}>
-                                    <Tooltip label={freq} withArrow aria-label={freq.toLowerCase()}>
-                                        <Text>{item.schedule.type === 'once' ? 'one-time' : item.schedule.type}</Text>
-                                    </Tooltip>
-                                </Table.Td>
-                                <Table.Td onClick={async () => {
-                                    if (onDelete && item.id) {
-                                        onDelete(Number.parseInt(item.id));
-                                    }
-                                }}>
-                                    <Tooltip label="Delete" withArrow aria-label='delete'>
-                                        <span>
-                                            <BsTrash />
-                                        </span>
-                                    </Tooltip>
-                                </Table.Td>
-                            </Table.Tr>
-                        );
-                    })}
-                </Table.Tbody>
-            </Table>
-        </Box>
-    );
-};
+                                </Group>
+                            </Table.Td>
+                        </Table.Tr>
+                    );
+                })}
+            </Table.Tbody>
+        </Table>
+    </TableScrollRegion>
+);

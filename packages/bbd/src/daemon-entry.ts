@@ -1,76 +1,155 @@
 import { startBbdBackend } from "./backend";
+import {
+    createDaemonPrivacyEraseShutdownResult,
+    parseDaemonPrivacyEraseShutdownRequest
+} from "@bluebubbles/admin-contract";
 import { createConsoleLogger } from "./core/logger";
 import { LogBuffer, bufferedConsoleSink } from "./core/logBuffer";
+import { createFatalProcessErrorHandlers } from "./bootstrap/processErrors";
+import {
+    reportDaemonEntryLog,
+    reportDaemonEntryReady,
+    reportDaemonEntryStartupFailure
+} from "./bootstrap/daemon";
+import { parseLegacyQueryAuthSetting } from "./api/authCompatibility";
+import { excludeFromBackups } from "./host-platform/backupExclusion";
+import {
+    receiveDaemonPrivateBootstrap,
+    type StructuralParentPort
+} from "./bootstrap/privateBootstrap";
 
 /**
  * The entry the Electron shell forks with `utilityProcess.fork()`. It runs the bbd
  * backend in its own Node process (so the ESM bbd never has to interleave with the
- * CJS webpack-bundled Electron main), reading all host-specific config from env that
- * the parent injects: Electron's userData path, the chosen port/password, and the
- * bundled UI directory. On boot it posts a `ready` message back over `parentPort`.
+ * CJS webpack-bundled Electron main). The shell injects non-secret host paths through
+ * an allowlisted environment and sends its two per-child capabilities through a
+ * dedicated, one-shot MessagePort. Port/password environment values are optional
+ * headless/test overrides; normal packaged runs read them from `config.db`. On boot
+ * it posts a `ready` message back over the long-lived `parentPort`.
  */
 const toPort = (v: string | undefined): number | undefined => (v && /^\d+$/.test(v) ? Number(v) : undefined);
+const deploymentMode = (
+    value: string | undefined
+): "packaged" | "electron_development" | "headless" =>
+    value === "packaged" || value === "electron_development" ? value : "headless";
 
-// Tee log lines into a ring buffer so the app's read-only `get-logs` channel can read them
-// (this same buffer is handed to the backend below). Without this the buffer stays empty,
-// because the backend uses THIS logger, not its own default.
+// Tee log lines into the bounded buffer used by durable logging, local clearing, and the closed
+// Electron child/preload live-log bridge (this same buffer is handed to the backend below). Without
+// this, the backend would receive an empty buffer because it uses THIS logger, not its own default.
 const logBuffer = new LogBuffer(500);
 const logger = createConsoleLogger("bbd", { sink: bufferedConsoleSink(logBuffer) });
 
-interface ParentPort {
+interface ParentPort extends StructuralParentPort {
     postMessage(message: unknown): void;
 }
-const parentPort = (process as unknown as { parentPort?: ParentPort }).parentPort;
 
-// Hot-path resilience (audit F19): a transient rejection/throw on the per-message ingestion
-// path (a flaky chat.db read, a webhook fetch, a push send) must NOT take the whole daemon
-// down — that turns one bad message into a service outage and a watchdog respawn loop. LOG
-// and keep running. We deliberately do NOT exit here: only a genuine fatal startup error
-// (the `.catch` on startBbdBackend below, which calls process.exit) should stop the process
-// so the parent/launchd watchdog respawns it. A truly corrupt state is still observable via
-// the logs; staying up keeps every other channel (socket, REST, scheduler) alive.
-process.on("unhandledRejection", reason => {
-    logger.error("unhandledRejection on the bbd hot path (continuing)", reason);
-});
-process.on("uncaughtException", err => {
-    logger.error("uncaughtException on the bbd hot path (continuing)", err);
-});
+const isParentPort = (value: unknown): value is ParentPort => {
+    if (value === null || typeof value !== "object") return false;
+    try {
+        return (
+            typeof Reflect.get(value, "on") === "function" &&
+            typeof Reflect.get(value, "off") === "function" &&
+            typeof Reflect.get(value, "postMessage") === "function"
+        );
+    } catch {
+        return false;
+    }
+};
 
-startBbdBackend({
-    userDataPath: process.env.BBD_USER_DATA,
-    messagesDir: process.env.BBD_MESSAGES_DIR,
-    port: toPort(process.env.BBD_PORT),
-    password: process.env.BBD_PASSWORD,
-    // Per-boot local-trust token the shell shares with its renderer (audit S1).
-    localAuthToken: process.env.BBD_LOCAL_AUTH || undefined,
-    // Plain HTTP stays loopback-only unless the host explicitly opts in (audit S4).
-    bindAll: process.env.BBD_BIND_ALL === "1",
-    privateApiSecret: process.env.BBD_PA_SECRET,
-    zrokBinPath: process.env.BBD_ZROK_BIN || undefined,
-    serveUiFrom: process.env.BBD_UI_DIR,
-    // Dir containing appResources/ — locates the bundled helper dylibs for injection.
-    resourcesDir: process.env.BBD_RESOURCES_DIR || undefined,
-    // Where the opt-in rolling log file goes — the folder "Open Log Location" opens.
-    logsDir: process.env.BBD_LOGS_DIR || undefined,
-    // Push a shell-only setting change (e.g. "Hide Dock Icon") to the Electron shell so it applies
-    // live without a relaunch. The shell's runtime listener handles `type: "shell-settings"`.
-    onShellSettingsChanged: s => parentPort?.postMessage({ type: "shell-settings", shellSettings: s }),
+const parentPortCandidate: unknown = Reflect.get(process, "parentPort");
+const parentPort = isParentPort(parentPortCandidate) ? parentPortCandidate : undefined;
+const parentPortInvalid = parentPortCandidate !== undefined && parentPort === undefined;
+const entryReporter = {
     logger,
-    logBuffer
-})
-    .then(running => {
-        logger.info(`bbd backend ready on :${running.port}`);
-        // shellSettings ride along so the Electron shell can apply dock/window/OS behaviors
-        // it alone controls (the shell doesn't read the daemon's config.db).
-        parentPort?.postMessage({ type: "ready", port: running.port, shellSettings: running.shellSettings });
-        const shutdown = (): void => {
-            void running.stop().finally(() => process.exit(0));
-        };
-        process.on("SIGTERM", shutdown);
-        process.on("SIGINT", shutdown);
-    })
-    .catch((err: unknown) => {
-        logger.error("bbd backend failed to start", err);
-        parentPort?.postMessage({ type: "error", message: err instanceof Error ? err.message : String(err) });
-        process.exit(1);
+    postMessage: (message: unknown): void => parentPort?.postMessage(message)
+};
+
+// Known hot-path failures are contained and logged by their owning service. Reaching a global
+// handler therefore means an unknown invariant may be broken; write through the synchronous
+// logger/file-log path, then let the parent/launchd watchdog restart a clean process.
+const fatalProcessErrors = createFatalProcessErrorHandlers({
+    logger,
+    exit: code => process.exit(code)
+});
+process.on("unhandledRejection", fatalProcessErrors.unhandledRejection);
+process.on("uncaughtException", fatalProcessErrors.uncaughtException);
+
+async function runDaemonEntry(): Promise<void> {
+    if (parentPortInvalid) throw new Error("utility process parent port is invalid");
+    // A utility process must receive one valid private bootstrap before it can bind.
+    // A genuinely standalone invocation has no Electron parent and starts without
+    // either local capability; secret-looking environment variables are never read.
+    const privateBootstrap = await receiveDaemonPrivateBootstrap(parentPort);
+
+    // receiveDaemonPrivateBootstrap does not resolve until the child has sent its
+    // acknowledgement, received the parent's completion signal, and closed the
+    // dedicated port. Descendants started below therefore cannot inherit that port.
+    const running = await startBbdBackend({
+        deploymentMode: parentPort
+            ? deploymentMode(process.env.BBD_DEPLOYMENT_MODE)
+            : "headless",
+        userDataPath: process.env.BBD_USER_DATA,
+        messagesDir: process.env.BBD_MESSAGES_DIR,
+        port: toPort(process.env.BBD_PORT),
+        password: process.env.BBD_PASSWORD,
+        localAuthToken: privateBootstrap?.localAuthToken,
+        uiSessionToken: privateBootstrap?.uiSessionToken,
+        // Secure default is off; only the exact operator opt-in `BBD_LEGACY_QUERY_AUTH=1` enables it.
+        legacyQueryAuth: parseLegacyQueryAuthSetting(process.env.BBD_LEGACY_QUERY_AUTH),
+        // Plain HTTP stays loopback-only unless the host explicitly opts in (audit S4).
+        bindAll: process.env.BBD_BIND_ALL === "1",
+        zrokBinPath: process.env.BBD_ZROK_BIN || undefined,
+        serveUiFrom: process.env.BBD_UI_DIR,
+        // Where the rolling log file goes — the folder "Open Log Location" opens.
+        logsDir: process.env.BBD_LOGS_DIR || undefined,
+        // Only production entrypoints opt into changing this Mac's Time Machine exclusions.
+        backupExcluder: excludeFromBackups,
+        // Push a shell-only setting change (e.g. "Hide Dock Icon") to the Electron shell so it applies
+        // live without a relaunch. The shell's runtime listener handles `type: "shell-settings"`.
+        onShellSettingsChanged: s => parentPort?.postMessage({ type: "shell-settings", shellSettings: s }),
+        onRendererLog: entry => reportDaemonEntryLog(entryReporter, entry),
+        logger,
+        logBuffer
     });
+
+    // shellSettings ride along so the Electron shell can apply dock/window/OS behaviors
+    // it alone controls (the shell doesn't read the daemon's config.db).
+    reportDaemonEntryReady(entryReporter, {
+        port: running.port,
+        shellSettings: running.shellSettings
+    });
+    if (parentPort) {
+        let privacyShutdownStarted = false;
+        const onPrivacyShutdownRequest = (event: { data?: unknown }): void => {
+            const request = parseDaemonPrivacyEraseShutdownRequest(event.data);
+            if (!request) return;
+            if (privacyShutdownStarted) {
+                parentPort.postMessage(
+                    createDaemonPrivacyEraseShutdownResult(request.nonce, "failed")
+                );
+                return;
+            }
+            privacyShutdownStarted = true;
+            parentPort.off("message", onPrivacyShutdownRequest);
+            void running.stopStrict().then(
+                () => {
+                    parentPort.postMessage(
+                        createDaemonPrivacyEraseShutdownResult(request.nonce, "complete")
+                    );
+                },
+                () => {
+                    parentPort.postMessage(
+                        createDaemonPrivacyEraseShutdownResult(request.nonce, "failed")
+                    );
+                }
+            );
+        };
+        parentPort.on("message", onPrivacyShutdownRequest);
+    }
+    // Daemon.start() registered its idempotent stop operation with HeadlessHostPlatform,
+    // which is the single owner of SIGTERM/SIGINT and process exit for this entrypoint.
+}
+
+void runDaemonEntry().catch((error: unknown) => {
+    reportDaemonEntryStartupFailure(error, entryReporter, code => process.exit(code));
+});

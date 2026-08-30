@@ -9,11 +9,9 @@ import { callPrivateApi } from "../private-api/call";
  */
 export class FaceTimeService {
     readonly #transport: PrivateApiTransport;
-    readonly #logger: Logger;
 
-    constructor(transport: PrivateApiTransport, logger: Logger) {
+    constructor(transport: PrivateApiTransport, _logger: Logger) {
         this.#transport = transport;
-        this.#logger = logger.child({ component: "FaceTimeService" });
     }
 
     async answer(callUuid: string): Promise<void> {

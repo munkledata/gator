@@ -38,6 +38,18 @@ test("counts UTF-8 bytes, not characters (multibyte text stays under the byte bu
     assert.ok(Buffer.byteLength(JSON.stringify(out), "utf8") <= 400, "stays under the byte budget");
 });
 
+test("counts JSON escapes when trimming quote, backslash, and newline-heavy text", () => {
+    const maxBytes = 128;
+    const dto = { guid: "g1", text: ['"', "\\", "\n"].join("").repeat(1000) };
+    const skeleton = { ...dto, text: "", textTruncated: true };
+    assert.ok(Buffer.byteLength(JSON.stringify(skeleton), "utf8") <= maxBytes, "non-text fields fit the cap");
+
+    const out = capMessagePushPayload(dto, maxBytes);
+    assert.equal(out.textTruncated, true);
+    assert.ok((out.text as string).endsWith("…"));
+    assert.ok(Buffer.byteLength(JSON.stringify(out), "utf8") <= maxBytes, "JSON-serialized output stays under the cap");
+});
+
 test("drops text entirely (no ellipsis) when the non-text fields alone blow the budget", () => {
     // The routing fields (a pathologically long guid) already exceed maxBytes, so there is
     // zero byte budget left for text: it must be emptied, and NOT get a dangling ellipsis.

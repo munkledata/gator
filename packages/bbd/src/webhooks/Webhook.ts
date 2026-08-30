@@ -8,6 +8,8 @@ export interface Webhook {
     /** Optional HMAC-SHA256 signing secret. */
     secret?: string;
     createdAt: number;
+    /** Approximate time the latest matched delivery attempt settled; null until first use. */
+    lastUsedAt?: number | null;
 }
 
 export interface CreateWebhook {
@@ -32,6 +34,8 @@ export interface WebhookStore {
     update(id: string, patch: UpdateWebhook): Promise<Webhook | null>;
     list(): Promise<Webhook[]>;
     delete(id: string): Promise<boolean>;
+    /** Record approximate delivery-attempt settlement without exposing endpoint or payload data. */
+    markUsed(id: string, usedAt: number): Promise<void>;
 }
 
 /** Apply an UpdateWebhook patch to a webhook, honoring the keep/clear secret semantics. */
@@ -62,6 +66,7 @@ export class InMemoryWebhookStore implements WebhookStore {
             url: input.url,
             events: input.events.length > 0 ? input.events : ["*"],
             createdAt: this.#now(),
+            lastUsedAt: null,
             ...(input.secret != null ? { secret: input.secret } : {})
         };
         this.#items.set(webhook.id, webhook);
@@ -82,5 +87,13 @@ export class InMemoryWebhookStore implements WebhookStore {
 
     async delete(id: string): Promise<boolean> {
         return this.#items.delete(id);
+    }
+
+    async markUsed(id: string, usedAt: number): Promise<void> {
+        const existing = this.#items.get(id);
+        if (!existing || !Number.isSafeInteger(usedAt) || usedAt < 0) return;
+        if (existing.lastUsedAt == null || usedAt > existing.lastUsedAt) {
+            this.#items.set(id, { ...existing, lastUsedAt: usedAt });
+        }
     }
 }

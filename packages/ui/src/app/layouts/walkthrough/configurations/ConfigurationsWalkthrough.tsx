@@ -6,18 +6,19 @@ import {
 import { AutoStartMethodField } from '../../../components/fields/AutoStartMethodField';
 import { AutoCaffeinateField } from '../../../components/fields/AutoCaffeinateField';
 import { OpenFindMyOnStartupField } from 'app/components/fields/OpenFindMyOnStartupField';
+import { PageTitle, SectionTitle } from '../../../components/PageHeading';
 
 
-export const ConfigurationsWalkthrough = (): JSX.Element => {
+export const ConfigurationsWalkthrough = (): React.JSX.Element => {
     return (
         <Box>
             <Box px={20}>
-                <Text fz='4xl'>Setup Complete!</Text>
+                <PageTitle>Setup Complete!</PageTitle>
                 <Text fz='md' mt={20}>
                     Congratulations, you have completed the Gator Server setup! Here are some useful features that
-                    you may want to checkout to customize your Gator experience!
+                    you may want to check out to customize your Gator experience!
                 </Text>
-                <Text fz='3xl' mt={20}>Features</Text>
+                <SectionTitle mt={20}>Features</SectionTitle>
                 <Box my={12} />
                 <OpenFindMyOnStartupField />
                 <Box my={12} />

@@ -28,6 +28,8 @@ describe("NotificationsTable", () => {
     test("renders a row per notification message (including an unknown type)", () => {
         renderWithProviders(<NotificationsTable notifications={makeNotifications()} />);
 
+        expect(screen.getByRole("region", { name: "Notifications table" }))
+            .toHaveAttribute("tabindex", "0");
         expect(screen.getByText("an error happened")).toBeInTheDocument();
         expect(screen.getByText("a warning occurred")).toBeInTheDocument();
         expect(screen.getByText("some info")).toBeInTheDocument();
@@ -43,10 +45,25 @@ describe("NotificationsTable", () => {
         // Read row: alert icon + read check-mark icon = 2 svgs. Unread row: alert icon only.
         expect(readRow.querySelectorAll("svg").length).toBe(2);
         expect(unreadRow.querySelectorAll("svg").length).toBe(1);
+        expect(readRow).toHaveTextContent("Warning");
+        expect(readRow).toHaveTextContent("Read");
+        expect(unreadRow).toHaveTextContent("Error");
+        expect(unreadRow).toHaveTextContent("Unread");
+        expect(Array.from(readRow.querySelectorAll("svg")).every(icon =>
+            icon.getAttribute("aria-hidden") === "true"
+        )).toBe(true);
+    });
+
+    test("renders understandable fallback text for an unknown alert type", () => {
+        renderWithProviders(<NotificationsTable notifications={makeNotifications()} />);
+
+        const row = screen.getByText("unknown type row").closest("tr") as HTMLElement;
+        expect(row).toHaveTextContent("Alert");
+        expect(row).toHaveTextContent("Unread");
     });
 
     test("renders the explanatory caption", () => {
         renderWithProviders(<NotificationsTable notifications={makeNotifications()} />);
-        expect(screen.getByText(/Alerts are normal to have/)).toBeInTheDocument();
+        expect(screen.getByText(/recurring or unresolved errors may need attention/)).toBeInTheDocument();
     });
 });

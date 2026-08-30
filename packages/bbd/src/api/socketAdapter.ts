@@ -1,20 +1,87 @@
 import type { Server, Socket } from "socket.io";
+import type { DeviceCredentialScope } from "@bluebubbles/admin-contract";
 import type { OperationRegistry } from "./registry";
-import { executeOperation, type AuthConfig } from "./execute";
-import { isTrustedLocal, checkPasswordAuth, clientIpForRateLimit } from "./auth";
+import { createInternalErrorEnvelope, executeOperation, type AuthConfig } from "./execute";
+import {
+    checkApiCredential,
+    clientIpForRateLimit,
+    isLoopbackAddress,
+    isUiSession,
+    UI_SESSION_HEADER
+} from "./auth";
+import type { AuthPrincipal } from "./authPrincipal";
 import type { Logger } from "../core/logger";
+import { formatSafeErrorMetadata } from "../core/safeError";
+import { legacyQueryAuthEnabled } from "./authCompatibility";
 
 export interface SocketAdapterDeps {
     logger: Logger;
     auth: AuthConfig;
+    /** Accept the renderer-only session on this listener. Must be opted in by the primary listener. */
+    allowUiSession?: boolean;
+}
+
+export interface SocketOperationOwner {
+    /** Reject new operation callbacks synchronously before listener shutdown begins. */
+    closeAdmission(): void;
+    /** Settle after every callback admitted by this exact listener, or reject on the fixed bound. */
+    drain(): Promise<void>;
+}
+
+const SOCKET_OPERATION_DRAIN_TIMEOUT_MS = 5_000;
+const SOCKET_OPERATION_DRAIN_INCOMPLETE_MESSAGE =
+    "socket operation shutdown did not complete";
+
+function createSocketOperationOwner(): SocketOperationOwner & {
+    admit(operation: () => Promise<void>): boolean;
+} {
+    const tasks = new Set<Promise<void>>();
+    let accepting = true;
+    return {
+        admit(operation) {
+            if (!accepting) return false;
+            // Install ownership before invoking peer-controlled operation/ack code in a microtask.
+            const task = Promise.resolve().then(operation);
+            tasks.add(task);
+            void task.then(
+                () => tasks.delete(task),
+                () => tasks.delete(task)
+            );
+            void task.catch(() => undefined);
+            return true;
+        },
+        closeAdmission() {
+            accepting = false;
+        },
+        async drain() {
+            const admitted = [...tasks];
+            if (admitted.length === 0) return;
+            const settled = Promise.allSettled(admitted).then(() => true);
+            const completed = await new Promise<boolean>(resolve => {
+                const timer = setTimeout(() => resolve(false), SOCKET_OPERATION_DRAIN_TIMEOUT_MS);
+                void settled.then(() => {
+                    clearTimeout(timer);
+                    resolve(true);
+                });
+            });
+            if (!completed) throw new Error(SOCKET_OPERATION_DRAIN_INCOMPLETE_MESSAGE);
+        }
+    };
 }
 
 /**
- * Authenticated sockets join this room; all server-push broadcasts target it, so an
- * unauthenticated connection can never receive message DTOs, logs, or config events
- * (audit S6).
+ * Shared-password and local renderer sockets join this compatibility room. Device sockets instead
+ * join one private room per granted scope, so a message credential cannot receive dashboard-only
+ * or server-configuration events. Sensitive diagnostics are never broadcast over Socket.IO; the
+ * packaged dashboard receives live logs through its narrow Electron preload bridge.
  */
 export const AUTHED_ROOM = "authed";
+export const SOCKET_AUTH_PRINCIPAL_DATA_KEY = "bbdAuthPrincipal";
+
+/** Internal room name for one already-validated persisted device scope. */
+export function deviceCredentialScopeRoom(scope: DeviceCredentialScope): string {
+    return `device-scope:${scope}`;
+}
 
 /**
  * Operations whose REST path lives under this prefix are NOT mounted as socket events — see
@@ -22,74 +89,223 @@ export const AUTHED_ROOM = "authed";
  */
 export const ADMIN_PATH_PREFIX = "/api/v1/admin/";
 
-function extractCredential(socket: Socket, data: unknown): string | undefined {
-    const a = (socket.handshake.auth ?? {}) as Record<string, unknown>;
-    const fromAuth = a["password"] ?? a["token"] ?? a["guid"];
-    if (typeof fromAuth === "string") return fromAuth;
-    const q = (socket.handshake.query ?? {}) as Record<string, unknown>;
-    const fromHandshake = q["password"] ?? q["guid"] ?? q["token"];
-    if (typeof fromHandshake === "string") return fromHandshake;
-    if (data && typeof data === "object") {
-        const d = data as Record<string, unknown>;
-        const fromData = d["password"] ?? d["guid"] ?? d["token"];
-        if (typeof fromData === "string") return fromData;
-    }
-    return undefined;
+type SocketCredentialSource =
+    | "none"
+    | "invalid_auth"
+    | "ui_session"
+    | "auth_password"
+    | "auth_token"
+    | "auth_guid"
+    | "query_password"
+    | "query_token"
+    | "query_guid";
+
+type DeprecatedSocketCredentialSource = Exclude<
+    SocketCredentialSource,
+    "none" | "invalid_auth" | "ui_session" | "auth_password"
+>;
+
+interface SocketCredential {
+    value?: string;
+    source: SocketCredentialSource;
 }
 
-/** The local-trust token a socket presents (handshake auth/query/header). */
-function extractLocalToken(socket: Socket): string | undefined {
-    const a = (socket.handshake.auth ?? {}) as Record<string, unknown>;
-    if (typeof a["localAuth"] === "string") return a["localAuth"];
-    const q = (socket.handshake.query ?? {}) as Record<string, unknown>;
-    if (typeof q["localAuth"] === "string") return q["localAuth"];
-    const h = (socket.handshake.headers ?? {})["x-bbd-local-auth"];
-    return typeof h === "string" ? h : undefined;
+const DEPRECATED_SOCKET_CREDENTIAL_SOURCES = new Set<SocketCredentialSource>([
+    "auth_guid",
+    "query_password",
+    "query_token",
+    "query_guid"
+]);
+
+/** Read an own property without trusting a handshake object supplied by the peer. */
+function readOwn(record: Record<string, unknown>, key: string): { present: boolean; value?: unknown } {
+    try {
+        if (!Object.prototype.hasOwnProperty.call(record, key)) return { present: false };
+        return { present: true, value: record[key] };
+    } catch {
+        // A proxy/getter failure is an invalid presented credential, never permission to fall back.
+        return { present: true };
+    }
+}
+
+function asRecord(value: unknown): Record<string, unknown> | null {
+    return typeof value === "object" && value !== null && !Array.isArray(value)
+        ? (value as Record<string, unknown>)
+        : null;
 }
 
 /**
- * Mount every operation as a Socket.IO handler (event = `op.socketEvent ?? op.name`).
+ * Resolve authentication exactly once from the Socket.IO handshake.
+ *
+ * `auth.password` is the supported shared-password transport and `auth.token` is the supported
+ * scoped-device transport. Reusing `auth.token` for the shared password, `auth.guid`, and the three
+ * query spellings remain temporarily compatible only behind the same explicit operator opt-in.
+ * They are classified even when disabled so deprecated uses produce fixed, redacted telemetry. A
+ * recognized-but-invalid or disabled auth-object field blocks query fallback: an attacker cannot
+ * make a higher-priority credential downgrade to a URL.
+ */
+function extractAuthObjectCredential(socket: Socket, allowLegacyAliases: boolean): SocketCredential | undefined {
+    const rawAuth = socket.handshake.auth;
+    const auth = asRecord(rawAuth);
+    if (rawAuth != null && auth === null) return { source: "invalid_auth" };
+
+    if (auth) {
+        for (const [key, source] of [
+            ["password", "auth_password"],
+            ["token", "auth_token"],
+            ["guid", "auth_guid"]
+        ] as const) {
+            const candidate = readOwn(auth, key);
+            if (!candidate.present) continue;
+            if (typeof candidate.value !== "string") return { source: "invalid_auth" };
+            return {
+                ...(source === "auth_password" || source === "auth_token" || allowLegacyAliases
+                    ? { value: candidate.value }
+                    : {}),
+                source
+            };
+        }
+    }
+
+    return undefined;
+}
+
+function extractQueryCredential(socket: Socket, allowLegacyQuery: boolean): SocketCredential {
+    const query = asRecord(socket.handshake.query);
+    if (!query) return { source: "none" };
+    for (const [key, source] of [
+        ["password", "query_password"],
+        ["token", "query_token"],
+        ["guid", "query_guid"]
+    ] as const) {
+        const candidate = readOwn(query, key);
+        if (!candidate.present) continue;
+        return typeof candidate.value === "string"
+            ? { ...(allowLegacyQuery ? { value: candidate.value } : {}), source }
+            : { source };
+    }
+    return { source: "none" };
+}
+
+interface PresentedUiSession {
+    present: boolean;
+    value?: string;
+}
+
+/** Header presence owns its auth decision, including malformed or duplicate header values. */
+function extractUiSessionHeader(socket: Socket): PresentedUiSession {
+    const header = socket.handshake.headers[UI_SESSION_HEADER];
+    if (header === undefined) return { present: false };
+    return typeof header === "string" ? { present: true, value: header } : { present: true };
+}
+
+/**
+ * Mount every socket-eligible operation as a handler (event = `op.socketEvent ?? op.name`).
+ * Operations under {@link ADMIN_PATH_PREFIX} remain REST-only by policy.
  *
  * Unlike the legacy adapter, the connection itself is authenticated **at handshake**:
- * a socket that presents neither the local token nor the password is disconnected
- * immediately (audit S6), so it never joins the broadcast room and never receives a
- * pushed event. Once authenticated, the connection is trusted for its events (the
- * shared {@link executeOperation} still re-checks per call as defense in depth) and a
- * request over the socket produces a byte-identical v1 envelope to the same request
- * over REST.
+ * a socket that presents neither an enabled raw-loopback renderer-session header nor a valid
+ * shared-password/device credential is disconnected immediately (audit S6), so it never joins the
+ * broadcast room and never receives a pushed event. Once authenticated, the connection can invoke
+ * eligible events; the shared
+ * {@link executeOperation} always receives `trusted:false`, so the socket surface can never become
+ * a local-administrator side door. Electron main performs privileged work through its closed REST
+ * proxy instead. A socket request produces the same v1 envelope as its REST counterpart.
  */
-export function mountSocket(io: Server, registry: OperationRegistry, deps: SocketAdapterDeps): void {
+export function mountSocket(
+    io: Server,
+    registry: OperationRegistry,
+    deps: SocketAdapterDeps
+): SocketOperationOwner {
+    const operationOwner = createSocketOperationOwner();
+    // The source vocabulary is closed and finite, so one warning per deprecated source is a hard
+    // bound even under connection floods. Messages contain no peer-controlled values.
+    const warnedDeprecatedSources = new Set<DeprecatedSocketCredentialSource>();
+    const warnDeprecatedSource = (source: SocketCredentialSource, force = false): void => {
+        // `auth.token` is deprecated only when it resolved to the shared password. The caller can
+        // make that decision only after authentication, so that one case is explicitly forced.
+        if (!force && !DEPRECATED_SOCKET_CREDENTIAL_SOURCES.has(source)) return;
+        const deprecated = source as DeprecatedSocketCredentialSource;
+        if (warnedDeprecatedSources.has(deprecated)) return;
+        warnedDeprecatedSources.add(deprecated);
+        deps.logger.warn(`socket authentication used deprecated credential transport; source=${deprecated}`);
+    };
+
     io.on("connection", (socket: Socket) => {
-        const localToken = extractLocalToken(socket);
-        const credential = extractCredential(socket, undefined);
-        const trusted = isTrustedLocal(localToken, deps.auth.localToken);
+        const allowLegacyAliases = legacyQueryAuthEnabled(deps.auth.legacyQueryAuth);
+        const explicitCredential = extractAuthObjectCredential(socket, allowLegacyAliases);
+        const uiSession = extractUiSessionHeader(socket);
+        // Credential precedence is intentionally fixed: a recognized auth-object credential field
+        // owns the decision, then a presented renderer-session header, and only then a legacy query
+        // credential. A bad higher-priority value can never downgrade to a lower-priority one.
+        const credential =
+            explicitCredential ??
+            (uiSession.present
+                ? { source: "ui_session" as const }
+                : extractQueryCredential(socket, allowLegacyAliases));
+        warnDeprecatedSource(credential.source);
+        const uiSessionAuthenticated =
+            !explicitCredential &&
+            uiSession.present &&
+            deps.allowUiSession === true &&
+            isLoopbackAddress(socket.handshake.address) &&
+            isUiSession(uiSession.value, deps.auth.uiSessionToken);
         // Behind the loopback reverse proxy (Caddy/zrok) every remote client's handshake address
         // is 127.0.0.1; resolve the real client IP from X-Forwarded-For so the brute-force limiter
         // keys per-client rather than one shared bucket (audit S3) — same helper as the REST path.
         const rateKey = clientIpForRateLimit(socket.handshake.address, socket.handshake.headers["x-forwarded-for"]);
 
-        // The handshake is a password surface, so it must enforce the SAME brute-force lockout
-        // as the REST/operation path (audit F8) — otherwise an attacker can hammer passwords by
-        // opening sockets. Route through the shared helper keyed on the resolved client IP: a
-        // locked key is rejected, a mismatch records a failure, a success resets the counter.
-        if (!trusted) {
-            const result = checkPasswordAuth(
-                credential,
+        let principal: AuthPrincipal | undefined = uiSessionAuthenticated
+            ? { kind: "ui-session" }
+            : undefined;
+        // A credential-bearing handshake enforces the SAME brute-force lockout as REST (audit F8).
+        // The UI session is a separate, per-boot capability and never reads or mutates that limiter.
+        if (!uiSessionAuthenticated) {
+            // A presented renderer-session header is its own password-free decision. Wrong,
+            // malformed, disabled-listener, and non-loopback cases fail without mutating the
+            // shared password limiter or falling back to query credentials.
+            if (!explicitCredential && uiSession.present) {
+                deps.logger.debug("socket authentication rejected; result=unauthorized");
+                socket.emit("unauthorized", { message: "authentication required" });
+                socket.disconnect(true);
+                return;
+            }
+            const decision = checkApiCredential(
+                credential.value,
                 deps.auth.password,
                 rateKey,
-                deps.auth.rateLimiter
+                deps.auth.rateLimiter,
+                deps.auth.deviceCredentials
             );
-            if (result !== "ok") {
-                const reason = result === "locked" ? "too many failed attempts" : "authentication required";
-                deps.logger.debug(
-                    `rejecting socket ${socket.id} from ${rateKey} (${result})`
-                );
+            // `auth.token` is the supported device-bearer field. Reusing it for the shared password
+            // remains available only behind the explicit legacy-alias switch.
+            const legacySharedPasswordToken =
+                credential.source === "auth_token" &&
+                decision.result === "ok" &&
+                decision.principal.kind === "shared-password";
+            if (legacySharedPasswordToken) warnDeprecatedSource("auth_token", true);
+            if (decision.result !== "ok" || (legacySharedPasswordToken && !allowLegacyAliases)) {
+                const locked = decision.result === "locked";
+                const reason = locked ? "too many failed attempts" : "authentication required";
+                const logResult = locked ? "locked" : "unauthorized";
+                deps.logger.debug(`socket authentication rejected; result=${logResult}`);
                 socket.emit("unauthorized", { message: reason });
                 socket.disconnect(true);
                 return;
             }
+            principal = decision.principal;
         }
-        void socket.join(AUTHED_ROOM);
+        if (!principal) {
+            socket.emit("unauthorized", { message: "authentication required" });
+            socket.disconnect(true);
+            return;
+        }
+        (socket.data as Record<string, unknown>)[SOCKET_AUTH_PRINCIPAL_DATA_KEY] = principal;
+        if (principal.kind === "device") {
+            for (const scope of principal.scopes) void socket.join(deviceCredentialScopeRoom(scope));
+        } else {
+            void socket.join(AUTHED_ROOM);
+        }
 
         for (const op of registry.all()) {
             // The socket surface must never be WIDER than the REST surface. A TLS-terminating
@@ -97,30 +313,50 @@ export function mountSocket(io: Server, registry: OperationRegistry, deps: Socke
             // at the edge reasonably believes the admin surface is unreachable — but every op is
             // also published here as an event name under `/socket.io/*`, which the same proxy
             // forwards. Keeping admin-path ops off the socket makes the edge filter meaningful
-            // instead of cosmetic (audit 2026-07-30 #2). The local dashboard is unaffected: it
-            // drives admin exclusively over REST with `x-bbd-local-auth` and never emits.
+            // instead of cosmetic (audit 2026-07-30 #2). Electron main's privileged proxy drives
+            // admin over REST with `x-bbd-local-auth`; it never needs an admin socket event.
             if (op.path?.startsWith(ADMIN_PATH_PREFIX)) continue;
             const event = op.socketEvent ?? op.name;
-            socket.on(event, async (data: unknown, ack?: (response: unknown) => void) => {
-                const envelope = await executeOperation(
-                    op,
-                    {
-                        input: data ?? {},
-                        credential: extractCredential(socket, data),
-                        rateLimitKey: rateKey,
-                        // Forward the connection's REAL trust value (the per-boot local-token
-                        // check from the handshake), NOT a blanket `true`. A password-only socket
-                        // must stay untrusted so executeOperation enforces the SAME op-level `auth`
-                        // + `adminOnly` gates it enforces over REST (audit F15) — otherwise any
-                        // remote password holder could invoke admin-only ops the REST path 403s.
-                        // Only the local admin UI (valid localToken) is trusted here.
-                        trusted
-                    },
-                    { logger: deps.logger },
-                    deps.auth
-                );
-                ack?.(envelope);
+            socket.on(event, (data: unknown, ack?: (response: unknown) => void) => {
+                operationOwner.admit(async () => {
+                    let envelope;
+                    try {
+                        envelope = await executeOperation(
+                            op,
+                            {
+                                input: data ?? {},
+                                // Reuse the one handshake decision. Event bodies are operation data,
+                                // never a second credential transport.
+                                rateLimitKey: rateKey,
+                                // Socket.IO intentionally has no local-admin credential transport.
+                                // Privileged calls use Electron main's closed REST proxy instead.
+                                trusted: false,
+                                principal
+                            },
+                            { logger: deps.logger },
+                            deps.auth
+                        );
+                    } catch (error) {
+                        // Covers any future invocation path accidentally added outside
+                        // executeOperation's own error boundary.
+                        envelope = createInternalErrorEnvelope(deps.logger, error, { kind: "socket-operation" });
+                    }
+
+                    if (typeof ack !== "function") return;
+                    try {
+                        // Await a promise-returning callback too, even though Socket.IO's public type is
+                        // synchronous, so a test/client shim cannot create an unhandled rejection here.
+                        await ack(envelope);
+                    } catch (error) {
+                        try {
+                            deps.logger.error(`socket acknowledgement failed; ${formatSafeErrorMetadata(error)}`);
+                        } catch {
+                            // A peer callback and the logger are both outside this boundary's control.
+                        }
+                    }
+                });
             });
         }
     });
+    return operationOwner;
 }

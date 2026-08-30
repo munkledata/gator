@@ -25,6 +25,7 @@ export class HandleReader {
     }
 
     getHandles(params: GetHandlesParams = {}): Record<string, unknown>[] {
+        if (this.#cols.length === 0) return [];
         const cols = this.#cols.map(c => `handle.${c}`).join(", ");
         const sql = `SELECT ${cols} FROM handle ORDER BY handle.ROWID ASC LIMIT @limit OFFSET @offset`;
         return this.#db.prepare(sql).all({ limit: params.limit ?? 1000, offset: params.offset ?? 0 }) as Record<
@@ -34,6 +35,7 @@ export class HandleReader {
     }
 
     getHandle(address: string): Record<string, unknown> | undefined {
+        if (this.#cols.length === 0) return undefined;
         const cols = this.#cols.map(c => `handle.${c}`).join(", ");
         const sql = `SELECT ${cols} FROM handle WHERE handle.id = @address LIMIT 1`;
         return this.#db.prepare(sql).get({ address }) as Record<string, unknown> | undefined;

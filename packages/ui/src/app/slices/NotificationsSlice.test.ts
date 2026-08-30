@@ -1,25 +1,14 @@
-import { describe, it, expect, vi, beforeEach } from "vitest";
+import { describe, it, expect } from "vitest";
 
-// clear() -> clearAlerts() and readAll() -> markAlertsAsRead() are IPC side-effects.
-// Mock the exact specifier the slice imports.
-vi.mock("../actions/NotificationActions", () => ({
-    clearAlerts: vi.fn().mockResolvedValue(undefined),
-    markAlertsAsRead: vi.fn().mockResolvedValue(undefined)
-}));
-
-import { clearAlerts, markAlertsAsRead } from "../actions/NotificationActions";
 import NotificationsReducer, {
     add,
     addAll,
     clear,
-    readAll,
-    NotificationItem
+    markReadLocally,
+    type NotificationItem
 } from "./NotificationsSlice";
 
-const mockClearAlerts = vi.mocked(clearAlerts);
-const mockMarkRead = vi.mocked(markAlertsAsRead);
-
-const note = (id: number, secondsAfterEpoch: number, read?: boolean): NotificationItem => ({
+const note = (id: string | number, secondsAfterEpoch: number, read?: boolean): NotificationItem => ({
     id,
     message: `msg-${id}`,
     type: "info",
@@ -28,10 +17,6 @@ const note = (id: number, secondsAfterEpoch: number, read?: boolean): Notificati
 });
 
 const baseState = (notifications: NotificationItem[] = [], max = 25) => ({ max, notifications });
-
-beforeEach(() => {
-    vi.clearAllMocks();
-});
 
 describe("NotificationsSlice.add", () => {
     it("adds a notification to the empty initial state", () => {
@@ -83,34 +68,54 @@ describe("NotificationsSlice.addAll", () => {
 });
 
 describe("NotificationsSlice.clear", () => {
-    it("empties the list and calls clearAlerts by default (delete defaults to true)", () => {
-        const next = NotificationsReducer(baseState([note(1, 10)]), clear({}));
-        expect(next.notifications).toEqual([]);
-        expect(mockClearAlerts).toHaveBeenCalledTimes(1);
-        // showToast defaults to true.
-        expect(mockClearAlerts).toHaveBeenCalledWith(true);
-    });
+    it("purely empties the list with its payload-free local action", () => {
+        const prev = baseState([note(1, 10)], 10);
+        const before = structuredClone(prev);
+        const action = clear();
+        const next = NotificationsReducer(prev, action);
 
-    it("empties the list WITHOUT calling clearAlerts when delete:false", () => {
-        const next = NotificationsReducer(baseState([note(1, 10)]), clear({ delete: false }));
         expect(next.notifications).toEqual([]);
-        expect(mockClearAlerts).not.toHaveBeenCalled();
-    });
-
-    it("forwards showToast:false into clearAlerts", () => {
-        NotificationsReducer(baseState([note(1, 10)]), clear({ showToast: false }));
-        expect(mockClearAlerts).toHaveBeenCalledWith(false);
+        expect(next.max).toBe(10);
+        expect(prev).toEqual(before);
+        expect(action).toEqual({ type: "notifications/clear", payload: undefined });
     });
 });
 
-describe("NotificationsSlice.readAll", () => {
-    it("marks only the unread notifications and forwards just their ids", () => {
-        const prev = baseState([note(1, 10, false), note(2, 20, true), note(3, 30, false)]);
-        const next = NotificationsReducer(prev, readAll());
+describe("NotificationsSlice.markReadLocally", () => {
+    it("marks only the exact requested ids without any remote side effect", () => {
+        const prev = baseState([
+            note(1, 10, false),
+            note("1", 20, false),
+            note(2, 30, true),
+            note(3, 40, false)
+        ]);
+        const next = NotificationsReducer(prev, markReadLocally([1, 2, 999]));
 
-        expect(next.notifications.every(n => n.read)).toBe(true);
-        // Already-read id 2 is excluded from the IPC payload.
-        expect(mockMarkRead).toHaveBeenCalledTimes(1);
-        expect(mockMarkRead).toHaveBeenCalledWith([1, 3]);
+        expect(next.notifications.map(notification => [notification.id, notification.read])).toEqual([
+            [1, true],
+            ["1", false],
+            [2, true],
+            [3, false]
+        ]);
+    });
+
+    it("does not mutate caller-owned state and preserves untouched notification objects", () => {
+        const prev = baseState([note(1, 10, false), note(2, 20, false)]);
+        const before = structuredClone(prev);
+        const next = NotificationsReducer(prev, markReadLocally([1]));
+
+        expect(prev).toEqual(before);
+        expect(next).not.toBe(prev);
+        expect(next.notifications[0]).not.toBe(prev.notifications[0]);
+        expect(next.notifications[1]).toBe(prev.notifications[1]);
+        expect(next.notifications.map(notification => notification.read)).toEqual([true, false]);
+    });
+
+    it("returns the existing state when no id matches", () => {
+        const prev = baseState([note(1, 10, false)]);
+        const next = NotificationsReducer(prev, markReadLocally(["missing"]));
+
+        expect(next).toBe(prev);
+        expect(prev.notifications[0].read).toBe(false);
     });
 });

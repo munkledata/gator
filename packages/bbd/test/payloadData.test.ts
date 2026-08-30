@@ -102,6 +102,43 @@ test("parsePayloadData maps Apple-Music-style specialization fallbacks (name/alb
     assert.equal(res.urlData[0]?.url, "https://music.apple.com/song");
 });
 
+test("parsePayloadData accepts usable specialization-only metadata", () => {
+    const blob = archive(
+        `<string>$null</string>` + // 0
+            `<dict><key>richLinkMetadata</key>${uid(2)}</dict>` + // 1
+            `<dict><key>specialization</key>${uid(3)}</dict>` + // 2: no top-level URL/title/imageMetadata
+            `<dict><key>name</key>${uid(4)}<key>album</key>${uid(5)}<key>artwork</key>${uid(6)}</dict>` + // 3
+            `<string>Specialized Song</string>` + // 4
+            `<string>Specialized Album</string>` + // 5
+            `<dict><key>NS.relative</key>${uid(7)}</dict>` + // 6: artwork NSURL
+            `<string>https://cdn.example.com/specialized-art.jpg</string>` // 7
+    );
+
+    assert.deepEqual(parsePayloadData(blob), {
+        urlData: [
+            {
+                url: null,
+                originalUrl: null,
+                title: "Specialized Song",
+                summary: "Specialized Album",
+                siteName: null,
+                itemType: null,
+                imageUrl: "https://cdn.example.com/specialized-art.jpg",
+                iconUrl: null,
+                videoUrl: null
+            }
+        ]
+    });
+
+    const empty = archive(
+        `<string>$null</string>` +
+            `<dict><key>richLinkMetadata</key>${uid(2)}</dict>` +
+            `<dict><key>specialization</key>${uid(3)}</dict>` +
+            `<dict></dict>`
+    );
+    assert.equal(parsePayloadData(empty), null, "an empty specialization remains unusable metadata");
+});
+
 test("parsePayloadData resolves an archived NSDictionary (NS.keys/NS.objects) metadata", () => {
     const blob = archive(
         `<string>$null</string>` + // 0

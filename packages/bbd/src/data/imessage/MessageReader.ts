@@ -96,6 +96,7 @@ export class MessageReader {
      * bounds memory per query, not total work.
      */
     readSince(cursor: Cursor, pageSize = 1000): ReadResult {
+        if (this.#columns.length === 0) return { rows: [], cursor };
         const { where, params } = buildDeltaQuery(cursor, this.#message);
         const sql =
             `SELECT ${this.#select()} FROM message ` +
@@ -215,7 +216,7 @@ export class MessageReader {
 
     /** Hydrate specific messages by GUID — the fast path when the dylib pushes a GUID. */
     byGuid(guids: readonly string[]): Record<string, unknown>[] {
-        if (guids.length === 0) return [];
+        if (guids.length === 0 || this.#columns.length === 0) return [];
         const placeholders = guids.map(() => "?").join(",");
         const sql = `SELECT ${this.#select()} FROM message WHERE message.guid IN (${placeholders})`;
         return this.#db.prepare(sql).all(...guids) as Record<string, unknown>[];

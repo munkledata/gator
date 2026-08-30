@@ -1,8 +1,13 @@
 # UI Coverage Plan — target: ≥70% line coverage in `packages/ui`
 
+> **Historical snapshot — superseded 2026-08-04.** This document preserves dated UI-coverage evidence.
+> For current priorities and open/closed status, use
+> [`REMEDIATION_PLAN_2026-08-03.md`](REMEDIATION_PLAN_2026-08-03.md) for current repository-wide status.
+
 > **STATUS: COMPLETED.** The ≥70% target was met (~85% lines reached across the waves) and the
 > floor is now **enforced** — `packages/ui/vite.config.ts` has `thresholds: { lines: 70,
-> statements: 70 }` active. Current UI suite: **69 test files / 454 tests**, all green. The
+> statements: 70 }` active. At the plan's completion checkpoint, the UI suite had **69 test files /
+> 454 tests**, all green. The
 > baseline and per-wave plan below are kept as the record of the work. (Minor plan-author drift,
 > now moot: there is no `ContactDialog` component, `src/app/actions/` has 6 files, not 7, and
 > `app/components/fields` has 24 files, not 27 — all covered.)
@@ -10,7 +15,7 @@
 Follow-up to `TEST_COVERAGE_PLAN.md` (executed 2026-07-13). Written so each task can be
 handed to an independent agent (Opus 4.8) as a self-contained prompt.
 
-## Where we are (measured 2026-07-14)
+## Historical baseline (measured 2026-07-14)
 
 Coverage tooling is already wired up (`@vitest/coverage-v8` installed; honest
 include/exclude configured in `packages/ui/vite.config.ts`; `src/index.tsx` bootstrap and

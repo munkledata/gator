@@ -10,31 +10,80 @@ import {
 import { createConsoleLogger } from "../src/core/logger";
 
 const silent = createConsoleLogger("t", { level: "fatal" });
+const ambientEnvironment: NodeJS.ProcessEnv = {
+    HOME: "/tmp/rcs-test-home",
+    PATH: process.env.PATH,
+    LANG: process.env.LANG,
+    BBD_LOCAL_AUTH: "must-not-reach-sidecar",
+    BBD_UI_SESSION: "must-not-reach-sidecar",
+    BBD_PASSWORD: "must-not-reach-sidecar",
+    AWS_SECRET_ACCESS_KEY: "must-not-reach-sidecar",
+    GITHUB_TOKEN: "must-not-reach-sidecar",
+    SSH_AUTH_SOCK: "/tmp/must-not-reach-sidecar.sock",
+    NODE_OPTIONS: "--require=/tmp/must-not-reach-sidecar.cjs",
+    DYLD_INSERT_LIBRARIES: "/tmp/must-not-reach-sidecar.dylib"
+};
 
-function fakeChild() {
-    let onStdout: ((c: unknown) => void) | undefined;
-    let onExit: ((c: unknown) => void) | undefined;
-    let onError: ((c: unknown) => void) | undefined;
-    const state = { killed: false, args: [] as string[], cmd: "", env: {} as NodeJS.ProcessEnv };
+type ProcessSignal = "SIGTERM" | "SIGKILL";
+
+function fakeChild(options: { exitOnSignal?: ProcessSignal | null } = {}) {
+    const stdoutListeners = new Set<(chunk: unknown) => void>();
+    const stderrListeners = new Set<(chunk: unknown) => void>();
+    const processListeners = {
+        exit: new Set<(arg: unknown) => void>(),
+        close: new Set<(arg: unknown) => void>(),
+        error: new Set<(arg: unknown) => void>()
+    };
+    const state = {
+        killed: false,
+        signals: [] as ProcessSignal[],
+        args: [] as string[],
+        cmd: "",
+        env: {} as NodeJS.ProcessEnv,
+        exitOnSignal: options.exitOnSignal === undefined ? ("SIGTERM" as ProcessSignal) : options.exitOnSignal,
+        killResults: new Map<ProcessSignal, boolean>(),
+        killErrors: new Map<ProcessSignal, unknown>()
+    };
+    const emitExit = (code: number | null): void => {
+        for (const listener of [...processListeners.exit]) listener(code);
+    };
+    const emitClose = (code: number | null): void => {
+        for (const listener of [...processListeners.close]) listener(code);
+    };
     const child: ChildHandle = {
-        stdout: { on: (_e, cb) => (onStdout = cb) },
-        stderr: { on: () => undefined },
+        stdout: { on: (_e, cb) => void stdoutListeners.add(cb) },
+        stderr: { on: (_e, cb) => void stderrListeners.add(cb) },
         on: (e, cb) => {
-            if (e === "exit") onExit = cb;
-            if (e === "error") onError = cb;
+            processListeners[e].add(cb);
         },
-        kill: () => {
+        kill: (requestedSignal = "SIGTERM") => {
+            const signal = requestedSignal as ProcessSignal;
             state.killed = true;
+            state.signals.push(signal);
+            const error = state.killErrors.get(signal);
+            if (error !== undefined) throw error;
+            if (state.killResults.get(signal) === false) return false;
+            if (state.exitOnSignal === signal) {
+                emitExit(signal === "SIGTERM" ? 0 : null);
+                emitClose(signal === "SIGTERM" ? 0 : null);
+            }
+            return true;
         }
     };
     return {
         child,
         state,
-        emitStdout: (s: string) => onStdout?.(s),
-        emitExit: (c: number) => onExit?.(c),
-        // Node emits `error` WITHOUT a following `exit` when the binary cannot be executed
-        // at all (ENOENT/EACCES) — the case that used to wedge #child non-null forever.
-        emitError: (e: Error) => onError?.(e)
+        emitStdout: (s: string) => {
+            for (const listener of [...stdoutListeners]) listener(s);
+        },
+        emitStderr: (s: string) => {
+            for (const listener of [...stderrListeners]) listener(s);
+        },
+        emitExit,
+        emitClose,
+        emitError: (error: Error) => {
+            for (const listener of [...processListeners.error]) listener(error);
+        }
     };
 }
 
@@ -53,6 +102,7 @@ function makeService(
         sessionFile: "/tmp/rcs-session.json",
         settings: () => settings,
         logger: silent,
+        environment: ambientEnvironment,
         spawn: (cmd, args, opts) => {
             spawns += 1;
             fc.state.cmd = cmd;
@@ -69,6 +119,7 @@ function makeService(
 
 test("rcs sidecar spawns the binary with the env contract and exposes port/secret", async () => {
     const t = makeService({ enabled: true, pingMinutes: 20 });
+    assert.equal(t.svc.isAvailable(), true, "the configured binary resolves as an available capability");
     await t.svc.start();
     assert.equal(t.spawns(), 1, "spawned once");
     assert.equal(t.fc.state.cmd, "gator-rcs");
@@ -79,6 +130,19 @@ test("rcs sidecar spawns the binary with the env contract and exposes port/secre
     assert.equal(t.fc.state.env.BBD_RCS_LOG_LEVEL, "info");
     assert.equal(t.fc.state.env.BBD_RCS_PING_MINUTES, "20");
     assert.ok((t.fc.state.env.BBD_RCS_SECRET ?? "").length > 0, "a per-boot secret is generated");
+    assert.equal(t.fc.state.env.HOME, ambientEnvironment.HOME, "ordinary runtime context remains available");
+    for (const key of [
+        "BBD_LOCAL_AUTH",
+        "BBD_UI_SESSION",
+        "BBD_PASSWORD",
+        "AWS_SECRET_ACCESS_KEY",
+        "GITHUB_TOKEN",
+        "SSH_AUTH_SOCK",
+        "NODE_OPTIONS",
+        "DYLD_INSERT_LIBRARIES"
+    ]) {
+        assert.equal(t.fc.state.env[key], undefined, `${key} must not reach the RCS sidecar`);
+    }
     // ...and the getters expose the reachable API surface for later prompts.
     assert.equal(t.svc.port, 8099);
     assert.equal(t.svc.secret, t.fc.state.env.BBD_RCS_SECRET);
@@ -86,12 +150,686 @@ test("rcs sidecar spawns the binary with the env contract and exposes port/secre
     await t.svc.stop();
 });
 
+test("rcs sidecar reports unavailable when neither a binary nor the dev fallback resolves", async () => {
+    const fc = fakeChild();
+    const faults: RcsSidecarFault[] = [];
+    let spawns = 0;
+    const svc = new RcsSidecarService({
+        binPath: "/definitely-missing-bbd-gator-rcs",
+        sessionFile: "/tmp/rcs-session.json",
+        settings: () => ({ enabled: true, pingMinutes: 20 }),
+        logger: silent,
+        spawn: () => {
+            spawns += 1;
+            return fc.child;
+        },
+        onFault: fault => faults.push(fault)
+    });
+
+    assert.equal(svc.isAvailable(), false);
+    assert.deepEqual(svc.health(), {
+        ok: false,
+        detail: "rcs sidecar unavailable: no compatible launch command was found",
+        classification: { state: "unhealthy", requirement: "required" }
+    });
+
+    await svc.start();
+    assert.equal(spawns, 0, "an unavailable capability must not attempt to spawn");
+    assert.equal(svc.isRunning(), false);
+    assert.equal(faults.at(-1)?.kind, "spawn-failed");
+    await svc.stop();
+});
+
+test("rcs sidecar never revives the retired go-run development fallback", async () => {
+    const fc = fakeChild();
+    let spawns = 0;
+    const svc = new RcsSidecarService({
+        binPath: "/definitely-missing-bbd-gator-rcs",
+        sessionFile: "/tmp/rcs-session.json",
+        settings: () => ({ enabled: true, pingMinutes: 20 }),
+        logger: silent,
+        spawn: () => {
+            spawns += 1;
+            return fc.child;
+        }
+    });
+
+    assert.equal(svc.isAvailable(), false);
+    await svc.start();
+    assert.equal(spawns, 0, "a source checkout is not an executable ownership boundary");
+    await svc.stop();
+});
+
 test("rcs sidecar does nothing when disabled", async () => {
     const t = makeService({ enabled: false, pingMinutes: 20 });
     await t.svc.start();
     assert.equal(t.spawns(), 0);
     assert.equal(t.svc.isRunning(), false);
-    assert.deepEqual(t.svc.health(), { ok: true, detail: "rcs disabled" });
+    assert.deepEqual(t.svc.health(), {
+        ok: true,
+        detail: "rcs disabled",
+        classification: { state: "healthy", requirement: "optional" }
+    });
+});
+
+test("clearing staged cookies prevents a failed in-flight replay from restoring them after unpair", async () => {
+    const fc = fakeChild();
+    const privateCookies = "SID=PRIVATE_STAGED_COOKIE_4b5f";
+    let appliedCookies = "";
+    let applyStarted!: () => void;
+    const started = new Promise<void>(resolve => {
+        applyStarted = resolve;
+    });
+    let rejectApply!: (error: Error) => void;
+    let status: RcsSidecarStatus = { paired: true, connected: true, state: "paired" };
+    const svc = new RcsSidecarService({
+        binPath: "gator-rcs",
+        sessionFile: "/tmp/rcs-session.json",
+        settings: () => ({ enabled: true, pingMinutes: 20 }),
+        logger: silent,
+        spawn: () => fc.child,
+        statusProbe: async () => status,
+        healthPollMs: 1,
+        cookieApply: async (_url, _secret, cookies) => {
+            appliedCookies = cookies;
+            applyStarted();
+            await new Promise<void>((_resolve, reject) => {
+                rejectApply = reject;
+            });
+        }
+    });
+
+    svc.allowStagedCookies();
+    assert.equal(svc.acceptsRecoveryCookies(), true);
+    assert.equal(svc.stageCookies(privateCookies), true);
+    await svc.start();
+    await started;
+    assert.equal(appliedCookies, privateCookies, "the cookie traversed the real replay path");
+    assert.equal(svc.hasStagedCookies, false, "an active replay is not also queued");
+
+    status = { paired: false, connected: false, state: "awaiting_cookies" };
+    svc.clearStagedCookies();
+    assert.equal(svc.acceptsRecoveryCookies(), false);
+    rejectApply(new Error(`late failure contains ${privateCookies}`));
+    await new Promise<void>(resolve => setImmediate(resolve));
+
+    assert.equal(svc.hasStagedCookies, false, "the stale replay rejection must not restore erased cookies");
+    assert.equal(svc.stageCookies(privateCookies), false, "later refreshes cannot undo an explicit unpair");
+    assert.equal(svc.hasStagedCookies, false);
+    await svc.stop();
+});
+
+test("a stale paired health response cannot reopen cookie staging after unpair", async () => {
+    const fc = fakeChild();
+    let probeStarted!: () => void;
+    const started = new Promise<void>(resolve => {
+        probeStarted = resolve;
+    });
+    let finishFirstProbe!: (status: RcsSidecarStatus) => void;
+    let probes = 0;
+    const svc = new RcsSidecarService({
+        binPath: "gator-rcs",
+        sessionFile: "/tmp/rcs-session.json",
+        settings: () => ({ enabled: true, pingMinutes: 20 }),
+        logger: silent,
+        spawn: () => fc.child,
+        healthPollMs: 1,
+        statusProbe: async () => {
+            probes += 1;
+            if (probes > 1) return { paired: false, connected: false, state: "awaiting_cookies" };
+            probeStarted();
+            return await new Promise<RcsSidecarStatus>(resolve => {
+                finishFirstProbe = resolve;
+            });
+        }
+    });
+
+    svc.allowStagedCookies();
+    await svc.start();
+    await started;
+    svc.clearStagedCookies();
+    finishFirstProbe({ paired: true, connected: true, state: "paired" });
+    await new Promise<void>(resolve => setImmediate(resolve));
+
+    assert.equal(
+        svc.stageCookies("SID=must-not-return-from-stale-health"),
+        false,
+        "the pre-unpair health result must not reverse the newer credential policy"
+    );
+    assert.equal(svc.hasStagedCookies, false);
+    await svc.stop();
+});
+
+test("a stale unpaired health response cannot cancel a newly accepted pairing", async () => {
+    const fc = fakeChild();
+    let probeStarted!: () => void;
+    const started = new Promise<void>(resolve => {
+        probeStarted = resolve;
+    });
+    let finishFirstProbe!: (status: RcsSidecarStatus) => void;
+    let probes = 0;
+    const svc = new RcsSidecarService({
+        binPath: "gator-rcs",
+        sessionFile: "/tmp/definitely-unpaired-rcs-session.json",
+        settings: () => ({ enabled: true, pingMinutes: 20 }),
+        logger: silent,
+        spawn: () => fc.child,
+        healthPollMs: 1,
+        statusProbe: async () => {
+            probes += 1;
+            if (probes > 1) return { paired: false, connected: false, state: "pairing" };
+            probeStarted();
+            return await new Promise<RcsSidecarStatus>(resolve => {
+                finishFirstProbe = resolve;
+            });
+        }
+    });
+
+    await svc.start();
+    await started;
+    svc.allowStagedCookies();
+    finishFirstProbe({ paired: false, connected: false, state: "awaiting_cookies" });
+    await new Promise<void>(resolve => setImmediate(resolve));
+
+    assert.equal(
+        svc.stageCookies("SID=new-pair-recovery-cookie"),
+        true,
+        "the pre-pairing health result must not reverse the newer user action"
+    );
+    assert.equal(svc.hasStagedCookies, true);
+    await svc.stop();
+});
+
+test("status probes stay single-flight through their deadline until the physical promise settles", async t => {
+    t.mock.timers.enable();
+    const fc = fakeChild();
+    const signals: Array<AbortSignal | undefined> = [];
+    const settle: Array<(status: RcsSidecarStatus | null) => void> = [];
+    const svc = new RcsSidecarService({
+        binPath: "gator-rcs",
+        sessionFile: "/tmp/rcs-single-flight-session.json",
+        settings: () => ({ enabled: true, pingMinutes: 20 }),
+        logger: silent,
+        spawn: () => fc.child,
+        healthPollMs: 100,
+        statusProbeTimeoutMs: 250,
+        statusProbe: (_url, _secret, signal) => {
+            signals.push(signal);
+            return new Promise<RcsSidecarStatus | null>(resolve => settle.push(resolve));
+        }
+    });
+
+    await svc.start();
+    try {
+        assert.equal(signals.length, 1);
+        assert.ok(signals[0], "the physical probe receives its run-owned lifecycle signal");
+        assert.equal(signals[0]?.aborted, false);
+
+        t.mock.timers.tick(249);
+        assert.equal(signals.length, 1, "later health ticks cannot overlap the active physical probe");
+        assert.equal(signals[0]?.aborted, false);
+
+        t.mock.timers.tick(1);
+        assert.equal(signals[0]?.aborted, true, "the finite probe deadline aborts its signal");
+        t.mock.timers.tick(1_000);
+        assert.equal(signals.length, 1, "deadline cancellation does not release an unsettled physical lease");
+
+        settle[0]?.({ paired: true, connected: true, state: "paired" });
+        await Promise.resolve();
+        await Promise.resolve();
+        assert.equal(svc.lastStatus(), null, "a deadline-aborted response cannot publish late status");
+        t.mock.timers.tick(100);
+        assert.equal(signals.length, 2, "a later tick may proceed only after the first promise physically settles");
+        assert.notEqual(signals[1], signals[0]);
+        assert.equal(signals[1]?.aborted, false, "the next physical probe receives a fresh controller");
+    } finally {
+        for (const resolve of settle) resolve(null);
+        await svc.stop();
+    }
+});
+
+test("default and oversized status-probe deadlines remain finite below the normal poll cadence", async t => {
+    t.mock.timers.enable();
+    const services: RcsSidecarService[] = [];
+    const settle: Array<(status: RcsSidecarStatus | null) => void> = [];
+    const signals: Array<AbortSignal | undefined> = [];
+
+    for (const timeout of [undefined, Number.MAX_SAFE_INTEGER]) {
+        const fc = fakeChild();
+        const svc = new RcsSidecarService({
+            binPath: "gator-rcs",
+            sessionFile: "/tmp/rcs-bounded-deadline-session.json",
+            settings: () => ({ enabled: true, pingMinutes: 20 }),
+            logger: silent,
+            spawn: () => fc.child,
+            ...(timeout === undefined ? {} : { statusProbeTimeoutMs: timeout }),
+            statusProbe: (_url, _secret, signal) => {
+                signals.push(signal);
+                return new Promise<RcsSidecarStatus | null>(resolve => settle.push(resolve));
+            }
+        });
+        services.push(svc);
+        await svc.start();
+    }
+
+    try {
+        t.mock.timers.tick(9_999);
+        assert.equal(signals.length, 2);
+        assert.ok(signals.every(signal => signal?.aborted === false));
+
+        t.mock.timers.tick(5_000);
+        assert.ok(
+            signals.every(signal => signal?.aborted === true),
+            "the default and clamped maximum both expire before another normal health tick"
+        );
+        assert.equal(signals.length, 2, "deadline expiry cannot start replacement physical probes");
+    } finally {
+        for (const resolve of settle) resolve(null);
+        await Promise.all(services.map(svc => svc.stop()));
+    }
+});
+
+test("supervisor status responses are bounded and validated before authority", async t => {
+    t.mock.timers.enable();
+    const privateCookies = "SID=PRIVATE_STATUS_VALIDATION_COOKIE";
+    let getterReads = 0;
+    const proxyReads: PropertyKey[] = [];
+    let additiveReads = 0;
+    const accessorStatus = Object.create(null, {
+        paired: {
+            enumerable: true,
+            get: () => {
+                getterReads += 1;
+                return true;
+            }
+        },
+        connected: { enumerable: true, value: true },
+        state: { enumerable: true, value: "paired" }
+    });
+    const proxyStatus = new Proxy(
+        { paired: true, connected: true, state: "paired" },
+        {
+            get: (_target, key) => {
+                proxyReads.push(key);
+                if (key === "then") return undefined;
+                throw new Error("PRIVATE_STATUS_PROXY_VALUE");
+            }
+        }
+    );
+    const validStatus: Record<string, unknown> = {
+        paired: true,
+        connected: true,
+        state: "paired",
+        phoneID: "pixel-9",
+        lastPhoneResponse: "2026-08-27T12:34:56Z",
+        phoneResponding: true,
+        browserActive: false
+    };
+    Object.defineProperty(validStatus, "additivePrivateField", {
+        enumerable: true,
+        get: () => {
+            additiveReads += 1;
+            throw new Error("PRIVATE_ADDITIVE_STATUS_VALUE");
+        }
+    });
+    const candidates: unknown[] = [
+        null,
+        [],
+        { paired: "true", connected: false, state: "awaiting_cookies" },
+        { paired: true, connected: false, state: "unknown" },
+        { paired: false, connected: true, state: "pairing" },
+        accessorStatus,
+        proxyStatus,
+        validStatus
+    ];
+    const fc = fakeChild();
+    const applied: string[] = [];
+    const svc = new RcsSidecarService({
+        binPath: "gator-rcs",
+        sessionFile: "/tmp/definitely-unpaired-status-validation-session.json",
+        settings: () => ({ enabled: true, pingMinutes: 20 }),
+        logger: silent,
+        spawn: () => fc.child,
+        healthPollMs: 100,
+        statusProbeTimeoutMs: 500,
+        statusProbe: async () => candidates.shift(),
+        cookieApply: async (_url, _secret, cookies) => {
+            applied.push(cookies);
+        }
+    });
+
+    svc.allowStagedCookies();
+    assert.equal(svc.stageCookies(privateCookies), true);
+    await svc.start();
+    try {
+        for (let index = 0; index < 7; index += 1) {
+            await Promise.resolve();
+            await Promise.resolve();
+            assert.equal(svc.lastStatus(), null, `malformed status ${index} has no health authority`);
+            assert.equal(svc.hasStagedCookies, true, `malformed status ${index} cannot clear staged cookies`);
+            assert.deepEqual(applied, [], `malformed status ${index} cannot replay staged cookies`);
+            if (index < 6) t.mock.timers.tick(100);
+        }
+        assert.equal(getterReads, 0, "known accessors are rejected without reading their value");
+        assert.ok(proxyReads.length > 0, "Promise resolution performs its required thenable check");
+        assert.ok(
+            proxyReads.every(key => key === "then"),
+            "the validator rejects a Proxy without reading any status or private-value field"
+        );
+
+        t.mock.timers.tick(100);
+        await Promise.resolve();
+        await Promise.resolve();
+        await Promise.resolve();
+        assert.deepEqual(svc.lastStatus(), {
+            paired: true,
+            connected: true,
+            state: "paired",
+            phoneID: "pixel-9",
+            lastPhoneResponse: "2026-08-27T12:34:56Z",
+            phoneResponding: true,
+            browserActive: false
+        });
+        assert.equal(additiveReads, 0, "unrelated additive accessors are stripped without evaluation");
+        assert.deepEqual(applied, [privateCookies], "only the validated paired snapshot may replay cookies");
+        validStatus["paired"] = false;
+        validStatus["state"] = "failed";
+        assert.equal(svc.lastStatus()?.paired, true, "stored status is detached from later adapter mutation");
+        assert.equal(svc.lastStatus()?.state, "paired");
+    } finally {
+        await svc.stop();
+    }
+
+    const fetchDescriptor = Object.getOwnPropertyDescriptor(globalThis, "fetch");
+    assert.ok(fetchDescriptor);
+    const nonOkChild = fakeChild();
+    const boundedChild = fakeChild();
+    let fetchCalls = 0;
+    let nonOkBodyCancelled = 0;
+    let nonOkBodyReads = 0;
+    let markNonOkDiscarded!: () => void;
+    const nonOkDiscarded = new Promise<void>(resolve => {
+        markNonOkDiscarded = resolve;
+    });
+    let readerCancelled = 0;
+    let markProbeRejected!: () => void;
+    const probeRejected = new Promise<void>(resolve => {
+        markProbeRejected = resolve;
+    });
+    const boundedLogger = createConsoleLogger("bounded-status-test", { level: "fatal" });
+    boundedLogger.debug = () => markProbeRejected();
+    let markValidApplied!: () => void;
+    const validApplied = new Promise<void>(resolve => {
+        markValidApplied = resolve;
+    });
+    let nonOkApplyCalls = 0;
+    const nonOkSvc = new RcsSidecarService({
+        binPath: "gator-rcs",
+        sessionFile: "/tmp/definitely-unpaired-non-ok-status-session.json",
+        settings: () => ({ enabled: true, pingMinutes: 20 }),
+        logger: silent,
+        spawn: () => nonOkChild.child,
+        healthPollMs: 100,
+        statusProbeTimeoutMs: 500,
+        cookieApply: async () => {
+            nonOkApplyCalls += 1;
+        }
+    });
+    const boundedSvc = new RcsSidecarService({
+        binPath: "gator-rcs",
+        sessionFile: "/tmp/definitely-unpaired-bounded-status-session.json",
+        settings: () => ({ enabled: true, pingMinutes: 20 }),
+        logger: boundedLogger,
+        spawn: () => boundedChild.child,
+        healthPollMs: 100,
+        statusProbeTimeoutMs: 500,
+        cookieApply: async (_url, _secret, cookies) => {
+            assert.equal(cookies, privateCookies);
+            markValidApplied();
+        }
+    });
+    try {
+        Object.defineProperty(globalThis, "fetch", {
+            ...fetchDescriptor,
+            value: (async () => {
+                fetchCalls += 1;
+                if (fetchCalls === 1) {
+                    return {
+                        ok: false,
+                        status: 503,
+                        body: {
+                            cancel: async () => {
+                                nonOkBodyCancelled += 1;
+                                markNonOkDiscarded();
+                            },
+                            getReader: () => {
+                                nonOkBodyReads += 1;
+                                throw new Error("non-2xx status bodies must be discarded, not read");
+                            }
+                        }
+                    } as unknown as Response;
+                }
+                if (fetchCalls === 2) {
+                    let read = false;
+                    return {
+                        ok: true,
+                        status: 200,
+                        body: {
+                            cancel: async () => undefined,
+                            getReader: () => ({
+                                read: async () => {
+                                    if (read) return { done: true };
+                                    read = true;
+                                    return { done: false, value: Buffer.alloc(64 * 1024 + 1, 0x61) };
+                                },
+                                cancel: async () => {
+                                    readerCancelled += 1;
+                                }
+                            })
+                        }
+                    } as unknown as Response;
+                }
+                return {
+                    ok: true,
+                    status: 200,
+                    body: null,
+                    text: async () =>
+                        JSON.stringify({
+                            paired: true,
+                            connected: false,
+                            state: "paired",
+                            phoneID: "",
+                            lastPhoneResponse: "",
+                            phoneResponding: false,
+                            browserActive: false,
+                            additive: "ignored"
+                        })
+                } as unknown as Response;
+            }) as typeof fetch
+        });
+
+        nonOkSvc.allowStagedCookies();
+        assert.equal(nonOkSvc.stageCookies(privateCookies), true);
+        await nonOkSvc.start();
+        t.mock.timers.tick(100);
+        await nonOkDiscarded;
+        assert.equal(nonOkBodyCancelled, 1, "the default probe discards a non-2xx body");
+        assert.equal(nonOkBodyReads, 0, "the non-2xx body is never parsed");
+        assert.equal(nonOkSvc.lastStatus(), null, "non-2xx status has no supervisor authority");
+        assert.equal(nonOkSvc.hasStagedCookies, true, "non-2xx status cannot clear staged cookies");
+        assert.equal(nonOkApplyCalls, 0, "non-2xx status cannot replay staged cookies");
+        await nonOkSvc.stop();
+
+        boundedSvc.allowStagedCookies();
+        assert.equal(boundedSvc.stageCookies(privateCookies), true);
+        await boundedSvc.start();
+        t.mock.timers.tick(100);
+        await probeRejected;
+        assert.equal(readerCancelled, 1, "the default probe cancels a response beyond 64 KiB");
+        assert.equal(boundedSvc.lastStatus(), null, "oversized status has no supervisor authority");
+
+        t.mock.timers.tick(100);
+        assert.equal(fetchCalls, 3, "the oversized physical probe settles before the next poll");
+        await validApplied;
+        assert.deepEqual(
+            boundedSvc.lastStatus(),
+            {
+                paired: true,
+                connected: false,
+                state: "paired",
+                phoneID: "",
+                lastPhoneResponse: "",
+                phoneResponding: false,
+                browserActive: false
+            },
+            "a later bounded full sidecar response recovers normally"
+        );
+    } finally {
+        await nonOkSvc.stop();
+        await boundedSvc.stop();
+        Object.defineProperty(globalThis, "fetch", fetchDescriptor);
+    }
+});
+
+test("stop aborts an admitted status probe but does not wait for an abort-ignoring dependency", async t => {
+    t.mock.timers.enable();
+    const fc = fakeChild();
+    let signal: AbortSignal | undefined;
+    let settleProbe!: (status: RcsSidecarStatus | null) => void;
+    const svc = new RcsSidecarService({
+        binPath: "gator-rcs",
+        sessionFile: "/tmp/rcs-stop-probe-session.json",
+        settings: () => ({ enabled: true, pingMinutes: 20 }),
+        logger: silent,
+        spawn: () => fc.child,
+        healthPollMs: 100,
+        statusProbeTimeoutMs: 10_000,
+        statusProbe: (_url, _secret, probeSignal) => {
+            signal = probeSignal;
+            return new Promise<RcsSidecarStatus | null>(resolve => {
+                settleProbe = resolve;
+            });
+        }
+    });
+
+    await svc.start();
+    t.mock.timers.tick(100);
+    assert.ok(signal);
+
+    const stopping = svc.stop();
+    let stopSettled = false;
+    void stopping.then(() => {
+        stopSettled = true;
+    });
+    await Promise.resolve();
+    await Promise.resolve();
+
+    assert.equal(signal?.aborted, true, "stop synchronously aborts the exact run's probe");
+    assert.equal(stopSettled, true, "an abort-ignoring probe cannot hold the process stop open");
+    await stopping;
+
+    settleProbe({ paired: true, connected: true, state: "failed" });
+    await Promise.resolve();
+    await Promise.resolve();
+    assert.equal(svc.lastStatus(), null, "a late stopped-run response cannot restore health state");
+});
+
+test("child exit aborts A's probe and the replacement B receives fresh ownership", async t => {
+    t.mock.timers.enable();
+    const runA = fakeChild();
+    const runB = fakeChild();
+    const children = [runA, runB];
+    const signals: Array<AbortSignal | undefined> = [];
+    const settle: Array<(status: RcsSidecarStatus | null) => void> = [];
+    let spawns = 0;
+    const svc = new RcsSidecarService({
+        binPath: "gator-rcs",
+        sessionFile: "/tmp/definitely-unpaired-probe-generation-session.json",
+        settings: () => ({ enabled: true, pingMinutes: 20 }),
+        logger: silent,
+        spawn: () => children[spawns++]!.child,
+        healthPollMs: 100,
+        statusProbeTimeoutMs: 10_000,
+        restartDelayMs: () => 0,
+        statusProbe: (_url, _secret, signal) => {
+            signals.push(signal);
+            return new Promise<RcsSidecarStatus | null>(resolve => settle.push(resolve));
+        }
+    });
+
+    await svc.start();
+    try {
+        t.mock.timers.tick(100);
+        assert.ok(signals[0]);
+        runA.emitExit(1);
+        assert.equal(signals[0]?.aborted, true, "the exact terminal run aborts its physical probe");
+
+        t.mock.timers.tick(0);
+        await Promise.resolve();
+        assert.equal(spawns, 2, "the current unexpected exit still restarts exactly once");
+        t.mock.timers.tick(100);
+        assert.equal(signals.length, 2);
+        assert.ok(signals[1]);
+        assert.notEqual(signals[1], signals[0]);
+        assert.equal(signals[1]?.aborted, false, "B owns a fresh, un-aborted probe signal");
+
+        settle[0]?.({ paired: true, connected: false, state: "failed" });
+        await Promise.resolve();
+        await Promise.resolve();
+        assert.equal(svc.lastStatus(), null, "late A status cannot become B's health truth");
+        assert.equal(svc.acceptsRecoveryCookies(), false, "late A cannot change B's pairing policy");
+
+        const statusB: RcsSidecarStatus = { paired: true, connected: false, state: "paired" };
+        settle[1]?.(statusB);
+        await Promise.resolve();
+        await Promise.resolve();
+        assert.deepEqual(svc.lastStatus(), statusB);
+        assert.equal(svc.health().ok, true, "connected:false remains informational for current B");
+    } finally {
+        for (const resolve of settle) resolve(null);
+        await svc.stop();
+    }
+});
+
+test("a synchronous status-probe throw is contained and a later tick can recover", async t => {
+    t.mock.timers.enable();
+    const fc = fakeChild();
+    const privateCanary = "violet-probe-throw /Users/alice/private token=secret";
+    const debugMessages: string[] = [];
+    const status: RcsSidecarStatus = { paired: true, connected: false, state: "paired" };
+    let calls = 0;
+    const logger = {
+        ...silent,
+        debug: (...args: unknown[]) => debugMessages.push(args.map(String).join(" "))
+    } as unknown as typeof silent;
+    const svc = new RcsSidecarService({
+        binPath: "gator-rcs",
+        sessionFile: "/tmp/rcs-sync-throw-session.json",
+        settings: () => ({ enabled: true, pingMinutes: 20 }),
+        logger,
+        spawn: () => fc.child,
+        healthPollMs: 100,
+        statusProbeTimeoutMs: 1_000,
+        statusProbe: () => {
+            calls += 1;
+            if (calls === 1) throw Object.assign(new Error(privateCanary), { code: "EIO" });
+            return Promise.resolve(status);
+        }
+    });
+
+    await svc.start();
+    try {
+        assert.doesNotThrow(() => t.mock.timers.tick(100));
+        await Promise.resolve();
+        await Promise.resolve();
+
+        assert.equal(calls, 2);
+        assert.deepEqual(svc.lastStatus(), status);
+        assert.match(debugMessages.join("\n"), /status poll failed; code=EIO/);
+        assert.doesNotMatch(debugMessages.join("\n"), /violet-probe-throw|alice|token=secret/);
+    } finally {
+        await svc.stop();
+    }
 });
 
 test("an unexpected child exit auto-restarts on the next macrotask", async () => {
@@ -162,7 +900,7 @@ test("exhausting the burst does NOT give up — it descends to the slow ladder a
     // The outage must be legible, not reported as "starting".
     const h = t.svc.health();
     assert.equal(h.ok, false);
-    assert.match(h.detail ?? "", /failing to start/);
+    assert.match(h.detail ?? "", /repeatedly failed to start|slow schedule/);
     await t.svc.stop();
 });
 
@@ -181,25 +919,31 @@ test("a live /status resets the restart budget so the next crash gets a full bur
     await t.svc.stop();
 });
 
-test("a spawn error (ENOENT) settles the child and schedules a restart", async () => {
-    // Node emits `error` with NO following `exit` when the binary cannot be executed. The old
-    // handler only logged, leaving #child non-null forever: isRunning() reported a running
-    // sidecar that had never existed, and no restart was ever scheduled.
+test("a process error alone retains ownership until close confirms termination", async () => {
+    // `error` can describe a failed operation on an otherwise-live child. A failed spawn is
+    // followed by `close`; until that terminal event arrives, replacing the child could overlap
+    // two OS processes.
     const t = makeService({ enabled: true, pingMinutes: 20 });
     await t.svc.start();
     assert.equal(t.svc.isRunning(), true);
     t.fc.emitError(Object.assign(new Error("spawn gator-rcs ENOENT"), { code: "ENOENT" }));
     await new Promise(r => setTimeout(r, 5));
-    assert.equal(t.spawns(), 2, "a spawn error must schedule a restart, not wedge silently");
+    assert.equal(t.spawns(), 1, "an error without exit/close cannot release process ownership");
+    assert.equal(t.svc.isRunning(), true);
+
+    t.fc.emitClose(null);
+    await new Promise(r => setTimeout(r, 5));
+    assert.equal(t.spawns(), 2, "close confirms termination and permits one restart");
     assert.match(t.svc.lastExitReason ?? "", /ENOENT/);
     await t.svc.stop();
 });
 
-test("error and exit for the same child settle only once (no double restart)", async () => {
+test("error, exit, and close for the same child settle only once (no double restart)", async () => {
     const t = makeService({ enabled: true, pingMinutes: 20 });
     await t.svc.start();
     t.fc.emitError(new Error("boom"));
-    t.fc.emitExit(1); // Node may emit BOTH for one child
+    t.fc.emitExit(1);
+    t.fc.emitClose(1); // Node normally emits close after exit; both belong to one termination.
     await new Promise(r => setTimeout(r, 10));
     assert.equal(t.spawns(), 2, "one crash produces exactly one respawn");
     await t.svc.stop();
@@ -213,6 +957,11 @@ test("refresh() restarts the child, and stops it when rcs is disabled", async ()
 
     await t.svc.refresh();
     assert.equal(t.spawns(), 2, "refresh() relaunches to pick up changed settings");
+    assert.deepEqual(
+        t.fc.state.signals,
+        ["SIGTERM"],
+        "a synchronous exit inside kill must clear the stop fence before replacement"
+    );
     assert.equal(t.svc.isRunning(), true);
 
     settings.enabled = false;
@@ -232,6 +981,263 @@ test("stop() kills the child and prevents an auto-restart", async () => {
     assert.equal(t.spawns(), 1, "no restart after an intentional stop");
 });
 
+test("stop waits for a real terminal event and is single-flight while SIGTERM is pending", async () => {
+    const fc = fakeChild({ exitOnSignal: null });
+    const svc = new RcsSidecarService({
+        binPath: "gator-rcs",
+        sessionFile: "/tmp/rcs-session.json",
+        settings: () => ({ enabled: true, pingMinutes: 20 }),
+        logger: silent,
+        spawn: () => fc.child,
+        statusProbe: async () => null,
+        healthPollMs: 60_000,
+        stopGraceMs: 1_000,
+        stopKillTimeoutMs: 1_000
+    });
+    await svc.start();
+
+    const stopping = svc.stop();
+    assert.equal(svc.stop(), stopping, "concurrent callers share the exact physical stop lease");
+    let settled = false;
+    void stopping.then(() => {
+        settled = true;
+    });
+    await new Promise<void>(resolve => setImmediate(resolve));
+
+    assert.deepEqual(fc.state.signals, ["SIGTERM"]);
+    assert.equal(settled, false, "SIGTERM delivery is not evidence that the process exited");
+    assert.equal(svc.isRunning(), true, "ownership remains until exit or close");
+
+    fc.emitExit(0);
+    fc.emitClose(0);
+    await stopping;
+    assert.equal(settled, true);
+    assert.equal(svc.isRunning(), false);
+});
+
+test("stop escalates once to SIGKILL after the graceful deadline", async () => {
+    const fc = fakeChild({ exitOnSignal: "SIGKILL" });
+    const svc = new RcsSidecarService({
+        binPath: "gator-rcs",
+        sessionFile: "/tmp/rcs-session.json",
+        settings: () => ({ enabled: true, pingMinutes: 20 }),
+        logger: silent,
+        spawn: () => fc.child,
+        statusProbe: async () => null,
+        healthPollMs: 60_000,
+        stopGraceMs: 5,
+        stopKillTimeoutMs: 50
+    });
+    await svc.start();
+    await svc.stop();
+
+    assert.deepEqual(fc.state.signals, ["SIGTERM", "SIGKILL"]);
+    assert.equal(svc.isRunning(), false);
+});
+
+test("a no-exit child fails finitely, retains ownership, and permits a fresh start only after late close", async () => {
+    const privateProse = "violet-stop-canary password=secret /Users/alice/private";
+    const captured: string[] = [];
+    const logger = {
+        ...silent,
+        warn: (...args: unknown[]) => captured.push(args.map(String).join(" ")),
+        error: (...args: unknown[]) => captured.push(args.map(String).join(" "))
+    } as unknown as typeof silent;
+    const runA = fakeChild({ exitOnSignal: null });
+    const runB = fakeChild();
+    const children = [runA, runB];
+    let spawns = 0;
+    const svc = new RcsSidecarService({
+        binPath: "gator-rcs",
+        sessionFile: "/tmp/rcs-session.json",
+        settings: () => ({ enabled: true, pingMinutes: 20 }),
+        logger,
+        spawn: () => children[spawns++]!.child,
+        statusProbe: async () => null,
+        healthPollMs: 60_000,
+        stopGraceMs: 5,
+        stopKillTimeoutMs: 5
+    });
+    await svc.start();
+
+    const stopping = svc.stop();
+    const fixedFailure = {
+        name: "RcsSidecarStopError",
+        message: "rcs sidecar did not exit after forced termination"
+    };
+    await assert.rejects(stopping, fixedFailure);
+    const retained = svc.stop();
+    assert.equal(retained, stopping, "the rejected stop remains the admission fence while A may be alive");
+    await assert.rejects(retained, fixedFailure);
+    assert.deepEqual(runA.state.signals, ["SIGTERM", "SIGKILL"]);
+    assert.deepEqual(svc.health(), {
+        ok: false,
+        detail: "rcs sidecar shutdown is incomplete",
+        classification: { state: "degraded", requirement: "required" }
+    });
+
+    await assert.rejects(svc.refresh(), fixedFailure);
+    await assert.rejects(svc.start(), fixedFailure);
+    assert.equal(spawns, 1, "refresh/start cannot overlap an OS process whose termination is unknown");
+    assert.deepEqual(runA.state.signals, ["SIGTERM", "SIGKILL"], "the retained lease does not re-signal A");
+
+    runA.emitError(Object.assign(new Error(privateProse), { code: "EIO" }));
+    assert.equal(svc.isRunning(), true, "error alone is still not a terminal event");
+    assert.equal(spawns, 1);
+    assert.doesNotMatch(JSON.stringify(captured), /violet-stop-canary|password=secret|alice/);
+
+    runA.emitClose(null);
+    assert.equal(svc.isRunning(), false, "late close finally releases A ownership");
+    await svc.start();
+    assert.equal(spawns, 2, "the old rejected stop does not permanently poison a fresh start");
+    assert.equal(svc.isRunning(), true);
+    await svc.stop();
+});
+
+test("refresh does not spawn B until A's delayed terminal event", async () => {
+    const runA = fakeChild({ exitOnSignal: null });
+    const runB = fakeChild();
+    const children = [runA, runB];
+    let spawns = 0;
+    const svc = new RcsSidecarService({
+        binPath: "gator-rcs",
+        sessionFile: "/tmp/rcs-session.json",
+        settings: () => ({ enabled: true, pingMinutes: 20 }),
+        logger: silent,
+        spawn: () => children[spawns++]!.child,
+        statusProbe: async () => null,
+        healthPollMs: 60_000,
+        stopGraceMs: 1_000,
+        stopKillTimeoutMs: 1_000
+    });
+    await svc.start();
+
+    const refreshing = svc.refresh();
+    let settled = false;
+    void refreshing.then(() => {
+        settled = true;
+    });
+    await new Promise<void>(resolve => setImmediate(resolve));
+    assert.deepEqual(runA.state.signals, ["SIGTERM"]);
+    assert.equal(spawns, 1, "B cannot spawn while A still has process ownership");
+    assert.equal(settled, false);
+
+    runA.emitClose(0);
+    await refreshing;
+    assert.equal(spawns, 2);
+    assert.equal(svc.isRunning(), true);
+    await svc.stop();
+});
+
+test("concurrent stop, refreshes, and start share one TERM-to-KILL sequence and spawn one B", async () => {
+    const runA = fakeChild({ exitOnSignal: "SIGKILL" });
+    const runB = fakeChild();
+    const children = [runA, runB];
+    let spawns = 0;
+    const svc = new RcsSidecarService({
+        binPath: "gator-rcs",
+        sessionFile: "/tmp/rcs-session.json",
+        settings: () => ({ enabled: true, pingMinutes: 20 }),
+        logger: silent,
+        spawn: () => children[spawns++]!.child,
+        statusProbe: async () => null,
+        healthPollMs: 60_000,
+        stopGraceMs: 5,
+        stopKillTimeoutMs: 50
+    });
+    await svc.start();
+
+    const stopping = svc.stop();
+    assert.equal(svc.stop(), stopping);
+    const refreshA = svc.refresh();
+    const refreshB = svc.refresh();
+    const starting = svc.start();
+    await Promise.all([stopping, refreshA, refreshB, starting]);
+
+    assert.deepEqual(runA.state.signals, ["SIGTERM", "SIGKILL"]);
+    assert.equal(spawns, 2, "all admissions converge on exactly one replacement");
+    assert.equal(svc.isRunning(), true);
+    await svc.stop();
+});
+
+test("SIGTERM false or throw follows the same contained forced-stop path", async () => {
+    for (const behavior of ["false", "throw"] as const) {
+        const fc = fakeChild({ exitOnSignal: "SIGKILL" });
+        if (behavior === "false") fc.state.killResults.set("SIGTERM", false);
+        else fc.state.killErrors.set("SIGTERM", new Error("private signal failure prose"));
+        const svc = new RcsSidecarService({
+            binPath: "gator-rcs",
+            sessionFile: "/tmp/rcs-session.json",
+            settings: () => ({ enabled: true, pingMinutes: 20 }),
+            logger: silent,
+            spawn: () => fc.child,
+            statusProbe: async () => null,
+            healthPollMs: 60_000,
+            stopGraceMs: 1_000,
+            stopKillTimeoutMs: 50
+        });
+        await svc.start();
+        await svc.stop();
+        assert.deepEqual(fc.state.signals, ["SIGTERM", "SIGKILL"], behavior);
+        assert.equal(svc.isRunning(), false, behavior);
+    }
+});
+
+test("stale A status and terminal events cannot mutate or restart B; B's own exit restarts once", async () => {
+    const runA = fakeChild();
+    const runB = fakeChild();
+    const runC = fakeChild();
+    const children = [runA, runB, runC];
+    let spawns = 0;
+    let firstProbeStarted!: () => void;
+    const firstProbe = new Promise<void>(resolve => {
+        firstProbeStarted = resolve;
+    });
+    let resolveOldStatus!: (status: RcsSidecarStatus) => void;
+    let probeCalls = 0;
+    const svc = new RcsSidecarService({
+        binPath: "gator-rcs",
+        sessionFile: "/tmp/definitely-unpaired-stale-run-rcs-session.json",
+        settings: () => ({ enabled: true, pingMinutes: 20 }),
+        logger: silent,
+        spawn: () => children[spawns++]!.child,
+        statusProbe: async () => {
+            probeCalls += 1;
+            if (probeCalls !== 1) return null;
+            firstProbeStarted();
+            return await new Promise<RcsSidecarStatus>(resolve => {
+                resolveOldStatus = resolve;
+            });
+        },
+        healthPollMs: 1,
+        restartDelayMs: () => 0
+    });
+    await svc.start();
+    await firstProbe;
+    assert.equal(svc.acceptsRecoveryCookies(), false);
+    await svc.refresh();
+    assert.equal(spawns, 2);
+
+    resolveOldStatus({ paired: true, connected: false, state: "failed" });
+    await new Promise<void>(resolve => setImmediate(resolve));
+    assert.equal(svc.lastStatus(), null, "A's deferred status cannot become B's health truth");
+    assert.equal(svc.acceptsRecoveryCookies(), false, "A's stale pairing truth cannot mutate B's policy");
+    const reasonBeforeStaleEvents = svc.lastExitReason;
+    runA.emitError(new Error("stale A private prose"));
+    runA.emitExit(9);
+    runA.emitClose(9);
+    await new Promise(resolve => setTimeout(resolve, 5));
+    assert.equal(spawns, 2, "stale A events cannot schedule another child");
+    assert.equal(svc.lastExitReason, reasonBeforeStaleEvents);
+
+    runB.emitExit(1);
+    runB.emitClose(1);
+    await new Promise(resolve => setTimeout(resolve, 5));
+    assert.equal(spawns, 3, "current B's duplicate terminal events schedule exactly one C");
+    assert.equal(svc.isRunning(), true);
+    await svc.stop();
+});
+
 test("health reflects running + last /status; connected:false is NOT a fault", async () => {
     // Expired cookies → paired:true, connected:false, still a 200 /status. Must stay ok.
     const status: RcsSidecarStatus = { paired: true, connected: false, state: "paired" };
@@ -242,16 +1248,17 @@ test("health reflects running + last /status; connected:false is NOT a fault", a
     assert.match(t.svc.health().detail ?? "", /not running/);
 
     await t.svc.start();
-    // Before any poll lands, health is ok-but-starting.
+    // The prompt probe settles before start() yields back to this test.
     assert.equal(t.svc.health().ok, true);
-    assert.match(t.svc.health().detail ?? "", /starting/);
+    assert.match(t.svc.health().detail ?? "", /responsive/);
 
     // Let the fast health poll land the /status.
     await new Promise(r => setTimeout(r, 10));
     assert.deepEqual(t.svc.lastStatus(), status);
     const h = t.svc.health();
     assert.equal(h.ok, true, "connected:false is informational, not a fault");
-    assert.match(h.detail ?? "", /paired=true connected=false state=paired/);
+    assert.equal(h.detail, "rcs sidecar is responsive");
+    assert.deepEqual(h.classification, { state: "healthy", requirement: "required" });
 
     await t.svc.stop();
     assert.equal(t.svc.lastStatus(), null, "stop() clears the last status");
@@ -320,9 +1327,10 @@ test("the slow ladder ESCALATES (5→10→20→40→60min) and never falls back 
         (globalThis as { setTimeout: unknown }).setTimeout = realSetTimeout;
     }
 
-    const firstSlowIdx = delays.findIndex(d => d >= 5 * 60_000);
+    const restartDelays = delays.filter(delay => delay === 0 || delay >= 5 * 60_000);
+    const firstSlowIdx = restartDelays.findIndex(d => d >= 5 * 60_000);
     assert.ok(firstSlowIdx >= 0, `expected a slow-ladder delay, got ${JSON.stringify(delays)}`);
-    const slow = delays.slice(firstSlowIdx);
+    const slow = restartDelays.slice(firstSlowIdx);
     // THE BUG: without the `#onSlowLadder ||` guard these fall back to 0/500ms once the window
     // prunes, so this is the assertion that actually fails on the broken implementation.
     assert.ok(
@@ -332,23 +1340,26 @@ test("the slow ladder ESCALATES (5→10→20→40→60min) and never falls back 
     for (let i = 1; i < slow.length; i++) {
         assert.ok(slow[i]! >= slow[i - 1]!, `ladder must not go backwards: ${JSON.stringify(slow)}`);
     }
-    assert.ok(slow.some(d => d > 5 * 60_000), `ladder must ESCALATE past 5min: ${JSON.stringify(slow)}`);
-    assert.ok(slow.every(d => d <= 60 * 60_000), `ladder must cap at 60min: ${JSON.stringify(slow)}`);
+    assert.ok(
+        slow.some(d => d > 5 * 60_000),
+        `ladder must ESCALATE past 5min: ${JSON.stringify(slow)}`
+    );
+    assert.ok(
+        slow.every(d => d <= 60 * 60_000),
+        `ladder must cap at 60min: ${JSON.stringify(slow)}`
+    );
     await svc.stop();
 });
 
-// Every diagnostic the sidecar emitted about the recurring 502s was being discarded. zerolog logs
-// its auth-retry and reconnect messages at WRN, the level regex only matched FTL/ERR/fatal, so
-// they were routed to logger.info and dropped by persistLogs=false. On prod
-// `grep -c "rcs-sidecar" bbd.log` was literally 0 while the daemon logged hundreds of its OWN
-// warnings about the same failures — the incident had to be diagnosed without them.
-test("sidecar WRN lines are routed to warn so they survive persistLogs=false", async () => {
-    const captured: { level: string; line: string }[] = [];
+test("sidecar output and process errors retain safe metadata without sending private prose to Logger", async () => {
+    const privateProse =
+        "the violet otter left at midnight password=child-secret /Users/alice/Library/private-message.txt";
+    const captured: { level: string; args: unknown[] }[] = [];
     const capturing = {
         ...silent,
-        info: (m: string) => captured.push({ level: "info", line: m }),
-        warn: (m: string) => captured.push({ level: "warn", line: m }),
-        error: (m: string) => captured.push({ level: "error", line: m })
+        info: (...args: unknown[]) => captured.push({ level: "info", args }),
+        warn: (...args: unknown[]) => captured.push({ level: "warn", args }),
+        error: (...args: unknown[]) => captured.push({ level: "error", args })
     } as unknown as typeof silent;
 
     const fc = fakeChild();
@@ -365,19 +1376,29 @@ test("sidecar WRN lines are routed to warn so they survive persistLogs=false", a
     });
     await svc.start();
     try {
-        // Real zerolog console output shapes.
-        fc.emitStdout('2:31PM WRN RCS operation hit an auth error — refreshing token and retrying once op=send\n');
-        fc.emitStdout('2:31PM ERR Failed to reconnect error="boom"\n');
-        fc.emitStdout('2:31PM FTL could not start\n');
-        fc.emitStdout('2:31PM INF Successfully reconnected to server\n');
-
-        const at = (frag: string) => captured.find(c => c.line.includes(frag));
-        assert.equal(at("hit an auth error")?.level, "warn", "WRN must be durable — this is the regression");
-        assert.equal(at("Failed to reconnect")?.level, "warn", "ERR still routed to warn");
-        assert.equal(at("could not start")?.level, "warn", "FTL still routed to warn");
-        // Routine chatter must stay at info, or every healthy boot spams the durable log.
-        assert.equal(at("Successfully reconnected")?.level, "info", "INF stays at info");
+        fc.emitStdout(`2:31PM WRN ${privateProse}\n`);
+        fc.emitStderr(`${privateProse}\n`);
+        fc.emitStdout(`2:31PM INF ${privateProse}\n`);
+        fc.emitError(Object.assign(new Error(privateProse), { code: "ENOENT", errno: -2 }));
     } finally {
         await svc.stop();
     }
+
+    const reachedLogger = JSON.stringify(captured);
+    assert.doesNotMatch(reachedLogger, /violet otter|child-secret|alice|private-message/);
+    assert.match(reachedLogger, /source=stdout severity=warn bytes=\d+ lines=1/);
+    assert.match(reachedLogger, /source=stderr severity=warn bytes=\d+ lines=1/);
+    assert.match(reachedLogger, /source=stdout severity=info bytes=\d+ lines=1/);
+    assert.match(reachedLogger, /rcs sidecar process error; code=ENOENT errno=-2/);
+
+    const outputCalls = captured.filter(call => String(call.args[0]).includes("output received"));
+    assert.deepEqual(
+        outputCalls.map(call => call.level),
+        ["warn", "warn", "info"],
+        "warning/error metadata remains durable while routine output stays at info"
+    );
+    assert.ok(
+        captured.every(call => call.args.length === 1),
+        "no arbitrary Error or output object reached Logger"
+    );
 });

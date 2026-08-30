@@ -31,6 +31,7 @@ export class AttachmentReader {
 
     /** Attachments for a given message GUID (metadata only — bytes are streamed separately). */
     getMessageAttachments(messageGuid: string): Record<string, unknown>[] {
+        if (this.#cols.length === 0) return [];
         const cols = this.#cols.map(c => `attachment.${c}`).join(", ");
         const sql =
             `SELECT ${cols} FROM attachment ` +

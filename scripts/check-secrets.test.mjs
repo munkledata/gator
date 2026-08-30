@@ -49,13 +49,26 @@ test("allowlisted paths (the audit report describing the incident) are skipped",
     assert.deepEqual(f, []);
 });
 
+test("allows the exact Keychain integration fixture without exempting neighboring tests", () => {
+    const fixtureLine = ['const value = "-----BEGIN ', 'PRIVATE KEY-----";'].join("");
+    assert.deepEqual(
+        scanDiff(diff("packages/bbd/test/secretStore.keychain.integration.ts", fixtureLine)),
+        []
+    );
+    assert.equal(
+        scanDiff(diff("packages/bbd/test/unreviewed.keychain.integration.ts", fixtureLine)).length,
+        1
+    );
+});
+
 test("ignores removed lines and unstaged context — only ADDED lines count", () => {
+    const privateKeyHeader = ["-----BEGIN ", "PRIVATE KEY-----"].join("");
     const d = [
         "diff --git a/x.txt b/x.txt",
         "--- a/x.txt",
         "+++ b/x.txt",
-        "-----BEGIN PRIVATE KEY-----", // a REMOVED line (leading '-'), not an addition
-        " -----BEGIN PRIVATE KEY-----" // context line
+        privateKeyHeader, // a REMOVED line (leading '-'), not an addition
+        ` ${privateKeyHeader}` // context line
     ].join("\n");
     assert.deepEqual(scanDiff(d), []);
 });

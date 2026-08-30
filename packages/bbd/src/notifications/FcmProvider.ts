@@ -1,4 +1,15 @@
-import { type Result, ok, err, toError } from "../core/result";
+import { createHash } from "node:crypto";
+import { types as utilTypes } from "node:util";
+
+import { type Result, ok, err } from "../core/result";
+import {
+    discardOutboundResponse,
+    OutboundRequestError,
+    readBoundedResponseText,
+    safeOutboundErrorCode,
+    withOutboundTimeout,
+    type OutboundResponseLike
+} from "../networking/outboundRequest";
 import { PushHttpError } from "./pushErrors";
 import type { NotificationProvider } from "./NotificationProvider";
 import type { FcmDevice, NotificationPayload } from "./types";
@@ -34,6 +45,11 @@ const DEFAULT_MAX_RETRIES = 3;
 /** Exponential-backoff base and ceiling for transient-failure retries. */
 const RETRY_BASE_MS = 500;
 const RETRY_CAP_MS = 8_000;
+const DEFAULT_REQUEST_TIMEOUT_MS = 10_000;
+const DEFAULT_MAX_RESPONSE_BYTES = 64 * 1024;
+const DEFAULT_STOP_TIMEOUT_MS = 750;
+const MAX_STOP_TIMEOUT_MS = 2_000;
+const MAX_RETRIES = 5;
 
 /**
  * Transient FCM statuses that warrant a retry with backoff — 408 (timeout), 429 (quota), and any
@@ -44,17 +60,21 @@ const RETRY_CAP_MS = 8_000;
 const isTransient = (status: number): boolean => status === 408 || status === 429 || status >= 500;
 
 /** Minimal `fetch` shape, declared locally so the package needs no DOM lib types. */
-export interface FcmResponse {
-    ok: boolean;
-    status: number;
+export interface FcmResponse extends OutboundResponseLike {
     text(): Promise<string>;
-    json(): Promise<unknown>;
+    json?(): Promise<unknown>;
     /** Optional response headers (the real fetch Response has these); read to honor `Retry-After`. */
     headers?: { get(name: string): string | null };
 }
 export type FcmFetch = (
     url: string,
-    init: { method: string; headers: Record<string, string>; body: string }
+    init: {
+        method: string;
+        headers: Record<string, string>;
+        body: string;
+        signal: AbortSignal;
+        redirect: "manual";
+    }
 ) => Promise<FcmResponse>;
 
 export interface FcmProviderDeps {
@@ -64,62 +84,235 @@ export interface FcmProviderDeps {
     sign: JwtSigner;
     now?: () => number;
     /**
-     * Optional live payload encryptor (honors the `encryptComs` setting). When it returns a
-     * value, the `data` body is shipped encrypted with `encrypted:'true'` + `encryptionType`;
-     * returning null (encryptComs off / no password) sends plaintext. `type` is never
-     * encrypted so the client can route the event before decrypting.
+     * Optional per-device payload encryptor. When it returns a value, the `data` body is shipped
+     * encrypted with `encrypted:'true'` + `encryptionType`; returning null for a device without
+     * a supported key sends metadata only. `type` remains plaintext for routing and is supplied
+     * to the encryptor so the V2 frame can authenticate it as associated data.
      */
-    encryptData?: (plaintextJson: string) => { data: string; encryptionType: string } | null;
-    /** Sleep between retries. Injected so tests run instantly; defaults to a real `setTimeout`. */
-    sleep?: (ms: number) => Promise<void>;
+    encryptData?: (
+        device: FcmDevice,
+        payloadData: unknown,
+        eventType: string
+    ) => { data: string; encryptionType: string } | null;
+    /** Sleep between retries. Injected so tests run instantly; defaults to an abort-aware timer. */
+    sleep?: (ms: number, signal: AbortSignal) => Promise<void>;
     /** How many times to retry a transient send failure. Defaults to {@link DEFAULT_MAX_RETRIES}. */
     maxRetries?: number;
+    /** Hard wall-clock deadline for each token/send request. */
+    requestTimeoutMs?: number;
+    /** Maximum OAuth response bytes accepted before the response is cancelled. */
+    maxResponseBytes?: number;
+    /** Bounded shutdown drain. Tests shorten it for deliberately abort-ignoring dependencies. */
+    stopTimeoutMs?: number;
 }
 
 interface CachedToken {
     token: string;
     expiresAt: number;
-    /** The identity the token was minted for; a change invalidates the cache. */
-    clientEmail: string;
+    /** Non-secret fingerprint of every credential field that owned this mint. */
+    credentialIdentity: string;
+}
+
+interface FcmGeneration {
+    readonly controller: AbortController;
+    readonly pendingTokens: Map<string, Promise<string>>;
+    readonly tasks: Set<Promise<unknown>>;
+    cache: CachedToken | null;
+    closed: boolean;
+    readinessRevision: number;
+    readiness: FcmReadinessEvidence | null;
+}
+
+export type FcmLifecyclePhase = "open" | "stopping" | "stopped";
+export type FcmCredentialReadiness = "unconfigured" | "unverified" | "pending" | "ready" | "failed";
+
+interface FcmReadinessEvidence {
+    revision: number;
+    credentialIdentity: string;
+    state: "pending" | "ready" | "failed";
+}
+
+/** Credential- and target-free lifecycle/readiness facts for the supervised registry adapter. */
+export interface FcmProviderStatus {
+    phase: FcmLifecyclePhase;
+    hasCurrentWork: boolean;
+    hasRetiredWork: boolean;
+    readiness: FcmCredentialReadiness;
 }
 
 const b64url = (s: string): string => Buffer.from(s, "utf8").toString("base64url");
 
+/**
+ * Stable, non-secret ownership key for a service-account snapshot. Hash the private key first so
+ * neither the raw key nor a reversible concatenation of credential fields is retained as identity.
+ */
+function credentialIdentity(creds: FcmServiceAccount): string {
+    const privateKeyFingerprint = createHash("sha256").update(creds.privateKey, "utf8").digest("base64url");
+    return createHash("sha256")
+        .update(JSON.stringify([creds.projectId, creds.clientEmail, privateKeyFingerprint]), "utf8")
+        .digest("base64url");
+}
+
+/** Own the three credential values synchronously; a live accessor may reuse a mutable object. */
+function snapshotCredentials(creds: FcmServiceAccount): FcmServiceAccount {
+    return {
+        projectId: creds.projectId,
+        clientEmail: creds.clientEmail,
+        privateKey: creds.privateKey
+    };
+}
+
+/** Marker for reviewed failure text that is safe to return to callers. */
+class SafeFcmError extends Error {}
+
+function boundedInteger(value: number | undefined, fallback: number, min: number, max: number): number {
+    if (value === undefined || !Number.isFinite(value)) return fallback;
+    return Math.max(min, Math.min(max, Math.trunc(value)));
+}
+
+function safeHttpStatus(status: number): string {
+    return Number.isInteger(status) && status >= 100 && status <= 599 ? String(status) : "invalid";
+}
+
+type TokenResponseClassification =
+    | { ok: true; token: string; expiresIn: number }
+    | { ok: false; reason: "invalid" | "missing_access_token" };
+
+function classifyTokenResponse(value: unknown): TokenResponseClassification {
+    if (typeof value !== "object" || value === null || Array.isArray(value) || utilTypes.isProxy(value)) {
+        return { ok: false, reason: "invalid" };
+    }
+    try {
+        const record = value as Record<string, unknown>;
+        const tokenProperty = Object.getOwnPropertyDescriptor(record, "access_token");
+        if (
+            !tokenProperty ||
+            !Object.hasOwn(tokenProperty, "value") ||
+            typeof tokenProperty.value !== "string" ||
+            tokenProperty.value.length === 0
+        ) {
+            return { ok: false, reason: "missing_access_token" };
+        }
+
+        const expiryProperty = Object.getOwnPropertyDescriptor(record, "expires_in");
+        const expiry = expiryProperty && Object.hasOwn(expiryProperty, "value")
+            ? expiryProperty.value
+            : undefined;
+        const expiresIn =
+            typeof expiry === "number" && Number.isFinite(expiry) && expiry > 0
+                ? Math.min(expiry, 86_400)
+                : 3600;
+        return { ok: true, token: tokenProperty.value, expiresIn };
+    } catch {
+        return { ok: false, reason: "invalid" };
+    }
+}
+
 export class FcmProvider implements NotificationProvider<FcmDevice> {
     readonly name = "fcm" as const;
     readonly #deps: FcmProviderDeps;
-    #cache: CachedToken | null = null;
-    /** In-flight token mint, shared by concurrent callers so a cold burst mints exactly once. */
-    #pendingToken: Promise<string> | null = null;
+    #generation: FcmGeneration | null;
+    #stopPromise: Promise<void> | null = null;
+    #stopAdmission = false;
+    #phase: FcmLifecyclePhase = "open";
+    readonly #allTasks = new Set<Promise<unknown>>();
 
     constructor(deps: FcmProviderDeps) {
         this.#deps = deps;
+        // Preserve the provider's historical standalone behavior: a newly constructed instance is
+        // immediately usable. The supervised registry calls start() too; that call is idempotent.
+        this.#generation = this.#createGeneration();
     }
 
-    async send(device: FcmDevice, payload: NotificationPayload): Promise<Result<void, Error>> {
-        try {
-            const creds = this.#deps.credentials();
-            if (!creds) return err(new Error("FCM is not configured (no service account)"));
+    start(): void {
+        if (this.#stopAdmission) return;
+        if (this.#generation && !this.#generation.closed) return;
+        this.#generation = this.#createGeneration();
+        this.#stopPromise = null;
+        this.#phase = "open";
+    }
 
-            const accessToken = await this.#accessToken(creds);
-            // Data-only message (legacy wire shape); all values must be strings. `type` stays
-            // plaintext for client-side routing; the `data` body is encrypted when encryptComs
-            // is on (the encryptor returns null otherwise → plaintext).
-            const bodyJson = JSON.stringify(payload.data);
-            const enc = this.#deps.encryptData?.(bodyJson) ?? null;
+    /** Close admission synchronously, abort this generation, and finitely own admitted work. */
+    stop(): Promise<void> {
+        const generation = this.#generation;
+        if (!generation) return this.#stopPromise ?? Promise.resolve();
+
+        this.#stopAdmission = true;
+        try {
+            generation.closed = true;
+            this.#generation = null;
+            generation.cache = null;
+            generation.pendingTokens.clear();
+            this.#phase = "stopping";
+            // Publish the exact barrier before abort callbacks run. A reentrant stop shares it,
+            // while a reentrant start is ignored until this final stop admission returns.
+            const stopPromise = Promise.resolve().then(async () => {
+                try {
+                    await this.#drainGeneration(generation);
+                } finally {
+                    this.#finishStop(generation, stopPromise);
+                }
+            });
+            this.#stopPromise = stopPromise;
+            generation.controller.abort();
+            return stopPromise;
+        } finally {
+            this.#stopAdmission = false;
+        }
+    }
+
+    send(device: FcmDevice, payload: NotificationPayload): Promise<Result<void, Error>> {
+        const generation = this.#admit();
+        if (!generation) return Promise.resolve(err(new SafeFcmError("FCM provider is stopped")));
+        // Track before invoking any accessor/signer/encryptor/transport. A same-turn stop therefore
+        // owns this exact admission even when an injected dependency re-enters lifecycle methods.
+        return this.#track(
+            generation,
+            Promise.resolve().then(() => this.#send(generation, device, payload))
+        );
+    }
+
+    async #send(
+        generation: FcmGeneration,
+        device: FcmDevice,
+        payload: NotificationPayload
+    ): Promise<Result<void, Error>> {
+        try {
+            this.#assertActive(generation);
+            const configured = this.#deps.credentials();
+            if (!configured) return err(new Error("FCM is not configured (no service account)"));
+            const creds = snapshotCredentials(configured);
+
+            this.#assertActive(generation);
+            const accessToken = await this.#accessToken(generation, creds);
+            this.#assertActive(generation);
+            // Data-only message; all values must be strings. `type` stays plaintext for
+            // client-side routing. If encryption is unavailable, preserve the legacy parseable
+            // `data` field but send an empty object so sender/message content never crosses FCM
+            // in plaintext. Avoid serializing the private payload at all when no encryptor exists.
+            const enc = this.#deps.encryptData
+                ? this.#deps.encryptData(device, payload.data, payload.type)
+                : null;
+            this.#assertActive(generation);
+            const type = payload.type;
+            this.#assertActive(generation);
             const data: Record<string, string> = enc
-                ? { type: payload.type, data: enc.data, encrypted: "true", encryptionType: enc.encryptionType }
-                : { type: payload.type, data: bodyJson };
+                ? { type, data: enc.data, encrypted: "true", encryptionType: enc.encryptionType }
+                : { type, data: "{}" };
+            const priority = payload.priority;
+            this.#assertActive(generation);
             const body = JSON.stringify({
                 message: {
                     token: device.token,
                     data,
-                    android: { priority: payload.priority === "high" ? "high" : "normal" }
+                    android: { priority: priority === "high" ? "high" : "normal" }
                 }
             });
-            return await this.#postWithRetry(sendUrl(creds.projectId), accessToken, body);
+            this.#assertActive(generation);
+            return await this.#postWithRetry(generation, sendUrl(creds.projectId), accessToken, body);
         } catch (e) {
-            return err(toError(e));
+            if (e instanceof SafeFcmError) return err(e);
+            return err(new SafeFcmError("FCM send failed; details=omitted"));
         }
     }
 
@@ -128,14 +321,43 @@ export class FcmProvider implements NotificationProvider<FcmDevice> {
      * the first real push after an idle stretch doesn't pay a blocking token exchange in front of
      * delivery. Best-effort — a failure here just means the first send mints on demand as before.
      */
-    async warmUp(): Promise<void> {
-        const creds = this.#deps.credentials();
-        if (!creds) return;
-        try {
-            await this.#accessToken(creds);
-        } catch {
-            /* first real send will mint (and retry) */
+    warmUp(): Promise<void> {
+        const generation = this.#admit();
+        if (!generation) return Promise.resolve();
+        return this.#track(
+            generation,
+            Promise.resolve().then(async () => {
+                try {
+                    this.#assertActive(generation);
+                    const configured = this.#deps.credentials();
+                    if (!configured) return;
+                    const creds = snapshotCredentials(configured);
+                    this.#assertActive(generation);
+                    await this.#accessToken(generation, creds);
+                } catch {
+                    /* first real send will mint (and retry), unless this generation stopped */
+                }
+            })
+        );
+    }
+
+    /** Compare retained proof only with the caller's already-parsed current credential snapshot. */
+    status(credentials: FcmServiceAccount | null): FcmProviderStatus {
+        const generation = this.#generation;
+        const currentTaskCount = generation?.tasks.size ?? 0;
+        let readiness: FcmCredentialReadiness = credentials ? "unverified" : "unconfigured";
+        if (credentials && generation?.readiness) {
+            const identity = credentialIdentity(credentials);
+            if (generation.readiness.credentialIdentity === identity) {
+                readiness = generation.readiness.state;
+            }
         }
+        return {
+            phase: this.#phase,
+            hasCurrentWork: currentTaskCount > 0,
+            hasRetiredWork: this.#allTasks.size > currentTaskCount,
+            readiness
+        };
     }
 
     /**
@@ -145,28 +367,54 @@ export class FcmProvider implements NotificationProvider<FcmDevice> {
      * single FCM/network blip permanently dropped the notification — and for a backgrounded app FCM
      * is the ONLY delivery path, so the alert was simply lost.
      */
-    async #postWithRetry(url: string, accessToken: string, body: string): Promise<Result<void, Error>> {
-        const max = this.#deps.maxRetries ?? DEFAULT_MAX_RETRIES;
-        const sleep = this.#deps.sleep ?? ((ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms)));
+    async #postWithRetry(
+        generation: FcmGeneration,
+        url: string,
+        accessToken: string,
+        body: string
+    ): Promise<Result<void, Error>> {
+        const max = boundedInteger(this.#deps.maxRetries, DEFAULT_MAX_RETRIES, 0, MAX_RETRIES);
         const headers = { Authorization: `Bearer ${accessToken}`, "Content-Type": "application/json" };
         for (let attempt = 0; ; attempt++) {
-            let res: FcmResponse;
+            this.#assertActive(generation);
+            let response: { ok: boolean; status: number; retryAfter: string | null | undefined };
             try {
-                res = await this.#deps.fetch(url, { method: "POST", headers, body });
+                response = await withOutboundTimeout(this.#requestTimeoutMs(), async signal => {
+                    this.#assertActive(generation);
+                    const res = await this.#deps.fetch(url, {
+                        method: "POST",
+                        headers,
+                        body,
+                        signal,
+                        redirect: "manual"
+                    });
+                    const retryAfter = res.headers?.get?.("retry-after");
+                    await discardOutboundResponse(res);
+                    return { ok: res.ok, status: res.status, retryAfter };
+                }, generation.controller.signal);
+                this.#assertActive(generation);
             } catch (e) {
+                if (!this.#isActive(generation)) {
+                    return err(new SafeFcmError("FCM send cancelled; provider stopped"));
+                }
                 // Network error (DNS/ECONNRESET/timeout) — retryable until the budget is spent.
-                if (attempt >= max) return err(toError(e));
-                await sleep(this.#backoffMs(attempt, undefined));
+                if (attempt >= max) {
+                    return err(new SafeFcmError(`FCM send failed; code=${safeOutboundErrorCode(e)}`));
+                }
+                await this.#sleep(generation, this.#backoffMs(attempt, undefined));
                 continue;
             }
-            if (res.ok) return ok(undefined);
-            if (!isTransient(res.status) || attempt >= max) {
-                const text = await res.text().catch(() => "");
+            if (response.ok) return ok(undefined);
+            if (!isTransient(response.status) || attempt >= max) {
+                const status = safeHttpStatus(response.status);
                 // Carry the HTTP status so the registry can prune a dead token (404 UNREGISTERED)
                 // without string-matching. 401/403/400 stay non-prunable (config/payload issues).
-                return err(new PushHttpError(`FCM send returned HTTP ${res.status}${text ? `: ${text}` : ""}`, res.status));
+                if (status !== "invalid") {
+                    return err(new PushHttpError(`FCM send failed; http_status=${status}`, response.status));
+                }
+                return err(new SafeFcmError("FCM send failed; http_status=invalid"));
             }
-            await sleep(this.#backoffMs(attempt, res.headers?.get?.("retry-after")));
+            await this.#sleep(generation, this.#backoffMs(attempt, response.retryAfter));
         }
     }
 
@@ -183,45 +431,239 @@ export class FcmProvider implements NotificationProvider<FcmDevice> {
     }
 
     /** Return a valid OAuth access token, minting (and caching) a new one if needed. */
-    async #accessToken(creds: FcmServiceAccount): Promise<string> {
+    async #accessToken(generation: FcmGeneration, creds: FcmServiceAccount): Promise<string> {
+        this.#assertActive(generation);
         const now = (this.#deps.now ?? Date.now)();
-        if (this.#cache && this.#cache.clientEmail === creds.clientEmail && this.#cache.expiresAt - EXPIRY_SKEW_MS > now) {
-            return this.#cache.token;
+        const identity = credentialIdentity(creds);
+        const readinessRevision = ++generation.readinessRevision;
+        generation.readiness = { revision: readinessRevision, credentialIdentity: identity, state: "pending" };
+        try {
+            if (
+                generation.cache &&
+                generation.cache.credentialIdentity === identity &&
+                generation.cache.expiresAt - EXPIRY_SKEW_MS > now
+            ) {
+                this.#publishReadiness(generation, readinessRevision, identity, "ready");
+                return generation.cache.token;
+            }
+            // Coalesce concurrent mints: when the cache is cold and a message fans out to N devices
+            // (or a burst arrives right after expiry), every send would otherwise mint its own token.
+            // Every joining caller still owns a newer health revision, so the shared completion cannot
+            // let an older observer overwrite a later credential attempt.
+            let tokenTask = generation.pendingTokens.get(identity);
+            if (!tokenTask) {
+                const ownedMint = this.#mintToken(generation, creds, now, identity).finally(() => {
+                    if (generation.pendingTokens.get(identity) === ownedMint) {
+                        generation.pendingTokens.delete(identity);
+                    }
+                });
+                generation.pendingTokens.set(identity, ownedMint);
+                tokenTask = ownedMint;
+            }
+            const token = await tokenTask;
+            this.#publishReadiness(generation, readinessRevision, identity, "ready");
+            return token;
+        } catch (error) {
+            this.#publishReadiness(generation, readinessRevision, identity, "failed");
+            throw error;
         }
-        // Coalesce concurrent mints: when the cache is cold and a message fans out to N devices (or a
-        // burst arrives right after expiry), every send would otherwise mint its own token, firing N
-        // requests at Google's token endpoint. Share one in-flight mint instead.
-        if (this.#pendingToken) return this.#pendingToken;
-        this.#pendingToken = this.#mintToken(creds, now).finally(() => {
-            this.#pendingToken = null;
-        });
-        return this.#pendingToken;
     }
 
     /** Sign a JWT, exchange it for an access token at Google's OAuth endpoint, and cache it. */
-    async #mintToken(creds: FcmServiceAccount, now: number): Promise<string> {
+    async #mintToken(
+        generation: FcmGeneration,
+        creds: FcmServiceAccount,
+        now: number,
+        identity: string
+    ): Promise<string> {
+        this.#assertActive(generation);
         const iat = Math.floor(now / 1000);
         const claims = { iss: creds.clientEmail, scope: SCOPE, aud: TOKEN_URL, iat, exp: iat + 3600 };
         const signingInput = `${b64url(JSON.stringify({ alg: "RS256", typ: "JWT" }))}.${b64url(JSON.stringify(claims))}`;
         const assertion = `${signingInput}.${this.#deps.sign(signingInput, creds.privateKey)}`;
+        this.#assertActive(generation);
 
-        const res = await this.#deps.fetch(TOKEN_URL, {
-            method: "POST",
-            headers: { "Content-Type": "application/x-www-form-urlencoded" },
-            body: new URLSearchParams({ grant_type: JWT_BEARER_GRANT, assertion }).toString()
-        });
-        if (!res.ok) {
-            const body = await res.text().catch(() => "");
-            throw new Error(`Google OAuth token request failed: HTTP ${res.status}${body ? `: ${body}` : ""}`);
+        let text: string;
+        try {
+            text = await withOutboundTimeout(this.#requestTimeoutMs(), async signal => {
+                this.#assertActive(generation);
+                const res = await this.#deps.fetch(TOKEN_URL, {
+                    method: "POST",
+                    headers: { "Content-Type": "application/x-www-form-urlencoded" },
+                    body: new URLSearchParams({ grant_type: JWT_BEARER_GRANT, assertion }).toString(),
+                    signal,
+                    redirect: "manual"
+                });
+                if (!res.ok) {
+                    const status = safeHttpStatus(res.status);
+                    await discardOutboundResponse(res);
+                    throw new SafeFcmError(`Google OAuth token request failed; http_status=${status}`);
+                }
+                return readBoundedResponseText(res, this.#maxResponseBytes());
+            }, generation.controller.signal);
+            this.#assertActive(generation);
+        } catch (e) {
+            if (e instanceof SafeFcmError) throw e;
+            throw new SafeFcmError(`Google OAuth token request failed; code=${safeOutboundErrorCode(e)}`);
         }
-        const json = (await res.json()) as { access_token?: string; expires_in?: number };
-        if (!json.access_token) throw new Error("Google OAuth token response missing access_token");
 
-        this.#cache = {
-            token: json.access_token,
-            expiresAt: now + (json.expires_in ?? 3600) * 1000,
-            clientEmail: creds.clientEmail
+        let parsed: unknown;
+        try {
+            parsed = JSON.parse(text) as unknown;
+        } catch {
+            throw new SafeFcmError("Google OAuth token response was invalid");
+        }
+        const tokenResponse = classifyTokenResponse(parsed);
+        if (!tokenResponse.ok && tokenResponse.reason === "invalid") {
+            throw new SafeFcmError("Google OAuth token response was invalid");
+        }
+        if (!tokenResponse.ok) {
+            throw new SafeFcmError("Google OAuth token response missing access_token");
+        }
+
+        this.#assertActive(generation);
+        generation.cache = {
+            token: tokenResponse.token,
+            expiresAt: now + tokenResponse.expiresIn * 1000,
+            credentialIdentity: identity
         };
-        return json.access_token;
+        return tokenResponse.token;
     }
+
+    async #sleep(generation: FcmGeneration, ms: number): Promise<void> {
+        this.#assertActive(generation);
+        const signal = generation.controller.signal;
+        const sleeper = Promise.resolve(
+            (this.#deps.sleep ?? defaultAbortableSleep)(ms, signal)
+        );
+        // Keep the dependency observed even if it ignores abort and settles after this generation.
+        void sleeper.catch(() => undefined);
+        let onAbort: (() => void) | undefined;
+        const cancelled = new Promise<never>((_, reject) => {
+            onAbort = (): void => reject(new OutboundRequestError("CANCELLED"));
+            if (signal.aborted) onAbort();
+            else signal.addEventListener("abort", onAbort, { once: true });
+        });
+        try {
+            await Promise.race([sleeper, cancelled]);
+        } finally {
+            if (onAbort) signal.removeEventListener("abort", onAbort);
+        }
+        this.#assertActive(generation);
+    }
+
+    #createGeneration(): FcmGeneration {
+        return {
+            controller: new AbortController(),
+            pendingTokens: new Map(),
+            tasks: new Set(),
+            cache: null,
+            closed: false,
+            readinessRevision: 0,
+            readiness: null
+        };
+    }
+
+    #publishReadiness(
+        generation: FcmGeneration,
+        revision: number,
+        identity: string,
+        state: "ready" | "failed"
+    ): void {
+        if (!this.#isActive(generation)) return;
+        const current = generation.readiness;
+        if (
+            !current ||
+            current.revision !== revision ||
+            current.credentialIdentity !== identity
+        ) return;
+        generation.readiness = { revision, credentialIdentity: identity, state };
+    }
+
+    #finishStop(generation: FcmGeneration, stopPromise: Promise<void>): void {
+        if (
+            this.#generation === null &&
+            this.#stopPromise === stopPromise &&
+            generation.closed &&
+            this.#phase === "stopping"
+        ) {
+            this.#phase = "stopped";
+        }
+    }
+
+    #admit(): FcmGeneration | null {
+        const generation = this.#generation;
+        return generation && !generation.closed && !generation.controller.signal.aborted ? generation : null;
+    }
+
+    #isActive(generation: FcmGeneration): boolean {
+        return this.#generation === generation && !generation.closed && !generation.controller.signal.aborted;
+    }
+
+    #assertActive(generation: FcmGeneration): void {
+        if (!this.#isActive(generation)) throw new OutboundRequestError("CANCELLED");
+    }
+
+    #track<T>(generation: FcmGeneration, task: Promise<T>): Promise<T> {
+        generation.tasks.add(task);
+        this.#allTasks.add(task);
+        void task.then(
+            () => {
+                generation.tasks.delete(task);
+                this.#allTasks.delete(task);
+            },
+            () => {
+                generation.tasks.delete(task);
+                this.#allTasks.delete(task);
+            }
+        );
+        return task;
+    }
+
+    async #drainGeneration(generation: FcmGeneration): Promise<void> {
+        const settled = Promise.allSettled([...generation.tasks]);
+        let timer: NodeJS.Timeout | undefined;
+        try {
+            const drained = await Promise.race([
+                settled.then(() => true),
+                new Promise<false>(resolve => {
+                    timer = setTimeout(() => resolve(false), this.#stopTimeoutMs());
+                })
+            ]);
+            if (!drained) throw new Error("FCM provider shutdown did not complete");
+        } finally {
+            if (timer) clearTimeout(timer);
+        }
+    }
+
+    #requestTimeoutMs(): number {
+        return boundedInteger(this.#deps.requestTimeoutMs, DEFAULT_REQUEST_TIMEOUT_MS, 1, 30_000);
+    }
+
+    #maxResponseBytes(): number {
+        return boundedInteger(this.#deps.maxResponseBytes, DEFAULT_MAX_RESPONSE_BYTES, 1, DEFAULT_MAX_RESPONSE_BYTES);
+    }
+
+    #stopTimeoutMs(): number {
+        return boundedInteger(this.#deps.stopTimeoutMs, DEFAULT_STOP_TIMEOUT_MS, 1, MAX_STOP_TIMEOUT_MS);
+    }
+}
+
+function defaultAbortableSleep(ms: number, signal: AbortSignal): Promise<void> {
+    return new Promise((resolve, reject) => {
+        if (signal.aborted) {
+            reject(new OutboundRequestError("CANCELLED"));
+            return;
+        }
+        const onAbort = (): void => {
+            clearTimeout(timer);
+            signal.removeEventListener("abort", onAbort);
+            reject(new OutboundRequestError("CANCELLED"));
+        };
+        signal.addEventListener("abort", onAbort, { once: true });
+        const timer = setTimeout(() => {
+            signal.removeEventListener("abort", onAbort);
+            resolve();
+        }, ms);
+    });
 }

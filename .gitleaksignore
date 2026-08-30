@@ -1,0 +1,21 @@
+# Generated fake service-account PEM fixtures used to exercise encryption/storage behavior.
+68f22fb30bd2d04575cf801d0f3ccfca8344523e:packages/bbd/test/secretEnvelope.test.ts:private-key:18
+5672607bc02d0fadcdd996ac904b64081d6b4236:packages/bbd/test/secretStore.test.ts:private-key:12
+68f22fb30bd2d04575cf801d0f3ccfca8344523e:packages/bbd/test/vaultedConfigStore.test.ts:private-key:225
+
+# Deliberate canaries that prove the staged-diff secret scanner catches these shapes.
+9018a78ea971b79c5944017530009f8b1481cfe9:scripts/check-secrets.test.mjs:private-key:23
+9018a78ea971b79c5944017530009f8b1481cfe9:scripts/check-secrets.test.mjs:generic-api-key:29
+
+# Public RFC 8291 section 5 Web Push test vector, not a production credential.
+58c6e5f7c97c3cd56143c09ac20aff78c78e99ac:packages/bbd/test/webpush.test.ts:generic-api-key:15
+5fc87bd92c60909d6eacad6feeb3647c9f7822f4:packages/bbd/test/webpush.test.ts:generic-api-key:15
+
+# The same reviewed fixtures when `gitleaks dir` scans Git-visible working-tree
+# files (directory fingerprints omit the commit SHA and use current line numbers).
+packages/bbd/test/secretEnvelope.test.ts:private-key:18
+packages/bbd/test/secretStore.test.ts:private-key:12
+packages/bbd/test/vaultedConfigStore.test.ts:private-key:11
+packages/bbd/test/webpush.test.ts:generic-api-key:18
+scripts/check-secrets.test.mjs:private-key:23
+scripts/check-secrets.test.mjs:generic-api-key:29

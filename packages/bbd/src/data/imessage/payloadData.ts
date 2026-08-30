@@ -123,13 +123,14 @@ function mapLinkMetadata(m: Record<string, unknown>): UrlPreviewV1 | null {
 
 /** True when a resolved object looks like LPLinkMetadata (vs. the RichLink wrapper/other). */
 const looksLikeLinkMetadata = (v: unknown): v is Record<string, unknown> =>
-    isRecord(v) && ("URL" in v || "originalURL" in v || "title" in v || "imageMetadata" in v);
+    isRecord(v) &&
+    ("URL" in v || "originalURL" in v || "title" in v || "imageMetadata" in v || isRecord(v["specialization"]));
 
 export function parsePayloadData(blob: unknown): PayloadDataV1 | null {
     if (!Buffer.isBuffer(blob) || blob.length < 8) return null;
     if (blob.toString("utf8", 0, 6) !== "bplist") return null;
     try {
-        const archives = (bplist as unknown as { parseBuffer: (b: Buffer) => unknown[] }).parseBuffer(blob);
+        const archives = bplist.parseBuffer<unknown>(blob);
         if (!Array.isArray(archives)) return null;
         const urlData: UrlPreviewV1[] = [];
         for (const archive of archives) {

@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"net/http"
 	"os"
-	"path/filepath"
 	"regexp"
 	"strconv"
 	"sync"
@@ -39,6 +38,55 @@ const (
 // before we drop-and-log on it (protecting the libgm callback goroutine).
 const eventBufferPerSub = 256
 
+const authTokenPersistenceError = "auth token refreshed, but the session could not be saved securely"
+
+// reviewedOperation and reviewedEventKind are allowlists for values written to
+// the log sink. The original strings still drive behavior and API errors; only
+// their observability representation is reduced to a closed label.
+func reviewedOperation(operation string) string {
+	switch operation {
+	case "list-conversations":
+		return "list_conversations"
+	case "fetch-messages":
+		return "fetch_messages"
+	case "send":
+		return "send"
+	case "send-media":
+		return "send_media"
+	case "create-conversation":
+		return "create_conversation"
+	case "download-media":
+		return "download_media"
+	case "mark-read":
+		return "mark_read"
+	case "typing":
+		return "typing"
+	case "send-reaction":
+		return "send_reaction"
+	default:
+		return "unsupported"
+	}
+}
+
+func reviewedEventKind(kind string) string {
+	switch kind {
+	case "message":
+		return "message"
+	case "conversation":
+		return "conversation"
+	case "typing":
+		return "typing"
+	case "alert":
+		return "alert"
+	case "ready":
+		return "ready"
+	case "heartbeat":
+		return "heartbeat"
+	default:
+		return "unsupported"
+	}
+}
+
 // reauthSettleTimeout bounds how long POST /reauth-cookies waits for the fresh
 // long-poll to open before reporting the connected state. The reconnect's
 // long-poll is spawned async by libgm (Connect -> go doLongPoll), so we give it
@@ -49,6 +97,199 @@ const reauthSettleTimeout = 2500 * time.Millisecond
 // errNotPaired is returned by cookie reauth when there is no paired session to
 // refresh — pairing (emoji tap) is /pair/start's job, not this route's.
 var errNotPaired = errors.New("not paired — pair first via /pair/start before refreshing cookies")
+
+// errMutationAdmissionClosed is returned while Unpair owns the destructive
+// session boundary. Callers must retry after that control operation finishes.
+var errMutationAdmissionClosed = errors.New("RCS session mutations are temporarily paused")
+
+// errPairingSessionUncommitted prevents a replacement AuthData from escaping or overwriting the
+// prior durable session before the exact pairing generation has completed and been verified.
+var errPairingSessionUncommitted = errors.New("RCS pairing session is not yet committed")
+
+type mutationGatePhase uint8
+
+const (
+	mutationGateOpen mutationGatePhase = iota
+	mutationGateClosing
+	mutationGateCommitted
+	mutationGateStopped
+)
+
+// mutationGate closes admission before destructive unpair and keeps one active
+// count per admitted mutation. A mutationLease may retain child references for
+// libgm RPC goroutines that survive the handler's logical timeout; the active
+// count reaches zero only after both the caller and every retained child finish.
+type mutationGate struct {
+	mu      sync.Mutex
+	phase   mutationGatePhase
+	epoch   uint64
+	active  int
+	drained chan struct{}
+}
+
+type mutationLease struct {
+	gate     *mutationGate
+	mu       sync.Mutex
+	refs     int
+	finished bool
+}
+
+func newMutationGate() *mutationGate {
+	return &mutationGate{phase: mutationGateOpen}
+}
+
+func (g *mutationGate) acquire() (*mutationLease, error) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.phase != mutationGateOpen {
+		return nil, errMutationAdmissionClosed
+	}
+	g.active++
+	return &mutationLease{gate: g, refs: 1}, nil
+}
+
+func (g *mutationGate) finish() {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.active <= 0 {
+		panic("RCS mutation gate active count underflow")
+	}
+	g.active--
+	if g.active == 0 &&
+		(g.phase == mutationGateClosing || g.phase == mutationGateStopped) &&
+		g.drained != nil {
+		close(g.drained)
+	}
+}
+
+// closeAndCommit atomically closes admission, waits for exact physical drain,
+// and establishes the point after which session deletion may proceed. A caller
+// cancellation before that commit reopens admission and leaves the session intact.
+func (g *mutationGate) closeAndCommit(ctx context.Context) (uint64, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	g.mu.Lock()
+	if g.phase != mutationGateOpen {
+		g.mu.Unlock()
+		return 0, errMutationAdmissionClosed
+	}
+	g.phase = mutationGateClosing
+	g.epoch++
+	epoch := g.epoch
+	drained := make(chan struct{})
+	g.drained = drained
+	if g.active == 0 {
+		close(drained)
+	}
+	g.mu.Unlock()
+
+	select {
+	case <-drained:
+	case <-ctx.Done():
+		g.mu.Lock()
+		if g.phase == mutationGateClosing && g.epoch == epoch {
+			g.phase = mutationGateOpen
+			g.drained = nil
+		}
+		g.mu.Unlock()
+		return 0, fmt.Errorf("%w: unpair canceled before active mutations drained", errMutationAdmissionClosed)
+	}
+
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.phase != mutationGateClosing || g.epoch != epoch {
+		return 0, errMutationAdmissionClosed
+	}
+	if ctx.Err() != nil {
+		g.phase = mutationGateOpen
+		g.drained = nil
+		return 0, fmt.Errorf("%w: unpair canceled before the destructive boundary", errMutationAdmissionClosed)
+	}
+	g.phase = mutationGateCommitted
+	g.drained = nil
+	return epoch, nil
+}
+
+func (g *mutationGate) reopen(epoch uint64) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.phase == mutationGateCommitted && g.epoch == epoch {
+		g.phase = mutationGateOpen
+	}
+}
+
+// closeForShutdown permanently supersedes any pre-commit close, then exactly drains parent leases
+// plus retained libgm child references. Every concurrent shutdown caller joins the same physical
+// drain; a committed Unpair has already drained and remains serialized by sessionMu.
+func (g *mutationGate) closeForShutdown() error {
+	g.mu.Lock()
+	var drained chan struct{}
+	switch g.phase {
+	case mutationGateStopped:
+		drained = g.drained
+	case mutationGateCommitted:
+		g.phase = mutationGateStopped
+		g.drained = nil
+	case mutationGateOpen:
+		g.phase = mutationGateStopped
+		if g.active > 0 {
+			g.drained = make(chan struct{})
+			drained = g.drained
+		} else {
+			g.drained = nil
+		}
+	case mutationGateClosing:
+		g.phase = mutationGateStopped
+		drained = g.drained
+	default:
+		g.mu.Unlock()
+		return errMutationAdmissionClosed
+	}
+	g.mu.Unlock()
+
+	if drained != nil {
+		<-drained
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.phase == mutationGateStopped && g.drained == drained {
+		g.drained = nil
+	}
+	return nil
+}
+
+func (l *mutationLease) retain() func() {
+	l.mu.Lock()
+	if l.finished {
+		l.mu.Unlock()
+		panic("cannot retain a finished RCS mutation lease")
+	}
+	l.refs++
+	l.mu.Unlock()
+
+	var once sync.Once
+	return func() {
+		once.Do(l.release)
+	}
+}
+
+func (l *mutationLease) release() {
+	l.mu.Lock()
+	if l.refs <= 0 {
+		l.mu.Unlock()
+		panic("RCS mutation lease reference count underflow")
+	}
+	l.refs--
+	finished := l.refs == 0
+	if finished {
+		l.finished = true
+	}
+	l.mu.Unlock()
+	if finished {
+		l.gate.finish()
+	}
+}
 
 // reauthDebounce is the minimum gap between automatic token-refresh reconnects
 // (reconnectForAuth). A burst of sends that all hit the same expired token must
@@ -89,8 +330,8 @@ const reauthLadderBudget = 25 * time.Second
 // libgm's sendMessageWithParams waits 5s for the phone's reply then blocks on the
 // response channel with NO hard timeout (session_handler.go), so a dead long-poll
 // would hang the HTTP handler — and the whole app→server→sidecar send chain —
-// forever. This cap converts that hang into a clean, retryable error. Generous so
-// a slow-but-live send is never cut off.
+// forever. This cap converts that hang into a clean error. A send timeout is
+// intentionally NOT automatically retried because the request may have reached Google.
 const rpcTimeout = 30 * time.Second
 
 // errRPCTimeout is returned when a libgm RPC does not complete within rpcTimeout.
@@ -107,6 +348,14 @@ type Bridge struct {
 	log         zerolog.Logger
 	sessionFile string
 
+	// lifecycleMu is the permanent Bridge admission boundary. Session-control entrypoints take a
+	// read lease; Shutdown briefly takes the write lease to reject every later entry. shutdownMu
+	// makes repeated or concurrent teardown calls join one exact owner.
+	lifecycleMu       sync.RWMutex
+	shutdownMu        sync.Mutex
+	shutdownRequested bool
+	shutdownComplete  bool
+
 	mu        sync.RWMutex
 	cli       *libgm.Client
 	sess      *libgm.AuthData
@@ -119,10 +368,35 @@ type Bridge struct {
 	phoneResponding   bool
 	lastPhoneResponse time.Time
 
-	// Serializes + debounces the automatic token-refresh reconnect so concurrent
-	// sends that all hit an expired token trigger at most one reconnect.
-	reauthMu   sync.Mutex
+	// sessionMu serializes every operation that can replace, persist, or remove the
+	// libgm session. The lock ordering is always sessionMu -> mu. In particular,
+	// Unpair holds it until the on-disk session has been removed, so an older pair or
+	// reauth completion can only save before that removal or be rejected afterwards.
+	sessionMu  sync.Mutex
 	lastReauth time.Time
+	pairCancel context.CancelFunc
+	pairDone   chan struct{}
+	// A fresh pairing replaces b.sess before it is durable. While this is true, token callbacks and
+	// shutdown must preserve the prior on-disk session instead of saving the incomplete replacement.
+	sessionSaveBlockedByPairing bool
+
+	// sessionGeneration changes whenever a client/session lifecycle is replaced or
+	// invalidated. It is guarded by mu and captured by every libgm callback. This
+	// prevents a late callback from a canceled pairing/client from repopulating state
+	// after Unpair has cleared it.
+	sessionGeneration uint64
+
+	// mutations is the sidecar-owned destructive-unpair boundary. It is separate
+	// from sessionMu because admitted mutations may need sessionMu for token refresh;
+	// Unpair must drain them before acquiring sessionMu to avoid lock inversion.
+	mutations *mutationGate
+
+	// Narrow test seams for deterministic lifecycle-race tests. Production leaves
+	// these nil and uses libgm directly.
+	loadSessionFn     func() (*libgm.AuthData, error)
+	pairFn            func(context.Context, *libgm.Client, func(string)) error
+	pairingFinishedFn func()
+	reauthCookiesFn   func(*libgm.Client, *libgm.AuthData, map[string]string) (bool, error)
 
 	// The token-refresh reconnect used by withReauthRetry. Real code leaves this
 	// nil (defaults to reconnectForAuth); tests inject a stub to exercise the
@@ -148,7 +422,7 @@ type Bridge struct {
 	// leaves libgm's own default (see SetPingInterval).
 	pingInterval time.Duration
 
-	// The last cookie set applied via ReauthCookies, guarded by reauthMu (its only
+	// The last cookie set applied via ReauthCookies, guarded by sessionMu (its only
 	// reader/writer). Lets a scheduled cookie scrape skip a redundant long-poll reconnect
 	// when it re-POSTs UNCHANGED cookies — the common case, since Google's cookies rotate
 	// over hours, not the scrape interval.
@@ -166,7 +440,12 @@ func NewBridge(log zerolog.Logger, sessionFile string) *Bridge {
 		state:           StateIdle,
 		phoneResponding: true,
 		subscribers:     make(map[int]chan []byte),
+		mutations:       newMutationGate(),
 	}
+}
+
+func (b *Bridge) beginMutation() (*mutationLease, error) {
+	return b.mutations.acquire()
 }
 
 // SetPingInterval sets how often libgm sends its liveness ("ditto activity") ping to the
@@ -194,10 +473,15 @@ func (b *Bridge) SetPingInterval(d time.Duration) bool {
 
 // newClient builds a libgm client with this bridge's event handler and ping cadence.
 // Both construction sites (resume in Start, fresh pair in StartPairing) go through it so
-// a new client-level setting can never be applied to only one of them.
-func (b *Bridge) newClient(sess *libgm.AuthData) *libgm.Client {
-	cli := libgm.NewClient(sess, nil, b.log)
-	cli.SetEventHandler(b.handleEvent)
+// a new client-level setting can never be applied to only one of them. libgm intentionally
+// receives a disabled logger: some of its log statements include decrypted payloads, raw
+// response bodies, and message identifiers. Bridge-owned, reviewed events continue to use
+// b.log, but dependency internals must never reach the production sink.
+func (b *Bridge) newClient(sess *libgm.AuthData, generation uint64) *libgm.Client {
+	cli := libgm.NewClient(sess, nil, zerolog.Nop())
+	cli.SetEventHandler(func(evt any) {
+		b.handleEvent(generation, evt)
+	})
 	if b.pingInterval > 0 {
 		cli.SetPingInterval(b.pingInterval)
 	}
@@ -214,8 +498,8 @@ func (b *Bridge) rpcDeadline() time.Duration {
 }
 
 // Start resumes a saved session if there is one. It NEVER returns an error for a
-// credential/connectivity problem — only for something that makes the process itself
-// unusable (currently: nothing).
+// credential/connectivity problem. It rejects only after permanent Bridge shutdown admission has
+// closed, when this instance can no longer be restarted safely.
 //
 // THE BUG THIS EXISTS TO PREVENT (2026-07-23 → 2026-07-27 outage): this used to return
 // an error when `cli.Connect()` failed, and main() turned that into log.Fatal. Google's
@@ -232,7 +516,20 @@ func (b *Bridge) rpcDeadline() time.Duration {
 // records state and keeps serving). We keep `sess`/`cli` populated so isPairedLocked()
 // still holds, which is what lets ReauthCookies repair the session in place.
 func (b *Bridge) Start() error {
-	sess, err := b.loadSession()
+	b.lifecycleMu.RLock()
+	defer b.lifecycleMu.RUnlock()
+	if b.shutdownRequested {
+		return errMutationAdmissionClosed
+	}
+
+	b.sessionMu.Lock()
+	defer b.sessionMu.Unlock()
+
+	loadSession := b.loadSession
+	if b.loadSessionFn != nil {
+		loadSession = b.loadSessionFn
+	}
+	sess, err := loadSession()
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			b.mu.Lock()
@@ -249,20 +546,41 @@ func (b *Bridge) Start() error {
 		b.state = StateFailed
 		b.lastError = "failed to load session: " + err.Error() + " — re-pair on the server dashboard"
 		b.mu.Unlock()
-		b.log.Error().Err(err).Msg("Failed to load session — staying up unpaired so the session can be repaired")
+		withSafeError(b.log.Error(), err).
+			Str("operation", "session_load").
+			Msg("Failed to load session — staying up unpaired so the session can be repaired")
 		return nil
 	}
 
-	cli := b.newClient(sess)
-
+	priorPairDone := b.cancelPairingLocked()
 	b.mu.Lock()
+	b.sessionGeneration++
+	generation := b.sessionGeneration
+	b.mu.Unlock()
+	b.joinPairingLocked(priorPairDone)
+
+	cli := b.newClient(sess, generation)
+	b.mu.Lock()
+	oldCLI := b.cli
 	b.sess = sess
 	b.cli = cli
 	b.state = StatePaired
+	b.emoji = ""
+	b.lastError = ""
+	b.phoneID = ""
+	b.browserActive = false
+	b.phoneResponding = true
+	b.lastPhoneResponse = time.Time{}
 	if sess.Mobile != nil {
 		b.phoneID = sess.Mobile.GetSourceID()
 	}
 	b.mu.Unlock()
+	b.sessionSaveBlockedByPairing = false
+	b.lastCookies = nil
+	b.lastReauth = time.Time{}
+	if oldCLI != nil {
+		oldCLI.Disconnect()
+	}
 
 	if err := safeConnect(cli); err != nil {
 		// Keep sess/cli set: isPairedLocked() stays true, so a fresh cookie POST can
@@ -272,14 +590,15 @@ func (b *Bridge) Start() error {
 		b.lastError = "failed to connect with saved session: " + err.Error() +
 			" — refresh the Google cookies (automatic) or re-pair on the server dashboard"
 		b.mu.Unlock()
-		b.log.Error().Err(err).
+		withSafeError(b.log.Error(), err).
+			Str("operation", "session_connect").
 			Msg("Could not connect with the saved session — staying up so fresh cookies can repair it")
 		// Announce it the same way a runtime logout is announced, so bbd's alert path fires.
 		b.broadcast("alert", map[string]any{"alertType": "GAIA_LOGGED_OUT"})
 		return nil
 	}
 	b.log.Info().Msg("Resumed saved session — connecting without re-pairing")
-	go b.snapshotConversationsAfter(3 * time.Second)
+	go b.snapshotConversationsAfter(3*time.Second, generation)
 	return nil
 }
 
@@ -303,116 +622,337 @@ func safeConnect(cli *libgm.Client) (err error) {
 }
 
 func (b *Bridge) loadSession() (*libgm.AuthData, error) {
-	f, err := os.Open(b.sessionFile)
-	if err != nil {
-		return nil, err
-	}
-	defer f.Close()
 	var sess libgm.AuthData
-	if err := json.NewDecoder(f).Decode(&sess); err != nil {
-		return nil, fmt.Errorf("failed to decode session file: %w", err)
+	if err := loadSecureSessionJSON(b.sessionFile, &sess); err != nil {
+		return nil, err
 	}
 	return &sess, nil
 }
 
-// saveSession atomically persists the current AuthData blob at mode 0600.
-func (b *Bridge) saveSession() {
+// saveSession securely and durably persists the current committed AuthData blob. Every caller must
+// hold sessionMu. A replacement pairing may be persisted only by savePairingSession after exact
+// identity verification; ordinary refresh, event, and shutdown paths fail closed while it is pending.
+func (b *Bridge) saveSession() error {
+	if b.sessionSaveBlockedByPairing {
+		return errPairingSessionUncommitted
+	}
 	b.mu.RLock()
 	sess := b.sess
 	b.mu.RUnlock()
+	return b.persistSession(sess)
+}
+
+func (b *Bridge) persistSession(sess *libgm.AuthData) error {
 	if sess == nil {
-		return
+		return nil
 	}
+	// libgm updates Cookies in place under CookiesLock when responses rotate
+	// Google cookies. Marshal while holding the matching read lock, but release
+	// it before filesystem I/O so a durable save does not stall the long-poll.
+	sess.CookiesLock.RLock()
 	data, err := json.Marshal(sess)
+	sess.CookiesLock.RUnlock()
 	if err != nil {
-		b.log.Err(err).Msg("Failed to marshal session")
-		return
+		return fmt.Errorf("marshal session: %w", err)
 	}
-	dir := filepath.Dir(b.sessionFile)
-	tmp, err := os.CreateTemp(dir, ".session-*.tmp")
-	if err != nil {
-		b.log.Err(err).Msg("Failed to create temp session file")
-		return
+	if err := saveSecureSessionData(b.sessionFile, data); err != nil {
+		return err
 	}
-	tmpName := tmp.Name()
-	defer os.Remove(tmpName) // no-op if the rename below succeeded
-	if err := tmp.Chmod(0600); err != nil {
-		tmp.Close()
-		b.log.Err(err).Msg("Failed to chmod temp session file")
-		return
+	return nil
+}
+
+// savePairingSession is the sole commit path for a fresh replacement session. sessionMu prevents a
+// lifecycle replacement during the write; pointer plus generation identity prevents stale pairing
+// completion from blessing a successor. The save block is cleared only after durable persistence.
+func (b *Bridge) savePairingSession(
+	generation uint64,
+	cli *libgm.Client,
+	sess *libgm.AuthData,
+) error {
+	b.mu.RLock()
+	current := b.sessionGeneration == generation && b.cli == cli && b.sess == sess
+	b.mu.RUnlock()
+	if !current || !b.sessionSaveBlockedByPairing {
+		return errPairingSessionUncommitted
 	}
-	if _, err := tmp.Write(data); err != nil {
-		tmp.Close()
-		b.log.Err(err).Msg("Failed to write temp session file")
-		return
+	if err := b.persistSession(sess); err != nil {
+		return err
 	}
-	if err := tmp.Close(); err != nil {
-		b.log.Err(err).Msg("Failed to close temp session file")
-		return
+	b.sessionSaveBlockedByPairing = false
+	return nil
+}
+
+// saveSessionForGeneration orders an asynchronous libgm save against Unpair and
+// rejects it if its originating client has already been invalidated.
+func (b *Bridge) saveSessionForGeneration(generation uint64) (bool, error) {
+	b.sessionMu.Lock()
+	defer b.sessionMu.Unlock()
+
+	b.mu.RLock()
+	current := b.sessionGeneration == generation &&
+		b.sess != nil &&
+		!b.sessionSaveBlockedByPairing
+	b.mu.RUnlock()
+	if !current {
+		return false, nil
 	}
-	if err := os.Rename(tmpName, b.sessionFile); err != nil {
-		b.log.Err(err).Msg("Failed to rename session file into place")
-		return
+	if err := b.saveSession(); err != nil {
+		return false, err
 	}
+	return true, nil
 }
 
 // ---- pairing ----
 
+// cancelPairingLocked revokes the exact pairing generation currently owned by the Bridge and
+// returns its physical completion boundary. The caller must hold sessionMu.
+func (b *Bridge) cancelPairingLocked() chan struct{} {
+	if b.pairCancel != nil {
+		b.pairCancel()
+	}
+	return b.pairDone
+}
+
+// joinPairingLocked waits only for the captured Bridge-owned pairing call. runPairing closes done
+// before it tries to acquire sessionMu, so callers may safely retain that lifecycle barrier here.
+// Identity cleanup prevents an old completion from clearing a replacement owner.
+func (b *Bridge) joinPairingLocked(done chan struct{}) {
+	if done != nil {
+		<-done
+	}
+	if b.pairDone == done {
+		b.pairDone = nil
+		b.pairCancel = nil
+	}
+}
+
 // StartPairing kicks off Gaia pairing in the background from the given cookies.
 // The emoji is surfaced via GET /pair/status while the human taps it.
 func (b *Bridge) StartPairing(cookies map[string]string) error {
+	b.lifecycleMu.RLock()
+	defer b.lifecycleMu.RUnlock()
+	if b.shutdownRequested {
+		return errMutationAdmissionClosed
+	}
+
+	sess := libgm.NewAuthData()
+	sess.SetCookies(cookies)
+
+	b.sessionMu.Lock()
 	b.mu.Lock()
 	if b.state == StatePairing || b.state == StateAwaitingEmoji {
 		b.mu.Unlock()
+		b.sessionMu.Unlock()
 		return errors.New("pairing already in progress")
 	}
-	sess := libgm.NewAuthData()
-	sess.SetCookies(cookies)
-	cli := b.newClient(sess)
+	b.mu.Unlock()
+
+	priorPairDone := b.cancelPairingLocked()
+	// Invalidate callbacks before waiting for the canceled physical call. A callback that already
+	// passed its context check must still fail the generation check before publishing old state.
+	b.mu.Lock()
+	b.sessionGeneration++
+	generation := b.sessionGeneration
+	b.mu.Unlock()
+	b.joinPairingLocked(priorPairDone)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cli := b.newClient(sess, generation)
+	b.mu.Lock()
+	oldCLI := b.cli
 	b.sess = sess
 	b.cli = cli
 	b.state = StatePairing
 	b.emoji = ""
 	b.lastError = ""
+	b.phoneID = ""
+	b.browserActive = false
+	b.phoneResponding = false
+	b.lastPhoneResponse = time.Time{}
 	b.mu.Unlock()
-
-	go func() {
-		// DoGaiaPairing internally reconnects (spawns the long-poll) on success,
-		// so we must NOT call Connect() again afterwards — just snapshot once the
-		// reconnect settles.
-		err := cli.DoGaiaPairing(context.Background(), func(emoji string) {
-			b.mu.Lock()
-			b.emoji = emoji
-			b.state = StateAwaitingEmoji
-			b.mu.Unlock()
-			b.log.Info().Msg("Pairing emoji ready — awaiting tap on phone")
-		})
-		if err != nil {
-			explained := explainPairErr(err)
-			b.mu.Lock()
-			b.state = StateFailed
-			b.lastError = explained.Error()
-			b.mu.Unlock()
-			b.log.Err(err).Msg("Gaia pairing failed")
-			return
-		}
-		b.saveSession()
-		b.mu.Lock()
-		b.state = StatePaired
-		b.emoji = ""
-		if b.sess != nil && b.sess.Mobile != nil {
-			b.phoneID = b.sess.Mobile.GetSourceID()
-		}
-		b.mu.Unlock()
-		b.log.Info().Msg("Pairing complete — session saved")
-		b.snapshotConversationsAfter(3 * time.Second)
-	}()
+	done := make(chan struct{})
+	b.pairCancel = cancel
+	b.pairDone = done
+	b.sessionSaveBlockedByPairing = true
+	b.lastCookies = cloneCookies(cookies)
+	b.lastReauth = time.Time{}
+	if oldCLI != nil {
+		oldCLI.Disconnect()
+	}
+	// Publish both cancellation and completion ownership before the goroutine can run or another
+	// lifecycle caller can acquire sessionMu.
+	go b.runPairing(ctx, generation, cli, sess, done)
+	b.sessionMu.Unlock()
 	return nil
 }
 
-// Unpair disconnects, deletes the session file, and resets to unpaired.
-func (b *Bridge) Unpair() error {
+// safePair converts an untrusted libgm or callback panic into a fixed error so the Bridge-owned
+// completion channel is still published. Panic payloads can contain dependency data and are never
+// copied into API state or logs.
+func safePair(
+	pair func(context.Context, *libgm.Client, func(string)) error,
+	ctx context.Context,
+	cli *libgm.Client,
+	emojiCallback func(string),
+) (err error) {
+	defer func() {
+		if recover() != nil {
+			err = errors.New("pairing dependency panicked")
+		}
+	}()
+	return pair(ctx, cli, emojiCallback)
+}
+
+func (b *Bridge) runPairing(
+	ctx context.Context,
+	generation uint64,
+	cli *libgm.Client,
+	sess *libgm.AuthData,
+	done chan struct{},
+) {
+	if b.pairingFinishedFn != nil {
+		defer b.pairingFinishedFn()
+	}
+
+	pair := b.pairFn
+	if pair == nil {
+		pair = func(ctx context.Context, cli *libgm.Client, emojiCallback func(string)) error {
+			emoji, pairingSession, err := cli.StartGaiaPairing(ctx)
+			if err != nil {
+				return err
+			}
+			emojiCallback(emoji)
+			phoneID, err := cli.FinishGaiaPairing(ctx, pairingSession)
+			if err != nil {
+				return err
+			}
+			b.handleEvent(generation, &events.PairSuccessful{PhoneID: phoneID})
+
+			// libgm's DoGaiaPairing launches this reconnect in an unjoinable goroutine. Own the
+			// Reconnect call synchronously instead so pairing completion includes token refresh and
+			// initiation of long-poll startup. libgm's Connect still publishes its long-poll from an
+			// internal goroutine; that dependency-level stop-before-publication gap remains explicit.
+			// A reconnect failure did not make pairing fail in libgm; preserve that contract by
+			// reporting the same fatal-listen event and still committing the paired credentials.
+			if err := cli.Reconnect(); err != nil {
+				b.handleEvent(generation, &events.ListenFatalError{
+					Error: fmt.Errorf("failed to reconnect after pair success: %w", err),
+				})
+			}
+			return nil
+		}
+	}
+
+	// The production path owns start, finish, and the synchronous portion of reconnect as one call.
+	// Injected pairing implementations retain the same callback/error contract.
+	err := safePair(pair, ctx, cli, func(emoji string) {
+		if ctx.Err() != nil {
+			return
+		}
+		b.mu.Lock()
+		if b.sessionGeneration != generation || b.cli != cli || b.sess != sess {
+			b.mu.Unlock()
+			return
+		}
+		b.emoji = emoji
+		b.state = StateAwaitingEmoji
+		b.mu.Unlock()
+		b.log.Info().Msg("Pairing emoji ready — awaiting tap on phone")
+	})
+	// This is the exact end of the Bridge-owned pairing call. It must precede sessionMu so Unpair and
+	// Shutdown can cancel, retain that barrier, and join without a lock cycle. The libgm long-poll
+	// goroutine spawned inside Connect is not falsely claimed by this boundary.
+	close(done)
+
+	// The network operation itself cannot hold sessionMu because lifecycle owners must be able to
+	// publish cancellation and then join this boundary. Completion reacquires the barrier so it either
+	// saves entirely before Unpair removes the file, or observes the invalidated generation and exits.
+	b.sessionMu.Lock()
+	defer b.sessionMu.Unlock()
+	if b.pairDone == done {
+		b.pairDone = nil
+		b.pairCancel = nil
+	}
+
 	b.mu.Lock()
+	if ctx.Err() != nil || b.sessionGeneration != generation || b.cli != cli || b.sess != sess {
+		b.mu.Unlock()
+		return
+	}
+	if err != nil {
+		explained := explainPairErr(err)
+		b.state = StateFailed
+		b.lastError = explained.Error()
+		b.mu.Unlock()
+		withSafeError(b.log.Error(), err).Str("operation", "pair").Msg("Gaia pairing failed")
+		return
+	}
+
+	// Do not report a durable pair until the credential is safely on disk.
+	b.state = StatePairing
+	b.mu.Unlock()
+
+	if err := b.savePairingSession(generation, cli, sess); err != nil {
+		b.mu.Lock()
+		b.state = StateFailed
+		b.emoji = ""
+		b.lastError = "pairing succeeded, but the session could not be saved securely — check session storage permissions"
+		b.mu.Unlock()
+		withSafeError(b.log.Error(), err).
+			Str("operation", "session_save_after_pair").
+			Msg("Pairing completed but the session could not be saved")
+		return
+	}
+
+	b.mu.Lock()
+	b.state = StatePaired
+	b.emoji = ""
+	b.lastError = ""
+	if sess.Mobile != nil {
+		b.phoneID = sess.Mobile.GetSourceID()
+	}
+	b.mu.Unlock()
+
+	b.log.Info().Msg("Pairing complete — session saved")
+	go b.snapshotConversationsAfter(3*time.Second, generation)
+}
+
+// Unpair disconnects, deletes the session file, and resets to unpaired.
+// Kept as a compatibility facade for direct callers; the HTTP route uses
+// UnpairContext so its request deadline can cancel before destructive commit.
+func (b *Bridge) Unpair() error {
+	return b.UnpairContext(context.Background())
+}
+
+// UnpairContext first closes mutation admission and exactly drains work already
+// accepted by the sidecar, including libgm RPC goroutines that outlived their
+// logical timeout. The gate is acquired before sessionMu: an admitted mutation
+// may itself need sessionMu for token refresh, so the opposite order deadlocks.
+func (b *Bridge) UnpairContext(ctx context.Context) error {
+	b.lifecycleMu.RLock()
+	defer b.lifecycleMu.RUnlock()
+	if b.shutdownRequested {
+		return errMutationAdmissionClosed
+	}
+
+	mutationEpoch, err := b.mutations.closeAndCommit(ctx)
+	if err != nil {
+		return err
+	}
+	defer b.mutations.reopen(mutationEpoch)
+
+	b.sessionMu.Lock()
+	defer b.sessionMu.Unlock()
+
+	// Delete first. If the credential path is unsafe or deletion fails, the live
+	// paired session remains intact and the caller can repair/retry without re-pairing.
+	if err := removeSecureSessionFile(b.sessionFile); err != nil {
+		return fmt.Errorf("failed to delete session file securely: %w", err)
+	}
+
+	pairDone := b.cancelPairingLocked()
+	b.mu.Lock()
+	b.sessionGeneration++
 	cli := b.cli
 	b.cli = nil
 	b.sess = nil
@@ -420,13 +960,19 @@ func (b *Bridge) Unpair() error {
 	b.emoji = ""
 	b.phoneID = ""
 	b.lastError = ""
+	b.browserActive = false
+	b.phoneResponding = false
+	b.lastPhoneResponse = time.Time{}
 	b.mu.Unlock()
+	// The generation fence prevents further publication; the exact join prevents Disconnect from
+	// racing the physical Gaia pairing call that owned the old client/session.
+	b.joinPairingLocked(pairDone)
+	b.sessionSaveBlockedByPairing = false
+	b.lastCookies = nil
+	b.lastReauth = time.Time{}
 
 	if cli != nil {
 		cli.Disconnect()
-	}
-	if err := os.Remove(b.sessionFile); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return fmt.Errorf("failed to delete session file: %w", err)
 	}
 	b.log.Info().Msg("Unpaired — session deleted")
 	return nil
@@ -452,21 +998,33 @@ func (b *Bridge) Unpair() error {
 // so we wait briefly for it to open and report the best-known connected state;
 // GET /status reflects the fully settled value.
 func (b *Bridge) ReauthCookies(cookies map[string]string) (bool, error) {
-	b.mu.Lock()
+	b.lifecycleMu.RLock()
+	defer b.lifecycleMu.RUnlock()
+	if b.shutdownRequested {
+		return false, errMutationAdmissionClosed
+	}
+
+	// Snapshot only after acquiring the session lifecycle barrier. Otherwise Unpair
+	// can clear/delete the session between this read and the later reconnect/save.
+	b.sessionMu.Lock()
+	defer b.sessionMu.Unlock()
+	if b.sessionSaveBlockedByPairing {
+		return false, errPairingSessionUncommitted
+	}
+
+	b.mu.RLock()
 	cli := b.cli
 	sess := b.sess
 	paired := b.isPairedLocked()
-	b.mu.Unlock()
+	b.mu.RUnlock()
 
 	if !paired || cli == nil || sess == nil {
 		return false, errNotPaired
 	}
 
-	// Serialize with the on-demand token-refresh reconnect (reconnectForAuth) so a
-	// SCHEDULED cookie refresh (the host's every-15-minute LaunchAgent) and an in-flight
-	// send-triggered refresh can never run two overlapping libgm Reconnect()s.
-	b.reauthMu.Lock()
-	defer b.reauthMu.Unlock()
+	if b.reauthCookiesFn != nil {
+		return b.reauthCookiesFn(cli, sess, cookies)
+	}
 
 	// Apply the cookies WITHOUT reconnecting whenever we can.
 	//
@@ -496,7 +1054,12 @@ func (b *Bridge) ReauthCookies(cookies map[string]string) (bool, error) {
 		merged := mergeCookies(b.lastCookies, cookies)
 		sess.SetCookies(merged)
 		b.lastCookies = cloneCookies(merged)
-		b.saveSession()
+		if err := b.saveSession(); err != nil {
+			b.mu.Lock()
+			b.lastError = "refreshed cookies are active, but the session could not be saved securely"
+			b.mu.Unlock()
+			return false, fmt.Errorf("persist refreshed cookies: %w", err)
+		}
 		b.log.Debug().Msg("Cookie reauth: applied rotated cookies in place — no reconnect needed")
 		return true, nil
 	}
@@ -518,7 +1081,12 @@ func (b *Bridge) ReauthCookies(cookies map[string]string) (bool, error) {
 	b.lastCookies = cloneCookies(cookies)
 
 	// Persist the updated AuthData (now carrying the fresh cookies) atomically.
-	b.saveSession()
+	if err := b.saveSession(); err != nil {
+		b.mu.Lock()
+		b.lastError = "cookie reauth connected, but the session could not be saved securely"
+		b.mu.Unlock()
+		return false, fmt.Errorf("persist reauthenticated session: %w", err)
+	}
 
 	// A prior GAIA_LOGGED_OUT / expired-cookie failure left state=StateFailed;
 	// a successful reconnect recovers it to paired. Clear the stale error.
@@ -625,12 +1193,26 @@ func isAuthError(err error) bool {
 // errRPCTimeout; the buffered result channel lets that goroutine finish and exit
 // cleanly whenever libgm eventually returns, with nothing left waiting on it.
 func callRPC[T any](timeout time.Duration, fn func() (T, error)) (T, error) {
+	return callRPCForMutation(timeout, nil, fn)
+}
+
+// callRPCForMutation preserves callRPC's finite logical result while retaining
+// the owning mutation lease until libgm's otherwise-unjoinable goroutine really
+// returns. Unpair therefore cannot mistake a 30-second timeout for physical end.
+func callRPCForMutation[T any](timeout time.Duration, lease *mutationLease, fn func() (T, error)) (T, error) {
 	type result struct {
 		val T
 		err error
 	}
 	ch := make(chan result, 1)
+	var release func()
+	if lease != nil {
+		release = lease.retain()
+	}
 	go func() {
+		if release != nil {
+			defer release()
+		}
 		v, e := fn()
 		ch <- result{v, e}
 	}()
@@ -646,6 +1228,11 @@ func callRPC[T any](timeout time.Duration, fn func() (T, error)) (T, error) {
 // callRPCVoid is callRPC for a libgm call that returns only an error (MarkRead).
 func callRPCVoid(timeout time.Duration, fn func() error) error {
 	_, err := callRPC(timeout, func() (struct{}, error) { return struct{}{}, fn() })
+	return err
+}
+
+func callRPCVoidForMutation(timeout time.Duration, lease *mutationLease, fn func() error) error {
+	_, err := callRPCForMutation(timeout, lease, func() (struct{}, error) { return struct{}{}, fn() })
 	return err
 }
 
@@ -665,7 +1252,9 @@ func (b *Bridge) withReauthRetry(op string, fn func() error) error {
 	if err == nil || !isAuthError(err) {
 		return err
 	}
-	b.log.Warn().Err(err).Str("op", op).Msg("RCS operation hit an auth error — refreshing token and retrying once")
+	withSafeError(b.log.Warn(), err).
+		Str("operation", reviewedOperation(op)).
+		Msg("RCS operation hit an auth error — refreshing token and retrying once")
 	reconnect := b.reconnectFn
 	if reconnect == nil {
 		reconnect = b.reconnectForAuth
@@ -690,7 +1279,7 @@ func (b *Bridge) withReauthRetry(op string, fn func() error) error {
 		// Stop once the caller's budget is spent. Continuing past this point produces an answer
 		// nobody is waiting for while holding the operation open.
 		if !time.Now().Before(deadline) {
-			b.log.Warn().Str("op", op).Int("attempt", attempt).Dur("budget", reauthLadderBudget).
+			b.log.Warn().Str("operation", reviewedOperation(op)).Int("attempt", attempt).Dur("budget", reauthLadderBudget).
 				Msg("RCS auth-retry ladder hit its overall budget — giving up rather than outliving the caller")
 			if lastErr != nil {
 				return lastErr
@@ -698,12 +1287,12 @@ func (b *Bridge) withReauthRetry(op string, fn func() error) error {
 			return fmt.Errorf("%s failed: the RCS session did not recover within %s", op, reauthLadderBudget)
 		}
 		if !connected {
-			b.log.Info().Str("op", op).Int("attempt", attempt).Dur("maxWait", retrySettleTimeout).Msg("awaiting refreshed RCS session to settle before retry")
+			b.log.Info().Str("operation", reviewedOperation(op)).Int("attempt", attempt).Dur("max_wait", retrySettleTimeout).Msg("awaiting refreshed RCS session to settle before retry")
 			connected = settle()
 		}
 		lastErr = fn()
 		if lastErr == nil {
-			b.log.Info().Str("op", op).Int("attempt", attempt).Msg("RCS operation succeeded after an automatic token refresh")
+			b.log.Info().Str("operation", reviewedOperation(op)).Int("attempt", attempt).Msg("RCS operation succeeded after an automatic token refresh")
 			return nil
 		}
 		if !isAuthError(lastErr) {
@@ -714,20 +1303,38 @@ func (b *Bridge) withReauthRetry(op string, fn func() error) error {
 		}
 		// still not connected — loop to await the long-poll again and retry
 	}
-	b.log.Warn().Err(lastErr).Str("op", op).Msg("RCS operation still failed after an automatic token refresh")
+	withSafeError(b.log.Warn(), lastErr).
+		Str("operation", reviewedOperation(op)).
+		Msg("RCS operation still failed after an automatic token refresh")
 	return lastErr
+}
+
+// withReadReauthRetry gives direct and background read operations the same permanent lifecycle
+// admission as control calls. Mutation operations deliberately use withReauthRetry directly: they
+// already own mutationGate, and taking lifecycle admission after that lease would invert Unpair's
+// lifecycle -> mutation ordering when a Shutdown writer is pending.
+func (b *Bridge) withReadReauthRetry(op string, fn func() error) error {
+	b.lifecycleMu.RLock()
+	defer b.lifecycleMu.RUnlock()
+	if b.shutdownRequested {
+		return errMutationAdmissionClosed
+	}
+	return b.withReauthRetry(op, fn)
 }
 
 // reconnectForAuth refreshes the Google auth token by reconnecting with the STORED
 // cookies (libgm Reconnect -> Connect -> refreshAuthToken). The cookies are the
 // long-lived credential and are reused untouched, so this is NEVER a re-pair — it
 // is the same thing libgm itself does after pairing. Serialized + debounced via
-// reauthMu so a burst of failing sends triggers at most one reconnect. When the
+// sessionMu so a burst of failing sends triggers at most one reconnect. When the
 // reconnect's own refresh POST is auth-rejected, the cookies themselves have
 // expired — markCookiesExpired surfaces the dashboard-reauth alert.
 func (b *Bridge) reconnectForAuth() (bool, error) {
-	b.reauthMu.Lock()
-	defer b.reauthMu.Unlock()
+	b.sessionMu.Lock()
+	defer b.sessionMu.Unlock()
+	if b.sessionSaveBlockedByPairing {
+		return false, errPairingSessionUncommitted
+	}
 
 	// Debounce: a concurrent send may have JUST refreshed the token — don't tear
 	// the fresh long-poll down again; report the settled state so the caller
@@ -751,8 +1358,11 @@ func (b *Bridge) reconnectForAuth() (bool, error) {
 	// decide whether to refresh, and a successful refresh overwrites it with the server-provided
 	// TTL (updateTachyonAuthToken). If the reconnect fails we have merely marked a token we
 	// already could not use as due for renewal.
-	if b.sess != nil {
-		b.sess.TachyonExpiry = time.Now().UTC()
+	b.mu.RLock()
+	sess := b.sess
+	b.mu.RUnlock()
+	if sess != nil {
+		sess.TachyonExpiry = time.Now().UTC()
 	}
 
 	cli, err := b.client()
@@ -771,7 +1381,12 @@ func (b *Bridge) reconnectForAuth() (bool, error) {
 		return false, fmt.Errorf("reconnect for token refresh failed: %w", err)
 	}
 	b.lastReauth = time.Now()
-	b.saveSession()
+	if err := b.saveSession(); err != nil {
+		b.mu.Lock()
+		b.lastError = "RCS auth refreshed, but the session could not be saved securely"
+		b.mu.Unlock()
+		return false, fmt.Errorf("persist refreshed RCS auth: %w", err)
+	}
 
 	// A prior expired-token/cookie failure may have left state=Failed; a successful
 	// refresh recovers it. Clear the stale error.
@@ -797,20 +1412,57 @@ func (b *Bridge) markCookiesExpired(reason string) {
 	b.state = StateFailed
 	b.lastError = reason + " — re-authenticate on the server dashboard"
 	b.mu.Unlock()
-	b.log.Error().Str("reason", reason).Msg("RCS cookies expired — dashboard re-auth required")
+	b.log.Error().Msg("RCS cookies expired — dashboard re-auth required")
 	b.broadcast("alert", map[string]any{"alertType": "GAIA_LOGGED_OUT"})
 }
 
 // Shutdown disconnects and flushes the session; called on SIGINT/SIGTERM.
 func (b *Bridge) Shutdown() {
-	b.mu.RLock()
+	b.shutdownMu.Lock()
+	defer b.shutdownMu.Unlock()
+	if b.shutdownComplete {
+		return
+	}
+
+	// Wait for already-admitted startup, control, unpair, session-export, and read-side reconnect work,
+	// then publish the permanent fence briefly so later direct callers reject instead of waiting
+	// behind a wedged physical drain.
+	b.lifecycleMu.Lock()
+	b.shutdownRequested = true
+	b.lifecycleMu.Unlock()
+
+	// A handler may have returned its finite logical timeout while its retained libgm child still
+	// runs. Drain that physical ownership before taking sessionMu, disconnecting, or persisting.
+	if err := b.mutations.closeForShutdown(); err != nil {
+		withSafeError(b.log.Error(), err).
+			Str("operation", "mutation_drain_at_shutdown").
+			Msg("Refusing graceful bridge teardown without mutation-drain ownership")
+		return
+	}
+	b.sessionMu.Lock()
+	skipSessionSave := b.sessionSaveBlockedByPairing
+	pairDone := b.cancelPairingLocked()
+	b.mu.Lock()
+	b.sessionGeneration++
 	cli := b.cli
-	b.mu.RUnlock()
+	b.mu.Unlock()
+	// Cancellation is only intent. Pairing closes this owned-call boundary before it can reacquire
+	// sessionMu, so teardown cannot race the synchronous pairing/AuthData work. The pinned libgm
+	// long-poll publication gap remains a separate process-containment residual.
+	b.joinPairingLocked(pairDone)
 	if cli != nil {
 		cli.Disconnect()
 	}
-	b.saveSession()
+	if !skipSessionSave {
+		if err := b.saveSession(); err != nil {
+			withSafeError(b.log.Error(), err).
+				Str("operation", "session_save_at_shutdown").
+				Msg("Failed to save the session during shutdown")
+		}
+	}
+	b.sessionMu.Unlock()
 	b.closeAllSubscribers()
+	b.shutdownComplete = true
 }
 
 // ---- status ----
@@ -895,12 +1547,26 @@ func (b *Bridge) client() (*libgm.Client, error) {
 // SessionBytes returns the raw AuthData JSON so the parent (bbd) can vault it.
 // Loopback + bearer only; the blob contains auth tokens and cookies.
 func (b *Bridge) SessionBytes() ([]byte, error) {
+	b.lifecycleMu.RLock()
+	defer b.lifecycleMu.RUnlock()
+	if b.shutdownRequested {
+		return nil, errMutationAdmissionClosed
+	}
+
+	b.sessionMu.Lock()
+	defer b.sessionMu.Unlock()
+	if b.sessionSaveBlockedByPairing {
+		return nil, errPairingSessionUncommitted
+	}
+
 	b.mu.RLock()
 	sess := b.sess
 	b.mu.RUnlock()
 	if sess == nil {
 		return nil, errors.New("no session")
 	}
+	sess.CookiesLock.RLock()
+	defer sess.CookiesLock.RUnlock()
 	return json.Marshal(sess)
 }
 
@@ -919,7 +1585,7 @@ func (b *Bridge) SessionBytes() ([]byte, error) {
 // timeout may mean "delivered anyway"), so an auth retry here is free.
 func (b *Bridge) ListConversations(count int, folder gmproto.ListConversationsRequest_Folder) ([]NormConversation, error) {
 	var out []NormConversation
-	err := b.withReauthRetry("list-conversations", func() error {
+	err := b.withReadReauthRetry("list-conversations", func() error {
 		call := b.listConvsFn
 		if call == nil {
 			cli, cerr := b.client()
@@ -964,7 +1630,7 @@ func (b *Bridge) FetchMessages(convID string, count int64, cursorID string, curs
 	var out []NormMessage
 	var next *gmproto.Cursor
 	var total int64
-	err := b.withReauthRetry("fetch-messages", func() error {
+	err := b.withReadReauthRetry("fetch-messages", func() error {
 		call := b.fetchMsgsFn
 		if call == nil {
 			cli, cerr := b.client()
@@ -1028,14 +1694,16 @@ func (b *Bridge) ensureConnectedForSend(op string) {
 	if !paired || connected {
 		return
 	}
-	b.log.Warn().Str("op", op).Msg("RCS bridge is disconnected before a send — reconnecting first")
+	b.log.Warn().Str("operation", reviewedOperation(op)).Msg("RCS bridge is disconnected before a send — reconnecting first")
 	reconnect := b.reconnectFn
 	if reconnect == nil {
 		reconnect = b.reconnectForAuth
 	}
 	connected, err := reconnect()
 	if err != nil {
-		b.log.Warn().Err(err).Str("op", op).Msg("pre-send reconnect failed — the send will surface its own error")
+		withSafeError(b.log.Warn(), err).
+			Str("operation", reviewedOperation(op)).
+			Msg("pre-send reconnect failed — the send will surface its own error")
 		return
 	}
 	if connected {
@@ -1052,14 +1720,20 @@ func (b *Bridge) ensureConnectedForSend(op string) {
 // so an expired-token auth failure triggers an automatic token refresh + one retry.
 // tmpID is minted up-front so it stays STABLE across the retry (the correlation key).
 func (b *Bridge) Send(convID, text, tmpID string) (*SendResult, error) {
+	lease, err := b.beginMutation()
+	if err != nil {
+		return nil, err
+	}
+	defer lease.release()
+
 	b.ensureConnectedForSend("send")
 	if tmpID == "" {
 		tmpID = uuid.NewString()
 	}
 	var res *SendResult
-	err := b.withReauthRetry("send", func() error {
+	err = b.withReauthRetry("send", func() error {
 		var e error
-		res, e = b.sendWithInfo(convID, tmpID, func() []*gmproto.MessageInfo {
+		res, e = b.sendWithInfo(lease, convID, tmpID, func() []*gmproto.MessageInfo {
 			return []*gmproto.MessageInfo{{
 				Data: &gmproto.MessageInfo_MessageContent{
 					MessageContent: &gmproto.MessageContent{Content: text},
@@ -1076,12 +1750,18 @@ func (b *Bridge) Send(convID, text, tmpID string) (*SendResult, error) {
 // (connector/handlematrix.go: UploadMedia -> MessageInfo_MediaContent, caption
 // appended as a second MessageInfo_MessageContent).
 func (b *Bridge) SendMedia(convID, text, fileName, mime string, data []byte, tmpID string) (*SendResult, error) {
+	lease, err := b.beginMutation()
+	if err != nil {
+		return nil, err
+	}
+	defer lease.release()
+
 	b.ensureConnectedForSend("send-media")
 	if tmpID == "" {
 		tmpID = uuid.NewString()
 	}
 	var res *SendResult
-	err := b.withReauthRetry("send-media", func() error {
+	err = b.withReauthRetry("send-media", func() error {
 		cli, e := b.client()
 		if e != nil {
 			return e
@@ -1097,7 +1777,7 @@ func (b *Bridge) SendMedia(convID, text, fileName, mime string, data []byte, tmp
 		if e != nil {
 			return fmt.Errorf("failed to upload media: %w", classifyUploadError(e))
 		}
-		res, e = b.sendWithInfo(convID, tmpID, func() []*gmproto.MessageInfo {
+		res, e = b.sendWithInfo(lease, convID, tmpID, func() []*gmproto.MessageInfo {
 			info := []*gmproto.MessageInfo{{
 				Data: &gmproto.MessageInfo_MediaContent{MediaContent: media},
 			}}
@@ -1119,12 +1799,17 @@ func (b *Bridge) SendMedia(convID, text, fileName, mime string, data []byte, tmp
 // in withReauthRetry). The two blocking libgm RPCs are callRPC-wrapped so a dead
 // long-poll can't hang the request forever. tmpID is expected non-empty (minted by
 // the caller) so it stays stable across a retry; the guard is defensive.
-func (b *Bridge) sendWithInfo(convID, tmpID string, buildInfo func() []*gmproto.MessageInfo) (*SendResult, error) {
+func (b *Bridge) sendWithInfo(
+	lease *mutationLease,
+	convID,
+	tmpID string,
+	buildInfo func() []*gmproto.MessageInfo,
+) (*SendResult, error) {
 	cli, err := b.client()
 	if err != nil {
 		return nil, err
 	}
-	conv, err := callRPC(rpcTimeout, func() (*gmproto.Conversation, error) {
+	conv, err := callRPCForMutation(rpcTimeout, lease, func() (*gmproto.Conversation, error) {
 		return cli.GetConversation(convID)
 	})
 	if err != nil {
@@ -1145,7 +1830,7 @@ func (b *Bridge) sendWithInfo(convID, tmpID string, buildInfo func() []*gmproto.
 		SIMPayload: conv.GetSimCard().GetSIMData().GetSIMPayload(),
 		TmpID:      tmpID,
 	}
-	resp, err := callRPC(rpcTimeout, func() (*gmproto.SendMessageResponse, error) {
+	resp, err := callRPCForMutation(rpcTimeout, lease, func() (*gmproto.SendMessageResponse, error) {
 		return cli.SendMessage(req)
 	})
 	if err != nil {
@@ -1162,14 +1847,20 @@ func (b *Bridge) sendWithInfo(convID, tmpID string, buildInfo func() []*gmproto.
 // number and returns it normalized. Mirrors the connector's ResolveIdentifier
 // (connector/startchat.go): ContactNumber{MysteriousInt:2, Number, Number2}.
 func (b *Bridge) GetOrCreateConversation(address string) (*NormConversation, error) {
+	lease, err := b.beginMutation()
+	if err != nil {
+		return nil, err
+	}
+	defer lease.release()
+
 	b.ensureConnectedForSend("create-conversation")
 	var out *NormConversation
-	err := b.withReauthRetry("create-conversation", func() error {
+	err = b.withReauthRetry("create-conversation", func() error {
 		cli, e := b.client()
 		if e != nil {
 			return e
 		}
-		resp, e := callRPC(rpcTimeout, func() (*gmproto.GetOrCreateConversationResponse, error) {
+		resp, e := callRPCForMutation(rpcTimeout, lease, func() (*gmproto.GetOrCreateConversationResponse, error) {
 			return cli.GetOrCreateConversation(&gmproto.GetOrCreateConversationRequest{
 				Numbers: []*gmproto.ContactNumber{{
 					MysteriousInt: 2,
@@ -1201,7 +1892,7 @@ func (b *Bridge) GetOrCreateConversation(address string) (*NormConversation, err
 // the post-refresh client.
 func (b *Bridge) DownloadMedia(mediaID string, key []byte) ([]byte, error) {
 	var out []byte
-	err := b.withReauthRetry("download-media", func() error {
+	err := b.withReadReauthRetry("download-media", func() error {
 		cli, e := b.client()
 		if e != nil {
 			return e
@@ -1222,6 +1913,12 @@ func (b *Bridge) DownloadMedia(mediaID string, key []byte) ([]byte, error) {
 // conversation's latest message ID (mirrors the connector's read-receipt path,
 // which resolves the last message before marking read).
 func (b *Bridge) MarkRead(convID, messageID string) error {
+	lease, err := b.beginMutation()
+	if err != nil {
+		return err
+	}
+	defer lease.release()
+
 	return b.withReauthRetry("mark-read", func() error {
 		cli, e := b.client()
 		if e != nil {
@@ -1229,7 +1926,7 @@ func (b *Bridge) MarkRead(convID, messageID string) error {
 		}
 		mID := messageID
 		if mID == "" {
-			conv, e := callRPC(rpcTimeout, func() (*gmproto.Conversation, error) {
+			conv, e := callRPCForMutation(rpcTimeout, lease, func() (*gmproto.Conversation, error) {
 				return cli.GetConversation(convID)
 			})
 			if e != nil {
@@ -1240,7 +1937,7 @@ func (b *Bridge) MarkRead(convID, messageID string) error {
 				return errors.New("conversation has no latest message to mark read")
 			}
 		}
-		return callRPCVoid(rpcTimeout, func() error { return cli.MarkRead(convID, mID) })
+		return callRPCVoidForMutation(rpcTimeout, lease, func() error { return cli.MarkRead(convID, mID) })
 	})
 }
 
@@ -1253,6 +1950,12 @@ func (b *Bridge) MarkRead(convID, messageID string) error {
 // `typing:false` call here is intentionally a no-op that returns ok — Google
 // Messages auto-expires the indicator on the recipient side.
 func (b *Bridge) SetTyping(convID string, typing bool) error {
+	lease, err := b.beginMutation()
+	if err != nil {
+		return err
+	}
+	defer lease.release()
+
 	if !typing {
 		// No stop-typing capability in libgm; treat as a successful no-op.
 		return nil
@@ -1262,7 +1965,7 @@ func (b *Bridge) SetTyping(convID string, typing bool) error {
 		if e != nil {
 			return e
 		}
-		conv, e := callRPC(rpcTimeout, func() (*gmproto.Conversation, error) {
+		conv, e := callRPCForMutation(rpcTimeout, lease, func() (*gmproto.Conversation, error) {
 			return cli.GetConversation(convID)
 		})
 		if e != nil {
@@ -1287,6 +1990,12 @@ type ReactionResult struct {
 // the connector — the SIMPayload is attached for add/switch but omitted for
 // remove. `action` accepts "add" (default), "remove", or "switch".
 func (b *Bridge) SendReaction(convID, messageID, emoji, action string) (*ReactionResult, error) {
+	lease, err := b.beginMutation()
+	if err != nil {
+		return nil, err
+	}
+	defer lease.release()
+
 	b.ensureConnectedForSend("send-reaction")
 	if messageID == "" {
 		return nil, errors.New("messageID is required")
@@ -1307,7 +2016,7 @@ func (b *Bridge) SendReaction(convID, messageID, emoji, action string) (*Reactio
 	}
 
 	var result *ReactionResult
-	err := b.withReauthRetry("send-reaction", func() error {
+	err = b.withReauthRetry("send-reaction", func() error {
 		cli, e := b.client()
 		if e != nil {
 			return e
@@ -1319,7 +2028,7 @@ func (b *Bridge) SendReaction(convID, messageID, emoji, action string) (*Reactio
 		}
 		// The connector attaches the SIM for add/switch but not for remove.
 		if act != gmproto.SendReactionRequest_REMOVE {
-			conv, ce := callRPC(rpcTimeout, func() (*gmproto.Conversation, error) {
+			conv, ce := callRPCForMutation(rpcTimeout, lease, func() (*gmproto.Conversation, error) {
 				return cli.GetConversation(convID)
 			})
 			if ce != nil {
@@ -1327,7 +2036,7 @@ func (b *Bridge) SendReaction(convID, messageID, emoji, action string) (*Reactio
 			}
 			req.SIMPayload = conv.GetSimCard().GetSIMData().GetSIMPayload()
 		}
-		resp, e := callRPC(rpcTimeout, func() (*gmproto.SendReactionResponse, error) {
+		resp, e := callRPCForMutation(rpcTimeout, lease, func() (*gmproto.SendReactionResponse, error) {
 			return cli.SendReaction(req)
 		})
 		if e != nil {
@@ -1341,19 +2050,29 @@ func (b *Bridge) SendReaction(convID, messageID, emoji, action string) (*Reactio
 
 // ---- event handling ----
 
-// handleEvent is the single libgm callback. It updates liveness/pair state and
-// broadcasts a normalized NDJSON line to /events subscribers. It must stay fast
-// and non-blocking (broadcast uses buffered per-subscriber channels).
-func (b *Bridge) handleEvent(rawEvt any) {
+// handleEvent is the single libgm callback. Each client captures the generation
+// it was created for. Holding mu through the small, non-blocking broadcast makes
+// the ordering exact: an event is either fully handled before Unpair invalidates
+// that generation, or is dropped afterwards.
+func (b *Bridge) handleEvent(generation uint64, rawEvt any) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.sessionGeneration != generation {
+		return
+	}
+
 	switch evt := rawEvt.(type) {
 	case *libgm.WrappedMessage:
-		b.touchPhone()
+		b.lastPhoneResponse = time.Now()
+		b.phoneResponding = true
 		b.broadcast("message", normalizeWrapped(evt))
 	case *gmproto.Conversation:
-		b.touchPhone()
+		b.lastPhoneResponse = time.Now()
+		b.phoneResponding = true
 		b.broadcast("conversation", normalizeConversation(evt))
 	case *gmproto.TypingData:
-		b.touchPhone()
+		b.lastPhoneResponse = time.Now()
+		b.phoneResponding = true
 		b.broadcast("typing", map[string]any{
 			"conversationID": evt.GetConversationID(),
 			"typingType":     evt.GetType().String(),
@@ -1361,17 +2080,24 @@ func (b *Bridge) handleEvent(rawEvt any) {
 			"sender":         evt.GetUser().GetNumber(),
 		})
 	case *gmproto.UserAlertEvent:
-		b.touchPhone()
-		b.applyAlert(evt.GetAlertType())
+		b.lastPhoneResponse = time.Now()
+		b.phoneResponding = true
+		switch evt.GetAlertType() {
+		case gmproto.AlertType_BROWSER_ACTIVE:
+			b.browserActive = true
+		case gmproto.AlertType_BROWSER_INACTIVE,
+			gmproto.AlertType_BROWSER_INACTIVE_FROM_TIMEOUT,
+			gmproto.AlertType_BROWSER_INACTIVE_FROM_INACTIVITY:
+			b.browserActive = false
+		}
 		b.broadcast("alert", map[string]any{
 			"alertType": evt.GetAlertType().String(),
 		})
 	case *events.PairSuccessful:
-		b.mu.Lock()
 		b.phoneID = evt.PhoneID
-		b.state = StatePaired
-		b.mu.Unlock()
-		b.saveSession()
+		// runPairing persists after DoGaiaPairing returns while holding sessionMu.
+		// Saving directly from this synchronous callback could deadlock against a
+		// concurrent session mutation and previously let stale pair callbacks write.
 		b.log.Info().Msg("Pair successful")
 	case *events.ClientReady:
 		out := make([]NormConversation, 0, len(evt.Conversations))
@@ -1383,64 +2109,76 @@ func (b *Bridge) handleEvent(rawEvt any) {
 			"conversations": out,
 		})
 	case *events.PhoneNotResponding:
-		b.mu.Lock()
 		b.phoneResponding = false
-		b.mu.Unlock()
 		b.broadcast("alert", map[string]any{"alertType": "PHONE_NOT_RESPONDING"})
 		b.log.Warn().Msg("Phone not responding")
 	case *events.PhoneRespondingAgain:
-		b.touchPhone()
-		b.mu.Lock()
+		b.lastPhoneResponse = time.Now()
 		b.phoneResponding = true
-		b.mu.Unlock()
 		b.broadcast("alert", map[string]any{"alertType": "PHONE_RESPONDING_AGAIN"})
 		b.log.Info().Msg("Phone responding again")
 	case *events.AuthTokenRefreshed:
-		b.saveSession()
-		b.log.Debug().Msg("Auth token refreshed — session saved")
+		// Reconnect may emit this callback while its caller already holds sessionMu.
+		// Save asynchronously so the callback cannot self-deadlock; the helper waits
+		// for the barrier and rechecks the generation before touching disk.
+		go func() {
+			saved, err := b.saveSessionForGeneration(generation)
+			if err != nil {
+				b.mu.Lock()
+				if b.sessionGeneration == generation {
+					b.lastError = authTokenPersistenceError
+				}
+				b.mu.Unlock()
+				withSafeError(b.log.Error(), err).
+					Str("operation", "session_save_after_token_refresh").
+					Msg("Auth token refreshed but the session could not be saved")
+				return
+			}
+			if saved {
+				b.mu.Lock()
+				if b.sessionGeneration == generation && b.lastError == authTokenPersistenceError {
+					b.lastError = ""
+				}
+				b.mu.Unlock()
+				b.log.Debug().Msg("Auth token refreshed — session saved")
+			}
+		}()
 	case *events.GaiaLoggedOut:
-		b.mu.Lock()
 		b.state = StateFailed
 		b.lastError = "gaia logged out — cookies/session expired, re-pair or refresh cookies"
-		b.mu.Unlock()
 		b.broadcast("alert", map[string]any{"alertType": "GAIA_LOGGED_OUT"})
 		b.log.Error().Msg("Gaia logged out")
 	case *events.ListenFatalError:
 		b.broadcast("alert", map[string]any{"alertType": "LISTEN_FATAL_ERROR"})
-		b.log.Error().Err(evt.Error).Msg("Fatal listen error")
+		withSafeError(b.log.Error(), evt.Error).Msg("Fatal listen error")
 	case *events.ListenTemporaryError:
-		b.log.Warn().Err(evt.Error).Msg("Temporary listen error")
+		withSafeError(b.log.Warn(), evt.Error).Msg("Temporary listen error")
 	default:
-		b.log.Debug().Str("type", fmt.Sprintf("%T", rawEvt)).Msg("Unhandled event")
+		b.log.Debug().Msg("Unhandled event")
 	}
 }
 
-func (b *Bridge) applyAlert(alert gmproto.AlertType) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	switch alert {
-	case gmproto.AlertType_BROWSER_ACTIVE:
-		b.browserActive = true
-	case gmproto.AlertType_BROWSER_INACTIVE,
-		gmproto.AlertType_BROWSER_INACTIVE_FROM_TIMEOUT,
-		gmproto.AlertType_BROWSER_INACTIVE_FROM_INACTIVITY:
-		b.browserActive = false
-	}
+func (b *Bridge) generationIsCurrent(generation uint64) bool {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	return b.sessionGeneration == generation
 }
 
-// touchPhone records that the phone is alive right now.
-func (b *Bridge) touchPhone() {
-	b.mu.Lock()
-	b.lastPhoneResponse = time.Now()
-	b.phoneResponding = true
-	b.mu.Unlock()
-}
-
-func (b *Bridge) snapshotConversationsAfter(d time.Duration) {
+func (b *Bridge) snapshotConversationsAfter(d time.Duration, generation uint64) {
 	time.Sleep(d)
+	if !b.generationIsCurrent(generation) {
+		return
+	}
 	convs, err := b.ListConversations(25, gmproto.ListConversationsRequest_INBOX)
 	if err != nil {
-		b.log.Warn().Err(err).Msg("Initial conversation snapshot failed")
+		if b.generationIsCurrent(generation) {
+			withSafeError(b.log.Warn(), err).Msg("Initial conversation snapshot failed")
+		}
+		return
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.sessionGeneration != generation {
 		return
 	}
 	b.broadcast("ready", map[string]any{
@@ -1448,7 +2186,7 @@ func (b *Bridge) snapshotConversationsAfter(d time.Duration) {
 		"conversations": convs,
 		"synthetic":     true,
 	})
-	b.log.Info().Int("count", len(convs)).Msg("Initial conversation snapshot fanned out")
+	b.log.Info().Int("count", boundedLogCount(len(convs))).Msg("Initial conversation snapshot fanned out")
 }
 
 // ---- event hub ----
@@ -1490,7 +2228,9 @@ func (b *Bridge) broadcast(kind string, payload any) {
 	if payload != nil {
 		pb, err := json.Marshal(payload)
 		if err != nil {
-			b.log.Err(err).Str("kind", kind).Msg("Failed to marshal event payload")
+			withSafeError(b.log.Error(), err).
+				Str("event_kind", reviewedEventKind(kind)).
+				Msg("Failed to marshal event payload")
 			return
 		}
 		var pm map[string]any
@@ -1502,18 +2242,20 @@ func (b *Bridge) broadcast(kind string, payload any) {
 	}
 	line, err := json.Marshal(env)
 	if err != nil {
-		b.log.Err(err).Str("kind", kind).Msg("Failed to marshal event line")
+		withSafeError(b.log.Error(), err).
+			Str("event_kind", reviewedEventKind(kind)).
+			Msg("Failed to marshal event line")
 		return
 	}
 	line = append(line, '\n')
 
 	b.hubMu.Lock()
 	defer b.hubMu.Unlock()
-	for id, ch := range b.subscribers {
+	for _, ch := range b.subscribers {
 		select {
 		case ch <- line:
 		default:
-			b.log.Warn().Int("subscriber", id).Str("kind", kind).Msg("Dropping event for slow /events consumer")
+			b.log.Warn().Str("event_kind", reviewedEventKind(kind)).Msg("Dropping event for slow /events consumer")
 		}
 	}
 }

@@ -2,22 +2,23 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import Database from "better-sqlite3";
+import { ensureOwnerOnlyDirectory, ownerOnlyFileStats } from "../core/ownerOnlyFs";
 
 /**
  * Read the Google session cookies out of a logged-in Firefox profile, server-side.
  *
- * WHY THIS LIVES IN bbd. The cookie refresh has only ever been reachable from the host's
- * `com.gator.rcs-refresh` LaunchAgent, which every 15 minutes scrapes Firefox and POSTs to an
- * `adminOnly` endpoint using a token it greps out of `ps` output. Two consequences:
+ * WHY THIS LIVES IN bbd. The old `com.gator.rcs-refresh` LaunchAgent scraped Firefox itself,
+ * recovered an administrator token from the process table, and sent both over HTTP. That mixed
+ * credential access with a broadly privileged transport and failed whenever process discovery did.
  *
- *  1. The phone cannot ask for a re-auth. When RCS drops, the app tells the user to "visit the
- *     server dashboard" — a notification they cannot act on from the device they are holding.
- *  2. That `ps` token scrape fails often: 644 of 1,891 recorded runs (34%) died with "no Gator
+ *  1. The phone could not ask for a re-auth. When RCS dropped, the app told the user to "visit the
+ *     server dashboard" — a notification they could not act on from the device they were holding.
+ *  2. That `ps` token scrape failed often: 644 of 1,891 recorded runs (34%) died with "no Gator
  *     local-auth token", i.e. a third of all refresh attempts never even reached the server.
  *
- * Doing the scrape in-process fixes both. The cookies are read on the Mac that already has them
- * and handed straight to the loopback sidecar — they never travel to the phone, and the app only
- * ever sends "please re-authenticate now".
+ * Doing the read in-process fixes both. The scheduled helper and the phone can only request the
+ * fixed "refresh now" action; bbd reads the cookies on the Mac that already has them and hands
+ * them straight to the loopback sidecar. Cookie values never cross either caller boundary.
  *
  * SECURITY: the values here are live Google account credentials. Nothing in this module ever
  * logs a value, and callers must keep them out of logs too. Only cookie NAMES are ever surfaced.
@@ -113,36 +114,53 @@ export function assessJar(rows: readonly CookieRow[], nowMs: number, profile: st
  * (and empty cookies) when nothing usable is found — never throws for the ordinary "Firefox is
  * closed / not logged in" cases, because this runs on a user-triggered path.
  */
-export function readFirefoxGoogleCookies(opts?: { profilesDir?: string; nowMs?: number }): CookieJar {
-    const dir = opts?.profilesDir ?? firefoxProfilesDir();
-    const nowMs = opts?.nowMs ?? Date.now();
-    let best: { rows: CookieRow[]; score: number; profile: string } | null = null;
+export function readFirefoxGoogleCookies(opts: {
+    profilesDir?: string;
+    nowMs?: number;
+    privateTemporaryDirectory: string;
+}): CookieJar {
+    const dir = opts.profilesDir ?? firefoxProfilesDir();
+    const nowMs = opts.nowMs ?? Date.now();
+    const privateTemporaryDirectory = opts.privateTemporaryDirectory;
+    type ScoredCookieJar = { rows: CookieRow[]; score: number; profile: string };
+    let best: ScoredCookieJar | null = null;
 
-    let entries: string[] = [];
-    try {
-        entries = fs.readdirSync(dir);
-    } catch {
-        return assessJar([], nowMs, null);
-    }
-
-    for (const entry of entries) {
+    const inspectProfile = (entry: string): ScoredCookieJar | null => {
         const db = path.join(dir, entry, "cookies.sqlite");
-        if (!fs.existsSync(db)) continue;
-        // COPY before reading: Firefox holds the live DB open with WAL, and opening it in place
-        // can block or read a torn state. The -wal/-shm siblings must come along or recent
-        // writes (i.e. the freshly rotated cookie we specifically care about) are invisible.
-        const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "gator-ffcookies-"));
+        if (!fs.existsSync(db)) return null;
+        // COPY beneath this daemon's owner-only userData scratch root before reading: Firefox holds
+        // the live DB open with WAL, and opening it in place can block or read a torn state. The
+        // -wal/-shm siblings must come along or recent writes are invisible.
+        const temporaryRoot = ensureOwnerOnlyDirectory(privateTemporaryDirectory);
+        const tmp = fs.mkdtempSync(path.join(temporaryRoot.path, "gator-ffcookies-"));
+        let cleanupPath = tmp;
+        let candidate: ScoredCookieJar | null = null;
         try {
-            const dst = path.join(tmp, "cookies.sqlite");
-            fs.copyFileSync(db, dst);
+            const snapshotDirectory = ensureOwnerOnlyDirectory(tmp);
+            cleanupPath = snapshotDirectory.path;
+            const copySnapshotFile = (source: string, fileName: string): void => {
+                fs.copyFileSync(
+                    source,
+                    path.join(snapshotDirectory.path, fileName),
+                    fs.constants.COPYFILE_EXCL
+                );
+                if (!ownerOnlyFileStats(snapshotDirectory, fileName)) {
+                    throw new Error("Firefox cookie snapshot disappeared while it was secured");
+                }
+            };
+
+            const snapshotName = "cookies.sqlite";
+            const dst = path.join(snapshotDirectory.path, snapshotName);
+            copySnapshotFile(db, snapshotName);
             for (const ext of ["-wal", "-shm"]) {
-                if (fs.existsSync(db + ext)) fs.copyFileSync(db + ext, dst + ext);
+                if (fs.existsSync(db + ext)) copySnapshotFile(db + ext, snapshotName + ext);
             }
             const sqlite = new Database(dst, { readonly: true });
             try {
                 const rows = sqlite
                     .prepare(
-                        "SELECT name, value, lastAccessed, creationTime FROM moz_cookies WHERE host LIKE '%google.com'"
+                        "SELECT name, value, lastAccessed, creationTime FROM moz_cookies " +
+                            "WHERE host = 'google.com' OR host LIKE '%.google.com'"
                     )
                     .all() as { name: string; value: string; lastAccessed: number; creationTime: number }[];
                 const mapped: CookieRow[] = rows.map(r => ({
@@ -154,15 +172,58 @@ export function readFirefoxGoogleCookies(opts?: { profilesDir?: string; nowMs?: 
                 const cookies: Record<string, string> = {};
                 for (const r of mapped) cookies[r.name] = r.value;
                 const score = scoreJar(cookies);
-                if (!best || score > best.score) best = { rows: mapped, score, profile: entry };
+                candidate = { rows: mapped, score, profile: entry };
             } finally {
                 sqlite.close();
             }
         } catch {
             // A locked or corrupt profile must never kill the sweep — try the next one.
         } finally {
-            fs.rmSync(tmp, { recursive: true, force: true });
+            fs.rmSync(cleanupPath, { recursive: true, force: true });
         }
+        return candidate;
+    };
+
+    let profiles: fs.Dir;
+    try {
+        profiles = fs.opendirSync(dir, { bufferSize: 1 });
+    } catch {
+        return assessJar([], nowMs, null);
+    }
+
+    let scanFailure: unknown;
+    let scanFailed = false;
+    let enumerationFailed = false;
+    try {
+        while (true) {
+            let profile: fs.Dirent | null;
+            try {
+                profile = profiles.readSync();
+            } catch (error) {
+                scanFailure = error;
+                scanFailed = true;
+                enumerationFailed = true;
+                break;
+            }
+            if (!profile) break;
+            const candidate = inspectProfile(profile.name);
+            if (candidate && (!best || candidate.score > best.score)) best = candidate;
+        }
+    } catch (error) {
+        scanFailure = error;
+        scanFailed = true;
+    }
+    try {
+        profiles.closeSync();
+    } catch (error) {
+        if (!scanFailed) {
+            scanFailure = error;
+            scanFailed = true;
+        }
+    }
+    if (scanFailed) {
+        if (enumerationFailed) return assessJar([], nowMs, null);
+        throw scanFailure;
     }
 
     return best ? assessJar(best.rows, nowMs, best.profile) : assessJar([], nowMs, null);

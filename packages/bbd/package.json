@@ -2,6 +2,7 @@
   "name": "@bluebubbles/bbd",
   "version": "2.0.15",
   "private": true,
+  "license": "Apache-2.0",
   "type": "module",
   "description": "bbd — the headless BlueBubbles/Gator daemon: unified API (Fastify + Socket.IO), iMessage read/write paths, scheduler, notifications (FCM/WebPush), networking (DDNS/zrok/TLS), private-API transport, FindMy, RCS bridge, webhooks, and backups. Forked as a child process by the @bluebubbles/server Electron shell.",
   "main": "./dist/main.cjs",
@@ -10,34 +11,37 @@
   },
   "scripts": {
     "typecheck": "tsc --noEmit",
-    "test": "node ../../scripts/ensure-node-sqlite3.mjs && tsx --test test/**/*.test.ts",
+    "test": "node ../../scripts/ensure-node-sqlite3.mjs && npm run test:unit && npm run test:keychain",
+    "test:unit": "tsx --test test/**/*.test.ts",
+    "test:keychain": "tsx --test --test-concurrency=1 test/secretStore.keychain.integration.ts",
     "lint": "eslint src test",
     "build": "node scripts/build.mjs"
   },
   "dependencies": {
+    "@bluebubbles/admin-contract": "*",
     "@bluebubbles/protocol": "*",
-    "@fastify/multipart": "^9.4.0",
-    "@noble/ciphers": "^1.2.1",
-    "better-sqlite3": "^12.11.1",
+    "@fastify/multipart": "10.1.1",
+    "@noble/ciphers": "2.4.0",
+    "better-sqlite3": "13.0.3",
     "bplist-parser": "^0.3.2",
     "drizzle-orm": "^0.45.2",
-    "fastify": "^5.0.0",
-    "node-mac-contacts": "^1.7.2",
-    "node-mac-permissions": "^2.5.0",
-    "plist": "^3.1.0",
+    "fastify": "5.12.1",
+    "jpeg-js": "^0.4.4",
+    "node-mac-contacts": "1.7.2",
+    "node-mac-permissions": "2.5.0",
+    "plist": "5.0.0",
+    "pngjs": "^7.0.0",
     "socket.io": "^4.7.0",
     "zod": "^3.23.0",
     "zod-to-json-schema": "^3.23.0"
   },
   "devDependencies": {
-    "@types/better-sqlite3": "^7.6.0",
+    "@types/better-sqlite3": "^9.6.0",
     "@types/node": "^24.0.0",
-    "@types/plist": "^3.0.5",
+    "@types/pngjs": "^6.0.5",
     "esbuild": "^0.28.0",
-    "eslint": "^8.57.1",
+    "socket.io-client": "^4.7.0",
     "tsx": "^4.0.0",
-    "typescript": "^5.5.0",
-    "typescript-eslint": "^8.0.0"
-  },
-  "//note-pino": "The production Logger impl wraps pino, kept OUT of the core so logging stays an injectable abstraction (this is what breaks the legacy Logger->Server circular dependency). See src/core/logger.ts."
+    "typescript": "5.6.3"
+  }
 }

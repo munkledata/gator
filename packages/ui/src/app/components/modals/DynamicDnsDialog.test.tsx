@@ -1,6 +1,12 @@
 import React from "react";
 import { describe, test, expect, vi, afterEach } from "vitest";
-import { renderWithProviders, screen, userEvent, cleanup } from "../../../test/testUtils";
+import {
+    renderWithProviders,
+    screen,
+    userEvent,
+    cleanup,
+    waitFor
+} from "../../../test/testUtils";
 import { DynamicDnsDialog } from "./DynamicDnsDialog";
 
 // globals:false disables Testing Library's automatic per-test cleanup, so do it here.
@@ -19,6 +25,7 @@ describe("DynamicDnsDialog", () => {
         expect(
             screen.getByText("https://thequickbrownfox.ddns.net:5555")
         ).toBeInTheDocument();
+        expect(screen.getByRole("dialog", { name: "Set Dynamic DNS / Custom URL" })).toBeInTheDocument();
         expect(screen.getByLabelText("Dynamic DNS / Custom URL")).toBeInTheDocument();
     });
 
@@ -31,7 +38,12 @@ describe("DynamicDnsDialog", () => {
 
         await userEvent.click(screen.getByRole("button", { name: "Save" }));
 
-        expect(screen.getByText("Please enter a Dynamic DNS address!")).toBeInTheDocument();
+        const input = screen.getByLabelText("Dynamic DNS / Custom URL");
+        const error = screen.getByRole("alert");
+        expect(error).toHaveTextContent("Please enter a Dynamic DNS address!");
+        expect(input).toHaveAttribute("aria-invalid", "true");
+        expect(input).toHaveAccessibleDescription(error.textContent ?? "");
+        expect(input).toHaveFocus();
         expect(onConfirm).not.toHaveBeenCalled();
         expect(onClose).not.toHaveBeenCalled();
     });
@@ -88,6 +100,49 @@ describe("DynamicDnsDialog", () => {
 
         expect(onConfirm).toHaveBeenCalledWith("https://example.ddns.net:1234");
         expect(onClose).toHaveBeenCalledTimes(1);
+    });
+
+    test("traps focus and Escape closes without confirming, then restores the opener", async () => {
+        const onConfirm = vi.fn();
+
+        const Harness = (): React.JSX.Element => {
+            const [isOpen, setIsOpen] = React.useState(false);
+            const modalRef = React.useRef<HTMLElement>(null);
+
+            return (
+                <>
+                    <button type="button" onClick={() => setIsOpen(true)}>
+                        Open Dynamic DNS
+                    </button>
+                    <DynamicDnsDialog
+                        isOpen={isOpen}
+                        modalRef={modalRef}
+                        onClose={() => setIsOpen(false)}
+                        onConfirm={onConfirm}
+                    />
+                </>
+            );
+        };
+        renderWithProviders(<Harness />);
+
+        const opener = screen.getByRole("button", { name: "Open Dynamic DNS" });
+        await userEvent.click(opener);
+
+        const input = await screen.findByLabelText("Dynamic DNS / Custom URL");
+        const save = screen.getByRole("button", { name: "Save" });
+        await waitFor(() => expect(input).toHaveFocus());
+
+        save.focus();
+        await userEvent.tab();
+        expect(input).toHaveFocus();
+
+        await userEvent.tab({ shift: true });
+        expect(save).toHaveFocus();
+
+        await userEvent.keyboard("{Escape}");
+        await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+        await waitFor(() => expect(opener).toHaveFocus());
+        expect(onConfirm).not.toHaveBeenCalled();
     });
 
     test("cancel fires onCancel and closes without confirming", async () => {

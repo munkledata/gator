@@ -1,12 +1,6 @@
-import { describe, it, expect, vi, beforeEach } from "vitest";
+import { describe, expect, it } from "vitest";
 
-// clear() fires a success toast; mock the exact specifier the slice imports.
-vi.mock("../utils/ToastUtils", () => ({ showSuccessToast: vi.fn() }));
-
-import { showSuccessToast } from "../utils/ToastUtils";
-import LogsReducer, { add, setDebug, setMessagesAppLogs, clear, LogItem } from "./LogsSlice";
-
-const mockToast = vi.mocked(showSuccessToast);
+import LogsReducer, { add, clear, setDebug, setMessagesAppLogs, type LogItem } from "./LogsSlice";
 
 // timestamps are compared with `>` in the reducer; ascending seconds give predictable ordering.
 const log = (id: string, secondsAfterEpoch: number, type = "info"): LogItem => ({
@@ -22,10 +16,6 @@ const baseState = (over: Partial<ReturnType<typeof LogsReducer>> = {}) => ({
     debug: false,
     messagesAppLogs: false,
     ...over
-});
-
-beforeEach(() => {
-    vi.clearAllMocks();
 });
 
 describe("LogsSlice.add", () => {
@@ -69,9 +59,17 @@ describe("LogsSlice flags", () => {
 });
 
 describe("LogsSlice.clear", () => {
-    it("empties logs and shows the success toast synchronously", () => {
-        const next = LogsReducer(baseState({ logs: [log("a", 1)] }), clear());
+    it("empties logs locally while preserving log settings", () => {
+        const previous = baseState({
+            max: 5,
+            logs: [log("a", 1)],
+            debug: true,
+            messagesAppLogs: true
+        });
+        const next = LogsReducer(previous, clear());
+
         expect(next.logs).toEqual([]);
-        expect(mockToast).toHaveBeenCalledWith(expect.objectContaining({ id: "logs" }));
+        expect(next).toMatchObject({ max: 5, debug: true, messagesAppLogs: true });
+        expect(previous.logs).toHaveLength(1);
     });
 });

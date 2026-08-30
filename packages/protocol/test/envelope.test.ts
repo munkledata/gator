@@ -29,6 +29,17 @@ test("failure with an error block produces exactly { status, message, error }", 
     assert.deepEqual(Object.keys(env), ["status", "message", "error"]);
 });
 
+test("failure preserves the additive internal-error correlation fields", () => {
+    const err = {
+        type: "internal_error",
+        message: "an internal server error occurred",
+        retryable: false,
+        requestId: "123e4567-e89b-42d3-a456-426614174000"
+    };
+    const env = failure(500, ResponseMessage.SERVER_ERROR, err);
+    assert.deepEqual(env, { status: 500, message: "Server Error", error: err });
+});
+
 test("failure serializes to JSON with no error key when none is provided (the frozen wire shape)", () => {
     // Byte-for-byte the wire is JSON, and JSON.stringify drops undefined-valued keys,
     // so deployed clients never see an `error` field on an error-less failure envelope.

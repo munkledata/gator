@@ -1,9 +1,14 @@
 # Audit follow-ups (2026-06-21 security/functional audit)
 
+> **Historical snapshot — superseded 2026-08-04.** This document preserves dated audit evidence.
+> For current priorities and open/closed status, use
+> [`REMEDIATION_PLAN_2026-08-03.md`](REMEDIATION_PLAN_2026-08-03.md) for current repository-wide status.
+
 The full cross-repo audit lives in the app repo at
-`bluebubbles-rn/SECURITY_FUNCTIONAL_AUDIT_2026-06-21.md`. All server findings were fixed and
-merged to `master` (verification at merge: `tsc --noEmit` clean, 249 tests pass). These are the
-items deliberately left open.
+`bluebubbles-rn/SECURITY_FUNCTIONAL_AUDIT_2026-06-21.md`. At that merge checkpoint, the server
+findings in that audit were reported fixed (verification: `tsc --noEmit` clean, 249 tests pass).
+That statement is scoped to the 2026-06-21 audit, not a current security all-clear. These were the
+items deliberately left open then.
 
 ## DONE — Push-delivery hardening (2026-07-17, cross-repo adversarial review)
 
@@ -48,7 +53,7 @@ plaintext `config.db`:
 - Verified: 265 tests (incl. a real-Keychain round-trip), an adversarial review, and an end-to-end
   proof against a copy of the live `config.db` (zero secret bytes left in the file).
 
-Remaining for F18:
+Remaining at that audit checkpoint for F18:
 - **On-device validation (packaged build):** confirm that a codesigned/notarized app launched by
   launchd (no interactive login) does NOT get an interactive Keychain ACL prompt on the first
   `security` access, and that the daemon boots cleanly. The 5s timeout guarantees no hang
@@ -67,7 +72,7 @@ a virtual interface (e.g. `feth*` from a VM/virtualization tool) reported an unr
 (observed: `10.144.47.51` instead of the real Wi-Fi `192.168.1.205`). It now skips virtual/tunnel/VM
 interfaces (`feth`/`bridge`/`utun`/`awdl`/…) and prefers the physical private-LAN interface.
 
-## Needs live-host validation (fixed in code; static review can't confirm)
+## Needed live-host validation at that checkpoint (fixed in code; static review could not confirm)
 
 - **F1 — live fanout hydration.** `wireMessageFanout` now hydrates `chats[]`/`handle` (by ROWID /
   handle_id) and attaches a top-level `chatGuid`. Confirm against a real `chat.db` that the live

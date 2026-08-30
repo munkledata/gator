@@ -144,8 +144,8 @@ func explainPairErr(err error) error {
 	case errors.Is(err, libgm.ErrPairingTimeout), errors.Is(err, libgm.ErrPairingInitTimeout):
 		return fmt.Errorf("pairing timed out — tap the emoji quickly after it appears; re-run to retry")
 	case errors.Is(err, libgm.ErrHadMultipleDevices):
-		return fmt.Errorf("this Google account has multiple phones; libgm picked the most-recent one and it " +
-			"did not respond. Set GaiaHackyDeviceSwitcher / unpair other phones, or make the target phone the " +
+		return fmt.Errorf("this Google account has multiple phones; libgm picked the most-recent one and it "+
+			"did not respond. Set GaiaHackyDeviceSwitcher / unpair other phones, or make the target phone the "+
 			"most-recently-active Messages device, then re-run (underlying error: %w)", err)
 	default:
 		return fmt.Errorf("pairing failed: %w", err)
@@ -314,7 +314,7 @@ func evtHandler(rawEvt any) {
 		saveSession()
 	case *events.ClientReady:
 		logJSON(typeName, "Client ready", map[string]any{
-			"sessionID":    evt.SessionID,
+			"sessionID":     evt.SessionID,
 			"conversations": len(evt.Conversations),
 		})
 	case *events.PhoneNotResponding:

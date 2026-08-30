@@ -1,5 +1,5 @@
 import type { Result } from "../core/result";
-import type { Device, NotificationPayload, ProviderName } from "./types";
+import type { Device, NotificationPayload } from "./types";
 
 /**
  * A push provider. Implementations deliver a payload to a single device of their
@@ -11,6 +11,11 @@ import type { Device, NotificationPayload, ProviderName } from "./types";
  * discipline used for Electron. UnifiedPush needs no SDK at all (it's an HTTP POST).
  */
 export interface NotificationProvider<D extends Device = Device> {
-    readonly name: ProviderName;
+    readonly name: D["provider"];
+    /** Optional lifecycle hooks for providers that own requests, timers, caches, or SDK workers. */
+    start?(): void;
+    stop?(): Promise<void> | void;
+    /** Optional best-effort boot warm-up (FCM uses it to pre-mint its OAuth token). */
+    warmUp?(): Promise<void>;
     send(device: D, payload: NotificationPayload): Promise<Result<void, Error>>;
 }

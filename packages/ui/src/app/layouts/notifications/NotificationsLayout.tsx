@@ -7,11 +7,12 @@ import {
 } from '@mantine/core';
 import { FcmServiceAccountField } from '../../components/fields/FcmServiceAccountField';
 import { WebPushField } from '../../components/fields/WebPushField';
+import { PageTitle } from '../../components/PageHeading';
 
-export const NotificationsLayout = (): JSX.Element => {
+export const NotificationsLayout = (): React.JSX.Element => {
     return (
         <Box p={32}>
-            <Text fz='2xl'>Notifications</Text>
+            <PageTitle>Notifications</PageTitle>
             <Divider orientation='horizontal' />
 
             <Text fz='md' mt={20} mb={20}>

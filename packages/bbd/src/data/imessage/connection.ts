@@ -16,9 +16,18 @@ export interface ChatDbOptions {
  */
 export function openReadOnlyChatDb(dbPath: string, opts: ChatDbOptions = {}): Database.Database {
     const db = new Database(dbPath, { readonly: true, fileMustExist: true });
-    db.pragma("query_only = 1");
-    db.pragma(`busy_timeout = ${opts.busyTimeoutMs ?? 5000}`);
-    return db;
+    try {
+        db.pragma("query_only = 1");
+        db.pragma(`busy_timeout = ${opts.busyTimeoutMs ?? 5000}`);
+        return db;
+    } catch (error) {
+        try {
+            db.close();
+        } catch {
+            // Preserve the setup failure that made this handle unusable.
+        }
+        throw error;
+    }
 }
 
 export interface OpenedChatDb {

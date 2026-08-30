@@ -14,13 +14,14 @@ import {
     Group,
     Flex,
 } from '@mantine/core';
-import { FaGoogle } from 'react-icons/fa';
-import { AiOutlineInfoCircle, AiOutlineWarning } from 'react-icons/ai';
-import { FiTrash } from 'react-icons/fi';
+import { AiOutlineInfoCircle, AiOutlineWarning, FaGoogle, FiTrash } from 'app/components/UiIcon';
+import { ApiError } from 'lib/apiClient';
 
 import { ConfirmationDialog } from '../../components/modals/ConfirmationDialog';
+import { PageTitle } from '../../components/PageHeading';
 import { showErrorToast, showSuccessToast } from '../../utils/ToastUtils';
-import { useAppDispatch } from '../../hooks';
+import { useAppDispatch, useAppSelector } from '../../hooks';
+import { useFocusReturn } from '../../hooks/UseFocusReturn';
 import { setConfig } from '../../slices/ConfigSlice';
 import {
     getRcsStatus,
@@ -33,11 +34,41 @@ import {
 } from '../../actions/RcsActions';
 
 const POLL_MS = 3000;
+const PREFERENCE_ERROR = 'The RCS preference was not saved. Review the current status and try again.';
+const PREFERENCE_SAVED = 'RCS preference saved. Runtime status will update when the bridge reports its state.';
+const UNPAIR_ERROR =
+    'The unpair result could not be confirmed. Review the current RCS status and try again if needed.';
 
-const errMsg = (ex: unknown): string => (ex instanceof Error ? ex.message : String(ex));
+type StatusLoadState = 'loading' | 'failed' | 'ready';
+
+const safeActionError = (error: unknown, fallback: string): string =>
+    error instanceof ApiError ? error.message : fallback;
+
+const statusAfterPreference = (status: RcsStatus, enabled: boolean): RcsStatus => {
+    if (!status.available) return { ...status, enabled };
+    if (!enabled) {
+        return {
+            available: true,
+            enabled: false,
+            running: false,
+            paired: false,
+            connected: false,
+            state: 'disabled'
+        };
+    }
+    if (status.enabled) return status;
+    return {
+        available: true,
+        enabled: true,
+        running: false,
+        paired: false,
+        connected: false,
+        state: 'starting'
+    };
+};
 
 /** The Firefox / cURL cookie-capture walkthrough (the documented mautrix Gaia-pairing flow). */
-const CookieInstructions = (): JSX.Element => (
+const CookieInstructions = (): React.JSX.Element => (
     <Stack gap="xs">
         <Text fw={600}>How to capture your Google cookies</Text>
         <List type="ordered" spacing="xs" size="sm">
@@ -53,10 +84,11 @@ const CookieInstructions = (): JSX.Element => (
                 Go to <Code>messages.google.com/web</Code> and sign in to the Google account paired with your phone.
             </List.Item>
             <List.Item>
-                Open <b>DevTools → Network</b> (F12), then right-click any request to{' '}
-                <Code>messages.google.com</Code> → <b>Copy → Copy as cURL</b>.
+                Open <b>DevTools → Network</b> (F12), select any request to{' '}
+                <Code>messages.google.com</Code>, open its context menu with <Code>Shift+F10</Code> (or right-click),
+                then choose <b>Copy → Copy as cURL</b>.
             </List.Item>
-            <List.Item>Paste it below and click <b>Start pairing</b>.</List.Item>
+            <List.Item>Paste it below and select <b>Start pairing</b>.</List.Item>
             <List.Item>
                 After the emoji appears and you tap it on the phone, <b>close the Firefox window WITHOUT logging out</b>{' '}
                 (logging out invalidates the cookies).
@@ -69,77 +101,217 @@ const CookieInstructions = (): JSX.Element => (
     </Stack>
 );
 
-export const RcsLayout = (): JSX.Element => {
+export const RcsLayout = (): React.JSX.Element => {
     const dispatch = useAppDispatch();
+    const preferenceMutation = useAppSelector(state => state.configMutations.rcs_enabled);
+    const authoritativePreference = useAppSelector(state => state.config.rcs_enabled);
     const [status, setStatus] = useState<RcsStatus | null>(null);
     const [pair, setPair] = useState<RcsPairStatus | null>(null);
     const [cookies, setCookies] = useState('');
     const [busy, setBusy] = useState(false);
     const [confirmUnpair, setConfirmUnpair] = useState(false);
+    const [statusLoadState, setStatusLoadState] = useState<StatusLoadState>('loading');
+    const [preferenceAttemptActive, setPreferenceAttemptActive] = useState(false);
+    const [preferenceError, setPreferenceError] = useState<string | null>(null);
     const confirmRef = useRef(null);
+    const statusRegionRef = useRef<HTMLDivElement | null>(null);
+    const latestStatusRef = useRef<RcsStatus | null>(null);
+    const preferenceAttemptRef = useRef<boolean | null>(null);
+    const preferenceErrorRef = useRef<HTMLParagraphElement | null>(null);
+    const statusRequestGenerationRef = useRef(0);
+    const statusForegroundOwnerRef = useRef<symbol | null>(null);
+    const pairingAttemptInFlightRef = useRef(false);
+    const reauthAttemptInFlightRef = useRef(false);
+    const unpairDialogOpenRef = useRef(false);
+    const unpairFocus = useFocusReturn(statusRegionRef);
 
-    const refresh = async (): Promise<void> => {
+    const refresh = async (isForeground = false, focusRegion = false): Promise<void> => {
+        if (pairingAttemptInFlightRef.current) return;
+
+        let foregroundOwner: symbol | null = null;
+        if (isForeground) {
+            if (statusForegroundOwnerRef.current !== null) return;
+            foregroundOwner = Symbol('rcs-status-foreground');
+            statusForegroundOwnerRef.current = foregroundOwner;
+        } else if (statusForegroundOwnerRef.current !== null) {
+            return;
+        }
+
+        let generation: number;
+        let nextStatus: RcsStatus;
         try {
-            const s = await getRcsStatus();
-            setStatus(s);
-            // Poll the pairing state machine whenever the bridge is up but not fully CONNECTED —
-            // covers the unpaired flow (cookie form / emoji) AND the brief window where `paired`
-            // flips true mid-handshake while still `awaiting_emoji`. Gating on `!paired` (the old
-            // behaviour) nulled `pair` the instant paired flipped, so the emoji screen never showed
-            // and the dashboard fell through to the "session stale" panel — confusing mid-pairing.
-            if (s.enabled && s.running && !s.connected) {
-                setPair(await getRcsPairStatus());
-            } else {
-                setPair(null);
+            if (focusRegion) statusRegionRef.current?.focus({ preventScroll: true });
+            generation = ++statusRequestGenerationRef.current;
+            if (isForeground) setStatusLoadState('loading');
+
+            try {
+                nextStatus = await getRcsStatus();
+            } catch {
+                if (
+                    generation !== statusRequestGenerationRef.current ||
+                    preferenceAttemptRef.current !== null
+                ) return;
+                // Initial failures need a recovery path. Background poll failures retain the last-known
+                // state without creating a repeated alert every three seconds.
+                if (isForeground && latestStatusRef.current === null) setStatusLoadState('failed');
+                return;
             }
-        } catch (ex) {
-            // A transient poll failure shouldn't wipe the last-known state; just skip this tick.
+
+            if (
+                generation !== statusRequestGenerationRef.current ||
+                preferenceAttemptRef.current !== null
+            ) return;
+            latestStatusRef.current = nextStatus;
+            setStatus(nextStatus);
+            setStatusLoadState('ready');
+        } finally {
+            if (foregroundOwner !== null && statusForegroundOwnerRef.current === foregroundOwner) {
+                statusForegroundOwnerRef.current = null;
+            }
+        }
+
+        // Pair-state polling is supplementary and must not retain foreground ownership after the
+        // primary status has settled. A later status request fences any stale pair result by generation.
+        if (nextStatus.available && nextStatus.enabled && nextStatus.running && !nextStatus.connected) {
+            try {
+                const nextPair = await getRcsPairStatus();
+                if (
+                    generation === statusRequestGenerationRef.current &&
+                    preferenceAttemptRef.current === null
+                ) setPair(nextPair);
+            } catch {
+                // Pair-state polling is supplementary; retain its last-known state on failure.
+            }
+        } else {
+            setPair(null);
         }
     };
 
     useEffect(() => {
-        void refresh();
+        void refresh(true);
         const t = setInterval(() => void refresh(), POLL_MS);
-        return () => clearInterval(t);
+        return () => {
+            clearInterval(t);
+            statusRequestGenerationRef.current += 1;
+            statusForegroundOwnerRef.current = null;
+        };
     }, []);
 
-    const enableBridge = (): void => {
-        dispatch(setConfig({ name: 'rcs_enabled', value: true }));
-        showSuccessToast({ id: 'rcs', description: 'Enabling the RCS bridge — the sidecar will start shortly.' });
-    };
+    useEffect(() => {
+        const requestedEnabled = preferenceAttemptRef.current;
+        if (requestedEnabled === null || !preferenceAttemptActive) return;
+        if (preferenceMutation?.status !== 'confirmed' && preferenceMutation?.status !== 'failed') return;
 
-    const disableBridge = (): void => {
-        dispatch(setConfig({ name: 'rcs_enabled', value: false }));
-        showSuccessToast({ id: 'rcs', description: 'RCS bridge disabled.' });
+        // Discard every status request begun before or during this write. A fresh later poll
+        // remains authoritative for sidecar running, pairing, and connectivity state.
+        statusRequestGenerationRef.current += 1;
+        preferenceAttemptRef.current = null;
+        setPreferenceAttemptActive(false);
+
+        if (preferenceMutation.status === 'confirmed' && typeof authoritativePreference === 'boolean') {
+            const confirmedStatus = latestStatusRef.current
+                ? statusAfterPreference(latestStatusRef.current, authoritativePreference)
+                : null;
+            if (confirmedStatus) {
+                latestStatusRef.current = confirmedStatus;
+                setStatus(confirmedStatus);
+            }
+            if (!authoritativePreference) setPair(null);
+            if (authoritativePreference === requestedEnabled) {
+                showSuccessToast({ id: 'rcs', description: PREFERENCE_SAVED });
+            } else {
+                setPreferenceError(PREFERENCE_ERROR);
+            }
+            return;
+        }
+
+        setPreferenceError(PREFERENCE_ERROR);
+    }, [authoritativePreference, preferenceAttemptActive, preferenceMutation?.status]);
+
+    useEffect(() => {
+        if (preferenceError) preferenceErrorRef.current?.focus({ preventScroll: true });
+    }, [preferenceError]);
+
+    const saveBridgePreference = (enabled: boolean): void => {
+        if (preferenceAttemptRef.current !== null || pairingAttemptInFlightRef.current) return;
+
+        statusRegionRef.current?.focus({ preventScroll: true });
+        // Invalidate a status result started before the user's choice. Polls remain quiet until
+        // this attempt confirms or fails, so they cannot overwrite its last-known rollback point.
+        statusRequestGenerationRef.current += 1;
+        preferenceAttemptRef.current = enabled;
+        setPreferenceAttemptActive(true);
+        setPreferenceError(null);
+        dispatch(setConfig({ name: 'rcs_enabled', value: enabled }));
     };
 
     const onStartPairing = async (): Promise<void> => {
-        if (!cookies.trim()) return;
+        const capturedCookies = cookies.trim();
+        if (
+            !capturedCookies ||
+            pairingAttemptInFlightRef.current ||
+            preferenceAttemptRef.current !== null
+        ) return;
+
+        pairingAttemptInFlightRef.current = true;
+        // Pairing is now the authoritative state transition. Fence any status or pair request
+        // admitted before it, and keep later polls out until this action settles.
+        statusRequestGenerationRef.current += 1;
+        statusRegionRef.current?.focus({ preventScroll: true });
         setBusy(true);
         try {
-            const result = await startRcsPairing(cookies.trim());
+            const result = await startRcsPairing(capturedCookies);
             setPair(result);
             setCookies('');
             showSuccessToast({ id: 'rcs', description: 'Pairing started — watch for the confirmation emoji.' });
         } catch (ex) {
-            showErrorToast({ id: 'rcs', description: `Failed to start pairing: ${errMsg(ex)}` });
+            showErrorToast({
+                id: 'rcs',
+                description: safeActionError(
+                    ex,
+                    'Could not start pairing. Check the cookie capture and try again.'
+                )
+            });
         } finally {
+            pairingAttemptInFlightRef.current = false;
             setBusy(false);
         }
     };
 
     const onReauth = async (): Promise<void> => {
-        if (!cookies.trim()) return;
+        const capturedCookies = cookies.trim();
+        if (
+            !capturedCookies ||
+            reauthAttemptInFlightRef.current ||
+            unpairDialogOpenRef.current
+        ) return;
+
+        reauthAttemptInFlightRef.current = true;
+        statusRegionRef.current?.focus({ preventScroll: true });
         setBusy(true);
         try {
-            await reauthRcsCookies(cookies.trim());
+            const result = await reauthRcsCookies(capturedCookies);
+            const applied = result.reauthed === true;
+            const staged = result.reauthed === false && result.staged === true;
+            if (!applied && !staged) throw new Error('RCS re-auth result was not confirmed');
             setCookies('');
-            // The sidecar reconnects asynchronously — the 3s status poll flips to Connected.
-            showSuccessToast({ id: 'rcs', description: 'Fresh cookies applied — reconnecting…' });
+            showSuccessToast({
+                id: 'rcs',
+                description: applied
+                    ? 'Fresh cookies applied — reconnecting…'
+                    : 'Fresh cookies saved — staged for the next reconnect attempt.'
+            });
             await refresh();
         } catch (ex) {
-            showErrorToast({ id: 'rcs', description: `Re-authentication failed: ${errMsg(ex)}` });
+            showErrorToast({
+                id: 'rcs',
+                description: safeActionError(
+                    ex,
+                    'Could not re-authenticate Google Messages. Capture fresh cookies and try again.'
+                )
+            });
         } finally {
+            reauthAttemptInFlightRef.current = false;
             setBusy(false);
         }
     };
@@ -147,31 +319,115 @@ export const RcsLayout = (): JSX.Element => {
     const onUnpair = async (): Promise<void> => {
         setBusy(true);
         try {
-            await unpairRcs();
+            const result = await unpairRcs();
             setPair(null);
-            showSuccessToast({ id: 'rcs', description: 'Unpaired from Google Messages.' });
+            if (result.localDataCleared && result.resumed) {
+                showSuccessToast({
+                    id: 'rcs',
+                    description: 'Unpaired from Google Messages and cleared the local RCS cache.'
+                });
+            } else if (!result.localDataCleared) {
+                const failedParts = [
+                    result.databaseCleared ? null : 'cached messages and sync history',
+                    result.mediaCleared ? null : 'decrypted media'
+                ].filter(Boolean);
+                showErrorToast({
+                    id: 'rcs',
+                    description:
+                        `Google Messages was unpaired, but this server could not fully clear ${failedParts.join(' and ')}. ` +
+                        (result.resumed
+                            ? 'Retry Unpair after checking the server logs.'
+                            : 'Local RCS sync also did not resume; restart the server after checking its logs.')
+                });
+            } else {
+                showErrorToast({
+                    id: 'rcs',
+                    description:
+                        'Google Messages was unpaired and the local RCS cache was cleared, but local RCS sync did not resume. ' +
+                        'Restart the server after checking its logs.'
+                });
+            }
             await refresh();
-        } catch (ex) {
-            showErrorToast({ id: 'rcs', description: `Failed to unpair: ${errMsg(ex)}` });
         } finally {
             setBusy(false);
         }
     };
 
+    const openUnpairConfirmation = (): void => {
+        if (reauthAttemptInFlightRef.current || unpairDialogOpenRef.current) return;
+        unpairDialogOpenRef.current = true;
+        unpairFocus.captureFocus();
+        setConfirmUnpair(true);
+    };
+
+    const finishUnpairExit = (): void => {
+        unpairFocus.restoreFocus();
+        // restoreFocus schedules its focus transfer for the next timer turn. Queue release after
+        // it so a newly admitted re-auth action cannot have its focus stolen by the exiting modal.
+        setTimeout(() => {
+            unpairDialogOpenRef.current = false;
+        }, 0);
+    };
+
     const header = (
         <Flex direction="row" align="center" gap={10}>
             <FaGoogle size={22} />
-            <Text fz="2xl">Google Messages (RCS)</Text>
+            <PageTitle>Google Messages (RCS)</PageTitle>
         </Flex>
     );
 
-    let body: JSX.Element;
-    if (!status) {
+    const isPairing = Boolean(
+        status?.available
+        && status.enabled
+        && status.running
+        && (pair?.state === 'awaiting_emoji' || pair?.state === 'pairing')
+    );
+    const isStatusRegionBusy = statusLoadState === 'loading'
+        || busy
+        || preferenceAttemptActive
+        || Boolean(status?.available && status.enabled && !status.running && status.state === 'starting')
+        || isPairing;
+
+    let body: React.JSX.Element;
+    if (!status && statusLoadState === 'failed') {
         body = (
-            <Group>
+            <Stack>
+                <Alert
+                    color="red"
+                    variant="light"
+                    icon={<AiOutlineWarning />}
+                    title="RCS status unavailable"
+                    role="alert"
+                    aria-label="RCS status unavailable"
+                >
+                    The RCS bridge status could not be loaded. Check that the server is still running, then try again.
+                </Alert>
+                <Box>
+                    <Button type="button" color="gator" onClick={() => void refresh(true, true)}>Retry status check</Button>
+                </Box>
+            </Stack>
+        );
+    } else if (!status) {
+        body = (
+            <Group role="status" aria-label="Loading RCS bridge status">
                 <Loader size="sm" />
                 <Text>Loading RCS bridge status…</Text>
             </Group>
+        );
+    } else if (!status.available) {
+        // ----- Unsupported installation -----
+        body = (
+            <Alert
+                color="yellow"
+                variant="light"
+                icon={<AiOutlineWarning />}
+                title="RCS is unavailable on this build"
+                role="alert"
+                aria-label="RCS is unavailable on this build"
+            >
+                This server build does not include a compatible RCS sidecar for this Mac. Install a build that
+                supports this Mac&apos;s architecture to set up RCS. iMessage continues to work normally.
+            </Alert>
         );
     } else if (!status.enabled) {
         // ----- Disabled -----
@@ -183,7 +439,42 @@ export const RcsLayout = (): JSX.Element => {
                     SMS/MMS). It runs entirely on this Mac.
                 </Alert>
                 <Box>
-                    <Button color="gator" onClick={enableBridge}>Enable RCS bridge</Button>
+                    <Button
+                        type="button"
+                        color="gator"
+                        loading={preferenceAttemptActive}
+                        disabled={preferenceAttemptActive}
+                        onClick={() => saveBridgePreference(true)}
+                    >
+                        Enable RCS bridge
+                    </Button>
+                </Box>
+            </Stack>
+        );
+    } else if (!status.running && status.state === 'failed') {
+        // ----- Enabled, repeated launch failures -----
+        body = (
+            <Stack>
+                <Alert
+                    color="red"
+                    variant="light"
+                    icon={<AiOutlineWarning />}
+                    title="RCS bridge failed to start"
+                    role="alert"
+                    aria-label="RCS bridge failed to start"
+                >
+                    {status.error} Check the local server logs, then disable and re-enable RCS to try again.
+                </Alert>
+                <Box>
+                    <Button
+                        type="button"
+                        variant="default"
+                        loading={preferenceAttemptActive}
+                        disabled={preferenceAttemptActive}
+                        onClick={() => saveBridgePreference(false)}
+                    >
+                        Disable RCS bridge
+                    </Button>
                 </Box>
             </Stack>
         );
@@ -191,12 +482,20 @@ export const RcsLayout = (): JSX.Element => {
         // ----- Enabled, sidecar starting -----
         body = (
             <Stack>
-                <Group>
+                <Group role="status" aria-label="Starting RCS sidecar">
                     <Loader size="sm" />
                     <Text>Starting the RCS sidecar… this can take a moment on first launch.</Text>
                 </Group>
                 <Box>
-                    <Button variant="default" onClick={disableBridge}>Disable RCS bridge</Button>
+                    <Button
+                        type="button"
+                        variant="default"
+                        loading={preferenceAttemptActive}
+                        disabled={preferenceAttemptActive}
+                        onClick={() => saveBridgePreference(false)}
+                    >
+                        Disable RCS bridge
+                    </Button>
                 </Box>
             </Stack>
         );
@@ -208,7 +507,10 @@ export const RcsLayout = (): JSX.Element => {
         const liveness = status.connected ? 'Connected' : 'Disconnected (phone may be offline or cookies expired)';
         body = (
             <Stack>
-                <Group>
+                <Group
+                    role="status"
+                    aria-label={`RCS bridge is paired and ${status.connected ? 'connected' : 'disconnected'}`}
+                >
                     <Badge color="green" size="lg">Paired</Badge>
                     <Badge color={status.connected ? 'green' : 'yellow'} size="lg" variant="light">{liveness}</Badge>
                 </Group>
@@ -238,11 +540,18 @@ export const RcsLayout = (): JSX.Element => {
                             placeholder="curl 'https://messages.google.com/...' -H 'cookie: SID=...; HSID=...' ..."
                             minRows={6}
                             autosize
+                            disabled={busy}
                             value={cookies}
                             onChange={e => setCookies(e.currentTarget.value)}
                         />
                         <Box>
-                            <Button color="gator" loading={busy} disabled={!cookies.trim()} onClick={() => void onReauth()}>
+                            <Button
+                                type="button"
+                                color="gator"
+                                loading={busy}
+                                disabled={!cookies.trim() || busy}
+                                onClick={() => void onReauth()}
+                            >
                                 Re-authenticate
                             </Button>
                         </Box>
@@ -250,12 +559,19 @@ export const RcsLayout = (): JSX.Element => {
                 ) : null}
                 <Divider />
                 <Box>
-                    <Button color="red" leftSection={<FiTrash />} loading={busy} onClick={() => setConfirmUnpair(true)}>
+                    <Button
+                        type="button"
+                        color="red"
+                        leftSection={<FiTrash aria-hidden="true" focusable="false" />}
+                        loading={busy}
+                        onClick={openUnpairConfirmation}
+                    >
                         Unpair
                     </Button>
                     <Text fz="xs" c="dimmed" mt={6}>
-                        Unpairing disconnects the bridge and deletes the saved session. You&apos;ll need to re-pair with
-                        fresh cookies to reconnect.
+                        Unpairing deletes the saved Google Messages session and clears this server&apos;s cached RCS
+                        conversations, messages, attachment keys, reactions, sync history, and decrypted media. Other
+                        server settings and data stay in place. You&apos;ll need fresh cookies to re-pair.
                     </Text>
                 </Box>
             </Stack>
@@ -263,7 +579,12 @@ export const RcsLayout = (): JSX.Element => {
     } else if (pair && pair.state === 'awaiting_emoji') {
         // ----- Awaiting the emoji tap -----
         body = (
-            <Stack align="center" gap="md">
+            <Stack
+                align="center"
+                gap="md"
+                role="status"
+                aria-label="Waiting for RCS pairing confirmation"
+            >
                 <Text fz="lg" fw={600}>Tap this emoji on your phone</Text>
                 <Text style={{ fontSize: 96, lineHeight: 1 }}>{pair.emoji ?? '❓'}</Text>
                 <Text c="dimmed" ta="center">
@@ -277,7 +598,7 @@ export const RcsLayout = (): JSX.Element => {
         // NOTE: `awaiting_cookies` deliberately falls through to the cookie-capture form below —
         // it is the *pre-submission* state, so showing a spinner there is a dead-end (no input).
         body = (
-            <Group>
+            <Group role="status" aria-label="RCS pairing in progress">
                 <Loader size="sm" />
                 <Text>Pairing in progress… waiting for Google to issue the confirmation emoji.</Text>
             </Group>
@@ -295,11 +616,18 @@ export const RcsLayout = (): JSX.Element => {
                     placeholder="curl 'https://messages.google.com/...' -H 'cookie: SID=...; HSID=...' ..."
                     minRows={6}
                     autosize
+                    disabled={busy || preferenceAttemptActive}
                     value={cookies}
                     onChange={e => setCookies(e.currentTarget.value)}
                 />
                 <Box>
-                    <Button color="gator" loading={busy} disabled={!cookies.trim()} onClick={() => void onStartPairing()}>
+                    <Button
+                        type="button"
+                        color="gator"
+                        loading={busy}
+                        disabled={!cookies.trim() || busy || preferenceAttemptActive}
+                        onClick={() => void onStartPairing()}
+                    >
                         Retry pairing
                     </Button>
                 </Box>
@@ -315,14 +643,29 @@ export const RcsLayout = (): JSX.Element => {
                     placeholder="curl 'https://messages.google.com/...' -H 'cookie: SID=...; HSID=...' ..."
                     minRows={6}
                     autosize
+                    disabled={busy || preferenceAttemptActive}
                     value={cookies}
                     onChange={e => setCookies(e.currentTarget.value)}
                 />
                 <Group>
-                    <Button color="gator" loading={busy} disabled={!cookies.trim()} onClick={() => void onStartPairing()}>
+                    <Button
+                        type="button"
+                        color="gator"
+                        loading={busy}
+                        disabled={!cookies.trim() || busy || preferenceAttemptActive}
+                        onClick={() => void onStartPairing()}
+                    >
                         Start pairing
                     </Button>
-                    <Button variant="default" onClick={disableBridge}>Disable RCS bridge</Button>
+                    <Button
+                        type="button"
+                        variant="default"
+                        loading={preferenceAttemptActive}
+                        disabled={preferenceAttemptActive || busy}
+                        onClick={() => saveBridgePreference(false)}
+                    >
+                        Disable RCS bridge
+                    </Button>
                 </Group>
             </Stack>
         );
@@ -333,18 +676,44 @@ export const RcsLayout = (): JSX.Element => {
             <Stack p={20}>
                 {header}
                 <Divider orientation="horizontal" />
-                {body}
+                <Box
+                    ref={statusRegionRef}
+                    role="region"
+                    aria-label="RCS bridge status"
+                    aria-busy={isStatusRegionBusy}
+                    aria-describedby={preferenceError ? 'rcs-preference-error' : undefined}
+                    tabIndex={-1}
+                >
+                    {preferenceError ? (
+                        <Text
+                            id="rcs-preference-error"
+                            ref={preferenceErrorRef}
+                            role="alert"
+                            tabIndex={-1}
+                            c="red"
+                            mb="md"
+                        >
+                            {preferenceError}
+                        </Text>
+                    ) : null}
+                    {body}
+                </Box>
             </Stack>
 
             <ConfirmationDialog
                 modalRef={confirmRef}
-                onClose={() => setConfirmUnpair(false)}
+                onClose={() => {
+                    setConfirmUnpair(false);
+                }}
                 body={
                     'Are you sure you want to unpair from Google Messages?<br /><br />' +
-                    'This disconnects the bridge and deletes the saved session. You will need to re-pair with fresh ' +
-                    'cookies to reconnect.'
+                    'This deletes the saved Google Messages session and clears locally cached RCS conversations, ' +
+                    'messages, attachment keys, reactions, sync history, and decrypted media. It does not erase other ' +
+                    'server settings or data. You will need fresh cookies to re-pair.'
                 }
-                onAccept={() => void onUnpair()}
+                acceptError={UNPAIR_ERROR}
+                onAccept={onUnpair}
+                onExitTransitionEnd={finishUnpairExit}
                 isOpen={confirmUnpair}
             />
         </Box>

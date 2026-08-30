@@ -1,169 +1,151 @@
-import React, { useEffect } from 'react';
-import { invoke } from 'lib/apiClient';
-import {
-    Box,
-    Badge,
-    Text,
-    Skeleton
-} from '@mantine/core';
+import React, { useCallback, useEffect, useRef } from 'react';
+import type { StatsRangeV1, StatsSnapshotV1 } from '@bluebubbles/protocol';
+import { AdminContractViolationError } from '@bluebubbles/admin-contract';
+import { Badge, Box, Skeleton, Text } from '@mantine/core';
+import { ApiError } from 'lib/apiClient';
+import { adminContractClient } from 'lib/adminContractClient';
 import { formatNumber } from 'app/utils/NumberUtils';
+import { useInterval } from 'app/hooks/UseInterval';
 import { useAppDispatch, useAppSelector } from '../../hooks';
-import { setStat } from '../../slices/StatsSlice';
+import {
+    failStatsRequest,
+    receiveStatsSnapshot,
+    startStatsRequest
+} from '../../slices/StatsSlice';
 import { TotalMessagesStatBox } from './TotalMessagesStatBox';
 import { TopGroupStatBox } from './TopGroupStatBox';
 import { BestFriendStatBox } from './BestFriendStatBox';
-import { DailyMessagesStatBox } from './DailyMessagesStatBox';
 import { TotalPicturesStatBox } from './TotalPicturesStatBox';
 import { TotalVideosStatBox } from './TotalVideosStatBox';
-import { StatValue } from './types';
-import { useTimeout } from 'app/hooks/UseTimeout';
-import { useInterval } from 'app/hooks/UseInterval';
 
+const STATS_REFRESH_INTERVAL_MS = 60_000;
+const STATS_FALLBACK_ERROR = 'Check Full Disk Access, then try again.';
+const STATS_CONTRACT_ERROR = 'The server returned statistics that could not be verified. Try again.';
+const pendingSnapshotRequests = new Map<StatsRangeV1, Promise<StatsSnapshotV1>>();
 
-const updateCache: { [key: string]: number } = {};
+/** Share an in-flight range request so React's development StrictMode cannot double-fetch it. */
+function fetchStatsSnapshot(range: StatsRangeV1): Promise<StatsSnapshotV1> {
+    const pending = pendingSnapshotRequests.get(range);
+    if (pending) return pending;
+    const request = adminContractClient.getStatisticsSnapshot(range);
+    pendingSnapshotRequests.set(range, request);
+    void request.then(
+        () => pendingSnapshotRequests.delete(range),
+        () => pendingSnapshotRequests.delete(range)
+    );
+    return request;
+}
 
 /**
- * Checks if an updatable statbox should update
- *
- * @param statName - The name of the stat to update
- * @param updateInterval - How often the stat should update
- * @returns Boolean
+ * Fetch one typed snapshot when the selected range changes, then refresh it with one shared poll.
+ * No card calculates dates or owns its own timer or request lifecycle.
  */
-const shouldUpdate = (statName: string, updateInterval: number) => {
-    // If we've never updated before, we should update
-    if (!Object.keys(updateCache).includes(statName)) return true;
-
-    // Pull out the last check data
-    const lastCheck = updateCache[statName];
-
-    // If we haven't checked within the update interval, we should check.
-    // Include a 500ms tolerance
-    if ((new Date().getTime()) - lastCheck >= updateInterval - 500) return true;
-
-    return false;
-};
-
-
-export const UpdatableStatBox = (
-    {
-        title,
-        color,
-        statName,
-        ipcEvent,
-        args = null,
-        transform = null,
-        condition = null,
-        dispatchOverride = null,
-        autoUpdate = true,
-        updateInterval = 60000,
-        delay = 0,
-        pastDays = null
-    }:
-    {
-        title: string,
-        color: string,
-        ipcEvent: string,
-        statName: string,
-        args?: null | (() => NodeJS.Dict<any> | null),
-        transform?: null | ((value: any) => StatValue | Promise<StatValue>),
-        condition?: null | ((value: any) => boolean),
-        dispatchOverride?: null | ((value: any) => void),
-        autoUpdate?: boolean,
-        updateInterval?: number,
-        delay?: number,
-        pastDays?: number | null
-    }
-): JSX.Element => {
+export const StatsSnapshotCards = ({ range }: { range: StatsRangeV1 }): React.JSX.Element => {
     const dispatch = useAppDispatch();
-    const stat: string | number | null = useAppSelector(state => state.statistics[statName]) ?? null;
-    
-    /**
-     * Function called to update the the statistic via an IPC call,
-     * then update the stat in the redux slice.
-     */
-    const updateStat = (force = false) => {
-        if (!force && !shouldUpdate(statName, updateInterval)) return;
+    const state = useAppSelector(current => current.statistics);
+    const requestSequence = useRef(0);
+    const inFlightRange = useRef<StatsRangeV1 | null>(null);
 
-        // Update the cache with the last time we've checked
-        updateCache[statName] = new Date().getTime();
+    const requestSnapshot = useCallback((clearPrevious: boolean): void => {
+        // A slow request must not be multiplied by the next interval tick. A different range is
+        // allowed immediately; its newer sequence number makes the old response harmless.
+        if (inFlightRange.current === range) return;
+        const sequence = ++requestSequence.current;
+        inFlightRange.current = range;
+        if (clearPrevious) dispatch(startStatsRequest(range));
 
-        // Fetch the stat and dispatch the results to listeners
-        let finalArgs = args ? args() : null;
-        if (pastDays && pastDays > 0) {
-            if (!finalArgs) finalArgs = {};
-            finalArgs.after = new Date(new Date().getTime() - (pastDays * 86_400_000));
-        }
-
-        invoke(ipcEvent, finalArgs).then(async (value) => {
-            // If we want to transform the value in any way, do it
-            if (transform) {
-                const result = transform(value);
-                value = (result instanceof Promise) ? await result : result;
-            }
-
-            // If we have a condition, and the condition fails,
-            // don't update the stat
-            if (condition && !condition(value)) return;
-
-            // Update the stat
-            if (dispatchOverride) {
-                dispatchOverride(value);
-            } else {
-                dispatch(setStat({ name: statName, value }));
-            }
-        });
-    };
-
-    useTimeout(updateStat, delay);
-
-    if (autoUpdate) {
-        useInterval(updateStat, updateInterval);
-    }
+        void fetchStatsSnapshot(range)
+            .then(snapshot => {
+                if (sequence === requestSequence.current) {
+                    dispatch(receiveStatsSnapshot(snapshot));
+                }
+            })
+            .catch(error => {
+                if (sequence !== requestSequence.current) return;
+                dispatch(
+                    failStatsRequest({
+                        range,
+                        message: error instanceof ApiError
+                            ? error.message
+                            : error instanceof AdminContractViolationError
+                                ? STATS_CONTRACT_ERROR
+                                : STATS_FALLBACK_ERROR
+                    })
+                );
+            })
+            .finally(() => {
+                if (sequence === requestSequence.current) inFlightRange.current = null;
+            });
+    }, [dispatch, range]);
 
     useEffect(() => {
-        updateStat(true);
-    }, [pastDays]);
+        requestSnapshot(true);
+        return () => {
+            // Ignore any response belonging to the old range or an unmounted dashboard.
+            requestSequence.current += 1;
+            if (inFlightRange.current === range) inFlightRange.current = null;
+        };
+    }, [range, requestSnapshot]);
 
-    return <StatBox title={title} text={stat} color={color} />;
-};
+    useInterval(() => requestSnapshot(false), STATS_REFRESH_INTERVAL_MS);
 
+    // Never show values from a previous selection during the range-change render/effect gap.
+    const snapshot = state.snapshot?.range === range ? state.snapshot : null;
+    const error = state.requestedRange === range ? state.error : null;
 
-export const StatBox = (
-    { title, text, color }:
-    { title: string, text: string | number | null, color: string }
-): JSX.Element => {
     return (
-        <Box
-            p="md"
-            style={{
-                border: '1px solid var(--mantine-color-default-border)',
-                borderRadius: 'var(--mantine-radius-md)',
-                display: 'flex',
-                flexDirection: 'column',
-                gap: 8,
-                minHeight: 110
-            }}
-        >
-            <Badge color={color} variant='light' style={{ alignSelf: 'flex-start' }}>
-                {title}
-            </Badge>
-            {(text === null) ? (
-                <Skeleton height={28} mt={4} radius="sm" />
-            ) : (
-                <Text c='gray.3' fw={600} fz={28} lh={1.1} style={{ wordBreak: 'break-word' }}>
-                    {(typeof(text) === 'number') ? formatNumber(text) : text}
-                </Text>
-            )}
-        </Box>
+        <>
+            {error ? (
+                <Box role="alert" style={{ gridColumn: '1 / -1' }}>
+                    <Text c="red.4">Could not load iMessage statistics: {error}</Text>
+                </Box>
+            ) : null}
+            <TotalMessagesStatBox value={snapshot?.messageCount ?? null} />
+            <TopGroupStatBox value={snapshot?.topGroup ?? null} />
+            <BestFriendStatBox value={snapshot?.bestFriend ?? null} />
+            <TotalPicturesStatBox value={snapshot?.imageCount ?? null} />
+            <TotalVideosStatBox value={snapshot?.videoCount ?? null} />
+        </>
     );
 };
 
+export const StatBox = ({
+    title,
+    text,
+    color
+}: {
+    title: string;
+    text: string | number | null;
+    color: string;
+}): React.JSX.Element => (
+    <Box
+        p="md"
+        style={{
+            border: '1px solid var(--mantine-color-default-border)',
+            borderRadius: 'var(--mantine-radius-md)',
+            display: 'flex',
+            flexDirection: 'column',
+            gap: 8,
+            minHeight: 110
+        }}
+    >
+        <Badge color={color} variant="light" style={{ alignSelf: 'flex-start' }}>
+            {title}
+        </Badge>
+        {text === null ? (
+            <Skeleton height={28} mt={4} radius="sm" />
+        ) : (
+            <Text c="gray.3" fw={600} fz={28} lh={1.1} style={{ wordBreak: 'break-word' }}>
+                {typeof text === 'number' ? formatNumber(text) : text}
+            </Text>
+        )}
+    </Box>
+);
 
 export {
     TopGroupStatBox,
     TotalMessagesStatBox,
     BestFriendStatBox,
-    DailyMessagesStatBox,
     TotalPicturesStatBox,
     TotalVideosStatBox
 };

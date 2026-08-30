@@ -1,6 +1,11 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import Database from "better-sqlite3";
+import {
+    AdminDashboardOperations,
+    QueryChatsInputSchema,
+    QueryChatsResultSchema
+} from "@bluebubbles/admin-contract";
 import { ChatReader } from "../src/data/imessage/ChatReader";
 import { HandleReader } from "../src/data/imessage/HandleReader";
 import { AttachmentReader } from "../src/data/imessage/AttachmentReader";
@@ -98,6 +103,65 @@ function ops(db: Database.Database) {
     const list = buildReadOperations({ chatReader, handleReader, attachmentReader, messageReader });
     return (name: string) => list.find(o => o.name === name)!;
 }
+
+test("get-chats adopts the exact shared descriptor and preserves legacy input parsing", () => {
+    const operation = ops(seed())("get-chats");
+    const contract = AdminDashboardOperations.queryChats;
+
+    assert.equal(operation.name, contract.name);
+    assert.equal(operation.method, contract.method);
+    assert.equal(operation.path, contract.path);
+    assert.equal(operation.input, contract.inputSchema);
+    assert.equal(operation.input, QueryChatsInputSchema);
+    assert.equal(operation.outputSchema, contract.outputSchema);
+    assert.equal(operation.outputSchema, QueryChatsResultSchema);
+    assert.equal(operation.auth, true);
+    assert.equal(operation.adminOnly, undefined);
+    assert.equal(operation.socketEvent, undefined);
+    assert.equal(operation.errors, undefined);
+    assert.equal(operation.summary, "List chats");
+    assert.deepEqual(operation.examples, [
+        {
+            name: "chat-page",
+            input: { limit: 25, offset: 0 },
+            output: {
+                chats: [
+                    {
+                        guid: "iMessage;-;+15551234567",
+                        chatIdentifier: "+15551234567",
+                        displayName: "Example Chat",
+                        style: 45,
+                        isArchived: false,
+                        groupId: null
+                    }
+                ]
+            }
+        }
+    ]);
+
+    assert.deepEqual(
+        operation.input.parse({
+            with: ["participants", "future-hydration"],
+            limit: "25",
+            offset: "0",
+            privateCanary: true
+        }),
+        {
+            with: ["participants", "future-hydration"],
+            limit: 25,
+            offset: 0
+        },
+        "pagination remains coerced, unknown hydration tokens remain accepted, and unknown fields remain stripped"
+    );
+    for (const invalid of [
+        { with: "participants" },
+        { limit: 0 },
+        { limit: 1001 },
+        { offset: -1 }
+    ]) {
+        assert.equal(operation.input.safeParse(invalid).success, false);
+    }
+});
 
 test("get-chats returns serialized chats (wire-compatible shape)", async () => {
     const by = ops(seed());
@@ -399,6 +463,80 @@ test("get-message-attachments returns a message's attachment metadata", async ()
     assert.equal(atts[0]!.totalBytes, 4096);
 });
 
+test("handle and attachment reads publish strict examples and contain malformed output", async () => {
+    const db = seed();
+    const chatReader = new ChatReader(db, {
+        chat: introspectTable(db, "chat"),
+        message: introspectTable(db, "message"),
+        handle: introspectTable(db, "handle")
+    });
+    const logs: string[] = [];
+    const logger = createConsoleLogger("read-contract-test", {
+        level: "debug",
+        sink: (_level, line) => logs.push(line)
+    });
+    const base = {
+        chatReader,
+        handleReader: new HandleReader(db, introspectTable(db, "handle")),
+        attachmentReader: new AttachmentReader(db, introspectTable(db, "attachment")),
+        messageReader: new MessageReader(db, introspectTable(db, "message"))
+    };
+    const malformedHandle = buildReadOperations({
+        ...base,
+        rcsEnabled: () => true,
+        rcsCacheStore: {
+            listConversations: () => [
+                {
+                    conversationID: "conversation-1",
+                    type: "RCS",
+                    name: "",
+                    participants: [{ privateCanary: "MALFORMED_HANDLE_CANARY" }],
+                    isGroup: false,
+                    lastMessageSnippet: "",
+                    lastMessageTimestampMs: 0,
+                    unread: false
+                }
+            ],
+            getConversation: () => undefined,
+            listMessages: () => []
+        } as unknown as RcsReadStore
+    }).find(item => item.name === "get-handles")!;
+    const malformedAttachment = buildReadOperations({
+        ...base,
+        attachmentDimensions: {
+            dimensionsFor: async () => new Map([["att-1", { width: Number.NaN, height: 1 }]])
+        } as never
+    }).find(item => item.name === "get-message-attachments")!;
+
+    for (const operation of [malformedHandle, malformedAttachment]) {
+        assert.ok(operation.outputSchema);
+        assert.equal(operation.examples?.length, 1);
+    }
+
+    const handleResponse = await executeOperation(
+        malformedHandle,
+        { input: {}, credential: "pw" },
+        { logger },
+        auth
+    );
+    const attachmentResponse = await executeOperation(
+        malformedAttachment,
+        { input: { guid: "m1" }, credential: "pw" },
+        { logger },
+        auth
+    );
+    for (const response of [handleResponse, attachmentResponse]) {
+        assert.equal(response.status, 500);
+        assert.equal(response.data, undefined);
+        assert.equal(response.error?.type, "contract_violation");
+        assert.equal(response.error?.message, "operation returned an invalid response");
+    }
+    assert.equal(logs.length, 2);
+    assert.match(logs[0]!, /get-handles.*output schema/);
+    assert.match(logs[1]!, /get-message-attachments.*output schema/);
+    assert.ok(logs.every(line => !line.includes("MALFORMED_HANDLE_CANARY")));
+});
+
 test("read operations require auth and validate input", async () => {
     const by = ops(seed());
     assert.equal((await executeOperation(by("get-chats"), { input: {} }, ctx, auth)).status, 401);
@@ -567,6 +705,42 @@ test("query-messages WITHOUT `with` omits chats/handle/attachments (byte-identic
     }
 });
 
+test("query-messages contains malformed reader output without logging message data", async () => {
+    const db = seed();
+    const canary = "MALFORMED_QUERY_MESSAGE_CANARY";
+    const chatReader = new ChatReader(db, {
+        chat: introspectTable(db, "chat"),
+        message: introspectTable(db, "message"),
+        handle: introspectTable(db, "handle")
+    });
+    const operation = buildReadOperations({
+        chatReader,
+        handleReader: new HandleReader(db, introspectTable(db, "handle")),
+        attachmentReader: new AttachmentReader(db, introspectTable(db, "attachment")),
+        messageReader: {
+            queryAfter: () => [{ ROWID: Number.NaN, guid: "malformed-message", text: canary }]
+        } as unknown as MessageReader
+    }).find(item => item.name === "query-messages")!;
+    const logs: string[] = [];
+    const logger = createConsoleLogger("query-message-contract-test", {
+        level: "debug",
+        sink: (_level, line) => logs.push(line)
+    });
+
+    assert.ok(operation.outputSchema, "incremental message pages have a runtime response contract");
+    assert.equal(operation.examples?.length, 1, "incremental message pages publish one checked example");
+
+    const response = await executeOperation(operation, { input: {}, credential: "pw" }, { logger }, auth);
+
+    assert.equal(response.status, 500);
+    assert.equal(response.data, undefined);
+    assert.equal(response.error?.type, "contract_violation");
+    assert.equal(response.error?.message, "operation returned an invalid response");
+    assert.equal(logs.length, 1);
+    assert.match(logs[0]!, /query-messages.*output schema/);
+    assert.doesNotMatch(logs[0]!, new RegExp(canary));
+});
+
 // ---- RCS merge (Prompt 6) ----
 
 function rcsConv(over: Partial<RcsSidecarConversation> & { conversationID: string }): RcsSidecarConversation {
@@ -690,6 +864,43 @@ test("get-chats WITH participants/lastMessage hydrates RCS chats too", async () 
     assert.equal(rcs.lastMessage!.guid, "rcs-m-new");
 });
 
+test("get-chats contains malformed hydrated output without logging chat data", async () => {
+    const canary = "MALFORMED_CHAT_PAGE_CANARY";
+    const store = fakeRcsStore(
+        [
+            rcsConv({
+                conversationID: "conv-malformed",
+                participants: [{ privateCanary: canary }] as unknown as string[]
+            })
+        ],
+        {}
+    );
+    const operation = opsRcs(seed(), store)("get-chats");
+    const logs: string[] = [];
+    const logger = createConsoleLogger("chat-page-contract-test", {
+        level: "debug",
+        sink: (_level, line) => logs.push(line)
+    });
+
+    assert.ok(operation.outputSchema, "chat pages have a runtime response contract");
+    assert.equal(operation.examples?.length, 1, "chat pages publish one checked example");
+
+    const response = await executeOperation(
+        operation,
+        { input: { with: ["participants"] }, credential: "pw" },
+        { logger },
+        auth
+    );
+
+    assert.equal(response.status, 500);
+    assert.equal(response.data, undefined);
+    assert.equal(response.error?.type, "contract_violation");
+    assert.equal(response.error?.message, "operation returned an invalid response");
+    assert.equal(logs.length, 1);
+    assert.match(logs[0]!, /get-chats.*output schema/);
+    assert.doesNotMatch(logs[0]!, new RegExp(canary));
+});
+
 test("get-chat serves an RCS;-; guid from the cache with participants", async () => {
     const store = fakeRcsStore(
         [rcsConv({ conversationID: "conv-a", name: "Bob", participants: ["+1888", "+1777"], lastMessageTimestampMs: 9000 })],
@@ -716,6 +927,43 @@ test("get-chat serves an RCS;-; guid from the cache with participants", async ()
         auth
     );
     assert.equal(missing.status, 404);
+});
+
+test("get-chat contains malformed dependency output without logging chat data", async () => {
+    const canary = "MALFORMED_CHAT_CANARY";
+    const store = fakeRcsStore(
+        [
+            rcsConv({
+                conversationID: "conv-malformed",
+                name: { privateCanary: canary } as unknown as string
+            })
+        ],
+        {}
+    );
+    const operation = opsRcs(seed(), store)("get-chat");
+    const logs: string[] = [];
+    const logger = createConsoleLogger("chat-contract-test", {
+        level: "debug",
+        sink: (_level, line) => logs.push(line)
+    });
+
+    assert.ok(operation.outputSchema, "single-chat reads have a runtime response contract");
+    assert.equal(operation.examples?.length, 1, "single-chat reads publish one checked example");
+
+    const response = await executeOperation(
+        operation,
+        { input: { guid: "RCS;-;conv-malformed" }, credential: "pw" },
+        { logger },
+        auth
+    );
+
+    assert.equal(response.status, 500);
+    assert.equal(response.data, undefined);
+    assert.equal(response.error?.type, "contract_violation");
+    assert.equal(response.error?.message, "operation returned an invalid response");
+    assert.equal(logs.length, 1);
+    assert.match(logs[0]!, /get-chat.*output schema/);
+    assert.doesNotMatch(logs[0]!, new RegExp(canary));
 });
 
 test("get-chat-messages serves an RCS;-; guid, newest-first, with attachments + sender mapped", async () => {
@@ -754,6 +1002,43 @@ test("get-chat-messages serves an RCS;-; guid, newest-first, with attachments + 
         auth
     );
     assert.deepEqual((paged.data as { messages: Row[] }).messages.map(m => m.guid), ["rcs-m2"]);
+});
+
+test("get-chat-messages contains malformed dependency output without logging message data", async () => {
+    const canary = "MALFORMED_CHAT_MESSAGE_CANARY";
+    const store = fakeRcsStore([rcsConv({ conversationID: "conv-a" })], {
+        "conv-a": [
+            rcsMsg({
+                messageID: "malformed-message",
+                conversationID: "conv-a",
+                text: { privateCanary: canary } as unknown as string
+            })
+        ]
+    });
+    const operation = opsRcs(seed(), store)("get-chat-messages");
+    const logs: string[] = [];
+    const logger = createConsoleLogger("chat-message-contract-test", {
+        level: "debug",
+        sink: (_level, line) => logs.push(line)
+    });
+
+    assert.ok(operation.outputSchema, "chat-message pages have a runtime response contract");
+    assert.equal(operation.examples?.length, 1, "chat-message pages publish one checked example");
+
+    const response = await executeOperation(
+        operation,
+        { input: { guid: "RCS;-;conv-a" }, credential: "pw" },
+        { logger },
+        auth
+    );
+
+    assert.equal(response.status, 500);
+    assert.equal(response.data, undefined);
+    assert.equal(response.error?.type, "contract_violation");
+    assert.equal(response.error?.message, "operation returned an invalid response");
+    assert.equal(logs.length, 1);
+    assert.match(logs[0]!, /get-chat-messages.*output schema/);
+    assert.doesNotMatch(logs[0]!, new RegExp(canary));
 });
 
 test("get-handles appends RCS participants as service:RCS, deduped by address", async () => {
@@ -995,6 +1280,47 @@ test("search-messages: before + after together bound the date window on both sid
     assert.deepEqual(msgs.map(m => m.guid), ["s3", "s2"]);
 });
 
+test("search-messages contains malformed reader output without logging message data", async () => {
+    const db = seed();
+    const canary = "MALFORMED_SEARCH_MESSAGE_CANARY";
+    const chatReader = new ChatReader(db, {
+        chat: introspectTable(db, "chat"),
+        message: introspectTable(db, "message"),
+        handle: introspectTable(db, "handle")
+    });
+    const operation = buildReadOperations({
+        chatReader,
+        handleReader: new HandleReader(db, introspectTable(db, "handle")),
+        attachmentReader: new AttachmentReader(db, introspectTable(db, "attachment")),
+        messageReader: {
+            search: () => [{ ROWID: Number.NaN, guid: "malformed-message", text: canary }]
+        } as unknown as MessageReader
+    }).find(item => item.name === "search-messages")!;
+    const logs: string[] = [];
+    const logger = createConsoleLogger("search-message-contract-test", {
+        level: "debug",
+        sink: (_level, line) => logs.push(line)
+    });
+
+    assert.ok(operation.outputSchema, "filtered message pages have a runtime response contract");
+    assert.equal(operation.examples?.length, 1, "filtered message pages publish one checked example");
+
+    const response = await executeOperation(
+        operation,
+        { input: { text: "private" }, credential: "pw" },
+        { logger },
+        auth
+    );
+
+    assert.equal(response.status, 500);
+    assert.equal(response.data, undefined);
+    assert.equal(response.error?.type, "contract_violation");
+    assert.equal(response.error?.message, "operation returned an invalid response");
+    assert.equal(logs.length, 1);
+    assert.match(logs[0]!, /search-messages.*output schema/);
+    assert.doesNotMatch(logs[0]!, new RegExp(canary));
+});
+
 // ---------------------------------------------------------------------------
 // get-deleted-messages (R1 deletion catch-up sync)
 // ---------------------------------------------------------------------------
@@ -1109,4 +1435,50 @@ test("get-deleted-messages: a FRACTIONAL `after` (as dateDeleted can be on the w
     assert.equal(r.status, 200);
     const deleted = (r.data as { deleted: { guid: string }[] }).deleted;
     assert.deepEqual(deleted.map(d => d.guid), ["m1", "m2"]);
+});
+
+test("get-deleted-messages publishes a strict example and contains malformed reader output", async () => {
+    const db = seed();
+    const chatReader = new ChatReader(db, {
+        chat: introspectTable(db, "chat"),
+        message: introspectTable(db, "message"),
+        handle: introspectTable(db, "handle")
+    });
+    const canary = "MALFORMED_DELETION_CANARY";
+    const lines: string[] = [];
+    const logger = createConsoleLogger("deleted-contract-test", {
+        level: "debug",
+        sink: (_level, line) => lines.push(line)
+    });
+    const list = buildReadOperations({
+        chatReader,
+        handleReader: new HandleReader(db, introspectTable(db, "handle")),
+        attachmentReader: new AttachmentReader(db, introspectTable(db, "attachment")),
+        messageReader: new MessageReader(db, introspectTable(db, "message")),
+        deletedMessageReader: {
+            enabled: true,
+            readAfterMark: () => ({
+                rows: [{ guid: canary, chatGuid: null, deleteDate: Number.NaN }],
+                maxDeleteDate: 0
+            })
+        } as unknown as DeletedMessageReader
+    });
+    const operation = list.find(item => item.name === "get-deleted-messages")!;
+
+    assert.ok(operation.outputSchema, "the catch-up endpoint must validate its public response");
+    assert.equal(operation.examples?.length, 1, "the published example is validated during construction");
+
+    const response = await executeOperation(
+        operation,
+        { input: { after: 0 }, credential: "pw" },
+        { logger },
+        auth
+    );
+    assert.equal(response.status, 500);
+    assert.equal(response.data, undefined);
+    assert.equal(response.error?.type, "contract_violation");
+    assert.equal(response.error?.message, "operation returned an invalid response");
+    assert.equal(lines.length, 1);
+    assert.match(lines[0]!, /get-deleted-messages.*output schema/);
+    assert.ok(lines.every(line => !line.includes(canary)), "malformed response data is never logged");
 });

@@ -1,50 +1,60 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
-    Box,
-    Text,
+    ActionIcon,
     Group,
     List
 } from '@mantine/core';
-import { useDisclosure } from '@mantine/hooks';
-import { keyframes } from '@emotion/react';
-import { BiRefresh, BiTrash } from 'react-icons/bi';
-import { clearAttachmentCache, getAttachmentCacheInfo } from '../utils/IpcUtils';
-import { showErrorToast, showSuccessToast } from 'app/utils/ToastUtils';
+import { useReducedMotion } from '@mantine/hooks';
+import { BiRefresh, BiTrash } from 'app/components/UiIcon';
+import { clearAttachmentCache, getAttachmentCacheInfo, type AttachmentCacheInfo } from '../utils/IpcUtils';
+import { showSuccessToast } from 'app/utils/ToastUtils';
+import { CardValue, RuntimeCardFrame } from './RequirementsCard';
 
-
-const spin = keyframes`
-  from { transform: rotate(0deg); }
-  to { transform: rotate(360deg); }
-`;
-
-
-export const AttachmentCacheBox = (): JSX.Element => {
-    const [showProgress, setShowProgress] = useDisclosure();
-    const [meta, setMeta] = useState((): Record<string, any> | null => {
+export const AttachmentCacheBox = (): React.JSX.Element => {
+    const [refreshing, setRefreshing] = useState(true);
+    const [clearing, setClearing] = useState(false);
+    const [actionError, setActionError] = useState<string | null>(null);
+    const [meta, setMeta] = useState((): AttachmentCacheInfo | null => {
         return null;
     });
+    const operationInFlight = useRef(false);
+    const cardRef = useRef<HTMLDivElement>(null);
+    const cardBusy = refreshing || clearing;
+    const reducedMotion = useReducedMotion(undefined, { getInitialValueInEffect: false });
 
-    const refreshInfo = () => {
-        setShowProgress.open();
-        getAttachmentCacheInfo().then(info => {
-            // I like longer spinning
-            setTimeout(() => {
-                setShowProgress.close();
-            }, 1000);
-
-            if (!info) return;
+    const refreshInfo = async (focusCard = false): Promise<void> => {
+        if (operationInFlight.current) return;
+        if (focusCard) cardRef.current?.focus();
+        operationInFlight.current = true;
+        setRefreshing(true);
+        setActionError(null);
+        try {
+            const info = await getAttachmentCacheInfo();
             setMeta(info);
-        });
+        } catch {
+            setActionError('Unable to load the RCS attachment cache information.');
+        } finally {
+            operationInFlight.current = false;
+            setRefreshing(false);
+        }
     };
 
-    const clearCache = () => {
-        clearAttachmentCache().then(() => {
-            showSuccessToast({ description: 'Successfully cleared attachment caches!' });
-        }).catch(() => {
-            showErrorToast({ description: 'Failed to clear attachment caches!' });
-        });
-
-        refreshInfo();
+    const clearCache = async (): Promise<void> => {
+        if (operationInFlight.current) return;
+        cardRef.current?.focus();
+        operationInFlight.current = true;
+        setClearing(true);
+        setActionError(null);
+        try {
+            const result = await clearAttachmentCache();
+            setMeta(result.remaining);
+            showSuccessToast({ description: `Cleared ${result.removed} cached RCS attachment(s).` });
+        } catch {
+            setActionError('Unable to clear the RCS attachment cache.');
+        } finally {
+            operationInFlight.current = false;
+            setClearing(false);
+        }
     };
 
     useEffect(() => {
@@ -52,37 +62,55 @@ export const AttachmentCacheBox = (): JSX.Element => {
     }, []);
 
     return (
-        <Box style={{ border: '1px solid var(--mantine-color-dark-4)', borderRadius: 'var(--mantine-radius-lg)' }} p={12} w='300px'>
-            <Group align='center'>
-                <Text fz='lg' fw='bold'>Attachment Cache Info</Text>
-                <Box
-                    style={{ animation: showProgress ? `${spin} infinite 1s linear` : undefined }}
-                    onClick={refreshInfo}
-                >
-                    <BiRefresh />
-                </Box>
-                <Box
-                    onClick={clearCache}
-                >
-                    <BiTrash />
-                </Box>
-            </Group>
-            <List mt={8} ml={32}>
-                <List.Item>
-                    <Group align='center'>
-                        <Text fz='md'><strong>Attachment Count</strong>:&nbsp;
-                            <Box>{meta?.count ?? 'N/A'}</Box>
-                        </Text>
-                    </Group>
-                </List.Item>
-                <List.Item>
-                    <Group align='center'>
-                        <Text fz='md'><strong>Cache Size (MB)</strong>:&nbsp;
-                            <Box>{(meta?.size == null || meta?.size === 0) ? 'N/A' : (meta?.size / 1024 / 1024).toFixed(2)}</Box>
-                        </Text>
-                    </Group>
-                </List.Item>
-            </List>
-        </Box>
+        <RuntimeCardFrame
+            title='RCS Attachment Cache'
+            headingLevel={3}
+            maxWidth='300px'
+            busy={cardBusy}
+            error={actionError}
+            focusRef={cardRef}
+            dark={true}
+            actions={(
+                <>
+                    <ActionIcon
+                        type='button'
+                        variant='subtle'
+                        aria-label='Refresh attachment cache information'
+                        loading={refreshing && !reducedMotion}
+                        disabled={cardBusy}
+                        onClick={() => void refreshInfo(true)}
+                    >
+                        <BiRefresh aria-hidden={true} />
+                    </ActionIcon>
+                    <ActionIcon
+                        type='button'
+                        variant='subtle'
+                        color='red'
+                        aria-label='Clear attachment cache'
+                        loading={clearing}
+                        disabled={cardBusy}
+                        onClick={() => void clearCache()}
+                    >
+                        <BiTrash aria-hidden={true} />
+                    </ActionIcon>
+                </>
+            )}
+        >
+            <List.Item>
+                <Group align='center'>
+                    <CardValue label='Attachment Count' value={meta?.count ?? 'N/A'} />
+                </Group>
+            </List.Item>
+            <List.Item>
+                <Group align='center'>
+                    <CardValue
+                        label='Cache Size (MiB)'
+                        value={meta?.size == null
+                            ? 'N/A'
+                            : (meta?.size / 1024 / 1024).toFixed(2)}
+                    />
+                </Group>
+            </List.Item>
+        </RuntimeCardFrame>
     );
 };

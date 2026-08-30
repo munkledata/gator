@@ -1,6 +1,14 @@
 import { z } from "zod";
-import { defineOperation, type Operation } from "../Operation";
+import { defineContractOperation, type Operation } from "../Operation";
 import type { FaceTimeService } from "../../facetime/FaceTimeService";
+
+const AnswerResultSchema = z.object({ answered: z.boolean() }).strict();
+const LeaveResultSchema = z.object({ left: z.boolean() }).strict();
+const LinkResultSchema = z.object({ link: z.string().nullable() }).strict();
+const StartCallResultSchema = z.object({
+    call_uuid: z.string().nullable(),
+    link: z.string().nullable()
+}).strict();
 
 export interface FaceTimeOperationDeps {
     facetime: FaceTimeService;
@@ -8,40 +16,43 @@ export interface FaceTimeOperationDeps {
 
 export function buildFaceTimeOperations(deps: FaceTimeOperationDeps): Operation[] {
     return [
-        defineOperation({
+        defineContractOperation({
             name: "answer-facetime",
             method: "POST",
             path: "/api/v1/facetime/:uuid/answer",
             auth: true,
             input: z.object({ uuid: z.string().min(1) }),
-            summary: "Answer a FaceTime call (Private API)",
+            outputSchema: AnswerResultSchema,
+            summary: "Retired/unavailable: answering a FaceTime call requires the Private API helper",
             handler: async (_ctx, input) => {
                 await deps.facetime.answer(input.uuid);
                 return { answered: true };
             }
         }),
-        defineOperation({
+        defineContractOperation({
             name: "leave-facetime",
             method: "POST",
             path: "/api/v1/facetime/:uuid/leave",
             auth: true,
             input: z.object({ uuid: z.string().min(1) }),
-            summary: "Leave a FaceTime call (Private API)",
+            outputSchema: LeaveResultSchema,
+            summary: "Retired/unavailable: leaving a FaceTime call requires the Private API helper",
             handler: async (_ctx, input) => {
                 await deps.facetime.leave(input.uuid);
                 return { left: true };
             }
         }),
-        defineOperation({
+        defineContractOperation({
             name: "create-facetime-link",
             method: "POST",
             path: "/api/v1/facetime/link",
             auth: true,
             input: z.object({ addresses: z.array(z.string().min(1)).optional() }).passthrough(),
-            summary: "Create a FaceTime link, optionally inviting recipients (Private API)",
+            outputSchema: LinkResultSchema,
+            summary: "Retired/unavailable: creating a FaceTime link requires the Private API helper",
             handler: (_ctx, input) => deps.facetime.createLink(input.addresses)
         }),
-        defineOperation({
+        defineContractOperation({
             name: "start-facetime",
             method: "POST",
             path: "/api/v1/facetime/call",
@@ -51,7 +62,8 @@ export function buildFaceTimeOperations(deps: FaceTimeOperationDeps): Operation[
                 video: z.boolean(),
                 from: z.string().min(1).optional()
             }),
-            summary: "Place an outgoing FaceTime call (Private API native dial)",
+            outputSchema: StartCallResultSchema,
+            summary: "Retired/unavailable: placing a FaceTime call requires the Private API helper",
             handler: async (_ctx, input) => {
                 const { callUuid, link } = await deps.facetime.startCall(
                     input.addresses,

@@ -1,0 +1,579 @@
+import { describe, test, expect, vi, beforeEach, afterEach } from "vitest";
+import { createHash } from "node:crypto";
+import React from "react";
+import { act, renderWithProviders, screen, userEvent, cleanup, waitFor, within } from "../../../test/testUtils";
+
+const { getRuntimeIdentity, getConfig, updateConfig, startZrok, invoke, apiRequest } = vi.hoisted(() => ({
+    getRuntimeIdentity: vi.fn(),
+    getConfig: vi.fn(),
+    updateConfig: vi.fn(),
+    startZrok: vi.fn(),
+    invoke: vi.fn(),
+    apiRequest: vi.fn()
+}));
+vi.mock("lib/adminContractClient", () => ({
+    adminContractClient: { getRuntimeIdentity, getConfig, updateConfig, startZrok }
+}));
+vi.mock("lib/apiClient", () => ({
+    invoke,
+    onEvent: vi.fn(),
+    offEvent: vi.fn(),
+    isAdminRouteBridgeAvailable: vi.fn(() => false),
+    apiClient: { request: apiRequest }
+}));
+
+const { buildQrData, copyToClipboard } = vi.hoisted(() => ({
+    buildQrData: vi.fn(() => "qr-payload"),
+    copyToClipboard: vi.fn()
+}));
+vi.mock("../../utils/GenericUtils", () => ({ buildQrData, copyToClipboard }));
+
+vi.mock("app/components/stats", () => ({
+    StatsSnapshotCards: () => <div>Stats snapshot</div>
+}));
+vi.mock("app/components/fields/TimeframeDropdownField", () => ({
+    TimeframeDropdownField: () => <div>Timeframe selector</div>
+}));
+
+import { HomeLayout } from "./HomeLayout";
+import { receiveStatsSnapshot, startStatsRequest } from "../../slices/StatsSlice";
+
+afterEach(cleanup);
+beforeEach(() => {
+    vi.clearAllMocks();
+    getRuntimeIdentity.mockReset();
+    getRuntimeIdentity.mockResolvedValue(detectedIdentity);
+    getConfig.mockReset();
+    updateConfig.mockReset();
+    startZrok.mockReset();
+    invoke.mockReset();
+    invoke.mockResolvedValue(undefined);
+    apiRequest.mockReset();
+    buildQrData.mockReset();
+    buildQrData.mockReturnValue("qr-payload");
+    copyToClipboard.mockReset();
+});
+
+const config = {
+    server_address: "http://example.com",
+    password: "secret",
+    socket_port: 1234,
+    computer_id: "STALE_CONFIG_COMPUTER_CANARY",
+    detected_imessage: "STALE_CONFIG_ACCOUNT_CANARY"
+};
+
+const renderHome = () =>
+    renderWithProviders(<HomeLayout />, {
+        preloadedState: { config }
+    });
+
+const sha256 = (value: string): string => createHash("sha256").update(value).digest("hex");
+
+const deferred = <T,>() => {
+    let resolve!: (value: T) => void;
+    let reject!: (reason?: unknown) => void;
+    const promise = new Promise<T>((resolvePromise, rejectPromise) => {
+        resolve = resolvePromise;
+        reject = rejectPromise;
+    });
+    return { promise, resolve, reject };
+};
+
+const detectedIdentity = {
+    computerId: "live-bluebubbles-mac.local",
+    imessageAccount: { status: "detected" as const, address: "live-account@example.test" }
+};
+
+const expectNoUnrelatedIdentityCalls = (): void => {
+    expect(getConfig).not.toHaveBeenCalled();
+    expect(updateConfig).not.toHaveBeenCalled();
+    expect(startZrok).not.toHaveBeenCalled();
+    expect(invoke).not.toHaveBeenCalled();
+    expect(apiRequest).not.toHaveBeenCalled();
+};
+
+describe("HomeLayout", () => {
+    test("marks the named identity region busy while its live read is pending", async () => {
+        const request = deferred<typeof detectedIdentity>();
+        getRuntimeIdentity.mockReturnValueOnce(request.promise);
+        renderHome();
+
+        const region = screen.getByRole("region", { name: "Current server identity" });
+        expect(region).toHaveAttribute("aria-busy", "true");
+        expect(region.querySelectorAll(".mantine-Skeleton-root")).toHaveLength(2);
+        expect(getRuntimeIdentity).toHaveBeenCalledExactlyOnceWith();
+        expectNoUnrelatedIdentityCalls();
+
+        await act(async () => {
+            request.resolve(detectedIdentity);
+            await request.promise;
+        });
+    });
+
+    test("renders detected live identity without reading conflicting persisted config values", async () => {
+        getRuntimeIdentity.mockResolvedValueOnce(detectedIdentity);
+        renderHome();
+
+        const region = screen.getByRole("region", { name: "Current server identity" });
+        expect(await screen.findByText(detectedIdentity.computerId)).toBeInTheDocument();
+        expect(screen.getByText(detectedIdentity.imessageAccount.address)).toBeInTheDocument();
+        expect(region).toHaveAttribute("aria-busy", "false");
+        expect(screen.queryByText("STALE_CONFIG_COMPUTER_CANARY")).not.toBeInTheDocument();
+        expect(screen.queryByText("STALE_CONFIG_ACCOUNT_CANARY")).not.toBeInTheDocument();
+        expect(getRuntimeIdentity).toHaveBeenCalledExactlyOnceWith();
+        expectNoUnrelatedIdentityCalls();
+    });
+
+    test("distinguishes a live not-detected account from loading", async () => {
+        getRuntimeIdentity.mockResolvedValueOnce({
+            computerId: "not-detected-mac.local",
+            imessageAccount: { status: "not_detected" }
+        });
+        renderHome();
+
+        expect(await screen.findByText("not-detected-mac.local")).toBeInTheDocument();
+        expect(screen.getByText("Not detected")).toBeInTheDocument();
+        expect(screen.queryByText("Unavailable")).not.toBeInTheDocument();
+    });
+
+    test("shows an unavailable account distinctly while retaining the live computer ID", async () => {
+        getRuntimeIdentity.mockResolvedValueOnce({
+            computerId: "unavailable-account-mac.local",
+            imessageAccount: { status: "unavailable" }
+        });
+        renderHome();
+
+        expect(await screen.findByText("unavailable-account-mac.local")).toBeInTheDocument();
+        expect(screen.getByText("Unavailable")).toBeInTheDocument();
+        expect(screen.queryByText("Not detected")).not.toBeInTheDocument();
+    });
+
+    test("manual identity retry preserves focus through progress, failure, and recovery", async () => {
+        const initialRequest = deferred<typeof detectedIdentity>();
+        const failedRetry = deferred<typeof detectedIdentity>();
+        const successfulRetry = deferred<typeof detectedIdentity>();
+        getRuntimeIdentity
+            .mockReturnValueOnce(initialRequest.promise)
+            .mockReturnValueOnce(failedRetry.promise)
+            .mockReturnValueOnce(successfulRetry.promise);
+        renderHome();
+
+        const region = screen.getByRole("region", { name: "Current server identity" });
+        const copyAddress = screen.getByRole("button", { name: "Copy Address" });
+        copyAddress.focus();
+        await act(async () => {
+            initialRequest.reject(new Error("PRIVATE_IDENTITY_PATH /Users/alice/Library/Messages/chat.db"));
+            await initialRequest.promise.catch(() => undefined);
+        });
+
+        const alert = await within(region).findByRole("alert");
+        expect(alert).toHaveTextContent("Could not load current server identity. Try again.");
+        expect(copyAddress).toHaveFocus();
+        expect(document.body).not.toHaveTextContent("PRIVATE_IDENTITY_PATH");
+        expect(document.body).not.toHaveTextContent("/Users/alice/Library/Messages/chat.db");
+
+        await userEvent.click(screen.getByRole("button", { name: "Retry identity check" }));
+        expect(region).toHaveFocus();
+        expect(region).toHaveAttribute("aria-busy", "true");
+
+        await act(async () => {
+            failedRetry.reject(new Error("PRIVATE_MANUAL_IDENTITY_FAILURE"));
+            await failedRetry.promise.catch(() => undefined);
+        });
+        const retryAlert = await within(region).findByRole("alert");
+        expect(retryAlert).toHaveFocus();
+        expect(retryAlert).toHaveTextContent("Could not load current server identity. Try again.");
+        expect(document.body).not.toHaveTextContent("PRIVATE_MANUAL_IDENTITY_FAILURE");
+
+        await userEvent.click(screen.getByRole("button", { name: "Retry identity check" }));
+        expect(region).toHaveFocus();
+        expect(region).toHaveAttribute("aria-busy", "true");
+        copyAddress.focus();
+
+        await act(async () => {
+            successfulRetry.resolve(detectedIdentity);
+            await successfulRetry.promise;
+        });
+
+        expect(await screen.findByText(detectedIdentity.computerId)).toBeInTheDocument();
+        expect(copyAddress).toHaveFocus();
+        expect(within(region).queryByRole("alert")).not.toBeInTheDocument();
+        expect(getRuntimeIdentity).toHaveBeenCalledTimes(3);
+        expectNoUnrelatedIdentityCalls();
+    });
+
+    test("turns a hung identity read into the fixed retry state and ignores its late result", async () => {
+        vi.useFakeTimers();
+        const firstRequest = deferred<typeof detectedIdentity>();
+        const staleIdentity = {
+            computerId: "STALE_TIMED_OUT_COMPUTER_CANARY",
+            imessageAccount: { status: "detected" as const, address: "stale-timeout@example.test" }
+        };
+        getRuntimeIdentity.mockReturnValueOnce(firstRequest.promise).mockResolvedValueOnce(detectedIdentity);
+
+        try {
+            renderHome();
+            const region = screen.getByRole("region", { name: "Current server identity" });
+
+            await act(async () => {
+                await vi.advanceTimersByTimeAsync(3999);
+            });
+            expect(region).toHaveAttribute("aria-busy", "true");
+            expect(within(region).queryByRole("alert")).not.toBeInTheDocument();
+
+            await act(async () => {
+                await vi.advanceTimersByTimeAsync(1);
+            });
+            expect(region).toHaveAttribute("aria-busy", "false");
+            expect(region.querySelectorAll(".mantine-Skeleton-root")).toHaveLength(0);
+            expect(within(region).getByRole("alert")).toHaveTextContent(
+                "Could not load current server identity. Try again."
+            );
+            expect(document.body).not.toHaveTextContent("deadline exceeded");
+            expect(getRuntimeIdentity).toHaveBeenCalledTimes(1);
+
+            await act(async () => {
+                screen.getByRole("button", { name: "Retry identity check" }).click();
+                await vi.advanceTimersByTimeAsync(0);
+            });
+            expect(getRuntimeIdentity).toHaveBeenCalledTimes(2);
+            expect(screen.getByText(detectedIdentity.computerId)).toBeInTheDocument();
+
+            await act(async () => {
+                firstRequest.resolve(staleIdentity);
+                await firstRequest.promise;
+                await Promise.resolve();
+            });
+            expect(screen.getByText(detectedIdentity.computerId)).toBeInTheDocument();
+            expect(document.body).not.toHaveTextContent(staleIdentity.computerId);
+            expect(document.body).not.toHaveTextContent(staleIdentity.imessageAccount.address);
+            expectNoUnrelatedIdentityCalls();
+        } finally {
+            vi.useRealTimers();
+        }
+    });
+
+    test("coalesces React StrictMode effect replay into one physical identity request", async () => {
+        const request = deferred<typeof detectedIdentity>();
+        getRuntimeIdentity.mockReturnValueOnce(request.promise);
+        renderWithProviders(
+            <React.StrictMode>
+                <HomeLayout />
+            </React.StrictMode>,
+            { preloadedState: { config } }
+        );
+
+        expect(getRuntimeIdentity).toHaveBeenCalledExactlyOnceWith();
+        await act(async () => {
+            request.resolve(detectedIdentity);
+            await request.promise;
+        });
+        expect(await screen.findByText(detectedIdentity.computerId)).toBeInTheDocument();
+    });
+
+    test("ignores a late identity response after Home unmounts", async () => {
+        const request = deferred<typeof detectedIdentity>();
+        getRuntimeIdentity.mockReturnValueOnce(request.promise);
+        const consoleError = vi.spyOn(console, "error").mockImplementation(() => undefined);
+        try {
+            const rendered = renderHome();
+            expect(getRuntimeIdentity).toHaveBeenCalledExactlyOnceWith();
+            rendered.unmount();
+
+            await act(async () => {
+                request.resolve(detectedIdentity);
+                await request.promise;
+                await Promise.resolve();
+            });
+
+            expect(consoleError.mock.calls.flat().join(" ")).not.toMatch(/unmounted|not wrapped in act/i);
+        } finally {
+            consoleError.mockRestore();
+        }
+    });
+
+    test("marks one named statistics region busy only while its shared snapshot is pending", () => {
+        const rendered = renderHome();
+        const region = screen.getByRole("region", { name: "iMessage statistics" });
+        expect(screen.getAllByRole("region", { name: "iMessage statistics" })).toHaveLength(1);
+        expect(region).toHaveAttribute("aria-busy", "false");
+        expect(region).not.toHaveAttribute("aria-live");
+
+        act(() => rendered.store.dispatch(startStatsRequest("30-days")));
+        expect(region).toHaveAttribute("aria-busy", "true");
+
+        act(() =>
+            rendered.store.dispatch(
+                receiveStatsSnapshot({
+                    range: "30-days",
+                    after: 1_786_000_000_000,
+                    messageCount: 1200,
+                    imageCount: 23,
+                    videoCount: 7,
+                    topGroup: "Family Chat",
+                    bestFriend: "Ada"
+                })
+            )
+        );
+        expect(region).toHaveAttribute("aria-busy", "false");
+    });
+
+    test("exposes every icon action as a named native button with a decorative icon", () => {
+        renderHome();
+
+        const names = [
+            "About server information",
+            "Show insecure connection warning",
+            "Copy Address",
+            "Show QR Code",
+            "About iMessage highlights"
+        ];
+
+        for (const name of names) {
+            const button = screen.getByRole("button", { name });
+            expect(button.tagName).toBe("BUTTON");
+            expect(button).toHaveAttribute("type", "button");
+            expect(button.querySelector("svg")).toHaveAttribute("aria-hidden", "true");
+            expect(button.querySelector("svg")).toHaveAttribute("focusable", "false");
+        }
+    });
+
+    test("opens the insecure connection warning from the keyboard", async () => {
+        renderHome();
+
+        const warningButton = screen.getByRole("button", { name: "Show insecure connection warning" });
+        warningButton.focus();
+        await userEvent.keyboard("{Enter}");
+
+        const warning = await screen.findByText("Connection security warning");
+        expect(warning).toBeInTheDocument();
+        expect(screen.getByText(/messages could be intercepted by a man-in-the-middle attack/i)).toBeInTheDocument();
+        expect(warningButton).toHaveAttribute("aria-expanded", "true");
+
+        await userEvent.keyboard("{Escape}");
+
+        await waitFor(() => expect(warning).not.toBeInTheDocument());
+        await waitFor(() => expect(warningButton).toHaveFocus());
+        expect(warningButton).toHaveAttribute("aria-expanded", "false");
+    });
+
+    test("copies the server address with the native Space-key button behavior", async () => {
+        renderHome();
+
+        const copyButton = screen.getByRole("button", { name: "Copy Address" });
+        copyButton.focus();
+        await userEvent.keyboard(" ");
+
+        expect(copyToClipboard).toHaveBeenCalledWith("http://example.com");
+    });
+
+    test("generates the QR only from an explicitly entered password, never the Redux secret", async () => {
+        renderHome();
+
+        const qrButton = screen.getByRole("button", { name: "Show QR Code" });
+        qrButton.focus();
+        await userEvent.keyboard("{Enter}");
+
+        const passwordInput = await screen.findByLabelText("Current server password");
+        expect(passwordInput).toHaveAttribute("type", "password");
+        expect(passwordInput).toHaveValue("");
+        expect(screen.queryByRole("img", { name: "Server connection QR code" })).not.toBeInTheDocument();
+        expect(buildQrData).not.toHaveBeenCalled();
+
+        await userEvent.type(passwordInput, "explicit-password");
+        await userEvent.click(screen.getByRole("button", { name: "Generate QR code" }));
+
+        expect(await screen.findByRole("img", { name: "Server connection QR code" })).toBeInTheDocument();
+        expect(screen.getByText(/contains your server address and reusable password/i)).toBeInTheDocument();
+        expect(buildQrData).toHaveBeenCalledExactlyOnceWith("explicit-password", "http://example.com");
+        expect(buildQrData).not.toHaveBeenCalledWith("secret", expect.anything());
+    });
+
+    test("toggles QR password visibility with both Space and Enter", async () => {
+        renderHome();
+
+        const qrButton = screen.getByRole("button", { name: "Show QR Code" });
+        qrButton.focus();
+        await userEvent.keyboard("{Enter}");
+
+        const passwordInput = await screen.findByLabelText("Current server password");
+        const showPassword = screen.getByRole("button", { name: "Show password" });
+        showPassword.focus();
+        await userEvent.keyboard(" ");
+        expect(passwordInput).toHaveAttribute("type", "text");
+
+        const hidePassword = screen.getByRole("button", { name: "Hide password" });
+        expect(hidePassword).toHaveFocus();
+        await userEvent.keyboard("{Enter}");
+        expect(passwordInput).toHaveAttribute("type", "password");
+    });
+
+    test.each([
+        {
+            label: "ASCII",
+            payload: "qr-payload",
+            darkModules: 232,
+            matrixDigest: "bfe37e7df7193893219fd4b8e50f3dd0aa3da8d6639f7c0ee4a84b95b8374d07"
+        },
+        {
+            label: "UTF-8",
+            payload: "🔒 server",
+            darkModules: 218,
+            matrixDigest: "4ce9cf9e6e8f39cb397b04bb7b110acf2ae77434c5e9adbb08e485367cc56fb2"
+        }
+    ])(
+        "renders the established $label level-L QR matrix and SVG contract",
+        async ({ payload, darkModules, matrixDigest }) => {
+            buildQrData.mockReturnValue(payload);
+            renderHome();
+
+            await userEvent.click(screen.getByRole("button", { name: "Show QR Code" }));
+            await userEvent.type(await screen.findByLabelText("Current server password"), "explicit-password");
+            await userEvent.click(screen.getByRole("button", { name: "Generate QR code" }));
+
+            const svg = await screen.findByRole("img", { name: "Server connection QR code" });
+            expect(svg.tagName.toLowerCase()).toBe("svg");
+            expect(svg).toHaveAttribute("width", "256");
+            expect(svg).toHaveAttribute("height", "256");
+            expect(svg).toHaveAttribute("viewBox", "0 0 21 21");
+            expect(svg).toHaveAttribute("shape-rendering", "crispEdges");
+            expect(svg.querySelector('[fill="#FFFFFF"]')).not.toBeNull();
+
+            const foregroundPath = svg.querySelector('path[fill="#000000"]');
+            const pathData = foregroundPath?.getAttribute("d") ?? "";
+            const darkCoordinates = new Set(
+                [...pathData.matchAll(/M (\d+) (\d+) l 1 0 0 1 -1 0 Z/g)].map(match => `${match[2]}:${match[1]}`)
+            );
+            expect(darkCoordinates.size).toBe(darkModules);
+            const matrix = Array.from({ length: 21 }, (_, row) =>
+                Array.from({ length: 21 }, (_, column) => (darkCoordinates.has(`${row}:${column}`) ? "1" : "0")).join(
+                    ""
+                )
+            ).join("");
+            expect(sha256(matrix)).toBe(matrixDigest);
+        }
+    );
+
+    test("associates an empty-password error with the field and focuses it", async () => {
+        renderHome();
+        await userEvent.click(screen.getByRole("button", { name: "Show QR Code" }));
+
+        const input = await screen.findByLabelText("Current server password");
+        await userEvent.click(screen.getByRole("button", { name: "Generate QR code" }));
+
+        const error = within(screen.getByRole("dialog", { name: "QR Code" })).getByRole("alert");
+        expect(error).toHaveTextContent("Enter your current server password to generate the QR code.");
+        expect(input).toHaveFocus();
+        expect(input).toHaveAttribute("aria-invalid", "true");
+        expect(input).toHaveAttribute("aria-describedby", expect.stringContaining(error.id));
+        expect(buildQrData).not.toHaveBeenCalled();
+    });
+
+    test("clears the entered secret and generated payload whenever the QR panel closes", async () => {
+        renderHome();
+        const qrButton = screen.getByRole("button", { name: "Show QR Code" });
+
+        await userEvent.click(qrButton);
+        await userEvent.type(await screen.findByLabelText("Current server password"), "temporary-password");
+        await userEvent.click(screen.getByRole("button", { name: "Generate QR code" }));
+        expect(await screen.findByRole("img", { name: "Server connection QR code" })).toBeInTheDocument();
+
+        const closeButton = screen.getByRole("button", { name: "Close QR code" });
+        await waitFor(() => expect(closeButton).toHaveFocus());
+        await userEvent.keyboard(" ");
+        await waitFor(() => {
+            expect(screen.queryByRole("dialog", { name: "QR Code" })).not.toBeInTheDocument();
+        });
+        await waitFor(() => expect(qrButton).toHaveFocus());
+        await userEvent.click(qrButton);
+
+        const reopenedInput = await screen.findByLabelText("Current server password");
+        expect(reopenedInput).toHaveValue("");
+        expect(screen.queryByRole("img", { name: "Server connection QR code" })).not.toBeInTheDocument();
+    });
+
+    test("traps QR keyboard focus and clears an unsubmitted secret when Escape closes it", async () => {
+        renderHome();
+        const qrButton = screen.getByRole("button", { name: "Show QR Code" });
+        qrButton.focus();
+        await userEvent.keyboard("{Enter}");
+
+        const passwordInput = await screen.findByLabelText("Current server password");
+        const visibilityButton = screen.getByRole("button", { name: "Show password" });
+        const generateButton = screen.getByRole("button", { name: "Generate QR code" });
+        await waitFor(() => expect(passwordInput).toHaveFocus());
+
+        await userEvent.tab();
+        expect(visibilityButton).toHaveFocus();
+        await userEvent.tab();
+        expect(generateButton).toHaveFocus();
+        await userEvent.tab();
+        expect(passwordInput).toHaveFocus();
+        await userEvent.tab({ shift: true });
+        expect(generateButton).toHaveFocus();
+        await userEvent.tab({ shift: true });
+        expect(visibilityButton).toHaveFocus();
+        await userEvent.tab({ shift: true });
+        expect(passwordInput).toHaveFocus();
+
+        await userEvent.type(passwordInput, "unsubmitted-password");
+        await userEvent.keyboard("{Escape}");
+
+        await waitFor(() => expect(screen.queryByRole("dialog", { name: "QR Code" })).not.toBeInTheDocument());
+        await waitFor(() => expect(qrButton).toHaveFocus());
+
+        await userEvent.keyboard("{Enter}");
+        expect(await screen.findByLabelText("Current server password")).toHaveValue("");
+        expect(within(screen.getByRole("dialog", { name: "QR Code" })).queryByRole("alert")).not.toBeInTheDocument();
+        expect(screen.queryByRole("img", { name: "Server connection QR code" })).not.toBeInTheDocument();
+    });
+
+    test("keeps both information popovers keyboard operable", async () => {
+        renderHome();
+
+        const serverInfoButton = screen.getByRole("button", { name: "About server information" });
+        serverInfoButton.focus();
+        await userEvent.keyboard("{Enter}");
+        const serverInformationDialog = await screen.findByRole("dialog", { name: "About server information" });
+        expect(await screen.findByText(/shows your current connection details/i)).toBeInTheDocument();
+        expect(screen.getByText(/The address clients use to connect/i)).toBeInTheDocument();
+        expect(screen.getByText(/If you configure Dynamic DNS and port forwarding/i)).toHaveTextContent(
+            "If you configure Dynamic DNS and port forwarding, forward this port from your router."
+        );
+
+        await userEvent.keyboard("{Escape}");
+        await waitFor(() => expect(serverInformationDialog).not.toBeInTheDocument());
+        await waitFor(() => expect(serverInfoButton).toHaveFocus());
+        const highlightsButton = screen.getByRole("button", { name: "About iMessage highlights" });
+        highlightsButton.focus();
+        await userEvent.keyboard("{Enter}");
+        const highlightsInformation = await screen.findByText(/quick snapshot of your local iMessage history/i);
+        expect(highlightsInformation).toHaveTextContent(
+            "These statistics provide a quick snapshot of your local iMessage history on this Mac. " +
+                "They do not include messages stored only on Apple's servers."
+        );
+
+        await userEvent.keyboard("{Escape}");
+
+        await waitFor(() => expect(highlightsInformation).not.toBeInTheDocument());
+        await waitFor(() => expect(highlightsButton).toHaveFocus());
+    });
+
+    test("allows long live identity values and server action controls to wrap on narrow screens", async () => {
+        const longComputerId = `live-${"c".repeat(220)}.local`;
+        const longAccountAddress = `${"a".repeat(460)}@example.test`;
+        getRuntimeIdentity.mockResolvedValueOnce({
+            computerId: longComputerId,
+            imessageAccount: { status: "detected", address: longAccountAddress }
+        });
+        renderHome();
+
+        const serverUrlLabel = screen.getByText("Server URL:");
+        expect(serverUrlLabel.parentElement).toHaveStyle({ flexWrap: "wrap" });
+        expect(screen.getByText("http://example.com")).toHaveStyle({ overflowWrap: "anywhere", minWidth: 0 });
+        expect(await screen.findByText(longAccountAddress)).toHaveStyle({ overflowWrap: "anywhere", minWidth: 0 });
+        expect(screen.getByText(longComputerId)).toHaveStyle({ overflowWrap: "anywhere", minWidth: 0 });
+        expect(screen.queryByText("STALE_CONFIG_COMPUTER_CANARY")).not.toBeInTheDocument();
+        expect(screen.queryByText("STALE_CONFIG_ACCOUNT_CANARY")).not.toBeInTheDocument();
+    });
+});

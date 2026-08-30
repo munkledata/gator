@@ -1,30 +1,7 @@
 import React from 'react';
-import { UpdatableStatBox } from './index';
+import { StatBox } from './index';
+import type { StatValue } from './types';
 
-export const TotalMessagesStatBox = (
-    {
-        autoUpdate = true,
-        updateInterval = 60000,
-        delay = 0,
-        pastDays = 0,
-    }:
-    {
-        autoUpdate?: boolean,
-        updateInterval?: number,
-        delay?: number,
-        pastDays?: number
-    }
-): JSX.Element => {
-    return (
-        <UpdatableStatBox
-            title='Total Messages'
-            statName="total_messages"
-            ipcEvent="get-message-count"
-            color="teal"
-            autoUpdate={autoUpdate}
-            updateInterval={updateInterval}
-            delay={delay}
-            pastDays={pastDays}
-        />
-    );
-};
+export const TotalMessagesStatBox = ({ value = null }: { value?: StatValue }): React.JSX.Element => (
+    <StatBox title="Total Messages" text={value} color="teal" />
+);

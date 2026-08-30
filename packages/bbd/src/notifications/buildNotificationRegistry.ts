@@ -5,7 +5,7 @@ import { FcmProvider, type FcmFetch } from "./FcmProvider";
 import { nodeRs256Signer, type JwtSigner } from "./fcm/sign";
 import { parseServiceAccount, type FcmServiceAccount } from "./fcm/serviceAccount";
 import { WebPushProvider, type WebPushTransport } from "./WebPushProvider";
-import type { Device } from "./types";
+import type { Device, FcmDevice } from "./types";
 
 /** Injected SDK seams. Absent transports mean that provider can't be enabled. */
 export interface NotificationTransports {
@@ -20,12 +20,17 @@ export interface NotificationTransports {
      */
     fcmCredentials?: () => FcmServiceAccount | null;
     /**
-     * Live FCM data-payload encryptor (honors the `encryptComs` setting). The backend wires
-     * this to read the live password + encryptComs; returns null → plaintext. Absent → the
-     * provider always sends plaintext (back-compat default).
+     * Live per-device FCM data-payload encryptor. A null result or absent encryptor makes the
+     * provider send only routing metadata, never the private payload in plaintext.
      */
-    encryptData?: (plaintextJson: string) => { data: string; encryptionType: string } | null;
+    encryptData?: (
+        device: FcmDevice,
+        payloadData: unknown,
+        eventType: string
+    ) => { data: string; encryptionType: string } | null;
     webpush?: WebPushTransport;
+    /** Live Web Push enabled-state accessor. Absent callers retain the startup snapshot. */
+    webpushEnabled?: () => boolean;
     /**
      * Called when a delivery fails against a permanently-dead target (HTTP 404/410). The backend
      * wires this to the device store's remove so dead tokens/subscriptions are pruned automatically.
@@ -36,12 +41,13 @@ export interface NotificationTransports {
 /**
  * Assemble the provider registry from config.
  *
- * FCM is registered whenever enabled (the default — it's the push path for the
- * BlueBubbles app); the provider no-ops gracefully until a service account is
- * configured, so registering it before setup is harmless. Web Push is registered
- * only when both enabled AND its injected transport is supplied — otherwise it's
- * skipped with a warning, so a half-configured provider can't silently swallow
- * notifications.
+ * FCM is registered whenever it was enabled at boot (the default — it's the push path
+ * for the BlueBubbles app) or when the caller supplies a live credential accessor. The
+ * latter leaves a dormant provider ready for first-time setup and later toggles without
+ * a restart; every send remains gated by the current credential result. Callers without
+ * the accessor retain the startup snapshot behavior. An injected Web Push transport
+ * follows the same live-registration rule through its enabled-state accessor. An enabled
+ * provider with no transport is skipped with a warning.
  *
  * NOTE on `defaultProvider`: it does NOT route sends — {@link NotificationRegistry.dispatch}
  * always routes each device by its own `device.provider`, since a device registers with exactly
@@ -53,27 +59,67 @@ export function buildNotificationRegistry(
     logger: Logger,
     transports: NotificationTransports = {}
 ): NotificationRegistry {
-    const registry = new NotificationRegistry(logger, { onDeadDevice: transports.onDeadDevice });
+    // Read each injected property exactly once. Callers may supply accessor properties, so reading
+    // again while normalizing would let one options object change identities during construction.
+    const rawOnDeadDevice = transports.onDeadDevice;
+    const rawFcmCredentials = transports.fcmCredentials;
+    const rawFcmFetch = transports.fcmFetch;
+    const rawFcmSign = transports.fcmSign;
+    const rawEncryptData = transports.encryptData;
+    const rawWebpush = transports.webpush;
+    const rawWebpushEnabled = transports.webpushEnabled;
+    const onDeadDevice = typeof rawOnDeadDevice === "function" ? rawOnDeadDevice : undefined;
+    const liveFcmCredentials = typeof rawFcmCredentials === "function" ? rawFcmCredentials : undefined;
+    const fcmFetch = typeof rawFcmFetch === "function" ? rawFcmFetch : undefined;
+    const fcmSign = typeof rawFcmSign === "function" ? rawFcmSign : undefined;
+    const encryptData = typeof rawEncryptData === "function" ? rawEncryptData : undefined;
+    const webpush = typeof rawWebpush === "function" ? rawWebpush : undefined;
+    const webpushEnabled = typeof rawWebpushEnabled === "function" ? rawWebpushEnabled : undefined;
+
+    const registry = new NotificationRegistry(logger, { onDeadDevice });
     const log = logger.child({ component: "buildNotificationRegistry" });
 
-    if (config.fcm.enabled) {
+    const fcmEnabledAtBoot = config.fcm.enabled === true;
+    if (fcmEnabledAtBoot || liveFcmCredentials) {
         registry.register(
             new FcmProvider({
-                credentials: transports.fcmCredentials ?? (() => parseServiceAccount(config.fcm.serviceAccount ?? null)),
-                fetch: transports.fcmFetch ?? (globalThis.fetch as unknown as FcmFetch),
-                sign: transports.fcmSign ?? nodeRs256Signer,
-                encryptData: transports.encryptData
+                // Preserve the original static-caller contract: registration is a boot decision,
+                // while clearing or rotating the caller-owned credential field is read per send.
+                credentials: liveFcmCredentials ?? (() => parseServiceAccount(config.fcm.serviceAccount ?? null)),
+                fetch: fcmFetch ?? globalThis.fetch,
+                sign: fcmSign ?? nodeRs256Signer,
+                encryptData
             })
         );
     }
 
-    if (config.webpush.enabled) {
-        if (transports.webpush) registry.register(new WebPushProvider(transports.webpush));
-        else log.warn("webpush.enabled but no Web Push transport supplied; skipping Web Push provider");
+    const webpushEnabledAtBoot = config.webpush.enabled === true;
+    const defaultProviderAtBoot = config.defaultProvider;
+    if (webpush && (webpushEnabledAtBoot || webpushEnabled)) {
+        const enabled = webpushEnabled ?? (() => webpushEnabledAtBoot);
+        registry.register(
+            new WebPushProvider(async (subscription, body, opts) => {
+                let available: boolean;
+                try {
+                    available = enabled() === true;
+                } catch {
+                    throw new Error("Web Push availability check failed");
+                }
+                if (!available) throw new Error("Web Push is disabled");
+                return webpush(subscription, body, opts);
+            })
+        );
+    } else if (webpushEnabledAtBoot) {
+        log.warn("webpush.enabled but no Web Push transport supplied; skipping Web Push provider");
     }
 
-    if (!registry.has(config.defaultProvider)) {
-        log.warn(`defaultProvider "${config.defaultProvider}" is not enabled/registered`);
+    const defaultProviderAvailable =
+        defaultProviderAtBoot === "webpush"
+            ? webpushEnabledAtBoot && registry.has("webpush")
+            : fcmEnabledAtBoot && registry.has("fcm");
+    if (!defaultProviderAvailable) {
+        const provider = defaultProviderAtBoot === "webpush" ? "webpush" : "fcm";
+        log.warn(`default notification provider unavailable; provider=${provider}`);
     }
 
     return registry;

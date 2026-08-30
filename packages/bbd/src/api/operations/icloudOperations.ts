@@ -1,19 +1,43 @@
 import { z } from "zod";
-import { defineOperation, type Operation } from "../Operation";
+import { defineContractOperation, type Operation, type OperationErrorContract } from "../Operation";
 import type { MessageSender } from "../../messaging/MessageSender";
 
 export interface IcloudOperationDeps {
     sender: MessageSender;
 }
 
+const AccountInfoResultSchema = z.object({
+    appleId: z.string().nullable(),
+    displayName: z.string().nullable(),
+    activeAlias: z.string().nullable(),
+    aliases: z.array(z.string()),
+    vettedAliases: z.array(z.string()),
+    loginStatusMessage: z.string().nullable()
+}).strict();
 /** The app's camelCase account shape (mirrors the RN client's `AccountInfo`). */
-interface AccountInfoV1 {
-    appleId: string | null;
-    displayName: string | null;
-    activeAlias: string | null;
-    aliases: string[];
-    vettedAliases: string[];
-    loginStatusMessage: string | null;
+type AccountInfoV1 = z.infer<typeof AccountInfoResultSchema>;
+
+const SetAliasResultSchema = z.object({ activeAlias: z.string().min(1) }).strict();
+
+const ICLOUD_ALIAS_NOT_VETTED_MESSAGE = "The selected alias is not enabled for this iCloud account.";
+const ICLOUD_ALIAS_NOT_VETTED_ERROR = {
+    status: 400,
+    description: "The selected send-from alias is not present in the account's vetted alias list.",
+    type: "icloud_alias_not_vetted",
+    retryable: false,
+    exampleMessage: ICLOUD_ALIAS_NOT_VETTED_MESSAGE,
+    fallbackMessage: ICLOUD_ALIAS_NOT_VETTED_MESSAGE
+} as const satisfies OperationErrorContract;
+
+class IcloudAliasNotVettedError extends Error {
+    readonly status = ICLOUD_ALIAS_NOT_VETTED_ERROR.status;
+    readonly type = ICLOUD_ALIAS_NOT_VETTED_ERROR.type;
+    readonly retryable = ICLOUD_ALIAS_NOT_VETTED_ERROR.retryable;
+
+    constructor() {
+        super(ICLOUD_ALIAS_NOT_VETTED_MESSAGE);
+        this.name = "IcloudAliasNotVettedError";
+    }
 }
 
 const asString = (v: unknown): string | null =>
@@ -22,11 +46,13 @@ const asString = (v: unknown): string | null =>
 const asStringArray = (v: unknown): string[] =>
     Array.isArray(v) ? v.map(asString).filter((s): s is string => s !== null) : [];
 
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+    value !== null && typeof value === "object" && !Array.isArray(value);
+
 /**
- * Map the helper's snake_case account dict to the app's camelCase `AccountInfo`. The RN
- * client's schema is loose + all-nullish, so a raw snake_case passthrough would parse as
- * 200-but-every-field-null ("No aliases found") — normalizing HERE is what makes the
- * screen work (do NOT rely on the app parser). The helper keys are
+ * Map the retained helper-compatibility snake_case account dict to the app's camelCase
+ * `AccountInfo`. The RN client's schema is loose + all-nullish, so a raw snake_case passthrough
+ * would parse as 200-but-every-field-null ("No aliases found"). The historical helper keys are
  * apple_id/account_name/active_alias/aliases/vetted_aliases/login_status_message, where
  * `vetted_aliases` is an array of `{ Alias }` objects (capital A) — flattened to a
  * string[]. Tolerant of missing keys and of aliases given as either objects or strings.
@@ -37,7 +63,7 @@ function normalizeAccount(raw: Record<string, unknown>): AccountInfoV1 {
         ? rawVetted
               .map((e) => {
                   if (typeof e === "string") return e;
-                  if (e && typeof e === "object") return asString((e as Record<string, unknown>)["Alias"]);
+                  if (isRecord(e)) return asString(e["Alias"]);
                   return null;
               })
               .filter((s): s is string => s !== null)
@@ -53,36 +79,38 @@ function normalizeAccount(raw: Record<string, unknown>): AccountInfoV1 {
 }
 
 /**
- * iCloud/iMessage account operations, backed by the injected Private-API helper (the same
- * transport `handleOperations` uses). Mirrors the app's `account.tsx` screen:
+ * Retained iCloud/iMessage account compatibility operations. Both depended on the retired
+ * Private API helper (the same stopped transport `handleOperations` uses):
  *  - GET  /api/v1/icloud/account         → the signed-in account + its aliases
  *  - POST /api/v1/icloud/account/alias   → set which vetted alias new chats send FROM
- * Both require auth. The GET normalizes snake→camel so the RN client's camelCase
- * `AccountInfo` parses with populated values; the POST validates the alias is Apple-vetted
- * before switching (upstream parity — a clearer error than the helper's own rejection).
+ * Both require auth, but the current product packages and starts no helper, so neither route can
+ * succeed. The normalization and validation remain only to preserve the older wire boundary.
  */
 export function buildIcloudOperations(deps: IcloudOperationDeps): Operation[] {
     return [
-        defineOperation({
+        defineContractOperation({
             name: "icloud-account-info",
             method: "GET",
             path: "/api/v1/icloud/account",
             auth: true,
             input: z.object({}).passthrough(),
-            summary: "Signed-in iMessage/iCloud account + aliases (Private API)",
+            outputSchema: AccountInfoResultSchema,
+            summary: "Retired/unavailable: iMessage/iCloud account lookup requires the Private API helper",
             handler: async () => normalizeAccount(await deps.sender.getAccountInfo())
         }),
-        defineOperation({
+        defineContractOperation({
             name: "icloud-set-alias",
             method: "POST",
             path: "/api/v1/icloud/account/alias",
             auth: true,
             input: z.object({ alias: z.string().min(1) }),
-            summary: "Set the active send-from alias (must be Apple-vetted)",
+            outputSchema: SetAliasResultSchema,
+            errors: [ICLOUD_ALIAS_NOT_VETTED_ERROR],
+            summary: "Retired/unavailable: changing the send-from alias requires the Private API helper",
             handler: async (_ctx, input) => {
                 const account = normalizeAccount(await deps.sender.getAccountInfo());
                 if (!account.vettedAliases.includes(input.alias)) {
-                    throw new Error(`Alias "${input.alias}" is not enabled for this iCloud account`);
+                    throw new IcloudAliasNotVettedError();
                 }
                 await deps.sender.setActiveAlias(input.alias);
                 return { activeAlias: input.alias };

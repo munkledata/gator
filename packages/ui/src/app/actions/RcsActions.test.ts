@@ -1,11 +1,34 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
 
-const { requestMock } = vi.hoisted(() => ({ requestMock: vi.fn() }));
+const {
+    requestMock,
+    getRcsStatusMock,
+    getRcsPairStatusMock,
+    startRcsPairingMock,
+    unpairRcsMock,
+    reauthRcsCookiesMock
+} = vi.hoisted(() => ({
+    requestMock: vi.fn(),
+    getRcsStatusMock: vi.fn(),
+    getRcsPairStatusMock: vi.fn(),
+    startRcsPairingMock: vi.fn(),
+    unpairRcsMock: vi.fn(),
+    reauthRcsCookiesMock: vi.fn()
+}));
 vi.mock("lib/apiClient", () => ({
     apiClient: { request: requestMock },
     invoke: vi.fn(),
     onEvent: vi.fn(),
     offEvent: vi.fn()
+}));
+vi.mock("lib/adminContractClient", () => ({
+    adminContractClient: {
+        getRcsStatus: getRcsStatusMock,
+        getRcsPairStatus: getRcsPairStatusMock,
+        startRcsPairing: startRcsPairingMock,
+        unpairRcs: unpairRcsMock,
+        reauthRcsCookies: reauthRcsCookiesMock
+    }
 }));
 
 import {
@@ -21,38 +44,66 @@ beforeEach(() => {
 });
 
 describe("RcsActions", () => {
-    it("getRcsStatus GETs /api/v1/rcs/status and returns the response", async () => {
-        const status = { enabled: true, running: true, paired: true, connected: true, state: "ready" };
-        requestMock.mockResolvedValue(status);
+    it("getRcsStatus delegates to the strict shared client", async () => {
+        const status = {
+            available: true,
+            enabled: true,
+            running: true,
+            paired: true,
+            connected: true,
+            state: "paired",
+            phoneID: "pixel-9",
+            lastPhoneResponse: "2026-08-05T12:34:56Z",
+            phoneResponding: true,
+            browserActive: true
+        } as const;
+        getRcsStatusMock.mockResolvedValue(status);
         const result = await getRcsStatus();
-        expect(requestMock).toHaveBeenCalledWith("GET", "/api/v1/rcs/status");
+        expect(getRcsStatusMock).toHaveBeenCalledExactlyOnceWith();
+        expect(requestMock).not.toHaveBeenCalled();
         expect(result).toBe(status);
     });
 
-    it("getRcsPairStatus GETs /api/v1/rcs/pair/status", async () => {
-        const pair = { state: "paired" };
-        requestMock.mockResolvedValue(pair);
+    it("getRcsPairStatus delegates to the strict shared client", async () => {
+        const pair = { state: "awaiting_emoji", emoji: "🍕" } as const;
+        getRcsPairStatusMock.mockResolvedValue(pair);
         const result = await getRcsPairStatus();
-        expect(requestMock).toHaveBeenCalledWith("GET", "/api/v1/rcs/pair/status");
+        expect(getRcsPairStatusMock).toHaveBeenCalledExactlyOnceWith();
+        expect(requestMock).not.toHaveBeenCalled();
         expect(result).toBe(pair);
     });
 
-    it("startRcsPairing POSTs cookies to /api/v1/rcs/pair/start", async () => {
-        requestMock.mockResolvedValue({ state: "pairing" });
-        await startRcsPairing("cookie-blob");
-        expect(requestMock).toHaveBeenCalledWith("POST", "/api/v1/rcs/pair/start", { cookies: "cookie-blob" });
+    it("startRcsPairing delegates raw cookies to the strict shared client", async () => {
+        const result = { started: true, state: "pairing" } as const;
+        startRcsPairingMock.mockResolvedValue(result);
+        await expect(startRcsPairing("  cookie-blob  ")).resolves.toBe(result);
+        expect(startRcsPairingMock).toHaveBeenCalledExactlyOnceWith({ cookies: "  cookie-blob  " });
+        expect(requestMock).not.toHaveBeenCalled();
     });
 
-    it("unpairRcs POSTs to /api/v1/rcs/unpair", async () => {
-        requestMock.mockResolvedValue({ unpaired: true });
+    it("unpairRcs delegates to the strict shared client without a request body", async () => {
+        const response = {
+            unpaired: true,
+            quiesced: true,
+            resumed: true,
+            localDataCleared: true,
+            databaseCleared: true,
+            mediaCleared: true
+        };
+        unpairRcsMock.mockResolvedValue(response);
         const result = await unpairRcs();
-        expect(requestMock).toHaveBeenCalledWith("POST", "/api/v1/rcs/unpair");
-        expect(result).toEqual({ unpaired: true });
+        expect(unpairRcsMock).toHaveBeenCalledExactlyOnceWith();
+        expect(requestMock).not.toHaveBeenCalled();
+        expect(result).toBe(response);
     });
 
-    it("reauthRcsCookies POSTs cookies to /api/v1/rcs/reauth-cookies", async () => {
-        requestMock.mockResolvedValue({ reauthed: true, connected: true });
-        await reauthRcsCookies("fresh-cookies");
-        expect(requestMock).toHaveBeenCalledWith("POST", "/api/v1/rcs/reauth-cookies", { cookies: "fresh-cookies" });
+    it("reauthRcsCookies delegates the raw cookies to the strict shared client", async () => {
+        const result = { reauthed: true, ok: true, connected: true } as const;
+        reauthRcsCookiesMock.mockResolvedValue(result);
+
+        await expect(reauthRcsCookies("  fresh-cookies  ")).resolves.toBe(result);
+
+        expect(reauthRcsCookiesMock).toHaveBeenCalledExactlyOnceWith({ cookies: "  fresh-cookies  " });
+        expect(requestMock).not.toHaveBeenCalled();
     });
 });

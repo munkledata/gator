@@ -1,29 +1,25 @@
-import { invoke } from 'lib/apiClient';
+import { ApiError } from 'lib/apiClient';
+import { adminContractClient } from 'lib/adminContractClient';
+import type { SetFcmServiceAccountInput } from '@bluebubbles/admin-contract';
 import { showErrorToast, showSuccessToast } from '../utils/ToastUtils';
-
-interface FcmResult {
-    success: boolean;
-    message?: string;
-    projectId?: string | null;
-    clientEmail?: string | null;
-}
 
 /**
  * Upload the Firebase service-account JSON to the server, enabling FCM HTTP v1 push.
  * The private key is persisted only on the server (config DB) and is never echoed
  * back over the authenticated API.
  */
-export const saveFcmServiceAccount = async (json: Record<string, unknown>): Promise<boolean> => {
+export const saveFcmServiceAccount = async (input: SetFcmServiceAccountInput): Promise<boolean> => {
     try {
-        const res = await invoke<FcmResult>('set-fcm-server', json);
-        if (!res?.success) {
-            showErrorToast({ id: 'fcm', description: res?.message ?? 'Failed to save the service account' });
-            return false;
-        }
+        await adminContractClient.setFcmServiceAccount(input);
         showSuccessToast({ id: 'fcm', description: 'Firebase service account saved — push notifications are enabled!' });
         return true;
-    } catch (ex: any) {
-        showErrorToast({ id: 'fcm', description: `Failed to save service account! Error: ${ex?.message ?? String(ex)}` });
+    } catch (error: unknown) {
+        showErrorToast({
+            id: 'fcm',
+            description: error instanceof ApiError
+                ? error.message
+                : 'Failed to save the service account. Try again.'
+        });
         return false;
     }
 };
@@ -31,11 +27,16 @@ export const saveFcmServiceAccount = async (json: Record<string, unknown>): Prom
 /** Remove the stored service account and disable FCM push. */
 export const clearFcmConfiguration = async (): Promise<boolean> => {
     try {
-        await invoke('clear-fcm');
+        await adminContractClient.clearFcmServiceAccount();
         showSuccessToast({ id: 'fcm', description: 'Cleared Firebase configuration.' });
         return true;
-    } catch (ex: any) {
-        showErrorToast({ id: 'fcm', description: `Failed to clear configuration! Error: ${ex?.message ?? String(ex)}` });
+    } catch (error: unknown) {
+        showErrorToast({
+            id: 'fcm',
+            description: error instanceof ApiError
+                ? error.message
+                : 'Failed to clear Firebase configuration. Try again.'
+        });
         return false;
     }
 };

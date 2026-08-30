@@ -1,4 +1,4 @@
-import React, { useRef, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
     Box,
     Divider,
@@ -7,23 +7,30 @@ import {
     Text,
     Menu,
     Button,
+    ActionIcon,
     Checkbox,
     Popover
 } from '@mantine/core';
-import { BsChevronDown, BsBootstrapReboot, BsTerminal } from 'react-icons/bs';
-import { VscDebugRestart } from 'react-icons/vsc';
-import { AiOutlineClear, AiOutlineInfoCircle } from 'react-icons/ai';
-import { GoFileSubmodule } from 'react-icons/go';
-import { FiExternalLink, FiCopy } from 'react-icons/fi';
-import { store } from '../../store';
+import {
+    AiOutlineClear,
+    AiOutlineInfoCircle,
+    BsBootstrapReboot,
+    BsChevronDown,
+    BsTerminal,
+    FiCopy,
+    FiExternalLink,
+    GoFileSubmodule,
+    VscDebugRestart
+} from 'app/components/UiIcon';
 import { LogsTable } from '../../components/tables/LogsTable';
-import { ConfirmationItems } from '../../utils/ToastUtils';
+import { showErrorToast, showSuccessToast } from '../../utils/ToastUtils';
 import { ConfirmationDialog } from '../../components/modals/ConfirmationDialog';
-import { clearEventCache } from '../../actions/DebugActions';
-import { hasKey, copyToClipboard } from '../../utils/GenericUtils';
+import { copyToClipboard } from '../../utils/GenericUtils';
 import { useAppSelector , useAppDispatch} from '../../hooks';
-import { AnyAction } from '@reduxjs/toolkit';
 import { clear as clearLogs, setDebug, setMessagesAppLogs } from '../../slices/LogsSlice';
+import { clearServerLogs, type ClearLogsResult } from '../../actions/LogActions';
+import { PageTitle, SectionTitle } from '../../components/PageHeading';
+import { useFocusReturn } from '../../hooks/UseFocusReturn';
 import {
     openLogLocation,
     openAppLocation,
@@ -36,20 +43,11 @@ import {
 
 const copyBinaryPath = async () => {
     const path = await getBinaryPath();
-    copyToClipboard(path);
+    await copyToClipboard(path);
 };
 
 
-const confirmationActions: ConfirmationItems = {
-    clearEventCache: {
-        message: (
-            'Are you sure you want to clear your event cache?<br /><br />' +
-            'Doing so will not necessarily break anything. However, this ' +
-            'should only really be used if you are not receiving new message ' +
-            'notifications to your device'
-        ),
-        func: clearEventCache
-    },
+const confirmationActions = {
     restartViaTerminal: {
         message: (
             'Are you sure you want to restart via terminal?<br /><br />' +
@@ -62,8 +60,8 @@ const confirmationActions: ConfirmationItems = {
     restartServices: {
         message: (
             'Are you sure you want to restart services?<br /><br />' +
-            'This will restart services such as the HTTP service, ' +
-            'the Private API service, the proxy services, and more.'
+            'This will restart supported services such as the HTTP service, ' +
+            'proxy services, and background workers.'
         ),
         func: restartServices
     },
@@ -75,16 +73,33 @@ const confirmationActions: ConfirmationItems = {
         func: fullRestart
     }
 };
+type ConfirmationAction = keyof typeof confirmationActions;
 
-export const LogsLayout = (): JSX.Element => {
+const RESTART_RESULT_ERROR =
+    'Restart was not confirmed. If Gator reported an error, review it before trying again.';
+
+export const LogsLayout = (): React.JSX.Element => {
     const dispatch = useAppDispatch();
-    const [requiresConfirmation, confirm] = useState((): string | null => {
+    const [requiresConfirmation, confirm] = useState((): ConfirmationAction | null => {
         return null;
     });
+    const [actionError, setActionError] = useState<string | null>(null);
+    const [restartAttemptBlocked, setRestartAttemptBlocked] = useState(false);
     const alertRef = useRef(null);
+    const actionErrorRef = useRef<HTMLParagraphElement | null>(null);
+    const manageButtonRef = useRef<HTMLButtonElement | null>(null);
+    const debugButtonRef = useRef<HTMLButtonElement | null>(null);
+    const confirmationFallbackRef = useRef<HTMLButtonElement | null>(null);
+    const confirmationFocus = useFocusReturn(confirmationFallbackRef);
+    const [manageMenuOpen, setManageMenuOpen] = useState(false);
+    const [debugMenuOpen, setDebugMenuOpen] = useState(false);
     let logs = useAppSelector(state => state.logStore.logs);
     const showDebug = useAppSelector(state => state.logStore.debug);
     const showMessagesAppLogs = useAppSelector(state => state.logStore.messagesAppLogs);
+
+    useEffect(() => {
+        if (actionError) actionErrorRef.current?.focus({ preventScroll: true });
+    }, [actionError]);
 
     // If we don't want to show debug logs, filter them out
     if (!showDebug) {
@@ -104,17 +119,97 @@ export const LogsLayout = (): JSX.Element => {
         dispatch(setMessagesAppLogs(e.target.checked));
     };
 
+    const clearRetainedLogs = async (): Promise<void> => {
+        const result: ClearLogsResult = await clearServerLogs();
+        if (result.memoryCleared) dispatch(clearLogs());
+
+        if (result.complete && result.memoryCleared && result.diskCleared) {
+            showSuccessToast({
+                id: 'logs',
+                description:
+                    `Cleared ${result.memoryEntriesRemoved} in-memory log entr${result.memoryEntriesRemoved === 1 ? 'y' : 'ies'} ` +
+                    `and ${result.diskFilesRemoved} retained disk file${result.diskFilesRemoved === 1 ? '' : 's'} ` +
+                    `(${result.diskBytesRemoved} bytes).`
+            });
+            return;
+        }
+
+        const memoryStatus = result.memoryCleared
+            ? `memory cleared (${result.memoryEntriesRemoved} entr${result.memoryEntriesRemoved === 1 ? 'y' : 'ies'} removed)`
+            : 'memory logs were not cleared';
+        const diskStatus = result.diskCleared
+            ? `disk cleared (${result.diskFilesRemoved} file${result.diskFilesRemoved === 1 ? '' : 's'} and ${result.diskBytesRemoved} bytes removed)`
+            : `disk cleanup incomplete (${result.diskFilesRemoved} file${result.diskFilesRemoved === 1 ? '' : 's'} and ${result.diskBytesRemoved} bytes removed)`;
+        showErrorToast({
+            id: 'logs',
+            description: `Logs were only partially cleared: ${memoryStatus}; ${diskStatus}.`
+        });
+    };
+
+    const runAction = async (action: () => unknown | Promise<unknown>): Promise<void> => {
+        setManageMenuOpen(false);
+        manageButtonRef.current?.focus({ preventScroll: true });
+        setActionError(null);
+        try {
+            await action();
+        } catch {
+            setActionError('Unable to complete the requested log action. Please try again.');
+        }
+    };
+
+    const runConfirmedAction = async (): Promise<void> => {
+        if (requiresConfirmation === null) return;
+
+        setActionError(null);
+        const action = confirmationActions[requiresConfirmation];
+        try {
+            await action.func();
+        } catch (error) {
+            // A relaunch can replace this renderer before it acknowledges. Do not offer another
+            // attempt in the same dialog after an ambiguous rejection; require closing/reviewing.
+            setRestartAttemptBlocked(true);
+            throw error;
+        }
+    };
+
+    const closeConfirmation = (): void => {
+        setRestartAttemptBlocked(false);
+        confirm(null);
+    };
+
+    const openConfirmation = (
+        action: ConfirmationAction,
+        source: 'manage' | 'debug'
+    ): void => {
+        setRestartAttemptBlocked(false);
+        const triggerRef = source === 'manage' ? manageButtonRef : debugButtonRef;
+        confirmationFallbackRef.current = triggerRef.current;
+        confirmationFocus.captureFocus();
+
+        // Menu items become unavailable as the dialog opens. Move focus to the
+        // persistent menu button so cancellation has a reliable return target.
+        if (source === 'manage') setManageMenuOpen(false);
+        else setDebugMenuOpen(false);
+        triggerRef.current?.focus({ preventScroll: true });
+        confirm(action);
+    };
+
     return (
         <Box p={12} style={{ borderRadius: 10 }}>
             <Flex style={{ flexDirection: 'column' }}>
                 <Stack p={20}>
                     <Flex style={{ flexDirection: 'row', justifyContent: 'flex-start', alignItems: 'center' }}>
-                        <Text fz='2xl'>Controls</Text>
+                        <PageTitle>Logs &amp; Debugging</PageTitle>
                         <Popover withArrow>
                             <Popover.Target>
-                                <Box ml={8}>
-                                    <AiOutlineInfoCircle />
-                                </Box>
+                                <ActionIcon
+                                    type='button'
+                                    variant='subtle'
+                                    ml={8}
+                                    aria-label='About log controls'
+                                >
+                                    <AiOutlineInfoCircle aria-hidden='true' focusable='false' />
+                                </ActionIcon>
                             </Popover.Target>
                             <Popover.Dropdown>
                                 <Text fw={600} mb="xs">Information</Text>
@@ -132,11 +227,18 @@ export const LogsLayout = (): JSX.Element => {
                     </Flex>
                     <Divider orientation='horizontal' />
                     <Flex style={{ flexDirection: 'row', justifyContent: 'flex-start' }}>
-                        <Menu>
+                        <Menu
+                            opened={manageMenuOpen}
+                            onChange={setManageMenuOpen}
+                            returnFocus={false}
+                            withInitialFocusPlaceholder={false}
+                        >
                             <Menu.Target>
                                 <Button
+                                    type='button'
+                                    ref={manageButtonRef}
                                     variant="default"
-                                    rightSection={<BsChevronDown />}
+                                    rightSection={<BsChevronDown aria-hidden='true' focusable='false' />}
                                     w="12em"
                                     mr={20}
                                 >
@@ -144,31 +246,62 @@ export const LogsLayout = (): JSX.Element => {
                                 </Button>
                             </Menu.Target>
                             <Menu.Dropdown>
-                                <Menu.Item leftSection={<VscDebugRestart />} onClick={() => confirm('restartServices')}>
+                                <Menu.Item
+                                    type='button'
+                                    leftSection={<VscDebugRestart aria-hidden='true' focusable='false' />}
+                                    onClick={() => openConfirmation('restartServices', 'manage')}
+                                >
                                     Restart Services
                                 </Menu.Item>
-                                <Menu.Item leftSection={<BsBootstrapReboot />} onClick={() => confirm('fullRestart')}>
+                                <Menu.Item
+                                    type='button'
+                                    leftSection={<BsBootstrapReboot aria-hidden='true' focusable='false' />}
+                                    onClick={() => openConfirmation('fullRestart', 'manage')}
+                                >
                                     Full Restart
                                 </Menu.Item>
-                                <Menu.Item leftSection={<FiExternalLink />} onClick={() => openLogLocation()}>
+                                <Menu.Item
+                                    type='button'
+                                    leftSection={<FiExternalLink aria-hidden='true' focusable='false' />}
+                                    onClick={() => void runAction(openLogLocation)}
+                                >
                                     Open Log Location
                                 </Menu.Item>
-                                <Menu.Item leftSection={<GoFileSubmodule />} onClick={() => openAppLocation()}>
+                                <Menu.Item
+                                    type='button'
+                                    leftSection={<GoFileSubmodule aria-hidden='true' focusable='false' />}
+                                    onClick={() => void runAction(openAppLocation)}
+                                >
                                     Open App Location
                                 </Menu.Item>
-                                <Menu.Item leftSection={<FiCopy />} onClick={() => copyBinaryPath()}>
+                                <Menu.Item
+                                    type='button'
+                                    leftSection={<FiCopy aria-hidden='true' focusable='false' />}
+                                    onClick={() => void runAction(copyBinaryPath)}
+                                >
                                     Copy Binary Path
                                 </Menu.Item>
-                                <Menu.Item leftSection={<AiOutlineClear />} onClick={() => store.dispatch(clearLogs())}>
+                                <Menu.Item
+                                    type='button'
+                                    leftSection={<AiOutlineClear aria-hidden='true' focusable='false' />}
+                                    onClick={() => void runAction(clearRetainedLogs)}
+                                >
                                     Clear Logs
                                 </Menu.Item>
                             </Menu.Dropdown>
                         </Menu>
-                        <Menu>
+                        <Menu
+                            opened={debugMenuOpen}
+                            onChange={setDebugMenuOpen}
+                            returnFocus={requiresConfirmation === null}
+                            withInitialFocusPlaceholder={false}
+                        >
                             <Menu.Target>
                                 <Button
+                                    type='button'
+                                    ref={debugButtonRef}
                                     variant="default"
-                                    rightSection={<BsChevronDown />}
+                                    rightSection={<BsChevronDown aria-hidden='true' focusable='false' />}
                                     w="12em"
                                     mr={20}
                                 >
@@ -176,46 +309,63 @@ export const LogsLayout = (): JSX.Element => {
                                 </Button>
                             </Menu.Target>
                             <Menu.Dropdown>
-                                <Menu.Item leftSection={<BsTerminal />} onClick={() => confirm('restartViaTerminal')}>
+                                <Menu.Item
+                                    type='button'
+                                    leftSection={<BsTerminal aria-hidden='true' focusable='false' />}
+                                    onClick={() => openConfirmation('restartViaTerminal', 'debug')}
+                                >
                                     Restart via Terminal
-                                </Menu.Item>
-                                <Menu.Item leftSection={<AiOutlineClear />} onClick={() => confirm('clearEventCache')}>
-                                    Clear Event Cache
                                 </Menu.Item>
                             </Menu.Dropdown>
                         </Menu>
 
                     </Flex>
+                    {actionError ? (
+                        <Text ref={actionErrorRef} role='alert' tabIndex={-1} c='red' fz='sm'>
+                            {actionError}
+                        </Text>
+                    ) : null}
                 </Stack>
                 <Stack p={20}>
-                    <Text fz='2xl'>Debug Logs</Text>
+                    <SectionTitle>Debug Logs</SectionTitle>
                     <Divider orientation='horizontal' />
                     <Box style={{ flex: 1 }} />
                     <Flex style={{ flexDirection: 'row', justifyContent: 'flex-start', alignItems: 'center' }}>
-                        <Checkbox onChange={(e: any) => toggleDebugMode(e)} checked={showDebug} label="Show Debug Logs" />
+                        <Checkbox onChange={toggleDebugMode} checked={showDebug} label="Show Debug Logs" />
                         <Popover withArrow>
                             <Popover.Target>
-                                <Box ml={8}>
-                                    <AiOutlineInfoCircle />
-                                </Box>
+                                <ActionIcon
+                                    type='button'
+                                    variant='subtle'
+                                    ml={8}
+                                    aria-label='About debug logs'
+                                >
+                                    <AiOutlineInfoCircle aria-hidden='true' focusable='false' />
+                                </ActionIcon>
                             </Popover.Target>
                             <Popover.Dropdown>
                                 <Text fw={600} mb="xs">Information</Text>
                                 <Box>
                                     <Text>
-                                        Enabling this option will show DEBUG level logs. Leaving
-                                        this disabled will only INFO, WARN, and ERROR level logs.
+                                        Enabling this option displays DEBUG-level entries when available.
+                                        When it is disabled, the dashboard retains and displays INFO-level
+                                        and higher entries (INFO, WARN, ERROR, and FATAL), while omitting DEBUG entries.
                                     </Text>
                                 </Box>
                             </Popover.Dropdown>
                         </Popover>
                         <Box ml={20} />
-                        <Checkbox onChange={(e: any) => toggleMessagesAppLogs(e)} checked={showMessagesAppLogs} label="Show Messages App Logs" />
+                        <Checkbox onChange={toggleMessagesAppLogs} checked={showMessagesAppLogs} label="Show Messages App Logs" />
                         <Popover withArrow>
                             <Popover.Target>
-                                <Box ml={8}>
-                                    <AiOutlineInfoCircle />
-                                </Box>
+                                <ActionIcon
+                                    type='button'
+                                    variant='subtle'
+                                    ml={8}
+                                    aria-label='About Messages app logs'
+                                >
+                                    <AiOutlineInfoCircle aria-hidden='true' focusable='false' />
+                                </ActionIcon>
                             </Popover.Target>
                             <Popover.Dropdown>
                                 <Text fw={600} mb="xs">Information</Text>
@@ -235,17 +385,15 @@ export const LogsLayout = (): JSX.Element => {
 
             <ConfirmationDialog
                 modalRef={alertRef}
-                onClose={() => confirm(null)}
-                body={confirmationActions[requiresConfirmation as string]?.message}
-                onAccept={() => {
-                    if (hasKey(confirmationActions, requiresConfirmation as string)) {
-                        if (confirmationActions[requiresConfirmation as string].shouldDispatch ?? false) {
-                            dispatch(confirmationActions[requiresConfirmation as string].func() as AnyAction);
-                        } else {
-                            confirmationActions[requiresConfirmation as string].func();
-                        }
-                    }
-                }}
+                onClose={closeConfirmation}
+                onExitTransitionEnd={confirmationFocus.restoreFocus}
+                body={requiresConfirmation === null
+                    ? undefined
+                    : confirmationActions[requiresConfirmation].message}
+                declineText={restartAttemptBlocked ? null : undefined}
+                acceptText={restartAttemptBlocked ? 'Close' : 'Yes'}
+                acceptError={RESTART_RESULT_ERROR}
+                onAccept={restartAttemptBlocked ? undefined : runConfirmedAction}
                 isOpen={requiresConfirmation !== null}
             />
         </Box>

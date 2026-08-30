@@ -1,0 +1,15 @@
+**/node_modules/
+**/build/
+**/coverage/
+**/dist/
+**/release/
+**/releases/
+**/*.snap
+
+# Binary and third-party product inputs are admission-verified, never formatted.
+packages/server/appResources/
+packages/rcs-sidecar/gator-rcs
+packages/rcs-sidecar/spike/gator-rcs-spike
+
+# The remediation ledger is append-only evidence, not formatter input.
+REMEDIATION_PLAN_2026-08-03.md

@@ -1,49 +1,147 @@
 import { describe, test, expect, vi, beforeEach, afterEach } from "vitest";
-import { renderWithProviders, screen, userEvent, waitFor, fireEvent, cleanup } from "../../../test/testUtils";
+import { SANITIZED_CONFIG_FIXTURE } from "@bluebubbles/admin-contract";
+import { act, renderWithProviders, screen, userEvent, waitFor, fireEvent, cleanup } from "../../../test/testUtils";
 
-// TlsField calls invoke('get-tls-status') / invoke('issue-letsencrypt') directly, and
-// setConfig also fires invoke('set-config', ...). One mock serves all; we route by channel.
+const canonicalTlsOverrides = (patch: Record<string, unknown>): Record<string, unknown> => {
+    const canonical: Record<string, unknown> = {};
+    const aliases = {
+        tls_enabled: "tlsEnabled",
+        tls_port: "tlsPort",
+        tls_mode: "tlsMode",
+        tls_cert_path: "tlsCertPath",
+        tls_key_path: "tlsKeyPath",
+        tls_domain: "tlsDomain",
+        acme_email: "acmeEmail",
+        acme_staging: "acmeStaging"
+    } as const;
+    for (const [legacy, current] of Object.entries(aliases)) {
+        if (Object.hasOwn(patch, legacy)) canonical[current] = patch[legacy];
+    }
+    return canonical;
+};
+
+let confirmedTlsConfig: Record<string, unknown> = {};
+
+// TlsField uses typed TLS routes; invoke remains only for unrelated shell actions.
 vi.mock("lib/apiClient", () => ({
+    ApiError: class ApiError extends Error {
+        constructor(
+            message: string,
+            readonly status: number,
+            readonly type?: string
+        ) {
+            super(message);
+        }
+    },
     invoke: vi.fn(),
     onEvent: vi.fn(),
     offEvent: vi.fn(),
-    apiClient: {}
+    apiClient: {
+        request: vi.fn(async (_method: string, _path: string, patch: Record<string, unknown>) => {
+            confirmedTlsConfig = {
+                ...confirmedTlsConfig,
+                ...canonicalTlsOverrides(patch)
+            };
+            return { ...SANITIZED_CONFIG_FIXTURE, ...confirmedTlsConfig };
+        })
+    }
 }));
+const getTlsStatus = vi.fn();
+const issueLetsEncrypt = vi.fn();
+vi.mock("lib/adminContractClient", async importOriginal => {
+    const actual = await importOriginal<typeof import("lib/adminContractClient")>();
+    return {
+        ...actual,
+        adminContractClient: {
+            ...actual.adminContractClient,
+            getTlsStatus: (...args: unknown[]) => getTlsStatus(...args),
+            issueLetsEncrypt: (...args: unknown[]) => issueLetsEncrypt(...args)
+        }
+    };
+});
 vi.mock("../../utils/ToastUtils", () => ({
     showSuccessToast: vi.fn(),
     showErrorToast: vi.fn()
 }));
 
-import { invoke } from "lib/apiClient";
+import { ApiError, apiClient, invoke } from "lib/apiClient";
 import { showSuccessToast, showErrorToast } from "../../utils/ToastUtils";
 import { TlsField } from "./TlsField";
 
-// Module-level knobs the mocked invoke reads.
-let tlsStatus: any = null;
-let issueResult: any = { success: true };
+const runtimeStatus = (overrides: Record<string, unknown> = {}) => ({
+    configuredEnabled: true,
+    configuredPort: 1235,
+    configuredMode: "self-signed",
+    configuredCertificateSource: "self-signed",
+    serving: false,
+    boundPort: null,
+    effectiveCertificateSource: null,
+    certificate: null,
+    fallback: false,
+    degraded: false,
+    restartRequired: true,
+    ...overrides
+});
+
+const servingStatus = (overrides: Record<string, unknown> = {}) =>
+    runtimeStatus({
+        serving: true,
+        boundPort: 1235,
+        effectiveCertificateSource: "self-signed",
+        certificate: {
+            domain: "bb.example.com",
+            certExpiry: new Date(Date.now() + 60 * 24 * 60 * 60 * 1000).toISOString(),
+            issuer: "Example issuer",
+            subjectAltName: "DNS:bb.example.com"
+        },
+        restartRequired: false,
+        ...overrides
+    });
+
+let tlsStatus: any = runtimeStatus();
+let issueResult: any = {
+    success: true,
+    certExpiry: "2030-01-01T00:00:00.000Z",
+    status: runtimeStatus()
+};
 
 afterEach(cleanup);
 beforeEach(() => {
     vi.clearAllMocks();
-    tlsStatus = null;
-    issueResult = { success: true };
+    confirmedTlsConfig = { tlsEnabled: true, tlsMode: "self-signed" };
+    tlsStatus = runtimeStatus();
+    issueResult = {
+        success: true,
+        certExpiry: "2030-01-01T00:00:00.000Z",
+        status: runtimeStatus()
+    };
+    getTlsStatus.mockImplementation(async () => structuredClone(tlsStatus));
+    issueLetsEncrypt.mockImplementation(async () => structuredClone(issueResult));
     vi.mocked(invoke).mockImplementation(async (channel: string) => {
-        if (channel === "get-tls-status") return tlsStatus;
         if (channel === "issue-letsencrypt") return issueResult;
-        return undefined; // set-config and anything else
+        return undefined;
     });
 });
 
-const enabled = (extra: Record<string, unknown> = {}) => ({
-    preloadedState: { config: { tls_enabled: true, ...extra } }
-});
+const enabled = (extra: Record<string, unknown> = {}) => {
+    confirmedTlsConfig = {
+        tlsEnabled: true,
+        ...canonicalTlsOverrides(extra)
+    };
+    return { preloadedState: { config: { tls_enabled: true, ...extra } } };
+};
 
 describe("TlsField", () => {
-    test("disabled: shows only the switch + blurb, no cert-type controls", () => {
+    test("disabled: hides desired-setting controls but still shows actual runtime status", async () => {
+        tlsStatus = runtimeStatus({ configuredEnabled: false, restartRequired: false });
         renderWithProviders(<TlsField />);
 
-        expect(screen.getByLabelText(/Serve HTTPS/i)).not.toBeChecked();
+        const enabledSwitch = screen.getByLabelText(/Serve HTTPS/i);
+        expect(enabledSwitch).not.toBeChecked();
+        expect(enabledSwitch).toHaveAccessibleDescription(/terminate TLS itself on a dedicated port/i);
         expect(screen.queryByLabelText("HTTPS port")).not.toBeInTheDocument();
+        expect(await screen.findByText("Not serving")).toBeInTheDocument();
+        expect(screen.getByRole("region", { name: "HTTPS runtime status" })).toBeInTheDocument();
     });
 
     test("toggling the switch on saves tls_enabled=true", async () => {
@@ -51,152 +149,523 @@ describe("TlsField", () => {
 
         await userEvent.click(screen.getByLabelText(/Serve HTTPS/i));
 
-        expect(invoke).toHaveBeenCalledWith("set-config", { tls_enabled: true });
+        expect(apiClient.request).toHaveBeenCalledWith("POST", "/api/v1/admin/config", { tls_enabled: true });
     });
 
     test("enabled self-signed: shows cert type, port, domain; no cert yet", async () => {
         renderWithProviders(<TlsField />, enabled({ tls_mode: "self-signed" }));
 
-        expect(await screen.findByText("None yet")).toBeInTheDocument();
-        expect(screen.getByLabelText("HTTPS port")).toHaveValue("1235");
-        expect(screen.getByPlaceholderText("bb.example.com")).toBeInTheDocument();
-        // get-tls-status is queried on mount.
-        expect(invoke).toHaveBeenCalledWith("get-tls-status");
+        expect(await screen.findByText("Not serving")).toBeInTheDocument();
+        const certificateType = screen.getByRole("combobox", { name: "Certificate type" });
+        expect(certificateType.tagName).toBe("SELECT");
+        expect(screen.getByLabelText("HTTPS port")).toHaveValue(1235);
+        expect(screen.getByLabelText("Domain")).toHaveAccessibleDescription(/The hostname clients use to connect/);
+        await userEvent.selectOptions(certificateType, "custom");
+        expect(apiClient.request).toHaveBeenCalledWith("POST", "/api/v1/admin/config", { tls_mode: "custom" });
+        certificateType.append(new Option("Unsupported", "unsupported"));
+        await userEvent.selectOptions(certificateType, "unsupported");
+        expect(apiClient.request).not.toHaveBeenCalledWith("POST", "/api/v1/admin/config", { tls_mode: "unsupported" });
+        expect(getTlsStatus).toHaveBeenCalledWith();
+        expect(invoke).not.toHaveBeenCalledWith("get-tls-status");
     });
 
     test("changing the HTTPS port saves it", async () => {
         renderWithProviders(<TlsField />, enabled({ tls_mode: "self-signed" }));
-        await screen.findByText("None yet");
+        await screen.findByText("Not serving");
 
-        fireEvent.change(screen.getByLabelText("HTTPS port"), { target: { value: "8443" } });
+        const portInput = screen.getByRole("spinbutton", { name: "HTTPS port" });
+        expect(portInput).toHaveAttribute("min", "1");
+        expect(portInput).toHaveAttribute("max", "65535");
+        expect(portInput).toHaveAttribute("step", "1");
+        fireEvent.change(portInput, { target: { value: "8443" } });
 
-        await waitFor(() => expect(invoke).toHaveBeenCalledWith("set-config", { tls_port: 8443 }));
+        await waitFor(() =>
+            expect(apiClient.request).toHaveBeenCalledWith("POST", "/api/v1/admin/config", { tls_port: 8443 })
+        );
+
+        fireEvent.change(portInput, { target: { value: "70000" } });
+        fireEvent.blur(portInput);
+        await waitFor(() =>
+            expect(apiClient.request).toHaveBeenCalledWith("POST", "/api/v1/admin/config", { tls_port: 65535 })
+        );
+
+        fireEvent.change(portInput, { target: { value: "0.5" } });
+        fireEvent.blur(portInput);
+        expect(portInput).toHaveValue(65535);
+
+        fireEvent.change(portInput, { target: { value: "-1" } });
+        fireEvent.blur(portInput);
+        await waitFor(() =>
+            expect(apiClient.request).toHaveBeenCalledWith("POST", "/api/v1/admin/config", { tls_port: 1 })
+        );
+    });
+
+    test("rejects a fractional HTTPS port without marking TLS status stale", async () => {
+        renderWithProviders(<TlsField />, enabled({ tls_mode: "self-signed" }));
+        await screen.findByText("Not serving");
+        vi.mocked(apiClient.request).mockClear();
+
+        const portInput = screen.getByRole("spinbutton", { name: "HTTPS port" });
+        fireEvent.change(portInput, { target: { value: "8443.5" } });
+        fireEvent.blur(portInput);
+
+        expect(portInput).toHaveValue(1235);
+        expect(apiClient.request).not.toHaveBeenCalled();
+        expect(
+            screen.queryByText(/HTTPS settings were edited\. Refresh after the save settles/i)
+        ).not.toBeInTheDocument();
     });
 
     test("blurring the domain saves the trimmed value", async () => {
         renderWithProviders(<TlsField />, enabled({ tls_mode: "self-signed" }));
-        await screen.findByText("None yet");
-        const domain = screen.getByPlaceholderText("bb.example.com");
+        await screen.findByText("Not serving");
+        const domain = screen.getByLabelText("Domain");
 
         await userEvent.type(domain, "  bb.example.org  ");
         fireEvent.blur(domain);
 
-        await waitFor(() => expect(invoke).toHaveBeenCalledWith("set-config", { tls_domain: "bb.example.org" }));
+        await waitFor(() =>
+            expect(apiClient.request).toHaveBeenCalledWith("POST", "/api/v1/admin/config", {
+                tls_domain: "bb.example.org"
+            })
+        );
     });
 
     test("custom mode: shows cert + key path inputs and saves on blur", async () => {
         renderWithProviders(<TlsField />, enabled({ tls_mode: "custom" }));
-        await screen.findByText(/A certificate will be generated\/loaded/);
-        const cert = screen.getByPlaceholderText("/path/to/fullchain.pem");
+        await screen.findByText("Not serving");
+        const cert = screen.getByLabelText("Certificate file (PEM)");
 
         await userEvent.type(cert, "/etc/cert.pem");
         fireEvent.blur(cert);
 
         await waitFor(() =>
-            expect(invoke).toHaveBeenCalledWith("set-config", { tls_cert_path: "/etc/cert.pem" })
+            expect(apiClient.request).toHaveBeenCalledWith("POST", "/api/v1/admin/config", {
+                tls_cert_path: "/etc/cert.pem"
+            })
         );
-        expect(screen.getByPlaceholderText("/path/to/privkey.pem")).toBeInTheDocument();
+        expect(screen.getByLabelText("Private key file (PEM)")).toBeInTheDocument();
     });
 
     test("letsencrypt mode: rejects issuing with no domain/email", async () => {
         renderWithProviders(<TlsField />, enabled({ tls_mode: "letsencrypt" }));
 
-        await userEvent.click(await screen.findByRole("button", { name: "Issue certificate" }));
+        const issueButton = await screen.findByRole("button", { name: "Issue certificate" });
+        issueButton.focus();
+        await userEvent.keyboard("{Enter}");
 
+        const domain = screen.getByLabelText("Domain");
+        const email = screen.getByLabelText("Account email");
         expect(showErrorToast).toHaveBeenCalledWith(
             expect.objectContaining({ description: "Enter a domain and an account email first." })
         );
+        expect(domain).toHaveAttribute("aria-invalid", "true");
+        expect(domain).toHaveAccessibleDescription(/Enter a domain\./);
+        expect(email).toHaveAttribute("aria-invalid", "true");
+        expect(email).toHaveAccessibleDescription(/Enter an account email\./);
+        expect(domain).toHaveFocus();
+        expect(issueLetsEncrypt).not.toHaveBeenCalled();
         expect(invoke).not.toHaveBeenCalledWith("issue-letsencrypt", expect.anything());
     });
 
-    test("letsencrypt mode: issues a certificate on success and toasts", async () => {
-        issueResult = { success: true };
+    test("letsencrypt mode: focuses email when it is the first missing field", async () => {
         renderWithProviders(
             <TlsField />,
-            enabled({ tls_mode: "letsencrypt", tls_domain: "bb.example.com", acme_email: "me@example.com" })
+            enabled({ tls_mode: "letsencrypt", tls_domain: "bb.example.com", acme_email: "" })
         );
+
+        await userEvent.click(await screen.findByRole("button", { name: "Issue certificate" }));
+
+        const domain = screen.getByLabelText("Domain");
+        const email = screen.getByLabelText("Account email");
+        expect(domain).not.toHaveAttribute("aria-invalid", "true");
+        expect(email).toHaveAttribute("aria-invalid", "true");
+        expect(email).toHaveAccessibleDescription(/Enter an account email\./);
+        expect(email).toHaveFocus();
+    });
+
+    test("letsencrypt mode: uses the typed result as the authoritative status snapshot", async () => {
+        issueResult = {
+            success: true,
+            certExpiry: "2030-01-01T00:00:00.000Z",
+            status: servingStatus({
+                configuredMode: "letsencrypt",
+                configuredCertificateSource: "letsencrypt",
+                effectiveCertificateSource: "letsencrypt",
+                certificate: {
+                    domain: "issued.example.test",
+                    certExpiry: "2030-01-01T00:00:00.000Z",
+                    issuer: "Let's Encrypt",
+                    subjectAltName: "DNS:issued.example.test"
+                }
+            })
+        };
+        renderWithProviders(
+            <TlsField />,
+            enabled({
+                tls_mode: "letsencrypt",
+                tls_domain: "  bb.example.com  ",
+                acme_email: "  me@example.com  "
+            })
+        );
+        await screen.findByText("Not serving");
+        const statusReads = getTlsStatus.mock.calls.length;
 
         await userEvent.click(await screen.findByRole("button", { name: "Issue certificate" }));
 
         await waitFor(() =>
-            expect(invoke).toHaveBeenCalledWith("issue-letsencrypt", {
+            expect(issueLetsEncrypt).toHaveBeenCalledExactlyOnceWith({
                 domain: "bb.example.com",
                 email: "me@example.com",
                 staging: false
             })
         );
+        expect(await screen.findByText("issued.example.test")).toBeInTheDocument();
+        expect(getTlsStatus).toHaveBeenCalledTimes(statusReads);
+        expect(invoke).not.toHaveBeenCalledWith("issue-letsencrypt", expect.anything());
         expect(showSuccessToast).toHaveBeenCalledWith(
-            expect.objectContaining({ description: expect.stringContaining("Certificate issued!") })
+            expect.objectContaining({
+                description: "Certificate issued. Check HTTPS status."
+            })
         );
+        expect(JSON.stringify(vi.mocked(showSuccessToast).mock.calls)).not.toMatch(/restart the server/i);
+        await waitFor(() => expect(screen.getByRole("button", { name: "Renew certificate now" })).toHaveFocus());
     });
 
-    test("letsencrypt mode: surfaces an issuance failure message", async () => {
-        issueResult = { success: false, message: "dns challenge failed" };
+    test("letsencrypt mode: synchronously blocks duplicate certificate requests while pending", async () => {
+        let resolveIssue!: (value: typeof issueResult) => void;
+        issueLetsEncrypt.mockImplementationOnce(
+            () =>
+                new Promise(resolve => {
+                    resolveIssue = resolve;
+                })
+        );
         renderWithProviders(
             <TlsField />,
             enabled({ tls_mode: "letsencrypt", tls_domain: "bb.example.com", acme_email: "me@example.com" })
         );
+        const settings = screen.getByRole("group", { name: "Let's Encrypt certificate settings" });
+        const button = await screen.findByRole("button", { name: "Issue certificate" });
 
-        await userEvent.click(await screen.findByRole("button", { name: "Issue certificate" }));
+        act(() => {
+            button.click();
+            button.click();
+        });
+        expect(issueLetsEncrypt).toHaveBeenCalledTimes(1);
+        expect(settings).toHaveAttribute("aria-busy", "true");
 
-        await waitFor(() =>
-            expect(showErrorToast).toHaveBeenCalledWith(
-                expect.objectContaining({ description: "dns challenge failed" })
-            )
-        );
+        await act(async () => {
+            resolveIssue(issueResult);
+        });
+        await waitFor(() => expect(settings).toHaveAttribute("aria-busy", "false"));
     });
 
-    test("letsencrypt mode: surfaces a thrown/rejected invoke via the catch block", async () => {
-        // Unlike the {success:false} path, this exercises the try/catch: invoke itself rejects.
+    test("letsencrypt mode: manual refresh cannot supersede a pending issuance", async () => {
+        let resolveIssue!: (value: typeof issueResult) => void;
+        issueLetsEncrypt.mockImplementationOnce(
+            () =>
+                new Promise(resolve => {
+                    resolveIssue = resolve;
+                })
+        );
+        issueResult = {
+            success: true,
+            certExpiry: "2030-01-01T00:00:00.000Z",
+            status: servingStatus({
+                configuredMode: "letsencrypt",
+                configuredCertificateSource: "letsencrypt",
+                effectiveCertificateSource: "letsencrypt",
+                certificate: {
+                    domain: "issued-after-pending.example.test",
+                    certExpiry: "2030-01-01T00:00:00.000Z",
+                    issuer: "Let's Encrypt",
+                    subjectAltName: null
+                }
+            })
+        };
         renderWithProviders(
             <TlsField />,
             enabled({ tls_mode: "letsencrypt", tls_domain: "bb.example.com", acme_email: "me@example.com" })
         );
-        // Only reject the issuance call; get-tls-status must still resolve for the mount.
-        vi.mocked(invoke).mockImplementation(async (channel: string) => {
-            if (channel === "get-tls-status") return tlsStatus;
-            if (channel === "issue-letsencrypt") throw new Error("network down");
-            return undefined;
+        await screen.findByText("Not serving");
+        const statusReads = getTlsStatus.mock.calls.length;
+        const settings = screen.getByRole("group", { name: "Let's Encrypt certificate settings" });
+
+        await userEvent.click(screen.getByRole("button", { name: "Issue certificate" }));
+        await waitFor(() => expect(settings).toHaveAttribute("aria-busy", "true"));
+        const refresh = screen.getByRole("button", { name: "Refresh" });
+        const disabledDuringIssue = refresh.hasAttribute("disabled");
+        refresh.removeAttribute("disabled");
+        await act(async () => {
+            fireEvent.click(refresh);
+            await Promise.resolve();
+            resolveIssue(issueResult);
         });
 
-        await userEvent.click(await screen.findByRole("button", { name: "Issue certificate" }));
+        await waitFor(() => expect(settings).toHaveAttribute("aria-busy", "false"));
+        expect(getTlsStatus).toHaveBeenCalledTimes(statusReads);
+        expect(await screen.findByText("issued-after-pending.example.test")).toBeInTheDocument();
+        expect(disabledDuringIssue).toBe(true);
+    });
 
-        await waitFor(() =>
-            expect(showErrorToast).toHaveBeenCalledWith(
-                expect.objectContaining({ description: "network down" })
-            )
+    test("letsencrypt mode: a TLS save keeps a later issuance success stale", async () => {
+        let resolveIssue!: (value: typeof issueResult) => void;
+        issueLetsEncrypt.mockImplementationOnce(
+            () =>
+                new Promise(resolve => {
+                    resolveIssue = resolve;
+                })
         );
+        issueResult = {
+            success: true,
+            certExpiry: "2030-01-01T00:00:00.000Z",
+            status: servingStatus({
+                configuredMode: "letsencrypt",
+                configuredCertificateSource: "letsencrypt",
+                effectiveCertificateSource: "letsencrypt",
+                certificate: {
+                    domain: "late-issued.example.test",
+                    certExpiry: "2030-01-01T00:00:00.000Z",
+                    issuer: "Let's Encrypt",
+                    subjectAltName: null
+                }
+            })
+        };
+        renderWithProviders(
+            <TlsField />,
+            enabled({ tls_mode: "letsencrypt", tls_domain: "bb.example.com", acme_email: "me@example.com" })
+        );
+        await screen.findByText("Not serving");
+        const statusReads = getTlsStatus.mock.calls.length;
+        const settings = screen.getByRole("group", { name: "Let's Encrypt certificate settings" });
+
+        await userEvent.click(screen.getByRole("button", { name: "Issue certificate" }));
+        fireEvent.change(screen.getByLabelText("HTTPS port"), { target: { value: "8443" } });
+        expect(
+            await screen.findByText(/HTTPS settings were edited\. Refresh after the save settles/i)
+        ).toBeInTheDocument();
+
+        await act(async () => {
+            resolveIssue(issueResult);
+        });
+
+        await waitFor(() => expect(settings).toHaveAttribute("aria-busy", "false"));
+        expect(screen.getByText(/HTTPS settings were edited\. Refresh after the save settles/i)).toBeInTheDocument();
+        expect(screen.getByText(/snapshot may be stale/i)).toBeInTheDocument();
+        expect(screen.queryByText("late-issued.example.test")).not.toBeInTheDocument();
+        expect(getTlsStatus).toHaveBeenCalledTimes(statusReads);
+        expect(showSuccessToast).toHaveBeenCalledExactlyOnceWith(
+            expect.objectContaining({
+                description: "Certificate issued. Check HTTPS status."
+            })
+        );
+    });
+
+    test("letsencrypt mode: a TLS save prevents a later issuance failure from refreshing status", async () => {
+        let rejectIssue!: (error: Error) => void;
+        issueLetsEncrypt.mockImplementationOnce(
+            () =>
+                new Promise((_resolve, reject) => {
+                    rejectIssue = reject;
+                })
+        );
+        renderWithProviders(
+            <TlsField />,
+            enabled({ tls_mode: "letsencrypt", tls_domain: "bb.example.com", acme_email: "me@example.com" })
+        );
+        await screen.findByText("Not serving");
+        const statusReads = getTlsStatus.mock.calls.length;
+        const settings = screen.getByRole("group", { name: "Let's Encrypt certificate settings" });
+        const button = screen.getByRole("button", { name: "Issue certificate" });
+
+        await userEvent.click(button);
+        fireEvent.change(screen.getByLabelText("HTTPS port"), { target: { value: "8443" } });
+        expect(
+            await screen.findByText(/HTTPS settings were edited\. Refresh after the save settles/i)
+        ).toBeInTheDocument();
+
+        await act(async () => {
+            rejectIssue(new Error("PRIVATE_LATE_ISSUANCE_CANARY"));
+        });
+
+        await waitFor(() => expect(settings).toHaveAttribute("aria-busy", "false"));
+        expect(screen.getByText(/HTTPS settings were edited\. Refresh after the save settles/i)).toBeInTheDocument();
+        expect(screen.getByText(/snapshot may be stale/i)).toBeInTheDocument();
+        expect(getTlsStatus).toHaveBeenCalledTimes(statusReads);
+        expect(showErrorToast).toHaveBeenCalledWith(
+            expect.objectContaining({
+                description: "Certificate issuance failed. Check the TLS and Cloudflare settings, then try again."
+            })
+        );
+        expect(document.body).not.toHaveTextContent("PRIVATE_LATE_ISSUANCE_CANARY");
+
+        await userEvent.click(button);
+        await waitFor(() => expect(issueLetsEncrypt).toHaveBeenCalledTimes(2));
+    });
+
+    test("letsencrypt mode: a typed success fences an older manual status response", async () => {
+        renderWithProviders(
+            <TlsField />,
+            enabled({ tls_mode: "letsencrypt", tls_domain: "bb.example.com", acme_email: "me@example.com" })
+        );
+        await screen.findByText("Not serving");
+
+        let resolveOlder!: (value: ReturnType<typeof servingStatus>) => void;
+        getTlsStatus.mockImplementationOnce(
+            () =>
+                new Promise(resolve => {
+                    resolveOlder = resolve;
+                })
+        );
+        await userEvent.click(screen.getByRole("button", { name: "Refresh" }));
+
+        issueResult = {
+            success: true,
+            certExpiry: "2030-01-01T00:00:00.000Z",
+            status: servingStatus({
+                configuredMode: "letsencrypt",
+                configuredCertificateSource: "letsencrypt",
+                effectiveCertificateSource: "letsencrypt",
+                certificate: {
+                    domain: "new-issued.example.test",
+                    certExpiry: "2030-01-01T00:00:00.000Z",
+                    issuer: "Let's Encrypt",
+                    subjectAltName: null
+                }
+            })
+        };
+        await userEvent.click(screen.getByRole("button", { name: "Issue certificate" }));
+        expect(await screen.findByText("new-issued.example.test")).toBeInTheDocument();
+
+        await act(async () => {
+            resolveOlder(
+                servingStatus({
+                    certificate: {
+                        domain: "older.example.test",
+                        certExpiry: null,
+                        issuer: null,
+                        subjectAltName: null
+                    }
+                })
+            );
+        });
+        expect(screen.queryByText("older.example.test")).not.toBeInTheDocument();
+        expect(screen.getByText("new-issued.example.test")).toBeInTheDocument();
+    });
+
+    test.each([
+        {
+            error: new ApiError("PRIVATE_CONFLICT_CANARY", 409, "tls_issuance_conflict"),
+            description: "Another certificate request is already running. Check HTTPS status before retrying."
+        },
+        {
+            error: new ApiError("PRIVATE_UNCONFIRMED_CANARY", 503, "tls_issuance_unconfirmed"),
+            description: "Certificate issuance was not confirmed. Check HTTPS status before retrying."
+        },
+        {
+            error: new Error("PRIVATE_TLS_REJECTION /Users/alice/account.key"),
+            description: "Certificate issuance failed. Check the TLS and Cloudflare settings, then try again."
+        }
+    ])("letsencrypt mode: replaces $error with fixed guidance and refreshes possible partial effects", async entry => {
+        tlsStatus = servingStatus({
+            certificate: {
+                domain: "before.example.test",
+                certExpiry: null,
+                issuer: null,
+                subjectAltName: null
+            }
+        });
+        renderWithProviders(
+            <TlsField />,
+            enabled({ tls_mode: "letsencrypt", tls_domain: "bb.example.com", acme_email: "me@example.com" })
+        );
+        await screen.findByText("before.example.test");
+        tlsStatus = servingStatus({
+            certificate: {
+                domain: "after-attempt.example.test",
+                certExpiry: null,
+                issuer: null,
+                subjectAltName: null
+            }
+        });
+        issueLetsEncrypt.mockRejectedValueOnce(entry.error);
+
+        await userEvent.click(await screen.findByRole("button", { name: "Issue certificate" }));
+        expect(await screen.findByText("after-attempt.example.test")).toBeInTheDocument();
+        expect(showErrorToast).toHaveBeenCalledWith(expect.objectContaining({ description: entry.description }));
+        expect(JSON.stringify(vi.mocked(showErrorToast).mock.calls)).not.toMatch(/PRIVATE_|Users\/alice|account\.key/);
         expect(showSuccessToast).not.toHaveBeenCalled();
     });
 
-    test("shows a valid certificate's details and a green badge", async () => {
-        const future = new Date(Date.now() + 60 * 24 * 60 * 60 * 1000).toISOString();
-        tlsStatus = {
-            enabled: true,
-            port: 1235,
-            mode: "letsencrypt",
-            domain: "bb.example.com",
-            hasCert: true,
-            certExpiry: future,
-            issuer: "Let's Encrypt",
-            subjectAltName: "bb.example.com, www.bb.example.com"
-        };
+    test("letsencrypt mode: a failed uncertainty refresh retains the snapshot and marks it stale", async () => {
+        tlsStatus = servingStatus({
+            configuredMode: "letsencrypt",
+            configuredCertificateSource: "letsencrypt",
+            effectiveCertificateSource: "letsencrypt",
+            certificate: {
+                domain: "confirmed-before.example.test",
+                certExpiry: null,
+                issuer: null,
+                subjectAltName: null
+            }
+        });
+        renderWithProviders(
+            <TlsField />,
+            enabled({ tls_mode: "letsencrypt", tls_domain: "bb.example.com", acme_email: "me@example.com" })
+        );
+        await screen.findByText("confirmed-before.example.test");
+        issueLetsEncrypt.mockRejectedValueOnce(
+            new ApiError("PRIVATE_UNCONFIRMED_CANARY", 503, "tls_issuance_unconfirmed")
+        );
+        getTlsStatus.mockRejectedValueOnce(new Error("PRIVATE_REFRESH_CANARY /Users/alice/private.key"));
+
+        await userEvent.click(screen.getByRole("button", { name: "Renew certificate now" }));
+
+        expect(await screen.findByText(/HTTPS status unavailable.*snapshot may be stale/i)).toBeInTheDocument();
+        expect(screen.getByText("confirmed-before.example.test")).toBeInTheDocument();
+        expect(document.body).not.toHaveTextContent(/PRIVATE_|Users\/alice|private\.key/);
+    });
+
+    test("shows the active certificate, configured/effective source, and bound port", async () => {
+        tlsStatus = servingStatus({
+            configuredPort: 8443,
+            configuredMode: "letsencrypt",
+            configuredCertificateSource: "letsencrypt",
+            boundPort: 1235,
+            effectiveCertificateSource: "letsencrypt",
+            restartRequired: true,
+            certificate: {
+                domain: "bb.example.com",
+                certExpiry: new Date(Date.now() + 60 * 24 * 60 * 60 * 1000).toISOString(),
+                issuer: "Let's Encrypt",
+                subjectAltName: "DNS:bb.example.com, DNS:www.bb.example.com"
+            }
+        });
         renderWithProviders(<TlsField />, enabled({ tls_mode: "letsencrypt" }));
 
         expect(await screen.findByText("Valid")).toBeInTheDocument();
         expect(screen.getByText("bb.example.com")).toBeInTheDocument();
         expect(screen.getByText("Let's Encrypt")).toBeInTheDocument();
         expect(screen.getByText(/Covers:/)).toBeInTheDocument();
-        // With a cert already present in LE mode, the button offers a renewal.
+        expect(screen.getByText(/Configured: Let's Encrypt on port 8443/)).toBeInTheDocument();
+        expect(screen.getByText(/Serving: Let's Encrypt on port 1235/)).toBeInTheDocument();
+        expect(screen.getByText(/Restart required for current TLS settings/i)).toBeInTheDocument();
         expect(screen.getByRole("button", { name: "Renew certificate now" })).toBeInTheDocument();
     });
 
     test("shows an 'Expiring soon' (yellow) badge for a cert inside the 14-day window", async () => {
         const soon = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString();
-        tlsStatus = {
-            enabled: true, port: 1235, mode: "letsencrypt", domain: "bb.example.com",
-            hasCert: true, certExpiry: soon, issuer: "Let's Encrypt", subjectAltName: null
-        };
+        tlsStatus = servingStatus({
+            configuredMode: "letsencrypt",
+            configuredCertificateSource: "letsencrypt",
+            effectiveCertificateSource: "letsencrypt",
+            certificate: {
+                domain: "bb.example.com",
+                certExpiry: soon,
+                issuer: "Let's Encrypt",
+                subjectAltName: null
+            }
+        });
         renderWithProviders(<TlsField />, enabled({ tls_mode: "letsencrypt" }));
 
         // The boundary branch: not expired, not plain "Valid", but the yellow "Expiring soon".
@@ -209,25 +678,269 @@ describe("TlsField", () => {
 
     test("shows an expired badge for a past expiry", async () => {
         const past = new Date(Date.now() - 5 * 24 * 60 * 60 * 1000).toISOString();
-        tlsStatus = {
-            enabled: true, port: 1235, mode: "self-signed", domain: "bb.example.com",
-            hasCert: true, certExpiry: past, issuer: "self", subjectAltName: null
-        };
+        tlsStatus = servingStatus({
+            certificate: { domain: "bb.example.com", certExpiry: past, issuer: "self", subjectAltName: null }
+        });
         renderWithProviders(<TlsField />, enabled({ tls_mode: "self-signed" }));
 
         expect(await screen.findByText("Expired")).toBeInTheDocument();
     });
 
-    test("Refresh re-queries the certificate status", async () => {
+    test("uses the raw expiry instant for a certificate that expired less than twelve hours ago", async () => {
+        const justExpired = new Date(Date.now() - 60 * 60 * 1000).toISOString();
+        tlsStatus = servingStatus({
+            certificate: {
+                domain: "bb.example.com",
+                certExpiry: justExpired,
+                issuer: "self",
+                subjectAltName: null
+            }
+        });
         renderWithProviders(<TlsField />, enabled({ tls_mode: "self-signed" }));
-        await screen.findByText("None yet");
-        const before = vi.mocked(invoke).mock.calls.filter(c => c[0] === "get-tls-status").length;
+
+        expect(await screen.findByText("Expired")).toBeInTheDocument();
+        expect(screen.getByText(/0 days ago/)).toBeInTheDocument();
+        expect(screen.queryByText("Expiring soon")).not.toBeInTheDocument();
+    });
+
+    test("does not label an active certificate valid when expiry metadata is unavailable", async () => {
+        tlsStatus = servingStatus({
+            certificate: { domain: null, certExpiry: null, issuer: null, subjectAltName: null },
+            degraded: true
+        });
+        renderWithProviders(<TlsField />, enabled({ tls_mode: "self-signed" }));
+
+        expect(await screen.findByText("Active")).toBeInTheDocument();
+        expect(screen.queryByText("Valid")).not.toBeInTheDocument();
+        expect(screen.getByText(/Expires: unknown/)).toBeInTheDocument();
+        expect(screen.getByText(/degraded while serving/i)).toBeInTheDocument();
+    });
+
+    test("shows source-substitution fallback and restart truth without offering renewal", async () => {
+        tlsStatus = servingStatus({
+            configuredMode: "letsencrypt",
+            configuredCertificateSource: "letsencrypt",
+            effectiveCertificateSource: "self-signed",
+            fallback: true,
+            degraded: true,
+            restartRequired: true
+        });
+        renderWithProviders(<TlsField />, enabled({ tls_mode: "letsencrypt" }));
+
+        expect(await screen.findByText(/Fallback: Self-signed; configured: Let's Encrypt/i)).toBeInTheDocument();
+        expect(screen.getByText(/Restart required for current TLS settings/i)).toBeInTheDocument();
+        expect(screen.getByRole("button", { name: "Issue certificate" })).toBeInTheDocument();
+        expect(screen.queryByRole("button", { name: "Renew certificate now" })).not.toBeInTheDocument();
+    });
+
+    test("uses generic degraded recovery copy for same-source fallback without claiming restart", async () => {
+        tlsStatus = servingStatus({
+            fallback: true,
+            degraded: true,
+            restartRequired: false
+        });
+        renderWithProviders(<TlsField />, enabled({ tls_mode: "self-signed" }));
+
+        expect(await screen.findByText(/Degraded fallback certificate in use/i)).toBeInTheDocument();
+        expect(screen.queryByText(/instead of the configured/i)).not.toBeInTheDocument();
+        expect(screen.queryByText(/Restart required/i)).not.toBeInTheDocument();
+    });
+
+    test("shows a live listener even after desired TLS has been disabled", async () => {
+        tlsStatus = servingStatus({ configuredEnabled: false, restartRequired: true });
+        renderWithProviders(<TlsField />);
+
+        expect(screen.queryByLabelText("HTTPS port")).not.toBeInTheDocument();
+        expect(await screen.findByText("Valid")).toBeInTheDocument();
+        expect(screen.getByText(/Configured: Disabled/)).toBeInTheDocument();
+        expect(screen.getByText(/Serving: Self-signed on port 1235/)).toBeInTheDocument();
+        expect(screen.getByText(/Restart required for current TLS settings/i)).toBeInTheDocument();
+    });
+
+    test("shows an honest not-serving state and restart requirement", async () => {
+        tlsStatus = runtimeStatus({
+            configuredMode: "letsencrypt",
+            configuredCertificateSource: "letsencrypt",
+            degraded: true
+        });
+        renderWithProviders(<TlsField />, enabled({ tls_mode: "letsencrypt" }));
+
+        expect(await screen.findByText("Not serving")).toBeInTheDocument();
+        expect(screen.getByText(/HTTPS is not serving/)).toBeInTheDocument();
+        expect(screen.getByText(/HTTPS is degraded and not serving/i)).toBeInTheDocument();
+        expect(screen.queryByText(/^HTTPS is degraded while serving\.$/i)).not.toBeInTheDocument();
+        expect(screen.getByText(/Restart required for current TLS settings/i)).toBeInTheDocument();
+    });
+
+    test("Refresh re-queries typed TLS status without using the compatibility channel", async () => {
+        renderWithProviders(<TlsField />, enabled({ tls_mode: "self-signed" }));
+        await screen.findByText("Not serving");
+        const before = getTlsStatus.mock.calls.length;
 
         await userEvent.click(screen.getByRole("button", { name: "Refresh" }));
 
-        await waitFor(() => {
-            const after = vi.mocked(invoke).mock.calls.filter(c => c[0] === "get-tls-status").length;
-            expect(after).toBeGreaterThan(before);
+        await waitFor(() => expect(getTlsStatus.mock.calls.length).toBeGreaterThan(before));
+        expect(invoke).not.toHaveBeenCalledWith("get-tls-status");
+        expect(screen.getByText("HTTPS status is current.")).toBeInTheDocument();
+    });
+
+    test.each([
+        {
+            name: "port",
+            options: enabled({ tls_mode: "self-signed" }),
+            label: "HTTPS port",
+            value: "8443",
+            blur: false,
+            patch: { tls_port: 8443 }
+        },
+        {
+            name: "domain",
+            options: enabled({ tls_mode: "self-signed" }),
+            label: "Domain",
+            value: "changed.example.test",
+            blur: true,
+            patch: { tls_domain: "changed.example.test" }
+        },
+        {
+            name: "certificate path",
+            options: enabled({ tls_mode: "custom" }),
+            label: "Certificate file (PEM)",
+            value: "/tmp/changed-cert.pem",
+            blur: true,
+            patch: { tls_cert_path: "/tmp/changed-cert.pem" }
+        },
+        {
+            name: "key path",
+            options: enabled({ tls_mode: "custom" }),
+            label: "Private key file (PEM)",
+            value: "/tmp/changed-key.pem",
+            blur: true,
+            patch: { tls_key_path: "/tmp/changed-key.pem" }
+        }
+    ])("marks the last snapshot stale after a $name save without racing persistence", async entry => {
+        renderWithProviders(<TlsField />, entry.options);
+        await screen.findByText("Not serving");
+        expect(screen.getByRole("status")).toHaveTextContent("HTTPS status is current.");
+        const statusReads = getTlsStatus.mock.calls.length;
+
+        const control = screen.getByLabelText(entry.label);
+        fireEvent.change(control, { target: { value: entry.value } });
+        if (entry.blur) fireEvent.blur(control);
+
+        expect(await screen.findByRole("alert")).toHaveTextContent(
+            /HTTPS settings were edited. Refresh after the save settles/i
+        );
+        expect(screen.getByRole("alert")).toHaveTextContent(/snapshot may be stale/i);
+        expect(screen.queryByText("HTTPS status is current.")).not.toBeInTheDocument();
+        await waitFor(() =>
+            expect(apiClient.request).toHaveBeenCalledWith("POST", "/api/v1/admin/config", entry.patch)
+        );
+        expect(getTlsStatus).toHaveBeenCalledTimes(statusReads);
+    });
+
+    test("marks certificate status busy while a manual refresh is pending", async () => {
+        renderWithProviders(<TlsField />, enabled({ tls_mode: "self-signed" }));
+        await screen.findByText("Not serving");
+
+        let resolveStatus!: (value: ReturnType<typeof runtimeStatus>) => void;
+        getTlsStatus.mockImplementationOnce(
+            () =>
+                new Promise(resolve => {
+                    resolveStatus = resolve;
+                })
+        );
+
+        await userEvent.click(screen.getByRole("button", { name: "Refresh" }));
+
+        const region = screen.getByRole("region", { name: "HTTPS runtime status" });
+        expect(region).toHaveAttribute("aria-busy", "true");
+        expect(screen.getByRole("status")).toHaveTextContent("Checking HTTPS status…");
+
+        resolveStatus(runtimeStatus());
+        await waitFor(() => expect(region).toHaveAttribute("aria-busy", "false"));
+    });
+
+    test("shows fixed guidance when TLS status cannot be loaded", async () => {
+        const rawDetail = "TLS_STATUS_CANARY /Users/alice/private.key";
+        getTlsStatus.mockRejectedValue(new Error(rawDetail));
+
+        renderWithProviders(<TlsField />, enabled({ tls_mode: "self-signed" }));
+
+        expect(await screen.findByRole("alert")).toHaveTextContent(
+            "HTTPS status unavailable. Check the connection and retry."
+        );
+        expect(screen.getByText("Unavailable")).toBeInTheDocument();
+        expect(document.body.textContent).not.toContain(rawDetail);
+    });
+
+    test("keeps the last confirmed snapshot but marks it stale after refresh failure", async () => {
+        tlsStatus = servingStatus();
+        renderWithProviders(<TlsField />, enabled({ tls_mode: "self-signed" }));
+        expect(await screen.findByText("bb.example.com")).toBeInTheDocument();
+
+        getTlsStatus.mockRejectedValueOnce(new Error("PRIVATE_TLS_REFRESH_CANARY"));
+        await userEvent.click(screen.getByRole("button", { name: "Refresh" }));
+
+        expect(await screen.findByRole("alert")).toHaveTextContent(/snapshot may be stale/i);
+        expect(screen.getByText("bb.example.com")).toBeInTheDocument();
+        expect(document.body).not.toHaveTextContent("PRIVATE_TLS_REFRESH_CANARY");
+    });
+
+    test("a save fences an older refresh until a later manual refresh confirms current status", async () => {
+        tlsStatus = servingStatus({
+            certificate: {
+                domain: "initial.example.test",
+                certExpiry: null,
+                issuer: null,
+                subjectAltName: null
+            }
         });
+        renderWithProviders(<TlsField />, enabled({ tls_mode: "self-signed" }));
+        expect(await screen.findByText("initial.example.test")).toBeInTheDocument();
+
+        let resolveOlder!: (value: ReturnType<typeof servingStatus>) => void;
+        getTlsStatus.mockImplementationOnce(
+            () =>
+                new Promise(resolve => {
+                    resolveOlder = resolve;
+                })
+        );
+
+        await userEvent.click(screen.getByRole("button", { name: "Refresh" }));
+        fireEvent.change(screen.getByLabelText("HTTPS port"), { target: { value: "8443" } });
+        expect(await screen.findByRole("alert")).toHaveTextContent(
+            /HTTPS settings were edited. Refresh after the save settles/i
+        );
+
+        await act(async () => {
+            resolveOlder(
+                servingStatus({
+                    certificate: {
+                        domain: "older.example.test",
+                        certExpiry: null,
+                        issuer: null,
+                        subjectAltName: null
+                    }
+                })
+            );
+        });
+        expect(screen.queryByText("older.example.test")).not.toBeInTheDocument();
+        expect(screen.getByText("initial.example.test")).toBeInTheDocument();
+        expect(screen.getByRole("alert")).toHaveTextContent(/snapshot may be stale/i);
+        expect(screen.queryByText("HTTPS status is current.")).not.toBeInTheDocument();
+
+        tlsStatus = servingStatus({
+            certificate: {
+                domain: "newer.example.test",
+                certExpiry: null,
+                issuer: null,
+                subjectAltName: null
+            }
+        });
+        await userEvent.click(screen.getByRole("button", { name: "Refresh" }));
+
+        expect(await screen.findByText("newer.example.test")).toBeInTheDocument();
+        expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+        expect(screen.getByText("HTTPS status is current.")).toBeInTheDocument();
     });
 });

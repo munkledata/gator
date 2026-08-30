@@ -19,3 +19,7 @@ release/
 **/spike/session.json
 *.cookies
 *cookies*.txt
+
+# Retired opaque Private API helpers are local audit material, never product input.
+/packages/server/appResources/private-api/**/*.dylib
+/packages/server/appResources/private-api/local-audit/

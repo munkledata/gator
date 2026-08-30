@@ -1,4 +1,11 @@
 import type { OAuthFetch } from "./googleOAuth";
+import { parseServiceAccount } from "./serviceAccount";
+import {
+    discardOutboundResponse,
+    readBoundedResponseText,
+    safeOutboundErrorCode,
+    withOutboundTimeout
+} from "../../networking/outboundRequest";
 
 /**
  * Drives the Google Cloud / Firebase APIs to provision an FCM-ready project from an
@@ -18,6 +25,8 @@ const CRM = "https://cloudresourcemanager.googleapis.com/v1";
 const SU = "https://serviceusage.googleapis.com/v1";
 const FB = "https://firebase.googleapis.com/v1beta1";
 const IAM = "https://iam.googleapis.com/v1";
+const DEFAULT_REQUEST_TIMEOUT_MS = 10_000;
+const DEFAULT_MAX_RESPONSE_BYTES = 64 * 1024;
 
 /** APIs the project needs enabled before addFirebase + key minting. */
 const REQUIRED_SERVICES = [
@@ -41,6 +50,10 @@ export interface ProvisionerDeps {
     /** Max poll attempts per long-running operation. */
     pollAttempts?: number;
     pollDelayMs?: number;
+    /** Hard wall-clock deadline for each Google API request. */
+    requestTimeoutMs?: number;
+    /** Maximum response bytes accepted before cancellation. */
+    maxResponseBytes?: number;
 }
 
 export interface ProvisionResult {
@@ -52,85 +65,233 @@ export interface ProvisionResult {
 const realSleep = (ms: number): Promise<void> => new Promise(r => setTimeout(r, ms));
 const randomSuffix = (): string => Math.random().toString(36).slice(2, 6);
 
+type ProvisionOperation =
+    | "project-list"
+    | "project-create"
+    | "project-create-poll"
+    | "service-enable"
+    | "service-enable-poll"
+    | "firebase-add"
+    | "firebase-add-poll"
+    | "service-account-list"
+    | "service-account-key-create";
+
+/** Marker for reviewed failure text that cannot contain credentials or provider-controlled prose. */
+class SafeFirebaseProvisioningError extends Error {}
+
+type ProvisionResponse = Record<string, unknown>;
+
+function invalidResponse(operation: ProvisionOperation): never {
+    throw new SafeFirebaseProvisioningError(`Firebase provisioning response was invalid; operation=${operation}`);
+}
+
+function asResponse(value: unknown, operation: ProvisionOperation): ProvisionResponse {
+    if (typeof value !== "object" || value === null || Array.isArray(value)) invalidResponse(operation);
+    return value as ProvisionResponse;
+}
+
+function hasOwn(response: ProvisionResponse, key: string): boolean {
+    return Object.prototype.hasOwnProperty.call(response, key);
+}
+
+function optionalString(
+    response: ProvisionResponse,
+    key: string,
+    operation: ProvisionOperation
+): string | undefined {
+    if (!hasOwn(response, key)) return undefined;
+    const value = response[key];
+    if (typeof value !== "string") invalidResponse(operation);
+    return value;
+}
+
+function optionalNonEmptyString(
+    response: ProvisionResponse,
+    key: string,
+    operation: ProvisionOperation
+): string | undefined {
+    const value = optionalString(response, key, operation);
+    if (value !== undefined && value.length === 0) invalidResponse(operation);
+    return value;
+}
+
+function listedProjectId(response: ProvisionResponse): string | undefined {
+    if (!hasOwn(response, "projects")) return undefined;
+    const projects = response["projects"];
+    if (!Array.isArray(projects)) invalidResponse("project-list");
+    if (projects.length === 0) return undefined;
+    const project = asResponse(projects[0], "project-list");
+    return optionalNonEmptyString(project, "projectId", "project-list") ?? invalidResponse("project-list");
+}
+
+function listedFirebaseServiceAccountId(response: ProvisionResponse): string | undefined {
+    if (!hasOwn(response, "accounts")) return undefined;
+    const accounts = response["accounts"];
+    if (!Array.isArray(accounts)) invalidResponse("service-account-list");
+    for (const value of accounts) {
+        const account = asResponse(value, "service-account-list");
+        const displayName = optionalString(account, "displayName", "service-account-list");
+        if (displayName === undefined || !displayName.includes("firebase-adminsdk")) continue;
+        return optionalNonEmptyString(account, "uniqueId", "service-account-list") ??
+            invalidResponse("service-account-list");
+    }
+    return undefined;
+}
+
+function boundedInteger(value: number | undefined, fallback: number, min: number, max: number): number {
+    if (value === undefined || !Number.isFinite(value)) return fallback;
+    return Math.max(min, Math.min(max, Math.trunc(value)));
+}
+
+function safeHttpStatus(status: number): string {
+    return Number.isInteger(status) && status >= 100 && status <= 599 ? String(status) : "invalid";
+}
+
 export async function provisionFirebase(deps: ProvisionerDeps): Promise<ProvisionResult> {
+    try {
+        return await runProvisioning(deps);
+    } catch (error) {
+        if (error instanceof SafeFirebaseProvisioningError) throw error;
+        throw new SafeFirebaseProvisioningError("Firebase provisioning failed; details=omitted");
+    }
+}
+
+async function runProvisioning(deps: ProvisionerDeps): Promise<ProvisionResult> {
     const fetch = deps.fetch;
     const sleep = deps.sleep ?? realSleep;
     const suffix = deps.suffix ?? randomSuffix;
-    const attempts = deps.pollAttempts ?? 60;
-    const delayMs = deps.pollDelayMs ?? 5000;
+    const attempts = boundedInteger(deps.pollAttempts, 60, 1, 120);
+    const delayMs = boundedInteger(deps.pollDelayMs, 5000, 0, 60_000);
+    const requestTimeoutMs = boundedInteger(deps.requestTimeoutMs, DEFAULT_REQUEST_TIMEOUT_MS, 1, 30_000);
+    const maxResponseBytes = boundedInteger(deps.maxResponseBytes, DEFAULT_MAX_RESPONSE_BYTES, 1, DEFAULT_MAX_RESPONSE_BYTES);
     const progress = (s: string): void => deps.onProgress?.(s);
 
-    const api = async (method: string, url: string, body?: unknown): Promise<any> => {
-        const res = await fetch(url, {
-            method,
-            headers: { Authorization: `Bearer ${deps.accessToken}`, "Content-Type": "application/json" },
-            ...(body === undefined ? {} : { body: JSON.stringify(body) })
-        });
-        const text = await res.text().catch(() => "");
-        const json = text ? JSON.parse(text) : {};
-        if (!res.ok) throw new Error(`${method} ${url} -> HTTP ${res.status}${text ? `: ${text}` : ""}`);
-        return json;
+    const api = async (
+        operation: ProvisionOperation,
+        method: string,
+        url: string,
+        body?: unknown
+    ): Promise<ProvisionResponse> => {
+        let text: string;
+        try {
+            text = await withOutboundTimeout(requestTimeoutMs, async signal => {
+                const res = await fetch(url, {
+                    method,
+                    headers: { Authorization: `Bearer ${deps.accessToken}`, "Content-Type": "application/json" },
+                    ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+                    signal,
+                    redirect: "manual"
+                });
+                if (!res.ok) {
+                    const status = safeHttpStatus(res.status);
+                    await discardOutboundResponse(res);
+                    throw new SafeFirebaseProvisioningError(
+                        `Firebase provisioning request failed; operation=${operation}; http_status=${status}`
+                    );
+                }
+                return readBoundedResponseText(res, maxResponseBytes);
+            });
+        } catch (error) {
+            if (error instanceof SafeFirebaseProvisioningError) throw error;
+            throw new SafeFirebaseProvisioningError(
+                `Firebase provisioning request failed; operation=${operation}; code=${safeOutboundErrorCode(error)}`
+            );
+        }
+        if (!text) return {};
+        let parsed: unknown;
+        try {
+            parsed = JSON.parse(text) as unknown;
+        } catch {
+            invalidResponse(operation);
+        }
+        return asResponse(parsed, operation);
     };
 
     // Poll a long-running operation resource until done:true (CRM/serviceusage/firebase).
-    const pollOperation = async (opUrl: string): Promise<any> => {
+    const pollOperation = async (opUrl: string, operation: ProvisionOperation): Promise<void> => {
         for (let i = 0; i < attempts; i++) {
-            const op = await api("GET", opUrl);
-            if (op.done === true) {
-                if (op.error) throw new Error(`operation failed: ${JSON.stringify(op.error)}`);
-                return op.response ?? op;
+            const op = await api(operation, "GET", opUrl);
+            optionalNonEmptyString(op, "name", operation);
+            const done = op["done"];
+            if (hasOwn(op, "done") && typeof done !== "boolean") invalidResponse(operation);
+            const operationError = op["error"];
+            if (hasOwn(op, "error") && operationError !== null) asResponse(operationError, operation);
+            if (hasOwn(op, "response") && op["response"] !== null) asResponse(op["response"], operation);
+            if (done === true) {
+                if (operationError !== undefined && operationError !== null) {
+                    throw new SafeFirebaseProvisioningError(`Firebase provisioning operation failed; operation=${operation}`);
+                }
+                return;
             }
             await sleep(delayMs);
         }
-        throw new Error(`operation timed out: ${opUrl}`);
+        throw new SafeFirebaseProvisioningError(`Firebase provisioning operation timed out; operation=${operation}`);
     };
 
     // 1) Reuse an existing active project of this name, else create one.
     progress(`Looking for an existing "${deps.projectName}" project…`);
     const filter = encodeURIComponent(`name:${deps.projectName} AND lifecycleState:ACTIVE`);
-    const existing = await api("GET", `${CRM}/projects?filter=${filter}`);
-    let projectId: string | undefined = (existing.projects ?? [])[0]?.projectId;
+    const existing = await api("project-list", "GET", `${CRM}/projects?filter=${filter}`);
+    let projectId = listedProjectId(existing);
 
     if (!projectId) {
         projectId = `${deps.projectName.toLowerCase()}-${suffix()}`;
         progress(`Creating project "${projectId}"…`);
-        const op = await api("POST", `${CRM}/projects`, { name: deps.projectName, projectId });
-        await pollOperation(`${CRM}/${op.name}`);
+        const op = await api("project-create", "POST", `${CRM}/projects`, { name: deps.projectName, projectId });
+        const operationName = optionalNonEmptyString(op, "name", "project-create") ?? invalidResponse("project-create");
+        await pollOperation(`${CRM}/${operationName}`, "project-create-poll");
     }
 
     // 2) Enable the required management APIs.
     for (const service of REQUIRED_SERVICES) {
         progress(`Enabling ${service}…`);
-        const op = await api("POST", `${SU}/projects/${projectId}/services/${service}:enable`);
-        if (op.name) await pollOperation(`${SU}/${op.name}`);
+        const op = await api("service-enable", "POST", `${SU}/projects/${projectId}/services/${service}:enable`);
+        const operationName = optionalNonEmptyString(op, "name", "service-enable") ??
+            invalidResponse("service-enable");
+        await pollOperation(`${SU}/${operationName}`, "service-enable-poll");
     }
 
     // 3) Add Firebase to the project (auto-creates the firebase-adminsdk service account).
     progress("Adding Firebase to the project…");
-    const fbOp = await api("POST", `${FB}/projects/${projectId}:addFirebase`);
-    if (fbOp.name) await pollOperation(`${FB}/${fbOp.name}`);
+    const fbOp = await api("firebase-add", "POST", `${FB}/projects/${projectId}:addFirebase`);
+    const firebaseOperationName = optionalNonEmptyString(fbOp, "name", "firebase-add") ??
+        invalidResponse("firebase-add");
+    await pollOperation(`${FB}/${firebaseOperationName}`, "firebase-add-poll");
 
     // 4) Find the auto-created firebase-adminsdk service account.
     progress("Locating the Firebase service account…");
     let accountId: string | undefined;
     for (let i = 0; i < attempts; i++) {
-        const list = await api("GET", `${IAM}/projects/${projectId}/serviceAccounts`);
-        accountId = (list.accounts ?? []).find((a: any) => String(a.displayName ?? "").includes("firebase-adminsdk"))?.uniqueId;
+        const list = await api("service-account-list", "GET", `${IAM}/projects/${projectId}/serviceAccounts`);
+        accountId = listedFirebaseServiceAccountId(list);
         if (accountId) break;
         await sleep(delayMs);
     }
-    if (!accountId) throw new Error("Firebase service account was not created in time");
+    if (!accountId) {
+        throw new SafeFirebaseProvisioningError("Firebase service account was not created in time");
+    }
 
-    // 5) Mint a fresh key, clearing any prior user-managed keys.
+    // 5) Mint a fresh key without touching keys that may belong to another Gator
+    // installation or an operator-managed integration. If Google refuses the create
+    // because the account has reached its key quota, propagate that safe failure and
+    // let the owner decide which existing key, if any, can be removed.
     progress("Generating a service-account key…");
     const keysUrl = `${IAM}/projects/${projectId}/serviceAccounts/${accountId}/keys`;
-    const keyList = await api("GET", keysUrl);
-    for (const key of (keyList.keys ?? []).filter((k: any) => k.keyType === "USER_MANAGED")) {
-        await api("DELETE", `${IAM}/${key.name}`);
+    const created = await api("service-account-key-create", "POST", keysUrl);
+    if (typeof created.privateKeyData !== "string" || created.privateKeyData.length === 0) {
+        throw new SafeFirebaseProvisioningError("Firebase service-account key response was invalid");
     }
-    const created = await api("POST", keysUrl);
-    const serviceAccount = JSON.parse(Buffer.from(String(created.privateKeyData), "base64").toString("utf-8"));
+    let serviceAccount: Record<string, unknown>;
+    try {
+        const parsed = JSON.parse(Buffer.from(created.privateKeyData, "base64").toString("utf-8")) as unknown;
+        if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed) || parseServiceAccount(parsed) === null) {
+            throw new Error();
+        }
+        serviceAccount = parsed as Record<string, unknown>;
+    } catch {
+        throw new SafeFirebaseProvisioningError("Firebase service-account key response was invalid");
+    }
 
-    progress("Done.");
+    progress("Key generated.");
     return { projectId, serviceAccount };
 }

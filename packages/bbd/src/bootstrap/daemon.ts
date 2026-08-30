@@ -1,58 +1,209 @@
-import { composeCore } from "../compose";
-import { Supervisor, type Service } from "../core/lifecycle";
+import {
+    LifecycleShutdownIncompleteError,
+    Supervisor,
+    type HealthStatus,
+    type Service
+} from "../core/lifecycle";
 import { isErr } from "../core/result";
-import type { Logger } from "../core/logger";
-import type { HostPlatform } from "../host-platform/electron-adapter";
-import { LoggerToken, HostPlatformToken } from "../tokens";
+import { createConsoleLogger, type Logger } from "../core/logger";
+import { formatSafeErrorMetadata } from "../core/safeError";
+import { HeadlessHostPlatform, type HostPlatform } from "../host-platform/electron-adapter";
+import type { ShellSettings } from "../host-platform/shellSettings";
+import type { BackendRendererLogEntry } from "./composeBackendLogging";
+import type { DaemonPrivacyEraseShutdownResult } from "@bluebubbles/admin-contract";
+
+export const DAEMON_STARTUP_ERROR_MESSAGE = "backend failed to start";
+
+export type DaemonEntryParentMessage =
+    | { type: "ready"; port: number; shellSettings: ShellSettings }
+    | { type: "error"; message: typeof DAEMON_STARTUP_ERROR_MESSAGE }
+    | { type: "new-log"; entry: BackendRendererLogEntry }
+    | DaemonPrivacyEraseShutdownResult;
+
+export interface DaemonEntryReporter {
+    logger: Pick<Logger, "info" | "error">;
+    postMessage?: (message: DaemonEntryParentMessage) => void;
+}
+
+/** Keep the real listener details on the parent IPC seam, never in retained diagnostics. */
+export function reportDaemonEntryReady(
+    reporter: DaemonEntryReporter,
+    ready: { port: number; shellSettings: ShellSettings }
+): void {
+    reporter.logger.info("bbd backend ready; result=listening");
+    reporter.postMessage?.({
+        type: "ready",
+        port: ready.port,
+        shellSettings: ready.shellSettings
+    });
+}
+
+/** Send only the reviewed renderer log fields across the daemon parent boundary. */
+export function reportDaemonEntryLog(
+    reporter: Pick<DaemonEntryReporter, "postMessage">,
+    entry: BackendRendererLogEntry
+): void {
+    reporter.postMessage?.({
+        type: "new-log",
+        entry: { message: entry.message, type: entry.type }
+    });
+}
+
+/** Persist reviewed metadata, send a fixed public parent message, and retain exit status 1. */
+export function reportDaemonEntryStartupFailure(
+    error: unknown,
+    reporter: DaemonEntryReporter,
+    exit: (code: number) => void
+): void {
+    reporter.logger.error(`bbd backend failed to start; result=exiting; ${formatSafeErrorMetadata(error)}`);
+    reporter.postMessage?.({ type: "error", message: DAEMON_STARTUP_ERROR_MESSAGE });
+    exit(1);
+}
 
 export interface DaemonOptions {
     /** The ordered services the daemon supervises (HTTP, socket, transport, listener, …). */
     services: readonly Service[];
-    /** Defaults to HeadlessHostPlatform via composeCore — i.e. no Electron. */
+    /** Defaults to the production headless implementation — i.e. no Electron. */
     hostPlatform?: HostPlatform;
     logger?: Logger;
-    injectionViable?: boolean;
+    /** Quiesce accepted cross-service work before any supervised dependency stops. */
+    beforeServicesStop?: () => Promise<void> | void;
 }
 
 /**
- * The headless daemon — the payoff of the Phase 0 Electron boundary.
+ * Lifecycle boundary for the headless daemon.
  *
- * It composes the core (a `HeadlessHostPlatform` by default, no `electron` import
- * anywhere), supervises the services with ordered start + rollback, and wires
- * graceful shutdown through the host platform's `onBeforeQuit` (which the headless
- * impl backs with SIGTERM/SIGINT). Swapping in an Electron-backed HostPlatform —
- * the only difference during migration — changes nothing here.
+ * It supervises explicitly supplied services with ordered start and rollback,
+ * and wires graceful shutdown through the host platform. The production
+ * headless host translates that hook to SIGTERM/SIGINT; tests can inject a
+ * deterministic host without changing daemon behavior.
  */
 export class Daemon {
     readonly #supervisor: Supervisor;
     readonly #host: HostPlatform;
     readonly #logger: Logger;
+    #lifecycleTail = Promise.resolve();
+    #startTask: Promise<void> | undefined;
+    #removeQuitHandler: (() => void) | undefined;
+    #running = false;
+    #restartBlocked = false;
 
     constructor(options: DaemonOptions) {
-        const container = composeCore({
-            hostPlatform: options.hostPlatform,
-            logger: options.logger,
-            injectionViable: options.injectionViable ?? false
+        this.#logger = (options.logger ?? createConsoleLogger("bbd")).child({ component: "Daemon" });
+        this.#host = options.hostPlatform ?? new HeadlessHostPlatform();
+        this.#supervisor = new Supervisor(options.services, this.#logger, {
+            beforeStop: options.beforeServicesStop
         });
-        this.#logger = container.resolve(LoggerToken).child({ component: "Daemon" });
-        this.#host = container.resolve(HostPlatformToken);
-        this.#supervisor = new Supervisor(options.services, this.#logger);
     }
 
-    /** Start every service in order; on failure, rolls back and throws. */
-    async start(): Promise<void> {
+    #enqueueLifecycle(work: () => Promise<void>): Promise<void> {
+        const task = this.#lifecycleTail.then(work, work);
+        this.#lifecycleTail = task.then(
+            () => undefined,
+            () => undefined
+        );
+        return task;
+    }
+
+    /** Start every service once; concurrent callers share one serialized attempt. */
+    start(): Promise<void> {
+        if (this.#startTask) return this.#startTask;
+        const task = this.#enqueueLifecycle(() => this.#startNow());
+        this.#startTask = task;
+        void task.then(
+            () => {
+                if (this.#startTask === task) this.#startTask = undefined;
+            },
+            () => {
+                if (this.#startTask === task) this.#startTask = undefined;
+            }
+        );
+        return task;
+    }
+
+    async #startNow(): Promise<void> {
+        if (this.#running) return;
+        if (this.#restartBlocked) throw new LifecycleShutdownIncompleteError();
         const result = await this.#supervisor.start();
-        if (isErr(result)) throw result.error;
-        this.#host.onBeforeQuit(() => this.stop());
-        this.#logger.info(`daemon started (host: ${this.#host.kind})`);
+        if (isErr(result)) {
+            try {
+                await this.#supervisor.stopStrict();
+            } catch {
+                this.#restartBlocked = true;
+            }
+            throw result.error;
+        }
+        try {
+            this.#removeQuitHandler = this.#host.onBeforeQuit(() => this.stop());
+            this.#logger.info("daemon started; result=ready");
+            this.#running = true;
+        } catch (error) {
+            let incomplete = false;
+            const removeQuitHandler = this.#removeQuitHandler;
+            this.#removeQuitHandler = undefined;
+            try {
+                removeQuitHandler?.();
+            } catch {
+                incomplete = true;
+            }
+            try {
+                await this.#supervisor.stopStrict();
+            } catch {
+                incomplete = true;
+            }
+            if (incomplete) this.#restartBlocked = true;
+            throw error;
+        }
     }
 
+    #beginStop(): Promise<void> {
+        // A start requested after this call gets its own task behind this queued stop instead of
+        // accidentally sharing the pre-stop start attempt.
+        this.#startTask = undefined;
+        return this.#enqueueLifecycle(() => this.#stopNow());
+    }
+
+    async #stopNow(): Promise<void> {
+        if (!this.#running) {
+            if (this.#restartBlocked) throw new LifecycleShutdownIncompleteError();
+            return;
+        }
+        this.#running = false;
+        let incomplete = false;
+        const removeQuitHandler = this.#removeQuitHandler;
+        this.#removeQuitHandler = undefined;
+        try {
+            removeQuitHandler?.();
+        } catch {
+            incomplete = true;
+        }
+        try {
+            this.#logger.info("daemon stopping; result=shutdown_requested");
+        } catch {
+            // Diagnostics are best-effort and never control resource teardown.
+        }
+        try {
+            await this.#supervisor.stopStrict();
+        } catch {
+            incomplete = true;
+        }
+        if (incomplete) {
+            this.#restartBlocked = true;
+            throw new LifecycleShutdownIncompleteError();
+        }
+    }
+
+    /** Ordinary process shutdown remains best-effort after every service has been attempted. */
     async stop(): Promise<void> {
-        this.#logger.info("daemon stopping");
-        await this.#supervisor.stop();
+        await this.#beginStop().catch(() => undefined);
     }
 
-    async health(): Promise<Record<string, { ok: boolean; detail?: string }>> {
+    /** Privacy erase uses this stronger boundary and receives no success on partial teardown. */
+    stopStrict(): Promise<void> {
+        return this.#beginStop();
+    }
+
+    async health(): Promise<Record<string, HealthStatus>> {
         return this.#supervisor.health();
     }
 }

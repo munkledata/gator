@@ -1,24 +1,10 @@
 import React from "react";
-import { describe, test, expect, vi, afterEach } from "vitest";
-import { renderWithProviders, screen, waitFor, userEvent, cleanup } from "../../../test/testUtils";
+import { afterEach, describe, expect, test, vi } from "vitest";
+import { cleanup, renderWithProviders, screen, userEvent, waitFor } from "../../../test/testUtils";
 
-// ZrokSetupDialog calls registerZrokEmail/setZrokToken (IpcUtils, which loads
-// lib/apiClient) and showSuccessToast (ToastUtils). Mock the exact specifiers the
-// component imports so nothing touches the network.
-vi.mock("app/utils/IpcUtils", () => ({
-    registerZrokEmail: vi.fn().mockResolvedValue(undefined),
-    setZrokToken: vi.fn().mockResolvedValue(undefined)
-}));
-vi.mock("app/utils/ToastUtils", () => ({
-    showSuccessToast: vi.fn(),
-    showErrorToast: vi.fn()
-}));
-
+import { ZrokActivationError } from "../../utils/IpcUtils";
 import { ZrokSetupDialog } from "./ZrokSetupDialog";
-import { registerZrokEmail, setZrokToken } from "app/utils/IpcUtils";
-import { showSuccessToast } from "app/utils/ToastUtils";
 
-// globals:false disables Testing Library's automatic per-test cleanup, so do it here.
 afterEach(() => {
     cleanup();
     vi.clearAllMocks();
@@ -26,87 +12,37 @@ afterEach(() => {
 
 const makeRef = () => React.createRef<HTMLElement>();
 
-// The token input is a password field (no ARIA role) whose label htmlFor is wrong,
-// so query it by id from the portal-rendered modal.
-const getTokenInput = () => document.getElementById("zrok_token") as HTMLInputElement;
+const deferred = <T,>() => {
+    let resolve!: (value: T | PromiseLike<T>) => void;
+    const promise = new Promise<T>(resolvePromise => {
+        resolve = resolvePromise;
+    });
+    return { promise, resolve };
+};
 
 describe("ZrokSetupDialog", () => {
-    test("renders the heading and prefills the token from config", () => {
+    test("explains manual pre-enrollment without exposing token or registration controls", () => {
         renderWithProviders(
-            <ZrokSetupDialog isOpen modalRef={makeRef()} onClose={vi.fn()} />,
-            { preloadedState: { config: { zrok_token: "secret-token" } } }
+            <ZrokSetupDialog
+                isOpen
+                modalRef={makeRef()}
+                onClose={vi.fn()}
+                onConfirm={vi.fn()}
+            />
         );
 
-        expect(screen.getByText("Register Your Zrok Account")).toBeInTheDocument();
-        expect(getTokenInput()).toHaveValue("secret-token");
+        const dialog = screen.getByRole("dialog", { name: "Use an existing zrok enrollment" });
+        expect(dialog).toHaveAccessibleDescription(/Zrok enrollment must be completed outside Gator/);
+        expect(screen.getByText(/does not request, use, forward, or register an enrollment token/)).toBeInTheDocument();
+        expect(screen.getByText(/legacy credential already stored.*will be left unchanged/)).toBeInTheDocument();
+        expect(screen.queryByRole("textbox")).toBeNull();
+        expect(screen.queryByLabelText(/token/i)).toBeNull();
+        expect(screen.getByText("Use an existing zrok enrollment").tagName).toBe("SPAN");
     });
 
-    test("requires an email before registering", async () => {
-        renderWithProviders(
-            <ZrokSetupDialog isOpen modalRef={makeRef()} onClose={vi.fn()} />
-        );
-
-        await userEvent.click(screen.getByRole("button", { name: "Register" }));
-
-        expect(screen.getByText("Please enter an email address!")).toBeInTheDocument();
-        expect(registerZrokEmail).not.toHaveBeenCalled();
-    });
-
-    test("rejects a malformed email address", async () => {
-        renderWithProviders(
-            <ZrokSetupDialog isOpen modalRef={makeRef()} onClose={vi.fn()} />
-        );
-
-        await userEvent.type(screen.getByPlaceholderText("tim.apple@gmail.com"), "not-an-email");
-        await userEvent.click(screen.getByRole("button", { name: "Register" }));
-
-        expect(screen.getByText("Please enter a valid email address!")).toBeInTheDocument();
-        expect(registerZrokEmail).not.toHaveBeenCalled();
-    });
-
-    test("registers a valid email, shows a success toast, and disables the button", async () => {
-        renderWithProviders(
-            <ZrokSetupDialog isOpen modalRef={makeRef()} onClose={vi.fn()} />
-        );
-
-        await userEvent.type(screen.getByPlaceholderText("tim.apple@gmail.com"), "tim@apple.com");
-        const registerBtn = screen.getByRole("button", { name: "Register" });
-        await userEvent.click(registerBtn);
-
-        await waitFor(() => expect(registerZrokEmail).toHaveBeenCalledWith("tim@apple.com"));
-        expect(showSuccessToast).toHaveBeenCalledTimes(1);
-        await waitFor(() => expect(registerBtn).toBeDisabled());
-    });
-
-    test("surfaces a registration error from the backend", async () => {
-        (registerZrokEmail as ReturnType<typeof vi.fn>).mockRejectedValueOnce(
-            new Error("Error: email already registered")
-        );
-        renderWithProviders(
-            <ZrokSetupDialog isOpen modalRef={makeRef()} onClose={vi.fn()} />
-        );
-
-        await userEvent.type(screen.getByPlaceholderText("tim.apple@gmail.com"), "tim@apple.com");
-        await userEvent.click(screen.getByRole("button", { name: "Register" }));
-
-        // The dialog strips everything up to and including the first ':' from the error.
-        expect(await screen.findByText("email already registered")).toBeInTheDocument();
-    });
-
-    test("requires a token before saving", async () => {
-        renderWithProviders(
-            <ZrokSetupDialog isOpen modalRef={makeRef()} onClose={vi.fn()} />,
-            { preloadedState: { config: { zrok_token: "" } } }
-        );
-
-        await userEvent.click(screen.getByRole("button", { name: "Save" }));
-
-        expect(screen.getByText("Please enter an Auth Token!")).toBeInTheDocument();
-        expect(setZrokToken).not.toHaveBeenCalled();
-    });
-
-    test("saves a token, calls onConfirm, and closes", async () => {
-        const onConfirm = vi.fn();
+    test("requires the explicit confirmation button before activating and closes after success", async () => {
+        const activation = deferred<void>();
+        const onConfirm = vi.fn(() => activation.promise);
         const onClose = vi.fn();
         renderWithProviders(
             <ZrokSetupDialog
@@ -114,60 +50,105 @@ describe("ZrokSetupDialog", () => {
                 modalRef={makeRef()}
                 onClose={onClose}
                 onConfirm={onConfirm}
-            />,
-            { preloadedState: { config: { zrok_token: "" } } }
+            />
         );
 
-        await userEvent.type(getTokenInput(), "my-auth-token");
-        await userEvent.click(screen.getByRole("button", { name: "Save" }));
+        expect(onConfirm).not.toHaveBeenCalled();
+        const confirmButton = screen.getByRole("button", { name: "Use enrolled profile" });
+        await userEvent.click(confirmButton);
 
-        await waitFor(() => expect(setZrokToken).toHaveBeenCalledWith("my-auth-token"));
-        expect(onConfirm).toHaveBeenCalledWith("my-auth-token");
-        expect(onClose).toHaveBeenCalledTimes(1);
+        expect(onConfirm).toHaveBeenCalledTimes(1);
+        expect(confirmButton).toBeDisabled();
+        expect(onClose).not.toHaveBeenCalled();
+
+        activation.resolve();
+        await waitFor(() => expect(onClose).toHaveBeenCalledTimes(1));
     });
 
-    test("surfaces a save error from the backend", async () => {
-        (setZrokToken as ReturnType<typeof vi.fn>).mockRejectedValueOnce(
-            new Error("Error: invalid token")
+    test("shows vetted activation guidance and keeps the dialog open", async () => {
+        const onClose = vi.fn();
+        renderWithProviders(
+            <ZrokSetupDialog
+                isOpen
+                modalRef={makeRef()}
+                onClose={onClose}
+                onConfirm={vi.fn().mockRejectedValue(new ZrokActivationError("binary_unavailable"))}
+            />
         );
-        const onConfirm = vi.fn();
+
+        await userEvent.click(screen.getByRole("button", { name: "Use enrolled profile" }));
+
+        expect(await screen.findByRole("alert")).toHaveTextContent(
+            "The zrok binary is not available. Restore the bundled zrok tool before trying again."
+        );
+        expect(onClose).not.toHaveBeenCalled();
+    });
+
+    test.each([
+        new Error("ZROK_DIALOG_PATH_CANARY /Users/alice/.zrok/config.json"),
+        "ZROK_DIALOG_STRING_CANARY token=private"
+    ])("replaces an untrusted activation rejection with fixed guidance", async rejection => {
+        const rawDetail = rejection instanceof Error ? rejection.message : rejection;
+        const onClose = vi.fn();
+        renderWithProviders(
+            <ZrokSetupDialog
+                isOpen
+                modalRef={makeRef()}
+                onClose={onClose}
+                onConfirm={vi.fn().mockRejectedValue(rejection)}
+            />
+        );
+
+        await userEvent.click(screen.getByRole("button", { name: "Use enrolled profile" }));
+
+        expect(await screen.findByRole("alert")).toHaveTextContent(
+            "Zrok setup could not be completed. Try again."
+        );
+        expect(document.body.textContent).not.toContain(rawDetail);
+        expect(onClose).not.toHaveBeenCalled();
+        expect(screen.getByRole("button", { name: "Use enrolled profile" })).toBeEnabled();
+    });
+
+    test.each([
+        {
+            code: "binary_unavailable",
+            expected: "The zrok binary is not available. Restore the bundled zrok tool before trying again."
+        },
+        {
+            code: "FORGED_CODE",
+            expected: "Zrok setup could not be completed. Try again."
+        }
+    ])("maps a mutated activation error code to closed guidance", async ({ code, expected }) => {
+        const rawDetail = "ZROK_MUTATED_MESSAGE_CANARY /Users/alice/.zrok/private";
+        const rejection = new ZrokActivationError("binary_unavailable");
+        rejection.message = rawDetail;
+        (rejection as { code: string }).code = code;
         renderWithProviders(
             <ZrokSetupDialog
                 isOpen
                 modalRef={makeRef()}
                 onClose={vi.fn()}
-                onConfirm={onConfirm}
-            />,
-            { preloadedState: { config: { zrok_token: "" } } }
+                onConfirm={vi.fn().mockRejectedValue(rejection)}
+            />
         );
 
-        await userEvent.type(getTokenInput(), "bad-token");
-        await userEvent.click(screen.getByRole("button", { name: "Save" }));
+        await userEvent.click(screen.getByRole("button", { name: "Use enrolled profile" }));
 
-        expect(await screen.findByText("invalid token")).toBeInTheDocument();
-        expect(onConfirm).not.toHaveBeenCalled();
+        expect(await screen.findByRole("alert")).toHaveTextContent(expected);
+        expect(document.body.textContent).not.toContain(rawDetail);
     });
 
-    test("toggles token visibility with the view button", async () => {
-        renderWithProviders(
-            <ZrokSetupDialog isOpen modalRef={makeRef()} onClose={vi.fn()} />,
-            { preloadedState: { config: { zrok_token: "secret-token" } } }
-        );
-
-        expect(getTokenInput()).toHaveAttribute("type", "password");
-        await userEvent.click(screen.getByRole("button", { name: "View token" }));
-        expect(getTokenInput()).toHaveAttribute("type", "text");
-    });
-
-    test("cancel fires onCancel and closes", async () => {
+    test("cancel fires onCancel and closes without activation", async () => {
         const onCancel = vi.fn();
         const onClose = vi.fn();
+        const onConfirm = vi.fn();
         renderWithProviders(
             <ZrokSetupDialog
                 isOpen
                 modalRef={makeRef()}
                 onClose={onClose}
                 onCancel={onCancel}
+                onConfirm={onConfirm}
             />
         );
 
@@ -175,5 +156,51 @@ describe("ZrokSetupDialog", () => {
 
         expect(onCancel).toHaveBeenCalledTimes(1);
         expect(onClose).toHaveBeenCalledTimes(1);
+        expect(onConfirm).not.toHaveBeenCalled();
+    });
+
+    test("traps keyboard focus and Escape closes without activating, then restores the opener", async () => {
+        const onConfirm = vi.fn();
+
+        const Harness = (): React.JSX.Element => {
+            const [isOpen, setIsOpen] = React.useState(false);
+            const modalRef = React.useRef<HTMLElement>(null);
+
+            return (
+                <>
+                    <button type="button" onClick={() => setIsOpen(true)}>
+                        Open Zrok setup
+                    </button>
+                    <ZrokSetupDialog
+                        isOpen={isOpen}
+                        modalRef={modalRef}
+                        onClose={() => setIsOpen(false)}
+                        onConfirm={onConfirm}
+                    />
+                </>
+            );
+        };
+        renderWithProviders(<Harness />);
+
+        const opener = screen.getByRole("button", { name: "Open Zrok setup" });
+        await userEvent.click(opener);
+
+        const cancelButton = await screen.findByRole("button", { name: "Cancel" });
+        const confirmButton = screen.getByRole("button", { name: "Use enrolled profile" });
+        await waitFor(() => expect(cancelButton).toHaveFocus());
+
+        await userEvent.tab();
+        expect(confirmButton).toHaveFocus();
+
+        await userEvent.tab();
+        expect(cancelButton).toHaveFocus();
+
+        await userEvent.tab({ shift: true });
+        expect(confirmButton).toHaveFocus();
+
+        await userEvent.keyboard("{Escape}");
+        await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+        await waitFor(() => expect(opener).toHaveFocus());
+        expect(onConfirm).not.toHaveBeenCalled();
     });
 });

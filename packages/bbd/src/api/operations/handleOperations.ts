@@ -1,25 +1,28 @@
 import { z } from "zod";
-import { defineOperation, type Operation } from "../Operation";
+import { defineContractOperation, type Operation } from "../Operation";
 import type { MessageSender } from "../../messaging/MessageSender";
+
+const AvailabilityResultSchema = z.object({ available: z.boolean() }).strict();
 
 export interface HandleOperationDeps {
     sender: MessageSender;
 }
 
 /**
- * Handle-centric queries that need the injected helper (not chat.db). Today that's the
- * iMessage availability check the mobile client runs while composing a new chat:
- * "is this address reachable over iMessage?" — an IDS query only the Private API can answer.
+ * Retained compatibility query for an IDS lookup that only the retired Private API helper could
+ * answer. The current product keeps the route so older clients fail clearly; it cannot report a
+ * helper-backed reachability result.
  */
 export function buildHandleOperations(deps: HandleOperationDeps): Operation[] {
     return [
-        defineOperation({
+        defineContractOperation({
             name: "check-imessage-availability",
             method: "GET",
             path: "/api/v1/handle/availability/imessage",
             auth: true,
             input: z.object({ address: z.string().min(1) }),
-            summary: "Check whether an address is reachable over iMessage (Private API)",
+            outputSchema: AvailabilityResultSchema,
+            summary: "Retired/unavailable: iMessage reachability lookup requires the Private API helper",
             handler: async (_ctx, input) => ({
                 available: await deps.sender.checkIMessageAvailability(input.address)
             })

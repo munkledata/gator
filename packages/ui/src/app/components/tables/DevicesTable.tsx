@@ -1,28 +1,35 @@
 import React from 'react';
 import { Table } from '@mantine/core';
 import { DeviceItem } from '../../slices/DevicesSlice';
+import { TableScrollRegion } from '../TableScrollRegion';
 
 
-export const DevicesTable = ({ devices }: { devices: Array<DeviceItem> }): JSX.Element => {
+export const DevicesTable = ({ devices }: { devices: Array<DeviceItem> }): React.JSX.Element => {
     return (
-        <Table>
-            <Table.Caption>Devices registered for notifications over Google Play Services</Table.Caption>
-            <Table.Thead>
-                <Table.Tr>
-                    <Table.Th>Name</Table.Th>
-                    <Table.Th>ID</Table.Th>
-                    <Table.Th>Last Active</Table.Th>
-                </Table.Tr>
-            </Table.Thead>
-            <Table.Tbody>
-                {devices.map(item => (
-                    <Table.Tr key={item.name}>
-                        <Table.Td style={{ wordBreak: 'break-all' }}>{item.name}</Table.Td>
-                        <Table.Td style={{ wordBreak: 'break-all' }}>{`${item.id.substring(0, 100)}...`}</Table.Td>
-                        <Table.Td>{new Date(item.lastActive).toLocaleString()}</Table.Td>
+        <TableScrollRegion label='Devices table'>
+            <Table>
+                <Table.Caption>Devices registered for push notifications</Table.Caption>
+                <Table.Thead>
+                    <Table.Tr>
+                        <Table.Th>Name</Table.Th>
+                        <Table.Th>ID</Table.Th>
+                        <Table.Th>Provider</Table.Th>
+                        <Table.Th>Registered</Table.Th>
+                        <Table.Th>Last Active</Table.Th>
                     </Table.Tr>
-                ))}
-            </Table.Tbody>
-        </Table>
+                </Table.Thead>
+                <Table.Tbody>
+                    {devices.map(item => (
+                        <Table.Tr key={item.id}>
+                            <Table.Td style={{ wordBreak: 'break-all' }}>{item.name}</Table.Td>
+                            <Table.Td style={{ wordBreak: 'break-all' }}>{item.id}</Table.Td>
+                            <Table.Td>{item.provider === 'fcm' ? 'FCM' : 'Web Push'}</Table.Td>
+                            <Table.Td>{new Date(item.createdAt).toLocaleString()}</Table.Td>
+                            <Table.Td>{item.lastActiveAt == null ? 'Never' : new Date(item.lastActiveAt).toLocaleString()}</Table.Td>
+                        </Table.Tr>
+                    ))}
+                </Table.Tbody>
+            </Table>
+        </TableScrollRegion>
     );
 };

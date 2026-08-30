@@ -1,5 +1,44 @@
 // NOTE: All paths are relative to the package.json that will be loading this configuration file.
 // Making them relative to the scripts folder will break the commands
+const fs = require("node:fs");
+const path = require("node:path");
+const { resolveSignId } = require("./adhoc-sign");
+
+const LOCAL_PROFILE = "local-compatible";
+const PRODUCTION_PROFILE = "developer-id";
+const signingProfile = process.env.GATOR_SIGNING_PROFILE?.trim() || LOCAL_PROFILE;
+if (signingProfile !== LOCAL_PROFILE && signingProfile !== PRODUCTION_PROFILE) {
+    throw new Error("GATOR_SIGNING_PROFILE must be local-compatible or developer-id");
+}
+const productionSigning = signingProfile === PRODUCTION_PROFILE;
+const signingIdentity = resolveSignId();
+
+if (!productionSigning && signingIdentity !== "-") {
+    throw new Error("certificate signing requires GATOR_SIGNING_PROFILE=developer-id");
+}
+if (productionSigning) {
+    const required = ["APPLE_API_KEY", "APPLE_API_KEY_ID", "APPLE_API_ISSUER", "APPLE_TEAM_ID"];
+    for (const name of required) {
+        if (!process.env[name]?.trim()) throw new Error(`production signing requires ${name}`);
+    }
+    if (!/^[0-9A-Fa-f]{40}$/.test(signingIdentity)) {
+        throw new Error("production signing requires GATOR_SIGN_ID to be an exact certificate SHA-1");
+    }
+    const apiKey = process.env.APPLE_API_KEY.trim();
+    if (!path.isAbsolute(apiKey) || !fs.statSync(apiKey).isFile()) {
+        throw new Error("APPLE_API_KEY must name an existing absolute file");
+    }
+    if (!/^[A-Z0-9]{10}$/.test(process.env.APPLE_API_KEY_ID.trim())) {
+        throw new Error("APPLE_API_KEY_ID must be a 10-character App Store Connect key ID");
+    }
+    if (!/^[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$/.test(process.env.APPLE_API_ISSUER.trim())) {
+        throw new Error("APPLE_API_ISSUER must be an App Store Connect issuer UUID");
+    }
+    if (!/^[A-Z0-9]{10}$/.test(process.env.APPLE_TEAM_ID.trim())) {
+        throw new Error("APPLE_TEAM_ID must be a 10-character Developer Team ID");
+    }
+}
+
 module.exports = {
     "productName": "Gator",
     // Gator's own bundle id (renamed from the upstream com.BlueBubbles.BlueBubbles-Server).
@@ -7,52 +46,112 @@ module.exports = {
     // side-by-side with a stock BlueBubbles.app install. A fresh install re-grants Full Disk
     // Access under this id (needed to read chat.db) — expected on a new machine.
     "appId": "com.gator.server",
-    "electronVersion": "42.4.1",
-    // No Developer ID on this machine, so electron-builder leaves Electron's placeholder
-    // signature (which reads as "damaged" on other Apple Silicon Macs). This hook ad-hoc
-    // signs every nested .node/.dylib inside-out + seals the bundle, so the signature is
-    // valid and self-consistent — no "damaged" error.
-    "afterPack": "./scripts/adhoc-sign.js",
+    // Match the locked development runtime so tests and shipped packages exercise the same patch.
+    "electronVersion": "42.10.1",
+    // Disable packaged-only command surfaces that Gator does not use, and require the signed
+    // embedded ASAR header as the only application-code source. The daemon runs through
+    // utilityProcess, and the renderer is served over HTTP rather than file://.
+    "electronFuses": {
+        "runAsNode": false,
+        "enableNodeOptionsEnvironmentVariable": false,
+        "enableNodeCliInspectArguments": false,
+        "enableEmbeddedAsarIntegrityValidation": true,
+        "onlyLoadAppFromAsar": true,
+        "grantFileProtocolExtraPrivileges": false
+    },
+    // Electron Builder performs the complete inside-out sign with the selected identity, hardened
+    // runtime and entitlements. The hook then refreshes the native manifest and replaces only the
+    // outer resource seal while preserving that exact signing metadata.
+    // Embed reviewed source/toolchain metadata while the app is still unsigned. Electron Builder
+    // signs afterward, so the metadata is covered by the same outer resource seal as the app.
+    "afterPack": "./scripts/build-metadata.js",
+    "afterSign": "./scripts/adhoc-sign.js",
     "npmRebuild": true,
+    // Production must never downgrade to an unsigned bundle if identity selection fails.
+    "forceCodeSigning": productionSigning,
     "directories": {
         "output": "releases",
         "buildResources": "appResources"
     },
-    "asar": false,
-    // Native bindings must live OUTSIDE the asar (dlopen needs a real path).
-    // smartUnpack catches node-mac-*, but better-sqlite3 takes the prebuilt-install
-    // path and is missed — unpack all .node plus the whole better-sqlite3 module.
+    // Archive application JavaScript and browser assets. Native addons are the only application
+    // files unpacked; bbd and reviewed native resources remain explicit extraResources.
+    "asar": {
+        // Do not let Electron Builder expand a whole module directory merely because it contains a
+        // native addon. The explicit rule below is the complete unpacked application-code policy.
+        "smartUnpack": false
+    },
+    // Native bindings must live outside the asar because dlopen needs a real path. Electron's asar
+    // resolver keeps their JavaScript/package metadata archived while mapping only `.node` payloads
+    // to app.asar.unpacked.
     "asarUnpack": [
-        "**/*.node",
-        "**/node_modules/better-sqlite3/**"
+        "**/*.node"
+    ],
+    // Ship only the native addons reviewed for the ARM64 product. The packages also publish
+    // foreign-platform prebuilds and redundant vendor copies that the runtime never loads.
+    "files": [
+        "!node_modules/better-sqlite3/prebuilds/darwin-x64.node",
+        "!node_modules/better-sqlite3/prebuilds/linux-arm64.node",
+        "!node_modules/better-sqlite3/prebuilds/linux-x64.node",
+        "!node_modules/better-sqlite3/prebuilds/linuxmusl-arm64.node",
+        "!node_modules/better-sqlite3/prebuilds/linuxmusl-x64.node",
+        "!node_modules/better-sqlite3/prebuilds/win32-arm64.node",
+        "!node_modules/better-sqlite3/prebuilds/win32-x64.node",
+        "!node_modules/node-mac-contacts/bin",
+        "!node_modules/node-mac-contacts/bin/**",
+        "!node_modules/node-mac-permissions/bin",
+        "!node_modules/node-mac-permissions/bin/**"
     ],
     // Embed the bbd backend the Electron shell forks (utilityProcess) — its bundled
     // CJS entry plus the minimal native runtime it can't bundle (better-sqlite3 +
     // bindings; node-mac-* for contacts/permissions, which degrade gracefully if absent).
     // The forked process resolves these from resources/bbd/node_modules.
     "extraResources": [
-        "appResources",
+        {
+            "from": "appResources",
+            "to": "appResources",
+            // The historical Private API dylibs do not have source-complete provenance. Keep any
+            // ignored local copies available for audit, but never copy that directory into a build.
+            "filter": ["**/*", "!private-api", "!private-api/**"]
+        },
+        {
+            "from": "../rcs-sidecar/LICENSE",
+            "to": "appResources/licenses/gator-rcs-AGPL-3.0-or-later.txt"
+        },
         { "from": "../bbd/dist/daemon-entry.cjs", "to": "bbd/daemon-entry.cjs" },
-        { "from": "../../node_modules/better-sqlite3", "to": "bbd/node_modules/better-sqlite3" },
+        {
+            "from": "../../node_modules/better-sqlite3",
+            "to": "bbd/node_modules/better-sqlite3",
+            "filter": [
+                "**/*",
+                "!prebuilds/darwin-x64.node",
+                "!prebuilds/linux-arm64.node",
+                "!prebuilds/linux-x64.node",
+                "!prebuilds/linuxmusl-arm64.node",
+                "!prebuilds/linuxmusl-x64.node",
+                "!prebuilds/win32-arm64.node",
+                "!prebuilds/win32-x64.node"
+            ]
+        },
         { "from": "../../node_modules/bindings", "to": "bbd/node_modules/bindings" },
         { "from": "../../node_modules/file-uri-to-path", "to": "bbd/node_modules/file-uri-to-path" },
-        { "from": "../../node_modules/node-mac-contacts", "to": "bbd/node_modules/node-mac-contacts" },
-        { "from": "../../node_modules/node-mac-permissions", "to": "bbd/node_modules/node-mac-permissions" }
+        {
+            "from": "../../node_modules/node-mac-contacts",
+            "to": "bbd/node_modules/node-mac-contacts",
+            "filter": ["**/*", "!bin", "!bin/**"]
+        },
+        {
+            "from": "../../node_modules/node-mac-permissions",
+            "to": "bbd/node_modules/node-mac-permissions",
+            "filter": ["**/*", "!bin", "!bin/**"]
+        }
     ],
     "mac": {
+        // Local verification is explicitly ad-hoc. Production requires an exact fingerprint from
+        // the protected temporary release keychain and cannot fall back to ad-hoc signing.
+        "identity": signingIdentity,
         "category": "public.app-category.social-networking",
-        "publish": [
-            {
-                "provider": "github",
-                // Publish to this fork's release repo (remote `gator`), not upstream.
-                "repo": "gator",
-                "owner": "munkledata",
-                "private": false,
-                "channel": "latest",
-                "releaseType": "draft",
-                "vPrefixedTagName": true
-            }
-        ],
+        // Packaging never publishes. The protected workflow verifies and attests fixed files before
+        // its separate least-privilege upload job creates a GitHub release.
         "target": [
             {
                 "target": "dmg",
@@ -65,23 +164,31 @@ module.exports = {
         "icon": "../../icons/macos/dock-icon.png",
         "darkModeSupport": true,
         "hardenedRuntime": true,
+        // The afterSign integrity hook performs the final outer reseal and only then invokes
+        // @electron/notarize. Builder's earlier built-in stage must stay off or its ticket would be
+        // invalidated by that final reseal.
         "notarize": false,
         "entitlements": "./scripts/entitlements.mac.plist",
-        "entitlementsInherit": "./scripts/entitlements.mac.plist",
+        // Default every nested executable to no entitlements. The custom signer grants only exact
+        // role paths and separates local-compatible from Developer ID production policy.
+        "entitlementsInherit": "./scripts/entitlements.mac.none.plist",
+        "sign": "./scripts/sign-scoped-entitlements.js",
         "extendInfo": {
             "NSContactsUsageDescription": "Gator needs access to your Contacts",
             "NSAppleEventsUsageDescription": "Gator needs access to run AppleScripts",
             "NSSystemAdministrationUsageDescription": "Gator needs access to manage your system",
         },
         "gatekeeperAssess": false,
-        "minimumSystemVersion": "26.0",
-        "signIgnore": [
-            "zrok$"
-        ],
+        // Electron 42 itself supports macOS 12, but the reviewed official ARM64 zrok v2.0.4 payload
+        // declares a macOS 15 deployment target. Advertising 15.0 keeps the complete bundled feature
+        // set honest. Do not exclude zrok from signing: Electron Builder must replace the tracked
+        // admission seal with the selected Gator package identity and the no-entitlement policy.
+        "minimumSystemVersion": "15.0",
     },
     "dmg": {
-        "sign": false,
+        // A production image is Developer-ID signed; local smoke images remain unsigned containers
+        // around an explicitly ad-hoc app and are never release assets.
+        "sign": productionSigning,
         "writeUpdateInfo": false
-    },
-    // "afterSign": "./scripts/notarize.js"
+    }
 };

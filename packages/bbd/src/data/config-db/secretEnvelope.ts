@@ -23,6 +23,16 @@ import { createCipheriv, createDecipheriv, randomBytes, timingSafeEqual } from "
 /** AES-256 key length. Base64 = 44 chars, comfortably inside the Keychain's 96-byte ceiling. */
 export const DATA_KEY_BYTES = 32;
 
+/**
+ * Narrow process-local capability for consumers that need the same Keychain-backed data key as
+ * the configuration vault without ever receiving that key. Implementations must fail closed when
+ * the key is unavailable and must authenticate envelopes before returning plaintext.
+ */
+export interface SecretEnvelopeVault {
+    seal(plaintext: string): string;
+    open(envelope: string): string;
+}
+
 /** GCM's standard nonce length. Never reused — a fresh random IV per wrap. */
 const IV_BYTES = 12;
 
@@ -31,6 +41,21 @@ const TAG_BYTES = 16;
 
 /** Envelope format marker. Present so a future format can be introduced without ambiguity. */
 const V1 = "v1";
+
+function base64Length(byteLength: number): number {
+    return 4 * Math.ceil(byteLength / 3);
+}
+
+/** Maximum ASCII byte length produced by the current envelope format for a plaintext byte cap. */
+export function maximumSecretEnvelopeStorageBytes(maxPlaintextBytes: number): number {
+    return (
+        V1.length +
+        3 +
+        base64Length(IV_BYTES) +
+        base64Length(maxPlaintextBytes) +
+        base64Length(TAG_BYTES)
+    );
+}
 
 /** Generate a fresh data key. */
 export function generateDataKey(): string {

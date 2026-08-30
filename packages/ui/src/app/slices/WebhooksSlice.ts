@@ -1,124 +1,38 @@
-import { createSlice, PayloadAction } from '@reduxjs/toolkit';
-import { store } from '../store';
-import { MultiSelectValue } from '../types';
-import { createWebhook, deleteWebhook, updateWebhook } from '../utils/IpcUtils';
-import { showErrorToast, showSuccessToast } from '../utils/ToastUtils';
+import { createSlice, type PayloadAction } from '@reduxjs/toolkit';
+import type { WebhookItem } from '../utils/WebhooksApi';
 
-export interface WebhookItem {
-    id: number;
-    url: string;
-    // The backend stores/returns events as a string[]; older local state may hold the legacy
-    // JSON-string form, so consumers normalize via parseWebhookEvents before rendering.
-    events: string[] | string;
-    /** Optional HMAC-SHA256 signing secret. */
-    secret?: string;
-    created: Date;
-}
+export type { WebhookItem } from '../utils/WebhooksApi';
 
-interface WebhooksState {
-    webhooks: Array<WebhookItem>;
+export interface WebhooksState {
+    webhooks: WebhookItem[];
 }
 
 const initialState: WebhooksState = {
     webhooks: []
 };
 
+/**
+ * Webhook state transitions only. Network calls and user notifications belong to the layout so a
+ * failed mutation cannot make Redux claim the daemon changed when it did not.
+ */
 export const WebhooksSlice = createSlice({
     name: 'webhooks',
     initialState,
     reducers: {
-        addAll: (state, action: PayloadAction<Array<WebhookItem>>) => {
-            for (const i of action.payload) {
-                const exists = state.webhooks.find(e => e.url === i.url);
-                if (!exists) state.webhooks.push(i);
-            }
+        replaceAll: (state, action: PayloadAction<WebhookItem[]>) => {
+            state.webhooks = action.payload;
         },
-        create: (state, action: PayloadAction<{ url: string, events: Array<MultiSelectValue>, secret?: string }>) => {
-            const exists = state.webhooks.find(e => e.url === action.payload.url);
-            if (exists) {
-                return showErrorToast({
-                    id: 'webhooks',
-                    duration: 5000,
-                    description: 'A webhook with that URL already exists!'
-                });
-            }
-
-            createWebhook(action.payload).then((e: any) => {
-                store.dispatch(addAll([e]));
-                showSuccessToast({
-                    id: 'webhooks',
-                    description: 'Successfully created webhook!'
-                });
-            }).catch(e => {
-                showErrorToast({
-                    id: 'webhooks',
-                    duration: 5000,
-                    description: `Failed to create webhook! Error: ${e}`
-                });
-            });
+        upsert: (state, action: PayloadAction<WebhookItem>) => {
+            const index = state.webhooks.findIndex(webhook => webhook.id === action.payload.id);
+            if (index === -1) state.webhooks.push(action.payload);
+            else state.webhooks[index] = action.payload;
         },
-        update: (state, action: PayloadAction<{ id: number, url: string, events: Array<MultiSelectValue>, secret?: string }>) => {
-            const existingIndex = state.webhooks.findIndex(e => e.id === action.payload.id);
-            if (existingIndex === -1) {
-                return showErrorToast({
-                    id: 'webhooks',
-                    duration: 5000,
-                    description: 'Failed to update webhook! Unable to find webhook in database!'
-                });
-            }
-
-            // Update it in the state — store events as a string[] (the backend's shape), not the
-            // legacy JSON string, so the table/dialog render it consistently.
-            state.webhooks = state.webhooks.map(e => (e.id === action.payload.id) ?
-                { ...e, url: action.payload.url, events: action.payload.events.map(i => i.value), secret: action.payload.secret || undefined } : e);
-
-            // Send the update to the backend
-            updateWebhook({
-                id: action.payload.id,
-                url: action.payload.url,
-                events: action.payload.events,
-                secret: action.payload.secret
-            }).then(() => {
-                showSuccessToast({
-                    id: 'webhooks',
-                    description: 'Successfully updated webhook!'
-                });
-            }).catch(e => {
-                showErrorToast({
-                    id: 'webhooks',
-                    duration: 5000,
-                    description: `Failed to update webhook! Error: ${e}`
-                });
-            });
-        },
-        remove: (state, action: PayloadAction<number>) => {
-            const existingIndex = state.webhooks.findIndex(e => e.id === action.payload);
-            if (existingIndex === -1) {
-                return showErrorToast({
-                    id: 'webhooks',
-                    duration: 5000,
-                    description: 'The webhook you are trying to remove does not exist!'
-                });
-            }
-    
-            state.webhooks.splice(existingIndex, 1);
-            deleteWebhook({ id: action.payload }).then(() => {
-                showSuccessToast({
-                    id: 'webhooks',
-                    description: 'Successfully deleted webhook!'
-                });
-            }).catch(e => {
-                showErrorToast({
-                    id: 'webhooks',
-                    duration: 5000,
-                    description: `Failed to delete webhook! Error: ${e}`
-                });
-            });
+        remove: (state, action: PayloadAction<string>) => {
+            state.webhooks = state.webhooks.filter(webhook => webhook.id !== action.payload);
         }
     }
 });
 
-// Action creators are generated for each case reducer function
-export const { create, remove, update, addAll } = WebhooksSlice.actions;
+export const { replaceAll, upsert, remove } = WebhooksSlice.actions;
 
 export default WebhooksSlice.reducer;

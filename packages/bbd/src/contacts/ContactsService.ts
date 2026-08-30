@@ -1,22 +1,9 @@
 import type { Logger } from "../core/logger";
+import { formatSafeErrorMetadata } from "../core/safeError";
+import type { Contact } from "@bluebubbles/admin-contract";
 
-/** A contact in the wire-facing shape. */
-export interface Contact {
-    id: string;
-    displayName: string;
-    firstName: string | null;
-    lastName: string | null;
-    phoneNumbers: string[];
-    emails: string[];
-    hasAvatar: boolean;
-    /**
-     * A marker that changes when the contact's photo changes (sha1 of the thumbnail bytes),
-     * so the client can cache the fetched avatar and re-download only when it changes. Null
-     * when there's no photo. The bytes themselves are served by the raw avatar route, never
-     * inlined here (they'd bloat the list ~33% as base64).
-     */
-    avatarEtag: string | null;
-}
+/** Keep the established service export while sourcing the wire shape from the shared contract. */
+export type { Contact } from "@bluebubbles/admin-contract";
 
 /** thumb = small list thumbnail (default); full = full-resolution photo. */
 export type AvatarSize = "thumb" | "full";
@@ -41,8 +28,7 @@ function normalizeAddress(addr: string): string {
     return digits.length > 10 ? digits.slice(-10) : digits;
 }
 
-/** Loads contacts, turning a backend failure (e.g. denied Contacts permission) into
- *  an empty list rather than a crash. */
+/** Loads contacts while keeping "empty address book" distinct from "source failed". */
 export class ContactsService {
     readonly #source: ContactsSource;
     readonly #logger: Logger;
@@ -56,8 +42,8 @@ export class ContactsService {
         try {
             return await this.#source.getAllContacts();
         } catch (e) {
-            this.#logger.error("failed to load contacts", e);
-            return [];
+            this.#logger.error(`contacts load failed; ${formatSafeErrorMetadata(e)}`);
+            throw e;
         }
     }
 
@@ -72,13 +58,13 @@ export class ContactsService {
         );
     }
 
-    /** Raw avatar bytes for a contact id (null on absence / error), for the avatar route. */
+    /** Raw avatar bytes for a contact id; null means the source confirmed there is no avatar. */
     async getAvatar(id: string, size: AvatarSize): Promise<Buffer | null> {
         try {
             return await this.#source.getAvatar(id, size);
         } catch (e) {
-            this.#logger.error("failed to load contact avatar", e);
-            return null;
+            this.#logger.error(`contact avatar load failed; ${formatSafeErrorMetadata(e)}`);
+            throw e;
         }
     }
 }

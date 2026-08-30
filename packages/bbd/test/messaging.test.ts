@@ -2,12 +2,84 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { MessageSender } from "../src/messaging/MessageSender";
 import { AppleScriptFallback, type AppleScriptRunner } from "../src/messaging/appleScriptFallback";
-import type { PrivateApiTransport, TransportRequest, TransportResponse } from "../src/private-api/PrivateApiTransport";
+import {
+    PrivateApiTransportError,
+    type PrivateApiTransport,
+    type TransportRequest,
+    type TransportResponse
+} from "../src/private-api/PrivateApiTransport";
 import { serializeMessage } from "../src/serialize/messageSerializer";
 import { unixMsToAppleNanos } from "../src/data/imessage/appleConstants";
-import { createConsoleLogger } from "../src/core/logger";
+import { createConsoleLogger, type Logger, type LogLevel } from "../src/core/logger";
+import { FakeAttachmentStager } from "./fixtures/fakeAttachmentStager";
 
 const silent = createConsoleLogger("t", { level: "fatal" });
+const MESSAGE_SENDER_PRIVATE_CANARIES = [
+    "PRIVATE-recipient-+15551234567",
+    "PRIVATE-message-body-never-log",
+    "PRIVATE-message-guid-never-log",
+    "PRIVATE-attachment-name-never-log.jpg",
+    "/Users/private/Library/Messages/Attachments/PRIVATE-attachment-never-log.jpg",
+    "https://private:credential@example.test/message?token=PRIVATE-token-never-log",
+    "Bearer PRIVATE-credential-never-log",
+    "helper output contains PRIVATE-prose-never-log"
+] as const;
+
+interface MessageSenderLogEntry {
+    level: LogLevel;
+    message: string;
+    args: unknown[];
+}
+
+interface MessageSenderLogCapture {
+    logger: Logger;
+    entries: MessageSenderLogEntry[];
+    childBindings: Record<string, unknown>[];
+}
+
+function makeMessageSenderLogCapture(): MessageSenderLogCapture {
+    const entries: MessageSenderLogEntry[] = [];
+    const childBindings: Record<string, unknown>[] = [];
+    const write = (level: LogLevel) => (message: string, ...args: unknown[]): void => {
+        entries.push({ level, message, args });
+    };
+    const logger: Logger = {
+        trace: write("trace"),
+        debug: write("debug"),
+        info: write("info"),
+        warn: write("warn"),
+        error: write("error"),
+        fatal: write("fatal"),
+        child(bindings) {
+            childBindings.push({ ...bindings });
+            return logger;
+        }
+    };
+    return { logger, entries, childBindings };
+}
+
+function privateCleanupError(code: "EACCES" | "EIO" | "ENOSPC"): Error {
+    return Object.assign(new Error(MESSAGE_SENDER_PRIVATE_CANARIES.join(" | ")), { code, errno: 5 });
+}
+
+function assertReviewedMessageSenderLogs(
+    capture: MessageSenderLogCapture,
+    expected: ReadonlyArray<{ level: LogLevel; message: string }>
+): void {
+    assert.deepEqual(capture.childBindings, [{ component: "MessageSender" }]);
+    assert.deepEqual(
+        capture.entries,
+        expected.map(entry => ({ ...entry, args: [] }))
+    );
+    for (const entry of capture.entries) {
+        assert.equal(typeof entry.message, "string");
+        assert.equal(entry.message.includes("\n"), false, "reviewed logs stay on one line");
+        assert.deepEqual(entry.args, [], "each Logger call receives exactly one string");
+        for (const canary of MESSAGE_SENDER_PRIVATE_CANARIES) {
+            assert.equal(entry.message.includes(canary), false, `private canary leaked into log: ${canary}`);
+        }
+    }
+}
 
 class FakeTransport implements PrivateApiTransport {
     connected = true;
@@ -41,25 +113,52 @@ test("sendText via the Private API returns the GUID ack", async () => {
     assert.equal(t.lastRequest?.action, "send-message");
 });
 
-test("sendText falls back to AppleScript with positional args (no interpolation)", async () => {
+test("sendText helper fallback logs only a fixed method and reason", async () => {
     const t = new FakeTransport();
     t.connected = false;
     const runner = new FakeRunner();
-    const sender = new MessageSender(t, new AppleScriptFallback(runner, silent), silent);
-    const res = await sender.sendText({ chatGuid: "c", text: "hi" });
+    const capture = makeMessageSenderLogCapture();
+    const sender = new MessageSender(t, new AppleScriptFallback(runner, silent), capture.logger);
+    const res = await sender.sendText({
+        chatGuid: MESSAGE_SENDER_PRIVATE_CANARIES[0],
+        text: MESSAGE_SENDER_PRIVATE_CANARIES[1]
+    });
     assert.equal(res.viaPrivateApi, false);
-    assert.deepEqual(runner.calls[0]!.args, ["c", "hi"]);
+    assert.deepEqual(runner.calls[0]!.args, [
+        MESSAGE_SENDER_PRIVATE_CANARIES[0],
+        MESSAGE_SENDER_PRIVATE_CANARIES[1]
+    ]);
+    assertReviewedMessageSenderLogs(capture, [
+        {
+            level: "debug",
+            message: "message-sender: fallback selected; method=apple-script; reason=helper-unavailable"
+        }
+    ]);
 });
 
-test('sendText method:"apple-script" forces the fallback even when the helper is connected', async () => {
+test('sendText method:"apple-script" logs only the fixed explicit-selection reason', async () => {
     const t = new FakeTransport(); // connected = true
     const runner = new FakeRunner();
-    const sender = new MessageSender(t, new AppleScriptFallback(runner, silent), silent);
-    const res = await sender.sendText({ chatGuid: "c", text: "hi", method: "apple-script" });
+    const capture = makeMessageSenderLogCapture();
+    const sender = new MessageSender(t, new AppleScriptFallback(runner, silent), capture.logger);
+    const res = await sender.sendText({
+        chatGuid: MESSAGE_SENDER_PRIVATE_CANARIES[0],
+        text: MESSAGE_SENDER_PRIVATE_CANARIES[1],
+        method: "apple-script"
+    });
     // Forced AppleScript: plain text via the runner, no Private-API call, no GUID ack.
     assert.equal(res.viaPrivateApi, false);
     assert.equal(t.lastRequest, undefined, "the Private API must not be called when apple-script is forced");
-    assert.deepEqual(runner.calls[0]!.args, ["c", "hi"]);
+    assert.deepEqual(runner.calls[0]!.args, [
+        MESSAGE_SENDER_PRIVATE_CANARIES[0],
+        MESSAGE_SENDER_PRIVATE_CANARIES[1]
+    ]);
+    assertReviewedMessageSenderLogs(capture, [
+        {
+            level: "debug",
+            message: "message-sender: fallback selected; method=apple-script; reason=explicit"
+        }
+    ]);
 });
 
 test('sendText method:"private-api" errors when the helper is not connected (no silent downgrade)', async () => {
@@ -124,9 +223,10 @@ test("sendText forwards fidelity fields (effect, reply, ddScan) and omits undefi
     assert.equal("subject" in data, false, "undefined fields are not sent");
 });
 
-test("sendAttachment writes bytes to a temp file, sends, and returns the GUID ack", async () => {
+test("sendAttachment securely stages and preserves bytes after a successful helper handoff", async () => {
     const t = new FakeTransport();
-    const sender = new MessageSender(t, new AppleScriptFallback(new FakeRunner(), silent), silent);
+    const stager = new FakeAttachmentStager();
+    const sender = new MessageSender(t, new AppleScriptFallback(new FakeRunner(), silent), silent, stager);
     const res = await sender.sendAttachment({
         chatGuid: "c",
         name: "pic.png",
@@ -138,18 +238,198 @@ test("sendAttachment writes bytes to a temp file, sends, and returns the GUID ac
     assert.equal(data.chatGuid, "c");
     assert.equal(data.attachmentName, "pic.png");
     // The helper reads the path from `filePath` (not `attachmentPath`) — see MessageSender.
-    assert.match(String(data.filePath), /pic\.png$/);
+    assert.equal(data.filePath, "/test-secure-staging/pic.png");
     assert.equal("attachmentPath" in data, false, "legacy key must not be sent");
+    assert.deepEqual(stager.staged[0], {
+        name: "pic.png",
+        data: Buffer.from("hello-bytes"),
+        prepared: true,
+        preserved: true,
+        discarded: false
+    });
 });
 
-test("sendAttachment requires the Private API (no AppleScript fallback)", async () => {
+test("successful attachment handoff logs safe metadata when deferred cleanup registration fails", async () => {
+    const t = new FakeTransport();
+    const capture = makeMessageSenderLogCapture();
+    let prepared = false;
+    let preserveAttempts = 0;
+    let discardAttempts = 0;
+    const sender = new MessageSender(t, new AppleScriptFallback(new FakeRunner(), silent), capture.logger, {
+        async stage(name, data) {
+            assert.equal(name, MESSAGE_SENDER_PRIVATE_CANARIES[3]);
+            assert.deepEqual(data, Buffer.from(MESSAGE_SENDER_PRIVATE_CANARIES[1]));
+            return {
+                filePath: MESSAGE_SENDER_PRIVATE_CANARIES[4],
+                async prepareForHandoff() {
+                    prepared = true;
+                },
+                async preserve() {
+                    preserveAttempts += 1;
+                    throw privateCleanupError("EACCES");
+                },
+                async discard() {
+                    discardAttempts += 1;
+                }
+            };
+        }
+    });
+
+    const result = await sender.sendAttachment({
+        chatGuid: MESSAGE_SENDER_PRIVATE_CANARIES[0],
+        name: MESSAGE_SENDER_PRIVATE_CANARIES[3],
+        dataBase64: Buffer.from(MESSAGE_SENDER_PRIVATE_CANARIES[1]).toString("base64"),
+        tempGuid: MESSAGE_SENDER_PRIVATE_CANARIES[2]
+    });
+
+    assert.deepEqual(result, { guid: "GUID-1", viaPrivateApi: true });
+    assert.equal(prepared, true);
+    assert.equal(preserveAttempts, 1);
+    assert.equal(discardAttempts, 0, "an acknowledged handoff remains preserved for the sweeper");
+    assert.deepEqual(t.lastRequest?.data, {
+        chatGuid: MESSAGE_SENDER_PRIVATE_CANARIES[0],
+        filePath: MESSAGE_SENDER_PRIVATE_CANARIES[4],
+        attachmentName: MESSAGE_SENDER_PRIVATE_CANARIES[3],
+        isAudioMessage: false,
+        tempGuid: MESSAGE_SENDER_PRIVATE_CANARIES[2]
+    });
+    assertReviewedMessageSenderLogs(capture, [
+        {
+            level: "warn",
+            message:
+                "message-sender: attachment cleanup registration failed; dispatch=acknowledged; code=EACCES errno=5"
+        }
+    ]);
+});
+
+test("sendAttachment discards staged bytes when dispatch is definitely refused before handoff", async () => {
     const t = new FakeTransport();
     t.connected = false;
-    const sender = new MessageSender(t, new AppleScriptFallback(new FakeRunner(), silent), silent);
+    const stager = new FakeAttachmentStager();
+    const sender = new MessageSender(t, new AppleScriptFallback(new FakeRunner(), silent), silent, stager);
     await assert.rejects(
         () => sender.sendAttachment({ chatGuid: "c", name: "f.bin", dataBase64: "AAAA" }),
         /requires the Private API/
     );
+    assert.equal(stager.staged[0]!.prepared, true);
+    assert.equal(stager.staged[0]!.preserved, false);
+    assert.equal(stager.staged[0]!.discarded, true);
+});
+
+test("undispatched attachment discard failure logs safe metadata without masking the send error", async () => {
+    const t = new FakeTransport();
+    t.connected = false;
+    const capture = makeMessageSenderLogCapture();
+    let prepared = false;
+    let preserveAttempts = 0;
+    let discardAttempts = 0;
+    const sender = new MessageSender(t, new AppleScriptFallback(new FakeRunner(), silent), capture.logger, {
+        async stage() {
+            return {
+                filePath: MESSAGE_SENDER_PRIVATE_CANARIES[4],
+                async prepareForHandoff() {
+                    prepared = true;
+                },
+                async preserve() {
+                    preserveAttempts += 1;
+                },
+                async discard() {
+                    discardAttempts += 1;
+                    throw privateCleanupError("EIO");
+                }
+            };
+        }
+    });
+
+    await assert.rejects(
+        () =>
+            sender.sendAttachment({
+                chatGuid: MESSAGE_SENDER_PRIVATE_CANARIES[0],
+                name: MESSAGE_SENDER_PRIVATE_CANARIES[3],
+                dataBase64: Buffer.from(MESSAGE_SENDER_PRIVATE_CANARIES[1]).toString("base64"),
+                tempGuid: MESSAGE_SENDER_PRIVATE_CANARIES[2]
+            }),
+        (error: unknown) =>
+            error instanceof Error &&
+            error.message === '"send-attachment" requires the Private API (helper not connected)'
+    );
+    assert.equal(prepared, true);
+    assert.equal(preserveAttempts, 0);
+    assert.equal(discardAttempts, 1);
+    assertReviewedMessageSenderLogs(capture, [
+        {
+            level: "warn",
+            message: "message-sender: staged attachment discard failed; dispatch=not-dispatched; code=EIO errno=5"
+        }
+    ]);
+});
+
+test("sendAttachment preserves staged bytes when the helper outcome is unknown", async () => {
+    const t = new FakeTransport();
+    t.send = async req => {
+        t.lastRequest = req;
+        throw new PrivateApiTransportError("outcome_unknown", "helper acknowledgement was lost");
+    };
+    const stager = new FakeAttachmentStager();
+    const sender = new MessageSender(t, new AppleScriptFallback(new FakeRunner(), silent), silent, stager);
+
+    await assert.rejects(
+        () => sender.sendAttachment({ chatGuid: "c", name: "f.bin", dataBase64: "AAAA" }),
+        (error: unknown) => error instanceof PrivateApiTransportError && error.dispatchState === "outcome_unknown"
+    );
+    assert.equal(stager.staged[0]!.prepared, true);
+    assert.equal(stager.staged[0]!.preserved, true);
+    assert.equal(stager.staged[0]!.discarded, false);
+});
+
+test("unknown-outcome cleanup failure logs safe metadata without masking the dispatch error", async () => {
+    const t = new FakeTransport();
+    const dispatchError = new PrivateApiTransportError(
+        "outcome_unknown",
+        `original dispatch error: ${MESSAGE_SENDER_PRIVATE_CANARIES.join(" | ")}`
+    );
+    t.send = async req => {
+        t.lastRequest = req;
+        throw dispatchError;
+    };
+    const capture = makeMessageSenderLogCapture();
+    let preserveAttempts = 0;
+    let discardAttempts = 0;
+    const sender = new MessageSender(t, new AppleScriptFallback(new FakeRunner(), silent), capture.logger, {
+        async stage() {
+            return {
+                filePath: MESSAGE_SENDER_PRIVATE_CANARIES[4],
+                async prepareForHandoff() {},
+                async preserve() {
+                    preserveAttempts += 1;
+                    throw privateCleanupError("ENOSPC");
+                },
+                async discard() {
+                    discardAttempts += 1;
+                }
+            };
+        }
+    });
+
+    await assert.rejects(
+        () =>
+            sender.sendAttachment({
+                chatGuid: MESSAGE_SENDER_PRIVATE_CANARIES[0],
+                name: MESSAGE_SENDER_PRIVATE_CANARIES[3],
+                dataBase64: Buffer.from(MESSAGE_SENDER_PRIVATE_CANARIES[1]).toString("base64"),
+                tempGuid: MESSAGE_SENDER_PRIVATE_CANARIES[2]
+            }),
+        (error: unknown) => error === dispatchError
+    );
+    assert.equal(preserveAttempts, 1);
+    assert.equal(discardAttempts, 0, "an outcome-unknown handoff remains preserved for the sweeper");
+    assertReviewedMessageSenderLogs(capture, [
+        {
+            level: "warn",
+            message:
+                "message-sender: attachment cleanup registration failed; dispatch=outcome-unknown; code=ENOSPC errno=5"
+        }
+    ]);
 });
 
 test("sendReaction requires the Private API", async () => {

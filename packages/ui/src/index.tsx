@@ -1,5 +1,10 @@
 import '@mantine/core/styles.css';
 import '@mantine/notifications/styles.css';
+import {
+    AdminDashboardEvents,
+    parseConfigSnapshot,
+    parseNewLogEvent
+} from '@bluebubbles/admin-contract';
 import { onEvent } from 'lib/apiClient';
 import React from 'react';
 import { createRoot } from 'react-dom/client';
@@ -8,125 +13,75 @@ import { Provider } from 'react-redux';
 import App from './app/App';
 import { MantineProvider } from '@mantine/core';
 import { Notifications } from '@mantine/notifications';
-import { theme } from './theme';
+import { gatorCssVariablesResolver, theme } from './theme';
 import { store } from './app/store';
-import { checkPermissions, getAlerts, getConfig, getDevices, getPrivateApiRequirements, getWebhooks } from './app/utils/IpcUtils';
-import { setConfigBulk, ConfigItem, setConfig } from './app/slices/ConfigSlice';
-import { addAll as addAllDevices } from './app/slices/DevicesSlice';
-import { DeviceItem } from './app/slices/DevicesSlice';
 import { add as addLog } from './app/slices/LogsSlice';
-import { addAll as addAllWebhooks } from './app/slices/WebhooksSlice';
-import { add as addAlert, addAll as addAllAlerts, NotificationItem, clear as clearAlerts } from './app/slices/NotificationsSlice';
+import { add as addAlert } from './app/slices/NotificationsSlice';
 import { getRandomInt } from './app/utils/GenericUtils';
+import {
+    acceptLiveConfigSnapshot,
+    acceptLiveVersionedConfigSnapshot,
+    refreshAlertsFromEvent,
+    resourceDiagnosticReported
+} from './app/bootstrap';
 
+// Initial configuration, devices, alerts, requirements, and permissions are loaded together by
+// App's typed bootstrap coordinator. Keeping event subscriptions here lets updates arrive normally
+// after that first authoritative snapshot.
 
-// Load the configuration from the server
-getConfig().then(cfg => {
-    if (!cfg) return;
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+    Boolean(value) && typeof value === 'object' && !Array.isArray(value);
 
-    const items: Array<ConfigItem> = [];
-    for (const key of Object.keys(cfg)) {
-        items.push({ name: key, value: cfg[key], saveToDb: false });
-    }
-
-    store.dispatch(setConfigBulk(items));
-});
-
-// Load the devices from the server
-getDevices().then(devices => {
-    if (!devices) return;
-
-    const items: Array<DeviceItem> = [];
-    for (const item of devices) {
-        items.push({ id: item.identifier, name: item.name, lastActive: item.last_active });
-    }
-
-    store.dispatch(addAllDevices(items));
-});
-
-// Load the alerts from the server
-const loadAlerts = (replace = false) => {
-    getAlerts().then(alerts => {
-        if (!alerts) return;
-    
-        const items: Array<NotificationItem> = [];
-        for (const item of alerts) {
-            items.push({
-                id: item?.id,
-                message: item.value,
-                type: item.type,
-                timestamp: item?.created ?? new Date(),
-                read: item?.isRead ?? false
-            });
-        }
-    
-        if (replace) {
-            store.dispatch(clearAlerts({ showToast: false, delete: false }));
-        }
-
-        store.dispatch(addAllAlerts(items));
-    });
-};
-
-loadAlerts();
-
-// Load private API requirements
-getPrivateApiRequirements().then(requirements => {
-    if (!requirements) return;
-    store.dispatch(setConfig({ name: 'private_api_requirements', value: requirements }));
-});
-
-// Check permissions
-checkPermissions().then(permissions => {
-    if (!permissions) return;
-    store.dispatch(setConfig({ name: 'permissions', value: permissions }));
-});
-
-// Load the alerts from the server
-getWebhooks().then(hooks => {
-    if (!hooks) return;
-    store.dispatch(addAllWebhooks(hooks));
-});
-
-onEvent('new-log', (data: any) => {
+onEvent(AdminDashboardEvents.newLog.name, (data: unknown) => {
+    const event = parseNewLogEvent(data);
+    if (!event) return;
     store.dispatch(addLog({
         id: String(getRandomInt(999999999)),
-        message: String(data.message),
-        type: data.type,
+        message: event.message,
+        type: event.type,
         timestamp: new Date()
     }));
 });
 
-onEvent('config-update', (cfg: any) => {
-    if (!cfg) return;
-
-    const items: Array<ConfigItem> = [];
-    for (const key of Object.keys(cfg)) {
-        items.push({ name: key, value: cfg[key], saveToDb: false });
-    }
-
-    store.dispatch(setConfigBulk(items));
+onEvent(AdminDashboardEvents.configUpdate.name, (cfg: unknown) => {
+    store.dispatch(acceptLiveConfigSnapshot(cfg));
 });
 
-onEvent('new-alert', (alert: any) => {
-    if (!alert?.value || !alert?.type) return;
+onEvent(AdminDashboardEvents.configSnapshot.name, (data: unknown) => {
+    const snapshot = parseConfigSnapshot(data);
+    if (snapshot === null) {
+        store.dispatch(resourceDiagnosticReported({
+            resource: 'config',
+            diagnostic: 'startup.config.invalid_versioned_update_ignored'
+        }));
+        return;
+    }
+    store.dispatch(acceptLiveVersionedConfigSnapshot(snapshot));
+});
+
+onEvent(AdminDashboardEvents.newAlert.name, (alert: unknown) => {
+    if (!isRecord(alert) || typeof alert.value !== 'string' || typeof alert.type !== 'string') {
+        store.dispatch(resourceDiagnosticReported({
+            resource: 'alerts',
+            diagnostic: 'startup.alerts.invalid_event_ignored'
+        }));
+        return;
+    }
 
     store.dispatch(addAlert({
-        id: alert?.id,
+        id: typeof alert.id === 'string' || typeof alert.id === 'number'
+            ? alert.id
+            : String(getRandomInt(999999999)),
         message: alert.value,
         type: alert.type,
-        timestamp: alert?.created ?? new Date(),
-        read: alert?.isRead ?? false
+        timestamp: typeof alert.created === 'number' ? new Date(alert.created) : new Date(),
+        read: alert.isRead === true
     }));
 });
 
-// eslint-disable-next-line @typescript-eslint/no-unused-vars
-onEvent('refresh-alerts', (__: any) => {
-    loadAlerts(true);
+onEvent(AdminDashboardEvents.refreshAlerts.name, () => {
+    void store.dispatch(refreshAlertsFromEvent());
 });
-
-// NOTE: the 'update-available' subscription was removed — the shell's install-update
-// IPC is a hard-fail stub and nothing produces this event, so it was dead plumbing.
 
 const domNode = document.getElementById('root')!;
 const root = createRoot(domNode);
@@ -134,8 +89,12 @@ const root = createRoot(domNode);
 root.render(
     <React.StrictMode>
         <Provider store={store}>
-            <MantineProvider theme={theme} forceColorScheme="dark">
-                <Notifications />
+            <MantineProvider
+                theme={theme}
+                forceColorScheme="dark"
+                cssVariablesResolver={gatorCssVariablesResolver}
+            >
+                <Notifications position="top-right" />
                 <App />
             </MantineProvider>
         </Provider>

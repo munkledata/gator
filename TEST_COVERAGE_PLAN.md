@@ -1,8 +1,12 @@
 # Test Coverage Plan
 
+> **Historical snapshot — superseded 2026-08-04.** This document preserves dated test-plan evidence.
+> For current priorities and open/closed status, use
+> [`REMEDIATION_PLAN_2026-08-03.md`](REMEDIATION_PLAN_2026-08-03.md) for current repository-wide status.
+
 > **STATUS: COMPLETED.** Every task below (A1–A4, B1, C1–C4) has been executed. `protocol` and `ui`
 > now have full test suites and tooling, and all the named new test files exist. The "Current state
-> (2026-07-13)" figures below are the pre-work baseline, kept as the record; current numbers
+> (2026-07-13)" figures below are the pre-work baseline, kept as the record; completion-checkpoint numbers
 > (2026-07-17, after the schema-gaps work): **bbd 688 tests, protocol 8 tests, ui 454 tests /
 > 69 files** (all green). Follow-up UI-coverage work is tracked in `UI_COVERAGE_PLAN.md` (also
 > completed — 70% floor now enforced).
@@ -12,7 +16,7 @@ independent agents (Opus 4.8): each task below has a self-contained prompt with 
 context needed, plus verification steps and done-criteria. A human (or an orchestrating
 agent) can run tasks in the stated order and check the "Done when" boxes.
 
-## Current state (2026-07-13)
+## Historical baseline (2026-07-13)
 
 - `packages/bbd` (the daemon — nearly all logic lives here): **76 test files, 448 tests,
   all passing.** _(Baseline as of 2026-07-13; now 94 test files / 688 tests — see status header.)_
@@ -301,8 +305,9 @@ Order matters here: **C1 must land first**; C2–C4 are then independent.
 **Prompt:**
 
 > You are in `/Users/munkle/github/BB/bluebubbles-server`, an npm-workspaces monorepo.
-> `packages/ui` is a Vite + React 18 + TypeScript SPA (Mantine 7, Redux Toolkit,
-> react-router HashRouter). It has NO test tooling. Set up **Vitest** (the natural
+> At the 2026-07-13 baseline, `packages/ui` was a Vite + React 18 + TypeScript SPA (Mantine 7,
+> Redux Toolkit, react-router HashRouter) with no test tooling. This completed task set up
+> **Vitest** (the natural
 > fit for a Vite app — reuses `vite.config.ts` resolution):
 >
 > 1. `npm install -D -w @bluebubbles/ui vitest jsdom @testing-library/react

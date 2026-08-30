@@ -10,7 +10,7 @@ npm workspace (`packages/{protocol,bbd,server,ui,rcs-sidecar}`). Please follow t
 
 ## Prerequisites
 
-* **Git**
+* **Git** and **Git LFS** (`brew install git-lfs` on macOS)
 * **Node.js 24+** with **npm** (see `.nvmrc`). Use npm, not Yarn — Yarn can hit native-build
   errors on this project.
 * **macOS** — the daemon reads the local Messages database and uses macOS-only native modules.
@@ -21,11 +21,19 @@ npm workspace (`packages/{protocol,bbd,server,ui,rcs-sidecar}`). Please follow t
 This fork lives at <https://github.com/munkledata/gator>. Fork it on GitHub, then:
 
 ```bash
+git lfs install --skip-repo
 git clone git@github.com:<your-username>/gator.git
 cd gator
+git lfs pull
 git remote add upstream git@github.com:munkledata/gator.git
 git fetch upstream
 ```
+
+Run `git lfs install --skip-repo` before cloning so Git LFS registers its global filters without
+replacing this repository's hooks. Install-time scripts are disabled, so run
+`npm run hooks:install` after `npm install` to activate the checked-in checkout, merge, commit,
+and push bridges under `.husky`. They call the installed `git-lfs` hooks and fail clearly when
+Git LFS is missing.
 
 The inherited `development` branch is **unused** — all work targets **`master`** (PRs merge into
 `master`).
@@ -33,7 +41,9 @@ The inherited `development` branch is **unused** — all work targets **`master`
 ## Building & running
 
 ```bash
-npm install                            # installs all workspaces; postinstall rebuilds native addons
+npm install                            # installs all workspaces; lifecycle scripts stay disabled
+npm run hooks:install                  # explicitly activate the checked-in Git hooks
+npm rebuild better-sqlite3 --ignore-scripts=false  # build the Node ABI used by daemon tests
 
 # One-time: build the two things the Electron shell expects to exist
 npm run build-ui                       # build the UI and copy it where the daemon serves it
@@ -42,34 +52,39 @@ npm run build-bbd                      # bundle the daemon the shell forks (dist
 npm run start                          # launch the Electron shell (forks the daemon, opens the UI)
 ```
 
-For fast UI iteration, run the Vite dev server on its own and point a browser at it:
+For isolated UI work with mocks or fixtures, you can run Vite on its own. It cannot replace the
+Electron integration path because a plain browser does not receive the shell's per-boot session
+credential. For integrated UI changes, rerun `npm run build-ui` and restart Electron.
 
 ```bash
-npm run start -w @bluebubbles/ui       # Vite dev server (talks to a running daemon)
+npm run start -w @bluebubbles/ui       # isolated Vite UI on http://localhost:3000
 ```
 
 ## Tests, typecheck & lint
 
 There are three package test suites: `packages/bbd` (node:test, the largest), `packages/protocol`
-(node:test, frozen wire contract), and `packages/ui` (Vitest — run with
-`npm test -w @bluebubbles/ui`). Root-level build tooling has its own tests too: `npm test` at the
-repo root runs `scripts/**/*.test.mjs` (e.g. the version-bump helper). The bbd tests load
-`better-sqlite3` as a native addon, so rebuild it for your Node ABI first (the postinstall builds
-it against Electron's ABI):
+(node:test, frozen wire contract), and `packages/ui` (Vitest). The root commands also cover the
+repository scripts, both Go modules, and the direct Python operations runner. The bbd tests load
+`better-sqlite3` as a native addon, so rebuild it for your Node ABI first (`.npmrc` deliberately
+blocks all other install-time scripts):
 
 ```bash
-npm rebuild better-sqlite3
+npm rebuild better-sqlite3 --ignore-scripts=false
 npm test -w @bluebubbles/bbd
 ```
 
-Typecheck and lint before opening a PR:
+Run the same non-browser gate used by CI before opening a PR:
 
 ```bash
-npm run typecheck -w @bluebubbles/bbd
-npm run lint -w @bluebubbles/bbd
+npm test       # all root/workspace/Go/Python tests
+npm run check # npm test plus every typecheck, lint, build, and the UI bundle budget
 ```
 
-CI runs these on every pull request and on pushes to `master`.
+The separate `npm run package:smoke` command assembles and verifies an unpacked macOS app without
+publishing or using a signing identity. CI additionally runs the Playwright browser smoke test,
+dependency/security checks, Go vulnerability scans, and that packaging smoke on every pull request
+and push to `master`. Production publishing is intentionally disabled: both release workflows and
+the local `npm run release` entry points fail closed until the release-signing plan is complete.
 
 ## Secrets: the pre-commit guard
 
@@ -77,6 +92,10 @@ A `pre-commit` hook (`.husky/pre-commit` → `scripts/check-secrets.mjs`) scans 
 and blocks the commit if it adds a credential — Google auth cookies, a PEM private key, AWS/GitHub/
 Google/Slack tokens, an assigned `api_token`/`password`-style value, or a banned filename
 (`cookies.txt`, `session.json`, `.env`, `*.pem`, `*.p12`).
+
+After the secret check, the same hook runs each workspace's ESLint configuration against only the
+staged UI, protocol, daemon, and Electron files. It does not run Prettier, auto-fix files, tests, or
+builds, so an unstaged edit is never rewritten and the slower checks remain in CI.
 
 **Why it's strict:** in July 2026 a Google cookie jar was committed and pushed to what was then a
 public fork. Rewriting history did **not** undo it — GitHub keeps unreachable commit objects, and

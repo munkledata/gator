@@ -78,7 +78,7 @@ test("bufferedConsoleSink tees: buffers every line AND writes to the right conso
     assert.deepEqual(errCalls, ["bad", "worse"]);
 });
 
-test("onPush streams each entry to a subscriber (backs the live new-log socket event)", () => {
+test("onPush streams each entry to a subscriber for the closed Electron log bridge", () => {
     const buf = new LogBuffer(10, () => 123);
     const seen: { level: string; line: string; time: number }[] = [];
     buf.onPush = e => seen.push({ level: e.level, line: e.line, time: e.time });
@@ -97,4 +97,18 @@ test("a throwing onPush subscriber never breaks logging (line is still buffered)
     };
     assert.doesNotThrow(() => buf.push("info", "still recorded"));
     assert.deepEqual(buf.recent().map(e => e.line), ["still recorded"]);
+});
+
+test("clear removes every entry, returns the exact count, and emits no fake stream event", () => {
+    const buf = new LogBuffer(10, () => 123);
+    const streamed: string[] = [];
+    buf.onPush = item => streamed.push(item.line);
+    buf.push("info", "first");
+    buf.push("warn", "second");
+    streamed.length = 0;
+
+    assert.equal(buf.clear(), 2);
+    assert.deepEqual(buf.recent(), []);
+    assert.deepEqual(streamed, [], "clearing does not masquerade as a newly pushed log line");
+    assert.equal(buf.clear(), 0, "clearing an already-empty buffer is honest");
 });

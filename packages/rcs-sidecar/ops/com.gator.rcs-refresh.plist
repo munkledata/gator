@@ -12,9 +12,9 @@
 	<key>RunAtLoad</key>
 	<true/>
 	<key>StandardErrorPath</key>
-	<string>/tmp/gator-rcs-refresh.err</string>
+	<string>/dev/null</string>
 	<key>StandardOutPath</key>
-	<string>/tmp/gator-rcs-refresh.out</string>
+	<string>/dev/null</string>
 	<key>StartInterval</key>
 	<integer>900</integer>
 </dict>

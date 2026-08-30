@@ -1,0 +1,825 @@
+# Gator operator and release runbook
+
+This is the canonical repository-controlled runbook for Gator operations. It describes what the
+current source supports; it is not evidence that a production Mac or release artifact has passed a
+drill. Host-specific history remains in [PROD_OPS.md](PROD_OPS.md) and must not be copied as a
+generic procedure.
+
+## Current production status
+
+Public production publishing remains blocked. `npm run release`, `npm run release-server`, and the
+package-level release command fail closed; all local packages use an explicit ad-hoc identity and
+are never notarized. The manual `Production release candidate` GitHub workflow is the only source
+path allowed to use Developer ID and Apple notarization credentials. It accepts a protected stable
+tag, requires the complete same-commit CI graph, signs and notarizes the app and DMG on an ARM64
+macOS runner, verifies a fixed evidence set, creates GitHub provenance/SBOM attestations, and then
+creates a draft release. A draft is not permission to deploy or publish. Do not bypass Gatekeeper to
+treat a local artifact or an unaccepted draft as trusted.
+
+`@bluebubbles/bbd` is bundled as the Electron application's internal daemon resource. The former
+standalone Node SEA prototype and its disabled upload workflow are retired; there is no supported
+separate daemon executable or headless release artifact.
+
+DOC-03 remains open until these procedures have been exercised on a production-like Mac and a
+Developer-ID-signed, notarized, stapled artifact has passed upgrade, rollback, and restore drills.
+
+### Private API helper retirement
+
+Gator does not ship, load, or inject the historical Messages or FaceTime Private API dylibs. Their
+exact source revisions and reproducible build inputs are unavailable, so checksums and local signing
+identities cannot establish their behavior. The package excludes the complete `private-api`
+resource directory, the signed native manifest declares no helper, both production entrypoints have
+no resource-directory activation input, and package verification rejects any reintroduced directory.
+
+Do not disable System Integrity Protection (SIP), weaken AMFI or library validation, or grant extra
+permissions in an attempt to enable Private API. Those changes reduce macOS protection and cannot
+make the retired feature available. Gator continues to use its AppleScript send path and read-only
+fallbacks. An older saved enable setting has no helper target; use the dashboard to turn it off.
+
+Reintroduction requires pinned published source, reproducible ARM64 build inputs, an authenticated
+protocol version owned by both sides, descriptor-bound byte and path verification, an approved
+signer/Team ID policy, per-helper entitlement review, and a separate privileged process boundary.
+Treat that as a new security review rather than an operator installation procedure.
+
+### macOS code-signing entitlement boundaries
+
+Gator does not give every Electron subprocess the outer application's permissions. The package
+signer assigns an exact policy by process role, and package verification rejects a signed artifact
+whose outer app or reviewed nested code carries a different policy:
+
+| Signed role | Allowed entitlements | Feature reason | Security cost |
+| --- | --- | --- | --- |
+| Outer Gator app and generic Gator utility helper | JIT, Apple Events automation, Contacts | The outer app hosts Electron; the generic helper runs `bbd`, which owns the reviewed Contacts and plain-text Messages automation paths. | JIT permits generated executable code. Apple Events can command Messages. Contacts exposes the user's address book after macOS consent. |
+| Renderer and GPU helpers | JIT only | Their V8/Chromium work needs executable code generation, but they do not own Contacts or Apple Events access. | A compromised helper can generate executable code inside its own process. |
+| Plugin helper | None | Gator does not launch a utility process with Electron's `allowLoadingUnsignedLibraries` option and has no reviewed Plugin-helper feature. | No entitlement exception is accepted merely because Electron ships this dormant helper. |
+| Electron/framework libraries, crash handler, updater frameworks, native Node bindings, RCS sidecar, and zrok | None | They do not independently own a reviewed entitlement-dependent operation. | No entitlement-specific weakening is accepted. |
+
+Local ad-hoc packages use the `local-compatible` signing profile. It adds disabled library validation
+only to the outer app and generic utility helper because an ad-hoc identity may otherwise reject
+Electron libraries signed under a different code requirement.
+That exception permits loading code outside the normal same-team library boundary, so it is not a
+production entitlement. A production build must set `GATOR_SIGNING_PROFILE=developer-id`; that
+profile requires a certificate identity and omits the exception. Package verification identifies
+the actual Developer ID signature and rejects a production artifact that still carries disabled
+library validation, regardless of the build environment's claimed profile.
+
+The app is not sandboxed, so `com.apple.security.files.user-selected.read-write` granted no useful
+boundary and has been removed. Full Disk Access and Accessibility are macOS Transparency, Consent,
+and Control (TCC) privacy grants, not code-signing entitlements. Full Disk Access remains necessary
+for Messages database access. Accessibility is used only for optional best-effort Find My window
+hiding; it is not needed for the retired Private API. Grant Contacts or Automation only when the
+corresponding feature is used.
+
+Do not replace the scoped signer with one inherited entitlement plist. Any future process that
+needs another entitlement must identify the exact executable role and operation, document why an
+existing process boundary cannot own it, and add an exact packaged-artifact assertion. A final
+Developer-ID-signed ARM64 package must prove these assignments, launch the Electron window and
+daemon, load the dashboard, exercise Contacts, and complete a plain-text send before SEC-13 can
+close. Those actions exercise the retained JIT, Contacts, and Apple Events requirements; the Plugin
+helper has no accepted feature requirement or entitlement.
+
+## Know which data you are handling
+
+| Data | Current boundary |
+| --- | --- |
+| Gator application state | `~/Library/Application Support/gator-server`. This includes configuration, cursors, RCS state/cache, idempotency databases, generated certificates, and caches. A production entrypoint asks macOS to apply a best-effort Time Machine exclusion, so an operator must not assume this state is backed up. |
+| Vaulted credentials | Ciphertext is stored in `config.db`; one data-encryption key is stored separately in the macOS login Keychain. Both are required. The server password and non-vaulted settings remain sensitive state in `config.db`. |
+| Custom certificate files | A custom certificate or private key may live outside Gator's state directory. Back it up and protect it according to the operator's certificate policy. |
+| Apple Messages data | `~/Library/Messages` is owned by macOS. Gator reads it; this runbook never replaces Apple's live `chat.db`. |
+| Gator message archive | The optional archive described in [MESSAGE_BACKUP.md](MESSAGE_BACKUP.md) contains snapshots, JSON exports, and copied attachments. It is not an application-state backup and has no in-app restore. |
+| Logs | In a packaged app, use **Server Logs → Manage → Open Log Location** to locate the rolling `bbd.log` files. They are separate from the application-state directory and receive their own best-effort exclusion. |
+| Imported Find My keys | New imports live under `~/Library/Application Support/gator-server/FindMyKeys`, inside Gator's owner-only state root. The former `bluebubbles-server/FindMyKeys` location is a shared BlueBubbles compatibility path: Gator neither imports from nor deletes it automatically. |
+| Retired Private API state | Gator packages and injects no helper and does not bind the compatibility sockets or publish handshakes. Retained path-free role receipts live under Gator's private state so explicit privacy cleanup removes an older shared artifact only while its exact identity still matches. Attachment staging remains isolated under the exact `bluebubbles-helper/uploads/gator-server` child. |
+
+These are ordinary sticky `tmutil addexclusion` exclusions, not fixed-path `-p` exclusions. They are
+reapplied at each production startup because deleting and recreating a directory creates a new inode.
+Tests and embedded backend callers do not change Time Machine settings: only the two production bbd
+entrypoints explicitly enable the bounded exclusion helper. Exclusion failure remains nonfatal, so a
+live-Mac acceptance run must verify each effective path with `tmutil isexcluded` without recording a
+private home path in shared evidence.
+
+## Install, upgrade, and rollback boundary
+
+There is no automatic upgrade channel or in-app updater. Development setup is documented in the
+[root README](../README.md#development). A package produced by `npm run build` or
+`npm run package:smoke` is an ad-hoc local verification artifact and must never be passed to the
+trusted installer.
+
+After the protected workflow succeeds, download its seven fixed draft assets and verify
+`SHA256SUMS` plus the GitHub attestations before installation. Run the installer as the logged-in
+account that will launch Gator, not as root; it asks for `sudo` only for protected staging and the
+`/Applications` swap:
+
+```bash
+GATOR_EXPECTED_TEAM_ID="ABCDEFGHIJ"
+GATOR_RELEASE_ASSETS="/path/to/downloaded-release-assets"
+GATOR_RELEASE_REPOSITORY="OWNER/REPOSITORY"
+GATOR_RELEASE_TAG="vX.Y.Z"
+GATOR_RELEASE_COMMIT="0123456789abcdef0123456789abcdef01234567" # approved release record
+(
+  cd "$GATOR_RELEASE_ASSETS"
+  shasum -a 256 -c SHA256SUMS
+  GATOR_ATTESTATION_POLICY=(
+    --repo "$GATOR_RELEASE_REPOSITORY"
+    --signer-workflow "$GATOR_RELEASE_REPOSITORY/.github/workflows/main.yml"
+    --signer-digest "$GATOR_RELEASE_COMMIT"
+    --source-ref "refs/tags/$GATOR_RELEASE_TAG"
+    --source-digest "$GATOR_RELEASE_COMMIT"
+    --deny-self-hosted-runners
+  )
+  while read -r digest subject; do
+    [ -n "$digest" ]
+    gh attestation verify "$subject" "${GATOR_ATTESTATION_POLICY[@]}" \
+      --predicate-type 'https://slsa.dev/provenance/v1'
+  done < SHA256SUMS
+  gh attestation verify SHA256SUMS "${GATOR_ATTESTATION_POLICY[@]}" \
+    --predicate-type 'https://slsa.dev/provenance/v1'
+  gh attestation verify "Gator-$GATOR_RELEASE_TAG-arm64.dmg" \
+    "${GATOR_ATTESTATION_POLICY[@]}" --predicate-type 'https://cyclonedx.org/bom'
+)
+GATOR_EXPECTED_TEAM_ID="$GATOR_EXPECTED_TEAM_ID" \
+  bash packages/server/scripts/install-gator.sh \
+    "$GATOR_RELEASE_ASSETS/Gator-$GATOR_RELEASE_TAG-arm64.dmg"
+```
+
+Keep `gator-rcs-corresponding-source.tar.gz` available beside every distributed DMG. It contains the
+same-tag sidecar source, vendored Go dependencies, exact offline build command, and a checksummed
+internal inventory; the workflow rejects it unless that offline build matches the tracked sidecar.
+
+Use the approved public Developer Team ID, not a value copied from the candidate itself. The
+installer validates the DMG and contained app independently, mounts read-only, pins the ARM64
+architecture, bundle/signature identifier, Team ID, Developer ID authority, secure timestamp,
+notarization staple, and Gatekeeper result, then stages a root-owned copy. The installed tree is
+also marked user-immutable, so the logged-in administrator cannot replace it through the otherwise
+writable `/Applications` directory without the trusted installer's explicit `sudo` step. The
+installer moves an existing app to a private rollback location and restores and relaunches it
+automatically if final identity, permissions, or launch checks fail. It never clears quarantine.
+Remote deployment uses a private random directory, SSH key authentication, and an interactive
+`sudo` prompt; unattended root filesystem access is not supported.
+
+Before a future approved upgrade:
+
+1. Record the installed version, source commit, architecture, macOS version, enabled ingress
+   methods, and the time of the change.
+2. Quit Gator and take the offline state backup below. Verify the separate message archive if it is
+   part of the recovery objective.
+3. Keep the previous app artifact and the matching pre-upgrade state backup together. Do not run an
+   older binary against state already changed by a newer version; backward database compatibility is
+   not guaranteed.
+4. Define a health check before changing anything: local dashboard, authenticated API, send/receive,
+   notifications, and any enabled RCS or remote-ingress path.
+
+A rollback means restoring both the previous app artifact and its matching offline state. Preserve
+the failed post-upgrade state for diagnosis first. This rollback procedure remains unproven until the
+live Mac drill recorded under DOC-03 is complete.
+
+## Liveness and optional watchdog health
+
+Gator's built-in **Auto Start** setting controls whether the packaged app is launched at the next
+login. It does not detect a running-but-unresponsive process. An operator who requires automatic
+hang recovery may install a separate per-user `launchd` watchdog, but that watchdog is host
+configuration—not part of the Gator artifact—and must be reviewed for the exact app path and port.
+
+Use the unauthenticated loopback liveness route for the watchdog. The example port is the fresh-
+install default; replace it with the host's configured plain-HTTP port. Keep a short request deadline
+so an unresponsive daemon cannot also hang its watchdog.
+
+```bash
+GATOR_PORT="1234"
+curl --fail --silent --show-error --max-time 5 \
+  "http://127.0.0.1:${GATOR_PORT}/api/v1/ping"
+# Expected exact body: {"pong":true}
+```
+
+`/api/v1/ping` and `/api/v1/health` prove only that the HTTP process can answer a minimal request.
+They deliberately do not expose subsystem details. `GET /api/v1/admin/health` is the richer
+aggregate, but it is restricted to the Electron shell's per-boot local-admin capability. Do not
+copy that capability into a watchdog file or weaken the route to make it scriptable. Review the
+dashboard's service status and alerts separately for RCS, notifications, TLS, a public tunnel, and
+retired Private API compatibility state that still needs cleanup. A service is required for that
+installation whenever the operator has enabled or configured it; a disabled service is optional.
+Failure of an enabled service is an incident, but it should not automatically restart an otherwise
+healthy iMessage server.
+
+The repository keeps a non-executable quarantine marker at
+[`docs/ops/gator-watchdog.sh`](ops/gator-watchdog.sh) so links to the old host-specific incident
+artifact fail safely. It exits without monitoring or recovery and contains none of the former kill
+logic. Do not copy, install, source, or derive a watchdog from that file. If this installation needs
+an external watchdog, create and review a host-owned implementation against all of these rules:
+
+1. Replace its app path, port, log path, counter-file names, and LaunchAgent label for the target
+   account. Never copy addresses or paths from `PROD_OPS.md`.
+2. Run it as the same logged-in user as Gator. Do not use a system LaunchDaemon or root; those
+   contexts have different Keychain and macOS privacy permissions.
+3. Require multiple consecutive failed liveness probes before restart (the reviewed example uses
+   three 30-second failures) and clear the counter after a successful probe. This delay prevents a
+   brief busy period from causing a restart loop.
+4. Stop or restart only a `launchd` job or exact process identity that the watchdog itself owns and
+   has revalidated. Never use `pkill -f`, process-name matching, or `lsof | xargs kill` listener
+   cleanup; a port number does not prove process ownership.
+5. Keep the watchdog log owner-only and record only timestamps and fixed health states—never URLs
+   containing grants, passwords, configuration rows, tokens, or raw daemon output.
+
+For an installed per-user watchdog, this read-only check shows whether `launchd` knows the job and
+whether recent probes failed. Substitute the deployed label and log path.
+
+```bash
+GATOR_WATCHDOG_LABEL="com.example.gator.watchdog"
+GATOR_WATCHDOG_LOG="$HOME/Library/Logs/gator-watchdog.log"
+launchctl print "gui/$(id -u)/${GATOR_WATCHDOG_LABEL}" | \
+  grep -E 'state|run interval|last exit code'
+tail -n 50 "$GATOR_WATCHDOG_LOG"
+```
+
+A production-like acceptance drill must record the exact artifact/commit, macOS version, port,
+watchdog configuration checksum, failure threshold, timestamps, and sanitized result. In a planned
+maintenance window, suspend only the exact daemon process long enough to cross the configured
+threshold, observe the expected failed-probe count and bounded restart, and confirm a fresh liveness
+response plus every enabled service afterward. Keep the process identifier and private paths out of
+shared evidence. If automatic recovery fails or flaps, disable the watchdog, resume/reopen Gator
+manually, and treat that result as a release blocker rather than increasing kill scope.
+
+## Offline application-state backup
+
+The following example uses only synthetic destinations. Choose an owner-only encrypted destination
+and substitute its path. Quit Gator first so every SQLite database and sidecar file is consistent.
+
+```bash
+GATOR_STATE_DIR="$HOME/Library/Application Support/gator-server"
+GATOR_BACKUP_DIR="/Volumes/ExampleBackup/Gator/state-YYYYMMDD-HHMMSS"
+
+osascript -e 'quit app "Gator"'
+# Confirm Gator and its helper processes have exited before continuing.
+install -d -m 700 "$GATOR_BACKUP_DIR"
+ditto "$GATOR_STATE_DIR" "$GATOR_BACKUP_DIR"
+chmod -R u+rwX,go-rwx "$GATOR_BACKUP_DIR"
+test -f "$GATOR_BACKUP_DIR/config.db"
+sqlite3 "$GATOR_BACKUP_DIR/config.db" 'PRAGMA quick_check;'
+```
+
+`PRAGMA quick_check` must print `ok`. A successful copy does not prove vaulted credentials can be
+decrypted: the original login-Keychain data key must still be present. Never delete or replace the
+Gator secrets data-key item while diagnosing a backup.
+
+Do not copy only `config.db` while leaving its `-wal`/`-shm` files or neighboring state from another
+point in time. Back up the whole directory while the app is stopped. Back up custom certificate/key
+paths separately, if configured. The message archive has its own destination and lifecycle.
+
+## Restore or rollback application state
+
+Restore only a complete, stopped-state backup to the same macOS account with the matching Keychain.
+First move the current state aside so recovery is reversible; never merge a backup into a live state
+directory.
+
+```bash
+GATOR_STATE_DIR="$HOME/Library/Application Support/gator-server"
+GATOR_RESTORE_SOURCE="/Volumes/ExampleBackup/Gator/state-YYYYMMDD-HHMMSS"
+GATOR_PREVIOUS_STATE="${GATOR_STATE_DIR}.pre-restore-YYYYMMDD-HHMMSS"
+
+test -d "$GATOR_RESTORE_SOURCE"
+test -f "$GATOR_RESTORE_SOURCE/config.db"
+test ! -e "$GATOR_PREVIOUS_STATE"
+sqlite3 "$GATOR_RESTORE_SOURCE/config.db" 'PRAGMA quick_check;'
+osascript -e 'quit app "Gator"'
+# Confirm Gator and its helper processes have exited before continuing.
+mv "$GATOR_STATE_DIR" "$GATOR_PREVIOUS_STATE"
+ditto "$GATOR_RESTORE_SOURCE" "$GATOR_STATE_DIR"
+chmod -R u+rwX,go-rwx "$GATOR_STATE_DIR"
+open -a Gator
+```
+
+After restart, verify local authentication and each enabled service before restoring public ingress.
+If startup or credential hydration fails, quit Gator, preserve the failed restored directory, and
+move `GATOR_PREVIOUS_STATE` back. A backup moved to a different account or Mac will not decrypt
+vaulted credentials unless the original Keychain data key was migrated through an approved macOS
+Keychain process.
+
+**Reset Gator is not a restore tool.** It deletes selected configuration database files and the
+message cursor, then returns to first-run setup. It does not import a message archive, prove secure
+erasure, or replace an incident backup.
+
+**Erase All Local Gator Data is a separate destructive action.** It uses a native macOS confirmation,
+strictly stops the daemon, closes the renderer/session writers, commits and stages the fixed erase
+set, and launches a detached fixed-path eraser. That eraser gives the captured Electron browser and
+helper process IDs one five-minute exit window, then fails with the durable marker retained if any
+remain. Only after they are gone does it remove this closed allowlist:
+Gator's `gator-server` application-state root; its logs, session/crash/preferences/cache data; the
+exact `bluebubbles-helper/uploads/gator-server` staging child and only the exact, identity-frozen
+legacy `gator-upload-*`/`gator-icon-*` version-4 UUID children present when the durable marker was
+committed (never their shared parent and never a later matching-looking child); the built-in
+`~/Library/LaunchAgents/com.gator.server.plist`; and the exact accounts owned by Keychain service
+`com.gator.server`. A durable pending marker makes the operation monotonic: if the process stops or
+the login Keychain is locked, Gator will not start a replacement daemon and will resume the same
+bounded erase when reopened. The marker is removed only after the detached eraser rechecks the
+filesystem and Keychain; Gator quits instead of returning to first-run setup.
+
+A crash while the staging marker itself is being written can leave a malformed or partial marker.
+Startup treats that as a fail-closed condition: it does not start the daemon or guess the frozen
+deletion set, and automatic recovery may be impossible. Preserve the marker and tombstones and use
+operator review; do not delete, replace, or hand-edit them merely to make Gator start.
+
+The erase deliberately preserves Apple Messages, Contacts, and Find My data; macOS TCC privacy
+grants such as Full Disk Access, Contacts, and Automation (revoke those separately in System
+Settings); the legacy
+`bluebubbles-server` state directory and Keychain service; selected Find My import sources; custom
+certificate/key paths, Find My import sources, and exported message backups when they are outside a
+Gator-owned root; Zrok enrollment; the Gator app bundle; signing
+identities; Time Machine or offline backups; and operator-installed watchdog/RCS-refresh scripts,
+plists, logs, and counters. A watchdog can relaunch Gator and create fresh state, so disable an
+operator-managed watchdog first when the goal is for Gator to remain stopped. For the shared Private
+API socket/handshake names, Gator keeps a path-free receipt containing exact filesystem identity and
+the handshake-byte digest. Normal shutdown and privacy erase remove a shared file only while it still
+matches that receipt. Missing, malformed, or mismatched evidence preserves the shared file rather
+than guessing ownership in a directory shared with BlueBubbles. The retired runtime launches no
+Messages or FaceTime process and never issues the old blanket process-name kill.
+
+New sensitive scratch work is created beneath Gator's erased `cache/private-temp` root. Older builds
+used randomized macOS temporary directories for Find My plaintext snapshots, Firefox cookie
+snapshots, image transforms, and certificate-request private keys. Ordinary cleanup removed them,
+but a crash or power loss could have left an old randomized directory whose ownership cannot now be
+proved without risking another application's data. The built-in erase therefore preserves such
+unprovable legacy OS-temp remnants; inspect them only through a separately reviewed forensic cleanup.
+
+If erasure stops before the durable marker is created, no local-data deletion begins; a common cause
+is failure to prove that every daemon service and owned child process stopped. If a marker was
+committed, each launch remains fenced from starting a replacement daemon and retries the same frozen
+erase. Unlock the login Keychain for Keychain-stage failures. Filesystem or marker-stage failures need
+operator review of ownership, permissions, and disk health; do not rename or replace the marker or
+its tombstones by hand. The post-Electron eraser records only a fixed `GatorPrivacyErase` result/stage
+in the macOS unified log; it never logs a path, account value, or secret.
+
+This is logical application-level deletion, not forensic block erasure. The parent pins and repeatedly
+checks directory/file identities, rejects symlinks and unexpected mounts or hard links, and stages
+owned roots by same-parent rename. After every captured Gator process exits, the separate eraser uses
+only its fixed target list and rechecks absence before removing the marker. These checks
+substantially narrow, but cannot eliminate, a malicious same-user pathname swap in the final kernel
+call.
+
+## Built-in self-signed TLS certificate compatibility
+
+Built-in self-signed TLS material lives in the owner-only `certs` directory with mode `0700` and the
+owner-only `self-signed-material.json` record with mode `0600`. The certificate and private key publish
+together in one record. The self-signed record is authoritative whenever it exists. Only when that
+record is absent does Gator read the legacy `key.pem` and `cert.pem` files. Ordinary reuse does not
+create the self-signed record, and a new generation does not rewrite or delete the legacy PEM files.
+
+The self-signed certificate covers `localhost`, `127.0.0.1`, and the configured TLS domain. When
+that domain is blank, Gator instead uses the server-address host. A matching pair is reused only
+when its certificate is genuinely self-signed, currently valid, has more than 30 days remaining,
+and its SAN set exactly matches the required identities with no additional identities. Otherwise Gator
+rotates the complete record. Older LibreSSL builds
+use a SAN-capable configuration fallback; Gator never persists a CN-only certificate. This rotation changes the certificate fingerprint,
+so clients that pin or manually trust it must establish trust again.
+These self-signed identity and expiry checks run only when startup or fallback acquires certificate
+material. There is no live self-signed renewal timer, so an already-running listener does not rotate
+its certificate merely because the 30-day acquisition window is reached.
+
+Stop Gator, then back up and restore the matching whole `certs` directory as part of the matching
+application-state backup. Do not combine a record from one backup with legacy PEM files from another.
+The record contains raw PEM strings in JSON; JSON is not encryption, so the record and its backups
+remain private-key material. Self-signed TLS owns `self-signed-material.json`. ACME owns the distinct
+`acme-account.pem`, `le-material.json`, and legacy `le-key.pem` and `le-cert.pem` names. They stay in
+the same `certs` directory and use the same stopped whole-directory backup. Self-signed generation
+does not rewrite any of those ACME-named files. Only configured custom certificate paths may live
+outside Gator state and require a separate matching backup.
+
+Downgrading has a compatibility risk: an older version does not understand the record and may read
+stale legacy PEM files instead. That can rotate the certificate seen by clients and require trust to
+be established again. Restore the matching whole stopped-state backup rather than copying individual
+certificate files between generations.
+
+## Built-in Let's Encrypt and custom-certificate identity policy
+
+Gator's built-in Let's Encrypt client uses Cloudflare DNS-01 and therefore accepts DNS names only.
+The issuance action rejects an IP address before it rewrites issuance settings or begins ACME,
+account-key, or Cloudflare work. The shared TLS-domain setting may still hold an IP for self-signed
+mode. Let’s Encrypt IP certificates require a different challenge and short-lived certificate
+profile that this client does not implement. The [Let’s Encrypt IP-certificate documentation](https://letsencrypt.org/2025/07/01/issuing-our-first-ip-address-certificate)
+specifically limits IP validation to HTTP-01 or TLS-ALPN-01. Use the built-in self-signed mode or
+supply a custom certificate when clients connect by IP address.
+
+For a custom certificate, Gator verifies that the private key matches the leaf certificate and that
+the leaf is currently within its validity dates. Gator does not choose one configured hostname as
+authoritative in custom mode: a custom certificate may intentionally cover several DNS names or IP
+addresses. The operator must ensure its SANs (the certificate's covered identities), chain, trust,
+key usage, and remaining lifetime satisfy every connecting client and must rotate the files before
+expiry. A mismatch is expected to be rejected by a correctly validating client.
+
+Normal completion, failure, and timeout handling removes certificate scratch directories only after
+the exact OpenSSL child has physically settled. A hard process crash can still leave an owner-only
+`.self-signed-*` directory under `certs` or a `gator-csr-*` directory under `cache/private-temp`; the
+latter may contain a generated private key. Gator deliberately does not sweep discovered directories
+on its next startup. The daemon library has no data-root lease shared by every Electron and direct
+headless entrypoint, so a new process cannot prove that another process is not using a matching name.
+Age, name, contents, or PID alone are not sufficient ownership proof.
+
+The full Gator privacy erase removes the owned user-data root, including both scratch locations, only
+after the captured daemon/process ownership checks settle. Do not recursively delete a discovered
+directory while Gator may be running. A future automatic reaper first needs one process-wide
+data-root lease plus verified existing-child-directory open/removal primitives; until then, retaining
+an owner-only crash remnant is safer than deleting another process's live certificate work.
+
+## Find My key backup and compatibility
+
+New Find My imports use an owner-only `FindMyKeys` directory with mode `0700` and an owner-only
+`findmy-material.json` record with mode `0600`. All three stored values publish together in one record.
+That record is authoritative whenever it exists. Only when that record is absent does Gator read the
+three legacy key files. Ordinary reads do not create the record. An import does not rewrite or delete
+legacy key contents as a cleanup or dual write.
+
+The directory is now `~/Library/Application Support/gator-server/FindMyKeys`. Gator does not
+automatically copy from or erase `~/Library/Application Support/bluebubbles-server/FindMyKeys`,
+because that old path may belong to a concurrently installed BlueBubbles app. After upgrading from a
+build that used the shared path, re-import the extractor output through the Gator dashboard. This is
+an intentional ownership boundary, not evidence that the old BlueBubbles files were deleted.
+
+Stop Gator, then back up and restore the matching whole `FindMyKeys` directory. Do not copy, edit,
+or restore one key file independently. The record uses canonical padded base64 strings.
+Base64 is an encoding, not encryption. The file and every backup still contain sensitive key
+material and require owner-only encrypted storage.
+
+Downgrading has a compatibility risk: an older version does not understand the record and may read
+stale legacy files instead. Restore the complete matching directory backup when rolling back, and
+verify Find My status and decryption before discarding either state generation.
+
+## Password rotation and device revocation
+
+Prefer a separate scoped credential for each client version that advertises support. In the local
+dashboard, open **Devices → Paired Client Credentials**, enter a device name, and choose **Create
+Credential**. Electron asks for native confirmation. Copy the returned bearer immediately over a
+trusted channel: Gator retains only its one-way verifier and cannot display it again. The client uses
+it as an HTTP Bearer or as Socket.IO `auth.token`; do not put it in a URL, screenshot, ticket, or log.
+If creation cannot be confirmed, refresh before retrying and revoke any unexpected never-used entry:
+the database commit may have succeeded even though its unrecoverable one-time response was lost.
+
+The credential carries normal client capabilities but no configuration, webhook, log, or credential-
+management authority. Choose **Revoke** beside a lost or retired client. Revocation immediately
+invalidates later requests, disconnects its live sockets, and suppresses future push fanout even if
+the dashboard reports that stale push-row cleanup was incomplete. A previously minted download URL
+can survive only until its existing maximum 120-second expiry. Clients that do not yet support
+`server-info.supports_scoped_device_credentials` must remain on the shared-password migration path
+below.
+
+Scoped sockets receive events only through rooms matching their active capabilities. Managed push
+rows likewise receive only event classes permitted by the active credential; a failed authority read
+suppresses the fanout. Legacy push rows with no credential record retain shared-password compatibility.
+
+The normal profile includes both message and personal-data read access. A deliberately reduced
+profile needs both scopes to mint a short-lived download URL because the single mint endpoint serves
+message media and contact-avatar targets; direct authenticated reads keep their individual scope.
+
+The dashboard displays active credentials first and bounds the visible history to the newest 1,024
+records. Older revoked entries may fall outside that view, but their database tombstones remain in
+force so restoring an old push row does not restore its delivery authority. Push work admitted just
+before revocation may finish; later fanout excludes the revoked device.
+
+On **API & Webhooks**, **Last Used** is the approximate time a matched delivery attempt settled. It
+is updated at most once per minute and is not a delivery receipt. Deleting a webhook prevents new
+matching work, but an attempt already admitted before deletion may finish.
+
+The remote API and Socket.IO surface use one shared server password as a single authentication
+factor. Every new password save must contain at least 15 Unicode characters; use a long generated
+password or passphrase, with no forced mix of uppercase, lowercase, numbers, or symbols. Existing
+shorter passwords remain readable so an upgrade cannot lock out an installation, but the next
+password change must meet the new minimum. Rotate it from the local dashboard under
+**Settings → Connection**, use the **Save password** button, and confirm the setting updated before
+continuing. This follows the single-factor length and no-composition-rule guidance in
+[NIST SP 800-63B](https://pages.nist.gov/800-63-4/sp800-63b.html). Then:
+
+1. Restart Gator to close sockets that joined the authenticated broadcast room before the rotation.
+2. Confirm an old-password client cannot reconnect and one deliberately updated client can.
+3. Update every retained client over a trusted channel. Never place a password in a URL query string;
+   use the client's password field or an `Authorization: Bearer` header.
+
+Query-string password compatibility is off by default. Confirm
+`server-info.legacy_query_auth` is false and keep every retained shared-password client on HTTP
+Bearer auth or Socket.IO `auth.password`. Scoped device credentials use Socket.IO `auth.token`
+without enabling legacy query authentication. Set `BBD_LEGACY_QUERY_AUTH=1` and restart only as a temporary exception for
+a known client that must still be migrated; accepted aliases emit fixed
+`legacy authentication transport observed` warnings containing no credential, URL, client address,
+or request identifier. The compatibility switch is scheduled for removal on **2027-02-01**; the
+same date is advertised as `server-info.legacy_query_auth_removal_date` so clients can surface the
+deadline. Remove the opt-in and restart as soon as the client is updated, and never copy a live
+query URL into a ticket or log.
+
+For attachment bytes, attachment metadata, RCS media, contact avatars, and chat backgrounds, a
+client should authenticate with HTTP Bearer auth or Socket.IO `auth.password`, then mint a relative
+resource URL through `POST /api/v1/download-grants`. Each `downloadGrant` is scoped to one resource
+and expires after at most 120 seconds. `GET`, `HEAD`, and range requests may replay that URL until it
+expires; restarting Gator or rotating the server password invalidates it sooner. The URL is still a
+credential: never share or log it, and configure every reverse proxy and support-log export to
+redact the `downloadGrant` query value.
+
+The **Devices → Manage → Clear Devices** action removes all saved push-notification registrations.
+It does not revoke scoped API access, disconnect sockets, rotate the shared password, or unpair RCS.
+Use the adjacent credential list to revoke a scoped client. A legacy client with the current shared
+password can register again; for a lost legacy client, rotate the password, restart Gator, clear
+registered devices, and reconnect only retained clients.
+
+If Google Messages credentials may be exposed, use the unpair/recovery guidance in
+[RCS_RUNBOOK.md](RCS_RUNBOOK.md#failure-modes). Do not paste cookie material into tickets, chat, or
+logs.
+
+## macOS Keychain failure
+
+Typical signals are `secret store unavailable` in `bbd.log` or a retryable
+`secret_storage_unavailable` error while saving a credential. During that state:
+
+- existing ciphertext is preserved;
+- encrypted cloud, push, DDNS, zrok, and SMB credentials may be unavailable for that run;
+- unrelated public settings can still be saved; and
+- new, changed, or cleared credentials fail closed instead of falling back to plaintext.
+
+Unlock the login Keychain, quit Gator, and reopen it so the startup availability probe runs again.
+Do not repeatedly overwrite credentials, delete `config.db`, delete the Keychain data key, or use
+Reset as the first response. Preserve the logs and state backup before further changes.
+
+If the data key was lost or replaced, the stored ciphertext cannot be decrypted even though it is
+still intact. Restore the matching Keychain through an approved macOS recovery process or rebuild
+the configuration from first-run setup after preserving evidence. This repository has no automated
+Keychain-key export or cross-Mac secret restore.
+
+## Enroll the bundled zrok v2 profile
+
+Gator uses zrok v2.0.4 and requires macOS 15 or newer. zrok v2 stores its profile in `~/.zrok2`; it
+does not read or migrate an existing v1 `~/.zrok` profile. Enroll v2 once before selecting Zrok in
+the dashboard. Gator never forwards a saved legacy token to the child process.
+
+The upstream CLI still requires the enable token as a positional argument. The following zsh form
+keeps the secret out of shell history, but it is briefly visible in the `zrok2` process arguments;
+run it only on the trusted server Mac and do not capture the process list while it runs. Adjust the
+app path if Gator is installed somewhere other than `/Applications`:
+
+```zsh
+ZROK2_BIN="/Applications/Gator.app/Contents/Resources/appResources/macos/daemons/zrok/arm64/zrok"
+read -rs "ZROK2_TOKEN?zrok v2 enable token: "
+printf '\n'
+"$ZROK2_BIN" enable "$ZROK2_TOKEN" --headless
+unset ZROK2_TOKEN ZROK2_BIN
+```
+
+Selecting Zrok then starts an open, public, headless share owned directly by Gator. It does not use
+a separately running zrok agent, mutate profile names, or reuse retired reserved-share settings.
+
+## Disable public exposure
+
+For routine containment in the local dashboard:
+
+1. Under **Settings → Connection → Proxy Setup**, choose **LAN URL**. If zrok is active, use
+   **Disable Zrok** and confirm the share stopped. This leaves the separately enrolled local zrok
+   profile unchanged.
+2. In **TLS / HTTPS**, turn off **Serve HTTPS (TLS) for remote clients**, then restart Gator because
+   listener-setting changes take effect after restart.
+3. Turn off **Keep a Cloudflare DNS record pointed at this server** if it is enabled. This stops Gator
+   updating the record; it does not delete the existing DNS record or close a port.
+4. Disable any router port-forward, firewall exception, Caddy/nginx/other reverse proxy, or third-party
+   tunnel separately. Those controls are outside this repository.
+
+LAN URL intentionally binds the plain HTTP listener to the Mac's network interfaces, so devices on
+the LAN may still connect. For complete network isolation, disconnect or firewall the host. Verify
+containment from an external network as well as locally; that live verification remains a DOC-03
+acceptance drill.
+
+## Collect and redact logs safely
+
+Warnings, errors, and fatal events are written to rotating owner-only `bbd.log` files. The logger
+redacts values in structured objects whose keys look secret, but already-interpolated strings cannot
+be reliably scrubbed. Treat every log as sensitive.
+
+1. Note the incident time and timezone before restarting anything.
+2. Use **Open Log Location** and copy the relevant generations into a new owner-only support folder.
+   Preserve the originals unchanged.
+3. Search the copy for likely credentials without printing matching lines:
+
+   ```bash
+   GATOR_SUPPORT_DIR="$HOME/Desktop/gator-support-YYYYMMDD-HHMMSS"
+   chmod -R u+rwX,go-rwx "$GATOR_SUPPORT_DIR"
+   rg -l -i \
+     'authorization|bearer|password|token|secret|cookie|[?&](guid|password|token|downloadGrant)=' \
+     "$GATOR_SUPPORT_DIR"
+   ```
+
+4. In a local editor, redact credential values (including every `downloadGrant` query value), Google
+   cookies, email addresses, phone numbers, message content, attachment names, filesystem paths,
+   public IPs, and hostnames not needed for the diagnosis. Re-run the search and manually inspect the
+   result before sharing.
+5. Share only the minimum redacted copy through an approved channel. Never attach `config.db`, its
+   sidecars, `rcs-session.json`, idempotency databases, private keys, a Keychain export, or an entire
+   application-state directory to a support request.
+
+**Clear Logs** permanently removes the dashboard's retained memory entries, app-owned rotating and
+startup log files, and stored client error reports. Preserve incident evidence first. It does not
+remove unrelated application state or copies already exported to a shell, support folder, or CI
+artifact.
+
+## Incident-response checklist
+
+1. **Record:** time, version/commit, macOS version, symptoms, affected clients, and enabled ingress.
+2. **Preserve:** copy logs and take a stopped-state backup before Reset, reinstall, or cleanup.
+3. **Contain:** disable zrok, built-in TLS, DDNS updates, and external ingress as applicable.
+4. **Revoke:** rotate the server password, restart Gator, clear push devices, and unpair or rotate
+   third-party credentials whose exposure is plausible.
+5. **Recover:** unlock/restart for Keychain failures; follow [RCS recovery](RCS_RUNBOOK.md#failure-modes);
+   use [message-backup recovery boundaries](MESSAGE_BACKUP.md#restore-notes) for archived content.
+6. **Verify:** check local health first, then retained clients, then each deliberately restored public
+   path. Confirm old credentials and removed devices cannot reconnect or receive pushes.
+7. **Review:** retain a timeline, root cause, exact recovery evidence, and follow-up owner. Never put
+   secrets in the incident record.
+
+## Packaged Mac accessibility acceptance
+
+This checklist is required before a production release, but it is deliberately **unexecuted** until
+an exact packaged artifact is available in a graphical macOS session. Completing repository tests or
+reviewing this document is not evidence that the checklist passed. Record the artifact version and
+commit, macOS version, test date, and operator with the results; keep private messages, contacts,
+account names, paths, and credentials out of screenshots and notes.
+
+- Use VoiceOver for first-run setup, every route, and every critical admin action, including Home,
+  Devices, Contacts, Scheduled Messages, Message Backup, Webhooks, RCS, Notifications/FCM/Web Push,
+  Alerts, Logs, Local API/OpenAPI, and Settings controls. Confirm headings, landmarks, labels,
+  progress, status, and errors are announced meaningfully and that polling does not create repeated
+  noisy announcements.
+- Complete every critical admin action with the keyboard only. Record the
+  Tab/Shift+Tab/arrow/Enter/Space/Escape path, visible focus, skip-link behavior, menu and drawer
+  operation, and any unreachable action or keyboard trap.
+- At 200% zoom, review every route plus representative dialogs, menus, errors, loading states, and
+  wide tables. No primary action, status, or error may be clipped, obscured, or available only by
+  document-level horizontal scrolling.
+- Enable **Reduce Motion** in macOS and repeat walkthrough transitions, refresh/loading indicators,
+  drawer navigation, and dialog interactions. Motion must be removed or reduced without hiding
+  progress or completion state.
+- For every representative modal and native-confirmation handoff, prove initial focus, contained
+  forward/reverse traversal, Escape behavior where cancellation is allowed, and focus return to the
+  persistent opener after close, rejection, or completion.
+- Exercise the packaged Electron window at its 900-pixel minimum width, then exercise the browser UI
+  at 320 and 390 pixels. Confirm the mobile drawer, tables' named scroll regions, dialogs, forms, and
+  primary actions remain visible and keyboard reachable without document-level overflow.
+
+Any serious or critical accessibility defect blocks the release. Record a reproducible follow-up for
+every failure and rerun the affected flow on the corrected exact artifact. This checklist becomes
+acceptance evidence only after its dated results are attached to the release record; unchecked or
+partially run items remain open UI-09/LIVE-01 work. Any genuinely unavoidable exception must record
+its owner, reason, and expiry date; an unexplained or open-ended exception is a release blocker.
+
+## Release verification checklist
+
+These commands are required evidence, not a claim that the current checkout passes. Run them on the
+exact reviewed commit with Node 24.19.0. Any failure blocks the artifact.
+
+Repository source keeps `.github/workflows/main.yml` manual-only. A dispatch rejects branches,
+unprotected tags, prerelease spellings, tags whose version differs from any reviewed manifest, and
+tagged commits that are not reachable from the protected default branch. The exact tagged commit must
+pass the complete reusable CI graph before the signing job can enter the protected `production`
+environment. The signing job rejects anything except an ARM64 macOS 15 runner with Node 24.19.0,
+uses `--publish never`, and notarizes/staples both the final app and the final signed DMG. Same-ref
+attempts are serialized and never cancel an older attempt; an ordinary push cannot invoke the graph.
+
+Authority is deliberately split across jobs:
+
+| Job | Maximum GitHub token permission | Credentials or result |
+| --- | --- | --- |
+| Validate protected tag | `contents: read` | No secrets; exports only validated tag, version, and commit. |
+| Reusable complete CI | `contents: read` | No inherited release secrets. |
+| Build/sign/notarize | `contents: read` | Protected `production` environment owns the Apple material; uploads one seven-day internal candidate artifact. |
+| Attest | `contents: read`, `id-token: write`, `attestations: write`, `artifact-metadata: write` | Attests all six checksummed files plus `SHA256SUMS`, and binds the CycloneDX dependency SBOM to the DMG. |
+| Create draft | `contents: write`, `attestations: read` | Pins every attestation to this workflow, protected tag, exact commit, and a GitHub-hosted runner; re-peels the live tag; then creates a draft release last. It has no Apple credentials. |
+
+Electron Builder has no publishing provider and every package invocation says `--publish never`.
+The draft job uploads only the DMG, dependency SBOM, final native-binary manifest, embedded build
+metadata, release-evidence manifest, `gator-rcs-corresponding-source.tar.gz`, and `SHA256SUMS`. It
+does not regenerate or rename them after attestation. A workflow failure cannot create a public
+release; a partial upload can leave only a draft, which the owner must inspect and deliberately
+delete before retrying.
+
+Before treating that graph as enforced, the repository owner must complete and record these hosted
+settings on the default branch:
+
+1. Commit the reviewed workflows, then require the exact **Required CI gate** check in branch
+   protection or a repository ruleset. Require pull requests and prevent an unreviewed direct push
+   from replacing the workflow that defines the check.
+2. Protect stable `vX.Y.Z` tags and create the `production` environment. Require an independent
+   reviewer and restrict deployments to that protected tag rule. Store only these environment
+   secrets: `GATOR_DEVELOPER_ID_P12_BASE64`, `GATOR_DEVELOPER_ID_P12_PASSWORD`, and
+   `GATOR_NOTARY_API_KEY_P8_BASE64`. Store the public identifiers as environment variables:
+   `GATOR_APPLE_TEAM_ID`, `GATOR_NOTARY_KEY_ID`, and `GATOR_NOTARY_ISSUER_ID`.
+3. Capture one clean hosted run plus deliberately failing missing-secret, wrong-Team-ID, unprotected-
+   tag, architecture, notarization, and cleanup runs. Record the commit/ref, runner image and
+   `uname -m`, Node architecture, job durations, required-check result, draft URL, artifact digest,
+   and proof that no failure created a public release or retained signing material.
+4. If the GitHub plan does not permit private-repository branch/ruleset or environment protections,
+   keep publishing disabled. Do not substitute an unenforced status badge or a local run.
+
+Freeze the candidate before running the merge boundary. Stop every editor, agent, watcher, and other
+process that can write source; then capture both the exact commit and the complete dirty-state record
+outside the checkout. After the final command, capture them again. A changed commit or any status
+difference invalidates the entire run even when every command printed green; do not splice results
+from before and after a source change.
+
+```bash
+candidate_evidence_dir="$(mktemp -d /tmp/gator-candidate-verify.XXXXXX)"
+candidate_sha="$(git rev-parse HEAD)"
+git status --porcelain=v1 --untracked-files=all > "$candidate_evidence_dir/status.before"
+
+# Run the verification block below without any concurrent source writer.
+
+test "$(git rev-parse HEAD)" = "$candidate_sha"
+git status --porcelain=v1 --untracked-files=all > "$candidate_evidence_dir/status.after"
+cmp "$candidate_evidence_dir/status.before" "$candidate_evidence_dir/status.after"
+```
+
+Preserve the candidate SHA and both status files with the verification record. Do not describe a run
+against the present uncommitted remediation tree as frozen merely because its status stayed stable;
+FP-002 still requires a reviewed, committed candidate containing every replacement file.
+
+```bash
+nvm use
+node --version
+npm ci --ignore-scripts
+npm rebuild better-sqlite3 --ignore-scripts=false
+npm run check
+npm run build:equivalence
+node --test scripts/release-workflow.test.mjs scripts/native-binary-manifest.test.mjs scripts/native-binary-runtime.test.mjs scripts/package-smoke-security.test.mjs scripts/verify-packaged-app.test.mjs scripts/operator-runbook.test.mjs
+```
+
+The next command re-enables only the reviewed `better-sqlite3` rebuild needed by the Node checks.
+`npm run build:equivalence` runs the exact
+nonpublishing `package:smoke` path twice on the same host under one fixed `SOURCE_DATE_EPOCH`, then
+compares the complete unpacked applications. Each underlying build remains ARM64 and uses an
+explicit ad-hoc identity with `--publish never`. This proves only same-host unpacked-app
+repeatability under those fixed inputs. It is not Developer ID signing, DMG-byte reproducibility,
+notarization, stapling, or Gatekeeper evidence and does not establish production trust. The signing
+job creates a run-specific owner-only temporary directory, a random-password auto-locking keychain,
+and exact P12/API-key files. It never grants `security import -A`, immediately removes the imported
+P12, restores the original keychain search list, locks/deletes the temporary keychain, unlinks the
+API key, and fails the job if cleanup or its absence check fails. Developer ID distribution uses no
+provisioning profile, so the workflow creates and deletes none.
+
+Before a draft can be made public, the release owner must record all of the following:
+
+- a clean, reviewed, tagged commit whose required hosted CI checks passed on that exact commit;
+- an explicit, reviewed version change created before the artifact build;
+- complete native-binary provenance and a reviewed SBOM, including final packaged-signature and live
+  public-tunnel compatibility evidence for the bundled zrok v2 release;
+- Developer ID signatures for the outer app and every required nested executable, with the exact
+  per-role entitlement assignments above;
+- successful Apple notarization and stapling, followed by Gatekeeper assessment on a clean Mac;
+- architecture/capability checks proving the only advertised target is a thin ARM64 build, every
+  enabled native feature has its reviewed ARM64 payload, and the retired Private API directory is absent;
+- install, upgrade, state restore, rollback, and public-ingress tests on production-like Macs; and
+- the protected workflow's checksum and GitHub attestation verification; and
+- independent approval to publish the exact already-attested draft without rebuilding it.
+
+Local artifact-inspection commands for a trusted candidate include the following synthetic paths.
+They must all succeed before installation, but cannot substitute for the notarization record and
+live drills above.
+
+```bash
+GATOR_APP="/path/to/Gator.app"
+GATOR_DMG="/path/to/Gator-vX.Y.Z-arm64.dmg"
+GATOR_REPOSITORY="OWNER/REPOSITORY"
+GATOR_TAG="vX.Y.Z"
+GATOR_COMMIT="0123456789abcdef0123456789abcdef01234567"
+gh attestation verify "$GATOR_DMG" --repo "$GATOR_REPOSITORY" \
+  --signer-workflow "$GATOR_REPOSITORY/.github/workflows/main.yml" \
+  --signer-digest "$GATOR_COMMIT" --source-ref "refs/tags/$GATOR_TAG" \
+  --source-digest "$GATOR_COMMIT" --deny-self-hosted-runners \
+  --predicate-type 'https://slsa.dev/provenance/v1'
+gh attestation verify "$GATOR_DMG" --repo "$GATOR_REPOSITORY" \
+  --signer-workflow "$GATOR_REPOSITORY/.github/workflows/main.yml" \
+  --signer-digest "$GATOR_COMMIT" --source-ref "refs/tags/$GATOR_TAG" \
+  --source-digest "$GATOR_COMMIT" --deny-self-hosted-runners \
+  --predicate-type 'https://cyclonedx.org/bom'
+codesign --verify --strict --verbose=2 "$GATOR_DMG"
+spctl --assess --type open --context context:primary-signature --verbose=4 "$GATOR_DMG"
+xcrun stapler validate "$GATOR_DMG"
+codesign --verify --deep --strict --verbose=2 "$GATOR_APP"
+spctl --assess --type execute --verbose=4 "$GATOR_APP"
+xcrun stapler validate "$GATOR_APP"
+```
+
+### Signing credential rotation and legacy cleanup
+
+For planned rotation, create the replacement Developer ID certificate and restricted App Store
+Connect API key first, replace only the three protected secrets, update the three public identifiers
+if they changed, and build a new version/tag. After the replacement candidate passes the complete
+checklist, revoke the old certificate/API key in Apple's portals and remove every exported copy.
+For suspected compromise, stop approving the `production` environment immediately, remove its P12
+and API-key secrets, revoke both credentials at Apple, preserve sanitized workflow evidence, and do
+not resume until a new key/certificate and new tagged candidate pass. Never place a P12, private key,
+password, API-key contents, or Keychain export in a ticket, log, release asset, or repository secret.
+
+Older developer machines may still contain the retired self-signed identity at
+`~/Library/Keychains/gator-signing.keychain-db` and raw material under `~/.gator-signing` (including
+an unencrypted private key, P12, and password files). Current source never reads or unlocks either
+location. After a trusted Developer ID app is installed, its matching rollback window has expired,
+and every old local artifact is retired, delete that exact keychain with `security delete-keychain`,
+move the exact `.gator-signing` directory to an approved recoverable quarantine, then permanently
+remove it and its backups under the organization's retention policy. Do this on every former build
+host. A self-signed certificate has no central revocation service, so removing all private-key/P12
+copies, old app artifacts, Keychain entries, and obsolete macOS privacy entries is the revocation
+procedure. Do not delete the login Keychain or any broader Keychains directory.
+
+Until all hosted settings and live acceptance conditions are met, keep every release in draft and
+do not install by bypassing Gatekeeper. The broader dependency and binary policy is documented in
+[DEPENDENCY_SECURITY_POLICY.md](DEPENDENCY_SECURITY_POLICY.md), and open release/DOC-03 work is
+tracked in [REMEDIATION_PLAN_2026-08-03.md](../REMEDIATION_PLAN_2026-08-03.md).

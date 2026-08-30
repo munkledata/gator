@@ -1,15 +1,37 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs/promises";
-import { buildActionOperations, buildMentionParts } from "../src/api/operations/actionOperations";
+import os from "node:os";
+import path from "node:path";
+import {
+    ACTION_OPERATION_ERROR_CAPABILITIES,
+    buildActionOperations,
+    buildMentionParts,
+    UNSUPPORTED_RCS_ACTION_ERRORS
+} from "../src/api/operations/actionOperations";
 import { executeOperation } from "../src/api/execute";
+import { generateOpenApi } from "../src/api/openapi";
+import { OperationRegistry } from "../src/api/registry";
 import { MessageSender } from "../src/messaging/MessageSender";
 import { RcsSendError } from "../src/rcs/RcsSender";
 import { AppleScriptFallback, type AppleScriptRunner } from "../src/messaging/appleScriptFallback";
-import type { PrivateApiTransport, TransportRequest, TransportResponse } from "../src/private-api/PrivateApiTransport";
+import {
+    PrivateApiTransportError,
+    type PrivateApiTransport,
+    type TransportRequest,
+    type TransportResponse
+} from "../src/private-api/PrivateApiTransport";
 import { createConsoleLogger } from "../src/core/logger";
 import { IdempotencyCache } from "../src/messaging/IdempotencyCache";
+import { SqliteIdempotencyStore } from "../src/messaging/SqliteIdempotencyStore";
 import type { SendResult } from "../src/messaging/MessageSender";
+import {
+    RcsMediaDispatchGate,
+    SecureBufferedAttachmentStager,
+    UploadConcurrencyGate
+} from "../src/api/attachmentUploadRoutes";
+import { FakeAttachmentStager } from "./fixtures/fakeAttachmentStager";
+import { assertGenericInternalError } from "./fixtures/assertInternalError";
 
 const silent = createConsoleLogger("t", { level: "fatal" });
 const ctx = { logger: silent };
@@ -28,6 +50,13 @@ class FakeTransport implements PrivateApiTransport {
     }
     onEvent(): void {}
     async stop(): Promise<void> {}
+}
+
+class UnknownOutcomeTransport extends FakeTransport {
+    override async send(req: TransportRequest): Promise<TransportResponse> {
+        this.requests.push(req);
+        throw new PrivateApiTransportError("outcome_unknown", "helper acknowledgement was lost");
+    }
 }
 
 class FakeRunner implements AppleScriptRunner {
@@ -55,10 +84,376 @@ function setup(connected = true) {
     const transport = new FakeTransport();
     transport.connected = connected;
     const runner = new FakeRunner();
-    const sender = new MessageSender(transport, new AppleScriptFallback(runner, silent), silent);
+    const attachmentStager = new FakeAttachmentStager();
+    const sender = new MessageSender(transport, new AppleScriptFallback(runner, silent), silent, attachmentStager);
     const list = buildActionOperations({ sender, chatReader: fakeChatReader });
-    return { transport, runner, by: (n: string) => list.find(o => o.name === n)! };
+    return { transport, runner, attachmentStager, by: (n: string) => list.find(o => o.name === n)! };
 }
+
+const EXAMPLED_ACTION_NAMES = [
+    "send-message",
+    "new-chat",
+    "send-attachment",
+    "send-contact",
+    "send-reaction",
+    "start-typing",
+    "mark-chat-read"
+] as const;
+
+test("supported action results have runtime response contracts and examples", () => {
+    const transport = new FakeTransport();
+    const sender = new MessageSender(
+        transport,
+        new AppleScriptFallback(new FakeRunner(), silent),
+        silent,
+        new FakeAttachmentStager()
+    );
+    const operations = buildActionOperations({ sender, chatReader: fakeChatReader });
+    const exampled = operations.filter(operation => EXAMPLED_ACTION_NAMES.includes(
+        operation.name as (typeof EXAMPLED_ACTION_NAMES)[number]
+    ));
+
+    assert.equal(exampled.length, EXAMPLED_ACTION_NAMES.length);
+    assert.ok(exampled.every(operation => operation.outputSchema));
+    assert.ok(exampled.every(operation => (operation.examples?.length ?? 0) > 0));
+
+    const retired = operations.filter(operation =>
+        Object.hasOwn(UNSUPPORTED_RCS_ACTION_ERRORS, operation.name)
+    );
+    assert.ok(retired.every(operation => operation.outputSchema));
+    assert.ok(retired.every(operation => operation.examples === undefined));
+});
+
+test("unsupported RCS actions publish exact runtime and OpenAPI contracts", () => {
+    const sender = new MessageSender(
+        new FakeTransport(),
+        new AppleScriptFallback(new FakeRunner(), silent),
+        silent,
+        new FakeAttachmentStager()
+    );
+    const operations = buildActionOperations({ sender, chatReader: fakeChatReader });
+    const document = generateOpenApi(new OperationRegistry().registerAll(operations), {
+        title: "Unsupported RCS action contracts",
+        version: "1.0.0"
+    }) as Record<string, any>;
+    const inventoriedNames = Object.keys(UNSUPPORTED_RCS_ACTION_ERRORS).sort();
+    const namesPublishingUnsupportedRcs = operations
+        .filter(operation => operation.errors?.some(error => error.type === "unsupported_rcs_action"))
+        .map(operation => operation.name)
+        .sort();
+    assert.deepEqual(
+        namesPublishingUnsupportedRcs,
+        inventoriedNames,
+        "every unsupported RCS action is present in the exact error inventory"
+    );
+
+    for (const [name, expectedError] of Object.entries(UNSUPPORTED_RCS_ACTION_ERRORS)) {
+        const operation = operations.find(candidate => candidate.name === name);
+        assert.ok(operation);
+        assert.deepEqual(
+            operation.errors?.filter(error => error.type === "unsupported_rcs_action"),
+            [expectedError],
+            `${name} publishes its exact unsupported RCS error`
+        );
+        const path = operation.path.replace(/:([A-Za-z0-9_]+)/g, "{$1}");
+        const documented = document.paths[path][operation.method.toLowerCase()];
+        assert.deepEqual(
+            documented.responses["400"].content["application/json"].examples.unsupported_rcs_action.value,
+            {
+                status: 400,
+                message: "Bad Request",
+                error: {
+                    message: expectedError.exampleMessage,
+                    type: "unsupported_rcs_action",
+                    retryable: false
+                }
+            }
+        );
+    }
+});
+
+test("unsupported RCS mutations fail before iMessage dispatch when the bridge is disabled or unwired", async () => {
+    type UnsupportedMutationName = Exclude<
+        keyof typeof UNSUPPORTED_RCS_ACTION_ERRORS,
+        "stop-typing" | "mark-chat-unread"
+    >;
+    const rcsGuid = "rcs;-;unsupported-mutation";
+    const ordinaryChatGuid = "iMessage;-;ordinary-chat";
+    const cases = [
+        {
+            label: "edit by chat guid",
+            name: "edit-message",
+            input: { guid: "ordinary-message", chatGuid: rcsGuid, editedText: "changed" }
+        },
+        {
+            label: "edit by message guid",
+            name: "edit-message",
+            input: { guid: "rcs-message", chatGuid: ordinaryChatGuid, editedText: "changed" }
+        },
+        {
+            label: "unsend by chat guid",
+            name: "unsend-message",
+            input: { guid: "ordinary-message", chatGuid: rcsGuid }
+        },
+        {
+            label: "unsend by message guid",
+            name: "unsend-message",
+            input: { guid: "rcs-message", chatGuid: ordinaryChatGuid }
+        },
+        { label: "rename", name: "rename-chat", input: { guid: rcsGuid, displayName: "Changed" } },
+        {
+            label: "participant update",
+            name: "update-participant",
+            input: { guid: rcsGuid, action: "add", address: "+15551234567" }
+        },
+        { label: "leave", name: "leave-chat", input: { guid: rcsGuid } },
+        { label: "remove group icon", name: "remove-group-icon", input: { guid: rcsGuid } },
+        { label: "delete chat", name: "delete-chat", input: { guid: rcsGuid } },
+        {
+            label: "delete message by chat guid",
+            name: "delete-message",
+            input: { guid: "ordinary-message", chatGuid: rcsGuid }
+        },
+        {
+            label: "delete message by message guid",
+            name: "delete-message",
+            input: { guid: "rcs-message", chatGuid: ordinaryChatGuid }
+        }
+    ] as const satisfies ReadonlyArray<{
+        label: string;
+        name: UnsupportedMutationName;
+        input: Record<string, unknown>;
+    }>;
+    assert.deepEqual(
+        [...new Set(cases.map(item => item.name))].sort(),
+        Object.keys(UNSUPPORTED_RCS_ACTION_ERRORS)
+            .filter(name => name !== "stop-typing" && name !== "mark-chat-unread")
+            .sort(),
+        "every inventoried unsupported mutation has a pre-dispatch runtime case"
+    );
+
+    type RcsDeps = Pick<Parameters<typeof buildActionOperations>[0], "rcsSender" | "rcsEnabled">;
+    const disabledSender = {} as NonNullable<RcsDeps["rcsSender"]>;
+    const configurations: ReadonlyArray<{ label: string; deps: RcsDeps }> = [
+        { label: "unwired", deps: {} },
+        { label: "disabled", deps: { rcsSender: disabledSender, rcsEnabled: () => false } }
+    ];
+
+    for (const configuration of configurations) {
+        const transport = new FakeTransport();
+        const runner = new FakeRunner();
+        const sender = new MessageSender(
+            transport,
+            new AppleScriptFallback(runner, silent),
+            silent,
+            new FakeAttachmentStager()
+        );
+        const operations = buildActionOperations({
+            sender,
+            chatReader: fakeChatReader,
+            ...configuration.deps
+        });
+
+        for (const item of cases) {
+            const operation = operations.find(candidate => candidate.name === item.name);
+            assert.ok(operation);
+            const response = await executeOperation(operation, { input: item.input, credential: "pw" }, ctx, auth);
+            assert.equal(response.status, 400, `${configuration.label} ${item.label} rejects RCS`);
+            assert.equal(response.error?.type, "unsupported_rcs_action");
+            assert.equal(response.error?.retryable, false);
+            assert.equal(response.error?.message, "This action is not supported for RCS.");
+        }
+
+        assert.deepEqual(transport.requests, [], `${configuration.label} RCS mutations never reach the helper`);
+        assert.deepEqual(runner.calls, [], `${configuration.label} RCS mutations never reach AppleScript`);
+    }
+});
+
+test("lowercase RCS chat selectors cannot fall through to iMessage or idempotency", async () => {
+    const chatGuid = "rcs;-;lowercase-selector";
+    const transport = new FakeTransport();
+    const runner = new FakeRunner();
+    const sender = new MessageSender(
+        transport,
+        new AppleScriptFallback(runner, silent),
+        silent,
+        new FakeAttachmentStager()
+    );
+    let idempotencyCalls = 0;
+    const idempotency = {
+        run: async () => {
+            idempotencyCalls += 1;
+            throw new Error("an unavailable lowercase RCS target must not reserve idempotency");
+        }
+    } as unknown as NonNullable<Parameters<typeof buildActionOperations>[0]["idempotency"]>;
+    const operations = buildActionOperations({ sender, chatReader: fakeChatReader, idempotency });
+    const cases = [
+        { name: "send-message", input: { chatGuid, text: "hello", tempGuid: "lowercase-text" } },
+        {
+            name: "send-reaction",
+            input: { chatGuid, messageGuid: "rcs-message", reactionType: "love" }
+        },
+        { name: "start-typing", input: { guid: chatGuid } },
+        { name: "mark-chat-read", input: { guid: chatGuid } }
+    ];
+
+    for (const item of cases) {
+        const operation = operations.find(candidate => candidate.name === item.name);
+        assert.ok(operation);
+        const response = await executeOperation(operation, { input: item.input, credential: "pw" }, ctx, auth);
+        assert.equal(response.status, 503, `${item.name} classifies lowercase RCS before dispatch`);
+        assert.equal(response.error?.type, "rcs_unavailable");
+        assert.equal(response.error?.retryable, true);
+    }
+
+    assert.equal(idempotencyCalls, 0);
+    assert.deepEqual(transport.requests, []);
+    assert.deepEqual(runner.calls, []);
+});
+
+test("RCS availability, bridge and idempotency capabilities stay declared in runtime and OpenAPI contracts", () => {
+    const sender = new MessageSender(
+        new FakeTransport(),
+        new AppleScriptFallback(new FakeRunner(), silent),
+        silent,
+        new FakeAttachmentStager()
+    );
+    const operations = buildActionOperations({ sender, chatReader: fakeChatReader });
+    const operationByName = new Map(operations.map(operation => [operation.name, operation]));
+    const sharedContracts = [
+        {
+            status: 503,
+            type: "rcs_unavailable",
+            retryable: true,
+            message: "The RCS bridge is temporarily unavailable. Try again in a moment.",
+            capability: "rcsUnavailable"
+        },
+        {
+            status: 503,
+            type: "bridge_unavailable",
+            retryable: true,
+            message: "the RCS bridge is restarting — retry shortly",
+            capability: "bridgeUnavailable"
+        },
+        {
+            status: 400,
+            type: "idempotency_key_invalid",
+            retryable: false,
+            message: "the idempotency key is invalid",
+            capability: "idempotency"
+        },
+        {
+            status: 409,
+            type: "idempotency_key_reused",
+            retryable: false,
+            message: "the idempotency key was already used for a different request",
+            capability: "idempotency"
+        },
+        {
+            status: 503,
+            type: "idempotency_capacity_exhausted",
+            retryable: true,
+            message: "idempotency capacity is temporarily exhausted",
+            capability: "idempotency"
+        },
+        {
+            status: 503,
+            type: "idempotency_persistence_unavailable",
+            retryable: true,
+            message: "idempotency persistence is temporarily unavailable",
+            capability: "idempotency"
+        },
+        {
+            status: 500,
+            type: "idempotency_outcome_unknown",
+            retryable: false,
+            message: "the original send outcome is unknown; the same idempotency key was not dispatched again",
+            capability: "idempotency"
+        }
+    ] as const;
+    const sharedTypes: ReadonlySet<string> = new Set(sharedContracts.map(contract => contract.type));
+    const inventoriedNames = Object.keys(ACTION_OPERATION_ERROR_CAPABILITIES).sort();
+    const namesPublishingSharedErrors = operations
+        .filter(operation => operation.errors?.some(error => error.type && sharedTypes.has(error.type)))
+        .map(operation => operation.name)
+        .sort();
+    assert.deepEqual(
+        namesPublishingSharedErrors,
+        inventoriedNames,
+        "every operation publishing a helper error must be present in the capability inventory"
+    );
+
+    const openApi = generateOpenApi(new OperationRegistry().registerAll(operations), {
+        title: "Action contract inventory",
+        version: "1.0.0"
+    }) as Record<string, any>;
+
+    for (const name of Object.keys(ACTION_OPERATION_ERROR_CAPABILITIES) as Array<
+        keyof typeof ACTION_OPERATION_ERROR_CAPABILITIES
+    >) {
+        const capabilities = ACTION_OPERATION_ERROR_CAPABILITIES[name];
+        const operation = operationByName.get(name);
+        assert.ok(operation, `capability inventory references a real action operation: ${name}`);
+        const expected = sharedContracts.filter(contract => capabilities[contract.capability]);
+        const declared = new Map(operation.errors?.map(error => [`${error.status}:${error.type}`, error]));
+        const path = operation.path.replace(/:([A-Za-z0-9_]+)/g, "{$1}");
+        const documented = openApi.paths[path][operation.method.toLowerCase()];
+
+        for (const contract of expected) {
+            const key = `${contract.status}:${contract.type}`;
+            assert.equal(declared.get(key)?.retryable, contract.retryable, `${name} declares ${key}`);
+            assert.deepEqual(
+                documented.responses[String(contract.status)].content["application/json"].examples[contract.type].value,
+                {
+                    status: contract.status,
+                    message:
+                        contract.status === 400
+                            ? "Bad Request"
+                            : contract.status === 409
+                              ? "Conflict"
+                              : contract.status === 500
+                                ? "Server Error"
+                                : "Service Unavailable",
+                    error: {
+                        type: contract.type,
+                        message: contract.message,
+                        retryable: contract.retryable
+                    }
+                },
+                `${name} documents ${key}`
+            );
+        }
+    }
+});
+
+test("a malformed action acknowledgement is contained without logging its payload", async () => {
+    const canary = "private malformed action payload";
+    const sender = {
+        sendText: async () => ({ guid: "", viaPrivateApi: true, privateText: canary })
+    } as unknown as MessageSender;
+    const operation = buildActionOperations({ sender, chatReader: fakeChatReader })
+        .find(item => item.name === "send-message")!;
+    const logs: string[] = [];
+
+    const response = await executeOperation(
+        operation,
+        { input: { chatGuid: "c", text: "hi" }, credential: "pw" },
+        {
+            logger: createConsoleLogger("action-contract-test", {
+                level: "trace",
+                sink: (_level, line) => logs.push(line)
+            })
+        },
+        auth
+    );
+
+    assert.equal(response.status, 500);
+    assert.equal(response.error?.type, "contract_violation");
+    assert.equal(response.error?.message, "operation returned an invalid response");
+    assert.equal(logs.length, 1);
+    assert.match(logs[0]!, /send-message.*output schema/);
+    assert.doesNotMatch(logs[0]!, new RegExp(canary));
+});
 
 test("send-message routes to the Private API and returns the GUID", async () => {
     const { transport, by } = setup();
@@ -121,7 +516,9 @@ test("group management maps to the right helper actions and returns the updated 
     const { transport, by } = setup();
     const rn = await executeOperation(by("rename-chat"), { input: { guid: "c", displayName: "New" }, credential: "pw" }, ctx, auth);
     assert.equal(rn.status, 200);
-    assert.equal((rn.data as { chat: { guid: string } }).chat.guid, "c");
+    const renamedChat = rn.data as { chat: { guid: string; participants: { address: string }[] } };
+    assert.equal(renamedChat.chat.guid, "c");
+    assert.deepEqual(renamedChat.chat.participants.map(participant => participant.address), ["+15551234567"]);
 
     const add = await executeOperation(by("update-participant"), { input: { guid: "c", action: "add", address: "+15550001111" }, credential: "pw" }, ctx, auth);
     assert.equal(add.status, 200);
@@ -136,6 +533,55 @@ test("group management maps to the right helper actions and returns the updated 
         transport.requests.map(r => r.action),
         ["set-display-name", "add-participant", "remove-participant", "leave-chat"]
     );
+});
+
+test("group mutations contain malformed chat read-back without logging chat data", async () => {
+    const canary = "MALFORMED_GROUP_CHAT_CANARY";
+    const malformedChatReader = {
+        getChatByGuid: () => ({ ROWID: 1, guid: "c", display_name: canary, style: Number.NaN }),
+        getParticipants: () => new Map([[1, [{ id: "+15551234567" }]]])
+    };
+    const transport = new FakeTransport();
+    const sender = new MessageSender(
+        transport,
+        new AppleScriptFallback(new FakeRunner(), silent),
+        silent,
+        new FakeAttachmentStager()
+    );
+    const operations = buildActionOperations({ sender, chatReader: malformedChatReader });
+    const logs: string[] = [];
+    const logger = createConsoleLogger("group-chat-contract-test", {
+        level: "debug",
+        sink: (_level, line) => logs.push(line)
+    });
+    const cases = [
+        { name: "rename-chat", input: { guid: "c", displayName: "New" } },
+        { name: "update-participant", input: { guid: "c", action: "add", address: "+15550001111" } }
+    ] as const;
+
+    for (const item of cases) {
+        const operation = operations.find(candidate => candidate.name === item.name)!;
+        assert.ok(operation.outputSchema, `${item.name} has a runtime response contract`);
+        assert.equal(operation.examples, undefined, `${item.name} does not publish an impossible success example`);
+
+        const response = await executeOperation(
+            operation,
+            { input: item.input, credential: "pw" },
+            { logger },
+            auth
+        );
+
+        assert.equal(response.status, 500);
+        assert.equal(response.data, undefined);
+        assert.equal(response.error?.type, "contract_violation");
+        assert.equal(response.error?.message, "operation returned an invalid response");
+    }
+
+    assert.deepEqual(transport.requests.map(request => request.action), ["set-display-name", "add-participant"]);
+    assert.equal(logs.length, 2);
+    assert.match(logs[0]!, /rename-chat.*output schema/);
+    assert.match(logs[1]!, /update-participant.*output schema/);
+    assert.ok(logs.every(line => !line.includes(canary)));
 });
 
 test("group mutation on an unknown chat is a 404", async () => {
@@ -153,8 +599,7 @@ test("update-participant rejects a bad action", async () => {
 test("fidelity actions fail cleanly when the helper isn't connected", async () => {
     const { by } = setup(false);
     const r = await executeOperation(by("send-reaction"), { input: { chatGuid: "c", messageGuid: "m", reactionType: "love" }, credential: "pw" }, ctx, auth);
-    assert.equal(r.status, 500);
-    assert.match(r.error?.message ?? "", /requires the Private API/);
+    assertGenericInternalError(r, ["requires the Private API"]);
 });
 
 test("send-message falls back to AppleScript for plain text when not connected", async () => {
@@ -248,24 +693,8 @@ function sentAttachmentName(transport: FakeTransport): string {
     return (req.data as { attachmentName: string }).attachmentName;
 }
 
-/**
- * Wrap a transport so it snapshots the on-disk attachment bytes DURING the send — sendAttachment
- * deletes the temp file in a `finally`, so the file is gone by the time the op returns.
- */
-function captureVcf(transport: FakeTransport): () => string {
-    let vcf = "";
-    const orig = transport.send.bind(transport);
-    transport.send = async req => {
-        const fp = (req.data as { filePath?: string }).filePath;
-        if (fp) vcf = await fs.readFile(fp, "utf8");
-        return orig(req);
-    };
-    return () => vcf;
-}
-
 test("send-contact builds a vCard and routes it through send-attachment", async () => {
-    const { transport, by } = setup();
-    const vcfOf = captureVcf(transport);
+    const { transport, attachmentStager, by } = setup();
     const r = await executeOperation(
         by("send-contact"),
         {
@@ -288,14 +717,17 @@ test("send-contact builds a vCard and routes it through send-attachment", async 
     assert.equal(transport.requests[0]!.action, "send-attachment");
     // Filename derived + sanitized from the contact name.
     assert.equal(sentAttachmentName(transport), "Ada_Lovelace.vcf");
-    // The bytes materialized to a temp .vcf whose contents are a real vCard 3.0.
-    const vcf = vcfOf();
+    // The securely staged bytes contain a real vCard 3.0 and remain available for handoff.
+    const vcf = attachmentStager.staged[0]!.data.toString("utf8");
     assert.ok(vcf.startsWith("BEGIN:VCARD\r\nVERSION:3.0\r\n"));
     assert.ok(vcf.includes("FN:Ada Lovelace"));
     assert.ok(vcf.includes("ORG:Analytical Engine"));
     assert.ok(vcf.includes("TEL;TYPE=CELL:+15551234567"));
     assert.ok(vcf.includes("EMAIL;TYPE=WORK:ada@example.com"));
     assert.ok(vcf.endsWith("END:VCARD\r\n"));
+    assert.equal(attachmentStager.staged[0]!.prepared, true);
+    assert.equal(attachmentStager.staged[0]!.preserved, true);
+    assert.equal(attachmentStager.staged[0]!.discarded, false);
 });
 
 test("send-contact accepts a phone-only contact (name derived from the number)", async () => {
@@ -330,8 +762,114 @@ test("send-contact fails cleanly (500, requires-PA) when the helper isn't connec
         ctx,
         auth
     );
-    assert.equal(r.status, 500);
-    assert.match(r.error?.message ?? "", /requires the Private API/);
+    assertGenericInternalError(r, ["requires the Private API"]);
+});
+
+test("legacy JSON attachment staging reports stable capacity and disk-space errors", async t => {
+    const run = async (stager: SecureBufferedAttachmentStager) => {
+        const sender = new MessageSender(
+            new FakeTransport(),
+            new AppleScriptFallback(new FakeRunner(), silent),
+            silent,
+            stager
+        );
+        const operation = buildActionOperations({ sender, chatReader: fakeChatReader })
+            .find(candidate => candidate.name === "send-attachment")!;
+        return await executeOperation(
+            operation,
+            { input: { chatGuid: "c", name: "a.bin", data: "QUJD" }, credential: "pw" },
+            ctx,
+            auth
+        );
+    };
+
+    await t.test("object cap", async () => {
+        const dir = await fs.mkdtemp(path.join(os.tmpdir(), "bbd-json-staging-object-cap-"));
+        const gate = new UploadConcurrencyGate({
+            maxConcurrent: 1,
+            maxReservedBytes: 1024,
+            maxStagingObjects: 8,
+            minFreeBytes: 0,
+            statDiskAvailableBytes: async () => 1024 * 1024
+        });
+        const release = await gate.tryAcquire(dir);
+        assert.ok(release);
+        try {
+            const response = await run(new SecureBufferedAttachmentStager(dir, gate));
+            assert.equal(response.status, 503);
+            assert.equal(response.error?.type, "staging_object_limit");
+            assert.equal(response.error?.retryable, true);
+        } finally {
+            await release();
+            await fs.rm(dir, { recursive: true, force: true });
+        }
+    });
+
+    await t.test("low disk", async () => {
+        const dir = await fs.mkdtemp(path.join(os.tmpdir(), "bbd-json-staging-low-disk-"));
+        const gate = new UploadConcurrencyGate({
+            maxConcurrent: 1,
+            maxReservedBytes: 1024,
+            maxStagingObjects: 8,
+            minFreeBytes: 100,
+            statDiskAvailableBytes: async () => 0
+        });
+        try {
+            const response = await run(new SecureBufferedAttachmentStager(dir, gate));
+            assert.equal(response.status, 503);
+            assert.equal(response.error?.type, "staging_space_low");
+            assert.equal(response.error?.retryable, true);
+        } finally {
+            await fs.rm(dir, { recursive: true, force: true });
+        }
+    });
+
+    await t.test("disk fills during write", async () => {
+        const dir = await fs.mkdtemp(path.join(os.tmpdir(), "bbd-json-staging-enospc-"));
+        const gate = new UploadConcurrencyGate({
+            maxConcurrent: 1,
+            maxReservedBytes: 1024,
+            maxStagingObjects: 8,
+            minFreeBytes: 0,
+            statDiskAvailableBytes: async () => 1024 * 1024
+        });
+        const noSpace = Object.assign(new Error("injected disk full"), { code: "ENOSPC" });
+        const stager = new SecureBufferedAttachmentStager(
+            dir,
+            gate,
+            async () => {
+                throw noSpace;
+            }
+        );
+        try {
+            const response = await run(stager);
+            assert.equal(response.status, 503);
+            assert.equal(response.error?.type, "staging_space_low");
+            assert.equal(response.error?.retryable, true);
+            assert.equal(gate.reservedBytes, 0, "the failed write releases its reservation");
+        } finally {
+            await fs.rm(dir, { recursive: true, force: true });
+        }
+    });
+
+    await t.test("request exceeds quota", async () => {
+        const dir = await fs.mkdtemp(path.join(os.tmpdir(), "bbd-json-staging-too-large-"));
+        const gate = new UploadConcurrencyGate({
+            maxConcurrent: 1,
+            maxReservedBytes: 2,
+            maxStagingObjects: 8,
+            minFreeBytes: 0,
+            statDiskAvailableBytes: async () => 1024 * 1024
+        });
+        try {
+            const response = await run(new SecureBufferedAttachmentStager(dir, gate));
+            assert.equal(response.status, 413);
+            assert.equal(response.error?.type, "staging_request_too_large");
+            assert.equal(response.error?.retryable, false);
+        } finally {
+            await fs.rm(dir, { recursive: true, force: true });
+        }
+    });
 });
 
 test("send-contact dedups a retried tempGuid — the card is sent once", async () => {
@@ -395,8 +933,7 @@ test("delete-message requires chatGuid (400); the destructive ops require auth (
 test("delete ops fail cleanly (500, requires-PA) when the helper isn't connected", async () => {
     const { by } = setup(false);
     const r = await executeOperation(by("delete-chat"), { input: { guid: "c" }, credential: "pw" }, ctx, auth);
-    assert.equal(r.status, 500);
-    assert.match(r.error?.message ?? "", /requires the Private API/);
+    assertGenericInternalError(r, ["requires the Private API"]);
 });
 
 // --- RCS send-attachment: immediate-ack + async failure reporting (the photo phantom-failure fix) ---
@@ -404,16 +941,50 @@ test("delete ops fail cleanly (500, requires-PA) when the helper isn't connected
 const RCS_GUID = "RCS;-;+15557654321";
 
 /** Build the ops with a controllable fake RcsSender + a captured onRcsSendError. */
-function setupRcs(sendMedia: () => Promise<unknown>) {
+function setupRcs(
+    sendMedia: () => Promise<unknown>,
+    rcsMediaDispatchGate = new RcsMediaDispatchGate(),
+    idempotency: IdempotencyCache<SendResult> = new IdempotencyCache<SendResult>()
+) {
     const transport = new FakeTransport();
-    const sender = new MessageSender(transport, new AppleScriptFallback(new FakeRunner(), silent), silent);
-    const sendErrors: Array<{ tempGuid: string; chatGuid: string; code: number }> = [];
+    const sender = new MessageSender(
+        transport,
+        new AppleScriptFallback(new FakeRunner(), silent),
+        silent,
+        new FakeAttachmentStager()
+    );
+    const sendErrors: Array<{ tempGuid: string; chatGuid: string; code: number; retryable?: boolean }> = [];
     let sendMediaCalls = 0;
+    const dispatch = (...args: unknown[]) => {
+        sendMediaCalls += 1;
+        void args;
+        return sendMedia();
+    };
     const rcsSender = {
-        sendMedia: (...args: unknown[]) => {
-            sendMediaCalls += 1;
-            void args;
-            return sendMedia();
+        sendMedia: (...args: unknown[]) => dispatch(...args),
+        sendPreparedMedia: (input: {
+            prepareDataBase64(assertCurrent: () => void): Promise<string>;
+            beforeDispatch?: () => void;
+        }) => {
+            let resolvePreparation!: () => void;
+            let rejectPreparation!: (error: unknown) => void;
+            const preparation = new Promise<void>((resolve, reject) => {
+                resolvePreparation = resolve;
+                rejectPreparation = reject;
+            });
+            void preparation.catch(() => undefined);
+            const physical = (async () => {
+                try {
+                    await input.prepareDataBase64(() => undefined);
+                    input.beforeDispatch?.();
+                    resolvePreparation();
+                } catch (error) {
+                    rejectPreparation(error);
+                    throw error;
+                }
+                return dispatch();
+            })();
+            return { preparation, outcome: physical, physical };
         }
     } as unknown as Parameters<typeof buildActionOperations>[0]["rcsSender"];
     const list = buildActionOperations({
@@ -421,9 +992,16 @@ function setupRcs(sendMedia: () => Promise<unknown>) {
         chatReader: fakeChatReader,
         rcsSender,
         rcsEnabled: () => true,
-        onRcsSendError: (tempGuid, chatGuid, code) => sendErrors.push({ tempGuid, chatGuid, code })
+        rcsMediaDispatchGate,
+        idempotency,
+        onRcsSendError: (tempGuid, chatGuid, code, retryable) => sendErrors.push({ tempGuid, chatGuid, code, retryable })
     });
-    return { by: (n: string) => list.find(o => o.name === n)!, sendErrors, calls: () => sendMediaCalls };
+    return {
+        by: (n: string) => list.find(o => o.name === n)!,
+        sendErrors,
+        calls: () => sendMediaCalls,
+        gate: rcsMediaDispatchGate
+    };
 }
 
 /** Let queued microtasks/timers flush so a background .catch can run. */
@@ -442,15 +1020,17 @@ test("send-attachment (RCS, with tempGuid) acks IMMEDIATELY without awaiting the
     assert.equal(res.status, 200, "acks 200 even though the send has not settled");
     assert.equal((res.data as { guid: string }).guid, "temp-1", "acks back the tempGuid immediately");
     assert.equal(h.calls(), 1, "the send was dispatched");
+    assert.equal(h.gate.active, 1, "the detached send remains charged while it is pending");
     assert.equal(h.sendErrors.length, 0, "no failure reported yet");
     settle(); // complete the background send as success
     await flush();
+    assert.equal(h.gate.active, 0, "settlement releases detached-send capacity");
     assert.equal(h.sendErrors.length, 0, "a successful background send reports NO error");
 });
 
 test("send-attachment (RCS, with tempGuid): a background send FAILURE surfaces as message-send-error", async () => {
     const err = new RcsSendError("http_502", "sidecar 502");
-    const h = setupRcs(() => Promise.reject(err));
+    const h = setupRcs(() => new Promise<never>((_resolve, reject) => setTimeout(() => reject(err), 0)));
     const res = await executeOperation(
         h.by("send-attachment"),
         { input: { chatGuid: RCS_GUID, name: "pic.jpg", data: "Zm9v", tempGuid: "temp-2" }, credential: "pw" },
@@ -460,8 +1040,119 @@ test("send-attachment (RCS, with tempGuid): a background send FAILURE surfaces a
     assert.equal(res.status, 200, "still acks 200 immediately (failure comes async)");
     await flush();
     assert.equal(h.sendErrors.length, 1, "the background failure was reported");
+    assert.equal(h.gate.active, 0, "failure releases detached-send capacity");
     assert.equal(h.sendErrors[0]!.tempGuid, "temp-2", "keyed by tempGuid so the app flips the right bubble");
     assert.equal(h.sendErrors[0]!.code, 502, "http_502 → error code 502");
+    assert.equal(h.sendErrors[0]!.retryable, false, "an accepted request with an unknown outcome cannot auto-retry");
+});
+
+test("legacy JSON RCS sends share a bounded background dispatch gate", async () => {
+    const gate = new RcsMediaDispatchGate({ maxConcurrent: 1, maxEncodedBytes: 8 });
+    const settlers: Array<() => void> = [];
+    const h = setupRcs(
+        () =>
+            new Promise<unknown>(resolve => {
+                settlers.push(() => resolve({ status: "SUCCESS", tmpID: "done", type: "RCS" }));
+            }),
+        gate
+    );
+    const send = (tempGuid: string) =>
+        executeOperation(
+            h.by("send-attachment"),
+            { input: { chatGuid: RCS_GUID, name: "pic.jpg", data: "Zm9v", tempGuid }, credential: "pw" },
+            ctx,
+            auth
+        );
+
+    assert.equal((await send("held-1")).status, 200);
+    assert.equal(gate.active, 1);
+    assert.equal(gate.reservedEncodedBytes, 4);
+
+    const busy = await send("blocked-2");
+    assert.equal(busy.status, 503, "a second detached payload is rejected before dispatch");
+    assert.equal(busy.error?.type, "rcs_dispatch_busy");
+    assert.equal(busy.error?.retryable, true);
+    assert.equal(h.calls(), 1);
+
+    settlers.shift()?.();
+    await flush();
+    assert.equal(gate.active, 0);
+    assert.equal((await send("retry-2")).status, 200, "capacity recovers after settlement");
+    assert.equal(h.calls(), 2);
+    settlers.shift()?.();
+    await flush();
+    assert.equal(gate.active, 0);
+});
+
+test("legacy JSON RCS sends reject data beyond the shared encoded-byte budget", async () => {
+    const h = setupRcs(
+        () => Promise.resolve({ status: "SUCCESS", tmpID: "unexpected", type: "RCS" }),
+        new RcsMediaDispatchGate({ maxConcurrent: 1, maxEncodedBytes: 3 })
+    );
+    const response = await executeOperation(
+        h.by("send-attachment"),
+        { input: { chatGuid: RCS_GUID, name: "pic.jpg", data: "Zm9v", tempGuid: "too-big" }, credential: "pw" },
+        ctx,
+        auth
+    );
+    assert.equal(response.status, 413);
+    assert.equal(response.error?.type, "rcs_dispatch_too_large");
+    assert.equal(response.error?.retryable, false);
+    assert.equal(h.calls(), 0, "the sidecar is never called when capacity admission fails");
+    assert.equal(h.gate.active, 0);
+});
+
+test("a synchronous background-sender throw cannot leak legacy RCS capacity", async () => {
+    const h = setupRcs(() => {
+        throw new Error("synchronous sender failure");
+    });
+    const response = await executeOperation(
+        h.by("send-attachment"),
+        { input: { chatGuid: RCS_GUID, name: "pic.jpg", data: "Zm9v", tempGuid: "sync-throw" }, credential: "pw" },
+        ctx,
+        auth
+    );
+    assert.equal(response.status, 500);
+    assert.equal(h.calls(), 1);
+    assert.equal(h.gate.active, 0);
+    assert.equal(h.gate.reservedEncodedBytes, 0);
+});
+
+test("a pending RCS handoff stays deduplicated beyond the normal success TTL", async () => {
+    const pending: Array<{
+        resolve: (value: unknown) => void;
+        reject: (reason: unknown) => void;
+    }> = [];
+    const idempotency = new IdempotencyCache<SendResult>({ ttlMs: 50 });
+    const h = setupRcs(
+        () =>
+            new Promise<unknown>((resolve, reject) => {
+                pending.push({ resolve, reject });
+            }),
+        new RcsMediaDispatchGate({ maxConcurrent: 2, maxEncodedBytes: 16 }),
+        idempotency
+    );
+    const send = () =>
+        executeOperation(
+            h.by("send-attachment"),
+            {
+                input: { chatGuid: RCS_GUID, name: "pic.jpg", data: "Zm9v", tempGuid: "same-generation" },
+                credential: "pw"
+            },
+            ctx,
+            auth
+        );
+
+    assert.equal((await send()).status, 200);
+    await new Promise(resolve => setTimeout(resolve, 75));
+    assert.equal((await send()).status, 200);
+    assert.equal(h.calls(), 1, "an unresolved detached send must not age out and dispatch again");
+
+    pending[0]!.resolve({ status: "SUCCESS", tmpID: "same-generation", type: "RCS" });
+    await flush();
+    assert.equal((await send()).status, 200);
+    assert.equal(h.calls(), 1, "the confirmed handoff remains replayable for its success TTL");
+    assert.equal(h.gate.active, 0);
 });
 
 test("send-attachment (RCS, NO tempGuid): stays synchronous so a failure still 500s", async () => {
@@ -474,12 +1165,18 @@ test("send-attachment (RCS, NO tempGuid): stays synchronous so a failure still 5
     );
     assert.equal(res.status, 500, "without a tempGuid the send stays synchronous and the failure 500s");
     assert.equal(h.sendErrors.length, 0, "no async message-send-error on the synchronous path");
+    assert.equal(h.gate.active, 0, "synchronous failure releases dispatch capacity");
 });
 
 // ── Idempotency: a retried send (same tempGuid) must not send twice (#190/#673) ──────
 function setupIdempotent() {
     const transport = new FakeTransport();
-    const sender = new MessageSender(transport, new AppleScriptFallback(new FakeRunner(), silent), silent);
+    const sender = new MessageSender(
+        transport,
+        new AppleScriptFallback(new FakeRunner(), silent),
+        silent,
+        new FakeAttachmentStager()
+    );
     const idempotency = new IdempotencyCache<SendResult>();
     const list = buildActionOperations({ sender, chatReader: fakeChatReader, idempotency });
     return { transport, by: (n: string) => list.find(o => o.name === n)! };
@@ -495,11 +1192,234 @@ test("send-message dedups a retried tempGuid — the transport sends once, same 
     assert.equal(transport.requests.length, 1, "the same tempGuid must not send twice");
 });
 
+test("new-chat dedups a retried tempGuid — chat creation and its initial message run once", async () => {
+    const { transport, by } = setupIdempotent();
+    transport.response = { data: { chatGuid: "iMessage;-;+15551234567" } };
+    const input = {
+        addresses: ["+15551234567"],
+        message: "hello",
+        service: "iMessage",
+        tempGuid: "new-chat-once"
+    };
+
+    const first = await executeOperation(by("new-chat"), { input, credential: "pw" }, ctx, auth);
+    const replay = await executeOperation(by("new-chat"), { input, credential: "pw" }, ctx, auth);
+
+    assert.equal(first.status, 200);
+    assert.equal(replay.status, 200);
+    assert.deepEqual(replay.data, first.data);
+    assert.equal(transport.requests.length, 1, "the helper must create/send only once");
+    assert.equal(transport.requests[0]!.action, "create-chat");
+    assert.equal((transport.requests[0]!.data as { tempGuid?: string }).tempGuid, "new-chat-once");
+});
+
+test("new-chat rejects reuse of a tempGuid for a different request fingerprint", async () => {
+    const { transport, by } = setupIdempotent();
+    transport.response = { data: { chatGuid: "iMessage;-;+15551234567" } };
+    const first = await executeOperation(
+        by("new-chat"),
+        {
+            input: {
+                addresses: ["+15551234567"],
+                message: "first recipient",
+                service: "iMessage",
+                tempGuid: "new-chat-conflict"
+            },
+            credential: "pw"
+        },
+        ctx,
+        auth
+    );
+    const conflict = await executeOperation(
+        by("new-chat"),
+        {
+            input: {
+                addresses: ["+15557654321"],
+                message: "different recipient",
+                service: "iMessage",
+                tempGuid: "new-chat-conflict"
+            },
+            credential: "pw"
+        },
+        ctx,
+        auth
+    );
+
+    assert.equal(first.status, 200);
+    assert.equal(conflict.status, 409);
+    assert.equal(conflict.error?.type, "idempotency_key_reused");
+    assert.equal(conflict.error?.retryable, false);
+    assert.equal(transport.requests.length, 1, "a conflicting reuse must never reach the helper");
+});
+
+test("ambiguous helper outcomes are retained for every idempotent iMessage operation", async t => {
+    const cases: Array<{ name: string; operation: string; input: Record<string, unknown>; action: string }> = [
+        {
+            name: "plain text",
+            operation: "send-message",
+            input: { chatGuid: "c", text: "hi", tempGuid: "unknown-text" },
+            action: "send-message"
+        },
+        {
+            name: "mention text",
+            operation: "send-message",
+            input: {
+                chatGuid: "c",
+                text: "@A",
+                mentions: [{ start: 0, length: 2, address: "+15551234567" }],
+                tempGuid: "unknown-mention"
+            },
+            action: "send-multipart"
+        },
+        {
+            name: "attachment",
+            operation: "send-attachment",
+            input: { chatGuid: "c", name: "a.bin", data: "QQ==", tempGuid: "unknown-attachment" },
+            action: "send-attachment"
+        },
+        {
+            name: "contact",
+            operation: "send-contact",
+            input: { chatGuid: "c", firstName: "Ada", tempGuid: "unknown-contact" },
+            action: "send-attachment"
+        }
+    ];
+
+    for (const fixture of cases) {
+        await t.test(fixture.name, async () => {
+            const transport = new UnknownOutcomeTransport();
+            const sender = new MessageSender(
+                transport,
+                new AppleScriptFallback(new FakeRunner(), silent),
+                silent,
+                new FakeAttachmentStager()
+            );
+            const operations = buildActionOperations({
+                sender,
+                chatReader: fakeChatReader,
+                idempotency: new IdempotencyCache<SendResult>()
+            });
+            const operation = operations.find(candidate => candidate.name === fixture.operation)!;
+
+            const first = await executeOperation(operation, { input: fixture.input, credential: "pw" }, ctx, auth);
+            const second = await executeOperation(operation, { input: fixture.input, credential: "pw" }, ctx, auth);
+
+            assert.equal(first.status, 500);
+            assert.equal(second.status, 500);
+            assert.equal(first.error?.type, "idempotency_outcome_unknown");
+            assert.equal(first.error?.retryable, false);
+            assert.equal(second.error?.type, "idempotency_outcome_unknown");
+            assert.equal(second.error?.retryable, false);
+            assert.equal(transport.requests.length, 1, "the retry replays the retained failure");
+            assert.equal(transport.requests[0]!.action, fixture.action);
+        });
+    }
+});
+
+test("an ambiguous iMessage send is not dispatched again after a daemon-style cache reopen", async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), "bbd-action-idempotency-"));
+    const dbPath = path.join(dir, "send-idempotency.db");
+    const transport = new UnknownOutcomeTransport();
+    const input = { chatGuid: "c", text: "hi", tempGuid: "restart-unknown" };
+    try {
+        const firstCache = new IdempotencyCache<SendResult>({
+            ttlMs: 1_000,
+            persistence: new SqliteIdempotencyStore<SendResult>(dbPath)
+        });
+        const firstOps = buildActionOperations({
+            sender: new MessageSender(
+                transport,
+                new AppleScriptFallback(new FakeRunner(), silent),
+                silent,
+                new FakeAttachmentStager()
+            ),
+            chatReader: fakeChatReader,
+            idempotency: firstCache
+        });
+        const first = await executeOperation(
+            firstOps.find(candidate => candidate.name === "send-message")!,
+            { input, credential: "pw" },
+            ctx,
+            auth
+        );
+        assert.equal(first.status, 500);
+        assert.equal(transport.requests.length, 1);
+        firstCache.close();
+
+        const reopenedCache = new IdempotencyCache<SendResult>({
+            ttlMs: 1_000,
+            persistence: new SqliteIdempotencyStore<SendResult>(dbPath)
+        });
+        const reopenedOps = buildActionOperations({
+            sender: new MessageSender(
+                transport,
+                new AppleScriptFallback(new FakeRunner(), silent),
+                silent,
+                new FakeAttachmentStager()
+            ),
+            chatReader: fakeChatReader,
+            idempotency: reopenedCache
+        });
+        const replay = await executeOperation(
+            reopenedOps.find(candidate => candidate.name === "send-message")!,
+            { input, credential: "pw" },
+            ctx,
+            auth
+        );
+        assert.equal(replay.status, 500);
+        assert.equal(replay.error?.type, "idempotency_outcome_unknown");
+        assert.equal(replay.error?.retryable, false);
+        assert.equal(transport.requests.length, 1, "reopen replays the tombstone without another helper frame");
+        reopenedCache.close();
+    } finally {
+        await fs.rm(dir, { recursive: true, force: true });
+    }
+});
+
 test("send-message WITHOUT a tempGuid is never deduped (sends each time)", async () => {
     const { transport, by } = setupIdempotent();
     await executeOperation(by("send-message"), { input: { chatGuid: "c", text: "a" }, credential: "pw" }, ctx, auth);
     await executeOperation(by("send-message"), { input: { chatGuid: "c", text: "a" }, credential: "pw" }, ctx, auth);
     assert.equal(transport.requests.length, 2);
+});
+
+test("send operations map idempotency key and capacity limits before dispatch", async () => {
+    const transport = new FakeTransport();
+    const sender = new MessageSender(
+        transport,
+        new AppleScriptFallback(new FakeRunner(), silent),
+        silent,
+        new FakeAttachmentStager()
+    );
+    const idempotency = new IdempotencyCache<SendResult>({ maxEntries: 1, maxKeyBytes: 8 });
+    await idempotency.run(
+        "occupied",
+        "occupied-request-fingerprint",
+        async () => ({ guid: "existing", viaPrivateApi: true })
+    );
+    const operations = buildActionOperations({ sender, chatReader: fakeChatReader, idempotency });
+    const operation = operations.find(o => o.name === "send-message")!;
+
+    const full = await executeOperation(
+        operation,
+        { input: { chatGuid: "c", text: "hi", tempGuid: "new-key" }, credential: "pw" },
+        ctx,
+        auth
+    );
+    assert.equal(full.status, 503);
+    assert.equal(full.error?.type, "idempotency_capacity_exhausted");
+    assert.equal(full.error?.retryable, true);
+
+    const invalid = await executeOperation(
+        operation,
+        { input: { chatGuid: "c", text: "hi", tempGuid: "too-long-key" }, credential: "pw" },
+        ctx,
+        auth
+    );
+    assert.equal(invalid.status, 400);
+    assert.equal(invalid.error?.type, "idempotency_key_invalid");
+    assert.equal(invalid.error?.retryable, false);
+    assert.equal(transport.requests.length, 0, "neither rejected key reaches the message transport");
 });
 
 test("two CONCURRENT retries of the same tempGuid collapse to a single send", async () => {
@@ -511,7 +1431,12 @@ test("two CONCURRENT retries of the same tempGuid collapse to a single send", as
             release = res;
         });
     };
-    const sender = new MessageSender(transport, new AppleScriptFallback(new FakeRunner(), silent), silent);
+    const sender = new MessageSender(
+        transport,
+        new AppleScriptFallback(new FakeRunner(), silent),
+        silent,
+        new FakeAttachmentStager()
+    );
     const list = buildActionOperations({ sender, chatReader: fakeChatReader, idempotency: new IdempotencyCache<SendResult>() });
     const op = list.find(o => o.name === "send-message")!;
     const input = { chatGuid: "c", text: "hi", tempGuid: "t-9" };

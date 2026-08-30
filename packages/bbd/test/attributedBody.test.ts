@@ -20,6 +20,13 @@ test("attributedBodyText is total: null on junk/empty input", () => {
     assert.equal(attributedBodyText("a string, not a buffer" as unknown), null);
 });
 
+test("attributedBodyText returns null when the '+' marker is the final byte", () => {
+    const head = Buffer.from("040B73747265616D7479706564", "hex");
+    const truncated = Buffer.concat([head, Buffer.from("NSString", "latin1"), Buffer.from([0x2b])]);
+
+    assert.equal(attributedBodyText(truncated), null);
+});
+
 // Minimal synthetic typedstream blob: `streamtyped` header, an `NSString` class name, a `+`
 // (0x2B) type marker, a variable-length count, then the UTF-8 payload — enough to drive the
 // decoder's length-count and payload branches without a full chat.db capture.

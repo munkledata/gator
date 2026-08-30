@@ -1,33 +1,13 @@
-import React, { useCallback, useEffect, useState } from 'react';
-import {
-    Box,
-    Text,
-    TextInput,
-    NumberInput,
-    Switch,
-    Select,
-    Button,
-    Group,
-    Code,
-    Badge,
-    Alert
-} from '@mantine/core';
-import { AiOutlineInfoCircle } from 'react-icons/ai';
-import { invoke } from 'lib/apiClient';
+import React, { useCallback, useEffect, useId, useRef, useState } from 'react';
+import { Box, Text, TextInput, Switch, NativeSelect, Button, Group, Code, Badge, Alert } from '@mantine/core';
+import { AiOutlineInfoCircle } from 'app/components/UiIcon';
+import type { TlsMode, TlsRuntimeStatus } from '@bluebubbles/admin-contract';
+import { adminContractClient } from 'lib/adminContractClient';
+import { ApiError } from 'lib/apiClient';
 import { useAppDispatch, useAppSelector } from '../../hooks';
 import { setConfig } from '../../slices/ConfigSlice';
 import { showSuccessToast, showErrorToast } from '../../utils/ToastUtils';
-
-interface TlsStatus {
-    enabled: boolean;
-    port: number;
-    mode: string;
-    domain: string | null;
-    hasCert: boolean;
-    certExpiry: string | null;
-    issuer: string | null;
-    subjectAltName: string | null;
-}
+import { configItem, type ConfigKey, type ConfigValueMap } from '../../configContract';
 
 const MODE_OPTIONS = [
     { value: 'self-signed', label: 'Self-signed (quick, clients must trust it)' },
@@ -35,230 +15,576 @@ const MODE_OPTIONS = [
     { value: 'custom', label: 'Custom certificate (your own cert/key files)' }
 ];
 
-/** Format an ISO expiry as a friendly date + a "in N days" / "expired" hint. */
-function expiryLabel(iso: string | null): { text: string; soon: boolean; expired: boolean } {
-    if (!iso) return { text: 'unknown', soon: false, expired: false };
+const CERTIFICATE_ISSUANCE_ERROR =
+    'Certificate issuance failed. Check the TLS and Cloudflare settings, then try again.';
+const CERTIFICATE_ISSUANCE_CONFLICT =
+    'Another certificate request is already running. Check HTTPS status before retrying.';
+const CERTIFICATE_ISSUANCE_UNCONFIRMED = 'Certificate issuance was not confirmed. Check HTTPS status before retrying.';
+const CERTIFICATE_STATUS_ERROR = 'HTTPS status unavailable. Check the connection and retry.';
+const TLS_SETTINGS_CHANGED = 'HTTPS settings were edited. Refresh after the save settles.';
+const TLS_CONFIG_SAVE_PROGRESS =
+    'Finish editing and wait for the HTTPS settings to save before issuing or renewing a certificate.';
+const TLS_CONFIG_SAVE_CONFIRMED =
+    'HTTPS settings saved. Most changes take effect after a server restart; this does not confirm what the HTTPS listener is currently serving.';
+const TLS_CONFIG_SAVE_ERROR =
+    'An HTTPS setting change could not be confirmed. The dashboard restored the previous confirmed value, but the server may already have saved the change. Reload or re-save the settings before issuing or renewing a certificate.';
+const TLS_CONFIG_KEYS = [
+    'tls_enabled',
+    'tls_mode',
+    'tls_port',
+    'tls_domain',
+    'acme_email',
+    'acme_staging',
+    'tls_cert_path',
+    'tls_key_path'
+] as const satisfies readonly ConfigKey[];
+type TlsStatusRefreshReason = 'initial' | 'manual' | 'issuance-recovery';
+
+/** Format an ISO expiry as a friendly date + an "in N days" / "expired" hint. */
+function expiryLabel(iso: string | null): { text: string; known: boolean; soon: boolean; expired: boolean } {
+    if (!iso) return { text: 'unknown', known: false, soon: false, expired: false };
     const d = new Date(iso);
-    const days = Math.round((d.getTime() - Date.now()) / (24 * 60 * 60 * 1000));
+    if (!Number.isFinite(d.getTime())) return { text: 'unknown', known: false, soon: false, expired: false };
+    const remainingMs = d.getTime() - Date.now();
+    const expired = remainingMs < 0;
+    const days = Math[expired ? 'floor' : 'ceil'](Math.abs(remainingMs) / 86_400_000);
     return {
-        text: `${d.toLocaleDateString()} ${d.toLocaleTimeString()} (${days < 0 ? `${-days} days ago` : `in ${days} days`})`,
-        soon: days >= 0 && days <= 14,
-        expired: days < 0
+        text: `${d.toLocaleDateString()} ${d.toLocaleTimeString()} (${expired ? `${days} days ago` : `in ${days} days`})`,
+        known: true,
+        soon: !expired && remainingMs <= 1_209_600_000,
+        expired
     };
 }
 
+function sourceLabel(source: TlsMode | null): string {
+    if (source === 'letsencrypt') return "Let's Encrypt";
+    if (source === 'self-signed') return 'Self-signed';
+    if (source === 'custom') return 'Custom certificate';
+    return 'None';
+}
+
 /**
- * TLS / HTTPS settings. When enabled, the daemon serves HTTPS directly on its TLS port
- * (the loopback plain-HTTP listener stays local). The cert is either self-signed, a real
+ * TLS / HTTPS settings. When enabled, the daemon serves HTTPS directly on its TLS port. The
+ * separate primary plain-HTTP listener is loopback by default but may also be in explicit LAN
+ * mode. The cert is either self-signed, a real
  * auto-renewing Let's Encrypt cert (dns-01 via the Cloudflare token configured for DDNS),
  * or your own cert/key. Shows the certificate currently in use — domain, issuer, expiry.
  */
-export const TlsField = (): JSX.Element => {
+export const TlsField = (): React.JSX.Element => {
     const dispatch = useAppDispatch();
-    const enabled: boolean = (useAppSelector(s => s.config.tls_enabled) ?? false);
-    const mode: string = (useAppSelector(s => s.config.tls_mode) ?? 'self-signed');
-    const port: number = (useAppSelector(s => s.config.tls_port) ?? 1235);
-    const domain: string = (useAppSelector(s => s.config.tls_domain) ?? '');
-    const acmeEmail: string = (useAppSelector(s => s.config.acme_email) ?? '');
-    const acmeStaging: boolean = (useAppSelector(s => s.config.acme_staging) ?? false);
-    const certPath: string = (useAppSelector(s => s.config.tls_cert_path) ?? '');
-    const keyPath: string = (useAppSelector(s => s.config.tls_key_path) ?? '');
+    const enabled: boolean = useAppSelector(s => s.config.tls_enabled) ?? false;
+    const mode: string = useAppSelector(s => s.config.tls_mode) ?? 'self-signed';
+    const port: number = useAppSelector(s => s.config.tls_port) ?? 1235;
+    const domain: string = useAppSelector(s => s.config.tls_domain) ?? '';
+    const acmeEmail: string = useAppSelector(s => s.config.acme_email) ?? '';
+    const acmeStaging: boolean = useAppSelector(s => s.config.acme_staging) ?? false;
+    const certPath: string = useAppSelector(s => s.config.tls_cert_path) ?? '';
+    const keyPath: string = useAppSelector(s => s.config.tls_key_path) ?? '';
+    const configMutations = useAppSelector(s => s.configMutations);
+    const configSavePending = TLS_CONFIG_KEYS.some(key => configMutations[key]?.status === 'pending');
+    const configSaveFailed =
+        !configSavePending && TLS_CONFIG_KEYS.some(key => configMutations[key]?.status === 'failed');
+    const configSaveConfirmed =
+        !configSavePending &&
+        !configSaveFailed &&
+        TLS_CONFIG_KEYS.some(key => configMutations[key]?.status === 'confirmed');
 
     const [domainInput, setDomainInput] = useState(domain);
     const [emailInput, setEmailInput] = useState(acmeEmail);
     const [certInput, setCertInput] = useState(certPath);
     const [keyInput, setKeyInput] = useState(keyPath);
-    const [status, setStatus] = useState<TlsStatus | null>(null);
+    const [portInput, setPortInput] = useState(String(port));
+    const [status, setStatus] = useState<TlsRuntimeStatus | null>(null);
+    const [statusPending, setStatusPending] = useState(true);
+    const [statusError, setStatusError] = useState<string | null>(null);
     const [issuing, setIssuing] = useState(false);
+    const [domainError, setDomainError] = useState('');
+    const [emailError, setEmailError] = useState('');
+    const hasUnsavedConfigDraft =
+        enabled &&
+        (portInput !== String(port) ||
+            ((mode === 'letsencrypt' || mode === 'self-signed') && domainInput !== domain) ||
+            (mode === 'letsencrypt' && emailInput !== acmeEmail) ||
+            (mode === 'custom' && (certInput !== certPath || keyInput !== keyPath)));
+    const configSaveInProgress = configSavePending || hasUnsavedConfigDraft;
+    const configBlocksCertificate = configSaveInProgress || configSaveFailed;
+    const domainRef = useRef<HTMLInputElement>(null);
+    const emailRef = useRef<HTMLInputElement>(null);
+    const issueButtonRef = useRef<HTMLButtonElement>(null);
+    const statusRegionRef = useRef<HTMLDivElement>(null);
+    const restoreIssueFocusRef = useRef(false);
+    const statusRequestVersion = useRef(0);
+    const statusRequestRef = useRef<Promise<TlsRuntimeStatus> | null>(null);
+    const manualStatusAdmissionRef = useRef(false);
+    const issuingRef = useRef(false);
+    const configSaveAdmittedRef = useRef(false);
+    const configSaveInProgressRef = useRef(configSaveInProgress);
+    configSaveInProgressRef.current = configSaveInProgress;
+    const enabledHelpId = useId();
 
-    useEffect(() => { setDomainInput(domain); }, [domain]);
-    useEffect(() => { setEmailInput(acmeEmail); }, [acmeEmail]);
-    useEffect(() => { setCertInput(certPath); }, [certPath]);
-    useEffect(() => { setKeyInput(keyPath); }, [keyPath]);
+    useEffect(() => {
+        setDomainInput(domain);
+    }, [domain]);
+    useEffect(() => {
+        setEmailInput(acmeEmail);
+    }, [acmeEmail]);
+    useEffect(() => {
+        setCertInput(certPath);
+    }, [certPath]);
+    useEffect(() => {
+        setKeyInput(keyPath);
+    }, [keyPath]);
+    useEffect(() => {
+        setPortInput(String(port));
+    }, [port]);
+    useEffect(() => {
+        if (mode !== 'letsencrypt') {
+            setDomainError('');
+            setEmailError('');
+        }
+    }, [mode]);
 
-    const refreshStatus = useCallback(async (): Promise<void> => {
+    const refreshStatus = useCallback(async (reason: TlsStatusRefreshReason): Promise<void> => {
+        const manual = reason === 'manual';
+        if (
+            manual &&
+            (manualStatusAdmissionRef.current ||
+                issuingRef.current ||
+                statusRequestRef.current !== null ||
+                configSaveAdmittedRef.current ||
+                configSaveInProgressRef.current)
+        )
+            return;
+
+        let request: Promise<TlsRuntimeStatus> | null = null;
+        if (manual) {
+            // Focusing the region can synchronously blur and save a TLS input. Keep a separate
+            // admission owner through that re-entrant save, then register the exact deferred
+            // request before any version/state change or physical IPC.
+            manualStatusAdmissionRef.current = true;
+            try {
+                statusRegionRef.current?.focus({ preventScroll: true });
+                if (
+                    !issuingRef.current &&
+                    statusRequestRef.current === null &&
+                    !configSaveAdmittedRef.current &&
+                    !configSaveInProgressRef.current
+                ) {
+                    request = Promise.resolve().then(() => adminContractClient.getTlsStatus());
+                    statusRequestRef.current = request;
+                }
+            } finally {
+                manualStatusAdmissionRef.current = false;
+            }
+            if (request === null) return;
+        } else {
+            request = Promise.resolve().then(() => adminContractClient.getTlsStatus());
+            statusRequestRef.current = request;
+        }
+        const version = ++statusRequestVersion.current;
+        setStatusPending(true);
+        setStatusError(null);
         try {
-            setStatus(await invoke<TlsStatus>('get-tls-status'));
+            const nextStatus = await request;
+            if (version !== statusRequestVersion.current) return;
+            setStatus(nextStatus);
         } catch {
-            /* status is best-effort */
+            if (version !== statusRequestVersion.current) return;
+            setStatusError(CERTIFICATE_STATUS_ERROR);
+        } finally {
+            if (statusRequestRef.current === request) statusRequestRef.current = null;
+            if (version === statusRequestVersion.current) setStatusPending(false);
         }
     }, []);
-    useEffect(() => { void refreshStatus(); }, [refreshStatus, enabled, mode]);
+    useEffect(() => {
+        void refreshStatus('initial');
+    }, [refreshStatus]);
+    useEffect(() => {
+        if (issuing || !restoreIssueFocusRef.current) return;
 
-    const save = (name: string, value: any): void => { dispatch(setConfig({ name, value })); };
+        restoreIssueFocusRef.current = false;
+        issueButtonRef.current?.focus({ preventScroll: true });
+    }, [issuing]);
+
+    const save = <K extends ConfigKey>(name: K, value: ConfigValueMap[K]): void => {
+        configSaveAdmittedRef.current = true;
+        statusRequestRef.current = null;
+        ++statusRequestVersion.current;
+        setStatusPending(false);
+        setStatusError(TLS_SETTINGS_CHANGED);
+        try {
+            dispatch(setConfig(configItem(name, value)));
+        } finally {
+            queueMicrotask(() => {
+                configSaveAdmittedRef.current = false;
+            });
+        }
+    };
 
     const issueLetsEncrypt = async (): Promise<void> => {
-        if (!domainInput.trim() || !emailInput.trim()) {
+        if (issuingRef.current || configSaveAdmittedRef.current || configBlocksCertificate) return;
+        const missingDomain = domainInput.trim().length === 0;
+        const missingEmail = emailInput.trim().length === 0;
+        setDomainError(missingDomain ? 'Enter a domain.' : '');
+        setEmailError(missingEmail ? 'Enter an account email.' : '');
+        if (missingDomain || missingEmail) {
             showErrorToast({ id: 'tls', duration: 6000, description: 'Enter a domain and an account email first.' });
+            (missingDomain ? domainRef : emailRef).current?.focus();
             return;
         }
+        restoreIssueFocusRef.current = document.activeElement === issueButtonRef.current;
+        issuingRef.current = true;
+        statusRequestRef.current = null;
+        const issuanceVersion = ++statusRequestVersion.current;
+        setStatusPending(false);
         setIssuing(true);
         try {
-            const r: any = await invoke('issue-letsencrypt', {
+            const result = await adminContractClient.issueLetsEncrypt({
                 domain: domainInput.trim(),
                 email: emailInput.trim(),
                 staging: acmeStaging
             });
-            if (r?.success) {
-                showSuccessToast({
-                    id: 'tls',
-                    duration: 7000,
-                    description: 'Certificate issued! Restart the server to start serving HTTPS with it.'
-                });
-                await refreshStatus();
-            } else {
-                showErrorToast({ id: 'tls', duration: 9000, description: r?.message ?? 'Certificate issuance failed' });
+            if (issuanceVersion === statusRequestVersion.current) {
+                setStatus(result.status);
+                setStatusError(null);
+                setStatusPending(false);
             }
-        } catch (e: any) {
-            showErrorToast({ id: 'tls', duration: 9000, description: e?.message ?? 'Certificate issuance failed' });
+            showSuccessToast({
+                id: 'tls',
+                duration: 7000,
+                description: 'Certificate issued. Check HTTPS status.'
+            });
+        } catch (error) {
+            let type: string | undefined;
+            try {
+                if (error instanceof ApiError) type = error.type;
+            } catch {
+                // Hostile values are treated as an ordinary unclassified failure.
+            }
+            showErrorToast({
+                id: 'tls',
+                duration: 9000,
+                description:
+                    type === 'tls_issuance_conflict'
+                        ? CERTIFICATE_ISSUANCE_CONFLICT
+                        : type === 'tls_issuance_unconfirmed'
+                          ? CERTIFICATE_ISSUANCE_UNCONFIRMED
+                          : CERTIFICATE_ISSUANCE_ERROR
+            });
+            if (issuanceVersion === statusRequestVersion.current) {
+                await refreshStatus('issuance-recovery');
+            }
         } finally {
+            issuingRef.current = false;
             setIssuing(false);
         }
     };
 
-    const exp = expiryLabel(status?.certExpiry ?? null);
+    const certificate = status?.certificate ?? null;
+    const exp = expiryLabel(certificate?.certExpiry ?? null);
+    const canRenewLetsEncrypt =
+        status?.serving === true && status.effectiveCertificateSource === 'letsencrypt' && !status.fallback;
 
     return (
         <Box>
-            <Switch
-                checked={enabled}
-                onChange={(e: any) => save('tls_enabled', e.target.checked)}
-                label='Serve HTTPS (TLS) for remote clients'
-            />
-            <Text fz='xs' c='dimmed' mt={4}>
-                Lets the server terminate TLS itself on a dedicated port, so you don&apos;t need a
-                separate reverse proxy. The local app keeps using plain HTTP on loopback.
-            </Text>
+            <Box role="group" aria-label="HTTPS settings" aria-busy={configSavePending}>
+                <Switch
+                    checked={enabled}
+                    onChange={(e: React.ChangeEvent<HTMLInputElement>) => save('tls_enabled', e.target.checked)}
+                    label="Serve HTTPS (TLS) for remote clients"
+                    aria-describedby={enabledHelpId}
+                />
+                <Text id={enabledHelpId} fz="xs" c="dimmed" mt={4}>
+                    Lets the server terminate TLS itself on a dedicated port, so you don&apos;t need a separate reverse
+                    proxy. The local app keeps using plain HTTP on loopback.
+                </Text>
+                {configSaveInProgress ? (
+                    <Text role="status" aria-live="polite" fz="xs" c="dimmed" mt={4}>
+                        {TLS_CONFIG_SAVE_PROGRESS}
+                    </Text>
+                ) : configSaveFailed ? (
+                    <Text role="alert" fz="xs" c="red.4" mt={4}>
+                        {TLS_CONFIG_SAVE_ERROR}
+                    </Text>
+                ) : configSaveConfirmed ? (
+                    <Text role="status" aria-live="polite" fz="xs" c="dimmed" mt={4}>
+                        {TLS_CONFIG_SAVE_CONFIRMED}
+                    </Text>
+                ) : null}
 
-            {enabled ? (
-                <Box mt={12}>
-                    <Group align='flex-end' gap='md'>
-                        <Box style={{ flex: 1, minWidth: '22em' }}>
-                            <Text component='label' fw={500} fz='sm' mb={4}>Certificate type</Text>
-                            <Select
-                                data={MODE_OPTIONS}
-                                value={mode}
-                                allowDeselect={false}
-                                onChange={(v) => v && save('tls_mode', v)}
-                            />
-                        </Box>
-                        <NumberInput
-                            label='HTTPS port'
-                            maw='9em'
-                            min={1}
-                            max={65535}
-                            value={port}
-                            onChange={(v: any) => save('tls_port', Number(v) || 1235)}
-                        />
-                    </Group>
-
-                    {(mode === 'letsencrypt' || mode === 'self-signed') ? (
-                        <Box mt={12}>
-                            <Text component='label' fw={500} fz='sm' mb={4}>Domain</Text>
+                {enabled ? (
+                    <Box mt={12}>
+                        <Group align="flex-end" gap="md">
+                            <Box style={{ flex: '1 1 22em', minWidth: 0 }}>
+                                <NativeSelect
+                                    id="tls_certificate_type"
+                                    label="Certificate type"
+                                    data={MODE_OPTIONS}
+                                    value={mode}
+                                    onChange={event => {
+                                        const value = event.currentTarget.value;
+                                        if (value === 'self-signed' || value === 'letsencrypt' || value === 'custom') {
+                                            save('tls_mode', value);
+                                        }
+                                    }}
+                                />
+                            </Box>
                             <TextInput
-                                maw='24em'
-                                value={domainInput}
-                                placeholder='bb.example.com'
-                                onChange={(e: any) => setDomainInput(e.target.value)}
-                                onBlur={() => save('tls_domain', domainInput.trim())}
+                                label="HTTPS port"
+                                type="number"
+                                maw="9em"
+                                min={1}
+                                max={65535}
+                                step={1}
+                                value={portInput}
+                                onChange={event => {
+                                    const value = event.currentTarget.value;
+                                    setPortInput(value);
+                                    const parsed = Number(value) || 1235;
+                                    if (Number.isInteger(parsed) && parsed >= 1 && parsed <= 65535) {
+                                        save('tls_port', parsed);
+                                    }
+                                }}
+                                onBlur={() => {
+                                    const parsed = Number(portInput) || 1235;
+                                    const value = Number.isInteger(parsed) ? parsed : port;
+                                    const clamped = Math.min(65535, Math.max(1, value));
+                                    setPortInput(String(clamped));
+                                    if (clamped !== port) save('tls_port', clamped);
+                                }}
                             />
-                            <Text fz='xs' c='dimmed' mt={4}>
-                                The hostname clients connect to. Defaults to your server address&apos;s host if left blank.
-                            </Text>
-                        </Box>
-                    ) : null}
-
-                    {mode === 'letsencrypt' ? (
-                        <Box mt={12}>
-                            <Alert icon={<AiOutlineInfoCircle />} color='blue' variant='light' mb={12}>
-                                Let&apos;s Encrypt uses the <strong>DNS-01</strong> challenge via the Cloudflare API token
-                                you configured for Dynamic DNS — so it works behind NAT with no port 80. The certificate
-                                auto-renews before it expires. Make sure your Cloudflare token + zone are set under
-                                Dynamic DNS.
-                            </Alert>
-                            <Text component='label' fw={500} fz='sm' mb={4}>Account email</Text>
-                            <TextInput
-                                maw='24em'
-                                type='email'
-                                value={emailInput}
-                                placeholder='you@example.com'
-                                onChange={(e: any) => setEmailInput(e.target.value)}
-                                onBlur={() => save('acme_email', emailInput.trim())}
-                            />
-                            <Switch
-                                mt={12}
-                                checked={acmeStaging}
-                                onChange={(e: any) => save('acme_staging', e.target.checked)}
-                                label='Use Let&apos;s Encrypt staging (for testing — avoids rate limits, issues untrusted certs)'
-                            />
-                            <Button mt={16} loading={issuing} onClick={() => issueLetsEncrypt()}>
-                                {status?.hasCert && status.mode === 'letsencrypt' ? 'Renew certificate now' : 'Issue certificate'}
-                            </Button>
-                        </Box>
-                    ) : null}
-
-                    {mode === 'custom' ? (
-                        <Box mt={12}>
-                            <Text component='label' fw={500} fz='sm' mb={4}>Certificate file (PEM)</Text>
-                            <TextInput
-                                maw='32em'
-                                value={certInput}
-                                placeholder='/path/to/fullchain.pem'
-                                onChange={(e: any) => setCertInput(e.target.value)}
-                                onBlur={() => save('tls_cert_path', certInput.trim())}
-                            />
-                            <Text component='label' fw={500} fz='sm' mb={4} mt={12}>Private key file (PEM)</Text>
-                            <TextInput
-                                maw='32em'
-                                value={keyInput}
-                                placeholder='/path/to/privkey.pem'
-                                onChange={(e: any) => setKeyInput(e.target.value)}
-                                onBlur={() => save('tls_key_path', keyInput.trim())}
-                            />
-                        </Box>
-                    ) : null}
-
-                    {/* --- Certificate currently in use --- */}
-                    <Box mt={20} p={12} style={{ border: '1px solid var(--mantine-color-dark-4)', borderRadius: 8 }}>
-                        <Group justify='space-between' mb={6}>
-                            <Text fw={600} fz='sm'>Certificate in use</Text>
-                            <Group gap={8}>
-                                {status?.hasCert ? (
-                                    <Badge color={exp.expired ? 'red' : exp.soon ? 'yellow' : 'green'} variant='light'>
-                                        {exp.expired ? 'Expired' : exp.soon ? 'Expiring soon' : 'Valid'}
-                                    </Badge>
-                                ) : (
-                                    <Badge color='gray' variant='light'>None yet</Badge>
-                                )}
-                                <Button size='xs' variant='subtle' onClick={() => void refreshStatus()}>Refresh</Button>
-                            </Group>
                         </Group>
-                        {status?.hasCert ? (
-                            <Box>
-                                <Text fz='sm'>Domain: <Code>{status.domain ?? '—'}</Code></Text>
-                                <Text fz='sm'>Issuer: <Code>{status.issuer ?? '—'}</Code></Text>
-                                <Text fz='sm' c={exp.expired ? 'red' : exp.soon ? 'yellow' : undefined}>
+
+                        {mode === 'letsencrypt' || mode === 'self-signed' ? (
+                            <Box mt={12}>
+                                <TextInput
+                                    ref={domainRef}
+                                    id="tls_domain"
+                                    label="Domain"
+                                    description="The hostname clients use to connect. Let's Encrypt requires a DNS name, not an IP address. If left blank, self-signed mode uses the server address host."
+                                    error={domainError || undefined}
+                                    errorProps={{ role: 'alert' }}
+                                    maw="24em"
+                                    value={domainInput}
+                                    placeholder="bb.example.com"
+                                    onChange={(e: React.ChangeEvent<HTMLInputElement>) => {
+                                        setDomainError('');
+                                        setDomainInput(e.target.value);
+                                    }}
+                                    onBlur={() => {
+                                        const normalized = domainInput.trim();
+                                        setDomainInput(normalized);
+                                        save('tls_domain', normalized);
+                                    }}
+                                />
+                            </Box>
+                        ) : null}
+
+                        {mode === 'letsencrypt' ? (
+                            <Box
+                                mt={12}
+                                role="group"
+                                aria-label="Let's Encrypt certificate settings"
+                                aria-busy={issuing}
+                            >
+                                <Alert icon={<AiOutlineInfoCircle />} color="blue" variant="light" mb={12}>
+                                    Let&apos;s Encrypt uses the <strong>DNS-01</strong> challenge via the Cloudflare API
+                                    token you configured for Dynamic DNS — so it works behind NAT with no port 80. The
+                                    certificate auto-renews before it expires. This built-in flow supports DNS names
+                                    only; use self-signed TLS or your own custom certificate for an IP address. Make
+                                    sure your Cloudflare token + zone are set under Dynamic DNS.
+                                </Alert>
+                                <TextInput
+                                    ref={emailRef}
+                                    id="acme_email"
+                                    label="Account email"
+                                    description="Let's Encrypt uses this address for certificate-expiry and account notices."
+                                    error={emailError || undefined}
+                                    errorProps={{ role: 'alert' }}
+                                    maw="24em"
+                                    type="email"
+                                    value={emailInput}
+                                    placeholder="you@example.com"
+                                    onChange={(e: React.ChangeEvent<HTMLInputElement>) => {
+                                        setEmailError('');
+                                        setEmailInput(e.target.value);
+                                    }}
+                                    onBlur={() => {
+                                        const normalized = emailInput.trim();
+                                        setEmailInput(normalized);
+                                        save('acme_email', normalized);
+                                    }}
+                                />
+                                <Switch
+                                    mt={12}
+                                    checked={acmeStaging}
+                                    onChange={(e: React.ChangeEvent<HTMLInputElement>) =>
+                                        save('acme_staging', e.target.checked)
+                                    }
+                                    label="Use Let's Encrypt staging (for testing — avoids rate limits, issues untrusted certs)"
+                                />
+                                <Button
+                                    ref={issueButtonRef}
+                                    type="button"
+                                    mt={16}
+                                    loading={issuing}
+                                    disabled={configBlocksCertificate}
+                                    onClick={() => issueLetsEncrypt()}
+                                >
+                                    {canRenewLetsEncrypt ? 'Renew certificate now' : 'Issue certificate'}
+                                </Button>
+                            </Box>
+                        ) : null}
+
+                        {mode === 'custom' ? (
+                            <Box mt={12}>
+                                <TextInput
+                                    id="tls_cert_path"
+                                    label="Certificate file (PEM)"
+                                    maw="32em"
+                                    value={certInput}
+                                    placeholder="/path/to/fullchain.pem"
+                                    onChange={(e: React.ChangeEvent<HTMLInputElement>) => setCertInput(e.target.value)}
+                                    onBlur={() => {
+                                        const normalized = certInput.trim();
+                                        setCertInput(normalized);
+                                        save('tls_cert_path', normalized);
+                                    }}
+                                />
+                                <TextInput
+                                    id="tls_key_path"
+                                    label="Private key file (PEM)"
+                                    mt={12}
+                                    maw="32em"
+                                    value={keyInput}
+                                    placeholder="/path/to/privkey.pem"
+                                    onChange={(e: React.ChangeEvent<HTMLInputElement>) => setKeyInput(e.target.value)}
+                                    onBlur={() => {
+                                        const normalized = keyInput.trim();
+                                        setKeyInput(normalized);
+                                        save('tls_key_path', normalized);
+                                    }}
+                                />
+                            </Box>
+                        ) : null}
+
+                        <Text fz="xs" c="dimmed" mt={12}>
+                            Changes to TLS settings take effect after a server restart (issuing/renewing a Let&apos;s
+                            Encrypt cert applies live if HTTPS is already running).
+                        </Text>
+                    </Box>
+                ) : null}
+            </Box>
+
+            <Box
+                ref={statusRegionRef}
+                mt={20}
+                p={12}
+                role="region"
+                aria-label="HTTPS runtime status"
+                aria-busy={statusPending}
+                tabIndex={-1}
+                style={{ border: '1px solid var(--mantine-color-dark-4)', borderRadius: 8 }}
+            >
+                <Group justify="space-between" mb={6}>
+                    <Text fw={600} fz="sm">
+                        HTTPS runtime status
+                    </Text>
+                    <Group gap={8}>
+                        {statusPending && status == null ? (
+                            <Badge color="gray" variant="light">
+                                Checking
+                            </Badge>
+                        ) : statusError && status == null ? (
+                            <Badge color="red" variant="light">
+                                Unavailable
+                            </Badge>
+                        ) : status?.serving ? (
+                            <Badge
+                                color={exp.expired ? 'red' : exp.soon ? 'yellow' : exp.known ? 'green' : 'blue'}
+                                variant="light"
+                            >
+                                {exp.expired ? 'Expired' : exp.soon ? 'Expiring soon' : exp.known ? 'Valid' : 'Active'}
+                            </Badge>
+                        ) : (
+                            <Badge color="gray" variant="light">
+                                Not serving
+                            </Badge>
+                        )}
+                        <Button
+                            type="button"
+                            size="xs"
+                            variant="subtle"
+                            loading={statusPending}
+                            disabled={issuing || configSaveInProgress}
+                            onClick={() => {
+                                void refreshStatus('manual');
+                            }}
+                        >
+                            Refresh
+                        </Button>
+                    </Group>
+                </Group>
+                <Text fz="xs" c="dimmed" role="status" aria-live="polite" aria-atomic={true} mb={4}>
+                    {statusPending ? 'Checking HTTPS status…' : statusError == null ? 'HTTPS status is current.' : null}
+                </Text>
+                {statusError ? (
+                    <Text fz="sm" c="red" role="alert" mb={4}>
+                        {statusError}
+                        {status == null ? '' : ' Snapshot may be stale.'}
+                    </Text>
+                ) : null}
+                {status ? (
+                    <Box>
+                        <Text fz="sm">
+                            {status.configuredEnabled
+                                ? `Configured: ${sourceLabel(status.configuredCertificateSource)} on port ${status.configuredPort}`
+                                : 'Configured: Disabled'}
+                        </Text>
+                        <Text fz="sm">
+                            {status.serving
+                                ? `Serving: ${sourceLabel(status.effectiveCertificateSource)} on port ${status.boundPort}`
+                                : 'HTTPS is not serving.'}
+                        </Text>
+                        {status.fallback ? (
+                            <Text fz="sm" c="yellow">
+                                {status.effectiveCertificateSource !== status.configuredCertificateSource
+                                    ? `Fallback: ${sourceLabel(status.effectiveCertificateSource)}; configured: ${sourceLabel(status.configuredCertificateSource)}.`
+                                    : 'Degraded fallback certificate in use.'}
+                            </Text>
+                        ) : status.degraded ? (
+                            <Text fz="sm" c="yellow">
+                                {status.serving
+                                    ? 'HTTPS is degraded while serving.'
+                                    : 'HTTPS is degraded and not serving.'}
+                            </Text>
+                        ) : null}
+                        {status.restartRequired ? (
+                            <Text fz="sm" c="yellow">
+                                Restart required for current TLS settings.
+                            </Text>
+                        ) : null}
+                        {status.serving && certificate ? (
+                            <Box mt={6}>
+                                <Text fz="sm">
+                                    Domain: <Code>{certificate.domain ?? '—'}</Code>
+                                </Text>
+                                <Text fz="sm">
+                                    Issuer: <Code>{certificate.issuer ?? '—'}</Code>
+                                </Text>
+                                <Text fz="sm" c={exp.expired ? 'red' : exp.soon ? 'yellow' : undefined}>
                                     Expires: {exp.text}
                                 </Text>
-                                {status.subjectAltName ? (
-                                    <Text fz='xs' c='dimmed' mt={4}>Covers: {status.subjectAltName}</Text>
+                                {certificate.subjectAltName ? (
+                                    <Text fz="xs" c="dimmed" mt={4}>
+                                        Covers: {certificate.subjectAltName}
+                                    </Text>
                                 ) : null}
                             </Box>
-                        ) : (
-                            <Text fz='sm' c='dimmed'>
-                                {mode === 'letsencrypt'
-                                    ? 'No certificate yet — click “Issue certificate”.'
-                                    : 'A certificate will be generated/loaded when the server starts.'}
-                            </Text>
-                        )}
+                        ) : null}
                     </Box>
-
-                    <Text fz='xs' c='dimmed' mt={12}>
-                        Changes to TLS settings take effect after a server restart (issuing/renewing a Let&apos;s
-                        Encrypt cert applies live if HTTPS is already running).
-                    </Text>
-                </Box>
-            ) : null}
+                ) : null}
+            </Box>
         </Box>
     );
 };

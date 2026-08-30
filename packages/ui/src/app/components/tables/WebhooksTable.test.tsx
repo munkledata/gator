@@ -1,54 +1,93 @@
-import { describe, test, expect, vi, afterEach } from "vitest";
-import { renderWithProviders, screen, within, userEvent, cleanup } from "../../../test/testUtils";
-
-// WebhooksTable -> WebhooksSlice -> IpcUtils imports `invoke` from lib/apiClient at
-// module load. Mock it so importing never touches the network, and so the `remove`
-// action's async delete-webhook call never fires a real IPC request. The invoke mock
-// returns a promise that never settles, so no success/error toast side-effects run.
-vi.mock("lib/apiClient", () => ({
-    invoke: vi.fn(() => new Promise(() => {})),
-    onEvent: vi.fn(),
-    offEvent: vi.fn(),
-    apiClient: {}
-}));
-
+import { afterEach, describe, expect, test, vi } from "vitest";
+import { cleanup, renderWithProviders, screen, userEvent, within } from "../../../test/testUtils";
 import { WebhooksTable } from "./WebhooksTable";
-import type { WebhookItem } from "../../slices/WebhooksSlice";
+import type { WebhookItem } from "../../utils/WebhooksApi";
 
-// globals:false disables Testing Library's automatic per-test cleanup, so do it here.
 afterEach(cleanup);
 
-const makeWebhooks = (): WebhookItem[] => [
-    // events as a string[] — the real backend shape (a JSON string used to crash the table).
-    { id: 1, url: "https://example.com/hook", events: ["new-message"], created: new Date() },
-    // legacy JSON-string shape must still render (not crash), proving parseWebhookEvents handles both.
-    { id: 2, url: "https://other.test/cb", events: JSON.stringify(["*"]) as unknown as string[], created: new Date() }
+const webhooks: WebhookItem[] = [
+    {
+        id: "webhook-string-id-1",
+        url: "https://example.com/hook",
+        events: ["new-message"],
+        createdAt: 1_800_000_000_000,
+        lastUsedAt: null,
+        secretConfigured: true
+    },
+    {
+        id: "webhook-string-id-2",
+        url: "https://other.test/cb",
+        events: ["*"],
+        createdAt: 1_800_000_000_001,
+        lastUsedAt: null,
+        secretConfigured: false
+    }
 ];
 
 describe("WebhooksTable", () => {
-    test("renders each webhook's url and human-readable event labels", () => {
-        const webhooks = makeWebhooks();
-        renderWithProviders(<WebhooksTable webhooks={webhooks} />, {
-            preloadedState: { webhookStore: { webhooks } }
-        });
+    test("renders strict event arrays and safe signing-secret status", () => {
+        renderWithProviders(<WebhooksTable webhooks={webhooks} />);
 
+        expect(screen.getByRole("region", { name: "Webhooks table" }))
+            .toHaveAttribute("tabindex", "0");
         expect(screen.getByText("https://example.com/hook")).toBeInTheDocument();
         expect(screen.getByText("https://other.test/cb")).toBeInTheDocument();
         expect(screen.getByText("New Messages")).toBeInTheDocument();
         expect(screen.getByText("All Events")).toBeInTheDocument();
+        expect(screen.getByText("Configured")).toBeInTheDocument();
+        expect(screen.getByText("Not configured")).toBeInTheDocument();
     });
 
-    test("clicking a row's delete icon removes that webhook (by id) from the store", async () => {
-        const webhooks = makeWebhooks();
-        const { store } = renderWithProviders(<WebhooksTable webhooks={webhooks} />, {
-            preloadedState: { webhookStore: { webhooks } }
+    test("uses stable named native buttons with decorative icons", () => {
+        renderWithProviders(
+            <WebhooksTable webhooks={webhooks} onEdit={vi.fn()} onDelete={vi.fn()} />
+        );
+
+        for (const webhook of webhooks) {
+            for (const action of ["Edit", "Delete"]) {
+                const button = screen.getByRole("button", {
+                    name: `${action} webhook ${webhook.url}`
+                });
+                expect(button.tagName).toBe("BUTTON");
+                expect(button).toHaveAttribute("type", "button");
+                expect(button.querySelector("svg")).toHaveAttribute("aria-hidden", "true");
+            }
+        }
+    });
+
+    test("passes complete string-id records from Enter and Space activation", async () => {
+        const onEdit = vi.fn();
+        const onDelete = vi.fn();
+        renderWithProviders(
+            <WebhooksTable webhooks={webhooks} onEdit={onEdit} onDelete={onDelete} />
+        );
+
+        const row = screen.getByText(webhooks[0].url).closest("tr");
+        const editButton = within(row as HTMLElement).getByRole("button", {
+            name: `Edit webhook ${webhooks[0].url}`
+        });
+        const deleteButton = within(row as HTMLElement).getByRole("button", {
+            name: `Delete webhook ${webhooks[0].url}`
         });
 
-        expect(store.getState().webhookStore.webhooks).toHaveLength(2);
+        editButton.focus();
+        expect(editButton).toHaveFocus();
+        await userEvent.keyboard("{Enter}");
+        deleteButton.focus();
+        expect(deleteButton).toHaveFocus();
+        await userEvent.keyboard(" ");
 
-        const row = screen.getByText("https://example.com/hook").closest("tr");
-        await userEvent.click(within(row as HTMLElement).getByRole("button", { name: "Delete webhook" }));
+        expect(onEdit).toHaveBeenCalledOnce();
+        expect(onEdit).toHaveBeenCalledWith(webhooks[0]);
+        expect(onDelete).toHaveBeenCalledOnce();
+        expect(onDelete).toHaveBeenCalledWith(webhooks[0]);
+    });
 
-        expect(store.getState().webhookStore.webhooks.map((w) => w.id)).toEqual([2]);
+    test("does not offer mutation controls without explicit handlers", () => {
+        renderWithProviders(<WebhooksTable webhooks={webhooks} />);
+
+        expect(screen.queryByRole("button", { name: /Edit webhook/ })).not.toBeInTheDocument();
+        expect(screen.getAllByRole("button", { name: /Delete webhook/ })).toHaveLength(2);
+        expect(screen.getAllByRole("button", { name: /Delete webhook/ })[0]).toBeDisabled();
     });
 });

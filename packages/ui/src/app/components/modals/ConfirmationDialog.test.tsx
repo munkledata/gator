@@ -1,6 +1,6 @@
 import React from "react";
 import { describe, test, expect, vi, afterEach } from "vitest";
-import { renderWithProviders, screen, userEvent, cleanup } from "../../../test/testUtils";
+import { cleanup, renderWithProviders, screen, userEvent, waitFor } from "../../../test/testUtils";
 import { ConfirmationDialog } from "./ConfirmationDialog";
 
 // globals:false disables Testing Library's automatic per-test cleanup, so do it here.
@@ -14,6 +14,10 @@ describe("ConfirmationDialog", () => {
             <ConfirmationDialog isOpen modalRef={makeRef()} onClose={vi.fn()} />
         );
 
+        expect(screen.getByRole("dialog", { name: "Are you sure?" })).toBeInTheDocument();
+        const heading = screen.getByRole("heading", { level: 2, name: "Are you sure?" });
+        expect(heading).toBeInTheDocument();
+        expect(heading.querySelector("p")).not.toBeInTheDocument();
         expect(screen.getByText("Are you sure?")).toBeInTheDocument();
         expect(
             screen.getByText("Are you sure you want to perform this action?")
@@ -39,9 +43,10 @@ describe("ConfirmationDialog", () => {
         expect(screen.getByText("Line two")).toBeInTheDocument();
     });
 
-    test("clicking the accept button fires onAccept then onClose", async () => {
-        const onAccept = vi.fn();
-        const onClose = vi.fn();
+    test("Enter on the explicit accept button fires onAccept then onClose", async () => {
+        const callOrder: string[] = [];
+        const onAccept = vi.fn(() => callOrder.push("accept"));
+        const onClose = vi.fn(() => callOrder.push("close"));
         renderWithProviders(
             <ConfirmationDialog
                 isOpen
@@ -52,15 +57,23 @@ describe("ConfirmationDialog", () => {
             />
         );
 
-        await userEvent.click(screen.getByRole("button", { name: "Confirm" }));
+        const confirm = screen.getByRole("button", { name: "Confirm" });
+        expect(confirm.tagName).toBe("BUTTON");
+        expect(confirm).toHaveAttribute("type", "button");
+        await waitFor(() => expect(screen.getByRole("button", { name: "No" })).toHaveFocus());
+        confirm.focus();
+        expect(confirm).toHaveFocus();
+        await userEvent.keyboard("{Enter}");
 
         expect(onAccept).toHaveBeenCalledTimes(1);
         expect(onClose).toHaveBeenCalledTimes(1);
+        expect(callOrder).toEqual(["accept", "close"]);
     });
 
-    test("clicking the decline button fires onDecline then onClose", async () => {
-        const onDecline = vi.fn();
-        const onClose = vi.fn();
+    test("Space on the explicit decline button fires onDecline then onClose", async () => {
+        const callOrder: string[] = [];
+        const onDecline = vi.fn(() => callOrder.push("decline"));
+        const onClose = vi.fn(() => callOrder.push("close"));
         renderWithProviders(
             <ConfirmationDialog
                 isOpen
@@ -71,10 +84,52 @@ describe("ConfirmationDialog", () => {
             />
         );
 
-        await userEvent.click(screen.getByRole("button", { name: "Cancel" }));
+        const cancel = screen.getByRole("button", { name: "Cancel" });
+        expect(cancel.tagName).toBe("BUTTON");
+        expect(cancel).toHaveAttribute("type", "button");
+        cancel.focus();
+        expect(cancel).toHaveFocus();
+        await userEvent.keyboard(" ");
 
         expect(onDecline).toHaveBeenCalledTimes(1);
         expect(onClose).toHaveBeenCalledTimes(1);
+        expect(callOrder).toEqual(["decline", "close"]);
+    });
+
+    test("traps focus on the actions and restores it to the opener after Escape", async () => {
+        const Harness = (): React.JSX.Element => {
+            const [isOpen, setIsOpen] = React.useState(false);
+            const modalRef = React.useRef<HTMLElement>(null);
+
+            return (
+                <>
+                    <button type="button" onClick={() => setIsOpen(true)}>Open confirmation</button>
+                    <ConfirmationDialog
+                        isOpen={isOpen}
+                        modalRef={modalRef}
+                        onClose={() => setIsOpen(false)}
+                        declineText="Cancel"
+                        acceptText="Confirm"
+                    />
+                </>
+            );
+        };
+        renderWithProviders(<Harness />);
+
+        const opener = screen.getByRole("button", { name: "Open confirmation" });
+        await userEvent.click(opener);
+        const cancel = await screen.findByRole("button", { name: "Cancel" });
+        const confirm = screen.getByRole("button", { name: "Confirm" });
+
+        await waitFor(() => expect(cancel).toHaveFocus());
+        await userEvent.tab();
+        expect(confirm).toHaveFocus();
+        await userEvent.tab();
+        expect(cancel).toHaveFocus();
+
+        await userEvent.keyboard("{Escape}");
+        await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+        await waitFor(() => expect(opener).toHaveFocus());
     });
 
     test("still closes cleanly when no callbacks are supplied", async () => {
