@@ -33,10 +33,14 @@ test("production release candidate retains the enforced reusable-CI and draft-la
     assert.deepEqual(jobs["publish-draft"].permissions, { contents: "write", attestations: "read" });
 
     const buildSteps = jobs["build-sign-notarize"].steps;
+    const setupNode = buildSteps.find(step => step.uses?.startsWith("actions/setup-node@"));
     const npmActivation = buildSteps.find(step => step.name === "Activate pinned npm");
     const dependencyInstallIndex = buildSteps.findIndex(
         step => step.name === "Install locked dependencies and build application source"
     );
+    assert.deepEqual(setupNode.with, {
+        "node-version": "24.19.0"
+    });
     assert.deepEqual(npmActivation, {
         name: "Activate pinned npm",
         run:

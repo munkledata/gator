@@ -101,7 +101,7 @@ function assertRequiredNpmExecutionSteps(source) {
     };
     const setupNode = {
         uses: "actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020",
-        with: { "node-version": localNodeVersion, cache: "npm" }
+        with: { "node-version": localNodeVersion }
     };
     const install = {
         name: "Install locked workspace dependencies",
@@ -248,7 +248,7 @@ function assertPackageEquivalenceGate(source) {
             },
             {
                 uses: "actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020",
-                with: { "node-version": localNodeVersion, cache: "npm" }
+                with: { "node-version": localNodeVersion }
             },
             activatePinnedNpm,
             {
@@ -404,7 +404,7 @@ test("npm and workflow policies run directly around the locked install", () => {
             },
             {
                 uses: "actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020",
-                with: { "node-version": localNodeVersion, cache: "npm" }
+                with: { "node-version": localNodeVersion }
             },
             activatePinnedNpm,
             {
