@@ -324,7 +324,7 @@ test("ARM64 package preparation follows better-sqlite3 13 platform prebuilds ins
     const serverPackage = JSON.parse(readFileSync(new URL("../packages/server/package.json", import.meta.url), "utf8"));
     assert.equal(
         serverPackage.scripts.rebuild,
-        "ZERO_AR_DATE=1 LDFLAGS='-Wl,-no_uuid -Wl,-S' electron-rebuild -f node-mac-contacts node-mac-permissions"
+        "ZERO_AR_DATE=1 LDFLAGS='-Wl,-no_uuid -Wl,-S' electron-rebuild --force --platform darwin --arch arm64 --only node-mac-contacts,node-mac-permissions"
     );
     const daemonPackage = JSON.parse(readFileSync(new URL("../packages/bbd/package.json", import.meta.url), "utf8"));
     assert.equal(daemonPackage.dependencies["better-sqlite3"], "13.0.3");

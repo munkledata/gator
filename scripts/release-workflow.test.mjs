@@ -38,6 +38,7 @@ test("production release candidate retains the enforced reusable-CI and draft-la
     const dependencyInstallIndex = buildSteps.findIndex(
         step => step.name === "Install locked dependencies and build application source"
     );
+    const packageIndex = buildSteps.findIndex(step => step.name === "Package without publishing and notarize both layers");
     assert.deepEqual(setupNode.with, {
         "node-version": "24.19.0"
     });
@@ -49,7 +50,10 @@ test("production release candidate retains the enforced reusable-CI and draft-la
             "corepack install\n" +
             'test "$(npm --version)" = "11.19.0"\n'
     });
+    assert.ok(dependencyInstallIndex >= 0 && dependencyInstallIndex < packageIndex);
     assert.ok(buildSteps.indexOf(npmActivation) < dependencyInstallIndex);
+    assert.match(buildSteps[dependencyInstallIndex].run, /npm run -w @bluebubbles\/server rebuild/);
+    assert.match(buildSteps[packageIndex].run, /electron-builder build --mac --arm64 --publish never/);
 
     assert.match(releaseWorkflowSource, /gh release create "\$RELEASE_TAG"/);
     assert.match(releaseWorkflowSource, /^\s+--verify-tag \\\s*$/m);
