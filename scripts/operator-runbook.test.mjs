@@ -131,7 +131,10 @@ test("operator runbook covers the repository-controlled recovery and incident bo
     );
 
     assert.match(runbook, /Restart Gator to close sockets/);
-    assert.match(runbook, /Clear Devices.*does not revoke scoped API access/s);
+    assert.match(
+        runbook,
+        /The \*\*Remove notification registration\*\* action beside one device removes only that saved push target;\s*\*\*Devices → Manage → Clear Devices\*\* removes every saved push-notification registration\. Neither\s+action revokes scoped API access/
+    );
     assert.match(sourceAt("docs/MESSAGE_BACKUP.md"), /Never overwrite Apple's live `~\/Library\/Messages\/chat\.db`/);
     assert.match(runbook, /same macOS account with the matching Keychain/);
     assert.match(runbook, /self-signed-material\.json/);
