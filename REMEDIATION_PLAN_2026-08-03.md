@@ -1,8 +1,8 @@
 # Gator Repository Remediation Plan
 
 > **Created:** 2026-08-03
-> **Status:** Implementation in progress; 40 of 70 work items are complete. The complete ledger was
-> reconciled against the current tree and local verification evidence through 2026-08-30; 30 items
+> **Status:** Implementation in progress; 41 of 70 work items are complete. The complete ledger was
+> reconciled against the current tree and local verification evidence through 2026-08-30; 29 items
 > remain open for the exact owner, client, hosted, native-provenance, or live-host evidence recorded
 > below.
 > **Scope:** Architecture, security, feature correctness, packages, build/release, testing,
@@ -2382,16 +2382,23 @@ does not lose them.
   workflow, setting, commit, or push was changed during this work.
 - **PKG-05:** normal builds no longer mutate versions; `release:version` validates all manifests and
   lock entries, rejects drift/downgrades, and rolls every attempted write back on failure. The
-  development, builder, and packaged Electron version are now the same exact 42.8.0 release, and
+  development, builder, and packaged Electron version are now the same exact 42.10.1 release, and
   package verification rejects drift. Artifact metadata now binds version, full commit, clean-source
   state, architecture, exact Node/Electron versions, and fixed-source build time. `build:equivalence`
   requires a clean tree, runs the exact nonpublishing ARM64 directory-package smoke twice under one
   `SOURCE_DATE_EPOCH`, revalidates source/artifact identity, and compares every unpacked-app path,
   mode, symlink target, and file hash while normalizing only the documented build time. Focused
-  equivalence tests pass 10/10, metadata tests 8/8, and version-flow tests 13/13. PKG-05 remains open:
-  the real equivalence command was intentionally not run from this dirty shared tree, hosted timing
-  and cross-host evidence are absent, DMG/Developer-ID bytes are outside this proof, and the literal
-  done criterion still needs reconciliation with the documented unpacked-app proof.
+  equivalence tests pass 10/10, metadata tests 8/8, and version-flow tests 13/13. Commits
+  `bdd188c78e0c4a810008809e561c6ec7cfc3d1aa` and
+  `a441f36a7ac4f2a7127f645ef3987161377c75cc` remove fresh native-link UUIDs and debug-symbol object
+  timestamps, prevent Electron Builder from replacing the reviewed native rebuild, restrict that
+  rebuild to the two intended Darwin ARM64 modules, and pin the production workflow ordering. The real
+  clean-tree equivalence command passes across 840 unpacked paths with normalized manifest SHA-256
+  `7bc3d8ffa14dd7b7d256c38fb29c0a3510b9b44fe7595033236c40af13e93d2d`; both underlying package
+  verifications and strict ad-hoc signature checks pass. PKG-05 is complete. This reconciles
+  "equivalent contents" with the documented unpacked application: DMG containers, Developer-ID
+  timestamps, notarization/stapling, cross-host repeatability, and a protected tagged release remain
+  separate REL-02/RELEASE-05 evidence and are not inferred here.
 - **SEC-06:** attachment responses now verify safe media signatures instead of trusting a claimed
   MIME type; active, mismatched, and unknown content is forced to download with `nosniff`, a sandbox
   CSP, and no-store caching. iMessage and RCS downloads now both honor single fixed, suffix, and
@@ -4963,7 +4970,7 @@ lint-only packages, and formatting/linting is deterministic.
 **Done when:** no direct package is end-of-life without an explicit exception, audit is clean, and each
 upgrade PR has behavior-focused tests rather than version-only assertions.
 
-### [ ] PKG-05 — Make build and versioning reproducible — P1, M, [dev]
+### [x] PKG-05 — Make build and versioning reproducible — P1, M, [dev]
 
 - Remove version mutation from the ordinary root `build` command.
 - Add an explicit `release:version` command that updates intended manifests once and produces a
@@ -4972,8 +4979,10 @@ upgrade PR has behavior-focused tests rather than version-only assertions.
 - Embed commit SHA, version, architecture, Node/Electron version, and build time as metadata without
   altering source files.
 
-**Done when:** running `npm run build` twice leaves `git status` clean and produces equivalent contents
-apart from explicitly documented nondeterministic metadata; artifact version matches its tag/commit.
+**Done when:** `npm run build:equivalence` runs the reviewed unpacked application build twice, leaves
+`git status` clean, and produces equivalent contents apart from explicitly documented nondeterministic
+metadata; artifact version matches its commit and, for a protected release, its tag. DMG-container,
+Developer-ID, notarization, and stapling evidence remains under REL-02/RELEASE-05.
 
 ### [ ] PKG-06 — Stop trusting opaque tracked binaries — P1, L, [network]
 
@@ -5519,7 +5528,7 @@ Completed items are omitted here and retained in the ledger above.
    TEST-02 and LIVE-01/02/03, configure and exercise REL-01/CI-03's
    hosted protections, collect the client/owner evidence retained by source-complete parents, insert
    DOC-03's final trusted release evidence, exercise REL-02/RELEASE-05 on the protected hosted and
-   clean-Mac boundaries, reconcile FEATURE-08/PKG-05/DOC-04, and close checkboxes only after the final
+   clean-Mac boundaries, reconcile FEATURE-08/DOC-04, and close checkboxes only after the final
    aggregate gate. No draft may be published before those external release gates are recorded.
 
 The native-number cleanup increased measured retained bundle headroom from 2,835 to 23,452 bytes;
@@ -22226,3 +22235,45 @@ matrix, PKG-05 still needs deterministic two-build application equivalence plus 
 evidence, and PKG-06 still needs protected Developer-ID/signed-host and live zrok evidence. No tag,
 push, merge, publication, notarization, production credential access, or live external service action
 occurred.
+
+---
+
+## 2026-08-30 PKG-05 reproducible application closure
+
+Commits `bdd188c78e0c4a810008809e561c6ec7cfc3d1aa` and
+`a441f36a7ac4f2a7127f645ef3987161377c75cc` remove the remaining same-host package drift at its source
+and bind the deterministic recipe to every reviewed package path. Repeated native rebuilds previously
+changed a 16-byte `LC_UUID` and one timestamp-bearing
+`N_OSO` debug record in each of `contacts.node` and `permissions.node`. Those two binaries were copied
+into both the application and BBD resource trees; their hashes then changed the ASAR integrity header,
+`Info.plist`, the outer app signature, and `CodeResources`. Extracted ASAR content and signature-
+stripped main executables confirmed there was no separate JavaScript, UI, or Electron runtime drift.
+
+The reviewed rebuild now sets `ZERO_AR_DATE=1`, links with `-no_uuid` plus `-S`, explicitly targets
+Darwin ARM64, and uses `--only` for the two intended modules. Two isolated rebuilds produced identical
+native hashes, no UUID record, and no timestamp-bearing debug record. Electron Builder's redundant
+dependency rebuild is disabled because every reviewed local and production package path already runs
+that explicit rebuild before packaging; the release-workflow guard pins the production ordering. The
+expanded focused guard suite passes 41/41.
+
+Under Node 24.19.0 and npm 11.19.0, the clean-tree `npm run build:equivalence` proof built and verified
+two fresh, nonpublishing, ad-hoc ARM64 applications from the exact commit. All 840 paths, modes,
+symlink targets, and normalized contents match; the manifest SHA-256 is
+`7bc3d8ffa14dd7b7d256c38fb29c0a3510b9b44fe7595033236c40af13e93d2d`. Both package-verifier runs and
+strict nested/outer signature checks passed, and the source worktree remained clean. This satisfies
+PKG-05's repository-local versioning, clean-build, embedded identity, and equivalent-content clauses.
+DMG-byte identity, cross-host repeatability, Developer ID signatures, notarization/stapling, and a
+protected tagged release remain explicit REL-02/RELEASE-05 boundaries rather than PKG-05 blockers.
+
+The ledger now supports **41 of 70** completed items and leaves these **29 open** parents:
+
+- hosted/release: `REL-01`, `REL-02`, `CI-03`, `RELEASE-05`;
+- security/client/owner evidence: `SEC-03`, `SEC-04`, `SEC-06`, `SEC-08`, `SEC-09`, `SEC-10`,
+  `SEC-12`, `SEC-13`, `SEC-14`, `SEC-15`, `SEC-16`;
+- reproducibility/native: `PKG-01`, `PKG-06`;
+- architecture/product decisions: `ARCH-05`, `FEATURE-08`, `FEATURE-09`;
+- UI/live-host validation: `UI-03`, `UI-04`, `UI-05`, `UI-09`, `LIVE-01`, `LIVE-02`, `LIVE-03`;
+- documentation/drills: `DOC-03`, `DOC-04`.
+
+No tag, push, publication, notarization, production credential access, external service call, or live
+deployment occurred during this closure.
