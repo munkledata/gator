@@ -281,6 +281,14 @@ test("provisionFirebase walks create→enable→addFirebase→key and returns th
     assert.deepEqual(result.serviceAccount, g.SA);
     // It created the project, enabled APIs, added Firebase, and minted a key.
     assert.ok(g.calls.some(c => c.method === "POST" && c.url.endsWith("/v1/projects")));
+    assert.ok(
+        g.calls.some(
+            c =>
+                c.method === "POST" &&
+                c.url === "https://serviceusage.googleapis.com/v1/projects/gator-abcd/services/fcm.googleapis.com:enable"
+        ),
+        "the provisioned project explicitly enables the FCM HTTP v1 API"
+    );
     assert.ok(g.calls.some(c => c.url.includes(":addFirebase")));
     assert.ok(g.calls.some(c => c.method === "POST" && c.url.includes("/keys")));
     assert.equal(steps[steps.length - 1], "Key generated.");

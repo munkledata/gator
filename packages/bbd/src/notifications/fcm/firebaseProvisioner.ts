@@ -12,7 +12,7 @@ import {
  * OAuth access token, ending with the service-account JSON our HTTP v1 sender uses.
  *
  * Faithful to the legacy server's sequence, trimmed to what FCM v1 sending actually
- * needs: create (or reuse) the project → enable the management APIs → addFirebase →
+ * needs: create (or reuse) the project → enable the required Google APIs → addFirebase →
  * find the auto-created `firebase-adminsdk` service account → mint a key. The old
  * extras (Firestore database/rules, the google-services.json Android app config) are
  * dropped — none are required to send a notification.
@@ -32,6 +32,7 @@ const DEFAULT_MAX_RESPONSE_BYTES = 64 * 1024;
 const REQUIRED_SERVICES = [
     "cloudresourcemanager.googleapis.com",
     "firebase.googleapis.com",
+    "fcm.googleapis.com",
     "iam.googleapis.com"
 ];
 
@@ -242,7 +243,7 @@ async function runProvisioning(deps: ProvisionerDeps): Promise<ProvisionResult> 
         await pollOperation(`${CRM}/${operationName}`, "project-create-poll");
     }
 
-    // 2) Enable the required management APIs.
+    // 2) Enable the required Google APIs.
     for (const service of REQUIRED_SERVICES) {
         progress(`Enabling ${service}…`);
         const op = await api("service-enable", "POST", `${SU}/projects/${projectId}/services/${service}:enable`);

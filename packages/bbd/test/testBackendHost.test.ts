@@ -2871,6 +2871,8 @@ test("the real test host retains injected Firebase setup transport across reset"
             "GET https://serviceusage.googleapis.com/v1/operations/enable-cloudresourcemanager-googleapis-com",
             `POST https://serviceusage.googleapis.com/v1/projects/${projectId}/services/firebase.googleapis.com:enable`,
             "GET https://serviceusage.googleapis.com/v1/operations/enable-firebase-googleapis-com",
+            `POST https://serviceusage.googleapis.com/v1/projects/${projectId}/services/fcm.googleapis.com:enable`,
+            "GET https://serviceusage.googleapis.com/v1/operations/enable-fcm-googleapis-com",
             `POST https://serviceusage.googleapis.com/v1/projects/${projectId}/services/iam.googleapis.com:enable`,
             "GET https://serviceusage.googleapis.com/v1/operations/enable-iam-googleapis-com",
             `POST https://firebase.googleapis.com/v1beta1/projects/${projectId}:addFirebase`,
@@ -2880,7 +2882,7 @@ test("the real test host retains injected Firebase setup transport across reset"
         ];
         assert.deepEqual(providerRequests, expectedProviderRequests);
         assert.equal(oauthRequestMatched, true, "the injected adapter receives the accepted OAuth exchange");
-        assert.equal(authorizedProviderRequests, 11, "every provisioning request uses the injected access token");
+        assert.equal(authorizedProviderRequests, 13, "every provisioning request uses the injected access token");
 
         const fcmStatus = await host.fetch(AdminDashboardOperations.getFcmStatus.path);
         assert.equal(fcmStatus.status, 200);
