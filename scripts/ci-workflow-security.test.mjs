@@ -841,15 +841,19 @@ test("CI scans both complete Git history and the clean checkout tree for secrets
     assert.doesNotMatch(cleanupBlock, /\brm\b/);
 });
 
-test("CI rebuilds the packaged RCS sidecar from the same pinned source tree", () => {
+test("CI rebuilds the packaged RCS sidecar from the canonical vendored source tree", () => {
     const go = jobBlock("go");
     const verification = go.indexOf("name: Verify packaged RCS sidecar matches this source tree");
     const spike = go.indexOf("name: Vet and scan retained RCS spike");
-    const build = "CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -trimpath -buildvcs=false";
+    const vendor =
+        "GOTOOLCHAIN=go1.25.14 GOWORK=off GOPROXY=https://proxy.golang.org,direct GOSUMDB=sum.golang.org go mod vendor";
+    const build =
+        "GOTOOLCHAIN=go1.25.14 GOWORK=off GOPROXY=off GOSUMDB=off CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -mod=vendor -trimpath -buildvcs=false";
 
     assert.ok(verification > go.indexOf("name: Vet and test RCS sidecar"));
     assert.ok(spike > verification);
-    assert.ok(go.indexOf(build, verification) > verification);
+    assert.ok(go.indexOf(vendor, verification) > verification);
+    assert.ok(go.indexOf(build, verification) > go.indexOf(vendor, verification));
     assert.match(
         go.slice(verification, spike),
         /cmp "\$RUNNER_TEMP\/gator-rcs-build\/gator-rcs" \.\.\/server\/appResources\/macos\/daemons\/gator-rcs\/arm64\/gator-rcs/

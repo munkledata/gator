@@ -190,7 +190,7 @@ function manifestViolations(document, { hash = sha256 } = {}) {
                         const goMod = fs.readFileSync(goModFile, "utf8");
                         const goVersion = /^go ([0-9]+\.[0-9]+\.[0-9]+)$/m.exec(goMod)?.[1];
                         const expectedBuildCommand = goVersion
-                            ? `GOTOOLCHAIN=go${goVersion} CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -trimpath -buildvcs=false -o <output> .`
+                            ? `GOTOOLCHAIN=go${goVersion} GOWORK=off GOPROXY=https://proxy.golang.org,direct GOSUMDB=sum.golang.org go mod vendor && GOTOOLCHAIN=go${goVersion} GOWORK=off GOPROXY=off GOSUMDB=off CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -mod=vendor -trimpath -buildvcs=false -o <output> .`
                             : undefined;
                         if (!goVersion) {
                             violations.push(`${label}: same-commit go.mod must pin an exact Go patch release`);
