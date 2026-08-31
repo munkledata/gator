@@ -305,6 +305,11 @@ test(
     // Codex/test hosts may set this to make the Electron executable behave like plain Node.
     // The integration proof needs Chromium and a genuine BrowserWindow, so never inherit it.
     delete env.ELECTRON_RUN_AS_NODE;
+    // The fixture imports the production TypeScript policy directly. Electron's native ESM loader
+    // does not resolve its extensionless TypeScript dependency, while the reviewed project loader
+    // does; install that resolver before Electron evaluates the fixture.
+    const inheritedNodeOptions = env.NODE_OPTIONS?.trim();
+    env.NODE_OPTIONS = inheritedNodeOptions ? `${inheritedNodeOptions} --import=tsx` : "--import=tsx";
 
     const result = await new Promise((resolve, reject) => {
       const child = spawn(electronExecutable, [fixture], {
