@@ -312,6 +312,7 @@ test("Electron Builder owns the full identity-aware signing stage", () => {
     assert.match(source, /"minimumSystemVersion": "15\.0"/);
     assert.match(source, /"arch": \[\s*"arm64"\s*\]/);
     assert.doesNotMatch(source, /"arch": \[\s*"(?:x64|universal)"\s*\]/);
+    assert.match(source, /"npmRebuild": false/);
 });
 
 test("ARM64 package preparation follows better-sqlite3 13 platform prebuilds instead of stale ABI swaps", () => {
@@ -321,7 +322,10 @@ test("ARM64 package preparation follows better-sqlite3 13 platform prebuilds ins
     assert.doesNotMatch(ensureSource, /build["'],\s*["']Release|abi-cache|copyFileSync|execSync/);
 
     const serverPackage = JSON.parse(readFileSync(new URL("../packages/server/package.json", import.meta.url), "utf8"));
-    assert.equal(serverPackage.scripts.rebuild, "electron-rebuild -f node-mac-contacts node-mac-permissions");
+    assert.equal(
+        serverPackage.scripts.rebuild,
+        "ZERO_AR_DATE=1 LDFLAGS='-Wl,-no_uuid -Wl,-S' electron-rebuild -f node-mac-contacts node-mac-permissions"
+    );
     const daemonPackage = JSON.parse(readFileSync(new URL("../packages/bbd/package.json", import.meta.url), "utf8"));
     assert.equal(daemonPackage.dependencies["better-sqlite3"], "13.0.3");
 });

@@ -66,7 +66,10 @@ module.exports = {
     // signs afterward, so the metadata is covered by the same outer resource seal as the app.
     "afterPack": "./scripts/build-metadata.js",
     "afterSign": "./scripts/adhoc-sign.js",
-    "npmRebuild": true,
+    // Every reviewed package path runs the workspace's deterministic native rebuild before
+    // Electron Builder. A second implicit rebuild would replace those exact binaries and make the
+    // two-build proof depend on fresh linker UUIDs and debug-symbol timestamps.
+    "npmRebuild": false,
     // Production must never downgrade to an unsigned bundle if identity selection fails.
     "forceCodeSigning": productionSigning,
     "directories": {

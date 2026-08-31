@@ -68,7 +68,8 @@ const reviewedWorkspaceScripts = new Map([
             typecheck: "tsc --noEmit",
             lint: "eslint src test",
             dist: "npm run rebuild && npm run build && electron-builder build --mac --publish never --config ./scripts/electron-builder-config.js",
-            rebuild: "electron-rebuild -f node-mac-contacts node-mac-permissions"
+            rebuild:
+                "ZERO_AR_DATE=1 LDFLAGS='-Wl,-no_uuid -Wl,-S' electron-rebuild -f node-mac-contacts node-mac-permissions"
         }
     ]
 ]);

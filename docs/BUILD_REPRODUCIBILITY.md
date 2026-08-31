@@ -72,6 +72,12 @@ The proof performs these bounded steps:
 6. Copy each fresh `Gator.app` into a private temporary directory, build deterministic,
    path-relative manifests, and compare them.
 
+The reviewed native-add-on rebuild sets `ZERO_AR_DATE=1` and passes `-no_uuid` plus `-S` to the
+macOS linker. Those settings remove fresh linker UUIDs and debug-symbol object timestamps while
+retaining the runtime code and exported symbols. Every packaging entry point runs that rebuild once
+before Electron Builder, whose own duplicate dependency rebuild is disabled so it cannot replace the
+reviewed outputs with newly linked bytes.
+
 The manifests hash every regular file's contents, record explicit symlink targets, and compare file
 types and permission modes. They intentionally ignore filesystem modification times and ownership,
 which describe the build host rather than artifact content. The comparator normalizes only the
