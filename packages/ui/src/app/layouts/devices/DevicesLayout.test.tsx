@@ -1,6 +1,15 @@
 import { describe, test, expect, vi, beforeEach, afterEach } from "vitest";
 import { StrictMode } from "react";
-import { act, fireEvent, renderWithProviders, screen, userEvent, cleanup, waitFor } from "../../../test/testUtils";
+import {
+    act,
+    fireEvent,
+    makeStore,
+    renderWithProviders,
+    screen,
+    userEvent,
+    cleanup,
+    waitFor
+} from "../../../test/testUtils";
 
 // The store singleton + IpcUtils pull in lib/apiClient; stub so nothing hits a socket.
 vi.mock("lib/apiClient", () => ({
@@ -17,12 +26,13 @@ vi.mock("../../utils/ToastUtils", () => ({
 
 // getDevices is the refresh seam; clearDevices is fired by DevicesSlice.clear();
 // sendTestNotification backs the "Send Test Notification" menu item.
-const { getDevices, clearDevices, sendTestNotification } = vi.hoisted(() => ({
+const { getDevices, clearDevices, removeDevice, sendTestNotification } = vi.hoisted(() => ({
     getDevices: vi.fn(),
     clearDevices: vi.fn(),
+    removeDevice: vi.fn(),
     sendTestNotification: vi.fn()
 }));
-vi.mock("../../utils/IpcUtils", () => ({ getDevices, clearDevices, sendTestNotification }));
+vi.mock("../../utils/IpcUtils", () => ({ getDevices, clearDevices, removeDevice, sendTestNotification }));
 
 import { DevicesLayout } from "./DevicesLayout";
 import { showSuccessToast, showErrorToast } from "../../utils/ToastUtils";
@@ -32,6 +42,7 @@ beforeEach(() => {
     vi.clearAllMocks();
     getDevices.mockResolvedValue(makeDevices());
     clearDevices.mockResolvedValue({ removed: 2 });
+    removeDevice.mockImplementation(async (id: string) => ({ removed: id }));
     sendTestNotification.mockResolvedValue({ total: 2, sent: 2, failed: 0, configured: true });
 });
 
@@ -401,6 +412,218 @@ describe("DevicesLayout", () => {
             expect.objectContaining({ description: expect.stringMatching(/2\/3.*1 failed/i) })
         );
         expect(showErrorToast).not.toHaveBeenCalled();
+    });
+
+    test("explains registration removal and returns cancelled focus to the unchanged row", async () => {
+        const { store } = renderWithProviders(<DevicesLayout />, { preloadedState: withDevices() });
+        const actionName = "Remove notification registration for Pixel 7 (device-id-abc)";
+        const removeAction = screen.getByRole("button", { name: actionName });
+
+        removeAction.focus();
+        await userEvent.keyboard("{Enter}");
+
+        const dialog = await screen.findByRole("dialog", {
+            name: "Remove notification registration for Pixel 7 (device-id-abc)?"
+        });
+        expect(dialog).toHaveTextContent("This does not revoke a paired device credential.");
+        expect(dialog).toHaveTextContent(
+            "revoke the corresponding credential in the Device Credentials section above"
+        );
+        expect(dialog).toHaveTextContent("rotate the shared server password for a legacy client");
+        expect(screen.getByRole("button", { name: "Remove registration" })).toBeEnabled();
+
+        await userEvent.click(screen.getByRole("button", { name: "No" }));
+
+        await waitFor(() => expect(dialog).not.toBeInTheDocument());
+        await waitFor(() => expect(screen.getByRole("button", { name: actionName })).toHaveFocus());
+        expect(removeDevice).not.toHaveBeenCalled();
+        expect(store.getState().deviceStore.devices.map(device => device.id)).toEqual([
+            "device-id-abc",
+            "device-id-xyz"
+        ]);
+    });
+
+    test("keeps client-controlled labels from adding dialog markup", async () => {
+        const hostileName = "Phone<br /><img src=x onerror=DEVICE_NAME_CANARY>";
+        const hostileId = "id<&><br /><script>DEVICE_ID_CANARY</script>";
+        const hostileDevice = {
+            id: hostileId,
+            name: hostileName,
+            provider: "fcm" as const,
+            createdAt: 1704067200000
+        };
+        getDevices.mockResolvedValue([hostileDevice]);
+        renderWithProviders(<DevicesLayout />, {
+            preloadedState: { deviceStore: { devices: [hostileDevice] } }
+        });
+
+        await userEvent.click(screen.getByRole("button", {
+            name: `Remove notification registration for ${hostileName} (${hostileId})`
+        }));
+
+        const dialog = await screen.findByRole("dialog", {
+            name: `Remove notification registration for ${hostileName} (${hostileId})?`
+        });
+        expect(dialog).toHaveTextContent(hostileName);
+        expect(dialog).toHaveTextContent(hostileId);
+        expect(dialog.querySelector("img")).toBeNull();
+        expect(dialog.querySelector("script")).toBeNull();
+    });
+
+    test("keeps the row pending, removes only the confirmed id, and suppresses a stale list response", async () => {
+        const staleList = deferred<ReturnType<typeof makeDevices>>();
+        const removal = deferred<{ removed: string }>();
+        getDevices.mockReturnValueOnce(staleList.promise);
+        removeDevice.mockReturnValueOnce(removal.promise);
+        const { store } = renderWithProviders(<DevicesLayout />, { preloadedState: withDevices() });
+        await waitFor(() => expect(getDevices).toHaveBeenCalledTimes(1));
+        const manage = screen.getByRole("button", { name: "Manage" });
+
+        await userEvent.click(screen.getByRole("button", {
+            name: "Remove notification registration for Pixel 7 (device-id-abc)"
+        }));
+        const dialog = await screen.findByRole("dialog", {
+            name: "Remove notification registration for Pixel 7 (device-id-abc)?"
+        });
+        const accept = screen.getByRole("button", { name: "Remove registration" });
+        act(() => {
+            accept.click();
+            accept.click();
+        });
+
+        expect(removeDevice).toHaveBeenCalledExactlyOnceWith("device-id-abc");
+        expect(dialog).toBeInTheDocument();
+        expect(accept).toBeDisabled();
+        expect(screen.getByText("Pixel 7")).toBeInTheDocument();
+        expect(store.getState().deviceStore.devices).toHaveLength(2);
+        for (const action of screen.getAllByRole("button", { name: /Remove notification registration for/ })) {
+            expect(action).toBeDisabled();
+        }
+
+        await act(async () => {
+            removal.resolve({ removed: "device-id-abc" });
+            await removal.promise;
+        });
+
+        await waitFor(() => expect(dialog).not.toBeInTheDocument());
+        await waitFor(() => expect(manage).toHaveFocus());
+        expect(store.getState().deviceStore.devices.map(device => device.id)).toEqual(["device-id-xyz"]);
+        expect(screen.queryByText("Pixel 7")).not.toBeInTheDocument();
+        expect(screen.getByText("Galaxy S23")).toBeInTheDocument();
+        expect(showSuccessToast).toHaveBeenCalledExactlyOnceWith({
+            id: "devices",
+            description: "Removed the notification registration for Pixel 7."
+        });
+
+        await act(async () => {
+            staleList.resolve(makeDevices());
+            await staleList.promise;
+        });
+
+        expect(store.getState().deviceStore.devices.map(device => device.id)).toEqual(["device-id-xyz"]);
+        expect(screen.queryByText("Pixel 7")).not.toBeInTheDocument();
+    });
+
+    test("keeps a hostile removal failure in the dialog and retries the same idempotent action", async () => {
+        const rawFailure = "/Users/private/Library/registration.json bearer=DEVICE_TOKEN_CANARY";
+        removeDevice
+            .mockRejectedValueOnce(new Error(rawFailure))
+            .mockResolvedValueOnce({ removed: "different-device-id" })
+            .mockResolvedValueOnce({ removed: "device-id-abc" });
+        const { store } = renderWithProviders(<DevicesLayout />, { preloadedState: withDevices() });
+        const manage = screen.getByRole("button", { name: "Manage" });
+
+        await userEvent.click(screen.getByRole("button", {
+            name: "Remove notification registration for Pixel 7 (device-id-abc)"
+        }));
+        const dialog = await screen.findByRole("dialog", {
+            name: "Remove notification registration for Pixel 7 (device-id-abc)?"
+        });
+        const accept = screen.getByRole("button", { name: "Remove registration" });
+        await userEvent.click(accept);
+
+        const alert = await screen.findByRole("alert");
+        expect(alert).toHaveTextContent("Failed to remove the notification registration. Please try again.");
+        expect(alert).toHaveFocus();
+        expect(document.body).not.toHaveTextContent(rawFailure);
+        expect(dialog).toBeInTheDocument();
+        expect(accept).toBeEnabled();
+        expect(screen.getByText("Pixel 7")).toBeInTheDocument();
+        expect(store.getState().deviceStore.devices).toHaveLength(2);
+        expect(showErrorToast).not.toHaveBeenCalled();
+        expect(showSuccessToast).not.toHaveBeenCalled();
+
+        await userEvent.click(accept);
+
+        await waitFor(() => expect(removeDevice).toHaveBeenCalledTimes(2));
+        expect(await screen.findByRole("alert")).toHaveTextContent(
+            "Failed to remove the notification registration. Please try again."
+        );
+        expect(store.getState().deviceStore.devices).toHaveLength(2);
+        expect(screen.getByText("Pixel 7")).toBeInTheDocument();
+
+        await userEvent.click(screen.getByRole("button", { name: "Remove registration" }));
+
+        await waitFor(() => expect(removeDevice).toHaveBeenCalledTimes(3));
+        expect(removeDevice.mock.calls).toEqual([
+            ["device-id-abc"],
+            ["device-id-abc"],
+            ["device-id-abc"]
+        ]);
+        await waitFor(() => expect(dialog).not.toBeInTheDocument());
+        await waitFor(() => expect(manage).toHaveFocus());
+        expect(store.getState().deviceStore.devices.map(device => device.id)).toEqual(["device-id-xyz"]);
+        expect(screen.queryByText("Pixel 7")).not.toBeInTheDocument();
+        expect(document.body).not.toHaveTextContent(rawFailure);
+        expect(showSuccessToast).toHaveBeenCalledExactlyOnceWith({
+            id: "devices",
+            description: "Removed the notification registration for Pixel 7."
+        });
+    });
+
+    test("keeps one removal lease across a route remount and rejects the remount's stale GET", async () => {
+        const removal = deferred<{ removed: string }>();
+        const staleList = deferred<ReturnType<typeof makeDevices>>();
+        removeDevice.mockReturnValueOnce(removal.promise);
+        const store = makeStore(withDevices());
+        const firstMount = renderWithProviders(<DevicesLayout />, { store });
+        await waitFor(() => expect(getDevices).toHaveBeenCalledTimes(1));
+
+        await userEvent.click(screen.getByRole("button", {
+            name: "Remove notification registration for Pixel 7 (device-id-abc)"
+        }));
+        await userEvent.click(await screen.findByRole("button", { name: "Remove registration" }));
+        expect(removeDevice).toHaveBeenCalledExactlyOnceWith("device-id-abc");
+
+        firstMount.unmount();
+        getDevices.mockClear();
+        getDevices.mockReturnValueOnce(staleList.promise);
+        renderWithProviders(<DevicesLayout />, { store });
+        await waitFor(() => expect(getDevices).toHaveBeenCalledTimes(1));
+
+        const inheritedAction = screen.getByRole("button", {
+            name: "Remove notification registration for Pixel 7 (device-id-abc)"
+        });
+        expect(inheritedAction).toBeDisabled();
+        fireEvent.click(inheritedAction);
+        expect(removeDevice).toHaveBeenCalledTimes(1);
+
+        await act(async () => {
+            removal.resolve({ removed: "device-id-abc" });
+            await removal.promise;
+        });
+
+        await waitFor(() => expect(screen.queryByText("Pixel 7")).not.toBeInTheDocument());
+        expect(store.getState().deviceStore.devices.map(device => device.id)).toEqual(["device-id-xyz"]);
+
+        await act(async () => {
+            staleList.resolve(makeDevices());
+            await staleList.promise;
+        });
+
+        expect(removeDevice).toHaveBeenCalledTimes(1);
+        expect(store.getState().deviceStore.devices.map(device => device.id)).toEqual(["device-id-xyz"]);
+        expect(screen.queryByText("Pixel 7")).not.toBeInTheDocument();
     });
 
     test("keeps the confirmation pending and devices visible until the purge is confirmed", async () => {

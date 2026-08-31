@@ -268,6 +268,7 @@ export function buildCoreOperations(deps: CoreOperationDeps): Operation[] {
         }));
     const listDevicesContract = AdminDashboardOperations.listDevices;
     const sendTestNotificationContract = AdminDashboardOperations.sendTestNotification;
+    const removeDeviceContract = AdminDashboardOperations.removeDevice;
     const purgeDevicesContract = AdminDashboardOperations.purgeDevices;
     let registerDeviceTail: Promise<void> = Promise.resolve();
     const serializeDeviceRegistration = <T>(work: () => Promise<T>): Promise<T> => {
@@ -622,6 +623,27 @@ export function buildCoreOperations(deps: CoreOperationDeps): Operation[] {
                             : { pushEncryptionType: FCM_PUSH_ENCRYPTION_TYPE })
                     };
                 })
+        }),
+        defineContractOperation({
+            name: removeDeviceContract.name,
+            method: removeDeviceContract.method,
+            path: removeDeviceContract.path,
+            auth: true,
+            adminOnly: true,
+            input: removeDeviceContract.inputSchema,
+            outputSchema: removeDeviceContract.outputSchema,
+            examples: [
+                {
+                    name: "removed-device",
+                    input: { id: DEVICE_SUMMARY_FIXTURE.id },
+                    output: { removed: DEVICE_SUMMARY_FIXTURE.id }
+                }
+            ],
+            summary: "Remove one registered push device as a local administrator",
+            handler: async (_ctx, input) => {
+                await deps.configStore.removeDevice(input.id);
+                return { removed: input.id };
+            }
         }),
         defineContractOperation({
             name: purgeDevicesContract.name,

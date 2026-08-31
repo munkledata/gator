@@ -197,6 +197,7 @@ export const PRIVILEGED_ROUTE_PATTERNS = [
     'POST /api/v1/devices/test-notification',
     'POST /api/v1/admin/config',
     'POST /api/v1/admin/devices/purge',
+    'POST /api/v1/admin/devices/remove',
     'GET /api/v1/admin/device-credentials',
     'GET /api/v1/admin/health',
     'POST /api/v1/admin/device-credentials/issue',
@@ -246,7 +247,7 @@ export const PRIVILEGED_ROUTE_SUFFIXES = Object.freeze({
         'cache/attachments message-backup/status rcs/status rcs/pair/status webhook openapi.json'
     ),
     POST: frozenRouteSuffixes(
-        'config devices/purge notifications/webpush/keys notifications/webpush/disable ' +
+        'config devices/purge devices/remove notifications/webpush/keys notifications/webpush/disable ' +
             'device-credentials/issue device-credentials/revoke ' +
             'notifications/fcm/service-account notifications/fcm/setup network/cloudflare-ddns/sync ' +
             'network/lan/activate network/zrok/start tls/letsencrypt/issue private-api/reinject ' +

@@ -20,6 +20,8 @@ import {
     AdminDashboardEvents,
     type AdminDashboardEventName,
     AdminDashboardOperations,
+    AdminRemoveDeviceInputSchema,
+    AdminRemoveDeviceResultSchema,
     AdminContractErrorFixtureSchema,
     AdminContractViolationError,
     CLEAR_ALERTS_SUCCESS_FIXTURE,
@@ -686,7 +688,7 @@ test("canonical dashboard fixtures are generated through their strict schemas", 
     assert.deepEqual(UpdateConfigInputSchema.parse(UPDATE_CONFIG_INPUT_FIXTURE), UPDATE_CONFIG_INPUT_FIXTURE);
 });
 
-test("reviewed dashboard routes include config, status, helper, TLS, Find My, and RCS controls", () => {
+test("reviewed dashboard routes include config, status, device, helper, TLS, Find My, and RCS controls", () => {
     const operations = AdminDashboardOperations as Record<string, { name: string; method: string; path: string }>;
     assert.deepEqual(
         [
@@ -705,6 +707,7 @@ test("reviewed dashboard routes include config, status, helper, TLS, Find My, an
             operations["getWebPushStatus"],
             operations["getAttachmentCacheInfo"],
             operations["clearAttachmentCache"],
+            operations["removeDevice"],
             operations["listDeviceCredentials"],
             operations["issueDeviceCredential"],
             operations["revokeDeviceCredential"],
@@ -824,6 +827,11 @@ test("reviewed dashboard routes include config, status, helper, TLS, Find My, an
                 name: "attachment-cache-clear",
                 method: "POST",
                 path: "/api/v1/cache/attachments/clear"
+            },
+            {
+                name: "admin-remove-device",
+                method: "POST",
+                path: "/api/v1/admin/devices/remove"
             },
             {
                 name: "admin-list-device-credentials",
@@ -1007,7 +1015,7 @@ test("reviewed dashboard routes include config, status, helper, TLS, Find My, an
             }
         ]
     );
-    assert.equal(Object.keys(AdminDashboardOperations).length, 68);
+    assert.equal(Object.keys(AdminDashboardOperations).length, 69);
 });
 
 test("browser route descriptors retain exactly three enumerable own fields", () => {
@@ -1101,6 +1109,64 @@ test("dashboard objects reject extra fields and timestamps that are not numeric 
         false
     );
     assert.equal(ContactSchema.safeParse({ ...CONTACTS_SUCCESS_FIXTURE.contacts[0], unexpected: true }).success, false);
+});
+
+test("admin single-device removal is strict and the client binds the result to the requested ID", async () => {
+    const input = { id: DEVICE_SUMMARY_FIXTURE.id };
+    const result = { removed: DEVICE_SUMMARY_FIXTURE.id };
+    assert.deepEqual(AdminRemoveDeviceInputSchema.parse(input), input);
+    assert.deepEqual(AdminRemoveDeviceResultSchema.parse(result), result);
+
+    for (const invalid of [
+        {},
+        { id: "" },
+        { id: "d".repeat(257) },
+        { ...input, privateCanary: "PRIVATE_REMOVE_INPUT_CANARY" }
+    ]) {
+        assert.equal(AdminRemoveDeviceInputSchema.safeParse(invalid).success, false);
+        let transportCalls = 0;
+        const client = createAdminContractClient(async () => {
+            transportCalls += 1;
+            return result;
+        });
+        const error = await client.removeDevice(invalid as never).catch(reason => reason as Error);
+        assert.ok(error instanceof AdminContractViolationError);
+        assert.equal(error.operation, "admin-remove-device input");
+        assert.equal(transportCalls, 0);
+    }
+
+    const calls: unknown[][] = [];
+    const client = createAdminContractClient(async (...args) => {
+        calls.push(args);
+        return result;
+    });
+    assertDetachedEqual(await client.removeDevice(input), result);
+    assertPlainDataEqual(calls, [["POST", "/api/v1/admin/devices/remove", input]]);
+    assert.notEqual(calls[0]?.[2], input, "the request body is detached before transport");
+
+    for (const invalidResult of [
+        { removed: "another-device" },
+        { removed: "" },
+        { removed: "d".repeat(257) },
+        { ...result, privateCanary: "PRIVATE_REMOVE_OUTPUT_CANARY" }
+    ]) {
+        const error = await createAdminContractClient(async () => invalidResult)
+            .removeDevice(input)
+            .catch(reason => reason as Error);
+        assert.ok(error instanceof AdminContractViolationError);
+        assert.equal(error.operation, "admin-remove-device");
+        assert.equal(error.message, "The server returned an invalid response for admin-remove-device");
+        assert.doesNotMatch(error.message, /PRIVATE_REMOVE/);
+    }
+
+    const mutationError = await createAdminContractClient(async (_method, _path, body) => {
+        (body as { id: string }).id = "another-device";
+        return { removed: "another-device" };
+    })
+        .removeDevice(input)
+        .catch(reason => reason as Error);
+    assert.ok(mutationError instanceof AdminContractViolationError);
+    assert.equal(mutationError.operation, "admin-remove-device");
 });
 
 test("config patch key families explicitly and uniquely cover the frozen update surface", () => {
@@ -2341,6 +2407,7 @@ test("browser client derives every migrated route from the descriptor map and va
         [operationKey(AdminDashboardOperations.getAttachmentCacheInfo), ATTACHMENT_CACHE_INFO_FIXTURE],
         [operationKey(AdminDashboardOperations.clearAttachmentCache), ATTACHMENT_CACHE_CLEAR_FIXTURE],
         [operationKey(AdminDashboardOperations.listDevices), LIST_DEVICES_SUCCESS_FIXTURE],
+        [operationKey(AdminDashboardOperations.removeDevice), { removed: DEVICE_SUMMARY_FIXTURE.id }],
         [operationKey(AdminDashboardOperations.listDeviceCredentials), listDeviceCredentialsFixture],
         [operationKey(AdminDashboardOperations.issueDeviceCredential), issueDeviceCredentialFixture],
         [operationKey(AdminDashboardOperations.revokeDeviceCredential), revokeDeviceCredentialFixture],
@@ -2451,6 +2518,10 @@ test("browser client derives every migrated route from the descriptor map and va
     assertDetachedEqual(await client.getAttachmentCacheInfo(), ATTACHMENT_CACHE_INFO_FIXTURE);
     assertDetachedEqual(await client.clearAttachmentCache(), ATTACHMENT_CACHE_CLEAR_FIXTURE);
     assertDetachedEqual(await client.listDevices(), LIST_DEVICES_SUCCESS_FIXTURE);
+    assertDetachedEqual(
+        await client.removeDevice({ id: DEVICE_SUMMARY_FIXTURE.id }),
+        { removed: DEVICE_SUMMARY_FIXTURE.id }
+    );
     assertDetachedEqual(await client.listDeviceCredentials(), listDeviceCredentialsFixture);
     assertDetachedEqual(
         await client.issueDeviceCredential({ name: " Dashboard test credential ", scopes: ["server:read"] }),
@@ -2565,6 +2636,7 @@ test("browser client derives every migrated route from the descriptor map and va
         expectedCall(AdminDashboardOperations.getAttachmentCacheInfo),
         expectedCall(AdminDashboardOperations.clearAttachmentCache),
         expectedCall(AdminDashboardOperations.listDevices),
+        expectedCall(AdminDashboardOperations.removeDevice, { id: DEVICE_SUMMARY_FIXTURE.id }),
         expectedCall(AdminDashboardOperations.listDeviceCredentials),
         expectedCall(AdminDashboardOperations.issueDeviceCredential, {
             name: "Dashboard test credential",

@@ -69,6 +69,7 @@ const expectedRoutes = [
     "POST /api/v1/devices/test-notification",
     "POST /api/v1/admin/config",
     "POST /api/v1/admin/devices/purge",
+    "POST /api/v1/admin/devices/remove",
     "GET /api/v1/admin/device-credentials",
     "GET /api/v1/admin/health",
     "POST /api/v1/admin/device-credentials/issue",
@@ -124,6 +125,12 @@ test("only exact reviewed routes and bounded one-segment webhook IDs pass", () =
     for (const [method, path] of [
         ["GET", "/api/v1/admin/config"],
         ["GET", "/api/v1/admin/network/public-ip"],
+        ["GET", "/api/v1/admin/devices/remove"],
+        ["DELETE", "/api/v1/admin/devices/remove"],
+        ["POST", "/api/v1/admin/devices/remove?deviceId=device-id"],
+        ["POST", "/api/v1/admin/devices/remove#device-id"],
+        ["POST", "/api/v1/admin/devices/remove/device-id"],
+        ["POST", "https://attacker.example/api/v1/admin/devices/remove"],
         ["GET", "/api/v1/admin/system/keep-awake/reconcile"],
         ["POST", "/api/v1/admin/system/keep-awake/reconcile?force=true"],
         ["POST", "/api/v1/admin/system/keep-awake/reconcile#force"],
@@ -386,6 +393,13 @@ test("native confirmations cover destructive, public-exposure, and unknown confi
             kind: "admin-route",
             method: "DELETE",
             path: "/api/v1/admin/notifications/fcm/service-account"
+        })
+    );
+    assert.ok(
+        policy.nativeConfirmationFor({
+            kind: "admin-route",
+            method: "POST",
+            path: "/api/v1/admin/devices/remove"
         })
     );
 

@@ -2,6 +2,8 @@ import type {
     ActivateLanResult,
     AdminAlert,
     AdminHealthResult,
+    AdminRemoveDeviceInput,
+    AdminRemoveDeviceResult,
     AttachmentCacheClearResult,
     AttachmentCacheInfo,
     AutoStartRuntimeStatus,
@@ -484,6 +486,24 @@ const isSendTestNotificationResult: RuntimeGuard<SendTestNotificationResult> = (
     value.total === value.sent + value.failed &&
     typeof value.configured === "boolean" &&
     (value.configured || (value.total === 0 && value.sent === 0 && value.failed === 0));
+
+const isAdminRemoveDeviceInput: RuntimeGuard<AdminRemoveDeviceInput> = (
+    value: unknown
+): value is AdminRemoveDeviceInput =>
+    isRecord(value) &&
+    hasExactOwnKeys(value, ["id"]) &&
+    typeof value.id === "string" &&
+    value.id.length >= 1 &&
+    value.id.length <= 256;
+
+const isAdminRemoveDeviceResult: RuntimeGuard<AdminRemoveDeviceResult> = (
+    value: unknown
+): value is AdminRemoveDeviceResult =>
+    isRecord(value) &&
+    hasExactOwnKeys(value, ["removed"]) &&
+    typeof value.removed === "string" &&
+    value.removed.length >= 1 &&
+    value.removed.length <= 256;
 
 const isPurgeDevicesResult: RuntimeGuard<PurgeDevicesResult> = (value: unknown): value is PurgeDevicesResult =>
     isRecord(value) &&
@@ -2353,6 +2373,23 @@ export function createAdminContractClient(transport: AdminContractTransport) {
         ),
         listDevices: noBody(AdminDashboardRoutes.listDevices, isListDevicesResult),
         sendTestNotification: noBody(AdminDashboardRoutes.sendTestNotification, isSendTestNotificationResult),
+        async removeDevice(input: AdminRemoveDeviceInput): Promise<AdminRemoveDeviceResult> {
+            const operation = AdminDashboardRoutes.removeDevice;
+            const detached = checkedPlainDataValue(
+                `${operation.name} input`,
+                isAdminRemoveDeviceInput,
+                input
+            );
+            const expectedId = detached.id;
+            const result = await checkedRequest(
+                operation,
+                isAdminRemoveDeviceResult,
+                checkedPlainDataValue,
+                detached
+            );
+            if (result.removed !== expectedId) throw new AdminContractViolationError(operation.name);
+            return result;
+        },
         purgeDevices: noBody(AdminDashboardRoutes.purgeDevices, isPurgeDevicesResult),
         listDeviceCredentials: noBody(
             AdminDashboardRoutes.listDeviceCredentials,

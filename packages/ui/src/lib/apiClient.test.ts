@@ -104,14 +104,15 @@ afterEach(() => {
 });
 
 describe("closed privilege inventories", () => {
-    it("contains the reviewed 12 shell and 39 privileged route entries", () => {
+    it("contains the reviewed 12 shell and 40 privileged route entries", () => {
         expect(SHELL_CHANNEL_VALUES).toHaveLength(12);
         expect(new Set(SHELL_CHANNEL_VALUES).size).toBe(12);
-        expect(PRIVILEGED_ROUTE_PATTERNS).toHaveLength(39);
-        expect(new Set(PRIVILEGED_ROUTE_PATTERNS).size).toBe(39);
+        expect(PRIVILEGED_ROUTE_PATTERNS).toHaveLength(40);
+        expect(new Set(PRIVILEGED_ROUTE_PATTERNS).size).toBe(40);
         expect(PRIVILEGED_ROUTE_PATTERNS).toContain("POST /api/v1/admin/tls/letsencrypt/issue");
         expect(PRIVILEGED_ROUTE_PATTERNS).toContain("POST /api/v1/admin/findmy/keys/import");
         expect(PRIVILEGED_ROUTE_PATTERNS).toContain("POST /api/v1/admin/private-api/reinject");
+        expect(PRIVILEGED_ROUTE_PATTERNS).toContain("POST /api/v1/admin/devices/remove");
         expect(PRIVILEGED_ROUTE_PATTERNS)
             .toContain("POST /api/v1/admin/system/auto-start/reconcile");
         expect(PRIVILEGED_ROUTE_PATTERNS)
@@ -305,6 +306,37 @@ describe("REST transport", () => {
         vi.stubGlobal("fetch", fetchMock);
 
         await expect(apiClient.request(method, routePath, {})).rejects.toThrow("denied");
+        expect(bridge.adminRoute).not.toHaveBeenCalled();
+    });
+
+    it.each([
+        ["GET", "/api/v1/admin/devices/remove"],
+        ["DELETE", "/api/v1/admin/devices/remove"],
+        ["POST", "/api/v1/admin/devices/remove?deviceId=device-id"],
+        ["POST", "/api/v1/admin/devices/remove#device-id"],
+        ["POST", "/api/v1/admin/devices/remove/device-id"]
+    ] as const)("does not bridge an individual-device removal near miss: %s %s", async (method, routePath) => {
+        const bridge = installBridge();
+        const fetchMock = vi.fn().mockResolvedValue(
+            envelopeResponse({ status: 403, message: "Forbidden", error: { message: "denied" } }, 403)
+        );
+        vi.stubGlobal("fetch", fetchMock);
+
+        await expect(apiClient.request(method, routePath, {})).rejects.toThrow("denied");
+        expect(bridge.adminRoute).not.toHaveBeenCalled();
+    });
+
+    it("does not bridge a same-origin absolute individual-device removal URL", async () => {
+        const bridge = installBridge();
+        const fetchMock = vi.fn().mockResolvedValue(
+            envelopeResponse({ status: 403, message: "Forbidden", error: { message: "denied" } }, 403)
+        );
+        vi.stubGlobal("fetch", fetchMock);
+        const routePath = "/api/v1/admin/devices/remove";
+
+        await expect(
+            apiClient.request("POST", new URL(routePath, window.location.origin).toString(), {})
+        ).rejects.toThrow("denied");
         expect(bridge.adminRoute).not.toHaveBeenCalled();
     });
 

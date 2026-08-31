@@ -8,7 +8,10 @@ import { createConsoleLogger } from "../src/core/logger";
 import { InMemoryConfigStore } from "../src/data/config-db/ConfigStore";
 import { SanitizedConfigResultSchema as BackendSanitizedConfigResultSchema } from "../src/config/publicConfigSchema";
 import {
+    AdminRemoveDeviceInputSchema,
+    AdminRemoveDeviceResultSchema,
     AdminDashboardOperations,
+    DEVICE_SUMMARY_FIXTURE,
     ENVIRONMENT_INFO_FIXTURE,
     FCM_STATUS_CONFIGURED_FIXTURE,
     FCM_STATUS_DISABLED_RETAINED_FIXTURE,
@@ -31,6 +34,7 @@ const CORE_CONTRACT_NAMES = [
     "list-devices",
     "register-device",
     "admin-send-test-notification",
+    "admin-remove-device",
     "purge-devices",
     "remove-device"
 ] as const;
@@ -249,9 +253,72 @@ test("the bounded core slice has strict success contracts with the current acces
     );
     assert.deepEqual(
         contracted.filter(operation => operation.adminOnly).map(operation => operation.name),
-        ["admin-send-test-notification", "purge-devices"],
-        "provider-triggering test delivery and destructive purge remain local-admin-only"
+        ["admin-send-test-notification", "admin-remove-device", "purge-devices"],
+        "provider-triggering test delivery and destructive device removal remain local-admin-only"
     );
+});
+
+test("single-device admin removal is strict, local-only, and leaves self-unregister unchanged", async () => {
+    const store = new InMemoryConfigStore();
+    await store.upsertDevice({
+        id: DEVICE_SUMMARY_FIXTURE.id,
+        name: DEVICE_SUMMARY_FIXTURE.name,
+        provider: "fcm",
+        createdAt: DEVICE_SUMMARY_FIXTURE.createdAt,
+        token: "private-registration-token"
+    });
+    const operations = contractOperations(store);
+    const operation = operations.find(item => item.name === "admin-remove-device")!;
+    const selfUnregister = operations.find(item => item.name === "remove-device")!;
+
+    assert.equal(operation.method, "POST");
+    assert.equal(operation.path, "/api/v1/admin/devices/remove");
+    assert.equal(operation.auth, true);
+    assert.equal(operation.adminOnly, true);
+    assert.equal(operation.input, AdminRemoveDeviceInputSchema);
+    assert.equal(operation.outputSchema, AdminRemoveDeviceResultSchema);
+    assert.deepEqual(operation.examples, [
+        {
+            name: "removed-device",
+            input: { id: DEVICE_SUMMARY_FIXTURE.id },
+            output: { removed: DEVICE_SUMMARY_FIXTURE.id }
+        }
+    ]);
+    assert.equal(operation.input.safeParse({ id: "" }).success, false);
+    assert.equal(operation.input.safeParse({ id: "d".repeat(257) }).success, false);
+    assert.equal(operation.input.safeParse({ id: DEVICE_SUMMARY_FIXTURE.id, extra: true }).success, false);
+
+    assert.equal(selfUnregister.method, "DELETE");
+    assert.equal(selfUnregister.path, "/api/v1/devices/:id");
+    assert.equal(selfUnregister.auth, true);
+    assert.equal(selfUnregister.adminOnly, undefined);
+    assert.deepEqual(selfUnregister.deviceScopes, ["push:self"]);
+
+    assert.equal(
+        (await executeOperation(operation, { input: {} }, { logger: quietLogger }, auth)).status,
+        401
+    );
+    const passwordResponse = await executeOperation(
+        operation,
+        { input: { id: DEVICE_SUMMARY_FIXTURE.id }, credential: "shared-password" },
+        { logger: quietLogger },
+        auth
+    );
+    assert.equal(passwordResponse.status, 403);
+    assert.equal((await store.listDevices()).length, 1, "remote password auth cannot remove the device");
+
+    const response = await executeOperation(
+        operation,
+        { input: { id: DEVICE_SUMMARY_FIXTURE.id }, trusted: true },
+        { logger: quietLogger },
+        auth
+    );
+    assert.deepEqual(response, {
+        status: 200,
+        message: "Success",
+        data: { removed: DEVICE_SUMMARY_FIXTURE.id }
+    });
+    assert.deepEqual(await store.listDevices(), []);
 });
 
 test("test notification is local-admin-only with a strict secret-free result", async () => {
@@ -666,6 +733,7 @@ test("strict OpenAPI describes core results, safe examples, paths, and access ru
     const config = document.paths["/api/v1/config"].get;
     const devices = document.paths["/api/v1/devices"];
     const testNotification = document.paths["/api/v1/devices/test-notification"].post;
+    const adminRemove = document.paths["/api/v1/admin/devices/remove"].post;
     const purge = document.paths["/api/v1/admin/devices/purge"].post;
     const remove = document.paths["/api/v1/devices/{id}"].delete;
     const listResult = devices.get.responses["200"].content["application/json"];
@@ -683,6 +751,15 @@ test("strict OpenAPI describes core results, safe examples, paths, and access ru
     assert.deepEqual(testNotification.security, [{ localAdmin: [] }]);
     assert.equal(
         testNotification.responses["200"].content["application/json"].schema.properties.data.additionalProperties,
+        false
+    );
+    assert.deepEqual(adminRemove.security, [{ localAdmin: [] }]);
+    assert.equal(
+        adminRemove.requestBody.content["application/json"].schema.additionalProperties,
+        false
+    );
+    assert.equal(
+        adminRemove.responses["200"].content["application/json"].schema.properties.data.additionalProperties,
         false
     );
     assert.deepEqual(purge.security, [{ localAdmin: [] }]);
@@ -740,6 +817,14 @@ test("strict OpenAPI describes core results, safe examples, paths, and access ru
         }
     ]);
     assert.equal(devices.post.responses["200"].content["application/json"].schema.properties.data.properties.id.type, "string");
+    assert.equal(
+        adminRemove.responses["200"].content["application/json"].schema.properties.data.properties.removed.type,
+        "string"
+    );
+    assert.equal(
+        adminRemove.requestBody.content["application/json"].examples["removed-device"].value.id,
+        DEVICE_SUMMARY_FIXTURE.id
+    );
     assert.equal(purge.responses["200"].content["application/json"].schema.properties.data.properties.removed.type, "integer");
     assert.equal(remove.parameters[0].name, "id");
     assert.equal(remove.parameters[0].examples["removed-device"].value, "842b9cf8-4278-4ed1-98d8-c085bdb7874e");

@@ -1081,6 +1081,20 @@ describe("device REST operations", () => {
         expect(invokeMock).not.toHaveBeenCalled();
     });
 
+    it("removes one notification registration through the typed admin contract", async () => {
+        const id = "device-id-abc";
+        requestMock.mockResolvedValue({ removed: id });
+
+        await expect(Ipc.removeDevice(id)).resolves.toEqual({ removed: id });
+
+        expect(requestMock).toHaveBeenCalledExactlyOnceWith(
+            "POST",
+            "/api/v1/admin/devices/remove",
+            { id }
+        );
+        expect(invokeMock).not.toHaveBeenCalled();
+    });
+
     it("sends a test notification through the strict first-class route", async () => {
         requestMock.mockResolvedValue(SEND_TEST_NOTIFICATION_SUCCESS_FIXTURE);
 

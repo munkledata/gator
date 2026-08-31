@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import DevicesReducer, { clear, replaceAll, type DeviceItem } from "./DevicesSlice";
+import DevicesReducer, { clear, removeById, replaceAll, type DeviceItem } from "./DevicesSlice";
 
 const dev = (id: string, name: string): DeviceItem => ({
     id,
@@ -32,5 +32,22 @@ describe("DevicesSlice.clear", () => {
     it("is a pure state update after the backend has confirmed deletion", () => {
         const previous = { devices: [dev("1", "iPhone")] };
         expect(DevicesReducer(previous, clear()).devices).toEqual([]);
+    });
+});
+
+describe("DevicesSlice.removeById", () => {
+    it("removes only the exact opaque device id", () => {
+        const previous = {
+            devices: [dev("device-1", "Phone"), dev("device-10", "Tablet"), dev("DEVICE-1", "Browser")]
+        };
+
+        const next = DevicesReducer(previous, removeById("device-1"));
+
+        expect(next.devices.map(device => device.id)).toEqual(["device-10", "DEVICE-1"]);
+    });
+
+    it("is idempotent when the exact registration is already absent", () => {
+        const previous = { devices: [dev("device-2", "Tablet")] };
+        expect(DevicesReducer(previous, removeById("device-1"))).toEqual(previous);
     });
 });

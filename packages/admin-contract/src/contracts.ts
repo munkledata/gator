@@ -741,6 +741,16 @@ export const SendTestNotificationResultSchema = z
     });
 export type SendTestNotificationResult = z.infer<typeof SendTestNotificationResultSchema>;
 
+export const AdminRemoveDeviceInputSchema = z
+    .object({ id: z.string().min(1).max(256) })
+    .strict();
+export type AdminRemoveDeviceInput = z.infer<typeof AdminRemoveDeviceInputSchema>;
+
+export const AdminRemoveDeviceResultSchema = z
+    .object({ removed: z.string().min(1).max(256) })
+    .strict();
+export type AdminRemoveDeviceResult = z.infer<typeof AdminRemoveDeviceResultSchema>;
+
 export const PurgeDevicesResultSchema = z.object({ removed: z.number().int().nonnegative() }).strict();
 export type PurgeDevicesResult = z.infer<typeof PurgeDevicesResultSchema>;
 
@@ -2368,6 +2378,11 @@ export const AdminDashboardOperations = {
     sendTestNotification: {
         ...AdminDashboardRoutes.sendTestNotification,
         outputSchema: SendTestNotificationResultSchema
+    },
+    removeDevice: {
+        ...AdminDashboardRoutes.removeDevice,
+        inputSchema: AdminRemoveDeviceInputSchema,
+        outputSchema: AdminRemoveDeviceResultSchema
     },
     purgeDevices: {
         ...AdminDashboardRoutes.purgeDevices,

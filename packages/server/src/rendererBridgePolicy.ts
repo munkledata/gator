@@ -136,6 +136,7 @@ export const PRIVILEGED_ROUTE_PATTERNS = [
     "POST /api/v1/devices/test-notification",
     "POST /api/v1/admin/config",
     "POST /api/v1/admin/devices/purge",
+    "POST /api/v1/admin/devices/remove",
     "GET /api/v1/admin/device-credentials",
     "GET /api/v1/admin/health",
     "POST /api/v1/admin/device-credentials/issue",

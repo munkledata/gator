@@ -87,6 +87,10 @@ export const getDevices = async (): Promise<DeviceSummary[]> => {
     return (await adminContractClient.listDevices()).devices;
 };
 
+export const removeDevice = async (id: string) => {
+    return await adminContractClient.removeDevice({ id });
+};
+
 export const getDeviceCredentials = async (): Promise<DeviceCredentialSummary[]> => {
     return (await adminContractClient.listDeviceCredentials()).credentials;
 };

@@ -154,6 +154,7 @@ export const AdminDashboardRoutes = {
     clearAttachmentCache: post("attachment-cache-clear", "/api/v1/cache/attachments/clear"),
     listDevices: get("list-devices", "/api/v1/devices"),
     sendTestNotification: post("admin-send-test-notification", "/api/v1/devices/test-notification"),
+    removeDevice: post("admin-remove-device", "/api/v1/admin/devices/remove"),
     purgeDevices: post("purge-devices", "/api/v1/admin/devices/purge"),
     listDeviceCredentials: get("admin-list-device-credentials", "/api/v1/admin/device-credentials"),
     issueDeviceCredential: post("admin-issue-device-credential", "/api/v1/admin/device-credentials/issue"),

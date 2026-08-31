@@ -18,6 +18,9 @@ export const DevicesSlice = createSlice({
         replaceAll: (state, action: PayloadAction<Array<DeviceItem>>) => {
             state.devices = action.payload;
         },
+        removeById: (state, action: PayloadAction<string>) => {
+            state.devices = state.devices.filter(device => device.id !== action.payload);
+        },
         clear: (state) => {
             state.devices = [];
         }
@@ -25,6 +28,6 @@ export const DevicesSlice = createSlice({
 });
 
 // Action creators are generated for each case reducer function
-export const { replaceAll, clear } = DevicesSlice.actions;
+export const { replaceAll, removeById, clear } = DevicesSlice.actions;
 
 export default DevicesSlice.reducer;

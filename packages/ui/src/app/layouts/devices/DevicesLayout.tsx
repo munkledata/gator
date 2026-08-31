@@ -15,8 +15,13 @@ import { DevicesTable } from '../../components/tables/DevicesTable';
 import { showSuccessToast, showErrorToast } from '../../utils/ToastUtils';
 import { ConfirmationDialog } from '../../components/modals/ConfirmationDialog';
 import { useAppSelector, useAppDispatch } from '../../hooks';
-import { clear, replaceAll as replaceAllDevices } from '../../slices/DevicesSlice';
-import { clearDevices, getDevices, sendTestNotification } from '../../utils/IpcUtils';
+import {
+    clear,
+    removeById,
+    replaceAll as replaceAllDevices,
+    type DeviceItem
+} from '../../slices/DevicesSlice';
+import { clearDevices, getDevices, removeDevice, sendTestNotification } from '../../utils/IpcUtils';
 import { PageTitle, SectionTitle } from '../../components/PageHeading';
 import { useFocusReturn } from '../../hooks/UseFocusReturn';
 import { DeviceCredentialsPanel } from '../../components/DeviceCredentialsPanel';
@@ -25,13 +30,29 @@ import { DeviceCredentialsPanel } from '../../components/DeviceCredentialsPanel'
 const CLEAR_CONFIRMATION =
     'Are you sure you want to clear your registered devices?<br /><br />' +
     'Each cleared client must be registered again before it can connect.';
+const REMOVE_REGISTRATION_CONFIRMATION =
+    'This does not revoke a paired device credential. To block durable access, also revoke ' +
+    'the corresponding credential in the Device Credentials section above, or rotate the ' +
+    'shared server password for a legacy client.';
 const REFRESH_DEVICES_ERROR = 'Failed to refresh devices. Please try again.';
 const CLEAR_DEVICES_ERROR = 'Failed to clear registered devices. Please try again.';
+const REMOVE_DEVICE_ERROR = 'Failed to remove the notification registration. Please try again.';
 type TestNotificationRequest = ReturnType<typeof sendTestNotification>;
+type RemoveRegistrationRequest = {
+    id: string;
+    request: ReturnType<typeof removeDevice>;
+};
+type ConfirmationRequest =
+    | { kind: 'clearDevices' }
+    | { kind: 'removeRegistration'; device: DeviceItem };
 
 // Keep the physical fan-out owned by the loaded UI module, not one route mount. Navigating away and
 // back must not make an unresolved request look safe to repeat.
 let testNotificationRequest: TestNotificationRequest | null = null;
+// Keep list ownership monotonic across route remounts. A GET started in either the old or new mount
+// before a confirmed mutation must not be able to restore the removed registration afterward.
+let deviceListStateGeneration = 0;
+let removeRegistrationRequest: RemoveRegistrationRequest | null = null;
 
 const startTestNotificationRequest = (): TestNotificationRequest => {
     if (testNotificationRequest) return testNotificationRequest;
@@ -49,8 +70,37 @@ const startTestNotificationRequest = (): TestNotificationRequest => {
     return request;
 };
 
+const startRemoveRegistrationRequest = (id: string): ReturnType<typeof removeDevice> => {
+    if (removeRegistrationRequest !== null) {
+        if (removeRegistrationRequest.id === id) return removeRegistrationRequest.request;
+        return Promise.reject(new Error('A notification registration removal is already pending'));
+    }
+
+    let rawRequest: ReturnType<typeof removeDevice>;
+    try {
+        rawRequest = removeDevice(id);
+    } catch (error) {
+        rawRequest = Promise.reject(error);
+    }
+    const request = rawRequest.then(result => {
+        if (result.removed !== id) {
+            throw new Error('The server confirmed a different notification registration');
+        }
+        // Invalidate pre-removal list reads before any mounted observer updates Redux.
+        deviceListStateGeneration += 1;
+        return result;
+    });
+    const owner = { id, request };
+    removeRegistrationRequest = owner;
+    const clearRequest = (): void => {
+        if (removeRegistrationRequest === owner) removeRegistrationRequest = null;
+    };
+    void request.then(clearRequest, clearRequest);
+    return request;
+};
+
 export const DevicesLayout = (): React.JSX.Element => {
-    const [requiresConfirmation, confirm] = useState((): string | null => {
+    const [requiresConfirmation, confirm] = useState((): ConfirmationRequest | null => {
         return null;
     });
     const alertRef = useRef(null);
@@ -62,7 +112,12 @@ export const DevicesLayout = (): React.JSX.Element => {
         () => inheritedTestNotificationRef.current !== null
     );
     const observedTestNotificationRef = useRef<TestNotificationRequest | null>(null);
+    const inheritedRemovalRef = useRef<RemoveRegistrationRequest | null>(removeRegistrationRequest);
+    const observedRemovalRef = useRef<ReturnType<typeof removeDevice> | null>(null);
     const mountedRef = useRef(true);
+    const [pendingRemovalId, setPendingRemovalId] = useState<string | null>(
+        () => inheritedRemovalRef.current?.id ?? null
+    );
     const devices = useAppSelector(state => state.deviceStore.devices);
     const dispatch = useAppDispatch();
 
@@ -76,16 +131,24 @@ export const DevicesLayout = (): React.JSX.Element => {
         // The menu item becomes unavailable as the dialog opens, so move focus
         // to the persistent trigger and use it as the reliable return target.
         closeManageMenuAndFocus();
-        confirm('clearDevices');
+        confirm({ kind: 'clearDevices' });
+    };
+
+    const openRemoveRegistrationConfirmation = (device: DeviceItem): void => {
+        if (removeRegistrationRequest !== null || requiresConfirmation !== null) return;
+        confirmationFocus.captureFocus();
+        confirm({ kind: 'removeRegistration', device });
     };
 
     const refreshDevices = useCallback(async (showToast = true): Promise<void> => {
+        const generation = ++deviceListStateGeneration;
         try {
             const result = await getDevices();
+            if (!mountedRef.current || generation !== deviceListStateGeneration) return;
             dispatch(replaceAllDevices(result));
             if (showToast) showSuccessToast({ id: 'devices', description: 'Successfully refreshed devices!' });
         } catch {
-            if (showToast) {
+            if (mountedRef.current && generation === deviceListStateGeneration && showToast) {
                 showErrorToast({
                     id: 'devices',
                     description: REFRESH_DEVICES_ERROR
@@ -101,8 +164,34 @@ export const DevicesLayout = (): React.JSX.Element => {
 
     const purgeDevices = async (): Promise<void> => {
         const result = await clearDevices();
+        // A list request started before this confirmed mutation no longer owns the device state.
+        deviceListStateGeneration += 1;
         dispatch(clear());
         showSuccessToast({ id: 'devices', description: `Cleared ${result.removed} registered device(s).` });
+    };
+
+    const removeNotificationRegistration = async (): Promise<void> => {
+        if (requiresConfirmation?.kind !== 'removeRegistration') {
+            throw new Error('No notification registration was selected');
+        }
+        const { device } = requiresConfirmation;
+        if (removeRegistrationRequest !== null) {
+            throw new Error('A notification registration removal is already pending');
+        }
+
+        setPendingRemovalId(device.id);
+        try {
+            await startRemoveRegistrationRequest(device.id);
+            dispatch(removeById(device.id));
+            if (mountedRef.current) {
+                showSuccessToast({
+                    id: 'devices',
+                    description: `Removed the notification registration for ${device.name}.`
+                });
+            }
+        } finally {
+            if (mountedRef.current) setPendingRemovalId(null);
+        }
     };
 
     const observeTestNotification = useCallback(async (request: TestNotificationRequest): Promise<void> => {
@@ -162,6 +251,25 @@ export const DevicesLayout = (): React.JSX.Element => {
             observedTestNotificationRef.current = inheritedRequest;
             void observeTestNotification(inheritedRequest);
         }
+        const inheritedRemoval = inheritedRemovalRef.current ?? removeRegistrationRequest;
+        inheritedRemovalRef.current = null;
+        if (inheritedRemoval && observedRemovalRef.current !== inheritedRemoval.request) {
+            observedRemovalRef.current = inheritedRemoval.request;
+            setPendingRemovalId(inheritedRemoval.id);
+            void inheritedRemoval.request.then(
+                result => {
+                    if (!mountedRef.current || observedRemovalRef.current !== inheritedRemoval.request) return;
+                    observedRemovalRef.current = null;
+                    dispatch(removeById(result.removed));
+                    setPendingRemovalId(null);
+                },
+                () => {
+                    if (!mountedRef.current || observedRemovalRef.current !== inheritedRemoval.request) return;
+                    observedRemovalRef.current = null;
+                    setPendingRemovalId(null);
+                }
+            );
+        }
         void refreshDevices(false);
 
         // Refresh devices every 60 seconds
@@ -172,9 +280,10 @@ export const DevicesLayout = (): React.JSX.Element => {
         // Return a function to clear the interval on unmount
         return () => {
             mountedRef.current = false;
+            deviceListStateGeneration += 1;
             clearInterval(refresher);
         };
-    }, [observeTestNotification, refreshDevices]);
+    }, [dispatch, observeTestNotification, refreshDevices]);
 
     return (
         <Box p={12} style={{ borderRadius: 10 }}>
@@ -269,7 +378,11 @@ export const DevicesLayout = (): React.JSX.Element => {
                     </Flex>
                 ) : null}
                 {(devices.length > 0) ? (
-                    <DevicesTable devices={devices} />
+                    <DevicesTable
+                        devices={devices}
+                        pendingRemovalId={pendingRemovalId}
+                        onRemove={openRemoveRegistrationConfirmation}
+                    />
                 ) : null}
             </Stack>
 
@@ -277,9 +390,26 @@ export const DevicesLayout = (): React.JSX.Element => {
                 modalRef={alertRef}
                 onClose={() => confirm(null)}
                 onExitTransitionEnd={confirmationFocus.restoreFocus}
-                body={CLEAR_CONFIRMATION}
-                acceptError={CLEAR_DEVICES_ERROR}
-                onAccept={requiresConfirmation === 'clearDevices' ? purgeDevices : undefined}
+                title={requiresConfirmation?.kind === 'removeRegistration'
+                    ? (
+                        `Remove notification registration for ${requiresConfirmation.device.name} ` +
+                        `(${requiresConfirmation.device.id})?`
+                    )
+                    : undefined}
+                body={requiresConfirmation?.kind === 'removeRegistration'
+                    ? REMOVE_REGISTRATION_CONFIRMATION
+                    : CLEAR_CONFIRMATION}
+                acceptText={requiresConfirmation?.kind === 'removeRegistration'
+                    ? 'Remove registration'
+                    : undefined}
+                acceptError={requiresConfirmation?.kind === 'removeRegistration'
+                    ? REMOVE_DEVICE_ERROR
+                    : CLEAR_DEVICES_ERROR}
+                onAccept={requiresConfirmation?.kind === 'removeRegistration'
+                    ? removeNotificationRegistration
+                    : requiresConfirmation?.kind === 'clearDevices'
+                        ? purgeDevices
+                        : undefined}
                 isOpen={requiresConfirmation !== null}
             />
         </Box>

@@ -510,11 +510,12 @@ expires; restarting Gator or rotating the server password invalidates it sooner.
 credential: never share or log it, and configure every reverse proxy and support-log export to
 redact the `downloadGrant` query value.
 
-The **Devices → Manage → Clear Devices** action removes all saved push-notification registrations.
-It does not revoke scoped API access, disconnect sockets, rotate the shared password, or unpair RCS.
+The **Remove notification registration** action beside one device removes only that saved push target;
+**Devices → Manage → Clear Devices** removes every saved push-notification registration. Neither
+action revokes scoped API access, disconnects sockets, rotates the shared password, or unpairs RCS.
 Use the adjacent credential list to revoke a scoped client. A legacy client with the current shared
-password can register again; for a lost legacy client, rotate the password, restart Gator, clear
-registered devices, and reconnect only retained clients.
+password can register again; for a lost legacy client, rotate the password, restart Gator, remove its
+registration (or clear all registrations), and reconnect only retained clients.
 
 If Google Messages credentials may be exposed, use the unpair/recovery guidance in
 [RCS_RUNBOOK.md](RCS_RUNBOOK.md#failure-modes). Do not paste cookie material into tickets, chat, or
