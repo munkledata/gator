@@ -28,7 +28,7 @@ import { buildQrData, copyToClipboard } from '../../utils/GenericUtils';
 import { StatsSnapshotCards } from 'app/components/stats';
 import { TimeframeDropdownField } from 'app/components/fields/TimeframeDropdownField';
 import type { StatsRangeV1 } from '@bluebubbles/protocol';
-import type { RuntimeIdentityResult } from '@bluebubbles/admin-contract';
+import type { EnvironmentInfo, RuntimeIdentityResult } from '@bluebubbles/admin-contract';
 import { adminContractClient } from 'lib/adminContractClient';
 import { PageTitle, SectionTitle } from '../../components/PageHeading';
 import { CapabilityMatrixPanel } from '../../components/CapabilityMatrixPanel';
@@ -40,6 +40,7 @@ const insecureConnectionWarning =
     'certificate or changing your setup.';
 
 const IDENTITY_REQUEST_TIMEOUT_MS = 4000;
+const ENVIRONMENT_REQUEST_TIMEOUT_MS = 4000;
 
 const withIdentityDeadline = (request: Promise<RuntimeIdentityResult>): Promise<RuntimeIdentityResult> => {
     let timeoutId: ReturnType<typeof setTimeout> | undefined;
@@ -47,6 +48,18 @@ const withIdentityDeadline = (request: Promise<RuntimeIdentityResult>): Promise<
         timeoutId = setTimeout(() => {
             reject(new Error('Runtime identity request deadline exceeded'));
         }, IDENTITY_REQUEST_TIMEOUT_MS);
+    });
+    return Promise.race([request, timeout]).finally(() => {
+        if (timeoutId !== undefined) clearTimeout(timeoutId);
+    });
+};
+
+const withEnvironmentDeadline = (request: Promise<EnvironmentInfo>): Promise<EnvironmentInfo> => {
+    let timeoutId: ReturnType<typeof setTimeout> | undefined;
+    const timeout = new Promise<never>((_resolve, reject) => {
+        timeoutId = setTimeout(() => {
+            reject(new Error('Environment request deadline exceeded'));
+        }, ENVIRONMENT_REQUEST_TIMEOUT_MS);
     });
     return Promise.race([request, timeout]).finally(() => {
         if (timeoutId !== undefined) clearTimeout(timeoutId);
@@ -198,6 +211,8 @@ export const HomeLayout = (): React.JSX.Element => {
     const [statsRange, setStatsRange] = useState<StatsRangeV1>('30-days');
     const [runtimeIdentity, setRuntimeIdentity] = useState<RuntimeIdentityResult | null>(null);
     const [identityReadState, setIdentityReadState] = useState<'loading' | 'ready' | 'error'>('loading');
+    const [serverVersion, setServerVersion] = useState<string | null>(null);
+    const [versionReadState, setVersionReadState] = useState<'loading' | 'ready' | 'error'>('loading');
     const [qrOpened, setQrOpened] = useState(false);
     const [qrAddress, setQrAddress] = useState<string | null>(null);
     const [qrPassword, setQrPassword] = useState('');
@@ -217,6 +232,10 @@ export const HomeLayout = (): React.JSX.Element => {
     const identityRequestGenerationRef = useRef(0);
     const manualIdentityErrorFocusGenerationRef = useRef<number | null>(null);
     const identityRequestRef = useRef<Promise<RuntimeIdentityResult> | null>(null);
+    const versionRegionRef = useRef<HTMLDivElement>(null);
+    const versionMountedRef = useRef(false);
+    const versionRequestGenerationRef = useRef(0);
+    const versionRequestRef = useRef<Promise<EnvironmentInfo> | null>(null);
     const qrIsCurrent = qrOpened && addressAvailable && qrAddress === address;
     const currentQrCode = qrCode?.address === address ? qrCode : null;
 
@@ -255,6 +274,37 @@ export const HomeLayout = (): React.JSX.Element => {
             });
     }, [getIdentityRequest]);
 
+    const getVersionRequest = useCallback((): Promise<EnvironmentInfo> => {
+        const inFlight = versionRequestRef.current;
+        if (inFlight) return inFlight;
+
+        const request = withEnvironmentDeadline(adminContractClient.getEnvironment());
+        versionRequestRef.current = request;
+        const clearRequest = (): void => {
+            if (versionRequestRef.current === request) versionRequestRef.current = null;
+        };
+        void request.then(clearRequest, clearRequest);
+        return request;
+    }, []);
+
+    const refreshVersion = useCallback((manual = false): void => {
+        const generation = ++versionRequestGenerationRef.current;
+        if (manual) versionRegionRef.current?.focus({ preventScroll: true });
+        setServerVersion(null);
+        setVersionReadState('loading');
+        void getVersionRequest()
+            .then(environment => {
+                if (!versionMountedRef.current || generation !== versionRequestGenerationRef.current) return;
+                setServerVersion(environment.version);
+                setVersionReadState('ready');
+            })
+            .catch(() => {
+                if (!versionMountedRef.current || generation !== versionRequestGenerationRef.current) return;
+                setServerVersion(null);
+                setVersionReadState('error');
+            });
+    }, [getVersionRequest]);
+
     useEffect(() => {
         identityMountedRef.current = true;
         refreshIdentity();
@@ -264,6 +314,15 @@ export const HomeLayout = (): React.JSX.Element => {
             manualIdentityErrorFocusGenerationRef.current = null;
         };
     }, [refreshIdentity]);
+
+    useEffect(() => {
+        versionMountedRef.current = true;
+        refreshVersion();
+        return () => {
+            versionMountedRef.current = false;
+            versionRequestGenerationRef.current += 1;
+        };
+    }, [refreshVersion]);
 
     useEffect(() => {
         if (
@@ -605,6 +664,38 @@ export const HomeLayout = (): React.JSX.Element => {
                             </Text>
                             {!port ? <Skeleton height={8} radius="sm" /> : <Text fz="md">{port}</Text>}
                         </Flex>
+                        <Box
+                            ref={versionRegionRef}
+                            role="region"
+                            aria-label="Current Gator version"
+                            aria-busy={versionReadState === 'loading'}
+                            tabIndex={-1}
+                        >
+                            <Flex pt={8} wrap="wrap" align="center">
+                                <Text fz="md" fw="bold" mr={8}>
+                                    Gator Version:{' '}
+                                </Text>
+                                {versionReadState === 'loading' ? (
+                                    <Skeleton height={8} radius="sm" />
+                                ) : versionReadState === 'ready' && serverVersion !== null ? (
+                                    <Text fz="md" style={{ overflowWrap: 'anywhere', minWidth: 0 }}>
+                                        {serverVersion}
+                                    </Text>
+                                ) : (
+                                    <Flex align="center" gap="sm" wrap="wrap">
+                                        <Text role="alert" c="red.4">Version unavailable.</Text>
+                                        <Button
+                                            type="button"
+                                            variant="default"
+                                            size="compact-sm"
+                                            onClick={() => refreshVersion(true)}
+                                        >
+                                            Retry version check
+                                        </Button>
+                                    </Flex>
+                                )}
+                            </Flex>
+                        </Box>
                         <Box
                             ref={identityRegionRef}
                             role="region"

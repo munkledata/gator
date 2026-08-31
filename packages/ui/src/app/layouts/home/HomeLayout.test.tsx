@@ -3,7 +3,8 @@ import { createHash } from "node:crypto";
 import React from "react";
 import { act, renderWithProviders, screen, userEvent, cleanup, waitFor, within } from "../../../test/testUtils";
 
-const { getRuntimeIdentity, getConfig, updateConfig, startZrok, invoke, apiRequest } = vi.hoisted(() => ({
+const { getEnvironment, getRuntimeIdentity, getConfig, updateConfig, startZrok, invoke, apiRequest } = vi.hoisted(() => ({
+    getEnvironment: vi.fn(),
     getRuntimeIdentity: vi.fn(),
     getConfig: vi.fn(),
     updateConfig: vi.fn(),
@@ -12,7 +13,7 @@ const { getRuntimeIdentity, getConfig, updateConfig, startZrok, invoke, apiReque
     apiRequest: vi.fn()
 }));
 vi.mock("lib/adminContractClient", () => ({
-    adminContractClient: { getRuntimeIdentity, getConfig, updateConfig, startZrok }
+    adminContractClient: { getEnvironment, getRuntimeIdentity, getConfig, updateConfig, startZrok }
 }));
 vi.mock("lib/apiClient", () => ({
     invoke,
@@ -41,6 +42,8 @@ import { receiveStatsSnapshot, startStatsRequest } from "../../slices/StatsSlice
 afterEach(cleanup);
 beforeEach(() => {
     vi.clearAllMocks();
+    getEnvironment.mockReset();
+    getEnvironment.mockResolvedValue(environmentInfo);
     getRuntimeIdentity.mockReset();
     getRuntimeIdentity.mockResolvedValue(detectedIdentity);
     getConfig.mockReset();
@@ -84,7 +87,16 @@ const detectedIdentity = {
     imessageAccount: { status: "detected" as const, address: "live-account@example.test" }
 };
 
+const environmentInfo = {
+    version: "2.0.15-bbd",
+    platform: "darwin",
+    node: "24.19.0",
+    findmyNeedsKeys: false,
+    isMinMonterey: true
+};
+
 const expectNoUnrelatedIdentityCalls = (): void => {
+    expect(getEnvironment).toHaveBeenCalledExactlyOnceWith();
     expect(getConfig).not.toHaveBeenCalled();
     expect(updateConfig).not.toHaveBeenCalled();
     expect(startZrok).not.toHaveBeenCalled();
@@ -93,6 +105,100 @@ const expectNoUnrelatedIdentityCalls = (): void => {
 };
 
 describe("HomeLayout", () => {
+    test("renders the authoritative running version independently from persisted configuration", async () => {
+        const request = deferred<typeof environmentInfo>();
+        getEnvironment.mockReturnValueOnce(request.promise);
+        renderHome();
+
+        const region = screen.getByRole("region", { name: "Current Gator version" });
+        expect(region).toHaveAttribute("aria-busy", "true");
+        expect(region.querySelector(".mantine-Skeleton-root")).toBeInTheDocument();
+        expect(getEnvironment).toHaveBeenCalledExactlyOnceWith();
+
+        await act(async () => {
+            request.resolve(environmentInfo);
+            await request.promise;
+        });
+
+        expect(await within(region).findByText(environmentInfo.version)).toBeInTheDocument();
+        expect(region).toHaveAttribute("aria-busy", "false");
+        expect(screen.queryByText("Version unavailable.")).not.toBeInTheDocument();
+    });
+
+    test("contains a failed version read and retries it without hiding live identity", async () => {
+        const retry = deferred<typeof environmentInfo>();
+        const privateFailure = "PRIVATE_VERSION_PATH /Users/alice/Gator.app";
+        getEnvironment
+            .mockRejectedValueOnce(new Error(privateFailure))
+            .mockReturnValueOnce(retry.promise);
+        renderHome();
+
+        const region = screen.getByRole("region", { name: "Current Gator version" });
+        expect(await within(region).findByRole("alert")).toHaveTextContent("Version unavailable.");
+        expect(document.body).not.toHaveTextContent(privateFailure);
+        expect(await screen.findByText(detectedIdentity.computerId)).toBeInTheDocument();
+
+        await userEvent.click(within(region).getByRole("button", { name: "Retry version check" }));
+        expect(region).toHaveFocus();
+        expect(region).toHaveAttribute("aria-busy", "true");
+        expect(getEnvironment).toHaveBeenCalledTimes(2);
+
+        await act(async () => {
+            retry.resolve(environmentInfo);
+            await retry.promise;
+        });
+
+        expect(await within(region).findByText(environmentInfo.version)).toBeInTheDocument();
+        expect(region).toHaveAttribute("aria-busy", "false");
+        expect(within(region).queryByRole("alert")).not.toBeInTheDocument();
+        expect(getRuntimeIdentity).toHaveBeenCalledExactlyOnceWith();
+    });
+
+    test("times out a hung version read, retries, and ignores the old late result", async () => {
+        vi.useFakeTimers();
+        const firstRequest = deferred<typeof environmentInfo>();
+        const currentEnvironment = { ...environmentInfo, version: "2.0.16-bbd" };
+        const staleEnvironment = { ...environmentInfo, version: "STALE_VERSION_CANARY" };
+        getEnvironment
+            .mockReturnValueOnce(firstRequest.promise)
+            .mockResolvedValueOnce(currentEnvironment);
+
+        try {
+            renderHome();
+            const region = screen.getByRole("region", { name: "Current Gator version" });
+
+            await act(async () => {
+                await vi.advanceTimersByTimeAsync(3999);
+            });
+            expect(region).toHaveAttribute("aria-busy", "true");
+            expect(within(region).queryByRole("alert")).not.toBeInTheDocument();
+
+            await act(async () => {
+                await vi.advanceTimersByTimeAsync(1);
+            });
+            expect(region).toHaveAttribute("aria-busy", "false");
+            expect(within(region).getByRole("alert")).toHaveTextContent("Version unavailable.");
+            expect(document.body).not.toHaveTextContent("deadline exceeded");
+
+            await act(async () => {
+                within(region).getByRole("button", { name: "Retry version check" }).click();
+                await vi.advanceTimersByTimeAsync(0);
+            });
+            expect(getEnvironment).toHaveBeenCalledTimes(2);
+            expect(within(region).getByText(currentEnvironment.version)).toBeInTheDocument();
+
+            await act(async () => {
+                firstRequest.resolve(staleEnvironment);
+                await firstRequest.promise;
+                await Promise.resolve();
+            });
+            expect(within(region).getByText(currentEnvironment.version)).toBeInTheDocument();
+            expect(document.body).not.toHaveTextContent(staleEnvironment.version);
+        } finally {
+            vi.useRealTimers();
+        }
+    });
+
     test("marks the named identity region busy while its live read is pending", async () => {
         const request = deferred<typeof detectedIdentity>();
         getRuntimeIdentity.mockReturnValueOnce(request.promise);
@@ -264,6 +370,7 @@ describe("HomeLayout", () => {
         );
 
         expect(getRuntimeIdentity).toHaveBeenCalledExactlyOnceWith();
+        expect(getEnvironment).toHaveBeenCalledExactlyOnceWith();
         await act(async () => {
             request.resolve(detectedIdentity);
             await request.promise;
