@@ -1,8 +1,8 @@
 # Gator Repository Remediation Plan
 
 > **Created:** 2026-08-03
-> **Status:** Implementation in progress; 41 of 70 work items are complete. The complete ledger was
-> reconciled against the current tree and local verification evidence through 2026-08-30; 29 items
+> **Status:** Implementation in progress; 42 of 70 work items are complete. The complete ledger was
+> reconciled against the current tree and hosted verification evidence through 2026-08-31 UTC; 28 items
 > remain open for the exact owner, client, hosted, native-provenance, or live-host evidence recorded
 > below.
 > **Scope:** Architecture, security, feature correctness, packages, build/release, testing,
@@ -168,12 +168,14 @@ This is the verified baseline from 2026-08-03:
   forces a version outside Vite's declared range.
 - The working tree was clean before this plan was added.
 
-## Implementation progress — through 2026-08-29
+## Implementation progress — through 2026-08-31 UTC
 
-This ledger describes the current uncommitted working tree. No production release, deployment,
-credential rotation, repository setting, tag, or external service was changed. Local verification
-used macOS with both Node 26.5.0/npm 11.17.0 and the exact reviewed Node 24.19.0/npm 11.17.0 runtime
-from `.nvmrc` and CI. A real hosted GitHub Actions run is still required before merge.
+This ledger describes the executable remediation tree through commit
+`bae18b93f8a81b2049e69157f5e96eddd28f2c6c`. Private `munkledata/gator` `master` was fast-forwarded
+to that commit; upstream `origin` remains unchanged. No production release, deployment, credential
+rotation, repository setting, tag, signing, notarization, or publication occurred. Local verification
+used macOS with Node 24.19.0 from `.nvmrc`; hosted run `33361093413` used Node 24.19.0/npm 11.19.0 and
+passed the complete required CI graph on that exact commit.
 
 ### Completed with local evidence
 
@@ -396,9 +398,10 @@ from `.nvmrc` and CI. A real hosted GitHub Actions run is still required before 
   manifest SHA-256 `b86343d9af0a05d6ad0db8744edebf21dafe28648541ca3f15c1617eaf622c86`.
   The RCS mismatch recorded in the final 2026-08-30 reconciliation was repaired by
   `a1b703fabf691e5fe7f21ba93f304e64185082b5`; two clean corresponding-source runs now rebuild the
-  tracked payload exactly. The checkbox remains open because its literal full-CI condition is not
-  met: no hosted matrix has passed this commit, and the separate two-build application-equivalence
-  gate remains blocked under PKG-05.
+  tracked payload exactly. PKG-05's clean two-build application-equivalence proof is also complete.
+  Hosted CI run `33361093413` then passed the dependency, RCS, Node workspace, browser, package-
+  equivalence, and aggregate required gates on exact commit
+  `bae18b93f8a81b2049e69157f5e96eddd28f2c6c`; PKG-01 is complete.
 - **FEATURE-01:** Devices now uses a first-class typed route and a deliberately secret-free summary.
   Purge-all deletes every stored registration, including malformed or hidden legacy rows, while
   failed loads/purges retain the last truthful UI state. Serialization, route, store, reducer, empty,
@@ -563,7 +566,9 @@ from `.nvmrc` and CI. A real hosted GitHub Actions run is still required before 
   has a runtime canary, full-history scan, and clean-checkout scan; known vulnerable, invalid-tree,
   unreviewed-license, missing-hash, fake-secret, and oversized-bundle fixtures prove each gate fails.
   Machine-readable dependency reports are shape-checked, atomically written, and retained only as
-  enumerated CI artifacts. Hosted enforcement and a same-commit release edge remain under CI-03.
+  enumerated CI artifacts. The reusable CI graph now passes on the hosted default branch and the
+  same-commit release edge is deployed; enforceable branch and environment protection remain under
+  CI-03.
 - **CI-04:** the pre-commit hook runs the secret guard first and then lint-staged from the repository
   root. Exact staged files are routed to the protocol, bbd, UI, or server linter in their workspace;
   it performs no broad formatting, fixes, tests, or builds. A real temporary-Git-repository
@@ -2309,14 +2314,14 @@ does not lose them.
   package script contains `--publish always`. The primary manual release path now calls the complete
   reusable CI graph from the selected ref, serializes same-ref attempts without cancellation,
   references the `production` environment, and reaches only a deliberately failing terminal job.
-  Branch-required checks, environment protection, and hosted evidence still require owner-side
-  GitHub configuration.
-  The 2026-08-26 hosted-state audit found that this containment exists only in the uncommitted local
-  tree: private `munkledata/gator` `master` remains at `998f9da`, is unprotected, and still deploys
-  the legacy master-push workflow whose server release command uses `--publish always`. GitHub rejects
-  branch protection and repository rulesets for this private repository with HTTP 403 unless the
-  owner upgrades to Pro or makes it public. Immediate remote workflow disablement or an approved
-  clean containment push remains an owner action; neither was performed by the audit.
+  Branch-required checks and environment protection still require owner-side GitHub configuration.
+  On 2026-08-31, private `munkledata/gator` `master` was advanced by verified fast-forward to
+  `bae18b93f8a81b2049e69157f5e96eddd28f2c6c`. The deployed tree contains the current manual,
+  nonpublishing, fail-closed release containment rather than the old master-push `--publish always`
+  path, and its complete reusable CI graph passed in hosted run `33361093413`. The branch remains
+  unprotected: GitHub still rejects branch protection and repository rulesets for this private
+  repository with HTTP 403 unless the owner upgrades to Pro or makes it public. No release workflow,
+  environment protection, tag, draft, signing, notarization, or publication was invoked.
 - **REL-02 / trusted production packaging:** local packages remain explicitly ad-hoc and
   nonpublishing, but repository source no longer discovers or unlocks the old reusable
   `~/.gator-signing` identity; the setup helper and its plaintext-key workflow are removed. The
@@ -2368,18 +2373,21 @@ does not lose them.
   1/1, accepts only `ignore-scripts=true` in `.npmrc` (including lone-CR parsing), and every CI install
   explicitly uses `npm ci --ignore-scripts`. Mutation canaries reject conditional/no-op proofs,
   block-scalar decoys, unsafe install flags, injected steps, removed E2E, and npm shell overrides.
-  Actionlint 1.7.12 accepted an earlier workflow revision but was not installed for the latest local
-  edit.
-  Branch-protection enforcement, actual protection of the referenced production environment, clean
-  and intentionally failing hosted runs, hosted timing, and proof of the runner's actual architecture
-  remain open. The repository now owns the same-commit reusable release edge and fails the package
+  Hosted run `33361093413` validated the current workflow source, reported Node 24.19.0/npm 11.19.0,
+  and passed all five substantive jobs plus the aggregate gate on the exact default-branch commit.
+  The package job's ARM64 precondition and clean two-build equivalence proof passed, and the run now
+  records real hosted timing. One first-attempt Settings focus race produced failure-only traces; the
+  three unchanged cases passed 12/12 targeted local repetitions, and the exact-SHA failed-job rerun
+  passed all 86 browser cases before the required gate succeeded.
+  Branch-protection enforcement, actual protection of the referenced production environment, and an
+  intentionally failing hosted mutation remain open. The repository owns the same-commit reusable
+  release edge and fails the package
   job unless both the macOS host and Node runtime report ARM64. A protected required workflow/ruleset
   outside PR-controlled source is still needed for
-  adversarial enforcement. The local tree cannot prove that these uncommitted guards are present on the hosted
-  default branch. The 2026-08-26 hosted-state audit confirmed zero repository environments, an
-  unprotected `master`, no deployed `Required CI gate`, and only the older failed 2026-07-29 CI run;
-  the same GitHub plan limitation blocks both branch protection and repository rulesets. No hosted
-  workflow, setting, commit, or push was changed during this work.
+  adversarial enforcement. The current guards and `Required CI gate` are now present and passing on
+  the hosted default branch, but GitHub's HTTP 403 plan limitation still blocks both branch protection
+  and repository rulesets. CI-03 therefore remains open rather than treating a mutable unprotected
+  branch's passing run as enforcement proof.
 - **PKG-05:** normal builds no longer mutate versions; `release:version` validates all manifests and
   lock entries, rejects drift/downgrades, and rolls every attempted write back on failure. The
   development, builder, and packaged Electron version are now the same exact 42.10.1 release, and
@@ -2594,9 +2602,10 @@ does not lose them.
   no historical Intel or universal helper slice is a shipped product payload. A post-change audit found two
   ignored August 5 build-output trees that still contained the retired x86 zrok; the new verifier
   rejected them, so `dist` and `packages/server/releases` were moved intact to a recoverable `/tmp`
-  quarantine instead of being deployed or re-signed. A fresh real package/equivalence build was not
-  run from this dirty remediation tree; clean hosted ARM64 artifact evidence remains under
-  PKG-05/REL-02 rather than being implied by this source-policy closure.
+  quarantine instead of being deployed or re-signed. That checkpoint did not run a fresh package from
+  the dirty remediation tree. Hosted run `33361093413` has since passed clean ARM64 two-build
+  application equivalence under PKG-05; trusted signed-artifact and install evidence remains under
+  REL-02.
 - **RELEASE-04:** bbd's normal locked bundle succeeds, but the experimental Node SEA command is not
   viable on this Node 26 host (`Single executable application is disabled`) and emits three CJS
   `import.meta` warnings. The headless release workflow therefore remains disabled.
@@ -4919,7 +4928,7 @@ stays unchecked for that client/owner evidence and the final aggregate gate.
 
 ## Phase 4 — Reproducible packages, binaries, and artifacts
 
-### [ ] PKG-01 — Regenerate and verify the npm lockfile — P1, M, [network]
+### [x] PKG-01 — Regenerate and verify the npm lockfile — P1, M, [network]
 
 - Work on a dedicated branch or temporary clean worktree and retain the old lockfile for review.
 - Regenerate using the pinned Node 24/npm version and trusted `registry.npmjs.org` access.
@@ -22413,3 +22422,44 @@ This proves the repository's automatic setup requests and waits for FCM API enab
 prove provider-side acceptance or delivery to a live phone. No remediation parent closes, so the
 ledger remains **41 of 70** complete with **29 open**. No credential, live project, billing account,
 external service, tag, push, publication, or release changed or ran.
+
+---
+
+## 2026-08-31 hosted CI and PKG-01 closure
+
+Commit `bae18b93f8a81b2049e69157f5e96eddd28f2c6c` removed duplicated bounded-read state machines from
+the Home and Service Status panels without raising either UI budget or dropping the running-version
+feature. One shared hook preserves the four-second deadline, retry, single-flight, stale-result,
+unmount, focus, and desktop-bridge behavior covered by the two component suites. The focused tests
+pass 29/29; UI typecheck and full-source lint pass. The pinned production build transforms 959 modules
+and contains 536,326 bytes of initial JavaScript and 869,795 bytes total, passing the unchanged
+625/850 KiB gates with 605 bytes of total headroom.
+
+[Hosted CI run `33361093413`](https://github.com/munkledata/gator/actions/runs/33361093413) checked out
+that exact commit from private `munkledata/gator` `master`, activated Node 24.19.0/npm 11.19.0, and
+finished successful. Dependency integrity/reports, RCS formatting/vet/test/source equivalence and
+secret scans, all Node workspace tests/checks/builds, two-build nonpublishing ARM64 application
+equivalence, and the aggregate `Required CI gate` passed. The first browser attempt passed 83/86 and
+uploaded traces for three unchanged Settings keyboard timing races. Those cases then passed 12/12
+targeted local repetitions on the same commit, and the exact-SHA failed-job rerun passed all 86/86
+browser cases before the aggregate gate succeeded. No code was changed to hide or retry a product
+failure.
+
+Together with the two independent empty-directory installs, complete registry integrity review,
+clean `npm ls --all`, zero-vulnerability runtime/full audits, deterministic dependency-tree/SBOM/
+installed-manifest hashes, corrected RCS corresponding-source reproduction, and completed PKG-05
+application equivalence recorded above, this satisfies every PKG-01 completion clause. PKG-01 is now
+checked. The ledger is **42 of 70** complete with these **28 open** parents:
+
+- hosted/release: `REL-01`, `REL-02`, `CI-03`, `RELEASE-05`;
+- security/client/owner evidence: `SEC-03`, `SEC-04`, `SEC-06`, `SEC-08`, `SEC-09`, `SEC-10`,
+  `SEC-12`, `SEC-13`, `SEC-14`, `SEC-15`, `SEC-16`;
+- reproducibility/native: `PKG-06`;
+- architecture/product decisions: `ARCH-05`, `FEATURE-08`, `FEATURE-09`;
+- UI/live-host validation: `UI-03`, `UI-04`, `UI-05`, `UI-09`, `LIVE-01`, `LIVE-02`, `LIVE-03`;
+- documentation/drills: `DOC-03`, `DOC-04`.
+
+The personal validation remote received only fast-forward commits. The upstream `origin` was not
+changed. GitHub branch protection remains unavailable with HTTP 403 on the private plan; no setting,
+environment, tag, release workflow, draft, signing/notarization credential, publication, deployment,
+or live user data changed or ran.
