@@ -713,10 +713,15 @@ describe("WebPushField", () => {
         expect(screen.getByRole("button", { name: "Save subject" })).toBeDisabled();
         expect(screen.getByRole("button", { name: "Regenerate keys" })).toBeDisabled();
         expect(screen.getByRole("button", { name: "Disable" })).toBeDisabled();
-        expect(screen.getByRole("alert")).toHaveTextContent(
+        const alert = screen.getByRole("alert");
+        expect(alert).toHaveTextContent(
             "The contact subject cannot be empty or only spaces. " +
             "Restore the saved subject or enter a valid value."
         );
+        expect(subject).toHaveAttribute("aria-invalid", "true");
+        expect(alert.id).not.toBe("");
+        expect(subject.getAttribute("aria-describedby")?.split(/\s+/)).toContain(alert.id);
+        expect(screen.getAllByRole("alert")).toHaveLength(1);
         expect(setWebPushSubject).not.toHaveBeenCalled();
         expect(generateVapidKeys).not.toHaveBeenCalled();
         expect(disableWebPush).not.toHaveBeenCalled();

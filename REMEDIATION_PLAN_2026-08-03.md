@@ -1,8 +1,8 @@
 # Gator Repository Remediation Plan
 
 > **Created:** 2026-08-03
-> **Status:** Implementation in progress; 42 of 70 work items are complete. The complete ledger was
-> reconciled against the current tree and hosted verification evidence through 2026-08-31 UTC; 28 items
+> **Status:** Implementation in progress; 43 of 70 work items are complete. The complete ledger was
+> reconciled against the current tree and hosted verification evidence through 2026-08-31 UTC; 27 items
 > remain open for the exact owner, client, hosted, native-provenance, or live-host evidence recorded
 > below.
 > **Scope:** Architecture, security, feature correctness, packages, build/release, testing,
@@ -3196,11 +3196,17 @@ does not lose them.
   disables only its Menu's delayed close restoration so an immediate mark-read rejection cannot have
   its focused error stolen by the persistent Manage button; direct Escape still returns focus to that
   trigger, and the focused Alerts suite passes 11/11. UI typecheck, lint, whitespace checks, and the
-  5/5 static accessibility guard pass. The aggregate axe/keyboard browser checkpoint has been rerun
-  and passes 6/6 across all routes and representative disclosure/menu states. UI-04 remains open for
-  the unexercised conditional/error/loading states and complete real-browser keyboard/assistive-
-  technology acceptance boundary rather than claiming that this headless checkpoint proves every
-  interaction.
+  5/5 static accessibility guard pass. The aggregate axe/keyboard browser checkpoint passes 6/6
+  across all routes and representative disclosure/menu states. A final caller-aware inventory records
+  62 named field/choice kinds plus 22 individually named webhook event choices across every current
+  mutually exclusive state. Focused Testing Library coverage locates those controls by their real
+  labels and proves the applicable single-announcement, error-association, busy, and first-invalid-
+  focus transitions. A separate isolated browser audit passes 4/4 full WCAG A/AA Axe scans across
+  Dynamic DNS/TLS, Webhook/Scheduled Message, FCM/Web Push, and RCS conditional, error, and dialog
+  states. The one defect found in that closure pass—an unassociated blank Web Push subject alert—now
+  uses the field's own error API, so it supplies `aria-invalid` and `aria-describedby` without a
+  duplicate alert. This completes UI-04. Packaged-Mac screen-reader and broader keyboard acceptance
+  remain explicitly owned by UI-09 rather than being inferred from Axe.
 - **ARCH-05:** the unauthenticated health surface is now an exact strict `{ ok: true }` liveness
   response. It no longer exposes precise uptime or the local chat-database degraded state, and runtime,
   OpenAPI, real-listener smoke coverage, and the reviewed document hash agree; the focused run passes
@@ -5245,7 +5251,7 @@ tree exposes named navigation, main content, and dialogs.
 and meaningful UI boundaries; screenshots separately review normal, hover, focus, disabled, and error
 states; status meaning remains understandable without color.
 
-### [ ] UI-04 — Repair form labeling and error announcements — P1, M, [dev]
+### [x] UI-04 — Repair form labeling and error announcements — P1, M, [dev]
 
 - Correct Zrok token/reserved-name IDs and the webhook event selector association.
 - Inventory Cloudflare, TLS, scheduled-message selects/file picker, timeframe controls, Contacts
@@ -5530,7 +5536,7 @@ This index exists so no finding disappears between the audit and implementation.
 | Keyboard/accessibility regression coverage is not yet enforced as a complete CI gate | UI-09 |
 | Invalid leftover Chakra size tokens; headings/nav/modal semantics missing | UI-02, UI-09 |
 | Primary/log color contrast fails | UI-03, UI-09 |
-| Labels and errors are not correctly associated/announced | UI-04, UI-09 |
+| Label/error accessibility regressions are not yet enforced by a complete CI gate | UI-09 |
 | Fixed desktop sidebar and nonresponsive tables | UI-05 |
 | Walkthrough loading/progress/focus behavior is misleading | UI-06 |
 | Broken docs link, truncated copy, missing image alt text | UI-07 |
@@ -22555,3 +22561,71 @@ commit `4b7605309079a0d4667f22cbbf447f382854d9df`.
 UI-03 remains unchecked. Genuine browser zoom, retained populated/conditional and forced-colors
 evidence, assistive-technology review, and the packaged-Mac acceptance procedure still remain. The
 ledger therefore stays **42 of 70** complete with **28 open**.
+
+---
+
+## 2026-08-31 UI-04 form-label and error-announcement closure
+
+A final source inventory covers **62 named field/choice kinds plus 22 individually labeled webhook
+event checkboxes** across the dashboard's default and mutually exclusive conditional states. Retired
+Zrok credential inputs and the old Scheduled Message file picker are not counted as rendered
+controls; the currently rendered, labeled, disabled `Attachment (optional)` field is counted as item
+57 below. Testing Library can locate every current control by its real user-facing label or accessible
+name. The closing label-proof changes cover both Message Backup destination branches and all three
+rendered RCS cookie-entry branches.
+
+The durable inventory is below. “No field error” means the control has no invalid user-submission
+state; operation/read failures are still exposed by the named page or group alert/status described in
+the same row.
+
+| Count / surface | Exact rendered label or accessible name | Description and error relationship | Focus behavior |
+|---|---|---|---|
+| 1–2 Home | `Current server password`; `Statistics timeframe` | Password help and its Mantine alert are field-associated. Timeframe uses an explicit accessible name and has no field error. | Empty QR submission focuses the password. Timeframe changes have no error-focus path. |
+| 3 Contacts | `Search contacts` | Visible label; no field error. Read failures use the page alert. | A manual-load failure focuses the alert; search itself does not move focus. |
+| 4 Devices | `Device name` | Visible label; an empty value disables Create rather than producing an error. | No invalid-submit focus transition is possible. |
+| 5–6 Logs | `Show Debug Logs`; `Show Messages App Logs` | Native labeled checkboxes with no field-error path. | Their ordinary toggle focus remains in place. |
+| 7–9 FCM | `OAuth Client ID`; `Client Secret (only for "Web application" clients)`; `Firebase service account JSON` | Visible OAuth labels; a blank client ID disables save. The native file input has an external label, help, `aria-invalid`, and an error ID in `aria-describedby`. Named setup/configuration regions own read and operation feedback. | Invalid upload restores focus to the file input. Read and automatic-setup failures focus the applicable named alert/region. |
+| 10 Web Push | `Contact subject (mailto: or https:)` | Visible label; blank and asynchronous save errors use the one field-owned alert through `aria-invalid` and `aria-describedby`. The named region exposes busy state. | Inline blank validation leaves focus in the field; asynchronous mutations focus the named region without adding a second alert. |
+| 11 Connection | `Connection Mode` | Visible select label with associated capability/help/status description. | Failed LAN selection restores select focus. |
+| 12 Dynamic DNS | `Dynamic DNS / Custom URL` | Modal field with Mantine-associated validation/operation error and a guarded busy form. | Empty submission focuses the field; an asynchronous failure preserves the proposal and focuses its retry alert. |
+| 13 Server password | `Server Password` | Help or the one associated field alert supplies `aria-describedby`; invalid state supplies `aria-invalid`. | Invalid or failed save focuses the password field. |
+| 14 Local port | `Local Port` | Mantine wrapper associates label, help, and field error. | Invalid or failed save focuses the port field. |
+| 15–19 Cloudflare DDNS | `Keep a Cloudflare DNS record pointed at this server`; `Cloudflare API token`; `Cloudflare subdomain`; `Check every (seconds)`; `Proxy through Cloudflare` | Both switches and token are described. Subdomain has the associated field alert. Interval clamps to its supported range and has no error. The named region exposes busy state and one restrained status. | A missing record focuses Subdomain; asynchronous config/sync failures use the applicable alert without stealing focus during normal polling. |
+| 20–27 TLS | `Serve HTTPS (TLS) for remote clients`; `Certificate type`; `HTTPS port`; `Domain`; `Account email`; `Use Let's Encrypt staging (for testing — avoids rate limits, issues untrusted certs)`; `Certificate file (PEM)`; `Private key file (PEM)` | The switch and certificate-specific fields are described. Domain and Account email own their Mantine alerts; the named settings/status regions expose busy and operation feedback. | Issuance focuses Domain before Account email. Asynchronous failure focuses its initiating button or named runtime region. |
+| 28–35 lifecycle/private settings | `Open Find My on Startup`; `Keep macOS Awake`; `Auto Start Method`; `Start Minimized`; `Lock Mac When Gator Starts`; `Hide Dock Icon`; `Messages Private API`; `FaceTime Private API` | All use visible Mantine labels and associated help inside named busy groups. Save failures are alerts and confirmed/pending feedback is polite status. | Find My, Keep Awake, and Auto Start restore the origin or focus a named status region. Start Minimized, Lock, and Hide Dock announce without stealing focus. A retiring Private API control hands focus to its group if it becomes disabled. |
+| 36–44 Message Backup | `Automatically back up messages and attachments`; `Local folder`; `Windows share (SMB)`; `Backup folder`; `Share address`; `Username`; `Password`; `Back up every`; `Keep last (snapshots)` | The switch, Password, and retention control have associated help; both radio branches and every conditional field have real labels. Values normalize/clamp instead of producing field errors. Settings/action failures use one alert and one named status region. | Manual actions focus the named status region; ordinary edits retain field focus. |
+| 45–51 Webhooks | `URL`; `Event Subscriptions`; `Signing Secret (optional)`; `Keep existing secret`/`Keep without a secret`; `Replace secret`; `Remove secret`; `New signing secret` | URL, event-search, and replacement-secret validation use their field-owned Mantine alerts. `Signing secret` names/describes the edit-mode radio group. Create-mode secret help is associated. The modal form exposes busy state and asynchronous failure as one focusable alert. | Submission focuses the first invalid URL, event-search, or replacement-secret field. Async failure focuses its sole alert; the modal traps and returns focus. |
+| 52–61 Scheduled Messages | `Direct Message`; `Group Chat`; `Phone Number / Chat GUID`; `Select Group Chat`; `Message`; `Attachment (optional)`; `Schedule Type`; `Scheduled For`; `Every`; `Interval unit` | Recipient, message, date, recurrence, and group-load errors are associated with their fields. Attachment is a labeled disabled field whose description explains retirement. Async submit uses one focusable alert and the form exposes busy state. | Submission focuses the first invalid field; the modal traps and returns focus. |
+| 62 RCS | `Paste the copied cURL command or raw cookie header` | The same visible label is used in unpaired, failed-pair, and paired-disconnected states. Empty input disables submit, so there is no field-validation error. The named status region owns busy and async error feedback. | Pair/re-auth failures focus the named status region; confirmation dialogs trap and return focus. |
+| 22 webhook event choices | `All Events`; `New Messages`; `Message Updates`; `Message Deletions`; `Message Send Errors`; `Group Name Changes`; `Group Icon Changes`; `Group Icon Removal`; `Participant Removed`; `Participant Added`; `Participant Left`; `Chat Read Status Change`; `Typing Indicators`; `New Server URL`; `Incoming Facetime Call`; `FaceTime Call Status Changed (Experimental)`; `Theme Backup Created`; `Theme Backup Updated`; `Theme Backup Deleted`; `Settings Backup Created`; `Settings Backup Updated`; `Settings Backup Deleted` | Each checkbox has its own visible label inside the named `Event subscription choices` group. An empty selection is reported by the associated `Event Subscriptions` field alert rather than duplicating 22 errors. | First-invalid submission focuses `Event Subscriptions`; checkbox toggles retain their own focus. |
+
+The audit found one remaining defect: clearing a configured Web Push contact subject rendered a
+standalone alert that was not associated with its input. That error now uses Mantine's field error
+API, producing one alert with a nonempty ID, `aria-invalid=true`, and an exact `aria-describedby`
+token on the input. The three affected component suites pass **113/113** together; after skeptical
+review tightened the ID-token assertion, the Web Push suite passes **35/35**. UI typecheck, source
+lint, whitespace checks, and all **5/5** static accessibility guards pass under Node 24.19.0.
+
+A temporary isolated Playwright audit then passed **4/4** cases in 20.7 seconds with full WCAG A/AA
+Axe tags. It exercised Dynamic DNS validation, Let's Encrypt errors, custom TLS file fields, Webhook
+and Scheduled Message validation dialogs, Scheduled group-load failure, invalid FCM file upload,
+the repaired blank Web Push subject, RCS pair failure, disconnected re-authentication, and the Unpair
+confirmation dialog. The temporary spec was removed after the run. Existing focused transition tests
+remain the authoritative proof that applicable asynchronous errors are announced once and focus
+moves to the first invalid field; Axe is not treated as announcement proof.
+
+This satisfies every written UI-04 completion clause, so UI-04 is now checked. Packaged-Mac
+VoiceOver, broader keyboard-only acceptance, actual 200% browser zoom, and continued accessibility
+CI enforcement remain under UI-03/UI-09. The ledger is **43 of 70** complete with these **27 open**
+parents:
+
+- hosted/release: `REL-01`, `REL-02`, `CI-03`, `RELEASE-05`;
+- security/client/owner evidence: `SEC-03`, `SEC-04`, `SEC-06`, `SEC-08`, `SEC-09`, `SEC-10`,
+  `SEC-12`, `SEC-13`, `SEC-14`, `SEC-15`, `SEC-16`;
+- reproducibility/native: `PKG-06`;
+- architecture/product decisions: `ARCH-05`, `FEATURE-08`, `FEATURE-09`;
+- UI/live-host validation: `UI-03`, `UI-05`, `UI-09`, `LIVE-01`, `LIVE-02`, `LIVE-03`;
+- documentation/drills: `DOC-03`, `DOC-04`.
+
+No live host, client, external service, credential, repository setting, tag, release, deployment, or
+upstream branch changed during this closure.

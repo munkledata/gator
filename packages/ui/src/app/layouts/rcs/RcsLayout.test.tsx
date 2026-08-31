@@ -745,7 +745,7 @@ describe("RcsLayout", () => {
             </>
         );
 
-        const textarea = await screen.findByPlaceholderText(/curl 'https:\/\/messages.google.com/);
+        const textarea = await screen.findByLabelText("Paste the copied cURL command or raw cookie header");
         const pollCallback = intervalSpy.mock.calls.find(([, delay]) => delay === 3000)?.[0];
         expect(pollCallback).toBeTypeOf("function");
         const devtoolsInstruction = screen
@@ -864,6 +864,9 @@ describe("RcsLayout", () => {
         renderWithProviders(<RcsLayout />);
 
         expect(await screen.findByText("cookies rejected by Google")).toBeInTheDocument();
+        expect(
+            await screen.findByLabelText("Paste the copied cURL command or raw cookie header")
+        ).toBeInTheDocument();
         expect(await screen.findByRole("button", { name: "Retry pairing" })).toHaveAttribute("type", "button");
     });
 
@@ -882,7 +885,7 @@ describe("RcsLayout", () => {
 
         expect(await screen.findByText(/Session expired — re-authenticate/i)).toBeInTheDocument();
 
-        const textarea = await screen.findByPlaceholderText(/curl 'https:\/\/messages.google.com/);
+        const textarea = await screen.findByLabelText("Paste the copied cURL command or raw cookie header");
         await userEvent.type(textarea, "curl 'https://messages.google.com/' -H 'cookie: SID=fresh'");
         const reauthButton = screen.getByRole("button", { name: "Re-authenticate" });
         expect(reauthButton).toHaveAttribute("type", "button");

@@ -64,6 +64,9 @@ const SUBJECT_UNCONFIRMED_RELOAD_ERROR = (
     'The subject save did not return confirmation, and current status could not be loaded. ' +
     'Retry the status check before editing again.'
 );
+const SUBJECT_REQUIRED_ERROR = (
+    'The contact subject cannot be empty or only spaces. Restore the saved subject or enter a valid value.'
+);
 type WebPushMutation = 'generate' | 'disable' | 'subject';
 type WebPushMutationOutcome = {
     mutationConfirmed: boolean;
@@ -354,7 +357,7 @@ export const WebPushField = (): React.JSX.Element => {
                 placeholder='mailto:you@example.com'
                 maw='28em'
                 value={subject}
-                error={subjectError ?? undefined}
+                error={subjectError ?? (subjectDirty && !subjectSaveable ? SUBJECT_REQUIRED_ERROR : undefined)}
                 errorProps={{ role: 'alert' }}
                 disabled={statusState !== 'ready' || mutationPending}
                 onChange={e => {
@@ -382,10 +385,6 @@ export const WebPushField = (): React.JSX.Element => {
             {subjectDirty && subjectSaveable ? (
                 <Text fz='xs' c='dimmed' mb={12} role='status'>
                     Save this subject before disabling Web Push. Generating keys will save it with the new keys.
-                </Text>
-            ) : subjectDirty ? (
-                <Text fz='xs' c='red' mb={12} role='alert'>
-                    The contact subject cannot be empty or only spaces. Restore the saved subject or enter a valid value.
                 </Text>
             ) : null}
 

@@ -208,6 +208,9 @@ describe("MessageBackupField", () => {
     test("folder mode: Browse… saves the picked folder", async () => {
         renderWithProviders(<MessageBackupField />, { preloadedState: enabledState });
 
+        expect(screen.getByRole("radio", { name: "Local folder" })).toBeInTheDocument();
+        expect(screen.getByRole("radio", { name: "Windows share (SMB)" })).toBeInTheDocument();
+        expect(screen.getByLabelText("Backup folder")).toBeInTheDocument();
         await userEvent.click(screen.getByRole("button", { name: "Browse…" }));
 
         await waitFor(() =>
@@ -221,14 +224,15 @@ describe("MessageBackupField", () => {
         const { store } = renderWithProviders(<MessageBackupField />, { preloadedState: enabledSmbState });
 
         expect(screen.getByRole("radiogroup", { name: "Backup destination type" })).toBeInTheDocument();
-        const addr = screen.getByPlaceholderText("smb://server/share");
+        const addr = screen.getByLabelText("Share address");
+        expect(screen.getByLabelText("Username")).toBeInTheDocument();
         await userEvent.type(addr, " smb://nas/backups ");
         await userEvent.tab();
         expect(apiClient.request).toHaveBeenCalledWith("POST", "/api/v1/admin/config", {
             message_backup_smb_url: "smb://nas/backups"
         });
 
-        const password = screen.getByPlaceholderText("••••••••");
+        const password = screen.getByLabelText("Password");
         const passwordHelp = screen.getByText(
             /password is encrypted before storage; only its encryption key is kept in the macOS Keychain/i
         );
