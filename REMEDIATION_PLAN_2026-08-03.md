@@ -22300,3 +22300,28 @@ under the pinned Node toolchain in a genuine graphical macOS login session and r
 BrowserWindow result. No production policy, package, credential, live attachment, external network,
 or user data changed or ran during this attempt. The ledger remains **41 of 70** complete with **29
 open**.
+
+---
+
+## 2026-08-30 macOS Dock activation-policy reliability (partial evidence)
+
+Commit `c8c7eb219a245cea213d3481cdaa1552ec9aef8e` adapts the one current-code improvement retained from
+the historical branch audit instead of merging that branch wholesale. The Electron shell now uses
+the macOS application activation policy for the live **Hide Dock Icon** setting: hidden mode selects
+`accessory`, visible mode restores `regular`, and non-macOS execution remains an explicit no-op. This
+replaces `app.dock.hide()`/`show()`, whose state can be undone by later window creation on newer macOS
+releases. Startup applies the policy before creating the first `BrowserWindow`; the existing daemon
+settings listener reapplies it when the preference changes.
+
+The focused shell-boundary suite passes 6/6, the server TypeScript check passes with no diagnostics,
+and the production Electron bundle compiles successfully under Node 24.19.0. The structural guard
+requires exactly one reviewed policy implementation, exactly two production call sites, macOS-only
+execution, startup-before-window ordering, and the live `shell-settings` call. Independent skeptical
+review found the original guard did not prove those call sites or ordering; the committed test adds
+that missing coverage.
+
+This entry does not change the ledger: it remains **41 of 70** complete with **29 open**. The
+`accessory` policy also removes the application from the normal menu-bar/Command-Tab role while it is
+hidden, so a packaged graphical macOS run must still confirm tray-based window reopening, live
+hide/show transitions, and restoration of the `regular` policy. No tag, push, publication, external
+service, credential, or live user-data action occurred.
