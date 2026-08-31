@@ -2456,9 +2456,12 @@ does not lose them.
   sequence. The connection-settings and walkthrough Zrok notes now use the theme's semantic blue
   foreground/background pair, and the enrollment warning uses the semantic yellow pair; rendered
   contrast measures 9.35:1 and 9.46:1 respectively. The current navigation route also has a bold
-  label and 3px inset marker, so it no longer relies on text color alone. UI-03 remains open for the
-  unexercised conditional/interactive states, systematic visual screenshot review, 200% zoom, and
-  packaged-Mac acceptance.
+  label and 3px inset marker, so it no longer relies on text color alone. A later isolated headless
+  review retained and visually inspected every current route at a 720x450 CSS viewport with device
+  pixel ratio 2, plus normal, focus, hover, disabled, and error captures. All 11 routes had zero Axe
+  browser color-contrast violations and no page-level horizontal overflow. This is a 200%-layout
+  equivalent, not genuine browser UI zoom. UI-03 remains open for populated/conditional status-state
+  evidence, genuine browser zoom, forced-colors/assistive review, and packaged-Mac acceptance.
 - **UI-05:** the fixed sidebar is now a responsive Mantine `AppShell`: desktop navigation appears at
   768px, smaller screens use a named keyboard-accessible drawer, and an open drawer closes when the
   viewport crosses into the desktop layout. All six production tables use named, focusable horizontal
@@ -22512,3 +22515,43 @@ gate. It does not prove that every workspace mutation blocks merge or publicatio
 HTTP 403 still prevents branch protection/rulesets, and the production environment is not protected.
 CI-03 therefore remains
 unchecked. The ledger remains **42 of 70** complete with **28 open**.
+
+---
+
+## 2026-08-31 UI-03 headless 200%-layout evidence (partial)
+
+An isolated renderer-bridge daemon rendered every current dashboard route at a 720x450 CSS viewport
+with device pixel ratio 2, representing a 1440x900 physical viewport in retained full-page
+screenshots. This exercises the same CSS layout pressure as a 1440x900 viewport at 200% scaling, but
+it is not evidence that Chromium's or Electron's actual browser-zoom control works. The review
+covered Home, Contacts, Devices, RCS, Notifications, Alerts, Scheduled Messages, Webhooks, Logs,
+Guides, and Settings. On every route, the measured document width equaled the 720-pixel viewport and
+Axe reported no browser
+`color-contrast` violation. Home's intentionally 980-pixel capability table was the only source of
+wider descendants; it remained contained by its named, focusable horizontal-scroll region rather
+than expanding the page.
+
+All 11 route screenshots and five retained representative-state screenshots were visually inspected.
+The focused Home information control had a visible outline; the open Devices menu had a distinct
+black-on-blue hover item; the Notifications save action remained visibly disabled; and an invalid
+Settings port showed both visible explanatory text and `aria-invalid=true`. Normal, alert, RCS,
+empty Scheduled Messages, Logs, Contacts, and long Settings/Home content remained legible without
+page-level clipping. Existing production markup and passing browser/unit coverage supply visible
+Level, Type/Read, and Pending/Sending/Sent/Failed text for populated log, alert, and scheduled-message
+states; this headless pass did not create a populated or forced-colors gallery for those states.
+
+The temporary audit process itself returned nonzero after all route and interaction captures because
+its final assertion expected a `Status` column on the empty Scheduled Messages route. The product
+correctly replaces that table with the visible text `You have not scheduled any messages`; this was
+an audit-assumption error, not a product failure, and the nonzero process is not represented as a
+passing test. The temporary audit files were kept outside the repository and no production or test
+source changed.
+
+[Hosted CI run `33363638860`](https://github.com/munkledata/gator/actions/runs/33363638860) separately
+passed Node workspaces, RCS, the nonpublishing package-equivalence smoke, all 86 dashboard browser
+cases, dependency integrity/reports, and the aggregate `Required CI gate` on exact default-branch
+commit `4b7605309079a0d4667f22cbbf447f382854d9df`.
+
+UI-03 remains unchecked. Genuine browser zoom, retained populated/conditional and forced-colors
+evidence, assistive-technology review, and the packaged-Mac acceptance procedure still remain. The
+ledger therefore stays **42 of 70** complete with **28 open**.
