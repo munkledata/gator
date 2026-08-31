@@ -171,11 +171,12 @@ This is the verified baseline from 2026-08-03:
 ## Implementation progress — through 2026-08-31 UTC
 
 This ledger describes the executable remediation tree through commit
-`bae18b93f8a81b2049e69157f5e96eddd28f2c6c`. Private `munkledata/gator` `master` was fast-forwarded
-to that commit; upstream `origin` remains unchanged. No production release, deployment, credential
-rotation, repository setting, tag, signing, notarization, or publication occurred. Local verification
-used macOS with Node 24.19.0 from `.nvmrc`; hosted run `33361093413` used Node 24.19.0/npm 11.19.0 and
-passed the complete required CI graph on that exact commit.
+`bae18b93f8a81b2049e69157f5e96eddd28f2c6c`. Private `munkledata/gator` `master` contains that tree
+plus later ledger-only commits; upstream `origin` remains unchanged. No production release,
+deployment, credential rotation, repository setting, tag, signing, notarization, or publication
+occurred. Local verification used macOS with Node
+24.19.0 from `.nvmrc`; hosted runs `33361093413` and `33362167505` used Node 24.19.0/npm 11.19.0 and
+passed the complete required CI graph on those exact commits.
 
 ### Completed with local evidence
 
@@ -2379,9 +2380,11 @@ does not lose them.
   records real hosted timing. One first-attempt Settings focus race produced failure-only traces; the
   three unchanged cases passed 12/12 targeted local repetitions, and the exact-SHA failed-job rerun
   passed all 86 browser cases before the required gate succeeded.
-  Branch-protection enforcement, actual protection of the referenced production environment, and an
-  intentionally failing hosted mutation remain open. The repository owns the same-commit reusable
-  release edge and fails the package
+  Draft PR `#1` then supplied a controlled hosted failure: on rerun, the named root canary was the
+  only failing test; all four non-Node substantive jobs passed, including 86/86 browser cases; Node
+  was `failure`; and the aggregate gate rejected it with every other result at exact success.
+  Branch-protection enforcement and actual protection of the referenced production environment remain
+  open. The repository owns the same-commit reusable release edge and fails the package
   job unless both the macOS host and Node runtime report ARM64. A protected required workflow/ruleset
   outside PR-controlled source is still needed for
   adversarial enforcement. The current guards and `Required CI gate` are now present and passing on
@@ -3632,6 +3635,12 @@ REL-01 is repository-source complete and remains unchecked for default-branch de
 check and environment protection, deliberately failing/clean hosted proof, and the later trusted
 publishing terminal owned by REL-02/RELEASE-05.
 
+**Hosted reconciliation (2026-08-31):** the containment is deployed on the default branch, and clean
+hosted CI passes. Draft PR `#1` proved a root-test failure propagates through the aggregate CI gate,
+but it did not invoke the manual release workflow or its publishing terminal. REL-01 remains unchecked
+for enforced required checks, production-environment protection, and a controlled failing release-path
+proof before the later trusted terminal can replace deliberate containment.
+
 ### [ ] REL-02 — Add trusted production signing and contain local-development signing — P0, L, [network/owner/prod-mac]
 
 - Keep `setup-signing.sh` only as an explicitly local-development helper for stable TCC/privacy
@@ -4639,6 +4648,12 @@ the nonpublishing package job rejects a non-ARM64 macOS host or Node runtime bef
 build work. CI-03 is repository-source complete and remains unchecked for owner-side branch/ruleset
 enforcement, protection of the referenced production environment, clean and intentionally failing
 hosted runs, timing/runner evidence, and final Node 24 aggregate verification.
+
+**Hosted reconciliation (2026-08-31):** clean default-branch runs now pass the complete Node 24 graph,
+including the ARM64 package-equivalence and aggregate gates. Disposable draft PR `#1` proved that a
+named root-test failure reaches the hosted Node job and makes `Required CI gate` fail while every
+other substantive result is exact success. CI-03 remains unchecked for enforced branch/ruleset and
+production-environment protection, plus the literal each-workspace merge-and-publish blocking proof.
 
 ### [x] CI-04 — Expand pre-commit coverage without making it unusable — P2, S, [dev]
 
@@ -22459,7 +22474,41 @@ checked. The ledger is **42 of 70** complete with these **28 open** parents:
 - UI/live-host validation: `UI-03`, `UI-04`, `UI-05`, `UI-09`, `LIVE-01`, `LIVE-02`, `LIVE-03`;
 - documentation/drills: `DOC-03`, `DOC-04`.
 
-The personal validation remote received only fast-forward commits. The upstream `origin` was not
-changed. GitHub branch protection remains unavailable with HTTP 403 on the private plan; no setting,
-environment, tag, release workflow, draft, signing/notarization credential, publication, deployment,
-or live user data changed or ran.
+During that PKG-01 closure, the personal validation remote received only fast-forward commits. The
+upstream `origin` was not changed. GitHub branch protection remains unavailable with HTTP 403 on the
+private plan; no setting, environment, tag, release workflow, draft release, signing/notarization
+credential, publication, deployment, or live user data changed or ran.
+
+---
+
+## 2026-08-31 CI-03 hosted negative-path evidence (partial)
+
+[Hosted CI run `33362167505`](https://github.com/munkledata/gator/actions/runs/33362167505) passed all
+five substantive jobs and the aggregate `Required CI gate` on exact default-branch ledger commit
+`e665bd726ec3ec4b60dd450905275a05b05dafed`. Its browser job passed 86/86 on the first attempt, and
+the Node workspace, dependency, RCS, and nonpublishing two-build application-equivalence jobs all
+completed successfully.
+
+For a controlled failure, disposable draft
+[PR `#1`](https://github.com/munkledata/gator/pull/1) added one root test whose only behavior was
+`assert.fail("intentional CI-03 negative-path canary")` on commit
+`d200d224c47b2bcddfc12eb1514b6c07112270d9`. The exact local test failed 0/1 with that assertion, as
+intended. [Hosted run `33362535596`](https://github.com/munkledata/gator/actions/runs/33362535596)
+then ran the real pull-request graph. Its Node job ran 208 root tests, passed 206, skipped the explicit
+graphical fixture, and failed only the named canary. The required gate ran despite the upstream
+failure and exited nonzero.
+
+The first attempt also passed 85/86 browser cases because Escape did not close the Webhook information
+popover before the assertion deadline. The executable UI tree was identical to `e665bd72`, where the
+complete browser job had just passed. The exact unchanged case passed 1/1 locally; the single permitted
+failed-job rerun then passed 86/86. On attempt 2, dependency, RCS, package, and browser results were all
+exact `success`; Node was `failure`; and the aggregate gate rejected that result with `A required CI
+job did not succeed.` No product, workflow, or threshold was changed for the rerun.
+
+The PR was closed as a draft without merge. Its remote branch, local branch, temporary worktree, and
+generated hook shims were deleted; `master` and `gator/master` remained at `e665bd72`. This proves one
+real hosted root-test failure in the Node workspaces job propagates through the aggregate required
+gate. It does not prove that every workspace mutation blocks merge or publication: the private-plan
+HTTP 403 still prevents branch protection/rulesets, and the production environment is not protected.
+CI-03 therefore remains
+unchecked. The ledger remains **42 of 70** complete with **28 open**.
