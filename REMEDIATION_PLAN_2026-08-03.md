@@ -1,8 +1,8 @@
 # Gator Repository Remediation Plan
 
 > **Created:** 2026-08-03
-> **Status:** Implementation in progress; 43 of 70 work items are complete. The complete ledger was
-> reconciled against the current tree and hosted verification evidence through 2026-08-31 UTC; 27 items
+> **Status:** Implementation in progress; 44 of 70 work items are complete. The complete ledger was
+> reconciled against the current tree and hosted verification evidence through 2026-08-31 UTC; 26 items
 > remain open for the exact owner, client, hosted, native-provenance, or live-host evidence recorded
 > below.
 > **Scope:** Architecture, security, feature correctness, packages, build/release, testing,
@@ -2881,12 +2881,15 @@ does not lose them.
   error to that reviewed message and omits stale errors from corrupt non-failed rows; its focused
   contract suite passes 3/3. Historical raw strings written by older builds remain on disk until a
   separate data-migration/retention decision removes them, but they no longer cross this API boundary.
-  This remains open because there is no separately native-confirmed, symlink-resistant **Erase all
-  local Gator data** action or exact app-file/Keychain allowlist, and RCS cache encryption (or a
-  documented decision not to encrypt it) remains unresolved. The fresh empty cache necessarily
-  remains available for the running store, but no old SQLite file identity remains path-reachable.
-  Recognizable-format redaction also cannot guarantee removal of arbitrary unlabeled secret prose
-  supplied by a client.
+  Later work added the separately native-confirmed, symlink-resistant **Erase all local Gator data**
+  action, exact app-file/Keychain allowlists, detached resumable eraser, and a documented decision to
+  keep the refetchable RCS cache inside its owner-only/FileVault boundary instead of adding a risky
+  key-coupled migration. The closing 93-test fixture run covers quota/retention mechanisms, secret
+  canaries, orphan cleanup, RCS retention/unpair coordination, destructive native policy,
+  configuration reset, and full-erase fixtures, so SEC-14 is closed. The fresh empty cache
+  necessarily remains available for the running store, no old SQLite file identity remains
+  path-reachable, and recognizable-format redaction still cannot guarantee removal of arbitrary
+  unlabeled secret prose supplied by a client.
 - **SEC-16:** ACME, Cloudflare DNS-01, and DDNS now have end-to-end deadlines through bounded body
   reads, cancellation, 64 KiB response caps, safe response cleanup, fixed public errors, and
   private-data-free logs; ACME also validates redirects, bounds polling, retries one `badNonce`, and
@@ -4879,7 +4882,7 @@ Developer-ID package proof: launch the app/daemon/renderer/GPU/dashboard, inspec
 and empty-entitlement payload (including preserved zrok), exercise Contacts and one plain-text
 AppleScript send, and prove the artifact contains no Private API directory or injection effect.
 
-### [ ] SEC-14 — Bound error reports and make privacy reset complete — P1, L, [dev]
+### [x] SEC-14 — Bound error reports and make privacy reset complete — P1, L, [dev]
 
 - Redact error reports server-side before fingerprinting or persistence; do not trust client-side
   redaction.
@@ -22711,3 +22714,52 @@ after the final passing run; the permanent forced-colors regression remains in `
 UI-03 remains unchecked. This headless renderer evidence does not prove Chromium/Electron's genuine
 browser-zoom control, VoiceOver or another assistive technology, or the dated packaged-Mac acceptance
 procedure. The ledger therefore remains **43 of 70** complete with **27 open**.
+
+---
+
+## 2026-08-31 SEC-14 fixture-backed repository closure
+
+The deferred final verification boundary now provides focused repository evidence for the remaining
+SEC-14 completion clauses under Node 24.19.0. Four focused commands passed **93/93 selected tests
+with no failures or skips**:
+
+- **62/62** across `errorReportStore.test.ts`, `errorReportOperations.test.ts`,
+  `rcsMediaCache.test.ts`, and `rcsRetentionService.test.ts`;
+- **24/24** across `privacyErase.test.mjs` and `configurationReset.test.mjs`;
+- **5/5** selected RCS unpair/session/staged-cookie cleanup cases across `rcsCacheStore.test.ts`,
+  `rcsOperations.test.ts`, and `rcsSidecar.test.ts`; and
+- **2/2** selected destructive-action public-exposure policy and exact configuration-reset-warning
+  cases in `rendererBridgePolicy.test.mjs`.
+
+Together these fixtures prove server-side redaction before fingerprinting/persistence; quota,
+sampling, orphan-removal, and age-retention mechanisms at production or injected stress bounds while
+source pins the production defaults; and bounded RCS database/media retention. The unpair cases prove
+the ordered sidecar-unpair request through a fake adapter, staged-cookie replay fencing, local
+database/WAL/SHM canary removal, and media-clear coordination; they do not claim physical live-sidecar
+session deletion. Privacy-erase fixtures cover the exact closed filesystem and Gator service-account
+Keychain allowlists, symlink/ownership fences, detached fixed-boundary and retry-marker failure
+behavior, and synthetic private-file removal while outside canaries survive. Configuration-reset
+fixtures separately cover hard-link/type fencing and the narrower reset boundary. Report secret
+canaries do not persist.
+
+The previously recorded cache-encryption disposition also satisfies the task's explicit design
+branch: this remediation does not add a new key-coupled database migration for refetchable cache
+data; owner-only storage, bounded retention, unpair/full erase, and FileVault guidance are the chosen
+controls. This is fixture-backed repository closure, not a claim that real user data or a real user's
+Keychain was erased during this session. The completion clause explicitly requires stress fixtures
+and does not require a live-data or real-Keychain drill; repository fixtures cover the remaining
+canary, unpair, and erase behavior, so no additional production change is needed to close SEC-14.
+
+Only this ledger changed for the closure. SEC-14 is now checked, bringing the ledger to **44 of 70**
+complete with these **26 open** parents:
+
+- hosted/release: `REL-01`, `REL-02`, `CI-03`, `RELEASE-05`;
+- security/client/owner evidence: `SEC-03`, `SEC-04`, `SEC-06`, `SEC-08`, `SEC-09`, `SEC-10`,
+  `SEC-12`, `SEC-13`, `SEC-15`, `SEC-16`;
+- reproducibility/native: `PKG-06`;
+- architecture/product decisions: `ARCH-05`, `FEATURE-08`, `FEATURE-09`;
+- UI/live-host validation: `UI-03`, `UI-05`, `UI-09`, `LIVE-01`, `LIVE-02`, `LIVE-03`;
+- documentation/drills: `DOC-03`, `DOC-04`.
+
+No live host, phone, real user data, Keychain entry, credential, external service, release, tag,
+deployment, repository setting, or upstream branch changed during this closure.
