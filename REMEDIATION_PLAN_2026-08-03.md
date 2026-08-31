@@ -22384,3 +22384,32 @@ accessibility, or stale-response defect.
 No remediation parent closes from this convenience improvement. The ledger remains **41 of 70**
 complete with **29 open**. No persisted configuration, backend contract, external service, live
 client, graphical Electron session, tag, push, publication, or release changed or ran.
+
+---
+
+## 2026-08-30 automatic Firebase FCM API enablement (partial provisioning evidence)
+
+Commit `0fc45860fd4d2adc6abed285a9714b97f8fecaf1` adapts the one safe part of the historical Google OAuth
+improvements instead of merging either obsolete branch wholesale. The current automatic Firebase
+provisioner now explicitly enables `fcm.googleapis.com`, waits for its bounded Service Usage operation
+to finish, and only then continues to add Firebase and mint the service-account key. Previously the
+flow called the resulting project FCM-ready but enabled only Cloud Resource Manager, Firebase
+Management, and IAM, so setup could report completion before the API used by the first real HTTP v1
+send was enabled.
+
+The old Firestore-billing change remains rejected: the current sender does not need Firestore, rules,
+or Android application configuration, and that code depended on provider-controlled English error
+text, fixed multi-minute sleeps, unsafe browser behavior, and an inaccurate no-charge promise. The
+adapted change instead stays inside the hardened injected Google transport with fixed destinations,
+manual redirects, bounded responses, per-request deadlines, sanitized failures, and lifecycle aborts.
+
+Under Node 24.19.0, the focused Firebase suite passes 37/37, the composed real-host setup scenario
+passes 1/1, BBD typecheck and lint pass, and the production BBD bundle builds successfully. The unit
+test requires the exact FCM Service Usage request; the host scenario requires its exact authenticated
+enable-and-poll pair and all 13 provisioner requests to carry the injected bearer token. No Google or
+Firebase request was made.
+
+This proves the repository's automatic setup requests and waits for FCM API enablement; it does not
+prove provider-side acceptance or delivery to a live phone. No remediation parent closes, so the
+ledger remains **41 of 70** complete with **29 open**. No credential, live project, billing account,
+external service, tag, push, publication, or release changed or ran.
