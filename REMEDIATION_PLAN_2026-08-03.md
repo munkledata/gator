@@ -22277,3 +22277,26 @@ The ledger now supports **41 of 70** completed items and leaves these **29 open*
 
 No tag, push, publication, notarization, production credential access, external service call, or live
 deployment occurred during this closure.
+
+---
+
+## 2026-08-30 SEC-06 graphical BrowserWindow attempt (open)
+
+The remaining genuine Electron navigation proof was attempted on the local automation host with Node
+24.19.0 and the installed Electron 42.10.1 runtime. The seven non-graphical policy/lifecycle cases
+passed. The first opt-in run failed before Electron readiness because the fixture's direct TypeScript
+import reached an extensionless nested import that Electron's native ESM resolver could not load. A
+second diagnostic run installed the repository's existing `tsx` resolver; the fixture then emitted
+`listen-start` and `listen-ready` but did not reach `app-ready` before its 15-second timeout. No
+BrowserWindow navigation assertion ran or failed. This matches the test's existing warning that the
+automation host stalls at `app.whenReady()` without a usable graphical session.
+
+Commit `1842e051974c5a07680325ab6617a6881b55555c` makes the fixture install that reviewed resolver for
+its Electron child so a future graphical run can reach the policy under test instead of failing on
+module resolution. The default focused rerun passes 7/7 with the graphical case explicitly skipped.
+SEC-06 remains unchecked: run
+`GATOR_RUN_ELECTRON_BROWSERWINDOW_TEST=1 node --test scripts/electron-navigation-security.test.mjs`
+under the pinned Node toolchain in a genuine graphical macOS login session and record the real
+BrowserWindow result. No production policy, package, credential, live attachment, external network,
+or user data changed or ran during this attempt. The ledger remains **41 of 70** complete with **29
+open**.
