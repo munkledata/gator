@@ -5,10 +5,12 @@ import {
     type APIRequestContext,
     type Page
 } from "./renderer-bridge-fixture.mts";
+import { RCS_STATUS_DISABLED_FIXTURE } from "@bluebubbles/admin-contract";
 import { UI_ROUTES } from "../src/app/linkManifest.mjs";
 
 const SHELL_WIDTHS = [320, 390, 768, 900, 1440] as const;
 const MOBILE_NAVIGATION_BREAKPOINT = 768;
+type UiRouteId = (typeof UI_ROUTES)[number]["id"];
 const ROUTE_HEADINGS = {
     home: "Server Information",
     contacts: "Contacts",
@@ -21,7 +23,23 @@ const ROUTE_HEADINGS = {
     logs: "Logs & Debugging",
     guides: "Help Guides & FAQ",
     settings: "Settings"
-} satisfies Record<(typeof UI_ROUTES)[number]["id"], string | RegExp>;
+} satisfies Record<UiRouteId, string | RegExp>;
+const ROUTE_REPRESENTATIVE_CONTROLS = {
+    home: { role: "button", name: "About server information" },
+    contacts: { role: "button", name: "Manage" },
+    devices: { role: "button", name: "Manage" },
+    rcs: { role: "button", name: "Enable RCS bridge" },
+    notifications: { role: "textbox", name: /^Contact subject/ },
+    alerts: { role: "button", name: "Manage" },
+    scheduledMessages: { role: "button", name: "Manage" },
+    webhooks: { role: "button", name: "Download OpenAPI JSON" },
+    logs: { role: "button", name: "Manage" },
+    guides: { role: "link", name: "Installation Guide" },
+    settings: { role: "combobox", name: "Connection Mode" }
+} as const satisfies Record<UiRouteId, {
+    role: "button" | "combobox" | "link" | "textbox";
+    name: string | RegExp;
+}>;
 
 async function setSetupComplete(request: APIRequestContext, complete: boolean): Promise<void> {
     const response = await request.post("/api/v1/admin/config", {
@@ -46,6 +64,20 @@ async function expectNoDocumentOverflow(page: Page, width: number): Promise<void
     ).toBeLessThanOrEqual(dimensions.clientWidth);
 }
 
+async function installDisabledRcsStatus(page: Page): Promise<void> {
+    await page.route("**/api/v1/rcs/status", async route => {
+        await route.fulfill({
+            status: 200,
+            contentType: "application/json",
+            body: JSON.stringify({
+                status: 200,
+                message: "Success",
+                data: RCS_STATUS_DISABLED_FIXTURE
+            })
+        });
+    });
+}
+
 test.beforeEach(async ({ request }) => {
     await setSetupComplete(request, true);
 });
@@ -55,10 +87,11 @@ test.afterEach(async ({ request }) => {
 });
 
 for (const width of SHELL_WIDTHS) {
-    test(`${width}px shell contains document overflow and keeps its recovery action keyboard reachable`, async ({
+    test(`${width}px routes avoid document overflow and expose representative focusable controls`, async ({
         page
     }) => {
         await page.setViewportSize({ width, height: 900 });
+        await installDisabledRcsStatus(page);
         await page.goto("/#/does-not-exist");
         await expect(page.getByRole("heading", { level: 1, name: "Page not found" })).toBeVisible();
 
@@ -80,6 +113,29 @@ for (const width of SHELL_WIDTHS) {
         await expect(returnHome).toBeFocused();
         await page.keyboard.press("Enter");
         await expect(page.getByRole("heading", { level: 1, name: "Server Information" })).toBeVisible();
+
+        for (const route of UI_ROUTES) {
+            await page.goto(`/#${route.path}`);
+            await expect(page.getByRole("heading", {
+                level: 1,
+                name: ROUTE_HEADINGS[route.id]
+            })).toBeVisible();
+            if (width < MOBILE_NAVIGATION_BREAKPOINT) {
+                await expect(burger).toBeVisible();
+                await expect(desktopNavigation).toBeHidden();
+            } else {
+                await expect(burger).toBeHidden();
+                await expect(desktopNavigation).toBeVisible();
+            }
+            await expectNoDocumentOverflow(page, width);
+
+            const representative = ROUTE_REPRESENTATIVE_CONTROLS[route.id];
+            const control = page.getByRole(representative.role, { name: representative.name });
+            await expect(control).toBeVisible();
+            await control.focus();
+            await expect(control).toBeFocused();
+            await expectNoDocumentOverflow(page, width);
+        }
     });
 }
 
@@ -160,19 +216,4 @@ test("320px wide tables scroll inside their named keyboard region instead of the
     await expect.poll(() => region.evaluate(element => element.scrollLeft))
         .toBeGreaterThan(dimensions.scrollLeft);
     await expectNoDocumentOverflow(page, width);
-});
-
-test("320px dashboard routes keep their page content inside the document width", async ({ page }) => {
-    const width = 320;
-    await page.setViewportSize({ width, height: 900 });
-
-    for (const route of UI_ROUTES) {
-        await page.goto(`/#${route.path}`);
-        await expect(page.getByRole("heading", {
-            level: 1,
-            name: ROUTE_HEADINGS[route.id]
-        })).toBeVisible();
-        await expectNoDocumentOverflow(page, width);
-        await expect(page.getByRole("button", { name: "Open primary navigation" })).toBeVisible();
-    }
 });

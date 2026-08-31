@@ -2466,11 +2466,12 @@ does not lose them.
   768px, smaller screens use a named keyboard-accessible drawer, and an open drawer closes when the
   viewport crosses into the desktop layout. All six production tables use named, focusable horizontal
   scroll regions, and former fixed-width cards shrink within the viewport. The Navigation suite passes
-  20/20, and the focused real-Chromium responsive suite passes 9/9 at 320/390/768/900/1440px, including
-  drawer focus/Escape restoration, the 320-to-768 transition, contained Contacts-table scrolling, and
-  every dashboard route at 320px. UI-05 remains open for a genuine Electron-window run and explicit
-  representative action checks across the pages not exercised interactively by the focused browser
-  suite.
+  20/20, and the focused real-Chromium responsive suite passes 8/8. Each of the 11 dashboard routes is
+  now exercised at 320/390/768/900/1440px with its expected heading, the correct mobile/desktop navigation
+  state, no document-level overflow before or after focus, and one safe visible/focusable representative
+  control. The suite also retains drawer focus/Escape restoration, the 320-to-768 transition, and
+  contained Contacts-table scrolling. UI-05 remains open only for a genuine Electron-window
+  run; responsive Chromium evidence does not prove that native window boundary.
 - **UI-02:** the reviewed Settings heading trees now expose `Settings` at level 1, their section
   titles at level 2, and `RCS Attachment Cache`, `macOS Permissions`, `Private API Requirements`,
   `Private API Status`, and `Find My Decryption Keys` at level 3. The reusable permissions card uses
@@ -5537,7 +5538,7 @@ This index exists so no finding disappears between the audit and implementation.
 | Invalid leftover Chakra size tokens; headings/nav/modal semantics missing | UI-02, UI-09 |
 | Primary/log color contrast fails | UI-03, UI-09 |
 | Label/error accessibility regressions are not yet enforced by a complete CI gate | UI-09 |
-| Fixed desktop sidebar and nonresponsive tables | UI-05 |
+| Responsive shell lacks a genuine Electron-window acceptance run | UI-05 |
 | Walkthrough loading/progress/focus behavior is misleading | UI-06 |
 | Broken docs link, truncated copy, missing image alt text | UI-07 |
 | Initial UI bundle is approximately 731 KiB | UI-08, CI-02 |
@@ -22614,6 +22615,11 @@ confirmation dialog. The temporary spec was removed after the run. Existing focu
 remain the authoritative proof that applicable asynchronous errors are announced once and focus
 moves to the first invalid field; Axe is not treated as announcement proof.
 
+[Hosted CI run `33420496616`](https://github.com/munkledata/gator/actions/runs/33420496616)
+checked out exact personal-validation commit `7b7bc0df38948229c10ddf99aee7fa4c2161a53a` and passed the
+Node workspaces, RCS Go modules, nonpublishing macOS package equivalence, dependency integrity/report,
+dashboard browser, and aggregate required-gate jobs.
+
 This satisfies every written UI-04 completion clause, so UI-04 is now checked. Packaged-Mac
 VoiceOver, broader keyboard-only acceptance, actual 200% browser zoom, and continued accessibility
 CI enforcement remain under UI-03/UI-09. The ledger is **43 of 70** complete with these **27 open**
@@ -22629,3 +22635,28 @@ parents:
 
 No live host, client, external service, credential, repository setting, tag, release, deployment, or
 upstream branch changed during this closure.
+
+---
+
+## 2026-08-31 UI-05 complete browser-width matrix (partial native evidence)
+
+The focused responsive Playwright suite now visits all 11 manifest routes at each required
+320/390/768/900/1440px width. Every route must render its expected page heading, retain the correct
+mobile-burger or desktop-navigation state, keep the document within the viewport before and after
+focus, and expose one safe visible/focusable representative control. RCS uses the strict disabled
+fixture so the real `Enable RCS bridge` action is present without changing a service. Existing tests
+still prove the mobile drawer's focus trap/Escape restoration, automatic drawer closure when crossing
+to 768px, and keyboard scrolling contained inside the named Contacts table region.
+
+The first command did not reach a test because Playwright's child web server inherited system Node
+26.7.0 and the repository's engine guard rejected it with `EBADDEVENGINES`; this was a runner-path
+error, not a product result. The unchanged suite then inherited the pinned Node 24.19.0 binary and
+passed **8/8** in 53.8 seconds. Skeptical review confirmed the exhaustive 11-route/five-width map,
+page-scoped RCS mock, stable representative selectors, preserved navigation assertion, and narrow
+claim boundary. Only `responsive-shell.e2e.ts` and this ledger entry changed; production UI code did
+not.
+
+UI-05 remains unchecked solely because its recorded acceptance boundary requires a genuine
+Electron `BrowserWindow` run in a graphical Mac session. Headless real-Chromium coverage and the
+source `minWidth: 900` setting are not represented as that proof. The ledger remains **43 of 70**
+complete with **27 open**.
