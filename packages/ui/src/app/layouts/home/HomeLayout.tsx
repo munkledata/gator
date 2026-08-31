@@ -28,43 +28,16 @@ import { buildQrData, copyToClipboard } from '../../utils/GenericUtils';
 import { StatsSnapshotCards } from 'app/components/stats';
 import { TimeframeDropdownField } from 'app/components/fields/TimeframeDropdownField';
 import type { StatsRangeV1 } from '@bluebubbles/protocol';
-import type { EnvironmentInfo, RuntimeIdentityResult } from '@bluebubbles/admin-contract';
 import { adminContractClient } from 'lib/adminContractClient';
 import { PageTitle, SectionTitle } from '../../components/PageHeading';
 import { CapabilityMatrixPanel } from '../../components/CapabilityMatrixPanel';
 import { ServiceHealthPanel } from '../../components/ServiceHealthPanel';
+import { useBoundedRead } from '../../hooks/UseBoundedRead';
 
 const insecureConnectionWarning =
     'Your connection is not secure! Connecting to any server over HTTP could compromise your data! ' +
     'Your messages could be intercepted by a man-in-the-middle attack. Consider setting up an SSL ' +
     'certificate or changing your setup.';
-
-const IDENTITY_REQUEST_TIMEOUT_MS = 4000;
-const ENVIRONMENT_REQUEST_TIMEOUT_MS = 4000;
-
-const withIdentityDeadline = (request: Promise<RuntimeIdentityResult>): Promise<RuntimeIdentityResult> => {
-    let timeoutId: ReturnType<typeof setTimeout> | undefined;
-    const timeout = new Promise<never>((_resolve, reject) => {
-        timeoutId = setTimeout(() => {
-            reject(new Error('Runtime identity request deadline exceeded'));
-        }, IDENTITY_REQUEST_TIMEOUT_MS);
-    });
-    return Promise.race([request, timeout]).finally(() => {
-        if (timeoutId !== undefined) clearTimeout(timeoutId);
-    });
-};
-
-const withEnvironmentDeadline = (request: Promise<EnvironmentInfo>): Promise<EnvironmentInfo> => {
-    let timeoutId: ReturnType<typeof setTimeout> | undefined;
-    const timeout = new Promise<never>((_resolve, reject) => {
-        timeoutId = setTimeout(() => {
-            reject(new Error('Environment request deadline exceeded'));
-        }, ENVIRONMENT_REQUEST_TIMEOUT_MS);
-    });
-    return Promise.race([request, timeout]).finally(() => {
-        if (timeoutId !== undefined) clearTimeout(timeoutId);
-    });
-};
 
 type ConnectionQrCodeData = {
     moduleCount: number;
@@ -209,10 +182,8 @@ export const HomeLayout = (): React.JSX.Element => {
     const port = useAppSelector(state => state.config.socket_port);
     const statsLoading = useAppSelector(state => state.statistics.loading);
     const [statsRange, setStatsRange] = useState<StatsRangeV1>('30-days');
-    const [runtimeIdentity, setRuntimeIdentity] = useState<RuntimeIdentityResult | null>(null);
-    const [identityReadState, setIdentityReadState] = useState<'loading' | 'ready' | 'error'>('loading');
-    const [serverVersion, setServerVersion] = useState<string | null>(null);
-    const [versionReadState, setVersionReadState] = useState<'loading' | 'ready' | 'error'>('loading');
+    const [runtimeIdentity, refreshIdentityRequest] = useBoundedRead(adminContractClient.getRuntimeIdentity);
+    const [environment, refreshVersionRequest] = useBoundedRead(adminContractClient.getEnvironment);
     const [qrOpened, setQrOpened] = useState(false);
     const [qrAddress, setQrAddress] = useState<string | null>(null);
     const [qrPassword, setQrPassword] = useState('');
@@ -228,112 +199,29 @@ export const HomeLayout = (): React.JSX.Element => {
     const qrHeadingId = useId();
     const identityRegionRef = useRef<HTMLDivElement>(null);
     const identityErrorRef = useRef<HTMLParagraphElement>(null);
-    const identityMountedRef = useRef(false);
-    const identityRequestGenerationRef = useRef(0);
-    const manualIdentityErrorFocusGenerationRef = useRef<number | null>(null);
-    const identityRequestRef = useRef<Promise<RuntimeIdentityResult> | null>(null);
+    const focusIdentityErrorRef = useRef(false);
     const versionRegionRef = useRef<HTMLDivElement>(null);
-    const versionMountedRef = useRef(false);
-    const versionRequestGenerationRef = useRef(0);
-    const versionRequestRef = useRef<Promise<EnvironmentInfo> | null>(null);
     const qrIsCurrent = qrOpened && addressAvailable && qrAddress === address;
     const currentQrCode = qrCode?.address === address ? qrCode : null;
 
-    const getIdentityRequest = useCallback((): Promise<RuntimeIdentityResult> => {
-        const inFlight = identityRequestRef.current;
-        if (inFlight) return inFlight;
-
-        // The current transport cannot cancel a physical request, but the visible panel must not
-        // remain busy forever. Retain the raced promise as the single-flight lease so Strict Mode
-        // still coalesces, then allow an explicit retry after its bounded visible deadline.
-        const request = withIdentityDeadline(adminContractClient.getRuntimeIdentity());
-        identityRequestRef.current = request;
-        const clearRequest = (): void => {
-            if (identityRequestRef.current === request) identityRequestRef.current = null;
-        };
-        void request.then(clearRequest, clearRequest);
-        return request;
-    }, []);
-
-    const refreshIdentity = useCallback((manual = false): void => {
-        const generation = ++identityRequestGenerationRef.current;
-        manualIdentityErrorFocusGenerationRef.current = manual ? generation : null;
+    const refreshIdentity = (manual = false): void => {
+        focusIdentityErrorRef.current = manual;
         if (manual) identityRegionRef.current?.focus({ preventScroll: true });
-        setIdentityReadState('loading');
-        void getIdentityRequest()
-            .then(identity => {
-                if (!identityMountedRef.current || generation !== identityRequestGenerationRef.current) return;
-                manualIdentityErrorFocusGenerationRef.current = null;
-                setRuntimeIdentity(identity);
-                setIdentityReadState('ready');
-            })
-            .catch(() => {
-                if (!identityMountedRef.current || generation !== identityRequestGenerationRef.current) return;
-                setRuntimeIdentity(null);
-                setIdentityReadState('error');
-            });
-    }, [getIdentityRequest]);
+        refreshIdentityRequest();
+    };
 
-    const getVersionRequest = useCallback((): Promise<EnvironmentInfo> => {
-        const inFlight = versionRequestRef.current;
-        if (inFlight) return inFlight;
-
-        const request = withEnvironmentDeadline(adminContractClient.getEnvironment());
-        versionRequestRef.current = request;
-        const clearRequest = (): void => {
-            if (versionRequestRef.current === request) versionRequestRef.current = null;
-        };
-        void request.then(clearRequest, clearRequest);
-        return request;
-    }, []);
-
-    const refreshVersion = useCallback((manual = false): void => {
-        const generation = ++versionRequestGenerationRef.current;
+    const refreshVersion = (manual = false): void => {
         if (manual) versionRegionRef.current?.focus({ preventScroll: true });
-        setServerVersion(null);
-        setVersionReadState('loading');
-        void getVersionRequest()
-            .then(environment => {
-                if (!versionMountedRef.current || generation !== versionRequestGenerationRef.current) return;
-                setServerVersion(environment.version);
-                setVersionReadState('ready');
-            })
-            .catch(() => {
-                if (!versionMountedRef.current || generation !== versionRequestGenerationRef.current) return;
-                setServerVersion(null);
-                setVersionReadState('error');
-            });
-    }, [getVersionRequest]);
+        refreshVersionRequest();
+    };
 
     useEffect(() => {
-        identityMountedRef.current = true;
-        refreshIdentity();
-        return () => {
-            identityMountedRef.current = false;
-            identityRequestGenerationRef.current += 1;
-            manualIdentityErrorFocusGenerationRef.current = null;
-        };
-    }, [refreshIdentity]);
-
-    useEffect(() => {
-        versionMountedRef.current = true;
-        refreshVersion();
-        return () => {
-            versionMountedRef.current = false;
-            versionRequestGenerationRef.current += 1;
-        };
-    }, [refreshVersion]);
-
-    useEffect(() => {
-        if (
-            identityReadState !== 'error' ||
-            manualIdentityErrorFocusGenerationRef.current !== identityRequestGenerationRef.current
-        ) {
-            return;
+        if (runtimeIdentity === undefined) return;
+        if (runtimeIdentity === null && focusIdentityErrorRef.current) {
+            identityErrorRef.current?.focus({ preventScroll: true });
         }
-        manualIdentityErrorFocusGenerationRef.current = null;
-        identityErrorRef.current?.focus({ preventScroll: true });
-    }, [identityReadState]);
+        focusIdentityErrorRef.current = false;
+    }, [runtimeIdentity]);
 
     const restoreQrFocus = useCallback((): void => {
         const focusIsInside = qrPanelRef.current?.contains(document.activeElement) ?? false;
@@ -668,18 +556,18 @@ export const HomeLayout = (): React.JSX.Element => {
                             ref={versionRegionRef}
                             role="region"
                             aria-label="Current Gator version"
-                            aria-busy={versionReadState === 'loading'}
+                            aria-busy={environment === undefined}
                             tabIndex={-1}
                         >
                             <Flex pt={8} wrap="wrap" align="center">
                                 <Text fz="md" fw="bold" mr={8}>
                                     Gator Version:{' '}
                                 </Text>
-                                {versionReadState === 'loading' ? (
+                                {environment === undefined ? (
                                     <Skeleton height={8} radius="sm" />
-                                ) : versionReadState === 'ready' && serverVersion !== null ? (
+                                ) : environment !== null ? (
                                     <Text fz="md" style={{ overflowWrap: 'anywhere', minWidth: 0 }}>
-                                        {serverVersion}
+                                        {environment.version}
                                     </Text>
                                 ) : (
                                     <Flex align="center" gap="sm" wrap="wrap">
@@ -700,10 +588,10 @@ export const HomeLayout = (): React.JSX.Element => {
                             ref={identityRegionRef}
                             role="region"
                             aria-label="Current server identity"
-                            aria-busy={identityReadState === 'loading'}
+                            aria-busy={runtimeIdentity === undefined}
                             tabIndex={-1}
                         >
-                            {identityReadState === 'error' ? (
+                            {runtimeIdentity === null ? (
                                 <Stack gap="xs" pt={8} align="flex-start">
                                     <Text ref={identityErrorRef} role="alert" tabIndex={-1} c="red.4">
                                         Could not load current server identity. Try again.
@@ -718,7 +606,7 @@ export const HomeLayout = (): React.JSX.Element => {
                                         <Text fz="md" fw="bold" mr={8}>
                                             iMessage Account:{' '}
                                         </Text>
-                                        {identityReadState === 'loading' || runtimeIdentity == null ? (
+                                        {runtimeIdentity === undefined ? (
                                             <Skeleton height={8} radius="sm" />
                                         ) : (
                                             <Text fz="md" style={{ overflowWrap: 'anywhere', minWidth: 0 }}>
@@ -734,7 +622,7 @@ export const HomeLayout = (): React.JSX.Element => {
                                         <Text fz="md" fw="bold" mr={8}>
                                             Computer ID:{' '}
                                         </Text>
-                                        {identityReadState === 'loading' || runtimeIdentity == null ? (
+                                        {runtimeIdentity === undefined ? (
                                             <Skeleton height={8} radius="sm" />
                                         ) : (
                                             <Text fz="md" style={{ overflowWrap: 'anywhere', minWidth: 0 }}>

@@ -1,20 +1,18 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React from 'react';
 import { Alert, Badge, Button, Group, Loader, Stack, Table, Text } from '@mantine/core';
 
 import { adminContractClient } from 'lib/adminContractClient';
 import { isAdminRouteBridgeAvailable } from 'lib/apiClient';
 import { SectionTitle } from './PageHeading';
 import { TableScrollRegion } from './TableScrollRegion';
+import { useBoundedRead } from '../hooks/UseBoundedRead';
 
-const SERVICE_HEALTH_REQUEST_TIMEOUT_MS = 4000;
 const SERVICE_HEALTH_FAILURE_MESSAGE =
     'Could not load service status. Check that the server is still running, then try again.';
 
 type AdminHealthResult = Awaited<ReturnType<typeof adminContractClient.getAdminHealth>>;
 type AdminHealthState = AdminHealthResult['state'];
 type AdminServiceHealth = AdminHealthResult['services'][string];
-type HealthReadState = 'loading' | 'ready' | 'error';
-
 const STATE_LABELS: Record<AdminHealthState, string> = {
     healthy: 'Healthy',
     degraded: 'Degraded',
@@ -25,19 +23,6 @@ const STATE_COLORS: Record<AdminHealthState, string> = {
     healthy: 'green',
     degraded: 'yellow',
     unhealthy: 'red'
-};
-
-const withHealthDeadline = (request: Promise<AdminHealthResult>): Promise<AdminHealthResult> => {
-    let timeoutId: ReturnType<typeof setTimeout> | undefined;
-    const timeout = new Promise<never>((_resolve, reject) => {
-        timeoutId = setTimeout(
-            () => reject(new Error('Service health request deadline exceeded')),
-            SERVICE_HEALTH_REQUEST_TIMEOUT_MS
-        );
-    });
-    return Promise.race([request, timeout]).finally(() => {
-        if (timeoutId !== undefined) clearTimeout(timeoutId);
-    });
 };
 
 const compareServiceNames = (
@@ -63,49 +48,7 @@ const servicePresentation = (status: AdminServiceHealth): {
 
 export const ServiceHealthPanel = (): React.JSX.Element => {
     const bridgeAvailable = isAdminRouteBridgeAvailable();
-    const [readState, setReadState] = useState<HealthReadState>('loading');
-    const [health, setHealth] = useState<AdminHealthResult | null>(null);
-    const mountedRef = useRef(false);
-    const requestGenerationRef = useRef(0);
-    const requestRef = useRef<Promise<AdminHealthResult> | null>(null);
-
-    const getHealthRequest = useCallback((): Promise<AdminHealthResult> => {
-        if (requestRef.current) return requestRef.current;
-        const request = withHealthDeadline(adminContractClient.getAdminHealth());
-        requestRef.current = request;
-        const clearRequest = (): void => {
-            if (requestRef.current === request) requestRef.current = null;
-        };
-        void request.then(clearRequest, clearRequest);
-        return request;
-    }, []);
-
-    const refreshHealth = useCallback((): void => {
-        if (!bridgeAvailable) return;
-        const generation = ++requestGenerationRef.current;
-        setHealth(null);
-        setReadState('loading');
-        void getHealthRequest()
-            .then(result => {
-                if (!mountedRef.current || generation !== requestGenerationRef.current) return;
-                setHealth(result);
-                setReadState('ready');
-            })
-            .catch(() => {
-                if (!mountedRef.current || generation !== requestGenerationRef.current) return;
-                setHealth(null);
-                setReadState('error');
-            });
-    }, [bridgeAvailable, getHealthRequest]);
-
-    useEffect(() => {
-        mountedRef.current = true;
-        if (bridgeAvailable) refreshHealth();
-        return () => {
-            mountedRef.current = false;
-            requestGenerationRef.current += 1;
-        };
-    }, [bridgeAvailable, refreshHealth]);
+    const [health, refreshHealth] = useBoundedRead(adminContractClient.getAdminHealth, bridgeAvailable);
 
     const services = health ? Object.entries(health.services).sort(compareServiceNames) : [];
 
@@ -116,7 +59,7 @@ export const ServiceHealthPanel = (): React.JSX.Element => {
             pt={8}
             role='region'
             aria-labelledby='service-health-title'
-            aria-busy={bridgeAvailable && readState === 'loading'}
+            aria-busy={bridgeAvailable && health === undefined}
         >
             <SectionTitle id='service-health-title'>Service Status</SectionTitle>
             {!bridgeAvailable ? (
@@ -124,13 +67,13 @@ export const ServiceHealthPanel = (): React.JSX.Element => {
                     Detailed service status is available only in the Gator desktop app.
                 </Alert>
             ) : null}
-            {bridgeAvailable && readState === 'loading' ? (
+            {bridgeAvailable && health === undefined ? (
                 <Group role='status' aria-label='Loading service status'>
                     <Loader size='sm' />
                     <Text>Loading service status…</Text>
                 </Group>
             ) : null}
-            {bridgeAvailable && readState === 'error' ? (
+            {bridgeAvailable && health === null ? (
                 <Alert color='red' variant='light' title='Service status unavailable' role='alert'>
                     <Text size='sm'>{SERVICE_HEALTH_FAILURE_MESSAGE}</Text>
                     <Button type='button' size='xs' mt='sm' variant='light' onClick={refreshHealth}>
@@ -138,7 +81,7 @@ export const ServiceHealthPanel = (): React.JSX.Element => {
                     </Button>
                 </Alert>
             ) : null}
-            {bridgeAvailable && readState === 'ready' && health ? (
+            {bridgeAvailable && health ? (
                 <>
                     <Group gap='xs' aria-label='Service health summary'>
                         <Badge color={STATE_COLORS[health.state]} variant='light'>
