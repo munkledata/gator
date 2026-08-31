@@ -195,10 +195,10 @@ interface ShellSettings {
 }
 let shellSettings: ShellSettings = {};
 
-/** Show or hide the Dock icon (issue #105). `app.dock` is macOS-only, hence the optional chain. */
+/** Keep Dock visibility stable across BrowserWindow creation and newer macOS releases (issue #105). */
 function applyDockVisibility(hide: boolean | undefined): void {
-    if (hide) app.dock?.hide();
-    else app.dock?.show();
+    if (process.platform !== "darwin") return;
+    app.setActivationPolicy(hide ? "accessory" : "regular");
 }
 
 /** Lock the macOS screen once (best-effort). Used by the "Lock Mac When Gator Starts" setting. */

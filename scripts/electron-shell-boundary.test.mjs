@@ -303,6 +303,97 @@ test("Electron preload exposes only the reviewed namespaced shell bridge", () =>
     assert.deepEqual(unreviewedSends, [], "preload must not expose an unreviewed renderer-to-main send path");
 });
 
+test("Dock visibility uses the macOS activation policy that survives window creation", () => {
+    const declarations = collect(
+        mainFile,
+        node => ts.isFunctionDeclaration(node) && node.name?.text === "applyDockVisibility"
+    );
+    assert.equal(declarations.length, 1, "Dock visibility must have one reviewed implementation");
+    const implementation = declarations[0];
+    assert.ok(implementation.body);
+
+    const platformGuard = implementation.body.statements[0];
+    assert.ok(
+        platformGuard &&
+            ts.isIfStatement(platformGuard) &&
+            compact(platformGuard.expression.getText(mainFile)) === 'process.platform !== "darwin"' &&
+            ts.isReturnStatement(platformGuard.thenStatement),
+        "activation policy must remain macOS-only"
+    );
+
+    const policyCalls = collect(
+        implementation.body,
+        node => ts.isCallExpression(node) && node.expression.getText(mainFile) === "app.setActivationPolicy"
+    );
+    assert.equal(policyCalls.length, 1, "Dock visibility must set exactly one activation policy");
+    assert.equal(
+        compact(policyCalls[0].arguments[0]?.getText(mainFile) ?? ""),
+        'hide ? "accessory" : "regular"',
+        "hidden mode must use accessory policy and visible mode must restore regular policy"
+    );
+    assert.doesNotMatch(mainSource, /\bapp\.dock\b/, "the brittle app.dock hide/show path must stay retired");
+
+    const productionCalls = collect(
+        mainFile,
+        node => ts.isCallExpression(node) && node.expression.getText(mainFile) === "applyDockVisibility"
+    );
+    assert.equal(productionCalls.length, 2, "Dock visibility must be applied once at startup and once on live updates");
+
+    const readyChains = collect(
+        mainFile,
+        node => ts.isCallExpression(node) && node.expression.getText(mainFile) === "app.whenReady().then"
+    );
+    assert.equal(readyChains.length, 1, "the shell must retain one reviewed app-ready startup path");
+    const readyCallback = unwrapExpression(readyChains[0].arguments[0]);
+    assert.ok(readyCallback && (ts.isArrowFunction(readyCallback) || ts.isFunctionExpression(readyCallback)));
+    const startupPolicyCalls = collect(
+        readyCallback,
+        node => ts.isCallExpression(node) && node.expression.getText(mainFile) === "applyDockVisibility"
+    );
+    const initialWindowCalls = collect(
+        readyCallback,
+        node =>
+            ts.isCallExpression(node) &&
+            node.expression.getText(mainFile) === "createWindow" &&
+            node.arguments[0]?.getText(mainFile) === "port"
+    );
+    assert.equal(startupPolicyCalls.length, 1, "startup must apply the daemon's Dock setting exactly once");
+    assert.equal(initialWindowCalls.length, 1, "startup must create one initial window");
+    assert.ok(
+        startupPolicyCalls[0].end < initialWindowCalls[0].pos,
+        "startup must choose the activation policy before creating the initial window"
+    );
+
+    const messageListeners = collect(
+        mainFile,
+        node =>
+            ts.isCallExpression(node) &&
+            node.expression.getText(mainFile) === "child.on" &&
+            node.arguments[0]?.getText(mainFile) === '"message"'
+    );
+    const liveSettingsListeners = messageListeners.filter(listener => {
+        const callback = unwrapExpression(listener.arguments[1]);
+        if (!callback || (!ts.isArrowFunction(callback) && !ts.isFunctionExpression(callback))) return false;
+        return collect(
+            callback,
+            node =>
+                ts.isBinaryExpression(node) &&
+                compact(node.getText(mainFile)) === 'msg?.type === "shell-settings" && msg.shellSettings'
+        ).length === 1;
+    });
+    assert.equal(liveSettingsListeners.length, 1, "live shell settings must retain one reviewed message handler");
+    const liveCallback = unwrapExpression(liveSettingsListeners[0].arguments[1]);
+    assert.ok(liveCallback && (ts.isArrowFunction(liveCallback) || ts.isFunctionExpression(liveCallback)));
+    assert.equal(
+        collect(
+            liveCallback,
+            node => ts.isCallExpression(node) && node.expression.getText(mainFile) === "applyDockVisibility"
+        ).length,
+        1,
+        "live shell-settings updates must reapply Dock visibility"
+    );
+});
+
 test("Electron verifies bundled native child payloads and keeps retired helpers absent", () => {
     const verifier = variableInitializer(mainFile, "verifiedBundledBinary");
     assert.ok(verifier && ts.isArrowFunction(verifier) && ts.isBlock(verifier.body));
