@@ -22361,3 +22361,26 @@ phone client still must adopt scoped credentials and the per-device push key, an
 client that retains the shared password can register again. The ledger therefore remains **41 of 70**
 complete with **29 open**. No graphical Electron interaction, live client, credential mutation,
 external service, tag, push, publication, or release occurred.
+
+---
+
+## 2026-08-30 running server-version visibility (partial operator evidence)
+
+Commit `d51fe4ba5df6bb9c5a975e6da8f48594cc348c99` adapts the historical dashboard-version intent without
+reintroducing its obsolete `state.config.server_version` dependency. That field is not part of the
+current strict configuration contract and could be absent or stale. The Home page now reads the
+already authenticated, strict `EnvironmentInfo` contract and displays the version injected into the
+running daemon build. Version loading is independent from the live computer/iMessage identity, so a
+metadata failure cannot hide those values or make decorative information a bootstrap dependency.
+
+The named version region shows a loading skeleton, renders the exact daemon-returned value, and moves
+to a fixed non-reflective **Version unavailable** state after a four-second deadline. Its retry owns
+only the environment request, clears any old displayed version, preserves focus, coalesces React
+Strict Mode replay into one physical request, and ignores a timed-out request that resolves after a
+successful retry. The focused Home suite passes 24/24; UI lint, typecheck, and the 958-module
+production build pass under Node 24.19.0. Independent review found no authority, lifecycle,
+accessibility, or stale-response defect.
+
+No remediation parent closes from this convenience improvement. The ledger remains **41 of 70**
+complete with **29 open**. No persisted configuration, backend contract, external service, live
+client, graphical Electron session, tag, push, publication, or release changed or ran.
