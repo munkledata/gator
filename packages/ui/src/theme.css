@@ -2,6 +2,13 @@
     color: var(--mantine-color-black);
 }
 
+@media (forced-colors: active) {
+    .gator-menu-item[data-hovered]:not(:disabled, [data-disabled]) {
+        outline: 2px solid Highlight;
+        outline-offset: -2px;
+    }
+}
+
 .semantic-blue-note {
     color: var(--mantine-color-blue-light-color);
     background: var(--mantine-color-blue-light);

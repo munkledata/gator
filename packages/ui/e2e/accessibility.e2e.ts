@@ -708,6 +708,39 @@ test("representative dashboard actions, disclosures, and menus work without poin
     await expect(connectionInformation).toBeFocused();
 });
 
+test("forced colors preserves a visible hovered menu item", async ({ page, request }) => {
+    await setSetupComplete(request, true);
+    await page.emulateMedia({ forcedColors: "active" });
+    await page.goto("/#/devices");
+    await expect(page.getByRole("heading", { level: 1, name: "Devices" })).toBeVisible();
+
+    await page.getByRole("button", { name: "Manage" }).click();
+    const hoveredItem = page.getByRole("menuitem", { name: "Refresh Devices" });
+    const unhoveredItem = page.getByRole("menuitem", { name: "Send Test Notification" });
+    await hoveredItem.hover();
+
+    expect(await page.evaluate(() => matchMedia("(forced-colors: active)").matches)).toBe(true);
+    await expect.poll(async () => Promise.all([hoveredItem, unhoveredItem].map(locator => (
+        locator.evaluate(element => {
+            const style = getComputedStyle(element);
+            return {
+                backgroundColor: style.backgroundColor,
+                outlineColor: style.outlineColor,
+                outlineStyle: style.outlineStyle,
+                outlineWidth: style.outlineWidth
+            };
+        })
+    )))).toEqual([
+        expect.objectContaining({ outlineStyle: "solid", outlineWidth: "2px" }),
+        expect.objectContaining({ outlineStyle: "none" })
+    ]);
+    const hoveredColors = await hoveredItem.evaluate(element => {
+        const style = getComputedStyle(element);
+        return { background: style.backgroundColor, outline: style.outlineColor };
+    });
+    expect(hoveredColors.outline).not.toBe(hoveredColors.background);
+});
+
 test("walkthrough controls support an exact keyboard navigation sequence", async ({ page, request }) => {
     await setSetupComplete(request, false);
     await page.goto("/");

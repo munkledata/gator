@@ -2459,9 +2459,14 @@ does not lose them.
   label and 3px inset marker, so it no longer relies on text color alone. A later isolated headless
   review retained and visually inspected every current route at a 720x450 CSS viewport with device
   pixel ratio 2, plus normal, focus, hover, disabled, and error captures. All 11 routes had zero Axe
-  browser color-contrast violations and no page-level horizontal overflow. This is a 200%-layout
-  equivalent, not genuine browser UI zoom. UI-03 remains open for populated/conditional status-state
-  evidence, genuine browser zoom, forced-colors/assistive review, and packaged-Mac acceptance.
+  browser color-contrast violations and no page-level horizontal overflow. A follow-up populated
+  gallery covers alert type/read state, every scheduled-message state, every log severity, and the
+  same four representative interaction states in both normal and emulated forced-colors rendering.
+  That review found and repaired the one forced-colors hover state whose normal background highlight
+  was flattened by the system palette; it now has a system-color outline and a permanent browser
+  regression assertion. The 720px layout is a 200%-layout equivalent, not genuine browser UI zoom.
+  UI-03 remains open for genuine browser zoom, assistive-technology review, and packaged-Mac
+  acceptance.
 - **UI-05:** the fixed sidebar is now a responsive Mantine `AppShell`: desktop navigation appears at
   768px, smaller screens use a named keyboard-accessible drawer, and an open drawer closes when the
   viewport crosses into the desktop layout. All six production tables use named, focusable horizontal
@@ -22656,7 +22661,53 @@ page-scoped RCS mock, stable representative selectors, preserved navigation asse
 claim boundary. Only `responsive-shell.e2e.ts` and this ledger entry changed; production UI code did
 not.
 
+[Hosted CI run `33421766046`](https://github.com/munkledata/gator/actions/runs/33421766046)
+checked out exact personal-validation commit `3aa33948b14d63205530f27095ac4cb9acf2779c` and passed the
+Node workspaces, RCS Go modules, nonpublishing macOS package equivalence, dependency integrity/report,
+dashboard browser, and aggregate required-gate jobs.
+
 UI-05 remains unchecked solely because its recorded acceptance boundary requires a genuine
 Electron `BrowserWindow` run in a graphical Mac session. Headless real-Chromium coverage and the
 source `minWidth: 900` setting are not represented as that proof. The ledger remains **43 of 70**
 complete with **27 open**.
+
+---
+
+## 2026-08-31 UI-03 populated and forced-colors evidence (partial)
+
+An isolated renderer-bridge Playwright audit populated the three status-heavy pages that the earlier
+empty-state review could not prove. Notifications / Alerts rendered visible `Warning`, `Error`, and
+`Information` types plus `Read` and `Unread` text. Scheduled Messages rendered visible `Pending`,
+`Sending`, `Sent`, and `Failed` states plus the failure explanation. Logs rendered visible `Fatal`,
+`Error`, `Warning`, `Info`, `Debug`, and `Trace` level text. Status meaning therefore remained
+understandable without color in every populated fixture.
+
+At a 720x450 CSS viewport with device pixel ratio 2, the audit captured each populated page plus
+representative focus, hover, disabled, and error states in normal and Chromium-emulated
+forced-colors modes: **7 pairs / 14 screenshots** under
+`/private/tmp/gator-ui03-populated-forced-colors-2026-08-31/screenshots/`. Every forced-colors capture
+confirmed `matchMedia("(forced-colors: active)").matches=true`; every normal capture passed Axe with
+the complete WCAG 2.0/2.1/2.2 A/AA tag set; and all 14 states kept document width within the
+viewport. The screenshots were visually inspected for legible status text, meaningful boundaries,
+and recognizable focus, hover, disabled, and error states. They are session-local evidence rather
+than committed artifacts and can be removed by `/private/tmp` cleanup.
+
+That visual review exposed one genuine defect: Chromium's forced-colors mapping flattened the
+Devices menu's black-on-blue hover treatment to the same visible white surface as its unhovered
+siblings. The shared menu style now adds a 2px `Highlight` system-color outline in forced-colors mode,
+which keeps the state visible without assuming a particular high-contrast palette. A permanent
+Playwright regression test activates forced colors, hovers `Refresh Devices`, confirms the media mode
+is active, and requires the rendered solid 2px outline. The focused permanent case passed **1/1** in
+7.3 seconds, and the final temporary gallery audit passed **1/1** in 18.3 seconds. The corrected hover
+screenshot visibly shows the outlined row.
+
+The initial error-state capture also made the hidden skip link appear in the full-page image. The
+app was not exposing or focusing it: browser inspection showed that the invalid port had scrolled the
+viewport, causing fixed elements to be painted at that offset during the full-page capture. Resetting
+scroll before each screenshot removed the artifact; the clean normal and forced-colors captures were
+then regenerated. No production skip-link change was needed. The temporary gallery spec was removed
+after the final passing run; the permanent forced-colors regression remains in `accessibility.e2e.ts`.
+
+UI-03 remains unchecked. This headless renderer evidence does not prove Chromium/Electron's genuine
+browser-zoom control, VoiceOver or another assistive technology, or the dated packaged-Mac acceptance
+procedure. The ledger therefore remains **43 of 70** complete with **27 open**.
