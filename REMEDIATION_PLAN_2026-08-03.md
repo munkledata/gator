@@ -22763,3 +22763,38 @@ complete with these **26 open** parents:
 
 No live host, phone, real user data, Keychain entry, credential, external service, release, tag,
 deployment, repository setting, or upstream branch changed during this closure.
+
+---
+
+## 2026-08-31 keyboard-popover CI race hardening (partial UI-09 evidence)
+
+[Hosted CI run `33424914457`](https://github.com/munkledata/gator/actions/runs/33424914457)
+checked out exact personal-validation commit `9c0646eac4e1df5aa0beee03d42febd813a55a88`.
+Its dependency, Node-workspace, RCS, and nonpublishing macOS package jobs passed. The first dashboard
+browser attempt passed **85/86** cases, but `keyboard-route-actions.e2e.ts` timed out because the
+Scheduled Messages information trigger still had `aria-expanded=true` five seconds after Escape.
+The aggregate required gate separately never started because Actions billing became blocked, so it
+did not evaluate or propagate that genuine browser failure.
+
+Read-only comparison of the retained trace with the earlier Webhook-information failure from run
+`33362535596` found the same shared-helper race. The helper waited only for a visible portal, while
+Mantine attaches Escape handling to the dropdown and its focus trap transfers focus asynchronously.
+In both traces, Escape was sent almost immediately while the dropdown was still transitioning; the
+event could remain on the trigger and never reach the dropdown handler. Different information
+triggers failed through the same helper, and no Scheduled Messages or Webhook production code had
+changed, so this was test timing rather than evidence of a product-specific close defect.
+
+The shared browser helper now waits until the visible dialog or one of its descendants actually owns
+`document.activeElement` before sending the ordinary page-level Escape. It still verifies the real
+focus-transfer contract, `aria-expanded=false`, portal removal, and return focus to the trigger; it
+does not use a fixed delay or direct `dialog.press("Escape")` shortcut. The final named Playwright
+case passed **10/10** repeated runs in 1.1 minutes under Node 24.19.0.
+
+The one permitted failed-job rerun did not execute a second browser test: GitHub marked both its
+browser job and required gate failed after two seconds with zero steps and the annotation `The job
+was not started because recent account payments have failed or your spending limit needs to be
+increased.` Billing therefore blocked the aggregate gate on both attempts and blocked the browser
+rerun on attempt 2. No further rerun was attempted, and no workflow, test threshold, or product code
+changed. Hosted validation is externally blocked until the personal repository's Actions billing or
+spending limit is corrected. UI-09 remains unchecked, and the ledger remains **44 of 70** complete
+with **26 open**.

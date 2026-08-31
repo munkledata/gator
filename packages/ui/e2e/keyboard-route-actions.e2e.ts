@@ -28,10 +28,14 @@ async function expectKeyboardPopover(page: Page, name: string, key: "Enter" | "S
     const trigger = page.getByRole("button", { name, exact: true });
     await activate(trigger, key);
     await expect(trigger).toHaveAttribute("aria-expanded", "true");
-    await expect(page.locator('[role="dialog"]:visible')).toHaveCount(1);
+    const dialog = page.locator('[role="dialog"]:visible');
+    await expect(dialog).toHaveCount(1);
+    await expect.poll(async () => dialog.evaluate(element => (
+        element === document.activeElement || element.contains(document.activeElement)
+    ))).toBe(true);
     await page.keyboard.press("Escape");
     await expect(trigger).toHaveAttribute("aria-expanded", "false");
-    await expect(page.locator('[role="dialog"]:visible')).toHaveCount(0);
+    await expect(dialog).toHaveCount(0);
     await expect(trigger).toBeFocused();
 }
 
