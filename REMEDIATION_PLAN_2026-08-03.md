@@ -394,9 +394,11 @@ from `.nvmrc` and CI. A real hosted GitHub Actions run is still required before 
   `e0419b4cbb5c9470757962b139ad4e6b86de6730295b8ec08dd6020b05dcd5a2`, normalized-SBOM SHA-256
   `d5ede3af7cad73882231bee1d92c4928dcad1d38137cc0ff72f3062115a22b27`, and 40,542-entry installed
   manifest SHA-256 `b86343d9af0a05d6ad0db8744edebf21dafe28648541ca3f15c1617eaf622c86`.
-  The checkbox remains open because the required full CI matrix cannot pass yet: the pinned Go
-  corresponding-source rebuild does not match the tracked RCS binary, as recorded in the final
-  2026-08-30 reconciliation.
+  The RCS mismatch recorded in the final 2026-08-30 reconciliation was repaired by
+  `a1b703fabf691e5fe7f21ba93f304e64185082b5`; two clean corresponding-source runs now rebuild the
+  tracked payload exactly. The checkbox remains open because its literal full-CI condition is not
+  met: no hosted matrix has passed this commit, and the separate two-build application-equivalence
+  gate remains blocked under PKG-05.
 - **FEATURE-01:** Devices now uses a first-class typed route and a deliberately secret-free summary.
   Purge-all deletes every stored registration, including malformed or hidden legacy rows, while
   failed loads/purges retain the last truthful UI state. Serialization, route, store, reducer, empty,
@@ -2568,8 +2570,10 @@ does not lose them.
   Runtime uses the reviewed v2 public-share contract, forces local foreground ownership, preserves
   open public access, uses the separate `.zrok2` profile, never forwards a legacy token, and spawns
   the exact absolute executable it admitted. Exact Git LFS rules establish the forward artifact
-  policy. PKG-06 remains unchecked only for final clean-checkout LFS hydration, packaged
-  Developer-ID/Team-ID/manifest evidence, exact runtime admission, and a live v2 tunnel exercise.
+  policy. Clean-checkout LFS hydration and local ad-hoc ARM64 package admission passed on
+  `a1b703fabf691e5fe7f21ba93f304e64185082b5`. PKG-06 remains unchecked only for protected
+  Developer-ID/Team-ID/manifest evidence, exact signed-host runtime admission, and a live v2 tunnel
+  exercise.
 - **RELEASE-03:** Gator is now an Apple-Silicon-only product. The root x64 command, separate x64
   builder, x64 build script, and standalone x86 zrok payload are removed. Packaged runtime
   composition uses only fixed ARM64 zrok/RCS paths and withholds both on any other host architecture;
@@ -4988,9 +4992,10 @@ swapping a binary plus its adjacent checksum still fails CI/runtime verification
 bundle/manifest is re-signed; normal source clones no longer contain obsolete duplicates.
 
 **Source reconciliation (2026-08-29):** all owner-independent production source, configuration, and
-operator documentation for this item is complete. The checkbox remains open for the final aggregate
-proof of a clean Git LFS checkout, local and Developer-ID ARM64 package admission, sealed-manifest and
-nested-signature enforcement, exact runtime payload selection, and a live zrok v2 public share.
+operator documentation for this item is complete. The later RCS reproducibility closure proves a
+clean Git LFS checkout, local ad-hoc ARM64 package admission, and sealed-manifest/nested-signature
+enforcement. The checkbox remains open for protected Developer-ID ARM64 package evidence, exact
+signed-host runtime payload selection, and a live zrok v2 public share.
 
 ### [x] RELEASE-03 — Retire Intel/x64 packaging and enforce ARM64-only releases — P1, M, [dev]
 
@@ -22187,3 +22192,37 @@ No production tag was created, no branch or artifact was pushed, and nothing was
 released. Owner credentials, client compatibility decisions, protected hosted runs, real Apple
 signing/notarization, physical-device/browser checks, and live packaged-Mac drills remain explicitly
 outside this local checkpoint.
+
+---
+
+## 2026-08-30 RCS reproducibility closure
+
+Commit `a1b703fabf691e5fe7f21ba93f304e64185082b5` removes the RCS-specific release blocker found by the
+final reconciliation. Go 1.25.14 module-cache and vendor builds were both valid but could not be
+byte-identical because their embedded dependency metadata differs. CI, the native provenance
+manifest, and the tracked Git LFS payload now use one complete recipe: generate `vendor/` from the
+locked module graph with the pinned proxy/checksum service, then disable network access and build the
+ARM64 sidecar with `-mod=vendor`, `-trimpath`, and `-buildvcs=false`.
+
+Two independently staged builds produced the same 13,901,730-byte binary with SHA-256
+`b86661ad590ef4ad5b51659a39db2cd742fe35a84e56c9fbb3ba3ec9213f8929`, ARM64 architecture, and a
+valid linker-generated ad-hoc signature. Two clean detached checkouts hydrated that exact LFS object
+and independently generated 733-file corresponding-source archives. The archives compare
+byte-for-byte and have SHA-256
+`f28d83c759f3764fc3c71417c1898783adc11510cd485b0e3ae517f2d17c52fc`; each archive rebuilt and
+verified the tracked binary with Go 1.25.14 and network-disabled vendor mode.
+
+Focused manifest, CI-policy, release-workflow, release-evidence, and corresponding-source tests pass
+34/34. Actionlint, `git diff --check`, Git LFS fsck, strict binary signature verification, and the
+complete manifest recipe from a source tree without a pre-existing `vendor/` all pass. The final
+nonpublishing `npm run package:smoke` built and verified an ad-hoc ARM64 Gator app, sealed both native
+payloads into its manifest, and preserved the `b86661ad...` pre-sign source binding after the packaged
+copy was re-signed. Independent review first caught the incomplete one-command manifest recipe and
+unpinned vendor fetch policy; both were corrected, and the second review reported no remaining
+finding.
+
+This closure does not change the **40 of 70** count. PKG-01 still needs a passing full hosted CI
+matrix, PKG-05 still needs deterministic two-build application equivalence plus tagged/hosted release
+evidence, and PKG-06 still needs protected Developer-ID/signed-host and live zrok evidence. No tag,
+push, merge, publication, notarization, production credential access, or live external service action
+occurred.
