@@ -22325,3 +22325,39 @@ This entry does not change the ledger: it remains **41 of 70** complete with **2
 hidden, so a packaged graphical macOS run must still confirm tray-based window reopening, live
 hide/show transitions, and restoration of the `regular` policy. No tag, push, publication, external
 service, credential, or live user-data action occurred.
+
+---
+
+## 2026-08-30 individual notification-registration removal (partial SEC-04 evidence)
+
+Commit `c7bb8ae3f39471294cf090c946b061be2a91aaf7` adapts the useful intent of the historical individual-
+device removal branch to the current typed, least-privilege architecture without merging its obsolete
+Chakra/raw-IPC implementation. The existing scoped-client self-unregister operation remains unchanged
+at `DELETE /api/v1/devices/:id` with `push:self`. The dashboard instead uses a new strict static local-
+administrator operation, `POST /api/v1/admin/devices/remove`, with an exact bounded `{ id }` input and
+matching `{ removed: id }` result. Password-only and scoped-device callers cannot use the new route;
+the Electron bridge admits only its exact method/path and retains native confirmation before the
+backend effect.
+
+The Devices table now offers an accessible **Remove notification registration** action for each row.
+It keeps the row until the daemon confirms the exact ID, blocks duplicate removal, contains failures
+inside the confirmation dialog without reflecting backend details, permits an idempotent retry, and
+restores focus to the row on cancel or the persistent Manage control after success. A module-owned
+request lease and list generation prevent route remounts or older 60-second refreshes from duplicating
+the mutation or resurrecting a confirmed removed row. The dialog and operator runbook explicitly say
+that removing a push target does not revoke a paired credential, disconnect sockets, rotate the shared
+password, or unpair RCS; durable access removal still requires credential revocation or legacy-password
+rotation as appropriate.
+
+Under Node 24.19.0, the independent focused run passed 58/58 admin-contract tests, 12/12 backend
+contract/auth/OpenAPI tests, 30/30 renderer-bridge policy tests, and 260/260 UI/transport tests. All
+four affected workspace typechecks and lints pass. The BBD, Electron shell, and UI production builds
+also pass; the UI build transformed 958 modules. Skeptical review found and corrected a missing React
+effect dependency before the final lint/test/typecheck rerun, and a separate combined review found no
+remaining contract, authorization, bridge, concurrency, focus, error-containment, or wording defect.
+
+This advances the local dashboard portion of SEC-04 but does not close that parent. The first-party
+phone client still must adopt scoped credentials and the per-device push key, and a removed legacy
+client that retains the shared password can register again. The ledger therefore remains **41 of 70**
+complete with **29 open**. No graphical Electron interaction, live client, credential mutation,
+external service, tag, push, publication, or release occurred.
