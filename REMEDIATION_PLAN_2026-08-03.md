@@ -2819,10 +2819,13 @@ does not lose them.
   calls with intentional sticky (non-`-p`) semantics, rechecks directory identity, and isolates
   failures without retaining paths. `startBbdBackend` has no real backup-setting default, so unit/E2E
   callers cannot mutate the host; only the two production entrypoints opt in. Focused
-  exclusion/backend tests pass 16/16 and the operator guard passes 4/4. This remains open for macOS
-  ACL inspection, packaged and
-  headless `tmutil isexcluded`/backup acceptance, a different-user check, and the accepted same-user
-  pathname race around SQLite's path-only open.
+  exclusion/backend tests pass 16/16 and the operator guard passes 4/4. Later current-Mac evidence
+  observed the packaged internal daemon running while independent checks found all five categories
+  `Excluded`; matching installed source wires that inventory into the daemon's awaited, best-effort
+  startup path. Sticky status does not prove which launch first applied it. RELEASE-04 retired the
+  separate standalone headless artifact, so no second headless-product acceptance applies. This
+  remains open for a different-user check and the accepted same-user pathname race around SQLite's
+  path-only open.
 - **SEC-14:** error-report ingestion now combines server-side pre-fingerprint redaction with exact
   aggregate counts, deterministic samples (first 10 and every 100th occurrence), source/global
   budgets, 2,000 fingerprints, 1 MiB/category, a 32 MiB total quota, and 30-day retention. Ingestion
@@ -4833,8 +4836,12 @@ two directories and one regular file. One live socket and three Electron Singlet
 were counted separately. State, effective logs, Find My keys, private temporary storage, and the exact
 external Gator upload-staging child each returned Time Machine `Excluded`. A `sudo -n` readability
 probe as `nobody` stopped without prompting because a password was required, so this does not prove
-the literal different-user denial. SEC-10 remains open for that check, headless-entrypoint acceptance,
-and the accepted same-user pathname race around SQLite's path-only open.
+the literal different-user denial. The installed Electron application's bundled internal daemon was
+running while independent checks found all five categories `Excluded`; matching installed source
+wires that inventory into the daemon's awaited, best-effort startup path. Sticky status does not
+prove which launch first applied it. RELEASE-04 confirms there is no supported standalone headless
+product requiring a separate acceptance run. SEC-10 remains open for the literal different-user
+check and the accepted same-user pathname race around SQLite's path-only open.
 
 The ordinary Electron preferences plist was a current-user, single-link `0600` regular file without
 an extended ACL but remained Time Machine `Included`; no contents were inspected. It is outside the
@@ -5097,8 +5104,6 @@ direct `postject` ownership is gone, and current architecture/operator documenta
 headless process is shipped only as the Electron application's internal daemon resource. No tag,
 manual workflow, package script, or install documentation can produce or advertise the former
 standalone artifact. The ordinary bbd bundle consumed by Electron is unchanged.
-
-Recommendation: keep it experimental and manual until its artifact is complete.
 
 - Add the referenced entitlements file or remove the invalid signing reference.
 - Bundle/ship the external `better-sqlite3.node` with correct runtime lookup and signing, or choose a
@@ -23365,10 +23370,13 @@ source-defined sensitive or message-derived runtime inventory, so this evidence 
 every Gator-owned preference or cache path is excluded.
 
 A noninteractive different-user readability probe stopped without prompting because `sudo -n`
-required a password. No workaround was attempted. SEC-10 remains unchecked for a real
-different-local-user denial, headless-entrypoint exclusion acceptance, and explicit owner acceptance
-of the documented same-user SQLite pathname race. The ledger remains **52 of 70** complete with **18
-open** parents.
+required a password. No workaround was attempted. The shipped Electron application's bundled
+internal daemon was running while independent checks found all five categories `Excluded`; matching
+installed source wires that inventory into the daemon's awaited, best-effort startup path. Sticky
+status does not prove which launch first applied it. RELEASE-04 retired the separate standalone
+headless artifact, so no second headless-product acceptance remains. SEC-10 stays unchecked for a
+real different-local-user denial and explicit owner acceptance of the documented same-user SQLite
+pathname race. The ledger remains **52 of 70** complete with **18 open** parents.
 
 ---
 

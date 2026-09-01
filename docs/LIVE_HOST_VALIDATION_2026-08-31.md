@@ -191,8 +191,12 @@ storage, and the exact external Gator upload-staging child—were present as dir
 directories and each returned Time Machine `Excluded`. No file content was read. A noninteractive
 readability check as the unprivileged `nobody` account could not run because `sudo -n` required a
 password; no prompt or workaround was attempted. This supplies current-Mac packaged permission,
-ACL, and backup-exclusion evidence, but SEC-10 remains open for a real different-user denial check,
-headless-entrypoint acceptance, and the recorded same-user SQLite pathname race.
+ACL, and backup-exclusion evidence: the shipped application's bundled internal daemon was running
+while independent checks found all five categories `Excluded`, and matching installed source wires
+that inventory into the daemon's awaited, best-effort startup path. Sticky status does not prove
+which launch first applied it. The separate standalone headless artifact is retired and therefore
+has no additional acceptance run. SEC-10 remains open for a real different-user denial check and the
+recorded same-user SQLite pathname race.
 
 The ordinary Electron preferences plist was also a current-user, single-link `0600` regular file
 without an extended ACL, but Time Machine reported it as `Included`. Its contents were not inspected.
