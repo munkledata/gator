@@ -1,7 +1,18 @@
 import type DatabaseType from "better-sqlite3";
 import type { ColumnSet } from "./schema";
-import { type Cursor, buildDeltaQuery, advanceCursor } from "./cursor";
-import { unixMsToAppleNanos } from "./appleConstants";
+import {
+    type Cursor,
+    MAX_PENDING_SCHEDULED_ROW_IDS,
+    buildDeltaQuery,
+    advanceCursor
+} from "./cursor";
+import {
+    isPendingScheduled,
+    SCHEDULE_STATE,
+    SCHEDULE_STATE_PENDING,
+    SCHEDULE_TYPE,
+    unixMsToAppleNanos
+} from "./appleConstants";
 
 /**
  * The full set of message columns we'd like. {@link ColumnSet.project} trims it to
@@ -53,7 +64,7 @@ export const WANTED_MESSAGE_COLUMNS: readonly string[] = [
     // scheduled; schedule_state ∈ {1,2} = pending (see appleConstants.isPendingScheduled). Absent on
     // older macOS — ColumnSet.project drops them, so isPendingScheduled reads undefined and the row
     // behaves exactly as before. Consumed by the live listener (suppress pending) + the serializer
-    // (isScheduled flag). is_sent (above) is the belt guard the predicate also reads.
+    // (isScheduled flag and normalized pending isSent=false). Raw is_sent can already be 1 pending.
     "schedule_type",
     "schedule_state"
 ];
@@ -61,6 +72,33 @@ export const WANTED_MESSAGE_COLUMNS: readonly string[] = [
 export interface ReadResult {
     rows: Record<string, unknown>[];
     cursor: Cursor;
+    /** True when marks or the pending Send-Later registry need a durable save. */
+    cursorChanged: boolean;
+}
+
+const TRACKED_SCHEDULED_QUERY_CHUNK = 400;
+
+const rowIdOf = (row: Record<string, unknown>): number | null => {
+    const value = row["ROWID"];
+    return typeof value === "number" && Number.isSafeInteger(value) && value > 0 ? value : null;
+};
+
+function samePendingRowIds(left: number[] | null, right: number[] | null): boolean {
+    if (left === null || right === null) return left === right;
+    return left.length === right.length && left.every((value, index) => value === right[index]);
+}
+
+function sameCursor(left: Cursor, right: Cursor): boolean {
+    return (
+        left.lastRowId === right.lastRowId &&
+        left.maxDate === right.maxDate &&
+        left.maxDateEdited === right.maxDateEdited &&
+        left.maxDateRetracted === right.maxDateRetracted &&
+        left.maxDateDelivered === right.maxDateDelivered &&
+        left.maxDateRead === right.maxDateRead &&
+        left.maxDeleteDate === right.maxDeleteDate &&
+        samePendingRowIds(left.pendingScheduledRowIds, right.pendingScheduledRowIds)
+    );
 }
 
 /**
@@ -83,6 +121,101 @@ export class MessageReader {
         return this.#columns.map(c => `message.${c}`).join(", ");
     }
 
+    #tracksScheduledMessages(): boolean {
+        return this.#message.has("schedule_type") && this.#message.has("schedule_state");
+    }
+
+    /**
+     * A valid cursor written before LIVE-02 has no pending registry. Seed it exactly once from rows
+     * already below lastRowId; newer rows are discovered by the ordinary ROWID delta in this read.
+     * `null` remains retryable if this query throws, because readSince then returns no new cursor.
+     */
+    #resolveLegacyPendingRegistry(cursor: Cursor): {
+        cursor: Cursor;
+        sentRowsToReplay: Record<string, unknown>[];
+    } {
+        if (!this.#tracksScheduledMessages()) {
+            // A cursor may survive a macOS/database downgrade. Never let stale scheduled ROWIDs
+            // suppress unrelated rows when the current schema cannot read schedule_state.
+            const pending = cursor.pendingScheduledRowIds;
+            return {
+                cursor:
+                    pending === null || pending.length > 0
+                        ? { ...cursor, pendingScheduledRowIds: [] }
+                        : cursor,
+                sentRowsToReplay: []
+            };
+        }
+        if (cursor.pendingScheduledRowIds !== null) return { cursor, sentRowsToReplay: [] };
+
+        const stateParams = SCHEDULE_STATE_PENDING.map((state, index) => [`pendingState${index}`, state] as const);
+        const migrationLimit = MAX_PENDING_SCHEDULED_ROW_IDS + 1;
+        const pendingSql =
+            "SELECT message.ROWID AS ROWID FROM message " +
+            "WHERE message.ROWID <= @lastRowId AND message.schedule_type = @scheduledType " +
+            `AND message.schedule_state IN (${stateParams.map(([key]) => `@${key}`).join(", ")}) ` +
+            "ORDER BY message.ROWID ASC LIMIT @migrationLimit";
+        const params: Record<string, number> = {
+            lastRowId: cursor.lastRowId,
+            scheduledType: SCHEDULE_TYPE.SCHEDULED,
+            migrationLimit
+        };
+        for (const [key, state] of stateParams) params[key] = state;
+        const pendingRows = this.#db.prepare(pendingSql).all(params) as Record<string, unknown>[];
+        const pendingScheduledRowIds = pendingRows
+            .map(rowIdOf)
+            .filter((rowId): rowId is number => rowId !== null);
+        if (pendingScheduledRowIds.length > MAX_PENDING_SCHEDULED_ROW_IDS) {
+            throw new Error("pending scheduled message tracking limit exceeded");
+        }
+
+        let sentRowsToReplay: Record<string, unknown>[] = [];
+        if (this.#message.has("date")) {
+            // A legacy cursor cannot say which untracked row changed state while the server was
+            // offline. Re-read confirmed-sent candidates that the old base-date query could have
+            // selected (including an equal-date tie) once. This bounds duplicate fanout instead of
+            // replaying every historical scheduled message.
+            const sentSql =
+                `SELECT ${this.#select()} FROM message ` +
+                "WHERE message.ROWID <= @lastRowId AND message.schedule_type = @scheduledType " +
+                "AND message.schedule_state = @sentScheduleState AND message.date >= @maxDate " +
+                "ORDER BY message.ROWID ASC LIMIT @migrationLimit";
+            sentRowsToReplay = this.#db.prepare(sentSql).all({
+                lastRowId: cursor.lastRowId,
+                scheduledType: SCHEDULE_TYPE.SCHEDULED,
+                sentScheduleState: SCHEDULE_STATE.SENT,
+                maxDate: cursor.maxDate,
+                migrationLimit
+            }) as Record<string, unknown>[];
+            if (sentRowsToReplay.length > MAX_PENDING_SCHEDULED_ROW_IDS) {
+                throw new Error("legacy scheduled message replay limit exceeded");
+            }
+        }
+        return {
+            cursor: { ...cursor, pendingScheduledRowIds },
+            sentRowsToReplay
+        };
+    }
+
+    /** Indexed, bounded primary-key reads for state-only Send-Later transitions. */
+    #readTrackedScheduledRows(rowIds: readonly number[]): Record<string, unknown>[] {
+        const rows: Record<string, unknown>[] = [];
+        for (let offset = 0; offset < rowIds.length; offset += TRACKED_SCHEDULED_QUERY_CHUNK) {
+            const chunk = rowIds.slice(offset, offset + TRACKED_SCHEDULED_QUERY_CHUNK);
+            const params: Record<string, number> = {};
+            const placeholders = chunk.map((rowId, index) => {
+                const key = `trackedRowId${index}`;
+                params[key] = rowId;
+                return `@${key}`;
+            });
+            const sql =
+                `SELECT ${this.#select()} FROM message ` +
+                `WHERE message.ROWID IN (${placeholders.join(", ")}) ORDER BY message.ROWID ASC`;
+            rows.push(...(this.#db.prepare(sql).all(params) as Record<string, unknown>[]));
+        }
+        return rows;
+    }
+
     /**
      * Read every message new or updated since the cursor, then advance it.
      *
@@ -96,8 +229,12 @@ export class MessageReader {
      * bounds memory per query, not total work.
      */
     readSince(cursor: Cursor, pageSize = 1000): ReadResult {
-        if (this.#columns.length === 0) return { rows: [], cursor };
-        const { where, params } = buildDeltaQuery(cursor, this.#message);
+        const legacy = this.#resolveLegacyPendingRegistry(cursor);
+        const workingCursor = legacy.cursor;
+        if (this.#columns.length === 0) {
+            return { rows: [], cursor: workingCursor, cursorChanged: !sameCursor(cursor, workingCursor) };
+        }
+        const { where, params } = buildDeltaQuery(workingCursor, this.#message);
         const sql =
             `SELECT ${this.#select()} FROM message ` +
             `WHERE (${where}) AND message.ROWID > @afterRowId ORDER BY message.ROWID ASC LIMIT @pageSize`;
@@ -112,7 +249,75 @@ export class MessageReader {
             afterRowId = Number(page[page.length - 1]!["ROWID"]);
             if (page.length < pageSize) break;
         }
-        return { rows, cursor: advanceCursor(cursor, rows) };
+
+        const trackedRowIds = workingCursor.pendingScheduledRowIds ?? [];
+        const trackedRows = this.#tracksScheduledMessages()
+            ? this.#readTrackedScheduledRows(trackedRowIds)
+            : [];
+        const trackedSet = new Set(trackedRowIds);
+        const trackedFound = new Set(trackedRows.map(rowIdOf).filter((rowId): rowId is number => rowId !== null));
+
+        // The targeted read is later than the general delta read, so its copy wins if both selected
+        // the same ROWID. This also makes a state change between the two queries visible this poll.
+        const cursorRowsById = new Map<number, Record<string, unknown>>();
+        const cursorRowsWithoutId: Record<string, unknown>[] = [];
+        for (const row of legacy.sentRowsToReplay) {
+            const rowId = rowIdOf(row);
+            if (rowId === null) cursorRowsWithoutId.push(row);
+            else cursorRowsById.set(rowId, row);
+        }
+        for (const row of rows) {
+            const rowId = rowIdOf(row);
+            if (rowId === null) cursorRowsWithoutId.push(row);
+            else cursorRowsById.set(rowId, row);
+        }
+        for (const row of trackedRows) {
+            const rowId = rowIdOf(row);
+            if (rowId !== null) cursorRowsById.set(rowId, row);
+        }
+        const cursorRows = [...cursorRowsWithoutId, ...cursorRowsById.values()].sort(
+            (left, right) => (rowIdOf(left) ?? 0) - (rowIdOf(right) ?? 0)
+        );
+
+        const missingTracked = new Set(trackedRowIds.filter(rowId => !trackedFound.has(rowId)));
+        // Prune vanished rows BEFORE adding newly discovered pending rows. At the registry cap, doing
+        // this afterward would transiently overflow when one watched row disappears as another is
+        // inserted, causing every retry to fail at the same point.
+        const cursorForAdvance: Cursor =
+            missingTracked.size === 0
+                ? workingCursor
+                : {
+                      ...workingCursor,
+                      pendingScheduledRowIds: trackedRowIds.filter(rowId => !missingTracked.has(rowId))
+                  };
+        const nextCursor = advanceCursor(cursorForAdvance, cursorRows);
+
+        // Stable tracked-pending rows are internal watch state, not listener work. New/otherwise
+        // changed pending rows remain in the result so the listener suppresses them as before.
+        const eventRowsById = new Map<number, Record<string, unknown>>();
+        const eventRowsWithoutId: Record<string, unknown>[] = [];
+        for (const row of legacy.sentRowsToReplay) {
+            const rowId = rowIdOf(row);
+            if (rowId === null) eventRowsWithoutId.push(row);
+            else eventRowsById.set(rowId, row);
+        }
+        for (const row of rows) {
+            const rowId = rowIdOf(row);
+            if (rowId === null) eventRowsWithoutId.push(row);
+            else if (!trackedSet.has(rowId)) eventRowsById.set(rowId, row);
+        }
+        for (const row of trackedRows) {
+            const rowId = rowIdOf(row);
+            if (rowId !== null && !isPendingScheduled(row)) eventRowsById.set(rowId, row);
+        }
+        const eventRows = [...eventRowsWithoutId, ...eventRowsById.values()].sort(
+            (left, right) => (rowIdOf(left) ?? 0) - (rowIdOf(right) ?? 0)
+        );
+        return {
+            rows: eventRows,
+            cursor: nextCursor,
+            cursorChanged: !sameCursor(cursor, nextCursor)
+        };
     }
 
     /**

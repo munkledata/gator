@@ -11,12 +11,14 @@
 > commit.
 >
 > Corrections/learnings vs. the plan as written:
-> - **P2:** Send Later is macOS 15+/iOS 18+ (not "14+"). Pending = `schedule_type = 2 AND
->   schedule_state IN (1, 2)` per Apple's own IMDPersistence query (imessage-exporter does NOT
->   model it). The at-send `schedule_state`/`date` transition remains empirically unconfirmed —
->   iPhone-scheduled pending rows never synced into this Mac's chat.db — so the shipped design is
->   proven under BOTH possible at-send behaviors (tests simulate each; `is_sent` guard +
->   scheduled-row-scoped watermark clamp).
+> - **P2 — corrected from live evidence 2026-09-01:** Send Later is macOS 15+/iOS 18+ (not
+>   "14+"). Pending remains `schedule_type = 2 AND schedule_state IN (1, 2)` per Apple's own
+>   IMDPersistence query. Two current-Mac on-time sends were observed as pending `type=2/state=2/
+>   is_sent=1`, then sent `type=2/state=3/is_sent=1`, with `date` unchanged. This disproves the old
+>   `is_sent` belt: schedule state owns suppression. The listener now durably tracks pending ROWIDs
+>   so equal timestamps and restarts cannot hide the state-only transition, and sync/query DTOs
+>   normalize wire `isSent=false` while state is pending. Cancellation state remains unobserved and
+>   deliberately unnamed; it is not used by the pending predicate.
 > - **P5:** gat 3 and 5 left deliberately unnamed (semantics unconfirmed); `gat 6 = chat
 >   background removed` added (not in the plan's list).
 > - **P4:** `ec` revision `d` timestamps are Cocoa **seconds**, not nanoseconds.
@@ -26,7 +28,9 @@
 > **App-side work: CLOSED 2026-07-17** — all 7 features wired in `~/github/bluebubbles-rn`
 > (commits `75cfb25..97e04e1`; suite 1628 → 1727 tests, adversarially reviewed with 5 findings
 > fixed, incl. gating the Scheduled badge on `isScheduled && !isSent` per this repo's
-> `entities.ts` contract note). Details: `bluebubbles-rn/docs/APP_SERVER_PARITY.md`
+> `entities.ts` contract note). The server now normalizes that wire `isSent` to false while Apple
+> schedule state is pending, because Apple's raw `message.is_sent` is already 1. Details:
+> `bluebubbles-rn/docs/APP_SERVER_PARITY.md`
 > "✅ Closed (2026-07-17)".
 >
 > **The deliberately-accepted v1 residuals are consolidated in `SCHEMA_RESIDUALS_PLAN.md`**
@@ -78,6 +82,11 @@ Verify after every phase: `npm run -w packages/bbd typecheck && npm test -w pack
 ---
 
 ## Phase 2 — Apple "Send Later" scheduled messages, don't leak as new-message  ~3–4h
+
+> **Completion correction (2026-09-01):** the original investigation/design text below is retained
+> as historical planning evidence. Live observation disproved its proposed `is_sent` discriminator
+> and confirmed the state-only `2 → 3` send transition described in the header. The implemented
+> durable pending-ROWID registry replaces the historical date-watermark/clamp approach.
 
 **Disambiguation:** this is about **Apple's** Send Later feature (`message.schedule_type` / `schedule_state` columns, macOS 14+), *not* the server's own scheduler (`ScheduledMessageV1` / `scheduled.test.ts`), which is unrelated.
 

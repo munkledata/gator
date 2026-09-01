@@ -1,6 +1,6 @@
 import path from "node:path";
 import { types as utilTypes } from "node:util";
-import { type Cursor, INITIAL_CURSOR } from "./cursor";
+import { type Cursor, INITIAL_CURSOR, MAX_PENDING_SCHEDULED_ROW_IDS } from "./cursor";
 import type { CursorStore } from "./IMessageListener";
 import {
     ensureOwnerOnlyDirectory,
@@ -21,7 +21,7 @@ export interface FileCursorStoreOptions {
     seedMaxDeleteDate?: () => number;
 }
 
-const CURSOR_KEYS = [
+const CURSOR_MARK_KEYS = [
     "lastRowId",
     "maxDate",
     "maxDateEdited",
@@ -29,22 +29,58 @@ const CURSOR_KEYS = [
     "maxDateDelivered",
     "maxDateRead",
     "maxDeleteDate"
-] as const satisfies readonly (keyof Cursor)[];
-const CURSOR_JSON_MAX_BYTES = 4 * 1024;
+] as const;
+const CURSOR_JSON_MAX_BYTES = 64 * 1024;
+const INVALID_PENDING_ROW_IDS = Symbol("invalid-pending-row-ids");
 
 function isCursorMark(value: unknown): value is number {
     return typeof value === "number" && Number.isFinite(value) && Number.isInteger(value) && value >= 0;
 }
 
+function normalizePendingScheduledRowIds(
+    value: unknown
+): number[] | null | typeof INVALID_PENDING_ROW_IDS {
+    if (value === null) return null;
+    if (!Array.isArray(value) || utilTypes.isProxy(value) || value.length > MAX_PENDING_SCHEDULED_ROW_IDS) {
+        return INVALID_PENDING_ROW_IDS;
+    }
+    let descriptors: Record<string, PropertyDescriptor>;
+    try {
+        descriptors = Object.getOwnPropertyDescriptors(value);
+    } catch {
+        return INVALID_PENDING_ROW_IDS;
+    }
+    const ids: number[] = [];
+    for (let index = 0; index < value.length; index++) {
+        const descriptor = descriptors[String(index)];
+        if (
+            descriptor === undefined ||
+            !Object.prototype.hasOwnProperty.call(descriptor, "value") ||
+            typeof descriptor.value !== "number" ||
+            !Number.isSafeInteger(descriptor.value) ||
+            descriptor.value <= 0
+        ) {
+            return INVALID_PENDING_ROW_IDS;
+        }
+        ids.push(descriptor.value);
+    }
+    return [...new Set(ids)].sort((a, b) => a - b);
+}
+
 function classifyCursor(value: unknown): { cursor: Cursor; missingDeleteDate: boolean } | null {
     if (typeof value !== "object" || value === null || Array.isArray(value)) return null;
     const record = value as Record<string, unknown>;
-    const cursor: Cursor = { ...INITIAL_CURSOR };
-    for (const key of CURSOR_KEYS) {
+    const cursor: Cursor = { ...INITIAL_CURSOR, pendingScheduledRowIds: null };
+    for (const key of CURSOR_MARK_KEYS) {
         if (!Object.prototype.hasOwnProperty.call(record, key)) continue;
         const mark = record[key];
         if (!isCursorMark(mark)) return null;
         cursor[key] = mark;
+    }
+    if (Object.prototype.hasOwnProperty.call(record, "pendingScheduledRowIds")) {
+        const pending = normalizePendingScheduledRowIds(record["pendingScheduledRowIds"]);
+        if (pending === INVALID_PENDING_ROW_IDS) return null;
+        cursor.pendingScheduledRowIds = pending;
     }
     return {
         cursor,
@@ -54,7 +90,7 @@ function classifyCursor(value: unknown): { cursor: Cursor; missingDeleteDate: bo
 
 function requireCursorForSave(value: unknown): Cursor {
     if (typeof value !== "object" || value === null || utilTypes.isProxy(value)) {
-        throw new TypeError("message cursor must contain seven nonnegative integer marks");
+        throw new TypeError("message cursor must contain seven nonnegative integer marks and a pending row-id registry");
     }
 
     let descriptors: PropertyDescriptorMap;
@@ -64,14 +100,14 @@ function requireCursorForSave(value: unknown): Cursor {
         }
         descriptors = Object.getOwnPropertyDescriptors(value);
     } catch {
-        throw new TypeError("message cursor must contain seven nonnegative integer marks");
+        throw new TypeError("message cursor must contain seven nonnegative integer marks and a pending row-id registry");
     }
 
     // Build the serialized value from captured data descriptors only. This prevents getters,
     // inherited fields, caller toJSON hooks, and unrelated additive properties from influencing
     // the durable high-water marks.
     const cursor = Object.create(null) as Cursor;
-    for (const key of CURSOR_KEYS) {
+    for (const key of CURSOR_MARK_KEYS) {
         const descriptor = Object.prototype.hasOwnProperty.call(descriptors, key)
             ? descriptors[key]
             : undefined;
@@ -80,10 +116,21 @@ function requireCursorForSave(value: unknown): Cursor {
             !Object.prototype.hasOwnProperty.call(descriptor, "value") ||
             !isCursorMark(descriptor.value)
         ) {
-            throw new TypeError("message cursor must contain seven nonnegative integer marks");
+            throw new TypeError("message cursor must contain seven nonnegative integer marks and a pending row-id registry");
         }
         cursor[key] = descriptor.value;
     }
+    const pendingDescriptor = Object.prototype.hasOwnProperty.call(descriptors, "pendingScheduledRowIds")
+        ? descriptors["pendingScheduledRowIds"]
+        : undefined;
+    if (pendingDescriptor === undefined || !Object.prototype.hasOwnProperty.call(pendingDescriptor, "value")) {
+        throw new TypeError("message cursor must contain seven nonnegative integer marks and a pending row-id registry");
+    }
+    const pending = normalizePendingScheduledRowIds(pendingDescriptor.value);
+    if (pending === INVALID_PENDING_ROW_IDS) {
+        throw new TypeError("message cursor contains an invalid pending row-id registry");
+    }
+    cursor.pendingScheduledRowIds = pending;
     return cursor;
 }
 
@@ -132,7 +179,7 @@ export class FileCursorStore implements CursorStore {
             // Missing/corrupt file = fresh install. The message marks reset to 0 (the intended
             // one-time backfill of new-message events), but deletions must NOT backfill — seed
             // maxDeleteDate to the current max so pre-existing Recently-Deleted rows don't emit.
-            return { ...INITIAL_CURSOR, maxDeleteDate: this.#seed() };
+            return { ...INITIAL_CURSOR, pendingScheduledRowIds: [], maxDeleteDate: this.#seed() };
         }
     }
 

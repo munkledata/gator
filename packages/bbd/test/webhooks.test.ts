@@ -393,11 +393,13 @@ test("FileCursorStore round-trips the cursor (incl. maxDeleteDate) and resets on
             maxDateRetracted: 0,
             maxDateDelivered: 0,
             maxDateRead: 0,
+            pendingScheduledRowIds: [9, 7, 9],
             maxDeleteDate: 9999
         });
         const loaded = await store.load();
         assert.equal(loaded.lastRowId, 42);
         assert.equal(loaded.maxDeleteDate, 9999, "the new P6 mark round-trips");
+        assert.deepEqual(loaded.pendingScheduledRowIds, [7, 9], "the registry round-trips sorted and deduplicated");
     } finally {
         fs.rmSync(file, { force: true });
     }

@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { ColumnSet } from "../src/data/imessage/schema";
 import { INITIAL_CURSOR, buildDeltaQuery, advanceCursor, type Cursor } from "../src/data/imessage/cursor";
-import { unixMsToAppleNanos } from "../src/data/imessage/appleConstants";
+import { SCHEDULE_STATE, unixMsToAppleNanos } from "../src/data/imessage/appleConstants";
 
 test("delta query includes only the date columns that exist on this schema", () => {
     // A modern schema with edit columns.
@@ -18,6 +18,21 @@ test("delta query includes only the date columns that exist on this schema", () 
     assert.doesNotMatch(q2.where, /date_edited/);
     assert.doesNotMatch(q2.where, /date_retracted/);
     assert.ok(!("maxDateEdited" in q2.params));
+
+    // With Send-Later columns, only the base date excludes scheduled rows; receipt/edit dates stay.
+    const scheduled = new ColumnSet([
+        "ROWID",
+        "date",
+        "date_edited",
+        "date_delivered",
+        "schedule_type",
+        "schedule_state"
+    ]);
+    const q3 = buildDeltaQuery(INITIAL_CURSOR, scheduled);
+    assert.match(q3.where, /message\.date > @maxDate AND COALESCE\(message\.schedule_type, 0\)/);
+    assert.match(q3.where, /message\.date_edited > @maxDateEdited/);
+    assert.match(q3.where, /message\.date_delivered > @maxDateDelivered/);
+    assert.equal(q3.params["scheduledType"], 2);
 });
 
 test("advanceCursor takes the high-water mark across a batch", () => {
@@ -54,71 +69,79 @@ test("advanceCursor leaves the deletion mark (maxDeleteDate) untouched — it's 
 test("advanceCursor skips a PENDING Send-Later row's future date but still advances lastRowId", () => {
     const now = unixMsToAppleNanos(Date.UTC(2026, 6, 16, 14, 0, 0));
     const scheduled = unixMsToAppleNanos(Date.UTC(2026, 6, 16, 17, 0, 0)); // pending: 3h in the future
-    // schedule_type 2 + schedule_state 1 + is_sent 0 = pending. Its future date must NOT poison maxDate
+    // Observed pending shape: schedule_type 2 + schedule_state 2 + raw is_sent 1. Its future date must
+    // NOT poison maxDate
     // (that would suppress legitimate later updates), but lastRowId must still advance past it — else
     // every higher-ROWID row would re-qualify via the ROWID clause each poll (a re-emit bug).
     const next = advanceCursor(
         { ...INITIAL_CURSOR },
-        [{ ROWID: 42, date: scheduled, schedule_type: 2, schedule_state: 1, is_sent: 0 }],
+        [{ ROWID: 42, date: scheduled, schedule_type: 2, schedule_state: 2, is_sent: 1 }],
         now
     );
     assert.equal(next.maxDate, 0, "a pending row's future date does NOT advance maxDate");
     assert.equal(next.lastRowId, 42, "lastRowId still advances past the pending row");
+    assert.deepEqual(next.pendingScheduledRowIds, [42], "its ROWID is durably watched for a state-only send");
 });
 
-test("advanceCursor CLAMPS a Send-Now-early (sent, still future-dated) row so it can't poison the watermark", () => {
+test("advanceCursor never folds a terminal scheduled row's future date into the ordinary watermark", () => {
     const now = unixMsToAppleNanos(Date.UTC(2026, 6, 16, 14, 0, 0));
     const scheduled = unixMsToAppleNanos(Date.UTC(2026, 6, 16, 17, 0, 0));
     // Send Now at 14:00 on a 17:00-scheduled message, under the UNCONFIRMED "date left in the future"
-    // behavior: is_sent=1 (no longer pending) but `date` is still 3h ahead. Folding 17:00 would poison
-    // date-based update detection until 17:00; the clamp caps the fold at `now`.
+    // behavior: schedule_state is terminal (no longer pending) but `date` is still 3h ahead. The
+    // tracked ROWID owns this transition, so base date is omitted rather than clamped/folded.
     const next = advanceCursor(
-        { ...INITIAL_CURSOR },
-        [{ ROWID: 7, date: scheduled, schedule_type: 2, schedule_state: 2, is_sent: 1 }],
+        { ...INITIAL_CURSOR, pendingScheduledRowIds: [7] },
+        [{ ROWID: 7, date: scheduled, schedule_type: 2, schedule_state: SCHEDULE_STATE.SENT, is_sent: 1 }],
         now
     );
-    assert.equal(next.maxDate, now, "the fold is clamped to now, never the future date");
-    assert.ok(next.maxDate < scheduled, "maxDate is NOT poisoned up to the scheduled (future) time");
+    assert.equal(next.maxDate, 0, "scheduled base date never touches the ordinary maxDate");
+    assert.deepEqual(next.pendingScheduledRowIds, [], "the terminal observation removes its watch");
     assert.equal(next.lastRowId, 7);
 });
 
-test("advanceCursor folds a settled scheduled row whose date is already past (so it stops re-qualifying)", () => {
+test("advanceCursor omits even a past scheduled base date but still folds its receipt dates", () => {
     const now = unixMsToAppleNanos(Date.UTC(2026, 6, 16, 14, 5, 0));
     const scheduled = unixMsToAppleNanos(Date.UTC(2026, 6, 16, 14, 5, 0)); // on-time send: date == send time
-    // A normally-sent scheduled row (date <= now) folds fully, raising maxDate to its date so the next
-    // poll's `date > maxDate` is false — this is what makes the single send emission never re-emit.
+    const delivered = scheduled + 10;
     const next = advanceCursor(
         { ...INITIAL_CURSOR },
-        [{ ROWID: 8, date: scheduled, schedule_type: 2, schedule_state: 3, is_sent: 1 }],
+        [
+            {
+                ROWID: 8,
+                date: scheduled,
+                date_delivered: delivered,
+                schedule_type: 2,
+                schedule_state: SCHEDULE_STATE.SENT,
+                is_sent: 1
+            }
+        ],
         now
     );
-    assert.equal(next.maxDate, scheduled, "a settled, non-future scheduled date folds normally");
+    assert.equal(next.maxDate, 0, "scheduled base date is excluded from the shared watermark");
+    assert.equal(next.maxDateDelivered, delivered, "delivery updates retain normal delta behavior");
 });
 
-test("advanceCursor clamp is a no-op for an ordinary (non-scheduled) row — byte-identical to before", () => {
+test("advanceCursor keeps ordinary (non-scheduled) date folding byte-identical to before", () => {
     const now = unixMsToAppleNanos(Date.UTC(2026, 6, 16, 14, 0, 0));
     const past = unixMsToAppleNanos(Date.UTC(2026, 6, 16, 13, 0, 0)); // a real message: date <= now
     const next = advanceCursor({ ...INITIAL_CURSOR }, [{ ROWID: 3, date: past }], now);
-    assert.equal(next.maxDate, past, "min(date, now) === date when date <= now");
+    assert.equal(next.maxDate, past);
 });
 
-test("advanceCursor folds an ORDINARY future-dated row's TRUE date (clamp is scoped to scheduled rows)", () => {
+test("advanceCursor folds an ORDINARY future-dated row's TRUE date", () => {
     const now = unixMsToAppleNanos(Date.UTC(2026, 6, 16, 14, 0, 0));
     const future = unixMsToAppleNanos(Date.UTC(2026, 6, 16, 17, 0, 0)); // sender's clock 3h ahead of the server
-    // A plain inbound message whose sender clock runs ahead (schedule_type absent/0). The P2 clamp,
-    // if applied to ordinary rows, capped the fold at `now` — leaving date > maxDate so this row
-    // re-qualified via the date clause and re-emitted as updated-message EVERY poll until wall-clock
-    // passed 17:00 (a remotely-triggerable never-re-emit bug). The clamp must be scoped to scheduled
-    // rows: an ordinary row folds its TRUE date (pre-P2 behavior), advancing the mark past it once.
+    // A plain inbound message whose sender clock runs ahead (schedule_type absent/0) still folds its
+    // TRUE date, preserving the pre-LIVE-02 behavior and advancing the mark past it once.
     const next = advanceCursor({ ...INITIAL_CURSOR }, [{ ROWID: 3, date: future }], now);
-    assert.equal(next.maxDate, future, "ordinary row folds its true (future) date, NOT clamped to now");
+    assert.equal(next.maxDate, future, "ordinary row folds its true future date");
     // Never-re-emit proof: buildDeltaQuery's date clause is `date > @maxDate`. With maxDate === the
     // row's own date, the same row on the next poll has date == maxDate, so `date > maxDate` is false.
     assert.equal(future > next.maxDate, false, "date > maxDate is false next poll → does NOT re-qualify");
 });
 
 test("advanceCursor with an explicit schedule_type 0 (ordinary) still folds the true future date", () => {
-    // Guard the discriminator itself: schedule_type present but 0 (ordinary) must NOT clamp.
+    // Guard the discriminator itself: schedule_type present but 0 remains ordinary.
     const now = unixMsToAppleNanos(Date.UTC(2026, 6, 16, 14, 0, 0));
     const future = unixMsToAppleNanos(Date.UTC(2026, 6, 16, 17, 0, 0));
     const next = advanceCursor(
@@ -126,5 +149,14 @@ test("advanceCursor with an explicit schedule_type 0 (ordinary) still folds the 
         [{ ROWID: 4, date: future, schedule_type: 0, schedule_state: 0, is_sent: 1 }],
         now
     );
-    assert.equal(next.maxDate, future, "schedule_type 0 → ordinary → folds true date, no clamp");
+    assert.equal(next.maxDate, future, "schedule_type 0 → ordinary → folds true date");
+});
+
+test("advanceCursor treats schedule_type without a projected schedule_state as ordinary", () => {
+    const next = advanceCursor(
+        { ...INITIAL_CURSOR, pendingScheduledRowIds: [5] },
+        [{ ROWID: 5, date: 123, schedule_type: 2 }]
+    );
+    assert.equal(next.maxDate, 123, "partial-schema date folds consistently with the generic query");
+    assert.deepEqual(next.pendingScheduledRowIds, [], "a stale watch is removed");
 });

@@ -183,6 +183,35 @@ observe a creation-to-send transition. Existing synthetic regressions remain del
 about the unconfirmed sent-state and date behavior. LIVE-02 stays open until a real scheduled message
 can be observed at creation and after delivery.
 
+## Observed Send Later transition — 2026-09-01
+
+A later owner-authorized run observed two intentionally scheduled harmless messages. There were two
+because the Messages scheduling interface was confusing; both rows were independently followed so
+neither was discarded as a duplicate. The report retains no message content, recipient, chat ID,
+GUID, ROWID, or raw date value.
+
+Both pending rows had `schedule_type=2`, `schedule_state=2`, raw `is_sent=1`, `is_finished=1`, and
+`is_delivered=0`. A scheduled date was present; delivery and read dates were absent. Roughly 25 and
+26 seconds later, respectively, each stable row identity independently changed only
+`schedule_state` from 2 to 3. `schedule_type`, raw `is_sent`, `is_delivered`, and the scheduled date
+were unchanged, and delivery/read dates remained absent at the immediate post-send observation.
+
+This disproves raw `is_sent` as the pending/sent discriminator on this macOS version. The production
+predicate now follows Apple's pending-list definition (`type=2`, state 1 or 2), and observed state 3
+is named as sent. The live listener durably tracks pending ROWIDs so a state-only transition cannot
+be hidden by equal dates or a restart; scheduled base dates no longer affect the ordinary message
+watermark. Sync/query responses normalize wire `isSent=false` while pending so the existing client
+badge contract remains meaningful.
+
+The focused source/type verification passed: BBD type checking succeeded and 114/114 impacted tests
+passed, including pending suppression, unchanged-date state 2→3 emission exactly once, equal-time
+siblings across restart, bounded legacy-cursor migration, removed-row pruning at the registry cap,
+partial/older-schema behavior, and serializer normalization. A legacy transition already below its
+old scalar date watermark cannot be reconstructed without replaying all historical scheduled rows;
+the bounded migration covers pending rows and confirmed-sent rows at/equal to that mark. Cancellation
+and a possible separate base-date rewrite after an early Send Now were not exercised. They remain
+explicit residuals outside LIVE-02's observed successful on-time-send acceptance criterion.
+
 ## Metadata-only group-event observation
 
 On 2026-09-01, a no-follow, read-only, query-only SQLite statement inspected only the distinct

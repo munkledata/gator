@@ -85,7 +85,9 @@ export interface MessageV1 {
      *
      * The LIVE event path suppresses still-PENDING scheduled rows entirely; this flag exists for the
      * sync/query paths (`queryAfter`/`getChatMessages`), which do NOT filter and so return a synced
-     * scheduled row — a client badges "pending" as `isScheduled && !isSent`.
+     * scheduled row. Apple's raw `is_sent` is already 1 while pending; the server normalizes wire
+     * `isSent` to false while schedule_state is 1 or 2, so clients can badge pending as
+     * `isScheduled && !isSent`.
      */
     isScheduled?: boolean;
     /**

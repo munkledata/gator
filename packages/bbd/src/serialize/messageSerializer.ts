@@ -1,4 +1,10 @@
-import { appleDateToUnixMs, isEmojiReaction, REACTION_TYPES, SCHEDULE_TYPE } from "../data/imessage/appleConstants";
+import {
+    appleDateToUnixMs,
+    isEmojiReaction,
+    isPendingScheduled,
+    REACTION_TYPES,
+    SCHEDULE_TYPE
+} from "../data/imessage/appleConstants";
 import { attributedBodyText } from "../data/imessage/attributedBody";
 import { parseMessageSummaryInfo } from "../data/imessage/messageSummaryInfo";
 import { parsePayloadData } from "../data/imessage/payloadData";
@@ -66,6 +72,7 @@ function textOf(row: Record<string, unknown>): string | null {
  * the centralized map. Missing columns (older macOS) serialize to null, never throw.
  */
 export function serializeMessage(row: Record<string, unknown>, extra?: MessageExtra): MessageV1 {
+    const pendingScheduled = isPendingScheduled(row);
     const out: MessageV1 = {
         guid: str(row["guid"]) ?? "",
         // The chat.db ROWID, exposed under the legacy BlueBubbles field name. The app's
@@ -89,7 +96,9 @@ export function serializeMessage(row: Record<string, unknown>, extra?: MessageEx
         isFromMe: bool(row["is_from_me"]),
         isDelivered: bool(row["is_delivered"]),
         isRead: bool(row["is_read"]),
-        isSent: bool(row["is_sent"]),
+        // Apple stores raw is_sent=1 even while a Send-Later row is pending. Preserve the wire
+        // contract's lifecycle meaning by reporting false until schedule_state leaves {1,2}.
+        isSent: pendingScheduled ? false : bool(row["is_sent"]),
         wasDeliveredQuietly: bool(row["was_delivered_quietly"]),
         didNotifyRecipient: bool(row["did_notify_recipient"]),
         isAudioMessage: bool(row["is_audio_message"]),

@@ -164,9 +164,12 @@ export const CHAT_STYLE = {
  *   - schedule_state 1 AND 2 are BOTH pending/upcoming states.
  *   - while pending, `date` holds the FUTURE scheduled send time.
  *
- * UNCONFIRMED (no public source states these — see isPendingScheduled for how the design stays
- * correct regardless): the schedule_state value after the message actually SENDS or is cancelled,
- * and whether `date` is rewritten to the real send time at send or left at the scheduled time.
+ * Live validation on this Mac (2026-09-01) observed two on-time sends with the same transition:
+ *   - pending: schedule_type=2, schedule_state=2, is_sent=1
+ *   - sent:    schedule_type=2, schedule_state=3, is_sent=1
+ *   - `date` stayed at the scheduled send time and delivery/read dates were initially absent.
+ * Therefore raw `is_sent` is NOT a pending/sent discriminator. Cancellation state and the
+ * early-"Send Now" date behavior remain unconfirmed; neither is needed by the pending predicate.
  */
 export const SCHEDULE_TYPE = {
     NONE: 0,
@@ -176,26 +179,27 @@ export const SCHEDULE_TYPE = {
 /** schedule_state values that mean "pending / upcoming" (per Apple's own pending-list query). */
 export const SCHEDULE_STATE_PENDING: readonly number[] = [1, 2];
 
+/** schedule_state observed after two successful, on-time Send-Later deliveries on this Mac. */
+export const SCHEDULE_STATE = {
+    SENT: 3
+} as const;
+
 /**
  * True for an Apple Send-Later message that is still PENDING (scheduled but not yet sent) — the
  * live listener suppresses these so a message that hasn't sent can't surface/notify. A pending row
  * is INSERTed at scheduling time with a FUTURE `date`; emitting it as new-message would show a
  * message from the future.
  *
- * Observed pending definition (per Apple's own pending-list query in IMDPersistence IMDDatabase.m):
- *   schedule_type === 2  AND  schedule_state ∈ {1, 2}  AND  NOT is_sent.
+ * Pending definition (Apple's pending-list query, confirmed by live observation):
+ *   schedule_type === 2  AND  schedule_state ∈ {1, 2}.
  *
- * The `NOT is_sent` clause is the BELT: the at-send schedule_state transition is UNCONFIRMED, but
- * an actually-sent OUTGOING message flips is_sent to 1 whatever schedule_state does, so suppression
- * PROVABLY ends at send (the row then flows through the normal event path). Returns false when the
- * schedule columns are absent/undefined (older macOS) or non-numeric — those rows are untouched and
- * behave exactly as before.
+ * Do not inspect `is_sent`: Apple already stores 1 there while the scheduled message is pending.
+ * Suppression ends when schedule_state leaves the pending set (observed on-time send: 2 → 3).
+ * Returns false when the schedule columns are absent/undefined (older macOS) or non-numeric — those
+ * rows are untouched and behave exactly as before.
  */
 export function isPendingScheduled(row: Record<string, unknown>): boolean {
     if (row["schedule_type"] !== SCHEDULE_TYPE.SCHEDULED) return false;
     const state = row["schedule_state"];
-    if (typeof state !== "number" || !SCHEDULE_STATE_PENDING.includes(state)) return false;
-    // is_sent is an ancient column (present on every supported macOS). Treat 1/true as sent;
-    // anything else (0, undefined) as not-yet-sent, i.e. still pending.
-    return row["is_sent"] !== 1 && row["is_sent"] !== true;
+    return typeof state === "number" && SCHEDULE_STATE_PENDING.includes(state);
 }

@@ -118,10 +118,12 @@ export class IMessageListener {
         // message delta — no loss — while deletions can still advance maxDeleteDate this tick.
         let rows: Record<string, unknown>[] = [];
         let cursor: Cursor = previous;
+        let messageCursorChanged = false;
         try {
             const result = this.#reader.readSince(previous);
             rows = result.rows;
             cursor = result.cursor;
+            messageCursorChanged = result.cursorChanged;
             this.#messageReadFailed = false;
         } catch (e) {
             this.#messageReadFailed = true;
@@ -134,10 +136,12 @@ export class IMessageListener {
         for (const row of rows) {
             // Apple "Send Later" (schema-gaps P2): a still-PENDING scheduled row was INSERTed with a
             // FUTURE date and hasn't sent — emitting it would surface/notify a message from the future.
-            // Suppress it here (the cursor still advanced past its ROWID). When it later sends, is_sent
-            // flips to 1 → isPendingScheduled false → it re-qualifies via the date clause and emits as
-            // updated-message (its ROWID is already below the high-water mark); the app upserts on
-            // updated-message. See cursor.ts advanceCursor for the full never-miss/never-re-emit proof.
+            // Suppress it here (the cursor still advances past its ROWID). When it later sends,
+            // schedule_state leaves {1,2} (observed on-time transition: 2 → 3), its durably tracked
+            // ROWID is re-read on each poll until terminal, then emits once as updated-message
+            // (ROWID is below the high-water mark); the app upserts it. Raw is_sent is already 1
+            // pending and is deliberately ignored. See
+            // cursor.ts for the equal-date/restart-safe never-miss and never-re-emit proof.
             if (isPendingScheduled(row)) {
                 suppressed++;
                 continue;
@@ -169,7 +173,7 @@ export class IMessageListener {
             }
         }
 
-        if (rows.length > 0 || deletedCount > 0) {
+        if (rows.length > 0 || messageCursorChanged || deletedCount > 0) {
             // Publish the new in-memory mark only after its durable copy succeeds. If persistence
             // fails, the caller logs the rejection and the next watcher tick rereads these rows;
             // duplicate delivery is safer than suppressing them until the daemon restarts.

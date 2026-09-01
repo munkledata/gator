@@ -9,8 +9,12 @@ import { MessageReader } from "../src/data/imessage/MessageReader";
 import { DeletedMessageReader, type DeletedMessageRow } from "../src/data/imessage/DeletedMessageReader";
 import { IMessageListener, type CursorStore } from "../src/data/imessage/IMessageListener";
 import { FileCursorStore } from "../src/data/imessage/FileCursorStore";
-import { INITIAL_CURSOR, type Cursor } from "../src/data/imessage/cursor";
-import { unixMsToAppleNanos } from "../src/data/imessage/appleConstants";
+import {
+    INITIAL_CURSOR,
+    MAX_PENDING_SCHEDULED_ROW_IDS,
+    type Cursor
+} from "../src/data/imessage/cursor";
+import { SCHEDULE_STATE, unixMsToAppleNanos } from "../src/data/imessage/appleConstants";
 import { EventBus } from "../src/core/bus";
 import { createConsoleLogger, type Logger, type LogLevel } from "../src/core/logger";
 import type { DomainEvents } from "../src/events";
@@ -196,10 +200,10 @@ test("a restart resumes from the persisted cursor (no re-emit)", async () => {
 // ── Apple "Send Later" scheduled messages (schema-gaps P2) ──────────────────────────────────────
 
 /**
- * A fixture WITH the macOS 15+ Send-Later columns. Dates use fixed PAST values (year 2020) so the
- * real-clock `now` clamp inside advanceCursor is inert here — the FUTURE-date poisoning + clamp are
- * covered deterministically (with an injected `now`) in cursor.test.ts. This suite exercises the
- * suppress-then-emit-once lifecycle, which depends on schedule_type/schedule_state/is_sent, not date.
+ * A fixture WITH the macOS 15+ Send-Later columns. Dates use fixed PAST values (year 2020); cursor
+ * tests separately prove scheduled base dates never enter the ordinary watermark. This suite
+ * exercises the durable suppress-then-emit-once lifecycle, which depends on type/state, not raw
+ * is_sent or a date change.
  */
 function seedScheduled(): Database.Database {
     const db = new Database(":memory:");
@@ -214,13 +218,13 @@ function seedScheduled(): Database.Database {
 const insertScheduled = (db: Database.Database, guid: string, date: number) =>
     db
         .prepare(
-            "INSERT INTO message(guid, date, schedule_type, schedule_state, is_sent) VALUES (?, ?, 2, 1, 0)"
+            "INSERT INTO message(guid, date, schedule_type, schedule_state, is_sent) VALUES (?, ?, 2, 2, 1)"
         )
         .run(guid, date);
 
 test("poll SUPPRESSES a pending Send-Later row: no new-message, no updated-message; cursor still advances", async () => {
     const db = seedScheduled();
-    insertScheduled(db, "sched1", unixMsToAppleNanos(Date.UTC(2020, 0, 1))); // pending, not yet sent
+    insertScheduled(db, "sched1", unixMsToAppleNanos(Date.UTC(2020, 0, 1))); // observed pending shape
     const store = new FakeCursorStore();
     const { listener, news, updates } = listenerFor(db, store);
 
@@ -233,7 +237,7 @@ test("poll SUPPRESSES a pending Send-Later row: no new-message, no updated-messa
     assert.equal(store.saved.maxDate, 0, "its date was NOT folded into maxDate");
 });
 
-test("a pending Send-Later row emits exactly ONE updated-message at send (behavior a: date rewritten), never again", async () => {
+test("a pending Send-Later row emits once if send rewrites date (defensive case), never again", async () => {
     const db = seedScheduled();
     insertScheduled(db, "schedA", unixMsToAppleNanos(Date.UTC(2020, 0, 1)));
     const store = new FakeCursorStore();
@@ -243,10 +247,13 @@ test("a pending Send-Later row emits exactly ONE updated-message at send (behavi
     await listener.poll(); // pending → suppressed
     assert.equal(news.length + updates.length, 0);
 
-    // It sends: Messages rewrites `date` to the real send time and flips is_sent. schedule_state's
-    // at-send value is unconfirmed — use a plausible "sent" value; the is_sent guard drives it.
+    // Defensive case for a macOS variant that rewrites date: state still owns the transition.
     const sentAt = unixMsToAppleNanos(Date.UTC(2020, 5, 1));
-    db.prepare("UPDATE message SET date = ?, is_sent = 1, schedule_state = 3 WHERE guid = ?").run(sentAt, "schedA");
+    db.prepare("UPDATE message SET date = ?, schedule_state = ? WHERE guid = ?").run(
+        sentAt,
+        SCHEDULE_STATE.SENT,
+        "schedA"
+    );
     await listener.poll();
     assert.equal(news.length, 0, "no new-message — ROWID is already below the high-water mark");
     assert.equal(updates.length, 1, "exactly one updated-message at send");
@@ -255,7 +262,7 @@ test("a pending Send-Later row emits exactly ONE updated-message at send (behavi
     assert.equal(updates.length, 1, "a later poll emits nothing");
 });
 
-test("a pending Send-Later row emits exactly ONE updated-message at send (behavior b: date unchanged), never again", async () => {
+test("the observed pending state 2 → sent state 3 emits exactly once with date unchanged", async () => {
     const db = seedScheduled();
     const scheduledDate = unixMsToAppleNanos(Date.UTC(2020, 0, 1));
     insertScheduled(db, "schedB", scheduledDate);
@@ -266,15 +273,126 @@ test("a pending Send-Later row emits exactly ONE updated-message at send (behavi
     await listener.poll(); // pending → suppressed
     assert.equal(news.length + updates.length, 0);
 
-    // It sends but `date` stays at the (now-past) scheduled value — only is_sent/schedule_state move.
-    // The row was never folded while pending, so scheduledDate > maxDate still holds → it re-qualifies.
-    db.prepare("UPDATE message SET is_sent = 1, schedule_state = 2 WHERE guid = ?").run("schedB");
+    // Live behavior: date and raw is_sent=1 stay unchanged; only schedule_state moves 2 → 3.
+    // The durable pending ROWID—not a timestamp comparison—makes that transition re-qualify.
+    db.prepare("UPDATE message SET schedule_state = ? WHERE guid = ?").run(SCHEDULE_STATE.SENT, "schedB");
     await listener.poll();
     assert.equal(news.length, 0);
     assert.equal(updates.length, 1, "exactly one updated-message at send");
 
-    await listener.poll(); // its date was folded on emit (min(scheduledDate, now) === scheduledDate) → no re-qualify
+    await listener.poll(); // its ROWID watch was removed on emit → no re-qualify
     assert.equal(updates.length, 1, "a later poll emits nothing");
+});
+
+test("same-time Send-Later transitions are each emitted once, including across a restart", async () => {
+    const db = seedScheduled();
+    const sharedScheduledDate = unixMsToAppleNanos(Date.UTC(2020, 0, 1));
+    insertScheduled(db, "schedSameA", sharedScheduledDate);
+    insertScheduled(db, "schedSameB", sharedScheduledDate);
+    const store = new FakeCursorStore();
+    const first = listenerFor(db, store);
+
+    await first.listener.init();
+    await first.listener.poll();
+    assert.equal(first.news.length + first.updates.length, 0, "both pending rows are suppressed");
+    assert.deepEqual(store.saved.pendingScheduledRowIds, [1, 2], "both ROWIDs are persisted");
+
+    db.prepare("UPDATE message SET schedule_state = ? WHERE guid = ?").run(SCHEDULE_STATE.SENT, "schedSameA");
+    await first.listener.poll();
+    assert.equal(first.updates.length, 1, "the first transition emits once");
+    assert.deepEqual(store.saved.pendingScheduledRowIds, [2], "only the still-pending sibling remains watched");
+
+    const restarted = listenerFor(db, store);
+    await restarted.listener.init();
+
+    db.prepare("UPDATE message SET schedule_state = ? WHERE guid = ?").run(SCHEDULE_STATE.SENT, "schedSameB");
+    await restarted.listener.poll();
+    assert.equal(restarted.updates.length, 1, "the equal-date second transition survives restart");
+    assert.deepEqual(store.saved.pendingScheduledRowIds, [], "the terminal sibling removes the final watch");
+
+    await restarted.listener.poll();
+    assert.equal(restarted.updates.length, 1, "both settled rows stay quiet on later polls");
+});
+
+test("a legacy cursor seeds its pending ROWID once, then observes the state-only send", async () => {
+    const db = seedScheduled();
+    insertScheduled(db, "schedLegacy", unixMsToAppleNanos(Date.UTC(2020, 0, 1)));
+    const store = new FakeCursorStore();
+    store.saved = { ...INITIAL_CURSOR, lastRowId: 1, pendingScheduledRowIds: null };
+    const { listener, news, updates } = listenerFor(db, store);
+
+    await listener.init();
+    assert.equal(await listener.poll(), 0, "migration watches the row without surfacing it");
+    assert.equal(news.length + updates.length, 0);
+    assert.deepEqual(store.saved.pendingScheduledRowIds, [1], "the migration sentinel becomes a durable watch");
+
+    db.prepare("UPDATE message SET schedule_state = ? WHERE guid = ?").run(SCHEDULE_STATE.SENT, "schedLegacy");
+    await listener.poll();
+    assert.equal(updates.length, 1, "the migrated watch observes the timestamp-free transition");
+    assert.deepEqual(store.saved.pendingScheduledRowIds, []);
+});
+
+test("a legacy cursor replays an already-sent equal-date row once on its first upgraded poll", async () => {
+    const db = seedScheduled();
+    const scheduledDate = unixMsToAppleNanos(Date.UTC(2020, 0, 1));
+    insertScheduled(db, "schedLegacySent", scheduledDate);
+    db.prepare("UPDATE message SET schedule_state = ? WHERE guid = ?").run(
+        SCHEDULE_STATE.SENT,
+        "schedLegacySent"
+    );
+    const store = new FakeCursorStore();
+    store.saved = {
+        ...INITIAL_CURSOR,
+        lastRowId: 1,
+        maxDate: scheduledDate,
+        pendingScheduledRowIds: null
+    };
+    const { listener, news, updates } = listenerFor(db, store);
+
+    await listener.init();
+    await listener.poll();
+    assert.equal(news.length, 0);
+    assert.equal(updates.length, 1, "the legacy equal-date transition is not silently lost");
+    assert.deepEqual(store.saved.pendingScheduledRowIds, [], "the one-time migration is committed");
+
+    await listener.poll();
+    assert.equal(updates.length, 1, "the migration replay happens only once");
+});
+
+test("deleting a pending Send-Later row prunes its durable watch without emitting a message", async () => {
+    const db = seedScheduled();
+    insertScheduled(db, "schedDeleted", unixMsToAppleNanos(Date.UTC(2020, 0, 1)));
+    const store = new FakeCursorStore();
+    const { listener, news, updates } = listenerFor(db, store);
+
+    await listener.init();
+    await listener.poll();
+    assert.deepEqual(store.saved.pendingScheduledRowIds, [1]);
+
+    db.prepare("DELETE FROM message WHERE guid = ?").run("schedDeleted");
+    assert.equal(await listener.poll(), 0, "registry-only cleanup has no message event");
+    assert.deepEqual(store.saved.pendingScheduledRowIds, [], "the missing row cannot leak a stale watch");
+    assert.equal(news.length + updates.length, 0);
+});
+
+test("a vanished full registry is pruned before a replacement pending row is admitted", async () => {
+    const db = seedScheduled();
+    db.prepare(
+        "INSERT INTO message(ROWID, guid, date, schedule_type, schedule_state, is_sent) " +
+            "VALUES (?, ?, ?, 2, 2, 1)"
+    ).run(MAX_PENDING_SCHEDULED_ROW_IDS + 1, "schedReplacement", 100);
+    const store = new FakeCursorStore();
+    store.saved = {
+        ...INITIAL_CURSOR,
+        lastRowId: MAX_PENDING_SCHEDULED_ROW_IDS,
+        pendingScheduledRowIds: Array.from({ length: MAX_PENDING_SCHEDULED_ROW_IDS }, (_, i) => i + 1)
+    };
+    const { listener, news, updates } = listenerFor(db, store);
+
+    await listener.init();
+    await listener.poll();
+    assert.equal(news.length + updates.length, 0, "the replacement is pending and remains suppressed");
+    assert.deepEqual(store.saved.pendingScheduledRowIds, [MAX_PENDING_SCHEDULED_ROW_IDS + 1]);
 });
 
 test("an ordinary row (schedule_type 0) with the columns present emits normally (predicate does not over-trigger)", async () => {
@@ -301,6 +419,28 @@ test("older macOS WITHOUT the schedule columns behaves exactly as today (no supp
     await listener.poll();
     assert.equal(news.length, 1, "absent schedule columns → isPendingScheduled false → normal new-message");
     assert.equal(updates.length, 0);
+});
+
+test("a partial schema with schedule_type but no schedule_state clears stale tracking and emits once", async () => {
+    const db = new Database(":memory:");
+    db.exec(
+        "CREATE TABLE message(ROWID INTEGER PRIMARY KEY AUTOINCREMENT, guid TEXT, date INTEGER, " +
+            "date_edited INTEGER DEFAULT 0, schedule_type INTEGER DEFAULT 0)"
+    );
+    db.prepare("INSERT INTO message(guid, date, schedule_type) VALUES (?, ?, 2)").run("partial", 100);
+    const store = new FakeCursorStore();
+    store.saved = { ...INITIAL_CURSOR, lastRowId: 1, pendingScheduledRowIds: [1] };
+    const { listener, news, updates } = listenerFor(db, store);
+
+    await listener.init();
+    await listener.poll();
+    assert.equal(news.length, 0);
+    assert.equal(updates.length, 1, "the stale ROWID cannot suppress an ordinary partial-schema row");
+    assert.equal(store.saved.maxDate, 100, "without schedule_state, its date folds normally");
+    assert.deepEqual(store.saved.pendingScheduledRowIds, []);
+
+    await listener.poll();
+    assert.equal(updates.length, 1, "the partial-schema row does not re-emit");
 });
 
 // ── Deletion detection (schema-gaps P6) ────────────────────────────────────────────────────────

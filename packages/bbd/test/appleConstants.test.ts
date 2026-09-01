@@ -11,6 +11,7 @@ import {
     GROUP_ACTION_TYPE,
     GROUP_EVENT_ACTION,
     SCHEDULE_TYPE,
+    SCHEDULE_STATE,
     SCHEDULE_STATE_PENDING,
     isPendingScheduled
 } from "../src/data/imessage/appleConstants";
@@ -104,18 +105,16 @@ test("Send-Later (schedule) constants + isPendingScheduled predicate (schema-gap
     assert.equal(SCHEDULE_TYPE.NONE, 0);
     assert.deepEqual([...SCHEDULE_STATE_PENDING].sort((a, b) => a - b), [1, 2]);
 
-    // Pending: schedule_type 2, schedule_state in {1,2}, not yet sent.
+    // Pending is defined only by type + state. Live rows already have raw is_sent=1.
     assert.equal(isPendingScheduled({ schedule_type: 2, schedule_state: 1, is_sent: 0 }), true);
-    assert.equal(isPendingScheduled({ schedule_type: 2, schedule_state: 2, is_sent: 0 }), true);
+    assert.equal(isPendingScheduled({ schedule_type: 2, schedule_state: 1, is_sent: 1 }), true);
+    assert.equal(isPendingScheduled({ schedule_type: 2, schedule_state: 2, is_sent: 1 }), true);
+    assert.equal(isPendingScheduled({ schedule_type: 2, schedule_state: 2, is_sent: true }), true);
 
-    // The is_sent BELT: once actually sent, NEVER pending regardless of schedule_state (whose at-send
-    // transition is unconfirmed) — this is what provably ends suppression.
-    assert.equal(isPendingScheduled({ schedule_type: 2, schedule_state: 1, is_sent: 1 }), false);
-    assert.equal(isPendingScheduled({ schedule_type: 2, schedule_state: 2, is_sent: true }), false);
-
-    // Not a scheduled message, or a non-pending schedule_state.
+    // The observed on-time transition 2 → 3 ends pending status; is_sent stays 1.
+    assert.equal(SCHEDULE_STATE.SENT, 3);
     assert.equal(isPendingScheduled({ schedule_type: 0, schedule_state: 0, is_sent: 0 }), false);
-    assert.equal(isPendingScheduled({ schedule_type: 2, schedule_state: 3, is_sent: 0 }), false);
+    assert.equal(isPendingScheduled({ schedule_type: 2, schedule_state: SCHEDULE_STATE.SENT, is_sent: 1 }), false);
 
     // Absent columns (older macOS) → predicate false → no suppression, no behavior change.
     assert.equal(isPendingScheduled({}), false);

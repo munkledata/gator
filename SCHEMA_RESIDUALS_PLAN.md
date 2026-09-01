@@ -12,37 +12,36 @@ consolidated backlog for closing them. Server invariants: `SCHEMA_GAPS_PLAN.md` 
 App conventions: `bluebubbles-rn/AGENTS.md` (binding — EventRouter sinks, additive named
 migrations, two-project jest, redaction discipline).
 
-Ordered by suggested execution (value ÷ effort), not severity. R2 and R6 need a human at the
-dev Mac for minutes; everything else is agent-executable.
+Ordered by suggested execution (value ÷ effort), not severity. R2 is closed from current-Mac
+evidence; R6 still needs a human at the dev Mac for minutes; everything else is agent-executable.
 
 ---
 
-## R2 — Pin the Send Later at-send semantics ⭐ do first, XS + 2 min of human
+## R2 — Pin the Send Later at-send semantics — ✅ CLOSED 2026-09-01
 
-**Residual:** pending = `schedule_type=2 AND schedule_state IN (1,2)` is confirmed (Apple's own
-IMDPersistence query), but what happens **at send** (does `schedule_state` leave {1,2}? is `date`
-rewritten?) is empirically unconfirmed. The shipped server design is belt-and-braces (`is_sent`
-guard + schedule-scoped watermark clamp in `cursor.ts`) and provably correct under both
-behaviors, with one documented corner (Send-Now-early + date-unchanged ⇒ bounded idempotent
-re-emission of that one row). **Known fact:** iPhone-scheduled pending rows do NOT sync into the
-Mac's chat.db (proven 2026-07-16 — 3 scheduled, zero rows) — capture MUST happen Mac-side.
+Two intentionally scheduled current-Mac messages supplied the same privacy-sanitized transition:
+pending `schedule_type=2`, `schedule_state=2`, raw `is_sent=1`; successful on-time send changed only
+`schedule_state` from 2 to 3. `schedule_type`, raw `is_sent`, and scheduled `date` stayed unchanged,
+and delivery/read dates were still absent immediately afterward. Stable row identity confirmed that
+each observation described the same row before and after send.
 
-**Steps:**
-1. Human: in the dev Mac's Messages.app, compose to yourself → click-and-hold send → Send Later
-   → tomorrow. Confirm the bubble shows.
-2. Agent: snapshot read-only —
-   `sqlite3 -readonly ~/Library/Messages/chat.db "SELECT ROWID, schedule_type, schedule_state,
-   is_sent, is_finished, date, date_delivered FROM message WHERE schedule_type != 0 OR
-   schedule_state != 0"`.
-3. Human: long-press the scheduled bubble → **Send Now**. Agent: re-snapshot (same query, plus
-   the row by ROWID after it sends). Also cancel-test with a second scheduled message if cheap.
-4. Agent: record the transition in `packages/bbd/src/data/imessage/appleConstants.ts`
-   (name the confirmed sent/cancelled `SCHEDULE_STATE` values; replace the "unconfirmed" caveats),
-   decide whether `isPendingScheduled` / the clamp scope can be tightened (only simplify if the
-   evidence removes a branch — the `is_sent` belt can stay regardless), update the
-   `SCHEMA_GAPS_PLAN.md` header caveat + the memory note, and add a pinned-constants test.
+The old `is_sent` belt was therefore incorrect. Production pending detection now uses only Apple's
+confirmed pending query (`schedule_type=2 AND schedule_state IN (1,2)`). Pending ROWIDs are kept in
+the durable listener cursor and re-read directly until terminal or removed; scheduled base dates do
+not enter the ordinary global date watermark. Once that registry exists, equal-time, out-of-order,
+and post-restart state-only transitions are observable exactly once in normal durable operation.
+Legacy files seed still-pending rows and perform one bounded, idempotent replay of confirmed-sent rows
+whose date is at or above the old watermark. A transition already below that scalar legacy watermark
+cannot be reconstructed with certainty; the migration prefers bounded duplicate fanout over replaying
+all historical scheduled messages. Sync/query serialization keeps `isScheduled=true` and normalizes
+wire `isSent=false` only while pending, preserving the app's `isScheduled && !isSent` badge contract
+even though Apple's raw value is already 1.
 
-**Done when:** no "unconfirmed" language remains for schedule_state; tests green.
+Cancellation was not exercised and its state remains deliberately unnamed. A separate base-date
+rewrite after the terminal state transition (for example, a possible early **Send Now** behavior) was
+also not observed; the listener intentionally emits the state transition once and does not watch a
+terminal scheduled base date afterward. Those behaviors are outside LIVE-02's observed on-time-send
+criterion and neither drives the pending predicate.
 
 ---
 
@@ -136,7 +135,7 @@ FCM needs the real phone).
 | Feature | Drive it by | Expect |
 |---|---|---|
 | Unsend + notification withdrawal | send to the phone, let it notify, then unsend in Messages | tombstone line appears; the chat's notification is withdrawn |
-| Scheduled badge lifecycle | needs R2's Mac-side Send Later to a chat the phone syncs | badge while pending; badge gone after send (gated on `isSent`) |
+| Scheduled badge lifecycle | use a Mac-side Send Later row in a chat the phone syncs | badge while pending using normalized wire `isSent=false`; badge gone after state 3 |
 | Genmoji | send a Genmoji from the Mac | inline emoji-size render; TalkBack reads the description; notification body uses it (and stays generic with hide-preview ON) |
 | Edit history | edit a message 2–3 times from the Mac | long-press → View Edit History → ordered revisions; redaction masks bodies |
 | Group events + wallpaper | change/remove a group background from the Mac | correct system lines (no "Unknown group event"); wallpaper refetches without re-opening the chat |
@@ -205,7 +204,7 @@ detector.
 
 | Order | Item | Size | Needs human? |
 |---|---|---|---|
-| 1 | R2 Send Later semantics | XS | 2 min at the Mac |
+| — | R2 Send Later semantics — ✅ done 2026-09-01 | complete | no |
 | 2 | R7 fixture sweep | XS | no |
 | 3 | R1 missed-deletion catch-up | S+S | no |
 | 4 | R4 device pass (+ ride-alongs) | session | yes (phone in hand) |

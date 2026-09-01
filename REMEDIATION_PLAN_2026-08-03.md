@@ -1,8 +1,8 @@
 # Gator Repository Remediation Plan
 
 > **Created:** 2026-08-03
-> **Status:** Implementation in progress; 50 of 70 work items are complete. The complete ledger was
-> reconciled against the current tree and hosted verification evidence through 2026-08-31 UTC; 20 items
+> **Status:** Implementation in progress; 54 of 70 work items are complete. The complete ledger was
+> reconciled against the current tree and verification evidence through 2026-09-01; 16 items
 > remain open for the exact owner, client, hosted, native-provenance, or live-host evidence recorded
 > below.
 > **Scope:** Architecture, security, feature correctness, packages, build/release, testing,
@@ -5423,7 +5423,7 @@ messages or credentials into the repository.
 **Done when:** each item has reproducible evidence in a dated validation report and every failure has a
 new tracked work item rather than an optimistic documentation update.
 
-### [ ] LIVE-02 — Pin Apple Send Later behavior — P2, M, [prod-mac]
+### [x] LIVE-02 — Pin Apple Send Later behavior — P2, M, [prod-mac]
 
 - Observe `schedule_type`, `schedule_state`, and date transitions at creation and send time.
 - Confirm pending rows are not emitted as new messages and the sent row emits exactly once.
@@ -5442,6 +5442,26 @@ rows; separate existence checks returned
 date value, or row count was selected or output, and no message was created, scheduled, changed, or
 sent. This Mac currently provides no real transition to encode, so LIVE-02 remains unchecked pending
 an intentionally scheduled message and its observed delivery.
+
+**Follow-up completion (2026-09-01):** Two intentionally scheduled harmless messages were later
+observed independently (two existed because the Messages scheduling UI was confusing). Both pending
+rows were `schedule_type=2`, `schedule_state=2`, raw `is_sent=1`, `is_finished=1`, and
+`is_delivered=0`, with a scheduled date present and delivery/read dates absent. Roughly 25–26 seconds
+later, stable row identity showed each on-time send changed only `schedule_state` from 2 to 3;
+`schedule_type`, raw `is_sent`, `is_delivered`, and the scheduled date were unchanged, and receipt
+dates were still absent immediately afterward. No content, recipient, chat ID, GUID, ROWID, or raw
+date was retained in repository evidence.
+
+The observation disproved the old `is_sent` belt. Pending suppression now follows Apple's exact
+type/state pending query, observed state 3 is named sent, pending ROWIDs are stored in the durable
+listener cursor, and scheduled base dates are excluded from the ordinary date watermark. This makes
+equal-time and post-restart state-only sends observable once without poisoning other message dates.
+Sync/query serialization normalizes wire `isSent=false` while state is pending. BBD type checking and
+the 114-test impacted regression set pass, including the observed unchanged-date transition,
+equal-time siblings across restart, bounded legacy-cursor migration, cap-boundary cleanup,
+partial/older-schema behavior, and wire normalization. Cancellation and a possible separate
+base-date rewrite after an early Send Now remain unobserved; neither drives the pending predicate or
+is required by this observed successful on-time-send criterion.
 
 ### [x] LIVE-03 — Resolve group-action constants — P3, S, [prod-mac]
 
@@ -5628,7 +5648,7 @@ This index exists so no finding disappears between the audit and implementation.
 | Initial UI bundle is approximately 731 KiB | UI-08, CI-02 |
 | Live fanout, tunnel isolation, crash recovery, and Keychain behavior unproven | LIVE-01 |
 | Historical host exposure: SSH/FDA, Chrome Remote Desktop, Tailscale, obsolete/admin Caddy routes, and AirPlay/firewall/other host services | LIVE-01, DOC-03 (owner/live-host disposition; source review cannot close) |
-| Apple Send Later transition unproven | LIVE-02 |
+| Apple Send Later transition was unproven in the original audit; closed by dated current-Mac evidence | LIVE-02 |
 | Group action types 3/5 unknown | LIVE-03 |
 | Deletion catch-up is complete; hard-delete/recovery/notification residuals remain | FEATURE-08 |
 | Shared response, dashboard-event, domain-event, browser-client, and Electron per-channel contracts are complete; aggregate verification is deferred | CONTRACT-01 |
@@ -5643,7 +5663,7 @@ Completed items are omitted here and retained in the ledger above.
 
 1. **Deferred aggregate verification:** begin with PKG-03/PKG-04's clean install, deterministic
    tooling configuration, dependency security/inventory, compile, and package boundary, then perform
-   TEST-02 and LIVE-01/02/03, configure and exercise REL-01/CI-03's
+   LIVE-01, configure and exercise REL-01/CI-03's
    hosted protections, collect the client/owner evidence retained by source-complete parents, insert
    DOC-03's final trusted release evidence, exercise REL-02/RELEASE-05 on the protected hosted and
    clean-Mac boundaries, reconcile FEATURE-08/DOC-04, and close checkboxes only after the final
@@ -23415,11 +23435,11 @@ selection produced no rows, and existence checks returned
 person, chat, identifier, date value, or row count, and it created, scheduled, changed, and sent
 nothing.
 
-With no live scheduled row, this observation cannot resolve the post-send `schedule_state` or whether
-Apple rewrites the scheduled `date` at delivery. Existing synthetic tests intentionally cover both
-date possibilities and rely on `is_sent` to end pending suppression, but they are not a substitute
-for the required current-Mac transition. LIVE-02 remains unchecked, and the ledger remains **52 of
-70** complete with **18 open** parents.
+With no live scheduled row, this observation could not resolve the post-send `schedule_state` or
+whether Apple rewrites the scheduled `date` at delivery. At that checkpoint, synthetic tests covered
+both date possibilities and relied on `is_sent` to end pending suppression. The later observed
+closure below disproves and replaces that assumption. LIVE-02 was still unchecked at this historical
+checkpoint, and the ledger then remained **52 of 70** complete with **18 open** parents.
 
 ---
 
@@ -23472,3 +23492,55 @@ owner input or external access.
 This reconciliation changes no checkbox. It prevents another unattended session from repeating the
 empty-vault Keychain attempt or running a mismatched rollback merely to produce activity. The next
 substantive action must begin with the specific missing input for one of the groups above.
+
+---
+
+## 2026-09-01 LIVE-02 observed Send Later closure
+
+The owner-authorized follow-up created two harmless Send Later rows on this Mac. The duplicate was
+caused by uncertainty in Apple's scheduling interface, and both were monitored rather than assuming
+one was accidental noise. Privacy-sanitized pending metadata was identical in the fields relevant to
+the feature: `schedule_type=2`, `schedule_state=2`, raw `is_sent=1`, `is_finished=1`, and
+`is_delivered=0`; scheduled date present; delivery/read dates absent. Each stable row independently
+transitioned from state 2 to state 3 after approximately 25–26 seconds. Type, raw `is_sent`, delivery
+flag, and scheduled date stayed unchanged, and immediate receipt dates remained absent. No private
+message or participant field, chat identifier, GUID, ROWID, or raw date was recorded.
+
+This real behavior contradicted the prior synthetic assumption that `is_sent` changes at delivery.
+The server now uses schedule state alone for pending detection and normalizes the existing wire
+`isSent` meaning for sync/query clients. The listener's durable cursor stores pending message ROWIDs
+and queries them by primary key until terminal or removed. Scheduled base dates no longer enter the
+ordinary `maxDate` watermark; edit, retraction, delivery, and read watermarks remain unchanged.
+Focused regressions prove pending suppression, the observed state 2→3 emission once, no later
+re-emission, equal scheduled dates across a server restart, bounded legacy-cursor migration,
+cap-safe vanished-row pruning, ordinary-message behavior, partial/older schemas, and client
+serialization. BBD type checking and 114/114 impacted tests pass. Legacy files seed pending rows and
+replay confirmed-sent rows whose date is at/equal to their old watermark once; a transition already
+below that scalar mark is not reconstructible without replaying all historical scheduled messages.
+
+LIVE-02's real-current-mac and automated-transition criteria are satisfied, so it is now checked.
+Cancellation state remains unobserved and deliberately unnamed. A possible separate base-date rewrite
+after an early Send Now was also not observed. Neither is part of the on-time successful-send
+criterion or drives pending suppression.
+
+---
+
+## 2026-09-01 post-LIVE-02 blocker reconciliation
+
+The ledger is now **54 of 70 complete with 16 open parents**:
+
+- hosted release, repository protection, signing, and signed-artifact evidence: `REL-01`, `REL-02`,
+  `CI-03`, `PKG-06`, and `RELEASE-05`;
+- first-party client migration, adoption measurement, or owner compatibility policy: `SEC-03`,
+  `SEC-04`, `SEC-09`, and `SEC-16`;
+- owner evidence for historical credential rotation and unreachable GitHub-object disposition:
+  `SEC-12`;
+- Developer-ID/package-role, client/send, recovery, incident, or historical-host evidence: `SEC-13`,
+  `LIVE-01`, and `DOC-03`;
+- a nonempty encrypted-vault fixture for the packaged locked-Keychain launchd drill: `SEC-15`;
+- deletion-sync client exercise or explicit owner deferral of optional product residuals:
+  `FEATURE-08`; and
+- aggregate closure after the preceding evidence exists: `DOC-04`.
+
+LIVE-02 is removed from the current blocker grouping. This update changes no other checkbox and does
+not claim cancellation semantics or phone-side device verification.

@@ -4,7 +4,11 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { FileCursorStore } from "../src/data/imessage/FileCursorStore";
-import { type Cursor, INITIAL_CURSOR } from "../src/data/imessage/cursor";
+import {
+    type Cursor,
+    INITIAL_CURSOR,
+    MAX_PENDING_SCHEDULED_ROW_IDS
+} from "../src/data/imessage/cursor";
 
 function tempRoot(): string {
     return fs.mkdtempSync(path.join(os.tmpdir(), "bbd-cursor-security-"));
@@ -75,7 +79,13 @@ test("load classifies persisted cursor fields before query authority", async () 
             JSON.stringify({ maxDateEdited: -1 }),
             JSON.stringify({ maxDateRetracted: 1.5 }),
             JSON.stringify({ maxDateDelivered: false }),
-            JSON.stringify({ maxDeleteDate: null })
+            JSON.stringify({ maxDeleteDate: null }),
+            JSON.stringify({ ...INITIAL_CURSOR, pendingScheduledRowIds: [0] }),
+            JSON.stringify({ ...INITIAL_CURSOR, pendingScheduledRowIds: ["1"] }),
+            JSON.stringify({
+                ...INITIAL_CURSOR,
+                pendingScheduledRowIds: Array.from({ length: MAX_PENDING_SCHEDULED_ROW_IDS + 1 }, (_, i) => i + 1)
+            })
         ];
         for (const contents of corruptSnapshots) {
             assert.deepEqual(await load(contents), { ...INITIAL_CURSOR, maxDeleteDate: 777 });
@@ -94,8 +104,10 @@ test("load classifies persisted cursor fields before query authority", async () 
             lastRowId: 42,
             maxDate: appleNanoseconds,
             maxDateRead: 99,
+            pendingScheduledRowIds: null,
             maxDeleteDate: 777
         });
+        assert.equal(preP6.pendingScheduledRowIds, null, "legacy files retain a one-time migration sentinel");
         assert.equal("unknownFutureMark" in preP6, false, "additive keys gain no runtime authority");
         assert.equal(seedCalls, corruptSnapshots.length + 1, "a valid pre-P6 snapshot seeds deletion once");
 

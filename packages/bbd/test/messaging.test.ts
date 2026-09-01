@@ -657,14 +657,20 @@ test("serializeMessage emits the Apple delivered-tier flags", () => {
     assert.equal(dto.didNotifyRecipient, false);
 });
 
-test("serializeMessage emits isScheduled only for Apple Send-Later rows (schema-gaps P2)", () => {
-    // schedule_type 2 → presence-driven `isScheduled: true` (lets sync/query paths badge pending rows).
-    const sched = serializeMessage({ guid: "g", schedule_type: 2, schedule_state: 1 });
-    assert.equal(sched.isScheduled, true);
+test("serializeMessage identifies Send-Later rows and normalizes their pending sent state", () => {
+    // Real pending shape: Apple already stores raw is_sent=1. Wire isSent stays false until state 3.
+    const pending = serializeMessage({ guid: "g", schedule_type: 2, schedule_state: 2, is_sent: 1 });
+    assert.equal(pending.isScheduled, true);
+    assert.equal(pending.isSent, false);
+
+    const sent = serializeMessage({ guid: "g", schedule_type: 2, schedule_state: 3, is_sent: 1 });
+    assert.equal(sent.isScheduled, true);
+    assert.equal(sent.isSent, true);
 
     // Ordinary row (schedule_type 0) → key OMITTED entirely (byte-identical to before, style (b)).
-    const normal = serializeMessage({ guid: "g", schedule_type: 0 });
+    const normal = serializeMessage({ guid: "g", schedule_type: 0, is_sent: 1 });
     assert.equal("isScheduled" in normal, false);
+    assert.equal(normal.isSent, true, "ordinary raw is_sent behavior is unchanged");
 
     // Absent column (older macOS) → key omitted.
     assert.equal("isScheduled" in serializeMessage({ guid: "g" }), false);

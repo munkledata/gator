@@ -159,7 +159,17 @@ test("readers return empty results when chat.db is unavailable and the fallback 
     const handles = new HandleReader(db, introspectTable(db, "handle"));
     const attachments = new AttachmentReader(db, introspectTable(db, "attachment"));
 
-    assert.deepEqual(message.readSince(INITIAL_CURSOR), { rows: [], cursor: INITIAL_CURSOR });
+    assert.deepEqual(message.readSince(INITIAL_CURSOR), {
+        rows: [],
+        cursor: INITIAL_CURSOR,
+        cursorChanged: false
+    });
+    const legacyCursor = { ...INITIAL_CURSOR, pendingScheduledRowIds: null };
+    assert.deepEqual(message.readSince(legacyCursor), {
+        rows: [],
+        cursor: INITIAL_CURSOR,
+        cursorChanged: true
+    });
     assert.deepEqual(message.byGuid(["missing-guid"]), []);
     assert.deepEqual(handles.getHandles(), []);
     assert.equal(handles.getHandle("person@example.test"), undefined);
