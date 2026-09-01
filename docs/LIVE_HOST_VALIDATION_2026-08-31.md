@@ -5,7 +5,9 @@
 **Partial evidence only. LIVE-01 remains open.** This session safely validated the locally installed
 Gator package and this Mac's current service posture. It also established that this Mac is not the
 historical production Mac described by `PROD_OPS.md`; the historical public Gator route is still
-active through a separate reachable host. No administrative connection to that host was attempted.
+active through a separate reachable host. This initial session made no administrative connection to
+that host. A separately authorized, non-administrative follow-up is recorded in
+[`PROD_HOST_VALIDATION_2026-08-31.md`](PROD_HOST_VALIDATION_2026-08-31.md).
 
 The session was non-administrative and made no persistent service or account configuration changes.
 Its HTTP, DNS, and Engine.IO probes could create transient sessions or fixed access-log entries. It
@@ -106,8 +108,9 @@ current public origin. Unauthenticated public probes returned:
 The public OAuth callback path returned the same HTML size and content type as the public landing
 page. No response body other than the two fixed health booleans and structural JSON keys was retained
 or printed. These results show that the historical origin/wildcard DNS and public reverse-proxy path
-remain active; they do not prove which software revision is deployed. Owner disposition requires a
-separately authorized session on that Mac and an external-client test.
+remain active; they do not prove which software revision is deployed. The separately authorized
+production-host session is recorded in the report linked above. Controlled hardening, deployment,
+and external-client tests remain outstanding.
 
 ## Commands and sanitization
 
@@ -143,8 +146,9 @@ peer/device name, private address, token, password, or private hostname is inclu
    success envelope.
 2. Obtain owner decisions for SIP, firewall, Chrome Remote Desktop, AirPlay/Continuity, the currently
    idle Docker helper, inactive Tailscale policy, and local-test bundle ownership.
-3. Separately authorize and audit the historical production Mac; confirm the deployed revision,
-   Caddy/local-admin disposition, DNS purpose, SSH/FDA state, and other host findings there.
+3. Replace the historical production Mac's unproven development-signed build, retire its loaded
+   Private API helper, and resolve the Caddy, DNS, SSH/FDA, remote-desktop, Tailscale, sharing,
+   firewall, Docker, log, and backup findings recorded in the linked report.
 4. Inventory any owner-named watchdog, then, in a maintenance window, enable and verify Gator Auto
    Start, observe a next-login Keychain launch, and run a bounded recovery drill if a watchdog is
    required.

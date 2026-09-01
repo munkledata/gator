@@ -23144,3 +23144,50 @@ no Messages/config/application data row or secret was read, and no persistent ap
 credential, account, release, tag, deployment, repository setting, or upstream branch configuration
 was intentionally changed. The HTTP, DNS, and transport probes may have created transient sessions
 or fixed access-log entries.
+
+---
+
+## 2026-08-31 historical production-Mac LIVE-01 checkpoint (partial)
+
+Following explicit owner authorization, the separate historical production Mac was inspected through
+its existing SSH key and host trust. The sanitized evidence is recorded in
+[`docs/PROD_HOST_VALIDATION_2026-08-31.md`](docs/PROD_HOST_VALIDATION_2026-08-31.md). The session used
+no `sudo`, read no message row, Gator configuration-database row, or credential value, invoked no
+Keychain item, sent no message, and made no persistent app, service, account, or host configuration
+change. Exact TCC metadata and Caddy structure were inspected without private values. Network probes
+may have created transient sessions or fixed access-log entries.
+
+The deployed app reports Gator 2.0.15 and passes strict signature verification, but it is a
+user-writable Apple Development build with no embedded source metadata. It cannot be tied to a source
+commit or clean tree and is not the current provenance-bearing local 2.0.15 package. Most critically,
+it still contains the retired Private API resources and Messages has one exact legacy Gator helper
+loaded. The current package policy excludes that code; a reviewed upgrade and unload/restart sequence
+is now the highest-priority deployment action.
+
+Both daemon listeners remain loopback-only. The primary listener is responsive, while the API-only
+tunnel target correctly refuses SPA, OAuth, and OpenAPI routes. Caddy owns public TLS. The sampled
+public root did not serve Gator's private SPA; an in-memory hash equality check showed the public
+OAuth path returned the separate landing-page bytes rather than the private callback, and OpenAPI
+returned 404. API liveness and the Engine.IO transport endpoint remain public. No zrok process or
+standard Gator-user profile was found, so the explicit live-zrok clause remains unproven. Engine.IO
+reachability does not prove authenticated Socket.IO admission, an application event, or aggregate
+subsystem readiness.
+
+The host still offers SSH password and keyboard-interactive login, and SSH retains Full Disk Access.
+SIP is disabled; Chrome Remote Desktop remains active with strong privacy grants and a user-readable
+credential-file ACL; Tailscale has ShieldsUp off, one roughly 54-day-stale peer, and advertised exit
+routes; AirPlay/Continuity remain LAN-reachable; firewall policy retains broad legacy exceptions; and
+an idle root Docker helper remains loaded. The public Caddy/media routes, loopback unauthenticated
+Caddy admin API, currently unavailable photo proxy, origin/wildcard-like DNS behavior, non-owner-only
+log files, and query-credential log markers also remain. No backup destination is configured.
+
+The historical watchdog is loaded and has bounded probe timing, but its broad `pkill`, `lsof`,
+`xargs`, TERM/KILL, and `kill -9` paths violate the current exact-process containment policy. Built-in
+Auto Start is absent; Keychain behavior in that launch context, exact-once socket/webhook/push fanout,
+and controlled database/helper failure recovery remain untested.
+
+This checkpoint supplies real-host evidence but also proves that the production deployment and owner
+hardening criteria are not satisfied. LIVE-01 and DOC-03 remain unchecked, and the ledger remains
+**51 of 70** complete with **19 open** parents. No release, tag, deployment, remote configuration,
+service-control state, credential, repository setting, or upstream branch was intentionally changed.
+Network and SSH probes may have appended fixed access or authentication log entries.
