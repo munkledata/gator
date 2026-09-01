@@ -188,7 +188,7 @@ so an unresponsive daemon cannot also hang its watchdog.
 GATOR_PORT="1234"
 curl --fail --silent --show-error --max-time 5 \
   "http://127.0.0.1:${GATOR_PORT}/api/v1/ping"
-# Expected exact body: {"pong":true}
+# Expected exact body: {"status":200,"message":"Success","data":{"pong":true}}
 ```
 
 `/api/v1/ping` and `/api/v1/health` prove only that the HTTP process can answer a minimal request.

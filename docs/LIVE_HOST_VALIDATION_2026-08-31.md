@@ -142,8 +142,8 @@ peer/device name, private address, token, password, or private hostname is inclu
 
 ## Tracked follow-ups
 
-1. Correct the operator runbook's exact `/api/v1/ping` body; production and tests agree on the
-   success envelope.
+1. **Resolved after this audit:** the operator runbook now records the exact `/api/v1/ping` success
+   envelope, and a focused documentation test prevents the old bare-pong example from returning.
 2. Obtain owner decisions for SIP, firewall, Chrome Remote Desktop, AirPlay/Continuity, the currently
    idle Docker helper, inactive Tailscale policy, and local-test bundle ownership.
 3. Replace the historical production Mac's unproven development-signed build, retire its loaded

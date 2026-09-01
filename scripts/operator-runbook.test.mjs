@@ -98,6 +98,9 @@ test("operator runbook covers the repository-controlled recovery and incident bo
     ];
     for (const heading of requiredHeadings) assert.match(runbook, new RegExp(`^${heading}$`, "m"));
 
+    assert.match(runbook, /# Expected exact body: \{"status":200,"message":"Success","data":\{"pong":true\}\}/);
+    assert.doesNotMatch(runbook, /# Expected exact body: \{"pong":true\}/);
+
     assert.match(sourceAt("packages/server/src/main.ts"), /app\.setPath\("userData", path\.join\(app\.getPath\("appData"\), "gator-server"\)\)/);
     const backendSource = sourceAt("packages/bbd/src/backend.ts");
     assert.match(backendSource, /backupExcluder\?: BackupExcluder/);
