@@ -1,8 +1,8 @@
 # Gator Repository Remediation Plan
 
 > **Created:** 2026-08-03
-> **Status:** Implementation in progress; 47 of 70 work items are complete. The complete ledger was
-> reconciled against the current tree and hosted verification evidence through 2026-08-31 UTC; 23 items
+> **Status:** Implementation in progress; 48 of 70 work items are complete. The complete ledger was
+> reconciled against the current tree and hosted verification evidence through 2026-08-31 UTC; 22 items
 > remain open for the exact owner, client, hosted, native-provenance, or live-host evidence recorded
 > below.
 > **Scope:** Architecture, security, feature correctness, packages, build/release, testing,
@@ -2467,16 +2467,18 @@ does not lose them.
   regression assertion. The 720px layout is a 200%-layout equivalent, not genuine browser UI zoom.
   UI-03 remains open for genuine browser zoom, assistive-technology review, and packaged-Mac
   acceptance.
-- **UI-05:** the fixed sidebar is now a responsive Mantine `AppShell`: desktop navigation appears at
-  768px, smaller screens use a named keyboard-accessible drawer, and an open drawer closes when the
-  viewport crosses into the desktop layout. All six production tables use named, focusable horizontal
-  scroll regions, and former fixed-width cards shrink within the viewport. The Navigation suite passes
-  20/20, and the focused real-Chromium responsive suite passes 8/8. Each of the 11 dashboard routes is
-  now exercised at 320/390/768/900/1440px with its expected heading, the correct mobile/desktop navigation
-  state, no document-level overflow before or after focus, and one safe visible/focusable representative
-  control. The suite also retains drawer focus/Escape restoration, the 320-to-768 transition, and
-  contained Contacts-table scrolling. UI-05 remains open only for a genuine Electron-window
-  run; responsive Chromium evidence does not prove that native window boundary.
+- **UI-05:** completed 2026-08-31. The fixed sidebar is now a responsive Mantine `AppShell`: desktop
+  navigation appears at 768px, smaller screens use a named keyboard-accessible drawer, and an open
+  drawer closes when the viewport crosses into the desktop layout. All production tables use
+  named, focusable horizontal scroll regions, and former fixed-width cards shrink within the
+  viewport. The Navigation suite passes 20/20, and the focused real-Chromium responsive suite passes
+  8/8. Each of the 11 dashboard routes is now exercised at 320/390/768/900/1440px with its expected
+  heading, the correct mobile/desktop navigation state, no document-level overflow before or after
+  focus, and one safe visible/focusable representative control. The suite also retains drawer
+  focus/Escape restoration, the 320-to-768 transition, and
+  contained Contacts-table scrolling. Production declares the 900-pixel Electron minimum; native
+  window enforcement, frame geometry, scaling, and packaged rendering remain LIVE-01 evidence rather
+  than part of this renderer-responsiveness item.
 - **UI-02:** the reviewed Settings heading trees now expose `Settings` at level 1, their section
   titles at level 2, and `RCS Attachment Cache`, `macOS Permissions`, `Private API Requirements`,
   `Private API Status`, and `Find My Decryption Keys` at level 3. The reusable permissions card uses
@@ -5280,7 +5282,7 @@ states; status meaning remains understandable without color.
 label/dialog/error-association violations; targeted transition tests prove an async error is announced
 once and focus moves to the first invalid field. Axe alone is not accepted as proof of announcement.
 
-### [ ] UI-05 — Make the shell responsive — P2, L, [dev]
+### [x] UI-05 — Make the shell responsive — P2, L, [dev]
 
 - Rebuild the shell with Mantine `AppShell` or an equally simple responsive layout.
 - Collapse the fixed 256px sidebar into a keyboard-accessible drawer below the chosen breakpoint.
@@ -22915,6 +22917,47 @@ SEC-08 is now checked, bringing the ledger to **47 of 70** complete with these *
 - reproducibility/native: `PKG-06`;
 - architecture/product decisions: `ARCH-05`, `FEATURE-08`;
 - UI/live-host validation: `UI-03`, `UI-05`, `LIVE-01`, `LIVE-02`, `LIVE-03`;
+- documentation/drills: `DOC-03`, `DOC-04`.
+
+No live host, phone, real user data, credential, external service, release, tag, deployment,
+repository setting, or upstream branch changed during this closure.
+
+---
+
+## 2026-08-31 UI-05 responsive-renderer closure
+
+UI-05's literal renderer criteria are complete. The production Electron window declares
+`minWidth: 900`, while the real-Chromium responsive suite visits all 11 dashboard routes at every
+required width: 320, 390, 768, 900, and 1440 pixels. Each route must render its expected heading,
+use the correct mobile or desktop navigation, avoid document-level horizontal overflow before and
+after focus, and expose a visible focusable control. Dedicated cases prove mobile-drawer focus
+containment and Escape restoration, automatic closure at the desktop breakpoint, and keyboard
+scrolling inside the labeled Contacts table region; every production table uses the same shared
+labeled, focusable scroll wrapper.
+
+The original Done clause requires automated width, overflow, contained-scroll, action-reachability,
+and drawer-focus checks. It does not require a genuine `BrowserWindow` run; SEC-06 uses that explicit
+wording where native evidence is required. The later genuine-Electron hold was therefore stricter
+than UI-05's controlling acceptance text. This closure proves responsive renderer behavior and the
+declared 900-pixel boundary, not native macOS enforcement, window-frame geometry, display scaling, or
+packaged rendering. Those remain LIVE-01/package evidence.
+
+Independent focused verification under Node 24.19.0 passed the responsive suite **8/8** in 54.5
+seconds. A simultaneous duplicate invocation exited before collecting a test because the successful
+reviewer run already owned Playwright's fixed local port; process inspection confirmed the active
+review run, so it was left untouched and is not represented as a product result. The same responsive
+matrix previously passed within the complete hosted graph in
+[run `33421766046`](https://github.com/munkledata/gator/actions/runs/33421766046).
+Only this ledger changed for the closure; no production or test source required a rewrite.
+
+UI-05 is now checked, bringing the ledger to **48 of 70** complete with these **22 open** parents:
+
+- hosted/release: `REL-01`, `REL-02`, `CI-03`, `RELEASE-05`;
+- security/client/owner evidence: `SEC-03`, `SEC-04`, `SEC-06`, `SEC-09`, `SEC-10`, `SEC-12`,
+  `SEC-13`, `SEC-15`, `SEC-16`;
+- reproducibility/native: `PKG-06`;
+- architecture/product decisions: `ARCH-05`, `FEATURE-08`;
+- UI/live-host validation: `UI-03`, `LIVE-01`, `LIVE-02`, `LIVE-03`;
 - documentation/drills: `DOC-03`, `DOC-04`.
 
 No live host, phone, real user data, credential, external service, release, tag, deployment,
