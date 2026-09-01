@@ -1,8 +1,8 @@
 # Gator Repository Remediation Plan
 
 > **Created:** 2026-08-03
-> **Status:** Implementation in progress; 46 of 70 work items are complete. The complete ledger was
-> reconciled against the current tree and hosted verification evidence through 2026-08-31 UTC; 24 items
+> **Status:** Implementation in progress; 47 of 70 work items are complete. The complete ledger was
+> reconciled against the current tree and hosted verification evidence through 2026-08-31 UTC; 23 items
 > remain open for the exact owner, client, hosted, native-provenance, or live-host evidence recorded
 > below.
 > **Scope:** Architecture, security, feature correctness, packages, build/release, testing,
@@ -2688,10 +2688,11 @@ does not lose them.
   encrypted-metadata guard prevents silent discard but cannot recover an already-corrupt
   row. SEC-15 remains open only for the required locked/unavailable-Keychain test under the real
   packaged launchd context.
-- **SEC-08:** bbd and the Electron shell now give every direct child process a minimal reviewed
-  environment; real-child canaries prove ambient signing, cloud, Keychain, `BBD_*`, and test secrets
-  do not cross the boundary. A frozen AST inventory covers all 14 production bbd modules that import
-  `child_process` and fails if a launch site grows without an explicit environment review. The
+- **SEC-08:** completed 2026-08-31. bbd and the Electron shell now give every direct child process a
+  minimal reviewed environment; real-child canaries prove ambient signing, cloud, Keychain, `BBD_*`,
+  and test secrets do not cross the boundary. A frozen AST inventory covers all 14 production bbd
+  modules that import `child_process` and fails if a launch site grows without an explicit
+  environment review. The
   messaging runner now invokes only `/usr/bin/osascript`, and every certificate generation,
   inspection, and fallback path invokes only `/usr/bin/openssl`; AST mutation canaries prevent a
   return to PATH-based lookup and the focused executable-boundary suite passes 11/11. Zrok
@@ -2730,11 +2731,11 @@ does not lose them.
   are fenced by the signal and exact run generation before status, cookie policy, restart state, or
   logs can change. The default fetch receives the same signal. Persisted Caffeinate-setting success
   is still decoupled from this asynchronous runtime reconciliation, and a timed-out re-enable
-  requires another explicit action after a late exit. This remains open for live packaged
-  Caffeinate/RCS and pre-enrolled zrok shutdown exercises. An injected dependency
-  that ignores abort can still retain one locally fenced Promise per abandoned process generation;
-  event-loop stalls delay deadlines, and stale last-good status, no immediate first probe, raw status
-  validation, and status-driven restart policy remain separate ARCH-05 work.
+  requires another explicit action after a late exit. Live packaged Caffeinate/RCS and pre-enrolled
+  zrok shutdown exercises remain PKG-06/LIVE-01 evidence rather than SEC-08 acceptance. An injected
+  dependency that ignores abort can still retain one locally fenced Promise per abandoned process
+  generation; event-loop stalls delay deadlines, and stale last-good status, no immediate first
+  probe, raw status validation, and status-driven restart policy remain separate ARCH-05 work.
 - **SEC-10:** owner-only storage now covers durable/rotated/startup logs, message cursors, error
   reports, transcript render caches, ACME certificate material, imported Find My keys, RCS database
   companions, decrypted media, Firefox cookie snapshots, and private attachment transforms.
@@ -4774,7 +4775,7 @@ tests pass for both iMessage and RCS attachments.
 bypass the preload allowlist; unexpected frames/origins and CSRF attempts fail; `ps` and child
 environments contain no bootstrap token; destructive actions require the specified native confirmation.
 
-### [ ] SEC-08 — Contain zrok and other child processes — P1, M, [dev]
+### [x] SEC-08 — Contain zrok and other child processes — P1, M, [dev]
 
 - Spawn zrok with a minimal allowlisted environment containing no `BBD_*`, Keychain, signing, or
   unrelated cloud credentials, matching the RCS sidecar's existing scrubbing pattern.
@@ -22874,6 +22875,43 @@ FEATURE-09 is now checked, bringing the ledger to **46 of 70** complete with the
 - hosted/release: `REL-01`, `REL-02`, `CI-03`, `RELEASE-05`;
 - security/client/owner evidence: `SEC-03`, `SEC-04`, `SEC-06`, `SEC-08`, `SEC-09`, `SEC-10`,
   `SEC-12`, `SEC-13`, `SEC-15`, `SEC-16`;
+- reproducibility/native: `PKG-06`;
+- architecture/product decisions: `ARCH-05`, `FEATURE-08`;
+- UI/live-host validation: `UI-03`, `UI-05`, `LIVE-01`, `LIVE-02`, `LIVE-03`;
+- documentation/drills: `DOC-03`, `DOC-04`.
+
+No live host, phone, real user data, credential, external service, release, tag, deployment,
+repository setting, or upstream branch changed during this closure.
+
+---
+
+## 2026-08-31 SEC-08 child-process containment closure
+
+SEC-08's literal source and test criteria are complete. Zrok receives only the shared allowlisted
+child environment, never the daemon password, local-admin capability, enrollment token, signing
+secret, cloud credential, agent socket, loader option, or injected library. The real dump-child
+fixture verifies both argv and environment while exercising the ordinary start/stop path. Automatic
+enrollment remains disabled because the reviewed upstream v1.0.4 and v2.0.4 implementations accept
+the token only as positional `enable <token>` input; an already enrolled local profile can start a
+public share without passing a token to the child.
+
+Frozen launch-site inventories require an explicit environment review whenever bbd or Electron adds
+a child-process call, and reviewed macOS utilities use absolute paths. The trusted native manifest
+enumerates the shipped RCS and zrok executables with exact SHA-256, architecture, source revision,
+source-signature, size, and license metadata; changing a tracked payload or omitting required
+manifest evidence fails its gate.
+PKG-06 remains open for the broader Developer-ID-signed package, exact signed-host selection,
+clean-checkout, and live zrok evidence. No packaged or live process claim is made here.
+
+Focused verification under Node 24.19.0 passed daemon/zrok containment **29/29**, Electron child
+containment **8/8**, and trusted native-manifest checks **8/8**: **45/45** total with no failures or
+skips. Only this ledger changed for the closure; no production or test source required a rewrite.
+
+SEC-08 is now checked, bringing the ledger to **47 of 70** complete with these **23 open** parents:
+
+- hosted/release: `REL-01`, `REL-02`, `CI-03`, `RELEASE-05`;
+- security/client/owner evidence: `SEC-03`, `SEC-04`, `SEC-06`, `SEC-09`, `SEC-10`, `SEC-12`,
+  `SEC-13`, `SEC-15`, `SEC-16`;
 - reproducibility/native: `PKG-06`;
 - architecture/product decisions: `ARCH-05`, `FEATURE-08`;
 - UI/live-host validation: `UI-03`, `UI-05`, `LIVE-01`, `LIVE-02`, `LIVE-03`;
