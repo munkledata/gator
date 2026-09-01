@@ -1,8 +1,8 @@
 # Gator Repository Remediation Plan
 
 > **Created:** 2026-08-03
-> **Status:** Implementation in progress; 44 of 70 work items are complete. The complete ledger was
-> reconciled against the current tree and hosted verification evidence through 2026-08-31 UTC; 26 items
+> **Status:** Implementation in progress; 45 of 70 work items are complete. The complete ledger was
+> reconciled against the current tree and hosted verification evidence through 2026-08-31 UTC; 25 items
 > remain open for the exact owner, client, hosted, native-provenance, or live-host evidence recorded
 > below.
 > **Scope:** Architecture, security, feature correctness, packages, build/release, testing,
@@ -2525,8 +2525,9 @@ does not lose them.
   eight reviewed external destinations return HTTP 200. UI typecheck, lint, production build, bundle
   budget, whitespace review, and independent skeptical review pass. The full UI unit gate passed
   1,255/1,256 before one unrelated RCS timing assertion failed; that exact test passed in isolation.
-- **UI-09:** UI lint now includes `eslint-plugin-jsx-a11y`, a regression fixture proves unlabeled
-  native and Mantine icon buttons fail lint, and Playwright runs axe WCAG A/AA scans plus explicit
+- **UI-09:** completed 2026-08-31. UI lint includes `eslint-plugin-jsx-a11y-x`, the ESLint
+  10-compatible successor to `eslint-plugin-jsx-a11y`; a regression fixture proves unlabeled native
+  and Mantine controls fail lint; and Playwright runs axe WCAG A/AA scans plus explicit
   Tab/Shift+Tab/Enter/Space onboarding checks. Real-browser testing found and fixed several labels,
   progress semantics, and contrast failures. The Private API and RCS Attachment Cache refresh
   indicators now suppress continuous animation when `prefers-reduced-motion` is active while
@@ -2556,14 +2557,14 @@ does not lose them.
   now prove keyboard opening, Escape closure, expanded-state reset, and focus return in a combined
   43/43 run. Contacts, Devices, the remaining Home information panels, and the QR/password dialog
   pass a second 43/43 run; QR additionally proves Tab/Shift+Tab containment and erases an unsubmitted
-  password before keyboard reopen. All 15 direct Popover consumers now have focused keyboard-close
-  evidence. Because Mantine Menu delegates to Popover, the global delayed return-focus default also
-  reaches eight production menus; Alerts, Logs, Scheduled Messages, and Contacts opt out after their
-  tested error-focus races, while the remaining action-owning menus still need the scoped default/
-  QR-opt-in change recorded by review.
-  VoiceOver, 200% zoom,
-  every conditional/loading/error/pending state, keyboard coverage of every critical admin action,
-  and packaged-Mac checks including real-browser modal verification remain open acceptance work.
+  password before keyboard reopen. All 15 direct Popover consumers and all eight production action
+  menus now have focused keyboard-close and focus-return evidence. A representative Testing Library
+  walkthrough scan uses direct `axe-core` and rejects all automatically detectable WCAG 2.0/2.1/2.2
+  A/AA violations; its focused suite passes 18/18. jsdom explicitly omits only its unreliable
+  color-contrast and inline-link visual rules, which remain enforced by real Chromium Axe,
+  computed-color, screenshot, and keyboard-path checks. The packaged-Mac checklist is documented;
+  executing it with VoiceOver and genuine 200% zoom remains UI-03/LIVE-01 evidence rather than a gap
+  in this automation item.
 - **PKG-03:** repository tooling source is unified on centrally owned ESLint 10 flat configuration,
   TypeScript-ESLint 8.68.0, Prettier 3.9.6, and exact TypeScript 5.6.3. Five workspace configs share
   one scoped baseline; supported successor plugins preserve React, accessibility, Electron, and
@@ -3214,8 +3215,8 @@ does not lose them.
   Dynamic DNS/TLS, Webhook/Scheduled Message, FCM/Web Push, and RCS conditional, error, and dialog
   states. The one defect found in that closure pass—an unassociated blank Web Push subject alert—now
   uses the field's own error API, so it supplies `aria-invalid` and `aria-describedby` without a
-  duplicate alert. This completes UI-04. Packaged-Mac screen-reader and broader keyboard acceptance
-  remain explicitly owned by UI-09 rather than being inferred from Axe.
+  duplicate alert. This completes UI-04. Packaged-Mac screen-reader and broader live acceptance
+  remain explicitly owned by UI-03/LIVE-01 rather than being inferred from Axe.
 - **ARCH-05:** the unauthenticated health surface is now an exact strict `{ ok: true }` liveness
   response. It no longer exposes precise uptime or the local chat-database degraded state, and runtime,
   OpenAPI, real-listener smoke coverage, and the reviewed document hash agree; the focused run passes
@@ -5327,7 +5328,7 @@ destination, truncated sentence, or unlabeled informative image.
 **Done when:** initial production JavaScript is below the agreed budget, navigation fallback states are
 tested, and no route behavior regresses.
 
-### [ ] UI-09 — Automate accessibility regression checks — P2, M, [dev]
+### [x] UI-09 — Automate accessibility regression checks — P2, M, [dev]
 
 - Add axe checks to representative Testing Library and Playwright pages.
 - Add, configure, and then keep `eslint-plugin-jsx-a11y` current in the UI lint script.
@@ -22798,3 +22799,44 @@ rerun on attempt 2. No further rerun was attempted, and no workflow, test thresh
 changed. Hosted validation is externally blocked until the personal repository's Actions billing or
 spending limit is corrected. UI-09 remains unchecked, and the ledger remains **44 of 70** complete
 with **26 open**.
+
+---
+
+## 2026-08-31 UI-09 accessibility-regression automation closure
+
+UI-09's final repository-local gap is closed. The UI workspace now declares `axe-core` directly and
+the representative Testing Library walkthrough suite renders the real layout, confirms its Welcome
+heading, and scans `document.body` so portalled content is included. It requires zero automatically
+detectable WCAG 2.0/2.1/2.2 A/AA violations. The scan disables only `color-contrast` and
+`link-in-text-block`, because jsdom cannot calculate their rendered visual evidence; the existing
+Chromium Axe, computed-color, forced-colors, recorded screenshot review, and explicit
+Tab/Shift+Tab/Enter/Space checks remain authoritative for those browser behaviors.
+
+The ESLint 10-compatible `eslint-plugin-jsx-a11y-x` policy and the local native-control rule remain
+backed by an intentional lint canary: two unlabeled JSX controls and three unlabeled native controls
+must produce five severity-2 errors. CI invokes that guard through `test:root`, so the item's
+disjunctive failure criterion is satisfied by the deliberately introduced unlabeled-control case.
+The complete source re-audit also confirmed coverage for onboarding and critical admin actions, all
+direct Popover consumers, all eight action menus, the repository's custom motion, the packaged-Mac
+checklist, and the owner/reason/expiry policy for any future exception. No exception is claimed.
+
+Focused local verification under Node 24.19.0 passed the walkthrough suite **18/18**, including its
+new Axe assertion; UI typecheck and UI lint both exited zero; and the static accessibility guard
+passed **5/5**. The unchanged browser accessibility wiring previously reached and passed the
+required hosted gate in [run `33421766046`](https://github.com/munkledata/gator/actions/runs/33421766046).
+No green exact-commit hosted aggregate is claimed: Actions billing blocked it on the current branch,
+and that external repository-setting evidence remains CI-03. VoiceOver, genuine 200% zoom, and
+packaged-Mac execution remain UI-03/LIVE-01 rather than UI-09.
+
+UI-09 is now checked, bringing the ledger to **45 of 70** complete with these **25 open** parents:
+
+- hosted/release: `REL-01`, `REL-02`, `CI-03`, `RELEASE-05`;
+- security/client/owner evidence: `SEC-03`, `SEC-04`, `SEC-06`, `SEC-08`, `SEC-09`, `SEC-10`,
+  `SEC-12`, `SEC-13`, `SEC-15`, `SEC-16`;
+- reproducibility/native: `PKG-06`;
+- architecture/product decisions: `ARCH-05`, `FEATURE-08`, `FEATURE-09`;
+- UI/live-host validation: `UI-03`, `UI-05`, `LIVE-01`, `LIVE-02`, `LIVE-03`;
+- documentation/drills: `DOC-03`, `DOC-04`.
+
+No live host, phone, assistive technology, real user data, credential, external service, release,
+tag, deployment, repository setting, or upstream branch changed during this closure.

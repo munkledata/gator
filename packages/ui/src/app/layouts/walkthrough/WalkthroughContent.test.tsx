@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { SANITIZED_CONFIG_FIXTURE } from "@bluebubbles/admin-contract";
+import axe from "axe-core";
 import { cleanup, renderWithProviders, screen, userEvent, waitFor } from "../../../test/testUtils";
 
 const { finishRequestMock, invokeMock, requestMock } = vi.hoisted(() => ({
@@ -116,6 +117,26 @@ const advanceToFinish = async (): Promise<HTMLButtonElement> => {
 };
 
 describe("walkthrough content", () => {
+    test("has no automatically detectable WCAG A/AA violations", async () => {
+        renderWithProviders(<WalkthroughLayout />);
+        expect(screen.getByRole("heading", { level: 1, name: "Welcome to Gator!" })).toBeInTheDocument();
+
+        const results = await axe.run(document.body, {
+            runOnly: {
+                type: "tag",
+                values: ["wcag2a", "wcag2aa", "wcag21a", "wcag21aa", "wcag22a", "wcag22aa"]
+            },
+            // jsdom cannot calculate rendered colors or inline-link contrast. Real Chromium Axe and
+            // computed-color checks remain authoritative for these two visual rules.
+            rules: {
+                "color-contrast": { enabled: false },
+                "link-in-text-block": { enabled: false }
+            }
+        });
+
+        expect(results.violations).toEqual([]);
+    });
+
     test("preserves the complete ordered intro-resource matrix and presentation", () => {
         renderWithProviders(<IntroWalkthrough />);
 
