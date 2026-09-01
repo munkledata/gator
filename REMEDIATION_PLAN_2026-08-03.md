@@ -23106,3 +23106,41 @@ SEC-06 is now checked, bringing the ledger to **51 of 70** complete with these *
 
 No phone, live host, real user data, credential, external service, release, tag, deployment,
 repository setting, or upstream branch changed during this closure.
+
+---
+
+## 2026-08-31 current-Mac non-administrative LIVE-01 checkpoint (partial)
+
+The sanitized report at [`docs/LIVE_HOST_VALIDATION_2026-08-31.md`](docs/LIVE_HOST_VALIDATION_2026-08-31.md)
+records a non-administrative session against the locally installed Gator 2.0.15 package on macOS
+26.6.2 ARM64.
+The installed app's strict ad-hoc signature, embedded clean-source provenance, loopback-only primary
+and tunnel-target listeners, dashboard, liveness, Engine.IO transport handshake, protected-route denial,
+tunnel-target SPA/OAuth refusal, real Messages-database access, and retained-log permissions were
+verified without reading message content or credentials. The daemon was running, responded to minimal
+liveness, and had Apple's real `chat.db` open; authenticated Socket.IO admission and aggregate health
+were not claimed. The public zrok hop was unavailable because zrok is neither enrolled nor running.
+
+The checkpoint also found that the operator runbook's claimed exact ping body is stale: the installed
+app and repository tests use the standard success envelope with nested `pong: true`. Auto Start was
+not installed and no expected Gator/watchdog-named job was found; an owner-named watchdog still needs
+inventory. Launchd Keychain behavior and bounded recovery were not exercised. Exact-once fanout and
+database/helper failure recovery also remain untested because they require controlled state changes
+and test clients.
+
+This Mac is not the historical production Mac recorded in `PROD_OPS.md`. A separate reachable host
+still serves the historical public Gator route; one random sibling showed wildcard-like resolution
+to the same current public origin. No administrative connection to that host was attempted under the
+current-Mac authorization.
+This Mac separately has disabled SIP and application firewall, active Chrome Remote Desktop with
+powerful privacy grants, wildcard AirPlay/Continuity listeners, and a currently idle active Docker
+root helper; owner hardening or explicit acceptance is required. The report tracks each disposition
+and the separate production-host session.
+
+This is meaningful LIVE-01 evidence but does not satisfy its complete deployment, recovery,
+Keychain/Auto Start, public-hop, exact-once delivery, or historical-host clauses. LIVE-01 remains
+unchecked and the ledger remains **51 of 70** complete with **19 open** parents. No message was sent,
+no Messages/config/application data row or secret was read, and no persistent app, service,
+credential, account, release, tag, deployment, repository setting, or upstream branch configuration
+was intentionally changed. The HTTP, DNS, and transport probes may have created transient sessions
+or fixed access-log entries.
