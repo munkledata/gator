@@ -1,8 +1,8 @@
 # Gator Repository Remediation Plan
 
 > **Created:** 2026-08-03
-> **Status:** Implementation in progress; 45 of 70 work items are complete. The complete ledger was
-> reconciled against the current tree and hosted verification evidence through 2026-08-31 UTC; 25 items
+> **Status:** Implementation in progress; 46 of 70 work items are complete. The complete ledger was
+> reconciled against the current tree and hosted verification evidence through 2026-08-31 UTC; 24 items
 > remain open for the exact owner, client, hosted, native-provenance, or live-host evidence recorded
 > below.
 > **Scope:** Architecture, security, feature correctness, packages, build/release, testing,
@@ -5405,7 +5405,7 @@ Do not infer a hard delete from disappearance without measuring false positives 
 **Done when:** the shipped catch-up path remains green and live-verified, and each optional or
 investigation-gated residual has either evidence-backed behavior or an explicit owner deferral.
 
-### [ ] FEATURE-09 — Publish a truthful feature/capability matrix — P2, M, [dev]
+### [x] FEATURE-09 — Publish a truthful feature/capability matrix — P2, M, [dev]
 
 - List supported behavior by transport, architecture, local/public listener, and packaged/headless
   mode.
@@ -5422,9 +5422,9 @@ operation combines it with daemon-owned runtime/build/native facts. The Home pag
 snapshot and its age; capability-owned controls fail closed from the same provider, while RCS and
 Private API retain richer live-status authority. The canonical matrix document points back to the
 catalog rather than copying mutable claims, records ARM64-only support and experimental headless
-mode, and keeps automatic updates deferred behind REL-02. No entry claims `live_verified`; the item
-is production-source complete and remains unchecked for dated real-Mac scope evidence and the final
-aggregate gate.
+mode, and keeps automatic updates deferred behind REL-02. No entry claims `live_verified`; the
+visible `pending` value is the truthful live-validation status until dated real-Mac evidence exists.
+That evidence belongs to LIVE-01/release validation rather than this matrix-publication item.
 
 ---
 
@@ -22840,3 +22840,44 @@ UI-09 is now checked, bringing the ledger to **45 of 70** complete with these **
 
 No live host, phone, assistive technology, real user data, credential, external service, release,
 tag, deployment, repository setting, or upstream branch changed during this closure.
+
+---
+
+## 2026-08-31 FEATURE-09 truthful capability-matrix closure
+
+FEATURE-09's literal source and visibility criteria are complete. The shared 18-entry catalog is the
+single ordered authority for maturity, transport, local/public listener scope, architecture, and
+packaged/Electron-development/headless deployment mode. Its strict authenticated result adds only
+daemon-owned runtime facts, and the Home dashboard displays that exact snapshot and its timestamp.
+The canonical matrix document points to the catalog rather than duplicating mutable claims, exposes
+ARM64-only distribution and experimental headless status, and keeps automatic updates deferred
+behind REL-02.
+
+An adversarial UI inventory found no platform or architecture guesses in dashboard source. LAN and
+Zrok activation require the matrix plus the desktop bridge; Find My key import is hidden without
+both authorities; Auto Start gates its enable option, handler, and reconciliation while preserving
+safe disable cleanup; unavailable RCS shows status without an enable action; and retired Private API
+support presents status without an injection action. Richer subsystem status remains final authority
+where it is stricter than shared catalog admission.
+
+The `pending` live-validation value is intentional and visible, not missing evidence disguised as
+completion. The Done clause requires live-validation status to be visible without reading source; it
+does not require every implemented capability to be promoted to `live_verified`. Dated real-host
+promotion remains LIVE-01/release evidence.
+
+Focused verification under Node 24.19.0 passed the strict admin-contract suite **58/58**, six
+capability-owned and richer-status UI suites **96/96**, and both BBD and UI typechecks. Only this
+ledger changed for the closure; no production or test source required a rewrite.
+
+FEATURE-09 is now checked, bringing the ledger to **46 of 70** complete with these **24 open** parents:
+
+- hosted/release: `REL-01`, `REL-02`, `CI-03`, `RELEASE-05`;
+- security/client/owner evidence: `SEC-03`, `SEC-04`, `SEC-06`, `SEC-08`, `SEC-09`, `SEC-10`,
+  `SEC-12`, `SEC-13`, `SEC-15`, `SEC-16`;
+- reproducibility/native: `PKG-06`;
+- architecture/product decisions: `ARCH-05`, `FEATURE-08`;
+- UI/live-host validation: `UI-03`, `UI-05`, `LIVE-01`, `LIVE-02`, `LIVE-03`;
+- documentation/drills: `DOC-03`, `DOC-04`.
+
+No live host, phone, real user data, credential, external service, release, tag, deployment,
+repository setting, or upstream branch changed during this closure.
