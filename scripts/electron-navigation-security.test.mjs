@@ -290,7 +290,7 @@ const browserWindowSkipReason =
     : !fs.existsSync(electronExecutable)
     ? "the Electron binary is absent (dependency install scripts are intentionally disabled)"
     : process.env.GATOR_RUN_ELECTRON_BROWSERWINDOW_TEST !== "1"
-    ? "set GATOR_RUN_ELECTRON_BROWSERWINDOW_TEST=1 on a graphical runner (this automation host stalls before app.whenReady)"
+    ? "set GATOR_RUN_ELECTRON_BROWSERWINDOW_TEST=1 on a graphical macOS runner"
     : false;
 
 test(

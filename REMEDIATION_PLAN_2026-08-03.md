@@ -2428,11 +2428,11 @@ does not lose them.
   404 path, while prepare/read failures reach the shared fixed, non-reflective 500 boundary instead
   of being mislabeled as absence. Combined reader/background/API privacy coverage passes 110/110,
   and the focused RCS memory/cache range regression passes 1/1.
-  This
-  remains open only because its
-  explicit acceptance criteria also require a genuine Electron `BrowserWindow` run; that opt-in
-  fixture reaches the local HTTP listener but this headless automation host stalls before
-  `app.whenReady`, so it must run on a graphical Mac session.
+  The final genuine Electron 42 `BrowserWindow` proof now passes in a macOS Aqua session. It denies
+  renderer-driven same-origin API, iMessage attachment, and RCS attachment navigation before any
+  target request or script execution. Combined with the real-Chromium active-content matrix above,
+  SEC-06 is complete; the dated closure at the end of this ledger records the exact commands and
+  claim boundaries.
 - **UI-01 (closed 2026-08-26):** every current explicit activation handler is on a reviewed semantic
   control, including Mantine's button-rendering `Burger`; every popover, menu, tooltip, disclosure,
   conditional form control, recovery action, and external link has a named keyboard path. Natural
@@ -4748,7 +4748,7 @@ SSRF means making the server request an address an attacker should not be able t
 private/reserved/rebinding/userinfo/redirect fixture is rejected before target data is exchanged; a
 slow or unbounded response cannot exhaust workers or memory.
 
-### [ ] SEC-06 — Isolate untrusted attachment content — P1, M, [dev]
+### [x] SEC-06 — Isolate untrusted attachment content — P1, M, [dev]
 
 - Ignore sender-supplied active MIME types unless they match a safe allowlist and verified content.
 - Always force HTML, SVG, XML, JavaScript, and other active formats to download, or serve them from a
@@ -23055,3 +23055,54 @@ ARCH-05 is now checked, bringing the ledger to **50 of 70** complete with these 
 
 No live host, phone, real user data, credential, external service, metrics consumer, release, tag,
 deployment, repository setting, or upstream branch changed during this closure.
+
+---
+
+## 2026-08-31 SEC-06 active-attachment isolation closure
+
+The final explicit graphical proof now passes in a genuine macOS Aqua login session. The first
+current-head opt-in run reproduced the historical timeout after the fixture emitted `listen-start`
+and `listen-ready` but before `app-ready`. The fixture was top-level-awaiting a lifecycle that itself
+waited for `app.whenReady()`, preventing Electron from completing evaluation of its ESM main module.
+It now starts that contained async lifecycle without blocking module evaluation and retains the same
+failure reporting, window destruction, server shutdown, and `app.quit()` cleanup.
+This supersedes the older diagnosis that the automation host lacked a usable graphical session; the
+historical failed attempt and its exact output remain recorded above.
+
+Under Electron 42.10.1, the real hidden sandboxed `BrowserWindow` loaded the harmless SPA document
+once, then rejected renderer-driven navigation to a same-origin API route, an iMessage attachment
+route, and an RCS attachment route. Every `will-navigate` event was prevented before the target
+received a request; the window stayed on the reviewed SPA origin, no privileged document marker ran,
+and no denied local URL was dispatched to the system browser. This native navigation evidence
+composes with the existing content-response checks rather than weakening their download boundary.
+
+Focused current-head verification under Node 24.19.0 passed:
+
+- `GATOR_RUN_ELECTRON_BROWSERWINDOW_TEST=1 node --test scripts/electron-navigation-security.test.mjs`
+  — **8/8**, including the real BrowserWindow case in 1.27 seconds; and
+- `npm run -w @bluebubbles/ui test:e2e -- attachment-content-security.e2e.ts` — **8/8** in 8.7
+  seconds, covering iMessage and RCS HTML/SVG payloads with both active and MIME-confused claims.
+
+The Chromium cases keep synthetic authenticated-origin state and the closed preload-shaped bridge in
+place while proving every active payload becomes an octet-stream download with `nosniff`, sandbox
+CSP, no-store caching, no script/message execution, no bridge credential property, and no
+authenticated-state read. The previously recorded backend coverage retains exact iMessage/RCS
+range, streaming, filename, cache, grant, and download behavior. No real attachment, message,
+credential, external service, or user data was read or changed during this closure.
+
+The hidden BrowserWindow does not load the production preload/session or actual attachment bytes;
+it proves content-agnostic top-level denial with zero target requests, while real Chromium supplies
+the active HTML/SVG and credential-isolation proof. This closure does not claim packaged-app behavior.
+
+SEC-06 is now checked, bringing the ledger to **51 of 70** complete with these **19 open** parents:
+
+- hosted/release: `REL-01`, `REL-02`, `CI-03`, `RELEASE-05`;
+- security/client/owner evidence: `SEC-03`, `SEC-04`, `SEC-09`, `SEC-10`, `SEC-12`, `SEC-13`,
+  `SEC-15`, `SEC-16`;
+- reproducibility/native: `PKG-06`;
+- product/client decision and live evidence: `FEATURE-08`;
+- live-host validation: `LIVE-01`, `LIVE-02`, `LIVE-03`;
+- documentation/drills: `DOC-03`, `DOC-04`.
+
+No phone, live host, real user data, credential, external service, release, tag, deployment,
+repository setting, or upstream branch changed during this closure.

@@ -120,13 +120,23 @@ async function main() {
     stage("reported");
 }
 
-try {
-    await main();
-} catch (error) {
+async function run() {
+    try {
+        await main();
+    } catch (error) {
+        console.error(error instanceof Error ? error.stack : String(error));
+        process.exitCode = 1;
+    } finally {
+        if (window && !window.isDestroyed()) window.destroy();
+        if (server) await new Promise(resolve => server.close(() => resolve()));
+        app.quit();
+    }
+}
+
+// Electron cannot finish startup while its ESM main module is top-level-awaiting app.whenReady().
+// Start the async lifecycle without blocking module evaluation so the ready event can be delivered.
+void run().catch(error => {
     console.error(error instanceof Error ? error.stack : String(error));
     process.exitCode = 1;
-} finally {
-    if (window && !window.isDestroyed()) window.destroy();
-    if (server) await new Promise(resolve => server.close(() => resolve()));
     app.quit();
-}
+});
