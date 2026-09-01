@@ -147,6 +147,27 @@ Keychain behavior, instrumented credential hydration/ACL behavior, dashboard Aut
 reconciliation, literal next-login discovery, watchdog recovery, client/message behavior, or the
 historical host. Those limits keep LIVE-01, DOC-03, and SEC-15 open.
 
+## Locked-Keychain preflight stopped at the ciphertext gate
+
+On 2026-09-01, a read-only SEC-15 preflight validated the current-user login-Keychain path, confirmed
+that Keychain Access was available for an owner-only native unlock without passing a password to the
+agent, found no pre-existing `com.gator.server` launchd job or plist, and confirmed both dynamically
+discovered loopback listeners returned HTTP 200 with exact `{"ok":true}`. No Keychain item or
+configuration value was read.
+
+The live `config.db` returned exact `ok` from a no-follow, read-only, query-only `PRAGMA quick_check`,
+but contained zero `config.key='secrets'` rows and zero encrypted-envelope entries. Both retained
+stopped-state recovery copies passed the same integrity check and had the same empty-vault result.
+Consequently, this Mac has no ciphertext whose preservation a locked-Keychain packaged startup could
+demonstrate. The drill stopped at that fail-closed gate: the Keychain was not locked, Gator was not
+stopped, no launchd job or file was created, and the repository remained clean. Gator's primary
+health route was rechecked afterward and remained exact success.
+
+SEC-15 therefore remains open for a real packaged launchd run with a deliberately available,
+nonempty encrypted-vault fixture. Do not silently manufacture a credential in the owner's live
+configuration merely to satisfy the evidence requirement; a separately approved isolated-state
+fixture or a future naturally configured test host is required.
+
 ## Metadata-only Send Later inventory
 
 On 2026-09-01, a no-follow, read-only, query-only SQLite statement confirmed that this Mac's live

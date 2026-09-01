@@ -2689,8 +2689,10 @@ does not lose them.
   24/24 and the complete BBD unit suite passes 1,915/1,915 with typecheck and scoped lint. Unknown
   passthrough fields can still be stored until ARCH-04 removes that compatibility boundary. The
   encrypted-metadata guard prevents silent discard but cannot recover an already-corrupt
-  row. SEC-15 remains open only for the required locked/unavailable-Keychain test under the real
-  packaged launchd context.
+  row. A 2026-09-01 current-Mac preflight found no encrypted `secrets` row in the live database or
+  either retained recovery copy, so it stopped before locking the Keychain: an empty-vault startup
+  cannot prove ciphertext preservation. SEC-15 remains open for the required nonempty-vault
+  locked/unavailable-Keychain test under the real packaged launchd context.
 - **SEC-08:** completed 2026-08-31. bbd and the Electron shell now give every direct child process a
   minimal reviewed environment; real-child canaries prove ambient signing, cloud, Keychain, `BBD_*`,
   and test secrets do not cross the boundary. A frozen AST inventory covers all 14 production bbd
@@ -4967,6 +4969,16 @@ another speculative implementation batch.
 
 **Done when:** locked-Keychain startup loses no ciphertext and exposes no plaintext; attempts to store a
 new secret follow the explicit policy; no secret-like legacy field reaches an API/config event.
+
+**Current-Mac reconciliation (2026-09-01):** The live `config.db` and both retained stopped-state
+recovery copies returned exact `ok` from read-only `PRAGMA quick_check`, but all three contained zero
+`config.key='secrets'` rows and zero encrypted-envelope entries. The safety review therefore stopped
+before locking the login Keychain, stopping Gator, or creating a launchd job. Gator remained healthy
+with exact `{"ok":true}`, and the worktree remained clean. Existing source tests still prove the
+fail-closed write, ciphertext-preservation, and response/event-redaction policies, but this Mac does
+not currently supply the nonempty ciphertext fixture required to validate their packaged locked-
+Keychain composition. SEC-15 remains unchecked; do not replace this missing evidence with a vacuous
+empty-vault launch or by inventing a credential in the owner's live configuration.
 
 ### [ ] SEC-16 — Close protocol and network hardening residuals — P2, L, [dev]
 
@@ -23425,3 +23437,38 @@ running as its own macOS user.
 Together with the recorded fresh/migrated mode, symlink, permission-failure, ACL, Time Machine,
 packaged-daemon, and real different-UID evidence, this satisfies SEC-10's completion rule. SEC-10 is
 now checked, and the ledger is **53 of 70** complete with **17 open** parents.
+
+---
+
+## 2026-09-01 remaining-work blocker reconciliation
+
+A fresh checkbox and source-reconciliation audit confirms that the ledger remains **53 of 70**
+complete with these **17 open** parents. No unchecked item has an unimplemented repository-local
+server or dashboard fix that can honestly close it without one of its recorded external acceptance
+conditions:
+
+- hosted release, repository protection, signing, and signed-artifact evidence: `REL-01`, `REL-02`,
+  `CI-03`, `PKG-06`, and `RELEASE-05`;
+- first-party client migration, adoption measurement, or owner compatibility policy: `SEC-03`,
+  `SEC-04`, `SEC-09`, and `SEC-16`;
+- owner evidence for historical credential rotation and unreachable GitHub-object disposition:
+  `SEC-12`;
+- Developer-ID/package-role, client/send, recovery, incident, or historical-host evidence: `SEC-13`,
+  `LIVE-01`, and `DOC-03`;
+- a nonempty encrypted-vault fixture for the real packaged locked-Keychain launchd drill: `SEC-15`;
+- an intentional real Messages Send Later transition, deletion-sync client exercise, or explicit
+  owner deferral of optional product residuals: `LIVE-02` and `FEATURE-08`; and
+- aggregate closure after the preceding evidence exists: `DOC-04`.
+
+The SEC-15 preflight described above found zero encrypted-vault rows in the live state and both
+retained recovery copies, so the Keychain was deliberately not locked. A separate read-only rollback
+inventory found a retained 2.0.0 app candidate but no matching pre-upgrade application-state copy in
+Gator's documented live or recovery roots; the runbook forbids treating an older binary plus newer
+state as a valid rollback. No rollback was attempted. Creating synthetic live credentials,
+scheduling or sending a real message, changing first-party clients, choosing compatibility cutovers,
+changing GitHub or production-host settings, or using Apple signing credentials all require new
+owner input or external access.
+
+This reconciliation changes no checkbox. It prevents another unattended session from repeating the
+empty-vault Keychain attempt or running a mismatched rollback merely to produce activity. The next
+substantive action must begin with the specific missing input for one of the groups above.
