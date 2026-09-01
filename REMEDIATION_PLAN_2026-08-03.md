@@ -23191,3 +23191,25 @@ hardening criteria are not satisfied. LIVE-01 and DOC-03 remain unchecked, and t
 **51 of 70** complete with **19 open** parents. No release, tag, deployment, remote configuration,
 service-control state, credential, repository setting, or upstream branch was intentionally changed.
 Network and SSH probes may have appended fixed access or authentication log entries.
+
+---
+
+## 2026-08-31 current-Mac package revalidation and no-change decision
+
+After the owner authorized maintenance only on the current Mac, a second read-only comparison proved
+that `/Applications/Gator.app` already matches the remediated local artifact across 470 regular-file
+SHA-256 entries and 14 symbolic-link targets. Embedded metadata records clean source commit
+`a1ee78ab64ff0e468803e27ad86f47efa7f44ac8`, ARM64, Node 24.19.0, and Electron 42.10.1. The complete
+local package verifier passed the matching unpacked app's sealed native manifest, exact native
+inventory, architecture, Electron fuses, local role entitlements, UI, and retired-helper exclusion.
+Strict deep signature verification passed on the installed copy; Messages had zero Gator,
+BlueBubbles, or Private API loaded-path matches; and both loopback listeners again returned exact
+minimal health while only the primary served the dashboard.
+
+The available DMG is an intentionally ad-hoc local-test artifact and must not be passed to the trusted
+production installer. Reinstalling byte-identical code would add outage and rollback risk without
+improving containment, so no app or Messages restart, reinstall, backup/restore, configuration
+change, helper unload, or remote-host action was performed. This strengthens partial SEC-13, PKG-06,
+and LIVE-01 evidence but does not supply Developer ID/notarization, phone/client/send, Keychain/Auto
+Start, or production-host acceptance. The ledger therefore remains **51 of 70** complete with **19
+open** parents.

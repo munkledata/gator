@@ -28,20 +28,45 @@ client capability.
 
 ## Packaged app and Messages access
 
-| Check                          | Result                          | Sanitized observation                                                                                                                                                                                                                                      |
-| ------------------------------ | ------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Process and daemon             | Pass                            | The installed app and its packaged daemon were running.                                                                                                                                                                                                    |
-| Unauthenticated local liveness | Pass                            | `GET /api/v1/health` returned 200 and exact `{"ok":true}`. This proves responsiveness, not aggregate subsystem health.                                                                                                                                     |
-| Dashboard                      | Pass                            | `GET /` returned 200 HTML, 24,060 bytes.                                                                                                                                                                                                                   |
-| Ping                           | Pass with documentation finding | `GET /api/v1/ping` returned the repository-tested success envelope with nested `pong: true`. This proves unauthenticated API reachability, not an authenticated operation. The operator runbook incorrectly claims the exact body is only `{"pong":true}`. |
-| Listener scope                 | Pass                            | Both Gator-owned TCP listeners were loopback-only. A request through this Mac's LAN interface was refused.                                                                                                                                                 |
-| Messages database access       | Partial pass                    | Apple's real `chat.db` is a non-symlink file and the packaged daemon had it open. No message content was queried.                                                                                                                                          |
-| Messages fallback              | Not exercised                   | Messages.app and `/usr/bin/osascript` were present; no AppleScript send was attempted.                                                                                                                                                                     |
-| Retired Private API            | Pass                            | No retired Private API payload was packaged and no Gator/legacy helper was loaded into Messages.                                                                                                                                                           |
-| Log/state permissions          | Pass                            | Gator's log directory was `0700`; `bbd.log` was `0600`; fixed startup, Keychain-unavailable, Auto Start failure, and backend crash-loop marker counts were all zero.                                                                                       |
-| Keychain at direct launch      | Observed; access not proven     | The direct packaged launch was responsive and produced no fixed secret-storage failure marker, but no Keychain operation or value was attempted.                                                                                                           |
-| Keychain under Auto Start      | Not proven                      | No `com.gator.server` LaunchAgent file or loaded job exists, so next-login/launchd behavior cannot be claimed.                                                                                                                                             |
-| Time Machine scope             | Observed                        | Both the Gator state and log roots reported excluded. Availability policy remains an owner decision.                                                                                                                                                       |
+| Check                          | Result                        | Sanitized observation                                                                                                                                                                                                                           |
+| ------------------------------ | ----------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Process and daemon             | Pass                          | The installed app and its packaged daemon were running.                                                                                                                                                                                         |
+| Unauthenticated local liveness | Pass                          | `GET /api/v1/health` returned 200 and exact `{"ok":true}`. This proves responsiveness, not aggregate subsystem health.                                                                                                                          |
+| Dashboard                      | Pass                          | `GET /` returned 200 HTML, 24,060 bytes.                                                                                                                                                                                                        |
+| Ping                           | Pass; documentation corrected | `GET /api/v1/ping` returned the repository-tested success envelope with nested `pong: true`. This proves unauthenticated API reachability, not an authenticated operation. The former bare-pong runbook example was corrected after this audit. |
+| Listener scope                 | Pass                          | Both Gator-owned TCP listeners were loopback-only. A request through this Mac's LAN interface was refused.                                                                                                                                      |
+| Messages database access       | Partial pass                  | Apple's real `chat.db` is a non-symlink file and the packaged daemon had it open. No message content was queried.                                                                                                                               |
+| Messages fallback              | Not exercised                 | Messages.app and `/usr/bin/osascript` were present; no AppleScript send was attempted.                                                                                                                                                          |
+| Retired Private API            | Pass                          | No retired Private API payload was packaged and no Gator/legacy helper was loaded into Messages.                                                                                                                                                |
+| Log/state permissions          | Pass                          | Gator's log directory was `0700`; `bbd.log` was `0600`; fixed startup, Keychain-unavailable, Auto Start failure, and backend crash-loop marker counts were all zero.                                                                            |
+| Keychain at direct launch      | Observed; access not proven   | The direct packaged launch was responsive and produced no fixed secret-storage failure marker, but no Keychain operation or value was attempted.                                                                                                |
+| Keychain under Auto Start      | Not proven                    | No `com.gator.server` LaunchAgent file or loaded job exists, so next-login/launchd behavior cannot be claimed.                                                                                                                                  |
+| Time Machine scope             | Observed                      | Both the Gator state and log roots reported excluded. Availability policy remains an owner decision.                                                                                                                                            |
+
+## Post-audit local maintenance decision
+
+After the owner authorized maintenance only on this Mac, a second read-only comparison established
+that replacement would provide no benefit:
+
+- `/Applications/Gator.app` and the current unpacked local artifact have identical SHA-256 manifests
+  for 470 regular files and identical targets for 14 symbolic links.
+- The installed metadata records Gator 2.0.15, clean source commit
+  `a1ee78ab64ff0e468803e27ad86f47efa7f44ac8`, ARM64, Node 24.19.0, and Electron 42.10.1. Subsequent
+  local commits changed documentation and test evidence only; no packaged production file changed.
+- The complete local package verifier passed the matching unpacked artifact, including the sealed
+  native manifest, exact native payload inventory, ARM64 slices, Electron fuses, role-specific local
+  entitlements, packaged UI, and absence of the retired Private API tree.
+- Strict deep signature verification passed on the installed bundle. Messages was running with zero
+  Gator, BlueBubbles, or Private API loaded-path matches.
+- Both loopback listeners again returned 200 with exact `{"ok":true}`. The primary served the 24,060-
+  byte dashboard while the API-only target returned 404 for `/`.
+
+The available DMG is deliberately ad-hoc and is not eligible for the trusted production installer.
+Because the installed bytes already match it, no reinstall, app or Messages restart, state backup or
+restore, configuration change, or helper-unload action was performed. The separate historical
+production Mac was not contacted. This strengthens partial SEC-13, PKG-06, and LIVE-01 evidence but
+does not provide Developer ID/notarization, client/send, Keychain/Auto Start, or production-host
+acceptance evidence.
 
 ## Local API and tunnel-target boundary
 
