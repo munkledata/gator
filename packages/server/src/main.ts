@@ -215,8 +215,8 @@ const backendEntry = (): string =>
         ? path.join(process.resourcesPath, "bbd", "daemon-entry.cjs")
         : path.resolve(__dirname, "../../bbd/dist/daemon-entry.cjs");
 
-/** Keep browser-served UI assets separate from Electron main/preload bundles and source maps. */
-const uiDir = (): string => path.join(__dirname, "ui");
+/** The forked daemon needs real packaged UI files because its descriptor checks cannot open ASAR entries. */
+const uiDir = (): string => (app.isPackaged ? path.join(process.resourcesPath, "ui") : path.join(__dirname, "ui"));
 
 const appResourcesDir = (): string =>
     app.isPackaged ? path.join(process.resourcesPath, "appResources") : path.resolve(__dirname, "../appResources");

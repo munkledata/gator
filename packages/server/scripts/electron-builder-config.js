@@ -76,8 +76,8 @@ module.exports = {
         "output": "releases",
         "buildResources": "appResources"
     },
-    // Archive application JavaScript and browser assets. Native addons are the only application
-    // files unpacked; bbd and reviewed native resources remain explicit extraResources.
+    // Archive application JavaScript. Native addons are the only application files unpacked; the
+    // dashboard, bbd, and reviewed native resources remain explicit extraResources.
     "asar": {
         // Do not let Electron Builder expand a whole module directory merely because it contains a
         // native addon. The explicit rule below is the complete unpacked application-code policy.
@@ -92,6 +92,10 @@ module.exports = {
     // Ship only the native addons reviewed for the ARM64 product. The packages also publish
     // foreign-platform prebuilds and redundant vendor copies that the runtime never loads.
     "files": [
+        // The utility-process daemon serves the dashboard with OS-level descriptor checks, which
+        // require normal files rather than Electron's virtual app.asar entries.
+        "!dist/ui",
+        "!dist/ui/**",
         "!node_modules/better-sqlite3/prebuilds/darwin-x64.node",
         "!node_modules/better-sqlite3/prebuilds/linux-arm64.node",
         "!node_modules/better-sqlite3/prebuilds/linux-x64.node",
@@ -109,6 +113,7 @@ module.exports = {
     // bindings; node-mac-* for contacts/permissions, which degrade gracefully if absent).
     // The forked process resolves these from resources/bbd/node_modules.
     "extraResources": [
+        { "from": "dist/ui", "to": "ui" },
         {
             "from": "appResources",
             "to": "appResources",

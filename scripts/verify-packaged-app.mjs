@@ -30,7 +30,7 @@ const APP_RESOURCES_PREFIX = "packages/server/appResources/";
 const APP_ARCHIVE = "Contents/Resources/app.asar";
 const APP_UNPACKED = "Contents/Resources/app.asar.unpacked";
 const APP_LOGICAL_ROOT = "Contents/Resources/app";
-const UI_ROOT = "Contents/Resources/app/dist/ui";
+const UI_ROOT = "Contents/Resources/ui";
 const UI_INDEX = `${UI_ROOT}/index.html`;
 const UI_MANIFEST = `${UI_ROOT}/.vite/manifest.json`;
 const MAX_UI_METADATA_BYTES = 4 * 1024 * 1024;
@@ -171,7 +171,7 @@ export const REQUIRED_FILES = [
     "Contents/MacOS/Gator",
     "Contents/Info.plist",
     APP_ARCHIVE,
-    // Browser assets are isolated from Electron's main/preload bundles and source maps.
+    // Browser assets are real signed resources so the forked daemon can securely open them by fd.
     UI_INDEX,
     UI_MANIFEST,
     ...REQUIRED_UI_FILES,
@@ -318,8 +318,8 @@ export const REQUIRED_FRAMEWORK_SYMLINKS = {
 // Gator packages are Apple-Silicon-only. Keep retired Intel daemon paths explicitly forbidden so
 // an old build artifact cannot silently re-enter a signed ARM64 application.
 export const UNSUPPORTED_NATIVE_PAYLOADS = [
-    // Application JavaScript and UI assets must be archived; a legacy unpacked app tree would make
-    // them directly replaceable by the runtime account if installation ownership regressed.
+    // Application JavaScript must be archived; a legacy unpacked app tree would make it directly
+    // replaceable by the runtime account if installation ownership regressed.
     APP_LOGICAL_ROOT,
     "Contents/Resources/default_app.asar",
     "Contents/Resources/appResources/macos/daemons/gator-rcs/x86/gator-rcs",
@@ -1683,6 +1683,11 @@ export function verifyPackagedApp(
     const archiveView = prepareAppArchive(app);
     APP_ARCHIVE_VIEWS.set(appKey, archiveView);
     try {
+        assert.equal(
+            pathEntryExists(path.join(archiveView.extractedRoot, "dist", "ui")),
+            false,
+            "packaged browser UI must remain outside app.asar for OS-backed file serving"
+        );
         const activeArchitectureFiles = expected.flatMap(architecture => ARCHITECTURE_SPECIFIC_FILES[architecture]);
         const activeArchitectureResources = expected.flatMap(
             architecture => ARCHITECTURE_SPECIFIC_RESOURCES[architecture]
@@ -1699,7 +1704,8 @@ export function verifyPackagedApp(
         // leaf files would still permit an unreviewed symlink elsewhere to escape the signed bundle.
         for (const [relative, description] of [
             ["Contents/Resources/bbd", "daemon application tree"],
-            ["Contents/Resources/appResources", "application resources tree"]
+            ["Contents/Resources/appResources", "application resources tree"],
+            [UI_ROOT, "browser UI tree"]
         ]) {
             assertSafeResourceTree(app, relative, description);
         }

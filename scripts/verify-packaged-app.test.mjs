@@ -253,7 +253,7 @@ function fakePackage(outputDirectory = "mac-arm64") {
         fs.mkdirSync(path.dirname(target), { recursive: true });
         fs.copyFileSync(source, target);
     }
-    const uiRoot = path.join(app, "Contents/Resources/app/dist/ui");
+    const uiRoot = path.join(app, "Contents/Resources/ui");
     const uiFiles = [
         "favicon.ico",
         "logo192.png",
@@ -413,7 +413,8 @@ test("packaging smoke independently verifies the signature and curated runtime a
     const run = successfulRun(app, "arm64", calls);
 
     assert.equal(verifyPackagedApp(root, { run }), app);
-    assert.ok(REQUIRED_FILES.includes("Contents/Resources/app/dist/ui/index.html"));
+    assert.ok(REQUIRED_FILES.includes("Contents/Resources/ui/index.html"));
+    assert.ok(!REQUIRED_FILES.includes("Contents/Resources/app/dist/ui/index.html"));
     assert.ok(!REQUIRED_FILES.includes("Contents/Resources/app/dist/index.html"));
     assert.ok(REQUIRED_FILES.includes("Contents/Resources/appResources/native-binary-manifest.json"));
     assert.ok(REQUIRED_FILES.includes("Contents/Resources/appResources/THIRD_PARTY_NOTICES.txt"));
@@ -448,6 +449,15 @@ test("packaging smoke independently verifies the signature and curated runtime a
     assert.equal(calls.at(-1).command, process.execPath);
     assert.ok(ELECTRON_RUNTIME_FILES.some(relative => relative.includes("Electron Framework")));
     assert.ok(ELECTRON_RUNTIME_FILES.some(relative => relative.includes("chrome_crashpad_handler")));
+});
+
+test("packaging smoke requires the served dashboard to remain outside app.asar", () => {
+    const { root, app } = fakePackage();
+    const archivedUi = path.join(app, "Contents/Resources/app/dist/ui");
+    fs.mkdirSync(archivedUi, { recursive: true });
+    fs.writeFileSync(path.join(archivedUi, "index.html"), "unused archived dashboard");
+
+    assert.throws(() => verifyPackagedApp(root, { run: signatureOnlyRun }), /browser UI must remain outside app\.asar/);
 });
 
 test("package verification rejects the retired x64 output before external inspection", () => {
@@ -745,7 +755,7 @@ test("packaging smoke checks every Electron fuse wire in one executable", () => 
 
 test("packaging smoke requires every UI asset referenced by index.html", () => {
     const { root, app } = fakePackage();
-    fs.rmSync(path.join(app, "Contents/Resources/app/dist/ui/favicon.ico"));
+    fs.rmSync(path.join(app, "Contents/Resources/ui/favicon.ico"));
 
     assert.throws(
         () => verifyPackagedApp(root, { run: signatureOnlyRun }),
@@ -755,7 +765,7 @@ test("packaging smoke requires every UI asset referenced by index.html", () => {
 
 test("packaging smoke rejects broken Vite chunk relationships", () => {
     const { root, app } = fakePackage();
-    const manifestPath = path.join(app, "Contents/Resources/app/dist/ui/.vite/manifest.json");
+    const manifestPath = path.join(app, "Contents/Resources/ui/.vite/manifest.json");
     const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
     manifest["index.html"].dynamicImports = ["private/missing-entry.tsx"];
     fs.writeFileSync(manifestPath, JSON.stringify(manifest));
@@ -768,7 +778,7 @@ test("packaging smoke rejects broken Vite chunk relationships", () => {
 
 test("packaging smoke uses tag-specific HTML attributes", () => {
     const scriptFixture = fakePackage();
-    const scriptIndex = path.join(scriptFixture.app, "Contents/Resources/app/dist/ui/index.html");
+    const scriptIndex = path.join(scriptFixture.app, "Contents/Resources/ui/index.html");
     fs.writeFileSync(
         scriptIndex,
         fs
@@ -784,7 +794,7 @@ test("packaging smoke uses tag-specific HTML attributes", () => {
     );
 
     const linkFixture = fakePackage();
-    const linkIndex = path.join(linkFixture.app, "Contents/Resources/app/dist/ui/index.html");
+    const linkIndex = path.join(linkFixture.app, "Contents/Resources/ui/index.html");
     fs.writeFileSync(
         linkIndex,
         fs
@@ -802,7 +812,7 @@ test("packaging smoke uses tag-specific HTML attributes", () => {
 
 test("packaging smoke rejects base URL rewriting in the UI index", () => {
     const { root, app } = fakePackage();
-    const index = path.join(app, "Contents/Resources/app/dist/ui/index.html");
+    const index = path.join(app, "Contents/Resources/ui/index.html");
     fs.writeFileSync(
         index,
         fs.readFileSync(index, "utf8").replace("<head>", '<head><base href="https://outside.invalid/">')
@@ -813,7 +823,7 @@ test("packaging smoke rejects base URL rewriting in the UI index", () => {
 
 test("packaging smoke binds HTML entry assets to the Vite index entry", () => {
     const { root, app } = fakePackage();
-    const manifestPath = path.join(app, "Contents/Resources/app/dist/ui/.vite/manifest.json");
+    const manifestPath = path.join(app, "Contents/Resources/ui/.vite/manifest.json");
     const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
     manifest["index.html"].file = "assets/runtime.js";
     fs.writeFileSync(manifestPath, JSON.stringify(manifest));
@@ -826,7 +836,7 @@ test("packaging smoke binds HTML entry assets to the Vite index entry", () => {
 
 test("packaging smoke requires a single canonical Vite index entry", () => {
     const { root, app } = fakePackage();
-    const manifestPath = path.join(app, "Contents/Resources/app/dist/ui/.vite/manifest.json");
+    const manifestPath = path.join(app, "Contents/Resources/ui/.vite/manifest.json");
     const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
     delete manifest["index.html"].isEntry;
     fs.writeFileSync(manifestPath, JSON.stringify(manifest));
@@ -839,7 +849,7 @@ test("packaging smoke requires a single canonical Vite index entry", () => {
 
 test("packaging smoke requires fixed static assets used outside the Vite graph", () => {
     const { root, app } = fakePackage();
-    fs.rmSync(path.join(app, "Contents/Resources/app/dist/ui/tray-icon-dark.png"));
+    fs.rmSync(path.join(app, "Contents/Resources/ui/tray-icon-dark.png"));
 
     assert.throws(
         () => verifyPackagedApp(root, { run: signatureOnlyRun }),
