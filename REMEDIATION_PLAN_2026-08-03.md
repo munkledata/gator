@@ -1,8 +1,8 @@
 # Gator Repository Remediation Plan
 
 > **Created:** 2026-08-03
-> **Status:** Implementation in progress; 48 of 70 work items are complete. The complete ledger was
-> reconciled against the current tree and hosted verification evidence through 2026-08-31 UTC; 22 items
+> **Status:** Implementation in progress; 49 of 70 work items are complete. The complete ledger was
+> reconciled against the current tree and hosted verification evidence through 2026-08-31 UTC; 21 items
 > remain open for the exact owner, client, hosted, native-provenance, or live-host evidence recorded
 > below.
 > **Scope:** Architecture, security, feature correctness, packages, build/release, testing,
@@ -2440,21 +2440,22 @@ does not lose them.
   asynchronous focus restoration, and inert external/native boundaries are covered in Playwright.
   The final gate passes 1,265 UI unit tests, 5/5 static accessibility guards, and 86/86 browser tests,
   plus typecheck, lint, production build, bundle guard, whitespace checks, and skeptical review.
-- **UI-03:** the forced-dark theme enables and tests automatic text contrast on its bright primary
-  action color, and its reviewed debug, warning, and error log colors meet normal-text contrast on
-  both body and card surfaces. The Proxy Setup server address no longer uses CSS `grey`; it uses the
-  theme's secondary-text token, which is locked to at least 4.5:1 on both surfaces. Shared theme
-  handling now selects dark text for bright red filled controls and underlines content links, and the
-  browser checkpoint waits for finite UI transitions before measuring stable rendered colors.
+- **UI-03:** completed 2026-08-31. The forced-dark theme enables and tests automatic text contrast on
+  its bright primary action color, and its reviewed debug, warning, and error log colors meet
+  normal-text contrast on both body and card surfaces. The Proxy Setup server address no longer uses
+  CSS `grey`; it uses the theme's secondary-text token, which is locked to at least 4.5:1 on both
+  surfaces. Shared theme handling now selects dark text for bright red filled controls and underlines
+  content links. The browser checkpoint waits for finite UI transitions before measuring stable
+  rendered colors.
   Contacts placeholder/address badges use the primary palette's automatic dark text, Pagination has
   named controls and hides its one-page disabled shell, and highlighted Menu items now use black text
   on the existing `#6081a5` hover surface. That pair measures 5.18:1 while the hover surface remains
-  3.03:1 against the surrounding card. The focused theme suite passes 10/10, Contacts passes 5/5,
+  3.03:1 against the surrounding card. The focused theme suite passes 9/9, Contacts passes 5/5,
   and Message Backup passes 41/41; UI typecheck and lint also pass. The aggregate browser run passes
-  6/6 across setup, the authenticated shell, all 11
-  routes, representative information dialogs/popovers/menu state, and the walkthrough keyboard
-  sequence. The connection-settings and walkthrough Zrok notes now use the theme's semantic blue
-  foreground/background pair, and the enrollment warning uses the semantic yellow pair; rendered
+  6/6 across setup, the authenticated shell, all 11 routes, representative information
+  dialogs/popovers/menu state, and the walkthrough keyboard sequence. The connection-settings and
+  walkthrough Zrok notes now use the theme's semantic blue foreground/background pair, and the
+  enrollment warning uses the semantic yellow pair; rendered
   contrast measures 9.35:1 and 9.46:1 respectively. The current navigation route also has a bold
   label and 3px inset marker, so it no longer relies on text color alone. A later isolated headless
   review retained and visually inspected every current route at a 720x450 CSS viewport with device
@@ -2465,8 +2466,8 @@ does not lose them.
   That review found and repaired the one forced-colors hover state whose normal background highlight
   was flattened by the system palette; it now has a system-color outline and a permanent browser
   regression assertion. The 720px layout is a 200%-layout equivalent, not genuine browser UI zoom.
-  UI-03 remains open for genuine browser zoom, assistive-technology review, and packaged-Mac
-  acceptance.
+  Genuine zoom, assistive-technology review, OS color management, and packaged-Mac acceptance remain
+  LIVE-01 evidence rather than part of this forced-dark renderer contrast item.
 - **UI-05:** completed 2026-08-31. The fixed sidebar is now a responsive Mantine `AppShell`: desktop
   navigation appears at 768px, smaller screens use a named keyboard-accessible drawer, and an open
   drawer closes when the viewport crosses into the desktop layout. All production tables use
@@ -5251,7 +5252,7 @@ with Enter/Space, and passes keyboard Playwright coverage.
 **Done when:** no unsupported legacy token remains, page heading order is logical, and the accessibility
 tree exposes named navigation, main content, and dialogs.
 
-### [ ] UI-03 — Correct color contrast — P1, S, [dev]
+### [x] UI-03 — Correct color contrast — P1, S, [dev]
 
 - Choose a darker primary green or enable/test Mantine `autoContrast`.
 - Replace low-contrast debug log colors and audit status/error/disabled/link colors in the current
@@ -22962,3 +22963,46 @@ UI-05 is now checked, bringing the ledger to **48 of 70** complete with these **
 
 No live host, phone, real user data, credential, external service, release, tag, deployment,
 repository setting, or upstream branch changed during this closure.
+
+---
+
+## 2026-08-31 UI-03 forced-dark contrast closure
+
+UI-03's literal contrast and non-color status criteria are complete. The shared forced-dark theme
+enables Mantine automatic contrast, pins its luminance threshold, assigns accessible semantic error,
+placeholder, dimmed, secondary-text, log, border, and hover colors, and keeps content links visibly
+underlined. Unit thresholds require at least 4.5:1 for normal text and 3:1 for meaningful boundaries
+on both body and card surfaces. Real-Chromium Axe scans cover every route and representative states,
+while the permanent forced-colors case requires the hovered menu item to retain a distinct solid
+2-pixel system-color outline.
+
+The recorded visual audit reviewed every route plus separate normal, focus, hover, disabled, and
+error captures. Its populated follow-up reviewed seven normal/forced-colors pairs—14 screenshots—
+covering alert type/read state, every scheduled-message state, every log severity, and representative
+interactions. Those session-local screenshots were visually inspected and recorded as evidence; the
+Done clause requires the review, not committed image artifacts. The review found the forced-colors
+hover defect, and the permanent browser regression above preserves its fix.
+
+Status meaning is textual rather than color-only: scheduled messages render
+`Pending`/`Sending`/`Sent`/`Failed`; alerts render `Warning`/`Information`/`Error` and `Read`/`Unread`;
+and logs render `Fatal`/`Error`/`Warning`/`Info`/`Debug`/`Trace`. Icons, weight, dimming, and color are
+supplemental rather than the sole signal.
+
+Focused current-head verification under Node 24.19.0 passed the theme and three status-table suites
+**22/22** and the permanent real-Chromium forced-colors case **1/1**. Only this ledger changed for the
+closure; no production or test source required a rewrite. This proves the current forced-dark built
+renderer and Chromium-emulated forced colors. Genuine browser zoom, VoiceOver or other assistive
+technology, OS-level color management, and packaged-Mac rendering remain LIVE-01 evidence.
+
+UI-03 is now checked, bringing the ledger to **49 of 70** complete with these **21 open** parents:
+
+- hosted/release: `REL-01`, `REL-02`, `CI-03`, `RELEASE-05`;
+- security/client/owner evidence: `SEC-03`, `SEC-04`, `SEC-06`, `SEC-09`, `SEC-10`, `SEC-12`,
+  `SEC-13`, `SEC-15`, `SEC-16`;
+- reproducibility/native: `PKG-06`;
+- architecture/product decisions: `ARCH-05`, `FEATURE-08`;
+- live-host validation: `LIVE-01`, `LIVE-02`, `LIVE-03`;
+- documentation/drills: `DOC-03`, `DOC-04`.
+
+No live host, phone, assistive technology, real user data, credential, external service, release,
+tag, deployment, repository setting, or upstream branch changed during this closure.
