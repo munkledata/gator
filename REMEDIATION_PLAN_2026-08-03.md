@@ -3112,9 +3112,11 @@ does not lose them.
   Engine.IO 3, and strict Host/Origin rejection after compatibility evidence supports that cutover.
 - **DOC-03:** `docs/OPERATOR_RUNBOOK.md` now covers supported local install boundaries, backup and
   restore, rollback, password/device response, Keychain failure, RCS recovery, public-ingress
-  containment, redacted logs, incidents, and the blocked production release checklist. This remains
-  open for stopped-state restore/rollback/incident/RCS drills and a signed, notarized, stapled
-  artifact acceptance run on a clean Mac.
+  containment, redacted logs, incidents, and the blocked production release checklist. The current-
+  Mac stopped whole-state backup/restore drill is now recorded in the dated live-host report. This
+  remains open for a matching binary-and-state rollback, credential/public-ingress incident drill,
+  RCS recovery drill, any owner-adopted watchdog drill, final trusted-release commands, and a signed,
+  notarized, stapled artifact acceptance run on a clean Mac.
 - **UI-04:** Zrok token/reserved-name controls, Contacts search, Dynamic DNS, TLS, and Cloudflare DDNS
   now have real label/description/error associations, unique IDs, focused invalid states, restrained
   live feedback, and named busy regions. Cloudflare also preserves a redacted token on blank save and
@@ -5475,7 +5477,9 @@ response, watchdog checks/drill, and signed/notarized/stapled artifact inspectio
 synthetic values; production-host history remains clearly separated in `PROD_OPS.md`, and the RCS
 runbook owns its detailed pairing/recovery boundaries. No independent documentation-source gap
 remains. DOC-03 stays unchecked for final commands after the trusted release workflow exists plus
-stopped restore/rollback/incident/RCS/watchdog drills and clean-Mac signed artifact acceptance.
+a matching binary-and-state rollback, credential/public-ingress incident drill, RCS recovery drill,
+any owner-adopted watchdog drill, and clean-Mac signed artifact acceptance. The current-Mac stopped
+whole-state backup/restore drill is recorded in the dated live-host report.
 
 ### [ ] DOC-04 — Close this plan with evidence — P2, ongoing
 
@@ -23209,7 +23213,67 @@ minimal health while only the primary served the dashboard.
 The available DMG is an intentionally ad-hoc local-test artifact and must not be passed to the trusted
 production installer. Reinstalling byte-identical code would add outage and rollback risk without
 improving containment, so no app or Messages restart, reinstall, backup/restore, configuration
-change, helper unload, or remote-host action was performed. This strengthens partial SEC-13, PKG-06,
-and LIVE-01 evidence but does not supply Developer ID/notarization, phone/client/send, Keychain/Auto
-Start, or production-host acceptance. The ledger therefore remains **51 of 70** complete with **19
-open** parents.
+change, helper unload, or remote-host action was performed at that package-revalidation checkpoint.
+This strengthens partial SEC-13, PKG-06, and LIVE-01 evidence but does not supply Developer
+ID/notarization, phone/client/send, literal next-login, or production-host acceptance. The ledger
+therefore remains **51 of 70** complete with **19 open** parents.
+
+---
+
+## 2026-08-31 current-Mac stopped-state restore and transient launchd checkpoint (partial)
+
+After explicit owner authorization for local changes on this Mac only, Gator quit cleanly and the
+stopped-state gate reached zero installed-bundle processes, zero state-root handles, and zero
+transient Singleton/RCS-refresh entries. All eight state databases—`config.db`, `rcs.db`,
+`send-idempotency.db`, `scheduled-send-idempotency.db`, `Cookies`, `DIPS`, `SharedStorage`, and
+`Trust Tokens`—returned exact `ok` from `PRAGMA quick_check` under query-only mode. Three initially
+returned SQLite error 14 through a strictly read-only open because their stopped WAL-mode
+coordination files were absent; a controlled query-only normal open left database hashes unchanged,
+created only the expected empty WAL/owner-only SHM coordination files, and those files were retained
+in the whole-state copy.
+
+The complete state root was copied with `ditto` to the owner-only, FileVault-backed
+`~/Library/Application Support/gator-recovery/pre-maintenance-20260901T053651Z/state`. The copy had
+78 regular files, no symbolic links, a matching manifest, and 8/8 successful database checks. The
+pre-restore state was moved intact to `pre-restore-original-state`; the verified copy was restored to
+a fresh normal state root without merging; permissions and all eight databases passed again; and the
+packaged app reopened with exact health on both loopback listeners, the expected primary dashboard,
+and the API-only SPA refusal. The retained backup and preserved original later revalidated with
+matching 78-file SHA-256 manifests, owner-only modes, and 8/8 readable backup databases. Both are on
+the same internal volume beneath a recovery root that received a persistent Time Machine exclusion,
+and no Time Machine destination exists, so they provide rollback but not disk-failure protection and
+remain retained.
+
+The operator runbook now validates all eight known application-state databases before and after a
+staged whole-state copy or restore. Its `.incomplete` staging paths are renamed only after every
+database check passes, so an interrupted copy is not presented as a completed backup or live state.
+
+For partial Auto Start evidence without writing a setup or Auto Start row, the current production
+writer—unchanged from the installed build's recorded source commit—created a transient per-user
+LaunchAgent inside the existing owner-only LaunchAgents directory. It contained only the exact
+label, installed executable, `RunAtLoad=true`, and `KeepAlive=false`. The file's strict structure,
+ownership, `0644` mode, single-link status, and no-partial checks passed.
+
+After a clean quit, manual GUI-domain bootstrap made launchd run the exact installed app; the sole
+main process had launchd as its parent and both loopback listeners became exactly healthy within
+seven seconds. The primary/API-only route boundary, strict deep verification by `codesign`, and
+retired-helper absence remained intact. The complete log and the new log segment had zero matches
+across 13 fixed vault/Keychain/Auto Start failure markers, the startup-error log remained absent, and
+no SecurityAgent window was visible at the bounded post-launch observation. Gator's automatic
+Keychain availability/data-key path was not instrumented, so credential hydration and ACL behavior
+were not proven.
+
+Packaged boot reconciliation observed the unchanged effective `unset` intent and removed the
+transient plist while the validation job remained loaded for inspection. Exact-label bootout then
+succeeded; the job, processes, plist, and partial files were all absent. A normal direct launch
+returned Gator to healthy service with Auto Start still off. The operator used no phone, external
+client, or credential; read or sent no message; and made no remote-host connection, release,
+deployment, repository-setting, or upstream-branch change. The operator did not inspect, export, or
+directly mutate a Keychain value.
+
+This completes the current-Mac stopped application-state backup/restore drill and supplies partial
+manual-launchd-path evidence. It does not complete binary rollback, locked/unavailable-Keychain
+handling, instrumented credential hydration/ACL behavior, dashboard Auto Start reconciliation,
+literal next-login launch, public/client/failure recovery, watchdog recovery, or historical
+production-host disposition. LIVE-01, DOC-03, and SEC-15 remain unchecked; the ledger remains **51
+of 70** complete with **19 open** parents.

@@ -242,24 +242,192 @@ manually, and treat that result as a release blocker rather than increasing kill
 ## Offline application-state backup
 
 The following example uses only synthetic destinations. Choose an owner-only encrypted destination
-and substitute its path. Quit Gator first so every SQLite database and sidecar file is consistent.
+and substitute its path. First inventory and boot out every operator-installed watchdog so nothing
+can relaunch Gator during the copy; only then change the confirmation variable to `yes`. The
+parenthesized block runs in a fail-closed subshell, so a failed gate cannot fall through to the
+publication rename.
 
 ```bash
-GATOR_STATE_DIR="$HOME/Library/Application Support/gator-server"
-GATOR_BACKUP_DIR="/Volumes/ExampleBackup/Gator/state-YYYYMMDD-HHMMSS"
+(
+  set -euo pipefail
 
-osascript -e 'quit app "Gator"'
-# Confirm Gator and its helper processes have exited before continuing.
-install -d -m 700 "$GATOR_BACKUP_DIR"
-ditto "$GATOR_STATE_DIR" "$GATOR_BACKUP_DIR"
-chmod -R u+rwX,go-rwx "$GATOR_BACKUP_DIR"
-test -f "$GATOR_BACKUP_DIR/config.db"
-sqlite3 "$GATOR_BACKUP_DIR/config.db" 'PRAGMA quick_check;'
+  GATOR_STATE_DIR="$HOME/Library/Application Support/gator-server"
+  GATOR_BACKUP_DIR="/Volumes/ExampleBackup/Gator/state-YYYYMMDD-HHMMSS"
+  # Change this to yes only after inventorying and booting out every operator-installed watchdog.
+  GATOR_WATCHDOG_DISABLED_CONFIRMED="no"
+
+  path_is_absent() {
+    test ! -e "$1" && test ! -L "$1"
+  }
+
+  move_directory_exact() {
+    local source="$1" destination="$2" source_identity
+    test -d "$source" && test ! -L "$source" || {
+      echo "Move source is not a direct directory: ${source}" >&2
+      return 2
+    }
+    source_identity="$(/usr/bin/stat -f '%d:%i' "$source")" || return 2
+    path_is_absent "$destination" || {
+      echo "Move destination is no longer absent: ${destination}" >&2
+      return 2
+    }
+    if /bin/mv -n "$source" "$destination"; then
+      if path_is_absent "$source" && test -d "$destination" && test ! -L "$destination" &&
+        test "$(/usr/bin/stat -f '%d:%i' "$destination")" = "$source_identity"
+      then
+        return 0
+      fi
+    elif test -d "$source" && test ! -L "$source" && path_is_absent "$destination" &&
+      test "$(/usr/bin/stat -f '%d:%i' "$source")" = "$source_identity"
+    then
+      echo "Directory move failed without changing either path" >&2
+      return 1
+    fi
+    echo "CRITICAL: directory move ended in an ambiguous state; inspect both exact paths" >&2
+    return 2
+  }
+
+  assert_private_root() {
+    local directory="$1"
+    test -d "$directory" && test ! -L "$directory" || return 1
+    test "$(/usr/bin/stat -f '%u' "$directory")" = "$(/usr/bin/id -u)" || return 1
+    test "$(/usr/bin/stat -f '%Lp' "$directory")" = "700" || return 1
+  }
+
+  assert_private_nonsymlink_tree() {
+    local directory="$1" first_link
+    assert_private_root "$directory" || return 1
+    first_link="$(/usr/bin/find "$directory" -type l -print -quit)" || return 1
+    test -z "$first_link" || {
+      echo "Gator state contains an unexpected symbolic link" >&2
+      return 1
+    }
+  }
+
+  assert_gator_stopped() {
+    local state_root="$1" entry lsof_output lsof_status pgrep_status
+    if /usr/bin/pgrep -f '^/Applications/Gator\.app/' >/dev/null; then
+      echo "Gator still has an installed-bundle process" >&2
+      return 1
+    else
+      pgrep_status=$?
+    fi
+    test "$pgrep_status" -eq 1 || {
+      echo "The Gator process check itself failed" >&2
+      return 1
+    }
+    if lsof_output="$(/usr/sbin/lsof -nP +D "$state_root" 2>&1)"; then
+      echo "Gator state still has an open handle" >&2
+      return 1
+    else
+      lsof_status=$?
+    fi
+    test "$lsof_status" -eq 1 && test -z "$lsof_output" || {
+      echo "The state-handle check itself failed" >&2
+      return 1
+    }
+    for entry in SingletonCookie SingletonLock SingletonSocket rcs-refresh.sock; do
+      if test -e "${state_root}/${entry}" || test -L "${state_root}/${entry}"; then
+        echo "Gator still has a transient runtime entry: ${entry}" >&2
+        return 1
+      fi
+    done
+  }
+
+  verify_gator_databases() {
+    local directory="$1" database result database_path
+    for database in \
+      config.db \
+      rcs.db \
+      send-idempotency.db \
+      scheduled-send-idempotency.db \
+      Cookies \
+      DIPS \
+      SharedStorage \
+      "Trust Tokens"
+    do
+      database_path="${directory}/${database}"
+      test -f "$database_path" && test ! -L "$database_path" || {
+        echo "Missing or unsafe Gator database: ${database}" >&2
+        return 1
+      }
+      test "$(/usr/bin/stat -f '%u' "$database_path")" = "$(/usr/bin/id -u)" || return 1
+      test "$(/usr/bin/stat -f '%l' "$database_path")" = "1" || return 1
+      result="$(/usr/bin/sqlite3 -nofollow -safe -batch -bail "$database_path" \
+        'PRAGMA query_only=ON; PRAGMA quick_check;')" || return 1
+      test "$result" = "ok" || {
+        echo "Gator database check failed: ${database}" >&2
+        return 1
+      }
+    done
+  }
+
+  test "$GATOR_WATCHDOG_DISABLED_CONFIRMED" = "yes" || {
+    echo "Inventory and disable every operator-installed Gator watchdog first" >&2
+    exit 1
+  }
+  assert_private_root "$GATOR_STATE_DIR"
+  GATOR_STATE_DIR="$(/bin/realpath "$GATOR_STATE_DIR")"
+  GATOR_BACKUP_PARENT="$(/usr/bin/dirname "$GATOR_BACKUP_DIR")"
+  GATOR_BACKUP_NAME="$(/usr/bin/basename "$GATOR_BACKUP_DIR")"
+  test -d "$GATOR_BACKUP_PARENT"
+  GATOR_BACKUP_PARENT="$(/bin/realpath "$GATOR_BACKUP_PARENT")"
+  test "$(/usr/bin/stat -f '%u' "$GATOR_BACKUP_PARENT")" = "$(/usr/bin/id -u)"
+  test "$(/usr/bin/stat -f '%Lp' "$GATOR_BACKUP_PARENT")" = "700"
+  test "$GATOR_BACKUP_NAME" != "." && test "$GATOR_BACKUP_NAME" != ".."
+  GATOR_BACKUP_DIR="${GATOR_BACKUP_PARENT}/${GATOR_BACKUP_NAME}"
+  GATOR_BACKUP_STAGE="${GATOR_BACKUP_DIR}.incomplete"
+  case "${GATOR_BACKUP_DIR}/" in
+    "${GATOR_STATE_DIR}/"*) echo "Backup destination cannot be inside live state" >&2; exit 1 ;;
+  esac
+  path_is_absent "$GATOR_BACKUP_DIR" || {
+    echo "Backup destination already exists" >&2
+    exit 1
+  }
+  path_is_absent "$GATOR_BACKUP_STAGE" || {
+    echo "Backup staging path already exists" >&2
+    exit 1
+  }
+  /usr/bin/osascript -e 'tell application id "com.gator.server" to quit'
+  for attempt in {1..20}; do
+    assert_gator_stopped "$GATOR_STATE_DIR" >/dev/null 2>&1 && break
+    /bin/sleep 1
+  done
+  assert_gator_stopped "$GATOR_STATE_DIR"
+  assert_private_nonsymlink_tree "$GATOR_STATE_DIR"
+  verify_gator_databases "$GATOR_STATE_DIR"
+
+  /usr/bin/install -d -m 700 "$GATOR_BACKUP_STAGE"
+  /usr/bin/ditto "$GATOR_STATE_DIR" "$GATOR_BACKUP_STAGE"
+  assert_gator_stopped "$GATOR_STATE_DIR"
+  assert_private_nonsymlink_tree "$GATOR_STATE_DIR"
+  assert_private_nonsymlink_tree "$GATOR_BACKUP_STAGE"
+  /bin/chmod -RN "$GATOR_BACKUP_STAGE"
+  /bin/chmod -R u+rwX,go-rwx "$GATOR_BACKUP_STAGE"
+  verify_gator_databases "$GATOR_BACKUP_STAGE"
+  assert_gator_stopped "$GATOR_STATE_DIR"
+  if move_directory_exact "$GATOR_BACKUP_STAGE" "$GATOR_BACKUP_DIR"; then
+    :
+  else
+    exit $?
+  fi
+  echo "Stopped-state backup verified and published"
+)
 ```
 
-`PRAGMA quick_check` must print `ok`. A successful copy does not prove vaulted credentials can be
-decrypted: the original login-Keychain data key must still be present. Never delete or replace the
-Gator secrets data-key item while diagnosing a backup.
+Every `PRAGMA quick_check` must return exactly `ok`. The eight names in the example are the known Gator
+2.0.15 layout verified by the dated live-host drill. Inventory the SQLite files and update the
+allowlist before using these commands with a newer release; do not silently skip a newly owned
+database. `PRAGMA query_only=ON` prevents logical writes, but opening a stopped WAL-mode database can
+legitimately create or retain empty WAL/SHM coordination files. Keep those sidecars in the whole-
+state copy. A successful copy does not prove vaulted credentials can be decrypted: the original
+login-Keychain data key must still be present. Never delete or replace the Gator secrets data-key
+item while diagnosing a backup.
+
+The `.incomplete` directory prevents an interrupted or failed check from looking like a completed
+backup. Rename it only after all eight checks pass. If any process, open handle, transient runtime
+entry, missing database, or database check remains, stop and preserve the incomplete copy for
+diagnosis; do not upgrade or overwrite the last known-good backup.
 
 Do not copy only `config.db` while leaving its `-wal`/`-shm` files or neighboring state from another
 point in time. Back up the whole directory while the app is stopped. Back up custom certificate/key
@@ -269,30 +437,353 @@ paths separately, if configured. The message archive has its own destination and
 
 Restore only a complete, stopped-state backup to the same macOS account with the matching Keychain.
 First move the current state aside so recovery is reversible; never merge a backup into a live state
-directory.
+directory. Inventory and boot out every operator-installed watchdog before changing the confirmation
+variable to `yes`. The retained restore source receives file-structure checks only. Database
+integrity checks run on the fresh staging copy so SQLite cannot create or update coordination files
+beside the retained source.
 
 ```bash
-GATOR_STATE_DIR="$HOME/Library/Application Support/gator-server"
-GATOR_RESTORE_SOURCE="/Volumes/ExampleBackup/Gator/state-YYYYMMDD-HHMMSS"
-GATOR_PREVIOUS_STATE="${GATOR_STATE_DIR}.pre-restore-YYYYMMDD-HHMMSS"
+(
+  set -euo pipefail
 
-test -d "$GATOR_RESTORE_SOURCE"
-test -f "$GATOR_RESTORE_SOURCE/config.db"
-test ! -e "$GATOR_PREVIOUS_STATE"
-sqlite3 "$GATOR_RESTORE_SOURCE/config.db" 'PRAGMA quick_check;'
-osascript -e 'quit app "Gator"'
-# Confirm Gator and its helper processes have exited before continuing.
-mv "$GATOR_STATE_DIR" "$GATOR_PREVIOUS_STATE"
-ditto "$GATOR_RESTORE_SOURCE" "$GATOR_STATE_DIR"
-chmod -R u+rwX,go-rwx "$GATOR_STATE_DIR"
-open -a Gator
+  GATOR_STATE_DIR="$HOME/Library/Application Support/gator-server"
+  GATOR_RESTORE_SOURCE="/Volumes/ExampleBackup/Gator/state-YYYYMMDD-HHMMSS"
+  # Change this to yes only after inventorying and booting out every operator-installed watchdog.
+  GATOR_WATCHDOG_DISABLED_CONFIRMED="no"
+
+  path_is_absent() {
+    test ! -e "$1" && test ! -L "$1"
+  }
+
+  move_directory_exact() {
+    local source="$1" destination="$2" source_identity
+    test -d "$source" && test ! -L "$source" || {
+      echo "Move source is not a direct directory: ${source}" >&2
+      return 2
+    }
+    source_identity="$(/usr/bin/stat -f '%d:%i' "$source")" || return 2
+    path_is_absent "$destination" || {
+      echo "Move destination is no longer absent: ${destination}" >&2
+      return 2
+    }
+    if /bin/mv -n "$source" "$destination"; then
+      if path_is_absent "$source" && test -d "$destination" && test ! -L "$destination" &&
+        test "$(/usr/bin/stat -f '%d:%i' "$destination")" = "$source_identity"
+      then
+        return 0
+      fi
+    elif test -d "$source" && test ! -L "$source" && path_is_absent "$destination" &&
+      test "$(/usr/bin/stat -f '%d:%i' "$source")" = "$source_identity"
+    then
+      echo "Directory move failed without changing either path" >&2
+      return 1
+    fi
+    echo "CRITICAL: directory move ended in an ambiguous state; inspect both exact paths" >&2
+    return 2
+  }
+
+  assert_private_root() {
+    local directory="$1"
+    test -d "$directory" && test ! -L "$directory" || return 1
+    test "$(/usr/bin/stat -f '%u' "$directory")" = "$(/usr/bin/id -u)" || return 1
+    test "$(/usr/bin/stat -f '%Lp' "$directory")" = "700" || return 1
+  }
+
+  assert_private_nonsymlink_tree() {
+    local directory="$1" first_link
+    assert_private_root "$directory" || return 1
+    first_link="$(/usr/bin/find "$directory" -type l -print -quit)" || return 1
+    test -z "$first_link" || {
+      echo "Gator state contains an unexpected symbolic link" >&2
+      return 1
+    }
+  }
+
+  assert_gator_stopped() {
+    local state_root="$1" entry lsof_output lsof_status pgrep_status
+    if /usr/bin/pgrep -f '^/Applications/Gator\.app/' >/dev/null; then
+      echo "Gator still has an installed-bundle process" >&2
+      return 1
+    else
+      pgrep_status=$?
+    fi
+    test "$pgrep_status" -eq 1 || {
+      echo "The Gator process check itself failed" >&2
+      return 1
+    }
+    if lsof_output="$(/usr/sbin/lsof -nP +D "$state_root" 2>&1)"; then
+      echo "Gator state still has an open handle" >&2
+      return 1
+    else
+      lsof_status=$?
+    fi
+    test "$lsof_status" -eq 1 && test -z "$lsof_output" || {
+      echo "The state-handle check itself failed" >&2
+      return 1
+    }
+    for entry in SingletonCookie SingletonLock SingletonSocket rcs-refresh.sock; do
+      if test -e "${state_root}/${entry}" || test -L "${state_root}/${entry}"; then
+        echo "Gator still has a transient runtime entry: ${entry}" >&2
+        return 1
+      fi
+    done
+  }
+
+  assert_gator_database_files() {
+    local directory="$1" database database_path
+    for database in \
+      config.db \
+      rcs.db \
+      send-idempotency.db \
+      scheduled-send-idempotency.db \
+      Cookies \
+      DIPS \
+      SharedStorage \
+      "Trust Tokens"
+    do
+      database_path="${directory}/${database}"
+      test -f "$database_path" && test ! -L "$database_path" || {
+        echo "Missing or unsafe Gator database: ${database}" >&2
+        return 1
+      }
+      test "$(/usr/bin/stat -f '%u' "$database_path")" = "$(/usr/bin/id -u)" || return 1
+      test "$(/usr/bin/stat -f '%l' "$database_path")" = "1" || return 1
+    done
+  }
+
+  verify_gator_databases() {
+    local directory="$1" database result database_path
+    assert_gator_database_files "$directory"
+    for database in \
+      config.db \
+      rcs.db \
+      send-idempotency.db \
+      scheduled-send-idempotency.db \
+      Cookies \
+      DIPS \
+      SharedStorage \
+      "Trust Tokens"
+    do
+      database_path="${directory}/${database}"
+      result="$(/usr/bin/sqlite3 -nofollow -safe -batch -bail "$database_path" \
+        'PRAGMA query_only=ON; PRAGMA quick_check;')" || return 1
+      test "$result" = "ok" || {
+        echo "Gator database check failed: ${database}" >&2
+        return 1
+      }
+    done
+  }
+
+  test "$GATOR_WATCHDOG_DISABLED_CONFIRMED" = "yes" || {
+    echo "Inventory and disable every operator-installed Gator watchdog first" >&2
+    exit 1
+  }
+  assert_private_root "$GATOR_STATE_DIR"
+  assert_private_nonsymlink_tree "$GATOR_RESTORE_SOURCE"
+  GATOR_STATE_DIR="$(/bin/realpath "$GATOR_STATE_DIR")"
+  GATOR_RESTORE_SOURCE="$(/bin/realpath "$GATOR_RESTORE_SOURCE")"
+  GATOR_PREVIOUS_STATE="${GATOR_STATE_DIR}.pre-restore-YYYYMMDD-HHMMSS"
+  GATOR_RESTORE_STAGE="${GATOR_STATE_DIR}.restore-incomplete-YYYYMMDD-HHMMSS"
+  case "${GATOR_RESTORE_SOURCE}/" in
+    "${GATOR_STATE_DIR}/"*) echo "Restore source cannot be inside live state" >&2; exit 1 ;;
+  esac
+  case "${GATOR_STATE_DIR}/" in
+    "${GATOR_RESTORE_SOURCE}/"*) echo "Live state cannot be inside restore source" >&2; exit 1 ;;
+  esac
+  path_is_absent "$GATOR_PREVIOUS_STATE" || {
+    echo "Previous-state preservation path already exists" >&2
+    exit 1
+  }
+  path_is_absent "$GATOR_RESTORE_STAGE" || {
+    echo "Restore staging path already exists" >&2
+    exit 1
+  }
+  assert_gator_database_files "$GATOR_RESTORE_SOURCE"
+
+  /usr/bin/osascript -e 'tell application id "com.gator.server" to quit'
+  for attempt in {1..20}; do
+    assert_gator_stopped "$GATOR_STATE_DIR" >/dev/null 2>&1 && break
+    /bin/sleep 1
+  done
+  assert_gator_stopped "$GATOR_STATE_DIR"
+  assert_private_nonsymlink_tree "$GATOR_STATE_DIR"
+  verify_gator_databases "$GATOR_STATE_DIR"
+
+  /usr/bin/install -d -m 700 "$GATOR_RESTORE_STAGE"
+  /usr/bin/ditto "$GATOR_RESTORE_SOURCE" "$GATOR_RESTORE_STAGE"
+  assert_gator_stopped "$GATOR_STATE_DIR"
+  assert_private_nonsymlink_tree "$GATOR_STATE_DIR"
+  assert_private_nonsymlink_tree "$GATOR_RESTORE_STAGE"
+  /bin/chmod -RN "$GATOR_RESTORE_STAGE"
+  /bin/chmod -R u+rwX,go-rwx "$GATOR_RESTORE_STAGE"
+  verify_gator_databases "$GATOR_RESTORE_STAGE"
+  assert_gator_stopped "$GATOR_STATE_DIR"
+  if move_directory_exact "$GATOR_STATE_DIR" "$GATOR_PREVIOUS_STATE"; then
+    :
+  else
+    exit $?
+  fi
+  if move_directory_exact "$GATOR_RESTORE_STAGE" "$GATOR_STATE_DIR"; then
+    :
+  else
+    GATOR_MOVE_STATUS=$?
+    test "$GATOR_MOVE_STATUS" -eq 1 || exit "$GATOR_MOVE_STATUS"
+    if move_directory_exact "$GATOR_PREVIOUS_STATE" "$GATOR_STATE_DIR"; then
+      :
+    else
+      GATOR_RECOVERY_STATUS=$?
+      echo "CRITICAL: restore publication and automatic rollback both failed" >&2
+      exit "$GATOR_RECOVERY_STATUS"
+    fi
+    echo "Restore publication failed; original state was put back" >&2
+    exit 1
+  fi
+  /usr/bin/open /Applications/Gator.app
+  echo "Verified restore published; validate health before deleting either retained state"
+)
 ```
 
-After restart, verify local authentication and each enabled service before restoring public ingress.
-If startup or credential hydration fails, quit Gator, preserve the failed restored directory, and
-move `GATOR_PREVIOUS_STATE` back. A backup moved to a different account or Mac will not decrypt
-vaulted credentials unless the original Keychain data key was migrated through an approved macOS
-Keychain process.
+The structural source check and separate staging copy keep the retained backup out of the SQLite and
+publication paths and prevent a partial copy from becoming live state. Rename the current state only
+after the source has all eight safe database files and the staging copy passes all eight integrity
+checks. If the staging rename fails cleanly with its source unchanged and the live path still absent,
+the publication block attempts an exact automatic rollback. If that recovery move fails, it stops
+critical with the preserved state retained. An ambiguous move result stops for manual inspection and
+never moves preserved state into an existing live path. After restart, verify local authentication
+and each enabled service before restoring public ingress.
+
+If startup, credential hydration, or service validation fails after publication, use a unique failed-
+restore path and move the current restored state there before putting the preserved original back.
+The following fail-closed block is for the exact `GATOR_PREVIOUS_STATE` created above; never move that
+directory into an existing live-state directory.
+
+```bash
+(
+  set -euo pipefail
+
+  GATOR_STATE_DIR="$HOME/Library/Application Support/gator-server"
+  GATOR_PREVIOUS_STATE="${GATOR_STATE_DIR}.pre-restore-YYYYMMDD-HHMMSS"
+  # Change this to yes only after inventorying and booting out every operator-installed watchdog.
+  GATOR_WATCHDOG_DISABLED_CONFIRMED="no"
+
+  path_is_absent() {
+    test ! -e "$1" && test ! -L "$1"
+  }
+
+  move_directory_exact() {
+    local source="$1" destination="$2" source_identity
+    test -d "$source" && test ! -L "$source" || {
+      echo "Move source is not a direct directory: ${source}" >&2
+      return 2
+    }
+    source_identity="$(/usr/bin/stat -f '%d:%i' "$source")" || return 2
+    path_is_absent "$destination" || {
+      echo "Move destination is no longer absent: ${destination}" >&2
+      return 2
+    }
+    if /bin/mv -n "$source" "$destination"; then
+      if path_is_absent "$source" && test -d "$destination" && test ! -L "$destination" &&
+        test "$(/usr/bin/stat -f '%d:%i' "$destination")" = "$source_identity"
+      then
+        return 0
+      fi
+    elif test -d "$source" && test ! -L "$source" && path_is_absent "$destination" &&
+      test "$(/usr/bin/stat -f '%d:%i' "$source")" = "$source_identity"
+    then
+      echo "Directory move failed without changing either path" >&2
+      return 1
+    fi
+    echo "CRITICAL: directory move ended in an ambiguous state; inspect both exact paths" >&2
+    return 2
+  }
+
+  assert_nonsymlink_tree() {
+    local directory="$1" first_link
+    first_link="$(/usr/bin/find "$directory" -type l -print -quit)" || return 1
+    test -z "$first_link"
+  }
+
+  assert_gator_stopped() {
+    local state_root="$1" entry lsof_output lsof_status pgrep_status
+    if /usr/bin/pgrep -f '^/Applications/Gator\.app/' >/dev/null; then
+      echo "Gator still has an installed-bundle process" >&2
+      return 1
+    else
+      pgrep_status=$?
+    fi
+    test "$pgrep_status" -eq 1 || return 1
+    if lsof_output="$(/usr/sbin/lsof -nP +D "$state_root" 2>&1)"; then
+      echo "Gator state still has an open handle" >&2
+      return 1
+    else
+      lsof_status=$?
+    fi
+    test "$lsof_status" -eq 1 && test -z "$lsof_output" || return 1
+    for entry in SingletonCookie SingletonLock SingletonSocket rcs-refresh.sock; do
+      test ! -e "${state_root}/${entry}" && test ! -L "${state_root}/${entry}" || return 1
+    done
+  }
+
+  test "$GATOR_WATCHDOG_DISABLED_CONFIRMED" = "yes" || {
+    echo "Inventory and disable every operator-installed Gator watchdog first" >&2
+    exit 1
+  }
+  test -d "$GATOR_STATE_DIR" && test ! -L "$GATOR_STATE_DIR"
+  test -d "$GATOR_PREVIOUS_STATE" && test ! -L "$GATOR_PREVIOUS_STATE"
+  test "$(/usr/bin/stat -f '%u' "$GATOR_STATE_DIR")" = "$(/usr/bin/id -u)"
+  test "$(/usr/bin/stat -f '%u' "$GATOR_PREVIOUS_STATE")" = "$(/usr/bin/id -u)"
+  test "$(/usr/bin/stat -f '%Lp' "$GATOR_STATE_DIR")" = "700"
+  test "$(/usr/bin/stat -f '%Lp' "$GATOR_PREVIOUS_STATE")" = "700"
+  GATOR_STATE_DIR="$(/bin/realpath "$GATOR_STATE_DIR")"
+  GATOR_PREVIOUS_STATE="$(/bin/realpath "$GATOR_PREVIOUS_STATE")"
+  GATOR_FAILED_RESTORE="${GATOR_STATE_DIR}.failed-restore-YYYYMMDD-HHMMSS"
+  case "${GATOR_PREVIOUS_STATE}/" in
+    "${GATOR_STATE_DIR}/"*) echo "Previous state cannot be inside live state" >&2; exit 1 ;;
+  esac
+  case "${GATOR_STATE_DIR}/" in
+    "${GATOR_PREVIOUS_STATE}/"*) echo "Live state cannot be inside previous state" >&2; exit 1 ;;
+  esac
+  path_is_absent "$GATOR_FAILED_RESTORE" || {
+    echo "Failed-restore preservation path already exists" >&2
+    exit 1
+  }
+
+  /usr/bin/osascript -e 'tell application id "com.gator.server" to quit'
+  for attempt in {1..20}; do
+    assert_gator_stopped "$GATOR_STATE_DIR" >/dev/null 2>&1 && break
+    /bin/sleep 1
+  done
+  assert_gator_stopped "$GATOR_STATE_DIR"
+  assert_nonsymlink_tree "$GATOR_STATE_DIR"
+  assert_nonsymlink_tree "$GATOR_PREVIOUS_STATE"
+  assert_gator_stopped "$GATOR_STATE_DIR"
+  if move_directory_exact "$GATOR_STATE_DIR" "$GATOR_FAILED_RESTORE"; then
+    :
+  else
+    exit $?
+  fi
+  if move_directory_exact "$GATOR_PREVIOUS_STATE" "$GATOR_STATE_DIR"; then
+    :
+  else
+    GATOR_MOVE_STATUS=$?
+    test "$GATOR_MOVE_STATUS" -eq 1 || exit "$GATOR_MOVE_STATUS"
+    if move_directory_exact "$GATOR_FAILED_RESTORE" "$GATOR_STATE_DIR"; then
+      :
+    else
+      GATOR_RECOVERY_STATUS=$?
+      echo "CRITICAL: original-state restore and failed-state recovery both failed" >&2
+      exit "$GATOR_RECOVERY_STATUS"
+    fi
+    echo "Original-state restore failed; failed restored state was put back" >&2
+    exit 1
+  fi
+  /usr/bin/open /Applications/Gator.app
+  echo "Original state restored; retain the failed restored state for diagnosis"
+)
+```
+
+A backup moved to a different account or Mac will not decrypt vaulted credentials unless the
+original Keychain data key was migrated through an approved macOS Keychain process.
 
 **Reset Gator is not a restore tool.** It deletes selected configuration database files and the
 message cursor, then returns to first-run setup. It does not import a message archive, prove secure

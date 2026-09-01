@@ -9,11 +9,20 @@ active through a separate reachable host. This initial session made no administr
 that host. A separately authorized, non-administrative follow-up is recorded in
 [`PROD_HOST_VALIDATION_2026-08-31.md`](PROD_HOST_VALIDATION_2026-08-31.md).
 
-The session was non-administrative and made no persistent service or account configuration changes.
-Its HTTP, DNS, and Engine.IO probes could create transient sessions or fixed access-log entries. It
-did not send messages, read message bodies, print credentials or private endpoints, unlock Keychain
-items, change settings, start or stop services, inject failures, enroll zrok, or use an authenticated
-client capability.
+The initial session was non-administrative and made no persistent service or account configuration
+changes. Its HTTP, DNS, and Engine.IO probes could create transient sessions or fixed access-log
+entries. The operator did not send messages, read message bodies, print credentials or private
+endpoints, directly unlock a Keychain item, change settings, start or stop services, inject failures,
+enroll zrok, or use an authenticated client capability.
+
+A later owner-authorized maintenance drill on this Mac stopped and restarted Gator, created and
+restored an owner-only stopped-state recovery copy, and transiently bootstrapped and removed one
+GUI-domain launchd job. That follow-up is recorded below. The operator did not send a message, read
+message content or a credential, change Gator configuration, use a phone or client, or contact the
+historical production host. The operator did not inspect, export, or directly mutate a Keychain
+value. The only configuration values queried or output were the non-secret setup and Auto Start
+keys; whole-database integrity checks exposed no row values, only exact `ok` results or SQLite error
+metadata.
 
 ## Evidence identity
 
@@ -28,25 +37,26 @@ client capability.
 
 ## Packaged app and Messages access
 
-| Check                          | Result                        | Sanitized observation                                                                                                                                                                                                                           |
-| ------------------------------ | ----------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Process and daemon             | Pass                          | The installed app and its packaged daemon were running.                                                                                                                                                                                         |
-| Unauthenticated local liveness | Pass                          | `GET /api/v1/health` returned 200 and exact `{"ok":true}`. This proves responsiveness, not aggregate subsystem health.                                                                                                                          |
-| Dashboard                      | Pass                          | `GET /` returned 200 HTML, 24,060 bytes.                                                                                                                                                                                                        |
-| Ping                           | Pass; documentation corrected | `GET /api/v1/ping` returned the repository-tested success envelope with nested `pong: true`. This proves unauthenticated API reachability, not an authenticated operation. The former bare-pong runbook example was corrected after this audit. |
-| Listener scope                 | Pass                          | Both Gator-owned TCP listeners were loopback-only. A request through this Mac's LAN interface was refused.                                                                                                                                      |
-| Messages database access       | Partial pass                  | Apple's real `chat.db` is a non-symlink file and the packaged daemon had it open. No message content was queried.                                                                                                                               |
-| Messages fallback              | Not exercised                 | Messages.app and `/usr/bin/osascript` were present; no AppleScript send was attempted.                                                                                                                                                          |
-| Retired Private API            | Pass                          | No retired Private API payload was packaged and no Gator/legacy helper was loaded into Messages.                                                                                                                                                |
-| Log/state permissions          | Pass                          | Gator's log directory was `0700`; `bbd.log` was `0600`; fixed startup, Keychain-unavailable, Auto Start failure, and backend crash-loop marker counts were all zero.                                                                            |
-| Keychain at direct launch      | Observed; access not proven   | The direct packaged launch was responsive and produced no fixed secret-storage failure marker, but no Keychain operation or value was attempted.                                                                                                |
-| Keychain under Auto Start      | Not proven                    | No `com.gator.server` LaunchAgent file or loaded job exists, so next-login/launchd behavior cannot be claimed.                                                                                                                                  |
-| Time Machine scope             | Observed                      | Both the Gator state and log roots reported excluded. Availability policy remains an owner decision.                                                                                                                                            |
+| Check                              | Result                        | Sanitized observation                                                                                                                                                                                                                                                       |
+| ---------------------------------- | ----------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Process and daemon                 | Pass                          | The installed app and its packaged daemon were running.                                                                                                                                                                                                                     |
+| Unauthenticated local liveness     | Pass                          | `GET /api/v1/health` returned 200 and exact `{"ok":true}`. This proves responsiveness, not aggregate subsystem health.                                                                                                                                                      |
+| Dashboard                          | Pass                          | `GET /` returned 200 HTML, 24,060 bytes.                                                                                                                                                                                                                                    |
+| Ping                               | Pass; documentation corrected | `GET /api/v1/ping` returned the repository-tested success envelope with nested `pong: true`. This proves unauthenticated API reachability, not an authenticated operation. The former bare-pong runbook example was corrected after this audit.                             |
+| Listener scope                     | Pass                          | Both Gator-owned TCP listeners were loopback-only. A request through this Mac's LAN interface was refused.                                                                                                                                                                  |
+| Messages database access           | Partial pass                  | Apple's real `chat.db` is a non-symlink file and the packaged daemon had it open. No message content was queried.                                                                                                                                                           |
+| Messages fallback                  | Not exercised                 | Messages.app and `/usr/bin/osascript` were present; no AppleScript send was attempted.                                                                                                                                                                                      |
+| Retired Private API                | Pass                          | No retired Private API payload was packaged and no Gator/legacy helper was loaded into Messages.                                                                                                                                                                            |
+| Log/state permissions              | Pass                          | Gator's log directory was `0700`; `bbd.log` was `0600`; fixed startup, Keychain-unavailable, Auto Start failure, and backend crash-loop marker counts were all zero.                                                                                                        |
+| Keychain at direct launch          | Observed; access not proven   | App-internal Keychain I/O is required by the production startup path, and direct launch produced no blocking prompt or fixed secret-storage failure marker. The operator read no Keychain value; credential hydration and ACL behavior were not independently instrumented. |
+| Manual GUI-domain launchd start    | Partial pass                  | A transient per-user job started the exact installed packaged app. No SecurityAgent window was visible during the bounded observation and no fixed Keychain/Auto Start failure marker appeared. Internal Keychain results were not independently instrumented.              |
+| UI Auto Start / literal next login | Not proven                    | The packaged UI setting, visible saved/reconcile state, and an actual logout/login launch were not exercised. The transient manual bootstrap does not prove macOS next-login discovery, credential hydration, or ACL behavior.                                              |
+| Time Machine scope                 | Observed                      | Both the Gator state and log roots reported excluded. Availability policy remains an owner decision.                                                                                                                                                                        |
 
 ## Post-audit local maintenance decision
 
 After the owner authorized maintenance only on this Mac, a second read-only comparison established
-that replacement would provide no benefit:
+that replacement would provide no benefit at that package-revalidation checkpoint:
 
 - `/Applications/Gator.app` and the current unpacked local artifact have identical SHA-256 manifests
   for 470 regular files and identical targets for 14 symbolic links.
@@ -63,10 +73,79 @@ that replacement would provide no benefit:
 
 The available DMG is deliberately ad-hoc and is not eligible for the trusted production installer.
 Because the installed bytes already match it, no reinstall, app or Messages restart, state backup or
-restore, configuration change, or helper-unload action was performed. The separate historical
-production Mac was not contacted. This strengthens partial SEC-13, PKG-06, and LIVE-01 evidence but
-does not provide Developer ID/notarization, client/send, Keychain/Auto Start, or production-host
-acceptance evidence.
+restore, configuration change, or helper-unload action was performed at that checkpoint. The
+separate historical production Mac was not contacted. The later stopped-state and transient
+launchd drill below changed that current-Mac runtime history, but did not change the no-reinstall
+decision. This strengthens partial SEC-13, PKG-06, and LIVE-01 evidence but does not provide
+Developer ID/notarization, client/send, literal next-login, or production-host acceptance evidence.
+
+## Owner-authorized stopped-state recovery and transient launchd drill
+
+The owner authorized local maintenance on this Mac only. The historical production host was not
+contacted. The drill began from clean repository commit
+`c5780be4cd3e04c64d44b41eb1683a8266e0b20d`. Gator first quit through its bundle identity. Before
+copying state, there were zero processes whose command began with the installed Gator bundle path,
+zero open handles beneath the state root, and no `SingletonCookie`, `SingletonLock`,
+`SingletonSocket`, or `rcs-refresh.sock` entry, including a broken symbolic link.
+
+This installation contains eight SQLite databases: `config.db`, `rcs.db`,
+`send-idempotency.db`, `scheduled-send-idempotency.db`, `Cookies`, `DIPS`, `SharedStorage`, and
+`Trust Tokens`. An initial strictly read-only check returned SQLite error 14, `unable to open
+database file`, for three stopped WAL-mode databases whose coordination files were absent. No
+process or open handle contradicted the stopped-state gate. A controlled normal open with
+`PRAGMA query_only=ON` then returned exact `ok` from `PRAGMA quick_check` for all eight databases
+without changing their database-file hashes. It created zero-byte WAL files and owner-only SHM
+coordination files for those three databases; they were retained and copied with the rest of the
+state rather than being discarded.
+
+The complete state root was copied with `ditto` into the owner-only recovery run at
+`~/Library/Application Support/gator-recovery/pre-maintenance-20260901T053651Z`. The copy contained
+78 regular files, no symbolic links, and all eight databases again returned exact `ok`. A restore
+drill then moved the original state intact to `pre-restore-original-state`, copied the verified
+backup into a fresh normal state path without merging, rechecked all eight databases, and confirmed
+owner-only permissions plus the original effective setup-required/Auto-Start-`unset` state. Gator
+reopened normally: both loopback listeners returned exact `{"ok":true}`, the primary served the
+24,060-byte dashboard, and the API-only listener continued to refuse the SPA. After the later
+launchd drill, the retained backup and preserved original still had matching 78-file SHA-256
+manifests and all eight backup databases still returned exact `ok`.
+
+Both retained recovery copies and their parent are mode `0700` and are encrypted at rest by
+FileVault. The recovery root received a persistent Time Machine exclusion during the drill, and no
+Time Machine destination is configured. Because both copies remain on this Mac's same internal
+volume, they provide local rollback protection only, not disk-failure protection. Keep them for at
+least 14 days after full validation and do not delete the last known-good copy until another
+encrypted backup exists.
+
+For the Auto Start seam, the current production `AutoStartService` implementation—unchanged from the
+installed build's recorded source commit—created a transient `com.gator.server.plist` for the exact
+installed executable. The file was a current-user-owned, regular, single-link `0644` plist with
+exactly four keys: the expected label, the sole installed executable argument, `RunAtLoad=true`, and
+`KeepAlive=false`. It had no environment or output/error-log keys and left no partial file.
+
+After another clean quit, `launchctl bootstrap` loaded that exact job in the current GUI-user
+domain. Within seven seconds, launchd reported the exact program running, the sole main Gator
+process had launchd as its parent, and both loopback-only listeners returned exact health. The
+primary dashboard and API-only refusal boundary were unchanged. The full Gator log and the bytes
+added during the drill contained zero matches for 13 fixed vault/Keychain/Auto Start failure
+markers; the startup-error log remained absent; no SecurityAgent window was visible at the bounded
+post-launch observation; Messages had zero retired-helper loaded-path matches; and strict deep
+verification by `codesign` still passed. Gator startup performs automatic Keychain availability and
+data-key operations before serving health. Those operations were not independently instrumented, so
+the absence of a visible prompt or failure marker does not prove credential hydration or ACL
+behavior.
+
+Effective Auto Start intent remained `unset`; no canonical or legacy Auto Start row was added.
+Packaged boot reconciliation removed the transient plist while the already-loaded validation job
+remained observable. Exact-label `launchctl bootout` then succeeded, the job and all packaged
+processes stopped, and no plist or partial file remained. A normal direct launch restored healthy
+service with no loaded validation job or Auto Start file.
+
+This completes a stopped application-state backup/restore drill and proves that manual launchd
+bootstrap in this GUI-user domain can run the installed packaged app. It does not prove a matching
+binary-and-state rollback, cross-Mac/account restore, older-schema migration, locked or unavailable
+Keychain behavior, instrumented credential hydration/ACL behavior, dashboard Auto Start
+reconciliation, literal next-login discovery, watchdog recovery, client/message behavior, or the
+historical host. Those limits keep LIVE-01, DOC-03, and SEC-15 open.
 
 ## Local API and tunnel-target boundary
 
@@ -147,6 +226,10 @@ curl --max-time 5 http://127.0.0.1:1234/api/v1/health
 lsof -nP -a -c Gator -iTCP -sTCP:LISTEN
 launchctl print "gui/$(id -u)/com.gator.server"
 launchctl print "gui/$(id -u)/com.gator.watchdog"
+sqlite3 <each-stopped-database-copy> 'PRAGMA query_only=ON; PRAGMA quick_check;'
+ditto <stopped-whole-state-root> <owner-only-recovery-copy>
+launchctl bootstrap "gui/$(id -u)" <transient-per-user-plist>
+launchctl bootout "gui/$(id -u)/com.gator.server"
 stat <Messages-database-path>          # metadata only
 lsof <Messages-database-path>          # open-file ownership only
 rg -c <fixed-failure-marker> <owner-only-Gator-logs>
@@ -174,9 +257,10 @@ peer/device name, private address, token, password, or private hostname is inclu
 3. Replace the historical production Mac's unproven development-signed build, retire its loaded
    Private API helper, and resolve the Caddy, DNS, SSH/FDA, remote-desktop, Tailscale, sharing,
    firewall, Docker, log, and backup findings recorded in the linked report.
-4. Inventory any owner-named watchdog, then, in a maintenance window, enable and verify Gator Auto
-   Start, observe a next-login Keychain launch, and run a bounded recovery drill if a watchdog is
-   required.
+4. The transient manual-bootstrap/bootout drill is complete. Still enable Auto Start through the
+   packaged UI, verify its visible saved/reconcile status, perform a literal next-login launch, and
+   exercise a credential-backed operation while monitoring for a blocking ACL prompt. A watchdog
+   drill is required only if the owner adopts an external watchdog.
 5. With test clients and synthetic content, prove exactly-once socket/webhook/push fanout and bounded
    `chat.db`/helper failure recovery without recording private message content.
 6. If zrok is intended, enroll it with the owner and validate the public hop from an external client;
