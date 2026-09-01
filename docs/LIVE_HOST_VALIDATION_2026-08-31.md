@@ -147,6 +147,21 @@ Keychain behavior, instrumented credential hydration/ACL behavior, dashboard Aut
 reconciliation, literal next-login discovery, watchdog recovery, client/message behavior, or the
 historical host. Those limits keep LIVE-01, DOC-03, and SEC-15 open.
 
+## Metadata-only Send Later inventory
+
+On 2026-09-01, a no-follow, read-only, query-only SQLite statement confirmed that this Mac's live
+Messages `message` table has the `date`, `date_delivered`, `date_read`, `is_sent`, `schedule_state`,
+and `schedule_type` columns. A second statement selected only distinct numeric combinations of
+`schedule_type`, `schedule_state`, and `is_sent` where `schedule_type=2`; it returned no rows.
+Boolean existence checks likewise returned `scheduled_present=0`, `pending_present=0`, and
+`sent_present=0`. No message text, person, chat, identifier, date value, or row count was selected or
+output, and no message was created, scheduled, changed, or sent.
+
+The required columns are present, but this database currently supplies no real row from which to
+observe a creation-to-send transition. Existing synthetic regressions remain deliberately defensive
+about the unconfirmed sent-state and date behavior. LIVE-02 stays open until a real scheduled message
+can be observed at creation and after delivery.
+
 ## Metadata-only group-event observation
 
 On 2026-09-01, a no-follow, read-only, query-only SQLite statement inspected only the distinct

@@ -5406,6 +5406,16 @@ new tracked work item rather than an optimistic documentation update.
 **Done when:** behavior is documented from a real current macOS Messages database and automated tests
 encode the observed transition.
 
+**Current-Mac reconciliation (2026-09-01):** A no-follow, read-only, query-only statement confirmed
+that the live Messages `message` table has the `date`, `date_delivered`, `date_read`, `is_sent`,
+`schedule_state`, and `schedule_type` columns. A query selecting only distinct numeric
+`schedule_type`, `schedule_state`, and `is_sent` combinations where `schedule_type=2` returned no
+rows; separate existence checks returned
+`scheduled_present=0|pending_present=0|sent_present=0`. No message content, person, chat, identifier,
+date value, or row count was selected or output, and no message was created, scheduled, changed, or
+sent. This Mac currently provides no real transition to encode, so LIVE-02 remains unchecked pending
+an intentionally scheduled message and its observed delivery.
+
 ### [x] LIVE-03 — Resolve group-action constants — P3, S, [prod-mac]
 
 Trigger feasible leave/icon/background/group changes and observe whether action types 3 and 5 appear.
@@ -23359,3 +23369,20 @@ required a password. No workaround was attempted. SEC-10 remains unchecked for a
 different-local-user denial, headless-entrypoint exclusion acceptance, and explicit owner acceptance
 of the documented same-user SQLite pathname race. The ledger remains **52 of 70** complete with **18
 open** parents.
+
+---
+
+## 2026-09-01 LIVE-02 current-Mac Send Later inventory (partial)
+
+A no-follow, read-only, query-only inspection confirmed that this Mac's live Messages database has
+the expected six scheduling-related columns but no `schedule_type=2` rows. Distinct numeric state
+selection produced no rows, and existence checks returned
+`scheduled_present=0|pending_present=0|sent_present=0`. The query selected no message content,
+person, chat, identifier, date value, or row count, and it created, scheduled, changed, and sent
+nothing.
+
+With no live scheduled row, this observation cannot resolve the post-send `schedule_state` or whether
+Apple rewrites the scheduled `date` at delivery. Existing synthetic tests intentionally cover both
+date possibilities and rely on `is_sent` to end pending suppression, but they are not a substitute
+for the required current-Mac transition. LIVE-02 remains unchecked, and the ledger remains **52 of
+70** complete with **18 open** parents.
