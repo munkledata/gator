@@ -5389,13 +5389,23 @@ new tracked work item rather than an optimistic documentation update.
 **Done when:** behavior is documented from a real current macOS Messages database and automated tests
 encode the observed transition.
 
-### [ ] LIVE-03 — Resolve group-action constants — P3, S, [prod-mac]
+### [x] LIVE-03 — Resolve group-action constants — P3, S, [prod-mac]
 
 Trigger feasible leave/icon/background/group changes and observe whether action types 3 and 5 appear.
 Keep unknown values safely serialized and labeled unknown until evidence exists; do not guess names.
 
 **Done when:** observed values are documented/tested, or the plan records a dated unsuccessful
 observation and retains safe unknown handling.
+
+**Current-Mac reconciliation (2026-09-01):** A no-follow, read-only, query-only statement selected
+only the distinct numeric `group_action_type` values for `item_type=3` from this Mac's live Messages
+database. It returned `0`, `3`, and `4`; no message text, chat title, handle, GUID, timestamp, row
+count, or other row value was selected or output, and no group action was triggered. This confirms
+that value `3` exists locally and that value `5` was absent, but it supplies no defensible semantic
+name for `3`. Values `3` and `5` therefore remain deliberately unnamed. The constants test prevents
+either from quietly becoming a named action, and focused serializer coverage proves both raw numeric
+values survive for a client's generic unknown-event handling. This satisfies the item's explicit
+dated unsuccessful-observation alternative without guessing or modifying a real conversation.
 
 ### [ ] FEATURE-08 — Preserve deletion sync; resolve true residuals — P2/P3, L, [dev/prod-mac/client]
 
@@ -23277,3 +23287,20 @@ handling, instrumented credential hydration/ACL behavior, dashboard Auto Start r
 literal next-login launch, public/client/failure recovery, watchdog recovery, or historical
 production-host disposition. LIVE-01, DOC-03, and SEC-15 remain unchecked; the ledger remains **51
 of 70** complete with **19 open** parents.
+
+---
+
+## 2026-09-01 LIVE-03 metadata-only group-event checkpoint
+
+The owner-authorized local follow-up queried only distinct numeric `group_action_type` values for
+`item_type=3` through a no-follow, read-only, query-only connection to this Mac's live Messages
+database. The exact returned set was `0`, `3`, and `4`. It did not select or output message content,
+chat titles, handles, GUIDs, timestamps, row counts, or other row values, and it made no group or
+conversation change. The observation confirms that value `3` is present and value `5` is absent on
+this Mac, but cannot assign a semantic name to `3`.
+
+The server still deliberately leaves both values unnamed. Existing constant coverage prevents their
+speculative promotion, and a focused serializer regression now proves raw values `3` and `5` survive
+unchanged for generic unknown-event handling. The focused messaging and constants run passes 42/42.
+This is the dated unsuccessful-semantic observation expressly allowed by LIVE-03's completion rule,
+so LIVE-03 is now checked. The ledger is **52 of 70** complete with **18 open** parents.

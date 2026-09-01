@@ -147,6 +147,20 @@ Keychain behavior, instrumented credential hydration/ACL behavior, dashboard Aut
 reconciliation, literal next-login discovery, watchdog recovery, client/message behavior, or the
 historical host. Those limits keep LIVE-01, DOC-03, and SEC-15 open.
 
+## Metadata-only group-event observation
+
+On 2026-09-01, a no-follow, read-only, query-only SQLite statement inspected only the distinct
+numeric `group_action_type` values for `item_type=3` in this Mac's live Messages database. It
+returned `0`, `3`, and `4`. No message text, chat title, handle, GUID, timestamp, row count, or other
+row value was selected or output; no conversation or group setting was changed. Value `3` is
+therefore present on this Mac and value `5` was not present, but the metadata-only observation cannot
+identify what `3` means.
+
+The server deliberately keeps both `3` and `5` unnamed rather than assigning a speculative label,
+and focused serialization coverage proves either raw numeric value survives for clients' generic
+unknown-event handling. This is the dated unsuccessful-semantic observation allowed by LIVE-03's
+completion rule; LIVE-03 is complete without sending or changing a real group conversation.
+
 ## Local API and tunnel-target boundary
 
 The second Gator listener was the daemon's loopback-only, ephemeral tunnel target. The port is
@@ -230,6 +244,8 @@ sqlite3 <each-stopped-database-copy> 'PRAGMA query_only=ON; PRAGMA quick_check;'
 ditto <stopped-whole-state-root> <owner-only-recovery-copy>
 launchctl bootstrap "gui/$(id -u)" <transient-per-user-plist>
 launchctl bootout "gui/$(id -u)/com.gator.server"
+sqlite3 -nofollow -readonly <Messages-database-path> \
+  'PRAGMA query_only=ON; SELECT DISTINCT group_action_type FROM message WHERE item_type=3;'
 stat <Messages-database-path>          # metadata only
 lsof <Messages-database-path>          # open-file ownership only
 rg -c <fixed-failure-marker> <owner-only-Gator-logs>

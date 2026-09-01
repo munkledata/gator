@@ -589,6 +589,18 @@ test("serializeMessage projects a row to the v1 DTO with date + reaction decodin
     assert.equal(serializeMessage({ guid: "g", associated_message_type: 5 }).associatedMessageType, "5");
 });
 
+test("serializeMessage preserves unnamed group-event actions as raw numeric values", () => {
+    for (const groupActionType of [3, 5]) {
+        const dto = serializeMessage({
+            guid: `group-event-${groupActionType}`,
+            item_type: 3,
+            group_action_type: groupActionType
+        });
+        assert.equal(dto.itemType, 3);
+        assert.equal(dto.groupActionType, groupActionType);
+    }
+});
+
 test("serializeMessage decodes emoji + sticker tapbacks (macOS 15+) and carries the glyph", () => {
     // Emoji tapback: type 2006/3006 → "emoji"/"-emoji", glyph surfaced from associated_message_emoji.
     const add = serializeMessage({ guid: "g", associated_message_type: 2006, associated_message_emoji: "🎉" });
