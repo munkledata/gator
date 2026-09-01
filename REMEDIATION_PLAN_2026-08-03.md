@@ -3652,19 +3652,20 @@ cases; memory stays bounded during a repeatable load test.
 **Done when:** a deliberately failing CI check prevents publishing; an ordinary `master` push creates
 no release; a protected tag/manual run is the only publishing path.
 
-**Source reconciliation (2026-08-29):** Production publishing remains disabled at every repository
-entrypoint. The manual workflow now evaluates the complete reusable CI graph from its selected ref,
-serializes same-ref attempts without cancellation, references the `production` environment, and can
-reach only a fixed failing terminal job after CI succeeds. Ordinary `master` pushes cannot invoke it.
-REL-01 is repository-source complete and remains unchecked for default-branch deployment, required-
-check and environment protection, deliberately failing/clean hosted proof, and the later trusted
-publishing terminal owned by REL-02/RELEASE-05.
+**Source reconciliation (updated 2026-08-31):** Production publication remains manual-only. The
+workflow requires a protected stable tag already reachable from the default branch, evaluates the
+complete reusable CI graph at that exact commit, serializes same-ref attempts without cancellation,
+uses the `production` environment for temporary signing/notarization credentials, attests the fixed
+candidate bytes, and creates an explicit-assets-only draft release last. Ordinary `master` pushes
+cannot invoke it. REL-01 is repository-source complete and remains unchecked for enforced required
+checks, protected-tag and environment settings, and controlled failing/clean hosted release-path
+proof; trusted signing and attestation evidence remain REL-02/RELEASE-05.
 
-**Hosted reconciliation (2026-08-31):** the containment is deployed on the default branch, and clean
-hosted CI passes. Draft PR `#1` proved a root-test failure propagates through the aggregate CI gate,
-but it did not invoke the manual release workflow or its publishing terminal. REL-01 remains unchecked
-for enforced required checks, production-environment protection, and a controlled failing release-path
-proof before the later trusted terminal can replace deliberate containment.
+**Hosted reconciliation (2026-08-31):** the manual-only trigger and aggregate CI are deployed on the
+default branch. Draft PR `#1` proved a root-test failure propagates through the aggregate CI gate, but
+it did not invoke the manual release workflow or its draft-publication terminal. REL-01 remains
+unchecked for enforced required checks, protected-tag and production-environment settings, and a
+controlled failing release-path proof that no draft or artifact publication occurs.
 
 ### [ ] REL-02 — Add trusted production signing and contain local-development signing — P0, L, [network/owner/prod-mac]
 
