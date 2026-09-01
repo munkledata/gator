@@ -2823,9 +2823,10 @@ does not lose them.
   observed the packaged internal daemon running while independent checks found all five categories
   `Excluded`; matching installed source wires that inventory into the daemon's awaited, best-effort
   startup path. Sticky status does not prove which launch first applied it. RELEASE-04 retired the
-  separate standalone headless artifact, so no second headless-product acceptance applies. This
-  remains open for a different-user check and the accepted same-user pathname race around SQLite's
-  path-only open.
+  separate standalone headless artifact, so no second headless-product acceptance applies. A later
+  owner-approved different-UID check denied read and traversal access to all three independent roots.
+  This remains open only for explicit owner acceptance of the same-user pathname race around
+  SQLite's path-only open.
 - **SEC-14:** error-report ingestion now combines server-side pre-fingerprint redaction with exact
   aggregate counts, deterministic samples (first 10 and every 100th occurrence), source/global
   budgets, 2,000 fingerprints, 1 MiB/category, a 32 MiB total quota, and 30-day retention. Ingestion
@@ -4835,13 +4836,17 @@ one regular file; the exact external `bluebubbles-helper/uploads/gator-server` c
 two directories and one regular file. One live socket and three Electron Singleton symbolic links
 were counted separately. State, effective logs, Find My keys, private temporary storage, and the exact
 external Gator upload-staging child each returned Time Machine `Excluded`. A `sudo -n` readability
-probe as `nobody` stopped without prompting because a password was required, so this does not prove
-the literal different-user denial. The installed Electron application's bundled internal daemon was
-running while independent checks found all five categories `Excluded`; matching installed source
-wires that inventory into the daemon's awaited, best-effort startup path. Sticky status does not
-prove which launch first applied it. RELEASE-04 confirms there is no supported standalone headless
-product requiring a separate acceptance run. SEC-10 remains open for the literal different-user
-check and the accepted same-user pathname race around SQLite's path-only open.
+probe as `nobody` initially stopped without prompting because a password was required. The owner then
+approved one native administrator prompt for a fixed follow-up command. That command verified the
+built-in `nobody` identity and returned `PASS` for state, logs, and external staging only after both
+read and search/traversal access were denied for each independent root. It listed and opened no child
+and changed no file; state-root denial also covers its Find My and private-temporary descendants.
+The installed Electron application's bundled internal daemon was running while independent checks
+found all five categories `Excluded`; matching installed source wires that inventory into the
+daemon's awaited, best-effort startup path. Sticky status does not prove which launch first applied
+it. RELEASE-04 confirms there is no supported standalone headless product requiring a separate
+acceptance run. SEC-10 remains open only for explicit owner acceptance of the same-user pathname race
+around SQLite's path-only open.
 
 The ordinary Electron preferences plist was a current-user, single-link `0600` regular file without
 an extended ACL but remained Time Machine `Included`; no contents were inspected. It is outside the
@@ -23369,14 +23374,18 @@ an extended ACL but remained Time Machine `Included`; no contents were inspected
 source-defined sensitive or message-derived runtime inventory, so this evidence does not claim that
 every Gator-owned preference or cache path is excluded.
 
-A noninteractive different-user readability probe stopped without prompting because `sudo -n`
-required a password. No workaround was attempted. The shipped Electron application's bundled
-internal daemon was running while independent checks found all five categories `Excluded`; matching
-installed source wires that inventory into the daemon's awaited, best-effort startup path. Sticky
-status does not prove which launch first applied it. RELEASE-04 retired the separate standalone
-headless artifact, so no second headless-product acceptance remains. SEC-10 stays unchecked for a
-real different-local-user denial and explicit owner acceptance of the documented same-user SQLite
-pathname race. The ledger remains **52 of 70** complete with **18 open** parents.
+The initial noninteractive different-user probe stopped without prompting because `sudo -n` required
+a password. The owner then approved one native administrator prompt for a fixed follow-up command.
+Running as the built-in `nobody` identity, it returned exact `PASS` results for state, logs, and
+external staging only after both read and search/traversal access were denied for each independent
+root. It listed and opened no child and changed no file; state-root denial also covers its Find My
+and private-temporary descendants. The shipped Electron application's bundled internal daemon was
+running while independent checks found all five categories `Excluded`; matching installed source
+wires that inventory into the daemon's awaited, best-effort startup path. Sticky status does not
+prove which launch first applied it. RELEASE-04 retired the separate standalone headless artifact,
+so no second headless-product acceptance remains. SEC-10 stays unchecked only for explicit owner
+acceptance of the documented same-user SQLite pathname race. The ledger remains **52 of 70** complete
+with **18 open** parents.
 
 ---
 

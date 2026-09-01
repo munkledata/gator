@@ -188,15 +188,20 @@ links, which were counted separately rather than misclassified as regular sensit
 
 The five production exclusion categories—state, effective logs, Find My keys, private temporary
 storage, and the exact external Gator upload-staging child—were present as direct owner-only
-directories and each returned Time Machine `Excluded`. No file content was read. A noninteractive
-readability check as the unprivileged `nobody` account could not run because `sudo -n` required a
-password; no prompt or workaround was attempted. This supplies current-Mac packaged permission,
-ACL, and backup-exclusion evidence: the shipped application's bundled internal daemon was running
-while independent checks found all five categories `Excluded`, and matching installed source wires
-that inventory into the daemon's awaited, best-effort startup path. Sticky status does not prove
-which launch first applied it. The separate standalone headless artifact is retired and therefore
-has no additional acceptance run. SEC-10 remains open for a real different-user denial check and the
-recorded same-user SQLite pathname race.
+directories and each returned Time Machine `Excluded`. No file content was read. An initial
+noninteractive readability check as the unprivileged `nobody` account could not run because `sudo -n`
+required a password. The owner later approved one native administrator prompt for a fixed follow-up
+command. Running as the built-in `nobody` identity, it returned exact `PASS` results for state, logs,
+and external staging only after both read and search/traversal access were denied for each independent
+root. It listed and opened no child and changed no file; state-root denial also covers its Find My and
+private-temporary descendants.
+
+This supplies current-Mac packaged permission, ACL, different-UID, and backup-exclusion evidence: the
+shipped application's bundled internal daemon was running while independent checks found all five
+categories `Excluded`, and matching installed source wires that inventory into the daemon's awaited,
+best-effort startup path. Sticky status does not prove which launch first applied it. The separate
+standalone headless artifact is retired and therefore has no additional acceptance run. SEC-10
+remains open only for explicit owner acceptance of the recorded same-user SQLite pathname race.
 
 The ordinary Electron preferences plist was also a current-user, single-link `0600` regular file
 without an extended ACL, but Time Machine reported it as `Included`. Its contents were not inspected.
