@@ -7,6 +7,7 @@ import {
     excludeFromBackups,
     type BackupExclusionRunner
 } from "../src/host-platform/backupExclusion";
+import { composeBackendEnvironment } from "../src/bootstrap/composeBackendEnvironment";
 import type { Logger, LogLevel } from "../src/core/logger";
 
 type RecordedLog = { level: LogLevel; args: unknown[] };
@@ -196,5 +197,43 @@ test("both production entrypoints explicitly opt into backup exclusions", () => 
             /import \{ excludeFromBackups \} from "\.\/host-platform\/backupExclusion";/
         );
         assert.match(source, /backupExcluder:\s*excludeFromBackups/);
+    }
+});
+
+test("backend environment inventories every current Gator-owned backup root", () => {
+    const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-backup-roots-"));
+    const userDataPath = path.join(tempRoot, "state");
+    const logsDir = path.join(tempRoot, "logs");
+    const privateApiHomeDir = path.join(tempRoot, "home");
+
+    try {
+        const environment = composeBackendEnvironment({
+            userDataPath,
+            logsDir,
+            privateApiHomeDir,
+            messagesDir: path.join(privateApiHomeDir, "Library", "Messages")
+        });
+        const canonicalUserDataPath = fs.realpathSync(userDataPath);
+
+        assert.deepEqual(environment.backupExclusionRoots, [
+            canonicalUserDataPath,
+            logsDir,
+            path.join(canonicalUserDataPath, "FindMyKeys"),
+            path.join(canonicalUserDataPath, "cache", "private-temp"),
+            path.join(
+                privateApiHomeDir,
+                "Library",
+                "Containers",
+                "com.apple.MobileSMS",
+                "Data",
+                "Library",
+                "Application Support",
+                "bluebubbles-helper",
+                "uploads",
+                "gator-server"
+            )
+        ]);
+    } finally {
+        fs.rmSync(tempRoot, { recursive: true, force: true });
     }
 });

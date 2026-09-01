@@ -2813,13 +2813,14 @@ does not lose them.
   serializes session lifecycle/cookie snapshots, surfaces persistence errors, and preserves the live
   pair if secure deletion fails. Fresh/migrated, path/link/type/mode, lifecycle-race, repeated normal,
   and Go race tests pass. Backup exclusions now cover the complete repository-owned sensitive-root
-  inventory: user data, the effective separate log directory, legacy imported Find My keys, and the
-  exact Gator helper directories inside the Messages and FaceTime containers. The macOS helper
-  securely prepares/deduplicates those roots, uses bounded absolute `/usr/bin/tmutil` calls with
-  intentional sticky (non-`-p`) semantics, rechecks directory identity, and isolates failures without
-  retaining paths. `startBbdBackend` has no real backup-setting default, so unit/E2E callers cannot
-  mutate the host; only the two production entrypoints opt in. Focused exclusion/backend tests pass
-  16/16 and the operator guard passes 4/4. This remains open for macOS ACL inspection, packaged and
+  inventory: user data, the effective separate log directory, the Gator-owned Find My key directory,
+  private temporary storage, and the exact Gator upload-staging child inside the Messages container.
+  The macOS helper securely prepares/deduplicates those roots, uses bounded absolute `/usr/bin/tmutil`
+  calls with intentional sticky (non-`-p`) semantics, rechecks directory identity, and isolates
+  failures without retaining paths. `startBbdBackend` has no real backup-setting default, so unit/E2E
+  callers cannot mutate the host; only the two production entrypoints opt in. Focused
+  exclusion/backend tests pass 16/16 and the operator guard passes 4/4. This remains open for macOS
+  ACL inspection, packaged and
   headless `tmutil isexcluded`/backup acceptance, a different-user check, and the accepted same-user
   pathname race around SQLite's path-only open.
 - **SEC-14:** error-report ingestion now combines server-side pre-fingerprint redaction with exact
@@ -4823,6 +4824,22 @@ no recoverable shared password after migration; rotation and multi-device tests 
 
 **Done when:** fresh and migrated installations show the expected modes; a different local user cannot
 read the artifacts; symlink and permission-failure tests fail safely.
+
+**Current-Mac reconciliation (2026-09-01):** Metadata-only recursive inspection found 30/30 state
+directories at current-owner `0700`, 78/78 state regular files at current-owner, single-link `0600`,
+and none had an extended ACL. The effective log tree passed the same checks for its one directory and
+one regular file; the exact external `bluebubbles-helper/uploads/gator-server` child passed for
+two directories and one regular file. One live socket and three Electron Singleton symbolic links
+were counted separately. State, effective logs, Find My keys, private temporary storage, and the exact
+external Gator upload-staging child each returned Time Machine `Excluded`. A `sudo -n` readability
+probe as `nobody` stopped without prompting because a password was required, so this does not prove
+the literal different-user denial. SEC-10 remains open for that check, headless-entrypoint acceptance,
+and the accepted same-user pathname race around SQLite's path-only open.
+
+The ordinary Electron preferences plist was a current-user, single-link `0600` regular file without
+an extended ACL but remained Time Machine `Included`; no contents were inspected. It is outside the
+source-defined sensitive or message-derived runtime inventory, so this evidence does not claim that
+every Gator-owned preference or cache path is excluded.
 
 ### [x] SEC-11 — Make logging safe and locally privileged — P1, M, [dev]
 
@@ -16651,6 +16668,13 @@ are unchanged. Backup exclusion retains the ordered five-root tuple: canonical u
 logs, Find My keys, Messages helper, then FaceTime helper. The excluder is still called and awaited
 only when explicitly present, so its absence introduces no Promise or microtask boundary.
 
+**2026-09-01 correction:** The preceding historical tuple description did not match the extracted
+source. The actual and current five categories are canonical user data, effective logs, Find My keys,
+private temporary storage, and the exact Messages `bluebubbles-helper/uploads/gator-server` child.
+After Private API retirement, Gator does not own or activate either shared helper root; naming those
+shared Messages/FaceTime directories as exclusion roots was incorrect. A focused environment
+regression now freezes the exact current inventory.
+
 Independent source-only skeptical review found no blocker, host-identity split, path or bundle-ID
 drift, override change, owner-root weakening, evaluation-order side effect, backup-root/order change,
 added await, consumer mismatch, or import cycle. Pure helper/upload string joins occur slightly
@@ -23304,3 +23328,34 @@ speculative promotion, and a focused serializer regression now proves raw values
 unchanged for generic unknown-event handling. The focused messaging and constants run passes 42/42.
 This is the dated unsuccessful-semantic observation expressly allowed by LIVE-03's completion rule,
 so LIVE-03 is now checked. The ledger is **52 of 70** complete with **18 open** parents.
+
+---
+
+## 2026-09-01 SEC-10 current-Mac permissions and exclusion checkpoint (partial)
+
+Metadata-only traversal of the active packaged installation found all 30 state directories at
+current-owner `0700` and all 78 state regular files at current-owner, single-link `0600`; none of
+those directories or files had an extended ACL. The effective log tree passed the same checks for one
+directory and one regular file. The exact external
+`bluebubbles-helper/uploads/gator-server` staging child passed for two directories and one regular
+file. One live owner-only socket and three expected Electron Singleton symbolic links were classified
+separately rather than treated as regular sensitive files; no file content or sensitive filename was
+read or output.
+
+All five source-owned exclusion categories—state, effective logs, Find My keys, private temporary
+storage, and the exact external Gator upload-staging child—were present as direct current-owner
+`0700` directories and each returned Time Machine `Excluded`. A new regression freezes that exact
+inventory and the focused backup-exclusion suite passes 6/6. This also corrects an older ledger
+sentence that inaccurately named the retired shared Messages and FaceTime helper roots instead of
+private temporary storage and the isolated Gator staging child.
+
+The ordinary Electron preferences plist was a current-user, single-link `0600` regular file without
+an extended ACL but remained Time Machine `Included`; no contents were inspected. It is outside the
+source-defined sensitive or message-derived runtime inventory, so this evidence does not claim that
+every Gator-owned preference or cache path is excluded.
+
+A noninteractive different-user readability probe stopped without prompting because `sudo -n`
+required a password. No workaround was attempted. SEC-10 remains unchecked for a real
+different-local-user denial, headless-entrypoint exclusion acceptance, and explicit owner acceptance
+of the documented same-user SQLite pathname race. The ledger remains **52 of 70** complete with **18
+open** parents.

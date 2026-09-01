@@ -161,6 +161,29 @@ and focused serialization coverage proves either raw numeric value survives for 
 unknown-event handling. This is the dated unsuccessful-semantic observation allowed by LIVE-03's
 completion rule; LIVE-03 is complete without sending or changing a real group conversation.
 
+## Sensitive runtime permissions and backup exclusions
+
+On 2026-09-01, metadata-only recursive checks covered the active Gator state root, effective log
+root, and exact external `bluebubbles-helper/uploads/gator-server` staging child. All 30 state
+directories, 78 state regular files, the log directory and its one regular file, and both staging
+directories plus their one regular file had the expected current owner. Directories were `0700`;
+regular files were single-link `0600`; and none of the checked directories or regular files had an
+extended macOS ACL. The live state also contained one socket and three Electron Singleton symbolic
+links, which were counted separately rather than misclassified as regular sensitive files.
+
+The five production exclusion categories—state, effective logs, Find My keys, private temporary
+storage, and the exact external Gator upload-staging child—were present as direct owner-only
+directories and each returned Time Machine `Excluded`. No file content was read. A noninteractive
+readability check as the unprivileged `nobody` account could not run because `sudo -n` required a
+password; no prompt or workaround was attempted. This supplies current-Mac packaged permission,
+ACL, and backup-exclusion evidence, but SEC-10 remains open for a real different-user denial check,
+headless-entrypoint acceptance, and the recorded same-user SQLite pathname race.
+
+The ordinary Electron preferences plist was also a current-user, single-link `0600` regular file
+without an extended ACL, but Time Machine reported it as `Included`. Its contents were not inspected.
+That plist is outside the source-defined sensitive or message-derived runtime inventory, so this
+report does not claim that every Gator-owned preference or cache path is excluded.
+
 ## Local API and tunnel-target boundary
 
 The second Gator listener was the daemon's loopback-only, ephemeral tunnel target. The port is
