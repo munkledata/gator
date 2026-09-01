@@ -1,8 +1,8 @@
 # Gator Repository Remediation Plan
 
 > **Created:** 2026-08-03
-> **Status:** Implementation in progress; 49 of 70 work items are complete. The complete ledger was
-> reconciled against the current tree and hosted verification evidence through 2026-08-31 UTC; 21 items
+> **Status:** Implementation in progress; 50 of 70 work items are complete. The complete ledger was
+> reconciled against the current tree and hosted verification evidence through 2026-08-31 UTC; 20 items
 > remain open for the exact owner, client, hosted, native-provenance, or live-host evidence recorded
 > below.
 > **Scope:** Architecture, security, feature correctness, packages, build/release, testing,
@@ -3221,12 +3221,14 @@ does not lose them.
   uses the field's own error API, so it supplies `aria-invalid` and `aria-describedby` without a
   duplicate alert. This completes UI-04. Packaged-Mac screen-reader and broader live acceptance
   remain explicitly owned by UI-03/LIVE-01 rather than being inferred from Axe.
-- **ARCH-05:** the unauthenticated health surface is now an exact strict `{ ok: true }` liveness
-  response. It no longer exposes precise uptime or the local chat-database degraded state, and runtime,
-  OpenAPI, real-listener smoke coverage, and the reviewed document hash agree; the focused run passes
-  24/24. This is intentionally not readiness. ARCH-05 remains open for authenticated subsystem detail,
-  required/optional semantics, status codes and timeouts, watchdog thresholds/anti-flap behavior, and
-  real-host failure/recovery evidence.
+- **ARCH-05:** completed 2026-08-31. The unauthenticated health surface is an exact strict HTTP 200
+  `{ ok: true }` liveness response with no uptime or subsystem data. The local-admin-only diagnostic
+  returns HTTP 200 with bounded per-reporter collection, required/optional classifications, aggregate
+  `ready` and state fields, and no reporter detail prose. A real composed-backend fixture now proves an
+  unavailable required chat database makes admin readiness unhealthy while public liveness stays
+  unchanged. The shell's child-exit recovery remains bounded to five attempts in a rolling 60-second
+  window with capped backoff. Owner policy adds no health-polling watchdog or machine-oriented 503
+  endpoint and explicitly defers metrics until a bounded consumer and schema exist.
 - **ARCH-02:** the unused dependency-injection container, tokens, composition shim, and parallel
   disposable registry have been removed. `backend.ts` remains the explicit composition root;
   `Daemon` now accepts its ordered services and quiesce hook directly, supplies simple logger/host
@@ -5170,7 +5172,7 @@ reverse order, and the test process exits without forced cleanup.
 **Done when:** API handlers do not choose transports through repeated ad-hoc conditionals and adding a
 transport does not require editing every action operation.
 
-### [ ] ARCH-05 — Report meaningful health — P2, M, [dev/owner]
+### [x] ARCH-05 — Report meaningful health — P2, M, [dev/owner]
 
 - Define healthy/degraded/unhealthy semantics for chat database, private API, RCS, scheduler, backup,
   tunnel/TLS, and notification providers.
@@ -23006,3 +23008,49 @@ UI-03 is now checked, bringing the ledger to **49 of 70** complete with these **
 
 No live host, phone, assistive technology, real user data, credential, external service, release,
 tag, deployment, repository setting, or upstream branch changed during this closure.
+
+---
+
+## 2026-08-31 ARCH-05 meaningful-health policy closure
+
+The owner approved the existing split between liveness and diagnostic readiness. Public
+`GET /api/v1/health` remains an unauthenticated, liveness-only HTTP 200 `{ ok: true }` response. It
+does not disclose uptime, readiness, or subsystem state. The authenticated local-admin health
+operation remains an HTTP 200 diagnostic even when `ready` is false; no separate machine-oriented
+503 endpoint is added. Its bounded aggregate reports only code-owned required/optional
+classifications and fixed readiness state, never free-form reporter detail.
+
+The named chat database, Private API, RCS, scheduler, backup, tunnel/TLS, and notification
+subsystems have classified reporters. Supervisor collection starts every reporter before waiting,
+bounds each one to one second, contains rejection, and fails duplicate names closed. Existing
+injected cases cover required, optional, empty, legacy, throwing, stalled, and duplicate reporters.
+The real composition smoke fixture now connects those component proofs: its intentionally absent
+`chat.db` makes both `chat-database` and `read-path` required/unhealthy, so local-admin readiness is
+false/unhealthy at HTTP 200 while public liveness simultaneously remains strict HTTP 200
+`{ ok: true }`.
+
+No health-polling watchdog is added. The existing Electron shell is accurately described only as a
+child-exit recovery policy, and a permanent source-boundary test pins its rolling 60-second window,
+five-attempt limit, capped 500/1000/2000/5000/10000-millisecond backoff, give-up path, recursive
+failed-restart accounting, and use of the calculated delay. The owner explicitly defers an
+operational metrics endpoint until a concrete consumer and bounded, privacy-reviewed schema exist;
+`/health` is not represented as metrics.
+
+Focused current-head verification under Node 24.19.0 passed the real composition case **1/1**, the
+existing aggregate/readiness/deadline cases **7/7**, and the Electron shell settlement/restart file
+**5/5**: **13/13** total. This closure changes only two focused test files and this ledger; production
+behavior already matched the approved policy. It makes no live-host failure/recovery or external
+monitoring claim.
+
+ARCH-05 is now checked, bringing the ledger to **50 of 70** complete with these **20 open** parents:
+
+- hosted/release: `REL-01`, `REL-02`, `CI-03`, `RELEASE-05`;
+- security/client/owner evidence: `SEC-03`, `SEC-04`, `SEC-06`, `SEC-09`, `SEC-10`, `SEC-12`,
+  `SEC-13`, `SEC-15`, `SEC-16`;
+- reproducibility/native: `PKG-06`;
+- product/client decision and live evidence: `FEATURE-08`;
+- live-host validation: `LIVE-01`, `LIVE-02`, `LIVE-03`;
+- documentation/drills: `DOC-03`, `DOC-04`.
+
+No live host, phone, real user data, credential, external service, metrics consumer, release, tag,
+deployment, repository setting, or upstream branch changed during this closure.

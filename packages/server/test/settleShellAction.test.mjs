@@ -147,3 +147,25 @@ test("Electron main settles initial and respawn renderer loads without bare igno
     assert.match(tray, /label: "Open Gator"[\s\S]*if \(win\) win\.show\(\)/);
     assert.doesNotMatch(tray, /Open in Browser|openExternal|backendOrigin/);
 });
+
+test("Electron child-exit respawn stays inside its rolling cap and capped backoff", () => {
+    assert.match(mainSource, /const RESTART_WINDOW_MS = 60_000;/);
+    assert.match(mainSource, /const MAX_RESTARTS_IN_WINDOW = 5;/);
+    assert.match(mainSource, /const BACKOFF_MS = \[500, 1000, 2000, 5000, 10_000\];/);
+
+    const respawn = sourceBetween(mainSource, "function onUnexpectedExit", "function startBackend");
+    assert.match(respawn, /recentRestarts = recentRestarts\.filter\(t => now - t < RESTART_WINDOW_MS\)/);
+    assert.match(
+        respawn,
+        /if \(recentRestarts\.length >= MAX_RESTARTS_IN_WINDOW\)[\s\S]*app\.quit\(\);\s*return;/,
+        "the sixth crash inside the rolling window must quit before scheduling another child"
+    );
+    assert.match(
+        respawn,
+        /BACKOFF_MS\[Math\.min\(recentRestarts\.length, BACKOFF_MS\.length - 1\)\]/,
+        "the retry delay must stay capped at the last reviewed backoff"
+    );
+    assert.match(respawn, /recentRestarts\.push\(now\)[\s\S]*setTimeout\(/);
+    assert.match(respawn, /setTimeout\([\s\S]*\}, delay\);/);
+    assert.match(respawn, /\.catch\([\s\S]*onUnexpectedExit\(undefined\)/);
+});

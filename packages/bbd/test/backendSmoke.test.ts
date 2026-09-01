@@ -498,12 +498,51 @@ test("composition root boots; ping/health open, password + local-token trusted, 
         });
         assert.equal(removedCompatibility.status, 404, "the removed compatibility dispatcher stays absent");
 
-        // Liveness probes are open.
+        // Public health is deliberately liveness-only, even while this fixture's absent chat.db
+        // makes required read services unhealthy in the local-admin readiness diagnostic.
         assert.equal((await fetch(`${base}/api/v1/ping`)).status, 200);
-        const health = (await (await fetch(`${base}/api/v1/health`)).json()) as Record<string, unknown>;
+        const publicHealth = await fetch(`${base}/api/v1/health`);
+        assert.equal(publicHealth.status, 200, "public liveness stays HTTP 200 during a required-service failure");
+        const health = (await publicHealth.json()) as Record<string, unknown>;
         assert.deepEqual(health, { ok: true }, "public health exposes only daemon liveness");
         assert.equal("degraded" in health, false, "public health does not expose local chat.db state");
         assert.equal("uptimeMs" in health, false, "public health does not expose a reboot fingerprint");
+
+        const adminHealthResponse = await fetch(`${base}/api/v1/admin/health`, {
+            headers: { "x-bbd-local-auth": "smoke-local-token" }
+        });
+        assert.equal(
+            adminHealthResponse.status,
+            200,
+            "the local-admin diagnostic returns its snapshot instead of a machine-oriented 503"
+        );
+        const adminHealth = (await adminHealthResponse.json()) as {
+            status: number;
+            data: {
+                ready: boolean;
+                state: string;
+                services: Record<string, unknown>;
+            };
+        };
+        assert.equal(adminHealth.status, 200);
+        assert.deepEqual(
+            { ready: adminHealth.data.ready, state: adminHealth.data.state },
+            { ready: false, state: "unhealthy" },
+            "an unavailable required chat database makes the composed daemon not ready"
+        );
+        assert.deepEqual(adminHealth.data.services["chat-database"], {
+            ok: false,
+            classification: { state: "unhealthy", requirement: "required" }
+        });
+        assert.deepEqual(adminHealth.data.services["read-path"], {
+            ok: false,
+            classification: { state: "unhealthy", requirement: "required" }
+        });
+        assert.equal(
+            JSON.stringify(adminHealth).includes("chat database is unavailable"),
+            false,
+            "the authenticated diagnostic exposes classifications, not reporter detail prose"
+        );
 
         // Auth-gated op: anonymous -> 401.
         assert.equal((await fetch(`${base}/api/v1/config`)).status, 401);
