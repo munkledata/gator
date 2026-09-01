@@ -2825,8 +2825,8 @@ does not lose them.
   startup path. Sticky status does not prove which launch first applied it. RELEASE-04 retired the
   separate standalone headless artifact, so no second headless-product acceptance applies. A later
   owner-approved different-UID check denied read and traversal access to all three independent roots.
-  This remains open only for explicit owner acceptance of the same-user pathname race around
-  SQLite's path-only open.
+  On 2026-09-01, the owner explicitly accepted the remaining same-user pathname race around SQLite's
+  path-only open as a documented trust-boundary limitation. SEC-10 is complete.
 - **SEC-14:** error-report ingestion now combines server-side pre-fingerprint redaction with exact
   aggregate counts, deterministic samples (first 10 and every 100th occurrence), source/global
   budgets, 2,000 fingerprints, 1 MiB/category, a 32 MiB total quota, and 30-day retention. Ingestion
@@ -4818,7 +4818,7 @@ the tunnel still starts and stops normally.
 cannot force the legacy mode; captured payloads provide no cheap password oracle; `config.db` contains
 no recoverable shared password after migration; rotation and multi-device tests pass.
 
-### [ ] SEC-10 — Apply owner-only permissions to all sensitive runtime data — P1, M, [dev/prod-mac]
+### [x] SEC-10 — Apply owner-only permissions to all sensitive runtime data — P1, M, [dev/prod-mac]
 
 - Create sensitive directories with mode `0700` and files with `0600` for logs, error reports, RCS
   databases/cursors, decrypted media, file cursors, and similar message-derived artifacts.
@@ -4845,8 +4845,13 @@ The installed Electron application's bundled internal daemon was running while i
 found all five categories `Excluded`; matching installed source wires that inventory into the
 daemon's awaited, best-effort startup path. Sticky status does not prove which launch first applied
 it. RELEASE-04 confirms there is no supported standalone headless product requiring a separate
-acceptance run. SEC-10 remains open only for explicit owner acceptance of the same-user pathname race
-around SQLite's path-only open.
+acceptance run. On 2026-09-01, the owner explicitly accepted the residual same-user pathname race
+around SQLite's path-only open. The owner-only SQLite boundary still requires a canonical absolute
+path, current-owner `0700` parent, current-owner single-link `0600` database family, no-follow
+preparation, and repeated identity checks after open. The residual exists because SQLite accepts a
+pathname rather than the already-checked descriptor; malicious code under the same UID could already
+access these owner-only artifacts. Reopen this decision if Gator must defend against untrusted code
+running as its own macOS user. SEC-10 is complete.
 
 The ordinary Electron preferences plist was a current-user, single-link `0600` regular file without
 an extended ACL but remained Time Machine `Included`; no contents were inspected. It is outside the
@@ -23403,3 +23408,20 @@ Apple rewrites the scheduled `date` at delivery. Existing synthetic tests intent
 date possibilities and rely on `is_sent` to end pending suppression, but they are not a substitute
 for the required current-Mac transition. LIVE-02 remains unchecked, and the ledger remains **52 of
 70** complete with **18 open** parents.
+
+---
+
+## 2026-09-01 SEC-10 owner-accepted closure
+
+The owner explicitly accepted the documented same-UID SQLite pathname race after reviewing its
+scope. The owner-only SQLite boundary requires a canonical absolute path, current-owner `0700`
+parent, current-owner single-link `0600` database family, no-follow preparation, and repeated
+identity checks after open. The remaining timing window exists because SQLite accepts a pathname
+rather than the already-checked descriptor. Malicious code under the same UID could already access
+the same owner-only artifacts, so this limitation does not weaken the now-live-verified
+different-UID denial boundary. Reopen the decision if Gator must defend against untrusted code
+running as its own macOS user.
+
+Together with the recorded fresh/migrated mode, symlink, permission-failure, ACL, Time Machine,
+packaged-daemon, and real different-UID evidence, this satisfies SEC-10's completion rule. SEC-10 is
+now checked, and the ledger is **53 of 70** complete with **17 open** parents.

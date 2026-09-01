@@ -201,7 +201,12 @@ shipped application's bundled internal daemon was running while independent chec
 categories `Excluded`, and matching installed source wires that inventory into the daemon's awaited,
 best-effort startup path. Sticky status does not prove which launch first applied it. The separate
 standalone headless artifact is retired and therefore has no additional acceptance run. SEC-10
-remains open only for explicit owner acceptance of the recorded same-user SQLite pathname race.
+closed on 2026-09-01 after the owner explicitly accepted the recorded same-user SQLite pathname race.
+The owner-only SQLite boundary still requires a canonical absolute path, current-owner `0700` parent,
+current-owner single-link `0600` database family, no-follow preparation, and repeated identity checks
+after open. The residual exists because SQLite accepts a pathname rather than the already-checked
+descriptor; malicious code under the same UID could already access these owner-only artifacts.
+Reopen this decision if Gator must defend against untrusted code running as its own macOS user.
 
 The ordinary Electron preferences plist was also a current-user, single-link `0600` regular file
 without an extended ACL, but Time Machine reported it as `Included`. Its contents were not inspected.
