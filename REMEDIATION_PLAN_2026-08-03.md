@@ -123,8 +123,8 @@ reopen source-complete work merely because final verification is deferred.
 - **Closed as stale checkboxes (3):** `TEST-00`, `FEATURE-10`, `RELEASE-04`. Their exact `Done when` clauses were
   already satisfied by recorded implementation/evidence; broader residuals belong to their named
   follow-up parents.
-- **Production source complete; final/live/client/owner evidence remains (36):** `CONTRACT-01`,
-  `ARCH-01`, `ARCH-03`, `ARCH-04`, `ARCH-05`, `FEATURE-08`, `REL-01`, `CI-03`, `PKG-05`, `PKG-06`, `UI-03`, `UI-04`,
+- **Production source complete; final/live/client/owner evidence remains (35):** `CONTRACT-01`,
+  `ARCH-01`, `ARCH-03`, `ARCH-04`, `ARCH-05`, `REL-01`, `CI-03`, `PKG-05`, `PKG-06`, `UI-03`, `UI-04`,
   `UI-05`, `UI-06`, `UI-09`, `LIVE-01`, `LIVE-02`, `LIVE-03`, `FEATURE-09`, `DOC-03`, `DOC-04`, `SEC-06`, `SEC-08`,
   `SEC-10`, `SEC-12`, `SEC-13`, `SEC-14`, `SEC-15`, `SEC-16`, `REL-02`, `RELEASE-05`, `PKG-03`,
   `PKG-04`.
@@ -143,6 +143,12 @@ reopen source-complete work merely because final verification is deferred.
 The next repository stage is the single deferred source-complete aggregate verification boundary. No
 test, test-file inspection, typecheck, lint, build, or browser/device check was used for this
 reconciliation.
+
+**2026-09-01 correction:** `FEATURE-08` was incorrectly included in the source-complete group. A
+source audit of the companion app proved that its scalar deletion watermark can reject an oversized
+timestamp tie, repeat an exact 500-row tie without advancing, and seed from the device clock without
+a history-consistent snapshot. It is therefore active implementation work, not merely deferred live
+evidence. The ledger count is unchanged because `FEATURE-08` was already unchecked.
 
 ## Starting evidence
 
@@ -495,6 +501,11 @@ passed the complete required CI graph on those exact commits.
   polling and distinct-date page sizes are unchanged; reader/listener/read-operation coverage passes
   84/84. A very large tie can exceed the nominal page cap, and the two queries are not one snapshot,
   so a later insertion with an already-passed timestamp remains an unavoidable scalar-cursor race.
+  **2026-09-01 correction:** that soft-cap scalar path is legacy containment, not end-to-end lossless
+  pagination. The app rejects more than 500 returned rows, while an exact 500-row fractional-ms tie
+  can repeat forever and starve later deletions. The additive server continuation now uses an opaque
+  exact keyset cursor and a hard 500-row cap without changing legacy responses; companion-app cursor
+  adoption, page-atomic persistence, and snapshot-consistent initialization remain open below.
   RichLink payload parsing now recognizes a record-valued Apple specialization before applying its
   existing renderable-field check, allowing specialization-only song name, album, and artwork to map
   into the nullable preview DTO instead of being discarded. Empty or summary-only specialization
@@ -5483,20 +5494,33 @@ dated unsuccessful-observation alternative without guessing or modifying a real 
 
 ### [ ] FEATURE-08 — Preserve deletion sync; resolve true residuals — P2/P3, L, [dev/prod-mac/client]
 
-The missed-deletion catch-up endpoint/client watermark work in `SCHEMA_RESIDUALS_PLAN.md` is already
-complete. Keep its behavior under regression coverage rather than rebuilding it. Remaining choices:
+The original scalar-watermark catch-up is containment, not lossless completion. The additive server
+continuation closes timestamp-tie starvation and unsafe-number cursor precision for capable clients
+while preserving the exact legacy response. `FEATURE-08` remains open until the companion app uses
+that cursor, commits each page and cursor atomically, and starts from a history-consistent checkpoint.
 
-- verify reconnect catch-up and exact-once tombstoning during LIVE-01/device testing;
-- P3 optional: per-message notification withdrawal so an unsend does not clear newer chat alerts;
-- P3 investigation-gated: observe whole-chat/hard-delete tombstone tables before designing detection;
-  if rows are pruned too quickly for reliable polling, document the permanent limitation; and
-- decide recovery behavior separately so a message aged out of Recently Deleted is never mistakenly
-  resurrected.
+- [x] Server: opaque exact cursor, hard 500-row pages, byte-compatible legacy behavior,
+  malformed-cursor rejection, durable terminal checkpoints, and values above `2^53` are implemented
+  with focused protocol/reader/operation coverage.
+- [ ] App: request and persist the continuation cursor while retaining an older-server scalar
+  fallback.
+- [ ] App: apply every page's tombstones and returned cursor in one account-guarded database
+  transaction, so a crash cannot persist only half of the page.
+- [ ] Initial sync: make the cursor/history boundary snapshot-consistent for a clock-ahead device,
+  a capability upgrade, and a fresh install racing with deletion history sync.
+- [ ] Multi-request consistency: resolve or explicitly document a deletion inserted behind an
+  already-issued cursor between HTTP pages; the server does not hold one SQLite snapshot across
+  requests.
+- [ ] Verification: shared contract tests and killed/reconnected-device proof pass with no duplicate
+  user-visible tombstone effects.
+- [ ] Product residuals: implement or explicitly defer per-message notification withdrawal,
+  whole-chat/hard-delete detection, and recovery behavior so age-out is never mistaken for recovery.
 
 Do not infer a hard delete from disappearance without measuring false positives on real data.
 
-**Done when:** the shipped catch-up path remains green and live-verified, and each optional or
-investigation-gated residual has either evidence-backed behavior or an explicit owner deferral.
+**Done when:** lossless continuation is shipped end-to-end and live-verified, the page/cursor write is
+atomic, first-sync races have an evidence-backed boundary, and every optional or investigation-gated
+residual has either implemented behavior or an explicit owner deferral.
 
 ### [x] FEATURE-09 — Publish a truthful feature/capability matrix — P2, M, [dev]
 
@@ -5650,7 +5674,7 @@ This index exists so no finding disappears between the audit and implementation.
 | Historical host exposure: SSH/FDA, Chrome Remote Desktop, Tailscale, obsolete/admin Caddy routes, and AirPlay/firewall/other host services | LIVE-01, DOC-03 (owner/live-host disposition; source review cannot close) |
 | Apple Send Later transition was unproven in the original audit; closed by dated current-Mac evidence | LIVE-02 |
 | Group action types 3/5 unknown | LIVE-03 |
-| Deletion catch-up is complete; hard-delete/recovery/notification residuals remain | FEATURE-08 |
+| Scalar deletion catch-up is containment; cursor client adoption and snapshot-consistent initialization remain | FEATURE-08 |
 | Shared response, dashboard-event, domain-event, browser-client, and Electron per-channel contracts are complete; aggregate verification is deferred | CONTRACT-01 |
 | Strict versioned configuration, reviewed aliases, unknown-field quarantine, confirmed mounted writes, coordinated bootstrap state, and Auto Start shutdown draining are complete; packaged AutoCaffeinate behavior remains live validation | ARCH-04, LIVE-01 |
 | Auto Start's daemon status/API, desktop-confirmed bridge, visible renderer recovery/action, confirmed persistence feedback, equal-value retry, and exact supervised shutdown drain are complete; packaged next-login proof remains | LIVE-01 |
@@ -23544,3 +23568,11 @@ The ledger is now **54 of 70 complete with 16 open parents**:
 
 LIVE-02 is removed from the current blocker grouping. This update changes no other checkbox and does
 not claim cancellation semantics or phone-side device verification.
+
+### FEATURE-08 source-audit correction — 2026-09-01
+
+The `FEATURE-08` blocker is larger than a client exercise: the companion app must adopt the server's
+opaque continuation, persist each page and cursor atomically, and replace its device-clock first-run
+seed with a history-consistent checkpoint. The multi-request late-insertion race also needs resolution
+or an explicit limitation. Optional hard-delete, recovery, and notification behavior still needs
+implementation or owner deferral. The ledger remains **54 of 70 complete with 16 open parents**.

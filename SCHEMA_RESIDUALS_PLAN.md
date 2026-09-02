@@ -65,11 +65,14 @@ run the app contract suite. One commit in `bluebubbles-rn`.
 
 ## R1 — Missed-deletion catch-up sync (the one real user-facing gap) — S server + S app
 
-> **STATUS: DONE end-to-end 2026-07-23 — both halves shipped.**
+> **HISTORICAL V1 STATUS (2026-07-23): both scalar-watermark halves shipped.** This was later
+> overstated as end-to-end completion; see the current correction below and `FEATURE-08` /
+> `DELETE-SYNC-01`.
 >
 > **Server half:** `get-deleted-messages` (GET `/api/v1/message/deleted?after=<unixMs>`,
 > normal password auth) shipped in `readOperations.ts`, backed by `DeletedMessageReader.readAfterMark`
-> (same delta query, caller-supplied watermark, 500-row page cap, oldest-first). Disabled/unwired
+> (same delta query, caller-supplied watermark, nominal 500-row limit with soft timestamp-tie
+> expansion, oldest-first). Disabled/unwired
 > reader → empty list. One deliberate deviation from the design below: `after` accepts (and floors)
 > fractional ms, because `dateDeleted` on the wire is Apple-nanos ÷ 1e6 and can be fractional — a
 > client echoing it back must not 400. Verified: bbd typecheck + lint + 797 tests (5 new endpoint
@@ -85,6 +88,17 @@ run the app contract suite. One commit in `bluebubbles-rn`.
 > that can't advance the watermark. 7 engine-level tests; app suite 281 suites / 1993 tests,
 > coverage:ui 76.87% (floor 70). `dbEventSink.ts`'s "never reconciles" residual comment now
 > points at this path; parity closed in `docs/APP_SERVER_PARITY.md`.
+
+**Current correction (2026-09-01): R1 is open as lossless continuation/snapshot work.** The legacy
+server can return more than 500 rows for a timestamp tie, which the app rejects; an exact 500-row
+fractional-ms tie can repeat without advancing and starve newer deletions. The additive server path
+now supplies a hard-capped opaque keyset cursor that preserves exact SQLite integers above `2^53`
+while leaving old responses unchanged. Completion still requires the companion app to consume and
+persist that cursor with each page in one transaction, retain an older-server fallback, and replace
+its device-clock first-run seed with a history-consistent boundary. A deletion inserted behind an
+already-issued cursor between HTTP requests remains a documented snapshot-consistency decision.
+
+### Original residual and scalar-watermark design (historical)
 
 **Residual:** a `message-deleted` event that arrives while the app is dead or app-locked is
 LOST — the locked FCM path never touches the DB, and nothing else signals deletions (the
@@ -139,7 +153,7 @@ FCM needs the real phone).
 | Genmoji | send a Genmoji from the Mac | inline emoji-size render; TalkBack reads the description; notification body uses it (and stays generic with hide-preview ON) |
 | Edit history | edit a message 2–3 times from the Mac | long-press → View Edit History → ordered revisions; redaction masks bodies |
 | Group events + wallpaper | change/remove a group background from the Mac | correct system lines (no "Unknown group event"); wallpaper refetches without re-opening the chat |
-| Deletions | delete a message (Recently Deleted) on the Mac | message vanishes; inbox preview + position correct; unread count correct; killed-app FCM delivery reconciles on open (until R1, a fully-missed event is expected to linger — verify THAT too, it proves R1's premise) |
+| Deletions | delete a message (Recently Deleted) on the Mac | message vanishes; inbox preview + position correct; unread count correct; after continuation-client adoption, a killed app reconciles on open without the scalar tie or first-sync snapshot gaps documented above |
 | Read-state | read a chat on the Mac | phone's unread badge clears after next sync |
 
 Record results in `bluebubbles-rn/docs/SPIKES.md` per its format; file bugs as skipped tests +
@@ -206,7 +220,7 @@ detector.
 |---|---|---|---|
 | — | R2 Send Later semantics — ✅ done 2026-09-01 | complete | no |
 | 2 | R7 fixture sweep | XS | no |
-| 3 | R1 missed-deletion catch-up | S+S | no |
+| 3 | R1 lossless continuation/snapshot follow-up | S+S | no |
 | 4 | R4 device pass (+ ride-alongs) | session | yes (phone in hand) |
 | 5 | R6 gat 3/5 | XS | minutes at the Mac |
 | 6 | R3 per-message withdrawal | M | device verify only |

@@ -7,6 +7,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { ContactCardV1, MessageV1, ServerInfoV1 } from "../src/v1/index";
+import type { MessageDeletedPageV1 } from "../src/index";
 
 // entities.ts is compile-time-only (interfaces have no runtime footprint), so these tests lock the
 // additive contact-card contract via typed object literals: a rename/removal of a field breaks the
@@ -150,6 +151,52 @@ test("MessageV1.payloadData carries decoded rich-link metadata; the field is pre
         // @ts-expect-error videoUrl is string | null, not a number
         const badVideo: UrlData = { ...preview, videoUrl: 7 };
         void badVideo;
+    `);
+});
+
+test("MessageDeletedPageV1 preserves legacy responses and pairs continuation metadata", () => {
+    const legacy: MessageDeletedPageV1 = {
+        deleted: [{ guid: "message-1", chatGuid: "chat-1", dateDeleted: 1_700_000_000_000 }]
+    };
+    const continued: MessageDeletedPageV1 = {
+        deleted: [{ guid: "message-2", chatGuid: null, dateDeleted: null }],
+        cursor: "opaque-server-cursor",
+        hasMore: true
+    };
+    const terminal: MessageDeletedPageV1 = {
+        deleted: [],
+        cursor: "durable-terminal-cursor",
+        hasMore: false
+    };
+
+    assert.deepEqual(Object.keys(legacy), ["deleted"]);
+    assert.equal(continued.hasMore, true);
+    assert.equal(terminal.cursor, "durable-terminal-cursor");
+
+    assertContract(`
+        import type { MessageDeletedPageV1 } from "__ENTITIES__";
+        const legacy: MessageDeletedPageV1 = {
+            deleted: [{ guid: "message-1", chatGuid: "chat-1", dateDeleted: 1700000000000 }]
+        };
+        const continued: MessageDeletedPageV1 = {
+            deleted: [],
+            cursor: "opaque-server-cursor",
+            hasMore: true
+        };
+        const terminal: MessageDeletedPageV1 = {
+            deleted: [],
+            cursor: "durable-terminal-cursor",
+            hasMore: false
+        };
+        void legacy;
+        void continued;
+        void terminal;
+        // @ts-expect-error cursor and hasMore must be emitted together
+        const cursorOnly: MessageDeletedPageV1 = { deleted: [], cursor: "partial" };
+        void cursorOnly;
+        // @ts-expect-error cursor and hasMore must be emitted together
+        const hasMoreOnly: MessageDeletedPageV1 = { deleted: [], hasMore: true };
+        void hasMoreOnly;
     `);
 });
 

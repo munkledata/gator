@@ -154,6 +154,24 @@ export interface MessageDeletedV1 {
 }
 
 /**
+ * A page of deleted messages. The legacy arm preserves the exact original wire shape;
+ * continuation metadata is additive and must be emitted as a pair.
+ */
+export type MessageDeletedPageV1 =
+    | {
+          deleted: MessageDeletedV1[];
+          cursor?: never;
+          hasMore?: never;
+      }
+    | {
+          deleted: MessageDeletedV1[];
+          /** Opaque, server-issued cursor. Durable even on the terminal page for later polling. */
+          cursor: string;
+          /** Whether the client should request another page using `cursor`. */
+          hasMore: boolean;
+      };
+
+/**
  * The v1 chat DTO. Field shapes are wire-compatible with the legacy `ChatResponse`
  * (guid, chatIdentifier, displayName, style, isArchived, groupId).
  *

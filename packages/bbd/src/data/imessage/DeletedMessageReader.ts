@@ -26,6 +26,21 @@ export interface DeletedReadResult {
     maxDeleteDate: number;
 }
 
+/** Exact keyset position for the bounded REST continuation path. BigInts retain Apple's raw nanos. */
+export interface DeletedMessagePageCursor {
+    deleteDate: bigint;
+    messageRowId: bigint;
+    chatRowId: bigint;
+}
+
+export interface DeletedMessagePageResult {
+    rows: DeletedMessageRow[];
+    /** Durable checkpoint after this page; unchanged when no row followed the supplied cursor. */
+    cursor: DeletedMessagePageCursor;
+    /** True only when a 501st qualifying row proved another page exists. */
+    hasMore: boolean;
+}
+
 function isAppleNanosecondDeleteDate(value: unknown): value is number {
     return typeof value === "number" && Number.isFinite(value) && Number.isInteger(value) && value >= 0;
 }
@@ -36,15 +51,17 @@ const DELETION_CANDIDATE_SQL =
 
 /**
  * Gate for {@link DeletedMessageReader}: true only when the Recently-Deleted table EXISTS *and*
- * exposes its `delete_date` column. macOS < 13 lacks the table; a schema variant could have the
- * table but not the column, in which case every `readSince`/seed `SELECT delete_date` would throw —
+ * exposes `delete_date`, `message_id`, and `chat_id`. macOS < 13 lacks the table; a schema variant
+ * could omit a required column, in which case the reader's joins or `SELECT delete_date` would throw —
  * so we must NOT advertise the capability (supports_message_deleted) there. Totally guarded
  * (invariant 5): any probe failure (missing table/column, transient SqliteError) → false, so the
  * reader stays a permanent no-op instead of throwing at construction.
  */
 function hasRecoverableDeleteDate(db: DatabaseType.Database): boolean {
     try {
-        return tableExists(db, RECOVERABLE_JOIN_TABLE) && introspectTable(db, RECOVERABLE_JOIN_TABLE).has("delete_date");
+        if (!tableExists(db, RECOVERABLE_JOIN_TABLE)) return false;
+        const columns = introspectTable(db, RECOVERABLE_JOIN_TABLE);
+        return columns.has("delete_date") && columns.has("message_id") && columns.has("chat_id");
     } catch {
         return false;
     }
@@ -72,14 +89,14 @@ export class DeletedMessageReader {
 
     constructor(db: DatabaseType.Database) {
         this.#db = db;
-        // Enabled only when this macOS has the Recently-Deleted table AND its `delete_date` column.
-        // macOS < 13 lacks the table; a schema variant could have the table but not the column, which
-        // would make every seed/readSince throw — so we must NOT advertise the capability there. When
-        // disabled, currentMaxDeleteDate()/readSince() return 0/empty and never touch the DB.
+        // Enabled only when this macOS has the Recently-Deleted table and its three required columns.
+        // macOS < 13 lacks the table; a schema variant could omit a column and make the joins throw,
+        // so we must NOT advertise the capability there. When disabled, currentMaxDeleteDate() and
+        // all read paths return 0/empty and never touch the DB.
         this.#enabled = hasRecoverableDeleteDate(db);
     }
 
-    /** True when this macOS exposes the Recently-Deleted table AND its `delete_date` column (drives
+    /** True when this macOS exposes the Recently-Deleted table and required columns (drives
      *  supports_message_deleted — so we never advertise deletion detection whose reads would fail). */
     get enabled(): boolean {
         return this.#enabled;
@@ -199,5 +216,68 @@ export class DeletedMessageReader {
             if (deleteDate > mark) mark = deleteDate;
         }
         return { rows, maxDeleteDate: mark };
+    }
+
+    /**
+     * Hard-capped keyset page for the additive REST continuation contract.
+     *
+     * Unlike {@link readAfterMark}, this path never expands a timestamp tie beyond `limit`. The
+     * exact raw-nanosecond date plus the joined message/chat primary identities form a deterministic
+     * cursor, so more than 500 rows at one timestamp can drain across pages without converting the
+     * cursor through an unsafe JavaScript number. The query reads one extra row only to establish
+     * `hasMore`; that row is returned by the next call.
+     */
+    readPageAfter(cursor: DeletedMessagePageCursor, limit: number): DeletedMessagePageResult {
+        if (!this.#enabled) return { rows: [], cursor, hasMore: false };
+        if (!Number.isSafeInteger(limit) || limit < 1 || limit >= Number.MAX_SAFE_INTEGER) {
+            throw new TypeError("deleted message page limit must be a positive safe integer");
+        }
+
+        const raw = this.#db
+            .prepare(
+                `SELECT m.guid AS guid, c.guid AS chatGuid, crmj.delete_date AS deleteDate, ` +
+                    `m.ROWID AS messageRowId, c.ROWID AS chatRowId ` +
+                    `FROM ${RECOVERABLE_JOIN_TABLE} crmj ` +
+                    `JOIN message m ON m.ROWID = crmj.message_id ` +
+                    `JOIN chat c ON c.ROWID = crmj.chat_id ` +
+                    `WHERE ${DELETION_CANDIDATE_SQL} AND (` +
+                    `crmj.delete_date > @deleteDate OR ` +
+                    `(crmj.delete_date = @deleteDate AND m.ROWID > @messageRowId) OR ` +
+                    `(crmj.delete_date = @deleteDate AND m.ROWID = @messageRowId AND c.ROWID > @chatRowId)` +
+                    `) ORDER BY crmj.delete_date ASC, m.ROWID ASC, c.ROWID ASC LIMIT @pageLimit`
+            )
+            .safeIntegers()
+            .all({
+                deleteDate: cursor.deleteDate,
+                messageRowId: cursor.messageRowId,
+                chatRowId: cursor.chatRowId,
+                pageLimit: limit + 1
+            }) as Array<{
+            guid: unknown;
+            chatGuid: unknown;
+            deleteDate: bigint;
+            messageRowId: bigint;
+            chatRowId: bigint;
+        }>;
+
+        const page = raw.slice(0, limit);
+        const rows: DeletedMessageRow[] = page.map(row => ({
+            guid: row.guid as string,
+            chatGuid: typeof row.chatGuid === "string" ? row.chatGuid : null,
+            deleteDate: Number(row.deleteDate)
+        }));
+        const last = page.at(-1);
+        return {
+            rows,
+            cursor:
+                last === undefined
+                    ? cursor
+                    : {
+                          deleteDate: last.deleteDate,
+                          messageRowId: last.messageRowId,
+                          chatRowId: last.chatRowId
+                      },
+            hasMore: raw.length > limit
+        };
     }
 }

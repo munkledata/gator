@@ -13,6 +13,7 @@ import { MessageReader } from "../src/data/imessage/MessageReader";
 import { introspectTable } from "../src/data/imessage/schema";
 import { DeletedMessageReader } from "../src/data/imessage/DeletedMessageReader";
 import { appleDateToUnixMs } from "../src/data/imessage/appleConstants";
+import { decodeDeletionCursor } from "../src/api/deletionCursor";
 import { buildReadOperations, type RcsReadStore } from "../src/api/operations/readOperations";
 import { executeOperation } from "../src/api/execute";
 import { createConsoleLogger } from "../src/core/logger";
@@ -1326,13 +1327,18 @@ test("search-messages contains malformed reader output without logging message d
 // ---------------------------------------------------------------------------
 
 /** seed() plus the macOS 13+ Recently-Deleted join table and a wired DeletedMessageReader. */
-function opsWithDeletions(deletions: { chatId: number; messageId: number; deleteDate: number }[]) {
+function opsWithDeletions(deletions: { chatId: number; messageId: number; deleteDate: number | bigint }[]) {
     const db = seed();
     db.exec(
         `CREATE TABLE chat_recoverable_message_join(
             chat_id INTEGER, message_id INTEGER, delete_date INTEGER, ck_sync_state INTEGER DEFAULT 0,
             PRIMARY KEY (chat_id, message_id))`
     );
+    const highestMessageId = Math.max(2, ...deletions.map(deletion => deletion.messageId));
+    const insertMessage = db.prepare("INSERT INTO message(guid, text, date) VALUES (?, ?, ?)");
+    for (let messageId = 3; messageId <= highestMessageId; messageId += 1) {
+        insertMessage.run(`m${messageId}`, `message ${messageId}`, 2000 + messageId);
+    }
     const ins = db.prepare("INSERT INTO chat_recoverable_message_join(chat_id, message_id, delete_date) VALUES (?, ?, ?)");
     for (const d of deletions) ins.run(d.chatId, d.messageId, d.deleteDate);
     const chatReader = new ChatReader(db, {
@@ -1368,6 +1374,62 @@ test("get-deleted-messages: fixture round-trip emits MessageDeletedV1 rows (Unix
         { guid: "m1", chatGuid: "iMessage;-;+15551234567", dateDeleted: nsToMs(DEL_NS_1) },
         { guid: "m2", chatGuid: "iMessage;-;+15551234567", dateDeleted: nsToMs(DEL_NS_2) }
     ]);
+    assert.deepEqual(Object.keys(r.data as object), ["deleted"], "legacy response shape stays exact");
+});
+
+test("get-deleted-messages: continuation hard-caps a 501-row timestamp tie and retains a terminal cursor", async () => {
+    const by = opsWithDeletions(
+        Array.from({ length: 501 }, (_unused, index) => ({
+            chatId: 1,
+            messageId: index + 1,
+            deleteDate: DEL_NS_1
+        }))
+    );
+    const operation = by("get-deleted-messages");
+
+    const first = await executeOperation(
+        operation,
+        { input: { after: 0, continuation: "1" }, credential: "pw" },
+        ctx,
+        auth
+    );
+    assert.equal(first.status, 200);
+    const firstPage = first.data as {
+        deleted: { guid: string }[];
+        cursor: string;
+        hasMore: boolean;
+    };
+    assert.equal(firstPage.deleted.length, 500);
+    assert.equal(firstPage.hasMore, true);
+    assert.notEqual(decodeDeletionCursor(firstPage.cursor), null);
+
+    const second = await executeOperation(
+        operation,
+        { input: { cursor: firstPage.cursor }, credential: "pw" },
+        ctx,
+        auth
+    );
+    assert.equal(second.status, 200);
+    const secondPage = second.data as typeof firstPage;
+    assert.equal(secondPage.deleted.length, 1);
+    assert.equal(secondPage.hasMore, false);
+    assert.notEqual(secondPage.cursor, firstPage.cursor);
+
+    const terminal = await executeOperation(
+        operation,
+        { input: { cursor: secondPage.cursor }, credential: "pw" },
+        ctx,
+        auth
+    );
+    assert.equal(terminal.status, 200);
+    const terminalPage = terminal.data as typeof firstPage;
+    assert.deepEqual(terminalPage.deleted, []);
+    assert.equal(terminalPage.hasMore, false);
+    assert.equal(terminalPage.cursor, secondPage.cursor, "an empty poll preserves its durable checkpoint");
+
+    const guids = [...firstPage.deleted, ...secondPage.deleted].map(row => row.guid);
+    assert.equal(new Set(guids).size, 501);
+    assert.deepEqual(guids, Array.from({ length: 501 }, (_unused, index) => `m${index + 1}`));
 });
 
 test("get-deleted-messages: `after` (Unix ms) filters strictly — the watermark row itself is excluded", async () => {
@@ -1384,6 +1446,19 @@ test("get-deleted-messages: `after` (Unix ms) filters strictly — the watermark
     );
     const deleted = (r.data as { deleted: { guid: string }[] }).deleted;
     assert.deepEqual(deleted.map(d => d.guid), ["m2"]);
+
+    const continued = await executeOperation(
+        by("get-deleted-messages"),
+        { input: { after: nsToMs(DEL_NS_1), continuation: 1 }, credential: "pw" },
+        ctx,
+        auth
+    );
+    assert.equal(continued.status, 200);
+    assert.deepEqual(
+        (continued.data as { deleted: { guid: string }[] }).deleted.map(d => d.guid),
+        ["m2"],
+        "the first continuation page keeps the legacy strict-after boundary"
+    );
 });
 
 test("get-deleted-messages: disabled reader (no Recently-Deleted table) and unwired reader both -> empty", async () => {
@@ -1404,7 +1479,19 @@ test("get-deleted-messages: disabled reader (no Recently-Deleted table) and unwi
         const op = buildReadOperations(deps).find(o => o.name === "get-deleted-messages")!;
         const r = await executeOperation(op, { input: { after: 0 }, credential: "pw" }, ctx, auth);
         assert.equal(r.status, 200);
-        assert.deepEqual((r.data as { deleted: unknown[] }).deleted, []);
+        assert.deepEqual(r.data, { deleted: [] });
+
+        const continued = await executeOperation(
+            op,
+            { input: { after: 0, continuation: 1 }, credential: "pw" },
+            ctx,
+            auth
+        );
+        assert.equal(continued.status, 200);
+        const page = continued.data as { deleted: unknown[]; cursor: string; hasMore: boolean };
+        assert.deepEqual(page.deleted, []);
+        assert.equal(page.hasMore, false);
+        assert.notEqual(decodeDeletionCursor(page.cursor), null);
     }
 });
 
@@ -1417,6 +1504,17 @@ test("get-deleted-messages: route auth — missing/wrong credential -> 401; miss
         401
     );
     assert.equal((await executeOperation(by("get-deleted-messages"), { input: {}, credential: "pw" }, ctx, auth)).status, 400);
+    assert.equal(
+        (
+            await executeOperation(
+                by("get-deleted-messages"),
+                { input: { after: 0, cursor: "v1.not-a-canonical-cursor" }, credential: "pw" },
+                ctx,
+                auth
+            )
+        ).status,
+        400
+    );
 });
 
 test("get-deleted-messages: a FRACTIONAL `after` (as dateDeleted can be on the wire) is accepted, floored", async () => {
@@ -1466,7 +1564,17 @@ test("get-deleted-messages publishes a strict example and contains malformed rea
     const operation = list.find(item => item.name === "get-deleted-messages")!;
 
     assert.ok(operation.outputSchema, "the catch-up endpoint must validate its public response");
-    assert.equal(operation.examples?.length, 1, "the published example is validated during construction");
+    assert.equal(operation.examples?.length, 2, "both legacy and continuation examples validate during construction");
+    const continuedExample = operation.examples![1]!.output as { cursor: string };
+    assert.equal(
+        operation.outputSchema.safeParse({
+            deleted: Array.from({ length: 501 }, () => ({ guid: "message-guid", chatGuid: null, dateDeleted: null })),
+            cursor: continuedExample.cursor,
+            hasMore: true
+        }).success,
+        false,
+        "the continuation contract rejects a reader page above its hard 500-row cap"
+    );
 
     const response = await executeOperation(
         operation,

@@ -1,0 +1,90 @@
+import { TextDecoder } from "node:util";
+
+const DELETION_CURSOR_PREFIX = "v1.";
+const CANONICAL_UNSIGNED_DECIMAL = /^(?:0|[1-9][0-9]*)$/;
+const CANONICAL_BASE64URL = /^[A-Za-z0-9_-]+$/;
+const UTF8_DECODER = new TextDecoder("utf-8", { fatal: true });
+
+/** Fixed public-input bound; a valid v1 cursor is currently well under this limit. */
+export const DELETION_CURSOR_MAX_LENGTH = 512;
+
+/** SQLite INTEGER's largest signed 64-bit value. */
+export const SQLITE_INT64_MAX = 9_223_372_036_854_775_807n;
+
+/** Exact keyset position for deletion catch-up pagination. */
+export interface DeletionContinuation {
+    deleteDate: bigint;
+    messageRowId: bigint;
+    chatRowId: bigint;
+}
+
+function isSqliteUnsignedInteger(value: unknown): value is bigint {
+    return typeof value === "bigint" && value >= 0n && value <= SQLITE_INT64_MAX;
+}
+
+function parseSqliteUnsignedInteger(value: unknown): bigint | null {
+    if (typeof value !== "string" || !CANONICAL_UNSIGNED_DECIMAL.test(value)) return null;
+    try {
+        const parsed = BigInt(value);
+        return parsed <= SQLITE_INT64_MAX ? parsed : null;
+    } catch {
+        return null;
+    }
+}
+
+/** Encode an exact deletion keyset position as a canonical, URL-safe v1 token. */
+export function encodeDeletionCursor(value: DeletionContinuation): string {
+    if (
+        !isSqliteUnsignedInteger(value?.deleteDate) ||
+        !isSqliteUnsignedInteger(value?.messageRowId) ||
+        !isSqliteUnsignedInteger(value?.chatRowId)
+    ) {
+        throw new TypeError("invalid deletion continuation");
+    }
+
+    const payload = JSON.stringify([
+        1,
+        value.deleteDate.toString(),
+        value.messageRowId.toString(),
+        value.chatRowId.toString()
+    ]);
+    const token = DELETION_CURSOR_PREFIX + Buffer.from(payload, "utf8").toString("base64url");
+    if (token.length > DELETION_CURSOR_MAX_LENGTH) {
+        throw new TypeError("invalid deletion continuation");
+    }
+    return token;
+}
+
+/** Decode an untrusted deletion cursor, returning null for every malformed representation. */
+export function decodeDeletionCursor(token: unknown): DeletionContinuation | null {
+    if (
+        typeof token !== "string" ||
+        token.length <= DELETION_CURSOR_PREFIX.length ||
+        token.length > DELETION_CURSOR_MAX_LENGTH ||
+        !token.startsWith(DELETION_CURSOR_PREFIX)
+    ) {
+        return null;
+    }
+
+    const encoded = token.slice(DELETION_CURSOR_PREFIX.length);
+    if (!CANONICAL_BASE64URL.test(encoded)) return null;
+
+    let bytes: Buffer;
+    let parsed: unknown;
+    try {
+        bytes = Buffer.from(encoded, "base64url");
+        if (bytes.toString("base64url") !== encoded) return null;
+        parsed = JSON.parse(UTF8_DECODER.decode(bytes)) as unknown;
+    } catch {
+        return null;
+    }
+
+    if (!Array.isArray(parsed) || parsed.length !== 4 || parsed[0] !== 1) return null;
+    const deleteDate = parseSqliteUnsignedInteger(parsed[1]);
+    const messageRowId = parseSqliteUnsignedInteger(parsed[2]);
+    const chatRowId = parseSqliteUnsignedInteger(parsed[3]);
+    if (deleteDate === null || messageRowId === null || chatRowId === null) return null;
+
+    const value = { deleteDate, messageRowId, chatRowId };
+    return encodeDeletionCursor(value) === token ? value : null;
+}

@@ -31,10 +31,24 @@ function seedWithoutJoinTable(): Database.Database {
     return db;
 }
 
-const recover = (db: Database.Database, chatId: number, messageId: number, deleteDate: number) =>
+const recover = (db: Database.Database, chatId: number, messageId: number, deleteDate: number | bigint) =>
     db
         .prepare("INSERT INTO chat_recoverable_message_join(chat_id, message_id, delete_date) VALUES (?, ?, ?)")
         .run(chatId, messageId, deleteDate);
+
+const START_PAGE_CURSOR = { deleteDate: 0n, messageRowId: 0n, chatRowId: 0n };
+
+function seedDeletionBatch(db: Database.Database, count: number, deleteDate: number | bigint): void {
+    const insertMessage = db.prepare("INSERT INTO message(guid, date) VALUES (?, ?)");
+    const insertDeletion = db.prepare(
+        "INSERT INTO chat_recoverable_message_join(chat_id, message_id, delete_date) VALUES (?, ?, ?)"
+    );
+    const existing = Number(db.prepare("SELECT COUNT(*) FROM message").pluck().get());
+    for (let messageId = 1; messageId <= count; messageId++) {
+        if (messageId > existing) insertMessage.run(`msg-guid-${messageId}`, 700 + messageId);
+        insertDeletion.run(1, messageId, deleteDate);
+    }
+}
 
 test("reader is disabled (empty, no throw) when the Recently-Deleted table is absent", () => {
     const db = seedWithoutJoinTable();
@@ -172,6 +186,83 @@ test("readAfterMark keeps every deletion tied at the page boundary", () => {
     const second = reader.readAfterMark(first.maxDeleteDate, 2);
     assert.deepEqual(second.rows, []);
     assert.equal(second.maxDeleteDate, 100);
+});
+
+test("readPageAfter hard-caps and drains 1,201 identical raw timestamps without a duplicate or skip", () => {
+    const db = seedWithJoinTable();
+    seedDeletionBatch(db, 1_201, 800_000_000_000_000_000n);
+    const reader = new DeletedMessageReader(db);
+
+    const first = reader.readPageAfter(START_PAGE_CURSOR, 500);
+    const second = reader.readPageAfter(first.cursor, 500);
+    const third = reader.readPageAfter(second.cursor, 500);
+    const terminal = reader.readPageAfter(third.cursor, 500);
+
+    assert.deepEqual([first.rows.length, second.rows.length, third.rows.length, terminal.rows.length], [500, 500, 201, 0]);
+    assert.deepEqual([first.hasMore, second.hasMore, third.hasMore, terminal.hasMore], [true, true, false, false]);
+    assert.deepEqual(terminal.cursor, third.cursor, "an empty poll preserves the durable checkpoint");
+
+    const guids = [...first.rows, ...second.rows, ...third.rows].map(row => row.guid);
+    assert.equal(new Set(guids).size, 1_201);
+    assert.deepEqual(
+        guids,
+        Array.from({ length: 1_201 }, (_unused, index) => `msg-guid-${index + 1}`)
+    );
+});
+
+test("readPageAfter advances past an exact 500-row tie to a later timestamp", () => {
+    const db = seedWithJoinTable();
+    seedDeletionBatch(db, 500, 800_000_000_000_000_000n);
+    db.prepare("INSERT INTO message(guid, date) VALUES (?, ?)").run("msg-guid-501", 1_201);
+    recover(db, 1, 501, 800_000_000_000_000_001n);
+    const reader = new DeletedMessageReader(db);
+
+    const tied = reader.readPageAfter(START_PAGE_CURSOR, 500);
+    const later = reader.readPageAfter(tied.cursor, 500);
+
+    assert.equal(tied.rows.length, 500);
+    assert.equal(tied.hasMore, true);
+    assert.deepEqual(later.rows.map(row => row.guid), ["msg-guid-501"]);
+    assert.equal(later.hasMore, false);
+});
+
+test("readPageAfter keeps exact >2^53 nanoseconds in its cursor even when wire numbers round", () => {
+    const db = seedWithJoinTable();
+    const firstDate = 800_000_000_000_000_000n;
+    const secondDate = firstDate + 1n;
+    seedDeletionBatch(db, 1, firstDate);
+    recover(db, 1, 2, secondDate);
+    const reader = new DeletedMessageReader(db);
+
+    const first = reader.readPageAfter(START_PAGE_CURSOR, 1);
+    const second = reader.readPageAfter(first.cursor, 1);
+
+    assert.equal(first.cursor.deleteDate, firstDate);
+    assert.equal(second.cursor.deleteDate, secondDate);
+    assert.equal(first.rows[0]!.deleteDate, second.rows[0]!.deleteDate, "the legacy wire numbers may round together");
+});
+
+test("readPageAfter uses joined primary identities and works when the recoverable join is WITHOUT ROWID", () => {
+    const db = seedWithoutJoinTable();
+    db.exec(
+        `CREATE TABLE chat_recoverable_message_join(
+            chat_id INTEGER, message_id INTEGER, delete_date INTEGER,
+            PRIMARY KEY (chat_id, message_id)) WITHOUT ROWID;
+         INSERT INTO chat(guid) VALUES ('chat-guid-1');
+         INSERT INTO message(guid, date) VALUES ('message-guid-1', 1);
+         INSERT INTO chat_recoverable_message_join(chat_id, message_id, delete_date)
+            VALUES (1, 1, 800000000000000000)`
+    );
+    const reader = new DeletedMessageReader(db);
+
+    const page = reader.readPageAfter(START_PAGE_CURSOR, 500);
+    assert.deepEqual(page.rows.map(row => row.guid), ["message-guid-1"]);
+    assert.deepEqual(page.cursor, {
+        deleteDate: 800_000_000_000_000_000n,
+        messageRowId: 1n,
+        chatRowId: 1n
+    });
+    assert.equal(page.hasMore, false);
 });
 
 test("a recoverable row for a message with a NULL guid is defensively skipped; well-formed peers still emit", () => {

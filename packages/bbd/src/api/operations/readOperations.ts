@@ -7,13 +7,20 @@ import type { HandleReader } from "../../data/imessage/HandleReader";
 import type { AttachmentReader } from "../../data/imessage/AttachmentReader";
 import type { MessageReader } from "../../data/imessage/MessageReader";
 import type { DeletedMessageReader } from "../../data/imessage/DeletedMessageReader";
-import { appleDateToUnixMs, unixMsToAppleNanos } from "../../data/imessage/appleConstants";
+import { COCOA_EPOCH_UNIX_MS, appleDateToUnixMs, unixMsToAppleNanos } from "../../data/imessage/appleConstants";
 import { serializeChat, type ChatExtra } from "../../serialize/chatSerializer";
 import { serializeMessage, type MessageExtra } from "../../serialize/messageSerializer";
 import { serializeHandle } from "../../serialize/handleSerializer";
 import { serializeAttachment, type AttachmentDimensions } from "../../serialize/attachmentSerializer";
 import type { AttachmentDimensionService } from "../../data/imessage/attachmentDimensions";
-import type { ChatV1, MessageDeletedV1 } from "@bluebubbles/protocol";
+import type { ChatV1, MessageDeletedPageV1 } from "@bluebubbles/protocol";
+import {
+    DELETION_CURSOR_MAX_LENGTH,
+    SQLITE_INT64_MAX,
+    decodeDeletionCursor,
+    encodeDeletionCursor,
+    type DeletionContinuation
+} from "../deletionCursor";
 import type { RcsSidecarConversation, RcsSidecarMessage } from "../../rcs/rcsTypes";
 import {
     isRcsChatGuid,
@@ -65,20 +72,38 @@ const QueryMessagesInput = z.object({
 
 // Deletion catch-up sync (R1). A `message-deleted` event that fires while the app is dead or
 // locked is otherwise lost forever — the FCM locked path never touches the app DB, and no other
-// sync surface signals deletions. The app calls this on boot/reconnect with its Unix-ms deletion
-// watermark; we replay every Recently-Deleted row whose `delete_date` is strictly past it.
-// One page is capped at DELETED_MESSAGES_MAX rows, oldest-first — a client with more pending
-// simply advances its watermark to the page's max `dateDeleted` and calls again.
+// sync surface signals deletions. Legacy clients retain their Unix-ms watermark response exactly.
+// New clients opt into a hard-capped, exact keyset cursor by sending `continuation=1`; subsequent
+// pages send the opaque cursor. The cursor avoids both timestamp-tie overflow and JS precision loss.
 const DELETED_MESSAGES_MAX = 500;
-const GetDeletedMessagesInput = z.object({
-    /**
-     * Unix-ms watermark: return deletions strictly after this. 0 = everything the Mac still
-     * has. Deliberately NOT `.int()`: `dateDeleted` on the wire is Apple nanos ÷ 1e6 and can be
-     * fractional, and a client echoing it back verbatim must not be rejected. The handler floors
-     * it, which only loosens the filter (boundary rows re-emit; nothing is ever skipped).
-     */
-    after: z.coerce.number().finite().min(0)
-});
+const DeletionCursorToken = z
+    .string()
+    .min(1)
+    .max(DELETION_CURSOR_MAX_LENGTH)
+    .refine(value => decodeDeletionCursor(value) !== null, "invalid deletion continuation cursor");
+const GetDeletedMessagesInput = z
+    .object({
+        /**
+         * Unix-ms watermark: return deletions strictly after this. 0 = everything the Mac still
+         * has. Deliberately NOT `.int()`: `dateDeleted` on the wire is Apple nanos ÷ 1e6 and can be
+         * fractional, and a client echoing it back verbatim must not be rejected. The handler floors
+         * it, which only loosens the filter (boundary rows re-emit; nothing is ever skipped).
+         */
+        after: z.coerce.number().finite().min(0).optional(),
+        /** Explicitly opt into the additive cursor response on the first page. */
+        continuation: z.coerce.number().int().min(1).max(1).optional(),
+        /** Opaque cursor returned by an earlier continuation response. */
+        cursor: DeletionCursorToken.optional()
+    })
+    .superRefine((input, context) => {
+        if (input.after === undefined && input.cursor === undefined) {
+            context.addIssue({
+                code: z.ZodIssueCode.custom,
+                path: ["after"],
+                message: "after or cursor is required"
+            });
+        }
+    });
 const MessageDeletedSchema = z
     .object({
         guid: z.string(),
@@ -86,11 +111,45 @@ const MessageDeletedSchema = z
         dateDeleted: z.number().finite().nullable()
     })
     .strict();
-const GetDeletedMessagesResult = z
+const LegacyDeletedMessagesResult = z
     .object({
         deleted: z.array(MessageDeletedSchema)
     })
     .strict();
+const ContinuedDeletedMessagesResult = z
+    .object({
+        deleted: z.array(MessageDeletedSchema).max(DELETED_MESSAGES_MAX),
+        cursor: DeletionCursorToken,
+        hasMore: z.boolean()
+    })
+    .strict();
+const GetDeletedMessagesResult = z.union([LegacyDeletedMessagesResult, ContinuedDeletedMessagesResult]);
+
+const APPLE_NANOS_PER_MILLISECOND = 1_000_000n;
+const MAX_CURSOR_UNIX_MS = COCOA_EPOCH_UNIX_MS + Number(SQLITE_INT64_MAX / APPLE_NANOS_PER_MILLISECOND);
+
+/** Translate a legacy whole-ms watermark into an exact first-page cursor without overflowing. */
+function deletionContinuationFromAfter(after: number): DeletionContinuation {
+    const wholeUnixMs = Math.floor(after);
+    if (wholeUnixMs < COCOA_EPOCH_UNIX_MS) {
+        // Valid recoverable rows use non-negative Apple dates and positive joined ROWIDs.
+        return { deleteDate: 0n, messageRowId: 0n, chatRowId: 0n };
+    }
+    if (wholeUnixMs > MAX_CURSOR_UNIX_MS) {
+        return {
+            deleteDate: SQLITE_INT64_MAX,
+            messageRowId: SQLITE_INT64_MAX,
+            chatRowId: SQLITE_INT64_MAX
+        };
+    }
+    return {
+        deleteDate: (BigInt(wholeUnixMs) - BigInt(COCOA_EPOCH_UNIX_MS)) * APPLE_NANOS_PER_MILLISECOND,
+        // `after` is strict. Max identities exclude every row exactly at this whole-ms boundary;
+        // a fractional legacy watermark was floored, so later nanos inside the ms safely re-emit.
+        messageRowId: SQLITE_INT64_MAX,
+        chatRowId: SQLITE_INT64_MAX
+    };
+}
 const HandleSchema = z
     .object({
         address: z.string(),
@@ -793,7 +852,7 @@ export function buildReadOperations(deps: ReadOperationDeps): Operation[] {
             outputSchema: GetDeletedMessagesResult,
             examples: [
                 {
-                    name: "deletion-page",
+                    name: "legacy-deletion-page",
                     input: { after: 0 },
                     output: {
                         deleted: [
@@ -804,26 +863,61 @@ export function buildReadOperations(deps: ReadOperationDeps): Operation[] {
                             }
                         ]
                     }
+                },
+                {
+                    name: "continued-deletion-page",
+                    input: { after: 0, continuation: 1 },
+                    output: {
+                        deleted: [],
+                        cursor: encodeDeletionCursor({ deleteDate: 0n, messageRowId: 0n, chatRowId: 0n }),
+                        hasMore: false
+                    }
                 }
             ],
-            summary: "Deletions since a Unix-ms watermark (catch-up sync for missed message-deleted events)",
+            summary: "Deletions since a watermark, with optional lossless cursor continuation",
             // Same wire DTO as the `message-deleted` event (MessageDeletedV1), so the app applies
-            // both through one code path. Watermark semantics: `after` is the max `dateDeleted` the
-            // client has already applied. It's floored to a whole ms before the ms→nanos conversion,
-            // so the effective mark is always ≤ the true delete_date and `>` can never skip a later
-            // deletion. The cost is bounded: rows within the watermark's ms re-emit on the next
-            // call — harmless, since re-tombstoning is idempotent app-side.
+            // both through one code path. The legacy branch remains byte-for-byte compatible. The
+            // opt-in branch returns a durable exact cursor on every response, including empty and
+            // terminal pages; only `hasMore` tells a client whether to continue immediately.
             handler: (_ctx, input) => {
                 const reader = deps.deletedMessageReader;
-                if (!reader || !reader.enabled) return { deleted: [] };
-                const afterNanos = unixMsToAppleNanos(Math.floor(input.after));
-                const { rows } = reader.readAfterMark(afterNanos, DELETED_MESSAGES_MAX);
-                const deleted: MessageDeletedV1[] = rows.map(r => ({
-                    guid: r.guid,
-                    chatGuid: r.chatGuid,
-                    dateDeleted: appleDateToUnixMs(r.deleteDate, "nanoseconds")
-                }));
-                return { deleted };
+                const wantsContinuation = input.cursor !== undefined || input.continuation === 1;
+
+                if (!wantsContinuation) {
+                    // The schema guarantees `after` in this branch. Keep the established soft-tie
+                    // expansion and exact response shape for every deployed legacy client.
+                    const afterNanos = unixMsToAppleNanos(Math.floor(input.after!));
+                    const rows = !reader || !reader.enabled
+                        ? []
+                        : reader.readAfterMark(afterNanos, DELETED_MESSAGES_MAX).rows;
+                    const response: MessageDeletedPageV1 = {
+                        deleted: rows.map(r => ({
+                            guid: r.guid,
+                            chatGuid: r.chatGuid,
+                            dateDeleted: appleDateToUnixMs(r.deleteDate, "nanoseconds")
+                        }))
+                    };
+                    return response;
+                }
+
+                // Input validation already proved a supplied token decodes. When no token exists,
+                // this is the first opted-in page and `after` provides its backward-compatible base.
+                const start = input.cursor
+                    ? decodeDeletionCursor(input.cursor)!
+                    : deletionContinuationFromAfter(input.after!);
+                const page = !reader || !reader.enabled
+                    ? { rows: [], cursor: start, hasMore: false }
+                    : reader.readPageAfter(start, DELETED_MESSAGES_MAX);
+                const response: MessageDeletedPageV1 = {
+                    deleted: page.rows.map(r => ({
+                        guid: r.guid,
+                        chatGuid: r.chatGuid,
+                        dateDeleted: appleDateToUnixMs(r.deleteDate, "nanoseconds")
+                    })),
+                    cursor: encodeDeletionCursor(page.cursor),
+                    hasMore: page.hasMore
+                };
+                return response;
             }
         }),
         defineContractOperation({

@@ -12,6 +12,7 @@ export { FCM_PUSH_ENCRYPTION_TYPE } from "./v1/entities";
 export type {
     MessageV1,
     MessageDeletedV1,
+    MessageDeletedPageV1,
     ChatV1,
     HandleV1,
     AttachmentV1,
