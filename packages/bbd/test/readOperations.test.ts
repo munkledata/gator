@@ -1,5 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
 import Database from "better-sqlite3";
 import {
     AdminDashboardOperations,
@@ -21,6 +23,20 @@ import type { RcsSidecarConversation, RcsSidecarMessage } from "../src/rcs/rcsTy
 
 const ctx = { logger: createConsoleLogger("t", { level: "fatal" }) };
 const auth = { password: "pw" };
+const DELETED_MESSAGES_CONTINUED_FIXTURE_SHA256 =
+    "15fa0d3eaa7a8c9fa5394cc50878e89b1be33398b73ca2a7828ec948c0254c62";
+
+function readDeletedMessagesContinuedFixture(): unknown {
+    const bytes = readFileSync(
+        new URL("./fixtures/contract/v1/deletedMessages.continued.gator.json", import.meta.url)
+    );
+    assert.equal(
+        createHash("sha256").update(bytes).digest("hex"),
+        DELETED_MESSAGES_CONTINUED_FIXTURE_SHA256,
+        "the canonical continued-deletion fixture changed without a coordinated contract update"
+    );
+    return JSON.parse(bytes.toString("utf8"));
+}
 
 function seed(): Database.Database {
     const db = new Database(":memory:");
@@ -1375,6 +1391,22 @@ test("get-deleted-messages: fixture round-trip emits MessageDeletedV1 rows (Unix
         { guid: "m2", chatGuid: "iMessage;-;+15551234567", dateDeleted: nsToMs(DEL_NS_2) }
     ]);
     assert.deepEqual(Object.keys(r.data as object), ["deleted"], "legacy response shape stays exact");
+});
+
+test("get-deleted-messages: continuation emits the canonical digest-locked app/server fixture", async () => {
+    const by = opsWithDeletions([
+        { chatId: 1, messageId: 2, deleteDate: DEL_NS_2 },
+        { chatId: 1, messageId: 1, deleteDate: DEL_NS_1 }
+    ]);
+    const response = await executeOperation(
+        by("get-deleted-messages"),
+        { input: { after: 0, continuation: "1" }, credential: "pw" },
+        ctx,
+        auth
+    );
+
+    assert.equal(response.status, 200);
+    assert.deepEqual(response.data, readDeletedMessagesContinuedFixture());
 });
 
 test("get-deleted-messages: continuation hard-caps a 501-row timestamp tie and retains a terminal cursor", async () => {
