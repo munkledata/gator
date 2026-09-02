@@ -3,6 +3,9 @@ import { isWebhookDeletionId } from "@bluebubbles/admin-contract";
 import Database from "better-sqlite3";
 
 export const APPLICATION_DATABASE_MIGRATION_TABLE = "bbd_schema_migrations";
+export const DELETION_OBSERVATION_STATE_TABLE = "deletion_observation_state";
+export const DELETION_OBSERVATIONS_TABLE = "deletion_observations";
+export const DELETION_OBSERVATIONS_IDENTITY_INDEX = "deletion_observations_identity_unique";
 
 interface ColumnDefinition {
     name: string;
@@ -200,6 +203,20 @@ const MESSAGE_BACKUP_RUN_COLUMNS: readonly ColumnDefinition[] = [
     { name: "snapshot_name", type: "TEXT", notNull: false, primaryKey: 0 }
 ];
 
+const DELETION_OBSERVATION_STATE_COLUMNS: readonly ColumnDefinition[] = [
+    { name: "singleton", type: "INTEGER", notNull: false, primaryKey: 1 },
+    { name: "epoch", type: "TEXT", notNull: true, primaryKey: 0 }
+];
+
+const DELETION_OBSERVATION_COLUMNS: readonly ColumnDefinition[] = [
+    { name: "sequence", type: "INTEGER", notNull: false, primaryKey: 1 },
+    { name: "identity", type: "TEXT", notNull: true, primaryKey: 0 },
+    { name: "message_guid", type: "TEXT", notNull: true, primaryKey: 0 },
+    { name: "chat_guid", type: "TEXT", notNull: false, primaryKey: 0 },
+    { name: "delete_date", type: "INTEGER", notNull: true, primaryKey: 0 },
+    { name: "observed_at", type: "INTEGER", notNull: true, primaryKey: 0 }
+];
+
 const MIGRATION_COLUMNS: readonly ColumnDefinition[] = [
     { name: "version", type: "INTEGER", notNull: false, primaryKey: 1 },
     { name: "name", type: "TEXT", notNull: true, primaryKey: 0 },
@@ -282,6 +299,15 @@ function assertCurrentTable(
         throw new Error("application database migration did not create required table " + table);
     }
     assertColumnsMatch(table, actual, expectedColumns);
+}
+
+function assertAutoincrementPrimaryKey(sqlite: Database.Database, table: string, column: string): void {
+    const row = sqlite.prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?").get(table) as
+        { sql: unknown } | undefined;
+    const pattern = new RegExp("\\b" + column + "\\s+INTEGER\\s+PRIMARY\\s+KEY\\s+AUTOINCREMENT\\b", "i");
+    if (typeof row?.sql !== "string" || !pattern.test(row.sql)) {
+        throw new Error("application database schema is ambiguous: " + table + "." + column + " is not AUTOINCREMENT");
+    }
 }
 
 // Preserve the one-time legacy backup convention already used by DrizzleConfigStore.
@@ -378,6 +404,51 @@ function migrateMessageBackupRuns(sqlite: Database.Database): void {
             ");"
     );
     assertCurrentTable(sqlite, "message_backup_runs", MESSAGE_BACKUP_RUN_COLUMNS);
+}
+
+function assertDeletionObservationSchema(sqlite: Database.Database): void {
+    assertColumnsMatch(
+        DELETION_OBSERVATION_STATE_TABLE,
+        columnsFor(sqlite, DELETION_OBSERVATION_STATE_TABLE),
+        DELETION_OBSERVATION_STATE_COLUMNS,
+        new Set(),
+        false
+    );
+    assertColumnsMatch(
+        DELETION_OBSERVATIONS_TABLE,
+        columnsFor(sqlite, DELETION_OBSERVATIONS_TABLE),
+        DELETION_OBSERVATION_COLUMNS,
+        new Set(),
+        false
+    );
+    assertAutoincrementPrimaryKey(sqlite, DELETION_OBSERVATIONS_TABLE, "sequence");
+    assertExactUniqueIndex(sqlite, DELETION_OBSERVATIONS_TABLE, DELETION_OBSERVATIONS_IDENTITY_INDEX, ["identity"]);
+}
+
+function migrateDeletionObservations(sqlite: Database.Database): void {
+    sqlite.exec(
+        "CREATE TABLE IF NOT EXISTS " +
+            DELETION_OBSERVATION_STATE_TABLE +
+            " (singleton INTEGER PRIMARY KEY CHECK (singleton = 1), epoch TEXT NOT NULL);" +
+            "CREATE TABLE IF NOT EXISTS " +
+            DELETION_OBSERVATIONS_TABLE +
+            " (sequence INTEGER PRIMARY KEY AUTOINCREMENT, identity TEXT NOT NULL," +
+            " message_guid TEXT NOT NULL, chat_guid TEXT, delete_date INTEGER NOT NULL," +
+            " observed_at INTEGER NOT NULL);" +
+            "CREATE UNIQUE INDEX IF NOT EXISTS " +
+            DELETION_OBSERVATIONS_IDENTITY_INDEX +
+            " ON " +
+            DELETION_OBSERVATIONS_TABLE +
+            "(identity);"
+    );
+    assertDeletionObservationSchema(sqlite);
+    sqlite
+        .prepare(
+            "INSERT INTO " +
+                DELETION_OBSERVATION_STATE_TABLE +
+                " (singleton, epoch) VALUES (1, ?) ON CONFLICT(singleton) DO NOTHING"
+        )
+        .run(randomUUID());
 }
 
 const WEBHOOK_IDENTIFIER_GENERATION_ATTEMPTS = 8;
@@ -498,7 +569,8 @@ const APPLICATION_MIGRATIONS: readonly ApplicationMigration[] = [
         up: migrateDevicePushEncryptionKeyEnvelopeColumn
     },
     { version: 9, name: "scoped-device-credentials", up: migrateDeviceCredentials },
-    { version: 10, name: "webhook-last-used", up: migrateWebhookLastUsed }
+    { version: 10, name: "webhook-last-used", up: migrateWebhookLastUsed },
+    { version: 11, name: "deletion-observation-ledger", up: migrateDeletionObservations }
 ];
 
 function prepareMigrationTable(sqlite: Database.Database): void {
@@ -580,6 +652,7 @@ export function verifyApplicationDatabaseSchema(sqlite: Database.Database): void
     assertCurrentTable(sqlite, "backups", BACKUP_COLUMNS);
     assertCurrentTable(sqlite, "message_backup_runs", MESSAGE_BACKUP_RUN_COLUMNS);
     assertCurrentTable(sqlite, "device_credentials", DEVICE_CREDENTIAL_COLUMNS);
+    assertDeletionObservationSchema(sqlite);
     assertExactUniqueIndex(sqlite, "device_credentials", "device_credentials_verifier_unique", ["verifier"]);
     assertExactUniqueIndex(sqlite, "device_credentials", "device_credentials_device_unique", ["device_id"]);
     const migrationColumns = columnsFor(sqlite, APPLICATION_DATABASE_MIGRATION_TABLE);

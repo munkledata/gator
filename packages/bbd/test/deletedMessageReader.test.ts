@@ -55,6 +55,7 @@ test("reader is disabled (empty, no throw) when the Recently-Deleted table is ab
     const reader = new DeletedMessageReader(db);
     assert.equal(reader.enabled, false);
     assert.equal(reader.currentMaxDeleteDate(), 0);
+    assert.deepEqual(reader.readCurrentExact(), []);
     const res = reader.readSince(INITIAL_CURSOR);
     assert.deepEqual(res.rows, []);
     assert.equal(res.maxDeleteDate, INITIAL_CURSOR.maxDeleteDate);
@@ -140,6 +141,36 @@ test("currentMaxDeleteDate returns the DB max (seed source), 0 when empty", () =
     recover(db, 1, 1, 100);
     recover(db, 1, 2, 300);
     assert.equal(reader.currentMaxDeleteDate(), 300, "max across rows");
+});
+
+test("readCurrentExact rescans late older rows and preserves nanoseconds above 2^53", () => {
+    const db = seedWithJoinTable();
+    const newer = 800_000_000_000_000_001n;
+    const lateOlder = 700_000_000_000_000_001n;
+    recover(db, 1, 2, newer);
+    const reader = new DeletedMessageReader(db);
+
+    assert.deepEqual(reader.readCurrentExact(), [
+        {
+            guid: "msg-guid-2",
+            chatGuid: "iMessage;-;+15550001111",
+            deleteDate: newer
+        }
+    ]);
+
+    recover(db, 1, 1, lateOlder);
+    assert.deepEqual(reader.readCurrentExact(), [
+        {
+            guid: "msg-guid-1",
+            chatGuid: "iMessage;-;+15550001111",
+            deleteDate: lateOlder
+        },
+        {
+            guid: "msg-guid-2",
+            chatGuid: "iMessage;-;+15550001111",
+            deleteDate: newer
+        }
+    ]);
 });
 
 test("readAfterMark caps a page at `limit`, oldest-first, and reports the PAGE's max (paging never skips)", () => {

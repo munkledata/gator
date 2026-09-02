@@ -41,6 +41,18 @@ export interface DeletedMessagePageResult {
     hasMore: boolean;
 }
 
+/** Exact current-source row used to populate the durable server-owned observation ledger. */
+export interface ExactDeletedMessageRow {
+    guid: string;
+    chatGuid: string | null;
+    deleteDate: bigint;
+}
+
+export interface ExactDeletionPollResult extends DeletedReadResult {
+    /** Full exact source snapshot persisted before the realtime cursor may advance. */
+    observations: ExactDeletedMessageRow[];
+}
+
 function isAppleNanosecondDeleteDate(value: unknown): value is number {
     return typeof value === "number" && Number.isFinite(value) && Number.isInteger(value) && value >= 0;
 }
@@ -130,6 +142,62 @@ export class DeletedMessageReader {
             // daemon startup crash.
             return 0;
         }
+    }
+
+    /**
+     * Materialize one coherent, exact snapshot of every currently recoverable deletion.
+     *
+     * This intentionally rescans from the beginning: the observation ledger must notice rows that
+     * Apple exposes later with an older timestamp or lower source ROWID. Ordering makes initial
+     * history deterministic, while `safeIntegers()` keeps raw nanoseconds exact above 2^53.
+     */
+    readCurrentExact(): ExactDeletedMessageRow[] {
+        if (!this.#enabled) return [];
+        const raw = this.#db
+            .prepare(
+                `SELECT m.guid AS guid, c.guid AS chatGuid, crmj.delete_date AS deleteDate ` +
+                    `FROM ${RECOVERABLE_JOIN_TABLE} crmj ` +
+                    `JOIN message m ON m.ROWID = crmj.message_id ` +
+                    `JOIN chat c ON c.ROWID = crmj.chat_id ` +
+                    `WHERE ${DELETION_CANDIDATE_SQL} ` +
+                    `ORDER BY crmj.delete_date ASC, m.ROWID ASC, c.ROWID ASC`
+            )
+            .safeIntegers()
+            .all() as Array<{ guid: unknown; chatGuid: unknown; deleteDate: unknown }>;
+        const rows: ExactDeletedMessageRow[] = [];
+        for (const row of raw) {
+            if (
+                typeof row.guid !== "string" ||
+                row.guid.length === 0 ||
+                typeof row.deleteDate !== "bigint" ||
+                row.deleteDate < 0n
+            ) {
+                continue;
+            }
+            rows.push({
+                guid: row.guid,
+                chatGuid: typeof row.chatGuid === "string" ? row.chatGuid : null,
+                deleteDate: row.deleteDate
+            });
+        }
+        return rows;
+    }
+
+    /**
+     * Use one exact full-source statement for both durable observation and realtime delta output.
+     * This prevents a row seen by the listener from disappearing between two separate queries.
+     */
+    readCurrentExactSince(cursor: Cursor): ExactDeletionPollResult {
+        const observations = this.readCurrentExact();
+        const rows: DeletedMessageRow[] = [];
+        let maxDeleteDate = cursor.maxDeleteDate;
+        for (const row of observations) {
+            const deleteDate = Number(row.deleteDate);
+            if (deleteDate <= cursor.maxDeleteDate) continue;
+            rows.push({ guid: row.guid, chatGuid: row.chatGuid, deleteDate });
+            if (deleteDate > maxDeleteDate) maxDeleteDate = deleteDate;
+        }
+        return { observations, rows, maxDeleteDate };
     }
 
     /**

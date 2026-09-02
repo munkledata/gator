@@ -7,6 +7,7 @@ import type { HandleReader } from "../../data/imessage/HandleReader";
 import type { AttachmentReader } from "../../data/imessage/AttachmentReader";
 import type { MessageReader } from "../../data/imessage/MessageReader";
 import type { DeletedMessageReader } from "../../data/imessage/DeletedMessageReader";
+import type { DeletionObservationStore } from "../../data/config-db/DeletionObservationStore";
 import { COCOA_EPOCH_UNIX_MS, appleDateToUnixMs, unixMsToAppleNanos } from "../../data/imessage/appleConstants";
 import { serializeChat, type ChatExtra } from "../../serialize/chatSerializer";
 import { serializeMessage, type MessageExtra } from "../../serialize/messageSerializer";
@@ -18,7 +19,9 @@ import {
     DELETION_CURSOR_MAX_LENGTH,
     SQLITE_INT64_MAX,
     decodeDeletionCursor,
+    decodeDeletionLedgerCursor,
     encodeDeletionCursor,
+    encodeDeletionLedgerCursor,
     type DeletionContinuation
 } from "../deletionCursor";
 import type { RcsSidecarConversation, RcsSidecarMessage } from "../../rcs/rcsTypes";
@@ -80,7 +83,10 @@ const DeletionCursorToken = z
     .string()
     .min(1)
     .max(DELETION_CURSOR_MAX_LENGTH)
-    .refine(value => decodeDeletionCursor(value) !== null, "invalid deletion continuation cursor");
+    .refine(
+        value => decodeDeletionCursor(value) !== null || decodeDeletionLedgerCursor(value) !== null,
+        "invalid deletion continuation cursor"
+    );
 const GetDeletedMessagesInput = z
     .object({
         /**
@@ -92,6 +98,8 @@ const GetDeletedMessagesInput = z
         after: z.coerce.number().finite().min(0).optional(),
         /** Explicitly opt into the additive cursor response on the first page. */
         continuation: z.coerce.number().int().min(1).max(1).optional(),
+        /** New clients request the durable observation-ledger ordering; old servers ignore it. */
+        ledger: z.coerce.number().int().min(1).max(1).optional(),
         /** Opaque cursor returned by an earlier continuation response. */
         cursor: DeletionCursorToken.optional()
     })
@@ -149,6 +157,17 @@ function deletionContinuationFromAfter(after: number): DeletionContinuation {
         messageRowId: SQLITE_INT64_MAX,
         chatRowId: SQLITE_INT64_MAX
     };
+}
+
+function exactAppleNanosToUnixMs(value: bigint): number | null {
+    if (value === 0n) return null;
+    const wholeMilliseconds = value / APPLE_NANOS_PER_MILLISECOND;
+    const remainingNanoseconds = value % APPLE_NANOS_PER_MILLISECOND;
+    return (
+        COCOA_EPOCH_UNIX_MS +
+        Number(wholeMilliseconds) +
+        Number(remainingNanoseconds) / Number(APPLE_NANOS_PER_MILLISECOND)
+    );
 }
 const HandleSchema = z
     .object({
@@ -301,6 +320,8 @@ export interface ReadOperationDeps {
      * should gate calls on the `supports_message_deleted` capability.
      */
     deletedMessageReader?: DeletedMessageReader;
+    /** Durable config.db ordering for clients that explicitly send `ledger=1`. */
+    deletionObservationStore?: DeletionObservationStore;
     /**
      * The RCS read cache (Prompt 6). When absent OR {@link ReadOperationDeps.rcsEnabled}
      * returns false, RCS is ENTIRELY inert — every response is byte-identical to the
@@ -898,6 +919,36 @@ export function buildReadOperations(deps: ReadOperationDeps): Operation[] {
                         }))
                     };
                     return response;
+                }
+
+                const ledgerCursor = input.cursor ? decodeDeletionLedgerCursor(input.cursor) : null;
+                const wantsLedger = input.ledger === 1 || ledgerCursor !== null;
+                if (wantsLedger && deps.deletionObservationStore) {
+                    const sourceRows = !reader || !reader.enabled ? [] : reader.readCurrentExact();
+                    // Every new/reset v2 stream replays retained observations from zero. The server
+                    // has no trusted per-client delivery record that could distinguish an old row
+                    // already applied from an older-timestamp row that appeared late. App-side
+                    // tombstones are idempotent, so replay is the only lossless establishment.
+                    const page = deps.deletionObservationStore.observeAndReadPage(
+                        sourceRows,
+                        ledgerCursor,
+                        DELETED_MESSAGES_MAX
+                    );
+                    const response: MessageDeletedPageV1 = {
+                        deleted: page.rows.map(row => ({
+                            guid: row.guid,
+                            chatGuid: row.chatGuid,
+                            dateDeleted: exactAppleNanosToUnixMs(row.deleteDate)
+                        })),
+                        cursor: encodeDeletionLedgerCursor(page.checkpoint),
+                        hasMore: page.hasMore
+                    };
+                    return response;
+                }
+                if (ledgerCursor !== null) {
+                    // Production always composes the store. Refuse to reinterpret a durable v2
+                    // sequence as a v1 source tuple in a reduced/test embedding.
+                    throw new Error("deletion observation store is unavailable");
                 }
 
                 // Input validation already proved a supplied token decodes. When no token exists,

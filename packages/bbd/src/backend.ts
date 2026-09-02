@@ -18,6 +18,7 @@ import { composeBackendWritePath } from "./bootstrap/composeBackendWritePath";
 import type { Logger } from "./core/logger";
 import type { LogBuffer } from "./core/logBuffer";
 import type { SecretStore } from "./data/config-db/SecretStore";
+import { DeletionObservationStore } from "./data/config-db/DeletionObservationStore";
 import type { AutoStartRuntimeReconciler } from "./api/operations/runtimeStatusOperations";
 import type { ShellSettings } from "./host-platform/shellSettings";
 import type { BackupExcluder } from "./host-platform/backupExclusion";
@@ -334,6 +335,8 @@ export async function startBbdBackend(options: BackendOptions = {}): Promise<Run
     } = localRuntime;
     // Compose delivery, the capability owners that depend on it, and the initial operation surface
     // in their exact registration order.
+    const deletionObservationStore = new DeletionObservationStore(applicationDatabaseConnection);
+    deletionObservationStore.startRuntimeEpoch();
     const operationRuntime = composeBackendOperationRuntime({
         backendLogging,
         readPersistAllLogs: () => Boolean(config.persistLogs),
@@ -348,6 +351,7 @@ export async function startBbdBackend(options: BackendOptions = {}): Promise<Run
         webPushTestFetch,
         webPushTestResolver,
         applicationDatabaseConnection,
+        deletionObservationStore,
         userDataDirectory: userDataPath,
         registerEagerResource: resource => compositionGuard.register(resource),
         logBuffer,
@@ -497,6 +501,7 @@ export async function startBbdBackend(options: BackendOptions = {}): Promise<Run
         messagesDirectory: messagesDir,
         messageReader,
         deletedMessageReader,
+        observeDeletedMessages: rows => deletionObservationStore.observe(rows),
         domainBus
     });
     const { systemRuntime, rcsControlRuntime, readPath } = backgroundRuntime;

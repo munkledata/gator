@@ -3,7 +3,7 @@ import type { Logger } from "../../core/logger";
 import { formatSafeErrorMetadata } from "../../core/safeError";
 import type { DomainEvents } from "../../events";
 import type { MessageReader } from "./MessageReader";
-import type { DeletedMessageReader } from "./DeletedMessageReader";
+import type { DeletedMessageReader, ExactDeletedMessageRow } from "./DeletedMessageReader";
 import { type Cursor, INITIAL_CURSOR } from "./cursor";
 import { isPendingScheduled } from "./appleConstants";
 
@@ -12,6 +12,8 @@ export interface CursorStore {
     load(): Promise<Cursor>;
     save(cursor: Cursor): Promise<void>;
 }
+
+export type DeletionObservationWriter = (rows: readonly ExactDeletedMessageRow[]) => void;
 
 export interface IMessageListenerStatus {
     messageReadFailed: boolean;
@@ -43,6 +45,7 @@ export class IMessageListener {
     readonly #cursorStore: CursorStore;
     readonly #bus: EventBus<DomainEvents>;
     readonly #logger: Logger;
+    readonly #observeDeletedMessages: DeletionObservationWriter | undefined;
     #cursor: Cursor = INITIAL_CURSOR;
     #pollTail: Promise<void> = Promise.resolve();
     #messageReadFailed = false;
@@ -55,13 +58,15 @@ export class IMessageListener {
         cursorStore: CursorStore,
         bus: EventBus<DomainEvents>,
         logger: Logger,
-        deletedReader?: DeletedMessageReader
+        deletedReader?: DeletedMessageReader,
+        observeDeletedMessages?: DeletionObservationWriter
     ) {
         this.#reader = reader;
         this.#cursorStore = cursorStore;
         this.#bus = bus;
         this.#logger = logger.child({ component: "IMessageListener" });
         this.#deletedReader = deletedReader;
+        this.#observeDeletedMessages = observeDeletedMessages;
     }
 
     async init(): Promise<void> {
@@ -160,7 +165,16 @@ export class IMessageListener {
         let deletedCount = 0;
         if (this.#deletedReader) {
             try {
-                const del = this.#deletedReader.readSince(previous);
+                let del: ReturnType<DeletedMessageReader["readSince"]>;
+                if (this.#observeDeletedMessages) {
+                    const exactPoll = this.#deletedReader.readCurrentExactSince(previous);
+                    // This synchronous durable write must succeed before fanout or cursor advance.
+                    // A failure leaves the deletion mark unchanged so the next poll retries.
+                    this.#observeDeletedMessages(exactPoll.observations);
+                    del = exactPoll;
+                } else {
+                    del = this.#deletedReader.readSince(previous);
+                }
                 for (const d of del.rows) this.#bus.emit("message-deleted", d);
                 deletedCount = del.rows.length;
                 nextCursor = { ...nextCursor, maxDeleteDate: del.maxDeleteDate };

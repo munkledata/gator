@@ -18,6 +18,8 @@ import { SCHEDULE_STATE, unixMsToAppleNanos } from "../src/data/imessage/appleCo
 import { EventBus } from "../src/core/bus";
 import { createConsoleLogger, type Logger, type LogLevel } from "../src/core/logger";
 import type { DomainEvents } from "../src/events";
+import { DeletionObservationStore } from "../src/data/config-db/DeletionObservationStore";
+import { migrateApplicationDatabase } from "../src/data/config-db/applicationDatabaseMigrations";
 
 const silent = createConsoleLogger("test", { level: "fatal" });
 
@@ -462,7 +464,7 @@ function seedForDeletions(): Database.Database {
     return db;
 }
 
-const recover = (db: Database.Database, chatId: number, messageId: number, deleteDate: number) =>
+const recover = (db: Database.Database, chatId: number, messageId: number, deleteDate: number | bigint) =>
     db
         .prepare("INSERT INTO chat_recoverable_message_join(chat_id, message_id, delete_date) VALUES (?, ?, ?)")
         .run(chatId, messageId, deleteDate);
@@ -532,6 +534,87 @@ test("poll emits message-deleted for a Recently-Deleted row, exactly once across
 
     await listener.poll(); // no new deletion -> no re-emit
     assert.equal(deleted.length, 1);
+});
+
+test("poll durably journals the exact full deletion source before realtime fanout", async () => {
+    const db = seedForDeletions();
+    const ledgerDb = new Database(":memory:");
+    migrateApplicationDatabase(ledgerDb);
+    const exactDeleteDate = 9_007_199_254_740_993n;
+    recover(db, 1, 1, exactDeleteDate);
+    const store = new FakeCursorStore();
+    const bus = new EventBus<DomainEvents>();
+    const ledger = new DeletionObservationStore({ sqlite: ledgerDb }, { now: () => 1234 });
+    const deletedReader = new DeletedMessageReader(db);
+    let durableRowsAtFanout = 0;
+    bus.on("message-deleted", () => {
+        durableRowsAtFanout = Number(
+            ledgerDb.prepare("SELECT COUNT(*) FROM deletion_observations").pluck().get()
+        );
+    });
+    const listener = new IMessageListener(
+        new MessageReader(db, introspectTable(db, "message")),
+        store,
+        bus,
+        silent,
+        deletedReader,
+        rows => ledger.observe(rows)
+    );
+
+    try {
+        await listener.init();
+        await listener.poll();
+        assert.equal(durableRowsAtFanout, 1, "the ledger commit precedes the transient event");
+        db.prepare("DELETE FROM chat_recoverable_message_join").run();
+
+        const catchUp = ledger.observeAndReadPage([], null, 10);
+        assert.deepEqual(catchUp.rows, [
+            {
+                guid: "m1",
+                chatGuid: "iMessage;-;+15550001111",
+                deleteDate: exactDeleteDate,
+                sequence: 1n
+            }
+        ]);
+    } finally {
+        db.close();
+        ledgerDb.close();
+    }
+});
+
+test("a failed ledger write leaves the deletion cursor unchanged for a later poll retry", async () => {
+    const db = seedForDeletions();
+    recover(db, 1, 1, 100);
+    const store = new FakeCursorStore();
+    const bus = new EventBus<DomainEvents>();
+    const deleted: DeletedMessageRow[] = [];
+    bus.on("message-deleted", row => deleted.push(row));
+    let observationAttempts = 0;
+    const listener = new IMessageListener(
+        new MessageReader(db, introspectTable(db, "message")),
+        store,
+        bus,
+        silent,
+        new DeletedMessageReader(db),
+        () => {
+            observationAttempts += 1;
+            if (observationAttempts === 1) throw new Error("simulated ledger write failure");
+        }
+    );
+
+    try {
+        await listener.init();
+        assert.equal(await listener.poll(), 3, "message rows still flow when deletion journaling fails");
+        assert.equal(store.saved.maxDeleteDate, 0);
+        assert.equal(deleted.length, 0);
+
+        assert.equal(await listener.poll(), 1);
+        assert.equal(store.saved.maxDeleteDate, 100);
+        assert.equal(deleted.length, 1);
+        assert.equal(observationAttempts, 2);
+    } finally {
+        db.close();
+    }
 });
 
 test("deletion detection is silently disabled when the Recently-Deleted table is absent", async () => {

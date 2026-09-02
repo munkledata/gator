@@ -4,12 +4,17 @@ import {
     DELETION_CURSOR_MAX_LENGTH,
     SQLITE_INT64_MAX,
     decodeDeletionCursor,
+    decodeDeletionLedgerCursor,
     encodeDeletionCursor,
-    type DeletionContinuation
+    encodeDeletionLedgerCursor,
+    type DeletionContinuation,
+    type DeletionLedgerContinuation
 } from "../src/api/deletionCursor";
 
 const tokenForJson = (json: string): string => `v1.${Buffer.from(json, "utf8").toString("base64url")}`;
 const tokenForBytes = (bytes: readonly number[]): string => `v1.${Buffer.from(bytes).toString("base64url")}`;
+const ledgerTokenForJson = (json: string): string => `v2.${Buffer.from(json, "utf8").toString("base64url")}`;
+const LEDGER_EPOCH = "00000000-0000-4000-8000-000000000001";
 
 test("deletion cursor round-trips exact integers above JavaScript's safe range", () => {
     const value: DeletionContinuation = {
@@ -88,4 +93,53 @@ test("decoder rejects noncanonical or out-of-range unsigned decimal marks in eve
             assert.equal(decodeDeletionCursor(tokenForJson(JSON.stringify(tuple))), null, `slot ${index}: ${bad}`);
         }
     }
+});
+
+test("deletion ledger cursor round-trips its epoch, replay boundary, and exact sequence", () => {
+    const value: DeletionLedgerContinuation = {
+        epoch: LEDGER_EPOCH,
+        historyAfterDeleteDate: null,
+        historyBoundary: 9_007_199_254_740_993n,
+        sequence: SQLITE_INT64_MAX
+    };
+    const token = encodeDeletionLedgerCursor(value);
+    assert.match(token, /^v2\.[A-Za-z0-9_-]+$/);
+    assert.equal(token.includes("="), false);
+    assert.equal(
+        Buffer.from(token.slice(3), "base64url").toString("utf8"),
+        '[2,"00000000-0000-4000-8000-000000000001",null,"9007199254740993","9223372036854775807"]'
+    );
+    assert.deepEqual(decodeDeletionLedgerCursor(token), value);
+    assert.equal(decodeDeletionCursor(token), null, "v1 decoding remains version-specific");
+});
+
+test("deletion ledger cursor rejects malformed epochs, fields, and noncanonical encodings", () => {
+    const valid: DeletionLedgerContinuation = {
+        epoch: LEDGER_EPOCH,
+        historyAfterDeleteDate: null,
+        historyBoundary: 2n,
+        sequence: 1n
+    };
+    for (const value of [
+        { ...valid, epoch: "not-an-epoch" },
+        { ...valid, historyAfterDeleteDate: -1n as unknown as null },
+        { ...valid, historyBoundary: SQLITE_INT64_MAX + 1n },
+        { ...valid, sequence: 1 as unknown as bigint }
+    ]) {
+        assert.throws(() => encodeDeletionLedgerCursor(value), {
+            name: "TypeError",
+            message: "invalid deletion ledger continuation"
+        });
+    }
+
+    const malformed = [
+        ledgerTokenForJson(`[2,"${LEDGER_EPOCH}",null,"2"]`),
+        ledgerTokenForJson(`[2,"not-an-epoch",null,"2","1"]`),
+        ledgerTokenForJson(`[2,"${LEDGER_EPOCH}","-1","2","1"]`),
+        ledgerTokenForJson(`[2,"${LEDGER_EPOCH}",null,"02","1"]`),
+        ledgerTokenForJson(`[2,"${LEDGER_EPOCH}",null,"2",1]`),
+        ledgerTokenForJson(`[2, "${LEDGER_EPOCH}",null,"2","1"]`),
+        encodeDeletionCursor({ deleteDate: 1n, messageRowId: 2n, chatRowId: 3n })
+    ];
+    for (const token of malformed) assert.equal(decodeDeletionLedgerCursor(token), null);
 });

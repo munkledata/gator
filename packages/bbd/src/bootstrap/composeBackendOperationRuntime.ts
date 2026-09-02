@@ -22,6 +22,7 @@ import type { BackendLoggingComposition } from "./composeBackendLogging";
 import type { CoreOperationDeps } from "../api/operations/coreOperations";
 import { buildDeviceCredentialOperations } from "../api/operations/deviceCredentialOperations";
 import type { ConfigStore } from "../data/config-db/ConfigStore";
+import type { DeletionObservationStore } from "../data/config-db/DeletionObservationStore";
 
 export interface BackendOperationCapabilityAvailability {
     rcsAvailable: boolean;
@@ -42,6 +43,7 @@ export interface BackendOperationRuntimeOptions {
     webPushTestFetch: BackendDeliveryRuntimeOptions["webPushTestFetch"];
     webPushTestResolver: BackendDeliveryRuntimeOptions["webPushTestResolver"];
     applicationDatabaseConnection: BackendDeliveryRuntimeOptions["applicationDatabaseConnection"];
+    deletionObservationStore: DeletionObservationStore;
     userDataDirectory: BackendOperationCapabilitiesOptions["userDataDirectory"];
     registerEagerResource: (resource: BackendCompositionResource) => void;
     logBuffer: BackendOperationCapabilitiesOptions["logBuffer"];
@@ -166,7 +168,6 @@ export function composeBackendOperationRuntime(
         sockets: authenticatedSockets,
         logger: options.logger
     });
-
     const registry = composeOperationRegistry({
         downloadGrantOperations: options.access.downloadGrants.operations,
         core: {
@@ -191,6 +192,7 @@ export function composeBackendOperationRuntime(
             attachmentReader: readModel.attachmentReader,
             messageReader: readModel.messageReader,
             deletedMessageReader: readModel.deletedMessageReader,
+            deletionObservationStore: options.deletionObservationStore,
             rcsCacheStore: rcsCache,
             rcsEnabled,
             attachmentDimensions: readModel.attachmentReads.dimensions

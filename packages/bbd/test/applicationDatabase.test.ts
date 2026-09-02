@@ -41,7 +41,8 @@ const EXPECTED_APPLICATION_MIGRATIONS = [
     { version: 7, name: "webhook-secret-envelope-column" },
     { version: 8, name: "device-push-encryption-key-envelope-column" },
     { version: 9, name: "scoped-device-credentials" },
-    { version: 10, name: "webhook-last-used" }
+    { version: 10, name: "webhook-last-used" },
+    { version: 11, name: "deletion-observation-ledger" }
 ] as const;
 
 interface NativeDatabasePrototype {
@@ -287,6 +288,26 @@ test("ApplicationDatabase upgrades legacy/current tables once and preserves thei
                 "attachment_name",
                 "attachment_data"
             ]);
+            assert.deepEqual(tableColumns(applicationDatabase.sqlite, "deletion_observation_state"), [
+                "singleton",
+                "epoch"
+            ]);
+            assert.deepEqual(tableColumns(applicationDatabase.sqlite, "deletion_observations"), [
+                "sequence",
+                "identity",
+                "message_guid",
+                "chat_guid",
+                "delete_date",
+                "observed_at"
+            ]);
+            assert.match(
+                (
+                    applicationDatabase.sqlite
+                        .prepare("SELECT epoch FROM deletion_observation_state WHERE singleton = 1")
+                        .get() as { epoch: string }
+                ).epoch,
+                CANONICAL_RANDOM_UUID
+            );
 
             for (const [table, id] of [
                 ["webhooks", "webhook-canary"],
@@ -1016,6 +1037,16 @@ test("ApplicationDatabase rejects ambiguous schemas and unsupported migration hi
         );
         future.close();
         assert.throws(() => new ApplicationDatabase(futurePath), /migration history is unsupported at 99\/future-canary/);
+
+        const ledgerExtraPath = path.join(directory, "ledger-extra.db");
+        new ApplicationDatabase(ledgerExtraPath).close();
+        const ledgerExtra = new Database(ledgerExtraPath);
+        ledgerExtra.exec("ALTER TABLE deletion_observations ADD COLUMN unexpected TEXT");
+        ledgerExtra.close();
+        assert.throws(
+            () => new ApplicationDatabase(ledgerExtraPath),
+            /deletion_observations has unexpected column unexpected/
+        );
     });
 });
 

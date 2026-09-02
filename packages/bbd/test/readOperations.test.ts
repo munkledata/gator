@@ -15,7 +15,9 @@ import { MessageReader } from "../src/data/imessage/MessageReader";
 import { introspectTable } from "../src/data/imessage/schema";
 import { DeletedMessageReader } from "../src/data/imessage/DeletedMessageReader";
 import { appleDateToUnixMs } from "../src/data/imessage/appleConstants";
-import { decodeDeletionCursor } from "../src/api/deletionCursor";
+import { decodeDeletionCursor, decodeDeletionLedgerCursor } from "../src/api/deletionCursor";
+import { DeletionObservationStore } from "../src/data/config-db/DeletionObservationStore";
+import { migrateApplicationDatabase } from "../src/data/config-db/applicationDatabaseMigrations";
 import { buildReadOperations, type RcsReadStore } from "../src/api/operations/readOperations";
 import { executeOperation } from "../src/api/execute";
 import { createConsoleLogger } from "../src/core/logger";
@@ -23,19 +25,41 @@ import type { RcsSidecarConversation, RcsSidecarMessage } from "../src/rcs/rcsTy
 
 const ctx = { logger: createConsoleLogger("t", { level: "fatal" }) };
 const auth = { password: "pw" };
-const DELETED_MESSAGES_CONTINUED_FIXTURE_SHA256 =
-    "15fa0d3eaa7a8c9fa5394cc50878e89b1be33398b73ca2a7828ec948c0254c62";
+const DELETED_MESSAGES_CONTINUED_FIXTURE_SHA256 = "15fa0d3eaa7a8c9fa5394cc50878e89b1be33398b73ca2a7828ec948c0254c62";
+const DELETED_MESSAGES_LEDGER_FIXTURE_SHA256 = "571976a9840ac317cd6bd28b15b605fe62fc099c846dd582389cb7b203b01312";
+const DELETION_LEDGER_EPOCH = "00000000-0000-4000-8000-000000000001";
 
 function readDeletedMessagesContinuedFixture(): unknown {
-    const bytes = readFileSync(
-        new URL("./fixtures/contract/v1/deletedMessages.continued.gator.json", import.meta.url)
-    );
+    const bytes = readFileSync(new URL("./fixtures/contract/v1/deletedMessages.continued.gator.json", import.meta.url));
     assert.equal(
         createHash("sha256").update(bytes).digest("hex"),
         DELETED_MESSAGES_CONTINUED_FIXTURE_SHA256,
         "the canonical continued-deletion fixture changed without a coordinated contract update"
     );
     return JSON.parse(bytes.toString("utf8"));
+}
+
+function readDeletedMessagesLedgerFixture(): unknown {
+    const bytes = readFileSync(new URL("./fixtures/contract/v1/deletedMessages.ledger.gator.json", import.meta.url));
+    assert.equal(
+        createHash("sha256").update(bytes).digest("hex"),
+        DELETED_MESSAGES_LEDGER_FIXTURE_SHA256,
+        "the canonical ledger-deletion fixture changed without a coordinated contract update"
+    );
+    return JSON.parse(bytes.toString("utf8"));
+}
+
+function createDeletionObservationStore(): {
+    database: Database.Database;
+    store: DeletionObservationStore;
+} {
+    const database = new Database(":memory:");
+    migrateApplicationDatabase(database);
+    database.prepare("UPDATE deletion_observation_state SET epoch = ? WHERE singleton = 1").run(DELETION_LEDGER_EPOCH);
+    return {
+        database,
+        store: new DeletionObservationStore({ sqlite: database }, { now: () => 1_800_000_000_000 })
+    };
 }
 
 function seed(): Database.Database {
@@ -1343,7 +1367,10 @@ test("search-messages contains malformed reader output without logging message d
 // ---------------------------------------------------------------------------
 
 /** seed() plus the macOS 13+ Recently-Deleted join table and a wired DeletedMessageReader. */
-function opsWithDeletions(deletions: { chatId: number; messageId: number; deleteDate: number | bigint }[]) {
+function deletionHarness(
+    deletions: { chatId: number; messageId: number; deleteDate: number | bigint }[],
+    deletionObservationStore?: DeletionObservationStore
+) {
     const db = seed();
     db.exec(
         `CREATE TABLE chat_recoverable_message_join(
@@ -1362,14 +1389,24 @@ function opsWithDeletions(deletions: { chatId: number; messageId: number; delete
         message: introspectTable(db, "message"),
         handle: introspectTable(db, "handle")
     });
+    const deletedMessageReader = new DeletedMessageReader(db);
     const list = buildReadOperations({
         chatReader,
         handleReader: new HandleReader(db, introspectTable(db, "handle")),
         attachmentReader: new AttachmentReader(db, introspectTable(db, "attachment")),
         messageReader: new MessageReader(db, introspectTable(db, "message")),
-        deletedMessageReader: new DeletedMessageReader(db)
+        deletedMessageReader,
+        deletionObservationStore
     });
-    return (name: string) => list.find(o => o.name === name)!;
+    return {
+        db,
+        deletedMessageReader,
+        operation: (name: string) => list.find(o => o.name === name)!
+    };
+}
+
+function opsWithDeletions(deletions: { chatId: number; messageId: number; deleteDate: number | bigint }[]) {
+    return deletionHarness(deletions).operation;
 }
 
 // Apple-nanos values kept < 2^53 so ns→ms→ns round-trips exactly in a JS double.
@@ -1407,6 +1444,147 @@ test("get-deleted-messages: continuation emits the canonical digest-locked app/s
 
     assert.equal(response.status, 200);
     assert.deepEqual(response.data, readDeletedMessagesContinuedFixture());
+});
+
+test("get-deleted-messages: ledger opt-in emits the canonical digest-locked v2 fixture", async () => {
+    const observations = createDeletionObservationStore();
+    const harness = deletionHarness(
+        [
+            { chatId: 1, messageId: 2, deleteDate: DEL_NS_2 },
+            { chatId: 1, messageId: 1, deleteDate: DEL_NS_1 }
+        ],
+        observations.store
+    );
+    const response = await executeOperation(
+        harness.operation("get-deleted-messages"),
+        { input: { after: 0, continuation: "1", ledger: "1" }, credential: "pw" },
+        ctx,
+        auth
+    );
+
+    assert.equal(response.status, 200);
+    assert.deepEqual(response.data, readDeletedMessagesLedgerFixture());
+    assert.notEqual(decodeDeletionLedgerCursor((response.data as { cursor: string }).cursor), null);
+});
+
+test("get-deleted-messages: v2 observes same-date lower-ROWID and older late rows after a terminal page", async () => {
+    const observations = createDeletionObservationStore();
+    const harness = deletionHarness([{ chatId: 1, messageId: 3, deleteDate: DEL_NS_2 }], observations.store);
+    const operation = harness.operation("get-deleted-messages");
+    const first = await executeOperation(
+        operation,
+        { input: { after: 0, continuation: 1, ledger: 1 }, credential: "pw" },
+        ctx,
+        auth
+    );
+    assert.equal(first.status, 200);
+    const firstPage = first.data as { deleted: { guid: string }[]; cursor: string; hasMore: boolean };
+    assert.deepEqual(
+        firstPage.deleted.map(row => row.guid),
+        ["m3"]
+    );
+    assert.equal(firstPage.hasMore, false);
+
+    harness.db
+        .prepare("INSERT INTO chat_recoverable_message_join(chat_id, message_id, delete_date) VALUES (?, ?, ?)")
+        .run(1, 2, DEL_NS_2);
+    const sameDateLowerRow = await executeOperation(
+        operation,
+        { input: { after: nsToMs(DEL_NS_2), cursor: firstPage.cursor, ledger: 1 }, credential: "pw" },
+        ctx,
+        auth
+    );
+    assert.equal(sameDateLowerRow.status, 200);
+    const secondPage = sameDateLowerRow.data as typeof firstPage;
+    assert.deepEqual(
+        secondPage.deleted.map(row => row.guid),
+        ["m2"]
+    );
+    assert.notEqual(secondPage.cursor, firstPage.cursor);
+
+    harness.db
+        .prepare("INSERT INTO chat_recoverable_message_join(chat_id, message_id, delete_date) VALUES (?, ?, ?)")
+        .run(1, 1, DEL_NS_1);
+    const olderRow = await executeOperation(
+        operation,
+        { input: { after: nsToMs(DEL_NS_2), cursor: secondPage.cursor }, credential: "pw" },
+        ctx,
+        auth
+    );
+    assert.equal(olderRow.status, 200);
+    const thirdPage = olderRow.data as typeof firstPage;
+    assert.deepEqual(
+        thirdPage.deleted.map(row => row.guid),
+        ["m1"]
+    );
+    assert.notEqual(thirdPage.cursor, secondPage.cursor);
+    assert.equal(thirdPage.hasMore, false);
+});
+
+test("get-deleted-messages: explicit ledger opt-in upgrades a persisted v1 cursor by replaying safely", async () => {
+    const observations = createDeletionObservationStore();
+    const harness = deletionHarness([{ chatId: 1, messageId: 1, deleteDate: DEL_NS_1 }], observations.store);
+    const operation = harness.operation("get-deleted-messages");
+    const oldPage = await executeOperation(
+        operation,
+        { input: { after: 0, continuation: 1 }, credential: "pw" },
+        ctx,
+        auth
+    );
+    const oldCursor = (oldPage.data as { cursor: string }).cursor;
+    assert.notEqual(decodeDeletionCursor(oldCursor), null);
+
+    const upgraded = await executeOperation(
+        operation,
+        { input: { after: nsToMs(DEL_NS_1), cursor: oldCursor, ledger: 1 }, credential: "pw" },
+        ctx,
+        auth
+    );
+    assert.equal(upgraded.status, 200);
+    const page = upgraded.data as { deleted: { guid: string }[]; cursor: string; hasMore: boolean };
+    assert.deepEqual(
+        page.deleted.map(row => row.guid),
+        ["m1"]
+    );
+    assert.notEqual(decodeDeletionLedgerCursor(page.cursor), null);
+    assert.equal(page.hasMore, false);
+});
+
+test("get-deleted-messages: a fresh v2 stream replays an older row already observed for another client", async () => {
+    const observations = createDeletionObservationStore();
+    observations.store.observe([{ guid: "m1", chatGuid: "iMessage;-;+15551234567", deleteDate: BigInt(DEL_NS_1) }]);
+    const harness = deletionHarness([], observations.store);
+
+    const response = await executeOperation(
+        harness.operation("get-deleted-messages"),
+        { input: { after: nsToMs(DEL_NS_2), continuation: 1, ledger: 1 }, credential: "pw" },
+        ctx,
+        auth
+    );
+
+    assert.equal(response.status, 200);
+    const page = response.data as { deleted: { guid: string }[]; cursor: string; hasMore: boolean };
+    assert.deepEqual(page.deleted.map(row => row.guid), ["m1"]);
+    assert.equal(page.hasMore, false);
+});
+
+test("get-deleted-messages: a failed exact ledger scan returns an error instead of a terminal cursor", async () => {
+    const observations = createDeletionObservationStore();
+    const harness = deletionHarness([], observations.store);
+    harness.deletedMessageReader.readCurrentExact = () => {
+        throw Object.assign(new Error("private source detail"), { code: "SQLITE_BUSY" });
+    };
+
+    const response = await executeOperation(
+        harness.operation("get-deleted-messages"),
+        { input: { after: 0, continuation: 1, ledger: 1 }, credential: "pw" },
+        ctx,
+        auth
+    );
+
+    assert.equal(response.status, 500);
+    assert.equal(response.data, undefined);
+    assert.equal(observations.database.prepare("SELECT COUNT(*) FROM deletion_observations").pluck().get(), 0);
 });
 
 test("get-deleted-messages: continuation hard-caps a 501-row timestamp tie and retains a terminal cursor", async () => {
