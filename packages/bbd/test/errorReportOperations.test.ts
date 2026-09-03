@@ -145,12 +145,20 @@ test("ingest stores the canonical digest-locked app/server batch when enabled", 
     assert.deepEqual(r.data, { ingested: 3 });
     const index = JSON.parse(fs.readFileSync(path.join(dir, "index.json"), "utf8")) as {
         total?: unknown;
-        categories?: Record<string, { sampleFile?: unknown }>;
+        categories?: Record<string, { count?: unknown; sampleFile?: unknown }>;
     };
     assert.equal(index.total, 3, "the store persisted all three fixture reports");
-    const [category] = Object.values(index.categories ?? {});
+    const categories = Object.values(index.categories ?? {});
+    assert.equal(categories.length, 1, "the fixture produced exactly one diagnostic category");
+    const [category] = categories;
+    assert.equal(category?.count, 3, "the diagnostic category counts all three fixture reports");
     const sampleFile = category?.sampleFile;
     assert.ok(typeof sampleFile === "string", "the fixture produced one stored sample generation");
+    assert.match(
+        sampleFile,
+        /^v1-[a-f0-9]{16}-[a-f0-9]{64}-[a-f0-9]{32}\.jsonl$/,
+        "the sample manifest references one direct, digest-bearing file"
+    );
     const samples = fs
         .readFileSync(path.join(dir, "categories", sampleFile), "utf8")
         .trim()
@@ -220,6 +228,8 @@ test("ingest no-ops with disabled:true for the canonical batch when ingestion is
     assert.equal(r.status, 200);
     assert.deepEqual(r.data, { ingested: 0, disabled: true });
     assert.equal(fs.existsSync(path.join(dir, "index.json")), false);
+    assert.deepEqual(fs.readdirSync(dir).sort(), ["categories"]);
+    assert.deepEqual(fs.readdirSync(path.join(dir, "categories")), []);
 });
 
 test("ingest rejects malformed input (400)", async t => {
