@@ -1,5 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -19,6 +20,31 @@ import { buildCoreOperations } from "../src/api/operations/coreOperations";
 const ctx = { logger: createConsoleLogger("t", { level: "fatal" }) };
 const PASSWORD = "pw";
 const LOCAL_TOKEN = "local-report-token";
+const ERROR_REPORT_UPLOAD_FIXTURE_SHA256 = "ee0505e0a7a810e88bb2e5ddc6b7ecdd51410b4405cda54954d9292284e2a359";
+
+interface ErrorReportUploadFixture {
+    reports: Array<{
+        level: string;
+        message: string;
+        stack?: string;
+        tag?: string;
+        meta?: string;
+        timestamp: number;
+    }>;
+    appVersion?: string;
+    platform?: string;
+    osVersion?: string;
+}
+
+function readErrorReportUploadFixture(): ErrorReportUploadFixture {
+    const bytes = fs.readFileSync(new URL("./fixtures/contract/v1/errorReports.upload.gator.json", import.meta.url));
+    assert.equal(
+        createHash("sha256").update(bytes).digest("hex"),
+        ERROR_REPORT_UPLOAD_FIXTURE_SHA256,
+        "the canonical error-report upload fixture changed without a coordinated contract update"
+    );
+    return JSON.parse(bytes.toString("utf8")) as ErrorReportUploadFixture;
+}
 
 function tmpDir(): string {
     return fs.mkdtempSync(path.join(os.tmpdir(), "errop-"));
@@ -81,10 +107,7 @@ function connectPasswordSocket(baseUrl: string, source: string): Promise<Socket>
             socket.disconnect();
             reject(error);
         };
-        const timeout = setTimeout(
-            () => onError(new Error("error-report Socket.IO test connection timed out")),
-            5_000
-        );
+        const timeout = setTimeout(() => onError(new Error("error-report Socket.IO test connection timed out")), 5_000);
         socket.once("connect", onConnect);
         socket.once("connect_error", onError);
         socket.connect();
@@ -111,13 +134,50 @@ test("ingest requires auth (401 without the password)", async t => {
     assert.equal(r.status, 401);
 });
 
-test("ingest stores the batch when enabled", async t => {
+test("ingest stores the canonical digest-locked app/server batch when enabled", async t => {
     const { op, dir } = ingestOp(true);
     t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
-    const r = await executeOperation(op, { input: batch, credential: "pw" }, ctx, { password: "pw" });
+    const fixture = readErrorReportUploadFixture();
+    const r = await executeOperation(op, { input: fixture, credential: "pw" }, ctx, {
+        password: "pw"
+    });
     assert.equal(r.status, 200);
-    assert.deepEqual(r.data, { ingested: 1 });
-    assert.ok(fs.existsSync(path.join(dir, "index.json")));
+    assert.deepEqual(r.data, { ingested: 3 });
+    const index = JSON.parse(fs.readFileSync(path.join(dir, "index.json"), "utf8")) as {
+        total?: unknown;
+        categories?: Record<string, { sampleFile?: unknown }>;
+    };
+    assert.equal(index.total, 3, "the store persisted all three fixture reports");
+    const [category] = Object.values(index.categories ?? {});
+    const sampleFile = category?.sampleFile;
+    assert.ok(typeof sampleFile === "string", "the fixture produced one stored sample generation");
+    const samples = fs
+        .readFileSync(path.join(dir, "categories", sampleFile), "utf8")
+        .trim()
+        .split("\n")
+        .map(
+            line =>
+                JSON.parse(line) as ErrorReportUploadFixture["reports"][number] & {
+                    client?: unknown;
+                }
+        );
+    assert.equal(samples.length, 3);
+    assert.deepEqual(
+        samples.map(({ level, message, stack, tag, meta, timestamp }) => ({
+            level,
+            message,
+            stack,
+            tag,
+            meta,
+            timestamp
+        })),
+        fixture.reports
+    );
+    assert.deepEqual(samples[0]?.client, {
+        appVersion: fixture.appVersion,
+        platform: fixture.platform,
+        osVersion: fixture.osVersion
+    });
 });
 
 test("a real store with an unconfirmed index commit keeps the 200 schema but reports ingested zero", async () => {
@@ -151,10 +211,12 @@ test("a real store with an unconfirmed index commit keeps the 200 schema but rep
     }
 });
 
-test("ingest no-ops with disabled:true when ingestion is off", async t => {
+test("ingest no-ops with disabled:true for the canonical batch when ingestion is off", async t => {
     const { op, dir } = ingestOp(false);
     t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
-    const r = await executeOperation(op, { input: batch, credential: "pw" }, ctx, { password: "pw" });
+    const r = await executeOperation(op, { input: readErrorReportUploadFixture(), credential: "pw" }, ctx, {
+        password: "pw"
+    });
     assert.equal(r.status, 200);
     assert.deepEqual(r.data, { ingested: 0, disabled: true });
     assert.equal(fs.existsSync(path.join(dir, "index.json")), false);
