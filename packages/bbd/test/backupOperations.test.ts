@@ -13,7 +13,12 @@ import { mountFastify } from "../src/api/fastifyAdapter";
 import { OperationRegistry } from "../src/api/registry";
 import { mountSocket } from "../src/api/socketAdapter";
 import { DrizzleBackupStore } from "../src/backups/DrizzleBackupStore";
-import { BACKUP_SLOT_LIMITS, InMemoryBackupStore, type Backup } from "../src/backups/Backup";
+import {
+    BACKUP_SLOT_LIMITS,
+    BackupCapacityExceededError,
+    InMemoryBackupStore,
+    type Backup
+} from "../src/backups/Backup";
 import { executeOperation } from "../src/api/execute";
 import { createConsoleLogger } from "../src/core/logger";
 import { TestApplicationDatabase } from "./fixtures/testApplicationDatabase";
@@ -410,7 +415,7 @@ test("backup operations require auth and a non-empty name", async () => {
     );
 });
 
-test("client backup CRUD stays exactly equivalent through real Fastify and Socket.IO adapters", async () => {
+test("client backup CRUD stays exactly equivalent through real Fastify and Socket.IO adapters", async t => {
     const httpFixture = setup({
         now: () => CANONICAL_BACKUP_TIME,
         genRevision: sequentialRevisions()
@@ -603,6 +608,27 @@ test("client backup CRUD stays exactly equivalent through real Fastify and Socke
             await socketFixture.store.get("settings", capacityInput.name),
             null,
             "Socket.IO rejection stores nothing"
+        );
+
+        t.mock.method(httpFixture.store, "list", async () => {
+            throw new BackupCapacityExceededError();
+        });
+        t.mock.method(socketFixture.store, "list", async () => {
+            throw new BackupCapacityExceededError();
+        });
+        const httpListCapacity = await callHttp(
+            app,
+            httpFixture.by("get-settings-backups"),
+            {},
+            httpFixture.by("get-settings-backups").path,
+            413
+        );
+        const socketListCapacity = await callSocket(socket, socketFixture.by("get-settings-backups"));
+        assert.deepEqual(httpListCapacity, CAPACITY_ENVELOPE, "HTTP maps an unsafe complete list to the fixed 413");
+        assert.deepEqual(
+            socketListCapacity,
+            httpListCapacity,
+            "Socket.IO maps the same unsafe complete list to the fixed 413"
         );
 
         // These capture the injected operation-domain callback. They do not observe downstream

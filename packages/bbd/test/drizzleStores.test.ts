@@ -1178,9 +1178,9 @@ test(
     "backup capacity uses UTF-8 byte limits and rejects legacy aggregate growth without mutation",
     withDb(async (_dbPath, database) => {
         const store = new DrizzleBackupStore(database.connection);
-        const exactName = "界".repeat(BACKUP_SLOT_LIMITS.nameCharacters);
+        const exactName = "界".repeat(BACKUP_SLOT_LIMITS.newNameCharacters);
         const named = await store.upsert("settings", exactName, "named", { expectedRevision: null });
-        assert.equal(named.backup.name.length, BACKUP_SLOT_LIMITS.nameCharacters);
+        assert.equal(named.backup.name.length, BACKUP_SLOT_LIMITS.newNameCharacters);
         assert.equal(await store.delete("settings", exactName, { expectedRevision: named.backup.revision }), true);
         await assert.rejects(
             store.upsert("settings", `${exactName}界`, "too-long", { expectedRevision: null }),
@@ -1240,6 +1240,106 @@ test(
             durableAggregate.bytes,
             BACKUP_SLOT_LIMITS.aggregateDataBytesPerKind + 1,
             "rejection rewrites nothing"
+        );
+    })
+);
+
+test(
+    "backup overwrite can shrink one grandfathered oversized row only when the result is fully bounded",
+    withDb(async (_dbPath, database) => {
+        const store = new DrizzleBackupStore(database.connection);
+        const oversized = "x".repeat(BACKUP_SLOT_LIMITS.dataBytes + 1);
+        const insert = database.connection.sqlite.prepare(
+            "INSERT INTO backups (kind, name, data, created_at, updated_at, revision) VALUES (?, ?, ?, ?, ?, ?)"
+        );
+        insert.run("settings", "Repair target", oversized, 1, 2, backupRevision(1));
+        insert.run("settings", "Oversized sibling", oversized, 1, 2, backupRevision(2));
+
+        await assert.rejects(store.list("settings"), assertBackupCapacityExceeded);
+        await assert.rejects(
+            store.upsert("settings", "Repair target", "small", { expectedRevision: backupRevision(99) }),
+            assertBackupRevisionConflict
+        );
+        await assert.rejects(
+            store.upsert("settings", "Repair target", "small", { expectedRevision: backupRevision(1) }),
+            assertBackupCapacityExceeded
+        );
+        const unchanged = database.connection.sqlite
+            .prepare("SELECT length(CAST(data AS BLOB)) AS bytes, revision FROM backups WHERE name = ?")
+            .get("Repair target") as { bytes: number; revision: string };
+        assert.deepEqual(unchanged, {
+            bytes: BACKUP_SLOT_LIMITS.dataBytes + 1,
+            revision: backupRevision(1)
+        });
+
+        assert.equal(
+            await store.delete("settings", "Oversized sibling", { expectedRevision: backupRevision(2) }),
+            true
+        );
+        const repaired = await store.upsert("settings", "Repair target", "small", {
+            expectedRevision: backupRevision(1)
+        });
+        assert.equal(repaired.created, false);
+        assert.equal(repaired.backup.data, "small");
+        assert.notEqual(repaired.backup.revision, backupRevision(1));
+        assert.deepEqual(await store.list("settings"), [repaired.backup]);
+    })
+);
+
+test(
+    "backup overwrite cannot hide a grandfathered count overage",
+    withDb(async (_dbPath, database) => {
+        const store = new DrizzleBackupStore(database.connection);
+        const insert = database.connection.sqlite.prepare(
+            "INSERT INTO backups (kind, name, data, created_at, updated_at, revision) VALUES (?, ?, ?, ?, ?, ?)"
+        );
+        for (let index = 0; index <= BACKUP_SLOT_LIMITS.slotsPerKind; index += 1) {
+            insert.run("theme", `Legacy count ${index}`, "small", 1, 2, backupRevision(index + 1));
+        }
+
+        await assert.rejects(store.list("theme"), assertBackupCapacityExceeded);
+        await assert.rejects(
+            store.upsert("theme", "Legacy count 0", "replacement", { expectedRevision: backupRevision(1) }),
+            assertBackupCapacityExceeded
+        );
+        assert.equal(
+            await store.delete("theme", `Legacy count ${BACKUP_SLOT_LIMITS.slotsPerKind}`, {
+                expectedRevision: backupRevision(BACKUP_SLOT_LIMITS.slotsPerKind + 1)
+            }),
+            true
+        );
+        const replaced = await store.upsert("theme", "Legacy count 0", "replacement", {
+            expectedRevision: backupRevision(1)
+        });
+        assert.equal(replaced.created, false);
+        assert.equal((await store.list("theme")).length, BACKUP_SLOT_LIMITS.slotsPerKind);
+    })
+);
+
+test(
+    "backup name limit applies to new slots while bounded legacy names remain manageable",
+    withDb(async (_dbPath, database) => {
+        const store = new DrizzleBackupStore(database.connection);
+        const legacyName = "L".repeat(BACKUP_SLOT_LIMITS.newNameCharacters + 1);
+        database.connection.sqlite
+            .prepare(
+                "INSERT INTO backups (kind, name, data, created_at, updated_at, revision) VALUES (?, ?, ?, ?, ?, ?)"
+            )
+            .run("settings", legacyName, "old", 1, 2, backupRevision(1));
+
+        assert.equal((await store.list("settings"))[0]?.name, legacyName);
+        const overwritten = await store.upsert("settings", legacyName, "new", {
+            expectedRevision: backupRevision(1)
+        });
+        assert.equal(overwritten.created, false);
+        assert.equal(overwritten.backup.name, legacyName);
+        assert.equal(
+            await store.delete("settings", legacyName, { expectedRevision: overwritten.backup.revision }),
+            true
+        );
+        await assert.rejects(
+            store.upsert("settings", legacyName, "new slot", { expectedRevision: null }),
+            assertBackupCapacityExceeded
         );
     })
 );

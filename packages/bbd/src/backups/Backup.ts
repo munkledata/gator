@@ -7,7 +7,7 @@ const BACKUP_REVISION_PATTERN = /^[0-9a-f]{32}$/;
 
 /** One bounded complete list stays comfortably below the app's 16 MiB response limit. */
 export const BACKUP_SLOT_LIMITS = Object.freeze({
-    nameCharacters: 80,
+    newNameCharacters: 80,
     dataBytes: 900 * 1024,
     slotsPerKind: 10,
     aggregateDataBytesPerKind: 9_000 * 1024,
@@ -65,44 +65,75 @@ export class BackupCapacityExceededError extends Error {
     }
 }
 
+export interface BackupStorageUsage {
+    readonly dataBytes: number;
+    readonly nameBytes: number;
+}
+
 interface BackupUpsertCapacityInput {
     readonly name: string;
     readonly data: string;
-    /** UTF-8 byte length of the row being replaced, or undefined for a new name. */
-    readonly existingDataBytes?: number;
-    /** UTF-8 byte lengths for at most slotsPerKind + 1 exact-kind persisted rows. */
-    readonly storedDataBytes: readonly number[];
+    /** Stored byte usage of the row being replaced, or undefined for a new name. */
+    readonly existingUsage?: BackupStorageUsage;
+    /** Byte usage for at most slotsPerKind + 1 exact-kind persisted rows. */
+    readonly storedUsage: readonly BackupStorageUsage[];
+}
+
+/** Reject a persisted or projected kind whose complete list cannot be safely materialized. */
+export function assertBackupStorageCapacity(rows: readonly BackupStorageUsage[]): void {
+    if (rows.length > BACKUP_SLOT_LIMITS.slotsPerKind) throw new BackupCapacityExceededError();
+
+    let aggregateDataBytes = 0;
+    let rawRowBytes = 0;
+    for (const row of rows) {
+        if (
+            !Number.isSafeInteger(row.dataBytes) ||
+            row.dataBytes < 0 ||
+            !Number.isSafeInteger(row.nameBytes) ||
+            row.nameBytes < 0 ||
+            row.dataBytes > BACKUP_SLOT_LIMITS.dataBytes
+        ) {
+            throw new BackupCapacityExceededError();
+        }
+        aggregateDataBytes += row.dataBytes;
+        rawRowBytes += row.dataBytes + row.nameBytes;
+    }
+    if (
+        !Number.isSafeInteger(aggregateDataBytes) ||
+        aggregateDataBytes > BACKUP_SLOT_LIMITS.aggregateDataBytesPerKind ||
+        !Number.isSafeInteger(rawRowBytes) ||
+        rawRowBytes > BACKUP_SLOT_LIMITS.listResponseBytes
+    ) {
+        throw new BackupCapacityExceededError();
+    }
 }
 
 /** Apply one prospective mutation to a bounded usage snapshot. */
 export function assertBackupUpsertCapacity(input: BackupUpsertCapacityInput): void {
-    const projectedDataBytes = [...input.storedDataBytes];
-    if (input.existingDataBytes === undefined) {
-        if (input.name.length > BACKUP_SLOT_LIMITS.nameCharacters) {
+    const projectedUsage = [...input.storedUsage];
+    // An overwrite cannot repair a count overage because it does not remove a row.
+    if (projectedUsage.length > BACKUP_SLOT_LIMITS.slotsPerKind) {
+        throw new BackupCapacityExceededError();
+    }
+
+    if (input.existingUsage === undefined) {
+        if (input.name.length > BACKUP_SLOT_LIMITS.newNameCharacters) {
             throw new BackupCapacityExceededError();
         }
     } else {
-        const existingIndex = projectedDataBytes.indexOf(input.existingDataBytes);
-        if (existingIndex < 0 && projectedDataBytes.length <= BACKUP_SLOT_LIMITS.slotsPerKind) {
-            throw new Error("backup capacity snapshot omitted the existing row");
-        }
-        if (existingIndex >= 0) projectedDataBytes.splice(existingIndex, 1);
+        const existingUsage = input.existingUsage;
+        const existingIndex = projectedUsage.findIndex(
+            row => row.dataBytes === existingUsage.dataBytes && row.nameBytes === existingUsage.nameBytes
+        );
+        if (existingIndex < 0) throw new Error("backup capacity snapshot omitted the existing row");
+        projectedUsage.splice(existingIndex, 1);
     }
 
-    projectedDataBytes.push(Buffer.byteLength(input.data, "utf8"));
-    if (
-        projectedDataBytes.length > BACKUP_SLOT_LIMITS.slotsPerKind ||
-        projectedDataBytes.some(
-            bytes => !Number.isSafeInteger(bytes) || bytes < 0 || bytes > BACKUP_SLOT_LIMITS.dataBytes
-        )
-    ) {
-        throw new BackupCapacityExceededError();
-    }
-
-    const aggregateBytes = projectedDataBytes.reduce((total, bytes) => total + bytes, 0);
-    if (!Number.isSafeInteger(aggregateBytes) || aggregateBytes > BACKUP_SLOT_LIMITS.aggregateDataBytesPerKind) {
-        throw new BackupCapacityExceededError();
-    }
+    projectedUsage.push({
+        dataBytes: Buffer.byteLength(input.data, "utf8"),
+        nameBytes: Buffer.byteLength(input.name, "utf8")
+    });
+    assertBackupStorageCapacity(projectedUsage);
 }
 
 /**
@@ -219,8 +250,17 @@ export class InMemoryBackupStore implements BackupStore {
         assertBackupUpsertCapacity({
             name,
             data,
-            existingDataBytes: existing === undefined ? undefined : Buffer.byteLength(existing.data, "utf8"),
-            storedDataBytes: kindItems.map(backup => Buffer.byteLength(backup.data, "utf8"))
+            existingUsage:
+                existing === undefined
+                    ? undefined
+                    : {
+                          dataBytes: Buffer.byteLength(existing.data, "utf8"),
+                          nameBytes: Buffer.byteLength(existing.name, "utf8")
+                      },
+            storedUsage: kindItems.map(backup => ({
+                dataBytes: Buffer.byteLength(backup.data, "utf8"),
+                nameBytes: Buffer.byteLength(backup.name, "utf8")
+            }))
         });
         const now = this.#now();
         const revision = this.#genRevision();

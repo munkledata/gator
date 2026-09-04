@@ -5,6 +5,7 @@ import {
     backupDataForWire,
     BACKUP_CAPACITY_EXCEEDED_MESSAGE,
     BACKUP_REVISION_CONFLICT_MESSAGE,
+    BACKUP_SLOT_LIMITS,
     type Backup,
     type BackupKind,
     type BackupStore
@@ -42,7 +43,7 @@ const BackupWireSchema = z
     .strict();
 const BackupListResultSchema = z
     .object({
-        backups: z.array(BackupWireSchema),
+        backups: z.array(BackupWireSchema).max(BACKUP_SLOT_LIMITS.slotsPerKind),
         revisionFence: z.literal(true)
     })
     .strict();

@@ -1,10 +1,10 @@
 import type { BetterSQLite3Database } from "drizzle-orm/better-sqlite3";
-import { and, asc, eq, sql } from "drizzle-orm";
+import { and, asc, eq, ne, sql } from "drizzle-orm";
 import { backupsTable } from "../data/config-db/tables";
 import {
     assertBackupListResponseCapacity,
+    assertBackupStorageCapacity,
     assertBackupUpsertCapacity,
-    BackupCapacityExceededError,
     BackupRevisionConflictError,
     BACKUP_SLOT_LIMITS,
     generateBackupRevision,
@@ -21,39 +21,6 @@ import type { ApplicationDatabaseConnection } from "../data/config-db/Applicatio
 
 const BACKUP_DATA_STORAGE_BYTES_SQL = sql<number>`length(CAST(${backupsTable.data} AS BLOB))`;
 const BACKUP_NAME_STORAGE_BYTES_SQL = sql<number>`length(CAST(${backupsTable.name} AS BLOB))`;
-
-interface BackupStorageUsageRow {
-    readonly dataBytes: number;
-    readonly nameBytes: number;
-}
-
-function assertBackupUsageCanBeMaterialized(rows: readonly BackupStorageUsageRow[]): void {
-    if (rows.length > BACKUP_SLOT_LIMITS.slotsPerKind) throw new BackupCapacityExceededError();
-
-    let aggregateDataBytes = 0;
-    let rawRowBytes = 0;
-    for (const row of rows) {
-        if (
-            !Number.isSafeInteger(row.dataBytes) ||
-            row.dataBytes < 0 ||
-            !Number.isSafeInteger(row.nameBytes) ||
-            row.nameBytes < 0 ||
-            row.dataBytes > BACKUP_SLOT_LIMITS.dataBytes
-        ) {
-            throw new BackupCapacityExceededError();
-        }
-        aggregateDataBytes += row.dataBytes;
-        rawRowBytes += row.dataBytes + row.nameBytes;
-    }
-    if (
-        !Number.isSafeInteger(aggregateDataBytes) ||
-        aggregateDataBytes > BACKUP_SLOT_LIMITS.aggregateDataBytesPerKind ||
-        !Number.isSafeInteger(rawRowBytes) ||
-        rawRowBytes > BACKUP_SLOT_LIMITS.listResponseBytes
-    ) {
-        throw new BackupCapacityExceededError();
-    }
-}
 
 const ADMITTED_BACKUP_ROW_STORAGE_SQL = sql<boolean>`
     typeof(${backupsTable.kind}) = 'text'
@@ -87,7 +54,7 @@ export class DrizzleBackupStore implements BackupStore {
                 .where(eq(backupsTable.kind, kind))
                 .limit(BACKUP_SLOT_LIMITS.slotsPerKind + 1)
                 .all();
-            assertBackupUsageCanBeMaterialized(usage);
+            assertBackupStorageCapacity(usage);
 
             const backups = tx
                 .select()
@@ -124,7 +91,8 @@ export class DrizzleBackupStore implements BackupStore {
                         createdAt: backupsTable.createdAt,
                         updatedAt: backupsTable.updatedAt,
                         revision: backupsTable.revision,
-                        dataBytes: BACKUP_DATA_STORAGE_BYTES_SQL
+                        dataBytes: BACKUP_DATA_STORAGE_BYTES_SQL,
+                        nameBytes: BACKUP_NAME_STORAGE_BYTES_SQL
                     })
                     .from(backupsTable)
                     .where(and(eq(backupsTable.kind, kind), eq(backupsTable.name, name)))
@@ -143,12 +111,14 @@ export class DrizzleBackupStore implements BackupStore {
                     .where(eq(backupsTable.kind, kind))
                     .limit(BACKUP_SLOT_LIMITS.slotsPerKind + 1)
                     .all();
-                assertBackupUsageCanBeMaterialized(usage);
                 assertBackupUpsertCapacity({
                     name,
                     data,
-                    existingDataBytes: existing?.dataBytes,
-                    storedDataBytes: usage.map(row => row.dataBytes)
+                    existingUsage:
+                        existing === undefined
+                            ? undefined
+                            : { dataBytes: existing.dataBytes, nameBytes: existing.nameBytes },
+                    storedUsage: usage
                 });
                 const now = Date.now();
                 const revision = generateBackupRevision();
@@ -167,16 +137,15 @@ export class DrizzleBackupStore implements BackupStore {
                 const existingBackups = tx
                     .select()
                     .from(backupsTable)
-                    .where(and(eq(backupsTable.kind, kind), ADMITTED_BACKUP_ROW_STORAGE_SQL))
+                    .where(
+                        and(eq(backupsTable.kind, kind), ne(backupsTable.name, name), ADMITTED_BACKUP_ROW_STORAGE_SQL)
+                    )
                     .all()
                     .flatMap(row => {
                         const backup = classifyBackupRow(row);
                         return backup ? [backup] : [];
                     });
-                assertBackupListResponseCapacity([
-                    ...existingBackups.filter(backup => backup.name !== name),
-                    prospectiveBackup
-                ]);
+                assertBackupListResponseCapacity([...existingBackups, prospectiveBackup]);
                 const row = tx
                     .insert(backupsTable)
                     .values({
