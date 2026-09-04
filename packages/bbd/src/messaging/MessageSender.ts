@@ -112,6 +112,8 @@ export interface SendMultipartInput {
     tempGuid?: string;
     /** GUID of the message being replied to (threaded reply). */
     selectedMessageGuid?: string;
+    /** Part of the replied-to message targeted by this threaded reply. */
+    partIndex?: number;
     /** Screen/bubble effect id. */
     effectId?: string;
 }
@@ -241,6 +243,7 @@ export class MessageSender {
                 parts: input.parts,
                 tempGuid: input.tempGuid,
                 selectedMessageGuid: input.selectedMessageGuid,
+                partIndex: input.partIndex,
                 effectId: input.effectId
             })
         );

@@ -669,10 +669,37 @@ test("send-message WITH mentions routes to send-multipart with the built parts",
     const data = transport.requests[0]!.data as Record<string, unknown>;
     assert.equal(data.chatGuid, "c");
     assert.equal(data.tempGuid, "t-1");
+    assert.equal(Object.hasOwn(data, "selectedMessageGuid"), false);
+    assert.equal(Object.hasOwn(data, "partIndex"), false);
     assert.deepEqual(data.parts, [
         { partIndex: 0, text: "Hey " },
         { partIndex: 0, text: "@Alice", mention: "+15550001111" }
     ]);
+});
+
+test("send-message WITH mentions preserves the threaded reply message and part", async () => {
+    const { transport, by } = setup();
+    const r = await executeOperation(
+        by("send-message"),
+        {
+            input: {
+                chatGuid: "c",
+                text: "Thanks @Alice",
+                mentions: [{ start: 7, length: 6, address: "+15550001111" }],
+                selectedMessageGuid: "reply-target",
+                partIndex: 3,
+                tempGuid: "t-reply"
+            },
+            credential: "pw"
+        },
+        ctx,
+        auth
+    );
+    assert.equal(r.status, 200);
+    assert.equal(transport.requests[0]!.action, "send-multipart");
+    const data = transport.requests[0]!.data as Record<string, unknown>;
+    assert.equal(data.selectedMessageGuid, "reply-target");
+    assert.equal(data.partIndex, 3);
 });
 
 test("send-message WITHOUT mentions (or an empty array) stays on the plain send-message path", async () => {

@@ -518,6 +518,7 @@ export function createMessagingGateway(deps: MessagingGatewayDependencies): Mess
                                 parts: multipartParts(),
                                 tempGuid: input.tempGuid,
                                 selectedMessageGuid: input.selectedMessageGuid,
+                                partIndex: input.partIndex,
                                 effectId: input.effectId
                             });
                         }
