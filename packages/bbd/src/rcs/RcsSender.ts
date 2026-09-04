@@ -350,9 +350,10 @@ interface TimedRcsResponse {
  * Send correlation: libgm's `SendMessageResponse` carries ONLY a status enum — the real
  * server-assigned messageID is NOT returned synchronously; it arrives later on the sidecar's
  * `/events` stream as a `message` line (correlated by the tmpID we pass here). So `sendText`
- * returns the tmpID, and the op returns it as the ack guid; the eventual `new-message` fanout
- * (via {@link RcsListener}) reconciles the app's optimistic bubble — mirroring how the iMessage
- * AppleScript fallback path also returns no real guid and relies on the socket echo.
+ * returns that opaque tmpID to the messaging gateway, which keeps the app-facing temp guid
+ * separate; the eventual `new-message` fanout (via {@link RcsListener}) reconciles the app's
+ * optimistic bubble — mirroring how the iMessage AppleScript fallback path also returns no real
+ * guid and relies on the socket echo.
  *
  * Prompt 9 adds media send (`/send-media`), reactions (`/send-reaction`), and REAL mark-read
  * (`/mark-read`) + typing (`/typing`) — the sidecar's start-only typing means `setTyping(false)`
@@ -775,10 +776,9 @@ export class RcsSender {
 
     /**
      * Send a plain text to an RCS/SMS conversation via the sidecar's `POST /send`. The
-     * `tmpID` (the app's `tempGuid`) is passed through so the async `message` event can be
-     * correlated back. libgm auto-handles the RCS→SMS fallback transparently and still reports
-     * `SUCCESS`, so we do NOT force-fail on the send-mode — only a non-SUCCESS status (or an
-     * HTTP/transport error) throws.
+     * opaque `tmpID` is passed through so the async `message` event can be correlated back. libgm
+     * auto-handles the RCS→SMS fallback transparently and still reports `SUCCESS`, so we do NOT
+     * force-fail on the send-mode — only a non-SUCCESS status (or an HTTP/transport error) throws.
      */
     sendText(conversationID: string, text: string, tmpID?: string): Promise<RcsSendOutcome> {
         return this.#runOwned(async (generation, dispatch) => {

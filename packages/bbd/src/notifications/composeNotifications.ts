@@ -40,12 +40,13 @@ const NOTIFICATION_RETAINED_LOG_COUNT_MAX = 10_000;
 const TEST_PUSH_FAILURE_MESSAGE =
     "One or more test notifications could not be delivered. Check the local server logs.";
 
-export type PushMessageEvent = MessageFanoutEvent;
+export type PushMessageEvent = MessageFanoutEvent | "message-send-error";
 
 const PUSH_MESSAGE_EVENT_LOG_LABELS: Record<PushMessageEvent, PushMessageEvent> = {
     "new-message": "new-message",
     "updated-message": "updated-message",
-    "message-deleted": "message-deleted"
+    "message-deleted": "message-deleted",
+    "message-send-error": "message-send-error"
 };
 
 export interface TestPushResult {
@@ -523,8 +524,11 @@ export function composeNotifications(options: NotificationsCompositionOptions): 
     };
 
     const pushMessage = async (type: PushMessageEvent, dto: unknown): Promise<void> => {
-        const devices = await listAuthorizedDevices(["messages:read"]);
+        const requiredScopes: readonly DeviceCredentialScope[] =
+            type === "message-send-error" ? ["messages:write"] : ["messages:read"];
+        const devices = await listAuthorizedDevices(requiredScopes);
         if (devices.length === 0) return;
+        // Send errors are state corrections like edits/deletions, not display notifications.
         const priority = type === "new-message" ? "high" : "normal";
         const data =
             type === "new-message" && dto !== null && typeof dto === "object"

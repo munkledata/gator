@@ -39,6 +39,7 @@ export interface BackendBackgroundRuntimeOptions {
     notifications: Pick<NotificationsComposition, "pushMessage" | "pushBridgeAlert">;
     helperEvents: Pick<HelperEventRelayComposition, "relayEvent">;
     emitRcsSendError: RcsOutboundComposition["emitSendError"];
+    releaseFailedRcsAttempt: (tempGuid: string, attemptGuid: string) => void;
     reconcileEnabled: RcsControlRuntimeOptions["reconcileEnabled"];
     discoveryMinutes: RcsControlRuntimeOptions["discoveryMinutes"];
     userDataDirectory: string;
@@ -82,8 +83,18 @@ export function composeBackendBackgroundRuntime(
             notify: options.notifications.pushMessage,
             // RCS typing retains the exact validated helper relay used by both private transports.
             relayEvent: options.helperEvents.relayEvent,
-            sendError: (bubbleGuid, chatGuid, errorCode) =>
-                options.emitRcsSendError(bubbleGuid, chatGuid, errorCode)
+            sendError: (bubbleGuid, chatGuid, errorCode, attemptGuid) => {
+                // A downstream delivery failure proves this physical attempt is terminal. Release
+                // its exact reservation before fanout so a retry can reserve a fresh attempt id.
+                if (attemptGuid) options.releaseFailedRcsAttempt(bubbleGuid, attemptGuid);
+                options.emitRcsSendError(
+                    bubbleGuid,
+                    chatGuid,
+                    errorCode,
+                    false,
+                    attemptGuid
+                );
+            }
         },
         notifyBridgeDown: options.notifications.pushBridgeAlert,
         reconcileEnabled: options.reconcileEnabled,

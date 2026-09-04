@@ -1,4 +1,5 @@
 import { types as utilTypes } from "node:util";
+import { isBoundedRcsPhoneId } from "@bluebubbles/admin-contract";
 import type {
     RcsSidecarAttachment,
     RcsSidecarMessage,
@@ -95,6 +96,7 @@ export function classifyRcsSidecarMessageCore(
         const status = ownDataValue(record, "status");
         const statusRaw = ownDataValue(record, "statusRaw");
         const tmpID = ownDataValue(record, "tmpID");
+        const phoneID = ownDataValue(record, "phoneID");
         const isOld = ownDataValue(record, "isOld");
         const attachments = ownDataValue(record, "attachments");
 
@@ -127,6 +129,13 @@ export function classifyRcsSidecarMessageCore(
         }
         if (!statusRaw?.present || typeof statusRaw.value !== "string") return undefined;
         if (!tmpID || (tmpID.present && typeof tmpID.value !== "string")) return undefined;
+        if (
+            !phoneID ||
+            (phoneID.present &&
+                (!isBoundedRcsPhoneId(phoneID.value) || phoneID.value.length === 0))
+        ) {
+            return undefined;
+        }
         if (!isOld?.present || typeof isOld.value !== "boolean") return undefined;
         if (
             !attachments?.present ||
@@ -156,6 +165,7 @@ export function classifyRcsSidecarMessageCore(
             status: status.value,
             statusRaw: statusRaw.value,
             ...(tmpID.present ? { tmpID: tmpID.value as string } : {}),
+            ...(phoneID.present ? { phoneID: phoneID.value as string } : {}),
             isOld: isOld.value,
             attachments: copiedAttachments
         };

@@ -327,6 +327,130 @@ test("a stale generation lease cannot evict a newer same-key result", async () =
     assert.equal(cache.size, 0, "the current generation can still evict itself");
 });
 
+test("an authoritative failure releases only its exact attempt and a retry gets a new identity", async () => {
+    const cache = new IdempotencyCache<number>();
+    const attempts: string[] = [];
+    let calls = 0;
+    const work = async (lease: IdempotencyLease): Promise<number> => {
+        attempts.push(lease.attemptGuid);
+        return ++calls;
+    };
+
+    assert.equal(await cache.run("same", "request-same", work), 1);
+    assert.equal(await cache.run("same", "request-same", work), 1);
+    assert.equal(attempts.length, 1, "a duplicate request reuses the admitted physical attempt");
+
+    cache.releaseFailedAttempt("same", attempts[0]!);
+    assert.equal(await cache.run("same", "request-same", work), 2);
+    assert.equal(attempts.length, 2);
+    assert.notEqual(attempts[1], attempts[0], "a genuine retry owns a fresh attempt id");
+
+    cache.releaseFailedAttempt("same", attempts[0]!);
+    assert.equal(await cache.run("same", "request-same", work), 2);
+    assert.equal(calls, 2, "a delayed old failure cannot evict the newer attempt");
+});
+
+test("exact failed-attempt release survives a durable cache reopen", async () => {
+    const { dir, dbPath } = tempDb();
+    let firstAttempt = "";
+    try {
+        const first = new IdempotencyCache<number>({
+            ttlMs: 60_000,
+            persistence: new SqliteIdempotencyStore<number>(dbPath)
+        });
+        assert.equal(
+            await first.run("durable", "request-durable", async lease => {
+                firstAttempt = lease.attemptGuid;
+                return 1;
+            }),
+            1
+        );
+        first.close();
+
+        const reopened = new IdempotencyCache<number>({
+            ttlMs: 60_000,
+            persistence: new SqliteIdempotencyStore<number>(dbPath)
+        });
+        try {
+            reopened.releaseFailedAttempt(
+                "durable",
+                "22222222-2222-4222-8222-222222222222"
+            );
+            assert.equal(
+                await reopened.run("durable", "request-durable", async () => 99),
+                1,
+                "a different attempt id cannot release the restored reservation"
+            );
+
+            reopened.releaseFailedAttempt("durable", firstAttempt);
+            let retryAttempt = "";
+            assert.equal(
+                await reopened.run("durable", "request-durable", async lease => {
+                    retryAttempt = lease.attemptGuid;
+                    return 2;
+                }),
+                2
+            );
+            assert.notEqual(retryAttempt, firstAttempt);
+        } finally {
+            reopened.close();
+        }
+    } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+test("an in-flight exact release wins over a later ambiguous rejection and survives reopen", async () => {
+    const { dir, dbPath } = tempDb();
+    let firstAttempt = "";
+    let rejectFirst!: () => void;
+    let first: IdempotencyCache<string> | undefined;
+    let reopened: IdempotencyCache<string> | undefined;
+    try {
+        first = new IdempotencyCache<string>({
+            persistence: new SqliteIdempotencyStore<string>(dbPath)
+        });
+        const firstResult = first.run("race", "request-race", lease => {
+            firstAttempt = lease.attemptGuid;
+            return new Promise<string>((_resolve, reject) => {
+                rejectFirst = () => {
+                    lease.retainRejection();
+                    reject(new Error("late ambiguous owner rejection"));
+                };
+            });
+        });
+
+        first.releaseFailedAttempt("race", firstAttempt);
+        rejectFirst();
+        await assert.rejects(
+            firstResult,
+            error =>
+                error instanceof Error &&
+                !(error instanceof IdempotencyOutcomeUnknownError) &&
+                error.message === "late ambiguous owner rejection"
+        );
+        first.close();
+        first = undefined;
+
+        reopened = new IdempotencyCache<string>({
+            persistence: new SqliteIdempotencyStore<string>(dbPath)
+        });
+        let retryAttempt = "";
+        assert.equal(
+            await reopened.run("race", "request-race", async lease => {
+                retryAttempt = lease.attemptGuid;
+                return "retry admitted";
+            }),
+            "retry admitted"
+        );
+        assert.notEqual(retryAttempt, firstAttempt, "the retry owns a fresh physical attempt");
+    } finally {
+        first?.close();
+        reopened?.close();
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+});
+
 test("a successful send result survives a cache close and daemon-style reopen", async () => {
     const { dir, dbPath } = tempDb();
     let calls = 0;

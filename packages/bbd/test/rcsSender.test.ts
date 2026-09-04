@@ -11,6 +11,7 @@ import { IdempotencyCache } from "../src/messaging/IdempotencyCache";
 import { SqliteIdempotencyStore } from "../src/messaging/SqliteIdempotencyStore";
 import { AppleScriptFallback, type AppleScriptRunner } from "../src/messaging/appleScriptFallback";
 import { isRetryableRcsSendError, rcsSendErrorCode, RcsSender, RcsSendError } from "../src/rcs/RcsSender";
+import { parseRcsAttemptCorrelation } from "../src/rcs/rcsAttemptCorrelation";
 import type { PrivateApiTransport, TransportRequest, TransportResponse } from "../src/private-api/PrivateApiTransport";
 import type { RcsSidecarConversation } from "../src/rcs/rcsTypes";
 import { createConsoleLogger } from "../src/core/logger";
@@ -148,7 +149,13 @@ function setup(
         rcsReady?: () => boolean;
         wireRcsSender?: boolean;
         idempotency?: IdempotencyCache<SendResult>;
-        onRcsSendError?: (tempGuid: string, chatGuid: string, errorCode: number, retryable?: boolean) => void;
+        onRcsSendError?: (
+            tempGuid: string,
+            chatGuid: string,
+            errorCode: number,
+            retryable?: boolean,
+            attemptGuid?: string
+        ) => void;
     } = {}
 ) {
     const transport = new FakeTransport();
@@ -412,36 +419,39 @@ test("RcsSender requires truthful mark-read and typing acknowledgements", async 
     );
 });
 
-test("send-message on an RCS guid calls the sidecar /send with the right body + bearer, acks the tmpID", async () => {
-    const { calls, fetchImpl } = makeFetch(() => ({
-        json: { status: "SUCCESS", tmpID: "temp-abc", messageID: "", type: "RCS" }
+test("send-message on an RCS guid sends one attempt envelope and keeps the app tempGuid", async () => {
+    const { calls, fetchImpl } = makeFetch(call => ({
+        json: { status: "SUCCESS", tmpID: call.body?.["tmpID"], messageID: "", type: "RCS" }
     }));
-    const { by } = setup({ fetchImpl });
-    const r = await executeOperation(
-        by("send-message"),
-        {
-            input: {
-                chatGuid: "RCS;-;conv1",
-                text: "hi there",
-                tempGuid: "temp-abc"
-            },
-            credential: "pw"
+    const idempotency = new IdempotencyCache<SendResult>();
+    const { by } = setup({ fetchImpl, idempotency });
+    const request = {
+        input: {
+            chatGuid: "RCS;-;conv1",
+            text: "hi there",
+            tempGuid: "temp-abc"
         },
-        ctx,
-        auth
-    );
-    assert.equal(r.status, 200);
-    assert.equal((r.data as { guid: string }).guid, "temp-abc");
-    assert.equal((r.data as { viaPrivateApi: boolean }).viaPrivateApi, false);
-    assert.equal(calls.length, 1);
-    assert.equal(calls[0]!.url, "http://127.0.0.1:8099/send");
-    assert.equal(calls[0]!.method, "POST");
-    assert.equal(calls[0]!.auth, "Bearer SECRET-1");
-    assert.deepEqual(calls[0]!.body, {
-        conversationID: "conv1",
-        text: "hi there",
-        tmpID: "temp-abc"
-    });
+        credential: "pw"
+    };
+    try {
+        const first = await executeOperation(by("send-message"), request, ctx, auth);
+        const replay = await executeOperation(by("send-message"), request, ctx, auth);
+        assert.equal(first.status, 200);
+        assert.equal((first.data as { guid: string }).guid, "temp-abc");
+        assert.equal((replay.data as { guid: string }).guid, "temp-abc");
+        assert.equal((first.data as { viaPrivateApi: boolean }).viaPrivateApi, false);
+        assert.equal(calls.length, 1, "the same tempGuid reuses one admitted physical attempt");
+        assert.equal(calls[0]!.url, "http://127.0.0.1:8099/send");
+        assert.equal(calls[0]!.method, "POST");
+        assert.equal(calls[0]!.auth, "Bearer SECRET-1");
+        assert.equal(calls[0]!.body?.["conversationID"], "conv1");
+        assert.equal(calls[0]!.body?.["text"], "hi there");
+        const correlation = parseRcsAttemptCorrelation(calls[0]!.body?.["tmpID"]);
+        assert.equal(correlation?.tempGuid, "temp-abc");
+        assert.ok(correlation?.attemptGuid, "the wire correlation owns an immutable attempt id");
+    } finally {
+        idempotency.close();
+    }
 });
 
 test("send-message on an iMessage guid still hits the MessageSender unchanged (regression)", async () => {
@@ -642,7 +652,14 @@ test("new-chat with service RCS creates via the sidecar, caches it, and returns 
     const { calls, fetchImpl } = makeFetch(call =>
         call.url.endsWith("/conversations")
             ? { json: conv }
-            : { json: { status: "SUCCESS", tmpID: "t", messageID: "", type: "RCS" } }
+            : {
+                  json: {
+                      status: "SUCCESS",
+                      tmpID: call.body?.["tmpID"],
+                      messageID: "",
+                      type: "RCS"
+                  }
+              }
     );
     const cached: RcsSidecarConversation[] = [];
     const cache: RcsChatCache = { upsertConversation: c => cached.push(c) };
@@ -685,7 +702,7 @@ test("idempotent RCS new-chat persists only its minimal guid replay", async () =
             : {
                   json: {
                       status: "SUCCESS",
-                      tmpID: "new-chat-private",
+                      tmpID: call.body?.["tmpID"],
                       messageID: "",
                       type: "RCS"
                   }
@@ -946,9 +963,9 @@ test("send-reaction on an iMessage guid still hits the MessageSender unchanged (
     assert.equal(calls.length, 0);
 });
 
-test("send-attachment on an RCS guid routes to /send-media with an inferred MIME + acks the tmpID", async () => {
-    const { calls, fetchImpl } = makeFetch(() => ({
-        json: { status: "SUCCESS", tmpID: "t-9", messageID: "", type: "RCS" }
+test("send-attachment on an RCS guid routes to /send-media with an inferred MIME + logical ack", async () => {
+    const { calls, fetchImpl } = makeFetch(call => ({
+        json: { status: "SUCCESS", tmpID: call.body?.["tmpID"], messageID: "", type: "RCS" }
     }));
     const { transport, by } = setup({ fetchImpl });
     const r = await executeOperation(
@@ -971,14 +988,19 @@ test("send-attachment on an RCS guid routes to /send-media with an inferred MIME
     assert.equal((r.data as { viaPrivateApi: boolean }).viaPrivateApi, false);
     assert.equal(calls.length, 1);
     assert.equal(calls[0]!.url, "http://127.0.0.1:8099/send-media");
-    assert.deepEqual(calls[0]!.body, {
+    const body = calls[0]!.body;
+    assert.ok(body);
+    const { tmpID, ...bodyWithoutCorrelation } = body;
+    assert.deepEqual(bodyWithoutCorrelation, {
         conversationID: "conv1",
         text: "look!",
         fileName: "photo.jpg",
         mimeType: "image/jpeg",
-        dataBase64: "AAAA",
-        tmpID: "t-9"
+        dataBase64: "AAAA"
     });
+    const correlation = parseRcsAttemptCorrelation(tmpID);
+    assert.equal(correlation?.tempGuid, "t-9");
+    assert.ok(correlation?.attemptGuid);
     assert.equal(transport.requests.length, 0);
 });
 

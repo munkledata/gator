@@ -69,12 +69,14 @@ export interface RcsSidecarMessage {
     /** The raw libgm MessageStatusType name (diagnostics only). */
     statusRaw: string;
     /**
-     * The client tmpID libgm echoes back on OUTBOUND (from-me) frames — the app's `tempGuid`,
-     * the same token we passed to `/send{,-media}`. Lets a `failed` frame be matched back to the
-     * app's optimistic bubble (see {@link RcsListener}). Absent on inbound frames, and may be
-     * absent on later status-only updates of a message.
+     * The opaque tmpID libgm echoes back on OUTBOUND (from-me) frames. Current BBD versions encode
+     * the app's `tempGuid` plus a server-owned physical-attempt id in this token; older versions
+     * passed the tempGuid directly. Lets a `failed` frame be matched back to the exact optimistic
+     * send (see {@link RcsListener}). Absent on inbound and some later status-only updates.
      */
     tmpID?: string;
+    /** Paired-phone identity stamped atomically by the sidecar on live message events. */
+    phoneID?: string;
     /** True for backfilled history frames on the event path. */
     isOld: boolean;
     attachments: RcsSidecarAttachment[];

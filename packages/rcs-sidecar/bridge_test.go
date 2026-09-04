@@ -3,6 +3,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -11,12 +12,94 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/rs/zerolog"
 
 	"go.mau.fi/mautrix-gmessages/pkg/libgm"
 	"go.mau.fi/mautrix-gmessages/pkg/libgm/events"
 	"go.mau.fi/mautrix-gmessages/pkg/libgm/gmproto"
 )
+
+func TestLiveMessageEventCarriesCurrentPhoneIdentityAndDropsStaleGeneration(t *testing.T) {
+	log := zerolog.Nop()
+	b := NewBridge(log, "")
+	b.mu.Lock()
+	b.sessionGeneration = 7
+	b.phoneID = "phone-current"
+	b.mu.Unlock()
+	subID, eventCh := b.Subscribe()
+	defer b.Unsubscribe(subID)
+
+	message := &gmproto.Message{
+		MessageID:         "message-42",
+		ConversationID:    "conversation-1",
+		TmpID:             "attempt-correlation",
+		SenderParticipant: &gmproto.Participant{IsMe: true},
+		MessageStatus:     &gmproto.MessageStatus{Status: gmproto.MessageStatusType_OUTGOING_SENDING},
+	}
+	b.handleEvent(7, &libgm.WrappedMessage{Message: message})
+
+	select {
+	case line := <-eventCh:
+		var event struct {
+			Kind    string `json:"kind"`
+			PhoneID string `json:"phoneID"`
+			TmpID   string `json:"tmpID"`
+		}
+		if err := json.Unmarshal(line, &event); err != nil {
+			t.Fatalf("decode message event: %v", err)
+		}
+		if event.Kind != "message" || event.PhoneID != "phone-current" || event.TmpID != "attempt-correlation" {
+			t.Fatalf("message event lost its generation-bound correlation scope: %+v", event)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("current-generation message event was not broadcast")
+	}
+
+	b.handleEvent(6, &libgm.WrappedMessage{Message: message})
+	select {
+	case line := <-eventCh:
+		t.Fatalf("stale-generation message event was broadcast: %s", line)
+	default:
+	}
+}
+
+func TestPairSuccessfulUsesOnePersistedPhoneIdentityAcrossSaveAndReload(t *testing.T) {
+	sessionFile := filepath.Join(privateBridgeTestDir(t), "rcs-session.json")
+	destinationID := uuid.MustParse("11111111-1111-4111-8111-111111111111")
+	sess := &libgm.AuthData{
+		Mobile:    &gmproto.Device{SourceID: "shared-account-source"},
+		DestRegID: destinationID,
+	}
+	b := NewBridge(zerolog.Nop(), sessionFile)
+	b.mu.Lock()
+	b.sessionGeneration = 9
+	b.sess = sess
+	b.mu.Unlock()
+
+	// FinishGaiaPairing returns this transient composite. The public/live namespace must instead
+	// match the physical destination UUID that AuthData persists and startup restores.
+	b.handleEvent(9, &events.PairSuccessful{PhoneID: "shared-account-source/314159"})
+	if got := b.Status().PhoneID; got != destinationID.String() {
+		t.Fatalf("fresh-pair phoneID = %q, want destination UUID", got)
+	}
+
+	if err := b.persistSession(sess); err != nil {
+		t.Fatalf("persist paired session: %v", err)
+	}
+	restored, err := b.loadSession()
+	if err != nil {
+		t.Fatalf("reload paired session: %v", err)
+	}
+	if got := phoneIDFromSession(restored); got != destinationID.String() {
+		t.Fatalf("reloaded phoneID = %q, want fresh-pair identity", got)
+	}
+
+	legacy := &libgm.AuthData{Mobile: &gmproto.Device{SourceID: "legacy-phone-source"}}
+	if got := phoneIDFromSession(legacy); got != "legacy-phone-source" {
+		t.Fatalf("legacy phoneID = %q, want source-id fallback", got)
+	}
+}
 
 // TestIsAuthError pins the classification that decides whether a failed send is
 // auto-retried after a token refresh. Google auth failures (expired token/cookies)

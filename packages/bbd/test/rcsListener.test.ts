@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { RcsListener, RCS_ALERT_EVENT } from "../src/rcs/RcsListener";
 import { RcsCacheStore } from "../src/rcs/RcsCacheStore";
+import { createRcsAttemptCorrelation } from "../src/rcs/rcsAttemptCorrelation";
 import { createConsoleLogger, type Logger, type LogLevel } from "../src/core/logger";
 import { Supervisor, type Service } from "../src/core/lifecycle";
 
@@ -168,13 +169,23 @@ function deferred(): { promise: Promise<void>; resolve: () => void } {
 }
 
 /** Build a listener over a one-shot fixture stream; returns the captured sinks + a stop(). */
-function runFixture(lines: string[], dir: string, logger: Logger = silent) {
+function runFixture(
+    lines: string[],
+    dir: string,
+    logger: Logger = silent,
+    beforeStart?: (cache: RcsCacheStore) => void
+) {
     const cache = new RcsCacheStore(path.join(dir, "rcs.db"));
     const emitted: Array<{ event: string; data: unknown }> = [];
     const relayed: Array<{ event: string; data: unknown }> = [];
     const notifyCalls: string[] = [];
     const bridgeDown: Array<{ alertType: string; title: string; body: string }> = [];
-    const sendErrors: Array<{ guid: string; chatGuid: string; error: number }> = [];
+    const sendErrors: Array<{
+        guid: string;
+        chatGuid: string;
+        error: number;
+        attemptGuid?: string;
+    }> = [];
     const prefetched: string[] = [];
 
     let eventsCalls = 0;
@@ -201,8 +212,8 @@ function runFixture(lines: string[], dir: string, logger: Logger = silent) {
             relayEvent: (event, data) => {
                 relayed.push({ event, data });
             },
-            sendError: (guid, chatGuid, error) => {
-                sendErrors.push({ guid, chatGuid, error });
+            sendError: (guid, chatGuid, error, attemptGuid) => {
+                sendErrors.push({ guid, chatGuid, error, ...(attemptGuid ? { attemptGuid } : {}) });
             }
         },
         notifyBridgeDown: info => {
@@ -213,6 +224,7 @@ function runFixture(lines: string[], dir: string, logger: Logger = silent) {
         fetchImpl,
         reconnectDelayMs: 5
     });
+    beforeStart?.(cache);
     listener.start();
     return { cache, emitted, relayed, notifyCalls, bridgeDown, sendErrors, prefetched, stop: () => listener.stop() };
 }
@@ -832,10 +844,10 @@ test("RcsListener: an OUTBOUND 'failed' frame raises message-send-error (by tmpI
     }
 });
 
-test("RcsListener: a later 'failed' update with no tmpID resolves via the remembered messageID→tmpID map", async () => {
+test("RcsListener: an unscoped legacy status-only failure does not reuse a bare messageID correlation", async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-rcs-failmap-"));
     const lines = [
-        // First frame carries the tmpID (libgm echoes it once); it is remembered.
+        // An old sidecar supplies no phoneID, so this correlation cannot safely survive a re-pair.
         msgLine({
             messageID: "out-f2",
             senderIsMe: true,
@@ -844,7 +856,7 @@ test("RcsListener: a later 'failed' update with no tmpID resolves via the rememb
             status: "sending",
             statusRaw: "OUTGOING_SENDING"
         }),
-        // Later status-only failure omits the tmpID — must still resolve to temp-photo-2.
+        // The later status-only failure therefore falls back to the real message id.
         msgLine({
             messageID: "out-f2",
             senderIsMe: true,
@@ -856,9 +868,271 @@ test("RcsListener: a later 'failed' update with no tmpID resolves via the rememb
     const h = runFixture(lines, dir);
     try {
         await waitFor(() => h.sendErrors.length >= 1);
-        assert.equal(h.sendErrors[0]!.guid, "temp-photo-2", "failure matched to the bubble via the remembered tmpID");
+        assert.equal(h.sendErrors[0]!.guid, "rcs-out-f2");
+        assert.equal(Object.hasOwn(h.sendErrors[0]!, "attemptGuid"), false);
     } finally {
         await h.stop();
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+test("RcsListener: a cache read failure cannot seed an unscoped status-only fallback", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-rcs-failmap-unscoped-"));
+    const wireTmpId = createRcsAttemptCorrelation(
+        "temp-unscoped",
+        "11111111-1111-4111-8111-111111111111"
+    ).wireTmpId;
+    const h = runFixture(
+        [
+            msgLine({
+                messageID: "out-unscoped",
+                senderIsMe: true,
+                sender: "me",
+                tmpID: wireTmpId,
+                status: "sending",
+                statusRaw: "OUTGOING_SENDING"
+            }),
+            msgLine({
+                messageID: "out-unscoped",
+                senderIsMe: true,
+                sender: "me",
+                status: "failed",
+                statusRaw: "OUTGOING_FAILED_GENERIC"
+            })
+        ],
+        dir,
+        silent,
+        cache => {
+            cache.getOutboundAttempt = () => {
+                throw new Error("injected cache read failure");
+            };
+        }
+    );
+    try {
+        await waitFor(() => h.sendErrors.length === 1);
+        assert.deepEqual(h.sendErrors, [
+            {
+                guid: "rcs-out-unscoped",
+                chatGuid: "RCS;-;conv1",
+                error: 1
+            }
+        ]);
+    } finally {
+        await h.stop();
+        h.cache.close();
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+test("RcsListener: a status-only failure after restart retains the exact physical attempt", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-rcs-fail-restart-"));
+    const attemptGuid = "11111111-1111-4111-8111-111111111111";
+    const wireTmpId = createRcsAttemptCorrelation("temp-restart", attemptGuid).wireTmpId;
+    const first = runFixture(
+        [
+            msgLine({
+                messageID: "out-restart",
+                senderIsMe: true,
+                sender: "me",
+                tmpID: wireTmpId,
+                phoneID: "phone-A",
+                status: "sending",
+                statusRaw: "OUTGOING_SENDING"
+            })
+        ],
+        dir
+    );
+    let second: ReturnType<typeof runFixture> | undefined;
+    try {
+        await waitFor(() => first.cache.getMessage("out-restart") != null);
+        await first.stop();
+        first.cache.close();
+
+        second = runFixture(
+            [
+                msgLine({
+                    messageID: "out-restart",
+                    senderIsMe: true,
+                    sender: "me",
+                    phoneID: "phone-A",
+                    status: "failed",
+                    statusRaw: "OUTGOING_FAILED_GENERIC"
+                })
+            ],
+            dir
+        );
+        await waitFor(() => second!.sendErrors.length === 1);
+        assert.deepEqual(second.sendErrors, [
+            {
+                guid: "temp-restart",
+                chatGuid: "RCS;-;conv1",
+                error: 1,
+                attemptGuid
+            }
+        ]);
+    } finally {
+        await first.stop();
+        first.cache.close();
+        if (second) {
+            await second.stop();
+            second.cache.close();
+        }
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+test("RcsListener: a reused message id cannot carry an old phone's attempt into a new phone", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-rcs-phone-epoch-"));
+    const attemptA = "11111111-1111-4111-8111-111111111111";
+    const attemptB = "22222222-2222-4222-8222-222222222222";
+    const lines = [
+        msgLine({
+            messageID: "out-collision",
+            senderIsMe: true,
+            sender: "me",
+            phoneID: "phone-A",
+            tmpID: createRcsAttemptCorrelation("temp-A", attemptA).wireTmpId,
+            status: "sending",
+            statusRaw: "OUTGOING_SENDING"
+        }),
+        msgLine({
+            messageID: "out-collision",
+            senderIsMe: true,
+            sender: "me",
+            phoneID: "phone-B",
+            tmpID: createRcsAttemptCorrelation("temp-B", attemptB).wireTmpId,
+            status: "sending",
+            statusRaw: "OUTGOING_SENDING"
+        }),
+        msgLine({
+            messageID: "out-collision",
+            senderIsMe: true,
+            sender: "me",
+            phoneID: "phone-B",
+            status: "failed",
+            statusRaw: "OUTGOING_FAILED_GENERIC"
+        })
+    ];
+    const h = runFixture(lines, dir);
+    try {
+        await waitFor(() => h.sendErrors.length === 1);
+        assert.deepEqual(h.sendErrors, [
+            {
+                guid: "temp-B",
+                chatGuid: "RCS;-;conv1",
+                error: 1,
+                attemptGuid: attemptB
+            }
+        ]);
+    } finally {
+        await h.stop();
+        h.cache.close();
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+test("RcsListener: a new-phone status frame without correlation fails closed", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-rcs-phone-epoch-missing-"));
+    const lines = [
+        msgLine({
+            messageID: "out-collision-missing",
+            senderIsMe: true,
+            sender: "me",
+            phoneID: "phone-A",
+            tmpID: createRcsAttemptCorrelation(
+                "temp-A",
+                "11111111-1111-4111-8111-111111111111"
+            ).wireTmpId,
+            status: "sending",
+            statusRaw: "OUTGOING_SENDING"
+        }),
+        msgLine({
+            messageID: "out-collision-missing",
+            senderIsMe: true,
+            sender: "me",
+            phoneID: "phone-B",
+            status: "failed",
+            statusRaw: "OUTGOING_FAILED_GENERIC"
+        })
+    ];
+    const h = runFixture(lines, dir);
+    try {
+        await waitFor(() => h.sendErrors.length === 1);
+        assert.deepEqual(h.sendErrors, [
+            {
+                guid: "rcs-out-collision-missing",
+                chatGuid: "RCS;-;conv1",
+                error: 1
+            }
+        ]);
+    } finally {
+        await h.stop();
+        h.cache.close();
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+test("RcsListener clears in-memory attempt fallback across unpair pause and cache erase", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-rcs-attempt-unpair-"));
+    const cache = new RcsCacheStore(path.join(dir, "rcs.db"));
+    const sendErrors: Array<{ guid: string; attemptGuid?: string }> = [];
+    const wireTmpId = createRcsAttemptCorrelation(
+        "temp-before-unpair",
+        "11111111-1111-4111-8111-111111111111"
+    ).wireTmpId;
+    const firstFrame = msgLine({
+        messageID: "reused-after-unpair",
+        senderIsMe: true,
+        sender: "me",
+        phoneID: "same-phone",
+        tmpID: wireTmpId,
+        status: "sending",
+        statusRaw: "OUTGOING_SENDING"
+    });
+    const failedAfterResume = msgLine({
+        messageID: "reused-after-unpair",
+        senderIsMe: true,
+        sender: "me",
+        phoneID: "same-phone",
+        status: "failed",
+        statusRaw: "OUTGOING_FAILED_GENERIC"
+    });
+    let eventCalls = 0;
+    const fetchImpl = (async (_url: unknown, opts?: { signal?: AbortSignal }) => {
+        eventCalls += 1;
+        if (eventCalls === 1) return { ok: true, body: fixtureStream([firstFrame]) } as unknown as Response;
+        if (eventCalls === 3) {
+            return { ok: true, body: fixtureStream([failedAfterResume]) } as unknown as Response;
+        }
+        return { ok: true, body: pendingStream(opts?.signal) } as unknown as Response;
+    }) as unknown as typeof fetch;
+    const listener = new RcsListener({
+        source: { baseUrl: () => "http://127.0.0.1:8099", secret: "secret", isRunning: () => true },
+        enabled: () => true,
+        cache,
+        fanout: {
+            emit: () => {},
+            webhook: () => {},
+            sendError: (guid, _chatGuid, _error, attemptGuid) =>
+                sendErrors.push({ guid, ...(attemptGuid ? { attemptGuid } : {}) })
+        },
+        logger: silent,
+        fetchImpl,
+        reconnectDelayMs: 5
+    });
+
+    try {
+        listener.start();
+        await waitFor(() => eventCalls >= 2 && cache.getOutboundAttempt("reused-after-unpair", "same-phone") != null);
+        assert.equal(await listener.pauseIngestion(), true);
+        cache.clearForUnpair();
+        assert.equal(listener.resumeIngestion(), true);
+
+        await waitFor(() => sendErrors.length === 1);
+        assert.deepEqual(sendErrors, [{ guid: "rcs-reused-after-unpair" }]);
+    } finally {
+        await listener.stop();
+        cache.close();
         fs.rmSync(dir, { recursive: true, force: true });
     }
 });

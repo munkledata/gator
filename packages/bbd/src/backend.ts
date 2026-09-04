@@ -493,6 +493,8 @@ export async function startBbdBackend(options: BackendOptions = {}): Promise<Run
         notifications,
         helperEvents,
         emitRcsSendError,
+        releaseFailedRcsAttempt: (tempGuid, attemptGuid) =>
+            sendIdempotency.releaseFailedAttempt(tempGuid, attemptGuid),
         reconcileEnabled: () => Boolean(configService.get().rcsReconcileEnabled),
         discoveryMinutes: () => Number(configService.get().rcsDiscoveryMinutes ?? 5),
         userDataDirectory: userDataPath,

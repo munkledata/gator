@@ -5,6 +5,10 @@ import { EventBus } from "../core/bus";
 import { formatSafeErrorMetadata } from "../core/safeError";
 import type { RcsCacheStore } from "./RcsCacheStore";
 import type { RcsSidecarConversation, RcsSidecarMessage, RcsSidecarReaction } from "./rcsTypes";
+import {
+    parseRcsAttemptCorrelation,
+    type RcsAttemptCorrelation
+} from "./rcsAttemptCorrelation";
 import type { ChatV1 } from "@bluebubbles/protocol";
 import {
     classifyRcsSidecarMessageCore,
@@ -306,7 +310,12 @@ export interface RcsFanoutSinks {
      * of leaving it looking un-sent. Optional: when absent, a `failed` frame falls through to the
      * ordinary message fanout (legacy behavior, no regression).
      */
-    sendError?: (bubbleGuid: string, chatGuid: string, errorCode: number) => void;
+    sendError?: (
+        bubbleGuid: string,
+        chatGuid: string,
+        errorCode: number,
+        attemptGuid?: string
+    ) => void;
 }
 
 export interface RcsListenerDeps {
@@ -417,13 +426,14 @@ export class RcsListener implements Service {
     /** The down-alert type we last pushed for, so we don't re-notify until a recovery clears it. */
     #pushedDownAlert: string | null = null;
     /**
-     * messageID → the app's tmpID, remembered from earlier OUTBOUND frames so a later status-only
-     * `failed` update (which libgm may send without the tmpID) can still be matched to the right
-     * optimistic bubble. Entries are dropped when the message reaches a terminal status; capped so a
-     * never-terminal send can't leak (a dropped entry just falls back to the real `rcs-<id>` guid).
+     * paired-phone/message key → the app's send-attempt correlation, remembered from earlier
+     * OUTBOUND frames so a later status-only `failed` update (which libgm may send without the tmpID)
+     * can still be matched to the right optimistic bubble. Entries are dropped when the message
+     * reaches a terminal status; capped so a never-terminal send can't leak (a dropped entry just
+     * falls back to the real `rcs-<id>` guid).
      */
-    readonly #tmpIdByMessageId = new Map<string, string>();
-    static readonly #MAX_TMPID_TRACKED = 2000;
+    readonly #attemptByMessageKey = new Map<string, RcsAttemptCorrelation>();
+    static readonly #MAX_ATTEMPTS_TRACKED = 2000;
 
     constructor(deps: RcsListenerDeps) {
         this.#deps = deps;
@@ -553,6 +563,9 @@ export class RcsListener implements Service {
         }
         this.#backfillQueue.length = 0;
         this.#queuedBackfillIds.clear();
+        // Pause is the ownership barrier used before destructive unpair cleanup. Do not let an
+        // in-memory correlation outlive the cache rows or session generation it was learned from.
+        this.#attemptByMessageKey.clear();
         this.#activeBackfillId = null;
         this.#activeBackfillRetryRequested = false;
         this.#acceptingFanout = false;
@@ -835,13 +848,26 @@ export class RcsListener implements Service {
         }
     }
 
-    /** Remember messageID→tmpID for an in-flight outbound send, evicting the oldest past the cap. */
-    #rememberTmpId(messageID: string, tmpID: string): void {
-        if (this.#tmpIdByMessageId.size >= RcsListener.#MAX_TMPID_TRACKED) {
-            const oldest = this.#tmpIdByMessageId.keys().next().value;
-            if (oldest !== undefined) this.#tmpIdByMessageId.delete(oldest);
+    /** Collision-free key for one message id inside one paired-phone namespace. */
+    #attemptKey(messageID: string, phoneID: string | undefined): string {
+        const phone = phoneID ?? "";
+        return `${phone.length}:${phone}${messageID}`;
+    }
+
+    /** Remember one decoded outbound attempt, evicting the oldest in-memory entry past the cap. */
+    #rememberAttempt(
+        messageID: string,
+        phoneID: string | undefined,
+        attempt: RcsAttemptCorrelation
+    ): void {
+        const key = this.#attemptKey(messageID, phoneID);
+        // A message id belongs to one physical attempt. A later inconsistent frame must not relabel it.
+        if (this.#attemptByMessageKey.has(key)) return;
+        if (this.#attemptByMessageKey.size >= RcsListener.#MAX_ATTEMPTS_TRACKED) {
+            const oldest = this.#attemptByMessageKey.keys().next().value;
+            if (oldest !== undefined) this.#attemptByMessageKey.delete(oldest);
         }
-        this.#tmpIdByMessageId.set(messageID, tmpID);
+        this.#attemptByMessageKey.set(key, attempt);
     }
 
     /** Upsert a live message into the cache, then fan it out (new vs updated by first-sight). */
@@ -889,29 +915,53 @@ export class RcsListener implements Service {
                 `reactionCount=${retainedLogCount(msg.reactions?.length ?? 0)}`
         );
 
-        // Track the app's tmpID for this OUTBOUND message so a later status-only `failed` update
-        // (which libgm may send without the tmpID) can still be matched to the bubble.
-        if (msg.senderIsMe && msg.tmpID) this.#rememberTmpId(msg.messageID, msg.tmpID);
+        // Track the app + attempt identities for this OUTBOUND message so a later status-only
+        // `failed` update (which libgm may send without tmpID) retains the exact attempt.
+        const incomingAttempt = msg.senderIsMe ? parseRcsAttemptCorrelation(msg.tmpID) : undefined;
+        const attemptKey = this.#attemptKey(msg.messageID, msg.phoneID);
+        let retainedAttempt: RcsAttemptCorrelation | undefined;
+        if (msg.senderIsMe) {
+            try {
+                // The cache makes the first valid correlation durable and authoritative, including
+                // across BBD restarts and later frames carrying a different or missing tmpID.
+                retainedAttempt = this.#deps.cache.getOutboundAttempt(msg.messageID, msg.phoneID);
+            } catch {
+                retainedAttempt = incomingAttempt;
+            }
+            // A legacy/unscoped event may use its correlation for this one frame, but it cannot
+            // safely seed a bare-message-id fallback that could survive a phone re-pair.
+            if (retainedAttempt && msg.phoneID) {
+                this.#rememberAttempt(msg.messageID, msg.phoneID, retainedAttempt);
+            }
+        }
 
         // A FAILED outbound send → surface it as `message-send-error` (matched to the optimistic
         // bubble by tempGuid) instead of an ordinary update that would still read as "sending".
         // Inbound download/decrypt failures (senderIsMe=false) are NOT send errors — they fall
         // through to the normal fanout below.
         if (msg.senderIsMe && msg.status === "failed" && this.#deps.fanout.sendError) {
-            const tmpId = msg.tmpID || this.#tmpIdByMessageId.get(msg.messageID);
-            this.#tmpIdByMessageId.delete(msg.messageID); // terminal — stop tracking
+            let attempt = retainedAttempt ?? this.#attemptByMessageKey.get(attemptKey) ?? incomingAttempt;
+            if (!attempt) {
+                try {
+                    attempt = this.#deps.cache.getOutboundAttempt(msg.messageID, msg.phoneID);
+                } catch {
+                    // The real RCS message id below remains a safe, non-exact fallback.
+                }
+            }
+            this.#attemptByMessageKey.delete(attemptKey); // terminal — stop tracking in memory
             const failConv = this.#deps.cache.getConversation(msg.conversationID) ?? this.#syntheticConv(msg);
             const failChat = mapRcsConversationToChat(failConv);
             this.#deps.fanout.sendError(
-                tmpId ?? rcsMessageGuid(msg.messageID),
+                attempt?.tempGuid ?? rcsMessageGuid(msg.messageID),
                 failChat.guid,
-                RCS_DELIVERY_FAILED_CODE
+                RCS_DELIVERY_FAILED_CODE,
+                attempt?.attemptGuid
             );
             return; // failure surfaced; do NOT also fan it out as a normal (looks-sent) message
         }
         // A terminal success ends tracking too (keeps the tmpID map bounded to in-flight sends).
         if (msg.senderIsMe && (msg.status === "delivered" || msg.status === "read")) {
-            this.#tmpIdByMessageId.delete(msg.messageID);
+            this.#attemptByMessageKey.delete(attemptKey);
         }
 
         const type = isNew ? "new-message" : "updated-message";

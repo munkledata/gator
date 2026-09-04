@@ -65,13 +65,23 @@ Message:
 ```json
 {"messageID","conversationID","sender","senderIsMe":false,"text","timestampMs":0,
  "type":"SMS|MMS|RCS","status":"sending|sent|delivered|read|failed|received",
- "statusRaw":"OUTGOING_COMPLETE","isOld":false,
+ "statusRaw":"OUTGOING_COMPLETE","isOld":false,"tmpID":"<opaque send correlation>",
+ "phoneID":"<paired phone identity on live events>",
  "attachments":[{"mediaID","mimeType","fileName","sizeBytes":0,"decryptionKey":"<b64>"}],
  "reactions":[{"emoji":"👍","sender":"<participantID>"}]}
 ```
 Event line (`GET /events`): `{"kind":"message|conversation|typing|alert|ready|heartbeat", ...payload}`
 where a `message` line carries the message shape above, `alert` carries `{"alertType":"..."}`,
 `ready` carries `{"sessionID","conversations":[...]}`, and `heartbeat` carries `{"timestampMs"}`.
+
+`tmpID` is an optional opaque correlation value. `/send` and `/send-media` pass the caller's value
+to libgm unchanged, and normalized outbound message/status frames return it when Google/libgm does.
+The sidecar must not parse, truncate, or regenerate this value; BBD owns its contents and limits.
+Live message events also carry the current `phoneID`, using the persisted destination-registration
+UUID for Gaia sessions (with the established source-id fallback for older/QR sessions) and stamped
+while the bridge holds the matching session-generation lock. Backfill responses omit it. This lets
+BBD scope a message id and its send correlation to the physical phone that produced them without
+racing a separate `/status` request during re-pair or changing identity after restart.
 
 **Reactions are message-embedded (a full snapshot, not deltas).** libgm delivers
 reactions inside the message (`Message.reactions`), so they ride the normalized

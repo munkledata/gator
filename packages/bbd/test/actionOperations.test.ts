@@ -14,6 +14,7 @@ import { generateOpenApi } from "../src/api/openapi";
 import { OperationRegistry } from "../src/api/registry";
 import { MessageSender } from "../src/messaging/MessageSender";
 import { RcsSendError } from "../src/rcs/RcsSender";
+import { parseRcsAttemptCorrelation } from "../src/rcs/rcsAttemptCorrelation";
 import { AppleScriptFallback, type AppleScriptRunner } from "../src/messaging/appleScriptFallback";
 import {
     PrivateApiTransportError,
@@ -980,7 +981,14 @@ function setupRcs(
         silent,
         new FakeAttachmentStager()
     );
-    const sendErrors: Array<{ tempGuid: string; chatGuid: string; code: number; retryable?: boolean }> = [];
+    const sendErrors: Array<{
+        tempGuid: string;
+        chatGuid: string;
+        code: number;
+        retryable?: boolean;
+        attemptGuid?: string;
+    }> = [];
+    const wireTmpIds: string[] = [];
     let sendMediaCalls = 0;
     const dispatch = (...args: unknown[]) => {
         sendMediaCalls += 1;
@@ -990,9 +998,11 @@ function setupRcs(
     const rcsSender = {
         sendMedia: (...args: unknown[]) => dispatch(...args),
         sendPreparedMedia: (input: {
+            tmpID?: string;
             prepareDataBase64(assertCurrent: () => void): Promise<string>;
             beforeDispatch?: () => void;
         }) => {
+            if (input.tmpID) wireTmpIds.push(input.tmpID);
             let resolvePreparation!: () => void;
             let rejectPreparation!: (error: unknown) => void;
             const preparation = new Promise<void>((resolve, reject) => {
@@ -1021,11 +1031,19 @@ function setupRcs(
         rcsEnabled: () => true,
         rcsMediaDispatchGate,
         idempotency,
-        onRcsSendError: (tempGuid, chatGuid, code, retryable) => sendErrors.push({ tempGuid, chatGuid, code, retryable })
+        onRcsSendError: (tempGuid, chatGuid, code, retryable, attemptGuid) =>
+            sendErrors.push({
+                tempGuid,
+                chatGuid,
+                code,
+                retryable,
+                ...(attemptGuid ? { attemptGuid } : {})
+            })
     });
     return {
         by: (n: string) => list.find(o => o.name === n)!,
         sendErrors,
+        wireTmpIds,
         calls: () => sendMediaCalls,
         gate: rcsMediaDispatchGate
     };
@@ -1071,6 +1089,9 @@ test("send-attachment (RCS, with tempGuid): a background send FAILURE surfaces a
     assert.equal(h.sendErrors[0]!.tempGuid, "temp-2", "keyed by tempGuid so the app flips the right bubble");
     assert.equal(h.sendErrors[0]!.code, 502, "http_502 → error code 502");
     assert.equal(h.sendErrors[0]!.retryable, false, "an accepted request with an unknown outcome cannot auto-retry");
+    const correlation = parseRcsAttemptCorrelation(h.wireTmpIds[0]);
+    assert.equal(correlation?.tempGuid, "temp-2");
+    assert.equal(h.sendErrors[0]!.attemptGuid, correlation?.attemptGuid);
 });
 
 test("legacy JSON RCS sends share a bounded background dispatch gate", async () => {

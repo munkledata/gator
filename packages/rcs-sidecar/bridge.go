@@ -433,6 +433,22 @@ type Bridge struct {
 	nextSubID   int
 }
 
+// phoneIDFromSession returns the physical-phone namespace that survives session persistence.
+// Gaia's DestRegID selects the paired target even when several phones share one account SourceID.
+// Older/QR sessions without that UUID retain their established source-id fallback.
+func phoneIDFromSession(sess *libgm.AuthData) string {
+	if sess == nil {
+		return ""
+	}
+	if sess.DestRegID != uuid.Nil {
+		return sess.DestRegID.String()
+	}
+	if sess.Mobile == nil {
+		return ""
+	}
+	return sess.Mobile.GetSourceID()
+}
+
 func NewBridge(log zerolog.Logger, sessionFile string) *Bridge {
 	return &Bridge{
 		log:             log,
@@ -567,13 +583,10 @@ func (b *Bridge) Start() error {
 	b.state = StatePaired
 	b.emoji = ""
 	b.lastError = ""
-	b.phoneID = ""
+	b.phoneID = phoneIDFromSession(sess)
 	b.browserActive = false
 	b.phoneResponding = true
 	b.lastPhoneResponse = time.Time{}
-	if sess.Mobile != nil {
-		b.phoneID = sess.Mobile.GetSourceID()
-	}
 	b.mu.Unlock()
 	b.sessionSaveBlockedByPairing = false
 	b.lastCookies = nil
@@ -822,11 +835,11 @@ func (b *Bridge) runPairing(
 				return err
 			}
 			emojiCallback(emoji)
-			phoneID, err := cli.FinishGaiaPairing(ctx, pairingSession)
+			_, err = cli.FinishGaiaPairing(ctx, pairingSession)
 			if err != nil {
 				return err
 			}
-			b.handleEvent(generation, &events.PairSuccessful{PhoneID: phoneID})
+			b.handleEvent(generation, &events.PairSuccessful{PhoneID: phoneIDFromSession(sess)})
 
 			// libgm's DoGaiaPairing launches this reconnect in an unjoinable goroutine. Own the
 			// Reconnect call synchronously instead so pairing completion includes token refresh and
@@ -908,9 +921,7 @@ func (b *Bridge) runPairing(
 	b.state = StatePaired
 	b.emoji = ""
 	b.lastError = ""
-	if sess.Mobile != nil {
-		b.phoneID = sess.Mobile.GetSourceID()
-	}
+	b.phoneID = phoneIDFromSession(sess)
 	b.mu.Unlock()
 
 	b.log.Info().Msg("Pairing complete — session saved")
@@ -2065,7 +2076,12 @@ func (b *Bridge) handleEvent(generation uint64, rawEvt any) {
 	case *libgm.WrappedMessage:
 		b.lastPhoneResponse = time.Now()
 		b.phoneResponding = true
-		b.broadcast("message", normalizeWrapped(evt))
+		message := normalizeWrapped(evt)
+		// Message ids are scoped to the paired phone. Stamp the identity while this callback's
+		// session generation and phone state are protected by the same lock, so BBD never has to
+		// race a separate /status probe against a re-pair.
+		message.PhoneID = b.phoneID
+		b.broadcast("message", message)
 	case *gmproto.Conversation:
 		b.lastPhoneResponse = time.Now()
 		b.phoneResponding = true
@@ -2094,7 +2110,9 @@ func (b *Bridge) handleEvent(generation uint64, rawEvt any) {
 			"alertType": evt.GetAlertType().String(),
 		})
 	case *events.PairSuccessful:
-		b.phoneID = evt.PhoneID
+		// Ignore libgm's transient source/registration-integer composite. The exact destination
+		// UUID in AuthData identifies the physical phone and survives save/restart.
+		b.phoneID = phoneIDFromSession(b.sess)
 		// runPairing persists after DoGaiaPairing returns while holding sessionMu.
 		// Saving directly from this synchronous callback could deadlock against a
 		// concurrent session mutation and previously let stale pair callbacks write.

@@ -2717,7 +2717,13 @@ export interface AttachmentUploadDeps {
      * so a genuine failure still reaches the bubble even though we already replied 200. Optional so
      * tests / non-RCS setups can omit it (then the tempGuid-present branch stays synchronous).
      */
-    onRcsSendError?: (tempGuid: string, chatGuid: string, errorCode: number, retryable?: boolean) => void;
+    onRcsSendError?: (
+        tempGuid: string,
+        chatGuid: string,
+        errorCode: number,
+        retryable?: boolean,
+        attemptGuid?: string
+    ) => void;
     /**
      * Dedup cache keyed by the client `tempGuid` (share the action ops' instance). The app's
      * outgoing-queue retries an upload under the SAME tempGuid — if the first attempt actually

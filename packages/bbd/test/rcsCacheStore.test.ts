@@ -6,6 +6,7 @@ import path from "node:path";
 import { spawn, spawnSync } from "node:child_process";
 import Database from "better-sqlite3";
 import { RcsCacheStore } from "../src/rcs/RcsCacheStore";
+import { createRcsAttemptCorrelation } from "../src/rcs/rcsAttemptCorrelation";
 import type { RcsSidecarConversation, RcsSidecarMessage } from "../src/rcs/rcsTypes";
 
 interface NativeDatabasePrototype {
@@ -739,6 +740,61 @@ test("upsertMessage is idempotent by messageID: same id twice → one row, statu
         const got = store.getMessage("m1");
         assert.equal(got?.status, "delivered", "status advanced in place");
         assert.equal(got?.text, "hi (edited)", "text updated in place");
+    });
+});
+
+test("outbound attempt correlation is sticky within a phone epoch and cannot cross a re-pair", () => {
+    withStorePath((store, dbPath) => {
+        const first = createRcsAttemptCorrelation(
+            "temp-first",
+            "11111111-1111-4111-8111-111111111111"
+        );
+        const inconsistent = createRcsAttemptCorrelation(
+            "temp-later",
+            "22222222-2222-4222-8222-222222222222"
+        );
+
+        store.upsertMessage(msg({ tmpID: first.wireTmpId, phoneID: "phone-A" }));
+        store.upsertMessage(
+            msg({
+                status: "sent",
+                statusRaw: "OUTGOING_COMPLETE",
+                tmpID: inconsistent.wireTmpId,
+                phoneID: "phone-A"
+            })
+        );
+        assert.deepEqual(store.getOutboundAttempt("m1", "phone-A"), {
+            tempGuid: first.tempGuid,
+            attemptGuid: first.attemptGuid
+        });
+
+        store.upsertMessage(
+            msg({
+                status: "failed",
+                statusRaw: "OUTGOING_FAILED_GENERIC",
+                phoneID: "phone-B"
+            })
+        );
+        assert.equal(store.getOutboundAttempt("m1", "phone-A"), undefined);
+        assert.equal(store.getOutboundAttempt("m1", "phone-B"), undefined);
+
+        store.upsertMessage(msg({ tmpID: inconsistent.wireTmpId, phoneID: "phone-B" }));
+        store.resetWatermarksForPhone("phone-B");
+        assert.deepEqual(store.getOutboundAttempt("m1", "phone-B"), {
+            tempGuid: inconsistent.tempGuid,
+            attemptGuid: inconsistent.attemptGuid
+        });
+
+        store.close();
+        const reopened = new RcsCacheStore(dbPath);
+        try {
+            assert.deepEqual(reopened.getOutboundAttempt("m1", "phone-B"), {
+                tempGuid: inconsistent.tempGuid,
+                attemptGuid: inconsistent.attemptGuid
+            });
+        } finally {
+            reopened.close();
+        }
     });
 });
 
@@ -1642,6 +1698,14 @@ test("overlapping headless starts serialize legacy retention migration and forwa
                 (inspected.pragma(`table_info(${table})`) as Array<{ name: string }>).map(row => row.name);
             assert.equal(columns("rcs_conversations").filter(name => name === "cached_at_ms").length, 1);
             assert.equal(columns("rcs_messages").filter(name => name === "cached_at_ms").length, 1);
+            assert.equal(
+                columns("rcs_messages").filter(name => name === "outbound_correlation").length,
+                1
+            );
+            assert.equal(
+                columns("rcs_messages").filter(name => name === "outbound_correlation_phone_id").length,
+                1
+            );
             assert.deepEqual(
                 inspected.prepare("SELECT id, cached_at_ms FROM rcs_conversations WHERE id = 'legacy-conv'").get(),
                 { id: "legacy-conv", cached_at_ms: 42_000 }

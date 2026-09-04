@@ -117,6 +117,7 @@ export function composeBackendOperationRuntime(
         emitToAuthed: (event, data) =>
             emitToDeviceScopes(["messages:write"], event, data),
         webhook: webhooks.subscriber,
+        notify: notifications.pushMessage,
         logger: options.logger,
         readCloudflareDdnsFetch: options.readCloudflareDdnsFetch,
         faceTimeTransport: options.writePath.privateApi.faceTimeTransport

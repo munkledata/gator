@@ -331,7 +331,13 @@ export interface ActionOperationDeps {
      * send-phase failure asynchronously instead of holding the request open. Optional — when absent
      * (or no tempGuid) `send-attachment` stays synchronous so a failure still 500s.
      */
-    onRcsSendError?: (tempGuid: string, chatGuid: string, errorCode: number, retryable?: boolean) => void;
+    onRcsSendError?: (
+        tempGuid: string,
+        chatGuid: string,
+        errorCode: number,
+        retryable?: boolean,
+        attemptGuid?: string
+    ) => void;
     /**
      * Shared capacity for every in-memory RCS media relay, including the streamed upload route.
      * RCS attachment dispatch fails closed when this is absent so a custom composition cannot
@@ -545,7 +551,7 @@ export function buildActionOperations(deps: ActionOperationDeps): Operation[] {
                 );
                 // Dedup a retried send by tempGuid so the same message isn't sent twice.
                 return withIdempotency(deps, input.tempGuid, "send-message", input, lease =>
-                    admitted.dispatch(lease ? () => lease.retainRejection() : undefined)
+                    admitted.dispatch(lease)
                 );
             }
         }),
@@ -579,7 +585,7 @@ export function buildActionOperations(deps: ActionOperationDeps): Operation[] {
                     messagingGateway.admitNewChat(input)
                 );
                 return withIdempotency(deps, input.tempGuid, "new-chat", input, lease =>
-                    admitted.dispatch(lease ? () => lease.retainRejection() : undefined)
+                    admitted.dispatch(lease)
                 );
             }
         }),

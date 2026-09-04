@@ -15,6 +15,7 @@ import {
     type RcsPreparedMediaSendInput
 } from "../rcs/RcsSender";
 import type { RcsSidecarConversation } from "../rcs/rcsTypes";
+import { createRcsAttemptCorrelation } from "../rcs/rcsAttemptCorrelation";
 
 /** The `rcs-` message-guid prefix minted by `rcsMessageGuid`. */
 const RCS_MESSAGE_GUID_PREFIX = "rcs-";
@@ -148,7 +149,13 @@ export interface MessagingGatewayDependencies {
     /** Shared capacity for every in-memory RCS media relay. */
     mediaDispatchGate?: { acquire(encodedBytes: number): () => void };
     /** Report a detached RCS media failure using the caller's temporary message identity. */
-    onRcsSendError?: (tempGuid: string, chatGuid: string, errorCode: number, retryable?: boolean) => void;
+    onRcsSendError?: (
+        tempGuid: string,
+        chatGuid: string,
+        errorCode: number,
+        retryable?: boolean,
+        attemptGuid?: string
+    ) => void;
 }
 
 export type UnsupportedRcsActionName =
@@ -178,11 +185,16 @@ export type MessagingReactionResult =
     | Extract<MessagingMutationResult, { kind: "unavailable" }>
     | { kind: "unsupported"; action: "send-reaction" };
 
+export interface MessagingSendAttemptOwner {
+    readonly attemptGuid: string;
+    retainRejection(): void;
+}
+
 export type MessagingTextSendAdmission =
     | {
           kind: "ready";
           transport: "imessage" | "rcs";
-          dispatch(onOutcomeUnknown?: () => void): Promise<MessagingSendResult>;
+          dispatch(owner?: MessagingSendAttemptOwner): Promise<MessagingSendResult>;
       }
     | Extract<MessagingMutationResult, { kind: "unavailable" }>;
 
@@ -190,13 +202,12 @@ export type MessagingNewChatAdmission =
     | {
           kind: "ready";
           transport: "imessage" | "rcs";
-          dispatch(onOutcomeUnknown?: () => void): Promise<{ guid: string }>;
+          dispatch(owner?: MessagingSendAttemptOwner): Promise<{ guid: string }>;
       }
     | Extract<MessagingMutationResult, { kind: "unavailable" }>;
 
 /** Idempotency controls used by a send that acknowledges before its physical dispatch settles. */
-export interface MessagingAttachmentSettlementOwner {
-    retainRejection(): void;
+export interface MessagingAttachmentSettlementOwner extends MessagingSendAttemptOwner {
     deferSettlement(): {
         confirmSuccess(): void;
         provenNotDispatched(error?: unknown): void;
@@ -364,10 +375,15 @@ export function createMessagingGateway(deps: MessagingGatewayDependencies): Mess
         settlementOwner: MessagingAttachmentSettlementOwner | undefined
     ): PreparedRcsMediaDispatchAttempt => {
         const conversationId = rcsConversationIdFromGuid(chatGuid);
+        const correlation = createRcsAttemptCorrelation(
+            input.tempGuid,
+            settlementOwner?.attemptGuid
+        );
         const detached =
             input.tempGuid && deps.onRcsSendError && settlementOwner
                 ? {
                       tempGuid: input.tempGuid,
+                      attemptGuid: correlation.attemptGuid,
                       onSendError: deps.onRcsSendError,
                       settlementOwner
                   }
@@ -397,7 +413,7 @@ export function createMessagingGateway(deps: MessagingGatewayDependencies): Mess
             text: input.subject ?? "",
             fileName: input.name,
             mimeType: input.mimeType,
-            tmpID: input.tempGuid,
+            tmpID: correlation.wireTmpId,
             prepareDataBase64: async assertCurrent => {
                 const dispatchGate = deps.mediaDispatchGate;
                 if (!dispatchGate) throw new Error("RCS media dispatch capacity is unavailable");
@@ -457,7 +473,8 @@ export function createMessagingGateway(deps: MessagingGatewayDependencies): Mess
                                     detached.tempGuid,
                                     chatGuid,
                                     rcsSendErrorCode(error),
-                                    retryable
+                                    retryable,
+                                    detached.attemptGuid
                                 );
                             } catch (reportingError) {
                                 if (!completionFailed) completionError = reportingError;
@@ -471,8 +488,8 @@ export function createMessagingGateway(deps: MessagingGatewayDependencies): Mess
             }
 
             try {
-                const sendOutcome = await attempt.outcome;
-                return { guid: sendOutcome.tmpID, viaPrivateApi: false };
+                await attempt.outcome;
+                return { guid: correlation.tempGuid, viaPrivateApi: false };
             } catch (error) {
                 if (preparationCompleted && !isRetryableRcsSendError(error)) {
                     settlementOwner?.retainRejection();
@@ -491,16 +508,20 @@ export function createMessagingGateway(deps: MessagingGatewayDependencies): Mess
                 return {
                     kind: "ready",
                     transport: "rcs",
-                    async dispatch(onOutcomeUnknown) {
+                    async dispatch(owner) {
+                        const correlation = createRcsAttemptCorrelation(
+                            input.tempGuid,
+                            owner?.attemptGuid
+                        );
                         try {
-                            const outcome = await admission.transport.sendText(
+                            await admission.transport.sendText(
                                 rcsConversationIdFromGuid(input.chatGuid),
                                 input.text ?? "",
-                                input.tempGuid
+                                correlation.wireTmpId
                             );
-                            return { guid: outcome.tmpID, viaPrivateApi: false };
+                            return { guid: correlation.tempGuid, viaPrivateApi: false };
                         } catch (error) {
-                            if (!isRetryableRcsSendError(error)) onOutcomeUnknown?.();
+                            if (!isRetryableRcsSendError(error)) owner?.retainRejection();
                             throw error;
                         }
                     }
@@ -510,7 +531,7 @@ export function createMessagingGateway(deps: MessagingGatewayDependencies): Mess
             return {
                 kind: "ready",
                 transport: "imessage",
-                async dispatch(onOutcomeUnknown) {
+                async dispatch(owner) {
                     try {
                         if (multipartParts) {
                             return await deps.imessageTransport().sendMultipart({
@@ -524,7 +545,7 @@ export function createMessagingGateway(deps: MessagingGatewayDependencies): Mess
                         }
                         return await deps.imessageTransport().sendText(input);
                     } catch (error) {
-                        if (messageDispatchMayHaveOccurred(error)) onOutcomeUnknown?.();
+                        if (messageDispatchMayHaveOccurred(error)) owner?.retainRejection();
                         throw error;
                     }
                 }
@@ -538,7 +559,7 @@ export function createMessagingGateway(deps: MessagingGatewayDependencies): Mess
                 return {
                     kind: "ready",
                     transport: "rcs",
-                    async dispatch(onOutcomeUnknown) {
+                    async dispatch(owner) {
                         const address = input.addresses[0];
                         if (!address) {
                             throw new Error("new-chat: an address is required to start an RCS conversation");
@@ -549,17 +570,21 @@ export function createMessagingGateway(deps: MessagingGatewayDependencies): Mess
                             deps.cacheRcsConversation?.(conversation);
                             const result = { guid: rcsChatGuid(conversation.conversationID) };
                             if (input.message) {
+                                const correlation = createRcsAttemptCorrelation(
+                                    input.tempGuid,
+                                    owner?.attemptGuid
+                                );
                                 initialSendAttempted = true;
                                 await admission.transport.sendText(
                                     conversation.conversationID,
                                     input.message,
-                                    input.tempGuid
+                                    correlation.wireTmpId
                                 );
                             }
                             return result;
                         } catch (error) {
                             if (initialSendAttempted && !isRetryableRcsSendError(error)) {
-                                onOutcomeUnknown?.();
+                                owner?.retainRejection();
                             }
                             throw error;
                         }
@@ -570,7 +595,7 @@ export function createMessagingGateway(deps: MessagingGatewayDependencies): Mess
             return {
                 kind: "ready",
                 transport: "imessage",
-                async dispatch(onOutcomeUnknown) {
+                async dispatch(owner) {
                     try {
                         const { guid } = await deps.imessageTransport().createChat({
                             addresses: input.addresses,
@@ -580,7 +605,7 @@ export function createMessagingGateway(deps: MessagingGatewayDependencies): Mess
                         });
                         return { guid };
                     } catch (error) {
-                        if (messageDispatchMayHaveOccurred(error)) onOutcomeUnknown?.();
+                        if (messageDispatchMayHaveOccurred(error)) owner?.retainRejection();
                         throw error;
                     }
                 }

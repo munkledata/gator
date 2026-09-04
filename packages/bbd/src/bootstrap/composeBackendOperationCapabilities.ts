@@ -34,6 +34,7 @@ export interface BackendOperationCapabilitiesOptions {
         CloudflareDdnsCompositionOptions["configStore"];
     emitToAuthed: RcsOutboundCompositionOptions["emitToAuthed"];
     webhook: RcsOutboundCompositionOptions["webhook"];
+    notify: RcsOutboundCompositionOptions["notify"];
     logger: Logger;
     readCloudflareDdnsFetch: () => CloudflareDdnsCompositionOptions["fetch"];
     faceTimeTransport: FaceTimeCompositionOptions["transport"];
@@ -81,6 +82,7 @@ export function composeBackendOperationCapabilities(
         enabled: rcsEnabled,
         emitToAuthed: options.emitToAuthed,
         webhook: options.webhook,
+        notify: options.notify,
         logger: options.logger
     });
     const rcsSender = rcsOutbound.sender;

@@ -83,7 +83,10 @@ type NormMessage struct {
 	// message frames — the same tmpID we passed to /send{,-media}. It lets bbd match an async
 	// delivery outcome (esp. a `failed` frame) back to the app's optimistic bubble by tempGuid.
 	// Empty on inbound frames, and may be empty on later status-only updates of a message.
-	TmpID       string           `json:"tmpID,omitempty"`
+	TmpID string `json:"tmpID,omitempty"`
+	// PhoneID scopes message ids and outbound correlation to one paired-phone identity. It is
+	// stamped only on live event frames while Bridge holds the matching session-generation lock.
+	PhoneID     string           `json:"phoneID,omitempty"`
 	IsOld       bool             `json:"isOld"`
 	Attachments []NormAttachment `json:"attachments"`
 	Reactions   []NormReaction   `json:"reactions"`

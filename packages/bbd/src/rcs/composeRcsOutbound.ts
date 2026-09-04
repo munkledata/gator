@@ -12,6 +12,8 @@ export interface RcsOutboundCompositionOptions {
     enabled: () => boolean;
     emitToAuthed: (event: string, data: unknown) => void;
     webhook: Pick<WebhookSubscriber, "onEvent">;
+    /** Deliver the same error DTO to registered devices that were not socket-connected. */
+    notify?: (event: "message-send-error", dto: unknown) => void | Promise<void>;
     logger: Logger;
 }
 
@@ -25,7 +27,8 @@ export interface RcsOutboundComposition {
         tempGuid: string,
         chatGuid: string,
         errorCode: number,
-        retryable?: boolean
+        retryable?: boolean,
+        attemptGuid?: string
     ): void;
 }
 
@@ -56,7 +59,7 @@ export function composeRcsOutbound(
         isAvailable: () => sidecar?.isAvailable() ?? false,
         isReady: () => sidecar?.isRunning() ?? false,
         isActive: () => Boolean(options.enabled() && sender),
-        emitSendError(tempGuid, chatGuid, errorCode, retryable = false) {
+        emitSendError(tempGuid, chatGuid, errorCode, retryable = false, attemptGuid) {
             // `retryable` is true only when dispatch provably never began. Ambiguous send failures
             // and delivery-phase failures remain false so callers retain their idempotency entry.
             const dto = {
@@ -65,7 +68,8 @@ export function composeRcsOutbound(
                 chatGuid,
                 error: errorCode || 1,
                 isFromMe: true,
-                retryable
+                retryable,
+                ...(attemptGuid ? { attemptGuid } : {})
             };
             // Preserve the established fanout boundary: the socket gets this exact object first;
             // a synchronous socket failure prevents webhook delivery rather than changing order.
@@ -81,6 +85,30 @@ export function composeRcsOutbound(
                         // Broken diagnostics cannot create a second, unobserved fanout failure.
                     }
                 });
+            const notify = options.notify;
+            // Older sidecars can still produce a temp-only failure. Keep that historical event on
+            // socket/webhook: the app can deduplicate cross-transport copies only with attemptGuid.
+            if (notify && attemptGuid) {
+                try {
+                    void Promise.resolve(notify("message-send-error", dto)).catch(error => {
+                        try {
+                            options.logger.error(
+                                `backend: push delivery failed; source=rcs-send-error; ${formatSafeErrorMetadata(error)}`
+                            );
+                        } catch {
+                            // Broken diagnostics cannot create a second, unobserved fanout failure.
+                        }
+                    });
+                } catch (error) {
+                    try {
+                        options.logger.error(
+                            `backend: push delivery failed; source=rcs-send-error; ${formatSafeErrorMetadata(error)}`
+                        );
+                    } catch {
+                        // Broken diagnostics cannot create a second, unobserved fanout failure.
+                    }
+                }
+            }
         }
     };
 }

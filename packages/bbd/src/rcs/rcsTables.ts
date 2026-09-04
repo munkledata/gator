@@ -45,6 +45,10 @@ export const rcsMessagesTable = sqliteTable("rcs_messages", {
     /** Raw libgm status name (diagnostics; the v1 contract has no error field). */
     statusRaw: text("status_raw"),
     isMms: integer("is_mms").notNull(),
+    /** Versioned server correlation for an outbound physical attempt; never exposed as message content. */
+    outboundCorrelation: text("outbound_correlation"),
+    /** Paired-phone identity that owns outboundCorrelation's message-id namespace. */
+    outboundCorrelationPhoneId: text("outbound_correlation_phone_id"),
     /** Server-controlled first-cache time; duplicate/sweep delivery never extends retention. */
     cachedAtMs: integer("cached_at_ms").notNull().default(0)
 });

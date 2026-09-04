@@ -40,6 +40,7 @@ import {
 import { MessageSender, type SendResult } from "../src/messaging/MessageSender";
 import { AppleScriptFallback, type AppleScriptRunner } from "../src/messaging/appleScriptFallback";
 import { RcsSender } from "../src/rcs/RcsSender";
+import { parseRcsAttemptCorrelation } from "../src/rcs/rcsAttemptCorrelation";
 import {
     PrivateApiTransportError,
     type PrivateApiTransport,
@@ -250,8 +251,20 @@ class FakeRunner implements AppleScriptRunner {
 function stubSidecarFetch(response: { ok: boolean; status?: number; body?: unknown }) {
     const calls: { url: string; body: Record<string, unknown> }[] = [];
     const impl = (async (input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
-        calls.push({ url: String(input), body: JSON.parse(String(init?.body)) as Record<string, unknown> });
-        return new Response(JSON.stringify(response.body ?? {}), { status: response.ok ? 200 : response.status ?? 500 });
+        const requestBody = JSON.parse(String(init?.body)) as Record<string, unknown>;
+        calls.push({ url: String(input), body: requestBody });
+        const responseBody =
+            response.ok &&
+            response.body !== null &&
+            typeof response.body === "object" &&
+            !Array.isArray(response.body) &&
+            (response.body as Record<string, unknown>)["status"] === "SUCCESS" &&
+            typeof requestBody["tmpID"] === "string"
+                ? { ...(response.body as Record<string, unknown>), tmpID: requestBody["tmpID"] }
+                : response.body ?? {};
+        return new Response(JSON.stringify(responseBody), {
+            status: response.ok ? 200 : response.status ?? 500
+        });
     }) as unknown as typeof fetch;
     return { impl, calls };
 }
@@ -287,6 +300,12 @@ function controlledSidecarFetch() {
 
 function successfulRcsResponse(tmpID: string): Response {
     return new Response(JSON.stringify({ status: "SUCCESS", tmpID, type: "RCS" }), { status: 200 });
+}
+
+function successfulRcsResponseForCall(call: { body: Record<string, unknown> } | undefined): Response {
+    assert.ok(call, "the sidecar call must exist");
+    assert.equal(typeof call.body.tmpID, "string", "the sidecar call must carry its wire tmpID");
+    return successfulRcsResponse(call.body.tmpID as string);
 }
 
 interface UploadGateHooks {
@@ -2783,7 +2802,7 @@ test("a client-aborted upload removes its partial file and does not leak the upl
     }
 });
 
-test("RCS upload (no tempGuid) relays base64 to the sidecar synchronously and acks its tmpID", async () => {
+test("RCS upload (no tempGuid) relays base64 and returns BBD's logical correlation id", async () => {
     const { impl, calls } = stubSidecarFetch({ ok: true, body: { status: "SUCCESS", tmpID: "sidecar-tmp", type: "RCS" } });
     const uploadGate = new UploadConcurrencyGate();
     const app = await buildApp({ rcs: { fetchImpl: impl }, stagingDir: tmpDir(), uploadGate });
@@ -2795,7 +2814,9 @@ test("RCS upload (no tempGuid) relays base64 to the sidecar synchronously and ac
             payload: multipartBody({ chatGuid: "RCS;-;conv-1" }, { name: "pic.jpg", mime: "image/jpeg", data: "JPGBYTES" })
         });
         assert.equal(res.statusCode, 200);
-        assert.equal(res.json().data.guid, "sidecar-tmp");
+        const correlation = parseRcsAttemptCorrelation(calls[0]?.body.tmpID);
+        assert.ok(correlation?.attemptGuid);
+        assert.equal(res.json().data.guid, correlation.tempGuid);
         assert.equal(res.json().data.viaPrivateApi, false);
         assert.equal(calls.length, 1);
         assert.match(calls[0]!.url, /\/send-media$/);
@@ -2831,13 +2852,25 @@ test("RCS upload (no tempGuid) stays synchronous: a sidecar send failure surface
 
 test("RCS upload with tempGuid retains an outcome-unknown tombstone after background failure", async () => {
     const { impl, calls } = stubSidecarFetch({ ok: false, status: 502 });
-    const reported: { tempGuid: string; chatGuid: string; errorCode: number; retryable?: boolean }[] = [];
+    const reported: {
+        tempGuid: string;
+        chatGuid: string;
+        errorCode: number;
+        retryable?: boolean;
+        attemptGuid?: string;
+    }[] = [];
     const app = await buildApp({
         rcs: { fetchImpl: impl },
         stagingDir: tmpDir(),
         idempotency: new IdempotencyCache<SendResult>(),
-        onRcsSendError: (tempGuid, chatGuid, errorCode, retryable) =>
-            void reported.push({ tempGuid, chatGuid, errorCode, retryable })
+        onRcsSendError: (tempGuid, chatGuid, errorCode, retryable, attemptGuid) =>
+            void reported.push({
+                tempGuid,
+                chatGuid,
+                errorCode,
+                retryable,
+                ...(attemptGuid ? { attemptGuid } : {})
+            })
     });
     try {
         const res = await app.inject({
@@ -2853,7 +2886,17 @@ test("RCS upload with tempGuid retains an outcome-unknown tombstone after backgr
         // The failure lands asynchronously on the message-send-error channel, keyed by tempGuid.
         // The request reached the sidecar, so a 502 does not prove whether Google received it.
         for (let i = 0; i < 100 && reported.length === 0; i++) await new Promise(r => setImmediate(r));
-        assert.deepEqual(reported, [{ tempGuid: "tmp-7", chatGuid: "RCS;-;conv-1", errorCode: 502, retryable: false }]);
+        const correlation = parseRcsAttemptCorrelation(calls[0]?.body.tmpID);
+        assert.ok(correlation?.attemptGuid);
+        assert.deepEqual(reported, [
+            {
+                tempGuid: "tmp-7",
+                chatGuid: "RCS;-;conv-1",
+                errorCode: 502,
+                retryable: false,
+                attemptGuid: correlation.attemptGuid
+            }
+        ]);
 
         const duplicate = await app.inject({
             method: "POST",
@@ -2951,17 +2994,19 @@ test("RCS immediate-ack capacity stays reserved until settlement without blockin
         const imessage = await send("iMessage;-;+1555", "tmp-imessage");
         assert.equal(imessage.statusCode, 200, "the dedicated RCS gate does not occupy an iMessage upload slot");
 
-        sidecar.pending[0]!.resolve(successfulRcsResponse("tmp-capacity-1"));
+        sidecar.pending[0]!.resolve(successfulRcsResponseForCall(sidecar.calls[0]));
         await waitUntil("successful RCS dispatch capacity release", () => rcsMediaDispatchGate.active === 0);
         assert.equal(rcsMediaDispatchGate.reservedEncodedBytes, 0);
 
         const retry = await send("RCS;-;conv-1", "tmp-capacity-2");
         assert.equal(retry.statusCode, 200, "capacity is reusable after the prior send settles");
         assert.equal(sidecar.pending.length, 2);
-        sidecar.pending[1]!.resolve(successfulRcsResponse("tmp-capacity-2"));
+        sidecar.pending[1]!.resolve(successfulRcsResponseForCall(sidecar.calls[1]));
         await waitUntil("retried RCS dispatch capacity release", () => rcsMediaDispatchGate.active === 0);
     } finally {
-        for (const pending of sidecar.pending) pending.resolve(successfulRcsResponse("cleanup"));
+        for (const [index, pending] of sidecar.pending.entries()) {
+            pending.resolve(successfulRcsResponseForCall(sidecar.calls[index]));
+        }
         await app.close();
         fs.rmSync(stagingDir, { recursive: true, force: true });
     }
@@ -3003,10 +3048,12 @@ test("RCS background failure reports and releases dispatch count and bytes for r
         assert.equal(rcsMediaDispatchGate.reservedEncodedBytes, 0);
 
         assert.equal((await send("tmp-failure-2")).statusCode, 200, "failure releases capacity for retry");
-        sidecar.pending[1]!.resolve(successfulRcsResponse("tmp-failure-2"));
+        sidecar.pending[1]!.resolve(successfulRcsResponseForCall(sidecar.calls[1]));
         await waitUntil("post-failure retry capacity release", () => rcsMediaDispatchGate.active === 0);
     } finally {
-        for (const pending of sidecar.pending) pending.resolve(successfulRcsResponse("cleanup"));
+        for (const [index, pending] of sidecar.pending.entries()) {
+            pending.resolve(successfulRcsResponseForCall(sidecar.calls[index]));
+        }
         await app.close();
         fs.rmSync(stagingDir, { recursive: true, force: true });
     }
@@ -3051,10 +3098,12 @@ test("RCS background timeout reports 504 and releases dispatch count and bytes f
         assert.equal(rcsMediaDispatchGate.reservedEncodedBytes, 0);
 
         assert.equal((await send("tmp-timeout-2")).statusCode, 200, "timeout releases capacity for retry");
-        sidecar.pending[1]!.resolve(successfulRcsResponse("tmp-timeout-2"));
+        sidecar.pending[1]!.resolve(successfulRcsResponseForCall(sidecar.calls[1]));
         await waitUntil("post-timeout retry capacity release", () => rcsMediaDispatchGate.active === 0);
     } finally {
-        for (const pending of sidecar.pending) pending.resolve(successfulRcsResponse("cleanup"));
+        for (const [index, pending] of sidecar.pending.entries()) {
+            pending.resolve(successfulRcsResponseForCall(sidecar.calls[index]));
+        }
         await app.close();
         fs.rmSync(stagingDir, { recursive: true, force: true });
     }
@@ -3956,23 +4005,24 @@ test("RCS background and completion failures log no temp guid, media payload, or
             "safe RCS background failure logs",
             () => routeLogger.calls.length === 2 && dispatchGate.active === 0
         );
-        assert.equal(
-            sidecar.calls[0]?.body.tmpID,
-            UPLOAD_PRIVATE_CANARIES.tempGuid,
-            "the private correlation id still reaches the sidecar"
-        );
+        const wireTmpId = sidecar.calls[0]?.body.tmpID;
+        const correlation = parseRcsAttemptCorrelation(wireTmpId);
+        assert.equal(correlation?.tempGuid, UPLOAD_PRIVATE_CANARIES.tempGuid);
+        assert.ok(correlation?.attemptGuid, "the exact private attempt reaches the sidecar");
         assert.equal(
             Buffer.from(String(sidecar.calls[0]?.body.dataBase64), "base64").toString(),
             UPLOAD_PRIVATE_CANARIES.payload,
             "the private media payload still reaches the sidecar"
         );
         assert.equal(
-            assertUploadLogsSafe(routeLogger, [stagingDir, PRIVATE_UPLOAD_URL]),
+            assertUploadLogsSafe(routeLogger, [stagingDir, PRIVATE_UPLOAD_URL, String(wireTmpId)]),
             "warn:attachment rcs background send failed; retryable=false; details=omitted\n" +
                 "error:attachment rcs background completion failed; code=EIO"
         );
     } finally {
-        for (const pending of sidecar.pending) pending.resolve(successfulRcsResponse("cleanup"));
+        for (const [index, pending] of sidecar.pending.entries()) {
+            pending.resolve(successfulRcsResponseForCall(sidecar.calls[index]));
+        }
         await app.close();
         fs.rmSync(parent, { recursive: true, force: true });
     }

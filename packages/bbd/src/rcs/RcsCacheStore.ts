@@ -23,6 +23,10 @@ import type {
 import { classifyRcsSidecarMessageCore } from "./rcsMessageClassification";
 import { statusRank } from "./rcsGap";
 import {
+    parseRcsAttemptCorrelation,
+    type RcsAttemptCorrelation
+} from "./rcsAttemptCorrelation";
+import {
     openOwnerOnlySqlite,
     readSqliteFamilyNames,
     type OwnerOnlySqliteHandle
@@ -829,6 +833,17 @@ function ensureRetentionColumn(
     sqlite.prepare(`UPDATE ${table} SET cached_at_ms = ? WHERE cached_at_ms <= 0`).run(migratedAt);
 }
 
+function ensureOutboundCorrelationColumns(sqlite: Database.Database): void {
+    const columns = sqlite.pragma("table_info(rcs_messages)") as { name: string }[];
+    const names = new Set(columns.map(column => column.name));
+    if (!names.has("outbound_correlation")) {
+        sqlite.exec("ALTER TABLE rcs_messages ADD COLUMN outbound_correlation TEXT");
+    }
+    if (!names.has("outbound_correlation_phone_id")) {
+        sqlite.exec("ALTER TABLE rcs_messages ADD COLUMN outbound_correlation_phone_id TEXT");
+    }
+}
+
 interface SqliteSchemaObjectRow {
     type: unknown;
     name: unknown;
@@ -1149,7 +1164,9 @@ export class RcsCacheStore {
              CREATE TABLE IF NOT EXISTS rcs_messages (
                  id TEXT PRIMARY KEY, conv_id TEXT NOT NULL, sender TEXT NOT NULL, sender_is_me INTEGER NOT NULL,
                  text TEXT, ts_ms INTEGER NOT NULL, type TEXT NOT NULL, status TEXT NOT NULL,
-                 status_raw TEXT, is_mms INTEGER NOT NULL, cached_at_ms INTEGER NOT NULL DEFAULT 0
+                 status_raw TEXT, is_mms INTEGER NOT NULL, outbound_correlation TEXT,
+                 outbound_correlation_phone_id TEXT,
+                 cached_at_ms INTEGER NOT NULL DEFAULT 0
              );
              CREATE TABLE IF NOT EXISTS rcs_attachments (
                  message_id TEXT NOT NULL, media_id TEXT NOT NULL, mime_type TEXT, file_name TEXT,
@@ -1187,6 +1204,7 @@ export class RcsCacheStore {
                 const migratedAt = this.#retentionNow();
                 ensureRetentionColumn(sqlite, "rcs_conversations", migratedAt);
                 ensureRetentionColumn(sqlite, "rcs_messages", migratedAt);
+                ensureOutboundCorrelationColumns(sqlite);
                 this.#seedForwardState(sqlite);
             }).immediate();
             // Startup writes materialize WAL/SHM. Live verification must remain metadata-only:
@@ -1523,11 +1541,42 @@ export class RcsCacheStore {
                     id: rcsMessagesTable.id,
                     status: rcsMessagesTable.status,
                     text: rcsMessagesTable.text,
+                    outboundCorrelation: rcsMessagesTable.outboundCorrelation,
+                    outboundCorrelationPhoneId: rcsMessagesTable.outboundCorrelationPhoneId,
                     cachedAtMs: rcsMessagesTable.cachedAtMs
                 })
                 .from(rcsMessagesTable)
                 .where(eq(rcsMessagesTable.id, msg.messageID))
                 .get();
+            const incomingCorrelation =
+                msg.senderIsMe && parseRcsAttemptCorrelation(msg.tmpID) ? msg.tmpID : undefined;
+            const incomingPhoneId =
+                msg.senderIsMe &&
+                isBoundedRcsPhoneId(msg.phoneID) &&
+                msg.phoneID.length > 0
+                    ? msg.phoneID
+                    : undefined;
+            const storedCorrelation = existing?.outboundCorrelation ?? undefined;
+            const storedPhoneId = existing?.outboundCorrelationPhoneId ?? undefined;
+            const storedPairIsValid = Boolean(
+                storedCorrelation &&
+                    parseRcsAttemptCorrelation(storedCorrelation) &&
+                    isBoundedRcsPhoneId(storedPhoneId) &&
+                    storedPhoneId.length > 0
+            );
+            let retainedCorrelation = storedPairIsValid ? storedCorrelation! : null;
+            let retainedCorrelationPhoneId = storedPairIsValid ? storedPhoneId! : null;
+            if (incomingPhoneId) {
+                if (retainedCorrelationPhoneId !== incomingPhoneId) {
+                    // A new phone owns a different message-id namespace. Replace only from this
+                    // atomically stamped frame; a separate /status observation could race events.
+                    retainedCorrelation = incomingCorrelation ?? null;
+                    retainedCorrelationPhoneId = incomingCorrelation ? incomingPhoneId : null;
+                } else if (!retainedCorrelation && incomingCorrelation) {
+                    retainedCorrelation = incomingCorrelation;
+                    retainedCorrelationPhoneId = incomingPhoneId;
+                }
+            }
             const row = {
                 id: msg.messageID,
                 convId: msg.conversationID,
@@ -1538,7 +1587,9 @@ export class RcsCacheStore {
                 type: msg.type,
                 status: msg.status,
                 statusRaw: msg.statusRaw ? msg.statusRaw : null,
-                isMms: msg.type === "MMS" ? 1 : 0
+                isMms: msg.type === "MMS" ? 1 : 0,
+                outboundCorrelation: retainedCorrelation,
+                outboundCorrelationPhoneId: retainedCorrelationPhoneId
             };
             this.#db
                 .insert(rcsMessagesTable)
@@ -1616,6 +1667,28 @@ export class RcsCacheStore {
             .get();
         if (!row) return undefined;
         return rowToMessage(row, () => this.getAttachments(row.id));
+    }
+
+    /** Exact outbound correlation retained only inside the matching paired-phone namespace. */
+    getOutboundAttempt(id: string, phoneId: string | undefined): RcsAttemptCorrelation | undefined {
+        const admittedMessageId = classifyRcsMessageId(id);
+        if (
+            !admittedMessageId ||
+            !isBoundedRcsPhoneId(phoneId) ||
+            phoneId.length === 0
+        ) {
+            return undefined;
+        }
+        const row = this.#db
+            .select({
+                outboundCorrelation: rcsMessagesTable.outboundCorrelation,
+                outboundCorrelationPhoneId: rcsMessagesTable.outboundCorrelationPhoneId
+            })
+            .from(rcsMessagesTable)
+            .where(eq(rcsMessagesTable.id, admittedMessageId))
+            .get();
+        if (row?.outboundCorrelationPhoneId !== phoneId) return undefined;
+        return parseRcsAttemptCorrelation(row?.outboundCorrelation);
     }
 
     /**

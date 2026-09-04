@@ -108,6 +108,8 @@ export interface DeferredIdempotencySettlement {
 
 /** A generation-scoped handle passed only to the work that owns that cache entry. */
 export interface IdempotencyLease {
+    /** Stable server-owned identity for this one physical attempt. */
+    readonly attemptGuid: string;
     /** Remove this generation after it settles; a stale generation can never evict a newer one. */
     evict(): void;
     /** Replay this generation's rejection without expiry when its side effect may have happened. */
@@ -326,6 +328,14 @@ export class IdempotencyCache<T> {
         } else {
             current.evictRequested = true;
         }
+    }
+
+    /**
+     * Release the exact attempt after an authoritative downstream delivery failure. The token
+     * comparison prevents a delayed failure from evicting a newer retry that reused the same key.
+     */
+    releaseFailedAttempt(key: string, attemptGuid: string): void {
+        this.#requestScopedEviction(key, attemptGuid);
     }
 
     #requestRetainedRejection(key: string, token: string): void {
@@ -635,6 +645,7 @@ export class IdempotencyCache<T> {
         };
         this.#pending.set(key, entry);
         const lease: IdempotencyLease = {
+            attemptGuid: token,
             evict: () => this.#requestScopedEviction(key, token),
             retainRejection: () => this.#requestRetainedRejection(key, token),
             deferSettlement: () => this.#deferSettlement(key, token)
@@ -711,6 +722,17 @@ export class IdempotencyCache<T> {
                     return;
                 }
                 current.settled = true;
+                // An authoritative downstream failure can arrive while the original send owner is
+                // still pending. Its exact-generation release wins over a later ambiguous rejection;
+                // otherwise retainRejection() could resurrect a terminal attempt as an unknown row.
+                if (current.evictRequested) {
+                    if (this.#tryDeleteCurrent(key, token)) {
+                        rejectWork(error);
+                    } else {
+                        rejectWork(this.#persistUnknown(key, token, current, error));
+                    }
+                    return;
+                }
                 if (current.deferred) {
                     const deferredError = current.deferred.outcome;
                     if (deferredError?.kind === "not_dispatched" && this.#tryDeleteCurrent(key, token)) {
