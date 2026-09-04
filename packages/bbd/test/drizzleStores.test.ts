@@ -9,6 +9,7 @@ import { DrizzleWebhookStore } from "../src/webhooks/DrizzleWebhookStore";
 import { DrizzleScheduledMessageStore } from "../src/scheduled/DrizzleScheduledMessageStore";
 import type { ScheduledMessageStore } from "../src/scheduled/ScheduledMessage";
 import { DrizzleBackupStore } from "../src/backups/DrizzleBackupStore";
+import { BackupRevisionConflictError } from "../src/backups/Backup";
 import { CONFIG_UNKNOWN_QUARANTINE_KEY, DrizzleConfigStore } from "../src/data/config-db/DrizzleConfigStore";
 import { InMemorySecretStore } from "../src/data/config-db/SecretStore";
 import { SecretStorageUnavailableError, VaultedConfigStore } from "../src/data/config-db/VaultedConfigStore";
@@ -26,6 +27,18 @@ const webhookVault = {
 
 function scheduledUuid(sequence: number): string {
     return `00000000-0000-4000-8000-${String(sequence).padStart(12, "0")}`;
+}
+
+function backupRevision(sequence: number): string {
+    return sequence.toString(16).padStart(32, "0");
+}
+
+function assertBackupRevisionConflict(error: unknown): boolean {
+    assert.ok(error instanceof BackupRevisionConflictError);
+    assert.equal(error.status, 409);
+    assert.equal(error.type, "backup_revision_conflict");
+    assert.equal(error.message, "the backup slot changed; refresh before trying again");
+    return true;
 }
 
 /** Exercise the only supported private-byte read path, then re-arm the test row for later edits. */
@@ -1075,6 +1088,9 @@ test(
         const second = await store.upsert("theme", "Dark", JSON.stringify({ bg: "#111" }));
         assert.equal(second.created, false, "same name again -> updated (overwrite)");
         assert.equal(second.backup.createdAt, first.backup.createdAt, "createdAt is preserved across an overwrite");
+        assert.match(first.backup.revision, /^[0-9a-f]{32}$/);
+        assert.match(second.backup.revision, /^[0-9a-f]{32}$/);
+        assert.notEqual(second.backup.revision, first.backup.revision, "every committed save gets a new revision");
 
         // Scoped by kind: a settings backup with the same name is independent.
         await store.upsert("settings", "Dark", "settings-blob");
@@ -1093,13 +1109,70 @@ test(
     })
 );
 
-test("concurrent first backup upsert calls atomically report one create and one update", async t => {
+test(
+    "backup revision fences admit one writer and reject stale update/delete without mutation",
+    withDb(async (dbPath, database) => {
+        const store = new DrizzleBackupStore(database.connection);
+        const created = await store.upsert("theme", "Fenced", "initial", { expectedRevision: null });
+
+        await assert.rejects(
+            store.upsert("theme", "Fenced", "duplicate-create", { expectedRevision: null }),
+            assertBackupRevisionConflict
+        );
+        assert.deepEqual(await store.get("theme", "Fenced"), created.backup);
+
+        const competing = await Promise.allSettled([
+            store.upsert("theme", "Fenced", "first-writer", {
+                expectedRevision: created.backup.revision
+            }),
+            store.upsert("theme", "Fenced", "second-writer", {
+                expectedRevision: created.backup.revision
+            })
+        ]);
+        const accepted = competing.filter(result => result.status === "fulfilled");
+        const rejected = competing.filter(result => result.status === "rejected");
+        assert.equal(accepted.length, 1, "only one writer can consume a revision");
+        assert.equal(rejected.length, 1, "the stale writer receives a conflict");
+        const winner = accepted[0];
+        if (winner?.status !== "fulfilled") assert.fail("the revision race had no winner");
+        const conflict = rejected[0];
+        if (conflict?.status !== "rejected") assert.fail("the revision race had no conflict");
+        assertBackupRevisionConflict(conflict.reason);
+        assert.notEqual(winner.value.backup.revision, created.backup.revision);
+        assert.deepEqual(await store.get("theme", "Fenced"), winner.value.backup);
+
+        await assert.rejects(
+            store.delete("theme", "Fenced", { expectedRevision: created.backup.revision }),
+            assertBackupRevisionConflict
+        );
+        assert.deepEqual(await store.get("theme", "Fenced"), winner.value.backup);
+        assert.equal(await store.delete("theme", "Fenced", { expectedRevision: winner.value.backup.revision }), true);
+
+        const recreated = await store.upsert("theme", "Fenced", "recreated", { expectedRevision: null });
+        assert.notEqual(recreated.backup.revision, winner.value.backup.revision, "physical recreation avoids ABA");
+        await assert.rejects(
+            store.delete("theme", "Fenced", { expectedRevision: winner.value.backup.revision }),
+            assertBackupRevisionConflict
+        );
+        assert.deepEqual(await store.get("theme", "Fenced"), recreated.backup);
+
+        await assert.rejects(
+            store.upsert("theme", "Missing", "must-not-create", {
+                expectedRevision: backupRevision(999)
+            }),
+            assertBackupRevisionConflict
+        );
+        assert.equal(await store.get("theme", "Missing"), null);
+    })
+);
+
+test("concurrent legacy backup upserts remain atomic and timestamps advance in one millisecond", async t => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-backup-race-"));
     const database = new TestApplicationDatabase(path.join(dir, "store.db"));
     try {
         const store = new DrizzleBackupStore(database.connection);
-        let now = 1_800_000_000_000;
-        t.mock.method(Date, "now", () => now++);
+        const now = 1_800_000_000_000;
+        t.mock.method(Date, "now", () => now);
 
         const [first, second] = await Promise.all([
             store.upsert("theme", "Concurrent", "first-value"),
@@ -1109,8 +1182,9 @@ test("concurrent first backup upsert calls atomically report one create and one 
         assert.equal([first, second].filter(result => result.created).length, 1, "exactly one save creates the row");
         assert.equal(first.created, true, "the first committed save creates the row");
         assert.equal(second.created, false, "the second committed save updates the row");
-        assert.equal(first.backup.updatedAt, 1_800_000_000_000);
-        assert.equal(second.backup.updatedAt, 1_800_000_000_001, "the two commits use distinct test-clock ticks");
+        assert.equal(first.backup.updatedAt, now);
+        assert.equal(second.backup.updatedAt, now + 1, "the live slot timestamp advances past the prior commit");
+        assert.notEqual(second.backup.revision, first.backup.revision);
         assert.equal(
             second.backup.createdAt,
             first.backup.createdAt,
@@ -1132,16 +1206,18 @@ test(
         const raw = new Database(dbPath);
         try {
             const insert = raw.prepare(
-                "INSERT INTO backups (kind, name, data, created_at, updated_at) VALUES (?, ?, ?, ?, ?)"
+                "INSERT INTO backups (kind, name, data, created_at, updated_at, revision) VALUES (?, ?, ?, ?, ?, ?)"
             );
-            insert.run("theme", "Zulu", "opaque-not-json", 5, 6);
-            insert.run("theme", "Alpha", JSON.stringify({ color: "blue" }), 1, 2);
-            insert.run("theme", "", "empty-name", 1, 2);
-            insert.run("theme", Buffer.from("blob-name"), "blob-name", 1, 2);
-            insert.run("theme", "blob-data", Buffer.from("private-binary-data"), 1, 2);
-            insert.run("theme", "negative-created", "x", -1, 2);
-            insert.run("theme", "fractional-updated", "x", 1, 2.5);
-            insert.run("theme", "text-created", "x", "not-a-timestamp", 2);
+            insert.run("theme", "Zulu", "opaque-not-json", 5, 6, backupRevision(1));
+            insert.run("theme", "Alpha", JSON.stringify({ color: "blue" }), 1, 2, backupRevision(2));
+            insert.run("theme", "", "empty-name", 1, 2, backupRevision(3));
+            insert.run("theme", Buffer.from("blob-name"), "blob-name", 1, 2, backupRevision(4));
+            insert.run("theme", "blob-data", Buffer.from("private-binary-data"), 1, 2, backupRevision(5));
+            insert.run("theme", "negative-created", "x", -1, 2, backupRevision(6));
+            insert.run("theme", "fractional-updated", "x", 1, 2.5, backupRevision(7));
+            insert.run("theme", "text-created", "x", "not-a-timestamp", 2, backupRevision(8));
+            raw.pragma("ignore_check_constraints = ON");
+            insert.run("theme", "invalid-revision", "x", 1, 2, "A".repeat(32));
         } finally {
             raw.close();
         }
@@ -1151,6 +1227,7 @@ test(
                 kind: "theme",
                 name: "Alpha",
                 data: JSON.stringify({ color: "blue" }),
+                revision: backupRevision(2),
                 createdAt: 1,
                 updatedAt: 2
             },
@@ -1158,11 +1235,13 @@ test(
                 kind: "theme",
                 name: "Zulu",
                 data: "opaque-not-json",
+                revision: backupRevision(1),
                 createdAt: 5,
                 updatedAt: 6
             }
         ]);
         assert.equal(await store.get("theme", "negative-created"), null, "a malformed direct match stays hidden");
+        assert.equal(await store.get("theme", "invalid-revision"), null, "an invalid durable revision stays hidden");
         assert.equal((await store.get("theme", "Alpha"))!.name, "Alpha", "a valid sibling remains readable");
 
         await assert.rejects(
@@ -1183,7 +1262,7 @@ test(
         const persisted = database.connection.sqlite
             .prepare("SELECT COUNT(*) AS count FROM backups WHERE kind = 'theme'")
             .get() as { count: number };
-        assert.equal(persisted.count, 8, "read classification does not rewrite or delete malformed rows");
+        assert.equal(persisted.count, 9, "read classification does not rewrite or delete malformed rows");
     })
 );
 

@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import { isWebhookDeletionId } from "@bluebubbles/admin-contract";
 import Database from "better-sqlite3";
 
@@ -18,6 +18,7 @@ interface ColumnInfo {
     name: string;
     type: string;
     notnull: number;
+    dflt_value: unknown;
     pk: number;
 }
 
@@ -182,13 +183,37 @@ const WEBHOOK_COLUMNS: readonly ColumnDefinition[] = [
     WEBHOOK_LAST_USED_ADDITION.definition
 ];
 
-const BACKUP_COLUMNS: readonly ColumnDefinition[] = [
+const BACKUP_BASE_COLUMNS: readonly ColumnDefinition[] = [
     { name: "kind", type: "TEXT", notNull: true, primaryKey: 1 },
     { name: "name", type: "TEXT", notNull: true, primaryKey: 2 },
     { name: "data", type: "TEXT", notNull: true, primaryKey: 0 },
     { name: "created_at", type: "INTEGER", notNull: true, primaryKey: 0 },
     { name: "updated_at", type: "INTEGER", notNull: true, primaryKey: 0 }
 ];
+
+const BACKUP_REVISION_COLUMN = {
+    name: "revision",
+    type: "TEXT",
+    notNull: true,
+    primaryKey: 0
+} as const;
+
+const BACKUP_COLUMNS: readonly ColumnDefinition[] = [...BACKUP_BASE_COLUMNS, BACKUP_REVISION_COLUMN];
+
+const BACKUP_REVISION_MIGRATION_TABLE = "backups_revision_v12";
+const BACKUP_REVISION_GENERATION_ATTEMPTS = 8;
+const CANONICAL_BACKUP_REVISION = /^[0-9a-f]{32}$/;
+const BACKUP_REVISION_COLUMN_SQL =
+    "revision TEXT NOT NULL CHECK (" +
+    "typeof(revision) = 'text' AND " +
+    "length(revision) = 32 AND " +
+    "length(CAST(revision AS BLOB)) = 32 AND " +
+    "revision NOT GLOB '*[^0-9a-f]*'" +
+    ")";
+
+interface BackupMigrationRow {
+    rowid: bigint;
+}
 
 const MESSAGE_BACKUP_RUN_COLUMNS: readonly ColumnDefinition[] = [
     { name: "id", type: "TEXT", notNull: false, primaryKey: 1 },
@@ -301,6 +326,57 @@ function assertCurrentTable(
     assertColumnsMatch(table, actual, expectedColumns);
 }
 
+function assertBackupBaseSchema(sqlite: Database.Database): void {
+    const actual = columnsFor(sqlite, "backups");
+    if (actual.length === 0) {
+        throw new Error("application database migration did not create required table backups");
+    }
+    assertColumnsMatch("backups", actual, BACKUP_BASE_COLUMNS, new Set(), false);
+}
+
+function assertBackupRevisionInventory(sqlite: Database.Database): void {
+    const inventory = sqlite
+        .prepare(
+            "SELECT COUNT(*) AS total, COUNT(DISTINCT revision) AS distinctRevisions," +
+                " COALESCE(SUM(CASE WHEN typeof(revision) <> 'text'" +
+                " OR length(revision) <> 32" +
+                " OR length(CAST(revision AS BLOB)) <> 32" +
+                " OR revision GLOB '*[^0-9a-f]*' THEN 1 ELSE 0 END), 0) AS invalidRevisions" +
+                " FROM backups"
+        )
+        .get() as { total: number; distinctRevisions: number; invalidRevisions: number };
+    if (inventory.invalidRevisions !== 0 || inventory.distinctRevisions !== inventory.total) {
+        throw new Error("application database backup revision migration failed");
+    }
+}
+
+function generateUnusedBackupRevision(used: Set<string>): string {
+    for (let attempt = 0; attempt < BACKUP_REVISION_GENERATION_ATTEMPTS; attempt += 1) {
+        const candidate = randomBytes(16).toString("hex");
+        if (!CANONICAL_BACKUP_REVISION.test(candidate) || used.has(candidate)) continue;
+        used.add(candidate);
+        return candidate;
+    }
+    throw new Error("application database backup revision migration failed");
+}
+
+function assertCurrentBackupSchema(sqlite: Database.Database): void {
+    const actual = columnsFor(sqlite, "backups");
+    if (actual.length === 0) {
+        throw new Error("application database migration did not create required table backups");
+    }
+    assertColumnsMatch("backups", actual, BACKUP_COLUMNS, new Set(), false);
+    const revision = actual.find(column => column.name === BACKUP_REVISION_COLUMN.name);
+    if (!revision || revision.dflt_value !== null) {
+        throw new Error("application database schema is ambiguous: backups.revision has a default");
+    }
+    const definition = sqlite.prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'backups'").get() as
+        { sql: unknown } | undefined;
+    if (typeof definition?.sql !== "string" || !definition.sql.includes(BACKUP_REVISION_COLUMN_SQL)) {
+        throw new Error("application database schema is ambiguous: backups.revision lacks its canonical constraint");
+    }
+}
+
 function assertAutoincrementPrimaryKey(sqlite: Database.Database, table: string, column: string): void {
     const row = sqlite.prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?").get(table) as
         { sql: unknown } | undefined;
@@ -391,7 +467,57 @@ function migrateBackups(sqlite: Database.Database): void {
             "PRIMARY KEY (kind, name)" +
             ");"
     );
-    assertCurrentTable(sqlite, "backups", BACKUP_COLUMNS);
+    // Version 4 owns the historical five-column shape. Version 12 rebuilds it with the required
+    // no-default revision token after backfilling every established row.
+    assertBackupBaseSchema(sqlite);
+}
+
+function migrateBackupRevisions(sqlite: Database.Database): void {
+    const existing = columnsFor(sqlite, "backups");
+    if (existing.some(column => column.name === BACKUP_REVISION_COLUMN.name)) {
+        // This admits an exact already-completed schema when a test/recovery tool has rewound only
+        // the ledger. Values remain stable instead of receiving fresh tokens a second time.
+        assertCurrentBackupSchema(sqlite);
+        assertBackupRevisionInventory(sqlite);
+        return;
+    }
+    assertBackupBaseSchema(sqlite);
+
+    sqlite.exec(
+        "CREATE TABLE " +
+            BACKUP_REVISION_MIGRATION_TABLE +
+            " (" +
+            "kind TEXT NOT NULL, name TEXT NOT NULL, data TEXT NOT NULL," +
+            "created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL," +
+            BACKUP_REVISION_COLUMN_SQL +
+            ", PRIMARY KEY (kind, name)" +
+            ");"
+    );
+    const rows = sqlite
+        .prepare("SELECT rowid FROM backups ORDER BY rowid")
+        .safeIntegers()
+        .all() as BackupMigrationRow[];
+    const used = new Set<string>();
+    const copy = sqlite.prepare(
+        "INSERT INTO " +
+            BACKUP_REVISION_MIGRATION_TABLE +
+            " (kind, name, data, created_at, updated_at, revision)" +
+            " SELECT kind, name, data, created_at, updated_at, ? FROM backups WHERE rowid = ?"
+    );
+    for (const row of rows) {
+        const result = copy.run(generateUnusedBackupRevision(used), row.rowid);
+        if (result.changes !== 1) {
+            throw new Error("application database backup revision migration failed");
+        }
+    }
+    sqlite.exec(
+        "DROP TABLE backups;" +
+            "ALTER TABLE " +
+            BACKUP_REVISION_MIGRATION_TABLE +
+            " RENAME TO backups;"
+    );
+    assertCurrentBackupSchema(sqlite);
+    assertBackupRevisionInventory(sqlite);
 }
 
 function migrateMessageBackupRuns(sqlite: Database.Database): void {
@@ -570,7 +696,8 @@ const APPLICATION_MIGRATIONS: readonly ApplicationMigration[] = [
     },
     { version: 9, name: "scoped-device-credentials", up: migrateDeviceCredentials },
     { version: 10, name: "webhook-last-used", up: migrateWebhookLastUsed },
-    { version: 11, name: "deletion-observation-ledger", up: migrateDeletionObservations }
+    { version: 11, name: "deletion-observation-ledger", up: migrateDeletionObservations },
+    { version: 12, name: "client-backup-revisions", up: migrateBackupRevisions }
 ];
 
 function prepareMigrationTable(sqlite: Database.Database): void {
@@ -649,7 +776,7 @@ export function verifyApplicationDatabaseSchema(sqlite: Database.Database): void
     assertCurrentTable(sqlite, "devices", DEVICE_COLUMNS);
     assertCurrentTable(sqlite, "scheduled_messages", SCHEDULED_COLUMNS);
     assertCurrentTable(sqlite, "webhooks", WEBHOOK_COLUMNS);
-    assertCurrentTable(sqlite, "backups", BACKUP_COLUMNS);
+    assertCurrentBackupSchema(sqlite);
     assertCurrentTable(sqlite, "message_backup_runs", MESSAGE_BACKUP_RUN_COLUMNS);
     assertCurrentTable(sqlite, "device_credentials", DEVICE_CREDENTIAL_COLUMNS);
     assertDeletionObservationSchema(sqlite);

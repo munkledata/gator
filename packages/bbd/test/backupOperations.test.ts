@@ -22,12 +22,29 @@ const silent = createConsoleLogger("t", { level: "fatal" });
 const ctx = { logger: silent };
 const auth = { password: "pw" };
 const CANONICAL_BACKUP_TIME = 1_800_000_000_000;
+const CONFLICT_ENVELOPE = {
+    status: 409,
+    message: "Conflict",
+    error: {
+        type: "backup_revision_conflict",
+        message: "the backup slot changed; refresh before trying again",
+        retryable: false
+    }
+};
 
-function setup(now?: () => number) {
-    const store = new InMemoryBackupStore(now ? { now } : undefined);
+function sequentialRevisions(): () => string {
+    let revision = 0;
+    return () => (++revision).toString(16).padStart(32, "0");
+}
+
+function setup(options: { now?: () => number; genRevision?: () => string } = {}) {
+    const store = new InMemoryBackupStore(options);
     const events: Array<{ event: string; data: unknown }> = [];
     const ops = buildBackupOperations({ store, emit: (event, data) => events.push({ event, data }) });
-    assert.ok(ops.every(op => op.outputSchema), "every client-backup response is runtime validated");
+    assert.ok(
+        ops.every(op => op.outputSchema),
+        "every client-backup response is runtime validated"
+    );
     return { store, events, ops, by: (n: string) => ops.find(o => o.name === n)! };
 }
 
@@ -95,7 +112,8 @@ async function callHttp(
     app: ReturnType<typeof Fastify>,
     operation: Operation,
     input: unknown = {},
-    pathname = operation.path
+    pathname = operation.path,
+    expectedStatus = 200
 ): Promise<unknown> {
     const response = await app.inject({
         method: operation.method,
@@ -106,12 +124,12 @@ async function callHttp(
         },
         ...(operation.method === "POST" ? { payload: input } : {})
     });
-    assert.equal(response.statusCode, 200, `${operation.name} HTTP status`);
+    assert.equal(response.statusCode, expectedStatus, `${operation.name} HTTP status`);
     return response.json();
 }
 
 test("saving a theme backup emits created, re-saving emits updated, and stores opaque JSON", async () => {
-    const { events, by } = setup();
+    const { events, by } = setup({ genRevision: sequentialRevisions() });
 
     const created = await executeOperation(
         by("create-theme-backup"),
@@ -124,8 +142,18 @@ test("saving a theme backup emits created, re-saving emits updated, and stores o
     assert.deepEqual((created.data as { data: unknown }).data, { bg: "#000" }, "JSON data round-trips as an object");
     assert.deepEqual(events.at(-1), { event: "theme-backup-created", data: { name: "Dark" } });
 
-    // Same name again → updated event, not created.
-    await executeOperation(by("create-theme-backup"), { input: { name: "Dark", data: { bg: "#111" } }, credential: "pw" }, ctx, auth);
+    // Omitting expectedRevision preserves the legacy overwrite behavior.
+    const updated = await executeOperation(
+        by("create-theme-backup"),
+        { input: { name: "Dark", data: { bg: "#111" } }, credential: "pw" },
+        ctx,
+        auth
+    );
+    assert.notEqual(
+        (updated.data as { revision: string }).revision,
+        (created.data as { revision: string }).revision,
+        "every successful overwrite advances the revision"
+    );
     assert.deepEqual(events.at(-1), { event: "theme-backup-updated", data: { name: "Dark" } });
 });
 
@@ -141,18 +169,8 @@ test("concurrent real backup operation calls emit one created and one updated ev
         t.mock.method(Date, "now", () => now++);
 
         const [first, second] = await Promise.all([
-            executeOperation(
-                save,
-                { input: { name: "Concurrent", data: "first-value" }, credential: "pw" },
-                ctx,
-                auth
-            ),
-            executeOperation(
-                save,
-                { input: { name: "Concurrent", data: "second-value" }, credential: "pw" },
-                ctx,
-                auth
-            )
+            executeOperation(save, { input: { name: "Concurrent", data: "first-value" }, credential: "pw" }, ctx, auth),
+            executeOperation(save, { input: { name: "Concurrent", data: "second-value" }, credential: "pw" }, ctx, auth)
         ]);
 
         assert.equal(first.status, 200);
@@ -189,12 +207,27 @@ test("concurrent real backup operation calls emit one created and one updated ev
 test("listing returns saved backups; deleting emits deleted (and is scoped by kind)", async () => {
     const { events, by } = setup();
     await executeOperation(by("create-theme-backup"), { input: { name: "A", data: "x" }, credential: "pw" }, ctx, auth);
-    await executeOperation(by("create-settings-backup"), { input: { name: "A", data: "y" }, credential: "pw" }, ctx, auth);
+    await executeOperation(
+        by("create-settings-backup"),
+        { input: { name: "A", data: "y" }, credential: "pw" },
+        ctx,
+        auth
+    );
 
     const themeList = await executeOperation(by("get-theme-backups"), { input: {}, credential: "pw" }, ctx, auth);
     assert.equal((themeList.data as { backups: unknown[] }).backups.length, 1, "theme list is scoped to theme");
+    assert.equal(
+        (themeList.data as { revisionFence: boolean }).revisionFence,
+        true,
+        "the list advertises guarded revision support"
+    );
 
-    const del = await executeOperation(by("delete-theme-backup"), { input: { name: "A" }, credential: "pw" }, ctx, auth);
+    const del = await executeOperation(
+        by("delete-theme-backup"),
+        { input: { name: "A" }, credential: "pw" },
+        ctx,
+        auth
+    );
     assert.equal((del.data as { removed: boolean }).removed, true);
     assert.deepEqual(events.at(-1), { event: "theme-backup-deleted", data: { name: "A" } });
 
@@ -205,34 +238,150 @@ test("listing returns saved backups; deleting emits deleted (and is scoped by ki
 
 test("deleting an unknown backup returns removed:false and emits NOTHING", async () => {
     const { events, by } = setup();
-    const del = await executeOperation(by("delete-settings-backup"), { input: { name: "ghost" }, credential: "pw" }, ctx, auth);
+    const del = await executeOperation(
+        by("delete-settings-backup"),
+        { input: { name: "ghost" }, credential: "pw" },
+        ctx,
+        auth
+    );
     assert.equal((del.data as { removed: boolean }).removed, false);
     assert.equal(events.length, 0, "no deleted event for a no-op delete");
+});
+
+test("revision guards reach the store and conflicts neither mutate nor emit", async () => {
+    const { store, events, by } = setup({
+        now: () => CANONICAL_BACKUP_TIME,
+        genRevision: sequentialRevisions()
+    });
+    const save = by("create-theme-backup");
+    const remove = by("delete-theme-backup");
+
+    const created = await executeOperation(
+        save,
+        {
+            input: { name: "Guarded", data: "first", expectedRevision: null },
+            credential: "pw"
+        },
+        ctx,
+        auth
+    );
+    assert.equal(created.status, 200);
+    const firstRevision = (created.data as { revision: string }).revision;
+    const afterCreate = await store.get("theme", "Guarded");
+    assert.ok(afterCreate);
+    const eventCountAfterCreate = events.length;
+    assert.equal(eventCountAfterCreate, 1, "the successful create emits once");
+
+    assert.deepEqual(
+        await executeOperation(
+            save,
+            {
+                input: { name: "Guarded", data: "create-race", expectedRevision: null },
+                credential: "pw"
+            },
+            ctx,
+            auth
+        ),
+        CONFLICT_ENVELOPE,
+        "create-only loses cleanly when the name already exists"
+    );
+    assert.deepEqual(
+        await executeOperation(
+            save,
+            {
+                input: {
+                    name: "Guarded",
+                    data: "stale-update",
+                    expectedRevision: "ffffffffffffffffffffffffffffffff"
+                },
+                credential: "pw"
+            },
+            ctx,
+            auth
+        ),
+        CONFLICT_ENVELOPE,
+        "a stale update is rejected"
+    );
+    assert.deepEqual(
+        await executeOperation(
+            remove,
+            {
+                input: { name: "Guarded", expectedRevision: "ffffffffffffffffffffffffffffffff" },
+                credential: "pw"
+            },
+            ctx,
+            auth
+        ),
+        CONFLICT_ENVELOPE,
+        "a stale delete is rejected"
+    );
+    assert.equal(firstRevision, afterCreate.revision);
+    assert.deepEqual(await store.get("theme", "Guarded"), afterCreate);
+    assert.equal(events.length, eventCountAfterCreate, "all three rejected mutations emit nothing");
 });
 
 test("backup operations require auth and a non-empty name", async () => {
     const { by } = setup();
     assert.equal((await executeOperation(by("get-theme-backups"), { input: {} }, ctx, auth)).status, 401);
     assert.equal(
-        (await executeOperation(by("create-theme-backup"), { input: { data: "x" }, credential: "pw" }, ctx, auth)).status,
+        (await executeOperation(by("create-theme-backup"), { input: { data: "x" }, credential: "pw" }, ctx, auth))
+            .status,
         400
     );
     // Empty-string name is the specific boundary z.string().min(1) rejects — distinct from an omitted key.
     assert.equal(
-        (await executeOperation(by("create-theme-backup"), { input: { name: "", data: "x" }, credential: "pw" }, ctx, auth)).status,
+        (
+            await executeOperation(
+                by("create-theme-backup"),
+                { input: { name: "", data: "x" }, credential: "pw" },
+                ctx,
+                auth
+            )
+        ).status,
         400,
         "empty name is rejected on create (min(1))"
     );
     assert.equal(
-        (await executeOperation(by("delete-theme-backup"), { input: { name: "" }, credential: "pw" }, ctx, auth)).status,
+        (await executeOperation(by("delete-theme-backup"), { input: { name: "" }, credential: "pw" }, ctx, auth))
+            .status,
         400,
         "empty name is rejected on delete (min(1))"
+    );
+    assert.equal(
+        (
+            await executeOperation(
+                by("create-theme-backup"),
+                { input: { name: "A", data: "x", expectedRevision: "not-a-revision" }, credential: "pw" },
+                ctx,
+                auth
+            )
+        ).status,
+        400,
+        "create rejects malformed revisions"
+    );
+    assert.equal(
+        (
+            await executeOperation(
+                by("delete-theme-backup"),
+                { input: { name: "A", expectedRevision: "ABCDEF" }, credential: "pw" },
+                ctx,
+                auth
+            )
+        ).status,
+        400,
+        "delete rejects malformed revisions"
     );
 });
 
 test("client backup CRUD stays exactly equivalent through real Fastify and Socket.IO adapters", async () => {
-    const httpFixture = setup(() => CANONICAL_BACKUP_TIME);
-    const socketFixture = setup(() => CANONICAL_BACKUP_TIME);
+    const httpFixture = setup({
+        now: () => CANONICAL_BACKUP_TIME,
+        genRevision: sequentialRevisions()
+    });
+    const socketFixture = setup({
+        now: () => CANONICAL_BACKUP_TIME,
+        genRevision: sequentialRevisions()
+    });
     const expectedOperationNames = [
         "create-settings-backup",
         "create-theme-backup",
@@ -269,6 +418,7 @@ test("client backup CRUD stays exactly equivalent through real Fastify and Socke
         const socketUrl = await listenLoopback(socketHttpServer);
         socket = await connectPasswordSocket(socketUrl);
 
+        let revisionOrdinal = 0;
         for (const kind of ["theme", "settings"] as const) {
             const httpCreate = httpFixture.by(`create-${kind}-backup`);
             const socketCreate = socketFixture.by(`create-${kind}-backup`);
@@ -286,64 +436,95 @@ test("client backup CRUD stays exactly equivalent through real Fastify and Socke
             assert.deepEqual(socketList.examples?.[0], listExample);
             assert.deepEqual(socketDelete.examples?.[0], deleteExample);
 
-            const createInput = createExample.input as { name: string; data: unknown };
+            const createInput = createExample.input as {
+                name: string;
+                data: unknown;
+                expectedRevision: null;
+            };
+            assert.equal(createInput.expectedRevision, null, "the canonical save is create-only");
+            const createdRevision = (++revisionOrdinal).toString(16).padStart(32, "0");
             const expectedCreate = {
                 status: 200,
                 message: "Success",
-                data: createExample.output
+                data: {
+                    name: createInput.name,
+                    data: createInput.data,
+                    revision: createdRevision,
+                    createdAt: CANONICAL_BACKUP_TIME,
+                    updatedAt: CANONICAL_BACKUP_TIME
+                }
             };
             const httpCreated = await callHttp(app, httpCreate, createInput);
             const socketCreated = await callSocket(socket, socketCreate, createInput);
-            assert.deepEqual(httpCreated, expectedCreate, `${kind} create matches its canonical example`);
-            assert.deepEqual(socketCreated, expectedCreate, `${kind} create matches over Socket.IO`);
+            assert.deepEqual(httpCreated, expectedCreate, `${kind} guarded create returns its new revision`);
+            assert.deepEqual(socketCreated, expectedCreate, `${kind} guarded create matches over Socket.IO`);
             assert.deepEqual(socketCreated, httpCreated, `${kind} create envelopes are transport-equivalent`);
 
             const expectedList = {
                 status: 200,
                 message: "Success",
-                data: listExample.output
+                data: { backups: [expectedCreate.data], revisionFence: true }
             };
             const httpListed = await callHttp(app, httpList);
             const socketListed = await callSocket(socket, socketList);
-            assert.deepEqual(httpListed, expectedList, `${kind} list matches its canonical example`);
+            assert.deepEqual(httpListed, expectedList, `${kind} list returns revisions and its capability flag`);
             assert.deepEqual(socketListed, expectedList, `${kind} list matches over Socket.IO`);
             assert.deepEqual(socketListed, httpListed, `${kind} list envelopes are transport-equivalent`);
 
             const updateInput = {
                 name: createInput.name,
-                data: { appearance: `${kind}-updated` }
+                data: { appearance: `${kind}-updated` },
+                expectedRevision: createdRevision
             };
+            const updatedRevision = (++revisionOrdinal).toString(16).padStart(32, "0");
             const expectedUpdate = {
                 status: 200,
                 message: "Success",
                 data: {
-                    ...(createExample.output as Record<string, unknown>),
-                    data: updateInput.data
+                    ...expectedCreate.data,
+                    data: updateInput.data,
+                    revision: updatedRevision,
+                    updatedAt: CANONICAL_BACKUP_TIME + 1
                 }
             };
             const httpUpdated = await callHttp(app, httpCreate, updateInput);
             const socketUpdated = await callSocket(socket, socketCreate, updateInput);
-            assert.deepEqual(httpUpdated, expectedUpdate, `${kind} update returns the exact saved overwrite`);
-            assert.deepEqual(socketUpdated, expectedUpdate, `${kind} update matches over Socket.IO`);
+            assert.deepEqual(httpUpdated, expectedUpdate, `${kind} matching revision updates the slot`);
+            assert.deepEqual(socketUpdated, expectedUpdate, `${kind} matching update works over Socket.IO`);
             assert.deepEqual(socketUpdated, httpUpdated, `${kind} update envelopes are transport-equivalent`);
 
-            const deleteInput = deleteExample.input as { name: string };
+            const deleteInput = { name: createInput.name, expectedRevision: updatedRevision };
             const expectedDelete = {
                 status: 200,
                 message: "Success",
                 data: deleteExample.output
             };
-            const deletePath = httpDelete.path.replace(":name", encodeURIComponent(deleteInput.name));
-            const httpDeleted = await callHttp(app, httpDelete, deleteInput, deletePath);
+            const deleteBasePath = httpDelete.path.replace(":name", encodeURIComponent(deleteInput.name));
+            if (kind === "theme") {
+                const eventCount = httpFixture.events.length;
+                const staleDeletePath = `${deleteBasePath}?expectedRevision=${createdRevision}`;
+                const httpDeleteConflict = await callHttp(app, httpDelete, {}, staleDeletePath, 409);
+                const socketDeleteConflict = await callSocket(socket, socketDelete, {
+                    name: deleteInput.name,
+                    expectedRevision: createdRevision
+                });
+                assert.deepEqual(httpDeleteConflict, CONFLICT_ENVELOPE, "HTTP returns the exact stale-delete 409");
+                assert.deepEqual(socketDeleteConflict, httpDeleteConflict, "Socket.IO returns the same conflict");
+                assert.equal(httpFixture.events.length, eventCount, "HTTP conflict emits nothing");
+                assert.equal(socketFixture.events.length, eventCount, "Socket.IO conflict emits nothing");
+            }
+
+            const deletePath = `${deleteBasePath}?expectedRevision=${updatedRevision}`;
+            const httpDeleted = await callHttp(app, httpDelete, {}, deletePath);
             const socketDeleted = await callSocket(socket, socketDelete, deleteInput);
-            assert.deepEqual(httpDeleted, expectedDelete, `${kind} delete matches its canonical example`);
-            assert.deepEqual(socketDeleted, expectedDelete, `${kind} delete matches over Socket.IO`);
+            assert.deepEqual(httpDeleted, expectedDelete, `${kind} query-string revision permits HTTP delete`);
+            assert.deepEqual(socketDeleted, expectedDelete, `${kind} matching delete works over Socket.IO`);
             assert.deepEqual(socketDeleted, httpDeleted, `${kind} delete envelopes are transport-equivalent`);
 
             const expectedEmptyList = {
                 status: 200,
                 message: "Success",
-                data: { backups: [] }
+                data: { backups: [], revisionFence: true }
             };
             const httpAfterDelete = await callHttp(app, httpList);
             const socketAfterDelete = await callSocket(socket, socketList);

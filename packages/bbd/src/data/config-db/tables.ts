@@ -66,7 +66,9 @@ export const backupsTable = sqliteTable(
         name: text("name").notNull(),
         data: text("data").notNull(),
         createdAt: integer("created_at").notNull(),
-        updatedAt: integer("updated_at").notNull()
+        updatedAt: integer("updated_at").notNull(),
+        /** Opaque 128-bit token used for conditional overwrite/delete fencing. */
+        revision: text("revision").notNull()
     },
     t => ({ pk: primaryKey({ columns: [t.kind, t.name] }) })
 );

@@ -1,7 +1,18 @@
 import type { BetterSQLite3Database } from "drizzle-orm/better-sqlite3";
 import { and, asc, eq, sql } from "drizzle-orm";
 import { backupsTable } from "../data/config-db/tables";
-import type { Backup, BackupKind, BackupStore, UpsertResult } from "./Backup";
+import {
+    BackupRevisionConflictError,
+    generateBackupRevision,
+    isBackupRevision,
+    nextBackupUpdatedAt,
+    type Backup,
+    type BackupDeleteOptions,
+    type BackupKind,
+    type BackupStore,
+    type BackupUpsertOptions,
+    type UpsertResult
+} from "./Backup";
 import type { ApplicationDatabaseConnection } from "../data/config-db/ApplicationDatabase";
 
 const ADMITTED_BACKUP_ROW_STORAGE_SQL = sql<boolean>`
@@ -10,6 +21,10 @@ const ADMITTED_BACKUP_ROW_STORAGE_SQL = sql<boolean>`
     AND typeof(${backupsTable.name}) = 'text'
     AND ${backupsTable.name} <> ''
     AND typeof(${backupsTable.data}) = 'text'
+    AND typeof(${backupsTable.revision}) = 'text'
+    AND length(${backupsTable.revision}) = 32
+    AND length(CAST(${backupsTable.revision} AS BLOB)) = 32
+    AND ${backupsTable.revision} NOT GLOB '*[^0-9a-f]*'
     AND typeof(${backupsTable.createdAt}) IN ('integer', 'real')
     AND ${backupsTable.createdAt} >= 0
     AND typeof(${backupsTable.updatedAt}) IN ('integer', 'real')
@@ -41,33 +56,53 @@ export class DrizzleBackupStore implements BackupStore {
         const row = this.#db
             .select()
             .from(backupsTable)
-            .where(and(
-                eq(backupsTable.kind, kind),
-                eq(backupsTable.name, name),
-                ADMITTED_BACKUP_ROW_STORAGE_SQL
-            ))
+            .where(and(eq(backupsTable.kind, kind), eq(backupsTable.name, name), ADMITTED_BACKUP_ROW_STORAGE_SQL))
             .get();
-        return row ? classifyBackupRow(row) ?? null : null;
+        return row ? (classifyBackupRow(row) ?? null) : null;
     }
 
-    async upsert(kind: BackupKind, name: string, data: string): Promise<UpsertResult> {
+    async upsert(kind: BackupKind, name: string, data: string, options?: BackupUpsertOptions): Promise<UpsertResult> {
         return this.#db.transaction(
             tx => {
-                // IMMEDIATE takes SQLite's write reservation before this existence check. Keeping
-                // the callback synchronous makes the classification and write one atomic action,
-                // so simultaneous first saves cannot both report `created`.
+                // IMMEDIATE takes SQLite's write reservation before this revision check. Keeping
+                // the callback synchronous makes compare + write one atomic action, so two
+                // writers presenting the same revision cannot both commit.
                 const existing = tx
-                    .select({ createdAt: backupsTable.createdAt })
+                    .select({
+                        createdAt: backupsTable.createdAt,
+                        updatedAt: backupsTable.updatedAt,
+                        revision: backupsTable.revision
+                    })
                     .from(backupsTable)
                     .where(and(eq(backupsTable.kind, kind), eq(backupsTable.name, name)))
                     .get();
+                if (
+                    options !== undefined &&
+                    (options.expectedRevision === null
+                        ? existing !== undefined
+                        : existing?.revision !== options.expectedRevision)
+                ) {
+                    throw new BackupRevisionConflictError();
+                }
                 const now = Date.now();
+                const revision = generateBackupRevision();
+                if (revision === existing?.revision) {
+                    throw new Error("backup revision generator returned a repeated revision");
+                }
+                const updatedAt = nextBackupUpdatedAt(now, existing?.updatedAt);
                 const row = tx
                     .insert(backupsTable)
-                    .values({ kind, name, data, createdAt: existing?.createdAt ?? now, updatedAt: now })
+                    .values({
+                        kind,
+                        name,
+                        data,
+                        revision,
+                        createdAt: existing?.createdAt ?? now,
+                        updatedAt
+                    })
                     .onConflictDoUpdate({
                         target: [backupsTable.kind, backupsTable.name],
-                        set: { data, updatedAt: now }
+                        set: { data, revision, updatedAt }
                     })
                     .returning()
                     .get();
@@ -80,13 +115,18 @@ export class DrizzleBackupStore implements BackupStore {
         );
     }
 
-    async delete(kind: BackupKind, name: string): Promise<boolean> {
-        return (
-            this.#db
-                .delete(backupsTable)
-                .where(and(eq(backupsTable.kind, kind), eq(backupsTable.name, name)))
-                .run().changes > 0
-        );
+    async delete(kind: BackupKind, name: string, options?: BackupDeleteOptions): Promise<boolean> {
+        const identity = and(eq(backupsTable.kind, kind), eq(backupsTable.name, name));
+        const result = this.#db
+            .delete(backupsTable)
+            .where(
+                options === undefined ? identity : and(identity, eq(backupsTable.revision, options.expectedRevision))
+            )
+            .run();
+        if (options !== undefined && result.changes === 0) {
+            throw new BackupRevisionConflictError();
+        }
+        return result.changes > 0;
     }
 }
 
@@ -94,20 +134,16 @@ function classifyBackupRow(row: typeof backupsTable.$inferSelect): Backup | unde
     if (row.kind !== "theme" && row.kind !== "settings") return undefined;
     if (typeof row.name !== "string" || row.name.length === 0) return undefined;
     if (typeof row.data !== "string") return undefined;
-    if (
-        typeof row.createdAt !== "number" ||
-        !Number.isInteger(row.createdAt) ||
-        row.createdAt < 0
-    ) return undefined;
-    if (
-        typeof row.updatedAt !== "number" ||
-        !Number.isInteger(row.updatedAt) ||
-        row.updatedAt < 0
-    ) return undefined;
+    if (!isBackupRevision(row.revision)) return undefined;
+    if (typeof row.createdAt !== "number" || !Number.isSafeInteger(row.createdAt) || row.createdAt < 0)
+        return undefined;
+    if (typeof row.updatedAt !== "number" || !Number.isSafeInteger(row.updatedAt) || row.updatedAt < 0)
+        return undefined;
     return {
         kind: row.kind,
         name: row.name,
         data: row.data,
+        revision: row.revision,
         createdAt: row.createdAt,
         updatedAt: row.updatedAt
     };

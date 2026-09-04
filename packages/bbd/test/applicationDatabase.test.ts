@@ -31,6 +31,7 @@ const WAL_SETUP_MAX_ATTEMPTS = 20;
 const WAL_SETUP_BUSY_TIMEOUT_MS = 100;
 const WEBHOOK_IDENTIFIER_MIGRATION_FAILURE = "application database webhook identifier migration failed";
 const CANONICAL_RANDOM_UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+const CANONICAL_BACKUP_REVISION = /^[0-9a-f]{32}$/;
 const EXPECTED_APPLICATION_MIGRATIONS = [
     { version: 1, name: "config-and-devices" },
     { version: 2, name: "scheduled-messages" },
@@ -42,7 +43,8 @@ const EXPECTED_APPLICATION_MIGRATIONS = [
     { version: 8, name: "device-push-encryption-key-envelope-column" },
     { version: 9, name: "scoped-device-credentials" },
     { version: 10, name: "webhook-last-used" },
-    { version: 11, name: "deletion-observation-ledger" }
+    { version: 11, name: "deletion-observation-ledger" },
+    { version: 12, name: "client-backup-revisions" }
 ] as const;
 
 interface NativeDatabasePrototype {
@@ -67,6 +69,37 @@ function withTempDirectory(run: (directory: string) => void): void {
 
 function tableColumns(sqlite: Database.Database, table: string): string[] {
     return (sqlite.prepare("PRAGMA table_info(" + table + ")").all() as Array<{ name: string }>).map(row => row.name);
+}
+
+interface TableColumnSnapshot {
+    cid: number;
+    name: string;
+    type: string;
+    notnull: number;
+    dflt_value: unknown;
+    pk: number;
+}
+
+interface BackupRevisionRow {
+    kind: string;
+    name: string;
+    data: string;
+    createdAt: number;
+    updatedAt: number;
+    revision: string;
+}
+
+function tableColumnSnapshot(sqlite: Database.Database, table: string): TableColumnSnapshot[] {
+    return sqlite.prepare("PRAGMA table_info(" + table + ")").all() as TableColumnSnapshot[];
+}
+
+function backupRevisionRows(sqlite: Database.Database): BackupRevisionRow[] {
+    return sqlite
+        .prepare(
+            "SELECT kind, name, data, created_at AS createdAt, updated_at AS updatedAt, revision" +
+                " FROM backups ORDER BY kind, name"
+        )
+        .all() as BackupRevisionRow[];
 }
 
 function nativeDatabasePrototype(): NativeDatabasePrototype {
@@ -225,7 +258,10 @@ function seedLegacyAndCurrentTables(dbPath: string): void {
                 "created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL,",
                 "PRIMARY KEY (kind, name)",
                 ");",
-                "INSERT INTO backups VALUES ('theme', 'theme-canary', '{}', 3, 4);",
+                "INSERT INTO backups VALUES",
+                "('settings', 'settings-canary', 'settings-ciphertext', 7, 8),",
+                "('theme', 'theme-canary', '{}', 3, 4),",
+                "('theme', 'theme-second', 'theme-ciphertext', 5, 6);",
                 "CREATE TABLE message_backup_runs (",
                 "id TEXT PRIMARY KEY, trigger TEXT NOT NULL, status TEXT NOT NULL,",
                 "started_at INTEGER NOT NULL, finished_at INTEGER, error TEXT,",
@@ -321,7 +357,7 @@ test("ApplicationDatabase upgrades legacy/current tables once and preserves thei
             assert.equal(
                 (
                     applicationDatabase.sqlite
-                        .prepare("SELECT name FROM backups WHERE kind = 'theme'")
+                        .prepare("SELECT name FROM backups WHERE kind = 'theme' AND name = 'theme-canary'")
                         .get() as { name: string }
                 ).name,
                 "theme-canary"
@@ -360,6 +396,116 @@ test("ApplicationDatabase upgrades legacy/current tables once and preserves thei
                 ).count,
                 1,
                 "reopening preserves migrated data"
+            );
+        } finally {
+            reopened.close();
+        }
+    });
+});
+
+test("backup revision migration preserves rows, enforces canonical tokens, and safely reruns", () => {
+    withTempDirectory(directory => {
+        const upgradedPath = path.join(directory, "upgraded.db");
+        seedLegacyAndCurrentTables(upgradedPath);
+
+        const upgraded = new ApplicationDatabase(upgradedPath);
+        let firstRows: BackupRevisionRow[];
+        let upgradedColumns: TableColumnSnapshot[];
+        try {
+            firstRows = backupRevisionRows(upgraded.sqlite);
+            assert.deepEqual(
+                firstRows.map(({ revision: _revision, ...row }) => row),
+                [
+                    {
+                        kind: "settings",
+                        name: "settings-canary",
+                        data: "settings-ciphertext",
+                        createdAt: 7,
+                        updatedAt: 8
+                    },
+                    {
+                        kind: "theme",
+                        name: "theme-canary",
+                        data: "{}",
+                        createdAt: 3,
+                        updatedAt: 4
+                    },
+                    {
+                        kind: "theme",
+                        name: "theme-second",
+                        data: "theme-ciphertext",
+                        createdAt: 5,
+                        updatedAt: 6
+                    }
+                ],
+                "the table rebuild changes no established backup field or row"
+            );
+            assert.equal(
+                firstRows.every(row => CANONICAL_BACKUP_REVISION.test(row.revision)),
+                true
+            );
+            assert.equal(
+                new Set(firstRows.map(row => row.revision)).size,
+                firstRows.length,
+                "each established row receives a non-reused 128-bit revision"
+            );
+
+            upgradedColumns = tableColumnSnapshot(upgraded.sqlite, "backups");
+            assert.deepEqual(upgradedColumns, [
+                { cid: 0, name: "kind", type: "TEXT", notnull: 1, dflt_value: null, pk: 1 },
+                { cid: 1, name: "name", type: "TEXT", notnull: 1, dflt_value: null, pk: 2 },
+                { cid: 2, name: "data", type: "TEXT", notnull: 1, dflt_value: null, pk: 0 },
+                { cid: 3, name: "created_at", type: "INTEGER", notnull: 1, dflt_value: null, pk: 0 },
+                { cid: 4, name: "updated_at", type: "INTEGER", notnull: 1, dflt_value: null, pk: 0 },
+                { cid: 5, name: "revision", type: "TEXT", notnull: 1, dflt_value: null, pk: 0 }
+            ]);
+            const insertInvalid = upgraded.sqlite.prepare(
+                "INSERT INTO backups (kind, name, data, created_at, updated_at, revision) VALUES (?, ?, ?, ?, ?, ?)"
+            );
+            assert.throws(
+                () =>
+                    insertInvalid.run(
+                        "theme",
+                        "nul-revision",
+                        "x",
+                        1,
+                        1,
+                        "0".repeat(16) + "\0" + "0".repeat(15)
+                    ),
+                /CHECK constraint failed/,
+                "the database rejects a 32-byte token whose text is truncated by a hidden NUL"
+            );
+            assert.throws(
+                () => insertInvalid.run("theme", "blob-revision", "x", 1, 1, Buffer.from("0".repeat(32))),
+                /CHECK constraint failed/,
+                "the database rejects a binary value that only looks like text"
+            );
+            assert.throws(
+                () => insertInvalid.run("theme", "uppercase-revision", "x", 1, 1, "A".repeat(32)),
+                /CHECK constraint failed/,
+                "the database rejects non-lowercase hexadecimal text"
+            );
+        } finally {
+            upgraded.close();
+        }
+
+        const rewind = new Database(upgradedPath);
+        rewind.prepare("DELETE FROM " + APPLICATION_DATABASE_MIGRATION_TABLE + " WHERE version = 12").run();
+        rewind.close();
+
+        const reopened = new ApplicationDatabase(upgradedPath);
+        try {
+            assert.deepEqual(
+                backupRevisionRows(reopened.sqlite),
+                firstRows,
+                "reopening neither regenerates revisions nor changes migrated rows"
+            );
+            assert.deepEqual(
+                reopened.sqlite
+                    .prepare("SELECT version, name FROM " + APPLICATION_DATABASE_MIGRATION_TABLE + " ORDER BY version")
+                    .all(),
+                EXPECTED_APPLICATION_MIGRATIONS,
+                "rerunning v12 restores the exact ordered ledger"
             );
         } finally {
             reopened.close();

@@ -1,6 +1,6 @@
 import { z } from "zod";
-import { defineContractOperation, type Operation } from "../Operation";
-import type { Backup, BackupKind, BackupStore } from "../../backups/Backup";
+import { defineContractOperation, type Operation, type OperationErrorContract } from "../Operation";
+import { BACKUP_REVISION_CONFLICT_MESSAGE, type Backup, type BackupKind, type BackupStore } from "../../backups/Backup";
 
 export interface BackupOperationDeps {
     store: BackupStore;
@@ -22,21 +22,44 @@ const BackupDataSchema = z.union([
     z.record(z.string(), z.unknown()),
     z.array(z.unknown())
 ]);
-const BackupWireSchema = z.object({
-    name: z.string().min(1),
-    data: BackupDataSchema,
-    createdAt: z.number().int().nonnegative(),
-    updatedAt: z.number().int().nonnegative()
-}).strict();
-const BackupListResultSchema = z.object({ backups: z.array(BackupWireSchema) }).strict();
+const BackupRevisionSchema = z.string().regex(/^[0-9a-f]{32}$/);
+const BackupWireSchema = z
+    .object({
+        name: z.string().min(1),
+        data: BackupDataSchema,
+        revision: BackupRevisionSchema,
+        createdAt: z.number().int().nonnegative(),
+        updatedAt: z.number().int().nonnegative()
+    })
+    .strict();
+const BackupListResultSchema = z
+    .object({
+        backups: z.array(BackupWireSchema),
+        revisionFence: z.literal(true)
+    })
+    .strict();
 const DeleteBackupResultSchema = z.object({ removed: z.boolean() }).strict();
 
 const UpsertInput = z.object({
     name: z.string().min(1),
     // Opaque client blob. Accept a string OR any JSON value (serialized to a string for storage),
     // so a client can POST { name, data: {...theme...} } or { name, data: "<json>" }.
-    data: z.union([z.string(), z.record(z.string(), z.unknown()), z.array(z.unknown())])
+    data: z.union([z.string(), z.record(z.string(), z.unknown()), z.array(z.unknown())]),
+    expectedRevision: BackupRevisionSchema.nullable().optional()
 });
+const DeleteInput = z.object({
+    name: z.string().min(1),
+    expectedRevision: BackupRevisionSchema.optional()
+});
+
+const BACKUP_REVISION_CONFLICT_ERROR = {
+    status: 409,
+    description: "The supplied backup revision does not match the stored slot revision.",
+    type: "backup_revision_conflict",
+    retryable: false,
+    exampleMessage: BACKUP_REVISION_CONFLICT_MESSAGE,
+    fallbackMessage: BACKUP_REVISION_CONFLICT_MESSAGE
+} as const satisfies OperationErrorContract;
 
 /** Normalize the wire `data` (object|array|string) to the opaque string we persist. */
 function toDataString(data: z.infer<typeof UpsertInput>["data"]): string {
@@ -54,6 +77,7 @@ function toWire(b: Backup): z.input<typeof BackupWireSchema> {
     return {
         name: b.name,
         data: BackupDataSchema.parse(data),
+        revision: b.revision,
         createdAt: b.createdAt,
         updatedAt: b.updatedAt
     };
@@ -84,14 +108,19 @@ export function buildBackupOperations(deps: BackupOperationDeps): Operation[] {
                                 {
                                     name: "Example",
                                     data: { appearance: "dark" },
+                                    revision: "00112233445566778899aabbccddeeff",
                                     createdAt: 1_800_000_000_000,
                                     updatedAt: 1_800_000_000_000
                                 }
-                            ]
+                            ],
+                            revisionFence: true
                         }
                     }
                 ],
-                handler: async () => ({ backups: (await deps.store.list(kind)).map(toWire) })
+                handler: async () => ({
+                    backups: (await deps.store.list(kind)).map(toWire),
+                    revisionFence: true as const
+                })
             }),
             defineContractOperation({
                 name: `create-${kind}-backup`,
@@ -100,21 +129,32 @@ export function buildBackupOperations(deps: BackupOperationDeps): Operation[] {
                 auth: true,
                 input: UpsertInput,
                 outputSchema: BackupWireSchema,
+                errors: [BACKUP_REVISION_CONFLICT_ERROR],
                 summary: `Save (create or overwrite) a ${kind} backup by name`,
                 examples: [
                     {
                         name: `save-${kind}-backup`,
-                        input: { name: "Example", data: { appearance: "dark" } },
+                        input: {
+                            name: "Example",
+                            data: { appearance: "dark" },
+                            expectedRevision: null
+                        },
                         output: {
                             name: "Example",
                             data: { appearance: "dark" },
+                            revision: "00112233445566778899aabbccddeeff",
                             createdAt: 1_800_000_000_000,
                             updatedAt: 1_800_000_000_000
                         }
                     }
                 ],
                 handler: async (_ctx, input) => {
-                    const { backup, created } = await deps.store.upsert(kind, input.name, toDataString(input.data));
+                    const { backup, created } =
+                        input.expectedRevision === undefined
+                            ? await deps.store.upsert(kind, input.name, toDataString(input.data))
+                            : await deps.store.upsert(kind, input.name, toDataString(input.data), {
+                                  expectedRevision: input.expectedRevision
+                              });
                     deps.emit(`${kind}-backup-${created ? "created" : "updated"}`, { name: backup.name });
                     return toWire(backup);
                 }
@@ -124,18 +164,27 @@ export function buildBackupOperations(deps: BackupOperationDeps): Operation[] {
                 method: "DELETE",
                 path: `/api/v1/backup/${kind}/:name`,
                 auth: true,
-                input: z.object({ name: z.string().min(1) }),
+                input: DeleteInput,
                 outputSchema: DeleteBackupResultSchema,
+                errors: [BACKUP_REVISION_CONFLICT_ERROR],
                 summary: `Delete a ${kind} backup by name`,
                 examples: [
                     {
                         name: `delete-${kind}-backup`,
-                        input: { name: "Example" },
+                        input: {
+                            name: "Example",
+                            expectedRevision: "00112233445566778899aabbccddeeff"
+                        },
                         output: { removed: true }
                     }
                 ],
                 handler: async (_ctx, input) => {
-                    const removed = await deps.store.delete(kind, input.name);
+                    const removed =
+                        input.expectedRevision === undefined
+                            ? await deps.store.delete(kind, input.name)
+                            : await deps.store.delete(kind, input.name, {
+                                  expectedRevision: input.expectedRevision
+                              });
                     if (removed) deps.emit(`${kind}-backup-deleted`, { name: input.name });
                     return { removed };
                 }
