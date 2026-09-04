@@ -1,6 +1,14 @@
 import { z } from "zod";
 import { defineContractOperation, type Operation, type OperationErrorContract } from "../Operation";
-import { BACKUP_REVISION_CONFLICT_MESSAGE, type Backup, type BackupKind, type BackupStore } from "../../backups/Backup";
+import {
+    assertBackupListResponseCapacity,
+    backupDataForWire,
+    BACKUP_CAPACITY_EXCEEDED_MESSAGE,
+    BACKUP_REVISION_CONFLICT_MESSAGE,
+    type Backup,
+    type BackupKind,
+    type BackupStore
+} from "../../backups/Backup";
 
 export interface BackupOperationDeps {
     store: BackupStore;
@@ -61,6 +69,15 @@ const BACKUP_REVISION_CONFLICT_ERROR = {
     fallbackMessage: BACKUP_REVISION_CONFLICT_MESSAGE
 } as const satisfies OperationErrorContract;
 
+const BACKUP_CAPACITY_EXCEEDED_ERROR = {
+    status: 413,
+    description: "The backup write or complete list would exceed the server-owned capacity bounds.",
+    type: "backup_capacity_exceeded",
+    retryable: false,
+    exampleMessage: BACKUP_CAPACITY_EXCEEDED_MESSAGE,
+    fallbackMessage: BACKUP_CAPACITY_EXCEEDED_MESSAGE
+} as const satisfies OperationErrorContract;
+
 /** Normalize the wire `data` (object|array|string) to the opaque string we persist. */
 function toDataString(data: z.infer<typeof UpsertInput>["data"]): string {
     return typeof data === "string" ? data : JSON.stringify(data);
@@ -68,15 +85,9 @@ function toDataString(data: z.infer<typeof UpsertInput>["data"]): string {
 
 /** Public shape returned to clients (parses `data` back to JSON when it round-trips as JSON). */
 function toWire(b: Backup): z.input<typeof BackupWireSchema> {
-    let data: unknown = b.data;
-    try {
-        data = JSON.parse(b.data);
-    } catch {
-        /* keep the raw string when it isn't JSON */
-    }
     return {
         name: b.name,
-        data: BackupDataSchema.parse(data),
+        data: BackupDataSchema.parse(backupDataForWire(b.data)),
         revision: b.revision,
         createdAt: b.createdAt,
         updatedAt: b.updatedAt
@@ -98,6 +109,7 @@ export function buildBackupOperations(deps: BackupOperationDeps): Operation[] {
                 auth: true,
                 input: z.object({}).passthrough(),
                 outputSchema: BackupListResultSchema,
+                errors: [BACKUP_CAPACITY_EXCEEDED_ERROR],
                 summary: `List saved ${kind} backups`,
                 examples: [
                     {
@@ -117,10 +129,14 @@ export function buildBackupOperations(deps: BackupOperationDeps): Operation[] {
                         }
                     }
                 ],
-                handler: async () => ({
-                    backups: (await deps.store.list(kind)).map(toWire),
-                    revisionFence: true as const
-                })
+                handler: async () => {
+                    const backups = await deps.store.list(kind);
+                    assertBackupListResponseCapacity(backups);
+                    return {
+                        backups: backups.map(toWire),
+                        revisionFence: true as const
+                    };
+                }
             }),
             defineContractOperation({
                 name: `create-${kind}-backup`,
@@ -129,7 +145,7 @@ export function buildBackupOperations(deps: BackupOperationDeps): Operation[] {
                 auth: true,
                 input: UpsertInput,
                 outputSchema: BackupWireSchema,
-                errors: [BACKUP_REVISION_CONFLICT_ERROR],
+                errors: [BACKUP_REVISION_CONFLICT_ERROR, BACKUP_CAPACITY_EXCEEDED_ERROR],
                 summary: `Save (create or overwrite) a ${kind} backup by name`,
                 examples: [
                     {
@@ -149,10 +165,11 @@ export function buildBackupOperations(deps: BackupOperationDeps): Operation[] {
                     }
                 ],
                 handler: async (_ctx, input) => {
+                    const data = toDataString(input.data);
                     const { backup, created } =
                         input.expectedRevision === undefined
-                            ? await deps.store.upsert(kind, input.name, toDataString(input.data))
-                            : await deps.store.upsert(kind, input.name, toDataString(input.data), {
+                            ? await deps.store.upsert(kind, input.name, data)
+                            : await deps.store.upsert(kind, input.name, data, {
                                   expectedRevision: input.expectedRevision
                               });
                     deps.emit(`${kind}-backup-${created ? "created" : "updated"}`, { name: backup.name });

@@ -13,7 +13,7 @@ import { mountFastify } from "../src/api/fastifyAdapter";
 import { OperationRegistry } from "../src/api/registry";
 import { mountSocket } from "../src/api/socketAdapter";
 import { DrizzleBackupStore } from "../src/backups/DrizzleBackupStore";
-import { InMemoryBackupStore, type Backup } from "../src/backups/Backup";
+import { BACKUP_SLOT_LIMITS, InMemoryBackupStore, type Backup } from "../src/backups/Backup";
 import { executeOperation } from "../src/api/execute";
 import { createConsoleLogger } from "../src/core/logger";
 import { TestApplicationDatabase } from "./fixtures/testApplicationDatabase";
@@ -28,6 +28,15 @@ const CONFLICT_ENVELOPE = {
     error: {
         type: "backup_revision_conflict",
         message: "the backup slot changed; refresh before trying again",
+        retryable: false
+    }
+};
+const CAPACITY_ENVELOPE = {
+    status: 413,
+    message: "Payload Too Large",
+    error: {
+        type: "backup_capacity_exceeded",
+        message: "backup capacity exceeded; delete a slot or use a shorter name or smaller backup",
         retryable: false
     }
 };
@@ -320,6 +329,34 @@ test("revision guards reach the store and conflicts neither mutate nor emit", as
     assert.equal(events.length, eventCountAfterCreate, "all three rejected mutations emit nothing");
 });
 
+test("escaped backup data cannot commit an unreadable in-memory list", async () => {
+    const { store, events, by } = setup({ genRevision: sequentialRevisions() });
+    const save = by("create-settings-backup");
+    const escapedData = "\\".repeat(700 * 1024);
+
+    for (let index = 0; index < 8; index += 1) {
+        const result = await executeOperation(
+            save,
+            { input: { name: `Escaped ${index}`, data: escapedData, expectedRevision: null }, credential: "pw" },
+            ctx,
+            auth
+        );
+        assert.equal(result.status, 200);
+    }
+    const eventCount = events.length;
+    const rejected = await executeOperation(
+        save,
+        { input: { name: "Escaped 8", data: escapedData, expectedRevision: null }, credential: "pw" },
+        ctx,
+        auth
+    );
+
+    assert.deepEqual(rejected, CAPACITY_ENVELOPE);
+    assert.equal(await store.get("settings", "Escaped 8"), null, "the response-limit write stores nothing");
+    assert.equal((await store.list("settings")).length, 8, "the prior complete list remains readable");
+    assert.equal(events.length, eventCount, "the response-limit rejection emits nothing");
+});
+
 test("backup operations require auth and a non-empty name", async () => {
     const { by } = setup();
     assert.equal((await executeOperation(by("get-theme-backups"), { input: {} }, ctx, auth)).status, 401);
@@ -536,6 +573,37 @@ test("client backup CRUD stays exactly equivalent through real Fastify and Socke
                 `${kind} post-delete list envelopes are transport-equivalent`
             );
         }
+
+        const capacityInput = { name: "One too many", data: "opaque", expectedRevision: null };
+        for (let index = 0; index < BACKUP_SLOT_LIMITS.slotsPerKind; index += 1) {
+            const name = `Capacity ${index}`;
+            await httpFixture.store.upsert("settings", name, "opaque", { expectedRevision: null });
+            await socketFixture.store.upsert("settings", name, "opaque", { expectedRevision: null });
+        }
+        const httpEventCount = httpFixture.events.length;
+        const socketEventCount = socketFixture.events.length;
+        const httpCapacity = await callHttp(
+            app,
+            httpFixture.by("create-settings-backup"),
+            capacityInput,
+            httpFixture.by("create-settings-backup").path,
+            413
+        );
+        const socketCapacity = await callSocket(socket, socketFixture.by("create-settings-backup"), capacityInput);
+        assert.deepEqual(httpCapacity, CAPACITY_ENVELOPE, "HTTP returns the fixed backup-capacity 413");
+        assert.deepEqual(socketCapacity, httpCapacity, "Socket.IO returns the same backup-capacity 413");
+        assert.equal(httpFixture.events.length, httpEventCount, "HTTP capacity rejection emits nothing");
+        assert.equal(socketFixture.events.length, socketEventCount, "Socket.IO capacity rejection emits nothing");
+        assert.equal(
+            await httpFixture.store.get("settings", capacityInput.name),
+            null,
+            "HTTP rejection stores nothing"
+        );
+        assert.equal(
+            await socketFixture.store.get("settings", capacityInput.name),
+            null,
+            "Socket.IO rejection stores nothing"
+        );
 
         // These capture the injected operation-domain callback. They do not observe downstream
         // Socket.IO or webhook fanout, which is owned by separate composition tests.

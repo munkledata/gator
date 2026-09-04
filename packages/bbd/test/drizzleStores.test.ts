@@ -9,7 +9,7 @@ import { DrizzleWebhookStore } from "../src/webhooks/DrizzleWebhookStore";
 import { DrizzleScheduledMessageStore } from "../src/scheduled/DrizzleScheduledMessageStore";
 import type { ScheduledMessageStore } from "../src/scheduled/ScheduledMessage";
 import { DrizzleBackupStore } from "../src/backups/DrizzleBackupStore";
-import { BackupRevisionConflictError } from "../src/backups/Backup";
+import { BACKUP_SLOT_LIMITS, BackupCapacityExceededError, BackupRevisionConflictError } from "../src/backups/Backup";
 import { CONFIG_UNKNOWN_QUARANTINE_KEY, DrizzleConfigStore } from "../src/data/config-db/DrizzleConfigStore";
 import { InMemorySecretStore } from "../src/data/config-db/SecretStore";
 import { SecretStorageUnavailableError, VaultedConfigStore } from "../src/data/config-db/VaultedConfigStore";
@@ -38,6 +38,14 @@ function assertBackupRevisionConflict(error: unknown): boolean {
     assert.equal(error.status, 409);
     assert.equal(error.type, "backup_revision_conflict");
     assert.equal(error.message, "the backup slot changed; refresh before trying again");
+    return true;
+}
+
+function assertBackupCapacityExceeded(error: unknown): boolean {
+    assert.ok(error instanceof BackupCapacityExceededError);
+    assert.equal(error.status, 413);
+    assert.equal(error.type, "backup_capacity_exceeded");
+    assert.equal(error.message, "backup capacity exceeded; delete a slot or use a shorter name or smaller backup");
     return true;
 }
 
@@ -1163,6 +1171,165 @@ test(
             assertBackupRevisionConflict
         );
         assert.equal(await store.get("theme", "Missing"), null);
+    })
+);
+
+test(
+    "backup capacity uses UTF-8 byte limits and rejects legacy aggregate growth without mutation",
+    withDb(async (_dbPath, database) => {
+        const store = new DrizzleBackupStore(database.connection);
+        const exactName = "界".repeat(BACKUP_SLOT_LIMITS.nameCharacters);
+        const named = await store.upsert("settings", exactName, "named", { expectedRevision: null });
+        assert.equal(named.backup.name.length, BACKUP_SLOT_LIMITS.nameCharacters);
+        assert.equal(await store.delete("settings", exactName, { expectedRevision: named.backup.revision }), true);
+        await assert.rejects(
+            store.upsert("settings", `${exactName}界`, "too-long", { expectedRevision: null }),
+            assertBackupCapacityExceeded
+        );
+
+        const exactData = "é".repeat(BACKUP_SLOT_LIMITS.dataBytes / Buffer.byteLength("é"));
+        assert.equal(Buffer.byteLength(exactData), BACKUP_SLOT_LIMITS.dataBytes);
+        const exact = await store.upsert("settings", "Exact bytes", exactData, { expectedRevision: null });
+        const plusOne = `${exactData}x`;
+        assert.equal(Buffer.byteLength(plusOne), BACKUP_SLOT_LIMITS.dataBytes + 1);
+        await assert.rejects(
+            store.upsert("settings", exact.backup.name, plusOne, {
+                expectedRevision: exact.backup.revision
+            }),
+            assertBackupCapacityExceeded
+        );
+        assert.deepEqual(await store.get("settings", exact.backup.name), exact.backup);
+        assert.equal(
+            await store.delete("settings", exact.backup.name, { expectedRevision: exact.backup.revision }),
+            true
+        );
+        assert.equal(
+            (await store.upsert("settings", "After byte delete", "small", { expectedRevision: null })).created,
+            true,
+            "deleting the exact-limit row restores byte capacity"
+        );
+
+        const fullSlot = "x".repeat(BACKUP_SLOT_LIMITS.dataBytes);
+        for (let index = 0; index < BACKUP_SLOT_LIMITS.slotsPerKind; index += 1) {
+            await store.upsert("theme", `Aggregate ${index}`, fullSlot, { expectedRevision: null });
+        }
+        const exactAggregate = database.connection.sqlite
+            .prepare(
+                "SELECT COUNT(*) AS count, SUM(length(CAST(data AS BLOB))) AS bytes " +
+                    "FROM backups WHERE kind = 'theme'"
+            )
+            .get() as { count: number; bytes: number };
+        assert.deepEqual(exactAggregate, {
+            count: BACKUP_SLOT_LIMITS.slotsPerKind,
+            bytes: BACKUP_SLOT_LIMITS.aggregateDataBytesPerKind
+        });
+        assert.equal((await store.list("theme")).length, BACKUP_SLOT_LIMITS.slotsPerKind);
+
+        database.connection.sqlite
+            .prepare("UPDATE backups SET data = data || 'x' WHERE kind = 'theme' AND name = 'Aggregate 0'")
+            .run();
+        const overAggregate = database.connection.sqlite
+            .prepare("SELECT SUM(length(CAST(data AS BLOB))) AS bytes FROM backups WHERE kind = 'theme'")
+            .get() as { bytes: number };
+        assert.equal(overAggregate.bytes, BACKUP_SLOT_LIMITS.aggregateDataBytesPerKind + 1);
+        await assert.rejects(store.list("theme"), assertBackupCapacityExceeded);
+        const durableAggregate = database.connection.sqlite
+            .prepare("SELECT SUM(length(CAST(data AS BLOB))) AS bytes FROM backups WHERE kind = 'theme'")
+            .get() as { bytes: number };
+        assert.equal(
+            durableAggregate.bytes,
+            BACKUP_SLOT_LIMITS.aggregateDataBytesPerKind + 1,
+            "rejection rewrites nothing"
+        );
+    })
+);
+
+test(
+    "backup count capacity serializes competing creates and delete restores one slot",
+    withDb(async (_dbPath, database) => {
+        const store = new DrizzleBackupStore(database.connection);
+        for (let index = 0; index < BACKUP_SLOT_LIMITS.slotsPerKind - 1; index += 1) {
+            await store.upsert("theme", `Seed ${index}`, "opaque", { expectedRevision: null });
+        }
+
+        const competing = await Promise.allSettled([
+            store.upsert("theme", "Racer A", "opaque", { expectedRevision: null }),
+            store.upsert("theme", "Racer B", "opaque", { expectedRevision: null })
+        ]);
+        const accepted = competing.filter(result => result.status === "fulfilled");
+        const rejected = competing.filter(result => result.status === "rejected");
+        assert.equal(accepted.length, 1, "only one distinct final-slot create commits");
+        assert.equal(rejected.length, 1, "the competing create observes the committed count");
+        const rejection = rejected[0];
+        if (rejection?.status !== "rejected") assert.fail("the count race had no capacity rejection");
+        assertBackupCapacityExceeded(rejection.reason);
+
+        const full = await store.list("theme");
+        assert.equal(full.length, BACKUP_SLOT_LIMITS.slotsPerKind);
+        await assert.rejects(
+            store.upsert("theme", "Missing stale target", "opaque", {
+                expectedRevision: backupRevision(999)
+            }),
+            assertBackupRevisionConflict
+        );
+        await assert.rejects(
+            store.upsert("theme", "Blocked create", "opaque", { expectedRevision: null }),
+            assertBackupCapacityExceeded
+        );
+
+        const overwriteTarget = full[0];
+        assert.ok(overwriteTarget);
+        const overwritten = await store.upsert("theme", overwriteTarget.name, "replacement", {
+            expectedRevision: overwriteTarget.revision
+        });
+        assert.equal(overwritten.created, false, "an in-place overwrite remains available at the count cap");
+        assert.equal(
+            (await store.upsert("settings", "Independent", "opaque", { expectedRevision: null })).created,
+            true,
+            "theme capacity does not consume settings capacity"
+        );
+        assert.equal(
+            await store.delete("theme", overwritten.backup.name, {
+                expectedRevision: overwritten.backup.revision
+            }),
+            true
+        );
+        assert.equal(
+            (await store.upsert("theme", "Recovered", "opaque", { expectedRevision: null })).created,
+            true,
+            "deleting one full-kind slot permits exactly one replacement"
+        );
+        assert.equal((await store.list("theme")).length, BACKUP_SLOT_LIMITS.slotsPerKind);
+    })
+);
+
+test(
+    "backup list rejects legacy rows whose JSON escaping crosses the response ceiling",
+    withDb(async (_dbPath, database) => {
+        const store = new DrizzleBackupStore(database.connection);
+        const legacyData = "\\".repeat(700 * 1024);
+        assert.ok(Buffer.byteLength(legacyData) < BACKUP_SLOT_LIMITS.dataBytes);
+        assert.ok(
+            Buffer.byteLength(legacyData) * BACKUP_SLOT_LIMITS.slotsPerKind <
+                BACKUP_SLOT_LIMITS.aggregateDataBytesPerKind
+        );
+        assert.ok(
+            Buffer.byteLength(JSON.stringify(legacyData)) * BACKUP_SLOT_LIMITS.slotsPerKind >
+                BACKUP_SLOT_LIMITS.listResponseBytes
+        );
+
+        const insert = database.connection.sqlite.prepare(
+            "INSERT INTO backups (kind, name, data, created_at, updated_at, revision) VALUES (?, ?, ?, ?, ?, ?)"
+        );
+        for (let index = 0; index < BACKUP_SLOT_LIMITS.slotsPerKind; index += 1) {
+            insert.run("settings", `Legacy ${index}`, legacyData, 1, 2, backupRevision(index + 1));
+        }
+
+        await assert.rejects(store.list("settings"), assertBackupCapacityExceeded);
+        const durable = database.connection.sqlite
+            .prepare("SELECT COUNT(*) AS count FROM backups WHERE kind = 'settings'")
+            .get() as { count: number };
+        assert.equal(durable.count, BACKUP_SLOT_LIMITS.slotsPerKind, "bounded list failure preserves legacy rows");
     })
 );
 

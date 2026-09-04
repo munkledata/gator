@@ -5,6 +5,17 @@ export type BackupKind = "theme" | "settings";
 
 const BACKUP_REVISION_PATTERN = /^[0-9a-f]{32}$/;
 
+/** One bounded complete list stays comfortably below the app's 16 MiB response limit. */
+export const BACKUP_SLOT_LIMITS = Object.freeze({
+    nameCharacters: 80,
+    dataBytes: 900 * 1024,
+    slotsPerKind: 10,
+    aggregateDataBytesPerKind: 9_000 * 1024,
+    listResponseBytes: 12 * 1024 * 1024
+});
+
+const BACKUP_LIST_ENVELOPE_HEADROOM_BYTES = 1024;
+
 /** A cryptographically random, transport-safe 128-bit backup revision. */
 export function generateBackupRevision(): string {
     return randomBytes(16).toString("hex");
@@ -40,6 +51,60 @@ export class BackupRevisionConflictError extends Error {
     }
 }
 
+export const BACKUP_CAPACITY_EXCEEDED_MESSAGE =
+    "backup capacity exceeded; delete a slot or use a shorter name or smaller backup";
+
+/** A write or complete-list read would exceed the server-owned backup bounds. */
+export class BackupCapacityExceededError extends Error {
+    readonly status = 413;
+    readonly type = "backup_capacity_exceeded";
+
+    constructor() {
+        super(BACKUP_CAPACITY_EXCEEDED_MESSAGE);
+        this.name = "BackupCapacityExceededError";
+    }
+}
+
+interface BackupUpsertCapacityInput {
+    readonly name: string;
+    readonly data: string;
+    /** UTF-8 byte length of the row being replaced, or undefined for a new name. */
+    readonly existingDataBytes?: number;
+    /** UTF-8 byte lengths for at most slotsPerKind + 1 exact-kind persisted rows. */
+    readonly storedDataBytes: readonly number[];
+}
+
+/** Apply one prospective mutation to a bounded usage snapshot. */
+export function assertBackupUpsertCapacity(input: BackupUpsertCapacityInput): void {
+    const projectedDataBytes = [...input.storedDataBytes];
+    if (input.existingDataBytes === undefined) {
+        if (input.name.length > BACKUP_SLOT_LIMITS.nameCharacters) {
+            throw new BackupCapacityExceededError();
+        }
+    } else {
+        const existingIndex = projectedDataBytes.indexOf(input.existingDataBytes);
+        if (existingIndex < 0 && projectedDataBytes.length <= BACKUP_SLOT_LIMITS.slotsPerKind) {
+            throw new Error("backup capacity snapshot omitted the existing row");
+        }
+        if (existingIndex >= 0) projectedDataBytes.splice(existingIndex, 1);
+    }
+
+    projectedDataBytes.push(Buffer.byteLength(input.data, "utf8"));
+    if (
+        projectedDataBytes.length > BACKUP_SLOT_LIMITS.slotsPerKind ||
+        projectedDataBytes.some(
+            bytes => !Number.isSafeInteger(bytes) || bytes < 0 || bytes > BACKUP_SLOT_LIMITS.dataBytes
+        )
+    ) {
+        throw new BackupCapacityExceededError();
+    }
+
+    const aggregateBytes = projectedDataBytes.reduce((total, bytes) => total + bytes, 0);
+    if (!Number.isSafeInteger(aggregateBytes) || aggregateBytes > BACKUP_SLOT_LIMITS.aggregateDataBytesPerKind) {
+        throw new BackupCapacityExceededError();
+    }
+}
+
 /**
  * A named client backup blob the server persists verbatim so a client can sync it across devices.
  * `data` is opaque (the client's serialized theme/settings) — the server never parses it, and it is
@@ -53,6 +118,42 @@ export interface Backup {
     revision: string;
     createdAt: number;
     updatedAt: number;
+}
+
+/** Preserve historical JSON values on the wire while leaving non-JSON strings opaque. */
+export function backupDataForWire(data: string): unknown {
+    try {
+        return JSON.parse(data);
+    } catch {
+        return data;
+    }
+}
+
+/**
+ * Bound the complete success envelope after JSON escaping and metadata expansion. The 1 KiB
+ * allowance covers the fixed protocol wrapper around this `data` object.
+ */
+export function assertBackupListResponseCapacity(backups: readonly Backup[]): void {
+    let payload: string;
+    try {
+        payload = JSON.stringify({
+            backups: backups.map(({ name, data, revision, createdAt, updatedAt }) => ({
+                name,
+                data: backupDataForWire(data),
+                revision,
+                createdAt,
+                updatedAt
+            })),
+            revisionFence: true
+        });
+    } catch {
+        throw new BackupCapacityExceededError();
+    }
+
+    const maxPayloadBytes = BACKUP_SLOT_LIMITS.listResponseBytes - BACKUP_LIST_ENVELOPE_HEADROOM_BYTES;
+    if (Buffer.byteLength(payload, "utf8") > maxPayloadBytes) {
+        throw new BackupCapacityExceededError();
+    }
 }
 
 /** Result of an upsert — `created` distinguishes a new backup (…-created) from an overwrite (…-updated). */
@@ -94,7 +195,9 @@ export class InMemoryBackupStore implements BackupStore {
     }
 
     async list(kind: BackupKind): Promise<Backup[]> {
-        return [...this.#items.values()].filter(b => b.kind === kind);
+        const backups = [...this.#items.values()].filter(b => b.kind === kind);
+        assertBackupListResponseCapacity(backups);
+        return backups;
     }
 
     async get(kind: BackupKind, name: string): Promise<Backup | null> {
@@ -112,6 +215,13 @@ export class InMemoryBackupStore implements BackupStore {
         ) {
             throw new BackupRevisionConflictError();
         }
+        const kindItems = [...this.#items.values()].filter(backup => backup.kind === kind);
+        assertBackupUpsertCapacity({
+            name,
+            data,
+            existingDataBytes: existing === undefined ? undefined : Buffer.byteLength(existing.data, "utf8"),
+            storedDataBytes: kindItems.map(backup => Buffer.byteLength(backup.data, "utf8"))
+        });
         const now = this.#now();
         const revision = this.#genRevision();
         if (!isBackupRevision(revision) || revision === existing?.revision) {
@@ -125,6 +235,7 @@ export class InMemoryBackupStore implements BackupStore {
             updatedAt: nextBackupUpdatedAt(now, existing?.updatedAt),
             revision
         };
+        assertBackupListResponseCapacity([...kindItems.filter(item => item.name !== name), backup]);
         this.#items.set(key, backup);
         return { backup, created: !existing };
     }
