@@ -214,6 +214,7 @@ test("ServerInfoV1 carries required boolean capability flags", () => {
         legacy_query_auth_deprecated: true,
         legacy_query_auth_removal_date: "2027-02-01",
         supports_message_deleted: false,
+        supports_message_search: true,
         supports_send_contact: true,
         supports_icloud_account: false
     };
@@ -223,6 +224,8 @@ test("ServerInfoV1 carries required boolean capability flags", () => {
     assert.equal(typeof info.supports_download_grants, "boolean");
     assert.equal(info.supports_icloud_account, false);
     assert.equal(typeof info.supports_icloud_account, "boolean");
+    assert.equal(info.supports_message_search, true);
+    assert.equal(typeof info.supports_message_search, "boolean");
 
     // Enforce the capability flag's TYPE at compile time (the runtime asserts above can't, since the
     // literal is hard-coded true): supports_send_contact must be a REQUIRED boolean, never a string
@@ -245,5 +248,13 @@ test("ServerInfoV1 carries required boolean capability flags", () => {
         // @ts-expect-error supports_download_grants is required, not optional
         const missingDownloadGrants: Pick<ServerInfoV1, "supports_download_grants"> = {};
         void missingDownloadGrants;
+        const messageSearch: Pick<ServerInfoV1, "supports_message_search"> = { supports_message_search: true };
+        void messageSearch;
+        // @ts-expect-error supports_message_search must be a boolean, not a string
+        const wrongMessageSearchType: Pick<ServerInfoV1, "supports_message_search"> = { supports_message_search: "yes" };
+        void wrongMessageSearchType;
+        // @ts-expect-error supports_message_search is required, not optional
+        const missingMessageSearch: Pick<ServerInfoV1, "supports_message_search"> = {};
+        void missingMessageSearch;
     `);
 });

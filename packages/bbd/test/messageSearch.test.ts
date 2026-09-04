@@ -10,7 +10,7 @@ function seed(rows: { guid: string; text: string; unixMs: number; fromMe?: 0 | 1
     const db = new Database(":memory:");
     const dateCol = opts.withDate === false ? "" : "date INTEGER,";
     db.exec(
-        `CREATE TABLE message(ROWID INTEGER PRIMARY KEY AUTOINCREMENT, guid TEXT, text TEXT, ${dateCol} is_from_me INTEGER DEFAULT 0);
+        `CREATE TABLE message(ROWID INTEGER PRIMARY KEY AUTOINCREMENT, guid TEXT, text TEXT, ${dateCol} is_from_me INTEGER DEFAULT 0, associated_message_type INTEGER, date_retracted INTEGER);
          CREATE TABLE chat(ROWID INTEGER PRIMARY KEY AUTOINCREMENT, guid TEXT);
          CREATE TABLE chat_message_join(chat_id INTEGER, message_id INTEGER);`
     );
@@ -122,16 +122,123 @@ test("search: a message table with no projectable columns degrades to [] without
     assert.deepEqual(reader(db).search({ limit: 10 }), []);
 });
 
-test("search: a missing `text` column drops the text filter instead of crashing", () => {
-    // Seed a message table WITHOUT a `text` column. The text filter must be skipped
-    // (message.has('text') is false); if that guard were removed the WHERE would
-    // reference a nonexistent `message.text` and sqlite would throw "no such column".
+test("search: a missing `text` column fails closed instead of returning an unfiltered page", () => {
+    // Seed a message table WITHOUT a `text` column. A stale client can still call the endpoint
+    // after the capability goes false, so the reader itself must return no rows rather than
+    // silently dropping the text predicate and exposing unrelated recent messages.
     const db = new Database(":memory:");
     db.exec("CREATE TABLE message(ROWID INTEGER PRIMARY KEY AUTOINCREMENT, guid TEXT, date INTEGER, is_from_me INTEGER DEFAULT 0);");
     db.prepare("INSERT INTO message(guid, date) VALUES (?, ?)").run("g1", unixMsToAppleNanos(1000));
     db.prepare("INSERT INTO message(guid, date) VALUES (?, ?)").run("g2", unixMsToAppleNanos(2000));
-    // The text filter is silently ignored, so all rows come back (newest-first).
-    assert.deepEqual(guids(reader(db).search({ text: "anything", limit: 10 })), ["g2", "g1"]);
+    const searchReader = reader(db);
+    assert.equal(searchReader.supportsTextSearch, false);
+    assert.deepEqual(guids(searchReader.search({ text: "anything", limit: 10 })), []);
+});
+
+test("search: capability requires both text filtering and portable GUID identity", () => {
+    const complete = seed([{ guid: "g1", text: "find me", unixMs: 1000 }]);
+    assert.equal(reader(complete).supportsTextSearch, true);
+
+    const noGuid = new Database(":memory:");
+    noGuid.exec("CREATE TABLE message(ROWID INTEGER PRIMARY KEY AUTOINCREMENT, text TEXT);");
+    assert.equal(reader(noGuid).supportsTextSearch, false);
+
+    const noDate = seed([{ guid: "g1", text: "find me", unixMs: 0 }], { withDate: false });
+    assert.equal(reader(noDate).supportsTextSearch, false);
+
+    const noRouting = new Database(":memory:");
+    noRouting.exec(
+        "CREATE TABLE message(ROWID INTEGER PRIMARY KEY, guid TEXT, text TEXT, date INTEGER); CREATE TABLE chat(ROWID INTEGER PRIMARY KEY, guid TEXT);"
+    );
+    assert.equal(reader(noRouting).supportsTextSearch, false);
+
+    const degradedRoutingSchemas = [
+        {
+            name: "message ROWID",
+            message: "CREATE TABLE message(guid TEXT, text TEXT, date INTEGER)",
+            chat: "CREATE TABLE chat(ROWID INTEGER PRIMARY KEY, guid TEXT)",
+            join: "CREATE TABLE chat_message_join(message_id INTEGER, chat_id INTEGER)"
+        },
+        {
+            name: "chat ROWID",
+            message: "CREATE TABLE message(ROWID INTEGER PRIMARY KEY, guid TEXT, text TEXT, date INTEGER)",
+            chat: "CREATE TABLE chat(guid TEXT)",
+            join: "CREATE TABLE chat_message_join(message_id INTEGER, chat_id INTEGER)"
+        },
+        {
+            name: "chat GUID",
+            message: "CREATE TABLE message(ROWID INTEGER PRIMARY KEY, guid TEXT, text TEXT, date INTEGER)",
+            chat: "CREATE TABLE chat(ROWID INTEGER PRIMARY KEY, display_name TEXT)",
+            join: "CREATE TABLE chat_message_join(message_id INTEGER, chat_id INTEGER)"
+        },
+        {
+            name: "join message_id",
+            message: "CREATE TABLE message(ROWID INTEGER PRIMARY KEY, guid TEXT, text TEXT, date INTEGER)",
+            chat: "CREATE TABLE chat(ROWID INTEGER PRIMARY KEY, guid TEXT)",
+            join: "CREATE TABLE chat_message_join(chat_id INTEGER)"
+        },
+        {
+            name: "join chat_id",
+            message: "CREATE TABLE message(ROWID INTEGER PRIMARY KEY, guid TEXT, text TEXT, date INTEGER)",
+            chat: "CREATE TABLE chat(ROWID INTEGER PRIMARY KEY, guid TEXT)",
+            join: "CREATE TABLE chat_message_join(message_id INTEGER)"
+        }
+    ];
+    for (const degraded of degradedRoutingSchemas) {
+        const db = new Database(":memory:");
+        db.exec(`${degraded.message}; ${degraded.chat}; ${degraded.join};`);
+        assert.equal(reader(db).supportsTextSearch, false, `missing ${degraded.name}`);
+    }
+
+    const malformedRecovery = seed([{ guid: "g1", text: "find me", unixMs: 1000 }]);
+    malformedRecovery.exec("CREATE TABLE chat_recoverable_message_join(delete_date INTEGER);");
+    assert.equal(reader(malformedRecovery).supportsTextSearch, false);
+});
+
+test("search: capability fails closed without the overlay classification column", () => {
+    const db = seed([{ guid: "g1", text: "find me", unixMs: 1000, chatGuid: "chat" }]);
+    db.exec("ALTER TABLE message DROP COLUMN associated_message_type;");
+
+    assert.equal(reader(db).supportsTextSearch, false);
+});
+
+test("search: capability fails closed without the retraction marker column", () => {
+    const db = seed([{ guid: "g1", text: "find me", unixMs: 1000, chatGuid: "chat" }]);
+    db.exec("ALTER TABLE message DROP COLUMN date_retracted;");
+
+    assert.equal(reader(db).supportsTextSearch, false);
+});
+
+test("bounded search: equal timestamps use portable GUID ordering", () => {
+    const db = seed([
+        { guid: "z-guid", text: "same match", unixMs: 1000, chatGuid: "chat" },
+        { guid: "a-guid", text: "same match", unixMs: 1000, chatGuid: "chat" }
+    ]);
+    assert.deepEqual(guids(reader(db).searchBoundedText("match", 10)), ["a-guid", "z-guid"]);
+});
+
+test("bounded search: excludes unroutable, empty-guid, overlay, retracted, and Recently Deleted hits", () => {
+    const db = seed([
+        { guid: "ordinary", text: "private match", unixMs: 1000, chatGuid: "chat" },
+        { guid: "unroutable", text: "private match", unixMs: 2000 },
+        { guid: "empty-guid", text: "private match", unixMs: 3000, chatGuid: "chat" },
+        { guid: "overlay", text: "private match", unixMs: 4000, chatGuid: "chat" },
+        { guid: "retracted", text: "private match", unixMs: 5000, chatGuid: "chat" },
+        { guid: "deleted", text: "private match", unixMs: 6000, chatGuid: "chat" }
+    ]);
+    db.prepare("UPDATE message SET guid = '' WHERE guid = 'empty-guid'").run();
+    db.prepare("UPDATE message SET associated_message_type = 2001 WHERE guid = 'overlay'").run();
+    db.prepare("UPDATE message SET date_retracted = 99 WHERE guid = 'retracted'").run();
+    db.exec(
+        "CREATE TABLE chat_recoverable_message_join(chat_id INTEGER, message_id INTEGER, delete_date INTEGER);"
+    );
+    const deleted = db.prepare("SELECT ROWID FROM message WHERE guid = 'deleted'").get() as { ROWID: number };
+    const chat = db.prepare("SELECT ROWID FROM chat WHERE guid = 'chat'").get() as { ROWID: number };
+    db.prepare(
+        "INSERT INTO chat_recoverable_message_join(chat_id, message_id, delete_date) VALUES (?, ?, ?)"
+    ).run(chat.ROWID, deleted.ROWID, 100);
+
+    assert.deepEqual(guids(reader(db).searchBoundedText("match", 50)), ["ordinary"]);
 });
 
 test("search: a missing `is_from_me` column drops the fromMe filter instead of crashing", () => {

@@ -1869,6 +1869,7 @@ test("server-info returns version aliases and feature/proxy flags", async () => 
     assert.equal(data.legacy_query_auth, false, "an omitted compatibility policy is securely off");
     assert.equal(data.legacy_query_auth_deprecated, true);
     assert.equal(data.supports_message_deleted, false, "capability defaults off when the reader isn't enabled (P6)");
+    assert.equal(data.supports_message_search, false, "capability defaults off without a live searchable reader");
     assert.equal(data.supports_icloud_account, false, "icloud/account capability off when Private API is disabled");
     await app.close();
 });
@@ -1913,6 +1914,31 @@ test("server-info advertises supports_message_deleted when the reader is enabled
     });
     assert.equal(res.json().data.supports_message_deleted, true);
     await app.close();
+});
+
+test("server-info advertises message search only when the live reader supports it", async () => {
+    const store = new InMemoryConfigStore();
+    const operation = (supported: boolean) =>
+        buildTestCoreOperations({
+            configStore: store,
+            version: "9.9.9",
+            supportsMessageSearch: supported
+        });
+
+    for (const [supported, expected] of [
+        [true, true],
+        [false, false]
+    ] as const) {
+        const app = fastifyApp(new OperationRegistry().registerAll(operation(supported)));
+        const response = await app.inject({
+            method: "GET",
+            url: "/api/v1/server/info",
+            headers: { authorization: `Bearer ${PASSWORD}` }
+        });
+        assert.equal(response.statusCode, 200);
+        assert.equal(response.json().data.supports_message_search, expected);
+        await app.close();
+    }
 });
 
 test("server-info surfaces an active proxy while the retired private API stays unavailable", async () => {

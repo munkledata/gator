@@ -1,5 +1,5 @@
 import type DatabaseType from "better-sqlite3";
-import type { ColumnSet } from "./schema";
+import { introspectTable, tableExists, type ColumnSet } from "./schema";
 import {
     type Cursor,
     MAX_PENDING_SCHEDULED_ROW_IDS,
@@ -77,6 +77,10 @@ export interface ReadResult {
 }
 
 const TRACKED_SCHEDULED_QUERY_CHUNK = 400;
+const BOUNDED_SEARCH_MAX_RESULTS = 50;
+const OVERLAY_ASSOCIATED_MESSAGE_TYPES = [
+    1000, 2000, 2001, 2002, 2003, 2004, 2005, 2006, 2007, 3000, 3001, 3002, 3003, 3004, 3005, 3006, 3007
+] as const;
 
 const rowIdOf = (row: Record<string, unknown>): number | null => {
     const value = row["ROWID"];
@@ -110,11 +114,52 @@ export class MessageReader {
     readonly #db: DatabaseType.Database;
     readonly #columns: string[];
     readonly #message: ColumnSet;
+    readonly #supportsTextSearch: boolean;
+    readonly #hasRecoverableMessageJoin: boolean;
 
     constructor(db: DatabaseType.Database, message: ColumnSet) {
         this.#db = db;
         this.#message = message;
         this.#columns = message.project(WANTED_MESSAGE_COLUMNS);
+
+        // The phone can display a remote-only hit only when it has a stable message GUID, a
+        // portable date ordering, and at least one routable chat GUID. Probe every table/column the
+        // bounded query and its mandatory chat hydration use; a partial schema fails closed.
+        let supportsRouting = false;
+        let hasRecoverableMessageJoin = false;
+        try {
+            const chat = introspectTable(db, "chat");
+            const chatMessageJoin = introspectTable(db, "chat_message_join");
+            const recoverableExists = tableExists(db, "chat_recoverable_message_join");
+            const recoverable = recoverableExists
+                ? introspectTable(db, "chat_recoverable_message_join")
+                : undefined;
+            hasRecoverableMessageJoin =
+                recoverable?.has("message_id") === true && recoverable.has("chat_id");
+            supportsRouting =
+                chat.has("ROWID") &&
+                chat.has("guid") &&
+                chatMessageJoin.has("message_id") &&
+                chatMessageJoin.has("chat_id") &&
+                (!recoverableExists || hasRecoverableMessageJoin);
+        } catch {
+            // Schema probing is capability discovery. A transient or malformed source must turn
+            // the feature off rather than make server-info or a stale request throw.
+        }
+        this.#hasRecoverableMessageJoin = hasRecoverableMessageJoin;
+        this.#supportsTextSearch =
+            message.has("ROWID") &&
+            message.has("guid") &&
+            message.has("text") &&
+            message.has("date") &&
+            message.has("associated_message_type") &&
+            message.has("date_retracted") &&
+            supportsRouting;
+    }
+
+    /** Whether this chat.db schema can return identity-stable, routable bounded text hits. */
+    get supportsTextSearch(): boolean {
+        return this.#supportsTextSearch;
     }
 
     #select(): string {
@@ -380,6 +425,10 @@ export class MessageReader {
         sort?: "asc" | "desc";
     }): Record<string, unknown>[] {
         if (this.#columns.length === 0) return [];
+        // A caller that asked for text search must never receive an unfiltered recent-message
+        // page merely because this macOS schema lacks the text column. The public capability is
+        // false for this schema; this is the defense-in-depth path for a stale client request.
+        if (opts.text != null && opts.text !== "" && !this.#message.has("text")) return [];
         const hasDate = this.#message.has("date");
         const params: Record<string, unknown> = { limit: opts.limit, offset: opts.offset ?? 0 };
         const where: string[] = [];
@@ -416,6 +465,48 @@ export class MessageReader {
             `SELECT ${this.#select()} FROM message ${join} ` +
             (where.length ? `WHERE ${where.join(" AND ")} ` : "") +
             `ORDER BY ${orderCol} ${dir}, message.ROWID ${dir} LIMIT @limit OFFSET @offset`;
+        return this.#db.prepare(sql).all(params) as Record<string, unknown>[];
+    }
+
+    /**
+     * Fixed global-search path used only behind `supports_message_search`. Unlike the legacy
+     * multi-filter search, every row has a non-empty GUID and routable chat, and content hidden by
+     * the phone (reaction overlays, retractions, or Recently Deleted) is excluded at the source.
+     */
+    searchBoundedText(text: string, limit = BOUNDED_SEARCH_MAX_RESULTS): Record<string, unknown>[] {
+        if (!this.#supportsTextSearch) return [];
+        if (!Number.isSafeInteger(limit) || limit < 1) return [];
+        const boundedLimit = Math.min(BOUNDED_SEARCH_MAX_RESULTS, limit);
+        const escaped = text.replace(/[\\%_]/g, ch => `\\${ch}`);
+        const params = { text: `%${escaped}%`, limit: boundedLimit };
+        const where = [
+            "typeof(message.guid) = 'text'",
+            "message.guid <> ''",
+            "typeof(message.text) = 'text'",
+            "message.text LIKE @text ESCAPE '\\'",
+            `EXISTS (
+                SELECT 1 FROM chat_message_join cmj
+                JOIN chat ON chat.ROWID = cmj.chat_id
+                WHERE cmj.message_id = message.ROWID
+                  AND typeof(chat.guid) = 'text' AND chat.guid <> ''
+            )`
+        ];
+        if (this.#message.has("associated_message_type")) {
+            where.push(
+                `(message.associated_message_type IS NULL OR message.associated_message_type NOT IN (${OVERLAY_ASSOCIATED_MESSAGE_TYPES.join(", ")}))`
+            );
+        }
+        if (this.#message.has("date_retracted")) {
+            where.push("COALESCE(message.date_retracted, 0) = 0");
+        }
+        if (this.#hasRecoverableMessageJoin) {
+            where.push(
+                "NOT EXISTS (SELECT 1 FROM chat_recoverable_message_join crmj WHERE crmj.message_id = message.ROWID)"
+            );
+        }
+        const sql =
+            `SELECT ${this.#select()} FROM message WHERE ${where.join(" AND ")} ` +
+            "ORDER BY message.date DESC, message.guid ASC, message.ROWID ASC LIMIT @limit";
         return this.#db.prepare(sql).all(params) as Record<string, unknown>[];
     }
 

@@ -53,6 +53,7 @@ const ServerInfoResultSchema = z
         legacy_query_auth_deprecated: z.boolean(),
         legacy_query_auth_removal_date: z.literal(LEGACY_QUERY_AUTH_REMOVAL_DATE),
         supports_message_deleted: z.boolean(),
+        supports_message_search: z.boolean(),
         supports_send_contact: z.boolean(),
         supports_icloud_account: z.boolean(),
         rcs: z.boolean(),
@@ -235,6 +236,8 @@ export interface CoreOperationDeps {
      * degraded read path or an older macOS reports the capability off.
      */
     supportsMessageDeleted?: boolean;
+    /** Whether the live chat.db schema can return routable bounded message text hits. */
+    supportsMessageSearch?: boolean;
 }
 
 /**
@@ -319,6 +322,7 @@ export function buildCoreOperations(deps: CoreOperationDeps): Operation[] {
                         legacy_query_auth_deprecated: true,
                         legacy_query_auth_removal_date: LEGACY_QUERY_AUTH_REMOVAL_DATE,
                         supports_message_deleted: true,
+                        supports_message_search: true,
                         supports_send_contact: false,
                         supports_icloud_account: false,
                         rcs: false,
@@ -352,6 +356,9 @@ export function buildCoreOperations(deps: CoreOperationDeps): Operation[] {
                     // Deletion detection active (Recently-Deleted table present + reader enabled),
                     // so clients may subscribe to `message-deleted` (schema-gaps P6).
                     supports_message_deleted: deps.supportsMessageDeleted ?? false,
+                    // Search is advertised only when the live schema supports message identity,
+                    // portable ordering, visibility filtering, and mandatory chat routing.
+                    supports_message_search: deps.supportsMessageSearch ?? false,
                     // The iMessage `send-contact` path dispatches a generated vCard through the
                     // retired helper, so the legacy cross-service capability must stay unavailable.
                     supports_send_contact: false,

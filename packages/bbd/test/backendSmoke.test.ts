@@ -1625,19 +1625,19 @@ test("composition root boots; ping/health open, password + local-token trusted, 
             "admin-get-findmy-key-status"
         );
         assert.equal(openApi.paths["/api/v1/admin/findmy/keys/import"]?.post?.operationId, "admin-import-findmy-keys");
-        assert.equal(Object.keys(openApi.paths).length, 117, "the complete document has every reviewed path");
+        assert.equal(Object.keys(openApi.paths).length, 118, "the complete document has every reviewed path");
         const operationIds = Object.values(openApi.paths).flatMap(pathItem =>
             Object.values(pathItem).flatMap(operation =>
                 operation.operationId === undefined ? [] : [operation.operationId]
             )
         );
-        assert.equal(operationIds.length, 131, "the complete document has every reviewed operation");
+        assert.equal(operationIds.length, 132, "the complete document has every reviewed operation");
         const manualOperationIds = new Set(MANUAL_ROUTE_CONTRACTS.map(route => route.operationId));
         assert.equal(manualOperationIds.size, 10, "the manual-route inventory remains exact");
         assert.equal(
             operationIds.filter(operationId => !manualOperationIds.has(operationId)).length,
-            121,
-            "the real OperationRegistry contributes exactly 121 operations"
+            122,
+            "the real OperationRegistry contributes exactly 122 operations"
         );
         assert.equal(openApi.components.securitySchemes["apiKey"], undefined, "query-password auth is not advertised");
         assert.doesNotMatch(JSON.stringify(openApi), /[?&](?:password|guid|token)=/i);

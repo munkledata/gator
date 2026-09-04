@@ -297,6 +297,12 @@ export interface ServerInfoV1 {
      */
     supports_message_deleted: boolean;
     /**
+     * Additive: the authenticated `POST /api/v1/message/search/bounded` text-search contract is
+     * usable against this installation's live chat.db schema. Old servers omit this field and
+     * clients must retain their local-only search path.
+     */
+    supports_message_search: boolean;
+    /**
      * Additive: true when the server can build and send a contact card from structured fields —
      * the `send-contact` action (POST /api/v1/message/contact) that assembles a vCard 3.0 on the
      * server and ships it as an attachment. The app feature-detects on this before offering

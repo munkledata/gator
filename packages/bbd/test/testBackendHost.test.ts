@@ -1206,6 +1206,17 @@ test("real backend message reads and actions preserve HTTP and Socket.IO parity 
         ownedRoot = host.userDataPath;
         socket = await connectSocket(host);
 
+        const serverInfoResponse = await host.fetch("/api/v1/server/info");
+        assert.equal(serverInfoResponse.status, 200);
+        const serverInfo = (await serverInfoResponse.json()) as {
+            data: { supports_message_search?: boolean };
+        };
+        assert.equal(
+            serverInfo.data.supports_message_search,
+            true,
+            "real composition advertises bounded search only for its complete routable chat.db schema"
+        );
+
         const callHttpCase = async (scenario: AdapterCase): Promise<unknown> => {
             const init: RequestInit = { method: scenario.operation.method };
             if (scenario.httpInput !== undefined) {
@@ -1290,6 +1301,36 @@ test("real backend message reads and actions preserve HTTP and Socket.IO parity 
                         (data as { messages: Array<{ guid: string }> }).messages.map(message => message.guid),
                         [syntheticMessageGuid]
                     );
+                }
+            },
+            {
+                operation: {
+                    name: "search-messages-bounded",
+                    method: "POST",
+                    path: "/api/v1/message/search/bounded"
+                },
+                url: "/api/v1/message/search/bounded",
+                httpInput: { text: "synthetic", limit: 50 },
+                socketInput: { text: "synthetic", limit: 50 },
+                verify(data) {
+                    const messages = (
+                        data as {
+                            messages: Array<{
+                                guid: string;
+                                chats: Array<{ guid: string }>;
+                                handle: unknown | null;
+                            }>;
+                        }
+                    ).messages;
+                    assert.deepEqual(
+                        messages.map(message => message.guid),
+                        [syntheticMessageGuid]
+                    );
+                    assert.deepEqual(
+                        messages.map(message => message.chats[0]?.guid),
+                        [syntheticChatGuid]
+                    );
+                    assert.equal(messages[0]?.handle, null);
                 }
             },
             {

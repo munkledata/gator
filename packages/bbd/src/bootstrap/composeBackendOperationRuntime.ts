@@ -179,6 +179,7 @@ export function composeBackendOperationRuntime(
             testPush: notifications.testPush,
             // Reflect the live database capability rather than a static advertised flag.
             supportsMessageDeleted: readModel.deletedMessageReader.enabled,
+            supportsMessageSearch: readModel.messageReader.supportsTextSearch,
             capabilityMatrix
         },
         auth: options.access.auth,

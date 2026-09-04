@@ -283,8 +283,8 @@ const HydratedMessageSchema = ChatMessageSchema.extend({
 const MessagePageResult = z.object({ messages: z.array(HydratedMessageSchema) }).strict();
 
 const SEARCH_MESSAGES_DEFAULT_LIMIT = 100;
-// Distinct from the sync cursor (query-messages): a real filtered search over chat.db. All
-// filters optional; no filters = most-recent messages, bounded by limit.
+// Legacy multi-filter search. Keep its deployed v1 request shape intact; the additive bounded route
+// below is the capability-gated contract used by Gator global search.
 const SearchMessagesInput = z.object({
     text: z.string().optional(),
     chatGuid: z.string().optional(),
@@ -297,6 +297,35 @@ const SearchMessagesInput = z.object({
     sort: z.enum(["asc", "desc"]).optional(),
     with: z.union([z.string(), z.array(z.string())]).optional()
 });
+
+const BOUNDED_SEARCH_MESSAGES_LIMIT = 50;
+const BOUNDED_SEARCH_MAX_TEXT_CODE_POINTS = 128;
+const BoundedSearchText = z
+    .string()
+    // A supplementary-plane character uses two UTF-16 code units. This cheap pre-transform bound
+    // still permits 128 of them while preventing normalization work over a near-1 MiB body.
+    .max(256)
+    .transform(value => value.normalize("NFC").trim())
+    .refine(value => Array.from(value).length >= 2, "text must contain at least 2 characters")
+    .refine(
+        value => Array.from(value).length <= BOUNDED_SEARCH_MAX_TEXT_CODE_POINTS,
+        `text must contain at most ${BOUNDED_SEARCH_MAX_TEXT_CODE_POINTS} characters`
+    );
+const BoundedSearchMessagesInput = z
+    .object({
+        text: BoundedSearchText,
+        limit: z.coerce.number().int().min(1).max(BOUNDED_SEARCH_MESSAGES_LIMIT).optional()
+    })
+    .strict();
+const BoundedSearchChatSchema = ChatSchema.extend({ guid: z.string().min(1) }).strict();
+const BoundedSearchMessageSchema = HydratedMessageSchema.extend({
+    guid: z.string().min(1),
+    chats: z.array(BoundedSearchChatSchema).min(1),
+    handle: HandleSchema.nullable()
+}).strict();
+const BoundedSearchMessagePageResult = z
+    .object({ messages: z.array(BoundedSearchMessageSchema).max(BOUNDED_SEARCH_MESSAGES_LIMIT) })
+    .strict();
 
 /**
  * The narrow read surface the RCS merge needs from {@link RcsCacheStore} (Prompt 5) — kept
@@ -860,6 +889,95 @@ export function buildReadOperations(deps: ReadOperationDeps): Operation[] {
                         if (attsByGuid) extra.attachments = attsByGuid.get(String(row["guid"])) ?? [];
                         if (attDims) extra.attachmentDimensions = attDims;
                         return serializeMessage(row, extra);
+                    })
+                };
+            }
+        }),
+        defineContractOperation({
+            name: "search-messages-bounded",
+            method: "POST",
+            path: "/api/v1/message/search/bounded",
+            auth: true,
+            input: BoundedSearchMessagesInput,
+            outputSchema: BoundedSearchMessagePageResult,
+            examples: [
+                {
+                    name: "bounded-message-search",
+                    input: { text: "meeting", limit: 50 },
+                    output: {
+                        messages: [
+                            {
+                                guid: "message-guid-42",
+                                originalROWID: 42,
+                                text: "Meeting at 3",
+                                subject: null,
+                                dateCreated: 1_800_000_000_000,
+                                dateRead: null,
+                                dateDelivered: null,
+                                dateEdited: null,
+                                dateRetracted: null,
+                                isFromMe: false,
+                                isDelivered: true,
+                                isRead: false,
+                                isSent: false,
+                                wasDeliveredQuietly: false,
+                                didNotifyRecipient: false,
+                                isAudioMessage: false,
+                                itemType: 0,
+                                groupTitle: null,
+                                groupActionType: null,
+                                associatedMessageGuid: null,
+                                associatedMessageType: null,
+                                associatedMessageEmoji: null,
+                                balloonBundleId: null,
+                                expressiveSendStyleId: null,
+                                threadOriginatorGuid: null,
+                                partCount: null,
+                                chats: [
+                                    {
+                                        guid: "iMessage;-;+15551234567",
+                                        chatIdentifier: "+15551234567",
+                                        displayName: null,
+                                        style: 45,
+                                        isArchived: false,
+                                        groupId: null
+                                    }
+                                ],
+                                handle: null
+                            }
+                        ]
+                    }
+                }
+            ],
+            summary: "Bounded message text search with mandatory chat routing (newest-first)",
+            handler: (_ctx, input) => {
+                const messages = deps.messageReader.searchBoundedText(
+                    input.text,
+                    input.limit ?? BOUNDED_SEARCH_MESSAGES_LIMIT
+                );
+                const rowIds = messages.map(row => Number(row["ROWID"]));
+                const chatsByMsg = deps.chatReader.getChatsForMessages(rowIds);
+                const handleIds = [
+                    ...new Set(
+                        messages.map(row => Number(row["handle_id"])).filter(id => Number.isFinite(id) && id > 0)
+                    )
+                ];
+                const handlesByRowId = deps.handleReader.getHandlesByRowIds(handleIds);
+
+                return {
+                    messages: messages.map(row => {
+                        const chats = (chatsByMsg.get(Number(row["ROWID"])) ?? []).filter(
+                            chat => typeof chat["guid"] === "string" && chat["guid"].length > 0
+                        );
+                        const serialized = serializeMessage(row, {
+                            chats,
+                            handle: handlesByRowId.get(Number(row["handle_id"])) ?? null
+                        });
+                        return {
+                            ...serialized,
+                            chats: serialized.chats ?? [],
+                            handle: serialized.handle ?? null
+                        };
                     })
                 };
             }

@@ -102,7 +102,8 @@ function seedTwoChats(): Database.Database {
         CREATE TABLE chat(ROWID INTEGER PRIMARY KEY AUTOINCREMENT, guid TEXT, chat_identifier TEXT,
             display_name TEXT, style INTEGER, is_archived INTEGER DEFAULT 0, group_id TEXT);
         CREATE TABLE message(ROWID INTEGER PRIMARY KEY AUTOINCREMENT, guid TEXT, text TEXT, date INTEGER,
-            handle_id INTEGER DEFAULT 0, is_from_me INTEGER DEFAULT 0, associated_message_type INTEGER DEFAULT 0);
+            handle_id INTEGER DEFAULT 0, is_from_me INTEGER DEFAULT 0, associated_message_type INTEGER DEFAULT 0,
+            date_retracted INTEGER DEFAULT 0);
         CREATE TABLE chat_message_join(chat_id INTEGER, message_id INTEGER);
         CREATE TABLE chat_handle_join(chat_id INTEGER, handle_id INTEGER);
         CREATE TABLE handle(ROWID INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT, country TEXT, service TEXT, uncanonicalized_id TEXT);
@@ -1186,6 +1187,30 @@ test("search-messages: text LIKE filter returns only matching messages, newest-f
     assert.deepEqual(msgs.map(m => m.guid), ["b-old", "a-old"]);
 });
 
+test("search-messages-bounded: input and output stay inside the fixed global-search budget", () => {
+    const operation = ops(seedTwoChats())("search-messages-bounded");
+    assert.deepEqual(operation.input.parse({ text: "  cafe\u0301  " }), { text: "café" });
+
+    for (const input of [
+        { text: "x" },
+        { text: "x".repeat(129) },
+        { text: "valid", limit: 51 },
+        { text: "valid", offset: 1 },
+        { text: "valid", with: ["chats"] },
+        { text: "valid", unknown: true }
+    ]) {
+        assert.equal(operation.input.safeParse(input).success, false, JSON.stringify(input));
+    }
+
+    const exampleMessage = (operation.examples?.[0]?.output as { messages: unknown[] }).messages[0];
+    assert.ok(operation.outputSchema);
+    assert.equal(
+        operation.outputSchema.safeParse({ messages: Array.from({ length: 51 }, () => exampleMessage) }).success,
+        false,
+        "a dependency cannot make the response exceed the app's 50-row merge budget"
+    );
+});
+
 test("search-messages: chatGuid filter scopes to one chat (via chat_message_join)", async () => {
     const by = ops(seedTwoChats());
     const r = await executeOperation(
@@ -1212,11 +1237,14 @@ test("search-messages: ascending sort + limit/offset page the results", async ()
     assert.deepEqual(msgs.map(m => m.guid), ["b-old", "a-new"]);
 });
 
-test("search-messages: no filters returns most-recent messages bounded by limit", async () => {
+test("search-messages: preserves the deployed unfiltered recent-message request", async () => {
     const by = ops(seedTwoChats());
     const r = await executeOperation(by("search-messages"), { input: { limit: 1 }, credential: "pw" }, ctx, auth);
-    const msgs = (r.data as { messages: { guid: string }[] }).messages;
-    assert.deepEqual(msgs.map(m => m.guid), ["b-new"], "newest overall");
+    assert.equal(r.status, 200);
+    assert.deepEqual(
+        (r.data as { messages: { guid: string }[] }).messages.map(message => message.guid),
+        ["b-new"]
+    );
 });
 
 test("search-messages: hydration (with: handle) attaches the sender", async () => {
@@ -1229,6 +1257,34 @@ test("search-messages: hydration (with: handle) attaches the sender", async () =
     );
     const msg = (r.data as { messages: { handle?: { address: string } }[] }).messages[0]!;
     assert.equal(msg.handle?.address, "+2222");
+});
+
+test("search-messages-bounded: returns only matching rows with mandatory chat and handle hydration", async () => {
+    const by = ops(seedTwoChats());
+    const r = await executeOperation(
+        by("search-messages-bounded"),
+        { input: { text: "old", limit: 50 }, credential: "pw" },
+        ctx,
+        auth
+    );
+    assert.equal(r.status, 200);
+    const messages = (
+        r.data as {
+            messages: { guid: string; chats: { guid: string }[]; handle: { address: string } | null }[];
+        }
+    ).messages;
+    assert.deepEqual(
+        messages.map(message => message.guid),
+        ["b-old", "a-old"]
+    );
+    assert.deepEqual(
+        messages.map(message => message.chats[0]?.guid),
+        ["iMessage;-;+2222", "iMessage;-;+1111"]
+    );
+    assert.deepEqual(
+        messages.map(message => message.handle?.address),
+        ["+2222", "+1111"]
+    );
 });
 
 /**
