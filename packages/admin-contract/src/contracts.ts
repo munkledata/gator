@@ -1,5 +1,17 @@
 import { z } from "zod";
-import { STATS_RANGES } from "@bluebubbles/protocol";
+import {
+    MESSAGE_PART_ATTACHMENT_GUID_MAX_UTF8_BYTES,
+    MESSAGE_PART_INDEX_MAX,
+    MESSAGE_PART_TOPOLOGY_MAX_OWNERSHIP,
+    MESSAGE_PART_TOPOLOGY_MAX_PARTS,
+    MESSAGE_SUMMARY_MAX_REVISIONS_PER_PART,
+    MESSAGE_SUMMARY_MAX_TOTAL_REVISIONS,
+    MESSAGE_SUMMARY_REVISION_TEXT_MAX_UTF8_BYTES,
+    RCS_ATTEMPT_GUID_MAX_CHARS,
+    RCS_CLIENT_ATTEMPT_GENERATION_MAX,
+    RCS_TEMP_GUID_MAX_BYTES,
+    STATS_RANGES
+} from "@bluebubbles/protocol";
 import {
     ADMIN_CAPABILITY_ARCHITECTURE_VALUES,
     ADMIN_CAPABILITY_DEFINITIONS,
@@ -22,6 +34,7 @@ import {
 } from "./configPatchKeys";
 import {
     DEVICE_CREDENTIAL_SCOPE_VALUES,
+    isDeviceCredentialToken,
     type DeviceCredentialScope
 } from "./deviceCredentials";
 import {
@@ -224,6 +237,8 @@ export const SanitizedConfigResultSchema = z
     .object({
         configSchemaVersion: z.literal(1),
         setupState: z.enum(["required", "complete"]),
+        /** Credential-free signal; the reusable password/verifier itself is never projected. */
+        passwordConfigured: z.boolean(),
         socketPort: ConfigPortSchema,
         serverAddress: z.string(),
         autoCaffeinate: z.boolean(),
@@ -345,7 +360,7 @@ export type ConfigSnapshotResult = z.infer<typeof ConfigSnapshotResultSchema>;
  * legacy Zrok fields for older JavaScript callers without advertising them as current UI inputs.
  */
 export type ConfigPatch = Readonly<
-    Partial<SanitizedConfigResult> & {
+    Partial<Omit<SanitizedConfigResult, "passwordConfigured">> & {
         config_schema_version?: 1;
         setup_state?: "required" | "complete";
         password?: string;
@@ -376,18 +391,16 @@ const AdminCapabilityDefinitionShape = {
     label: z.string().min(1).max(128),
     description: z.string().min(1).max(512),
     status: z.enum(ADMIN_CAPABILITY_STATUS_VALUES),
-    transports: z.array(z.enum(ADMIN_CAPABILITY_TRANSPORT_VALUES)).max(
-        ADMIN_CAPABILITY_TRANSPORT_VALUES.length
-    ),
-    listeners: z.array(z.enum(ADMIN_CAPABILITY_LISTENER_VALUES)).max(
-        ADMIN_CAPABILITY_LISTENER_VALUES.length
-    ),
-    architectures: z.array(z.enum(ADMIN_CAPABILITY_ARCHITECTURE_VALUES)).min(1).max(
-        ADMIN_CAPABILITY_ARCHITECTURE_VALUES.length
-    ),
-    modes: z.array(z.enum(ADMIN_CAPABILITY_DEPLOYMENT_MODE_VALUES)).min(1).max(
-        ADMIN_CAPABILITY_DEPLOYMENT_MODE_VALUES.length
-    ),
+    transports: z.array(z.enum(ADMIN_CAPABILITY_TRANSPORT_VALUES)).max(ADMIN_CAPABILITY_TRANSPORT_VALUES.length),
+    listeners: z.array(z.enum(ADMIN_CAPABILITY_LISTENER_VALUES)).max(ADMIN_CAPABILITY_LISTENER_VALUES.length),
+    architectures: z
+        .array(z.enum(ADMIN_CAPABILITY_ARCHITECTURE_VALUES))
+        .min(1)
+        .max(ADMIN_CAPABILITY_ARCHITECTURE_VALUES.length),
+    modes: z
+        .array(z.enum(ADMIN_CAPABILITY_DEPLOYMENT_MODE_VALUES))
+        .min(1)
+        .max(ADMIN_CAPABILITY_DEPLOYMENT_MODE_VALUES.length),
     liveValidation: z.enum(ADMIN_CAPABILITY_LIVE_VALIDATION_VALUES)
 };
 const AdminAvailableCapabilitySchema = z
@@ -425,9 +438,7 @@ export const AdminCapabilityMatrixResultSchema = z
                 localAdminAvailable: z.boolean()
             })
             .strict(),
-        capabilities: z.array(AdminCapabilityEntrySchema).length(
-            ADMIN_CAPABILITY_DEFINITIONS.length
-        )
+        capabilities: z.array(AdminCapabilityEntrySchema).length(ADMIN_CAPABILITY_DEFINITIONS.length)
     })
     .strict()
     .superRefine((matrix, context) => {
@@ -474,13 +485,13 @@ export const AdminCapabilityMatrixResultSchema = z
             const staticUnavailableReason = expected
                 ? staticUnavailableReasonForCapability(expected, matrix.runtime)
                 : null;
-            const requiredRuntimeUnavailableReason = expected && !staticUnavailableReason
-                ? requiredRuntimeUnavailableReasonForCapability(expected.id, matrix.runtime)
-                : null;
+            const requiredRuntimeUnavailableReason =
+                expected && !staticUnavailableReason
+                    ? requiredRuntimeUnavailableReasonForCapability(expected.id, matrix.runtime)
+                    : null;
             if (
                 staticUnavailableReason &&
-                (entry.availability !== "unavailable" ||
-                    entry.unavailableReason !== staticUnavailableReason)
+                (entry.availability !== "unavailable" || entry.unavailableReason !== staticUnavailableReason)
             ) {
                 context.addIssue({
                     code: z.ZodIssueCode.custom,
@@ -491,8 +502,7 @@ export const AdminCapabilityMatrixResultSchema = z
             if (
                 !staticUnavailableReason &&
                 requiredRuntimeUnavailableReason &&
-                (entry.availability !== "unavailable" ||
-                    entry.unavailableReason !== requiredRuntimeUnavailableReason)
+                (entry.availability !== "unavailable" || entry.unavailableReason !== requiredRuntimeUnavailableReason)
             ) {
                 context.addIssue({
                     code: z.ZodIssueCode.custom,
@@ -504,11 +514,7 @@ export const AdminCapabilityMatrixResultSchema = z
                 !staticUnavailableReason &&
                 !requiredRuntimeUnavailableReason &&
                 entry.availability === "unavailable" &&
-                !isAllowedDynamicUnavailableReasonForCapability(
-                    entry.id,
-                    matrix.runtime,
-                    entry.unavailableReason
-                )
+                !isAllowedDynamicUnavailableReasonForCapability(entry.id, matrix.runtime, entry.unavailableReason)
             ) {
                 context.addIssue({
                     code: z.ZodIssueCode.custom,
@@ -553,24 +559,13 @@ export const AutoStartRuntimeStatusSchema = z.union([
     z
         .object({
             configuredMethod: z.literal("login-item"),
-            state: z.enum([
-                "reconciling",
-                "enabled_next_login",
-                "program_unavailable",
-                "failed",
-                "outcome_unconfirmed"
-            ])
+            state: z.enum(["reconciling", "enabled_next_login", "program_unavailable", "failed", "outcome_unconfirmed"])
         })
         .strict(),
     z
         .object({
             configuredMethod: z.literal("unset"),
-            state: z.enum([
-                "reconciling",
-                "disabled_next_login",
-                "failed",
-                "outcome_unconfirmed"
-            ])
+            state: z.enum(["reconciling", "disabled_next_login", "failed", "outcome_unconfirmed"])
         })
         .strict()
 ]);
@@ -674,9 +669,7 @@ export const AttachmentCacheClearResultSchema = z
     });
 export type AttachmentCacheClearResult = z.infer<typeof AttachmentCacheClearResultSchema>;
 
-export const StatisticsSnapshotInputSchema = z
-    .object({ range: z.enum(STATS_RANGES) })
-    .strict();
+export const StatisticsSnapshotInputSchema = z.object({ range: z.enum(STATS_RANGES) }).strict();
 export type StatisticsSnapshotInput = z.infer<typeof StatisticsSnapshotInputSchema>;
 
 export const StatisticsSnapshotResultSchema = z
@@ -741,14 +734,10 @@ export const SendTestNotificationResultSchema = z
     });
 export type SendTestNotificationResult = z.infer<typeof SendTestNotificationResultSchema>;
 
-export const AdminRemoveDeviceInputSchema = z
-    .object({ id: z.string().min(1).max(256) })
-    .strict();
+export const AdminRemoveDeviceInputSchema = z.object({ id: z.string().min(1).max(256) }).strict();
 export type AdminRemoveDeviceInput = z.infer<typeof AdminRemoveDeviceInputSchema>;
 
-export const AdminRemoveDeviceResultSchema = z
-    .object({ removed: z.string().min(1).max(256) })
-    .strict();
+export const AdminRemoveDeviceResultSchema = z.object({ removed: z.string().min(1).max(256) }).strict();
 export type AdminRemoveDeviceResult = z.infer<typeof AdminRemoveDeviceResultSchema>;
 
 export const PurgeDevicesResultSchema = z.object({ removed: z.number().int().nonnegative() }).strict();
@@ -799,14 +788,12 @@ export const IssueDeviceCredentialResultSchema = z
     .object({
         credential: DeviceCredentialSummarySchema,
         /** Returned once. Only its SHA-256 verifier is retained by the daemon. */
-        token: z.string().regex(/^bbd_device_v1_[A-Za-z0-9_-]{43}$/)
+        token: z.string().refine(isDeviceCredentialToken, "device credential token is invalid")
     })
     .strict();
 export type IssueDeviceCredentialResult = z.infer<typeof IssueDeviceCredentialResultSchema>;
 
-export const RevokeDeviceCredentialInputSchema = z
-    .object({ id: z.string().uuid() })
-    .strict();
+export const RevokeDeviceCredentialInputSchema = z.object({ id: z.string().uuid() }).strict();
 export type RevokeDeviceCredentialInput = z.infer<typeof RevokeDeviceCredentialInputSchema>;
 
 export const RevokeDeviceCredentialResultSchema = z
@@ -828,9 +815,7 @@ export const WebPushSubjectSchema = z.string().transform((value, context) => {
 });
 export type WebPushSubject = z.infer<typeof WebPushSubjectSchema>;
 
-export const GenerateVapidKeysInputSchema = z
-    .object({ subject: WebPushSubjectSchema.optional() })
-    .strict();
+export const GenerateVapidKeysInputSchema = z.object({ subject: WebPushSubjectSchema.optional() }).strict();
 export type GenerateVapidKeysInput = z.infer<typeof GenerateVapidKeysInputSchema>;
 
 export const GenerateVapidKeysResultSchema = z
@@ -887,9 +872,7 @@ const FcmOAuthClientIdSchema = z
     .max(2_048, FCM_OAUTH_CLIENT_VALIDATION_MESSAGE)
     .transform(value => value.trim() || undefined)
     .refine(
-        value =>
-            value === undefined ||
-            (value.length <= 1_024 && /^[A-Za-z0-9._-]+$/.test(value)),
+        value => value === undefined || (value.length <= 1_024 && /^[A-Za-z0-9._-]+$/.test(value)),
         FCM_OAUTH_CLIENT_VALIDATION_MESSAGE
     )
     .optional();
@@ -902,9 +885,7 @@ export const SetFcmOAuthClientInputSchema = z
     .strict();
 export type SetFcmOAuthClientInput = z.infer<typeof SetFcmOAuthClientInputSchema>;
 
-export const SetFcmOAuthClientResultSchema = z
-    .object({ success: z.literal(true), configured: z.boolean() })
-    .strict();
+export const SetFcmOAuthClientResultSchema = z.object({ success: z.literal(true), configured: z.boolean() }).strict();
 export type SetFcmOAuthClientResult = z.infer<typeof SetFcmOAuthClientResultSchema>;
 
 export const StartFirebaseSetupInputSchema = z.object({}).strict();
@@ -920,10 +901,7 @@ export const StartFirebaseSetupResultSchema = z.discriminatedUnion("success", [
     z
         .object({
             success: z.literal(false),
-            message: z.enum([
-                FIREBASE_SETUP_MISSING_CLIENT_MESSAGE,
-                FIREBASE_SETUP_START_FAILED_MESSAGE
-            ])
+            message: z.enum([FIREBASE_SETUP_MISSING_CLIENT_MESSAGE, FIREBASE_SETUP_START_FAILED_MESSAGE])
         })
         .strict()
 ]);
@@ -939,9 +917,7 @@ export const FirebaseSetupStateSchema = z.discriminatedUnion("status", [
 ]);
 export type FirebaseSetupState = z.infer<typeof FirebaseSetupStateSchema>;
 
-const GloballyPublicIpv4Schema = z
-    .string()
-    .refine(isCanonicalGloballyPublicIpv4, "public IPv4 address is invalid");
+const GloballyPublicIpv4Schema = z.string().refine(isCanonicalGloballyPublicIpv4, "public IPv4 address is invalid");
 
 export const PublicIpResultSchema = z.object({ ip: GloballyPublicIpv4Schema.nullable() }).strict();
 export type PublicIpResult = z.infer<typeof PublicIpResultSchema>;
@@ -1049,7 +1025,10 @@ export const ContactSchema = z
         phoneNumbers: z.array(z.string()),
         emails: z.array(z.string()),
         hasAvatar: z.boolean(),
-        avatarEtag: z.string().regex(/^[a-f0-9]{40}$/).nullable()
+        avatarEtag: z
+            .string()
+            .regex(/^[a-f0-9]{40}$/)
+            .nullable()
     })
     .strict();
 export type Contact = z.infer<typeof ContactSchema>;
@@ -1057,22 +1036,13 @@ export type Contact = z.infer<typeof ContactSchema>;
 export const ContactsResultSchema = z.object({ contacts: z.array(ContactSchema) }).strict();
 export type ContactsResult = z.infer<typeof ContactsResultSchema>;
 
-export const QueryContactsInputSchema = z
-    .object({ addresses: z.array(z.string().min(1)).min(1) })
-    .strict();
+export const QueryContactsInputSchema = z.object({ addresses: z.array(z.string().min(1)).min(1) }).strict();
 export type QueryContactsInput = z.infer<typeof QueryContactsInputSchema>;
 
-export const ContactPermissionStatusSchema = z.enum([
-    "authorized",
-    "denied",
-    "restricted",
-    "not determined"
-]);
+export const ContactPermissionStatusSchema = z.enum(["authorized", "denied", "restricted", "not determined"]);
 export type ContactPermissionStatus = z.infer<typeof ContactPermissionStatusSchema>;
 
-export const ContactPermissionResultSchema = z
-    .object({ status: ContactPermissionStatusSchema })
-    .strict();
+export const ContactPermissionResultSchema = z.object({ status: ContactPermissionStatusSchema }).strict();
 export type ContactPermissionResult = z.infer<typeof ContactPermissionResultSchema>;
 
 const RuntimeStatusNameSchema = z.string().min(1).max(128);
@@ -1276,11 +1246,7 @@ export const TlsRuntimeStatusSchema = z
                 message: "configured and effective listener enablement differ"
             });
         }
-        if (
-            status.serving &&
-            status.boundPort !== status.configuredPort &&
-            !status.restartRequired
-        ) {
+        if (status.serving && status.boundPort !== status.configuredPort && !status.restartRequired) {
             context.addIssue({
                 code: z.ZodIssueCode.custom,
                 path: ["restartRequired"],
@@ -1423,10 +1389,9 @@ const RcsStatusRunningSchema = z
         connected: z.boolean(),
         state: z.enum(RCS_SIDECAR_STATES),
         phoneID: z.string().refine(isBoundedRcsPhoneId, "phoneID must be a bounded opaque identifier"),
-        lastPhoneResponse: z.string().refine(
-            isRcsLastPhoneResponse,
-            "lastPhoneResponse must be empty or a bounded offset-aware timestamp"
-        ),
+        lastPhoneResponse: z
+            .string()
+            .refine(isRcsLastPhoneResponse, "lastPhoneResponse must be empty or a bounded offset-aware timestamp"),
         phoneResponding: z.boolean(),
         browserActive: z.boolean()
     })
@@ -1473,9 +1438,7 @@ export type RcsStatusResult = z.infer<typeof RcsStatusResultSchema>;
 export const RcsPairStatusInputSchema = z.object({}).strict();
 export type RcsPairStatusInput = z.infer<typeof RcsPairStatusInputSchema>;
 
-const RcsPairStateOnlySchema = z
-    .object({ state: z.enum(["idle", "awaiting_cookies", "pairing", "paired"]) })
-    .strict();
+const RcsPairStateOnlySchema = z.object({ state: z.enum(["idle", "awaiting_cookies", "pairing", "paired"]) }).strict();
 const RcsPairAwaitingEmojiSchema = z
     .object({
         state: z.literal("awaiting_emoji"),
@@ -1574,11 +1537,7 @@ const MessageBackupRootSchema = z
     .max(MESSAGE_BACKUP_STRING_MAX_LENGTH)
     .refine(value => value.trim().length > 0, "Message Backup root must not be blank");
 const MessageBackupStringSchema = z.string().max(MESSAGE_BACKUP_STRING_MAX_LENGTH);
-const MessageBackupTimestampSchema = z
-    .number()
-    .int()
-    .nonnegative()
-    .max(MESSAGE_BACKUP_RENDERABLE_TIMESTAMP_MAX);
+const MessageBackupTimestampSchema = z.number().int().nonnegative().max(MESSAGE_BACKUP_RENDERABLE_TIMESTAMP_MAX);
 
 export const MessageBackupEmptyInputSchema = z.object({}).strict();
 export type MessageBackupEmptyInput = z.infer<typeof MessageBackupEmptyInputSchema>;
@@ -1615,22 +1574,14 @@ export const RunMessageBackupNowResultSchema = z
                 message: "a started backup cannot also be busy or already running"
             });
         }
-        if (
-            result.busy === "connection-test" &&
-            (result.alreadyRunning || result.runId !== undefined)
-        ) {
+        if (result.busy === "connection-test" && (result.alreadyRunning || result.runId !== undefined)) {
             context.addIssue({
                 code: z.ZodIssueCode.custom,
                 path: ["busy"],
                 message: "a connection test does not own a backup run"
             });
         }
-        if (
-            !result.started &&
-            !result.alreadyRunning &&
-            result.busy === undefined &&
-            result.runId !== undefined
-        ) {
+        if (!result.started && !result.alreadyRunning && result.busy === undefined && result.runId !== undefined) {
             context.addIssue({
                 code: z.ZodIssueCode.custom,
                 path: ["runId"],
@@ -1716,9 +1667,7 @@ export type WebhookResult = z.infer<typeof WebhookResultSchema>;
 
 export const ListWebhooksInputSchema = z.object({}).strict();
 export type ListWebhooksInput = z.infer<typeof ListWebhooksInputSchema>;
-export const ListWebhooksResultSchema = z
-    .object({ webhooks: z.array(WebhookResultSchema) })
-    .strict();
+export const ListWebhooksResultSchema = z.object({ webhooks: z.array(WebhookResultSchema) }).strict();
 export type ListWebhooksResult = z.infer<typeof ListWebhooksResultSchema>;
 
 export const CreateWebhookInputSchema = z
@@ -1746,11 +1695,7 @@ export type UpdateWebhookInput = z.infer<typeof UpdateWebhookInputSchema>;
 
 export const DeleteWebhookInputSchema = z
     .object({
-        id: z
-            .string()
-            .min(1)
-            .max(256)
-            .refine(isWebhookDeletionId, "id must be a path-safe webhook identifier")
+        id: z.string().min(1).max(256).refine(isWebhookDeletionId, "id must be a path-safe webhook identifier")
     })
     .strict();
 export type DeleteWebhookInput = z.infer<typeof DeleteWebhookInputSchema>;
@@ -1762,14 +1707,16 @@ export type DeleteWebhookResult = z.infer<typeof DeleteWebhookResultSchema>;
  * Existing `get-chats` input. Unknown hydration tokens remain forward-compatible and unknown
  * top-level keys keep Zod's established strip behavior; changing either would break legacy clients.
  */
-export const QueryChatsInputSchema = z.object({
-    with: z.array(z.string()).optional(),
-    limit: z.coerce.number().int().min(1).max(1000).optional(),
-    offset: z.coerce.number().int().min(0).max(Number.MAX_SAFE_INTEGER).optional()
-}).refine(
-    input => input.limit === undefined || (input.offset ?? 0) <= Number.MAX_SAFE_INTEGER - input.limit,
-    "offset plus limit must be a safe integer"
-);
+export const QueryChatsInputSchema = z
+    .object({
+        with: z.array(z.string()).optional(),
+        limit: z.coerce.number().int().min(1).max(1000).optional(),
+        offset: z.coerce.number().int().min(0).max(Number.MAX_SAFE_INTEGER).optional()
+    })
+    .refine(
+        input => input.limit === undefined || (input.offset ?? 0) <= Number.MAX_SAFE_INTEGER - input.limit,
+        "offset plus limit must be a safe integer"
+    );
 export type QueryChatsInput = z.infer<typeof QueryChatsInputSchema>;
 
 const QueryChatsHandleSchema = z
@@ -1798,18 +1745,41 @@ const QueryChatsAttachmentSchema = z
     .strict();
 
 const QueryChatsNullableFiniteNumberSchema = z.number().finite().nullable();
+const QueryChatsBoundedUtf8StringSchema = (maxBytes: number) =>
+    z.string().refine(value => {
+        const encoded = new TextEncoder().encode(value);
+        return encoded.byteLength <= maxBytes && new TextDecoder().decode(encoded) === value;
+    }, `must be well-formed UTF-8 up to ${maxBytes} bytes`);
 const QueryChatsMessageRevisionSchema = z
     .object({
         date: QueryChatsNullableFiniteNumberSchema,
-        text: z.string().nullable()
+        text: QueryChatsBoundedUtf8StringSchema(MESSAGE_SUMMARY_REVISION_TEXT_MAX_UTF8_BYTES).nullable()
     })
     .strict();
 const QueryChatsMessageSummaryInfoSchema = z
     .object({
         editedParts: z
-            .record(z.coerce.number().int().nonnegative(), z.array(QueryChatsMessageRevisionSchema))
+            .record(
+                z.coerce.number().int().min(0).max(MESSAGE_PART_INDEX_MAX),
+                z.array(QueryChatsMessageRevisionSchema).min(1).max(MESSAGE_SUMMARY_MAX_REVISIONS_PER_PART)
+            )
+            .refine(
+                value =>
+                    Object.keys(value).length <= MESSAGE_PART_TOPOLOGY_MAX_PARTS &&
+                    Object.values(value).reduce((total, revisions) => total + revisions.length, 0) <=
+                        MESSAGE_SUMMARY_MAX_TOTAL_REVISIONS,
+                "edited part history exceeds aggregate bounds"
+            )
             .optional(),
-        retractedParts: z.array(z.number().int()).optional()
+        retractedParts: z
+            .array(z.number().int().min(0).max(MESSAGE_PART_INDEX_MAX))
+            .max(MESSAGE_PART_TOPOLOGY_MAX_PARTS)
+            .refine(values => new Set(values).size === values.length, "retracted part indexes must be unique")
+            .refine(
+                values => values.every((value, position) => position === 0 || value > values[position - 1]!),
+                "retracted part indexes must be strictly increasing"
+            )
+            .optional()
     })
     .strict();
 const QueryChatsUrlPreviewSchema = z
@@ -1825,12 +1795,133 @@ const QueryChatsUrlPreviewSchema = z
         videoUrl: z.string().nullable()
     })
     .strict();
-const QueryChatsPayloadDataSchema = z
-    .object({ urlData: z.array(QueryChatsUrlPreviewSchema) })
-    .strict();
+const QueryChatsPayloadDataSchema = z.object({ urlData: z.array(QueryChatsUrlPreviewSchema) }).strict();
+const QueryChatsAttachmentGuidSchema = z
+    .string()
+    .min(1)
+    .refine(value => {
+        const encoded = new TextEncoder().encode(value);
+        return (
+            encoded.byteLength <= MESSAGE_PART_ATTACHMENT_GUID_MAX_UTF8_BYTES &&
+            new TextDecoder().decode(encoded) === value
+        );
+    }, `attachment GUID must be well-formed UTF-8 up to ${MESSAGE_PART_ATTACHMENT_GUID_MAX_UTF8_BYTES} bytes`);
+const QueryChatsMessagePartTopologySchema = z
+    .object({
+        complete: z.boolean(),
+        originalPartIndexes: z
+            .array(z.number().int().min(0).max(MESSAGE_PART_INDEX_MAX))
+            .max(MESSAGE_PART_TOPOLOGY_MAX_PARTS)
+            .refine(values => new Set(values).size === values.length),
+        currentParts: z
+            .array(
+                z
+                    .object({
+                        index: z.number().int().min(0).max(MESSAGE_PART_INDEX_MAX),
+                        kind: z.enum(["text", "attachment", "unknown"]),
+                        attachmentGuids: z
+                            .array(QueryChatsAttachmentGuidSchema)
+                            .max(MESSAGE_PART_TOPOLOGY_MAX_OWNERSHIP)
+                            .refine(values => new Set(values).size === values.length)
+                            .optional()
+                    })
+                    .strict()
+            )
+            .max(MESSAGE_PART_TOPOLOGY_MAX_PARTS)
+            .refine(parts => new Set(parts.map(part => part.index)).size === parts.length),
+        attachmentOwnership: z
+            .array(
+                z
+                    .object({
+                        attachmentGuid: QueryChatsAttachmentGuidSchema,
+                        partIndex: z.number().int().min(0).max(MESSAGE_PART_INDEX_MAX)
+                    })
+                    .strict()
+            )
+            .max(MESSAGE_PART_TOPOLOGY_MAX_OWNERSHIP)
+            .refine(owners => new Set(owners.map(owner => owner.attachmentGuid)).size === owners.length)
+    })
+    .strict()
+    .superRefine((topology, ctx) => {
+        const totalCurrentAttachmentGuids = topology.currentParts.reduce(
+            (total, part) => total + (part.attachmentGuids?.length ?? 0),
+            0
+        );
+        if (totalCurrentAttachmentGuids > MESSAGE_PART_TOPOLOGY_MAX_OWNERSHIP) {
+            ctx.addIssue({
+                code: "custom",
+                path: ["currentParts"],
+                message: "aggregate current attachment GUIDs exceed ownership bounds"
+            });
+        }
+        if (!topology.complete) return;
+
+        const original = new Set(topology.originalPartIndexes);
+        const owners = new Map(topology.attachmentOwnership.map(owner => [owner.attachmentGuid, owner.partIndex]));
+        if (
+            topology.originalPartIndexes.length === 0 ||
+            topology.originalPartIndexes.some(
+                (index, position) => position > 0 && index <= topology.originalPartIndexes[position - 1]!
+            )
+        ) {
+            ctx.addIssue({
+                code: "custom",
+                path: ["originalPartIndexes"],
+                message: "complete original part indexes must be nonempty and strictly increasing"
+            });
+        }
+        for (const [position, part] of topology.currentParts.entries()) {
+            if (!original.has(part.index) || part.kind === "unknown") {
+                ctx.addIssue({
+                    code: "custom",
+                    path: ["currentParts", position],
+                    message: "complete current parts must be known members of the original set"
+                });
+            }
+            if (
+                (part.kind === "attachment" && (!part.attachmentGuids || part.attachmentGuids.length === 0)) ||
+                (part.kind !== "attachment" && part.attachmentGuids !== undefined)
+            ) {
+                ctx.addIssue({
+                    code: "custom",
+                    path: ["currentParts", position, "attachmentGuids"],
+                    message: "complete attachment GUIDs must be present exactly on attachment parts"
+                });
+            }
+            for (const guid of part.attachmentGuids ?? []) {
+                if (owners.get(guid) !== part.index) {
+                    ctx.addIssue({
+                        code: "custom",
+                        path: ["currentParts", position, "attachmentGuids"],
+                        message: "complete current attachment GUIDs must have the same proven owner"
+                    });
+                }
+            }
+        }
+        for (const [position, owner] of topology.attachmentOwnership.entries()) {
+            if (!original.has(owner.partIndex)) {
+                ctx.addIssue({
+                    code: "custom",
+                    path: ["attachmentOwnership", position, "partIndex"],
+                    message: "complete attachment owners must be original parts"
+                });
+            }
+        }
+    });
+const QueryChatsRcsTempGuidSchema = z
+    .string()
+    .min(1)
+    .max(RCS_TEMP_GUID_MAX_BYTES)
+    .refine(value => {
+        const encoded = new TextEncoder().encode(value);
+        return encoded.byteLength <= RCS_TEMP_GUID_MAX_BYTES && new TextDecoder().decode(encoded) === value;
+    }, `tempGuid must be well-formed UTF-8 up to ${RCS_TEMP_GUID_MAX_BYTES} bytes`);
 const QueryChatsLastMessageSchema = z
     .object({
         guid: z.string(),
+        tempGuid: QueryChatsRcsTempGuidSchema.optional(),
+        attemptGuid: z.string().uuid().max(RCS_ATTEMPT_GUID_MAX_CHARS).optional(),
+        clientAttemptGeneration: z.number().int().min(1).max(RCS_CLIENT_ATTEMPT_GENERATION_MAX).optional(),
         originalROWID: QueryChatsNullableFiniteNumberSchema,
         text: z.string().nullable(),
         subject: z.string().nullable(),
@@ -1855,14 +1946,109 @@ const QueryChatsLastMessageSchema = z
         balloonBundleId: z.string().nullable(),
         expressiveSendStyleId: z.string().nullable(),
         threadOriginatorGuid: z.string().nullable(),
+        threadOriginatorPart: z.number().int().min(0).max(MESSAGE_PART_INDEX_MAX).nullable(),
         partCount: QueryChatsNullableFiniteNumberSchema,
+        messagePartTopology: QueryChatsMessagePartTopologySchema.optional(),
         messageSummaryInfo: QueryChatsMessageSummaryInfoSchema.optional(),
         isScheduled: z.boolean().optional(),
         payloadData: QueryChatsPayloadDataSchema.optional(),
         attachments: z.array(QueryChatsAttachmentSchema).optional(),
         handle: QueryChatsHandleSchema.nullable().optional()
     })
-    .strict();
+    .strict()
+    .superRefine((message, ctx) => {
+        const correlationFieldCount = [message.tempGuid, message.attemptGuid, message.clientAttemptGeneration].filter(
+            value => value !== undefined
+        ).length;
+        if (correlationFieldCount !== 0 && correlationFieldCount !== 3) {
+            ctx.addIssue({
+                code: "custom",
+                path: ["tempGuid"],
+                message: "RCS attempt correlation fields must be emitted together"
+            });
+        } else if (correlationFieldCount === 3 && !message.isFromMe) {
+            ctx.addIssue({
+                code: "custom",
+                path: ["isFromMe"],
+                message: "RCS attempt correlation is valid only on an outbound message"
+            });
+        }
+
+        const topology = message.messagePartTopology;
+        if (!topology) return;
+        const retractedParts = message.messageSummaryInfo?.retractedParts ?? [];
+        const retractionEvidence = message.dateRetracted !== null || retractedParts.length > 0;
+        if (topology.complete) {
+            const currentPartIndexes = new Set(topology.currentParts.map(part => part.index));
+            const removedPartIndexes = topology.originalPartIndexes.filter(index => !currentPartIndexes.has(index));
+            if (
+                removedPartIndexes.length !== retractedParts.length ||
+                removedPartIndexes.some(index => !retractedParts.includes(index))
+            ) {
+                ctx.addIssue({
+                    code: "custom",
+                    path: ["messagePartTopology", "currentParts"],
+                    message: "complete current parts must exactly exclude the summarized retracted parts"
+                });
+            }
+
+            const currentAttachmentGuids = topology.currentParts.flatMap(part => part.attachmentGuids ?? []);
+            const emittedAttachmentGuids = message.attachments?.map(attachment => attachment.guid) ?? [];
+            if (
+                message.attachments === undefined ||
+                new Set(currentAttachmentGuids).size !== currentAttachmentGuids.length ||
+                new Set(emittedAttachmentGuids).size !== emittedAttachmentGuids.length ||
+                currentAttachmentGuids.length !== emittedAttachmentGuids.length ||
+                currentAttachmentGuids.some(guid => !emittedAttachmentGuids.includes(guid))
+            ) {
+                ctx.addIssue({
+                    code: "custom",
+                    path: ["attachments"],
+                    message: "complete topology requires exactly the surviving hydrated attachments"
+                });
+            }
+        }
+
+        if (!retractionEvidence) return;
+        if (message.subject !== null) {
+            ctx.addIssue({ code: "custom", path: ["subject"], message: "retracted message subject must be cleared" });
+        }
+        if (message.payloadData !== undefined) {
+            ctx.addIssue({
+                code: "custom",
+                path: ["payloadData"],
+                message: "retracted rich-link payload data must be omitted"
+            });
+        }
+
+        const editedParts = message.messageSummaryInfo?.editedParts ?? {};
+        if (!topology.complete) {
+            if (message.text !== null || (message.attachments !== undefined && message.attachments.length > 0)) {
+                ctx.addIssue({
+                    code: "custom",
+                    path: ["messagePartTopology"],
+                    message: "incomplete retraction topology must clear body and attachment content"
+                });
+            }
+            if (Object.values(editedParts).some(revisions => revisions.some(revision => revision.text !== null))) {
+                ctx.addIssue({
+                    code: "custom",
+                    path: ["messageSummaryInfo", "editedParts"],
+                    message: "incomplete retraction topology must clear revision text"
+                });
+            }
+            return;
+        }
+
+        const currentPartIndexes = new Set(topology.currentParts.map(part => part.index));
+        if (Object.keys(editedParts).some(partIndex => !currentPartIndexes.has(Number(partIndex)))) {
+            ctx.addIssue({
+                code: "custom",
+                path: ["messageSummaryInfo", "editedParts"],
+                message: "complete retraction topology may retain history only for surviving parts"
+            });
+        }
+    });
 
 /** Full strict producer shape, including every optional hydration emitted by `get-chats`. */
 const QueryChatSchema = z
@@ -1880,22 +2066,17 @@ const QueryChatSchema = z
     })
     .strict();
 
-export const QueryChatsResultSchema = z
-    .object({ chats: z.array(QueryChatSchema) })
-    .strict();
+export const QueryChatsResultSchema = z.object({ chats: z.array(QueryChatSchema) }).strict();
 export type QueryChatsResult = z.infer<typeof QueryChatsResultSchema>;
 
 /**
  * The Scheduled Messages picker always requests participants and never requests `lastMessage`.
  * This request-conditioned result prevents an unhydrated row from producing a false group label.
  */
-const SchedulingChatSchema = QueryChatSchema
-    .omit({ participants: true, lastMessage: true })
+const SchedulingChatSchema = QueryChatSchema.omit({ participants: true, lastMessage: true })
     .extend({ participants: z.array(QueryChatsHandleSchema) })
     .strict();
-export const SchedulingChatsResultSchema = z
-    .object({ chats: z.array(SchedulingChatSchema) })
-    .strict();
+export const SchedulingChatsResultSchema = z.object({ chats: z.array(SchedulingChatSchema) }).strict();
 export type SchedulingChatsResult = z.infer<typeof SchedulingChatsResultSchema>;
 
 export const ScheduledMessageUuidSchema = z.string().uuid();
@@ -1931,8 +2112,9 @@ interface ScheduledFidelityFields<Attachment extends string | null = string> {
     attachmentData?: Attachment;
 }
 
-interface ScheduledFidelityEnvelope<Attachment extends string | null = string>
-    extends ScheduledFidelityFields<Attachment> {
+interface ScheduledFidelityEnvelope<
+    Attachment extends string | null = string
+> extends ScheduledFidelityFields<Attachment> {
     payload?: ScheduledFidelityFields<Attachment>;
 }
 
@@ -1964,10 +2146,7 @@ function scheduledAppleScriptCannotHonor(fields: ScheduledFidelityFields<string 
     );
 }
 
-function refineScheduledFidelity(
-    input: ScheduledFidelityEnvelope<string | null>,
-    context: z.RefinementCtx
-): void {
+function refineScheduledFidelity(input: ScheduledFidelityEnvelope<string | null>, context: z.RefinementCtx): void {
     const fields = effectiveScheduledFidelity(input);
     const name = fields.attachmentName;
     const data = fields.attachmentData;
@@ -1990,10 +2169,7 @@ function refineScheduledFidelity(
     }
 }
 
-function refineRetiredScheduledCreate(
-    input: ScheduledFidelityEnvelope<string>,
-    context: z.RefinementCtx
-): void {
+function refineRetiredScheduledCreate(input: ScheduledFidelityEnvelope<string>, context: z.RefinementCtx): void {
     const fields = effectiveScheduledFidelity(input);
     const name = fields.attachmentName;
     const data = fields.attachmentData;
@@ -2020,10 +2196,7 @@ function refineRetiredScheduledCreate(
     }
 }
 
-function refineRetiredScheduledUpdate(
-    input: ScheduledFidelityEnvelope<string | null>,
-    context: z.RefinementCtx
-): void {
+function refineRetiredScheduledUpdate(input: ScheduledFidelityEnvelope<string | null>, context: z.RefinementCtx): void {
     refineScheduledFidelity(input, context);
     const fields = effectiveScheduledFidelity(input);
     if (fields.method === "private-api") {
@@ -2096,8 +2269,10 @@ export const CreateScheduledMessageInputSchema = z
     .superRefine(refineRetiredScheduledCreate);
 export type CreateScheduledMessageContractInput = z.infer<typeof CreateScheduledMessageInputSchema>;
 /** Canonical flat browser create shape; the server schema separately retains legacy envelopes. */
-export type CreateScheduledMessageInput =
-    Omit<CreateScheduledMessageContractInput, "payload" | "message" | "chatGuid" | "text"> &
+export type CreateScheduledMessageInput = Omit<
+    CreateScheduledMessageContractInput,
+    "payload" | "message" | "chatGuid" | "text"
+> &
     Required<Pick<CreateScheduledMessageContractInput, "chatGuid" | "text">>;
 
 /** The item id is path-only in the browser client; every other field forms the update body. */
@@ -2121,10 +2296,7 @@ export const UpdateScheduledMessageInputSchema = z
     .superRefine(refineRetiredScheduledUpdate);
 export type UpdateScheduledMessageContractInput = z.infer<typeof UpdateScheduledMessageInputSchema>;
 /** Canonical flat browser update shape; `id` is used only to construct the item URL. */
-export type UpdateScheduledMessageInput = Omit<
-    UpdateScheduledMessageContractInput,
-    "payload" | "message"
->;
+export type UpdateScheduledMessageInput = Omit<UpdateScheduledMessageContractInput, "payload" | "message">;
 
 /** Frozen legacy recurrence output; older rows may omit recurrence details or retain them on `once`. */
 export const ScheduledMessageScheduleResultSchema = z
@@ -2224,19 +2396,13 @@ export type AdminAlert = z.infer<typeof AdminAlertSchema>;
 export const ListAlertsResultSchema = z.object({ alerts: z.array(AdminAlertSchema) }).strict();
 export type ListAlertsResult = z.infer<typeof ListAlertsResultSchema>;
 
-export const ClearAlertsResultSchema = z
-    .object({ removed: NonNegativeSafeIntegerSchema })
-    .strict();
+export const ClearAlertsResultSchema = z.object({ removed: NonNegativeSafeIntegerSchema }).strict();
 export type ClearAlertsResult = z.infer<typeof ClearAlertsResultSchema>;
 
-export const MarkAlertsReadInputSchema = z
-    .object({ ids: z.array(z.string().min(1).max(256)).max(1_000) })
-    .strict();
+export const MarkAlertsReadInputSchema = z.object({ ids: z.array(z.string().min(1).max(256)).max(1_000) }).strict();
 export type MarkAlertsReadInput = z.infer<typeof MarkAlertsReadInputSchema>;
 
-export const MarkAlertsReadResultSchema = z
-    .object({ updated: NonNegativeSafeIntegerSchema })
-    .strict();
+export const MarkAlertsReadResultSchema = z.object({ updated: NonNegativeSafeIntegerSchema }).strict();
 export type MarkAlertsReadResult = z.infer<typeof MarkAlertsReadResultSchema>;
 
 export const ClearLogsResultSchema = z

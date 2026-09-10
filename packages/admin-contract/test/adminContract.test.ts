@@ -1225,7 +1225,7 @@ test("config patch key families explicitly and uniquely cover the frozen update 
 
 test("config schemas expose the exact finite update surface while keeping legacy reads open", async () => {
     assert.deepEqual(GetConfigInputSchema.parse({ legacy_query: true }), { legacy_query: true });
-    assert.equal(Object.keys(SanitizedConfigResultSchema.shape).length, 91);
+    assert.equal(Object.keys(SanitizedConfigResultSchema.shape).length, 92);
     assert.equal(ACCEPTED_CONFIG_PATCH_KEYS.length, 102);
     assert.equal(new Set(ACCEPTED_CONFIG_PATCH_KEYS).size, ACCEPTED_CONFIG_PATCH_KEYS.length);
     assert.equal(configPatchTypeIsCoveredByTable, true);
@@ -1233,7 +1233,7 @@ test("config schemas expose the exact finite update surface while keeping legacy
     assert.deepEqual(
         [...ACCEPTED_CONFIG_PATCH_KEYS].sort(),
         [
-            ...Object.keys(SanitizedConfigResultSchema.shape),
+            ...Object.keys(SanitizedConfigResultSchema.shape).filter(key => key !== "passwordConfigured"),
             ...nonResultConfigPatchKeys,
             ...runtimeOnlyConfigPatchKeys
         ].sort()
@@ -2518,10 +2518,9 @@ test("browser client derives every migrated route from the descriptor map and va
     assertDetachedEqual(await client.getAttachmentCacheInfo(), ATTACHMENT_CACHE_INFO_FIXTURE);
     assertDetachedEqual(await client.clearAttachmentCache(), ATTACHMENT_CACHE_CLEAR_FIXTURE);
     assertDetachedEqual(await client.listDevices(), LIST_DEVICES_SUCCESS_FIXTURE);
-    assertDetachedEqual(
-        await client.removeDevice({ id: DEVICE_SUMMARY_FIXTURE.id }),
-        { removed: DEVICE_SUMMARY_FIXTURE.id }
-    );
+    assertDetachedEqual(await client.removeDevice({ id: DEVICE_SUMMARY_FIXTURE.id }), {
+        removed: DEVICE_SUMMARY_FIXTURE.id
+    });
     assertDetachedEqual(await client.listDeviceCredentials(), listDeviceCredentialsFixture);
     assertDetachedEqual(
         await client.issueDeviceCredential({ name: " Dashboard test credential ", scopes: ["server:read"] }),
@@ -3547,42 +3546,22 @@ test("chat query schemas preserve legacy parsing and narrow the scheduling hydra
         balloonBundleId: "com.apple.messages.URLBalloonProvider",
         expressiveSendStyleId: null,
         threadOriginatorGuid: null,
+        threadOriginatorPart: null,
         partCount: 1,
+        messagePartTopology: {
+            complete: true,
+            originalPartIndexes: [0, 2],
+            currentParts: [{ index: 0, kind: "text" as const }],
+            attachmentOwnership: [{ attachmentGuid: "attachment-guid", partIndex: 2 }]
+        },
         messageSummaryInfo: {
             editedParts: { 0: [{ date: 1_800_000_000_100, text: "Hello" }] },
-            retractedParts: [1]
+            retractedParts: [2]
         },
         isScheduled: true,
-        payloadData: {
-            urlData: [
-                {
-                    url: "https://example.test/final",
-                    originalUrl: "https://example.test",
-                    title: "Example",
-                    summary: null,
-                    siteName: "Example",
-                    itemType: "article",
-                    imageUrl: null,
-                    iconUrl: null,
-                    videoUrl: null
-                }
-            ]
-        },
-        attachments: [
-            {
-                guid: "attachment-guid",
-                uti: "public.data",
-                mimeType: "application/octet-stream",
-                transferName: "example.bin",
-                totalBytes: 4,
-                isSticker: false,
-                hideAttachment: false,
-                height: null,
-                width: null,
-                emojiImageContentIdentifier: "genmoji-id",
-                emojiImageShortDescription: "A sample"
-            }
-        ],
+        // Part 2 was retracted: its GUID remains in historical ownership, while the ordinary
+        // attachment and rich-link payload fields expose only surviving content.
+        attachments: [],
         handle: {
             address: "+15550001111",
             country: "US",
@@ -3601,6 +3580,69 @@ test("chat query schemas preserve legacy parsing and narrow the scheduling hydra
         ]
     };
     assert.deepEqual(QueryChatsResultSchema.parse(fullHydration), fullHydration);
+    const retractedAttachment = {
+        guid: "attachment-guid",
+        uti: "public.data",
+        mimeType: "application/octet-stream",
+        transferName: "removed.bin",
+        totalBytes: 4,
+        isSticker: false,
+        hideAttachment: false,
+        height: null,
+        width: null
+    };
+    for (const unsafeLastMessage of [
+        { ...fullLastMessage, subject: "removed subject" },
+        { ...fullLastMessage, attachments: [retractedAttachment] },
+        {
+            ...fullLastMessage,
+            messageSummaryInfo: {
+                ...fullLastMessage.messageSummaryInfo,
+                editedParts: { 2: [{ date: null, text: "removed revision" }] }
+            }
+        },
+        {
+            ...fullLastMessage,
+            messageSummaryInfo: {
+                ...fullLastMessage.messageSummaryInfo,
+                editedParts: {
+                    0: Array.from({ length: 65 }, () => ({ date: null, text: "over bound" }))
+                }
+            }
+        }
+    ]) {
+        assert.equal(
+            QueryChatsResultSchema.safeParse({
+                chats: [{ ...fullHydration.chats[0]!, lastMessage: unsafeLastMessage }]
+            }).success,
+            false
+        );
+    }
+    const correlatedLastMessage = {
+        ...fullLastMessage,
+        tempGuid: "client-generated-id",
+        attemptGuid: "11111111-1111-4111-8111-111111111111",
+        clientAttemptGeneration: 3
+    };
+    const correlatedHydration = {
+        chats: [{ ...fullHydration.chats[0]!, lastMessage: correlatedLastMessage }]
+    };
+    assert.deepEqual(QueryChatsResultSchema.parse(correlatedHydration), correlatedHydration);
+    for (const lastMessage of [
+        { ...correlatedLastMessage, tempGuid: undefined },
+        { ...correlatedLastMessage, attemptGuid: undefined },
+        { ...correlatedLastMessage, clientAttemptGeneration: undefined },
+        { ...correlatedLastMessage, isFromMe: false },
+        { ...correlatedLastMessage, tempGuid: "é".repeat(129) },
+        { ...correlatedLastMessage, tempGuid: "\ud800" }
+    ]) {
+        assert.equal(
+            QueryChatsResultSchema.safeParse({
+                chats: [{ ...correlatedHydration.chats[0]!, lastMessage }]
+            }).success,
+            false
+        );
+    }
     assert.deepEqual(SchedulingChatsResultSchema.parse(QUERY_CHATS_RESULT_FIXTURE), QUERY_CHATS_RESULT_FIXTURE);
 
     const unhydrated = {

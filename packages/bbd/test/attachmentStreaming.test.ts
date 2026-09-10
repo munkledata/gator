@@ -170,6 +170,42 @@ test("resolve returns the path for an attachment inside the root", () => {
     }
 });
 
+test("download keeps older-schema behavior when Recently Deleted exists without attachment joins", async () => {
+    const root = tmpRoot();
+    const file = path.join(root, "older-schema.png");
+    const bytes = signedBytes(PNG_SIGNATURE, "OLDER-SCHEMA");
+    fs.writeFileSync(file, bytes);
+    const db = new Database(":memory:");
+    db.exec(
+        `CREATE TABLE attachment(
+            ROWID INTEGER PRIMARY KEY, guid TEXT, filename TEXT, mime_type TEXT, transfer_name TEXT
+        );
+        CREATE TABLE chat_recoverable_message_join(message_id INTEGER);`
+    );
+    db.prepare("INSERT INTO attachment VALUES (1, ?, ?, 'image/png', 'older-schema.png')").run(
+        "older-schema",
+        file
+    );
+    const app = Fastify();
+    mountAttachmentRoutes(app, {
+        streamer: new AttachmentStreamer(db, root),
+        auth: { password: "pw" }
+    });
+    try {
+        const response = await app.inject({
+            method: "GET",
+            url: "/api/v1/attachment/older-schema/download",
+            headers: PASSWORD_HEADERS
+        });
+        assert.equal(response.statusCode, 200);
+        assert.deepEqual(response.rawPayload, bytes);
+    } finally {
+        await app.close();
+        db.close();
+        fs.rmSync(root, { recursive: true, force: true });
+    }
+});
+
 test("openForRead returns one verified descriptor and its fstat size", () => {
     const root = tmpRoot();
     const file = path.join(root, "abc", "pic.png");
@@ -404,6 +440,62 @@ test("the download route streams bytes with auth, 404 without (no oracle), 404 u
         assertPrivateAttachmentHeaders(missing);
     } finally {
         await app.close();
+        fs.rmSync(root, { recursive: true, force: true });
+    }
+});
+
+test("Recently Deleted attachment routes conceal deleted-only parents", async () => {
+    const root = tmpRoot();
+    const activeFile = path.join(root, "active.png");
+    const deletedFile = path.join(root, "deleted.png");
+    const activeBytes = signedBytes(PNG_SIGNATURE, "ACTIVE");
+    fs.writeFileSync(activeFile, activeBytes);
+    fs.writeFileSync(deletedFile, signedBytes(PNG_SIGNATURE, "DELETED"));
+
+    const db = new Database(":memory:");
+    db.exec(
+        `CREATE TABLE attachment(
+            ROWID INTEGER PRIMARY KEY, guid TEXT, filename TEXT, mime_type TEXT, transfer_name TEXT
+        );
+        CREATE TABLE message_attachment_join(message_id INTEGER, attachment_id INTEGER);
+        CREATE TABLE chat_recoverable_message_join(chat_id INTEGER, message_id INTEGER);`
+    );
+    const insertAttachment = db.prepare(
+        "INSERT INTO attachment(ROWID, guid, filename, mime_type, transfer_name) VALUES (?, ?, ?, ?, ?)"
+    );
+    insertAttachment.run(1, "active-attachment", activeFile, "image/png", "active.png");
+    insertAttachment.run(2, "deleted-attachment", deletedFile, "image/png", "deleted.png");
+    db.exec(
+        `INSERT INTO message_attachment_join(message_id, attachment_id) VALUES (1, 1), (2, 2);
+        INSERT INTO chat_recoverable_message_join(chat_id, message_id) VALUES (1, 2);`
+    );
+
+    const app = Fastify();
+    mountAttachmentRoutes(app, {
+        streamer: new AttachmentStreamer(db, root),
+        auth: { password: "pw" }
+    });
+    try {
+        const active = await app.inject({
+            method: "GET",
+            url: "/api/v1/attachment/active-attachment/download",
+            headers: PASSWORD_HEADERS
+        });
+        assert.equal(active.statusCode, 200);
+        assert.deepEqual(active.rawPayload, activeBytes);
+
+        for (const endpoint of ["download", "metadata"] as const) {
+            const deleted = await app.inject({
+                method: "GET",
+                url: `/api/v1/attachment/deleted-attachment/${endpoint}`,
+                headers: PASSWORD_HEADERS
+            });
+            assert.equal(deleted.statusCode, 404);
+            assertPrivateAttachmentHeaders(deleted);
+        }
+    } finally {
+        await app.close();
+        db.close();
         fs.rmSync(root, { recursive: true, force: true });
     }
 });

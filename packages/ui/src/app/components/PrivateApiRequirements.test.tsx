@@ -18,7 +18,10 @@ import { PrivateApiRequirements } from "./PrivateApiRequirements";
 import type { PrivateApiRequirementStatus } from "../slices/RuntimeStatusSlice";
 
 // globals:false disables Testing Library's automatic per-test cleanup, so do it here.
-afterEach(cleanup);
+afterEach(() => {
+    cleanup();
+    vi.useRealTimers();
+});
 beforeEach(() => vi.clearAllMocks());
 
 // The list is live host status, separate from persisted configuration.
@@ -182,5 +185,67 @@ describe("PrivateApiRequirements", () => {
 
         await waitFor(() => expect(region).toHaveAttribute("aria-busy", "false"));
         expect(refreshButton).not.toBeDisabled();
+    });
+
+    test("releases a hung refresh at the visible deadline and ignores its late settlement after retry", async () => {
+        vi.useFakeTimers();
+        let resolveTimedOut!: (value: PrivateApiRequirementStatus[]) => void;
+        let resolveRetry!: (value: PrivateApiRequirementStatus[]) => void;
+        const timedOutRequest = new Promise<PrivateApiRequirementStatus[]>(resolve => {
+            resolveTimedOut = resolve;
+        });
+        const retryRequest = new Promise<PrivateApiRequirementStatus[]>(resolve => {
+            resolveRetry = resolve;
+        });
+        (getPrivateApiRequirements as ReturnType<typeof vi.fn>)
+            .mockReturnValueOnce(timedOutRequest)
+            .mockReturnValueOnce(retryRequest);
+        const initialRequirements = [{ name: "Initial requirement", pass: true, solution: "" }];
+        const lateRequirements = [{ name: "Late stale requirement", pass: false, solution: "Stale" }];
+        const refreshedRequirements = [{ name: "Current requirement", pass: true, solution: "" }];
+        const rendered = renderWithProviders(<PrivateApiRequirements />, withRequirements(initialRequirements));
+
+        const region = screen.getByRole("region", { name: "Private API Requirements" });
+        const refreshButton = screen.getByRole("button", { name: "Refresh Private API requirements" });
+        await act(async () => {
+            refreshButton.click();
+            await Promise.resolve();
+        });
+        expect(getPrivateApiRequirements).toHaveBeenCalledTimes(1);
+        expect(region).toHaveAttribute("aria-busy", "true");
+        expect(refreshButton).toBeDisabled();
+
+        await act(async () => vi.advanceTimersByTimeAsync(4_000));
+
+        expect(region).toHaveAttribute("aria-busy", "false");
+        expect(refreshButton).toBeEnabled();
+        expect(screen.getByRole("alert")).toHaveTextContent("Unable to check Private API requirements.");
+        expect(rendered.store.getState().runtimeStatus.privateApiRequirements).toEqual(initialRequirements);
+
+        await act(async () => {
+            refreshButton.click();
+            await Promise.resolve();
+        });
+        expect(getPrivateApiRequirements).toHaveBeenCalledTimes(2);
+        expect(region).toHaveAttribute("aria-busy", "true");
+        expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+
+        await act(async () => {
+            resolveTimedOut(lateRequirements);
+            await timedOutRequest;
+            await Promise.resolve();
+        });
+        expect(region).toHaveAttribute("aria-busy", "true");
+        expect(rendered.store.getState().runtimeStatus.privateApiRequirements).toEqual(initialRequirements);
+
+        await act(async () => {
+            resolveRetry(refreshedRequirements);
+            await retryRequest;
+            await Promise.resolve();
+        });
+        expect(region).toHaveAttribute("aria-busy", "false");
+        expect(refreshButton).toBeEnabled();
+        expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+        expect(rendered.store.getState().runtimeStatus.privateApiRequirements).toEqual(refreshedRequirements);
     });
 });

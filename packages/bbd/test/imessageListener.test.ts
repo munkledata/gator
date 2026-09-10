@@ -7,7 +7,11 @@ import Database from "better-sqlite3";
 import { introspectTable } from "../src/data/imessage/schema";
 import { MessageReader } from "../src/data/imessage/MessageReader";
 import { DeletedMessageReader, type DeletedMessageRow } from "../src/data/imessage/DeletedMessageReader";
-import { IMessageListener, type CursorStore } from "../src/data/imessage/IMessageListener";
+import {
+    IMessageListener,
+    type CursorStore,
+    type IMessageListenerOptions
+} from "../src/data/imessage/IMessageListener";
 import { FileCursorStore } from "../src/data/imessage/FileCursorStore";
 import {
     INITIAL_CURSOR,
@@ -64,21 +68,31 @@ class FailOnceCursorStore extends FakeCursorStore {
     }
 }
 
-class BlockingFirstSaveCursorStore extends FakeCursorStore {
+class BlockingTwoSavesCursorStore extends FakeCursorStore {
     readonly firstSaveStarted: Promise<void>;
+    readonly secondSaveStarted: Promise<void>;
     readonly saveCalls: Cursor[] = [];
     #markFirstSaveStarted!: () => void;
+    #markSecondSaveStarted!: () => void;
     #releaseFirstSave!: () => void;
+    #releaseSecondSave!: () => void;
 
     constructor() {
         super();
         this.firstSaveStarted = new Promise(resolve => {
             this.#markFirstSaveStarted = resolve;
         });
+        this.secondSaveStarted = new Promise(resolve => {
+            this.#markSecondSaveStarted = resolve;
+        });
     }
 
     releaseFirstSave(): void {
         this.#releaseFirstSave?.();
+    }
+
+    releaseSecondSave(): void {
+        this.#releaseSecondSave?.();
     }
 
     override async save(cursor: Cursor): Promise<void> {
@@ -87,6 +101,11 @@ class BlockingFirstSaveCursorStore extends FakeCursorStore {
             this.#markFirstSaveStarted();
             await new Promise<void>(resolve => {
                 this.#releaseFirstSave = resolve;
+            });
+        } else if (this.saveCalls.length === 2) {
+            this.#markSecondSaveStarted();
+            await new Promise<void>(resolve => {
+                this.#releaseSecondSave = resolve;
             });
         }
         await super.save(cursor);
@@ -102,14 +121,19 @@ function seed(): Database.Database {
     return db;
 }
 
-function listenerFor(db: Database.Database, store: CursorStore) {
+function listenerFor(db: Database.Database, store: CursorStore, options?: IMessageListenerOptions) {
     const reader = new MessageReader(db, introspectTable(db, "message"));
     const bus = new EventBus<DomainEvents>();
     const news: unknown[] = [];
     const updates: unknown[] = [];
     bus.on("new-message", m => news.push(m));
     bus.on("updated-message", m => updates.push(m));
-    return { listener: new IMessageListener(reader, store, bus, silent), reader, news, updates };
+    return {
+        listener: new IMessageListener(reader, store, bus, silent, undefined, undefined, options),
+        reader,
+        news,
+        updates
+    };
 }
 
 test("poll emits new-message for inserts and persists the cursor", async () => {
@@ -126,10 +150,11 @@ test("poll emits new-message for inserts and persists the cursor", async () => {
     assert.equal(store.saved.lastRowId, 1);
 });
 
-test("overlapping polls serialize through cursor persistence without duplicate delivery", async () => {
+test("overlapping polls expose overdue health without changing FIFO cursor or delivery", async () => {
     const db = seed();
-    const store = new BlockingFirstSaveCursorStore();
-    const { listener, reader, news, updates } = listenerFor(db, store);
+    const store = new BlockingTwoSavesCursorStore();
+    let now = 10_000;
+    const { listener, reader, news, updates } = listenerFor(db, store, { now: () => now });
     const readSince = reader.readSince.bind(reader);
     let readCalls = 0;
     reader.readSince = cursor => {
@@ -146,23 +171,47 @@ test("overlapping polls serialize through cursor persistence without duplicate d
         assert.equal(news.length, 1, "the first poll emits before its cursor save settles");
         assert.equal(readCalls, 1);
         assert.equal(store.saveCalls.length, 1);
+        now += 14_999;
+        assert.equal(listener.status().pollOverdue, false, "the fixed health window is not shortened");
 
         secondPoll = listener.poll();
         await Promise.resolve();
         assert.equal(news.length, 1, "an overlapping poll cannot reread and re-emit the uncommitted cursor");
         assert.equal(readCalls, 1, "the second poll body remains queued until the cursor commits");
         assert.equal(store.saveCalls.length, 1, "the second poll waits behind the exact first save");
+        now += 1;
+        assert.equal(listener.status().pollOverdue, true, "the executing first poll reaches 15 seconds");
 
+        db.prepare("INSERT INTO message(guid, date) VALUES (?, ?)").run("g2", 2000);
         store.releaseFirstSave();
-        assert.deepEqual(await Promise.all([firstPoll, secondPoll]), [1, 0]);
+        assert.equal(await firstPoll, 1);
+        await store.secondSaveStarted;
+        assert.equal(
+            listener.status().pollOverdue,
+            false,
+            "the second FIFO execution starts with a fresh health window"
+        );
+        now += 14_999;
+        assert.equal(
+            listener.status().pollOverdue,
+            false,
+            "the second execution remains healthy before its own deadline"
+        );
+        now += 1;
+        assert.equal(listener.status().pollOverdue, true, "the second execution reaches its own 15-second deadline");
+
+        store.releaseSecondSave();
+        assert.equal(await secondPoll, 1);
         assert.equal(readCalls, 2, "the second trigger runs after the commit rather than being dropped or coalesced");
-        assert.equal(news.length, 1);
+        assert.equal(news.length, 2);
         assert.equal(updates.length, 0);
-        assert.equal(store.saveCalls.length, 1, "the empty second poll does not persist an unchanged cursor");
+        assert.equal(store.saveCalls.length, 2, "each poll persists its own cursor advance");
         assert.deepEqual(listener.cursor, store.saved, "the in-memory and durable cursor agree");
-        assert.equal(store.saved.lastRowId, 1);
+        assert.equal(store.saved.lastRowId, 2);
+        assert.equal(listener.status().pollOverdue, false, "draining the exact FIFO clears the age signal");
     } finally {
         store.releaseFirstSave();
+        store.releaseSecondSave();
         await Promise.allSettled([firstPoll, secondPoll].filter((poll): poll is Promise<number> => poll !== undefined));
         db.close();
     }
@@ -496,11 +545,11 @@ test("a failed cursor save retains message and deletion marks for the next poll"
         await assert.rejects(listener.poll(), /simulated cursor persistence failure/);
         assert.deepEqual(listener.cursor, INITIAL_CURSOR, "a rejected save cannot advance the in-memory cursor");
         assert.deepEqual(store.saved, INITIAL_CURSOR, "the failed store retains the durable cursor");
-        assert.equal(news.length, 3, "the first attempt emitted all message rows");
+        assert.equal(news.length, 2, "the first attempt omitted the Recently Deleted row");
         assert.equal(deleted.length, 1, "the first attempt emitted the deletion row");
 
-        assert.equal(await listener.poll(), 4, "the next poll rereads all uncommitted cursor work");
-        assert.equal(news.length, 6, "message rows are delivered again rather than silently lost");
+        assert.equal(await listener.poll(), 3, "the next poll rereads all uncommitted cursor work");
+        assert.equal(news.length, 4, "active message rows are delivered again rather than silently lost");
         assert.equal(deleted.length, 2, "the deletion is delivered again rather than silently lost");
         assert.equal(store.attempts, 2);
         assert.deepEqual(listener.cursor, store.saved, "memory advances only to the successfully persisted cursor");
@@ -508,7 +557,7 @@ test("a failed cursor save retains message and deletion marks for the next poll"
         assert.equal(store.saved.maxDeleteDate, 100, "the deletion cursor dimension is durable");
 
         assert.equal(await listener.poll(), 0, "a committed cursor suppresses a third delivery");
-        assert.equal(news.length, 6);
+        assert.equal(news.length, 4);
         assert.equal(deleted.length, 2);
     } finally {
         db.close();
@@ -604,7 +653,7 @@ test("a failed ledger write leaves the deletion cursor unchanged for a later pol
 
     try {
         await listener.init();
-        assert.equal(await listener.poll(), 3, "message rows still flow when deletion journaling fails");
+        assert.equal(await listener.poll(), 2, "active message rows still flow when deletion journaling fails");
         assert.equal(store.saved.maxDeleteDate, 0);
         assert.equal(deleted.length, 0);
 
@@ -641,7 +690,9 @@ test("first-run/upgrade seeding does not replay pre-existing deletions; a new on
     // The production seeding wiring: a MISSING cursor file seeds maxDeleteDate to the current max.
     const store = new FileCursorStore(file, { seedMaxDeleteDate: () => deletedReader.currentMaxDeleteDate() });
     const bus = new EventBus<DomainEvents>();
+    const news: Array<Record<string, unknown>> = [];
     const deleted: DeletedMessageRow[] = [];
+    bus.on("new-message", message => news.push(message as Record<string, unknown>));
     bus.on("message-deleted", d => deleted.push(d as DeletedMessageRow));
     const listener = new IMessageListener(reader, store, bus, silent, deletedReader);
 
@@ -650,6 +701,11 @@ test("first-run/upgrade seeding does not replay pre-existing deletions; a new on
         assert.equal(listener.cursor.maxDeleteDate, 300, "seeded to current max, not 0");
 
         await listener.poll(); // historical deletions (<= 300) must NOT replay
+        assert.deepEqual(
+            news.map(message => message["guid"]),
+            ["m3"],
+            "fresh-install fanout includes only messages outside Recently Deleted"
+        );
         assert.equal(deleted.length, 0, "no replay of pre-existing deletions on first run");
 
         // A genuinely new deletion after the server started -> exactly one event.

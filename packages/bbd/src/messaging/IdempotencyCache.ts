@@ -114,6 +114,8 @@ export interface IdempotencyLease {
     evict(): void;
     /** Replay this generation's rejection without expiry when its side effect may have happened. */
     retainRejection(): void;
+    /** Increase this generation's confirmed-success replay horizon without changing cache defaults. */
+    retainSuccessFor(ttlMs: number): void;
     /** Keep an immediate acknowledgement provisional until detached work reports a terminal outcome. */
     deferSettlement(): DeferredIdempotencySettlement;
 }
@@ -145,6 +147,8 @@ interface IdempotencyEntry<T> {
     settled: boolean;
     evictRequested: boolean;
     retainRejectionRequested: boolean;
+    /** Per-entry success TTL override requested before settlement; absent uses the cache default. */
+    successTtlMs?: number;
     deferred?: DeferredState<T>;
 }
 
@@ -335,13 +339,36 @@ export class IdempotencyCache<T> {
      * comparison prevents a delayed failure from evicting a newer retry that reused the same key.
      */
     releaseFailedAttempt(key: string, attemptGuid: string): void {
-        this.#requestScopedEviction(key, attemptGuid);
+        const current = this.#pending.get(key);
+        if (!current || current.token !== attemptGuid) return;
+
+        // Unlike an owner-requested eviction, an authoritative downstream failure must release the
+        // reservation before its owner's Promise settles so an immediate retry gets a fresh attempt.
+        // Late completion is harmless: every completion path rechecks this generation's token.
+        if (!this.#tryDeleteCurrent(key, attemptGuid)) {
+            current.evictRequested = true;
+            this.#persistUnknown(
+                key,
+                attemptGuid,
+                current,
+                new Error("failed-attempt release could not remove its durable reservation")
+            );
+        }
     }
 
     #requestRetainedRejection(key: string, token: string): void {
         const current = this.#pending.get(key);
         if (!current || current.token !== token || current.settled) return;
         current.retainRejectionRequested = true;
+    }
+
+    #requestSuccessTtl(key: string, token: string, ttlMs: number): void {
+        if (!Number.isSafeInteger(ttlMs) || ttlMs < 1) {
+            throw new RangeError("idempotency success TTL must be a positive safe integer");
+        }
+        const current = this.#pending.get(key);
+        if (!current || current.token !== token || current.settled) return;
+        current.successTtlMs = Math.max(current.successTtlMs ?? this.#ttlMs, ttlMs);
     }
 
     #requestDeferredOutcome(key: string, token: string, deferred: DeferredState<T>, outcome: DeferredOutcome): void {
@@ -380,8 +407,8 @@ export class IdempotencyCache<T> {
         return deferred.controller;
     }
 
-    #successExpiry(nowMs: number): number {
-        const expiresAt = nowMs + this.#ttlMs;
+    #successExpiry(nowMs: number, ttlMs = this.#ttlMs): number {
+        const expiresAt = nowMs + ttlMs;
         if (!Number.isSafeInteger(expiresAt)) throw new RangeError("idempotency expiry exceeds the safe integer range");
         return expiresAt;
     }
@@ -416,9 +443,15 @@ export class IdempotencyCache<T> {
     }
 
     /** Persist success once, reconciling only the exact write if its response was lost. */
-    #persistSuccess(key: string, fingerprint: string, token: string, value: T): number {
+    #persistSuccess(
+        key: string,
+        fingerprint: string,
+        token: string,
+        value: T,
+        ttlMs?: number
+    ): number {
         const settledAt = this.#now();
-        const expiresAt = this.#successExpiry(settledAt);
+        const expiresAt = this.#successExpiry(settledAt, ttlMs);
         if (!this.#persistence) return expiresAt;
 
         try {
@@ -464,7 +497,13 @@ export class IdempotencyCache<T> {
 
         let expiresAt: number;
         try {
-            expiresAt = this.#persistSuccess(key, current.fingerprint, token, deferred.value as T);
+            expiresAt = this.#persistSuccess(
+                key,
+                current.fingerprint,
+                token,
+                deferred.value as T,
+                current.successTtlMs
+            );
         } catch (error) {
             return {
                 kind: "unknown",
@@ -555,7 +594,13 @@ export class IdempotencyCache<T> {
         }
         let expiresAt: number;
         try {
-            expiresAt = this.#persistSuccess(key, current.fingerprint, current.token, current.value as T);
+            expiresAt = this.#persistSuccess(
+                key,
+                current.fingerprint,
+                current.token,
+                current.value as T,
+                current.successTtlMs
+            );
         } catch (error) {
             throw new IdempotencyOutcomeUnknownError(
                 error instanceof SuccessPersistenceUnconfirmedError ? error.cause : error
@@ -648,6 +693,7 @@ export class IdempotencyCache<T> {
             attemptGuid: token,
             evict: () => this.#requestScopedEviction(key, token),
             retainRejection: () => this.#requestRetainedRejection(key, token),
+            retainSuccessFor: ttlMs => this.#requestSuccessTtl(key, token, ttlMs),
             deferSettlement: () => this.#deferSettlement(key, token)
         };
 
@@ -697,7 +743,13 @@ export class IdempotencyCache<T> {
 
                 let expiresAt: number;
                 try {
-                    expiresAt = this.#persistSuccess(key, current.fingerprint, token, value);
+                    expiresAt = this.#persistSuccess(
+                        key,
+                        current.fingerprint,
+                        token,
+                        value,
+                        current.successTtlMs
+                    );
                 } catch (error) {
                     rejectWork(
                         this.#persistUnknown(

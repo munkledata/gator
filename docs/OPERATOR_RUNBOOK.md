@@ -91,12 +91,12 @@ helper has no accepted feature requirement or entitlement.
 | Imported Find My keys     | New imports live under `~/Library/Application Support/gator-server/FindMyKeys`, inside Gator's owner-only state root. The former `bluebubbles-server/FindMyKeys` location is a shared BlueBubbles compatibility path: Gator neither imports from nor deletes it automatically.                                                                                                           |
 | Retired Private API state | Gator packages and injects no helper and does not bind the compatibility sockets or publish handshakes. Retained path-free role receipts live under Gator's private state so explicit privacy cleanup removes an older shared artifact only while its exact identity still matches. Attachment staging remains isolated under the exact `bluebubbles-helper/uploads/gator-server` child. |
 
-These are ordinary sticky `tmutil addexclusion` exclusions, not fixed-path `-p` exclusions. They are
-reapplied at each production startup because deleting and recreating a directory creates a new inode.
-Tests and embedded backend callers do not change Time Machine settings: only the two production bbd
-entrypoints explicitly enable the bounded exclusion helper. Exclusion failure remains nonfatal, so a
-live-Mac acceptance run must verify each effective path with `tmutil isexcluded` without recording a
-private home path in shared evidence.
+These are ordinary sticky `tmutil addexclusion` exclusions, not fixed-path `-p` exclusions. Each
+production startup checks the current directory and reapplies the exclusion only when needed, because
+deleting and recreating a directory creates a new inode. Tests and embedded backend callers do not
+change Time Machine settings: only the two production bbd entrypoints explicitly enable the bounded
+exclusion helper. Exclusion failure remains nonfatal, so a live-Mac acceptance run must verify each
+effective path with `tmutil isexcluded` without recording a private home path in shared evidence.
 
 ## Install, upgrade, and rollback boundary
 
@@ -933,6 +933,16 @@ Downgrading has a compatibility risk: an older version does not understand the r
 stale legacy files instead. Restore the complete matching directory backup when rolling back, and
 verify Find My status and decryption before discarding either state generation.
 
+## Socket.IO client compatibility
+
+Upgrade every first-party client to **0.1.42 or later** before deploying this server cutover. Client
+0.1.42 uses `socket.io-client` 4.8.3 and Engine.IO 4; Engine.IO 3 connections are no longer accepted.
+Every handshake must supply exactly one valid `Host`. `Origin` may be absent, preserving the native
+React Native WebSocket handshake; when present, including for browser clients, it must be one valid
+`http` or `https` origin whose host, including any port, matches `Host`. A missing, malformed, or
+duplicated `Host`, and a malformed, duplicated, or cross-host `Origin`, are rejected before Socket.IO
+reserves connection capacity.
+
 ## Password rotation and device revocation
 
 Prefer a separate scoped credential for each client version that advertises support. In the local
@@ -977,7 +987,11 @@ password change must meet the new minimum. Rotate it from the local dashboard un
 continuing. This follows the single-factor length and no-composition-rule guidance in
 [NIST SP 800-63B](https://pages.nist.gov/800-63-4/sp800-63b.html). Then:
 
-1. Restart Gator to close sockets that joined the authenticated broadcast room before the rotation.
+1. Confirm a connected client admitted by the old shared password is disconnected when the save
+   commits. Current dashboard-backed builds revoke those sessions across every active listener.
+   Restart Gator to close sockets if the installed build is old or unverified, or as defense in depth
+   after an exposure incident; scoped device-credential sessions must be reviewed and revoked
+   separately.
 2. Confirm an old-password client cannot reconnect and one deliberately updated client can.
 3. Update every retained client over a trusted channel. Never place a password in a URL query string;
    use the client's password field or an `Authorization: Bearer` header.

@@ -20,6 +20,8 @@ import { TextDecoder } from "node:util";
 export interface ChatExportState {
     maxMessageDate: number;
     messageCount: number;
+    /** Present on schemas that expose Recently Deleted membership; missing legacy values refresh once. */
+    visibleMessageRowIdsSha256?: string;
 }
 
 export interface AttachmentCopyState {
@@ -70,11 +72,9 @@ const LOAD_ERROR = "Backup manifest could not be safely read.";
 const SAVE_ERROR = "Backup manifest could not be safely saved.";
 const SAVE_OUTCOME_UNKNOWN_ERROR = "Backup manifest save outcome could not be confirmed.";
 const BACKUP_INFO_SAVE_ERROR = "Backup information could not be safely saved.";
-const BACKUP_INFO_SAVE_OUTCOME_UNKNOWN_ERROR =
-    "Backup information save outcome could not be confirmed.";
+const BACKUP_INFO_SAVE_OUTCOME_UNKNOWN_ERROR = "Backup information save outcome could not be confirmed.";
 const BACKUP_DESTINATION_PROBE_ERROR = "Backup destination could not be safely tested.";
-const BACKUP_DESTINATION_PROBE_OUTCOME_UNKNOWN_ERROR =
-    "Backup destination test outcome could not be confirmed.";
+const BACKUP_DESTINATION_PROBE_OUTCOME_UNKNOWN_ERROR = "Backup destination test outcome could not be confirmed.";
 const BACKUP_DESTINATION_PROBE_BYTES = Buffer.from("gator-backup-destination-probe", "utf8");
 
 type FileHandle = Awaited<ReturnType<typeof fsp.open>>;
@@ -141,12 +141,7 @@ export async function saveBackupInfo(
     try {
         const serialized = JSON.stringify(summary, null, 2);
         if (typeof serialized !== "string") throw new Error("Backup information serialization failed.");
-        await writeDestinationSnapshot(
-            backupRoot,
-            BACKUP_INFO_NAME,
-            Buffer.from(serialized, "utf8"),
-            hooks
-        );
+        await writeDestinationSnapshot(backupRoot, BACKUP_INFO_NAME, Buffer.from(serialized, "utf8"), hooks);
     } catch (error) {
         if (error instanceof SaveOutcomeUnknownError) {
             // eslint-disable-next-line preserve-caught-error -- Fixed backup errors must not retain sensitive filesystem details.
@@ -196,10 +191,7 @@ async function readManifestSnapshot(backupRoot: string): Promise<Buffer | null> 
         assertSafeRegularManifest(pathStats);
         if (pathStats.size > BigInt(MAX_MANIFEST_BYTES)) throw new Error("Manifest exceeds its size limit.");
 
-        targetHandle = await fsp.open(
-            targetPath,
-            noFollowFlags(fs.constants.O_RDONLY | fs.constants.O_NONBLOCK)
-        );
+        targetHandle = await fsp.open(targetPath, noFollowFlags(fs.constants.O_RDONLY | fs.constants.O_NONBLOCK));
         const openedStats = await targetHandle.stat({ bigint: true });
         assertSafeRegularManifest(openedStats);
         if (openedStats.size > BigInt(MAX_MANIFEST_BYTES)) {
@@ -280,12 +272,7 @@ async function writeDestinationSnapshot(
         );
         temporaryHandle = await fsp.open(
             temporaryPath,
-            noFollowFlags(
-                fs.constants.O_WRONLY |
-                    fs.constants.O_CREAT |
-                    fs.constants.O_EXCL |
-                    fs.constants.O_NONBLOCK
-            ),
+            noFollowFlags(fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_NONBLOCK),
             MANIFEST_FILE_MODE
         );
         const openedStats = await temporaryHandle.stat({ bigint: true });
@@ -295,19 +282,9 @@ async function writeDestinationSnapshot(
         await assertSafePathIdentity(temporaryPath, temporaryHandle, temporaryIdentity, 0n);
 
         await writeComplete(temporaryHandle, bytes);
-        await assertSafePathIdentity(
-            temporaryPath,
-            temporaryHandle,
-            temporaryIdentity,
-            BigInt(bytes.byteLength)
-        );
+        await assertSafePathIdentity(temporaryPath, temporaryHandle, temporaryIdentity, BigInt(bytes.byteLength));
         await temporaryHandle.sync();
-        await assertSafePathIdentity(
-            temporaryPath,
-            temporaryHandle,
-            temporaryIdentity,
-            BigInt(bytes.byteLength)
-        );
+        await assertSafePathIdentity(temporaryPath, temporaryHandle, temporaryIdentity, BigInt(bytes.byteLength));
         await assertPinnedRoot(root);
 
         const completedTemporaryHandle = temporaryHandle;
@@ -385,12 +362,7 @@ async function writeBackupDestinationProbe(backupRoot: string): Promise<void> {
         );
         probeHandle = await fsp.open(
             probePath,
-            noFollowFlags(
-                fs.constants.O_WRONLY |
-                    fs.constants.O_CREAT |
-                    fs.constants.O_EXCL |
-                    fs.constants.O_NONBLOCK
-            ),
+            noFollowFlags(fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_NONBLOCK),
             MANIFEST_FILE_MODE
         );
         const openedStats = await probeHandle.stat({ bigint: true });
@@ -475,10 +447,7 @@ async function openPinnedRoot(backupRoot: string, create: boolean): Promise<Pinn
         if (!create && isMissing(error)) return null;
         throw error;
     }
-    const handle = await fsp.open(
-        canonicalPath,
-        noFollowFlags(fs.constants.O_RDONLY | fs.constants.O_DIRECTORY)
-    );
+    const handle = await fsp.open(canonicalPath, noFollowFlags(fs.constants.O_RDONLY | fs.constants.O_DIRECTORY));
     try {
         const [descriptorStats, pathStats, currentCanonicalPath] = await Promise.all([
             handle.stat({ bigint: true }),
@@ -524,7 +493,12 @@ function parseManifest(bytes: Buffer): BackupManifest {
     try {
         const raw = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
         const value: unknown = JSON.parse(raw);
-        if (!isPlainRecord(value) || value.version !== 1 || !isPlainRecord(value.chats) || !isPlainRecord(value.attachments)) {
+        if (
+            !isPlainRecord(value) ||
+            value.version !== 1 ||
+            !isPlainRecord(value.chats) ||
+            !isPlainRecord(value.attachments)
+        ) {
             return emptyManifest();
         }
 
@@ -541,22 +515,24 @@ function parseManifest(bytes: Buffer): BackupManifest {
             ) {
                 return emptyManifest();
             }
-            defineRecordValue(chats, guid, {
+            const chat: ChatExportState = {
                 maxMessageDate: state.maxMessageDate,
                 messageCount
-            });
+            };
+            if (
+                typeof state.visibleMessageRowIdsSha256 === "string" &&
+                SHA256_PATTERN.test(state.visibleMessageRowIdsSha256)
+            ) {
+                chat.visibleMessageRowIdsSha256 = state.visibleMessageRowIdsSha256;
+            }
+            defineRecordValue(chats, guid, chat);
         }
 
         const attachments: Record<string, AttachmentCopyState> = {};
         for (const [guid, state] of Object.entries(value.attachments)) {
             if (!isPlainRecord(state)) return emptyManifest();
             const size = state.size;
-            if (
-                typeof state.path !== "string" ||
-                typeof size !== "number" ||
-                !Number.isSafeInteger(size) ||
-                size < 0
-            ) {
+            if (typeof state.path !== "string" || typeof size !== "number" || !Number.isSafeInteger(size) || size < 0) {
                 return emptyManifest();
             }
             const attachment: AttachmentCopyState = { path: state.path, size };
@@ -642,7 +618,8 @@ async function assertFinalUnchanged(targetPath: string, expected: PathIdentity |
     try {
         const stats = await fsp.lstat(targetPath, { bigint: true });
         assertSafeRegularManifest(stats);
-        if (!expected || !sameIdentity(expected, identityOf(stats))) throw new Error("Manifest target changed identity.");
+        if (!expected || !sameIdentity(expected, identityOf(stats)))
+            throw new Error("Manifest target changed identity.");
     } catch (error) {
         if (isMissing(error) && expected === null) return;
         throw error;
@@ -725,10 +702,12 @@ function sameIdentity(left: PathIdentity, right: PathIdentity): boolean {
 }
 
 function sameManifestSnapshot(left: fs.BigIntStats, right: fs.BigIntStats): boolean {
-    return sameIdentity(identityOf(left), identityOf(right)) &&
+    return (
+        sameIdentity(identityOf(left), identityOf(right)) &&
         left.size === right.size &&
         left.mtimeNs === right.mtimeNs &&
-        left.ctimeNs === right.ctimeNs;
+        left.ctimeNs === right.ctimeNs
+    );
 }
 
 function isMissing(error: unknown): boolean {

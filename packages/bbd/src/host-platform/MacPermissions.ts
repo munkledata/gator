@@ -1,4 +1,6 @@
 import { createRequire } from "node:module";
+import type { Logger } from "../core/logger";
+import { formatSafeErrorMetadata } from "../core/safeError";
 
 const nodeRequire = createRequire(import.meta.url);
 
@@ -11,6 +13,16 @@ interface NodeMacPermissions {
     askForAccessibilityAccess?(): void;
 }
 
+interface MacPermissionsOptions {
+    logger?: Logger;
+    load?: () => NodeMacPermissions;
+}
+
+function isMissingLoadCommandUuid(error: unknown): boolean {
+    if (!(error instanceof Error)) return false;
+    return error.message.includes("missing LC_UUID load command");
+}
+
 export interface PermissionItem {
     name: string;
     pass: boolean;
@@ -19,31 +31,48 @@ export interface PermissionItem {
 /**
  * Thin wrapper over `node-mac-permissions` (loaded lazily via createRequire so the
  * typechecked core never statically depends on the native addon). If the addon is
- * unavailable, every permission reports `not determined` / fail instead of throwing —
- * the UI just shows them as "Fail" with a button to grant.
+ * unavailable, callers receive an explicit error instead of a false permission denial.
  */
 export class MacPermissions {
     #mod: NodeMacPermissions | null | undefined;
+    readonly #logger: Logger | undefined;
+    readonly #loadModule: () => NodeMacPermissions;
+    #loadError: unknown;
 
-    #load(): NodeMacPermissions | null {
+    constructor(options: MacPermissionsOptions = {}) {
+        this.#logger = options.logger?.child({ component: "MacPermissions" });
+        this.#loadModule =
+            options.load ?? (() => nodeRequire("node-mac-permissions") as NodeMacPermissions);
+    }
+
+    #load(): NodeMacPermissions {
         if (this.#mod === undefined) {
             try {
-                this.#mod = nodeRequire("node-mac-permissions") as NodeMacPermissions;
-            } catch {
+                this.#mod = this.#loadModule();
+            } catch (error) {
                 this.#mod = null;
+                this.#loadError = error;
+                this.#logger?.error(
+                    `macOS permission native addon failed to load; reason=${
+                        isMissingLoadCommandUuid(error) ? "missing_lc_uuid" : "load_failed"
+                    }; ${formatSafeErrorMetadata(error)}`
+                );
             }
         }
-        return this.#mod;
+        if (this.#mod) return this.#mod;
+        throw new Error("macOS permission status is unavailable", { cause: this.#loadError });
     }
 
     /** Raw status string ('authorized' | 'denied' | 'not determined' | 'restricted'). */
     status(type: string): MacPermissionStatus {
         const mod = this.#load();
-        if (!mod) return "not determined";
         try {
             return mod.getAuthStatus(type);
-        } catch {
-            return "not determined";
+        } catch (error) {
+            this.#logger?.error(
+                `macOS permission native status check failed; ${formatSafeErrorMetadata(error)}`
+            );
+            throw new Error("macOS permission status is unavailable", { cause: error });
         }
     }
 
@@ -63,9 +92,12 @@ export class MacPermissions {
     async requestContacts(): Promise<MacPermissionStatus> {
         const mod = this.#load();
         try {
-            return mod?.askForContactsAccess ? await mod.askForContactsAccess() : this.status("contacts");
-        } catch {
-            return this.status("contacts");
+            return mod.askForContactsAccess ? await mod.askForContactsAccess() : this.status("contacts");
+        } catch (error) {
+            this.#logger?.error(
+                `macOS Contacts permission request failed; ${formatSafeErrorMetadata(error)}`
+            );
+            throw new Error("macOS Contacts permission request is unavailable", { cause: error });
         }
     }
 }

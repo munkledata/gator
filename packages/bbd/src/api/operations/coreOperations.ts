@@ -1,6 +1,13 @@
 import { z } from "zod";
 import { randomUUID } from "node:crypto";
-import { FCM_PUSH_ENCRYPTION_TYPE, type ServerInfoV1 } from "@bluebubbles/protocol";
+import {
+    FCM_PUSH_ENCRYPTION_TYPE,
+    FCM_PUSH_ENCRYPTION_TYPE_V3,
+    FCM_PUSH_KEY_ROTATION_OVERLAP_MS,
+    isCanonicalFcmPushUuidV4,
+    type FcmPushEncryptionRegistrationResultV3,
+    type ServerInfoV1
+} from "@bluebubbles/protocol";
 import {
     AdminDashboardOperations,
     ADMIN_CAPABILITY_MATRIX_FIXTURE,
@@ -16,7 +23,9 @@ import {
     WEBPUSH_STATUS_CONFIGURED_FIXTURE
 } from "@bluebubbles/admin-contract";
 import { defineContractOperation, type Operation, type OperationErrorContract } from "../Operation";
+import { SECRET_STORAGE_UNAVAILABLE_ERROR } from "../operationErrors";
 import type { ConfigStore } from "../../data/config-db/ConfigStore";
+import type { DeviceCredentialStore } from "../../data/config-db/DeviceCredentialStore";
 import { toDeviceSummary, type Device } from "../../notifications/types";
 import { DEFAULT_CONFIG } from "../../config/configSchema";
 import type { ConfigService } from "../../config/ConfigService";
@@ -47,7 +56,14 @@ const ServerInfoResultSchema = z
         supports_header_auth: z.boolean(),
         supports_socket_auth: z.boolean(),
         supports_download_grants: z.boolean(),
+        supports_rcs_text_with_attachment: z.boolean(),
+        supports_imessage_text_with_attachment: z.boolean(),
+        supports_message_part_topology: z.boolean(),
+        supports_repair_snapshot: z.boolean(),
+        supports_rcs_send_attempt_ownership: z.boolean(),
         supports_fcm_device_encryption: z.boolean(),
+        supports_fcm_push_encryption_v3: z.boolean(),
+        supports_fcm_push_key_rotation: z.boolean(),
         supports_scoped_device_credentials: z.boolean(),
         legacy_query_auth: z.boolean(),
         legacy_query_auth_deprecated: z.boolean(),
@@ -60,12 +76,68 @@ const ServerInfoResultSchema = z
         supports_error_log_upload: z.boolean()
     })
     .strict();
+const CanonicalFcmPushUuidV4Schema = z.string().refine(isCanonicalFcmPushUuidV4, {
+    message: "identity must be a canonical lowercase UUIDv4"
+});
 const RegisterDeviceResultSchema = z
     .object({
         id: z.string().min(1).max(256),
-        pushEncryptionType: z.literal(FCM_PUSH_ENCRYPTION_TYPE).optional()
+        pushEncryptionType: z
+            .union([z.literal(FCM_PUSH_ENCRYPTION_TYPE), z.literal(FCM_PUSH_ENCRYPTION_TYPE_V3)])
+            .optional(),
+        pushEncryptionIdentity: z
+            .object({
+                serverInstallationId: CanonicalFcmPushUuidV4Schema,
+                principalId: CanonicalFcmPushUuidV4Schema,
+                deviceId: CanonicalFcmPushUuidV4Schema
+            })
+            .strict()
+            .optional(),
+        pushEncryptionKeyVersion: z.number().int().positive().safe().optional(),
+        pushEncryptionRotationId: CanonicalFcmPushUuidV4Schema.optional(),
+        pushEncryptionPreviousKeyExpiresAt: z.number().int().nonnegative().safe().optional()
     })
-    .strict();
+    .strict()
+    .superRefine((value, context) => {
+        const identity = value.pushEncryptionIdentity;
+        const hasRotationId = value.pushEncryptionRotationId !== undefined;
+        const hasPreviousExpiry = value.pushEncryptionPreviousKeyExpiresAt !== undefined;
+        if (value.pushEncryptionType === FCM_PUSH_ENCRYPTION_TYPE_V3) {
+            if (identity === undefined) {
+                context.addIssue({
+                    code: z.ZodIssueCode.custom,
+                    message: "V3 registration requires its authenticated identity"
+                });
+            } else if (value.id !== identity.deviceId) {
+                context.addIssue({
+                    code: z.ZodIssueCode.custom,
+                    message: "registration id must match the authenticated device identity"
+                });
+            }
+            if (value.pushEncryptionKeyVersion === undefined) {
+                context.addIssue({
+                    code: z.ZodIssueCode.custom,
+                    message: "V3 registration requires its key version"
+                });
+            }
+            if (hasRotationId !== hasPreviousExpiry) {
+                context.addIssue({
+                    code: z.ZodIssueCode.custom,
+                    message: "V3 rotation acknowledgement fields must be paired"
+                });
+            }
+        } else if (
+            identity !== undefined ||
+            value.pushEncryptionKeyVersion !== undefined ||
+            hasRotationId ||
+            hasPreviousExpiry
+        ) {
+            context.addIssue({
+                code: z.ZodIssueCode.custom,
+                message: "registration V3 metadata requires the V3 encryption type"
+            });
+        }
+    });
 const RemoveDeviceResultSchema = z.object({ removed: z.string().min(1).max(256) }).strict();
 
 const GetConfigExampleOutput = SanitizedConfigResultSchema.parse(sanitizeConfig(DEFAULT_CONFIG));
@@ -97,6 +169,16 @@ const DEVICE_TARGET_ALREADY_OWNED_ERROR = {
     exampleMessage: DEVICE_TARGET_ALREADY_OWNED_MESSAGE,
     fallbackMessage: DEVICE_TARGET_ALREADY_OWNED_MESSAGE
 } as const satisfies OperationErrorContract;
+const DEVICE_ADOPTION_CLEANUP_INCOMPLETE_MESSAGE =
+    "push registration adoption is incomplete; retry the same registration";
+const DEVICE_ADOPTION_CLEANUP_INCOMPLETE_ERROR = {
+    status: 503,
+    description: "A scoped device was saved before its unmanaged legacy push row could be removed.",
+    type: "device_adoption_cleanup_incomplete",
+    retryable: true,
+    exampleMessage: DEVICE_ADOPTION_CLEANUP_INCOMPLETE_MESSAGE,
+    fallbackMessage: DEVICE_ADOPTION_CLEANUP_INCOMPLETE_MESSAGE
+} as const satisfies OperationErrorContract;
 const DEVICE_SELF_ONLY_MESSAGE = "device credential may remove only its own push registration";
 const DEVICE_SELF_ONLY_ERROR = {
     status: 403,
@@ -105,6 +187,33 @@ const DEVICE_SELF_ONLY_ERROR = {
     retryable: false,
     exampleMessage: DEVICE_SELF_ONLY_MESSAGE,
     fallbackMessage: DEVICE_SELF_ONLY_MESSAGE
+} as const satisfies OperationErrorContract;
+const FCM_V3_SCOPED_PRINCIPAL_REQUIRED_MESSAGE = "FCM V3 encryption requires an active scoped device credential";
+const FCM_V3_SCOPED_PRINCIPAL_REQUIRED_ERROR = {
+    status: 403,
+    description: "FCM V3 enrollment was attempted without its durable scoped device principal.",
+    type: "fcm_v3_scoped_principal_required",
+    retryable: false,
+    exampleMessage: FCM_V3_SCOPED_PRINCIPAL_REQUIRED_MESSAGE,
+    fallbackMessage: FCM_V3_SCOPED_PRINCIPAL_REQUIRED_MESSAGE
+} as const satisfies OperationErrorContract;
+const FCM_SCOPED_V2_DOWNGRADE_FORBIDDEN_MESSAGE = "scoped FCM registration cannot select V2 encryption";
+const FCM_SCOPED_V2_DOWNGRADE_FORBIDDEN_ERROR = {
+    status: 409,
+    description: "A scoped FCM principal tried to replace its identity-bound scheme with V2.",
+    type: "fcm_scoped_v2_downgrade_forbidden",
+    retryable: false,
+    exampleMessage: FCM_SCOPED_V2_DOWNGRADE_FORBIDDEN_MESSAGE,
+    fallbackMessage: FCM_SCOPED_V2_DOWNGRADE_FORBIDDEN_MESSAGE
+} as const satisfies OperationErrorContract;
+const FCM_PUSH_KEY_ROTATION_CONFLICT_MESSAGE = "FCM push key rotation conflicts with the active key version";
+const FCM_PUSH_KEY_ROTATION_CONFLICT_ERROR = {
+    status: 409,
+    description: "A V3 key replacement was missing its exact current version or idempotent rotation id.",
+    type: "fcm_push_key_rotation_conflict",
+    retryable: false,
+    exampleMessage: FCM_PUSH_KEY_ROTATION_CONFLICT_MESSAGE,
+    fallbackMessage: FCM_PUSH_KEY_ROTATION_CONFLICT_MESSAGE
 } as const satisfies OperationErrorContract;
 
 class DeviceRegistrationLimitError extends Error {
@@ -127,6 +236,16 @@ class DeviceTargetAlreadyOwnedError extends Error {
     }
 }
 
+class DeviceAdoptionCleanupIncompleteError extends Error {
+    readonly status = DEVICE_ADOPTION_CLEANUP_INCOMPLETE_ERROR.status;
+    readonly type = DEVICE_ADOPTION_CLEANUP_INCOMPLETE_ERROR.type;
+
+    constructor() {
+        super(DEVICE_ADOPTION_CLEANUP_INCOMPLETE_MESSAGE);
+        this.name = "DeviceAdoptionCleanupIncompleteError";
+    }
+}
+
 class DeviceSelfOnlyError extends Error {
     readonly status = DEVICE_SELF_ONLY_ERROR.status;
     readonly type = DEVICE_SELF_ONLY_ERROR.type;
@@ -134,6 +253,36 @@ class DeviceSelfOnlyError extends Error {
     constructor() {
         super(DEVICE_SELF_ONLY_MESSAGE);
         this.name = "DeviceSelfOnlyError";
+    }
+}
+
+class FcmV3ScopedPrincipalRequiredError extends Error {
+    readonly status = FCM_V3_SCOPED_PRINCIPAL_REQUIRED_ERROR.status;
+    readonly type = FCM_V3_SCOPED_PRINCIPAL_REQUIRED_ERROR.type;
+
+    constructor() {
+        super(FCM_V3_SCOPED_PRINCIPAL_REQUIRED_MESSAGE);
+        this.name = "FcmV3ScopedPrincipalRequiredError";
+    }
+}
+
+class FcmScopedV2DowngradeForbiddenError extends Error {
+    readonly status = FCM_SCOPED_V2_DOWNGRADE_FORBIDDEN_ERROR.status;
+    readonly type = FCM_SCOPED_V2_DOWNGRADE_FORBIDDEN_ERROR.type;
+
+    constructor() {
+        super(FCM_SCOPED_V2_DOWNGRADE_FORBIDDEN_MESSAGE);
+        this.name = "FcmScopedV2DowngradeForbiddenError";
+    }
+}
+
+class FcmPushKeyRotationConflictError extends Error {
+    readonly status = FCM_PUSH_KEY_ROTATION_CONFLICT_ERROR.status;
+    readonly type = FCM_PUSH_KEY_ROTATION_CONFLICT_ERROR.type;
+
+    constructor() {
+        super(FCM_PUSH_KEY_ROTATION_CONFLICT_MESSAGE);
+        this.name = "FcmPushKeyRotationConflictError";
     }
 }
 
@@ -145,16 +294,37 @@ const RegisterDeviceInput = z.discriminatedUnion("provider", [
         provider: z.literal("fcm"),
         token: z.string().min(1).max(4096),
         pushEncryption: z
-            .object({
-                type: z.literal(FCM_PUSH_ENCRYPTION_TYPE),
-                key: z
-                    .string()
-                    .length(FCM_PUSH_ENCRYPTION_KEY_ENCODED_LENGTH)
-                    .refine(isCanonicalFcmPushEncryptionKey, {
-                        message: "key must be canonical base64url for exactly 32 bytes"
+            .discriminatedUnion("type", [
+                z
+                    .object({
+                        type: z.literal(FCM_PUSH_ENCRYPTION_TYPE),
+                        key: z
+                            .string()
+                            .length(FCM_PUSH_ENCRYPTION_KEY_ENCODED_LENGTH)
+                            .refine(isCanonicalFcmPushEncryptionKey, {
+                                message: "key must be canonical base64url for exactly 32 bytes"
+                            })
                     })
-            })
-            .strict()
+                    .strict(),
+                z
+                    .object({
+                        type: z.literal(FCM_PUSH_ENCRYPTION_TYPE_V3),
+                        key: z
+                            .string()
+                            .length(FCM_PUSH_ENCRYPTION_KEY_ENCODED_LENGTH)
+                            .refine(isCanonicalFcmPushEncryptionKey, {
+                                message: "key must be canonical base64url for exactly 32 bytes"
+                            }),
+                        rotation: z
+                            .object({
+                                id: CanonicalFcmPushUuidV4Schema,
+                                previousKeyVersion: z.number().int().positive().safe()
+                            })
+                            .strict()
+                            .optional()
+                    })
+                    .strict()
+            ])
             .optional()
     }),
     z.object({
@@ -189,6 +359,16 @@ function hasSameDeliveryTarget(device: Device, input: RegisterDeviceInputValue):
     return device.provider === "webpush" && device.subscription.endpoint === input.subscription.endpoint;
 }
 
+function hasVersionedFcmPushState(device: Device): boolean {
+    return (
+        device.provider === "fcm" &&
+        (device.pushEncryptionType === FCM_PUSH_ENCRYPTION_TYPE_V3 ||
+            device.pushEncryptionKeyVersion !== undefined ||
+            device.pushEncryptionRotationId !== undefined ||
+            device.pushEncryptionPreviousKeyExpiresAt !== undefined)
+    );
+}
+
 function deliveryTargetKey(device: Device): string {
     return device.provider === "fcm" ? `fcm:${device.token}` : `webpush:${device.subscription.endpoint}`;
 }
@@ -208,6 +388,8 @@ interface EnvironmentSnapshot {
 export interface CoreOperationDeps {
     configStore: ConfigStore;
     configService: Pick<ConfigService, "snapshot">;
+    /** Durable ownership and installation identity for scoped adoption and V3 enrollment. */
+    deviceCredentials?: Pick<DeviceCredentialStore, "pushDeviceAuthority" | "authorize" | "serverInstallationId">;
     version: string;
     now?: () => number;
     /**
@@ -257,18 +439,19 @@ export function buildCoreOperations(deps: CoreOperationDeps): Operation[] {
         }));
     const capabilityMatrix =
         deps.capabilityMatrix ??
-        (() => buildAdminCapabilityMatrix({
-            platform: process.platform,
-            architecture: process.arch,
-            deploymentMode: "headless",
-            primaryListener: "loopback",
-            localAdminAvailable: false,
-            readPathAvailable: false,
-            privateApiAvailable: false,
-            rcsAvailable: false,
-            zrokAvailable: false,
-            autoStartAvailable: false
-        }));
+        (() =>
+            buildAdminCapabilityMatrix({
+                platform: process.platform,
+                architecture: process.arch,
+                deploymentMode: "headless",
+                primaryListener: "loopback",
+                localAdminAvailable: false,
+                readPathAvailable: false,
+                privateApiAvailable: false,
+                rcsAvailable: false,
+                zrokAvailable: false,
+                autoStartAvailable: false
+            }));
     const listDevicesContract = AdminDashboardOperations.listDevices;
     const sendTestNotificationContract = AdminDashboardOperations.sendTestNotification;
     const removeDeviceContract = AdminDashboardOperations.removeDevice;
@@ -316,7 +499,14 @@ export function buildCoreOperations(deps: CoreOperationDeps): Operation[] {
                         supports_header_auth: true,
                         supports_socket_auth: true,
                         supports_download_grants: true,
+                        supports_rcs_text_with_attachment: true,
+                        supports_imessage_text_with_attachment: false,
+                        supports_message_part_topology: true,
+                        supports_repair_snapshot: true,
+                        supports_rcs_send_attempt_ownership: true,
                         supports_fcm_device_encryption: true,
+                        supports_fcm_push_encryption_v3: true,
+                        supports_fcm_push_key_rotation: true,
                         supports_scoped_device_credentials: true,
                         legacy_query_auth: false,
                         legacy_query_auth_deprecated: true,
@@ -345,10 +535,27 @@ export function buildCoreOperations(deps: CoreOperationDeps): Operation[] {
                     supports_header_auth: true,
                     supports_socket_auth: true,
                     supports_download_grants: true,
+                    // The reviewed RCS sidecar's single /send-media mutation carries one media part
+                    // plus optional text. Clients must also require the live `rcs` capability.
+                    supports_rcs_text_with_attachment: true,
+                    // The retired helper cannot carry this contract. A future reviewed restoration
+                    // must promote `private_api` and this flag from one authenticated live transport.
+                    supports_imessage_text_with_attachment: false,
+                    // Current serializers emit bounded Apple part identity and explicit
+                    // `complete:false` when a lean/malformed row cannot prove it.
+                    supports_message_part_topology: true,
+                    // This advertises protocol availability. A begin request can still return a
+                    // typed 409/503 when RCS is active or Apple chat.db is temporarily unavailable.
+                    supports_repair_snapshot: true,
+                    // Every RCS send path can preserve the app generation and server attempt id
+                    // through durable cache reads and live success/failure fanout.
+                    supports_rcs_send_attempt_ownership: true,
                     // A key-aware client must see this capability and the matching registration
                     // acknowledgement. Stripping the optional registration extension can therefore
                     // produce only a detectable metadata-only result, never a legacy ciphertext.
                     supports_fcm_device_encryption: true,
+                    supports_fcm_push_encryption_v3: true,
+                    supports_fcm_push_key_rotation: true,
                     supports_scoped_device_credentials: true,
                     legacy_query_auth: deps.legacyQueryAuthEnabled?.() ?? false,
                     legacy_query_auth_deprecated: true,
@@ -453,7 +660,6 @@ export function buildCoreOperations(deps: CoreOperationDeps): Operation[] {
         defineContractOperation({
             ...AdminDashboardOperations.getConfig,
             auth: true,
-            deviceScopes: ["server:read"],
             input: AdminDashboardOperations.getConfig.inputSchema,
             outputSchema: AdminDashboardOperations.getConfig.outputSchema,
             examples: [{ name: "default-config", input: {}, output: GetConfigExampleOutput }],
@@ -463,7 +669,6 @@ export function buildCoreOperations(deps: CoreOperationDeps): Operation[] {
         defineContractOperation({
             ...AdminDashboardOperations.getConfigSnapshot,
             auth: true,
-            deviceScopes: ["server:read"],
             input: NoInput,
             outputSchema: AdminDashboardOperations.getConfigSnapshot.outputSchema,
             examples: [{ name: "initial-config", input: {}, output: GetConfigSnapshotExampleOutput }],
@@ -529,7 +734,15 @@ export function buildCoreOperations(deps: CoreOperationDeps): Operation[] {
             deviceScopes: ["push:self"],
             input: RegisterDeviceInput,
             outputSchema: RegisterDeviceResultSchema,
-            errors: [DEVICE_REGISTRATION_LIMIT_ERROR, DEVICE_TARGET_ALREADY_OWNED_ERROR],
+            errors: [
+                DEVICE_REGISTRATION_LIMIT_ERROR,
+                DEVICE_TARGET_ALREADY_OWNED_ERROR,
+                DEVICE_ADOPTION_CLEANUP_INCOMPLETE_ERROR,
+                FCM_V3_SCOPED_PRINCIPAL_REQUIRED_ERROR,
+                FCM_SCOPED_V2_DOWNGRADE_FORBIDDEN_ERROR,
+                FCM_PUSH_KEY_ROTATION_CONFLICT_ERROR,
+                SECRET_STORAGE_UNAVAILABLE_ERROR
+            ],
             examples: [
                 {
                     name: "fcm-device",
@@ -542,40 +755,256 @@ export function buildCoreOperations(deps: CoreOperationDeps): Operation[] {
                 await serializeDeviceRegistration(async () => {
                     const devices = await deps.configStore.listDevices();
                     const principal = ctx.principal;
+                    const requestsV3 =
+                        input.provider === "fcm" && input.pushEncryption?.type === FCM_PUSH_ENCRYPTION_TYPE_V3;
+                    const requestsV2 =
+                        input.provider === "fcm" && input.pushEncryption?.type === FCM_PUSH_ENCRYPTION_TYPE;
+                    if (requestsV3 && principal?.kind !== "device") {
+                        throw new FcmV3ScopedPrincipalRequiredError();
+                    }
+                    if (
+                        requestsV2 &&
+                        (principal?.kind === "device" ||
+                            devices.some(
+                                device => hasSameDeliveryTarget(device, input) && hasVersionedFcmPushState(device)
+                            ))
+                    ) {
+                        // A compatibility administrator may create a new V2 target, but can never
+                        // replace an already-migrated token and erase its V3 generation metadata.
+                        throw new FcmScopedV2DowngradeForbiddenError();
+                    }
                     if (principal?.kind === "device") {
+                        const durableV3Principal = requestsV3
+                            ? deps.deviceCredentials?.authorize(principal, ["push:self"])
+                            : undefined;
+                        if (
+                            requestsV3 &&
+                            (durableV3Principal?.result !== "ok" ||
+                                durableV3Principal.credential.credentialId !== principal.credentialId ||
+                                durableV3Principal.credential.deviceId !== principal.deviceId)
+                        ) {
+                            throw new FcmV3ScopedPrincipalRequiredError();
+                        }
+                        const v3RegistrationIdentity =
+                            requestsV3 && durableV3Principal?.result === "ok"
+                                ? {
+                                      serverInstallationId: deps.deviceCredentials!.serverInstallationId(),
+                                      principalId: durableV3Principal.credential.credentialId,
+                                      deviceId: durableV3Principal.credential.deviceId
+                                  }
+                                : undefined;
+                        if (
+                            v3RegistrationIdentity !== undefined &&
+                            (!isCanonicalFcmPushUuidV4(v3RegistrationIdentity.serverInstallationId) ||
+                                !isCanonicalFcmPushUuidV4(v3RegistrationIdentity.principalId) ||
+                                !isCanonicalFcmPushUuidV4(v3RegistrationIdentity.deviceId))
+                        ) {
+                            throw new Error("FCM V3 registration identity is invalid");
+                        }
                         const owned = devices.find(device => device.id === principal.deviceId);
-                        const targetOwner = devices.find(
-                            device => device.id !== principal.deviceId && hasSameDeliveryTarget(device, input)
-                        );
-                        if (targetOwner) throw new DeviceTargetAlreadyOwnedError();
+                        const matchingOtherRows = devices
+                            .filter(device => device.id !== principal.deviceId && hasSameDeliveryTarget(device, input))
+                            .sort(compareDeviceSurvivors);
+                        if (matchingOtherRows.length > 0) {
+                            // A matching row may be the same phone's old shared-password registration.
+                            // Adopt it only when the complete durable credential inventory proves that
+                            // every old row is unmanaged. Revoked credentials remain in managedDeviceIds,
+                            // so restoring a stale push row cannot transfer their former authority.
+                            const authority = deps.deviceCredentials?.pushDeviceAuthority(["push:self"]);
+                            if (
+                                authority === undefined ||
+                                matchingOtherRows.some(device => authority.managedDeviceIds.has(device.id))
+                            ) {
+                                throw new DeviceTargetAlreadyOwnedError();
+                            }
+                        }
                         if (
                             owned === undefined &&
+                            matchingOtherRows.length === 0 &&
                             new Set(devices.map(device => deliveryTargetKey(device))).size >= MAX_REGISTERED_DEVICES
                         ) {
                             throw new DeviceRegistrationLimitError();
                         }
+                        // Prefer an explicit versioned rotation. During an id-only adoption, carry
+                        // forward only a V2 key: V3 authenticates its old principal/device identity
+                        // and therefore must never be silently rebound under a different credential.
+                        const adoptionSource =
+                            input.provider === "fcm" && input.pushEncryption === undefined
+                                ? (matchingOtherRows.find(
+                                      device =>
+                                          device.provider === "fcm" &&
+                                          device.pushEncryptionKey !== undefined &&
+                                          (device.pushEncryptionType ?? FCM_PUSH_ENCRYPTION_TYPE) ===
+                                              FCM_PUSH_ENCRYPTION_TYPE
+                                  ) ?? matchingOtherRows[0])
+                                : matchingOtherRows[0];
+                        const inheritedPushEncryptionKey =
+                            input.provider === "fcm" &&
+                            input.pushEncryption === undefined &&
+                            (owned === undefined || !hasVersionedFcmPushState(owned)) &&
+                            adoptionSource?.provider === "fcm" &&
+                            (adoptionSource.pushEncryptionType ?? FCM_PUSH_ENCRYPTION_TYPE) === FCM_PUSH_ENCRYPTION_TYPE
+                                ? adoptionSource.pushEncryptionKey
+                                : undefined;
+                        const inheritedPushEncryptionType =
+                            inheritedPushEncryptionKey === undefined ? undefined : FCM_PUSH_ENCRYPTION_TYPE;
                         const pushEncryptionKey =
-                            input.provider === "fcm" ? input.pushEncryption?.key : undefined;
+                            input.provider === "fcm"
+                                ? (input.pushEncryption?.key ?? inheritedPushEncryptionKey)
+                                : undefined;
+                        const pushEncryptionType =
+                            input.provider === "fcm"
+                                ? (input.pushEncryption?.type ?? inheritedPushEncryptionType)
+                                : undefined;
+                        const prior = owned ?? adoptionSource;
+                        let pushEncryptionKeyVersion: number | undefined;
+                        let pushEncryptionRotationId: string | undefined;
+                        let pushEncryptionPreviousKeyExpiresAt: number | undefined;
+                        let acknowledgedRotation: { id: string; previousKeyExpiresAt: number } | undefined;
+                        if (requestsV3 && input.provider === "fcm") {
+                            const registration = input.pushEncryption;
+                            if (registration?.type !== FCM_PUSH_ENCRYPTION_TYPE_V3) {
+                                throw new FcmPushKeyRotationConflictError();
+                            }
+                            const currentV3 =
+                                owned?.provider === "fcm" &&
+                                owned.pushEncryptionKey !== undefined &&
+                                owned.pushEncryptionType === FCM_PUSH_ENCRYPTION_TYPE_V3
+                                    ? owned
+                                    : undefined;
+                            if (currentV3 === undefined) {
+                                // An initial V3 enrollment has no predecessor. Reject rotation
+                                // metadata so a stale client cannot invent an old-key overlap.
+                                if (registration.rotation !== undefined) {
+                                    throw new FcmPushKeyRotationConflictError();
+                                }
+                                pushEncryptionKeyVersion = 1;
+                            } else {
+                                const currentVersion = currentV3.pushEncryptionKeyVersion ?? 1;
+                                if (!Number.isSafeInteger(currentVersion) || currentVersion < 1) {
+                                    throw new FcmPushKeyRotationConflictError();
+                                }
+                                if (registration.key === currentV3.pushEncryptionKey) {
+                                    if (registration.rotation === undefined) {
+                                        // Ordinary token/name refresh: preserve the durable generation
+                                        // and its last overlap metadata, but do not make this response look
+                                        // like an acknowledgement for a rotation the request did not carry.
+                                        pushEncryptionKeyVersion = currentVersion;
+                                        pushEncryptionRotationId = currentV3.pushEncryptionRotationId;
+                                        pushEncryptionPreviousKeyExpiresAt =
+                                            currentV3.pushEncryptionPreviousKeyExpiresAt;
+                                    } else if (
+                                        currentV3.pushEncryptionRotationId === registration.rotation.id &&
+                                        currentVersion === registration.rotation.previousKeyVersion + 1 &&
+                                        currentV3.pushEncryptionPreviousKeyExpiresAt !== undefined
+                                    ) {
+                                        // The first commit succeeded but its response was lost.
+                                        // Returning the exact persisted result makes the retry safe
+                                        // across a process restart without advancing twice.
+                                        pushEncryptionKeyVersion = currentVersion;
+                                        pushEncryptionRotationId = currentV3.pushEncryptionRotationId;
+                                        pushEncryptionPreviousKeyExpiresAt =
+                                            currentV3.pushEncryptionPreviousKeyExpiresAt;
+                                        acknowledgedRotation = {
+                                            id: currentV3.pushEncryptionRotationId,
+                                            previousKeyExpiresAt: currentV3.pushEncryptionPreviousKeyExpiresAt
+                                        };
+                                    } else {
+                                        throw new FcmPushKeyRotationConflictError();
+                                    }
+                                } else {
+                                    if (
+                                        registration.rotation === undefined ||
+                                        registration.rotation.previousKeyVersion !== currentVersion ||
+                                        currentVersion >= Number.MAX_SAFE_INTEGER
+                                    ) {
+                                        throw new FcmPushKeyRotationConflictError();
+                                    }
+                                    const expiry = now() + FCM_PUSH_KEY_ROTATION_OVERLAP_MS;
+                                    if (!Number.isSafeInteger(expiry) || expiry < 0) {
+                                        throw new FcmPushKeyRotationConflictError();
+                                    }
+                                    pushEncryptionKeyVersion = currentVersion + 1;
+                                    pushEncryptionRotationId = registration.rotation.id;
+                                    pushEncryptionPreviousKeyExpiresAt = expiry;
+                                    acknowledgedRotation = {
+                                        id: registration.rotation.id,
+                                        previousKeyExpiresAt: expiry
+                                    };
+                                }
+                            }
+                        } else if (
+                            input.provider === "fcm" &&
+                            input.pushEncryption === undefined &&
+                            prior?.provider === "fcm"
+                        ) {
+                            // A metadata-only refresh must not erase the durable generation used
+                            // to make a later V3 rotation version-bound and idempotent.
+                            pushEncryptionKeyVersion = prior.pushEncryptionKeyVersion;
+                            pushEncryptionRotationId = prior.pushEncryptionRotationId;
+                            pushEncryptionPreviousKeyExpiresAt = prior.pushEncryptionPreviousKeyExpiresAt;
+                        }
                         const base = {
                             id: principal.deviceId,
                             name: input.name,
-                            createdAt: owned?.createdAt ?? now(),
-                            ...(owned === undefined ? {} : { lastActiveAt: now() })
+                            createdAt: prior?.createdAt ?? now(),
+                            ...(prior === undefined ? {} : { lastActiveAt: now() })
                         };
-                        const device: Device = input.provider === "fcm"
-                            ? {
-                                  ...base,
-                                  provider: "fcm",
-                                  token: input.token,
-                                  ...(pushEncryptionKey === undefined ? {} : { pushEncryptionKey })
-                              }
-                            : { ...base, provider: "webpush", subscription: input.subscription };
+                        const device: Device =
+                            input.provider === "fcm"
+                                ? {
+                                      ...base,
+                                      provider: "fcm",
+                                      token: input.token,
+                                      ...(pushEncryptionKey === undefined
+                                          ? {}
+                                          : { pushEncryptionKey, pushEncryptionType }),
+                                      ...(pushEncryptionKeyVersion === undefined ? {} : { pushEncryptionKeyVersion }),
+                                      ...(pushEncryptionRotationId === undefined ? {} : { pushEncryptionRotationId }),
+                                      ...(pushEncryptionPreviousKeyExpiresAt === undefined
+                                          ? {}
+                                          : { pushEncryptionPreviousKeyExpiresAt })
+                                  }
+                                : { ...base, provider: "webpush", subscription: input.subscription };
                         await deps.configStore.upsertDevice(device);
+                        if (matchingOtherRows.length > 0) {
+                            // ConfigStore has no cross-row transaction. Publish the credential-owned
+                            // row first so a cleanup failure can temporarily duplicate delivery but can
+                            // never erase the phone's only target. The same request is an idempotent retry.
+                            try {
+                                for (const legacy of matchingOtherRows) {
+                                    await deps.configStore.removeDevice(legacy.id);
+                                }
+                                const remaining = await deps.configStore.listDevices();
+                                if (
+                                    remaining.some(candidate => matchingOtherRows.some(row => row.id === candidate.id))
+                                ) {
+                                    throw new Error("legacy push registration remained after cleanup");
+                                }
+                            } catch {
+                                throw new DeviceAdoptionCleanupIncompleteError();
+                            }
+                        }
+                        if (requestsV3 && v3RegistrationIdentity !== undefined) {
+                            const acknowledgement: FcmPushEncryptionRegistrationResultV3 = {
+                                id: device.id,
+                                pushEncryptionType: FCM_PUSH_ENCRYPTION_TYPE_V3,
+                                pushEncryptionIdentity: v3RegistrationIdentity,
+                                pushEncryptionKeyVersion: pushEncryptionKeyVersion!,
+                                ...(acknowledgedRotation === undefined
+                                    ? {}
+                                    : {
+                                          pushEncryptionRotationId: acknowledgedRotation.id,
+                                          pushEncryptionPreviousKeyExpiresAt: acknowledgedRotation.previousKeyExpiresAt
+                                      })
+                            };
+                            return acknowledgement;
+                        }
                         return {
                             id: device.id,
-                            ...(pushEncryptionKey === undefined
-                                ? {}
-                                : { pushEncryptionType: FCM_PUSH_ENCRYPTION_TYPE })
+                            ...(input.provider === "fcm" && input.pushEncryption !== undefined
+                                ? { pushEncryptionType: FCM_PUSH_ENCRYPTION_TYPE }
+                                : {})
                         };
                     }
                     const matches = devices
@@ -586,11 +1015,11 @@ export function buildCoreOperations(deps: CoreOperationDeps): Operation[] {
                     // deleting its key merely because an older metadata-only duplicate sorts first.
                     const keep =
                         input.provider === "fcm" && input.pushEncryption === undefined
-                            ? matches.find(
-                                  device =>
-                                      device.provider === "fcm" &&
-                                      device.pushEncryptionKey !== undefined
-                              ) ?? matches[0]
+                            ? (matches.find(hasVersionedFcmPushState) ??
+                              matches.find(
+                                  device => device.provider === "fcm" && device.pushEncryptionKey !== undefined
+                              ) ??
+                              matches[0])
                             : matches[0];
                     if (
                         keep === undefined &&
@@ -604,15 +1033,35 @@ export function buildCoreOperations(deps: CoreOperationDeps): Operation[] {
                         createdAt: keep?.createdAt ?? now(),
                         ...(keep === undefined ? {} : { lastActiveAt: now() })
                     };
-                    const pushEncryptionKey =
-                        input.provider === "fcm" ? input.pushEncryption?.key : undefined;
+                    const pushEncryptionKey = input.provider === "fcm" ? input.pushEncryption?.key : undefined;
+                    const pushEncryptionType = input.provider === "fcm" ? input.pushEncryption?.type : undefined;
+                    const retainedV3Metadata =
+                        input.provider === "fcm" && input.pushEncryption === undefined && keep?.provider === "fcm"
+                            ? {
+                                  pushEncryptionKeyVersion: keep.pushEncryptionKeyVersion,
+                                  pushEncryptionRotationId: keep.pushEncryptionRotationId,
+                                  pushEncryptionPreviousKeyExpiresAt: keep.pushEncryptionPreviousKeyExpiresAt
+                              }
+                            : undefined;
                     const device: Device =
                         input.provider === "fcm"
                             ? {
                                   ...base,
                                   provider: "fcm",
                                   token: input.token,
-                                  ...(pushEncryptionKey === undefined ? {} : { pushEncryptionKey })
+                                  ...(pushEncryptionKey === undefined ? {} : { pushEncryptionKey, pushEncryptionType }),
+                                  ...(retainedV3Metadata?.pushEncryptionKeyVersion === undefined
+                                      ? {}
+                                      : { pushEncryptionKeyVersion: retainedV3Metadata.pushEncryptionKeyVersion }),
+                                  ...(retainedV3Metadata?.pushEncryptionRotationId === undefined
+                                      ? {}
+                                      : { pushEncryptionRotationId: retainedV3Metadata.pushEncryptionRotationId }),
+                                  ...(retainedV3Metadata?.pushEncryptionPreviousKeyExpiresAt === undefined
+                                      ? {}
+                                      : {
+                                            pushEncryptionPreviousKeyExpiresAt:
+                                                retainedV3Metadata.pushEncryptionPreviousKeyExpiresAt
+                                        })
                               }
                             : { ...base, provider: "webpush", subscription: input.subscription };
 
@@ -625,9 +1074,7 @@ export function buildCoreOperations(deps: CoreOperationDeps): Operation[] {
                     }
                     return {
                         id: device.id,
-                        ...(pushEncryptionKey === undefined
-                            ? {}
-                            : { pushEncryptionType: FCM_PUSH_ENCRYPTION_TYPE })
+                        ...(pushEncryptionKey === undefined ? {} : { pushEncryptionType: FCM_PUSH_ENCRYPTION_TYPE })
                     };
                 })
         }),

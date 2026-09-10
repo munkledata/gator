@@ -33,10 +33,43 @@ export const buildQrData = (password: string, address: string): string => {
     return JSON.stringify([password, address ?? '']);
 };
 
+export const CLIPBOARD_WRITE_TIMEOUT_MS = 4_000;
+const CLIPBOARD_WRITE_TIMEOUT = Symbol('clipboard-write-timeout');
+
 export const copyToClipboard = async (data: string): Promise<void> => {
+    let observedWrite: Promise<'succeeded' | 'failed'>;
     try {
-        await navigator.clipboard.writeText(data);
+        // Start the browser operation synchronously so the click's transient user activation is retained,
+        // then observe both outcomes even if the visible wait ends first.
+        observedWrite = navigator.clipboard.writeText(data).then(
+            () => 'succeeded',
+            () => 'failed'
+        );
     } catch {
+        showErrorToast({
+            description: 'Failed to copy to clipboard.'
+        });
+        return;
+    }
+
+    let timeoutId: ReturnType<typeof setTimeout> | undefined;
+    const timeout = new Promise<typeof CLIPBOARD_WRITE_TIMEOUT>(resolve => {
+        timeoutId = setTimeout(() => resolve(CLIPBOARD_WRITE_TIMEOUT), CLIPBOARD_WRITE_TIMEOUT_MS);
+    });
+    let outcome: Awaited<typeof observedWrite> | typeof CLIPBOARD_WRITE_TIMEOUT;
+    try {
+        outcome = await Promise.race([observedWrite, timeout]);
+    } finally {
+        if (timeoutId !== undefined) clearTimeout(timeoutId);
+    }
+
+    if (outcome === CLIPBOARD_WRITE_TIMEOUT) {
+        showErrorToast({
+            description: 'The browser did not confirm the clipboard copy.'
+        });
+        return;
+    }
+    if (outcome === 'failed') {
         showErrorToast({
             description: 'Failed to copy to clipboard.'
         });

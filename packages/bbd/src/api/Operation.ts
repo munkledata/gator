@@ -29,6 +29,14 @@ export interface OperationContext {
     trusted?: boolean;
     /** Safe authenticated identity metadata. Raw device bearer material is never included. */
     principal?: AuthPrincipal;
+    /** Opaque repair lease supplied only by the HTTP adapter; never treated as authentication. */
+    repairSnapshotToken?: string;
+    /** HTTP-only acknowledgement installed by the adapter after a repair page validates. */
+    acknowledgeRepairSnapshotPage?: (token: string) => void;
+    /** Register one repair-page effect that runs only after the handler output validates. */
+    completeRepairSnapshotPageOnSuccess?: (effect: () => void) => void;
+    /** Register one repair-page effect that runs when post-handler output validation fails. */
+    cancelRepairSnapshotPageOnFailure?: (effect: () => void) => void;
 }
 
 export type OperationErrorStatus = Exclude<ValidStatus, 200 | 201>;
@@ -62,6 +70,17 @@ export interface OperationExample<I = unknown, O = unknown> {
     readonly output: O;
 }
 
+/** One explicitly documented HTTP header carried outside the transport-neutral operation input. */
+export interface OperationHeaderContract {
+    readonly name: string;
+    readonly description: string;
+    readonly schema: ZodTypeAny;
+}
+
+export interface OperationRequestHeaderContract extends OperationHeaderContract {
+    readonly required: boolean;
+}
+
 /**
  * A transport-neutral server operation defined once for shared validation and
  * execution. Fastify exposes every registered descriptor; Socket.IO exposes the
@@ -77,6 +96,8 @@ export interface Operation<I = unknown, O = unknown> {
     readonly path: string;
     /** Override the Socket.IO event name (defaults to `name`). */
     readonly socketEvent?: string;
+    /** This protocol depends on HTTP request metadata and must not be mounted on Socket.IO. */
+    readonly restOnly?: boolean;
     /** Whether the password/token is required. */
     readonly auth: boolean;
     /**
@@ -90,6 +111,11 @@ export interface Operation<I = unknown, O = unknown> {
      * shared-password, renderer-session, and local-admin compatibility callers are unchanged.
      */
     readonly deviceScopes?: readonly DeviceCredentialScope[];
+    /**
+     * HTTP-only escape hatch for the self-revocation endpoint. It may authenticate a durable
+     * revoked verifier tombstone solely so a lost successful response can be retried as 200.
+     */
+    readonly allowRevokedDeviceCredential?: boolean;
     /** Input validation. Use a permissive object schema for "no input". */
     readonly input: ZodType<I>;
     /** Runtime schema for the successful `data` value. */
@@ -98,6 +124,10 @@ export interface Operation<I = unknown, O = unknown> {
     readonly errors?: readonly OperationErrorContract[];
     /** Safe request/response examples, validated against `input` and `outputSchema`. */
     readonly examples?: readonly OperationExample<I, O>[];
+    /** HTTP-only request headers that are not represented in the operation's JSON/query input. */
+    readonly requestHeaders?: readonly OperationRequestHeaderContract[];
+    /** Optional headers published on a successful HTTP response. */
+    readonly successHeaders?: readonly OperationHeaderContract[];
     /** The single implementation used by every adapter that exposes this operation. */
     readonly handler: (ctx: OperationContext, input: I) => Promise<O> | O;
     readonly summary?: string;
@@ -207,6 +237,31 @@ export function assertOperationErrorContracts(op: Pick<OperationContractMetadata
     }
 }
 
+/** Validate HTTP-only header metadata before it is added to the generated public contract. */
+export function assertOperationHeaderContracts(
+    op: Pick<Operation, "name" | "requestHeaders" | "successHeaders">
+): void {
+    for (const [kind, headers] of [
+        ["request", op.requestHeaders],
+        ["success", op.successHeaders]
+    ] as const) {
+        const names = new Set<string>();
+        for (const header of headers ?? []) {
+            const name = header.name.toLowerCase();
+            if (
+                !/^[a-z0-9][a-z0-9-]*$/.test(name) ||
+                header.name !== name ||
+                header.description.trim().length === 0 ||
+                !header.schema ||
+                names.has(name)
+            ) {
+                throw new Error(`operation "${op.name}" has invalid ${kind} header metadata`);
+            }
+            names.add(name);
+        }
+    }
+}
+
 function parseExample<T>(schema: ZodType<T>, value: unknown, safeError: string): T {
     try {
         const result = schema.safeParse(value);
@@ -233,6 +288,7 @@ export function defineOperation<I, O>(op: Operation<I, O>): Operation {
     }
     assertOperationExamples(op);
     assertOperationErrorContracts(op);
+    assertOperationHeaderContracts(op);
     return op as unknown as Operation;
 }
 

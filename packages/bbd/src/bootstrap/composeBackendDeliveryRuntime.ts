@@ -1,8 +1,7 @@
-import {
-    composeAuthenticatedSocketHub,
-    type AuthenticatedSocketHub
-} from "../api/composeAuthenticatedSocketHub";
+import { composeAuthenticatedSocketHub, type AuthenticatedSocketHub } from "../api/composeAuthenticatedSocketHub";
 import type { Logger } from "../core/logger";
+import type { EventBus } from "../core/bus";
+import type { ConfigEvents } from "../config/ConfigService";
 import type { ApplicationDatabaseConnection } from "../data/config-db/ApplicationDatabase";
 import type { DeviceCredentialStore } from "../data/config-db/DeviceCredentialStore";
 import type { ConfigStore } from "../data/config-db/ConfigStore";
@@ -12,15 +11,14 @@ import {
     type NotificationsComposition,
     type NotificationsCompositionOptions
 } from "../notifications/composeNotifications";
-import {
-    composeWebhooks,
-    type WebhookComposition
-} from "../webhooks/composeWebhooks";
+import { composeWebhooks, type WebhookComposition } from "../webhooks/composeWebhooks";
 
 export interface BackendDeliveryRuntimeOptions {
     activateRuntimeLogging: () => void;
-    configStore: NotificationsCompositionOptions["configStore"] &
-        Pick<ConfigStore, "secretEnvelopeVault">;
+    configBus: Pick<EventBus<ConfigEvents>, "on">;
+    /** Stored password changes revoke sockets only when no fixed runtime password overrides them. */
+    revokeSharedPasswordSocketsOnPasswordChange: boolean;
+    configStore: NotificationsCompositionOptions["configStore"] & Pick<ConfigStore, "secretEnvelopeVault">;
     configService: NotificationsCompositionOptions["configService"];
     readNotificationsConfig: () => NotificationsCompositionOptions["initialConfig"];
     port: number;
@@ -31,7 +29,7 @@ export interface BackendDeliveryRuntimeOptions {
     webPushTestFetch: NotificationsCompositionOptions["webPushTestFetch"];
     webPushTestResolver: NotificationsCompositionOptions["webPushTestResolver"];
     applicationDatabaseConnection: ApplicationDatabaseConnection;
-    deviceCredentials: Pick<DeviceCredentialStore, "pushDeviceAuthority">;
+    deviceCredentials: Pick<DeviceCredentialStore, "pushDeviceAuthority" | "serverInstallationId">;
 }
 
 export interface BackendDeliveryRuntimeComposition {
@@ -49,6 +47,11 @@ export function composeBackendDeliveryRuntime(
     const authenticatedSockets = composeAuthenticatedSocketHub();
     const emitToAuthed = authenticatedSockets.emitToAuthed;
     const emitToDeviceScopes = authenticatedSockets.emitToDeviceScopes;
+    options.configBus.on("config-changed", changes => {
+        if (options.revokeSharedPasswordSocketsOnPasswordChange && changes.some(change => change.key === "password")) {
+            authenticatedSockets.disconnectSharedPasswordSockets();
+        }
+    });
 
     options.activateRuntimeLogging();
 
@@ -58,12 +61,12 @@ export function composeBackendDeliveryRuntime(
         initialConfig: options.readNotificationsConfig(),
         redirectUri: `http://127.0.0.1:${options.port}/oauth/callback`,
         emitToAuthed,
-        emitConfig: (event, data) =>
-            emitToDeviceScopes(["server:read"], event, data),
+        emitConfig: emitToAuthed,
         logger: options.logger,
         firebaseSetupFetch: options.readFirebaseSetupFetch(),
         fcmFetch: options.readFcmFetch(),
         fcmSign: options.readFcmSign(),
+        readServerInstallationId: () => options.deviceCredentials.serverInstallationId(),
         webPushTestFetch: options.webPushTestFetch,
         webPushTestResolver: options.webPushTestResolver,
         readPushDeviceAuthority: scopes => options.deviceCredentials.pushDeviceAuthority(scopes)

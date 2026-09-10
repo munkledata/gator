@@ -23,10 +23,7 @@ import type { AutoStartRuntimeReconciler } from "./api/operations/runtimeStatusO
 import type { ShellSettings } from "./host-platform/shellSettings";
 import type { BackupExcluder } from "./host-platform/backupExclusion";
 import type { ContactsPermissions, ContactsSource } from "./contacts/composeContacts";
-import {
-    type FindMyKeyImporter,
-    type FindMyKeyStatusReader
-} from "./api/operations/findmyOperations";
+import { type FindMyKeyImporter, type FindMyKeyStatusReader } from "./api/operations/findmyOperations";
 import type { DdnsFetch } from "./networking/CloudflareDdns";
 import type { TlsRuntimeStatus } from "./networking/TlsListenerService";
 import { RCS_MEDIA_SEND_TIMEOUT_MS } from "./rcs/RcsSender";
@@ -253,418 +250,414 @@ export async function startBbdBackend(options: BackendOptions = {}): Promise<Run
     } = environment;
     let stopComposedBackend: (() => Promise<void>) | undefined;
     try {
-    const access = composeBackendAccess({
-        runtimeOptions: options,
-        configStore,
-        configBus,
-        logger,
-        applicationDatabaseConnection
-    });
-    const { config, port, auth, downloadGrants, bindHost } = access;
+        const access = composeBackendAccess({
+            runtimeOptions: options,
+            configStore,
+            configBus,
+            logger,
+            applicationDatabaseConnection
+        });
+        const { config, port, auth, downloadGrants, bindHost } = access;
 
-    // Read-only chat.db owner and its immediate borrowed read-model consumers (Phase 3).
-    const readModel = composeBackendReadModel({
-        databasePath: chatDbPath,
-        messagesDirectory: messagesDir,
-        userDataDirectory: userDataPath,
-        privateTemporaryDirectory,
-        logger,
-        registerEagerResource: resource => compositionGuard.register(resource)
-    });
-    const {
-        unavailable: readPathDegraded,
-        chatReader,
-        handleReader,
-        messageReader,
-        deletedMessageReader,
-        chatDatabase,
-        attachmentReads,
-        chatBackgrounds
-    } = readModel;
+        // Read-only chat.db owner and its immediate borrowed read-model consumers (Phase 3).
+        const readModel = composeBackendReadModel({
+            databasePath: chatDbPath,
+            messagesDirectory: messagesDir,
+            userDataDirectory: userDataPath,
+            privateTemporaryDirectory,
+            logger,
+            registerEagerResource: resource => compositionGuard.register(resource)
+        });
+        const {
+            unavailable: readPathDegraded,
+            chatReader,
+            handleReader,
+            messageReader,
+            deletedMessageReader,
+            chatDatabase,
+            attachmentReads,
+            chatBackgrounds
+        } = readModel;
 
-    // Write path (Phase 5): attachment staging, the AppleScript fallback, and dormant Private API
-    // compatibility objects. SEC-13 retires the opaque helpers, so production service start does
-    // not bind their container sockets or publish rendezvous files. The container paths and strict
-    // ownership objects remain only so old saved state can be reported/cleaned conservatively and a
-    // future source-reviewed helper cannot be reintroduced without restoring an explicit trust gate.
-    // One gate remains shared by legacy JSON attachments, multipart uploads, and every listener;
-    // both byte paths use the same cross-process disk/object/concurrency limits.
-    const writePath = composeBackendWritePath({
-        attachmentStagingDirectory: attachmentStagingDir,
-        uploadConcurrency: ATTACHMENT_UPLOAD_CONCURRENCY,
-        uploadTimeoutMs: ATTACHMENT_UPLOAD_TIMEOUT_MS,
-        messagesContainer,
-        faceTimeContainer: facetimeContainer,
-        privateApiOwnershipReceiptRoot: path.join(userDataPath, "private-api-ownership"),
-        configStore,
-        logger
-    });
-    const { attachmentWrites, privateApi } = writePath;
-    const {
-        messagesTransport: transport,
-        faceTimeTransport: transportFt,
-        sender,
-        helperReinjection
-    } = privateApi;
-    // Compose local shell settings, durable send reservations, and local capabilities in their
-    // exact post-Private-API order.
-    const localRuntime = composeBackendLocalRuntime({
-        configStore,
-        configBus,
-        readShellSettingsChanged: () => options.onShellSettingsChanged,
-        sendIdempotencyDirectory: userDataPath,
-        readSendIdempotencyTtlMs: () => RCS_MEDIA_SEND_TIMEOUT_MS + 3 * 60_000,
-        registerEagerResource: resource => compositionGuard.register(resource),
-        privateApi,
-        chatReader,
-        logger,
-        findMyKeysDirectory,
-        privateTemporaryDirectory,
-        readContactsSource: () => options.contactsSource,
-        readContactsPermissions: () => options.permissions,
-        readFindMyKeyStatusReader: () => options.findMyKeyStatusReader,
-        readFindMyKeyImporter: () => options.findMyKeyImporter
-    });
-    const {
-        shellSettings,
-        sendIdempotencyRuntime,
-        sendIdempotency,
-        scheduledSendIdempotency,
-        contacts,
-        findMy
-    } = localRuntime;
-    // Compose delivery, the capability owners that depend on it, and the initial operation surface
-    // in their exact registration order.
-    const deletionObservationStore = new DeletionObservationStore(applicationDatabaseConnection);
-    deletionObservationStore.startRuntimeEpoch();
-    const operationRuntime = composeBackendOperationRuntime({
-        backendLogging,
-        readPersistAllLogs: () => Boolean(config.persistLogs),
-        configStore,
-        configService,
-        readNotificationsConfig: () => config.notifications,
-        port,
-        logger,
-        readFirebaseSetupFetch: () => options.firebaseSetupFetch,
-        readFcmFetch: () => options.fcmFetch,
-        readFcmSign: () => options.fcmSign,
-        webPushTestFetch,
-        webPushTestResolver,
-        applicationDatabaseConnection,
-        deletionObservationStore,
-        userDataDirectory: userDataPath,
-        registerEagerResource: resource => compositionGuard.register(resource),
-        logBuffer,
-        fileLogSink: fileLog,
-        readCloudflareDdnsFetch: () => options.cloudflareDdnsFetch,
-        access,
-        readModel,
-        writePath,
-        localRuntime,
-        version: BBD_VERSION,
-        capabilityMatrix: availability => buildAdminCapabilityMatrix({
-            platform: process.platform,
-            architecture: process.arch,
-            deploymentMode: options.deploymentMode ?? "headless",
-            primaryListener: bindHost === "127.0.0.1" ? "loopback" : "all_interfaces",
-            localAdminAvailable: Boolean(options.localAuthToken),
-            readPathAvailable: !readPathDegraded,
-            // Static product policy: the opaque helper is retired and cannot be promoted at runtime.
-            privateApiAvailable: false,
-            rcsAvailable: availability.rcsAvailable,
-            zrokAvailable: availability.zrokAvailable,
-            autoStartAvailable: Boolean(process.env.BBD_APP_EXE)
-        })
-    });
-    const {
-        registry,
-        authenticatedSockets,
-        emitToAuthed,
-        emitToDeviceScopes,
-        notifications,
-        webhooks,
-        rcsCacheRuntime,
-        rcsCache,
-        errorReports,
-        rcsEnabled,
-        rcsOutbound,
-        rcsSender,
-        emitRcsSendError,
-        ddns,
-        attachZrokAvailability
-    } = operationRuntime;
+        // Write path (Phase 5): attachment staging, the AppleScript fallback, and dormant Private API
+        // compatibility objects. SEC-13 retires the opaque helpers, so production service start does
+        // not bind their container sockets or publish rendezvous files. The container paths and strict
+        // ownership objects remain only so old saved state can be reported/cleaned conservatively and a
+        // future source-reviewed helper cannot be reintroduced without restoring an explicit trust gate.
+        // One gate remains shared by legacy JSON attachments, multipart uploads, and every listener;
+        // both byte paths use the same cross-process disk/object/concurrency limits.
+        const writePath = composeBackendWritePath({
+            attachmentStagingDirectory: attachmentStagingDir,
+            uploadConcurrency: ATTACHMENT_UPLOAD_CONCURRENCY,
+            uploadTimeoutMs: ATTACHMENT_UPLOAD_TIMEOUT_MS,
+            messagesContainer,
+            faceTimeContainer: facetimeContainer,
+            privateApiOwnershipReceiptRoot: path.join(userDataPath, "private-api-ownership"),
+            configStore,
+            logger
+        });
+        const { attachmentWrites, privateApi } = writePath;
+        const { messagesTransport: transport, faceTimeTransport: transportFt, sender, helperReinjection } = privateApi;
+        // Compose local shell settings, durable send reservations, and local capabilities in their
+        // exact post-Private-API order.
+        const localRuntime = composeBackendLocalRuntime({
+            configStore,
+            configBus,
+            readShellSettingsChanged: () => options.onShellSettingsChanged,
+            sendIdempotencyDirectory: userDataPath,
+            readSendIdempotencyTtlMs: () => RCS_MEDIA_SEND_TIMEOUT_MS + 3 * 60_000,
+            registerEagerResource: resource => compositionGuard.register(resource),
+            privateApi,
+            chatReader,
+            logger,
+            findMyKeysDirectory,
+            privateTemporaryDirectory,
+            readContactsSource: () => options.contactsSource,
+            readContactsPermissions: () => options.permissions,
+            readFindMyKeyStatusReader: () => options.findMyKeyStatusReader,
+            readFindMyKeyImporter: () => options.findMyKeyImporter
+        });
+        const { shellSettings, sendIdempotencyRuntime, sendIdempotency, scheduledSendIdempotency, contacts, findMy } =
+            localRuntime;
+        // Compose delivery, the capability owners that depend on it, and the initial operation surface
+        // in their exact registration order.
+        const deletionObservationStore = new DeletionObservationStore(applicationDatabaseConnection);
+        deletionObservationStore.startRuntimeEpoch();
+        const operationRuntime = composeBackendOperationRuntime({
+            backendLogging,
+            readPersistAllLogs: () => Boolean(config.persistLogs),
+            configStore,
+            configService,
+            configBus,
+            revokeSharedPasswordSocketsOnPasswordChange: options.password === undefined,
+            readNotificationsConfig: () => config.notifications,
+            port,
+            logger,
+            readFirebaseSetupFetch: () => options.firebaseSetupFetch,
+            readFcmFetch: () => options.fcmFetch,
+            readFcmSign: () => options.fcmSign,
+            webPushTestFetch,
+            webPushTestResolver,
+            applicationDatabaseConnection,
+            deletionObservationStore,
+            userDataDirectory: userDataPath,
+            registerEagerResource: resource => compositionGuard.register(resource),
+            logBuffer,
+            fileLogSink: fileLog,
+            readCloudflareDdnsFetch: () => options.cloudflareDdnsFetch,
+            access,
+            readModel,
+            writePath,
+            localRuntime,
+            version: BBD_VERSION,
+            capabilityMatrix: availability =>
+                buildAdminCapabilityMatrix({
+                    platform: process.platform,
+                    architecture: process.arch,
+                    deploymentMode: options.deploymentMode ?? "headless",
+                    primaryListener: bindHost === "127.0.0.1" ? "loopback" : "all_interfaces",
+                    localAdminAvailable: Boolean(options.localAuthToken),
+                    readPathAvailable: !readPathDegraded,
+                    // Static product policy: the opaque helper is retired and cannot be promoted at runtime.
+                    privateApiAvailable: false,
+                    rcsAvailable: availability.rcsAvailable,
+                    zrokAvailable: availability.zrokAvailable,
+                    autoStartAvailable: Boolean(process.env.BBD_APP_EXE)
+                })
+        });
+        const {
+            registry,
+            authenticatedSockets,
+            emitToAuthed,
+            emitToDeviceScopes,
+            notifications,
+            webhooks,
+            rcsCacheRuntime,
+            rcsCache,
+            errorReports,
+            rcsEnabled,
+            rcsDataEnabled,
+            rcsPhoneEpochGate,
+            rcsOutbound,
+            rcsSender,
+            emitRcsSendError,
+            ddns,
+            attachZrokAvailability
+        } = operationRuntime;
 
-    const domainWorkflows = composeBackendDomainWorkflows({
-        registry,
-        connection: applicationDatabaseConnection,
-        sender,
-        logger,
-        scheduledSendIdempotency,
-        emitToAuthed,
-        emitToDeviceScopes,
-        scheduledMessageNow: options.scheduledMessageNow,
-        schedulerIntervalMs: options.schedulerIntervalMs,
-        attachScheduledMessageRevoker: revoke =>
-            compositionGuard.attachScheduledMessageRevoker(revoke),
-        captureScheduledMessageTick,
-        chatReader,
-        handleReader,
-        webhooks,
-        notifications,
-        errorReports,
-        configStore,
-        chatDbPath,
-        messagesDirectory: messagesDir,
-        userDataDirectory: userDataPath,
-        readHelperTransports: () => [transport, transportFt]
-    });
-    const { scheduledMessages, messageFanout, domainBus, backups, helperEvents } = domainWorkflows;
-
-    // Own the dedicated loopback target, Zrok control plane, and its admin operations in their
-    // established order; shared routes and Daemon health are still attached later.
-    const deploymentMode = options.deploymentMode ?? "headless";
-    const remoteAccess = composeBackendRemoteAccess({
-        bodyLimit: API_BODY_LIMIT,
-        ...API_SERVER_TIMEOUTS,
-        frameworkErrors,
-        registry,
-        auth,
-        sockets: authenticatedSockets,
-        logger,
-        // A packaged/development Electron child may use only the shell-verified bundled binary.
-        // Standalone headless operators use zrok v2's upstream executable name from PATH.
-        readZrokBinPath: () => options.zrokBinPath ?? (deploymentMode === "headless" ? "zrok2" : ""),
-        configStore,
-        configService,
-        emitToAuthed: (event, data) =>
-            emitToDeviceScopes(["server:read"], event, data),
-        pushNewServer: notifications.pushNewServer,
-        readGetLanIpv4: () => options.getLanIpv4,
-        webPushMutations: notifications.webPushMutations,
-        fcmFirebaseMutations: notifications.fcmFirebaseMutations,
-        cloudflareDdns: ddns.client,
-        helperReinjection,
-        version: BBD_VERSION,
-        readStartedAt: () => Date.now()
-    });
-    const { tunnelApi, zrok, adminOperations } = remoteAccess;
-    attachZrokAvailability(zrok.isAvailable);
-
-    // RCS bridge sidecar (Google Messages web-pairing). Supervised child, modeled on zrok:
-    // the reviewed ARM64 `gator-rcs` binary is passed via BBD_RCS_BIN (like BBD_ZROK_BIN). Wrapper
-    // commands such as `go run` are deliberately not used because their grandchild cannot be
-    // covered by the privacy-shutdown process receipt. The AuthData session lives beside config.db
-    // (NOT in the repo). Only constructed here; it is
-    // gated on config `rcsEnabled` (start() is a no-op when disabled) and inserted into the
-    // services array below. Later prompts reach the sidecar's HTTP API via `rcsSidecar.port` /
-    // `rcsSidecar.secret` / `rcsSidecar.baseUrl()`.
-    const rcsRuntime = composeBackendRcsRuntime({
-        readBinPath: () => process.env.BBD_RCS_BIN || undefined,
-        readPort: () => Number(process.env.BBD_RCS_PORT) || undefined,
-        userDataDirectory: userDataPath,
-        configStore,
-        configBus,
-        pushBridgeAlert: notifications.pushBridgeAlert,
-        logger,
-        outbound: rcsOutbound,
-        cache: rcsCache,
-        enabled: rcsEnabled,
-        registry
-    });
-    const { sidecar: rcsSidecar, media: rcsMedia } = rcsRuntime;
-
-    // Compose the remaining non-HTTP supervised runtimes after the sidecar and before API routes,
-    // retaining System -> RCS control registration -> iMessage read-path order.
-    const backgroundRuntime = composeBackendBackgroundRuntime({
-        registry,
-        configStore,
-        configBus,
-        logger,
-        readProgramPath: () => process.env.BBD_APP_EXE || undefined,
-        readAutoStartReconciler: () => options.autoStartReconciler,
-        rcsSidecar,
-        rcsEnabled,
-        rcsCache,
-        rcsSender,
-        rcsMedia,
-        emitToAuthed: (event, data) =>
-            emitToDeviceScopes(["messages:read"], event, data),
-        webhook: webhooks.subscriber,
-        notifications,
-        helperEvents,
-        emitRcsSendError,
-        releaseFailedRcsAttempt: (tempGuid, attemptGuid) =>
-            sendIdempotency.releaseFailedAttempt(tempGuid, attemptGuid),
-        reconcileEnabled: () => Boolean(configService.get().rcsReconcileEnabled),
-        discoveryMinutes: () => Number(configService.get().rcsDiscoveryMinutes ?? 5),
-        userDataDirectory: userDataPath,
-        privateTemporaryDirectory,
-        chatDatabaseUnavailable: readPathDegraded,
-        messagesDirectory: messagesDir,
-        messageReader,
-        deletedMessageReader,
-        observeDeletedMessages: rows => deletionObservationStore.observe(rows),
-        domainBus
-    });
-    const { systemRuntime, rcsControlRuntime, readPath } = backgroundRuntime;
-
-    // Shared route policy, tunnel attachment, and primary/TLS listener composition retain one
-    // exact registry/auth/socket authority behind an ordered API runtime parent.
-    const apiRuntime = composeBackendApiRuntime({
-        registry,
-        logger,
-        auth,
-        downloadGrants: downloadGrants.grants,
-        attachmentReads,
-        attachmentWrites,
-        attachmentWriteOptions: {
+        const domainWorkflows = composeBackendDomainWorkflows({
+            registry,
+            connection: applicationDatabaseConnection,
             sender,
-            rcsSender,
-            rcsActive: rcsOutbound.isActive,
-            rcsReady: rcsOutbound.isReady,
-            onRcsSendError: emitRcsSendError,
-            // Share the send ops' dedup cache: the app retries uploads under the same tempGuid,
-            // and an ack-lost retry must replay the first dispatch, not re-send the picture.
-            idempotency: sendIdempotency
-        },
-        rcsMedia,
-        contacts,
-        chatBackgrounds,
-        firebaseSetup: notifications.firebaseSetup,
-        version: BBD_VERSION,
-        readStaticUiDirectory: () => options.serveUiFrom,
-        tunnelApi,
-        port,
-        host: bindHost,
-        bodyLimit: API_BODY_LIMIT,
-        ...API_SERVER_TIMEOUTS,
-        frameworkErrors,
-        sockets: authenticatedSockets,
-        userDataDirectory: userDataPath,
-        privateTemporaryDirectory,
-        configStore,
-        configService,
-        emitToAuthed: (event, data) =>
-            emitToDeviceScopes(["server:read"], event, data)
-    });
-    const { primaryHttp, tls } = apiRuntime;
-    const httpService = primaryHttp.service;
+            logger,
+            scheduledSendIdempotency,
+            emitToAuthed,
+            emitToDeviceScopes,
+            scheduledMessageNow: options.scheduledMessageNow,
+            schedulerIntervalMs: options.schedulerIntervalMs,
+            attachScheduledMessageRevoker: revoke => compositionGuard.attachScheduledMessageRevoker(revoke),
+            captureScheduledMessageTick,
+            chatReader,
+            handleReader,
+            webhooks,
+            notifications,
+            errorReports,
+            configStore,
+            chatDbPath,
+            messagesDirectory: messagesDir,
+            userDataDirectory: userDataPath,
+            readHelperTransports: () => [transport, transportFt]
+        });
+        const { scheduledMessages, messageFanout, domainBus, backups, helperEvents } = domainWorkflows;
 
-    const backendDaemon = composeBackendDaemon({
-        // The tunnel API service is ordered BEFORE Zrok so its loopback port is bound when Zrok
-        // reads `backendTarget` from settings (audit F17).
-        services: [
-            // Opened eagerly so config can drive composition, then explicitly supervised first so
-            // every listener/worker/store stops before the sole config.db connection closes.
-            applicationConfig.databaseService,
-            // These separately scoped databases also open eagerly. Keeping their owners before all
-            // HTTP/listener/timer consumers makes reverse shutdown close each handle only after its
-            // final consumer has quiesced, while config.db remains the last database to close.
-            chatDatabase.service,
-            rcsCacheRuntime.service,
-            notifications.services.warmup,
-            // Starts first/stops last so listeners are closed before the in-memory signing key is
-            // erased; no new scoped read can race orderly shutdown.
-            downloadGrants.service,
-            // Starts before HTTP so crash leftovers are reclaimed before new uploads; reverse-order
-            // shutdown stops all listeners before the cleanup timers are joined.
-            attachmentWrites.sweeperService,
-            errorReports.service,
-            sendIdempotencyRuntime.service,
-            // These outbound owners start before every HTTP/socket/helper/domain producer and stop
-            // after they and the domain-bus drain quiesce. applicationDatabase remains alive for
-            // the webhook store.
-            webhooks.service,
-            notifications.services.webPushTransport,
-            privateApi.services.messagesTransport,
-            privateApi.services.faceTimeTransport,
-            privateApi.services.injector,
-            // Reverse shutdown closes HTTP/socket callback admission first, then aborts and drains
-            // accepted Firebase provisioning while config.db is still available for an entered save.
-            notifications.firebaseSetup,
-            // Start host-setting writers before their HTTP controls; reverse shutdown closes every
-            // listener before draining Auto Start plist writes and releasing Keep Awake.
-            systemRuntime.autoStart.service,
-            systemRuntime.keepAwake.service,
-            // Start the directly owned RCS child and media owners before HTTP can admit a lazy
-            // media read. Reverse shutdown closes producers/retention first, joins every media
-            // fetch/write, and only then terminates the sidecar dependency.
+        // Own the dedicated loopback target, Zrok control plane, and its admin operations in their
+        // established order; shared routes and Daemon health are still attached later.
+        const deploymentMode = options.deploymentMode ?? "headless";
+        const remoteAccess = composeBackendRemoteAccess({
+            bodyLimit: API_BODY_LIMIT,
+            ...API_SERVER_TIMEOUTS,
+            frameworkErrors,
+            registry,
+            auth,
+            sockets: authenticatedSockets,
+            logger,
+            // A packaged/development Electron child may use only the shell-verified bundled binary.
+            // Standalone headless operators use zrok v2's upstream executable name from PATH.
+            readZrokBinPath: () => options.zrokBinPath ?? (deploymentMode === "headless" ? "zrok2" : ""),
+            configStore,
+            configService,
+            emitToAuthed: (event, data) => emitToDeviceScopes(["server:read"], event, data),
+            emitConfig: emitToAuthed,
+            pushNewServer: notifications.pushNewServer,
+            readGetLanIpv4: () => options.getLanIpv4,
+            webPushMutations: notifications.webPushMutations,
+            fcmFirebaseMutations: notifications.fcmFirebaseMutations,
+            cloudflareDdns: ddns.client,
+            helperReinjection,
+            version: BBD_VERSION,
+            readStartedAt: () => Date.now()
+        });
+        const { tunnelApi, zrok, adminOperations } = remoteAccess;
+        attachZrokAvailability(zrok.isAvailable);
+
+        // RCS bridge sidecar (Google Messages web-pairing). Supervised child, modeled on zrok:
+        // the reviewed ARM64 `gator-rcs` binary is passed via BBD_RCS_BIN (like BBD_ZROK_BIN). Wrapper
+        // commands such as `go run` are deliberately not used because their grandchild cannot be
+        // covered by the privacy-shutdown process receipt. The AuthData session lives beside config.db
+        // (NOT in the repo). Only constructed here; it is
+        // gated on config `rcsEnabled` (start() is a no-op when disabled) and inserted into the
+        // services array below. Later prompts reach the sidecar's HTTP API via `rcsSidecar.port` /
+        // `rcsSidecar.secret` / `rcsSidecar.baseUrl()`.
+        const rcsRuntime = composeBackendRcsRuntime({
+            readBinPath: () => process.env.BBD_RCS_BIN || undefined,
+            readPort: () => Number(process.env.BBD_RCS_PORT) || undefined,
+            userDataDirectory: userDataPath,
+            configStore,
+            configBus,
+            pushBridgeAlert: notifications.pushBridgeAlert,
+            logger,
+            outbound: rcsOutbound,
+            cache: rcsCache,
+            dataEnabled: rcsDataEnabled,
+            registry
+        });
+        const { sidecar: rcsSidecar, media: rcsMedia } = rcsRuntime;
+
+        // Compose the remaining non-HTTP supervised runtimes after the sidecar and before API routes,
+        // retaining System -> RCS control registration -> iMessage read-path order.
+        const backgroundRuntime = composeBackendBackgroundRuntime({
+            registry,
+            configStore,
+            configBus,
+            logger,
+            readProgramPath: () => process.env.BBD_APP_EXE || undefined,
+            readAutoStartReconciler: () => options.autoStartReconciler,
             rcsSidecar,
-            rcsMedia.service,
-            rcsMedia.retentionService,
-            httpService,
-            tls.service,
-            tunnelApi.service,
-            scheduledMessages.service,
-            backups.service,
-            // Reverse stop: read-path and later producers quiesce first, then accepted fanout is
-            // drained before the earlier HTTP/socket and persistence-dependent services close.
-            messageFanout.drainService,
-            readPath.service,
-            ddns.service,
-            findMy.service,
-            zrok.service,
-            // The listener is ordered after its already-started sidecar/media dependencies;
-            // its start() returns immediately and the read loop reconnects until /events answers.
-            rcsControlRuntime.services.listener,
-            // The reconciler starts after the listener. Its timer starts unconditionally but every
-            // tick returns immediately unless BOTH rcsEnabled and rcsReconcileEnabled (default
-            // false) are on, so starting it here costs nothing until the flag is flipped — which is
-            // what makes the flag a live on/off switch rather than a redeploy.
-            rcsControlRuntime.services.reconciler,
-            // Outbound action admission starts after its sidecar and read-side dependencies. The
-            // control plane starts after it so live unpair can pause and exactly drain this sender;
-            // reverse shutdown therefore finishes any such resume before stopping the sender.
+            rcsEnabled,
+            rcsPhoneEpochGate,
+            rcsCache,
             rcsSender,
-            // Pairing, unpairing, status, and Firefox refresh admission starts only after every
-            // borrowed RCS dependency. Reverse stop closes its refresh-IPC producer first, then
-            // closes and exactly drains control work before sender or read-side teardown.
-            rcsControlRuntime.services.controlPlane,
-            // This owner-only producer calls the control plane, so it opens only after that
-            // dependency. Reverse shutdown closes IPC admission and drains accepted socket work
-            // while the control plane is still open, then proceeds to the control owner itself.
-            rcsControlRuntime.services.refreshIpc,
-        ],
-        hostPlatform: host,
-        logger,
-        configEvents: configBus,
-        beginNotificationStop: () => notifications.beginStop(),
-        beginExternalAdmissionStop: async () => {
-            const beginListenerStop = (stop: () => Promise<void> | void): Promise<void> => {
-                try {
-                    return Promise.resolve(stop());
-                } catch (error) {
-                    return Promise.reject(error);
-                }
-            };
-            const outcomes = await Promise.allSettled([
-                beginListenerStop(() => httpService.stop?.()),
-                beginListenerStop(() => tls.service.stop?.()),
-                beginListenerStop(() => tunnelApi.service.stop?.())
-            ]);
-            if (outcomes.some(outcome => outcome.status === "rejected")) {
-                throw new Error("backend external admission did not close");
-            }
-        },
-        revokeScheduledMessageTick: compositionGuard.revokeScheduledMessageTick,
-        attachHealth: health => adminOperations.attachHealth(health)
-    });
-    const daemon = backendDaemon.daemon;
-    stopComposedBackend = backendDaemon.stop;
-    await backendDaemon.start();
+            rcsMedia,
+            emitToAuthed: (event, data) => emitToDeviceScopes(["messages:read"], event, data),
+            webhook: webhooks.subscriber,
+            notifications,
+            helperEvents,
+            emitRcsSendError,
+            releaseFailedRcsAttempt: (tempGuid, attemptGuid) =>
+                sendIdempotency.releaseFailedAttempt(tempGuid, attemptGuid),
+            reconcileEnabled: () => Boolean(configService.get().rcsReconcileEnabled),
+            discoveryMinutes: () => Number(configService.get().rcsDiscoveryMinutes ?? 5),
+            userDataDirectory: userDataPath,
+            privateTemporaryDirectory,
+            chatDatabaseUnavailable: readPathDegraded,
+            messagesDirectory: messagesDir,
+            messageReader,
+            deletedMessageReader,
+            observeDeletedMessages: rows => deletionObservationStore.observe(rows),
+            domainBus
+        });
+        const { systemRuntime, rcsControlRuntime, readPath } = backgroundRuntime;
 
-    return {
-        daemon,
-        get port() {
-            return primaryHttp.readPort();
-        },
-        get tlsStatus() {
-            return tls.service.status();
-        },
-        shellSettings: shellSettings.readCurrent(),
-        stop: backendDaemon.stop,
-        stopStrict: backendDaemon.stopStrict
-    };
+        // Shared route policy, tunnel attachment, and primary/TLS listener composition retain one
+        // exact registry/auth/socket authority behind an ordered API runtime parent.
+        const apiRuntime = composeBackendApiRuntime({
+            registry,
+            logger,
+            auth,
+            downloadGrants: downloadGrants.grants,
+            attachmentReads,
+            attachmentWrites,
+            attachmentWriteOptions: {
+                sender,
+                rcsSender,
+                rcsActive: rcsOutbound.isActive,
+                rcsReady: rcsOutbound.isReady,
+                onRcsSendError: emitRcsSendError,
+                // Share the send ops' dedup cache: the app retries uploads under the same tempGuid,
+                // and an ack-lost retry must replay the first dispatch, not re-send the picture.
+                idempotency: sendIdempotency
+            },
+            rcsMedia,
+            contacts,
+            chatBackgrounds,
+            firebaseSetup: notifications.firebaseSetup,
+            version: BBD_VERSION,
+            readStaticUiDirectory: () => options.serveUiFrom,
+            tunnelApi,
+            port,
+            host: bindHost,
+            bodyLimit: API_BODY_LIMIT,
+            ...API_SERVER_TIMEOUTS,
+            frameworkErrors,
+            sockets: authenticatedSockets,
+            userDataDirectory: userDataPath,
+            privateTemporaryDirectory,
+            configStore,
+            configService,
+            emitToAuthed
+        });
+        const { primaryHttp, tls } = apiRuntime;
+        const httpService = primaryHttp.service;
+
+        const backendDaemon = composeBackendDaemon({
+            // The tunnel API service is ordered BEFORE Zrok so its loopback port is bound when Zrok
+            // reads `backendTarget` from settings (audit F17).
+            services: [
+                // Opened eagerly so config can drive composition, then explicitly supervised first so
+                // every listener/worker/store stops before the sole config.db connection closes.
+                applicationConfig.databaseService,
+                // These separately scoped databases also open eagerly. Keeping their owners before all
+                // HTTP/listener/timer consumers makes reverse shutdown close each handle only after its
+                // final consumer has quiesced, while config.db remains the last database to close.
+                chatDatabase.service,
+                rcsCacheRuntime.service,
+                notifications.services.warmup,
+                // Starts first/stops last so listeners are closed before the in-memory signing key is
+                // erased; no new scoped read can race orderly shutdown.
+                downloadGrants.service,
+                // Starts before HTTP so crash leftovers are reclaimed before new uploads; reverse-order
+                // shutdown stops all listeners before the cleanup timers are joined.
+                attachmentWrites.sweeperService,
+                errorReports.service,
+                sendIdempotencyRuntime.service,
+                // These outbound owners start before every HTTP/socket/helper/domain producer and stop
+                // after they and the domain-bus drain quiesce. applicationDatabase remains alive for
+                // the webhook store.
+                webhooks.service,
+                notifications.services.webPushTransport,
+                privateApi.services.messagesTransport,
+                privateApi.services.faceTimeTransport,
+                privateApi.services.injector,
+                // Reverse shutdown closes HTTP/socket callback admission first, then aborts and drains
+                // accepted Firebase provisioning while config.db is still available for an entered save.
+                notifications.firebaseSetup,
+                // Start host-setting writers before their HTTP controls; reverse shutdown closes every
+                // listener before draining Auto Start plist writes and releasing Keep Awake.
+                systemRuntime.autoStart.service,
+                systemRuntime.keepAwake.service,
+                // Start the directly owned RCS child and media owners before HTTP can admit a lazy
+                // media read. Reverse shutdown closes producers/retention first, joins every media
+                // fetch/write, and only then terminates the sidecar dependency.
+                rcsSidecar,
+                rcsMedia.service,
+                httpService,
+                // Keep general HTTP available, but verify or scrub the persisted phone namespace
+                // before any RCS listener, reconciliation, or sender producer starts. Failure leaves
+                // only the RCS data gate closed; the periodic reconciler retries after startup.
+                rcsControlRuntime.services.identityBootstrap,
+                rcsMedia.retentionService,
+                tls.service,
+                tunnelApi.service,
+                scheduledMessages.service,
+                backups.service,
+                // Reverse stop: read-path and later producers quiesce first, then accepted fanout is
+                // drained before the earlier HTTP/socket and persistence-dependent services close.
+                messageFanout.drainService,
+                readPath.service,
+                ddns.service,
+                findMy.service,
+                zrok.service,
+                // The listener is ordered after its already-started sidecar/media dependencies;
+                // its start() returns immediately and the read loop reconnects until /events answers.
+                rcsControlRuntime.services.listener,
+                // The reconciler starts after the listener. Its timer starts unconditionally but every
+                // tick returns immediately unless BOTH rcsEnabled and rcsReconcileEnabled (default
+                // false) are on, so starting it here costs nothing until the flag is flipped — which is
+                // what makes the flag a live on/off switch rather than a redeploy.
+                rcsControlRuntime.services.reconciler,
+                // Outbound action admission starts after its sidecar and read-side dependencies. The
+                // control plane starts after it so live unpair can pause and exactly drain this sender;
+                // reverse shutdown therefore finishes any such resume before stopping the sender.
+                rcsSender,
+                // Pairing, unpairing, status, and Firefox refresh admission starts only after every
+                // borrowed RCS dependency. Reverse stop closes its refresh-IPC producer first, then
+                // closes and exactly drains control work before sender or read-side teardown.
+                rcsControlRuntime.services.controlPlane,
+                // This owner-only producer calls the control plane, so it opens only after that
+                // dependency. Reverse shutdown closes IPC admission and drains accepted socket work
+                // while the control plane is still open, then proceeds to the control owner itself.
+                rcsControlRuntime.services.refreshIpc
+            ],
+            hostPlatform: host,
+            logger,
+            configEvents: configBus,
+            beginNotificationStop: () => notifications.beginStop(),
+            beginExternalAdmissionStop: async () => {
+                const beginListenerStop = (stop: () => Promise<void> | void): Promise<void> => {
+                    try {
+                        return Promise.resolve(stop());
+                    } catch (error) {
+                        return Promise.reject(error);
+                    }
+                };
+                const outcomes = await Promise.allSettled([
+                    beginListenerStop(() => httpService.stop?.()),
+                    beginListenerStop(() => tls.service.stop?.()),
+                    beginListenerStop(() => tunnelApi.service.stop?.())
+                ]);
+                if (outcomes.some(outcome => outcome.status === "rejected")) {
+                    throw new Error("backend external admission did not close");
+                }
+            },
+            revokeScheduledMessageTick: compositionGuard.revokeScheduledMessageTick,
+            attachHealth: health => adminOperations.attachHealth(health)
+        });
+        const daemon = backendDaemon.daemon;
+        stopComposedBackend = backendDaemon.stop;
+        await backendDaemon.start();
+
+        return {
+            daemon,
+            get port() {
+                return primaryHttp.readPort();
+            },
+            get tlsStatus() {
+                return tls.service.status();
+            },
+            shellSettings: shellSettings.readCurrent(),
+            stop: backendDaemon.stop,
+            stopStrict: backendDaemon.stopStrict
+        };
     } catch (error) {
         // A failure after service startup (for example, final shell-state capture) must stop every
         // listener/timer/child before the emergency database rollback closes borrowed resources.

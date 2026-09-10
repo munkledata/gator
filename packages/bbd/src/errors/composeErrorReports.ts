@@ -57,6 +57,13 @@ export function composeErrorReports(options: ErrorReportsCompositionOptions): Er
                         classification: { state: "unhealthy", requirement: "optional" }
                     };
                 }
+                if (state === "maintenance-failed") {
+                    return {
+                        ok: false,
+                        detail: "Error report maintenance pass failed; retry is scheduled",
+                        classification: { state: "degraded", requirement: "optional" }
+                    };
+                }
                 return {
                     ok: true,
                     detail: "Error report maintenance scheduling is active",

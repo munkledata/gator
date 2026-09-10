@@ -17,6 +17,46 @@ const silent = createConsoleLogger("t", { level: "fatal" });
 const SA = { private_key: "-----BEGIN PRIVATE KEY-----\nABC==\n", client_email: "svc@proj.iam" };
 const SHARED_PASSWORD = "PASSWORD_VAULT_CANARY_cobalt_heron_2026";
 
+async function assertSharedPasswordProtected(
+    store: VaultedConfigStore,
+    inner: InMemoryConfigStore,
+    password: string,
+    message = "shared password verifier accepts the original credential"
+): Promise<void> {
+    assert.notEqual(store.getConfig().password, "", "live config exposes a configured change marker");
+    assert.notEqual(store.getConfig().password, password, "live config never retains password plaintext");
+    assert.equal(inner.getConfig().password, "", "persisted config keeps the shared password redacted");
+    assert.equal(inner.getSecretsBlob().password, undefined, "no recoverable shared-password envelope remains");
+    assert.notEqual(inner.getSharedPasswordVerifier(), null, "the dedicated verifier is persisted");
+    assert.equal(await store.verifySharedPassword(password), "ok", message);
+}
+
+async function assertSharedPasswordState(
+    store: VaultedConfigStore,
+    inner: InMemoryConfigStore,
+    password: string | null,
+    message: string
+): Promise<void> {
+    if (password !== null) {
+        await assertSharedPasswordProtected(store, inner, password, message);
+        return;
+    }
+    assert.equal(store.getConfig().password, "", message);
+    assert.equal(inner.getSharedPasswordVerifier(), null, `${message}: verifier is absent`);
+    assert.equal(inner.getSecretsBlob().password, undefined, `${message}: recoverable envelope is absent`);
+}
+
+/** Existing write-count fixtures count both encrypted-envelope and password-verifier transactions. */
+class SharedPasswordVerifierRecordingStore extends InMemoryConfigStore {
+    override async setConfigAndSecretsAndSharedPasswordVerifier(
+        ...args: Parameters<InMemoryConfigStore["setConfigAndSecretsAndSharedPasswordVerifier"]>
+    ) {
+        const recordingStore = this as this & { atomicWrites: number };
+        recordingStore.atomicWrites += 1;
+        return super.setConfigAndSecretsAndSharedPasswordVerifier(...args);
+    }
+}
+
 interface RecordedLogCall {
     level: LogLevel;
     message: string;
@@ -106,7 +146,9 @@ async function storedSecret(
 
 /** Every secret value that ever reaches the inner store, as raw JSON — for leak assertions. */
 const rawPersisted = (inner: InMemoryConfigStore): string =>
-    JSON.stringify(inner.getConfig()) + JSON.stringify(inner.getSecretsBlob());
+    JSON.stringify(inner.getConfig()) +
+    JSON.stringify(inner.getSecretsBlob()) +
+    JSON.stringify(inner.getSharedPasswordVerifier());
 
 /** Simulate a custom/older ConfigStore that cannot atomically write ciphertext with config. */
 function withoutEnvelopeWriter(inner: InMemoryConfigStore): ConfigStore {
@@ -136,22 +178,21 @@ function seeded() {
     });
 }
 
-test("migration: credentials are encrypted, redacted on disk, and hydrated in memory", async () => {
+test("migration: credentials are protected, redacted on disk, and available in memory", async () => {
     const secrets = new InMemorySecretStore();
     const inner = seeded();
     const store = await VaultedConfigStore.create(inner, secrets, silent);
 
-    // In-memory config is fully hydrated (consumers see the real values).
+    // Recoverable secrets remain hydrated; the shared password becomes verifier-only authority.
     const cfg = store.getConfig();
-    assert.equal(cfg.password, SHARED_PASSWORD);
+    await assertSharedPasswordProtected(store, inner, SHARED_PASSWORD);
     assert.deepEqual(cfg.notifications.fcm.serviceAccount, SA);
     assert.equal(cfg.notifications.fcm.oauthClientSecret, "oauth-secret");
     assert.equal(cfg.notifications.webpush.vapidPrivateKey, "vapid-priv");
     assert.equal(cfg.cloudflareDdnsApiToken, "cf-token");
     assert.equal((cfg as Record<string, unknown>).zrok_token, "zrok-token");
 
-    // They are recoverable from their envelopes.
-    assert.equal(await storedSecret(inner, secrets, "password"), SHARED_PASSWORD);
+    // The remaining credentials are recoverable from their envelopes.
     assert.equal(await storedSecret(inner, secrets, "fcm.serviceAccount"), JSON.stringify(SA));
     assert.equal(await storedSecret(inner, secrets, "fcm.oauthClientSecret"), "oauth-secret");
     assert.equal(await storedSecret(inner, secrets, "webpush.vapidPrivateKey"), "vapid-priv");
@@ -190,13 +231,13 @@ test("migration: credentials are encrypted, redacted on disk, and hydrated in me
     assert.equal(disk.password, "", "shared password is redacted from the config blob");
 });
 
-test("idempotent: a second create() (restart) re-hydrates from the envelopes, disk stays redacted", async () => {
+test("idempotent: a second create() restores verifier auth and recoverable envelopes", async () => {
     const secrets = new InMemorySecretStore();
     const inner = seeded();
     await VaultedConfigStore.create(inner, secrets, silent);
     const store2 = await VaultedConfigStore.create(inner, secrets, silent);
 
-    assert.equal(store2.getConfig().password, SHARED_PASSWORD);
+    await assertSharedPasswordProtected(store2, inner, SHARED_PASSWORD);
     assert.equal(store2.getConfig().cloudflareDdnsApiToken, "cf-token");
     assert.deepEqual(store2.getConfig().notifications.fcm.serviceAccount, SA);
     assert.equal((inner.getConfig() as Record<string, unknown>).password, "");
@@ -216,38 +257,41 @@ test("idempotent: a second create() (restart) re-hydrates from the envelopes, di
         authProbe,
         { input: {}, credential: SHARED_PASSWORD },
         { logger: silent },
-        { password: store2.getConfig().password }
+        { password: "", verifySharedPassword: candidate => store2.verifySharedPassword(candidate) }
     );
-    assert.equal(authenticated.status, 200, "restart hydration preserves shared-password authentication");
+    assert.equal(authenticated.status, 200, "restart preserves shared-password verifier authentication");
 });
 
-test("shared password rotation and clear stay encrypted and survive restarts", async () => {
+test("shared password rotation and clear use non-recoverable verifiers and survive restarts", async () => {
     const oldPassword = "PASSWORD_ROTATION_OLD_CANARY_indigo_fox";
     const newPassword = "PASSWORD_ROTATION_NEW_CANARY_amber_owl";
     const secrets = new InMemorySecretStore();
     const inner = new InMemoryConfigStore({ password: oldPassword });
     const store = await VaultedConfigStore.create(inner, secrets, silent);
-    const oldEnvelope = inner.getSecretsBlob().password;
-    assert.ok(oldEnvelope);
+    const oldVerifier = inner.getSharedPasswordVerifier();
+    await assertSharedPasswordProtected(store, inner, oldPassword);
 
     await store.setConfig({ password: newPassword });
-    assert.equal(store.getConfig().password, newPassword);
-    assert.equal(await storedSecret(inner, secrets, "password"), newPassword);
-    assert.notEqual(inner.getSecretsBlob().password, oldEnvelope, "rotation replaces the ciphertext envelope");
+    await assertSharedPasswordProtected(store, inner, newPassword);
+    assert.equal(await store.verifySharedPassword(oldPassword), "unauthorized", "rotation revokes the old password");
+    assert.notEqual(inner.getSharedPasswordVerifier(), oldVerifier, "rotation replaces the dedicated verifier");
     assert.ok(!rawPersisted(inner).includes(oldPassword));
     assert.ok(!rawPersisted(inner).includes(newPassword));
 
     const rotated = await VaultedConfigStore.create(inner, secrets, silent);
-    assert.equal(rotated.getConfig().password, newPassword, "rotated auth credential hydrates after restart");
+    await assertSharedPasswordProtected(rotated, inner, newPassword, "rotated auth credential verifies after restart");
 
     await rotated.setConfig({ password: "" });
     assert.equal(rotated.getConfig().password, "");
-    assert.equal(await storedSecret(inner, secrets, "password"), null, "clear removes the password envelope");
+    assert.equal(inner.getSharedPasswordVerifier(), null, "clear removes the password verifier");
+    assert.equal(inner.getSecretsBlob().password, undefined, "clear leaves no recoverable password envelope");
+    assert.equal(await rotated.verifySharedPassword(newPassword), "unconfigured");
     assert.ok(!rawPersisted(inner).includes(oldPassword));
     assert.ok(!rawPersisted(inner).includes(newPassword));
 
     const cleared = await VaultedConfigStore.create(inner, secrets, silent);
     assert.equal(cleared.getConfig().password, "", "cleared password is not resurrected on restart");
+    assert.equal(cleared.sharedPasswordConfigured(), false);
 });
 
 test("setConfig vaults a newly-set secret and keeps it off disk", async () => {
@@ -263,8 +307,8 @@ test("setConfig vaults a newly-set secret and keeps it off disk", async () => {
     assert.ok(!rawPersisted(inner).includes("new-token"), "plaintext never hits the store");
 });
 
-test("Auto Lock tombstones cross ordinary and atomic-secret Vault writes", async () => {
-    class RecordingStore extends InMemoryConfigStore {
+test("Auto Lock tombstones cross ordinary and atomic-password Vault writes", async () => {
+    class RecordingStore extends SharedPasswordVerifierRecordingStore {
         ordinaryWrites = 0;
         atomicWrites = 0;
 
@@ -282,7 +326,7 @@ test("Auto Lock tombstones cross ordinary and atomic-secret Vault writes", async
         }
     }
 
-    for (const mode of ["ordinary", "atomic-secret"] as const) {
+    for (const mode of ["ordinary", "atomic-password"] as const) {
         const secrets = new InMemorySecretStore();
         const inner = new RecordingStore({
             autoLockMac: true,
@@ -295,7 +339,7 @@ test("Auto Lock tombstones cross ordinary and atomic-secret Vault writes", async
         await store.setConfig({
             autoLockMac: undefined,
             auto_lock_mac: undefined,
-            ...(mode === "atomic-secret" ? { password: "VAULT_AUTO_LOCK_TOMBSTONE_PASSWORD_CANARY" } : {})
+            ...(mode === "atomic-password" ? { password: "VAULT_AUTO_LOCK_TOMBSTONE_PASSWORD_CANARY" } : {})
         });
 
         for (const config of [store.getConfig(), inner.getConfig()]) {
@@ -303,13 +347,14 @@ test("Auto Lock tombstones cross ordinary and atomic-secret Vault writes", async
             assert.equal(Object.hasOwn(config, "auto_lock_mac"), false, `${mode}: alias removed`);
         }
         assert.equal(inner.ordinaryWrites, mode === "ordinary" ? 1 : 0, `${mode}: ordinary write count`);
-        assert.equal(inner.atomicWrites, mode === "atomic-secret" ? 1 : 0, `${mode}: atomic write count`);
+        assert.equal(inner.atomicWrites, mode === "atomic-password" ? 1 : 0, `${mode}: atomic write count`);
 
-        if (mode === "atomic-secret") {
-            assert.equal(
-                await storedSecret(inner, secrets, "password"),
+        if (mode === "atomic-password") {
+            await assertSharedPasswordProtected(
+                store,
+                inner,
                 "VAULT_AUTO_LOCK_TOMBSTONE_PASSWORD_CANARY",
-                "atomic sibling secret is vaulted"
+                "atomic sibling password is verified"
             );
             assert.ok(!rawPersisted(inner).includes("VAULT_AUTO_LOCK_TOMBSTONE_PASSWORD_CANARY"));
         }
@@ -393,8 +438,8 @@ test("a malformed Auto Lock leaf blocks a mixed password before Vault effects", 
     assert.ok(!rawPersisted(inner).includes(canary), "the mixed password never reaches persistence");
 });
 
-test("custom-certificate tombstones cross ordinary and atomic-secret Vault writes", async () => {
-    class RecordingStore extends InMemoryConfigStore {
+test("custom-certificate tombstones cross ordinary and atomic-password Vault writes", async () => {
+    class RecordingStore extends SharedPasswordVerifierRecordingStore {
         ordinaryWrites = 0;
         atomicWrites = 0;
 
@@ -412,7 +457,7 @@ test("custom-certificate tombstones cross ordinary and atomic-secret Vault write
         }
     }
 
-    for (const mode of ["ordinary", "atomic-secret"] as const) {
+    for (const mode of ["ordinary", "atomic-password"] as const) {
         const secrets = new InMemorySecretStore();
         const inner = new RecordingStore({
             useCustomCertificate: true,
@@ -425,7 +470,7 @@ test("custom-certificate tombstones cross ordinary and atomic-secret Vault write
         await store.setConfig({
             useCustomCertificate: undefined,
             use_custom_certificate: undefined,
-            ...(mode === "atomic-secret" ? { password: "VAULT_TOMBSTONE_PASSWORD_CANARY" } : {})
+            ...(mode === "atomic-password" ? { password: "VAULT_TOMBSTONE_PASSWORD_CANARY" } : {})
         });
 
         for (const config of [store.getConfig(), inner.getConfig()]) {
@@ -433,13 +478,14 @@ test("custom-certificate tombstones cross ordinary and atomic-secret Vault write
             assert.equal(Object.hasOwn(config, "use_custom_certificate"), false, `${mode}: alias removed`);
         }
         assert.equal(inner.ordinaryWrites, mode === "ordinary" ? 1 : 0, `${mode}: ordinary write count`);
-        assert.equal(inner.atomicWrites, mode === "atomic-secret" ? 1 : 0, `${mode}: atomic write count`);
+        assert.equal(inner.atomicWrites, mode === "atomic-password" ? 1 : 0, `${mode}: atomic write count`);
 
-        if (mode === "atomic-secret") {
-            assert.equal(
-                await storedSecret(inner, secrets, "password"),
+        if (mode === "atomic-password") {
+            await assertSharedPasswordProtected(
+                store,
+                inner,
                 "VAULT_TOMBSTONE_PASSWORD_CANARY",
-                "atomic sibling secret is vaulted"
+                "atomic sibling password is verified"
             );
             assert.ok(!rawPersisted(inner).includes("VAULT_TOMBSTONE_PASSWORD_CANARY"));
         }
@@ -523,8 +569,8 @@ test("a malformed custom-certificate leaf blocks a mixed password before Vault e
     assert.ok(!rawPersisted(inner).includes(canary), "the mixed password never reaches persistence");
 });
 
-test("logging alias tombstones cross ordinary and atomic-secret Vault writes", async () => {
-    class RecordingStore extends InMemoryConfigStore {
+test("logging alias tombstones cross ordinary and atomic-password Vault writes", async () => {
+    class RecordingStore extends SharedPasswordVerifierRecordingStore {
         ordinaryWrites = 0;
         atomicWrites = 0;
 
@@ -552,7 +598,7 @@ test("logging alias tombstones cross ordinary and atomic-secret Vault writes", a
     ] as const;
 
     for (const spec of specs) {
-        for (const mode of ["ordinary", "atomic-secret"] as const) {
+        for (const mode of ["ordinary", "atomic-password"] as const) {
             const secrets = new InMemorySecretStore();
             const inner = new RecordingStore({
                 [spec.canonical]: true,
@@ -565,7 +611,7 @@ test("logging alias tombstones cross ordinary and atomic-secret Vault writes", a
 
             await store.setConfig({
                 [spec.alias]: undefined,
-                ...(mode === "atomic-secret" ? { password } : {})
+                ...(mode === "atomic-password" ? { password } : {})
             } as never);
 
             for (const config of [store.getConfig(), inner.getConfig()] as Array<Record<string, unknown>>) {
@@ -583,12 +629,12 @@ test("logging alias tombstones cross ordinary and atomic-secret Vault writes", a
             );
             assert.equal(
                 inner.atomicWrites,
-                mode === "atomic-secret" ? 1 : 0,
+                mode === "atomic-password" ? 1 : 0,
                 `${spec.label}/${mode}: atomic write count`
             );
 
-            if (mode === "atomic-secret") {
-                assert.equal(await storedSecret(inner, secrets, "password"), password);
+            if (mode === "atomic-password") {
+                await assertSharedPasswordProtected(store, inner, password);
                 assert.ok(!rawPersisted(inner).includes(password), `${spec.label}: plaintext stays out of storage`);
             }
 
@@ -680,8 +726,8 @@ test("malformed logging aliases block a mixed password before Vault effects", as
     }
 });
 
-test("auto-caffeinate alias tombstone crosses ordinary and atomic-secret Vault writes", async () => {
-    class RecordingStore extends InMemoryConfigStore {
+test("auto-caffeinate alias tombstone crosses ordinary and atomic-password Vault writes", async () => {
+    class RecordingStore extends SharedPasswordVerifierRecordingStore {
         ordinaryWrites = 0;
         atomicWrites = 0;
 
@@ -699,7 +745,7 @@ test("auto-caffeinate alias tombstone crosses ordinary and atomic-secret Vault w
         }
     }
 
-    for (const mode of ["ordinary", "atomic-secret"] as const) {
+    for (const mode of ["ordinary", "atomic-password"] as const) {
         const secrets = new InMemorySecretStore();
         const inner = new RecordingStore({ autoCaffeinate: true, auto_caffeinate: false });
         const store = await VaultedConfigStore.create(inner, secrets, silent);
@@ -709,7 +755,7 @@ test("auto-caffeinate alias tombstone crosses ordinary and atomic-secret Vault w
 
         await store.setConfig({
             auto_caffeinate: undefined,
-            ...(mode === "atomic-secret" ? { password } : {})
+            ...(mode === "atomic-password" ? { password } : {})
         });
 
         for (const config of [store.getConfig(), inner.getConfig()] as Array<Record<string, unknown>>) {
@@ -717,10 +763,10 @@ test("auto-caffeinate alias tombstone crosses ordinary and atomic-secret Vault w
             assert.equal(Object.hasOwn(config, "auto_caffeinate"), false, `${mode}: alias is removed`);
         }
         assert.equal(inner.ordinaryWrites, mode === "ordinary" ? 1 : 0, `${mode}: ordinary write count`);
-        assert.equal(inner.atomicWrites, mode === "atomic-secret" ? 1 : 0, `${mode}: atomic write count`);
+        assert.equal(inner.atomicWrites, mode === "atomic-password" ? 1 : 0, `${mode}: atomic write count`);
 
-        if (mode === "atomic-secret") {
-            assert.equal(await storedSecret(inner, secrets, "password"), password);
+        if (mode === "atomic-password") {
+            await assertSharedPasswordProtected(store, inner, password);
             assert.ok(!rawPersisted(inner).includes(password), "plaintext stays out of storage");
         }
 
@@ -805,7 +851,7 @@ test("a malformed auto-caffeinate alias blocks a mixed password before Vault eff
 });
 
 test("auto_start alias tombstone crosses ordinary and atomic-password Vault writes", async () => {
-    class RecordingStore extends InMemoryConfigStore {
+    class RecordingStore extends SharedPasswordVerifierRecordingStore {
         ordinaryWrites = 0;
         atomicWrites = 0;
 
@@ -845,9 +891,7 @@ test("auto_start alias tombstone crosses ordinary and atomic-password Vault writ
         assert.equal(inner.atomicWrites, mode === "atomic-password" ? 1 : 0, `${mode}: atomic write count`);
 
         if (mode === "atomic-password") {
-            assert.equal(store.getConfig().password, password, "live password is hydrated exactly");
-            assert.equal(inner.getConfig().password, "", "inner config stays redacted");
-            assert.equal(await storedSecret(inner, secrets, "password"), password, "ciphertext decrypts exactly");
+            await assertSharedPasswordProtected(store, inner, password);
             assert.equal(await secrets.get("password"), null, "plaintext is never a per-secret keychain item");
             assert.ok(!rawPersisted(inner).includes(password), "plaintext stays out of storage");
         }
@@ -857,10 +901,11 @@ test("auto_start alias tombstone crosses ordinary and atomic-password Vault writ
         assert.equal(restarted.getConfig().autoStart, false, `${mode}: restart canonical toggle`);
         assert.equal(restarted.getConfig().autoStartMethod, "unset", `${mode}: restart host method`);
         assert.equal(Object.hasOwn(restarted.getConfig(), "auto_start"), false, `${mode}: restart alias`);
-        assert.equal(
-            restarted.getConfig().password,
-            mode === "atomic-password" ? password : "",
-            `${mode}: restart password hydration`
+        await assertSharedPasswordState(
+            restarted,
+            inner,
+            mode === "atomic-password" ? password : null,
+            `${mode}: restart password state`
         );
         assert.equal(
             inner.ordinaryWrites + inner.atomicWrites,
@@ -933,7 +978,7 @@ test("a malformed auto_start alias blocks a mixed password before every Vault ef
     assert.deepEqual(store.getConfig(), configBefore, "live config stays unchanged");
     assert.deepEqual(inner.getConfig(), diskBefore, "persisted config stays unchanged");
     assert.deepEqual(inner.getSecretsBlob(), envelopesBefore, "ciphertext stays unchanged");
-    assert.equal(await storedSecret(inner, secrets, "password"), "before-password", "the old envelope stays exact");
+    await assertSharedPasswordProtected(store, inner, "before-password", "the old password authority stays exact");
     assert.equal(inner.ordinaryWrites, 0, "no ordinary commit is attempted");
     assert.equal(inner.atomicWrites, 0, "no atomic commit is attempted");
     assert.equal(secrets.writes, 0, "the keychain data-key store is not written");
@@ -944,7 +989,7 @@ test("a malformed auto_start alias blocks a mixed password before every Vault ef
 });
 
 test("auto_start_method alias tombstone crosses ordinary and atomic-password Vault writes", async () => {
-    class RecordingStore extends InMemoryConfigStore {
+    class RecordingStore extends SharedPasswordVerifierRecordingStore {
         ordinaryWrites = 0;
         atomicWrites = 0;
 
@@ -984,9 +1029,7 @@ test("auto_start_method alias tombstone crosses ordinary and atomic-password Vau
         assert.equal(inner.atomicWrites, mode === "atomic-password" ? 1 : 0, `${mode}: atomic write count`);
 
         if (mode === "atomic-password") {
-            assert.equal(store.getConfig().password, password, "live password is hydrated exactly");
-            assert.equal(inner.getConfig().password, "", "inner config stays redacted");
-            assert.equal(await storedSecret(inner, secrets, "password"), password, "ciphertext decrypts exactly");
+            await assertSharedPasswordProtected(store, inner, password);
             assert.equal(await secrets.get("password"), null, "plaintext is never a per-secret keychain item");
             assert.ok(!rawPersisted(inner).includes(password), "plaintext stays out of storage");
         }
@@ -995,10 +1038,11 @@ test("auto_start_method alias tombstone crosses ordinary and atomic-password Vau
         const restarted = await VaultedConfigStore.create(inner, secrets, silent);
         assert.equal(restarted.getConfig().autoStartMethod, "login-item", `${mode}: restart canonical method`);
         assert.equal(Object.hasOwn(restarted.getConfig(), "auto_start_method"), false, `${mode}: restart alias`);
-        assert.equal(
-            restarted.getConfig().password,
-            mode === "atomic-password" ? password : "",
-            `${mode}: restart password hydration`
+        await assertSharedPasswordState(
+            restarted,
+            inner,
+            mode === "atomic-password" ? password : null,
+            `${mode}: restart password state`
         );
         assert.equal(
             inner.ordinaryWrites + inner.atomicWrites,
@@ -1070,7 +1114,7 @@ test("a malformed auto_start_method alias blocks a mixed password before every V
     assert.deepEqual(store.getConfig(), configBefore, "live config stays unchanged");
     assert.deepEqual(inner.getConfig(), diskBefore, "persisted config stays unchanged");
     assert.deepEqual(inner.getSecretsBlob(), envelopesBefore, "ciphertext stays unchanged");
-    assert.equal(await storedSecret(inner, secrets, "password"), "before-password", "the old envelope stays exact");
+    await assertSharedPasswordProtected(store, inner, "before-password", "the old password authority stays exact");
     assert.equal(inner.ordinaryWrites, 0, "no ordinary commit is attempted");
     assert.equal(inner.atomicWrites, 0, "no atomic commit is attempted");
     assert.equal(secrets.writes, 0, "the keychain data-key store is not written");
@@ -1081,7 +1125,7 @@ test("a malformed auto_start_method alias blocks a mixed password before every V
 });
 
 test("enable_private_api alias tombstone crosses ordinary and atomic-password Vault writes", async () => {
-    class RecordingStore extends InMemoryConfigStore {
+    class RecordingStore extends SharedPasswordVerifierRecordingStore {
         ordinaryWrites = 0;
         atomicWrites = 0;
 
@@ -1128,9 +1172,7 @@ test("enable_private_api alias tombstone crosses ordinary and atomic-password Va
         assert.equal(inner.atomicWrites, mode === "atomic-password" ? 1 : 0, `${mode}: atomic write count`);
 
         if (mode === "atomic-password") {
-            assert.equal(store.getConfig().password, password, "live password is hydrated exactly");
-            assert.equal(inner.getConfig().password, "", "inner config stays redacted");
-            assert.equal(await storedSecret(inner, secrets, "password"), password, "ciphertext decrypts exactly");
+            await assertSharedPasswordProtected(store, inner, password);
             assert.equal(await secrets.get("password"), null, "plaintext is never a per-secret keychain item");
             assert.ok(!rawAfterCommit.includes(password), "plaintext stays out of config and ciphertext storage");
         }
@@ -1143,10 +1185,11 @@ test("enable_private_api alias tombstone crosses ordinary and atomic-password Va
             false,
             `${mode}: restart alias stays absent`
         );
-        assert.equal(
-            restarted.getConfig().password,
-            mode === "atomic-password" ? password : "",
-            `${mode}: restart password hydration`
+        await assertSharedPasswordState(
+            restarted,
+            inner,
+            mode === "atomic-password" ? password : null,
+            `${mode}: restart password state`
         );
         assert.equal(
             inner.ordinaryWrites + inner.atomicWrites,
@@ -1223,7 +1266,7 @@ test("a malformed enable_private_api alias blocks a mixed password before every 
     assert.deepEqual(inner.getConfig(), diskBefore, "persisted config stays unchanged");
     assert.deepEqual(inner.getSecretsBlob(), envelopesBefore, "ciphertext stays unchanged");
     assert.equal(rawPersisted(inner), rawBefore, "raw config and ciphertext stay byte-stable");
-    assert.equal(await storedSecret(inner, secrets, "password"), "before-password", "the old envelope stays exact");
+    await assertSharedPasswordProtected(store, inner, "before-password", "the old password authority stays exact");
     assert.equal(inner.ordinaryWrites, 0, "no ordinary commit is attempted");
     assert.equal(inner.atomicWrites, 0, "no atomic commit is attempted");
     assert.equal(secrets.writes, 0, "the keychain data-key store is not written");
@@ -1234,7 +1277,7 @@ test("a malformed enable_private_api alias blocks a mixed password before every 
 });
 
 test("tls_enabled alias tombstone crosses ordinary and atomic-password Vault writes", async () => {
-    class RecordingStore extends InMemoryConfigStore {
+    class RecordingStore extends SharedPasswordVerifierRecordingStore {
         ordinaryWrites = 0;
         atomicWrites = 0;
 
@@ -1281,9 +1324,7 @@ test("tls_enabled alias tombstone crosses ordinary and atomic-password Vault wri
         assert.equal(inner.atomicWrites, mode === "atomic-password" ? 1 : 0, `${mode}: atomic write count`);
 
         if (mode === "atomic-password") {
-            assert.equal(store.getConfig().password, password, "live password is hydrated exactly");
-            assert.equal(inner.getConfig().password, "", "inner config stays redacted");
-            assert.equal(await storedSecret(inner, secrets, "password"), password, "ciphertext decrypts exactly");
+            await assertSharedPasswordProtected(store, inner, password);
             assert.equal(await secrets.get("password"), null, "plaintext is never a per-secret keychain item");
             assert.ok(!rawAfterCommit.includes(password), "plaintext stays out of config and ciphertext storage");
         }
@@ -1292,10 +1333,11 @@ test("tls_enabled alias tombstone crosses ordinary and atomic-password Vault wri
         const restarted = await VaultedConfigStore.create(inner, secrets, silent);
         assert.equal(restarted.getConfig().tlsEnabled, true, `${mode}: restart canonical listener gate`);
         assert.equal(Object.hasOwn(restarted.getConfig(), "tls_enabled"), false, `${mode}: restart alias stays absent`);
-        assert.equal(
-            restarted.getConfig().password,
-            mode === "atomic-password" ? password : "",
-            `${mode}: restart password hydration`
+        await assertSharedPasswordState(
+            restarted,
+            inner,
+            mode === "atomic-password" ? password : null,
+            `${mode}: restart password state`
         );
         assert.equal(
             inner.ordinaryWrites + inner.atomicWrites,
@@ -1372,7 +1414,7 @@ test("a malformed tls_enabled alias blocks a mixed password before every Vault e
     assert.deepEqual(inner.getConfig(), diskBefore, "persisted config stays unchanged");
     assert.deepEqual(inner.getSecretsBlob(), envelopesBefore, "ciphertext stays unchanged");
     assert.equal(rawPersisted(inner), rawBefore, "raw config and ciphertext stay byte-stable");
-    assert.equal(await storedSecret(inner, secrets, "password"), "before-password", "the old envelope stays exact");
+    await assertSharedPasswordProtected(store, inner, "before-password", "the old password authority stays exact");
     assert.equal(inner.ordinaryWrites, 0, "no ordinary commit is attempted");
     assert.equal(inner.atomicWrites, 0, "no atomic commit is attempted");
     assert.equal(secrets.writes, 0, "the keychain data-key store is not written");
@@ -1383,7 +1425,7 @@ test("a malformed tls_enabled alias blocks a mixed password before every Vault e
 });
 
 test("tls_port alias tombstone crosses ordinary and atomic-password Vault writes", async () => {
-    class RecordingStore extends InMemoryConfigStore {
+    class RecordingStore extends SharedPasswordVerifierRecordingStore {
         ordinaryWrites = 0;
         atomicWrites = 0;
 
@@ -1430,9 +1472,7 @@ test("tls_port alias tombstone crosses ordinary and atomic-password Vault writes
         assert.equal(inner.atomicWrites, mode === "atomic-password" ? 1 : 0, `${mode}: atomic write count`);
 
         if (mode === "atomic-password") {
-            assert.equal(store.getConfig().password, password, "live password is hydrated exactly");
-            assert.equal(inner.getConfig().password, "", "inner config stays redacted");
-            assert.equal(await storedSecret(inner, secrets, "password"), password, "ciphertext decrypts exactly");
+            await assertSharedPasswordProtected(store, inner, password);
             assert.equal(await secrets.get("password"), null, "plaintext is never a per-secret keychain item");
             assert.ok(!rawAfterCommit.includes(password), "plaintext stays out of config and ciphertext storage");
         }
@@ -1441,10 +1481,11 @@ test("tls_port alias tombstone crosses ordinary and atomic-password Vault writes
         const restarted = await VaultedConfigStore.create(inner, secrets, silent);
         assert.equal(restarted.getConfig().tlsPort, 9443, `${mode}: restart canonical listener port`);
         assert.equal(Object.hasOwn(restarted.getConfig(), "tls_port"), false, `${mode}: restart alias stays absent`);
-        assert.equal(
-            restarted.getConfig().password,
-            mode === "atomic-password" ? password : "",
-            `${mode}: restart password hydration`
+        await assertSharedPasswordState(
+            restarted,
+            inner,
+            mode === "atomic-password" ? password : null,
+            `${mode}: restart password state`
         );
         assert.equal(
             inner.ordinaryWrites + inner.atomicWrites,
@@ -1457,7 +1498,7 @@ test("tls_port alias tombstone crosses ordinary and atomic-password Vault writes
 });
 
 test("tls_mode alias tombstone crosses ordinary and atomic-password Vault writes", async () => {
-    class RecordingStore extends InMemoryConfigStore {
+    class RecordingStore extends SharedPasswordVerifierRecordingStore {
         ordinaryWrites = 0;
         atomicWrites = 0;
 
@@ -1508,9 +1549,7 @@ test("tls_mode alias tombstone crosses ordinary and atomic-password Vault writes
         assert.equal(inner.atomicWrites, mode === "atomic-password" ? 1 : 0, `${mode}: atomic write count`);
 
         if (mode === "atomic-password") {
-            assert.equal(store.getConfig().password, password, "live password is hydrated exactly");
-            assert.equal(inner.getConfig().password, "", "inner config stays redacted");
-            assert.equal(await storedSecret(inner, secrets, "password"), password, "ciphertext decrypts exactly");
+            await assertSharedPasswordProtected(store, inner, password);
             assert.equal(await secrets.get("password"), null, "plaintext is never a per-secret keychain item");
             assert.ok(!rawAfterCommit.includes(password), "plaintext stays out of config and ciphertext storage");
         }
@@ -1519,10 +1558,11 @@ test("tls_mode alias tombstone crosses ordinary and atomic-password Vault writes
         const restarted = await VaultedConfigStore.create(inner, secrets, silent);
         assert.equal(restarted.getConfig().tlsMode, "custom", `${mode}: restart canonical certificate mode`);
         assert.equal(Object.hasOwn(restarted.getConfig(), "tls_mode"), false, `${mode}: restart alias stays absent`);
-        assert.equal(
-            restarted.getConfig().password,
-            mode === "atomic-password" ? password : "",
-            `${mode}: restart password hydration`
+        await assertSharedPasswordState(
+            restarted,
+            inner,
+            mode === "atomic-password" ? password : null,
+            `${mode}: restart password state`
         );
         assert.equal(
             inner.ordinaryWrites + inner.atomicWrites,
@@ -1535,7 +1575,7 @@ test("tls_mode alias tombstone crosses ordinary and atomic-password Vault writes
 });
 
 test("TLS certificate-path alias tombstones cross ordinary and atomic-password Vault writes", async () => {
-    class RecordingStore extends InMemoryConfigStore {
+    class RecordingStore extends SharedPasswordVerifierRecordingStore {
         ordinaryWrites = 0;
         atomicWrites = 0;
 
@@ -1598,9 +1638,7 @@ test("TLS certificate-path alias tombstones cross ordinary and atomic-password V
         assert.equal(inner.atomicWrites, mode === "atomic-password" ? 1 : 0, `${mode}: atomic write count`);
 
         if (mode === "atomic-password") {
-            assert.equal(store.getConfig().password, password, "live password is hydrated exactly");
-            assert.equal(inner.getConfig().password, "", "inner config stays redacted");
-            assert.equal(await storedSecret(inner, secrets, "password"), password, "ciphertext decrypts exactly");
+            await assertSharedPasswordProtected(store, inner, password);
             assert.equal(await secrets.get("password"), null, "plaintext is never a per-secret keychain item");
             assert.ok(!rawAfterCommit.includes(password), "plaintext stays out of config and ciphertext storage");
         }
@@ -1619,10 +1657,11 @@ test("TLS certificate-path alias tombstones cross ordinary and atomic-password V
             false,
             `${mode}: restart key alias stays absent`
         );
-        assert.equal(
-            restarted.getConfig().password,
-            mode === "atomic-password" ? password : "",
-            `${mode}: restart password hydration`
+        await assertSharedPasswordState(
+            restarted,
+            inner,
+            mode === "atomic-password" ? password : null,
+            `${mode}: restart password state`
         );
         assert.equal(
             inner.ordinaryWrites + inner.atomicWrites,
@@ -1635,7 +1674,7 @@ test("TLS certificate-path alias tombstones cross ordinary and atomic-password V
 });
 
 test("ARCH-04 product-independent alias tombstones cross ordinary and atomic-password Vault writes", async t => {
-    class RecordingStore extends InMemoryConfigStore {
+    class RecordingStore extends SharedPasswordVerifierRecordingStore {
         ordinaryWrites = 0;
         atomicWrites = 0;
 
@@ -1732,9 +1771,7 @@ test("ARCH-04 product-independent alias tombstones cross ordinary and atomic-pas
                 );
 
                 if (mode === "atomic-password") {
-                    assert.equal(store.getConfig().password, password, "live password is hydrated exactly");
-                    assert.equal(inner.getConfig().password, "", "inner config keeps the password redacted");
-                    assert.equal(await storedSecret(inner, secrets, "password"), password, "ciphertext decrypts exactly");
+                    await assertSharedPasswordProtected(store, inner, password);
                     assert.equal(await secrets.get("password"), null, "plaintext is never a per-secret Keychain item");
                     assert.equal(rawAfterCommit.includes(password), false, "plaintext stays out of persisted storage");
                 }
@@ -1751,11 +1788,12 @@ test("ARCH-04 product-independent alias tombstones cross ordinary and atomic-pas
                     false,
                     `${mode}: restart keeps the alias retired`
                 );
-                assert.equal(
-                    restarted.getConfig().password,
-                    mode === "atomic-password" ? password : "",
-                    `${mode}: restart password hydration`
-                );
+        await assertSharedPasswordState(
+            restarted,
+            inner,
+            mode === "atomic-password" ? password : null,
+            `${mode}: restart password state`
+        );
                 assert.equal(
                     inner.ordinaryWrites + inner.atomicWrites,
                     writesBeforeRestart,
@@ -1875,7 +1913,7 @@ test("malformed ARCH-04 product-independent aliases block a mixed password befor
             assert.deepEqual(inner.getConfig(), diskBefore, "persisted config stays unchanged");
             assert.deepEqual(inner.getSecretsBlob(), envelopesBefore, "ciphertext stays unchanged");
             assert.equal(rawPersisted(inner), rawBefore, "raw config and ciphertext stay byte-stable");
-            assert.equal(await storedSecret(inner, secrets, "password"), "before-password", "old password stays exact");
+            await assertSharedPasswordProtected(store, inner, "before-password", "old password authority stays exact");
             assert.equal(inner.ordinaryWrites, 0, "no ordinary commit is attempted");
             assert.equal(inner.atomicWrites, 0, "no atomic commit is attempted");
             assert.equal(secrets.writes, 0, "the Keychain data-key store is not written");
@@ -1891,7 +1929,7 @@ test("malformed ARCH-04 product-independent aliases block a mixed password befor
 });
 
 test("tunnel_provider alias tombstone crosses ordinary and atomic-password Vault writes", async () => {
-    class RecordingStore extends InMemoryConfigStore {
+    class RecordingStore extends SharedPasswordVerifierRecordingStore {
         ordinaryWrites = 0;
         atomicWrites = 0;
 
@@ -1938,9 +1976,7 @@ test("tunnel_provider alias tombstone crosses ordinary and atomic-password Vault
         assert.equal(inner.atomicWrites, mode === "atomic-password" ? 1 : 0, `${mode}: atomic write count`);
 
         if (mode === "atomic-password") {
-            assert.equal(store.getConfig().password, password, "live password is hydrated exactly");
-            assert.equal(inner.getConfig().password, "", "inner config stays redacted");
-            assert.equal(await storedSecret(inner, secrets, "password"), password, "ciphertext decrypts exactly");
+            await assertSharedPasswordProtected(store, inner, password);
             assert.equal(await secrets.get("password"), null, "plaintext is never a per-secret keychain item");
             assert.ok(!rawAfterCommit.includes(password), "plaintext stays out of config and ciphertext storage");
         }
@@ -1953,10 +1989,11 @@ test("tunnel_provider alias tombstone crosses ordinary and atomic-password Vault
             false,
             `${mode}: restart alias stays absent`
         );
-        assert.equal(
-            restarted.getConfig().password,
-            mode === "atomic-password" ? password : "",
-            `${mode}: restart password hydration`
+        await assertSharedPasswordState(
+            restarted,
+            inner,
+            mode === "atomic-password" ? password : null,
+            `${mode}: restart password state`
         );
         assert.equal(
             inner.ordinaryWrites + inner.atomicWrites,
@@ -2050,10 +2087,11 @@ test("malformed or unknown tunnel_provider aliases block a mixed password before
         assert.deepEqual(inner.getConfig(), diskBefore, `${fixture.name}: persisted config stays unchanged`);
         assert.deepEqual(inner.getSecretsBlob(), envelopesBefore, `${fixture.name}: ciphertext stays unchanged`);
         assert.equal(rawPersisted(inner), rawBefore, `${fixture.name}: raw state stays byte-stable`);
-        assert.equal(
-            await storedSecret(inner, secrets, "password"),
+        await assertSharedPasswordProtected(
+            store,
+            inner,
             "before-password",
-            `${fixture.name}: old envelope stays exact`
+            `${fixture.name}: old password authority stays exact`
         );
         assert.equal(inner.ordinaryWrites, 0, `${fixture.name}: no ordinary commit is attempted`);
         assert.equal(inner.atomicWrites, 0, `${fixture.name}: no atomic commit is attempted`);
@@ -2066,7 +2104,7 @@ test("malformed or unknown tunnel_provider aliases block a mixed password before
 });
 
 test("enable_ft_private_api alias tombstone crosses ordinary and atomic-password Vault writes", async () => {
-    class RecordingStore extends InMemoryConfigStore {
+    class RecordingStore extends SharedPasswordVerifierRecordingStore {
         ordinaryWrites = 0;
         atomicWrites = 0;
 
@@ -2113,9 +2151,7 @@ test("enable_ft_private_api alias tombstone crosses ordinary and atomic-password
         assert.equal(inner.atomicWrites, mode === "atomic-password" ? 1 : 0, `${mode}: atomic write count`);
 
         if (mode === "atomic-password") {
-            assert.equal(store.getConfig().password, password, "live password is hydrated exactly");
-            assert.equal(inner.getConfig().password, "", "inner config stays redacted");
-            assert.equal(await storedSecret(inner, secrets, "password"), password, "ciphertext decrypts exactly");
+            await assertSharedPasswordProtected(store, inner, password);
             assert.equal(await secrets.get("password"), null, "plaintext is never a per-secret keychain item");
             assert.ok(!rawAfterCommit.includes(password), "plaintext stays out of config and ciphertext storage");
         }
@@ -2128,10 +2164,11 @@ test("enable_ft_private_api alias tombstone crosses ordinary and atomic-password
             false,
             `${mode}: restart alias stays absent`
         );
-        assert.equal(
-            restarted.getConfig().password,
-            mode === "atomic-password" ? password : "",
-            `${mode}: restart password hydration`
+        await assertSharedPasswordState(
+            restarted,
+            inner,
+            mode === "atomic-password" ? password : null,
+            `${mode}: restart password state`
         );
         assert.equal(
             inner.ordinaryWrites + inner.atomicWrites,
@@ -2208,7 +2245,7 @@ test("a malformed enable_ft_private_api alias blocks a mixed password before eve
     assert.deepEqual(inner.getConfig(), diskBefore, "persisted config stays unchanged");
     assert.deepEqual(inner.getSecretsBlob(), envelopesBefore, "ciphertext stays unchanged");
     assert.equal(rawPersisted(inner), rawBefore, "raw config and ciphertext stay byte-stable");
-    assert.equal(await storedSecret(inner, secrets, "password"), "before-password", "the old envelope stays exact");
+    await assertSharedPasswordProtected(store, inner, "before-password", "the old password authority stays exact");
     assert.equal(inner.ordinaryWrites, 0, "no ordinary commit is attempted");
     assert.equal(inner.atomicWrites, 0, "no atomic commit is attempted");
     assert.equal(secrets.writes, 0, "the keychain data-key store is not written");
@@ -2219,7 +2256,7 @@ test("a malformed enable_ft_private_api alias blocks a mixed password before eve
 });
 
 test("encrypt_coms alias tombstone crosses ordinary and atomic-password Vault writes", async () => {
-    class RecordingStore extends InMemoryConfigStore {
+    class RecordingStore extends SharedPasswordVerifierRecordingStore {
         ordinaryWrites = 0;
         atomicWrites = 0;
 
@@ -2259,9 +2296,7 @@ test("encrypt_coms alias tombstone crosses ordinary and atomic-password Vault wr
         assert.equal(inner.atomicWrites, mode === "atomic-password" ? 1 : 0, `${mode}: atomic write count`);
 
         if (mode === "atomic-password") {
-            assert.equal(store.getConfig().password, password, "live password is hydrated exactly");
-            assert.equal(inner.getConfig().password, "", "inner config stays redacted");
-            assert.equal(await storedSecret(inner, secrets, "password"), password, "ciphertext decrypts exactly");
+            await assertSharedPasswordProtected(store, inner, password);
             assert.equal(await secrets.get("password"), null, "plaintext is never a per-secret keychain item");
             assert.ok(!rawPersisted(inner).includes(password), "plaintext stays out of storage");
         }
@@ -2274,10 +2309,11 @@ test("encrypt_coms alias tombstone crosses ordinary and atomic-password Vault wr
             false,
             `${mode}: restart alias`
         );
-        assert.equal(
-            restarted.getConfig().password,
-            mode === "atomic-password" ? password : "",
-            `${mode}: restart password hydration`
+        await assertSharedPasswordState(
+            restarted,
+            inner,
+            mode === "atomic-password" ? password : null,
+            `${mode}: restart password state`
         );
         assert.equal(
             inner.ordinaryWrites + inner.atomicWrites,
@@ -2352,7 +2388,7 @@ test("a malformed encrypt_coms alias blocks a mixed password before every Vault 
     assert.deepEqual(store.getConfig(), configBefore, "live config stays unchanged");
     assert.deepEqual(inner.getConfig(), diskBefore, "persisted config stays unchanged");
     assert.deepEqual(inner.getSecretsBlob(), envelopesBefore, "ciphertext stays unchanged");
-    assert.equal(await storedSecret(inner, secrets, "password"), "before-password", "the old envelope stays exact");
+    await assertSharedPasswordProtected(store, inner, "before-password", "the old password authority stays exact");
     assert.equal(inner.ordinaryWrites, 0, "no ordinary commit is attempted");
     assert.equal(inner.atomicWrites, 0, "no atomic commit is attempted");
     assert.equal(secrets.writes, 0, "the keychain data-key store is not written");
@@ -2363,7 +2399,7 @@ test("a malformed encrypt_coms alias blocks a mixed password before every Vault 
 });
 
 test("Find My startup alias tombstone crosses ordinary and atomic-password Vault writes", async () => {
-    class RecordingStore extends InMemoryConfigStore {
+    class RecordingStore extends SharedPasswordVerifierRecordingStore {
         ordinaryWrites = 0;
         atomicWrites = 0;
 
@@ -2410,9 +2446,7 @@ test("Find My startup alias tombstone crosses ordinary and atomic-password Vault
         assert.equal(inner.atomicWrites, mode === "atomic-password" ? 1 : 0, `${mode}: atomic write count`);
 
         if (mode === "atomic-password") {
-            assert.equal(store.getConfig().password, password, "the live password is hydrated exactly");
-            assert.equal(inner.getConfig().password, "", "the inner config keeps the password redacted");
-            assert.equal(await storedSecret(inner, secrets, "password"), password, "the envelope decrypts exactly");
+            await assertSharedPasswordProtected(store, inner, password);
             assert.equal(await secrets.get("password"), null, "the password is never a per-secret keychain item");
             assert.ok(!rawPersisted(inner).includes(password), "password plaintext stays out of persistence");
         }
@@ -2425,10 +2459,11 @@ test("Find My startup alias tombstone crosses ordinary and atomic-password Vault
             false,
             `${mode}: restart alias`
         );
-        assert.equal(
-            restarted.getConfig().password,
-            mode === "atomic-password" ? password : "",
-            `${mode}: restart password`
+        await assertSharedPasswordState(
+            restarted,
+            inner,
+            mode === "atomic-password" ? password : null,
+            `${mode}: restart password state`
         );
         assert.equal(
             inner.ordinaryWrites + inner.atomicWrites,
@@ -2520,7 +2555,7 @@ test("a malformed Find My startup alias blocks a mixed password before every dow
 });
 
 test("socket-port alias tombstone crosses ordinary and atomic-password Vault writes", async () => {
-    class RecordingStore extends InMemoryConfigStore {
+    class RecordingStore extends SharedPasswordVerifierRecordingStore {
         ordinaryWrites = 0;
         atomicWrites = 0;
 
@@ -2564,9 +2599,7 @@ test("socket-port alias tombstone crosses ordinary and atomic-password Vault wri
         assert.equal(inner.atomicWrites, mode === "atomic-password" ? 1 : 0, `${mode}: atomic write count`);
 
         if (mode === "atomic-password") {
-            assert.equal(store.getConfig().password, password, "the live password is hydrated exactly");
-            assert.equal(inner.getConfig().password, "", "the inner config keeps the password redacted");
-            assert.equal(await storedSecret(inner, secrets, "password"), password, "the envelope decrypts exactly");
+            await assertSharedPasswordProtected(store, inner, password);
             assert.equal(await secrets.get("password"), null, "the password is never a per-secret keychain item");
             assert.ok(!rawPersisted(inner).includes(password), "password plaintext stays out of persistence");
         }
@@ -2579,10 +2612,11 @@ test("socket-port alias tombstone crosses ordinary and atomic-password Vault wri
             false,
             `${mode}: restart alias`
         );
-        assert.equal(
-            restarted.getConfig().password,
-            mode === "atomic-password" ? password : "",
-            `${mode}: restart password`
+        await assertSharedPasswordState(
+            restarted,
+            inner,
+            mode === "atomic-password" ? password : null,
+            `${mode}: restart password state`
         );
         assert.equal(
             inner.ordinaryWrites + inner.atomicWrites,
@@ -2821,8 +2855,8 @@ test("a malformed message-backup SMB username alias blocks a mixed SMB password 
     assert.ok(!rawPersisted(inner).includes(canary), "the mixed SMB password is not persisted");
 });
 
-test("message-backup interval alias tombstone crosses ordinary and atomic-secret Vault writes", async () => {
-    class RecordingStore extends InMemoryConfigStore {
+test("message-backup interval alias tombstone crosses ordinary and atomic-password Vault writes", async () => {
+    class RecordingStore extends SharedPasswordVerifierRecordingStore {
         ordinaryWrites = 0;
         atomicWrites = 0;
 
@@ -2840,7 +2874,7 @@ test("message-backup interval alias tombstone crosses ordinary and atomic-secret
         }
     }
 
-    for (const mode of ["ordinary", "atomic-secret"] as const) {
+    for (const mode of ["ordinary", "atomic-password"] as const) {
         const secrets = new InMemorySecretStore();
         const inner = new RecordingStore({
             messageBackupInterval: "weekly",
@@ -2853,7 +2887,7 @@ test("message-backup interval alias tombstone crosses ordinary and atomic-secret
 
         await store.setConfig({
             message_backup_interval: undefined,
-            ...(mode === "atomic-secret" ? { password } : {})
+            ...(mode === "atomic-password" ? { password } : {})
         });
 
         for (const config of [store.getConfig(), inner.getConfig()] as Array<Record<string, unknown>>) {
@@ -2865,10 +2899,10 @@ test("message-backup interval alias tombstone crosses ordinary and atomic-secret
             );
         }
         assert.equal(inner.ordinaryWrites, mode === "ordinary" ? 1 : 0, `${mode}: ordinary write count`);
-        assert.equal(inner.atomicWrites, mode === "atomic-secret" ? 1 : 0, `${mode}: atomic write count`);
+        assert.equal(inner.atomicWrites, mode === "atomic-password" ? 1 : 0, `${mode}: atomic write count`);
 
-        if (mode === "atomic-secret") {
-            assert.equal(await storedSecret(inner, secrets, "password"), password);
+        if (mode === "atomic-password") {
+            await assertSharedPasswordProtected(store, inner, password);
             assert.ok(!rawPersisted(inner).includes(password), "plaintext stays out of storage");
         }
 
@@ -2953,7 +2987,7 @@ test("a malformed message-backup interval alias blocks a mixed password before V
 });
 
 test("message-backup retain-snapshots alias tombstone crosses ordinary and atomic-password Vault writes", async () => {
-    class RecordingStore extends InMemoryConfigStore {
+    class RecordingStore extends SharedPasswordVerifierRecordingStore {
         ordinaryWrites = 0;
         atomicWrites = 0;
 
@@ -3004,9 +3038,7 @@ test("message-backup retain-snapshots alias tombstone crosses ordinary and atomi
         assert.equal(inner.atomicWrites, mode === "atomic-password" ? 1 : 0, `${mode}: atomic write count`);
 
         if (mode === "atomic-password") {
-            assert.equal(store.getConfig().password, password, "the live password is hydrated exactly");
-            assert.equal(inner.getConfig().password, "", "the inner config keeps the password redacted");
-            assert.equal(await storedSecret(inner, secrets, "password"), password, "the envelope decrypts exactly");
+            await assertSharedPasswordProtected(store, inner, password);
             assert.equal(await secrets.get("password"), null, "the password is never a per-secret keychain item");
             assert.ok(!rawPersisted(inner).includes(password), "password plaintext stays out of persistence");
         }
@@ -3019,10 +3051,11 @@ test("message-backup retain-snapshots alias tombstone crosses ordinary and atomi
             false,
             `${mode}: restart alias`
         );
-        assert.equal(
-            restarted.getConfig().password,
-            mode === "atomic-password" ? password : "",
-            `${mode}: restart password`
+        await assertSharedPasswordState(
+            restarted,
+            inner,
+            mode === "atomic-password" ? password : null,
+            `${mode}: restart password state`
         );
         assert.equal(
             inner.ordinaryWrites + inner.atomicWrites,
@@ -3131,7 +3164,7 @@ test("a malformed message-backup retain-snapshots alias blocks a mixed password 
 });
 
 test("message-backup destination-type alias tombstone crosses ordinary and atomic-password Vault writes", async () => {
-    class RecordingStore extends InMemoryConfigStore {
+    class RecordingStore extends SharedPasswordVerifierRecordingStore {
         ordinaryWrites = 0;
         atomicWrites = 0;
 
@@ -3182,9 +3215,7 @@ test("message-backup destination-type alias tombstone crosses ordinary and atomi
         assert.equal(inner.atomicWrites, mode === "atomic-password" ? 1 : 0, `${mode}: atomic write count`);
 
         if (mode === "atomic-password") {
-            assert.equal(store.getConfig().password, password, "the live password is hydrated exactly");
-            assert.equal(inner.getConfig().password, "", "the inner config keeps the password redacted");
-            assert.equal(await storedSecret(inner, secrets, "password"), password, "the envelope decrypts exactly");
+            await assertSharedPasswordProtected(store, inner, password);
             assert.equal(await secrets.get("password"), null, "the password is never a per-secret keychain item");
             assert.ok(!rawPersisted(inner).includes(password), "password plaintext stays out of persistence");
         }
@@ -3201,10 +3232,11 @@ test("message-backup destination-type alias tombstone crosses ordinary and atomi
             false,
             `${mode}: restart alias`
         );
-        assert.equal(
-            restarted.getConfig().password,
-            mode === "atomic-password" ? password : "",
-            `${mode}: restart password`
+        await assertSharedPasswordState(
+            restarted,
+            inner,
+            mode === "atomic-password" ? password : null,
+            `${mode}: restart password state`
         );
         assert.equal(
             inner.ordinaryWrites + inner.atomicWrites,
@@ -3312,7 +3344,7 @@ test("a malformed message-backup destination-type alias blocks a mixed password 
 });
 
 test("message-backup folder-path alias tombstone crosses ordinary and atomic-password Vault writes", async () => {
-    class RecordingStore extends InMemoryConfigStore {
+    class RecordingStore extends SharedPasswordVerifierRecordingStore {
         ordinaryWrites = 0;
         atomicWrites = 0;
 
@@ -3370,9 +3402,7 @@ test("message-backup folder-path alias tombstone crosses ordinary and atomic-pas
         assert.equal(inner.atomicWrites, mode === "atomic-password" ? 1 : 0, `${mode}: atomic write count`);
 
         if (mode === "atomic-password") {
-            assert.equal(store.getConfig().password, password, "the live password is hydrated exactly");
-            assert.equal(inner.getConfig().password, "", "the inner config keeps the password redacted");
-            assert.equal(await storedSecret(inner, secrets, "password"), password, "the envelope decrypts exactly");
+            await assertSharedPasswordProtected(store, inner, password);
             assert.equal(await secrets.get("password"), null, "the password is never a per-secret keychain item");
             assert.ok(!rawPersisted(inner).includes(password), "password plaintext stays out of persistence");
         }
@@ -3389,10 +3419,11 @@ test("message-backup folder-path alias tombstone crosses ordinary and atomic-pas
             false,
             `${mode}: restart alias`
         );
-        assert.equal(
-            restarted.getConfig().password,
-            mode === "atomic-password" ? password : "",
-            `${mode}: restart password`
+        await assertSharedPasswordState(
+            restarted,
+            inner,
+            mode === "atomic-password" ? password : null,
+            `${mode}: restart password state`
         );
         assert.equal(
             inner.ordinaryWrites + inner.atomicWrites,
@@ -3508,7 +3539,7 @@ test("a malformed message-backup folder-path alias blocks a mixed password befor
 });
 
 test("message-backup enabled alias tombstone crosses ordinary and atomic-password Vault writes", async () => {
-    class RecordingStore extends InMemoryConfigStore {
+    class RecordingStore extends SharedPasswordVerifierRecordingStore {
         ordinaryWrites = 0;
         atomicWrites = 0;
 
@@ -3556,12 +3587,7 @@ test("message-backup enabled alias tombstone crosses ordinary and atomic-passwor
         assert.equal(inner.atomicWrites, mode === "atomic-password" ? 1 : 0, `${mode}: atomic write count`);
 
         if (mode === "atomic-password") {
-            const envelope = inner.getSecretsBlob().password;
-            assert.equal(store.getConfig().password, password, "the live password is hydrated exactly");
-            assert.equal(inner.getConfig().password, "", "the inner config keeps the password redacted");
-            assert.equal(await storedSecret(inner, secrets, "password"), password, "the envelope decrypts exactly");
-            assert.equal(typeof envelope, "string", "password ciphertext is persisted");
-            assert.notEqual(envelope, password, "the persisted envelope is ciphertext, not plaintext");
+            await assertSharedPasswordProtected(store, inner, password);
             assert.equal(await secrets.get("password"), null, "the password is never a per-secret keychain item");
             assert.equal(durableRaw.includes(password), false, "password plaintext stays out of persistence");
         }
@@ -3575,10 +3601,11 @@ test("message-backup enabled alias tombstone crosses ordinary and atomic-passwor
             false,
             `${mode}: restart alias`
         );
-        assert.equal(
-            restarted.getConfig().password,
-            mode === "atomic-password" ? password : "",
-            `${mode}: restart password`
+        await assertSharedPasswordState(
+            restarted,
+            inner,
+            mode === "atomic-password" ? password : null,
+            `${mode}: restart password state`
         );
         assert.equal(rawPersisted(inner), durableRaw, `${mode}: restart leaves raw persistence byte-stable`);
         assert.deepEqual(inner.getSecretsBlob(), envelopesBeforeRestart, `${mode}: restart preserves ciphertext`);
@@ -4903,8 +4930,8 @@ test("a malformed Cloudflare DDNS interval alias blocks a mixed API token before
     assert.ok(!rawPersisted(inner).includes(canary), "the mixed API token is not persisted");
 });
 
-test("RCS discovery-minutes alias tombstone crosses ordinary and atomic-secret Vault writes", async () => {
-    class RecordingStore extends InMemoryConfigStore {
+test("RCS discovery-minutes alias tombstone crosses ordinary and atomic-password Vault writes", async () => {
+    class RecordingStore extends SharedPasswordVerifierRecordingStore {
         ordinaryWrites = 0;
         atomicWrites = 0;
 
@@ -4922,7 +4949,7 @@ test("RCS discovery-minutes alias tombstone crosses ordinary and atomic-secret V
         }
     }
 
-    for (const mode of ["ordinary", "atomic-secret"] as const) {
+    for (const mode of ["ordinary", "atomic-password"] as const) {
         const secrets = new InMemorySecretStore();
         const inner = new RecordingStore({
             rcsDiscoveryMinutes: 5,
@@ -4935,7 +4962,7 @@ test("RCS discovery-minutes alias tombstone crosses ordinary and atomic-secret V
 
         await store.setConfig({
             rcs_discovery_minutes: undefined,
-            ...(mode === "atomic-secret" ? { password } : {})
+            ...(mode === "atomic-password" ? { password } : {})
         });
 
         for (const config of [store.getConfig(), inner.getConfig()] as Array<Record<string, unknown>>) {
@@ -4943,12 +4970,10 @@ test("RCS discovery-minutes alias tombstone crosses ordinary and atomic-secret V
             assert.equal(Object.hasOwn(config, "rcs_discovery_minutes"), false, `${mode}: alias is removed`);
         }
         assert.equal(inner.ordinaryWrites, mode === "ordinary" ? 1 : 0, `${mode}: ordinary write count`);
-        assert.equal(inner.atomicWrites, mode === "atomic-secret" ? 1 : 0, `${mode}: atomic write count`);
+        assert.equal(inner.atomicWrites, mode === "atomic-password" ? 1 : 0, `${mode}: atomic write count`);
 
-        if (mode === "atomic-secret") {
-            assert.equal(store.getConfig().password, password, "live secret is hydrated exactly");
-            assert.equal(inner.getConfig().password, "", "inner config stays redacted");
-            assert.equal(await storedSecret(inner, secrets, "password"), password, "ciphertext decrypts exactly");
+        if (mode === "atomic-password") {
+            await assertSharedPasswordProtected(store, inner, password);
             assert.equal(await secrets.get("password"), null, "plaintext is never a per-secret keychain item");
             assert.ok(!rawPersisted(inner).includes(password), "plaintext stays out of storage");
         }
@@ -4961,10 +4986,11 @@ test("RCS discovery-minutes alias tombstone crosses ordinary and atomic-secret V
             false,
             `${mode}: restart alias`
         );
-        assert.equal(
-            restarted.getConfig().password,
-            mode === "atomic-secret" ? password : "",
-            `${mode}: restart secret hydration`
+        await assertSharedPasswordState(
+            restarted,
+            inner,
+            mode === "atomic-password" ? password : null,
+            `${mode}: restart password state`
         );
         assert.equal(
             inner.ordinaryWrites + inner.atomicWrites,
@@ -5049,7 +5075,7 @@ test("a malformed RCS discovery-minutes alias blocks a mixed password before eve
 });
 
 test("server-address alias tombstone crosses ordinary and atomic-password Vault writes", async () => {
-    class RecordingStore extends InMemoryConfigStore {
+    class RecordingStore extends SharedPasswordVerifierRecordingStore {
         ordinaryWrites = 0;
         atomicWrites = 0;
 
@@ -5096,9 +5122,7 @@ test("server-address alias tombstone crosses ordinary and atomic-password Vault 
         assert.equal(inner.atomicWrites, mode === "atomic-password" ? 1 : 0, `${mode}: atomic write count`);
 
         if (mode === "atomic-password") {
-            assert.equal(store.getConfig().password, password, "the live password is hydrated exactly");
-            assert.equal(inner.getConfig().password, "", "the inner config keeps the password redacted");
-            assert.equal(await storedSecret(inner, secrets, "password"), password, "the envelope decrypts exactly");
+            await assertSharedPasswordProtected(store, inner, password);
             assert.equal(await secrets.get("password"), null, "the password is never a per-secret keychain item");
             assert.ok(!rawPersisted(inner).includes(password), "password plaintext stays out of persistence");
         }
@@ -5115,10 +5139,11 @@ test("server-address alias tombstone crosses ordinary and atomic-password Vault 
             false,
             `${mode}: restart keeps the alias absent`
         );
-        assert.equal(
-            restarted.getConfig().password,
-            mode === "atomic-password" ? password : "",
-            `${mode}: restart password hydration`
+        await assertSharedPasswordState(
+            restarted,
+            inner,
+            mode === "atomic-password" ? password : null,
+            `${mode}: restart password state`
         );
         assert.equal(
             inner.ordinaryWrites + inner.atomicWrites,
@@ -5193,7 +5218,7 @@ test("a non-string server-address alias blocks a mixed password before every Vau
     assert.deepEqual(store.getConfig(), configBefore, "live config stays unchanged");
     assert.deepEqual(inner.getConfig(), diskBefore, "persisted config stays unchanged");
     assert.deepEqual(inner.getSecretsBlob(), envelopesBefore, "ciphertext stays unchanged");
-    assert.equal(await storedSecret(inner, secrets, "password"), "before-password", "the old envelope stays exact");
+    await assertSharedPasswordProtected(store, inner, "before-password", "the old password authority stays exact");
     assert.equal(inner.ordinaryWrites, 0, "no ordinary commit is attempted");
     assert.equal(inner.atomicWrites, 0, "no atomic commit is attempted");
     assert.equal(secrets.writes, 0, "the keychain data-key store is not written");
@@ -5204,7 +5229,7 @@ test("a non-string server-address alias blocks a mixed password before every Vau
 });
 
 test("RCS reconcile-enabled alias tombstone crosses ordinary and atomic-password Vault writes", async () => {
-    class RecordingStore extends InMemoryConfigStore {
+    class RecordingStore extends SharedPasswordVerifierRecordingStore {
         ordinaryWrites = 0;
         atomicWrites = 0;
 
@@ -5246,9 +5271,7 @@ test("RCS reconcile-enabled alias tombstone crosses ordinary and atomic-password
         assert.equal(inner.atomicWrites, mode === "atomic-password" ? 1 : 0, `${mode}: atomic write count`);
 
         if (mode === "atomic-password") {
-            assert.equal(store.getConfig().password, password, "live password is hydrated exactly");
-            assert.equal(inner.getConfig().password, "", "inner config stays redacted");
-            assert.equal(await storedSecret(inner, secrets, "password"), password, "ciphertext decrypts exactly");
+            await assertSharedPasswordProtected(store, inner, password);
             assert.equal(await secrets.get("password"), null, "plaintext is never a per-secret keychain item");
             assert.ok(!rawPersisted(inner).includes(password), "plaintext stays out of storage");
         }
@@ -5261,10 +5284,11 @@ test("RCS reconcile-enabled alias tombstone crosses ordinary and atomic-password
             false,
             `${mode}: restart alias`
         );
-        assert.equal(
-            restarted.getConfig().password,
-            mode === "atomic-password" ? password : "",
-            `${mode}: restart password hydration`
+        await assertSharedPasswordState(
+            restarted,
+            inner,
+            mode === "atomic-password" ? password : null,
+            `${mode}: restart password state`
         );
         assert.equal(
             inner.ordinaryWrites + inner.atomicWrites,
@@ -5435,7 +5459,7 @@ test("the real admin config zrok_token write fails closed when secure storage is
 });
 
 test("final metadata, tutorial, and Zrok-enable tombstones cross ordinary and atomic Vault writes", async () => {
-    class RecordingStore extends InMemoryConfigStore {
+    class RecordingStore extends SharedPasswordVerifierRecordingStore {
         ordinaryWrites = 0;
         atomicWrites = 0;
 
@@ -5483,8 +5507,8 @@ test("final metadata, tutorial, and Zrok-enable tombstones cross ordinary and at
             assert.equal(inner.ordinaryWrites, mode === "ordinary" ? 1 : 0, `${key}:${mode}: ordinary writes`);
             assert.equal(inner.atomicWrites, mode === "atomic-password" ? 1 : 0, `${key}:${mode}: atomic writes`);
             if (mode === "atomic-password") {
-                assert.equal(await storedSecret(inner, secrets, "password"), password, `${key}:${mode}: password`);
-                assert.ok(!rawPersisted(inner).includes(password), `${key}:${mode}: password remains encrypted`);
+                await assertSharedPasswordProtected(store, inner, password, `${key}:${mode}: password verifies`);
+                assert.ok(!rawPersisted(inner).includes(password), `${key}:${mode}: password plaintext stays absent`);
             }
 
             const writesBeforeRestart = inner.ordinaryWrites + inner.atomicWrites;
@@ -5765,12 +5789,11 @@ test("failed password rotation and clear leave the previous credential intact", 
     class ToggleAtomicFailureStore extends InMemoryConfigStore {
         failAtomicWrites = false;
 
-        override async setConfigAndSecrets(
-            patch: Parameters<InMemoryConfigStore["setConfigAndSecrets"]>[0],
-            blob: Parameters<InMemoryConfigStore["setConfigAndSecrets"]>[1]
+        override async setConfigAndSecretsAndSharedPasswordVerifier(
+            ...args: Parameters<InMemoryConfigStore["setConfigAndSecretsAndSharedPasswordVerifier"]>
         ) {
             if (this.failAtomicWrites) throw new Error("simulated atomic store rejection");
-            return super.setConfigAndSecrets(patch, blob);
+            return super.setConfigAndSecretsAndSharedPasswordVerifier(...args);
         }
     }
 
@@ -5779,6 +5802,9 @@ test("failed password rotation and clear leave the previous credential intact", 
     const secrets = new InMemorySecretStore();
     const inner = new ToggleAtomicFailureStore({ password: oldPassword });
     const store = await VaultedConfigStore.create(inner, secrets, silent);
+    await assertSharedPasswordProtected(store, inner, oldPassword);
+    const liveMarkerBefore = store.getConfig().password;
+    const verifierBefore = inner.getSharedPasswordVerifier();
     const persistedConfigBefore = structuredClone(inner.getConfig());
     const envelopesBefore = inner.getSecretsBlob();
     inner.failAtomicWrites = true;
@@ -5788,13 +5814,16 @@ test("failed password rotation and clear leave the previous credential intact", 
             store.setConfig({ password, acmeEmail: "must-not-commit@example.test" }),
             error => error instanceof SecretStorageUnavailableError && error.status === 503
         );
-        assert.equal(store.getConfig().password, oldPassword, "failed request does not change the live credential");
+        assert.equal(store.getConfig().password, liveMarkerBefore, "failed request preserves the live change marker");
+        assert.equal(inner.getSharedPasswordVerifier(), verifierBefore, "failed request preserves verifier authority");
+        assert.equal(await store.verifySharedPassword(oldPassword), "ok", "the previous password remains authorized");
+        assert.equal(await store.verifySharedPassword(rejectedPassword), "unauthorized");
         assert.deepEqual(inner.getConfig(), persistedConfigBefore, "redacted config row rolled back");
         assert.deepEqual(inner.getSecretsBlob(), envelopesBefore, "previous ciphertext remained intact");
     }
 
     const restarted = await VaultedConfigStore.create(inner, secrets, silent);
-    assert.equal(restarted.getConfig().password, oldPassword, "restart still hydrates the prior credential");
+    await assertSharedPasswordProtected(restarted, inner, oldPassword, "restart preserves the prior authority");
     assert.ok(!rawPersisted(inner).includes(rejectedPassword));
     assert.ok(!rawPersisted(inner).includes("must-not-commit@example.test"));
 });
@@ -5862,7 +5891,7 @@ test("a failed plaintext purge is durably retried on restart", async () => {
     const inner = new FlakyCompactionStore({ password });
     const firstLog = recordingLogger();
     const first = await VaultedConfigStore.create(inner, secrets, firstLog.logger);
-    assert.equal(first.getConfig().password, password);
+    await assertSharedPasswordProtected(first, inner, password);
     assert.equal(inner.getConfig().password, "", "logical redaction committed before physical purge");
     assert.equal(inner.compactionAttempts, 1);
     assert.ok(
@@ -5871,14 +5900,19 @@ test("a failed plaintext purge is durably retried on restart", async () => {
     );
     assert.match(
         firstLog.calls.map(call => call.message).join("\n"),
-        /config vault commit completed; plaintext purge remains pending/
+        /config vault plaintext purge failed; retry remains pending/
     );
 
     secrets.setAvailable(false);
     const restartLog = recordingLogger();
     const unavailableRestart = await VaultedConfigStore.create(inner, secrets, restartLog.logger);
     assert.equal(inner.compactionAttempts, 2, "startup retries before normal vault hydration");
-    assert.equal(unavailableRestart.getConfig().password, "", "a locked Keychain still disables hydration");
+    await assertSharedPasswordProtected(
+        unavailableRestart,
+        inner,
+        password,
+        "verifier authentication remains available while Keychain is locked"
+    );
     assert.ok(!Object.keys(inner.getSecretsBlob()).some(key => key.includes("plaintext_purge_pending")));
     assert.match(
         restartLog.calls.map(call => call.message).join("\n"),
@@ -5887,7 +5921,7 @@ test("a failed plaintext purge is durably retried on restart", async () => {
 
     secrets.setAvailable(true);
     const hydratedRestart = await VaultedConfigStore.create(inner, secrets, silent);
-    assert.equal(hydratedRestart.getConfig().password, password);
+    await assertSharedPasswordProtected(hydratedRestart, inner, password);
     assert.equal(inner.compactionAttempts, 2, "a cleared marker does not trigger another purge");
     assert.ok(!rawPersisted(inner).includes(password));
 });
@@ -6057,7 +6091,7 @@ test("a mixed startup migration keeps every hydrated credential redacted", async
     assert.equal(rawPersisted(inner), persistedAfterMigration, "a healthy restart performs no rewrite");
 });
 
-test("a missing data key defers a mixed migration until the original key is restored", async () => {
+test("a missing data key defers recoverable secrets while password authority remains independent", async () => {
     const secrets = new InMemorySecretStore();
     const lostKeyPassword = "PASSWORD_LOST_KEY_CANARY_crimson_wren";
     const cloudflareToken = "LOST_KEY_CLOUDFLARE_CANARY_amber_swift";
@@ -6068,44 +6102,40 @@ test("a missing data key defers a mixed migration until the original key is rest
     await inner.setConfig({ password: lostKeyPassword });
     const envelopesBefore = inner.getSecretsBlob();
     assert.ok(envelopesBefore.cloudflareDdnsApiToken, "sanity: a cloud-token envelope exists");
-    assert.equal(envelopesBefore.password, undefined, "sanity: the password is awaiting migration");
-    const persistedBeforeRestart = rawPersisted(inner);
+    assert.equal(envelopesBefore.password, undefined, "sanity: no password envelope exists yet");
 
     // Simulate a Keychain reset while keeping recoverable ciphertext in config.db.
     await secrets.delete("__bbd_secrets_data_key__");
     const restarted = await VaultedConfigStore.create(inner, secrets, silent);
 
-    // The encrypted token is unavailable this run, while the independently recoverable plaintext
-    // password remains readable. Crucially, no replacement key is minted and no migration occurs.
-    assert.equal(restarted.getConfig().password, lostKeyPassword);
+    // The encrypted token is unavailable this run, but the password moves independently to its
+    // dedicated verifier. Crucially, no replacement data key is minted for recoverable secrets.
+    await assertSharedPasswordProtected(restarted, inner, lostKeyPassword);
     assert.equal(restarted.getConfig().cloudflareDdnsApiToken, "");
     assert.equal(await secrets.get("__bbd_secrets_data_key__"), null, "no replacement key is created");
-    assert.equal(rawPersisted(inner), persistedBeforeRestart, "startup leaves plaintext and ciphertext untouched");
+    assert.equal(inner.getSecretsBlob().cloudflareDdnsApiToken, envelopesBefore.cloudflareDdnsApiToken);
+    assert.ok(!rawPersisted(inner).includes(lostKeyPassword), "password plaintext is retired during startup");
 
-    // Unrelated writes remain available, but neither the unavailable token nor the pending
-    // plaintext credential can be changed while secure storage is incomplete.
+    // Unrelated and verifier-only writes remain available; recoverable-secret writes stay blocked.
     await restarted.setConfig({ acmeEmail: "owner@example.com" } as never);
     await assert.rejects(
         restarted.setConfig({ cloudflareDdnsApiToken: "" } as never),
         error => error instanceof SecretStorageUnavailableError && error.status === 503
     );
-    for (const password of ["PASSWORD_LOST_KEY_REPLACEMENT_CANARY", ""]) {
-        await assert.rejects(
-            restarted.setConfig({ password }),
-            error => error instanceof SecretStorageUnavailableError && error.status === 503
-        );
-    }
+    const replacementPassword = "PASSWORD_LOST_KEY_REPLACEMENT_CANARY";
+    await restarted.setConfig({ password: replacementPassword });
+    await assertSharedPasswordProtected(restarted, inner, replacementPassword);
+    await restarted.setConfig({ password: "" });
+    await assertSharedPasswordState(restarted, inner, null, "password clear does not require the data key");
     assert.deepEqual(inner.getSecretsBlob(), envelopesBefore, "all recoverable ciphertext is preserved");
-    assert.ok(!rawPersisted(inner).includes("PASSWORD_LOST_KEY_REPLACEMENT_CANARY"));
+    assert.ok(!rawPersisted(inner).includes(replacementPassword));
     assert.equal(await secrets.get("__bbd_secrets_data_key__"), null, "ordinary writes do not mint a key");
 
     await secrets.set("__bbd_secrets_data_key__", originalDataKey);
     const recovered = await VaultedConfigStore.create(inner, secrets, silent);
-    assert.equal(recovered.getConfig().password, lostKeyPassword);
+    await assertSharedPasswordState(recovered, inner, null, "cleared password remains absent after recovery");
     assert.equal(recovered.getConfig().cloudflareDdnsApiToken, cloudflareToken);
-    assert.equal(await storedSecret(inner, secrets, "password"), lostKeyPassword);
     assert.equal(await storedSecret(inner, secrets, "cloudflareDdnsApiToken"), cloudflareToken);
-    assert.equal(inner.getConfig().password, "", "the deferred password is redacted after recovery");
     assert.equal(inner.getConfig().cloudflareDdnsApiToken, "", "the original token stays redacted");
     assert.ok(!rawPersisted(inner).includes(lostKeyPassword));
     assert.ok(!rawPersisted(inner).includes(cloudflareToken));
@@ -6148,7 +6178,7 @@ test("a wrong but valid data key cannot split a mixed vault", async () => {
     assert.ok(!rawPersisted(inner).includes(smbPassword));
 });
 
-test("future ciphertext also prevents missing or wrong keys from splitting a mixed vault", async t => {
+test("future ciphertext blocks data-key replacement but not password verifier migration", async t => {
     for (const mode of ["missing", "wrong"] as const) {
         await t.test(mode, async () => {
             const originalDataKey = generateDataKey();
@@ -6160,32 +6190,38 @@ test("future ciphertext also prevents missing or wrong keys from splitting a mix
             const secrets = new InMemorySecretStore();
             const wrongDataKey = generateDataKey();
             if (mode === "wrong") await secrets.set("__bbd_secrets_data_key__", wrongDataKey);
-            const persistedBeforeRestart = rawPersisted(inner);
 
             const deferred = await VaultedConfigStore.create(inner, secrets, silent);
 
-            assert.equal(deferred.getConfig().password, password, `${mode}: plaintext stays recoverable`);
-            assert.equal(inner.getConfig().password, password, `${mode}: plaintext migration is deferred`);
+            await assertSharedPasswordProtected(
+                deferred,
+                inner,
+                password,
+                `${mode}: password migrates independently to a verifier`
+            );
             assert.equal(
                 await secrets.get("__bbd_secrets_data_key__"),
                 mode === "missing" ? null : wrongDataKey,
                 `${mode}: Keychain is not rewritten`
             );
-            assert.equal(rawPersisted(inner), persistedBeforeRestart, `${mode}: startup performs no write`);
+            assert.ok(!rawPersisted(inner).includes(password), `${mode}: startup retires password plaintext`);
             assert.equal(inner.getSecretsBlob().futureCredential, futureEnvelope, `${mode}: future ciphertext stays exact`);
-            await assert.rejects(
-                deferred.setConfig({ password: `FUTURE_REPLACEMENT_CANARY_${mode}` }),
-                error => error instanceof SecretStorageUnavailableError && error.status === 503
-            );
+            const replacementPassword = `FUTURE_REPLACEMENT_CANARY_${mode}`;
+            await deferred.setConfig({ password: replacementPassword });
+            await assertSharedPasswordProtected(deferred, inner, replacementPassword);
 
             await secrets.set("__bbd_secrets_data_key__", originalDataKey);
             const recovered = await VaultedConfigStore.create(inner, secrets, silent);
-            assert.equal(recovered.getConfig().password, password, `${mode}: password recovers`);
-            assert.equal(inner.getConfig().password, "", `${mode}: password is redacted after recovery`);
+            await assertSharedPasswordProtected(
+                recovered,
+                inner,
+                replacementPassword,
+                `${mode}: replacement password verifies after recovery`
+            );
             assert.equal(inner.getSecretsBlob().futureCredential, futureEnvelope, `${mode}: future envelope is preserved`);
             assert.equal(unwrap(inner.getSecretsBlob().futureCredential!, originalDataKey), futureCredential);
-            assert.equal(await storedSecret(inner, secrets, "password"), password);
             assert.ok(!rawPersisted(inner).includes(password), `${mode}: recovered storage contains no password plaintext`);
+            assert.ok(!rawPersisted(inner).includes(replacementPassword));
         });
     }
 });
@@ -6221,7 +6257,7 @@ test("concurrent setConfig calls do not lose updates (write mutex)", async () =>
     assert.equal(await storedSecret(inner, secrets, "cloudflareDdnsApiToken"), "tok-A");
 });
 
-test("unavailable Keychain preserves plaintext auth behavior but rejects password replace and clear", async () => {
+test("unavailable Keychain preserves recoverable secrets while password verifiers remain writable", async () => {
     const secrets = new InMemorySecretStore(false); // available=false
     const legacyPassword = "PASSWORD_UNAVAILABLE_KEYCHAIN_CANARY_silver_lark";
     const inner = new InMemoryConfigStore({
@@ -6230,21 +6266,19 @@ test("unavailable Keychain preserves plaintext auth behavior but rejects passwor
     });
     const store = await VaultedConfigStore.create(inner, secrets, silent);
 
-    // An existing legacy plaintext value is not destroyed during an outage, and an unrelated
-    // setting remains writable. The policy change is that NEW credential values never join it.
-    assert.equal(store.getConfig().password, legacyPassword);
+    // The legacy password is retired into its Keychain-independent verifier, while an unrelated
+    // recoverable secret remains untouched and ordinary settings stay writable.
+    await assertSharedPasswordProtected(store, inner, legacyPassword);
     assert.equal(store.getConfig().cloudflareDdnsApiToken, "legacy-plaintext-token");
 
     await store.setConfig({ acmeEmail: "owner@example.test" });
-    assert.equal((inner.getConfig() as Record<string, unknown>).password, legacyPassword);
-    for (const password of ["PASSWORD_UNAVAILABLE_REPLACEMENT_CANARY", ""]) {
-        await assert.rejects(store.setConfig({ password }), error => {
-            assert.ok(error instanceof SecretStorageUnavailableError);
-            assert.equal(error.status, 503);
-            assert.equal(error.type, "secret_storage_unavailable");
-            return true;
-        });
-    }
+    assert.equal((inner.getConfig() as Record<string, unknown>).password, "");
+    const replacementPassword = "PASSWORD_UNAVAILABLE_REPLACEMENT_CANARY";
+    await store.setConfig({ password: replacementPassword });
+    await assertSharedPasswordProtected(store, inner, replacementPassword);
+    assert.equal(await store.verifySharedPassword(legacyPassword), "unauthorized");
+    await store.setConfig({ password: "" });
+    await assertSharedPasswordState(store, inner, null, "password clear succeeds without Keychain");
     await assert.rejects(store.setConfig({ cloudflareDdnsApiToken: "UNAVAILABLE_STORE_CANARY" } as never), error => {
         assert.ok(error instanceof SecretStorageUnavailableError);
         assert.equal(error.status, 503);
@@ -6252,31 +6286,40 @@ test("unavailable Keychain preserves plaintext auth behavior but rejects passwor
         return true;
     });
 
-    assert.equal(store.getConfig().password, legacyPassword);
-    assert.equal((inner.getConfig() as Record<string, unknown>).password, legacyPassword);
+    assert.equal(store.getConfig().password, "");
+    assert.equal((inner.getConfig() as Record<string, unknown>).password, "");
     assert.equal(store.getConfig().cloudflareDdnsApiToken, "legacy-plaintext-token");
     assert.equal((inner.getConfig() as Record<string, unknown>).cloudflareDdnsApiToken, "legacy-plaintext-token");
-    assert.ok(!rawPersisted(inner).includes("PASSWORD_UNAVAILABLE_REPLACEMENT_CANARY"));
+    assert.ok(!rawPersisted(inner).includes(legacyPassword));
+    assert.ok(!rawPersisted(inner).includes(replacementPassword));
     assert.ok(!rawPersisted(inner).includes("UNAVAILABLE_STORE_CANARY"));
 });
 
-test("a Keychain outage preserves password ciphertext through public writes and rejected mutations", async () => {
+test("a Keychain outage preserves recoverable ciphertext while password verifiers stay usable", async () => {
     const secrets = new InMemorySecretStore();
     const outagePassword = "PASSWORD_KEYCHAIN_OUTAGE_CANARY_teal_finch";
     const inner = new InMemoryConfigStore({
         password: outagePassword,
         cloudflareDdnsApiToken: "encrypted-token"
     });
-    await VaultedConfigStore.create(inner, secrets, silent);
+    const available = await VaultedConfigStore.create(inner, secrets, silent);
+    await assertSharedPasswordProtected(available, inner, outagePassword);
     const envelopesBefore = inner.getSecretsBlob();
-    assert.ok(envelopesBefore.password);
+    const verifierBefore = inner.getSharedPasswordVerifier();
+    assert.equal(envelopesBefore.password, undefined);
     assert.ok(envelopesBefore["cloudflareDdnsApiToken"]);
     assert.ok(!rawPersisted(inner).includes(outagePassword));
 
     secrets.setAvailable(false);
     const unavailable = await VaultedConfigStore.create(inner, secrets, silent);
-    assert.equal(unavailable.getConfig().password, "", "locked Keychain disables shared-password auth");
+    await assertSharedPasswordProtected(
+        unavailable,
+        inner,
+        outagePassword,
+        "locked Keychain does not disable verifier authentication"
+    );
     await unavailable.setConfig({ acmeEmail: "owner@example.com" } as never);
+    assert.equal(inner.getSharedPasswordVerifier(), verifierBefore, "a public write leaves verifier authority unchanged");
     assert.deepEqual(
         inner.getSecretsBlob(),
         envelopesBefore,
@@ -6289,14 +6332,14 @@ test("a Keychain outage preserves password ciphertext through public writes and 
             error => error instanceof SecretStorageUnavailableError && error.status === 503
         );
     }
-    for (const password of ["PASSWORD_OUTAGE_REPLACEMENT_CANARY", ""]) {
-        await assert.rejects(
-            unavailable.setConfig({ password }),
-            error => error instanceof SecretStorageUnavailableError && error.status === 503
-        );
-    }
+    const replacementPassword = "PASSWORD_OUTAGE_REPLACEMENT_CANARY";
+    await unavailable.setConfig({ password: replacementPassword });
+    await assertSharedPasswordProtected(unavailable, inner, replacementPassword);
+    assert.notEqual(inner.getSharedPasswordVerifier(), verifierBefore);
+    await unavailable.setConfig({ password: "" });
+    await assertSharedPasswordState(unavailable, inner, null, "password clear succeeds during the outage");
 
-    assert.deepEqual(inner.getSecretsBlob(), envelopesBefore, "replace and clear attempts preserve ciphertext");
+    assert.deepEqual(inner.getSecretsBlob(), envelopesBefore, "password rotation and clear preserve other ciphertext");
     assert.ok(!rawPersisted(inner).includes("OUTAGE_REPLACEMENT_CANARY"));
     assert.ok(!rawPersisted(inner).includes("PASSWORD_OUTAGE_REPLACEMENT_CANARY"));
 });

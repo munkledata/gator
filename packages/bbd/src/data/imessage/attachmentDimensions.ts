@@ -1,6 +1,9 @@
 import type { AttachmentDimensions } from "../../serialize/attachmentSerializer";
 
 const DEFAULT_MAX_CACHE_ENTRIES = 2_048;
+export const ATTACHMENT_DIMENSION_HYDRATION_TIMEOUT_MS = 4_000;
+const ATTACHMENT_DIMENSION_HYDRATION_TIMED_OUT = Symbol("attachment-dimension-hydration-timed-out");
+const NO_ATTACHMENT_DIMENSION_FAILURE = Symbol("no-attachment-dimension-failure");
 
 /** Resolve an attachment GUID to its on-disk path (satisfied by {@link AttachmentStreamer}). */
 export interface AttachmentFileResolver {
@@ -51,7 +54,9 @@ export class AttachmentDimensionService {
     /**
      * Given raw attachment rows (each with `guid` + `mime_type`), return a Map of GUID → pixel
      * dimensions for the image attachments whose files could be read. Non-images, duplicates, and
-     * unreadable files are simply absent from the result (→ null dimensions on the wire).
+     * unreadable or caller-timed-out files are simply absent from the result (→ null dimensions on
+     * the wire). A caller deadline never cancels or releases the exact-GUID physical single-flight;
+     * late settlement still owns cache publication and pending-entry cleanup.
      */
     async dimensionsFor(rows: Record<string, unknown>[]): Promise<Map<string, AttachmentDimensions>> {
         const result = new Map<string, AttachmentDimensions>();
@@ -70,12 +75,40 @@ export class AttachmentDimensionService {
             }
             misses.push(guid);
         }
-        await mapLimit(misses, this.#concurrency, async guid => {
-            const dims = await this.#load(guid);
-            if (dims) {
-                result.set(guid, dims);
-            }
+        if (misses.length === 0) return result;
+
+        let stopped = false;
+        let firstFailure: unknown = NO_ATTACHMENT_DIMENSION_FAILURE;
+        let timeoutId: ReturnType<typeof setTimeout> | undefined;
+        const timeout = new Promise<typeof ATTACHMENT_DIMENSION_HYDRATION_TIMED_OUT>(resolve => {
+            const timer = setTimeout(
+                () => resolve(ATTACHMENT_DIMENSION_HYDRATION_TIMED_OUT),
+                ATTACHMENT_DIMENSION_HYDRATION_TIMEOUT_MS
+            );
+            timer.unref?.();
+            timeoutId = timer;
         });
+        try {
+            await mapLimit(misses, this.#concurrency, async guid => {
+                if (stopped) return;
+                try {
+                    const dims = await Promise.race([this.#load(guid), timeout]);
+                    if (dims === ATTACHMENT_DIMENSION_HYDRATION_TIMED_OUT) {
+                        stopped = true;
+                        return;
+                    }
+                    if (!stopped && dims) result.set(guid, dims);
+                } catch (error) {
+                    if (firstFailure === NO_ATTACHMENT_DIMENSION_FAILURE) firstFailure = error;
+                    stopped = true;
+                }
+            });
+        } finally {
+            if (timeoutId !== undefined) clearTimeout(timeoutId);
+        }
+        if (firstFailure !== NO_ATTACHMENT_DIMENSION_FAILURE) {
+            throw firstFailure;
+        }
         return result;
     }
 

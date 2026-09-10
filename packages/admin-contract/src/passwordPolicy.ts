@@ -11,6 +11,9 @@ export const SERVER_PASSWORD_MIN_CODE_POINTS = 15 as const;
 export const SERVER_PASSWORD_MINIMUM_MESSAGE =
     "The server password must contain at least 15 characters." as const;
 
+export const SERVER_PASSWORD_RESERVED_DEVICE_CREDENTIAL_MESSAGE =
+    "The server password cannot use the reserved paired-device credential format." as const;
+
 export function serverPasswordMeetsMinimum(value: unknown): value is string {
     if (typeof value !== "string") return false;
     let codePoints = 0;

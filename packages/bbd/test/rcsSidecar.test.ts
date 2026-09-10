@@ -834,9 +834,14 @@ test("a synchronous status-probe throw is contained and a later tick can recover
 
 test("an unexpected child exit auto-restarts on the next macrotask", async () => {
     const t = makeService({ enabled: true, pingMinutes: 20 });
+    let authorityInvalidations = 0;
+    t.svc.onRequestAuthorityInvalidated(() => {
+        authorityInvalidations += 1;
+    });
     await t.svc.start();
     assert.equal(t.spawns(), 1);
     t.fc.emitExit(1); // crash → schedule a restart
+    assert.equal(authorityInvalidations, 1, "an unexpected exit revokes phone/request authority synchronously");
     await new Promise(r => setTimeout(r, 5));
     assert.equal(t.spawns(), 2, "sidecar respawned after an unexpected exit");
     await t.svc.stop();
@@ -1006,7 +1011,7 @@ test("stop waits for a real terminal event and is single-flight while SIGTERM is
 
     assert.deepEqual(fc.state.signals, ["SIGTERM"]);
     assert.equal(settled, false, "SIGTERM delivery is not evidence that the process exited");
-    assert.equal(svc.isRunning(), true, "ownership remains until exit or close");
+    assert.equal(svc.isRunning(), false, "intentional stop withdraws readiness before exit or close");
 
     fc.emitExit(0);
     fc.emitClose(0);
@@ -1082,7 +1087,7 @@ test("a no-exit child fails finitely, retains ownership, and permits a fresh sta
     assert.deepEqual(runA.state.signals, ["SIGTERM", "SIGKILL"], "the retained lease does not re-signal A");
 
     runA.emitError(Object.assign(new Error(privateProse), { code: "EIO" }));
-    assert.equal(svc.isRunning(), true, "error alone is still not a terminal event");
+    assert.equal(svc.isRunning(), false, "an error cannot reopen readiness for the intentionally stopped child");
     assert.equal(spawns, 1);
     assert.doesNotMatch(JSON.stringify(captured), /violet-stop-canary|password=secret|alice/);
 
@@ -1094,7 +1099,7 @@ test("a no-exit child fails finitely, retains ownership, and permits a fresh sta
     await svc.stop();
 });
 
-test("refresh does not spawn B until A's delayed terminal event", async () => {
+test("refresh withdraws readiness before A's delayed terminal event and waits to spawn B", async () => {
     const runA = fakeChild({ exitOnSignal: null });
     const runB = fakeChild();
     const children = [runA, runB];
@@ -1110,21 +1115,29 @@ test("refresh does not spawn B until A's delayed terminal event", async () => {
         stopGraceMs: 1_000,
         stopKillTimeoutMs: 1_000
     });
+    let authorityInvalidations = 0;
+    svc.onRequestAuthorityInvalidated(() => {
+        authorityInvalidations += 1;
+    });
     await svc.start();
+    assert.equal(svc.admissionGeneration(), 1);
 
     const refreshing = svc.refresh();
+    assert.equal(authorityInvalidations, 1, "refresh revokes request authority synchronously");
     let settled = false;
     void refreshing.then(() => {
         settled = true;
     });
     await new Promise<void>(resolve => setImmediate(resolve));
     assert.deepEqual(runA.state.signals, ["SIGTERM"]);
+    assert.equal(svc.isRunning(), false, "the draining child is owned but no longer ready for requests");
     assert.equal(spawns, 1, "B cannot spawn while A still has process ownership");
     assert.equal(settled, false);
 
     runA.emitClose(0);
     await refreshing;
     assert.equal(spawns, 2);
+    assert.equal(svc.admissionGeneration(), 2, "the replacement child has a distinct admission generation");
     assert.equal(svc.isRunning(), true);
     await svc.stop();
 });

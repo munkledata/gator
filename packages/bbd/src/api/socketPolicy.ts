@@ -5,8 +5,7 @@ import type { Logger } from "../core/logger";
 
 /**
  * These are Socket.IO 4.8's existing defaults, made explicit so upgrades cannot silently turn a
- * connection into an unbounded wait. They intentionally stay compatibility-neutral in this first
- * hardening phase; changing the values needs real mobile-client evidence.
+ * connection into an unbounded wait.
  */
 export const SOCKET_POLICY_TIMEOUTS = {
     pingTimeout: 20_000,
@@ -17,6 +16,7 @@ export const SOCKET_POLICY_TIMEOUTS = {
 /** Per-listener cap across established clients and asynchronous handshake reservations. */
 export const SOCKET_POLICY_MAX_CONNECTIONS = 64;
 export const SOCKET_POLICY_CAPACITY_MESSAGE = "Socket.IO connection capacity reached";
+export const SOCKET_POLICY_REQUEST_REJECTION_MESSAGE = "Socket.IO request rejected";
 
 export type SocketListenerName = "primary" | "tls" | "tunnel";
 
@@ -56,10 +56,7 @@ interface EngineConnectionErrorObservation {
 
 type ObservedHeaders = Readonly<Record<string, string | string[] | undefined>>;
 
-type HeaderRead =
-    | { kind: "missing" }
-    | { kind: "multiple" }
-    | { kind: "value"; value: string };
+type HeaderRead = { kind: "missing" } | { kind: "multiple" } | { kind: "value"; value: string };
 
 function emptySnapshot(): SocketPolicyTelemetrySnapshot {
     return {
@@ -97,6 +94,59 @@ function readHeader(headers: ObservedHeaders | undefined, name: "host" | "origin
     return { kind: "value", value };
 }
 
+function headerValues(values: readonly unknown[]): HeaderRead {
+    if (values.length === 0) return { kind: "missing" };
+    if (values.length !== 1 || typeof values[0] !== "string") return { kind: "multiple" };
+    return { kind: "value", value: values[0] };
+}
+
+/** Read the physical header instances before Node can join or discard duplicate values. */
+function readRequestHeader(request: IncomingMessage, name: "host" | "origin"): HeaderRead {
+    let rawHeaders: unknown;
+    try {
+        rawHeaders = request.rawHeaders;
+    } catch {
+        return { kind: "multiple" };
+    }
+    if (rawHeaders !== undefined) {
+        if (!Array.isArray(rawHeaders) || rawHeaders.length % 2 !== 0) return { kind: "multiple" };
+        if (rawHeaders.length > 0) {
+            const values: unknown[] = [];
+            for (let index = 0; index < rawHeaders.length; index += 2) {
+                const headerName = rawHeaders[index];
+                const headerValue = rawHeaders[index + 1];
+                if (typeof headerName !== "string" || typeof headerValue !== "string") {
+                    return { kind: "multiple" };
+                }
+                if (headerName.toLowerCase() === name) values.push(headerValue);
+            }
+            return headerValues(values);
+        }
+    }
+
+    let headersDistinct: unknown;
+    try {
+        headersDistinct = request.headersDistinct;
+    } catch {
+        return { kind: "multiple" };
+    }
+    if (headersDistinct !== undefined) {
+        if (headersDistinct === null || typeof headersDistinct !== "object" || Array.isArray(headersDistinct)) {
+            return { kind: "multiple" };
+        }
+        let values: unknown;
+        try {
+            values = (headersDistinct as Record<string, unknown>)[name];
+        } catch {
+            return { kind: "multiple" };
+        }
+        if (values === undefined) return { kind: "missing" };
+        return Array.isArray(values) ? headerValues(values) : { kind: "multiple" };
+    }
+
+    return { kind: "missing" };
+}
+
 function normalizeHost(value: string): string | undefined {
     if (value.length === 0 || value.length > HEADER_PARSE_LENGTH_MAX) return undefined;
     if (/\s|[\\/?#@]/.test(value)) return undefined;
@@ -121,7 +171,9 @@ function classifyHost(value: HeaderRead): { category: HostCategory; normalized?:
 function classifyOrigin(value: HeaderRead, normalizedHost: string | undefined): OriginCategory {
     if (value.kind === "missing") return "missing";
     if (value.kind === "multiple") return "multiple";
-    if (value.value.length === 0 || value.value.length > HEADER_PARSE_LENGTH_MAX) return "malformed";
+    if (value.value.length === 0 || value.value.length > HEADER_PARSE_LENGTH_MAX || /\s/.test(value.value)) {
+        return "malformed";
+    }
     try {
         const parsed = new URL(value.value);
         if (
@@ -139,6 +191,13 @@ function classifyOrigin(value: HeaderRead, normalizedHost: string | undefined): 
     } catch {
         return "malformed";
     }
+}
+
+function requestHasAllowedHostAndOrigin(request: IncomingMessage): boolean {
+    const host = classifyHost(readRequestHeader(request, "host"));
+    if (host.category !== "valid") return false;
+    const origin = classifyOrigin(readRequestHeader(request, "origin"), host.normalized);
+    return origin === "missing" || origin === "same-host";
 }
 
 function classifyProtocol(protocol: unknown): EioCategory {
@@ -165,7 +224,7 @@ function safeListenerName(listener: unknown): SocketListenerName | "unknown" {
 }
 
 /**
- * Fixed-bucket, report-only observations for a future Host/Origin/EIO enforcement decision.
+ * Fixed-bucket observations of Host, Origin, and Engine.IO policy outcomes.
  * No header, URL, address, socket id, or attacker-chosen map key is retained or logged.
  */
 export class SocketPolicyTelemetry {
@@ -217,8 +276,8 @@ export class SocketPolicyTelemetry {
         if (this.#counts.total !== 1 && this.#counts.total % this.#reportEvery !== 0) return;
         const c = this.#counts;
         try {
-            this.#logger.debug(
-                `socket policy observation; listener=${this.#listener}; mode=report-only; total=${c.total}; ` +
+            this.#logger.info(
+                `socket policy observation; listener=${this.#listener}; mode=enforced; total=${c.total}; ` +
                     `accepted=${c.outcomes.accepted}; rejected=${c.outcomes.rejected}; ` +
                     `host_missing=${c.hosts.missing}; host_valid=${c.hosts.valid}; ` +
                     `host_malformed=${c.hosts.malformed}; host_multiple=${c.hosts.multiple}; ` +
@@ -239,7 +298,7 @@ export function createSocketServerOptions(maxHttpBufferSize: number) {
         throw new TypeError("maxHttpBufferSize must be a positive safe integer");
     }
     return {
-        allowEIO3: true,
+        allowEIO3: false,
         maxHttpBufferSize,
         serveClient: false,
         ...SOCKET_POLICY_TIMEOUTS
@@ -306,6 +365,10 @@ export function createPolicySocketServer(
         // session's polling request or transport upgrade. Reserve synchronously so simultaneous
         // handshakes cannot all pass while their asynchronous IDs are still being generated.
         allowRequest: (request, callback) => {
+            if (!requestHasAllowedHostAndOrigin(request)) {
+                callback(SOCKET_POLICY_REQUEST_REJECTION_MESSAGE, false);
+                return;
+            }
             if ((engine?.clientsCount ?? 0) + pendingAdmissions >= maxConnections) {
                 callback(SOCKET_POLICY_CAPACITY_MESSAGE, false);
                 return;

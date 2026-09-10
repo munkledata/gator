@@ -377,6 +377,7 @@ export class ErrorReportStore {
   private readonly maintenanceScheduler: ErrorReportMaintenanceScheduler;
   private readonly indexWriter: (commit: () => void) => void;
   private maintenanceTimer: object | null = null;
+  private maintenancePassFailed = false;
 
   constructor(dir: string, opts: ErrorReportStoreOptions = {}) {
     this.now = opts.now ?? Date.now;
@@ -565,22 +566,25 @@ export class ErrorReportStore {
     }
   }
 
-  /** Prepared storage and logical scheduler ownership only; maintenance outcomes are not retained. */
+  /** Prepared storage, logical scheduler ownership, and the latest top-level maintenance outcome. */
   maintenanceState():
     | "storage-unavailable"
     | "scheduling-inactive"
+    | "maintenance-failed"
     | "scheduling-active" {
     if (this.dir === null || this.categoriesDir === null) {
       return "storage-unavailable";
     }
-    return this.maintenanceTimer === null
-      ? "scheduling-inactive"
+    if (this.maintenanceTimer === null) return "scheduling-inactive";
+    return this.maintenancePassFailed
+      ? "maintenance-failed"
       : "scheduling-active";
   }
 
   /** Run retention, orphan, category-count, and byte-quota cleanup without requiring ingestion. */
   runMaintenance(): void {
     if (!this.dir || !this.categoriesDir) return;
+    let topLevelPassSucceeded = false;
     try {
       const index = this.readIndex();
       if (!index) return;
@@ -591,10 +595,15 @@ export class ErrorReportStore {
       this.enforceTotalBytes(index);
       index.updatedAt = maintainedAt;
       if (this.writeIndexAtomic(index)) {
+        topLevelPassSucceeded = true;
         this.removeUnindexedCategoryFiles(index);
       }
     } catch {
       // The timer is a best-effort backstop; one failed pass retries on the next interval.
+    } finally {
+      // Individual orphan removals are intentionally best effort and do not prove or disprove the
+      // top-level index pass. Clear this only after a later index read/update/commit succeeds.
+      this.maintenancePassFailed = !topLevelPassSucceeded;
     }
   }
 

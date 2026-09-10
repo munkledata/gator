@@ -44,6 +44,8 @@ export interface SendTextInput {
     ddScan?: boolean;
     /** Client-supplied correlation id, echoed back for optimistic-send matching. */
     tempGuid?: string;
+    /** Positive app-owned retry generation used only by the RCS transport. */
+    clientAttemptGeneration?: number;
     /** Serialized attributed body for rich text (passed through to the helper). */
     attributedBody?: unknown;
     /**
@@ -77,6 +79,8 @@ export interface SendAttachmentInput {
     selectedMessageGuid?: string;
     partIndex?: number;
     tempGuid?: string;
+    /** Positive app-owned retry generation used only by the RCS transport. */
+    clientAttemptGeneration?: number;
 }
 
 /** Like {@link SendAttachmentInput}, but the bytes are already on disk at `filePath`. */
@@ -92,6 +96,8 @@ export interface SendAttachmentFileInput {
     selectedMessageGuid?: string;
     partIndex?: number;
     tempGuid?: string;
+    /** Positive app-owned retry generation used only by the RCS transport. */
+    clientAttemptGeneration?: number;
 }
 
 /** One rendered part of a `send-multipart` message: a text run, optionally an @mention. */
@@ -141,6 +147,10 @@ export interface SendResult {
     /** The real message GUID when sent via the Private API (the ack); absent on the AppleScript path. */
     guid?: string;
     viaPrivateApi: boolean;
+    /** Server-owned UUID for the admitted RCS physical attempt; omitted for iMessage/legacy results. */
+    attemptGuid?: string;
+    /** App-owned retry generation round-tripped by an RCS acknowledgement. */
+    clientAttemptGeneration?: number;
 }
 
 /** A securely staged legacy JSON attachment whose lifecycle outlives the helper acknowledgement. */

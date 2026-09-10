@@ -264,6 +264,7 @@ test("Find My key status is an exact authenticated REST-only operation with cont
     assert.equal(operation.path, "/api/v1/admin/findmy/keys/status");
     assert.equal(operation.auth, true);
     assert.notEqual(operation.adminOnly, true);
+    assert.deepEqual(operation.deviceScopes, ["server:read"]);
 
     const importOperation = operations.find(candidate => candidate.name === "admin-import-findmy-keys")!;
     assert.ok(importOperation);

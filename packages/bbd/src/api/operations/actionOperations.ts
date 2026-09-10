@@ -1,9 +1,13 @@
 import { z } from "zod";
-import type { ContactCardV1 } from "@bluebubbles/protocol";
+import { MESSAGE_PART_INDEX_MAX, type ContactCardV1 } from "@bluebubbles/protocol";
 import { defineContractOperation, type Operation, type OperationErrorContract } from "../Operation";
 import { BridgeUnavailableError, NotFoundError } from "../execute";
 import type { MessageSender, MultipartPart, SendResult } from "../../messaging/MessageSender";
-import type { IdempotencyCache, IdempotencyLease } from "../../messaging/IdempotencyCache";
+import {
+    IdempotencyCacheError,
+    type IdempotencyCache,
+    type IdempotencyLease
+} from "../../messaging/IdempotencyCache";
 import { idempotencyFingerprint } from "../../messaging/idempotencyFingerprint";
 import {
     createMessagingGateway,
@@ -19,17 +23,67 @@ import {
 import { buildVCard, contactFileName } from "../../messaging/vcard";
 import { serializeChat } from "../../serialize/chatSerializer";
 import type { RcsSender } from "../../rcs/RcsSender";
+import {
+    RCS_ATTEMPT_GUID_MAX_CHARS,
+    RCS_CLIENT_ATTEMPT_GENERATION_MAX,
+    RCS_TEMP_GUID_MAX_BYTES
+} from "../../rcs/rcsAttemptCorrelation";
+import { isRcsChatGuid } from "../../rcs/rcsMapping";
 import type { RcsSidecarConversation } from "../../rcs/rcsTypes";
 import type { RcsMediaDispatchGate } from "../attachmentUploadRoutes";
 import { RcsUnavailableError } from "./rcsOperations";
 
+const RcsAttemptGuidSchema = z
+    .string()
+    .uuid()
+    .max(RCS_ATTEMPT_GUID_MAX_CHARS)
+    .describe("Server-owned UUID for the admitted RCS physical send attempt; omitted for iMessage results.");
+const RcsClientAttemptGenerationSchema = z
+    .number()
+    .int()
+    .min(1)
+    .max(RCS_CLIENT_ATTEMPT_GENERATION_MAX)
+    .describe("App-owned retry generation; requires a nonempty tempGuid and is round-tripped for RCS.");
+const isBoundedTempGuid = (value: string): boolean =>
+    Buffer.byteLength(value, "utf8") <= RCS_TEMP_GUID_MAX_BYTES &&
+    Buffer.from(value, "utf8").toString("utf8") === value;
+const TempGuidInputSchema = z
+    .string()
+    .describe(`Logical send identity; well-formed UTF-8 up to ${RCS_TEMP_GUID_MAX_BYTES} bytes.`);
+const RcsTempGuidResultSchema = z
+    .string()
+    .min(1)
+    .refine(isBoundedTempGuid, {
+        message: `tempGuid must be well-formed UTF-8 up to ${RCS_TEMP_GUID_MAX_BYTES} bytes`
+    });
 const SendResultSchema = z
     .object({
         guid: z.string().min(1).optional(),
         viaPrivateApi: z.boolean()
     })
     .strict();
-const NewChatResultSchema = z.object({ guid: z.string().min(1) }).strict();
+const RcsAttemptAwareSendResultSchema = z.union([
+    SendResultSchema,
+    z
+        .object({
+            guid: z.string().min(1),
+            viaPrivateApi: z.literal(false),
+            attemptGuid: RcsAttemptGuidSchema,
+            clientAttemptGeneration: RcsClientAttemptGenerationSchema.optional()
+        })
+        .strict()
+]);
+const NewChatResultSchema = z.union([
+    z.object({ guid: z.string().min(1) }).strict(),
+    z
+        .object({
+            guid: z.string().min(1),
+            tempGuid: RcsTempGuidResultSchema,
+            attemptGuid: RcsAttemptGuidSchema,
+            clientAttemptGeneration: RcsClientAttemptGenerationSchema.optional()
+        })
+        .strict()
+]);
 const StartedTypingResultSchema = z.object({ typing: z.literal(true) }).strict();
 const StoppedTypingResultSchema = z.object({ typing: z.literal(false) }).strict();
 const ReadResultSchema = z.object({ read: z.literal(true) }).strict();
@@ -144,7 +198,7 @@ const IDEMPOTENCY_OPERATION_ERRORS = [
         status: 400,
         type: "idempotency_key_invalid",
         retryable: false,
-        description: "The supplied idempotency key is empty, oversized, or otherwise invalid.",
+        description: "The supplied idempotency key is oversized or malformed, or a retry generation lacks a key.",
         exampleMessage: "the idempotency key is invalid",
         fallbackMessage: "the idempotency key is invalid"
     },
@@ -336,7 +390,8 @@ export interface ActionOperationDeps {
         chatGuid: string,
         errorCode: number,
         retryable?: boolean,
-        attemptGuid?: string
+        attemptGuid?: string,
+        clientAttemptGeneration?: number
     ) => void;
     /**
      * Shared capacity for every in-memory RCS media relay, including the streamed upload route.
@@ -374,11 +429,32 @@ function withIdempotency<T>(
     run: (lease?: IdempotencyLease) => Promise<T>
 ): Promise<T> {
     if (!tempGuid || !deps.idempotency) return run(undefined);
+    const semanticPayload =
+        payload !== null && typeof payload === "object" && !Array.isArray(payload)
+            ? Object.fromEntries(
+                  Object.entries(payload).filter(([key]) => key !== "clientAttemptGeneration")
+              )
+            : payload;
     return deps.idempotency.run(
         tempGuid,
-        idempotencyFingerprint(operation, payload),
+        idempotencyFingerprint(operation, semanticPayload),
         run as (lease: IdempotencyLease) => Promise<unknown>
     ) as Promise<T>;
+}
+
+function validateSendAttemptInput(tempGuid: string | undefined, clientAttemptGeneration: number | undefined): void {
+    if (tempGuid && !isBoundedTempGuid(tempGuid)) {
+        throw new IdempotencyCacheError(
+            "idempotency_key_invalid",
+            `tempGuid must be well-formed UTF-8 up to ${RCS_TEMP_GUID_MAX_BYTES} bytes`
+        );
+    }
+    if (clientAttemptGeneration !== undefined && !tempGuid) {
+        throw new IdempotencyCacheError(
+            "idempotency_key_invalid",
+            "clientAttemptGeneration requires a non-empty tempGuid"
+        );
+    }
 }
 
 /**
@@ -509,10 +585,11 @@ export function buildActionOperations(deps: ActionOperationDeps): Operation[] {
                 subject: z.string().optional(),
                 effectId: z.string().optional(),
                 selectedMessageGuid: z.string().optional(),
-                partIndex: z.coerce.number().int().min(0).optional(),
+                partIndex: z.coerce.number().int().min(0).max(MESSAGE_PART_INDEX_MAX).optional(),
                 ddScan: z.coerce.boolean().optional(),
-                tempGuid: z.string().optional(),
+                tempGuid: TempGuidInputSchema.optional(),
                 attributedBody: z.unknown().optional(),
+                clientAttemptGeneration: RcsClientAttemptGenerationSchema.optional(),
                 // "private-api" remains a compatibility spelling that returns the fixed unavailable
                 // failure in this retired-helper build. "apple-script" forces supported plain text.
                 method: z.enum(["private-api", "apple-script"]).optional(),
@@ -528,17 +605,33 @@ export function buildActionOperations(deps: ActionOperationDeps): Operation[] {
                     )
                     .optional()
             }),
-            outputSchema: SendResultSchema,
+            outputSchema: RcsAttemptAwareSendResultSchema,
             errors: actionOperationErrors("send-message"),
             examples: [
                 {
                     name: "sent-text",
                     input: { chatGuid: "iMessage;-;example-chat", text: "Hello", method: "apple-script" },
                     output: { guid: "example-message-guid", viaPrivateApi: false }
+                },
+                {
+                    name: "sent-rcs-text",
+                    input: {
+                        chatGuid: "RCS;-;example-conversation",
+                        text: "Hello",
+                        tempGuid: "client-generated-id",
+                        clientAttemptGeneration: 1
+                    },
+                    output: {
+                        guid: "client-generated-id",
+                        viaPrivateApi: false,
+                        attemptGuid: "00000000-0000-4000-8000-000000000000",
+                        clientAttemptGeneration: 1
+                    }
                 }
             ],
             summary: "Send a text message; retired Private API-only fidelity returns unavailable",
             handler: (_ctx, input) => {
+                validateSendAttemptInput(input.tempGuid, input.clientAttemptGeneration);
                 const text = input.text;
                 const mentions = input.mentions;
                 const multipartParts = mentions && mentions.length > 0 && text
@@ -565,19 +658,40 @@ export function buildActionOperations(deps: ActionOperationDeps): Operation[] {
                 message: z.string().min(1),
                 service: z.string().optional(),
                 method: z.string().optional(),
-                tempGuid: z.string().optional()
+                tempGuid: TempGuidInputSchema.optional(),
+                clientAttemptGeneration: RcsClientAttemptGenerationSchema.optional()
+            }).superRefine((input, context) => {
+                if ((input.service ?? "").toUpperCase() === "RCS" && input.addresses.length !== 1) {
+                    context.addIssue({
+                        code: z.ZodIssueCode.custom,
+                        path: ["addresses"],
+                        message: "RCS chat creation requires exactly one address"
+                    });
+                }
             }),
             outputSchema: NewChatResultSchema,
             errors: actionOperationErrors("new-chat"),
             examples: [
                 {
                     name: "created-rcs-chat",
-                    input: { addresses: ["+15551234567"], message: "Hello", service: "RCS" },
-                    output: { guid: "RCS;-;example-conversation" }
+                    input: {
+                        addresses: ["+15551234567"],
+                        message: "Hello",
+                        service: "RCS",
+                        tempGuid: "client-generated-id",
+                        clientAttemptGeneration: 1
+                    },
+                    output: {
+                        guid: "RCS;-;example-conversation",
+                        tempGuid: "client-generated-id",
+                        attemptGuid: "00000000-0000-4000-8000-000000000001",
+                        clientAttemptGeneration: 1
+                    }
                 }
             ],
             summary: "Create an RCS chat; iMessage chat creation requires the retired Private API",
             handler: (_ctx, input) => {
+                validateSendAttemptInput(input.tempGuid, input.clientAttemptGeneration);
                 // Service classification and bridge admission occur before the durable tempGuid
                 // reservation. The bound gateway dispatch owns conversation creation/caching and
                 // the initial message's uncertain-outcome rule.
@@ -603,10 +717,11 @@ export function buildActionOperations(deps: ActionOperationDeps): Operation[] {
                 subject: z.string().optional(),
                 effectId: z.string().optional(),
                 selectedMessageGuid: z.string().optional(),
-                partIndex: z.coerce.number().int().min(0).optional(),
-                tempGuid: z.string().optional()
+                partIndex: z.coerce.number().int().min(0).max(MESSAGE_PART_INDEX_MAX).optional(),
+                tempGuid: TempGuidInputSchema.optional(),
+                clientAttemptGeneration: RcsClientAttemptGenerationSchema.optional()
             }),
-            outputSchema: SendResultSchema,
+            outputSchema: RcsAttemptAwareSendResultSchema,
             errors: actionOperationErrors("send-attachment", ATTACHMENT_DISPATCH_ERRORS),
             examples: [
                 {
@@ -614,13 +729,21 @@ export function buildActionOperations(deps: ActionOperationDeps): Operation[] {
                     input: {
                         chatGuid: "RCS;-;example-conversation",
                         name: "example.txt",
-                        data: "SGVsbG8="
+                        data: "SGVsbG8=",
+                        tempGuid: "client-generated-id",
+                        clientAttemptGeneration: 1
                     },
-                    output: { guid: "example-message-guid", viaPrivateApi: false }
+                    output: {
+                        guid: "client-generated-id",
+                        viaPrivateApi: false,
+                        attemptGuid: "00000000-0000-4000-8000-000000000002",
+                        clientAttemptGeneration: 1
+                    }
                 }
             ],
             summary: "Send an RCS attachment; iMessage attachments require the retired Private API",
             handler: (_ctx, input) => {
+                validateSendAttemptInput(input.tempGuid, input.clientAttemptGeneration);
                 const admitted = requireAdmittedMessagingAttachment(
                     messagingGateway.admitAttachmentSend(input.chatGuid)
                 );
@@ -635,7 +758,8 @@ export function buildActionOperations(deps: ActionOperationDeps): Operation[] {
                             effectId: input.effectId,
                             selectedMessageGuid: input.selectedMessageGuid,
                             partIndex: input.partIndex,
-                            tempGuid: input.tempGuid
+                            tempGuid: input.tempGuid,
+                            clientAttemptGeneration: input.clientAttemptGeneration
                         },
                         lease
                     )
@@ -658,9 +782,10 @@ export function buildActionOperations(deps: ActionOperationDeps): Operation[] {
                     // Send fidelity, carried through exactly like send-attachment.
                     subject: z.string().optional(),
                     effectId: z.string().optional(),
-                    selectedMessageGuid: z.string().optional(),
-                    partIndex: z.coerce.number().int().min(0).optional(),
-                    tempGuid: z.string().optional()
+                    selectedMessageGuid: z.string().min(1).optional(),
+                    partIndex: z.coerce.number().int().min(0).max(MESSAGE_PART_INDEX_MAX).optional(),
+                    tempGuid: TempGuidInputSchema.optional(),
+                    clientAttemptGeneration: RcsClientAttemptGenerationSchema.optional()
                 })
                 // A contact must carry SOMETHING — a name, an org, a phone, or an email — else the
                 // generated card would be an empty "Contact" placeholder. Reject with a clear 400.
@@ -674,8 +799,26 @@ export function buildActionOperations(deps: ActionOperationDeps): Operation[] {
                                 (v.emails?.length ?? 0) > 0
                         ),
                     { message: "a contact needs at least a name, organization, phone, or email" }
-                ),
-            outputSchema: SendResultSchema,
+                )
+                .superRefine((input, context) => {
+                    const hasSelectedMessageGuid = input.selectedMessageGuid !== undefined;
+                    const hasPartIndex = input.partIndex !== undefined;
+                    if (hasSelectedMessageGuid !== hasPartIndex) {
+                        context.addIssue({
+                            code: z.ZodIssueCode.custom,
+                            path: hasSelectedMessageGuid ? ["partIndex"] : ["selectedMessageGuid"],
+                            message: "selectedMessageGuid and partIndex must be supplied together"
+                        });
+                    }
+                    if (hasSelectedMessageGuid && isRcsChatGuid(input.chatGuid)) {
+                        context.addIssue({
+                            code: z.ZodIssueCode.custom,
+                            path: ["selectedMessageGuid"],
+                            message: "threaded contact replies are not supported for RCS"
+                        });
+                    }
+                }),
+            outputSchema: RcsAttemptAwareSendResultSchema,
             errors: actionOperationErrors("send-contact", ATTACHMENT_DISPATCH_ERRORS),
             examples: [
                 {
@@ -683,13 +826,21 @@ export function buildActionOperations(deps: ActionOperationDeps): Operation[] {
                     input: {
                         chatGuid: "RCS;-;example-conversation",
                         firstName: "Example",
-                        lastName: "Person"
+                        lastName: "Person",
+                        tempGuid: "client-generated-id",
+                        clientAttemptGeneration: 1
                     },
-                    output: { guid: "example-message-guid", viaPrivateApi: false }
+                    output: {
+                        guid: "client-generated-id",
+                        viaPrivateApi: false,
+                        attemptGuid: "00000000-0000-4000-8000-000000000003",
+                        clientAttemptGeneration: 1
+                    }
                 }
             ],
             summary: "Send an RCS contact card; iMessage contact attachments require the retired Private API",
             handler: (_ctx, input) => {
+                validateSendAttemptInput(input.tempGuid, input.clientAttemptGeneration);
                 const admitted = requireAdmittedMessagingAttachment(
                     messagingGateway.admitAttachmentSend(input.chatGuid)
                 );
@@ -716,7 +867,8 @@ export function buildActionOperations(deps: ActionOperationDeps): Operation[] {
                             effectId: input.effectId,
                             selectedMessageGuid: input.selectedMessageGuid,
                             partIndex: input.partIndex,
-                            tempGuid: input.tempGuid
+                            tempGuid: input.tempGuid,
+                            clientAttemptGeneration: input.clientAttemptGeneration
                         },
                         lease
                     )
@@ -736,7 +888,7 @@ export function buildActionOperations(deps: ActionOperationDeps): Operation[] {
                     messageGuid: z.string().min(1),
                     // The emoji glyph, required when reactionType is "emoji"/"-emoji".
                     reactionEmoji: z.string().min(1).optional(),
-                    partIndex: z.coerce.number().int().min(0).optional()
+                    partIndex: z.coerce.number().int().min(0).max(MESSAGE_PART_INDEX_MAX).optional()
                 })
                 // An emoji tapback needs a glyph; a classic tapback must not carry one (else the
                 // glyph would silently override the named type into an emoji tapback).
@@ -838,7 +990,7 @@ export function buildActionOperations(deps: ActionOperationDeps): Operation[] {
                 chatGuid: z.string().min(1),
                 editedText: z.string(),
                 backwardsCompatText: z.string().optional(),
-                partIndex: z.coerce.number().int().min(0).optional()
+                partIndex: z.coerce.number().int().min(0).max(MESSAGE_PART_INDEX_MAX).optional()
             }),
             outputSchema: SendResultSchema,
             errors: [UNSUPPORTED_RCS_ACTION_ERRORS["edit-message"]],
@@ -861,7 +1013,7 @@ export function buildActionOperations(deps: ActionOperationDeps): Operation[] {
             input: z.object({
                 guid: z.string().min(1),
                 chatGuid: z.string().min(1),
-                partIndex: z.coerce.number().int().min(0).optional()
+                partIndex: z.coerce.number().int().min(0).max(MESSAGE_PART_INDEX_MAX).optional()
             }),
             outputSchema: UnsentResultSchema,
             errors: [UNSUPPORTED_RCS_ACTION_ERRORS["unsend-message"]],
@@ -985,7 +1137,7 @@ export function buildActionOperations(deps: ActionOperationDeps): Operation[] {
             input: z.object({
                 guid: z.string().min(1),
                 chatGuid: z.string().min(1),
-                partIndex: z.coerce.number().int().min(0).optional()
+                partIndex: z.coerce.number().int().min(0).max(MESSAGE_PART_INDEX_MAX).optional()
             }),
             outputSchema: DeletedResultSchema,
             errors: [UNSUPPORTED_RCS_ACTION_ERRORS["delete-message"]],

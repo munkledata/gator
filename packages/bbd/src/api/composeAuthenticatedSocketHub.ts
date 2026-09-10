@@ -1,10 +1,6 @@
 import type { Server as SocketServer } from "socket.io";
 import type { DeviceCredentialScope } from "@bluebubbles/admin-contract";
-import {
-    AUTHED_ROOM,
-    SOCKET_AUTH_PRINCIPAL_DATA_KEY,
-    deviceCredentialScopeRoom
-} from "./socketAdapter";
+import { AUTHED_ROOM, SOCKET_AUTH_PRINCIPAL_DATA_KEY, deviceCredentialScopeRoom } from "./socketAdapter";
 
 export type AuthenticatedSocketListener = "primary" | "tls" | "tunnel";
 
@@ -12,11 +8,7 @@ export interface AuthenticatedSocketHub {
     /** Compatibility/dashboard broadcast. Scoped device sockets deliberately do not join it. */
     readonly emitToAuthed: (event: string, data: unknown) => void;
     /** Broadcast to compatibility sockets plus devices carrying at least one named scope. */
-    readonly emitToDeviceScopes: (
-        scopes: readonly DeviceCredentialScope[],
-        event: string,
-        data: unknown
-    ) => void;
+    readonly emitToDeviceScopes: (scopes: readonly DeviceCredentialScope[], event: string, data: unknown) => void;
     /** Publish a listener's exact Socket.IO owner without transferring its close lifecycle. */
     attach(listener: AuthenticatedSocketListener, server: SocketServer): void;
     /** Read the exact current owner for listener-local close and health decisions. */
@@ -25,6 +17,8 @@ export interface AuthenticatedSocketHub {
     detach(listener: AuthenticatedSocketListener, expected: SocketServer): void;
     /** Immediately close every live socket authenticated by one revoked device credential. */
     disconnectDeviceCredential(credentialId: string): number;
+    /** Immediately close every compatibility socket admitted by the shared password. */
+    disconnectSharedPasswordSockets(): number;
 }
 
 /**
@@ -44,11 +38,7 @@ export function composeAuthenticatedSocketHub(): AuthenticatedSocketHub {
         sockets.tunnel?.to(AUTHED_ROOM).emit(event, data);
     };
 
-    const emitToDeviceScopes = (
-        scopes: readonly DeviceCredentialScope[],
-        event: string,
-        data: unknown
-    ): void => {
+    const emitToDeviceScopes = (scopes: readonly DeviceCredentialScope[], event: string, data: unknown): void => {
         const rooms = [AUTHED_ROOM, ...[...new Set(scopes)].map(deviceCredentialScopeRoom)];
         for (const server of [sockets.primary, sockets.tls, sockets.tunnel]) {
             if (!server) continue;
@@ -79,10 +69,31 @@ export function composeAuthenticatedSocketHub(): AuthenticatedSocketHub {
         return disconnected;
     };
 
+    const disconnectSharedPasswordSockets = (): number => {
+        let disconnected = 0;
+        for (const server of [sockets.primary, sockets.tls, sockets.tunnel]) {
+            if (!server) continue;
+            for (const socket of server.sockets.sockets.values()) {
+                const principal = (socket.data as Record<string, unknown>)[SOCKET_AUTH_PRINCIPAL_DATA_KEY];
+                if (
+                    typeof principal !== "object" ||
+                    principal === null ||
+                    (principal as Record<string, unknown>).kind !== "shared-password"
+                ) {
+                    continue;
+                }
+                socket.disconnect(true);
+                disconnected += 1;
+            }
+        }
+        return disconnected;
+    };
+
     return {
         emitToAuthed,
         emitToDeviceScopes,
         disconnectDeviceCredential,
+        disconnectSharedPasswordSockets,
         attach(listener, server) {
             sockets[listener] = server;
         },

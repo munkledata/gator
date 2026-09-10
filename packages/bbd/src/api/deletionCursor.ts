@@ -107,7 +107,8 @@ export function encodeDeletionLedgerCursor(value: DeletionLedgerContinuation): s
         !CANONICAL_EPOCH.test(value?.epoch) ||
         value.historyAfterDeleteDate !== null ||
         !isSqliteUnsignedInteger(value.historyBoundary) ||
-        !isSqliteUnsignedInteger(value.sequence)
+        !isSqliteUnsignedInteger(value.sequence) ||
+        value.sequence > value.historyBoundary
     ) {
         throw new TypeError("invalid deletion ledger continuation");
     }
@@ -136,6 +137,7 @@ export function decodeDeletionLedgerCursor(token: unknown): DeletionLedgerContin
     if (historyAfterDeleteDate === undefined || historyBoundary === null || sequence === null) {
         return null;
     }
+    if (sequence > historyBoundary) return null;
 
     const value = {
         epoch: parsed[1],

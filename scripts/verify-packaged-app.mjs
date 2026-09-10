@@ -47,11 +47,16 @@ const MAX_ASAR_FILE_BYTES = 512 * 1024 * 1024;
 const MAX_ASAR_TOTAL_BYTES = 2 * 1024 * 1024 * 1024;
 const SQLITE_PROBE_TIMEOUT_MS = 10_000;
 const SQLITE_PROBE_MAX_OUTPUT_BYTES = 64 * 1024;
+const MAC_NATIVE_ADDON_PROBE_TIMEOUT_MS = 10_000;
+const MAC_NATIVE_ADDON_PROBE_MAX_OUTPUT_BYTES = 64 * 1024;
 const BETTER_SQLITE3_VERSION = "13.0.3";
 const ELECTRON_VERSION = "42.10.1";
 const MINIMUM_MACOS_VERSION = "15.0";
 const TRUSTED_BETTER_SQLITE3_MODULE = fileURLToPath(new URL("../node_modules/better-sqlite3", import.meta.url));
 const TRUSTED_NODE_MODULES = fileURLToPath(new URL("../node_modules", import.meta.url));
+export const TRUSTED_ELECTRON_BINARY = fileURLToPath(
+    new URL("../node_modules/electron/dist/Electron.app/Contents/MacOS/Electron", import.meta.url)
+);
 const ELECTRON_FRAMEWORK_BINARY = "Contents/Frameworks/Electron Framework.framework/Versions/A/Electron Framework";
 
 const REQUIRED_UI_FILES = [
@@ -150,6 +155,20 @@ export const ELECTRON_RUNTIME_FILES = [
 
 export const REQUIRED_NATIVE_PAYLOADS = ["macos/daemons/gator-rcs/arm64/gator-rcs", "macos/daemons/zrok/arm64/zrok"];
 
+export const PACKAGED_MAC_NATIVE_ADDONS = [
+    `${APP_UNPACKED}/node_modules/node-mac-contacts/build/Release/contacts.node`,
+    `${APP_UNPACKED}/node_modules/node-mac-permissions/build/Release/permissions.node`,
+    "Contents/Resources/bbd/node_modules/node-mac-contacts/build/Release/contacts.node",
+    "Contents/Resources/bbd/node_modules/node-mac-permissions/build/Release/permissions.node"
+];
+
+export const PACKAGED_MAC_NATIVE_ADDON_MODULES = [
+    "Contents/Resources/app.asar/node_modules/node-mac-contacts",
+    "Contents/Resources/app.asar/node_modules/node-mac-permissions",
+    "Contents/Resources/bbd/node_modules/node-mac-contacts",
+    "Contents/Resources/bbd/node_modules/node-mac-permissions"
+];
+
 export const NATIVE_LICENSE_POLICIES = {
     "gator-rcs": {
         spdx: "AGPL-3.0-or-later",
@@ -180,10 +199,7 @@ export const REQUIRED_FILES = [
     "Contents/Resources/app/dist/preload.js",
     "Contents/Resources/bbd/daemon-entry.cjs",
     ...PACKAGED_RUNTIME_GRAPH_FILES,
-    `${APP_UNPACKED}/node_modules/node-mac-contacts/build/Release/contacts.node`,
-    `${APP_UNPACKED}/node_modules/node-mac-permissions/build/Release/permissions.node`,
-    "Contents/Resources/bbd/node_modules/node-mac-contacts/build/Release/contacts.node",
-    "Contents/Resources/bbd/node_modules/node-mac-permissions/build/Release/permissions.node",
+    ...PACKAGED_MAC_NATIVE_ADDONS,
     "Contents/Resources/appResources/native-binary-manifest.json",
     "Contents/Resources/appResources/THIRD_PARTY_NOTICES.txt",
     ...Object.values(NATIVE_LICENSE_POLICIES).map(
@@ -206,10 +222,7 @@ export const REQUIRED_FILES = [
 export const ARCHITECTURE_FILES = [
     "Contents/MacOS/Gator",
     ...ELECTRON_RUNTIME_FILES,
-    `${APP_UNPACKED}/node_modules/node-mac-contacts/build/Release/contacts.node`,
-    `${APP_UNPACKED}/node_modules/node-mac-permissions/build/Release/permissions.node`,
-    "Contents/Resources/bbd/node_modules/node-mac-contacts/build/Release/contacts.node",
-    "Contents/Resources/bbd/node_modules/node-mac-permissions/build/Release/permissions.node"
+    ...PACKAGED_MAC_NATIVE_ADDONS
 ];
 
 const EXECUTABLE_FILES = [
@@ -330,6 +343,7 @@ export const UNSUPPORTED_NATIVE_PAYLOADS = [
 
 const CODESIGN = "/usr/bin/codesign";
 const LIPO = "/usr/bin/lipo";
+const OTOOL = "/usr/bin/otool";
 const ELECTRON_FUSE_SENTINEL = Buffer.from("dL7pKGdnNz796PbbjQWNKmHXBZaB9tsX", "ascii");
 const ELECTRON_FUSE_VERSION_V1 = 1;
 const ELECTRON_FUSE_DISABLED = "0".charCodeAt(0);
@@ -422,6 +436,22 @@ const trees = nativeBindings.map((nativeBinding, index) => {
   }
 });
 process.stdout.write(JSON.stringify({ schemaVersion: 1, trees }));
+`;
+
+const MAC_NATIVE_ADDON_PROBE_SOURCE = String.raw`
+const nativeBindings = process.argv.slice(1);
+const names = ["app-contacts", "app-permissions", "bbd-contacts", "bbd-permissions"];
+if (nativeBindings.length !== names.length) {
+  throw new Error("expected four packaged macOS native bindings");
+}
+const modules = nativeBindings.map((nativeBinding, index) => {
+  const loaded = require(nativeBinding);
+  if (!loaded || typeof loaded !== "object" || typeof loaded.getAuthStatus !== "function") {
+    throw new Error("packaged macOS native binding has an invalid interface");
+  }
+  return { name: names[index], loaded: true };
+});
+process.stdout.write(JSON.stringify({ schemaVersion: 1, modules }));
 `;
 
 function findAppBundles(root) {
@@ -1567,6 +1597,68 @@ function verifyPackagedSqlite(run, app, expectedArchitectures, hostArchitecture,
     assert.equal(versions[0], versions[1], "packaged dependency trees loaded different SQLite versions");
 }
 
+function verifyPackagedMacNativeAddons(run, app, expectedArchitectures, hostArchitecture, notice) {
+    const nativeBindings = PACKAGED_MAC_NATIVE_ADDONS.map(relative =>
+        assertRegularContainedFile(app, relative, "packaged macOS native binding")
+    );
+    for (const [index, nativeBinding] of nativeBindings.entries()) {
+        const output = runChecked(run, `could not inspect Mach-O load commands for ${PACKAGED_MAC_NATIVE_ADDONS[index]}`, OTOOL, [
+            "-l",
+            nativeBinding
+        ]);
+        assert.ok(
+            /(?:^|\n)\s*cmd LC_UUID(?:\n|$)/.test(String(output)),
+            `${PACKAGED_MAC_NATIVE_ADDONS[index]} has no LC_UUID load command`
+        );
+    }
+
+    if (hostArchitecture !== "arm64" || !expectedArchitectures.includes("arm64")) {
+        notice(
+            `skipped packaged macOS native-addon runtime probe: host architecture ${hostArchitecture} ` +
+                `cannot load package architectures ${expectedArchitectures.join(", ")}`
+        );
+        return;
+    }
+
+    const environment = { ELECTRON_RUN_AS_NODE: "1" };
+    for (const name of ["PATH", "TMPDIR", "TMP", "TEMP", "LANG", "LC_ALL"]) {
+        if (typeof process.env[name] === "string") environment[name] = process.env[name];
+    }
+    const output = runChecked(
+        run,
+        "packaged macOS native-addon runtime probe failed",
+        TRUSTED_ELECTRON_BINARY,
+        [
+            "-e",
+            MAC_NATIVE_ADDON_PROBE_SOURCE,
+            ...PACKAGED_MAC_NATIVE_ADDON_MODULES.map(relative => path.join(app, relative))
+        ],
+        {
+            env: environment,
+            timeout: MAC_NATIVE_ADDON_PROBE_TIMEOUT_MS,
+            maxBuffer: MAC_NATIVE_ADDON_PROBE_MAX_OUTPUT_BYTES,
+            killSignal: "SIGKILL"
+        }
+    );
+    let result;
+    try {
+        result = JSON.parse(String(output));
+    } catch (error) {
+        throw new Error("packaged macOS native-addon runtime probe returned invalid output", {
+            cause: error
+        });
+    }
+    assert.equal(result?.schemaVersion, 1, "packaged macOS native-addon probe schema is invalid");
+    assert.deepEqual(
+        result?.modules,
+        ["app-contacts", "app-permissions", "bbd-contacts", "bbd-permissions"].map(name => ({
+            name,
+            loaded: true
+        })),
+        "packaged macOS native-addon probe did not load both dependency trees"
+    );
+}
+
 function verifyElectronFuses(executable) {
     const binary = fs.readFileSync(executable);
     let searchFrom = 0;
@@ -1834,6 +1926,7 @@ export function verifyPackagedApp(
         }
 
         verifyPackagedSqlite(run, app, expected, hostArchitecture, notice);
+        verifyPackagedMacNativeAddons(run, app, expected, hostArchitecture, notice);
 
         if (production) verifyProductionDistribution(run, releasesDir, app, expectedTeamId);
 

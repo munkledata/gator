@@ -11,6 +11,11 @@ import { Supervisor, type Service } from "../src/core/lifecycle";
 
 const silent = createConsoleLogger("t", { level: "fatal" });
 const encoder = new TextEncoder();
+const VERIFIED_PHONE_EPOCH = {
+    identityReady: () => true,
+    acceptsPhone: () => true,
+    currentPhoneId: () => "test-phone"
+} as const;
 
 interface CapturedRcsLog {
     level: LogLevel;
@@ -185,6 +190,7 @@ function runFixture(
         chatGuid: string;
         error: number;
         attemptGuid?: string;
+        clientAttemptGeneration?: number;
     }> = [];
     const prefetched: string[] = [];
 
@@ -200,6 +206,7 @@ function runFixture(
     }) as unknown as typeof fetch;
 
     const listener = new RcsListener({
+        ...VERIFIED_PHONE_EPOCH,
         source: { baseUrl: () => "http://127.0.0.1:8099", secret: "s3cr3t", isRunning: () => true },
         enabled: () => true,
         cache,
@@ -212,8 +219,14 @@ function runFixture(
             relayEvent: (event, data) => {
                 relayed.push({ event, data });
             },
-            sendError: (guid, chatGuid, error, attemptGuid) => {
-                sendErrors.push({ guid, chatGuid, error, ...(attemptGuid ? { attemptGuid } : {}) });
+            sendError: (guid, chatGuid, error, attemptGuid, clientAttemptGeneration) => {
+                sendErrors.push({
+                    guid,
+                    chatGuid,
+                    error,
+                    ...(attemptGuid ? { attemptGuid } : {}),
+                    ...(clientAttemptGeneration !== undefined ? { clientAttemptGeneration } : {})
+                });
             }
         },
         notifyBridgeDown: info => {
@@ -247,6 +260,132 @@ function msgLine(over: Record<string, unknown>): string {
     });
 }
 
+test("RcsListener waits for verified identity and rejects live messages outside that phone epoch", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-rcs-listener-phone-epoch-"));
+    const cache = new RcsCacheStore(path.join(dir, "rcs.db"));
+    let phoneId: string | undefined;
+    let eventCalls = 0;
+    cache.upsertMessage(JSON.parse(msgLine({ messageID: "orphan", conversationID: "orphan-conv" })));
+    const listener = new RcsListener({
+        source: { baseUrl: () => "http://127.0.0.1:8099", secret: "secret", isRunning: () => true },
+        enabled: () => true,
+        identityReady: () => phoneId !== undefined,
+        acceptsPhone: candidate => phoneId !== undefined && candidate === phoneId,
+        currentPhoneId: () => phoneId,
+        cache,
+        fanout: { emit: () => {}, webhook: () => {} },
+        logger: silent,
+        reconnectDelayMs: 5,
+        fetchImpl: (async (_url: unknown, options?: { signal?: AbortSignal }) => {
+            eventCalls += 1;
+            return {
+                ok: true,
+                body:
+                    eventCalls === 1
+                        ? fixtureStream([
+                              msgLine({ messageID: "missing-phone" }),
+                              msgLine({ messageID: "wrong-phone", phoneID: "phone-old" }),
+                              msgLine({ messageID: "right-phone", phoneID: "phone-new" })
+                          ])
+                        : pendingStream(options?.signal)
+            } as unknown as Response;
+        }) as typeof fetch
+    });
+
+    try {
+        listener.start();
+        await new Promise(resolve => setTimeout(resolve, 15));
+        assert.equal(eventCalls, 0, "a closed identity gate opens no event stream");
+        assert.equal(cache.getConversation("orphan-conv"), undefined, "startup repair cannot read an unowned cache");
+
+        phoneId = "phone-new";
+        await waitFor(() => cache.getMessage("right-phone") !== undefined);
+        assert.equal(cache.getMessage("missing-phone"), undefined);
+        assert.equal(cache.getMessage("wrong-phone"), undefined);
+        assert.ok(cache.getConversation("orphan-conv"), "orphan repair runs after ownership is verified");
+    } finally {
+        await listener.stop();
+        cache.close();
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+test("RcsListener rejects buffered child frames after request authority is invalidated", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-rcs-listener-child-generation-"));
+    const cache = new RcsCacheStore(path.join(dir, "rcs.db"));
+    let phoneId: string | undefined = "phone-A";
+    let oldStream!: ReadableStreamDefaultController<Uint8Array>;
+    let eventCalls = 0;
+    const conversation = (conversationID: string, name: string) =>
+        JSON.stringify({
+            kind: "conversation",
+            conversationID,
+            type: "RCS",
+            name,
+            participants: ["+15551234567"],
+            isGroup: false,
+            lastMessageSnippet: "hello",
+            lastMessageTimestampMs: 1000,
+            unread: false
+        });
+    const listener = new RcsListener({
+        source: { baseUrl: () => "http://127.0.0.1:8099", secret: "secret", isRunning: () => true },
+        enabled: () => true,
+        identityReady: () => phoneId !== undefined,
+        acceptsPhone: candidate => phoneId !== undefined && candidate === phoneId,
+        currentPhoneId: () => phoneId,
+        cache,
+        fanout: { emit: () => {}, webhook: () => {} },
+        logger: silent,
+        reconnectDelayMs: 5,
+        fetchImpl: (async (_url: unknown, options?: { signal?: AbortSignal }) => {
+            eventCalls += 1;
+            if (eventCalls === 1) {
+                return {
+                    ok: true,
+                    body: new ReadableStream<Uint8Array>({
+                        start(controller) {
+                            oldStream = controller;
+                        }
+                    })
+                } as unknown as Response;
+            }
+            return {
+                ok: true,
+                body:
+                    eventCalls === 2
+                        ? fixtureStream([conversation("phone-B-conversation", "New phone")])
+                        : pendingStream(options?.signal)
+            } as unknown as Response;
+        }) as typeof fetch
+    });
+
+    try {
+        listener.start();
+        await waitFor(() => eventCalls === 1);
+        oldStream.enqueue(encoder.encode(JSON.stringify({ kind: "alert", alertType: "GAIA_LOGGED_OUT" }) + "\n"));
+        await waitFor(() => listener.lastAlert() === "GAIA_LOGGED_OUT");
+        assert.equal(listener.lastAlert(), "GAIA_LOGGED_OUT", "the first child owns the initial alert");
+
+        phoneId = undefined;
+        listener.invalidateInFlight();
+        assert.equal(listener.lastAlert(), null, "a retired child cannot own replacement-phone health state");
+        phoneId = "phone-B";
+        listener.phoneEpochReady();
+
+        oldStream.enqueue(encoder.encode(conversation("phone-A-buffered", "Old phone") + "\n"));
+        oldStream.close();
+        await waitFor(() => cache.getConversation("phone-B-conversation") !== undefined);
+
+        assert.equal(cache.getConversation("phone-A-buffered"), undefined);
+        assert.equal(cache.getConversation("phone-B-conversation")?.name, "New phone");
+    } finally {
+        await listener.stop();
+        cache.close();
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+});
+
 test("RcsListener startup repair and stream logs retain only counts and fixed classifications", async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-rcs-log-start-"));
     const cache = new RcsCacheStore(path.join(dir, "rcs.db"));
@@ -271,6 +410,7 @@ test("RcsListener startup repair and stream logs retain only counts and fixed cl
         } as unknown as Response;
     }) as unknown as typeof fetch;
     const listener = new RcsListener({
+        ...VERIFIED_PHONE_EPOCH,
         source: {
             baseUrl: () => RCS_PRIVATE_LOG_CANARIES[8],
             secret: RCS_PRIVATE_LOG_CANARIES[14],
@@ -309,6 +449,7 @@ test("RcsListener startup repair and outer-loop failures retain only safe error 
         throw rcsPrivateError("orphan repair private failure");
     };
     const listener = new RcsListener({
+        ...VERIFIED_PHONE_EPOCH,
         source: {
             baseUrl: () => RCS_PRIVATE_LOG_CANARIES[8],
             secret: RCS_PRIVATE_LOG_CANARIES[14],
@@ -345,6 +486,7 @@ test("RcsListener stream failures never retain URLs, tokens, or arbitrary fetch 
         throw rcsPrivateError("stream fetch private failure", "ECONNRESET");
     }) as unknown as typeof fetch;
     const listener = new RcsListener({
+        ...VERIFIED_PHONE_EPOCH,
         source: {
             baseUrl: () => RCS_PRIVATE_LOG_CANARIES[8],
             secret: RCS_PRIVATE_LOG_CANARIES[14],
@@ -434,6 +576,7 @@ test("RcsListener bounds incomplete NDJSON frames and recovers on reconnect", as
         } as unknown as Response;
     }) as unknown as typeof fetch;
     const listener = new RcsListener({
+        ...VERIFIED_PHONE_EPOCH,
         source: { baseUrl: () => "http://127.0.0.1:8099", secret: "secret", isRunning: () => true },
         enabled: () => true,
         cache,
@@ -788,25 +931,51 @@ test("RcsListener classifies alert and typing frames before public side effects"
 
 test("RcsListener: an OUTBOUND message reaching 'read' fans out updated-message with dateRead/isRead", async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-rcs-read-"));
+    const attemptGuid = "11111111-1111-4111-8111-111111111111";
+    const wireTmpId = createRcsAttemptCorrelation("temp-read", attemptGuid, 4).wireTmpId;
     const lines = [
         msgLine({
             messageID: "out1",
             senderIsMe: true,
             sender: "me",
+            tmpID: wireTmpId,
+            phoneID: "phone-A",
             status: "delivered",
             statusRaw: "OUTGOING_DELIVERED"
         }),
-        msgLine({ messageID: "out1", senderIsMe: true, sender: "me", status: "read", statusRaw: "OUTGOING_DISPLAYED" })
+        msgLine({
+            messageID: "out1",
+            senderIsMe: true,
+            sender: "me",
+            phoneID: "phone-A",
+            status: "read",
+            statusRaw: "OUTGOING_DISPLAYED"
+        })
     ];
     const h = runFixture(lines, dir);
     try {
         await waitFor(() => h.cache.getMessage("out1")?.status === "read");
         const updated = h.emitted.find(e => e.event === "updated-message");
         assert.ok(updated, "read transition emits updated-message");
-        const dto = updated!.data as { isRead: boolean; dateRead: number | null; isFromMe: boolean };
+        const dto = updated!.data as {
+            isRead: boolean;
+            dateRead: number | null;
+            isFromMe: boolean;
+            tempGuid?: string;
+            attemptGuid?: string;
+            clientAttemptGeneration?: number;
+        };
         assert.equal(dto.isFromMe, true);
         assert.equal(dto.isRead, true, "read receipt flows into isRead");
         assert.equal(dto.dateRead, 2000, "dateRead carried (message timestamp — sidecar has no separate read ts)");
+        for (const event of h.emitted.filter(
+            entry => entry.event === "new-message" || entry.event === "updated-message"
+        )) {
+            assert.equal((event.data as Record<string, unknown>)["tempGuid"], "temp-read");
+            assert.equal((event.data as Record<string, unknown>)["attemptGuid"], attemptGuid);
+            assert.equal((event.data as Record<string, unknown>)["clientAttemptGeneration"], 4);
+            assert.equal(Object.hasOwn(event.data as object, "tmpID"), false);
+        }
     } finally {
         await h.stop();
         fs.rmSync(dir, { recursive: true, force: true });
@@ -840,6 +1009,51 @@ test("RcsListener: an OUTBOUND 'failed' frame raises message-send-error (by tmpI
         assert.equal(asMessage.length, 0, "a failed send is never fanned out as a new/updated message");
     } finally {
         await h.stop();
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+test("RcsListener: an exact outbound failure survives a cache write failure", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-rcs-fail-cache-"));
+    const attemptGuid = "11111111-1111-4111-8111-111111111111";
+    const wireTmpId = createRcsAttemptCorrelation("temp-cache-failure", attemptGuid, 11).wireTmpId;
+    const h = runFixture(
+        [
+            msgLine({
+                messageID: "out-cache-failure",
+                senderIsMe: true,
+                sender: "me",
+                tmpID: wireTmpId,
+                status: "failed",
+                statusRaw: "OUTGOING_FAILED_GENERIC"
+            })
+        ],
+        dir,
+        silent,
+        cache => {
+            cache.upsertMessage = () => {
+                throw Object.assign(new Error("injected full cache"), { code: "SQLITE_FULL" });
+            };
+        }
+    );
+    try {
+        await waitFor(() => h.sendErrors.length === 1);
+        assert.deepEqual(h.sendErrors, [
+            {
+                guid: "temp-cache-failure",
+                chatGuid: "RCS;-;conv1",
+                error: 1,
+                attemptGuid,
+                clientAttemptGeneration: 11
+            }
+        ]);
+        assert.equal(
+            h.emitted.filter(event => event.event === "new-message" || event.event === "updated-message").length,
+            0
+        );
+    } finally {
+        await h.stop();
+        h.cache.close();
         fs.rmSync(dir, { recursive: true, force: true });
     }
 });
@@ -878,10 +1092,7 @@ test("RcsListener: an unscoped legacy status-only failure does not reuse a bare 
 
 test("RcsListener: a cache read failure cannot seed an unscoped status-only fallback", async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-rcs-failmap-unscoped-"));
-    const wireTmpId = createRcsAttemptCorrelation(
-        "temp-unscoped",
-        "11111111-1111-4111-8111-111111111111"
-    ).wireTmpId;
+    const wireTmpId = createRcsAttemptCorrelation("temp-unscoped", "11111111-1111-4111-8111-111111111111").wireTmpId;
     const h = runFixture(
         [
             msgLine({
@@ -927,7 +1138,7 @@ test("RcsListener: a cache read failure cannot seed an unscoped status-only fall
 test("RcsListener: a status-only failure after restart retains the exact physical attempt", async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-rcs-fail-restart-"));
     const attemptGuid = "11111111-1111-4111-8111-111111111111";
-    const wireTmpId = createRcsAttemptCorrelation("temp-restart", attemptGuid).wireTmpId;
+    const wireTmpId = createRcsAttemptCorrelation("temp-restart", attemptGuid, 9).wireTmpId;
     const first = runFixture(
         [
             msgLine({
@@ -967,7 +1178,8 @@ test("RcsListener: a status-only failure after restart retains the exact physica
                 guid: "temp-restart",
                 chatGuid: "RCS;-;conv1",
                 error: 1,
-                attemptGuid
+                attemptGuid,
+                clientAttemptGeneration: 9
             }
         ]);
     } finally {
@@ -1039,10 +1251,7 @@ test("RcsListener: a new-phone status frame without correlation fails closed", a
             senderIsMe: true,
             sender: "me",
             phoneID: "phone-A",
-            tmpID: createRcsAttemptCorrelation(
-                "temp-A",
-                "11111111-1111-4111-8111-111111111111"
-            ).wireTmpId,
+            tmpID: createRcsAttemptCorrelation("temp-A", "11111111-1111-4111-8111-111111111111").wireTmpId,
             status: "sending",
             statusRaw: "OUTGOING_SENDING"
         }),
@@ -1107,6 +1316,7 @@ test("RcsListener clears in-memory attempt fallback across unpair pause and cach
         return { ok: true, body: pendingStream(opts?.signal) } as unknown as Response;
     }) as unknown as typeof fetch;
     const listener = new RcsListener({
+        ...VERIFIED_PHONE_EPOCH,
         source: { baseUrl: () => "http://127.0.0.1:8099", secret: "secret", isRunning: () => true },
         enabled: () => true,
         cache,
@@ -1222,6 +1432,7 @@ test("RcsListener rejects malformed conversation and ready frames without droppi
         return { ok: true, json: async () => ({ messages: [] }) } as unknown as Response;
     }) as unknown as typeof fetch;
     const listener = new RcsListener({
+        ...VERIFIED_PHONE_EPOCH,
         source: { baseUrl: () => "http://127.0.0.1:8099", secret: "secret", isRunning: () => true },
         enabled: () => true,
         cache,
@@ -1379,6 +1590,7 @@ test("RcsListener logging omits private cache, bookkeeping, reaction, and synthe
         } as unknown as Response;
     }) as unknown as typeof fetch;
     const listener = new RcsListener({
+        ...VERIFIED_PHONE_EPOCH,
         source: {
             baseUrl: () => RCS_PRIVATE_LOG_CANARIES[8],
             secret: RCS_PRIVATE_LOG_CANARIES[14],
@@ -1469,6 +1681,7 @@ test("RcsListener recovered-fanout failures omit message identifiers and preserv
         throw rcsPrivateError("recovered fanout private failure");
     };
     const listener = new RcsListener({
+        ...VERIFIED_PHONE_EPOCH,
         source: {
             baseUrl: () => RCS_PRIVATE_LOG_CANARIES[8],
             secret: RCS_PRIVATE_LOG_CANARIES[14],
@@ -1509,6 +1722,91 @@ test("RcsListener recovered-fanout failures omit message identifiers and preserv
     }
 });
 
+test("RcsListener recovered outbound frames preserve exact ownership and route terminal failures", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-rcs-recovered-attempt-"));
+    const cache = new RcsCacheStore(path.join(dir, "rcs.db"));
+    const emitted: Array<{ event: string; data: Record<string, unknown> }> = [];
+    const sendErrors: Array<{
+        guid: string;
+        chatGuid: string;
+        error: number;
+        attemptGuid?: string;
+        clientAttemptGeneration?: number;
+    }> = [];
+    const attemptGuid = "11111111-1111-4111-8111-111111111111";
+    const correlation = createRcsAttemptCorrelation("temp-recovered", attemptGuid, 7);
+    const sent = JSON.parse(
+        msgLine({
+            messageID: "out-recovered",
+            conversationID: "conv-recovered",
+            sender: "me",
+            senderIsMe: true,
+            status: "sent",
+            statusRaw: "OUTGOING_COMPLETE",
+            tmpID: correlation.wireTmpId
+        })
+    );
+    cache.upsertConversation({
+        conversationID: "conv-recovered",
+        type: "RCS",
+        name: "Recovered",
+        participants: ["+15551234567"],
+        isGroup: false,
+        lastMessageSnippet: "hello",
+        lastMessageTimestampMs: 2000,
+        unread: false
+    });
+    cache.upsertMessageFromSweep(sent);
+    const listener = new RcsListener({
+        ...VERIFIED_PHONE_EPOCH,
+        source: { baseUrl: () => "http://127.0.0.1:8099", secret: "s3cr3t", isRunning: () => true },
+        enabled: () => true,
+        cache,
+        fanout: {
+            emit: (event, data) => emitted.push({ event, data: data as Record<string, unknown> }),
+            webhook: () => {},
+            sendError: (guid, chatGuid, error, recoveredAttemptGuid, clientAttemptGeneration) => {
+                sendErrors.push({
+                    guid,
+                    chatGuid,
+                    error,
+                    ...(recoveredAttemptGuid ? { attemptGuid: recoveredAttemptGuid } : {}),
+                    ...(clientAttemptGeneration !== undefined ? { clientAttemptGeneration } : {})
+                });
+            }
+        },
+        logger: silent
+    });
+
+    try {
+        listener.fanoutRecovered(sent, true);
+        assert.equal(emitted.length, 1);
+        assert.equal(emitted[0]!.event, "new-message");
+        assert.equal(emitted[0]!.data.tempGuid, "temp-recovered");
+        assert.equal(emitted[0]!.data.attemptGuid, attemptGuid);
+        assert.equal(emitted[0]!.data.clientAttemptGeneration, 7);
+        assert.equal(Object.hasOwn(emitted[0]!.data, "tmpID"), false);
+
+        const failed = { ...sent, status: "failed", statusRaw: "OUTGOING_FAILED_GENERIC" };
+        cache.upsertMessageFromSweep(failed);
+        listener.fanoutRecovered(failed, false);
+        assert.deepEqual(sendErrors, [
+            {
+                guid: "temp-recovered",
+                chatGuid: "RCS;-;conv-recovered",
+                error: 1,
+                attemptGuid,
+                clientAttemptGeneration: 7
+            }
+        ]);
+        assert.equal(emitted.length, 1, "a recovered failure is not also fanned out as an ordinary message");
+    } finally {
+        await listener.stop();
+        cache.close();
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+});
+
 test("RcsListener ingests a fixture /events sequence: cache upserts + fanout + rcs-alert", async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-rcs-listener-"));
     const cache = new RcsCacheStore(path.join(dir, "rcs.db"));
@@ -1530,6 +1828,7 @@ test("RcsListener ingests a fixture /events sequence: cache upserts + fanout + r
     }) as unknown as typeof fetch;
 
     const listener = new RcsListener({
+        ...VERIFIED_PHONE_EPOCH,
         source: { baseUrl: () => "http://127.0.0.1:8099", secret: "s3cr3t", isRunning: () => true },
         enabled: () => true,
         cache,
@@ -1723,6 +2022,7 @@ test("RcsListener bounds backfill response bodies before JSON parsing and retrie
         });
     }) as unknown as typeof fetch;
     const listener = new RcsListener({
+        ...VERIFIED_PHONE_EPOCH,
         source: { baseUrl: () => "http://127.0.0.1:8099", secret: "secret", isRunning: () => true },
         enabled: () => true,
         cache,
@@ -1894,6 +2194,7 @@ test("RcsListener rejects malformed backfill page envelopes without completing o
         return { ok: true, json: async () => ({ messages: [] }) } as unknown as Response;
     }) as unknown as typeof fetch;
     const listener = new RcsListener({
+        ...VERIFIED_PHONE_EPOCH,
         source: { baseUrl: () => "http://127.0.0.1:8099", secret: "secret", isRunning: () => true },
         enabled: () => true,
         cache,
@@ -2024,6 +2325,7 @@ test("RcsListener rejects malformed backfill reactions before persistence and re
         } as unknown as Response;
     }) as unknown as typeof fetch;
     const listener = new RcsListener({
+        ...VERIFIED_PHONE_EPOCH,
         source: { baseUrl: () => "http://127.0.0.1:8099", secret: "secret", isRunning: () => true },
         enabled: () => true,
         cache,
@@ -2127,6 +2429,7 @@ test("RcsListener leaves a failed backfill page retryable before cursor or compl
         } as unknown as Response;
     }) as unknown as typeof fetch;
     const listener = new RcsListener({
+        ...VERIFIED_PHONE_EPOCH,
         source: {
             baseUrl: () => RCS_PRIVATE_LOG_CANARIES[8],
             secret: RCS_PRIVATE_LOG_CANARIES[14],
@@ -2209,6 +2512,7 @@ test("RcsListener conversation backfill failures omit conversation, cursor, URL,
         throw rcsPrivateError("conversation backfill private failure", "EIO");
     }) as unknown as typeof fetch;
     const listener = new RcsListener({
+        ...VERIFIED_PHONE_EPOCH,
         source: {
             baseUrl: () => RCS_PRIVATE_LOG_CANARIES[8],
             secret: RCS_PRIVATE_LOG_CANARIES[14],
@@ -2300,6 +2604,7 @@ test("RcsListener: a hung backfill page times out instead of wedging the whole s
     }) as unknown as typeof fetch;
 
     const listener = new RcsListener({
+        ...VERIFIED_PHONE_EPOCH,
         source: { baseUrl: () => "http://127.0.0.1:8099", secret: "s3cr3t", isRunning: () => true },
         enabled: () => true,
         cache,
@@ -2398,6 +2703,7 @@ test("RcsListener drains a ready snapshot queued behind an active backfill", asy
     }) as unknown as typeof fetch;
 
     const listener = new RcsListener({
+        ...VERIFIED_PHONE_EPOCH,
         source: { baseUrl: () => "http://127.0.0.1:8099", secret: "secret", isRunning: () => true },
         enabled: () => true,
         cache,
@@ -2478,6 +2784,7 @@ test("RcsListener preserves an empty backfill page cursor for a later ready", as
     }) as unknown as typeof fetch;
 
     const listener = new RcsListener({
+        ...VERIFIED_PHONE_EPOCH,
         source: { baseUrl: () => "http://127.0.0.1:8099", secret: "secret", isRunning: () => true },
         enabled: () => true,
         cache,
@@ -2572,6 +2879,7 @@ test("RcsListener retries one coalesced active duplicate after backfill failure"
     }) as unknown as typeof fetch;
 
     const listener = new RcsListener({
+        ...VERIFIED_PHONE_EPOCH,
         source: { baseUrl: () => "http://127.0.0.1:8099", secret: "secret", isRunning: () => true },
         enabled: () => true,
         cache,
@@ -2661,6 +2969,7 @@ test("RcsListener pause drains a pre-unpair backfill and rejects its stale compl
         } as unknown as Response;
     }) as unknown as typeof fetch;
     const listener = new RcsListener({
+        ...VERIFIED_PHONE_EPOCH,
         source: { baseUrl: () => "http://127.0.0.1:8099", secret: "secret", isRunning: () => true },
         enabled: () => true,
         cache,
@@ -2733,6 +3042,7 @@ test("RcsListener contains an unexpected detached backfill rejection", async () 
     const unhandled: unknown[] = [];
     const onUnhandled = (reason: unknown) => unhandled.push(reason);
     const listener = new RcsListener({
+        ...VERIFIED_PHONE_EPOCH,
         source: { baseUrl: () => "http://127.0.0.1:8099", secret: "secret", isRunning: () => true },
         enabled: () => true,
         cache,
@@ -2758,7 +3068,7 @@ test("RcsListener contains an unexpected detached backfill rejection", async () 
     }
 });
 
-test("RcsListener drains accepted message, typing, and bridge work before dependencies stop", async () => {
+test("RcsListener pause and stop drain accepted message, typing, and bridge work before dependencies stop", async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-rcs-owned-drain-"));
     const cache = new RcsCacheStore(path.join(dir, "rcs.db"));
     const pushGate = deferred();
@@ -2803,6 +3113,7 @@ test("RcsListener drains accepted message, typing, and bridge work before depend
         } as unknown as Response;
     }) as unknown as typeof fetch;
     const listener = new RcsListener({
+        ...VERIFIED_PHONE_EPOCH,
         source: { baseUrl: () => "http://127.0.0.1:8099", secret: "secret", isRunning: () => true },
         enabled: () => true,
         cache,
@@ -2871,6 +3182,14 @@ test("RcsListener drains accepted message, typing, and bridge work before depend
             1
         );
 
+        let paused = false;
+        const pausing = listener.pauseIngestion(1_000).then(result => {
+            paused = result;
+            return result;
+        });
+        await new Promise<void>(resolve => setImmediate(resolve));
+        assert.equal(paused, false, "pause waits for accepted sink work");
+
         let stopped = false;
         const stopping = supervisor.stop().then(() => {
             stopped = true;
@@ -2881,11 +3200,13 @@ test("RcsListener drains accepted message, typing, and bridge work before depend
 
         pushGate.resolve();
         await new Promise<void>(resolve => setImmediate(resolve));
+        assert.equal(paused, false);
         assert.equal(stopped, false, "typing and bridge-down work are owned by the same drain");
         assert.equal(order.includes("dependency:stop"), false);
 
         typingGate.resolve();
         await new Promise<void>(resolve => setImmediate(resolve));
+        assert.equal(paused, false);
         assert.equal(stopped, false, "the remaining bridge-down push still holds the dependency open");
         assert.equal(
             capture.entries.filter(entry => entry.message.includes("sink=event-relay; event=typing-indicator")).length,
@@ -2893,6 +3214,7 @@ test("RcsListener drains accepted message, typing, and bridge work before depend
         );
 
         bridgeGate.resolve();
+        assert.equal(await pausing, true);
         await stopping;
         assert.deepEqual(order.slice(-4), [
             "push:finish",
@@ -2962,6 +3284,7 @@ test("RcsListener contains synchronous owned-task and error-handler failures wit
         } as unknown as Response;
     }) as unknown as typeof fetch;
     const listener = new RcsListener({
+        ...VERIFIED_PHONE_EPOCH,
         source: {
             baseUrl: () => RCS_PRIVATE_LOG_CANARIES[8],
             secret: RCS_PRIVATE_LOG_CANARIES[14],
@@ -3036,6 +3359,7 @@ test("RcsListener push and bridge owned-task failures retain fixed sink and even
         } as unknown as Response;
     }) as unknown as typeof fetch;
     const listener = new RcsListener({
+        ...VERIFIED_PHONE_EPOCH,
         source: {
             baseUrl: () => RCS_PRIVATE_LOG_CANARIES[8],
             secret: RCS_PRIVATE_LOG_CANARIES[14],
@@ -3107,6 +3431,7 @@ test("RcsListener pause and shutdown ingestion drains retain only the bounded ti
     });
     const fetchImpl = (async () => ({ ok: true, body }) as unknown as Response) as unknown as typeof fetch;
     const listener = new RcsListener({
+        ...VERIFIED_PHONE_EPOCH,
         source: {
             baseUrl: () => RCS_PRIVATE_LOG_CANARIES[8],
             secret: RCS_PRIVATE_LOG_CANARIES[14],
@@ -3159,6 +3484,7 @@ test("RcsListener bounds shutdown with one aggregate timeout for unfinished owne
         } as unknown as Response;
     }) as unknown as typeof fetch;
     const listener = new RcsListener({
+        ...VERIFIED_PHONE_EPOCH,
         source: {
             baseUrl: () => RCS_PRIVATE_LOG_CANARIES[8],
             secret: RCS_PRIVATE_LOG_CANARIES[14],

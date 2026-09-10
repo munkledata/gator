@@ -2,21 +2,24 @@ import {
     GATOR_KEYCHAIN_DATA_KEY_ACCOUNT,
     GATOR_KEYCHAIN_LEGACY_SECRET_ACCOUNT_VALUES
 } from "@bluebubbles/admin-contract";
+import { randomUUID } from "node:crypto";
+import {
+    createSharedPasswordVerifier,
+    SharedPasswordAuthority,
+    type SharedPasswordVerification
+} from "../../api/sharedPasswordAuthority";
 import { type Config, parseConfig } from "../../config/configSchema";
 import type { Logger } from "../../core/logger";
 import { formatSafeErrorMetadata } from "../../core/safeError";
 import type { Device } from "../../notifications/types";
 import {
     FCM_PUSH_ENCRYPTION_KEY_STORAGE_PLAINTEXT_BYTES,
+    FCM_ENCRYPTION_TYPE,
     isCanonicalFcmPushEncryptionKey,
-    parseSerializedFcmPushEncryptionKey,
+    parseSerializedFcmPushEncryptionKeyMaterial,
     serializeFcmPushEncryptionKey
 } from "../../notifications/fcm/fcmPayloadCrypto";
-import type {
-    ConfigPersistencePatch,
-    ConfigPersistenceSnapshot,
-    ConfigStore
-} from "./ConfigStore";
+import type { ConfigPersistencePatch, ConfigPersistenceSnapshot, ConfigStore } from "./ConfigStore";
 import type { ReadOnlySecretStore, SecretStore } from "./SecretStore";
 import {
     generateDataKey,
@@ -108,23 +111,22 @@ function serializeServiceAccount(value: unknown): string {
     return serialized;
 }
 
-const SECRET_SPECS: readonly SecretSpec[] = [
-    {
-        // Shared remote-auth credential. Keep its public Config shape unchanged so every existing
-        // auth consumer still reads `config.password`; only the persisted representation moves
-        // into the encrypted envelope map.
-        key: "password",
-        account: "password",
-        read: config => config.password,
-        hasOwnPatch: patch => hasOwnDataPath(patch, ["password"]),
-        hydrateSerialized: (config, serialized) => {
-            config.password = serialized;
-        },
-        redact: config => {
-            config.password = undefined;
-        },
-        serialize: asString
+const LEGACY_PASSWORD_SECRET_SPEC: SecretSpec = {
+    key: "password",
+    account: "password",
+    read: config => config.password,
+    hasOwnPatch: patch => hasOwnDataPath(patch, ["password"]),
+    hydrateSerialized: (config, serialized) => {
+        config.password = serialized;
     },
+    redact: config => {
+        config.password = undefined;
+    },
+    serialize: asString
+};
+
+/** Current recoverable secrets. The shared password is accepted only as a migration source. */
+const SECRET_SPECS: readonly SecretSpec[] = [
     {
         key: "fcm.serviceAccount",
         account: "notifications.fcm.serviceAccount",
@@ -235,6 +237,8 @@ const SECRET_SPECS: readonly SecretSpec[] = [
     }
 ];
 
+const LEGACY_SECRET_SPECS: readonly SecretSpec[] = [LEGACY_PASSWORD_SECRET_SPEC, ...SECRET_SPECS];
+
 /**
  * Write-only secret aliases accepted by direct/internal callers as well as the admin adapter.
  * Keep this closed and local to the Vault so a future non-secret config alias cannot accidentally
@@ -291,7 +295,10 @@ export class SecretStorageUnavailableError extends Error {
     readonly type = "secret_storage_unavailable";
     readonly retryable = true;
 
-    constructor(message = "Secure credential storage is unavailable. Unlock the macOS login Keychain and try again.", cause?: unknown) {
+    constructor(
+        message = "Secure credential storage is unavailable. Unlock the macOS login Keychain and try again.",
+        cause?: unknown
+    ) {
         super(message, cause === undefined ? undefined : { cause });
         this.name = "SecretStorageUnavailableError";
     }
@@ -333,7 +340,9 @@ export class VaultedConfigStore implements ConfigStore {
     readonly #secrets: SecretStore;
     readonly #legacySecrets: ReadOnlySecretStore | undefined;
     readonly #logger: Logger;
+    readonly #sharedPasswordAuthority = new SharedPasswordAuthority();
     #config!: Config;
+    #sharedPasswordVerifier: string | null = null;
     #vaulting = false;
     /**
      * The AES-256 data key, base64. The Keychain holds ONLY this (44 chars, well inside its
@@ -348,6 +357,8 @@ export class VaultedConfigStore implements ConfigStore {
     // Serializes setConfig so the keychain awaits can't interleave two read-modify-write cycles
     // into a lost update (audit F18 review).
     #writeChain: Promise<unknown> = Promise.resolve();
+    /** Best-effort post-commit work; never delays publication of new authentication authority. */
+    readonly #backgroundMaintenance = new Set<Promise<void>>();
 
     /**
      * Reuse the already-loaded Keychain data key without exposing it. Webhook persistence uses
@@ -358,12 +369,7 @@ export class VaultedConfigStore implements ConfigStore {
         open: (envelope: string): string => this.#openSharedSecret(envelope)
     });
 
-    private constructor(
-        inner: ConfigStore,
-        secrets: SecretStore,
-        logger: Logger,
-        legacySecrets?: ReadOnlySecretStore
-    ) {
+    private constructor(inner: ConfigStore, secrets: SecretStore, logger: Logger, legacySecrets?: ReadOnlySecretStore) {
         this.#inner = inner;
         this.#secrets = secrets;
         this.#logger = logger;
@@ -416,7 +422,7 @@ export class VaultedConfigStore implements ConfigStore {
     }
 
     async #init(): Promise<void> {
-        const disk = this.#inner.getConfig();
+        let disk = this.#inner.getConfig();
         this.#config = clone(disk);
         // Ciphertext is safe to inventory without the data key. Loading it before the Keychain
         // probe lets an outage distinguish an explicitly requested clear from an already-blank
@@ -437,6 +443,93 @@ export class VaultedConfigStore implements ConfigStore {
             );
         }
 
+        let storedSharedPasswordVerifier: string | null;
+        try {
+            storedSharedPasswordVerifier = this.#inner.getSharedPasswordVerifier?.() ?? null;
+            if (storedSharedPasswordVerifier !== null) {
+                this.#sharedPasswordAuthority.rotate(storedSharedPasswordVerifier);
+                this.#sharedPasswordVerifier = storedSharedPasswordVerifier;
+                this.#config.password = this.#nextSharedPasswordMarker();
+            }
+        } catch (error) {
+            this.#logger.error(
+                `shared password verifier metadata invalid; result=startup-aborted; ${formatSafeErrorMetadata(error)}`
+            );
+            throw new SecretStorageUnavailableError(
+                "Saved shared-password verifier metadata is invalid. Restore a trusted configuration backup or reset configuration before restarting.",
+                error
+            );
+        }
+
+        const recoverablePasswordOnDiskAtOpen = isNonEmpty(disk.password);
+        const recoverablePasswordEnvelopeAtOpen = this.#envelopes[LEGACY_PASSWORD_SECRET_SPEC.key] !== undefined;
+        if (storedSharedPasswordVerifier === null && recoverablePasswordOnDiskAtOpen) {
+            const plaintext = disk.password;
+            let verifier: string;
+            try {
+                verifier = await createSharedPasswordVerifier(plaintext);
+            } catch (error) {
+                // Running with an unconfigured verifier would make the still-present password look
+                // usable while every request rejects it. Abort this boot and leave the recoverable
+                // row/envelope untouched so the exact migration can retry on the next start.
+                this.#logger.error(
+                    `shared password verifier migration failed; result=startup-aborted; ${formatSafeErrorMetadata(
+                        error
+                    )}`
+                );
+                throw new SecretStorageUnavailableError(
+                    "The saved shared password could not be migrated safely. Existing stored data was preserved; restart to retry or reset the password.",
+                    error
+                );
+            }
+
+            const nextEnvelopes = { ...this.#envelopes };
+            delete nextEnvelopes[LEGACY_PASSWORD_SECRET_SPEC.key];
+            nextEnvelopes[PLAINTEXT_PURGE_PENDING_KEY] = PLAINTEXT_PURGE_PENDING_VALUE;
+            const hydrated = clone(disk);
+            hydrated.password = this.#nextSharedPasswordMarker();
+            await this.#persistRedactedAndSecrets(
+                hydrated,
+                new Set([LEGACY_PASSWORD_SECRET_SPEC.key]),
+                nextEnvelopes,
+                false,
+                { verifier }
+            );
+
+            // Publish verifier authority only after the redaction/verifier transaction commits.
+            this.#sharedPasswordVerifier = verifier;
+            this.#sharedPasswordAuthority.rotate(verifier);
+            this.#envelopes = nextEnvelopes;
+            disk = this.#inner.getConfig();
+            this.#config = clone(disk);
+            this.#config.password = hydrated.password;
+            try {
+                await this.#sharedPasswordAuthority.prime(plaintext);
+            } catch (error) {
+                this.#logger.warn(`shared password verifier cache priming deferred; ${formatSafeErrorMetadata(error)}`);
+            }
+            this.#logger.info("shared password migrated from recoverable database storage");
+        } else if (
+            storedSharedPasswordVerifier !== null &&
+            (recoverablePasswordOnDiskAtOpen || recoverablePasswordEnvelopeAtOpen)
+        ) {
+            const nextEnvelopes = { ...this.#envelopes };
+            delete nextEnvelopes[LEGACY_PASSWORD_SECRET_SPEC.key];
+            nextEnvelopes[PLAINTEXT_PURGE_PENDING_KEY] = PLAINTEXT_PURGE_PENDING_VALUE;
+            await this.#persistRedactedAndSecrets(
+                this.#config,
+                new Set([LEGACY_PASSWORD_SECRET_SPEC.key]),
+                nextEnvelopes,
+                false,
+                { verifier: storedSharedPasswordVerifier }
+            );
+            this.#envelopes = nextEnvelopes;
+            disk = this.#inner.getConfig();
+            this.#config = clone(disk);
+            this.#config.password = this.#nextSharedPasswordMarker();
+            this.#logger.info("shared password recoverable database copy retired");
+        }
+
         // Physical purge does not require the data key. Retry before any Keychain early-return so
         // a locked Keychain cannot strand plaintext bytes left by an interrupted prior migration.
         if (this.#hasPendingPlaintextPurge()) await this.#retryPendingPlaintextPurge();
@@ -447,6 +540,7 @@ export class VaultedConfigStore implements ConfigStore {
             persistedConfigAtOpen: false,
             evaluated: true
         };
+        const initSecretSpecs = this.#sharedPasswordVerifier === null ? LEGACY_SECRET_SPECS : SECRET_SPECS;
         let namespaceEvaluationPending = !namespaceState.evaluated;
         const encryptedAtOpen = this.#hasStoredEncryptedEnvelopes();
         const soleAuthorityEncryptedAtOpen = this.#hasSoleAuthorityEncryptedEnvelopes(disk);
@@ -454,17 +548,8 @@ export class VaultedConfigStore implements ConfigStore {
         // #load on the inner store persists defaults, so a fresh database would look established on
         // its second boot. Commit the one-way marker BEFORE any Keychain early-return to ensure a
         // locked first boot or reset/relaunch can never become eligible to read another app's items.
-        if (
-            namespaceEvaluationPending &&
-            !namespaceState.persistedConfigAtOpen &&
-            !encryptedAtOpen
-        ) {
-            await this.#persistRedactedAndSecrets(
-                disk,
-                new Set<string>(),
-                this.#envelopes,
-                true
-            );
+        if (namespaceEvaluationPending && !namespaceState.persistedConfigAtOpen && !encryptedAtOpen) {
+            await this.#persistRedactedAndSecrets(disk, new Set<string>(), this.#envelopes, true);
             namespaceEvaluationPending = false;
             this.#logger.info("config vault Gator Keychain namespace initialized");
         }
@@ -478,6 +563,9 @@ export class VaultedConfigStore implements ConfigStore {
         if (!available) {
             this.#vaulting = false;
             this.#markEnvelopedSecretsUnavailable();
+            if (this.#sharedPasswordVerifier !== null) {
+                this.#logger.warn("shared password legacy Keychain cleanup deferred; Keychain unavailable");
+            }
             // If disk secrets are already blank, they were likely vaulted by a prior run and are
             // now UNREADABLE (locked/inaccessible keychain) rather than simply unset — say so
             // loudly so an operator isn't left with a silently half-broken server.
@@ -490,10 +578,14 @@ export class VaultedConfigStore implements ConfigStore {
             return;
         }
 
+        if (this.#sharedPasswordVerifier !== null) {
+            await this.#discardRetiredPasswordLegacyItem();
+        }
+
         let legacyCandidates = new Map<string, string>();
         if (namespaceEvaluationPending && !encryptedAtOpen) {
             try {
-                legacyCandidates = await this.#readLegacyPerSecretCandidates(disk);
+                legacyCandidates = await this.#readLegacyPerSecretCandidates(disk, initSecretSpecs);
             } catch (e) {
                 // Do not mint a key or commit the one-way marker when the compatibility inventory
                 // was incomplete. Plaintext remains authoritative and the exact evaluation retries.
@@ -504,16 +596,11 @@ export class VaultedConfigStore implements ConfigStore {
                 return;
             }
 
-            const hasPlaintextCredential = SECRET_SPECS.some(spec => isNonEmpty(spec.read(disk)));
+            const hasPlaintextCredential = initSecretSpecs.some(spec => isNonEmpty(spec.read(disk)));
             if (legacyCandidates.size === 0 && !hasPlaintextCredential) {
                 // Nothing needs a data key. Marking now avoids leaving an unmarked database if key
                 // creation succeeds but a later SQLite write is interrupted.
-                await this.#persistRedactedAndSecrets(
-                    disk,
-                    new Set<string>(),
-                    this.#envelopes,
-                    true
-                );
+                await this.#persistRedactedAndSecrets(disk, new Set<string>(), this.#envelopes, true);
                 namespaceEvaluationPending = false;
                 this.#logger.info("config vault legacy Keychain namespace evaluated; imported=0");
             }
@@ -557,24 +644,48 @@ export class VaultedConfigStore implements ConfigStore {
         // Process each secret independently. Cross-service compatibility reads were completed as
         // one fail-closed inventory above; this phase only encrypts/hydrates in-memory drafts.
         const results = (
-            await Promise.all(
-                SECRET_SPECS.map(spec => this.#initSpec(disk, spec, dataKey, legacyCandidates))
-            )
+            await Promise.all(initSecretSpecs.map(spec => this.#initSpec(disk, spec, dataKey, legacyCandidates)))
         ).filter((result): result is SecretInitResult => result != null);
         const redactKeys = new Set(results.map(result => result.spec.key));
         const migratedPlaintext = results.some(result => !result.legacySource);
+        let migratedSharedPasswordVerifier: string | null = null;
+        let migratedSharedPassword: string | undefined;
+        if (this.#sharedPasswordVerifier === null && isNonEmpty(this.#config.password)) {
+            const plaintext = this.#config.password;
+            try {
+                migratedSharedPasswordVerifier = await createSharedPasswordVerifier(plaintext);
+                migratedSharedPassword = plaintext;
+                delete this.#envelopes[LEGACY_PASSWORD_SECRET_SPEC.key];
+                redactKeys.add(LEGACY_PASSWORD_SECRET_SPEC.key);
+                this.#config.password = this.#nextSharedPasswordMarker();
+            } catch (error) {
+                this.#logger.error(
+                    `shared password verifier migration failed; result=startup-aborted; ${formatSafeErrorMetadata(
+                        error
+                    )}`
+                );
+                throw new SecretStorageUnavailableError(
+                    "The saved shared password could not be migrated safely. Existing stored data was preserved; restart to retry or reset the password.",
+                    error
+                );
+            }
+        }
+        const retiredRecoverablePassword =
+            migratedSharedPasswordVerifier !== null &&
+            (recoverablePasswordOnDiskAtOpen || recoverablePasswordEnvelopeAtOpen);
+        const purgeRequired = migratedPlaintext || retiredRecoverablePassword;
 
-        if (results.length > 0 || namespaceEvaluationPending) {
+        if (results.length > 0 || namespaceEvaluationPending || migratedSharedPasswordVerifier !== null) {
             // #config is hydrated before this full-snapshot write. Re-redact every pre-existing,
             // envelope-backed leaf that was blank on disk, not just the credential migrated during
             // this boot. A failed plaintext migration is deliberately excluded because its disk
             // value remains the only authoritative copy and must never be blanked.
-            for (const spec of SECRET_SPECS) {
+            for (const spec of initSecretSpecs) {
                 if (!isNonEmpty(spec.read(disk)) && this.#envelopes[spec.key] !== undefined) {
                     redactKeys.add(spec.key);
                 }
             }
-            if (migratedPlaintext) {
+            if (purgeRequired) {
                 this.#envelopes[PLAINTEXT_PURGE_PENDING_KEY] = PLAINTEXT_PURGE_PENDING_VALUE;
             }
             // The ciphertext and its redacted public config are one durable unit. Only after that
@@ -584,11 +695,32 @@ export class VaultedConfigStore implements ConfigStore {
                 this.#config,
                 redactKeys,
                 this.#envelopes,
-                namespaceEvaluationPending
+                namespaceEvaluationPending,
+                migratedSharedPasswordVerifier === null ? undefined : { verifier: migratedSharedPasswordVerifier }
             );
+            if (migratedSharedPasswordVerifier !== null) {
+                this.#sharedPasswordVerifier = migratedSharedPasswordVerifier;
+                this.#sharedPasswordAuthority.rotate(migratedSharedPasswordVerifier);
+                if (migratedSharedPassword !== undefined) {
+                    try {
+                        await this.#sharedPasswordAuthority.prime(migratedSharedPassword);
+                    } catch (error) {
+                        this.#logger.warn(
+                            `shared password verifier cache priming deferred; ${formatSafeErrorMetadata(error)}`
+                        );
+                    }
+                }
+            }
             await Promise.all(
                 results.map(async result => {
-                    await this.#discardLegacyItem(result.spec);
+                    if (
+                        result.spec.key === LEGACY_PASSWORD_SECRET_SPEC.key &&
+                        migratedSharedPasswordVerifier !== null
+                    ) {
+                        await this.#discardRetiredPasswordLegacyItem();
+                    } else {
+                        await this.#discardLegacyItem(result.spec);
+                    }
                     if (result.legacySource) {
                         this.#logger.info(
                             `config vault legacy credential migrated; kind=${reviewedSecretLabel(result.spec)}`
@@ -604,8 +736,8 @@ export class VaultedConfigStore implements ConfigStore {
                 );
             }
             let purgeCompleted = true;
-            if (migratedPlaintext) purgeCompleted = await this.#retryPendingPlaintextPurge();
-            if (migratedPlaintext && !purgeCompleted) {
+            if (purgeRequired) purgeCompleted = await this.#retryPendingPlaintextPurge();
+            if (purgeRequired && !purgeCompleted) {
                 this.#logger.warn("config vault commit completed; plaintext purge remains pending");
             } else {
                 this.#logger.info("config vault migration completed");
@@ -615,7 +747,7 @@ export class VaultedConfigStore implements ConfigStore {
 
     /** Mark every reviewed ciphertext leaf as unreadable for this process. */
     #markEnvelopedSecretsUnavailable(): void {
-        for (const spec of SECRET_SPECS) {
+        for (const spec of LEGACY_SECRET_SPECS) {
             if (this.#envelopes[spec.key] !== undefined) this.#unavailableSecrets.add(spec.key);
         }
     }
@@ -633,7 +765,7 @@ export class VaultedConfigStore implements ConfigStore {
     #hasSoleAuthorityEncryptedEnvelopes(disk: Config): boolean {
         for (const key of Object.keys(this.#envelopes)) {
             if (key === PLAINTEXT_PURGE_PENDING_KEY) continue;
-            const currentSpec = SECRET_SPECS.find(spec => spec.key === key);
+            const currentSpec = LEGACY_SECRET_SPECS.find(spec => spec.key === key);
             if (!currentSpec || !isNonEmpty(currentSpec.read(disk))) return true;
         }
         return (this.#inner.getExternalSecretEnvelopes?.().length ?? 0) > 0;
@@ -643,7 +775,7 @@ export class VaultedConfigStore implements ConfigStore {
     #verifyExistingEnvelopes(disk: Config, dataKey: string): void {
         for (const [key, envelope] of Object.entries(this.#envelopes)) {
             if (key === PLAINTEXT_PURGE_PENDING_KEY) continue;
-            const currentSpec = SECRET_SPECS.find(spec => spec.key === key);
+            const currentSpec = LEGACY_SECRET_SPECS.find(spec => spec.key === key);
             // A known nonempty disk leaf is independently recoverable and is about to replace its
             // stale envelope. Unknown keys have no safe plaintext mapping in this older build, so
             // they must authenticate too; otherwise a downgrade could silently split the vault.
@@ -797,12 +929,12 @@ export class VaultedConfigStore implements ConfigStore {
      * Inventory the old shared service exactly once for an established, pre-envelope Gator DB.
      * Every operation is a read; rejected/accepted items remain untouched for a coexisting owner.
      */
-    async #readLegacyPerSecretCandidates(disk: Config): Promise<Map<string, string>> {
+    async #readLegacyPerSecretCandidates(disk: Config, specs: readonly SecretSpec[]): Promise<Map<string, string>> {
         const reader = this.#legacySecrets;
         if (!reader) return new Map();
 
         const entries = await Promise.all(
-            SECRET_SPECS.map(async spec => {
+            specs.map(async spec => {
                 if (isNonEmpty(spec.read(disk))) return null;
                 if (
                     (spec.key === "zrokToken" || spec.key === "zrok_token") &&
@@ -815,17 +947,13 @@ export class VaultedConfigStore implements ConfigStore {
                 if (stored == null || stored.length === 0) return null;
                 const plausible = spec.isPlausible ? spec.isPlausible(stored) : true;
                 if (!plausible) {
-                    this.#logger.error(
-                        `config vault legacy credential rejected; kind=${reviewedSecretLabel(spec)}`
-                    );
+                    this.#logger.error(`config vault legacy credential rejected; kind=${reviewedSecretLabel(spec)}`);
                     return null;
                 }
                 return [spec.key, stored] as const;
             })
         );
-        const candidates = new Map(
-            entries.filter((entry): entry is readonly [string, string] => entry !== null)
-        );
+        const candidates = new Map(entries.filter((entry): entry is readonly [string, string] => entry !== null));
         // The canonical Zrok spelling wins when the old service contains both generations. This
         // avoids preserving two conflicting credentials from a shared compatibility namespace.
         if (candidates.has("zrokToken")) candidates.delete("zrok_token");
@@ -911,6 +1039,22 @@ export class VaultedConfigStore implements ConfigStore {
         }
     }
 
+    /** A durable verifier wins forever, so an obsolete Gator-owned plaintext copy can be retried. */
+    async #discardRetiredPasswordLegacyItem(): Promise<boolean> {
+        try {
+            const existing = await this.#secrets.get(LEGACY_PASSWORD_SECRET_SPEC.account);
+            if (existing == null || existing.length === 0) return true;
+            await this.#secrets.delete(LEGACY_PASSWORD_SECRET_SPEC.account);
+            const readback = await this.#secrets.get(LEGACY_PASSWORD_SECRET_SPEC.account);
+            if (readback != null && readback.length > 0) throw new Error("legacy item remained after deletion");
+            this.#logger.info("shared password legacy Keychain copy retired");
+            return true;
+        } catch (error) {
+            this.#logger.warn(`shared password legacy Keychain cleanup deferred; ${formatSafeErrorMetadata(error)}`);
+            return false;
+        }
+    }
+
     /**
      * Remove a stale Gator-owned per-secret copy before an explicit credential mutation can
      * supersede the current envelope. A thrown delete and a silent no-op both fail closed.
@@ -938,12 +1082,84 @@ export class VaultedConfigStore implements ConfigStore {
     /** Persist a copy of `hydrated` with the `redactKeys` secret leaves blanked (others kept). */
     async #persistRedacted(hydrated: ConfigPersistenceSnapshot, redactKeys: Set<string>): Promise<void> {
         const redacted: ConfigPersistenceSnapshot = clone(hydrated);
-        for (const spec of SECRET_SPECS) {
+        for (const spec of LEGACY_SECRET_SPECS) {
             if (redactKeys.has(spec.key)) spec.redact(redacted);
         }
+        // Defense in depth: a configured authority means config.password is only an in-memory
+        // revision marker. Never rely on every caller remembering to add its redaction key.
+        if (this.#sharedPasswordVerifier !== null) LEGACY_PASSWORD_SECRET_SPEC.redact(redacted);
         // `redacted` is the FULL config (every top-level key present), so the inner store's
         // shallow-merge persists exactly this — secrets blanked, everything else preserved.
         await this.#inner.setConfig(redacted);
+    }
+
+    #nextSharedPasswordMarker(): string {
+        return `__gator_shared_password_configured_v1__:${randomUUID()}`;
+    }
+
+    verifySharedPassword(presented: string | undefined): Promise<SharedPasswordVerification> {
+        return this.#sharedPasswordAuthority.verify(presented);
+    }
+
+    sharedPasswordConfigured(): boolean {
+        return this.#sharedPasswordAuthority.configured;
+    }
+
+    #trackBackgroundMaintenance(task: Promise<void>): void {
+        this.#backgroundMaintenance.add(task);
+        void task.then(
+            () => this.#backgroundMaintenance.delete(task),
+            () => this.#backgroundMaintenance.delete(task)
+        );
+    }
+
+    /**
+     * Defer optional cleanup until the caller has received the committed config and can revoke
+     * old sockets/download grants. A durable purge marker makes interruption safe; purge itself is
+     * inserted into the config write chain so its marker-clear write cannot race a later update.
+     */
+    #scheduleCommittedPasswordMaintenance(options: {
+        submittedPassword?: string;
+        discardLegacyItem: boolean;
+        purgeRecoverableStorage: boolean;
+    }): void {
+        if (options.submittedPassword !== undefined || options.discardLegacyItem) {
+            const credentialMaintenance = new Promise<void>(resolve => setImmediate(resolve))
+                .then(async () => {
+                    if (options.submittedPassword !== undefined) {
+                        try {
+                            await this.#sharedPasswordAuthority.prime(options.submittedPassword);
+                        } catch (error) {
+                            this.#logger.warn(
+                                `shared password verifier cache priming deferred; ${formatSafeErrorMetadata(error)}`
+                            );
+                        }
+                    }
+                    if (options.discardLegacyItem) await this.#discardRetiredPasswordLegacyItem();
+                })
+                .catch(error => {
+                    this.#logger.warn(
+                        `shared password post-commit cleanup deferred; ${formatSafeErrorMetadata(error)}`
+                    );
+                });
+            this.#trackBackgroundMaintenance(credentialMaintenance);
+        }
+
+        if (options.purgeRecoverableStorage) {
+            const purgeMaintenance = new Promise<void>(resolve => setImmediate(resolve))
+                .then(async () => {
+                    const purge = this.#writeChain.then(() => this.#retryPendingPlaintextPurge());
+                    this.#writeChain = purge.then(
+                        () => undefined,
+                        () => undefined
+                    );
+                    await purge;
+                })
+                .catch(error => {
+                    this.#logger.warn(`shared password post-commit purge deferred; ${formatSafeErrorMetadata(error)}`);
+                });
+            this.#trackBackgroundMaintenance(purgeMaintenance);
+        }
     }
 
     getConfig(): Config {
@@ -1045,22 +1261,45 @@ export class VaultedConfigStore implements ConfigStore {
             }
         }
 
+        const passwordPatched = LEGACY_PASSWORD_SECRET_SPEC.hasOwnPatch(normalizedPatch);
         const dataKey = this.#dataKey;
         if (!this.#vaulting || !dataKey) {
-            // A Keychain outage prevents both envelope mutation and verified cleanup of any
-            // historical Gator-owned per-secret item. Treat every explicitly addressed credential
-            // as unsafe, including an apparent no-op clear, until secure storage is usable again.
+            // Password verifier writes do not need the Keychain. Every recoverable-secret mutation
+            // still does, and a mixed patch must remain all-or-nothing.
             const unsafeMutation = SECRET_SPECS.some(
-                spec =>
-                    secretValueChanged(this.#config, merged, spec) ||
-                    spec.hasOwnPatch(normalizedPatch)
+                spec => secretValueChanged(this.#config, merged, spec) || spec.hasOwnPatch(normalizedPatch)
             );
             if (unsafeMutation) {
                 throw new SecretStorageUnavailableError();
             }
-            await this.#inner.setConfig(durable);
-            this.#config = merged;
-            return merged;
+        }
+
+        let nextSharedPasswordVerifier = this.#sharedPasswordVerifier;
+        let submittedPassword: string | undefined;
+        if (passwordPatched) {
+            if (isNonEmpty(merged.password)) {
+                submittedPassword = merged.password;
+                try {
+                    nextSharedPasswordVerifier = await createSharedPasswordVerifier(submittedPassword);
+                } catch (error) {
+                    this.#logger.error(
+                        `shared password verifier creation failed; result=update-rejected; ${formatSafeErrorMetadata(
+                            error
+                        )}`
+                    );
+                    throw new SecretStorageUnavailableError(
+                        "The shared password could not be protected safely. No configuration changes were saved; try again.",
+                        error
+                    );
+                }
+                merged.password = this.#nextSharedPasswordMarker();
+            } else {
+                nextSharedPasswordVerifier = null;
+                merged.password = "";
+            }
+            // This marker exists only to make ConfigService observe a committed rotation. The
+            // legacy-inclusive redaction below guarantees it never crosses the SQLite boundary.
+            durable.password = merged.password;
         }
 
         // Build the next envelope map as a draft. A failure while encrypting one credential must
@@ -1069,6 +1308,57 @@ export class VaultedConfigStore implements ConfigStore {
         const nextEnvelopes = { ...this.#envelopes };
         const redactKeys = new Set<string>();
         let envelopesChanged = false;
+        const retireRecoverablePasswordStorage = passwordPatched || this.#sharedPasswordVerifier !== null;
+        const recoverablePasswordOnDisk = isNonEmpty(this.#inner.getConfig().password);
+        const recoverablePasswordEnvelope = nextEnvelopes[LEGACY_PASSWORD_SECRET_SPEC.key] !== undefined;
+        const retiredRecoverablePassword =
+            retireRecoverablePasswordStorage && (recoverablePasswordOnDisk || recoverablePasswordEnvelope);
+        if (retireRecoverablePasswordStorage) {
+            redactKeys.add(LEGACY_PASSWORD_SECRET_SPEC.key);
+            if (recoverablePasswordEnvelope) {
+                delete nextEnvelopes[LEGACY_PASSWORD_SECRET_SPEC.key];
+                envelopesChanged = true;
+            }
+            if (
+                retiredRecoverablePassword &&
+                nextEnvelopes[PLAINTEXT_PURGE_PENDING_KEY] !== PLAINTEXT_PURGE_PENDING_VALUE
+            ) {
+                nextEnvelopes[PLAINTEXT_PURGE_PENDING_KEY] = PLAINTEXT_PURGE_PENDING_VALUE;
+                envelopesChanged = true;
+            }
+        }
+
+        if (!this.#vaulting || !dataKey) {
+            if (passwordPatched) {
+                await this.#persistRedactedAndSecrets(durable, redactKeys, nextEnvelopes, true, {
+                    verifier: nextSharedPasswordVerifier
+                });
+            } else if (envelopesChanged) {
+                await this.#persistRedactedAndSecrets(durable, redactKeys, nextEnvelopes);
+            } else if (this.#sharedPasswordVerifier !== null) {
+                await this.#persistRedacted(durable, redactKeys);
+            } else {
+                // A legacy password/envelope with no verifier remains untouched while its Keychain
+                // authority is unavailable; an unrelated public update cannot destroy it.
+                await this.#inner.setConfig(durable);
+            }
+
+            this.#envelopes = nextEnvelopes;
+            this.#config = merged;
+            if (passwordPatched) {
+                this.#sharedPasswordVerifier = nextSharedPasswordVerifier;
+                if (nextSharedPasswordVerifier === null) this.#sharedPasswordAuthority.clear();
+                else this.#sharedPasswordAuthority.rotate(nextSharedPasswordVerifier);
+                this.#unavailableSecrets.delete(LEGACY_PASSWORD_SECRET_SPEC.key);
+            }
+            this.#scheduleCommittedPasswordMaintenance({
+                submittedPassword,
+                discardLegacyItem: passwordPatched,
+                purgeRecoverableStorage: retiredRecoverablePassword
+            });
+            return merged;
+        }
+
         const explicitlyMutatedSpecs = SECRET_SPECS.filter(
             spec => spec.hasOwnPatch(normalizedPatch) || secretValueChanged(this.#config, merged, spec)
         );
@@ -1127,7 +1417,11 @@ export class VaultedConfigStore implements ConfigStore {
         // if cleanup or the later transaction fails, while a stale Gator-owned per-secret item can
         // no longer resurrect after a successful clear.
         for (const spec of explicitlyMutatedSpecs) await this.#discardLegacyItemStrict(spec);
-        if (envelopesChanged) {
+        if (passwordPatched) {
+            await this.#persistRedactedAndSecrets(durable, redactKeys, nextEnvelopes, true, {
+                verifier: nextSharedPasswordVerifier
+            });
+        } else if (envelopesChanged) {
             await this.#persistRedactedAndSecrets(durable, redactKeys, nextEnvelopes);
         } else {
             await this.#persistRedacted(durable, redactKeys);
@@ -1135,6 +1429,17 @@ export class VaultedConfigStore implements ConfigStore {
         // Publish neither in-memory draft until its corresponding durable write succeeds.
         this.#envelopes = nextEnvelopes;
         this.#config = merged;
+        if (passwordPatched) {
+            this.#sharedPasswordVerifier = nextSharedPasswordVerifier;
+            if (nextSharedPasswordVerifier === null) this.#sharedPasswordAuthority.clear();
+            else this.#sharedPasswordAuthority.rotate(nextSharedPasswordVerifier);
+            this.#unavailableSecrets.delete(LEGACY_PASSWORD_SECRET_SPEC.key);
+        }
+        this.#scheduleCommittedPasswordMaintenance({
+            submittedPassword,
+            discardLegacyItem: passwordPatched,
+            purgeRecoverableStorage: retiredRecoverablePassword
+        });
         return merged;
     }
 
@@ -1152,24 +1457,46 @@ export class VaultedConfigStore implements ConfigStore {
         hydrated: ConfigPersistenceSnapshot,
         redactKeys: Set<string>,
         envelopes: Record<string, string>,
-        markKeychainNamespaceEvaluated = false
+        markKeychainNamespaceEvaluated = false,
+        sharedPasswordUpdate?: { verifier: string | null }
     ): Promise<void> {
-        const write = markKeychainNamespaceEvaluated
-            ? this.#inner.setConfigAndSecretsAndMarkKeychainNamespaceEvaluated
-            : this.#inner.setConfigAndSecrets;
-        if (!write) {
-            throw new SecretStorageUnavailableError(
-                markKeychainNamespaceEvaluated
-                    ? "The configuration store cannot atomically finalize the Gator Keychain namespace. Existing stored data was preserved."
-                    : "The configuration store cannot atomically persist encrypted credentials. Existing stored data was preserved."
-            );
-        }
         const redacted: ConfigPersistenceSnapshot = clone(hydrated);
-        for (const spec of SECRET_SPECS) {
+        for (const spec of LEGACY_SECRET_SPECS) {
             if (redactKeys.has(spec.key)) spec.redact(redacted);
         }
+        // A verifier update (including clear) and every write under an existing verifier must keep
+        // the non-secret live marker out of the public config row regardless of caller bookkeeping.
+        if (this.#sharedPasswordVerifier !== null || sharedPasswordUpdate !== undefined) {
+            LEGACY_PASSWORD_SECRET_SPEC.redact(redacted);
+        }
         try {
-            await write.call(this.#inner, redacted, envelopes);
+            if (sharedPasswordUpdate) {
+                const write = this.#inner.setConfigAndSecretsAndSharedPasswordVerifier;
+                if (!write) {
+                    throw new SecretStorageUnavailableError(
+                        "The configuration store cannot atomically persist the shared-password verifier. Existing stored data was preserved."
+                    );
+                }
+                await write.call(
+                    this.#inner,
+                    redacted,
+                    envelopes,
+                    sharedPasswordUpdate.verifier,
+                    markKeychainNamespaceEvaluated
+                );
+            } else {
+                const write = markKeychainNamespaceEvaluated
+                    ? this.#inner.setConfigAndSecretsAndMarkKeychainNamespaceEvaluated
+                    : this.#inner.setConfigAndSecrets;
+                if (!write) {
+                    throw new SecretStorageUnavailableError(
+                        markKeychainNamespaceEvaluated
+                            ? "The configuration store cannot atomically finalize the Gator Keychain namespace. Existing stored data was preserved."
+                            : "The configuration store cannot atomically persist encrypted credentials. Existing stored data was preserved."
+                    );
+                }
+                await write.call(this.#inner, redacted, envelopes);
+            }
         } catch (e) {
             if (e instanceof SecretStorageUnavailableError) throw e;
             throw new SecretStorageUnavailableError(
@@ -1189,17 +1516,20 @@ export class VaultedConfigStore implements ConfigStore {
                 device.provider !== "fcm" ||
                 typeof record.pushEncryptionKeyEnvelope !== "string" ||
                 record.pushEncryptionKeyEnvelope.length > DEVICE_PUSH_KEY_ENVELOPE_MAX_BYTES ||
-                Buffer.byteLength(record.pushEncryptionKeyEnvelope, "utf8") >
-                    DEVICE_PUSH_KEY_ENVELOPE_MAX_BYTES
+                Buffer.byteLength(record.pushEncryptionKeyEnvelope, "utf8") > DEVICE_PUSH_KEY_ENVELOPE_MAX_BYTES
             ) {
                 return device;
             }
             try {
-                const pushEncryptionKey = parseSerializedFcmPushEncryptionKey(
+                const pushEncryption = parseSerializedFcmPushEncryptionKeyMaterial(
                     this.secretEnvelopeVault.open(record.pushEncryptionKeyEnvelope)
                 );
-                return pushEncryptionKey !== null
-                    ? { ...device, pushEncryptionKey }
+                return pushEncryption !== null
+                    ? {
+                          ...device,
+                          pushEncryptionKey: pushEncryption.key,
+                          pushEncryptionType: pushEncryption.type
+                      }
                     : device;
             } catch {
                 // Startup inventory already reports an unavailable/mismatched shared key. Delivery
@@ -1230,7 +1560,7 @@ export class VaultedConfigStore implements ConfigStore {
             );
         }
         const envelope = this.secretEnvelopeVault.seal(
-            serializeFcmPushEncryptionKey(device.pushEncryptionKey)
+            serializeFcmPushEncryptionKey(device.pushEncryptionKey, device.pushEncryptionType ?? FCM_ENCRYPTION_TYPE)
         );
         await writePersisted.call(this.#inner, withoutPushEncryptionKey(device), envelope);
     }
@@ -1245,13 +1575,22 @@ export class VaultedConfigStore implements ConfigStore {
 }
 
 function withoutPushEncryptionKey(device: Device): Device {
-    if (device.provider !== "fcm" || device.pushEncryptionKey === undefined) return device;
+    if (device.provider !== "fcm") return device;
     return {
         id: device.id,
         name: device.name,
         createdAt: device.createdAt,
         ...(device.lastActiveAt === undefined ? {} : { lastActiveAt: device.lastActiveAt }),
         provider: "fcm",
-        token: device.token
+        token: device.token,
+        ...(device.pushEncryptionKeyVersion === undefined
+            ? {}
+            : { pushEncryptionKeyVersion: device.pushEncryptionKeyVersion }),
+        ...(device.pushEncryptionRotationId === undefined
+            ? {}
+            : { pushEncryptionRotationId: device.pushEncryptionRotationId }),
+        ...(device.pushEncryptionPreviousKeyExpiresAt === undefined
+            ? {}
+            : { pushEncryptionPreviousKeyExpiresAt: device.pushEncryptionPreviousKeyExpiresAt })
     };
 }

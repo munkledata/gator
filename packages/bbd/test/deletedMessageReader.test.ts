@@ -143,6 +143,48 @@ test("currentMaxDeleteDate returns the DB max (seed source), 0 when empty", () =
     assert.equal(reader.currentMaxDeleteDate(), 300, "max across rows");
 });
 
+test("a deletion remains observable after its referenced chat row disappears", () => {
+    const db = seedWithJoinTable();
+    db.prepare("INSERT INTO chat(ROWID, guid) VALUES (?, ?)").run(999, "chat-that-will-disappear");
+    recover(db, 999, 1, 100);
+    db.prepare("DELETE FROM chat WHERE ROWID = ?").run(999);
+    const reader = new DeletedMessageReader(db);
+
+    assert.equal(reader.currentMaxDeleteDate(), 100, "the startup seed includes chatless tombstones");
+    assert.deepEqual(reader.readCurrentExact(), [
+        {
+            guid: "msg-guid-1",
+            chatGuid: null,
+            deleteDate: 100n
+        }
+    ]);
+    assert.deepEqual(reader.readSince(INITIAL_CURSOR).rows, [
+        {
+            guid: "msg-guid-1",
+            chatGuid: null,
+            deleteDate: 100
+        }
+    ]);
+    assert.deepEqual(reader.readAfterMark(0).rows, [
+        {
+            guid: "msg-guid-1",
+            chatGuid: null,
+            deleteDate: 100
+        }
+    ]);
+
+    const page = reader.readPageAfter(START_PAGE_CURSOR, 500);
+    assert.deepEqual(page.rows, [
+        {
+            guid: "msg-guid-1",
+            chatGuid: null,
+            deleteDate: 100
+        }
+    ]);
+    assert.deepEqual(page.cursor, { deleteDate: 100n, messageRowId: 1n, chatRowId: 999n });
+    assert.equal(page.hasMore, false);
+});
+
 test("readCurrentExact rescans late older rows and preserves nanoseconds above 2^53", () => {
     const db = seedWithJoinTable();
     const newer = 800_000_000_000_000_001n;

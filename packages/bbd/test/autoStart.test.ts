@@ -19,7 +19,16 @@ import fs, {
 import fsp from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { AutoStartService, AUTO_START_LABEL, type AutoStartFs } from "../src/host-platform/autoStart";
+import { EventBus } from "../src/core/bus";
+import type { ConfigEvents } from "../src/config/ConfigService";
+import { InMemoryConfigStore } from "../src/data/config-db/ConfigStore";
+import {
+    AutoStartService,
+    AUTO_START_LABEL,
+    type AutoStartFs,
+    type AutoStartRuntimeStatus
+} from "../src/host-platform/autoStart";
+import { composeAutoStart } from "../src/system/composeAutoStart";
 import type { Logger, LogLevel } from "../src/core/logger";
 
 const AUTO_START_PRIVATE_CANARIES = [
@@ -94,6 +103,58 @@ const nullLogger: Logger = {
     trace() {}, debug() {}, info() {}, warn() {}, error() {}, fatal() {},
     child() { return nullLogger; }
 };
+
+test("composed auto-start health classifies each fixed redacted runtime state", () => {
+    let status: AutoStartRuntimeStatus = { configuredMethod: null, state: "not_reconciled" };
+    let statusReads = 0;
+    const composition = composeAutoStart({
+        configStore: new InMemoryConfigStore(),
+        configBus: new EventBus<ConfigEvents>(),
+        logger: nullLogger,
+        programPath: undefined,
+        reconciler: {
+            async apply() {},
+            status: () => {
+                statusReads += 1;
+                return { ...status };
+            }
+        }
+    });
+    const expectedByState = {
+        not_reconciled: [false, "auto-start has not reconciled", "unhealthy"],
+        reconciling: [false, "auto-start reconciliation is in progress", "degraded"],
+        enabled_next_login: [true, "auto-start is enabled for next login", "healthy"],
+        disabled_next_login: [true, "auto-start is disabled for next login", "healthy"],
+        program_unavailable: [false, "auto-start program is unavailable", "unhealthy"],
+        failed: [false, "auto-start reconciliation failed", "unhealthy"],
+        outcome_unconfirmed: [false, "auto-start reconciliation outcome is unconfirmed", "unhealthy"]
+    } as const;
+    const fixtures: AutoStartRuntimeStatus[] = [
+        { configuredMethod: null, state: "not_reconciled" },
+        { configuredMethod: "login-item", state: "reconciling" },
+        { configuredMethod: "unset", state: "reconciling" },
+        { configuredMethod: "login-item", state: "enabled_next_login" },
+        { configuredMethod: "unset", state: "disabled_next_login" },
+        { configuredMethod: "login-item", state: "program_unavailable" },
+        { configuredMethod: "login-item", state: "failed" },
+        { configuredMethod: "unset", state: "failed" },
+        { configuredMethod: "login-item", state: "outcome_unconfirmed" },
+        { configuredMethod: "unset", state: "outcome_unconfirmed" }
+    ];
+
+    for (const nextStatus of fixtures) {
+        status = nextStatus;
+        const [ok, detail, state] = expectedByState[nextStatus.state];
+        const requirement = nextStatus.configuredMethod === "login-item" ? "required" : "optional";
+        const readsBefore = statusReads;
+        assert.deepEqual(composition.service.health?.(), {
+            ok,
+            detail,
+            classification: { state, requirement }
+        });
+        assert.equal(statusReads, readsBefore + 1, `${nextStatus.state} uses one coherent snapshot`);
+    }
+});
 
 /** In-memory AutoStartFs that records every call and tracks files with a Set of paths. */
 function fakeFs(present: string[] = []) {

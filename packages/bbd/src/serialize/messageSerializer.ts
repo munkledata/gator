@@ -6,12 +6,13 @@ import {
     SCHEDULE_TYPE
 } from "../data/imessage/appleConstants";
 import { attributedBodyText } from "../data/imessage/attributedBody";
-import { parseMessageSummaryInfo } from "../data/imessage/messageSummaryInfo";
+import { buildMessagePartProjection, type MessagePartProjection } from "../data/imessage/messagePartTopology";
+import { parseMessageSummaryMetadata, type MessageSummaryInfo } from "../data/imessage/messageSummaryInfo";
 import { parsePayloadData } from "../data/imessage/payloadData";
 import { serializeAttachment, type AttachmentDimensions } from "./attachmentSerializer";
 import { serializeChat } from "./chatSerializer";
 import { serializeHandle } from "./handleSerializer";
-import type { MessageV1 } from "@bluebubbles/protocol";
+import { MESSAGE_PART_INDEX_MAX, type MessageV1 } from "@bluebubbles/protocol";
 
 /** Optional hydration the chat-messages handler batch-fetches and threads in per message. */
 export interface MessageExtra {
@@ -59,11 +60,78 @@ const bool = (v: unknown): boolean => v === 1 || v === true;
 /** A non-zero numeric column — the 0/absent sentinel that Apple date columns use for "unset". */
 const nonZero = (v: unknown): boolean => typeof v === "number" && v !== 0;
 
+/**
+ * Apple persists a reply target part as `part:range-location:range-length` text (for example
+ * `2:0:0`). Do not use parseInt or silently turn an unknown value into part zero: all three
+ * components must be canonical non-negative safe integers and the actionable part is bounded to
+ * the same ceiling enforced by the client database.
+ */
+export function normalizeThreadOriginatorPart(value: unknown): number | null {
+    if (typeof value !== "string" || value.length === 0 || value.length > 64) return null;
+    const match = /^(0|[1-9]\d*):(0|[1-9]\d*):(0|[1-9]\d*)$/.exec(value);
+    if (!match) return null;
+    const part = Number(match[1]);
+    const rangeLocation = Number(match[2]);
+    const rangeLength = Number(match[3]);
+    if (
+        !Number.isSafeInteger(part) ||
+        !Number.isSafeInteger(rangeLocation) ||
+        !Number.isSafeInteger(rangeLength) ||
+        part > MESSAGE_PART_INDEX_MAX
+    ) {
+        return null;
+    }
+    return part;
+}
+
 /** The `text` column, or — when it's empty (edited messages) — the decoded attributedBody. */
 function textOf(row: Record<string, unknown>): string | null {
     const col = str(row["text"]);
     if (col && col.length > 0) return col;
     return attributedBodyText(row["attributedBody"]);
+}
+
+/** Remove revision bodies that could otherwise disclose a retracted or ambiguously retracted part. */
+function summaryForProjection(
+    summary: MessageSummaryInfo | null,
+    projection: MessagePartProjection
+): MessageSummaryInfo | null {
+    if (!summary || !projection.hasRetractionEvidence || !summary.editedParts) return summary;
+
+    const editedParts: NonNullable<MessageSummaryInfo["editedParts"]> = {};
+    const currentPartIndexes = new Set(projection.topology.currentParts.map(part => part.index));
+    for (const [rawPartIndex, revisions] of Object.entries(summary.editedParts)) {
+        const partIndex = Number(rawPartIndex);
+        if (projection.topology.complete) {
+            // Complete topology may retain history only for a part that is still current.
+            if (currentPartIndexes.has(partIndex)) editedParts[partIndex] = revisions;
+        } else {
+            // Preserve non-content dates for compatibility, but no revision text may survive an
+            // ambiguous removal boundary.
+            editedParts[partIndex] = revisions.map(revision => ({ ...revision, text: null }));
+        }
+    }
+
+    return {
+        ...(Object.keys(editedParts).length > 0 ? { editedParts } : {}),
+        ...(summary.retractedParts ? { retractedParts: summary.retractedParts } : {})
+    };
+}
+
+/** Keep ordinary attachment DTOs only when the complete projection proves they still survive. */
+function attachmentsForProjection(
+    attachments: Record<string, unknown>[],
+    projection: MessagePartProjection
+): Record<string, unknown>[] {
+    if (!projection.hasRetractionEvidence) return attachments;
+    if (!projection.topology.complete) return [];
+    const currentAttachmentGuids = new Set(
+        projection.topology.currentParts.flatMap(part => part.attachmentGuids ?? [])
+    );
+    return attachments.filter(row => {
+        const guid = str(row["guid"]);
+        return guid !== null && currentAttachmentGuids.has(guid);
+    });
 }
 
 /**
@@ -73,6 +141,23 @@ function textOf(row: Record<string, unknown>): string | null {
  */
 export function serializeMessage(row: Record<string, unknown>, extra?: MessageExtra): MessageV1 {
     const pendingScheduled = isPendingScheduled(row);
+    const rawSummary = row["message_summary_info"];
+    const summaryMetadata = parseMessageSummaryMetadata(rawSummary);
+    const partProjection = buildMessagePartProjection({
+        attributedBody: row["attributedBody"],
+        messageSummaryMetadata: summaryMetadata,
+        messageSummaryInfoPresent:
+            Object.prototype.hasOwnProperty.call(row, "message_summary_info") && rawSummary != null,
+        dateRetractedPresent: nonZero(row["date_retracted"]),
+        attachments: extra?.attachments,
+        attachmentsHydrated: Boolean(extra && "attachments" in extra),
+        partCount: row["part_count"]
+    });
+    const serializedText = partProjection.hasRetractionEvidence
+        ? partProjection.topology.complete
+            ? partProjection.currentText
+            : null
+        : textOf(row);
     const out: MessageV1 = {
         guid: str(row["guid"]) ?? "",
         // The chat.db ROWID, exposed under the legacy BlueBubbles field name. The app's
@@ -82,8 +167,13 @@ export function serializeMessage(row: Record<string, unknown>, extra?: MessageEx
         originalROWID: numOrNull(row["ROWID"]),
         // An EDITED message empties the `text` column and keeps its latest text in the
         // attributedBody typedstream — recover it so the edit doesn't serialize blank.
-        text: textOf(row),
-        subject: str(row["subject"]),
+        // A partial retraction must never leak the stale original aggregate body. Only a complete
+        // attributed-body + summary + attachment proof may emit surviving text; full or unknown
+        // topology clears it. Ordinary/non-retracted messages preserve the established fallback.
+        text: serializedText,
+        // Subject is also user-authored message content. It has no per-part ownership metadata,
+        // so any retraction evidence clears it instead of risking disclosure of a removed part.
+        subject: partProjection.hasRetractionEvidence ? null : str(row["subject"]),
         dateCreated: appleDateToUnixMs(numOrNull(row["date"])),
         dateRead: appleDateToUnixMs(numOrNull(row["date_read"])),
         dateDelivered: appleDateToUnixMs(numOrNull(row["date_delivered"])),
@@ -116,24 +206,29 @@ export function serializeMessage(row: Record<string, unknown>, extra?: MessageEx
         balloonBundleId: str(row["balloon_bundle_id"]),
         expressiveSendStyleId: str(row["expressive_send_style_id"]),
         threadOriginatorGuid: str(row["thread_originator_guid"]),
-        partCount: numOrNull(row["part_count"])
+        threadOriginatorPart: str(row["thread_originator_guid"])
+            ? normalizeThreadOriginatorPart(row["thread_originator_part"])
+            : null,
+        partCount: numOrNull(row["part_count"]),
+        messagePartTopology: partProjection.topology
     };
     // Edit history & retracted (unsent) parts (macOS 13+): parse the message_summary_info blob
-    // inline, like textOf()/backgroundChannelGuid. Presence-driven (style (b)) and double-gated —
-    // emitted only when the message is actually edited/unsent (date_edited or date_retracted
-    // non-zero) AND the blob parses to real data. An ordinary message omits the key entirely,
-    // staying byte-identical to before.
-    if (nonZero(row["date_edited"]) || nonZero(row["date_retracted"])) {
-        const summary = parseMessageSummaryInfo(row["message_summary_info"]);
-        if (summary) out.messageSummaryInfo = summary;
-    }
+    // Emit bounded edit/retraction metadata whenever the blob itself proves it. Apple's `rp`
+    // summary can be present before/without a reliable date column, so a date gate would lose the
+    // load-bearing part-removal signal.
+    const safeSummary = summaryForProjection(summaryMetadata?.messageSummaryInfo ?? null, partProjection);
+    if (safeSummary) out.messageSummaryInfo = safeSummary;
     // Rich-link preview (URL balloons): the SENDER's device already fetched the page's
     // title/summary/image and archived it into payload_data — decode it so clients render the
     // link card without re-fetching the URL (which bot-hostile sites serve a blank shell to).
     // Presence-driven (style (b)) and double-gated: emitted only for the URL balloon bundle id
     // AND when the blob decodes to real data (a placeholder RichLink — link sent before its
     // metadata resolved — parses to null). Ordinary messages stay byte-identical to before.
-    if (row["payload_data"] && str(row["balloon_bundle_id"]) === "com.apple.messages.URLBalloonProvider") {
+    if (
+        !partProjection.hasRetractionEvidence &&
+        row["payload_data"] &&
+        str(row["balloon_bundle_id"]) === "com.apple.messages.URLBalloonProvider"
+    ) {
         const payload = parsePayloadData(row["payload_data"]);
         if (payload) out.payloadData = payload;
     }
@@ -146,7 +241,7 @@ export function serializeMessage(row: Record<string, unknown>, extra?: MessageEx
     // to before); a present one always emits, even when empty (`[]` / `null`).
     if (extra && "attachments" in extra) {
         const dims = extra.attachmentDimensions;
-        out.attachments = (extra.attachments ?? []).map(row =>
+        out.attachments = attachmentsForProjection(extra.attachments ?? [], partProjection).map(row =>
             serializeAttachment(row, dims?.get(typeof row["guid"] === "string" ? (row["guid"] as string) : ""))
         );
     }

@@ -1,6 +1,7 @@
 import { X509Certificate } from "node:crypto";
 import { z } from "zod";
 import { defineContractOperation, type Operation, type OperationErrorContract } from "../Operation";
+import { SECRET_STORAGE_UNAVAILABLE_ERROR } from "../operationErrors";
 import type { ConfigService } from "../../config/ConfigService";
 import { DEFAULT_CONFIG, type Config } from "../../config/configSchema";
 import { canonicalizeConfigPatch, toLegacyConfigResponse } from "../../config/configCompatibility";
@@ -107,15 +108,6 @@ function summarizeAdminHealth(services: Readonly<Record<string, HealthStatus>>):
     }
     return { ready, state };
 }
-
-const SECRET_STORAGE_UNAVAILABLE_ERROR = {
-    status: 503,
-    description: "A credential change cannot be stored securely while the macOS Keychain is unavailable.",
-    type: "secret_storage_unavailable",
-    retryable: true,
-    exampleMessage: "Secure credential storage is unavailable. Unlock the macOS login Keychain and try again.",
-    fallbackMessage: "Secure credential storage is unavailable. Unlock the macOS login Keychain and try again."
-} as const satisfies OperationErrorContract;
 
 const CONFIG_PATCH_VALIDATION_MESSAGE = "configuration patch validation failed";
 const CONFIG_PATCH_VALIDATION_ERROR = {
@@ -1320,6 +1312,7 @@ export function buildAdminOperations(deps: AdminOperationDeps): Operation[] {
         defineContractOperation({
             ...AdminDashboardOperations.getPublicIp,
             auth: true,
+            deviceScopes: ["server:read"],
             input: StrictNoInput,
             outputSchema: AdminDashboardOperations.getPublicIp.outputSchema,
             examples: [
@@ -1458,6 +1451,7 @@ export function buildAdminOperations(deps: AdminOperationDeps): Operation[] {
             method: "GET",
             path: "/api/v1/admin/status",
             auth: true,
+            deviceScopes: ["server:read"],
             input: NoInput,
             outputSchema: ServerStatusResultSchema,
             examples: [

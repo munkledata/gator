@@ -51,7 +51,7 @@ export function mountRcsAttachmentRoutes(app: FastifyInstance, deps: RcsAttachme
             }
         },
         async (request, reply) => {
-            const requestAuth = authenticateFastifyRequest(request, deps.auth);
+            const requestAuth = await authenticateFastifyRequest(request, deps.auth);
             // Collapse unauthorized into 404 (same as a missing media) so it isn't a password oracle.
             if (rejectFastifyAuth(reply, requestAuth, { concealUnauthorized: true })) return reply;
 
@@ -100,9 +100,7 @@ async function sendRcsAttachment(
         }
         const total = result.source === "memory" ? result.bytes.length : result.size;
         const signature =
-            result.source === "memory"
-                ? result.bytes.subarray(0, 64)
-                : readAttachmentSignature(result.fd, total);
+            result.source === "memory" ? result.bytes.subarray(0, 64) : readAttachmentSignature(result.fd, total);
         const range = parseRcsRange(request.headers["range"], total);
         // Finish all synchronous inspection before installing attachment headers. A clear/unpair
         // that revoked this generation must receive a clean JSON 404, never stale length, range,
@@ -137,13 +135,7 @@ async function sendRcsAttachment(
         // Positional reads keep that inode and never cross the captured boundary if it later grows.
         const responseStream = bindStreamToAbort(
             Readable.from(
-                readOpenedRange(
-                    result.stream,
-                    result.fd,
-                    range?.start ?? 0,
-                    range?.end ?? total - 1,
-                    result.signal
-                ),
+                readOpenedRange(result.stream, result.fd, range?.start ?? 0, range?.end ?? total - 1, result.signal),
                 { objectMode: false }
             ),
             result.signal

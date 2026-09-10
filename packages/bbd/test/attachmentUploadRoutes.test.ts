@@ -11,6 +11,7 @@ import { Readable } from "node:stream";
 import { fileURLToPath } from "node:url";
 import ts from "typescript";
 import {
+    ATTACHMENT_TEXT_MAX_UTF8_BYTES,
     base64EncodedByteLength,
     DEFAULT_RCS_MEDIA_DISPATCH_CONCURRENCY,
     DEFAULT_RCS_MEDIA_DISPATCH_MAX_ENCODED_BYTES,
@@ -35,7 +36,9 @@ import { OperationRegistry } from "../src/api/registry";
 import {
     IdempotencyCache,
     IdempotencyOutcomeUnknownError,
-    type IdempotencyLease
+    type IdempotencyLease,
+    type IdempotencyPersistence,
+    type StoredIdempotencyEntry
 } from "../src/messaging/IdempotencyCache";
 import { MessageSender, type SendResult } from "../src/messaging/MessageSender";
 import { AppleScriptFallback, type AppleScriptRunner } from "../src/messaging/appleScriptFallback";
@@ -146,10 +149,7 @@ function assertGenericUploadFailure(
     body: Parameters<typeof assertGenericInternalError>[0],
     extraCanaries: readonly string[] = []
 ): string {
-    return assertGenericInternalError(body, [
-        ...Object.values(UPLOAD_PRIVATE_CANARIES),
-        ...extraCanaries
-    ]);
+    return assertGenericInternalError(body, [...Object.values(UPLOAD_PRIVATE_CANARIES), ...extraCanaries]);
 }
 
 function tmpDir(): string {
@@ -261,9 +261,9 @@ function stubSidecarFetch(response: { ok: boolean; status?: number; body?: unkno
             (response.body as Record<string, unknown>)["status"] === "SUCCESS" &&
             typeof requestBody["tmpID"] === "string"
                 ? { ...(response.body as Record<string, unknown>), tmpID: requestBody["tmpID"] }
-                : response.body ?? {};
+                : (response.body ?? {});
         return new Response(JSON.stringify(responseBody), {
-            status: response.ok ? 200 : response.status ?? 500
+            status: response.ok ? 200 : (response.status ?? 500)
         });
     }) as unknown as typeof fetch;
     return { impl, calls };
@@ -310,6 +310,7 @@ function successfulRcsResponseForCall(call: { body: Record<string, unknown> } | 
 
 interface UploadGateHooks {
     onReserve?: (directory: string) => Promise<void> | void;
+    finishManifest?: () => Promise<void> | void;
     releaseManifest?: () => Promise<void> | void;
     deferManifest?: (stagingPath: string) => Promise<void> | void;
     releaseSlot?: () => Promise<void> | void;
@@ -350,6 +351,7 @@ class HookedUploadGate extends UploadConcurrencyGate {
                 deferred = true;
             },
             finish: async () => {
+                await this.#hooks.finishManifest?.();
                 reservedBytes = writtenBytes;
             },
             release: async () => {
@@ -417,11 +419,8 @@ test("legacy buffered attachments use the secure deferred staging lifecycle", as
         const preservedDirectory = path.dirname(preserved.filePath);
         const old = new Date(Date.now() - 60_000);
         fs.utimesSync(preservedDirectory, old, old);
-        const swept = await sweepOldStagingDirs(
-            stagingDir,
-            "gator-upload-",
-            1_000,
-            removedPath => gate.noteStagingPathCleaned(removedPath)
+        const swept = await sweepOldStagingDirs(stagingDir, "gator-upload-", 1_000, removedPath =>
+            gate.noteStagingPathCleaned(removedPath)
         );
         assert.deepEqual(swept, { removed: 1, failed: 0 });
         assert.equal(fs.existsSync(preservedDirectory), false);
@@ -437,7 +436,7 @@ interface BuildOpts {
     stagingDir?: string;
     routeLogger?: Logger;
     password?: string;
-    rcs?: { fetchImpl: typeof fetch };
+    rcs?: { fetchImpl: typeof fetch; mediaPreparationTimeoutMs?: number };
     onRcsSendError?: AttachmentUploadDeps["onRcsSendError"];
     idempotency?: IdempotencyCache<SendResult>;
     rcsActive?: () => boolean;
@@ -452,6 +451,8 @@ interface BuildOpts {
     rcsMediaDispatchGate?: RcsMediaDispatchGate;
     uploadTimeoutMs?: number;
     stageFile?: AttachmentUploadDeps["stageFile"];
+    readStagedUploadFile?: AttachmentUploadDeps["readStagedUploadFile"];
+    captureRcsSender?: (sender: RcsSender) => void;
     multipartFileSize?: number;
 }
 
@@ -469,8 +470,14 @@ async function buildApp(opts: BuildOpts = {}): Promise<FastifyInstance> {
         logger
     );
     const rcsSender = opts.rcs
-        ? new RcsSender({ source: () => ({ baseUrl: () => "http://127.0.0.1:9999", secret: "s3cr3t" }), logger, fetchImpl: opts.rcs.fetchImpl })
+        ? new RcsSender({
+              source: () => ({ baseUrl: () => "http://127.0.0.1:9999", secret: "s3cr3t" }),
+              logger,
+              fetchImpl: opts.rcs.fetchImpl,
+              mediaPreparationTimeoutMs: opts.rcs.mediaPreparationTimeoutMs
+          })
         : null;
+    if (rcsSender) opts.captureRcsSender?.(rcsSender);
     const auth = {
         password: opts.password ?? "pw",
         rateLimiter: opts.rateLimiter,
@@ -493,6 +500,7 @@ async function buildApp(opts: BuildOpts = {}): Promise<FastifyInstance> {
         rcsMediaDispatchGate: opts.rcsMediaDispatchGate,
         uploadTimeoutMs: opts.uploadTimeoutMs,
         stageFile: opts.stageFile,
+        readStagedUploadFile: opts.readStagedUploadFile,
         imessageStagingDir: opts.stagingDir
     });
     await app.ready();
@@ -516,8 +524,7 @@ function multipartBody(fields: Record<string, string>, file?: { name: string; mi
 }
 
 type OrderedMultipartPart =
-    | { type: "field"; name: string; value: string }
-    | { type: "file"; name: string; mime: string; data: string };
+    { type: "field"; name: string; value: string } | { type: "file"; name: string; mime: string; data: string };
 
 function orderedMultipartBody(parts: readonly OrderedMultipartPart[], close = true): Buffer {
     let body = "";
@@ -548,7 +555,10 @@ function multipartBodyWithFiles(
 }
 
 /** Multipart prefix with an open file part: useful for a slow upload or client disconnect. */
-function partialMultipartBody(fields: Record<string, string>, file: { name: string; mime: string; data: string }): Buffer {
+function partialMultipartBody(
+    fields: Record<string, string>,
+    file: { name: string; mime: string; data: string }
+): Buffer {
     const complete = multipartBody(fields, file);
     const closing = Buffer.from(`\r\n--${BOUNDARY}--\r\n`);
     return complete.subarray(0, complete.length - closing.length);
@@ -649,7 +659,7 @@ async function stopFixture(child: ChildProcess): Promise<void> {
     await within(
         "SEC-02 fixture shutdown",
         new Promise<void>((resolve, reject) => {
-            child.once("exit", code => code === 0 ? resolve() : reject(new Error(`fixture exited ${code}`)));
+            child.once("exit", code => (code === 0 ? resolve() : reject(new Error(`fixture exited ${code}`))));
             child.once("error", reject);
         }),
         10_000
@@ -658,18 +668,18 @@ async function stopFixture(child: ChildProcess): Promise<void> {
 
 async function killFixture(child: ChildProcess, stderr: () => string): Promise<void> {
     const exited = new Promise<void>((resolve, reject) => {
-        child.once("exit", (_code, signal) => signal === "SIGKILL"
-            ? resolve()
-            : reject(new Error(`fixture did not exit by SIGKILL; signal=${signal}\n${stderr()}`)));
+        child.once("exit", (_code, signal) =>
+            signal === "SIGKILL"
+                ? resolve()
+                : reject(new Error(`fixture did not exit by SIGKILL; signal=${signal}\n${stderr()}`))
+        );
         child.once("error", reject);
     });
     child.kill("SIGKILL");
     await within("fixture SIGKILL", exited, 10_000);
 }
 
-async function runProcessRace(
-    mode: "coord-known" | "coord-chunked" | "coord-slot"
-): Promise<FixtureMessage[]> {
+async function runProcessRace(mode: "coord-known" | "coord-chunked" | "coord-slot"): Promise<FixtureMessage[]> {
     const stagingDir = tmpDir();
     const children = [spawnCoordinationFixture(mode, stagingDir), spawnCoordinationFixture(mode, stagingDir)];
     const stderr = new Map(children.map(child => [child, ""]));
@@ -682,7 +692,10 @@ async function runProcessRace(
         for (const child of children) child.send?.({ command: "go" });
         return await within(`${mode} process race`, Promise.all(results), 15_000);
     } catch (error) {
-        const detail = children.map(child => stderr.get(child)?.trim()).filter(Boolean).join("\n");
+        const detail = children
+            .map(child => stderr.get(child)?.trim())
+            .filter(Boolean)
+            .join("\n");
         // eslint-disable-next-line preserve-caught-error -- This test boundary replaces fixture failures with process diagnostics.
         throw new Error(`${error instanceof Error ? error.message : String(error)}${detail ? `\n${detail}` : ""}`);
     } finally {
@@ -724,8 +737,12 @@ async function runMemoryFixtureProcess(): Promise<MemoryFixtureReport> {
     });
     let stdout = "";
     let stderr = "";
-    child.stdout?.on("data", chunk => { stdout += String(chunk); });
-    child.stderr?.on("data", chunk => { stderr += String(chunk); });
+    child.stdout?.on("data", chunk => {
+        stdout += String(chunk);
+    });
+    child.stderr?.on("data", chunk => {
+        stderr += String(chunk);
+    });
     const exitCode = await within(
         "RCS process memory fixture",
         new Promise<number | null>((resolve, reject) => {
@@ -738,7 +755,11 @@ async function runMemoryFixtureProcess(): Promise<MemoryFixtureReport> {
         throw error;
     });
     assert.equal(exitCode, 0, `memory fixture failed:\n${stderr}`);
-    const jsonLine = stdout.trim().split("\n").reverse().find(line => line.startsWith("{"));
+    const jsonLine = stdout
+        .trim()
+        .split("\n")
+        .reverse()
+        .find(line => line.startsWith("{"));
     assert.ok(jsonLine, `memory fixture emitted no report:\n${stdout}\n${stderr}`);
     return JSON.parse(jsonLine) as MemoryFixtureReport;
 }
@@ -845,9 +866,7 @@ test("staging reservations are concurrency-safe and release only after cleanup",
     const fulfilled = settled.find(
         (result): result is PromiseFulfilledResult<Awaited<typeof first>> => result.status === "fulfilled"
     );
-    const rejected = settled.find(
-        (result): result is PromiseRejectedResult => result.status === "rejected"
-    );
+    const rejected = settled.find((result): result is PromiseRejectedResult => result.status === "rejected");
     assert.ok(fulfilled);
     assert.ok(rejected);
     assert.ok(rejected.reason instanceof UploadStagingError);
@@ -874,9 +893,13 @@ test("reservation release joins an in-flight growth without leaking local or man
     const stagingDir = tmpDir();
     let statCalls = 0;
     let markGrowthStarted!: () => void;
-    const growthStarted = new Promise<void>(resolve => { markGrowthStarted = resolve; });
+    const growthStarted = new Promise<void>(resolve => {
+        markGrowthStarted = resolve;
+    });
     let releaseGrowth!: () => void;
-    const growthBlocked = new Promise<void>(resolve => { releaseGrowth = resolve; });
+    const growthBlocked = new Promise<void>(resolve => {
+        releaseGrowth = resolve;
+    });
     const gate = new UploadConcurrencyGate({
         maxReservedBytes: 100,
         minFreeBytes: 0,
@@ -911,43 +934,12 @@ test("reservation release joins an in-flight growth without leaking local or man
     }
 });
 
-test("a securely opened zero-link reservation is the only post-open disappearance treated as release", {
-    concurrency: false
-}, async () => {
-    const stagingDir = tmpDir();
-    const gate = new UploadConcurrencyGate({
-        maxReservedBytes: 100,
-        minFreeBytes: 0,
-        statDiskAvailableBytes: async () => 1_000
-    });
-    const first = await gate.reserveStaging(stagingDir, 10);
-    const manifestPath = onlyReservationManifest(stagingDir);
-    const originalLstat = fs.promises.lstat.bind(fs.promises);
-    let releasedWhileOpen = false;
-    let second: UploadStagingReservation | undefined;
-    mock.method(fs.promises, "lstat", async (...args: Parameters<typeof fs.promises.lstat>) => {
-        if (!releasedWhileOpen && path.resolve(String(args[0])) === manifestPath) {
-            releasedWhileOpen = true;
-            await first.release();
-        }
-        return await originalLstat(...args);
-    });
-    try {
-        second = await gate.reserveStaging(stagingDir, 10);
-        assert.equal(releasedWhileOpen, true, "release unlinks after the reader owns a pinned descriptor");
-        assert.equal(gate.reservedBytes, 10, "only the replacement reservation remains charged");
-    } finally {
-        mock.restoreAll();
-        await second?.release();
-        await first.release();
-        fs.rmSync(stagingDir, { recursive: true, force: true });
-    }
-});
-
-test("same-identity one-to-zero link snapshots are rechecked at both coordination read boundaries", {
-    concurrency: false
-}, async () => {
-    for (const boundary of ["initial", "final"] as const) {
+test(
+    "a securely opened zero-link reservation is the only post-open disappearance treated as release",
+    {
+        concurrency: false
+    },
+    async () => {
         const stagingDir = tmpDir();
         const gate = new UploadConcurrencyGate({
             maxReservedBytes: 100,
@@ -957,26 +949,19 @@ test("same-identity one-to-zero link snapshots are rechecked at both coordinatio
         const first = await gate.reserveStaging(stagingDir, 10);
         const manifestPath = onlyReservationManifest(stagingDir);
         const originalLstat = fs.promises.lstat.bind(fs.promises);
-        const releaseOnCall = boundary === "initial" ? 1 : 2;
-        let manifestLstatCalls = 0;
+        let releasedWhileOpen = false;
         let second: UploadStagingReservation | undefined;
         mock.method(fs.promises, "lstat", async (...args: Parameters<typeof fs.promises.lstat>) => {
-            const stats = await originalLstat(...args);
-            if (path.resolve(String(args[0])) !== manifestPath) return stats;
-            manifestLstatCalls += 1;
-            if (manifestLstatCalls !== releaseOnCall) return stats;
-
-            assert.equal(stats.nlink, 1n, `${boundary} pathname snapshot starts linked`);
-            await first.release();
-            // Model Darwin's valid mixed snapshot: the descriptor was sampled at nlink=1, while
-            // this same-inode pathname result observes the completed unlink at nlink=0.
-            Object.defineProperty(stats, "nlink", { value: 0n });
-            return stats;
+            if (!releasedWhileOpen && path.resolve(String(args[0])) === manifestPath) {
+                releasedWhileOpen = true;
+                await first.release();
+            }
+            return await originalLstat(...args);
         });
         try {
             second = await gate.reserveStaging(stagingDir, 10);
-            assert.equal(manifestLstatCalls, releaseOnCall);
-            assert.equal(gate.reservedBytes, 10, `${boundary} release leaves only the new claim`);
+            assert.equal(releasedWhileOpen, true, "release unlinks after the reader owns a pinned descriptor");
+            assert.equal(gate.reservedBytes, 10, "only the replacement reservation remains charged");
         } finally {
             mock.restoreAll();
             await second?.release();
@@ -984,99 +969,153 @@ test("same-identity one-to-zero link snapshots are rechecked at both coordinatio
             fs.rmSync(stagingDir, { recursive: true, force: true });
         }
     }
-});
+);
 
-test("a live replacement identity remains fail-closed instead of looking like zero-link release", {
-    concurrency: false
-}, async () => {
-    const stagingDir = tmpDir();
-    const gate = new UploadConcurrencyGate({
-        maxReservedBytes: 100,
-        minFreeBytes: 0,
-        statDiskAvailableBytes: async () => 1_000
-    });
-    const first = await gate.reserveStaging(stagingDir, 10);
-    const manifestPath = onlyReservationManifest(stagingDir);
-    const replacementPath = path.join(stagingDir, "replacement-reservation.json");
-    fs.writeFileSync(replacementPath, fs.readFileSync(manifestPath), { mode: 0o600 });
-    const originalLstat = fs.promises.lstat.bind(fs.promises);
-    let replacedWhileOpen = false;
-    mock.method(fs.promises, "lstat", async (...args: Parameters<typeof fs.promises.lstat>) => {
-        if (!replacedWhileOpen && path.resolve(String(args[0])) === manifestPath) {
-            replacedWhileOpen = true;
-            fs.renameSync(replacementPath, manifestPath);
+test(
+    "same-identity one-to-zero link snapshots are rechecked at both coordination read boundaries",
+    {
+        concurrency: false
+    },
+    async () => {
+        for (const boundary of ["initial", "final"] as const) {
+            const stagingDir = tmpDir();
+            const gate = new UploadConcurrencyGate({
+                maxReservedBytes: 100,
+                minFreeBytes: 0,
+                statDiskAvailableBytes: async () => 1_000
+            });
+            const first = await gate.reserveStaging(stagingDir, 10);
+            const manifestPath = onlyReservationManifest(stagingDir);
+            const originalLstat = fs.promises.lstat.bind(fs.promises);
+            const releaseOnCall = boundary === "initial" ? 1 : 2;
+            let manifestLstatCalls = 0;
+            let second: UploadStagingReservation | undefined;
+            mock.method(fs.promises, "lstat", async (...args: Parameters<typeof fs.promises.lstat>) => {
+                const stats = await originalLstat(...args);
+                if (path.resolve(String(args[0])) !== manifestPath) return stats;
+                manifestLstatCalls += 1;
+                if (manifestLstatCalls !== releaseOnCall) return stats;
+
+                assert.equal(stats.nlink, 1n, `${boundary} pathname snapshot starts linked`);
+                await first.release();
+                // Model Darwin's valid mixed snapshot: the descriptor was sampled at nlink=1, while
+                // this same-inode pathname result observes the completed unlink at nlink=0.
+                Object.defineProperty(stats, "nlink", { value: 0n });
+                return stats;
+            });
+            try {
+                second = await gate.reserveStaging(stagingDir, 10);
+                assert.equal(manifestLstatCalls, releaseOnCall);
+                assert.equal(gate.reservedBytes, 10, `${boundary} release leaves only the new claim`);
+            } finally {
+                mock.restoreAll();
+                await second?.release();
+                await first.release();
+                fs.rmSync(stagingDir, { recursive: true, force: true });
+            }
         }
-        return await originalLstat(...args);
-    });
-    try {
-        await assert.rejects(
-            () => gate.reserveStaging(stagingDir, 10),
-            (error: unknown) => error instanceof UploadStagingError && error.type === "staging_check_failed"
-        );
-        assert.equal(replacedWhileOpen, true, "the pinned descriptor/path identity race was exercised");
-        assert.equal(fs.existsSync(manifestPath), true, "the untrusted live replacement is preserved");
-    } finally {
-        mock.restoreAll();
-        await first.release();
-        fs.rmSync(stagingDir, { recursive: true, force: true });
     }
-});
+);
 
-test("reservation manifest readers serialize an atomic finish rename through the capacity lock", {
-    concurrency: false
-}, async () => {
-    const stagingDir = tmpDir();
-    const gate = new UploadConcurrencyGate({
-        maxReservedBytes: 1_000,
-        minFreeBytes: 0,
-        statDiskAvailableBytes: async () => 10_000
-    });
-    const first = await gate.reserveStaging(stagingDir, 100);
-    const manifestPath = onlyReservationManifest(stagingDir);
-    const originalIdentity = fs.statSync(manifestPath, { bigint: true }).ino;
-    const readerPaused = deferred<void>();
-    const resumeReader = deferred<void>();
-    const writerLockObserved = deferred<void>();
-    const originalLstat = fs.promises.lstat.bind(fs.promises);
-    let pausedManifestRead = false;
-    let watchWriterLock = false;
-    mock.method(fs.promises, "lstat", async (...args: Parameters<typeof fs.promises.lstat>) => {
-        const target = path.resolve(String(args[0]));
-        if (!pausedManifestRead && target === manifestPath) {
-            pausedManifestRead = true;
-            readerPaused.resolve(undefined);
-            await resumeReader.promise;
-        } else if (watchWriterLock && path.basename(target) === STAGING_CAPACITY_LOCK_FILE) {
-            watchWriterLock = false;
-            writerLockObserved.resolve(undefined);
+test(
+    "a live replacement identity remains fail-closed instead of looking like zero-link release",
+    {
+        concurrency: false
+    },
+    async () => {
+        const stagingDir = tmpDir();
+        const gate = new UploadConcurrencyGate({
+            maxReservedBytes: 100,
+            minFreeBytes: 0,
+            statDiskAvailableBytes: async () => 1_000
+        });
+        const first = await gate.reserveStaging(stagingDir, 10);
+        const manifestPath = onlyReservationManifest(stagingDir);
+        const replacementPath = path.join(stagingDir, "replacement-reservation.json");
+        fs.writeFileSync(replacementPath, fs.readFileSync(manifestPath), { mode: 0o600 });
+        const originalLstat = fs.promises.lstat.bind(fs.promises);
+        let replacedWhileOpen = false;
+        mock.method(fs.promises, "lstat", async (...args: Parameters<typeof fs.promises.lstat>) => {
+            if (!replacedWhileOpen && path.resolve(String(args[0])) === manifestPath) {
+                replacedWhileOpen = true;
+                fs.renameSync(replacementPath, manifestPath);
+            }
+            return await originalLstat(...args);
+        });
+        try {
+            await assert.rejects(
+                () => gate.reserveStaging(stagingDir, 10),
+                (error: unknown) => error instanceof UploadStagingError && error.type === "staging_check_failed"
+            );
+            assert.equal(replacedWhileOpen, true, "the pinned descriptor/path identity race was exercised");
+            assert.equal(fs.existsSync(manifestPath), true, "the untrusted live replacement is preserved");
+        } finally {
+            mock.restoreAll();
+            await first.release();
+            fs.rmSync(stagingDir, { recursive: true, force: true });
         }
-        return await originalLstat(...args);
-    });
-
-    let second: UploadStagingReservation | undefined;
-    try {
-        const secondAttempt = gate.reserveStaging(stagingDir, 1);
-        await within("the pinned reservation reader", readerPaused.promise);
-        watchWriterLock = true;
-        const finishAttempt = first.finish();
-        await within("finish to participate in the capacity lock", writerLockObserved.promise);
-        assert.equal(
-            fs.statSync(manifestPath, { bigint: true }).ino,
-            originalIdentity,
-            "finish cannot rename the manifest while its reader owns the capacity lock"
-        );
-        resumeReader.resolve(undefined);
-        [second] = await Promise.all([secondAttempt, finishAttempt.then(() => undefined)]);
-        assert.equal(first.reservedBytes, 0);
-        assert.equal(gate.reservedBytes, 1);
-    } finally {
-        resumeReader.resolve(undefined);
-        mock.restoreAll();
-        await second?.release();
-        await first.release();
-        fs.rmSync(stagingDir, { recursive: true, force: true });
     }
-});
+);
+
+test(
+    "reservation manifest readers serialize an atomic finish rename through the capacity lock",
+    {
+        concurrency: false
+    },
+    async () => {
+        const stagingDir = tmpDir();
+        const gate = new UploadConcurrencyGate({
+            maxReservedBytes: 1_000,
+            minFreeBytes: 0,
+            statDiskAvailableBytes: async () => 10_000
+        });
+        const first = await gate.reserveStaging(stagingDir, 100);
+        const manifestPath = onlyReservationManifest(stagingDir);
+        const originalIdentity = fs.statSync(manifestPath, { bigint: true }).ino;
+        const readerPaused = deferred<void>();
+        const resumeReader = deferred<void>();
+        const writerLockObserved = deferred<void>();
+        const originalLstat = fs.promises.lstat.bind(fs.promises);
+        let pausedManifestRead = false;
+        let watchWriterLock = false;
+        mock.method(fs.promises, "lstat", async (...args: Parameters<typeof fs.promises.lstat>) => {
+            const target = path.resolve(String(args[0]));
+            if (!pausedManifestRead && target === manifestPath) {
+                pausedManifestRead = true;
+                readerPaused.resolve(undefined);
+                await resumeReader.promise;
+            } else if (watchWriterLock && path.basename(target) === STAGING_CAPACITY_LOCK_FILE) {
+                watchWriterLock = false;
+                writerLockObserved.resolve(undefined);
+            }
+            return await originalLstat(...args);
+        });
+
+        let second: UploadStagingReservation | undefined;
+        try {
+            const secondAttempt = gate.reserveStaging(stagingDir, 1);
+            await within("the pinned reservation reader", readerPaused.promise);
+            watchWriterLock = true;
+            const finishAttempt = first.finish();
+            await within("finish to participate in the capacity lock", writerLockObserved.promise);
+            assert.equal(
+                fs.statSync(manifestPath, { bigint: true }).ino,
+                originalIdentity,
+                "finish cannot rename the manifest while its reader owns the capacity lock"
+            );
+            resumeReader.resolve(undefined);
+            [second] = await Promise.all([secondAttempt, finishAttempt.then(() => undefined)]);
+            assert.equal(first.reservedBytes, 0);
+            assert.equal(gate.reservedBytes, 1);
+        } finally {
+            resumeReader.resolve(undefined);
+            mock.restoreAll();
+            await second?.release();
+            await first.release();
+            fs.rmSync(stagingDir, { recursive: true, force: true });
+        }
+    }
+);
 
 test("set-path, defer, and finish all take the capacity lock and commit only after success", async () => {
     const stagingDir = tmpDir();
@@ -1121,7 +1160,10 @@ test("set-path, defer, and finish all take the capacity lock and commit only aft
             ]),
             3_000
         );
-        assert.equal(blocked.every(result => result.status === "rejected"), true);
+        assert.equal(
+            blocked.every(result => result.status === "rejected"),
+            true
+        );
         for (const result of blocked) {
             assert.ok(result.status === "rejected");
             assert.ok(result.reason instanceof UploadStagingError);
@@ -1133,8 +1175,13 @@ test("set-path, defer, and finish all take the capacity lock and commit only aft
         const recordsBeforeRetry = fs
             .readdirSync(path.join(fs.realpathSync(stagingDir), STAGING_COORDINATION_DIRECTORY))
             .filter(name => name.startsWith("reservation-"))
-            .map(name => fs.readFileSync(path.join(fs.realpathSync(stagingDir), STAGING_COORDINATION_DIRECTORY, name), "utf8"));
-        assert.equal(recordsBeforeRetry.some(record => record.includes(fs.realpathSync(setPath))), false);
+            .map(name =>
+                fs.readFileSync(path.join(fs.realpathSync(stagingDir), STAGING_COORDINATION_DIRECTORY, name), "utf8")
+            );
+        assert.equal(
+            recordsBeforeRetry.some(record => record.includes(fs.realpathSync(setPath))),
+            false
+        );
 
         releaseHolder.resolve(undefined);
         holder = await holderAttempt;
@@ -1153,68 +1200,70 @@ test("set-path, defer, and finish all take the capacity lock and commit only aft
         releaseHolder.resolve(undefined);
         await holderAttempt.then(value => value.release()).catch(() => {});
         await holder?.release();
-        await Promise.all([
-            setReservation.release(),
-            deferredReservation.release(),
-            finishReservation.release()
-        ]);
+        await Promise.all([setReservation.release(), deferredReservation.release(), finishReservation.release()]);
         fs.rmSync(stagingDir, { recursive: true, force: true });
     }
 });
 
-test("release joins an in-flight metadata rename before unlinking its manifest", {
-    concurrency: false
-}, async () => {
-    const stagingDir = tmpDir();
-    const gate = new UploadConcurrencyGate({
-        maxReservedBytes: 100,
-        minFreeBytes: 0,
-        statDiskAvailableBytes: async () => 1_000
-    });
-    const reservation = await gate.reserveStaging(stagingDir, 10);
-    reservation.noteWritten(4);
-    const manifestPath = onlyReservationManifest(stagingDir);
-    const renameStarted = deferred<void>();
-    const allowRename = deferred<void>();
-    const originalRename = fs.promises.rename.bind(fs.promises);
-    let intercepted = false;
-    mock.method(fs.promises, "rename", async (...args: Parameters<typeof fs.promises.rename>) => {
-        if (!intercepted && path.resolve(String(args[1])) === manifestPath) {
-            intercepted = true;
-            renameStarted.resolve(undefined);
-            await allowRename.promise;
+test(
+    "release joins an in-flight metadata rename before unlinking its manifest",
+    {
+        concurrency: false
+    },
+    async () => {
+        const stagingDir = tmpDir();
+        const gate = new UploadConcurrencyGate({
+            maxReservedBytes: 100,
+            minFreeBytes: 0,
+            statDiskAvailableBytes: async () => 1_000
+        });
+        const reservation = await gate.reserveStaging(stagingDir, 10);
+        reservation.noteWritten(4);
+        const manifestPath = onlyReservationManifest(stagingDir);
+        const renameStarted = deferred<void>();
+        const allowRename = deferred<void>();
+        const originalRename = fs.promises.rename.bind(fs.promises);
+        let intercepted = false;
+        mock.method(fs.promises, "rename", async (...args: Parameters<typeof fs.promises.rename>) => {
+            if (!intercepted && path.resolve(String(args[1])) === manifestPath) {
+                intercepted = true;
+                renameStarted.resolve(undefined);
+                await allowRename.promise;
+            }
+            return await originalRename(...args);
+        });
+
+        try {
+            const finishAttempt = reservation.finish();
+            await within("the blocked metadata rename", renameStarted.promise);
+            assert.equal(reservation.reservedBytes, 10, "memory waits for the durable manifest replacement");
+            assert.equal(gate.reservedBytes, 10, "aggregate accounting waits for the durable replacement");
+
+            let releaseSettled = false;
+            const releaseAttempt = reservation.release().then(() => {
+                releaseSettled = true;
+            });
+            await new Promise(resolve => setImmediate(resolve));
+            assert.equal(releaseSettled, false, "release joins the already-started metadata transition");
+            allowRename.resolve(undefined);
+            await Promise.all([finishAttempt, releaseAttempt]);
+
+            assert.equal(reservation.reservedBytes, 0);
+            assert.equal(gate.reservedBytes, 0);
+            const ledger = path.join(fs.realpathSync(stagingDir), STAGING_COORDINATION_DIRECTORY);
+            assert.equal(
+                fs.readdirSync(ledger).some(name => name.startsWith("reservation-") || name.startsWith("candidate-")),
+                false,
+                "the joined writer cannot resurrect the released manifest"
+            );
+        } finally {
+            allowRename.resolve(undefined);
+            mock.restoreAll();
+            await reservation.release();
+            fs.rmSync(stagingDir, { recursive: true, force: true });
         }
-        return await originalRename(...args);
-    });
-
-    try {
-        const finishAttempt = reservation.finish();
-        await within("the blocked metadata rename", renameStarted.promise);
-        assert.equal(reservation.reservedBytes, 10, "memory waits for the durable manifest replacement");
-        assert.equal(gate.reservedBytes, 10, "aggregate accounting waits for the durable replacement");
-
-        let releaseSettled = false;
-        const releaseAttempt = reservation.release().then(() => { releaseSettled = true; });
-        await new Promise(resolve => setImmediate(resolve));
-        assert.equal(releaseSettled, false, "release joins the already-started metadata transition");
-        allowRename.resolve(undefined);
-        await Promise.all([finishAttempt, releaseAttempt]);
-
-        assert.equal(reservation.reservedBytes, 0);
-        assert.equal(gate.reservedBytes, 0);
-        const ledger = path.join(fs.realpathSync(stagingDir), STAGING_COORDINATION_DIRECTORY);
-        assert.equal(
-            fs.readdirSync(ledger).some(name => name.startsWith("reservation-") || name.startsWith("candidate-")),
-            false,
-            "the joined writer cannot resurrect the released manifest"
-        );
-    } finally {
-        allowRename.resolve(undefined);
-        mock.restoreAll();
-        await reservation.release();
-        fs.rmSync(stagingDir, { recursive: true, force: true });
     }
-});
+);
 
 test("an owner gate releases local deferred accounting after another gate removes the path", async () => {
     const stagingDir = tmpDir();
@@ -1271,10 +1320,7 @@ test("independent gates share filesystem quota, chunk growth, and upload slots",
 
         const firstChunked = await firstGate.reserveStaging(stagingDir);
         const secondChunked = await secondGate.reserveStaging(stagingDir);
-        const growth = await Promise.allSettled([
-            firstChunked.prepareWrite(60),
-            secondChunked.prepareWrite(60)
-        ]);
+        const growth = await Promise.allSettled([firstChunked.prepareWrite(60), secondChunked.prepareWrite(60)]);
         assert.equal(growth.filter(result => result.status === "fulfilled").length, 1);
         const growthFailure = growth.find(result => result.status === "rejected") as PromiseRejectedResult;
         assert.ok(growthFailure.reason instanceof UploadStagingError);
@@ -1282,10 +1328,7 @@ test("independent gates share filesystem quota, chunk growth, and upload slots",
         await firstChunked.release();
         await secondChunked.release();
 
-        const slots = await Promise.all([
-            firstGate.tryAcquire(stagingDir),
-            secondGate.tryAcquire(stagingDir)
-        ]);
+        const slots = await Promise.all([firstGate.tryAcquire(stagingDir), secondGate.tryAcquire(stagingDir)]);
         assert.equal(slots.filter(Boolean).length, 1, "only one cross-instance upload slot is admitted");
         for (const release of slots) await release?.();
     } finally {
@@ -1309,13 +1352,17 @@ test("the kernel capacity lock is released automatically when its owner process 
     const stagingDir = tmpDir();
     const child = spawnCoordinationFixture("coord-lock-crash", stagingDir);
     let stderr = "";
-    child.stderr?.on("data", chunk => { stderr += String(chunk); });
+    child.stderr?.on("data", chunk => {
+        stderr += String(chunk);
+    });
     try {
         await within("crash fixture to acquire the kernel lock", waitForFixtureMessage(child, "ready"), 10_000);
         const exited = new Promise<void>((resolve, reject) => {
-            child.once("exit", (_code, signal) => signal === "SIGKILL"
-                ? resolve()
-                : reject(new Error(`crash fixture exited unexpectedly; signal=${signal}\n${stderr}`)));
+            child.once("exit", (_code, signal) =>
+                signal === "SIGKILL"
+                    ? resolve()
+                    : reject(new Error(`crash fixture exited unexpectedly; signal=${signal}\n${stderr}`))
+            );
             child.once("error", reject);
         });
         child.kill("SIGKILL");
@@ -1534,10 +1581,7 @@ test("invalid owned-pattern manifests fail closed and are preserved", async () =
         await initial.release();
         const ledger = path.join(stagingDir, STAGING_COORDINATION_DIRECTORY);
 
-        const corruptReservation = path.join(
-            ledger,
-            "reservation-22222222-2222-4222-8222-222222222222.json"
-        );
+        const corruptReservation = path.join(ledger, "reservation-22222222-2222-4222-8222-222222222222.json");
         fs.writeFileSync(corruptReservation, "not-json", { mode: 0o600 });
         await assert.rejects(
             () => gate.reserveStaging(stagingDir, 1),
@@ -1551,16 +1595,20 @@ test("invalid owned-pattern manifests fail closed and are preserved", async () =
         fs.writeFileSync(path.join(undercountedPath, "payload"), Buffer.alloc(2));
         const undercountedOwner = "44444444-4444-4444-8444-444444444444";
         const undercountedReservation = path.join(ledger, `reservation-${undercountedOwner}.json`);
-        fs.writeFileSync(undercountedReservation, JSON.stringify({
-            version: 1,
-            kind: "reservation",
-            ownerId: undercountedOwner,
-            pid: process.pid,
-            createdAt: Date.now(),
-            updatedAt: Date.now(),
-            reservedBytes: 1,
-            stagingPath: undercountedPath
-        }), { mode: 0o600 });
+        fs.writeFileSync(
+            undercountedReservation,
+            JSON.stringify({
+                version: 1,
+                kind: "reservation",
+                ownerId: undercountedOwner,
+                pid: process.pid,
+                createdAt: Date.now(),
+                updatedAt: Date.now(),
+                reservedBytes: 1,
+                stagingPath: undercountedPath
+            }),
+            { mode: 0o600 }
+        );
         await assert.rejects(
             () => gate.reserveStaging(stagingDir, 1),
             (error: unknown) => error instanceof UploadStagingError && error.type === "staging_check_failed"
@@ -1573,16 +1621,20 @@ test("invalid owned-pattern manifests fail closed and are preserved", async () =
         fs.mkdirSync(nestedPath, { recursive: true });
         fs.writeFileSync(path.join(nestedPath, "payload"), "X");
         const nestedReservation = path.join(ledger, `reservation-${nestedOwner}.json`);
-        fs.writeFileSync(nestedReservation, JSON.stringify({
-            version: 1,
-            kind: "reservation",
-            ownerId: nestedOwner,
-            pid: process.pid,
-            createdAt: Date.now(),
-            updatedAt: Date.now(),
-            reservedBytes: 1,
-            stagingPath: nestedPath
-        }), { mode: 0o600 });
+        fs.writeFileSync(
+            nestedReservation,
+            JSON.stringify({
+                version: 1,
+                kind: "reservation",
+                ownerId: nestedOwner,
+                pid: process.pid,
+                createdAt: Date.now(),
+                updatedAt: Date.now(),
+                reservedBytes: 1,
+                stagingPath: nestedPath
+            }),
+            { mode: 0o600 }
+        );
         await assert.rejects(
             () => gate.reserveStaging(stagingDir, 1),
             (error: unknown) => error instanceof UploadStagingError && error.type === "staging_check_failed"
@@ -1829,28 +1881,32 @@ test("a hanging statfs probe times out without retaining the kernel capacity loc
     }
 });
 
-test("a preexisting staging-root symlink is rejected without touching its canary", {
-    skip: process.platform === "darwin" ? false : "macOS staging hardening test"
-}, async () => {
-    const parent = tmpDir();
-    const target = tmpDir();
-    const configuredRoot = path.join(parent, "uploads");
-    const canary = path.join(target, "canary.txt");
-    fs.writeFileSync(canary, "untouched");
-    fs.symlinkSync(target, configuredRoot);
-    const gate = new UploadConcurrencyGate({ minFreeBytes: 0 });
-    try {
-        await assert.rejects(
-            () => gate.reserveStaging(configuredRoot, 1),
-            (error: unknown) => error instanceof UploadStagingError && error.type === "staging_check_failed"
-        );
-        assert.equal(fs.readFileSync(canary, "utf8"), "untouched");
-        assert.deepEqual(fs.readdirSync(target), ["canary.txt"]);
-    } finally {
-        fs.rmSync(parent, { recursive: true, force: true });
-        fs.rmSync(target, { recursive: true, force: true });
+test(
+    "a preexisting staging-root symlink is rejected without touching its canary",
+    {
+        skip: process.platform === "darwin" ? false : "macOS staging hardening test"
+    },
+    async () => {
+        const parent = tmpDir();
+        const target = tmpDir();
+        const configuredRoot = path.join(parent, "uploads");
+        const canary = path.join(target, "canary.txt");
+        fs.writeFileSync(canary, "untouched");
+        fs.symlinkSync(target, configuredRoot);
+        const gate = new UploadConcurrencyGate({ minFreeBytes: 0 });
+        try {
+            await assert.rejects(
+                () => gate.reserveStaging(configuredRoot, 1),
+                (error: unknown) => error instanceof UploadStagingError && error.type === "staging_check_failed"
+            );
+            assert.equal(fs.readFileSync(canary, "utf8"), "untouched");
+            assert.deepEqual(fs.readdirSync(target), ["canary.txt"]);
+        } finally {
+            fs.rmSync(parent, { recursive: true, force: true });
+            fs.rmSync(target, { recursive: true, force: true });
+        }
     }
-});
+);
 
 test("an unreadable direct staging tree fails closed instead of counting as zero bytes", async () => {
     const stagingDir = tmpDir();
@@ -1899,9 +1955,13 @@ test("accounting rejects nested and symlink contents inside owned staging direct
 test("the kernel capacity lock excludes contenders within a bounded wait", async () => {
     const stagingDir = tmpDir();
     let releaseStat!: () => void;
-    const heldStat = new Promise<void>(resolve => { releaseStat = resolve; });
+    const heldStat = new Promise<void>(resolve => {
+        releaseStat = resolve;
+    });
     let statStarted!: () => void;
-    const started = new Promise<void>(resolve => { statStarted = resolve; });
+    const started = new Promise<void>(resolve => {
+        statStarted = resolve;
+    });
     const owner = new UploadConcurrencyGate({
         maxReservedBytes: 100,
         minFreeBytes: 0,
@@ -2006,7 +2066,10 @@ test("restart reconciliation removes a crashed reservation after its staged path
         await sweeper.runOnce();
         assert.equal(fs.existsSync(stagedPath), false);
         const records = fs.readdirSync(path.join(stagingDir, STAGING_COORDINATION_DIRECTORY));
-        assert.equal(records.some(name => name.startsWith("reservation-")), false);
+        assert.equal(
+            records.some(name => name.startsWith("reservation-")),
+            false
+        );
     } finally {
         await sweeper.stop();
         // Deliberately do not call the old in-memory release: this models a dead process.
@@ -2015,17 +2078,14 @@ test("restart reconciliation removes a crashed reservation after its staged path
 });
 
 test("SIGKILL reclaims live-receive claims immediately but preserves an explicit deferred handoff", async () => {
-    const modes = [
-        "lifecycle-slot",
-        "lifecycle-pathless",
-        "lifecycle-receiving",
-        "lifecycle-deferred"
-    ] as const;
+    const modes = ["lifecycle-slot", "lifecycle-pathless", "lifecycle-receiving", "lifecycle-deferred"] as const;
     for (const mode of modes) {
         const stagingDir = tmpDir();
         const child = spawnCoordinationFixture(mode, stagingDir);
         let stderr = "";
-        child.stderr?.on("data", chunk => { stderr += String(chunk); });
+        child.stderr?.on("data", chunk => {
+            stderr += String(chunk);
+        });
         try {
             const ready = await within(`${mode} readiness`, waitForFixtureMessage(child, "ready"), 10_000);
             await killFixture(child, () => stderr);
@@ -2062,7 +2122,9 @@ test("SIGKILL reclaims live-receive claims immediately but preserves an explicit
             }
         } catch (error) {
             // eslint-disable-next-line preserve-caught-error -- This test boundary replaces fixture failures with mode-specific diagnostics.
-            throw new Error(`${mode}: ${error instanceof Error ? error.message : String(error)}${stderr ? `\n${stderr}` : ""}`);
+            throw new Error(
+                `${mode}: ${error instanceof Error ? error.message : String(error)}${stderr ? `\n${stderr}` : ""}`
+            );
         } finally {
             if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
             fs.rmSync(stagingDir, { recursive: true, force: true });
@@ -2244,7 +2306,10 @@ test("iMessage upload: streams to the staging dir, sends BY PATH, and defers cle
             method: "POST",
             url: URL_,
             headers: uploadHeaders(),
-            payload: multipartBody({ chatGuid: "iMessage;-;+1555", tempGuid: "tmp-1" }, { name: "vid.mov", mime: "video/quicktime", data: "MOVBYTES" })
+            payload: multipartBody(
+                { chatGuid: "iMessage;-;+1555", tempGuid: "tmp-1" },
+                { name: "vid.mov", mime: "video/quicktime", data: "MOVBYTES" }
+            )
         });
         assert.equal(res.statusCode, 200);
         assert.equal(res.json().data.guid, "GUID-1");
@@ -2256,7 +2321,10 @@ test("iMessage upload: streams to the staging dir, sends BY PATH, and defers cle
         assert.equal(data.tempGuid, "tmp-1");
         // Sent by path, and the path lives inside the sandbox-readable staging dir.
         const sentPath = String(data.filePath);
-        assert.ok(sentPath.startsWith(`${fs.realpathSync(stagingDir)}${path.sep}`), `helper path ${sentPath} is inside the staging dir`);
+        assert.ok(
+            sentPath.startsWith(`${fs.realpathSync(stagingDir)}${path.sep}`),
+            `helper path ${sentPath} is inside the staging dir`
+        );
         // Deferred cleanup: imagent uploads the file to MMCS AFTER we respond, so it must still exist.
         assert.equal(fs.readFileSync(sentPath, "utf8"), "MOVBYTES");
         assert.equal(uploadGate.reservedBytes, Buffer.byteLength("MOVBYTES"));
@@ -2282,14 +2350,7 @@ test("iMessage deferred cleanup age starts at successful helper handoff", async 
         stagingDir,
         uploadGate,
         stageFile: async (source, filePath, reservation, signal, maxFileBytes, parserFailure) => {
-            const staged = await stageUploadFile(
-                source,
-                filePath,
-                reservation,
-                signal,
-                maxFileBytes,
-                parserFailure
-            );
+            const staged = await stageUploadFile(source, filePath, reservation, signal, maxFileBytes, parserFailure);
             fs.utimesSync(path.dirname(filePath), beforeDispatch, beforeDispatch);
             return staged;
         }
@@ -2348,11 +2409,17 @@ test("a path-traversal filename is flattened to its basename before staging", as
             method: "POST",
             url: URL_,
             headers: uploadHeaders(),
-            payload: multipartBody({ chatGuid: "c" }, { name: "../../evil.bin", mime: "application/octet-stream", data: "X" })
+            payload: multipartBody(
+                { chatGuid: "c" },
+                { name: "../../evil.bin", mime: "application/octet-stream", data: "X" }
+            )
         });
         assert.equal(res.statusCode, 200);
         const sentPath = String((transport.lastRequest?.data as Record<string, unknown>).filePath);
-        assert.ok(sentPath.startsWith(`${fs.realpathSync(stagingDir)}${path.sep}`), "file did not escape the staging dir");
+        assert.ok(
+            sentPath.startsWith(`${fs.realpathSync(stagingDir)}${path.sep}`),
+            "file did not escape the staging dir"
+        );
         assert.equal(path.basename(sentPath), "evil.bin");
     } finally {
         await app.close();
@@ -2365,11 +2432,19 @@ test("stageUploadFile reports a descriptor close failure without an uncaught str
     const simultaneousPath = path.join(stagingDir, "parser-and-close-failure.bin");
     let writtenBytes = 0;
     const reservation: UploadStagingReservation = {
-        get reservedBytes() { return 1_024; },
-        get writtenBytes() { return writtenBytes; },
-        get deferred() { return false; },
+        get reservedBytes() {
+            return 1_024;
+        },
+        get writtenBytes() {
+            return writtenBytes;
+        },
+        get deferred() {
+            return false;
+        },
         async prepareWrite() {},
-        noteWritten(byteLength: number) { writtenBytes += byteLength; },
+        noteWritten(byteLength: number) {
+            writtenBytes += byteLength;
+        },
         async setStagingPath() {},
         async markDeferred() {},
         async finish() {},
@@ -2389,18 +2464,25 @@ test("stageUploadFile reports a descriptor close failure without an uncaught str
     });
     try {
         await assert.rejects(
-            () => stageUploadFile(Readable.from([Buffer.from("payload")]), filePath, reservation, new AbortController().signal),
+            () =>
+                stageUploadFile(
+                    Readable.from([Buffer.from("payload")]),
+                    filePath,
+                    reservation,
+                    new AbortController().signal
+                ),
             /CLOSE_FAIL/
         );
         await assert.rejects(
-            () => stageUploadFile(
-                Readable.from([Buffer.from("payload")]),
-                simultaneousPath,
-                reservation,
-                new AbortController().signal,
-                undefined,
-                Promise.reject(new Error("PARSER_FAIL"))
-            ),
+            () =>
+                stageUploadFile(
+                    Readable.from([Buffer.from("payload")]),
+                    simultaneousPath,
+                    reservation,
+                    new AbortController().signal,
+                    undefined,
+                    Promise.reject(new Error("PARSER_FAIL"))
+                ),
             /PARSER_FAIL/
         );
     } finally {
@@ -2409,80 +2491,88 @@ test("stageUploadFile reports a descriptor close failure without an uncaught str
     }
 });
 
-test("staging file creation never follows or overwrites a preexisting final symlink", {
-    skip: process.platform === "darwin" ? false : "macOS staging hardening test"
-}, async () => {
-    const stagingDir = tmpDir();
-    const canaryDir = tmpDir();
-    const canary = path.join(canaryDir, "canary.txt");
-    fs.writeFileSync(canary, "do-not-overwrite");
-    const transport = new FakeTransport();
-    const app = await buildApp({
-        transport,
-        stagingDir,
-        stageFile: async (source, filePath, reservation, signal, maxFileBytes) => {
-            fs.symlinkSync(canary, filePath);
-            return await stageUploadFile(source, filePath, reservation, signal, maxFileBytes);
-        }
-    });
-    try {
-        const response = await app.inject({
-            method: "POST",
-            url: URL_,
-            headers: uploadHeaders(),
-            payload: multipartBody(
-                { chatGuid: "iMessage;-;+1555" },
-                { name: "payload.bin", mime: "application/octet-stream", data: "REPLACEMENT" }
-            )
+test(
+    "staging file creation never follows or overwrites a preexisting final symlink",
+    {
+        skip: process.platform === "darwin" ? false : "macOS staging hardening test"
+    },
+    async () => {
+        const stagingDir = tmpDir();
+        const canaryDir = tmpDir();
+        const canary = path.join(canaryDir, "canary.txt");
+        fs.writeFileSync(canary, "do-not-overwrite");
+        const transport = new FakeTransport();
+        const app = await buildApp({
+            transport,
+            stagingDir,
+            stageFile: async (source, filePath, reservation, signal, maxFileBytes) => {
+                fs.symlinkSync(canary, filePath);
+                return await stageUploadFile(source, filePath, reservation, signal, maxFileBytes);
+            }
         });
-        assert.equal(response.statusCode, 503);
-        assert.equal(response.json().error.type, "staging_check_failed");
-        assert.equal(fs.readFileSync(canary, "utf8"), "do-not-overwrite");
-        assert.equal(transport.sends, 0);
-    } finally {
-        await app.close();
-        fs.rmSync(stagingDir, { recursive: true, force: true });
-        fs.rmSync(canaryDir, { recursive: true, force: true });
+        try {
+            const response = await app.inject({
+                method: "POST",
+                url: URL_,
+                headers: uploadHeaders(),
+                payload: multipartBody(
+                    { chatGuid: "iMessage;-;+1555" },
+                    { name: "payload.bin", mime: "application/octet-stream", data: "REPLACEMENT" }
+                )
+            });
+            assert.equal(response.statusCode, 503);
+            assert.equal(response.json().error.type, "staging_check_failed");
+            assert.equal(fs.readFileSync(canary, "utf8"), "do-not-overwrite");
+            assert.equal(transport.sends, 0);
+        } finally {
+            await app.close();
+            fs.rmSync(stagingDir, { recursive: true, force: true });
+            fs.rmSync(canaryDir, { recursive: true, force: true });
+        }
     }
-});
+);
 
-test("RCS secure descriptor validation rejects a final-file symlink replacement without reading it", {
-    skip: process.platform === "darwin" ? false : "macOS staging hardening test"
-}, async () => {
-    const stagingDir = tmpDir();
-    const canaryDir = tmpDir();
-    const canary = path.join(canaryDir, "secret.txt");
-    fs.writeFileSync(canary, "never-read-as-media");
-    const { impl, calls } = stubSidecarFetch({ ok: true, body: { status: "SUCCESS", tmpID: "t", type: "RCS" } });
-    const app = await buildApp({
-        rcs: { fetchImpl: impl },
-        stagingDir,
-        stageFile: async (source, filePath, reservation, signal, maxFileBytes) => {
-            const staged = await stageUploadFile(source, filePath, reservation, signal, maxFileBytes);
-            fs.unlinkSync(filePath);
-            fs.symlinkSync(canary, filePath);
-            return staged;
-        }
-    });
-    try {
-        const response = await app.inject({
-            method: "POST",
-            url: URL_,
-            headers: uploadHeaders(),
-            payload: multipartBody(
-                { chatGuid: "RCS;-;conv-1" },
-                { name: "payload.bin", mime: "application/octet-stream", data: "MEDIA" }
-            )
+test(
+    "RCS secure descriptor validation rejects a final-file symlink replacement without reading it",
+    {
+        skip: process.platform === "darwin" ? false : "macOS staging hardening test"
+    },
+    async () => {
+        const stagingDir = tmpDir();
+        const canaryDir = tmpDir();
+        const canary = path.join(canaryDir, "secret.txt");
+        fs.writeFileSync(canary, "never-read-as-media");
+        const { impl, calls } = stubSidecarFetch({ ok: true, body: { status: "SUCCESS", tmpID: "t", type: "RCS" } });
+        const app = await buildApp({
+            rcs: { fetchImpl: impl },
+            stagingDir,
+            stageFile: async (source, filePath, reservation, signal, maxFileBytes) => {
+                const staged = await stageUploadFile(source, filePath, reservation, signal, maxFileBytes);
+                fs.unlinkSync(filePath);
+                fs.symlinkSync(canary, filePath);
+                return staged;
+            }
         });
-        assert.equal(response.statusCode, 500);
-        assert.equal(calls.length, 0);
-        assert.equal(fs.readFileSync(canary, "utf8"), "never-read-as-media");
-    } finally {
-        await app.close();
-        fs.rmSync(stagingDir, { recursive: true, force: true });
-        fs.rmSync(canaryDir, { recursive: true, force: true });
+        try {
+            const response = await app.inject({
+                method: "POST",
+                url: URL_,
+                headers: uploadHeaders(),
+                payload: multipartBody(
+                    { chatGuid: "RCS;-;conv-1" },
+                    { name: "payload.bin", mime: "application/octet-stream", data: "MEDIA" }
+                )
+            });
+            assert.equal(response.statusCode, 500);
+            assert.equal(calls.length, 0);
+            assert.equal(fs.readFileSync(canary, "utf8"), "never-read-as-media");
+        } finally {
+            await app.close();
+            fs.rmSync(stagingDir, { recursive: true, force: true });
+            fs.rmSync(canaryDir, { recursive: true, force: true });
+        }
     }
-});
+);
 
 test("upload concurrency is bounded and the shared slot is released after success", async () => {
     const stagingDir = tmpDir();
@@ -2493,7 +2583,10 @@ test("upload concurrency is bounded and the shared slot is released after succes
             method: "POST",
             url: URL_,
             headers: uploadHeaders(),
-            payload: multipartBody({ chatGuid: "iMessage;-;+1555" }, { name: "a.bin", mime: "application/octet-stream", data: "A" })
+            payload: multipartBody(
+                { chatGuid: "iMessage;-;+1555" },
+                { name: "a.bin", mime: "application/octet-stream", data: "A" }
+            )
         });
     try {
         const firstPromise = send();
@@ -2525,7 +2618,10 @@ test("a failed dispatch removes its staged file and does not leak the upload slo
             method: "POST",
             url: URL_,
             headers: uploadHeaders(),
-            payload: multipartBody({ chatGuid: "iMessage;-;+1555" }, { name: "a.bin", mime: "application/octet-stream", data: "A" })
+            payload: multipartBody(
+                { chatGuid: "iMessage;-;+1555" },
+                { name: "a.bin", mime: "application/octet-stream", data: "A" }
+            )
         });
     try {
         const failed = await send();
@@ -2644,8 +2740,7 @@ test("idempotency outcome-unknown subclasses cannot mutate the public 500 contra
             error: {
                 type: "idempotency_outcome_unknown",
                 retryable: false,
-                message:
-                    "the original send outcome is unknown; the same idempotency key was not dispatched again"
+                message: "the original send outcome is unknown; the same idempotency key was not dispatched again"
             }
         });
         const serialized = response.body;
@@ -2704,10 +2799,7 @@ test("a stalled multipart body times out, removes its partial file, and releases
             "the timeout response is not observable until its partial staging data is removed"
         );
         assert.equal(uploadGate.reservedBytes, 0);
-        assert.equal(
-            assertUploadLogsSafe(routeLogger, [stagingDir]),
-            "warn:attachment upload timed out"
-        );
+        assert.equal(assertUploadLogsSafe(routeLogger, [stagingDir]), "warn:attachment upload timed out");
 
         // Do not reuse the deliberately tiny 100 ms body deadline for a second full request:
         // under parallel suite load, that valid retry can time out on its own and falsely look like
@@ -2737,7 +2829,9 @@ test("a client-aborted upload removes its partial file and does not leak the upl
     let rawAbortedEvents = 0;
     let rawIncompleteCloseEvents = 0;
     app.server.prependListener("request", (rawRequest: IncomingMessage) => {
-        rawRequest.once("aborted", () => { rawAbortedEvents += 1; });
+        rawRequest.once("aborted", () => {
+            rawAbortedEvents += 1;
+        });
         rawRequest.once("close", () => {
             if (!rawRequest.complete) rawIncompleteCloseEvents += 1;
         });
@@ -2775,25 +2869,25 @@ test("a client-aborted upload removes its partial file and does not leak the upl
             // eslint-disable-next-line preserve-caught-error -- This test boundary replaces timeout failures with cleanup diagnostics.
             throw new Error(
                 `${error instanceof Error ? error.message : String(error)}; ` +
-                `staged=${JSON.stringify(stagedUploadDirs(stagingDir))} ` +
-                `reserved=${uploadGate.reservedBytes} records=${JSON.stringify(records)} ` +
-                `rawAborted=${rawAbortedEvents} rawIncompleteClose=${rawIncompleteCloseEvents}`
+                    `staged=${JSON.stringify(stagedUploadDirs(stagingDir))} ` +
+                    `reserved=${uploadGate.reservedBytes} records=${JSON.stringify(records)} ` +
+                    `rawAborted=${rawAbortedEvents} rawIncompleteClose=${rawIncompleteCloseEvents}`
             );
         }
         assert.equal(rawAbortedEvents, 1, "the server observes the request aborted event");
         assert.equal(rawIncompleteCloseEvents, 1, "the server observes the incomplete request closing");
         assert.equal(transport.sends, 0);
         assert.equal(uploadGate.reservedBytes, 0);
-        assert.equal(
-            assertUploadLogsSafe(routeLogger, [stagingDir]),
-            "warn:attachment upload aborted by the client"
-        );
+        assert.equal(assertUploadLogsSafe(routeLogger, [stagingDir]), "warn:attachment upload aborted by the client");
 
         const next = await app.inject({
             method: "POST",
             url: URL_,
             headers: uploadHeaders(),
-            payload: multipartBody({ chatGuid: "iMessage;-;+1555" }, { name: "ok.bin", mime: "application/octet-stream", data: "OK" })
+            payload: multipartBody(
+                { chatGuid: "iMessage;-;+1555" },
+                { name: "ok.bin", mime: "application/octet-stream", data: "OK" }
+            )
         });
         assert.equal(next.statusCode, 200, "the client-abort path returns its gate slot");
     } finally {
@@ -2803,7 +2897,10 @@ test("a client-aborted upload removes its partial file and does not leak the upl
 });
 
 test("RCS upload (no tempGuid) relays base64 and returns BBD's logical correlation id", async () => {
-    const { impl, calls } = stubSidecarFetch({ ok: true, body: { status: "SUCCESS", tmpID: "sidecar-tmp", type: "RCS" } });
+    const { impl, calls } = stubSidecarFetch({
+        ok: true,
+        body: { status: "SUCCESS", tmpID: "sidecar-tmp", type: "RCS" }
+    });
     const uploadGate = new UploadConcurrencyGate();
     const app = await buildApp({ rcs: { fetchImpl: impl }, stagingDir: tmpDir(), uploadGate });
     try {
@@ -2811,7 +2908,10 @@ test("RCS upload (no tempGuid) relays base64 and returns BBD's logical correlati
             method: "POST",
             url: URL_,
             headers: uploadHeaders(),
-            payload: multipartBody({ chatGuid: "RCS;-;conv-1" }, { name: "pic.jpg", mime: "image/jpeg", data: "JPGBYTES" })
+            payload: multipartBody(
+                { chatGuid: "RCS;-;conv-1" },
+                { name: "pic.jpg", mime: "image/jpeg", data: "JPGBYTES" }
+            )
         });
         assert.equal(res.statusCode, 200);
         const correlation = parseRcsAttemptCorrelation(calls[0]?.body.tmpID);
@@ -2830,6 +2930,177 @@ test("RCS upload (no tempGuid) relays base64 and returns BBD's logical correlati
     }
 });
 
+test("RCS streamed upload forwards attachment text exactly through the shared byte limit", async () => {
+    const { impl, calls } = stubSidecarFetch({
+        ok: true,
+        body: { status: "SUCCESS", tmpID: "sidecar-tmp", type: "RCS" }
+    });
+    const stagingDir = tmpDir();
+    const app = await buildApp({ rcs: { fetchImpl: impl }, stagingDir });
+    const exactLimitText = "é".repeat(ATTACHMENT_TEXT_MAX_UTF8_BYTES / 2);
+    try {
+        const response = await app.inject({
+            method: "POST",
+            url: URL_,
+            headers: uploadHeaders(),
+            payload: multipartBody(
+                { chatGuid: "RCS;-;conv-1", text: exactLimitText },
+                { name: "pic.jpg", mime: "image/jpeg", data: "JPG" }
+            )
+        });
+
+        assert.equal(response.statusCode, 200);
+        assert.equal(calls.length, 1);
+        assert.equal(calls[0]!.body.text, exactLimitText, "text is neither trimmed nor truncated");
+        assert.deepEqual(stagedUploadDirs(stagingDir), []);
+    } finally {
+        await app.close();
+        fs.rmSync(stagingDir, { recursive: true, force: true });
+    }
+});
+
+test("streamed attachment text and reply metadata fail closed on unsupported transports", async () => {
+    const { impl, calls } = stubSidecarFetch({
+        ok: true,
+        body: { status: "SUCCESS", tmpID: "sidecar-tmp", type: "RCS" }
+    });
+    const transport = new FakeTransport();
+    const stagingDir = tmpDir();
+    const app = await buildApp({ transport, rcs: { fetchImpl: impl }, stagingDir });
+    const send = (fields: Record<string, string>) =>
+        app.inject({
+            method: "POST",
+            url: URL_,
+            headers: uploadHeaders(),
+            payload: multipartBody(fields, {
+                name: "pic.jpg",
+                mime: "image/jpeg",
+                data: "JPG"
+            })
+        });
+    try {
+        const oversized = await send({
+            chatGuid: "RCS;-;conv-1",
+            text: "x".repeat(ATTACHMENT_TEXT_MAX_UTF8_BYTES + 1)
+        });
+        assert.equal(oversized.statusCode, 400);
+        assert.equal(oversized.json().error.type, "attachment_text_too_large");
+
+        const oversizedLegacySubject = await send({
+            chatGuid: "RCS;-;conv-1",
+            subject: "x".repeat(ATTACHMENT_TEXT_MAX_UTF8_BYTES + 1)
+        });
+        assert.equal(oversizedLegacySubject.statusCode, 400);
+        assert.equal(oversizedLegacySubject.json().error.type, "attachment_text_too_large");
+
+        const empty = await send({ chatGuid: "RCS;-;conv-1", text: "" });
+        assert.equal(empty.statusCode, 400);
+        assert.equal(empty.json().error.type, "invalid_attachment_text");
+
+        const ambiguousCaption = await send({
+            chatGuid: "RCS;-;conv-1",
+            text: "new text",
+            subject: "legacy caption"
+        });
+        assert.equal(ambiguousCaption.statusCode, 400);
+        assert.equal(ambiguousCaption.json().error.type, "attachment_text_subject_conflict");
+
+        const rcsReply = await send({
+            chatGuid: "RCS;-;conv-1",
+            selectedMessageGuid: "reply-target",
+            partIndex: "2"
+        });
+        assert.equal(rcsReply.statusCode, 400);
+        assert.equal(rcsReply.json().error.type, "rcs_reply_unsupported");
+
+        const orphanPart = await send({ chatGuid: "RCS;-;conv-1", partIndex: "2" });
+        assert.equal(orphanPart.statusCode, 400);
+        assert.equal(orphanPart.json().error.type, "part_index_requires_selected_message_guid");
+
+        const nonCanonicalPart = await send({
+            chatGuid: "RCS;-;conv-1",
+            selectedMessageGuid: "reply-target",
+            partIndex: "02"
+        });
+        assert.equal(nonCanonicalPart.statusCode, 400);
+        assert.equal(nonCanonicalPart.json().error.type, "invalid_part_index");
+
+        const imessageText = await send({ chatGuid: "iMessage;-;+1555", text: "not negotiated" });
+        assert.equal(imessageText.statusCode, 400);
+        assert.equal(imessageText.json().error.type, "attachment_text_unsupported");
+        assert.equal(calls.length, 0, "no rejected RCS request reaches the sidecar");
+        assert.deepEqual(stagedUploadDirs(stagingDir), [], "rejected requests release their staging paths");
+
+        const imessageReply = await send({
+            chatGuid: "iMessage;-;+1555",
+            selectedMessageGuid: "reply-target",
+            partIndex: "2"
+        });
+        assert.equal(imessageReply.statusCode, 200);
+        assert.equal(transport.sends, 1);
+        assert.equal(transport.lastRequest?.data?.selectedMessageGuid, "reply-target");
+        assert.equal(transport.lastRequest?.data?.partIndex, 2);
+
+        const duplicateText = await app.inject({
+            method: "POST",
+            url: URL_,
+            headers: uploadHeaders(),
+            payload: orderedMultipartBody([
+                { type: "field", name: "chatGuid", value: "RCS;-;conv-1" },
+                { type: "field", name: "text", value: "first" },
+                { type: "field", name: "text", value: "second" },
+                { type: "file", name: "pic.jpg", mime: "image/jpeg", data: "JPG" }
+            ])
+        });
+        assert.equal(duplicateText.statusCode, 400);
+        assert.equal(duplicateText.json().error.type, "duplicate_attachment_field");
+
+        assert.equal(calls.length, 0, "no rejected RCS request reaches the sidecar");
+        assert.equal(
+            stagedUploadDirs(stagingDir).length,
+            1,
+            "the successful fake iMessage handoff retains only its compatibility staging path"
+        );
+    } finally {
+        await app.close();
+        fs.rmSync(stagingDir, { recursive: true, force: true });
+    }
+});
+
+test("streamed attachment text participates in the idempotency fingerprint", async () => {
+    const { impl, calls } = stubSidecarFetch({
+        ok: true,
+        body: { status: "SUCCESS", tmpID: "sidecar-tmp", type: "RCS" }
+    });
+    const stagingDir = tmpDir();
+    const app = await buildApp({
+        rcs: { fetchImpl: impl },
+        stagingDir,
+        idempotency: new IdempotencyCache<SendResult>()
+    });
+    const send = (text: string) =>
+        app.inject({
+            method: "POST",
+            url: URL_,
+            headers: uploadHeaders(),
+            payload: multipartBody(
+                { chatGuid: "RCS;-;conv-1", tempGuid: "same-logical-send", text },
+                { name: "pic.jpg", mime: "image/jpeg", data: "JPG" }
+            )
+        });
+    try {
+        const first = await send("first caption");
+        const changed = await send("changed caption");
+        assert.equal(first.statusCode, 200);
+        assert.equal(changed.statusCode, 409);
+        assert.equal(changed.json().error.type, "idempotency_key_reused");
+        assert.equal(calls.length, 1, "changed text cannot replay or redispatch under the same key");
+    } finally {
+        await app.close();
+        fs.rmSync(stagingDir, { recursive: true, force: true });
+    }
+});
+
 test("RCS upload (no tempGuid) stays synchronous: a sidecar send failure surfaces as a 500", async () => {
     // Without a tempGuid there is no immediate-ack/background path — the relay is awaited inline,
     // so a sidecar rejection must throw and be caught into the 500 envelope (never a false 200).
@@ -2840,13 +3111,476 @@ test("RCS upload (no tempGuid) stays synchronous: a sidecar send failure surface
             method: "POST",
             url: URL_,
             headers: uploadHeaders(),
-            payload: multipartBody({ chatGuid: "RCS;-;conv-1" }, { name: "pic.jpg", mime: "image/jpeg", data: "JPGBYTES" })
+            payload: multipartBody(
+                { chatGuid: "RCS;-;conv-1" },
+                { name: "pic.jpg", mime: "image/jpeg", data: "JPGBYTES" }
+            )
         });
         assert.equal(res.statusCode, 500);
         assertGenericUploadFailure(res.json());
         assert.equal(calls.length, 1); // it really did dial the sidecar (synchronous relay)
     } finally {
         await app.close();
+    }
+});
+
+test(
+    "RCS preparation rejects an upload timeout that expires during reservation finish",
+    { timeout: 5_000 },
+    async () => {
+        const stagingDir = tmpDir();
+        const uploadTimedOut = deferred<void>();
+        let finishActive = false;
+        let finishCalls = 0;
+        let abortedDuringFinish = false;
+        const uploadGate = new HookedUploadGate({
+            finishManifest: async () => {
+                finishCalls += 1;
+                finishActive = true;
+                try {
+                    await uploadTimedOut.promise;
+                } finally {
+                    finishActive = false;
+                }
+            }
+        });
+        let uploadSignal: AbortSignal | undefined;
+        let rawReadCalls = 0;
+        const { impl, calls } = stubSidecarFetch({
+            ok: true,
+            body: { status: "SUCCESS", tmpID: "replaced-by-stub", type: "RCS" }
+        });
+        const app = await buildApp({
+            rcs: { fetchImpl: impl },
+            stagingDir,
+            uploadGate,
+            uploadTimeoutMs: 250,
+            stageFile: async (source, filePath, reservation, signal, maxFileBytes, parserFailure) => {
+                uploadSignal = signal;
+                const observeTimeout = (): void => {
+                    abortedDuringFinish = finishActive;
+                    uploadTimedOut.resolve(undefined);
+                };
+                if (signal.aborted) observeTimeout();
+                else signal.addEventListener("abort", observeTimeout, { once: true });
+                return await stageUploadFile(source, filePath, reservation, signal, maxFileBytes, parserFailure);
+            },
+            readStagedUploadFile: async () => {
+                rawReadCalls += 1;
+                return Buffer.from("JPG");
+            }
+        });
+
+        try {
+            const response = await within(
+                "the post-finish upload-timeout response",
+                app.inject({
+                    method: "POST",
+                    url: URL_,
+                    headers: uploadHeaders(),
+                    payload: multipartBody(
+                        { chatGuid: "RCS;-;conv-1" },
+                        { name: "pic.jpg", mime: "image/jpeg", data: "JPG" }
+                    )
+                }),
+                3_000
+            );
+            assert.equal(finishCalls, 1, "the reservation finish boundary was exercised");
+            assert.equal(abortedDuringFinish, true, "the upload timer expired while reservation finish was pending");
+            assert.equal(uploadSignal?.aborted, true);
+            assert.equal(rawReadCalls, 0, "expired upload authority cannot start raw RCS preparation");
+            assert.equal(calls.length, 0, "expired upload authority cannot reach the sidecar");
+            assert.equal(response.statusCode, 503);
+            assert.equal(response.json().error.type, "upload_timeout");
+            assert.equal(response.json().error.retryable, true);
+            assert.equal(rawReadCalls, 0);
+            assert.equal(calls.length, 0);
+            assert.deepEqual(stagedUploadDirs(stagingDir), [], "the timed-out upload still cleans its staged file");
+        } finally {
+            uploadTimedOut.resolve(undefined);
+            await app.close();
+            fs.rmSync(stagingDir, { recursive: true, force: true });
+        }
+    }
+);
+
+test(
+    "RCS preparation timeout hands off staging cleanup without blocking a safe same-key retry",
+    { timeout: 3_000 },
+    async () => {
+        const stagingDir = tmpDir();
+        const uploadGate = new UploadConcurrencyGate({
+            maxConcurrent: 1,
+            maxReservedBytes: 1_024,
+            maxStagingObjects: 8,
+            minFreeBytes: 0,
+            statDiskAvailableBytes: async () => 1024 * 1024
+        });
+        const rcsMediaDispatchGate = new RcsMediaDispatchGate({ maxConcurrent: 1, maxEncodedBytes: 64 });
+        const idempotency = new IdempotencyCache<SendResult>();
+        const firstRead = deferred<Buffer>();
+        let firstReadSignal: AbortSignal | undefined;
+        let readCalls = 0;
+        const readStagedUploadFile: NonNullable<AttachmentUploadDeps["readStagedUploadFile"]> = async (
+            _root,
+            _stagingDirectory,
+            _filePath,
+            _expectedFile,
+            _maxBytes,
+            signal
+        ) => {
+            readCalls += 1;
+            if (readCalls === 1) {
+                firstReadSignal = signal;
+                return firstRead.promise;
+            }
+            return Buffer.from("JPG");
+        };
+        const { impl, calls } = stubSidecarFetch({
+            ok: true,
+            body: { status: "SUCCESS", tmpID: "replaced-by-stub", type: "RCS" }
+        });
+        const app = await buildApp({
+            rcs: { fetchImpl: impl, mediaPreparationTimeoutMs: 20 },
+            stagingDir,
+            uploadGate,
+            rcsMediaDispatchGate,
+            idempotency,
+            readStagedUploadFile
+        });
+        const send = () =>
+            app.inject({
+                method: "POST",
+                url: URL_,
+                headers: uploadHeaders(),
+                payload: multipartBody(
+                    { chatGuid: "RCS;-;conv-1", tempGuid: "tmp-preparation-timeout" },
+                    { name: "pic.jpg", mime: "image/jpeg", data: "JPG" }
+                )
+            });
+
+        try {
+            const first = await within("the preparation-timeout response", send());
+            assert.equal(first.statusCode, 503);
+            assert.equal(first.json().error.type, "media_preparation_timeout");
+            assert.equal(first.json().error.retryable, true);
+            assert.equal(
+                first.json().error.message,
+                "RCS media preparation timed out before dispatch; delivery was not attempted"
+            );
+            assert.ok(firstReadSignal);
+            assert.equal(firstReadSignal.aborted, true, "the staged loader receives deadline cancellation");
+            assert.equal(calls.length, 0, "the deadline wins before any sidecar request");
+            assert.equal(stagedUploadDirs(stagingDir).length, 1, "raw I/O still owns its staged source");
+            assert.equal(uploadGate.reservedBytes, 3, "staging bytes remain reserved for raw I/O");
+            assert.equal(rcsMediaDispatchGate.active, 1, "media capacity remains charged to raw I/O");
+            assert.equal(rcsMediaDispatchGate.reservedEncodedBytes, base64EncodedByteLength(3));
+
+            const busyRetry = await within("the retry through the released upload slot", send());
+            assert.equal(busyRetry.statusCode, 503);
+            assert.equal(
+                busyRetry.json().error.type,
+                "rcs_dispatch_busy",
+                "the same key was evicted and reached the still-charged media gate"
+            );
+            assert.equal(stagedUploadDirs(stagingDir).length, 1, "the retry cleans only its own staged copy");
+            assert.equal(uploadGate.reservedBytes, 3);
+            assert.equal(readCalls, 1, "a busy media gate rejects before starting another raw read");
+
+            firstRead.resolve(Buffer.from("JPG"));
+            await waitUntil(
+                "late raw settlement cleanup",
+                () =>
+                    stagedUploadDirs(stagingDir).length === 0 &&
+                    uploadGate.reservedBytes === 0 &&
+                    rcsMediaDispatchGate.active === 0
+            );
+            assert.equal(rcsMediaDispatchGate.reservedEncodedBytes, 0);
+            assert.equal(calls.length, 0, "late raw settlement cannot regain dispatch authority");
+
+            const safeRetry = await within("the safe same-key retry", send());
+            assert.equal(safeRetry.statusCode, 200);
+            assert.equal(calls.length, 1, "the proven pre-dispatch failure leaves no unknown tombstone");
+            assert.equal(readCalls, 2);
+            assert.deepEqual(stagedUploadDirs(stagingDir), []);
+            assert.equal(uploadGate.reservedBytes, 0);
+            assert.equal(rcsMediaDispatchGate.active, 0);
+        } finally {
+            firstRead.resolve(Buffer.from("JPG"));
+            await app.close();
+            idempotency.close();
+            fs.rmSync(stagingDir, { recursive: true, force: true });
+        }
+    }
+);
+
+test(
+    "RCS preparation timeout preserves durable outcome-unknown precedence when removal fails",
+    { timeout: 3_000 },
+    async () => {
+        const stagingDir = tmpDir();
+        const uploadGate = new UploadConcurrencyGate({
+            maxConcurrent: 1,
+            maxReservedBytes: 1_024,
+            maxStagingObjects: 8,
+            minFreeBytes: 0,
+            statDiskAvailableBytes: async () => 1024 * 1024
+        });
+        const rcsMediaDispatchGate = new RcsMediaDispatchGate({ maxConcurrent: 1, maxEncodedBytes: 64 });
+        const rawRead = deferred<Buffer>();
+        let readCalls = 0;
+        let removeCalls = 0;
+        let durable: StoredIdempotencyEntry<SendResult> | undefined;
+        const persistence: IdempotencyPersistence<SendResult> = {
+            load: () => [],
+            lookup: key => (durable?.key === key ? durable : undefined),
+            reserve: (key, fingerprint, token) => {
+                if (durable) return { kind: "existing", entry: durable };
+                durable = { key, fingerprint, token, state: "reserved", expiresAt: null };
+                return { kind: "reserved" };
+            },
+            settleProvisional: (key, token, value) => {
+                assert.equal(durable?.key, key);
+                assert.equal(durable?.token, token);
+                durable = { ...durable, key, token, state: "provisional", expiresAt: null, value };
+            },
+            settleSuccess: (key, token, value, expiresAt) => {
+                assert.equal(durable?.key, key);
+                assert.equal(durable?.token, token);
+                durable = { ...durable, key, token, state: "success", expiresAt, value };
+            },
+            settleFailure: (key, fingerprint, token) => {
+                assert.equal(durable?.key, key);
+                assert.equal(durable?.token, token);
+                durable = { key, fingerprint, token, state: "failure", expiresAt: null };
+            },
+            remove: () => {
+                removeCalls += 1;
+                throw new Error("injected durable removal failure");
+            }
+        };
+        const idempotency = new IdempotencyCache<SendResult>({ persistence });
+        const { impl, calls } = stubSidecarFetch({
+            ok: true,
+            body: { status: "SUCCESS", tmpID: "replaced-by-stub", type: "RCS" }
+        });
+        const app = await buildApp({
+            rcs: { fetchImpl: impl, mediaPreparationTimeoutMs: 20 },
+            stagingDir,
+            uploadGate,
+            rcsMediaDispatchGate,
+            idempotency,
+            readStagedUploadFile: async () => {
+                readCalls += 1;
+                return rawRead.promise;
+            }
+        });
+        const send = () =>
+            app.inject({
+                method: "POST",
+                url: URL_,
+                headers: uploadHeaders(),
+                payload: multipartBody(
+                    { chatGuid: "RCS;-;conv-1", tempGuid: "tmp-preparation-remove-failure" },
+                    { name: "pic.jpg", mime: "image/jpeg", data: "JPG" }
+                )
+            });
+
+        try {
+            const first = await within("the durable outcome-unknown response", send());
+            assert.equal(first.statusCode, 500);
+            assert.deepEqual(first.json().error, {
+                type: "idempotency_outcome_unknown",
+                retryable: false,
+                message: "the original send outcome is unknown; the same idempotency key was not dispatched again"
+            });
+            assert.equal(removeCalls, 1, "the proven timeout attempted durable reservation removal");
+            assert.equal(durable?.state, "failure", "failed removal retains a durable unknown tombstone");
+            assert.equal(calls.length, 0);
+            assert.equal(stagedUploadDirs(stagingDir).length, 1, "raw preparation cleanup was still handed off");
+            assert.equal(uploadGate.reservedBytes, 3);
+            assert.equal(rcsMediaDispatchGate.active, 1);
+
+            const replay = await within("the retained outcome-unknown replay", send());
+            assert.equal(replay.statusCode, 500);
+            assert.equal(replay.json().error.type, "idempotency_outcome_unknown");
+            assert.equal(readCalls, 1, "the retained key cannot dispatch a second raw preparation");
+            assert.equal(calls.length, 0);
+
+            rawRead.resolve(Buffer.from("JPG"));
+            await waitUntil(
+                "durable-failure raw cleanup",
+                () =>
+                    stagedUploadDirs(stagingDir).length === 0 &&
+                    uploadGate.reservedBytes === 0 &&
+                    rcsMediaDispatchGate.active === 0
+            );
+            assert.equal(calls.length, 0, "late raw settlement cannot dispatch after the timeout");
+        } finally {
+            rawRead.resolve(Buffer.from("JPG"));
+            await app.close();
+            idempotency.close();
+            fs.rmSync(stagingDir, { recursive: true, force: true });
+        }
+    }
+);
+
+test(
+    "RCS preparation lifecycle detach returns its original failure before raw cleanup",
+    { timeout: 3_000 },
+    async () => {
+        const stagingDir = tmpDir();
+        const uploadGate = new UploadConcurrencyGate({
+            maxConcurrent: 1,
+            maxReservedBytes: 1_024,
+            maxStagingObjects: 8,
+            minFreeBytes: 0,
+            statDiskAvailableBytes: async () => 1024 * 1024
+        });
+        const rcsMediaDispatchGate = new RcsMediaDispatchGate({ maxConcurrent: 1, maxEncodedBytes: 64 });
+        const rawRead = deferred<Buffer>();
+        let rawReadSignal: AbortSignal | undefined;
+        let readCalls = 0;
+        let rcsSender!: RcsSender;
+        const { impl, calls } = stubSidecarFetch({
+            ok: true,
+            body: { status: "SUCCESS", tmpID: "replaced-by-stub", type: "RCS" }
+        });
+        const app = await buildApp({
+            rcs: { fetchImpl: impl },
+            stagingDir,
+            uploadGate,
+            rcsMediaDispatchGate,
+            captureRcsSender: sender => {
+                rcsSender = sender;
+            },
+            readStagedUploadFile: async (_root, _directory, _file, _identity, _maxBytes, signal) => {
+                readCalls += 1;
+                rawReadSignal = signal;
+                return rawRead.promise;
+            }
+        });
+
+        try {
+            const responsePromise = app.inject({
+                method: "POST",
+                url: URL_,
+                headers: uploadHeaders(),
+                payload: multipartBody(
+                    { chatGuid: "RCS;-;conv-1" },
+                    { name: "pic.jpg", mime: "image/jpeg", data: "JPG" }
+                )
+            });
+            await waitUntil("the lifecycle-detach raw reader", () => readCalls === 1);
+            await within("the RCS sender lifecycle stop", rcsSender.stop());
+
+            const response = await within("the lifecycle-detach response", responsePromise);
+            assert.equal(response.statusCode, 500);
+            assertGenericUploadFailure(response.json());
+            assert.equal(rawReadSignal?.aborted, true, "lifecycle cancellation reaches the raw reader");
+            assert.equal(calls.length, 0, "the lifecycle failure occurred before sidecar dispatch");
+            assert.equal(stagedUploadDirs(stagingDir).length, 1, "raw I/O still owns the staged source");
+            assert.equal(uploadGate.reservedBytes, 3);
+            assert.equal(rcsMediaDispatchGate.active, 1);
+
+            rawRead.resolve(Buffer.from("JPG"));
+            await waitUntil(
+                "lifecycle-detach raw cleanup",
+                () =>
+                    stagedUploadDirs(stagingDir).length === 0 &&
+                    uploadGate.reservedBytes === 0 &&
+                    rcsMediaDispatchGate.active === 0
+            );
+            assert.equal(calls.length, 0, "late raw settlement cannot regain lifecycle authority");
+        } finally {
+            rawRead.resolve(Buffer.from("JPG"));
+            await app.close();
+            fs.rmSync(stagingDir, { recursive: true, force: true });
+        }
+    }
+);
+
+test("RCS preparation handoff rejects a replacement at the staged pathname", { timeout: 3_000 }, async () => {
+    class TrackingUploadGate extends UploadConcurrencyGate {
+        deferCalls = 0;
+
+        override async deferReservationUntilCleanup(
+            stagingPath: string,
+            reservation: UploadStagingReservation
+        ): Promise<void> {
+            this.deferCalls += 1;
+            await super.deferReservationUntilCleanup(stagingPath, reservation);
+        }
+    }
+
+    const stagingDir = tmpDir();
+    const uploadGate = new TrackingUploadGate({
+        maxConcurrent: 1,
+        maxReservedBytes: 1_024,
+        maxStagingObjects: 8,
+        minFreeBytes: 0,
+        statDiskAvailableBytes: async () => 1024 * 1024
+    });
+    const rcsMediaDispatchGate = new RcsMediaDispatchGate({ maxConcurrent: 1, maxEncodedBytes: 64 });
+    const routeLogger = new CapturingLogger();
+    const rawRead = deferred<Buffer>();
+    const { impl, calls } = stubSidecarFetch({
+        ok: true,
+        body: { status: "SUCCESS", tmpID: "replaced-by-stub", type: "RCS" }
+    });
+    const app = await buildApp({
+        rcs: { fetchImpl: impl, mediaPreparationTimeoutMs: 20 },
+        stagingDir,
+        routeLogger,
+        uploadGate,
+        rcsMediaDispatchGate,
+        readStagedUploadFile: async () => rawRead.promise
+    });
+
+    try {
+        const response = await within(
+            "the replacement-identity preparation timeout",
+            app.inject({
+                method: "POST",
+                url: URL_,
+                headers: uploadHeaders(),
+                payload: multipartBody(
+                    { chatGuid: "RCS;-;conv-1" },
+                    { name: "pic.jpg", mime: "image/jpeg", data: "JPG" }
+                )
+            })
+        );
+        assert.equal(response.statusCode, 503);
+        assert.equal(response.json().error.type, "media_preparation_timeout");
+
+        const stagedName = stagedUploadDirs(stagingDir)[0];
+        assert.ok(stagedName);
+        const stagedPath = path.join(stagingDir, stagedName);
+        const quarantinedPath = path.join(stagingDir, "quarantined-original-preparation");
+        fs.renameSync(stagedPath, quarantinedPath);
+        fs.mkdirSync(stagedPath, { mode: 0o700 });
+        const replacementCanary = path.join(stagedPath, "replacement-canary");
+        fs.writeFileSync(replacementCanary, "replacement", { mode: 0o600 });
+
+        rawRead.resolve(Buffer.from("JPG"));
+        await waitUntil("the rejected replacement cleanup", () =>
+            routeLogger.calls.some(call => call.message.includes("preparation handoff failed"))
+        );
+        assert.equal(uploadGate.deferCalls, 0, "identity failure happens before the path-keyed deferral");
+        assert.equal(uploadGate.reservedBytes, 3, "the original durable reservation remains charged");
+        assert.equal(
+            JSON.parse(fs.readFileSync(onlyReservationManifest(stagingDir), "utf8")).lifecycle,
+            "receiving",
+            "the replacement is never adopted as the deferred owner"
+        );
+        assert.equal(fs.readFileSync(replacementCanary, "utf8"), "replacement");
+        assert.equal(fs.existsSync(quarantinedPath), true, "the original inode is also preserved for reconciliation");
+        assert.equal(calls.length, 0, "late raw settlement cannot dispatch");
+        assert.equal(rcsMediaDispatchGate.active, 0, "media capacity follows raw settlement, not cleanup success");
+    } finally {
+        rawRead.resolve(Buffer.from("JPG"));
+        await app.close();
+        fs.rmSync(stagingDir, { recursive: true, force: true });
     }
 });
 
@@ -2877,7 +3611,10 @@ test("RCS upload with tempGuid retains an outcome-unknown tombstone after backgr
             method: "POST",
             url: URL_,
             headers: uploadHeaders(),
-            payload: multipartBody({ chatGuid: "RCS;-;conv-1", tempGuid: "tmp-7" }, { name: "pic.jpg", mime: "image/jpeg", data: "JPG" })
+            payload: multipartBody(
+                { chatGuid: "RCS;-;conv-1", tempGuid: "tmp-7" },
+                { name: "pic.jpg", mime: "image/jpeg", data: "JPG" }
+            )
         });
         // Acked with the app's tempGuid even though the relay will fail — that's the contract.
         assert.equal(res.statusCode, 200);
@@ -2902,7 +3639,10 @@ test("RCS upload with tempGuid retains an outcome-unknown tombstone after backgr
             method: "POST",
             url: URL_,
             headers: uploadHeaders(),
-            payload: multipartBody({ chatGuid: "RCS;-;conv-1", tempGuid: "tmp-7" }, { name: "pic.jpg", mime: "image/jpeg", data: "JPG" })
+            payload: multipartBody(
+                { chatGuid: "RCS;-;conv-1", tempGuid: "tmp-7" },
+                { name: "pic.jpg", mime: "image/jpeg", data: "JPG" }
+            )
         });
         assert.equal(duplicate.statusCode, 500);
         assert.equal(duplicate.json().error.type, "idempotency_outcome_unknown");
@@ -2982,10 +3722,7 @@ test("RCS immediate-ack capacity stays reserved until settlement without blockin
             method: "POST",
             url: URL_,
             headers: uploadHeaders(),
-            payload: multipartBody(
-                { chatGuid: "RCS;-;conv-1" },
-                { name: "sync.jpg", mime: "image/jpeg", data: "JPG" }
-            )
+            payload: multipartBody({ chatGuid: "RCS;-;conv-1" }, { name: "sync.jpg", mime: "image/jpeg", data: "JPG" })
         });
         assert.equal(synchronousBusy.statusCode, 503, "synchronous RCS sends share the same capacity budget");
         assert.equal(synchronousBusy.json().error.type, "rcs_dispatch_busy");
@@ -3022,8 +3759,7 @@ test("RCS background failure reports and releases dispatch count and bytes for r
         stagingDir,
         rcsMediaDispatchGate,
         idempotency: new IdempotencyCache<SendResult>(),
-        onRcsSendError: (_tempGuid, _chatGuid, errorCode, retryable) =>
-            void reported.push({ errorCode, retryable })
+        onRcsSendError: (_tempGuid, _chatGuid, errorCode, retryable) => void reported.push({ errorCode, retryable })
     });
     const send = (tempGuid: string) =>
         app.inject({
@@ -3069,8 +3805,7 @@ test("RCS background timeout reports 504 and releases dispatch count and bytes f
         stagingDir,
         rcsMediaDispatchGate,
         idempotency: new IdempotencyCache<SendResult>(),
-        onRcsSendError: (_tempGuid, _chatGuid, errorCode, retryable) =>
-            void reported.push({ errorCode, retryable })
+        onRcsSendError: (_tempGuid, _chatGuid, errorCode, retryable) => void reported.push({ errorCode, retryable })
     });
     const send = (tempGuid: string) =>
         app.inject({
@@ -3220,11 +3955,17 @@ test("RCS media cap rejects while the file stream is still open with a stable pe
     let upload: ReturnType<typeof startPartialUpload> | undefined;
     try {
         await app.listen({ port: 0, host: "127.0.0.1" });
-        upload = startPartialUpload(app, orderedMultipartBody([
-            { type: "field", name: "chatGuid", value: "RCS;-;conv-1" },
-            { type: "field", name: "tempGuid", value: "tmp-big" },
-            { type: "file", name: "big.jpg", mime: "image/jpeg", data: "X".repeat(64 * 1024) }
-        ], false));
+        upload = startPartialUpload(
+            app,
+            orderedMultipartBody(
+                [
+                    { type: "field", name: "chatGuid", value: "RCS;-;conv-1" },
+                    { type: "field", name: "tempGuid", value: "tmp-big" },
+                    { type: "file", name: "big.jpg", mime: "image/jpeg", data: "X".repeat(64 * 1024) }
+                ],
+                false
+            )
+        );
         // A second transport chunk proves the parser is not merely retaining the tail while it
         // searches for a boundary. The request remains open and has no closing boundary yet.
         const secondWriteAccepted = upload.request.write(Buffer.alloc(64 * 1024, 0x58));
@@ -3255,7 +3996,7 @@ test("RCS media cap rejects while the file stream is still open with a stable pe
     }
 });
 
-test("attachment routing rejects file-before-chatGuid and duplicate chatGuid without dispatch", async () => {
+test("attachment routing rejects malformed routing fields without dispatch", async () => {
     const transport = new FakeTransport();
     const stagingDir = tmpDir();
     const app = await buildApp({ transport, stagingDir });
@@ -3297,6 +4038,30 @@ test("attachment routing rejects file-before-chatGuid and duplicate chatGuid wit
         });
         assert.equal(invalidDisplayName.statusCode, 400);
         assert.equal(invalidDisplayName.json().error.type, "invalid_filename");
+
+        const invalidTempGuid = await app.inject({
+            method: "POST",
+            url: URL_,
+            headers: uploadHeaders(),
+            payload: multipartBody(
+                { chatGuid: "iMessage;-;+1555", tempGuid: "é".repeat(129) },
+                { name: "data.bin", mime: "application/octet-stream", data: "DATA" }
+            )
+        });
+        assert.equal(invalidTempGuid.statusCode, 400);
+        assert.equal(invalidTempGuid.json().error.type, "idempotency_key_invalid");
+
+        const unboundGeneration = await app.inject({
+            method: "POST",
+            url: URL_,
+            headers: uploadHeaders(),
+            payload: multipartBody(
+                { chatGuid: "iMessage;-;+1555", clientAttemptGeneration: "1" },
+                { name: "data.bin", mime: "application/octet-stream", data: "DATA" }
+            )
+        });
+        assert.equal(unboundGeneration.statusCode, 400);
+        assert.equal(unboundGeneration.json().error.type, "invalid_client_attempt_generation");
         assert.equal(transport.sends, 0);
         assert.deepEqual(stagedUploadDirs(stagingDir), []);
     } finally {
@@ -3316,7 +4081,10 @@ test("a same-tempGuid retry replays the first ack — the file is dispatched exa
                 method: "POST",
                 url: URL_,
                 headers: uploadHeaders(),
-                payload: multipartBody({ chatGuid: "iMessage;-;+1555", tempGuid: "tmp-idem" }, { name: "pic.jpg", mime: "image/jpeg", data: "JPG" })
+                payload: multipartBody(
+                    { chatGuid: "iMessage;-;+1555", tempGuid: "tmp-idem" },
+                    { name: "pic.jpg", mime: "image/jpeg", data: "JPG" }
+                )
             });
         const first = await send();
         const second = await send();
@@ -3379,7 +4147,10 @@ test("a proven pre-dispatch RCS refusal evicts the cached ack so a same-tempGuid
                 method: "POST",
                 url: URL_,
                 headers: uploadHeaders(),
-                payload: multipartBody({ chatGuid: "RCS;-;conv-1", tempGuid: "tmp-evict" }, { name: "pic.jpg", mime: "image/jpeg", data: "JPG" })
+                payload: multipartBody(
+                    { chatGuid: "RCS;-;conv-1", tempGuid: "tmp-evict" },
+                    { name: "pic.jpg", mime: "image/jpeg", data: "JPG" }
+                )
             });
         const first = await send();
         assert.equal(first.statusCode, 200);
@@ -3432,7 +4203,10 @@ test("400s: not multipart, no file part, file before chatGuid, over-limit file",
             method: "POST",
             url: URL_,
             headers: uploadHeaders(),
-            payload: multipartBody({ chatGuid: "c" }, { name: "big.bin", mime: "application/octet-stream", data: "x".repeat(2048) })
+            payload: multipartBody(
+                { chatGuid: "c" },
+                { name: "big.bin", mime: "application/octet-stream", data: "x".repeat(2048) }
+            )
         });
         assert.equal(tooBig.statusCode, 400);
         assert.match(tooBig.json().error.message, /maximum size/);
@@ -3483,14 +4257,7 @@ test("a truncated next-part header cannot turn a completed file into a successfu
         transport,
         uploadGate,
         stageFile: async (source, filePath, reservation, signal, maxFileBytes, parserFailure) => {
-            const staged = await stageUploadFile(
-                source,
-                filePath,
-                reservation,
-                signal,
-                maxFileBytes,
-                parserFailure
-            );
+            const staged = await stageUploadFile(source, filePath, reservation, signal, maxFileBytes, parserFailure);
             fileStaged.resolve();
             return staged;
         }
@@ -3499,10 +4266,13 @@ test("a truncated next-part header cannot turn a completed file into a successfu
     try {
         await app.listen({ port: 0, host: "127.0.0.1" });
         const throughNextBoundary = Buffer.concat([
-            orderedMultipartBody([
-                { type: "field", name: "chatGuid", value: "iMessage;-;+1555" },
-                { type: "file", name: "payload.bin", mime: "application/octet-stream", data: "PAYLOAD" }
-            ], false),
+            orderedMultipartBody(
+                [
+                    { type: "field", name: "chatGuid", value: "iMessage;-;+1555" },
+                    { type: "file", name: "payload.bin", mime: "application/octet-stream", data: "PAYLOAD" }
+                ],
+                false
+            ),
             Buffer.from(`--${BOUNDARY}\r\n`)
         ]);
         upload = startPartialUpload(app, throughNextBoundary);
@@ -3629,13 +4399,10 @@ test("too many multipart files returns a stable 413 client error", async () => {
             method: "POST",
             url: URL_,
             headers: uploadHeaders(),
-            payload: multipartBodyWithFiles(
-                { chatGuid: "c" },
-                [
-                    { name: "one.bin", mime: "application/octet-stream", data: "ONE" },
-                    { name: "two.bin", mime: "application/octet-stream", data: "TWO" }
-                ]
-            )
+            payload: multipartBodyWithFiles({ chatGuid: "c" }, [
+                { name: "one.bin", mime: "application/octet-stream", data: "ONE" },
+                { name: "two.bin", mime: "application/octet-stream", data: "TWO" }
+            ])
         });
         assert.equal(tooManyFiles.statusCode, 413);
         assert.equal(tooManyFiles.json().error.type, "multipart_limit");
@@ -3671,10 +4438,7 @@ test("upload staging sweeper logs safe reconciliation and bounded cleanup outcom
     const stagingDir = path.join(parent, UPLOAD_PRIVATE_CANARIES.stagingPath);
     fs.mkdirSync(stagingDir);
     const reconciliationLogger = new CapturingLogger();
-    const reconciliationError = hostileUploadError(
-        "EACCES",
-        `${stagingDir}/${UPLOAD_PRIVATE_CANARIES.manifest}`
-    );
+    const reconciliationError = hostileUploadError("EACCES", `${stagingDir}/${UPLOAD_PRIVATE_CANARIES.manifest}`);
     const reconciliationSweeper = new UploadStagingSweeper({
         directory: stagingDir,
         maxAgeMs: 1,
@@ -3744,10 +4508,7 @@ test("upload staging sweeper tick omits a hostile unavailable root path and raw 
         await within("safe upload sweeper tick log", tickLogged, 2_000);
         await sweeper.stop();
         const lines = assertUploadLogsSafe(tickLogger, [stagingDir]);
-        assert.match(
-            lines,
-            /^warn:upload staging cleanup tick failed; retry=pending; code=EEXIST errno=-17(?:\n|$)/
-        );
+        assert.match(lines, /^warn:upload staging cleanup tick failed; retry=pending; code=EEXIST errno=-17(?:\n|$)/);
     } finally {
         await sweeper.stop();
         fs.rmSync(parent, { recursive: true, force: true });
@@ -3794,10 +4555,7 @@ test("attachment staging creation identity failure logs only safe metadata", asy
         onReserve: directory => {
             fs.rmSync(directory, { recursive: true, force: true });
             fs.mkdirSync(directory);
-            fs.writeFileSync(
-                path.join(directory, UPLOAD_PRIVATE_CANARIES.manifest),
-                UPLOAD_PRIVATE_CANARIES.payload
-            );
+            fs.writeFileSync(path.join(directory, UPLOAD_PRIVATE_CANARIES.manifest), UPLOAD_PRIVATE_CANARIES.payload);
         }
     });
     const app = await buildApp({
@@ -3866,10 +4624,7 @@ test("attachment upload cleanup, manifest, and slot failures retain behavior wit
             payload: privateUploadBody()
         });
         assert.equal(response.statusCode, 500);
-        const requestId = assertGenericUploadFailure(response.json(), [
-            stagingDir,
-            ...uploadGate.stagingPaths
-        ]);
+        const requestId = assertGenericUploadFailure(response.json(), [stagingDir, ...uploadGate.stagingPaths]);
         assert.equal(
             stagedUploadDirs(stagingDir).length,
             1,
@@ -3895,15 +4650,12 @@ test("unknown helper outcome and deferral-manifest failure logs omit helper and 
             this.lastRequest = req;
             this.sends += 1;
             const cause = hostileUploadError("EACCES", "private helper acknowledgement");
-            throw Object.assign(
-                new PrivateApiTransportError("outcome_unknown", cause.message, cause),
-                {
-                    code: "EACCES",
-                    path: UPLOAD_PRIVATE_CANARIES.errorPath,
-                    url: UPLOAD_PRIVATE_CANARIES.url,
-                    body: UPLOAD_PRIVATE_CANARIES.responseBody
-                }
-            );
+            throw Object.assign(new PrivateApiTransportError("outcome_unknown", cause.message, cause), {
+                code: "EACCES",
+                path: UPLOAD_PRIVATE_CANARIES.errorPath,
+                url: UPLOAD_PRIVATE_CANARIES.url,
+                body: UPLOAD_PRIVATE_CANARIES.responseBody
+            });
         }
     }
 
@@ -3933,15 +4685,10 @@ test("unknown helper outcome and deferral-manifest failure logs omit helper and 
             payload: privateUploadBody()
         });
         assert.equal(response.statusCode, 500);
-        const requestId = assertGenericUploadFailure(response.json(), [
-            stagingDir,
-            ...uploadGate.stagingPaths
-        ]);
+        const requestId = assertGenericUploadFailure(response.json(), [stagingDir, ...uploadGate.stagingPaths]);
         assert.equal(transport.sends, 1);
         assert.equal(
-            (transport.lastRequest?.data?.filePath as string | undefined)?.startsWith(
-                fs.realpathSync(stagingDir)
-            ),
+            (transport.lastRequest?.data?.filePath as string | undefined)?.startsWith(fs.realpathSync(stagingDir)),
             true,
             "the helper still receives the verified private staging path"
         );
@@ -4031,13 +4778,7 @@ test("RCS background and completion failures log no temp guid, media payload, or
 test("attachment upload Logger calls have a reviewed one-string-argument AST inventory", () => {
     const sourcePath = new URL("../src/api/attachmentUploadRoutes.ts", import.meta.url);
     const source = fs.readFileSync(sourcePath, "utf8");
-    const sourceFile = ts.createSourceFile(
-        sourcePath.pathname,
-        source,
-        ts.ScriptTarget.Latest,
-        true,
-        ts.ScriptKind.TS
-    );
+    const sourceFile = ts.createSourceFile(sourcePath.pathname, source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
     const methods = new Set(["trace", "debug", "info", "warn", "error", "fatal"]);
     const calls: ts.CallExpression[] = [];
     const visit = (node: ts.Node): void => {
@@ -4053,7 +4794,7 @@ test("attachment upload Logger calls have a reviewed one-string-argument AST inv
     };
     visit(sourceFile);
 
-    assert.equal(calls.length, 14, "audit every Logger call in attachmentUploadRoutes");
+    assert.equal(calls.length, 17, "audit every Logger call in attachmentUploadRoutes");
     for (const call of calls) {
         assert.equal(call.arguments.length, 1, `${call.getText(sourceFile)} must receive exactly one argument`);
         assert.doesNotMatch(
@@ -4068,6 +4809,9 @@ test("attachment upload Logger calls have a reviewed one-string-argument AST inv
             "`upload staging cleanup tick failed; retry=pending; ${formatSafeErrorMetadata(error)}`",
             "`upload staging manifest reconciliation failed; retry=pending; ${formatSafeErrorMetadata(error)}`",
             "`upload staging cleanup incomplete; failed_count=${boundedUploadLogCount(failed)}; retry=pending`",
+            "`attachment RCS preparation cleanup identity check failed; ${formatSafeErrorMetadata(checkError)}`",
+            "`attachment RCS preparation cleanup failed; reservation=retained; ${formatSafeErrorMetadata(error)}`",
+            "`attachment RCS preparation handoff failed; reconciliation=pending; ${formatSafeErrorMetadata(error)}`",
             "`attachment staging initialization failed; ${formatSafeErrorMetadata(error)}`",
             "`attachment rcs background send failed; retryable=${retryable}; ${formatSafeErrorMetadata(error)}`",
             "`attachment rcs background completion failed; ${formatSafeErrorMetadata(error)}`",
@@ -4095,10 +4839,7 @@ test("production-composed upload reuses one password/local-trust auth decision",
         allowLocalAdmin: true
     });
     const payload = () =>
-        multipartBody(
-            { chatGuid: "iMessage;-;+1555" },
-            { name: "a.bin", mime: "application/octet-stream", data: "X" }
-        );
+        multipartBody({ chatGuid: "iMessage;-;+1555" }, { name: "a.bin", mime: "application/octet-stream", data: "X" });
     try {
         const password = await app.inject({
             method: "POST",
@@ -4130,15 +4871,31 @@ test("auth: missing credentials do not consume the two presented failures before
     // wrong values still receive 401 while recording failures; the next presented attempt is locked.
     const app = await buildApp({ stagingDir: tmpDir(), rateLimiter: new RateLimiter(2, 60_000) });
     try {
-        const payload = () => multipartBody({ chatGuid: "c" }, { name: "a.bin", mime: "application/octet-stream", data: "X" });
+        const payload = () =>
+            multipartBody({ chatGuid: "c" }, { name: "a.bin", mime: "application/octet-stream", data: "X" });
         // No credential at all → 401 (not a lockout yet).
         const missing = await app.inject({ method: "POST", url: URL_, headers: MULTIPART_HEADERS, payload: payload() });
         assert.equal(missing.statusCode, 401);
-        const first = await app.inject({ method: "POST", url: URL_, headers: uploadHeaders("wrong"), payload: payload() });
+        const first = await app.inject({
+            method: "POST",
+            url: URL_,
+            headers: uploadHeaders("wrong"),
+            payload: payload()
+        });
         assert.equal(first.statusCode, 401);
-        const second = await app.inject({ method: "POST", url: URL_, headers: uploadHeaders("wrong"), payload: payload() });
+        const second = await app.inject({
+            method: "POST",
+            url: URL_,
+            headers: uploadHeaders("wrong"),
+            payload: payload()
+        });
         assert.equal(second.statusCode, 401);
-        const locked = await app.inject({ method: "POST", url: URL_, headers: uploadHeaders("wrong"), payload: payload() });
+        const locked = await app.inject({
+            method: "POST",
+            url: URL_,
+            headers: uploadHeaders("wrong"),
+            payload: payload()
+        });
         assert.equal(locked.statusCode, 403);
         assert.equal(locked.json().error.type, "rate_limit");
     } finally {

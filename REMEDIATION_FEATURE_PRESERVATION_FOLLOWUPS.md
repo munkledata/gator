@@ -210,6 +210,33 @@ Evidence:
 - `scripts/verify-packaged-app.mjs:315-324`
 - `packages/server/appResources/native-binary-manifest.json`
 
+The 2026-09-08 source audit found a potentially useful but still untrusted local helper checkout at
+`bluebubbles-helper` commit `1a984bd119dee9023e2c7ba1d6d6c56df27d2bc8`. Its `send-multipart`
+handler can construct ordered attachment-plus-text parts and replies, but it does not clear the
+restoration gate:
+
+- no remote branch or tag contains that commit, and every available dylib predates it;
+- helper protocol v2 proves only possession of a per-boot secret and framing version; it attests no
+  source/build identity and negotiates no action/schema capability;
+- the current injection mechanism uses `DYLD_INSERT_LIBRARIES` against Apple Messages. SIP strips
+  that environment for protected binaries, while the audited development host had SIP disabled;
+  there is no supported SIP-on broker/injector proof;
+- multipart file-transfer preparation, reply lookup, and acknowledgement code have unchecked nil or
+  uninitialized-value paths, request schemas are not validated, and several logs expose chat GUIDs,
+  paths, transfer objects, or message data;
+- the helper build has no checked-in shared scheme or side-effect-free reproducible build, carries a
+  developer-specific install name, and depends on generated private-framework headers requiring a
+  separate provenance/licensing review;
+- current package policy deliberately excludes this helper and cannot attest its source revision,
+  Team ID, entitlements, architecture compatibility, or exact negotiated action set.
+
+Accordingly, `supports_imessage_text_with_attachment` remains false. The independently reviewed RCS
+transport now supports bounded attachment-plus-text through the streamed upload path and advertises
+`supports_rcs_text_with_attachment`, but clients must also require live `rcs === true`; this does not
+restore or weaken the iMessage helper boundary. A future iMessage flag may become true only after an
+immutable reviewed source release, reproducible signed artifact, protocol-level build/action
+attestation, and an SIP-on privileged-boundary feasibility proof.
+
 The remaining issue is an owner/client compatibility decision, not repair of the superseded gate.
 Helper-dependent Messages fidelity and FaceTime behavior are unavailable in the current build;
 plain-text AppleScript fallback is not feature parity. Retained helper-only routes fail closed, but

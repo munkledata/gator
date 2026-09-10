@@ -18,6 +18,7 @@ import {
     type RcsOutboundComposition,
     type RcsOutboundCompositionOptions
 } from "../rcs/composeRcsOutbound";
+import { RcsPhoneEpochGate } from "../rcs/RcsPhoneEpochGate";
 import type { BackendCompositionResource } from "./composeBackendCompositionGuard";
 import {
     composeBackendDiagnostics,
@@ -47,6 +48,8 @@ export interface BackendOperationCapabilitiesComposition {
     errorReports: BackendDiagnosticsComposition["errorReports"];
     alerts: BackendDiagnosticsComposition["alerts"];
     rcsEnabled: () => boolean;
+    rcsDataEnabled: () => boolean;
+    rcsPhoneEpochGate: RcsPhoneEpochGate;
     rcsOutbound: RcsOutboundComposition;
     rcsSender: RcsOutboundComposition["sender"];
     emitRcsSendError: RcsOutboundComposition["emitSendError"];
@@ -62,6 +65,7 @@ export function composeBackendOperationCapabilities(
     // immediately after its eager open, before constructing any later capability.
     const rcsCacheRuntime = composeRcsCache({ directory: options.userDataDirectory });
     const rcsCache = rcsCacheRuntime.cache;
+    const rcsPhoneEpochGate = new RcsPhoneEpochGate();
     options.registerEagerResource({
         name: rcsCacheRuntime.service.name,
         close: rcsCacheRuntime.close
@@ -78,8 +82,10 @@ export function composeBackendOperationCapabilities(
     // Keep this as a live gate: stored opt-in is re-read for every read/send/runtime decision.
     const rcsEnabled = (): boolean =>
         Boolean(options.configStore.getConfig().rcsEnabled);
+    const rcsDataEnabled = (): boolean => rcsEnabled() && rcsPhoneEpochGate.isReady();
     const rcsOutbound = composeRcsOutbound({
         enabled: rcsEnabled,
+        identityReady: () => rcsPhoneEpochGate.isReady(),
         emitToAuthed: options.emitToAuthed,
         webhook: options.webhook,
         notify: options.notify,
@@ -106,6 +112,8 @@ export function composeBackendOperationCapabilities(
         errorReports,
         alerts,
         rcsEnabled,
+        rcsDataEnabled,
+        rcsPhoneEpochGate,
         rcsOutbound,
         rcsSender,
         emitRcsSendError,

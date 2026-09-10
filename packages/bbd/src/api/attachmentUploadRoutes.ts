@@ -6,7 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import { Readable, Writable } from "node:stream";
 import type { FastifyInstance } from "fastify";
-import { success, failure, ResponseMessage } from "@bluebubbles/protocol";
+import { MESSAGE_PART_INDEX_MAX, success, failure, ResponseMessage } from "@bluebubbles/protocol";
 import type { Logger } from "../core/logger";
 import { formatSafeErrorMetadata } from "../core/safeError";
 import {
@@ -24,9 +24,11 @@ import {
 import { idempotencyFingerprint } from "../messaging/idempotencyFingerprint";
 import {
     createMessagingGateway,
-    type MessagingStagedAttachmentAdmission
+    type MessagingStagedAttachmentAdmission,
+    type MessagingStagedRcsDispatchAttempt
 } from "../messaging/MessagingGateway";
-import type { RcsSender } from "../rcs/RcsSender";
+import { isRcsMediaPreparationTimeout, type RcsSender } from "../rcs/RcsSender";
+import { RCS_CLIENT_ATTEMPT_GENERATION_MAX, RCS_TEMP_GUID_MAX_BYTES } from "../rcs/rcsAttemptCorrelation";
 import { authenticateFastifyRequest, rejectFastifyAuth } from "./fastifyAdapter";
 import { createInternalErrorEnvelope, type AuthConfig } from "./execute";
 
@@ -145,11 +147,17 @@ async function defaultRemoveStagingPath(target: string): Promise<void> {
  */
 export const RCS_MEDIA_MAX_BYTES = 100 * 1024 * 1024;
 
+/** Keep the streamed attachment text contract aligned with the mobile client's byte budget. */
+export const ATTACHMENT_TEXT_MAX_UTF8_BYTES = 65_536;
+/** Reply identifiers are opaque, but still need a finite multipart-field allocation. */
+export const ATTACHMENT_REPLY_GUID_MAX_UTF8_BYTES = 1_024;
+/** One extra byte lets the route distinguish an exact-limit value from an oversized one. */
+const MULTIPART_FIELD_MAX_BYTES = ATTACHMENT_TEXT_MAX_UTF8_BYTES + 1;
+
 /** Background RCS relays are independent of body receipt, so they need their own bounded budget. */
 export const DEFAULT_RCS_MEDIA_DISPATCH_CONCURRENCY = 1;
 /** Charge the encoded payload held by bbd/Undici; one maximum-sized RCS file fits exactly. */
-export const DEFAULT_RCS_MEDIA_DISPATCH_MAX_ENCODED_BYTES =
-    4 * Math.ceil(RCS_MEDIA_MAX_BYTES / 3);
+export const DEFAULT_RCS_MEDIA_DISPATCH_MAX_ENCODED_BYTES = 4 * Math.ceil(RCS_MEDIA_MAX_BYTES / 3);
 
 /** Default wall-clock budget for receiving and staging one multipart upload. */
 const DEFAULT_UPLOAD_TIMEOUT_MS = 30 * 60 * 1000;
@@ -178,9 +186,11 @@ const DEFAULT_STAGING_RESERVATION_STALE_MS =
 
 export const STAGING_COORDINATION_DIRECTORY = ".gator-staging-reservations";
 export const STAGING_CAPACITY_LOCK_FILE = "capacity.lock";
-const RESERVATION_FILE_RE = /^reservation-([0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12})\.json$/i;
+const RESERVATION_FILE_RE =
+    /^reservation-([0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12})\.json$/i;
 const SLOT_FILE_RE = /^slot-([0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12})\.json$/i;
-const LOCK_AUXILIARY_FILE_RE = /^candidate-([0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12})\.lock$/i;
+const LOCK_AUXILIARY_FILE_RE =
+    /^candidate-([0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12})\.lock$/i;
 const LOCKF_PATH = "/usr/bin/lockf";
 // Darwin's O_NOFOLLOW_ANY rejects symlinks in every path component. Node 24 exposes O_NOFOLLOW
 // but not this macOS SDK flag, so use the documented numeric value on Darwin only.
@@ -192,9 +202,8 @@ const IDEMPOTENCY_OUTCOME_UNKNOWN_MESSAGE =
     "the original send outcome is unknown; the same idempotency key was not dispatched again";
 
 export function stagingSweepAgeMsForUploadTimeout(uploadTimeoutMs: number): number {
-    const safeTimeout = Number.isFinite(uploadTimeoutMs) && uploadTimeoutMs > 0
-        ? uploadTimeoutMs
-        : DEFAULT_UPLOAD_TIMEOUT_MS;
+    const safeTimeout =
+        Number.isFinite(uploadTimeoutMs) && uploadTimeoutMs > 0 ? uploadTimeoutMs : DEFAULT_UPLOAD_TIMEOUT_MS;
     return Math.max(MIN_STAGING_SWEEP_AGE_MS, safeTimeout + STAGING_SWEEP_SAFETY_MS);
 }
 
@@ -225,7 +234,11 @@ export class UploadStagingError extends Error {
     readonly status: 413 | 503;
     readonly retryable: boolean;
 
-    constructor(readonly type: UploadStagingErrorType, message: string, cause?: unknown) {
+    constructor(
+        readonly type: UploadStagingErrorType,
+        message: string,
+        cause?: unknown
+    ) {
         super(message, { cause });
         this.name = "UploadStagingError";
         this.status = type === "staging_request_too_large" ? 413 : 503;
@@ -254,8 +267,7 @@ export class UploadFilenameError extends Error {
     }
 }
 
-const MULTIPART_BOUNDARY_RE =
-    /^[0-9A-Za-z'()+_,\-./:=?](?:[0-9A-Za-z'()+_,\-./:=? ]{0,68}[0-9A-Za-z'()+_,\-./:=?])?$/;
+const MULTIPART_BOUNDARY_RE = /^[0-9A-Za-z'()+_,\-./:=?](?:[0-9A-Za-z'()+_,\-./:=? ]{0,68}[0-9A-Za-z'()+_,\-./:=?])?$/;
 const MAX_UPLOAD_FILENAME_BYTES = 255;
 
 function multipartBoundary(header: string | string[] | undefined): string {
@@ -490,20 +502,13 @@ async function openVerifiedDirectory(
     expected?: StagingPathIdentity,
     description = "upload staging directory"
 ): Promise<{ handle: Awaited<ReturnType<typeof fs.open>>; identity: StagingPathIdentity; mtimeMs: number }> {
-    const handle = await fs.open(
-        directoryPath,
-        noFollowFlags(fsConstants.O_RDONLY | fsConstants.O_DIRECTORY)
-    );
+    const handle = await fs.open(directoryPath, noFollowFlags(fsConstants.O_RDONLY | fsConstants.O_DIRECTORY));
     try {
         const [descriptorStats, pathStats] = await Promise.all([
             handle.stat({ bigint: true }),
             fs.lstat(directoryPath, { bigint: true })
         ]);
-        if (
-            !descriptorStats.isDirectory() ||
-            !pathStats.isDirectory() ||
-            pathStats.isSymbolicLink()
-        ) {
+        if (!descriptorStats.isDirectory() || !pathStats.isDirectory() || pathStats.isSymbolicLink()) {
             throw new Error(`${description} is not a real directory`);
         }
         assertExpectedOwner(descriptorStats, description);
@@ -692,11 +697,7 @@ export async function inspectSecureStagingDirectory(
     const opened = await openVerifiedDirectory(safePath, expected, "upload staging subdirectory");
     try {
         const bytes = await inspectStagingContents(safePath);
-        const rechecked = await openVerifiedDirectory(
-            safePath,
-            opened.identity,
-            "upload staging subdirectory"
-        );
+        const rechecked = await openVerifiedDirectory(safePath, opened.identity, "upload staging subdirectory");
         await rechecked.handle.close();
         await assertSecureRootIdentity(root);
         return { path: safePath, identity: opened.identity, mtimeMs: opened.mtimeMs, bytes };
@@ -818,11 +819,7 @@ async function writeExclusivePrivateFile(filePath: string, contents: string): Pr
     }
 }
 
-async function writePrivateJsonAtomically(
-    root: SecureStagingRoot,
-    filePath: string,
-    value: unknown
-): Promise<void> {
+async function writePrivateJsonAtomically(root: SecureStagingRoot, filePath: string, value: unknown): Promise<void> {
     if (!validOwnerRecord(value)) throw new Error("staging coordination record has an invalid owner");
     const ledgerPath = path.dirname(filePath);
     const ledger = await openVerifiedDirectory(ledgerPath, undefined, "upload staging coordination directory");
@@ -855,9 +852,7 @@ async function writePrivateJsonAtomically(
 const isUnknownRecord = (value: unknown): value is Record<string, unknown> =>
     value !== null && typeof value === "object";
 
-function validOwnerRecord(
-    value: unknown
-): value is StagingOwnerRecord & Record<string, unknown> {
+function validOwnerRecord(value: unknown): value is StagingOwnerRecord & Record<string, unknown> {
     if (!isUnknownRecord(value)) return false;
     const record = value;
     return (
@@ -945,10 +940,7 @@ async function openVerifiedRegularFile(
     if (typeof fsConstants.O_NONBLOCK !== "number") {
         throw new Error("O_NONBLOCK is required for secure upload staging");
     }
-    const handle = await fs.open(
-        filePath,
-        noFollowFlags(accessFlags | fsConstants.O_NONBLOCK)
-    );
+    const handle = await fs.open(filePath, noFollowFlags(accessFlags | fsConstants.O_NONBLOCK));
     return await verifyOpenedRegularFile(handle, filePath, expected, description);
 }
 
@@ -995,8 +987,10 @@ export async function identifyStagedUploadFile(
 
 async function readPinnedFileBounded(
     opened: { handle: Awaited<ReturnType<typeof fs.open>>; file: StagedUploadFile },
-    maxBytes: number
+    maxBytes: number,
+    signal?: AbortSignal
 ): Promise<Buffer> {
+    if (signal?.aborted) throw abortReason(signal);
     nonNegativeSafeInteger(maxBytes, "maxBytes");
     if (opened.file.size > maxBytes) throw new UploadFileSizeLimitError(maxBytes);
     // Allocate only the observed size plus one byte. The extra byte detects same-inode growth after
@@ -1005,7 +999,9 @@ async function readPinnedFileBounded(
     const bytes = Buffer.allocUnsafe(capacity);
     let offset = 0;
     while (offset < capacity) {
+        if (signal?.aborted) throw abortReason(signal);
         const result = await opened.handle.read(bytes, offset, capacity - offset, offset);
+        if (signal?.aborted) throw abortReason(signal);
         if (result.bytesRead === 0) break;
         offset += result.bytesRead;
     }
@@ -1021,21 +1017,28 @@ export async function readStagedUploadFile(
     stagingDirectory: Pick<SecureStagingDirectory, "path" | "identity">,
     filePath: string,
     expectedFile: StagingPathIdentity,
-    maxBytes: number
+    maxBytes: number,
+    signal?: AbortSignal
 ): Promise<Buffer> {
+    if (signal?.aborted) throw abortReason(signal);
     await assertSecureStagingDirectory(root, stagingDirectory);
+    if (signal?.aborted) throw abortReason(signal);
     const safeFilePath = safeChildPath(root, filePath);
     if (path.dirname(safeFilePath) !== stagingDirectory.path) {
         throw new Error("staging file is outside its verified upload directory");
     }
     const opened = await openVerifiedRegularFile(safeFilePath, expectedFile);
     try {
-        const bytes = await readPinnedFileBounded(opened, maxBytes);
+        if (signal?.aborted) throw abortReason(signal);
+        const bytes = await readPinnedFileBounded(opened, maxBytes, signal);
+        if (signal?.aborted) throw abortReason(signal);
         const pathStats = await fs.lstat(safeFilePath, { bigint: true });
+        if (signal?.aborted) throw abortReason(signal);
         if (!sameIdentity(opened.file, identityOf(pathStats))) {
             throw new Error("upload staging file changed identity after it was read");
         }
         await assertSecureStagingDirectory(root, stagingDirectory);
+        if (signal?.aborted) throw abortReason(signal);
         return bytes;
     } finally {
         await opened.handle.close();
@@ -1051,10 +1054,7 @@ export async function renameStagedUploadFile(
 ): Promise<StagedUploadFile> {
     const safeSource = safeChildPath(root, sourcePath);
     const safeDestination = safeChildPath(root, destinationPath);
-    if (
-        path.dirname(safeSource) !== stagingDirectory.path ||
-        path.dirname(safeDestination) !== stagingDirectory.path
-    ) {
+    if (path.dirname(safeSource) !== stagingDirectory.path || path.dirname(safeDestination) !== stagingDirectory.path) {
         throw new Error("staging rename left its verified upload directory");
     }
     await assertSecureStagingDirectory(root, stagingDirectory);
@@ -1126,10 +1126,7 @@ async function assertCoordinationRecordStillLinked(
         throw error;
     }
     assertPrivateCoordinationRecordStats(pathStats);
-    if (
-        pathStats.nlink === 0n &&
-        sameIdentity(openedIdentity, identityOf(pathStats))
-    ) {
+    if (pathStats.nlink === 0n && sameIdentity(openedIdentity, identityOf(pathStats))) {
         await releasedCoordinationRecord(handle, openedIdentity);
     }
     if (
@@ -1147,10 +1144,7 @@ async function readJson(filePath: string): Promise<unknown> {
         if (typeof fsConstants.O_NONBLOCK !== "number") {
             throw new Error("O_NONBLOCK is required for secure upload staging");
         }
-        handle = await fs.open(
-            filePath,
-            noFollowFlags(fsConstants.O_RDONLY | fsConstants.O_NONBLOCK)
-        );
+        handle = await fs.open(filePath, noFollowFlags(fsConstants.O_RDONLY | fsConstants.O_NONBLOCK));
     } catch (error) {
         if (isErrno(error, "ENOENT")) throw new CoordinationRecordMissingError();
         throw error;
@@ -1172,10 +1166,7 @@ async function readJson(filePath: string): Promise<unknown> {
                 throw error;
             }
             assertPrivateCoordinationRecordStats(pathStats);
-            if (
-                pathStats.nlink === 0n &&
-                sameIdentity(openedIdentity, identityOf(pathStats))
-            ) {
+            if (pathStats.nlink === 0n && sameIdentity(openedIdentity, identityOf(pathStats))) {
                 return await releasedCoordinationRecord(handle, openedIdentity);
             }
             if (
@@ -1228,12 +1219,7 @@ async function openCapacityLockFile(
             handle = await fs.open(lockPath, noFollowFlags(fsConstants.O_RDWR));
         }
 
-        opened = await verifyOpenedRegularFile(
-            handle,
-            lockPath,
-            undefined,
-            "upload staging capacity lock file"
-        );
+        opened = await verifyOpenedRegularFile(handle, lockPath, undefined, "upload staging capacity lock file");
         handle = undefined;
         if ((opened.mode & 0o077) !== 0) {
             throw new Error("upload staging capacity lock file is not private");
@@ -1268,19 +1254,18 @@ async function openCapacityLockFile(
 
 async function runLockfOnDescriptor(fileDescriptor: number, timeoutMs: number): Promise<void> {
     const timeoutSeconds = Math.max(1, Math.ceil(timeoutMs / 1_000));
-    const child = spawn(
-        LOCKF_PATH,
-        ["-s", "-t", String(timeoutSeconds), "3"],
-        {
-            env: {},
-            stdio: ["ignore", "ignore", "ignore", fileDescriptor]
-        }
-    );
+    const child = spawn(LOCKF_PATH, ["-s", "-t", String(timeoutSeconds), "3"], {
+        env: {},
+        stdio: ["ignore", "ignore", "ignore", fileDescriptor]
+    });
     const exitCode = await new Promise<number | null>((resolve, reject) => {
-        const hardTimeout = setTimeout(() => {
-            child.kill("SIGKILL");
-            reject(new UploadStagingError("staging_check_failed", "upload staging capacity lock timed out"));
-        }, timeoutSeconds * 1_000 + 1_000);
+        const hardTimeout = setTimeout(
+            () => {
+                child.kill("SIGKILL");
+                reject(new UploadStagingError("staging_check_failed", "upload staging capacity lock timed out"));
+            },
+            timeoutSeconds * 1_000 + 1_000
+        );
         hardTimeout.unref();
         child.once("error", error => {
             clearTimeout(hardTimeout);
@@ -1304,10 +1289,7 @@ async function runLockfOnDescriptor(fileDescriptor: number, timeoutMs: number): 
  * A crash closes that descriptor in the kernel, so recovery is atomic and has no stale-path or PID
  * reuse race. The stable `-k`-style file is never renamed or unlinked after initialization.
  */
-async function acquireStagingCapacityLock(
-    root: SecureStagingRoot,
-    timeoutMs: number
-): Promise<() => Promise<void>> {
+async function acquireStagingCapacityLock(root: SecureStagingRoot, timeoutMs: number): Promise<() => Promise<void>> {
     const ledger = await ensureCoordinationDirectory(root);
     const opened = await openCapacityLockFile(root, ledger);
     const handle = opened.handle;
@@ -1380,10 +1362,7 @@ async function readStagingUsage(
             // Release can remove a manifest concurrently because it does not need the capacity
             // lock. Only a pre-open disappearance or a securely-opened private regular file whose
             // link count reached zero is harmless; every live replacement or malformed entry fails.
-            if (
-                error instanceof CoordinationRecordMissingError ||
-                error instanceof CoordinationRecordReleasedError
-            ) {
+            if (error instanceof CoordinationRecordMissingError || error instanceof CoordinationRecordReleasedError) {
                 continue;
             }
             // The fixed message deliberately does not retain a potentially sensitive filesystem cause.
@@ -1464,10 +1443,7 @@ async function readStagingUsage(
             throw error;
         }
         untrackedStagingObjects += 1;
-        untrackedStagedBytes = Math.min(
-            Number.MAX_SAFE_INTEGER,
-            untrackedStagedBytes + stagedDirectory.bytes
-        );
+        untrackedStagedBytes = Math.min(Number.MAX_SAFE_INTEGER, untrackedStagedBytes + stagedDirectory.bytes);
     }
     return {
         reservations,
@@ -1492,7 +1468,10 @@ export class RcsMediaDispatchError extends Error {
     readonly status: 413 | 503;
     readonly retryable: boolean;
 
-    constructor(readonly type: RcsMediaDispatchErrorType, message: string) {
+    constructor(
+        readonly type: RcsMediaDispatchErrorType,
+        message: string
+    ) {
         super(message);
         this.name = "RcsMediaDispatchError";
         this.status = type === "rcs_dispatch_too_large" ? 413 : 503;
@@ -1545,10 +1524,7 @@ export class RcsMediaDispatchGate {
                 "RCS media exceeds the background dispatch byte budget"
             );
         }
-        if (
-            this.#active >= this.#maxConcurrent ||
-            this.#reservedEncodedBytes > this.#maxEncodedBytes - encodedBytes
-        ) {
+        if (this.#active >= this.#maxConcurrent || this.#reservedEncodedBytes > this.#maxEncodedBytes - encodedBytes) {
             throw new RcsMediaDispatchError(
                 "rcs_dispatch_busy",
                 "RCS media dispatch capacity is temporarily exhausted"
@@ -1591,10 +1567,121 @@ class MultipartLimitError extends Error {
 }
 
 class AttachmentRoutingFieldError extends Error {
-    constructor(readonly type: "chat_guid_required_before_file" | "duplicate_chat_guid", message: string) {
+    constructor(
+        readonly type:
+            | "chat_guid_required_before_file"
+            | "duplicate_chat_guid"
+            | "duplicate_attachment_field"
+            | "invalid_client_attempt_generation"
+            | "invalid_attachment_text"
+            | "attachment_text_too_large"
+            | "invalid_selected_message_guid"
+            | "invalid_part_index"
+            | "part_index_requires_selected_message_guid"
+            | "rcs_reply_unsupported"
+            | "attachment_text_unsupported"
+            | "attachment_text_subject_conflict"
+            | "multipart_field_too_large",
+        message: string
+    ) {
         super(message);
         this.name = "AttachmentRoutingFieldError";
     }
+}
+
+const UNIQUE_ATTACHMENT_FIELDS = new Set([
+    "subject",
+    "text",
+    "selectedMessageGuid",
+    "partIndex",
+    "tempGuid",
+    "clientAttemptGeneration"
+]);
+
+function isWellFormedBoundedUtf8(value: string, maxBytes: number): boolean {
+    return Buffer.byteLength(value, "utf8") <= maxBytes && Buffer.from(value, "utf8").toString("utf8") === value;
+}
+
+function parseAttachmentText(value: string | undefined, fieldName = "text"): string | undefined {
+    if (value === undefined) return undefined;
+    if (value.length === 0) {
+        throw new AttachmentRoutingFieldError(
+            "invalid_attachment_text",
+            `${fieldName} must be non-empty when provided`
+        );
+    }
+    if (isWellFormedBoundedUtf8(value, ATTACHMENT_TEXT_MAX_UTF8_BYTES)) return value;
+    throw new AttachmentRoutingFieldError(
+        "attachment_text_too_large",
+        `${fieldName} must be well-formed UTF-8 up to ${ATTACHMENT_TEXT_MAX_UTF8_BYTES} bytes`
+    );
+}
+
+function parseSelectedMessageGuid(value: string | undefined): string | undefined {
+    if (value === undefined) return undefined;
+    if (value.length === 0) {
+        throw new AttachmentRoutingFieldError(
+            "invalid_selected_message_guid",
+            "selectedMessageGuid must be non-empty when provided"
+        );
+    }
+    if (isWellFormedBoundedUtf8(value, ATTACHMENT_REPLY_GUID_MAX_UTF8_BYTES)) return value;
+    throw new AttachmentRoutingFieldError(
+        "invalid_selected_message_guid",
+        `selectedMessageGuid must be well-formed UTF-8 up to ${ATTACHMENT_REPLY_GUID_MAX_UTF8_BYTES} bytes`
+    );
+}
+
+function parseAttachmentPartIndex(
+    value: string | undefined,
+    selectedMessageGuid: string | undefined
+): number | undefined {
+    if (!selectedMessageGuid) {
+        if (value !== undefined) {
+            throw new AttachmentRoutingFieldError(
+                "part_index_requires_selected_message_guid",
+                "partIndex requires a non-empty selectedMessageGuid"
+            );
+        }
+        return undefined;
+    }
+    if (value === undefined) return 0;
+    const invalid = () =>
+        new AttachmentRoutingFieldError(
+            "invalid_part_index",
+            `partIndex must be a canonical integer from 0 to ${MESSAGE_PART_INDEX_MAX}`
+        );
+    if (!/^(0|[1-9][0-9]*)$/.test(value)) throw invalid();
+    const parsed = Number(value);
+    if (!Number.isSafeInteger(parsed) || parsed > MESSAGE_PART_INDEX_MAX) throw invalid();
+    return parsed;
+}
+
+function parseClientAttemptGeneration(value: string | undefined): number | undefined {
+    if (value === undefined) return undefined;
+    const invalid = () =>
+        new AttachmentRoutingFieldError(
+            "invalid_client_attempt_generation",
+            `clientAttemptGeneration must be an integer from 1 to ${RCS_CLIENT_ATTEMPT_GENERATION_MAX}`
+        );
+    if (!/^[1-9][0-9]{0,9}$/.test(value)) throw invalid();
+    const parsed = Number(value);
+    if (parsed > RCS_CLIENT_ATTEMPT_GENERATION_MAX) throw invalid();
+    return parsed;
+}
+
+function parseTempGuid(value: string | undefined): string | undefined {
+    if (!value) return undefined;
+    if (
+        Buffer.byteLength(value, "utf8") <= RCS_TEMP_GUID_MAX_BYTES &&
+        Buffer.from(value, "utf8").toString("utf8") === value
+    ) {
+        return value;
+    }
+    throw new IdempotencyCacheError(
+        "idempotency_key_invalid",
+        `tempGuid must be well-formed UTF-8 up to ${RCS_TEMP_GUID_MAX_BYTES} bytes`
+    );
 }
 
 interface UploadHttpResponse {
@@ -1603,8 +1690,7 @@ interface UploadHttpResponse {
     closeConnection?: boolean;
 }
 
-const RCS_UNAVAILABLE_UPLOAD_MESSAGE =
-    "The RCS bridge is temporarily unavailable. Try again in a moment.";
+const RCS_UNAVAILABLE_UPLOAD_MESSAGE = "The RCS bridge is temporarily unavailable. Try again in a moment.";
 
 function rcsUnavailableUploadResponse(): UploadHttpResponse {
     return {
@@ -1624,6 +1710,17 @@ function rcsBridgeUnavailableUploadResponse(): UploadHttpResponse {
             type: "bridge_unavailable",
             retryable: true,
             message: "the RCS bridge is restarting — retry shortly"
+        })
+    };
+}
+
+function rcsMediaPreparationTimeoutUploadResponse(): UploadHttpResponse {
+    return {
+        statusCode: 503,
+        body: failure(503, ResponseMessage.SERVICE_UNAVAILABLE, {
+            type: "media_preparation_timeout",
+            retryable: true,
+            message: "RCS media preparation timed out before dispatch; delivery was not attempted"
         })
     };
 }
@@ -1789,10 +1886,7 @@ export class UploadConcurrencyGate {
                 ? 0
                 : nonNegativeSafeInteger(declaredContentLength, "declaredContentLength");
         if (initialBytes > this.#maxReservedBytes) {
-            throw new UploadStagingError(
-                "staging_request_too_large",
-                "upload exceeds the maximum staging capacity"
-            );
+            throw new UploadStagingError("staging_request_too_large", "upload exceeds the maximum staging capacity");
         }
 
         const ownerId = randomUUID();
@@ -1979,10 +2073,7 @@ export class UploadConcurrencyGate {
     }
 
     /** Hold a successful iMessage upload's bytes until its deferred staging directory is deleted. */
-    async deferReservationUntilCleanup(
-        stagingPath: string,
-        reservation: UploadStagingReservation
-    ): Promise<void> {
+    async deferReservationUntilCleanup(stagingPath: string, reservation: UploadStagingReservation): Promise<void> {
         const key = await canonicalizeDirectChildPath(stagingPath);
         const previous = this.#deferredReleases.get(key);
         if (previous) await previous();
@@ -2082,10 +2173,7 @@ export class UploadConcurrencyGate {
         exact: boolean
     ): Promise<number> {
         if (targetWrittenBytes > this.#maxReservedBytes) {
-            throw new UploadStagingError(
-                "staging_request_too_large",
-                "upload exceeds the maximum staging capacity"
-            );
+            throw new UploadStagingError("staging_request_too_large", "upload exceeds the maximum staging capacity");
         }
         const roundedTarget = exact
             ? targetWrittenBytes
@@ -2123,10 +2211,7 @@ export class UploadConcurrencyGate {
                     "upload staging space check timed out"
                 );
             } catch {
-                throw new UploadStagingError(
-                    "staging_check_failed",
-                    "upload staging space could not be checked"
-                );
+                throw new UploadStagingError("staging_check_failed", "upload staging space could not be checked");
             }
             if (!Number.isSafeInteger(availableBytes) || availableBytes < 0) {
                 throw new UploadStagingError(
@@ -2143,10 +2228,7 @@ export class UploadConcurrencyGate {
             const projectedReservedButUnwritten =
                 otherReservedButUnwritten + Math.max(0, roundedTarget - ownStagedBytes);
             if (availableBytes < this.#minFreeBytes + projectedReservedButUnwritten) {
-                throw new UploadStagingError(
-                    "staging_space_low",
-                    "upload staging disk has insufficient free space"
-                );
+                throw new UploadStagingError("staging_space_low", "upload staging disk has insufficient free space");
             }
 
             const nextRecord: StagingReservationRecord = {
@@ -2171,10 +2253,7 @@ export class UploadConcurrencyGate {
         let primaryFailed = false;
         let primaryError: unknown;
         try {
-            release = await acquireStagingCapacityLock(
-                root,
-                this.#capacityLockTimeoutMs
-            );
+            release = await acquireStagingCapacityLock(root, this.#capacityLockTimeoutMs);
             // A reservation metadata transition can itself be the tail that release() is joining.
             // Skipping this local-closure reconciliation for that already-accounted transition
             // avoids a same-reservation release -> metadata-tail cycle while retaining the mutex.
@@ -2206,10 +2285,7 @@ export class UploadConcurrencyGate {
             );
         }
         if (releaseFailed) {
-            throw new UploadStagingError(
-                "staging_check_failed",
-                "upload staging capacity lock could not be released"
-            );
+            throw new UploadStagingError("staging_check_failed", "upload staging capacity lock could not be released");
         }
         return result;
     }
@@ -2242,10 +2318,7 @@ export class UploadStagingSweeper {
     constructor(options: UploadStagingSweeperOptions) {
         this.#directory = path.resolve(options.directory);
         this.#maxAgeMs = positiveSafeInteger(options.maxAgeMs, "maxAgeMs");
-        this.#intervalMs = positiveSafeInteger(
-            options.intervalMs ?? DEFAULT_STAGING_SWEEP_INTERVAL_MS,
-            "intervalMs"
-        );
+        this.#intervalMs = positiveSafeInteger(options.intervalMs ?? DEFAULT_STAGING_SWEEP_INTERVAL_MS, "intervalMs");
         this.#uploadGate = options.uploadGate;
         this.#logger = options.logger.child({ component: "UploadStagingSweeper" });
         this.#removePath = options.removePath;
@@ -2299,10 +2372,7 @@ export class UploadStagingSweeper {
             failed += result.failed;
         }
         try {
-            await this.#uploadGate.reconcileStaging(
-                this.#directory,
-                this.#maxAgeMs + this.#intervalMs
-            );
+            await this.#uploadGate.reconcileStaging(this.#directory, this.#maxAgeMs + this.#intervalMs);
         } catch (error) {
             failed += 1;
             logSafely(() =>
@@ -2340,11 +2410,11 @@ export function stagingUploadClientError(error: unknown): UploadHttpResponse | u
     return {
         statusCode,
         closeConnection: true,
-        body: failure(
-            statusCode,
-            permanent ? ResponseMessage.PAYLOAD_TOO_LARGE : ResponseMessage.SERVICE_UNAVAILABLE,
-            { type: error.type, retryable: !permanent, message: error.message }
-        )
+        body: failure(statusCode, permanent ? ResponseMessage.PAYLOAD_TOO_LARGE : ResponseMessage.SERVICE_UNAVAILABLE, {
+            type: error.type,
+            retryable: !permanent,
+            message: error.message
+        })
     };
 }
 
@@ -2354,12 +2424,61 @@ function rcsMediaDispatchClientError(error: unknown): UploadHttpResponse | undef
     const statusCode = permanent ? 413 : 503;
     return {
         statusCode,
-        body: failure(
-            statusCode,
-            permanent ? ResponseMessage.PAYLOAD_TOO_LARGE : ResponseMessage.SERVICE_UNAVAILABLE,
-            { type: error.type, retryable: !permanent, message: error.message }
-        )
+        body: failure(statusCode, permanent ? ResponseMessage.PAYLOAD_TOO_LARGE : ResponseMessage.SERVICE_UNAVAILABLE, {
+            type: error.type,
+            retryable: !permanent,
+            message: error.message
+        })
     };
+}
+
+function transferRcsPreparationCleanup(
+    preparation: Promise<void>,
+    root: SecureStagingRoot,
+    stagingDirectory: SecureStagingDirectory,
+    reservation: UploadStagingReservation,
+    uploadGate: UploadConcurrencyGate,
+    logger: Logger
+): void {
+    const cleanup = async (): Promise<void> => {
+        try {
+            await removeSecureStagingDirectory(root, stagingDirectory);
+        } catch (error) {
+            try {
+                await inspectSecureStagingDirectory(root, stagingDirectory.path, stagingDirectory.identity);
+            } catch (checkError) {
+                if (isErrno(checkError, "ENOENT")) {
+                    await reservation.release();
+                    return;
+                }
+                logSafely(() =>
+                    logger.warn(
+                        `attachment RCS preparation cleanup identity check failed; ${formatSafeErrorMetadata(checkError)}`
+                    )
+                );
+                throw checkError;
+            }
+            logSafely(() =>
+                logger.warn(
+                    `attachment RCS preparation cleanup failed; reservation=retained; ${formatSafeErrorMetadata(error)}`
+                )
+            );
+            // Re-verify and durably bind the original directory identity before the path-keyed gate
+            // can observe it. A replacement at the same pathname therefore fails closed here.
+            await reservation.markDeferred();
+            await uploadGate.deferReservationUntilCleanup(stagingDirectory.path, reservation);
+            return;
+        }
+        await reservation.release();
+    };
+    const continuation = preparation.then(cleanup, cleanup);
+    void continuation.catch(error =>
+        logSafely(() =>
+            logger.warn(
+                `attachment RCS preparation handoff failed; reconciliation=pending; ${formatSafeErrorMetadata(error)}`
+            )
+        )
+    );
 }
 
 class ReservedUploadWriter extends Writable {
@@ -2429,11 +2548,7 @@ class ReservedUploadWriter extends Writable {
         );
     }
 
-    override _write(
-        chunk: Buffer | string,
-        encoding: BufferEncoding,
-        callback: (error?: Error | null) => void
-    ): void {
+    override _write(chunk: Buffer | string, encoding: BufferEncoding, callback: (error?: Error | null) => void): void {
         const data = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk, encoding);
         void this.#writeChunk(data).then(
             () => callback(),
@@ -2582,10 +2697,7 @@ export class SecureBufferedAttachmentStager implements AttachmentStager {
         const root = await prepareSecureStagingRoot(this.#directory);
         const releaseSlot = await this.#gate.tryAcquire(root.path);
         if (!releaseSlot) {
-            throw new UploadStagingError(
-                "staging_object_limit",
-                "too many attachment uploads are already in progress"
-            );
+            throw new UploadStagingError("staging_object_limit", "too many attachment uploads are already in progress");
         }
 
         let reservation: UploadStagingReservation | undefined;
@@ -2628,10 +2740,7 @@ export class SecureBufferedAttachmentStager implements AttachmentStager {
                     if (preserved) return;
                     if (!prepared) throw new Error("attachment staging was not prepared for compatibility handoff");
                     try {
-                        await this.#gate.deferReservationUntilCleanup(
-                            ownedDirectory.path,
-                            ownedReservation
-                        );
+                        await this.#gate.deferReservationUntilCleanup(ownedDirectory.path, ownedReservation);
                         preserved = true;
                     } finally {
                         await releaseOwnedSlot();
@@ -2722,7 +2831,8 @@ export interface AttachmentUploadDeps {
         chatGuid: string,
         errorCode: number,
         retryable?: boolean,
-        attemptGuid?: string
+        attemptGuid?: string,
+        clientAttemptGeneration?: number
     ) => void;
     /**
      * Dedup cache keyed by the client `tempGuid` (share the action ops' instance). The app's
@@ -2748,6 +2858,8 @@ export interface AttachmentUploadDeps {
         maxFileBytes?: number,
         parserFailure?: Promise<never>
     ) => Promise<StagedUploadFile | void>;
+    /** Injectable reader seam; production uses the identity-checked, abort-aware staged-file reader. */
+    readStagedUploadFile?: typeof readStagedUploadFile;
     /**
      * Retained iMessage compatibility staging directory. The historical helper required this path
      * inside the Messages sandbox container; the current product does not inject that helper or hand
@@ -2766,6 +2878,7 @@ export interface AttachmentUploadDeps {
 export function mountAttachmentUploadRoute(app: FastifyInstance, deps: AttachmentUploadDeps): void {
     const uploadGate = deps.uploadGate ?? new UploadConcurrencyGate();
     const rcsMediaDispatchGate = deps.rcsMediaDispatchGate ?? new RcsMediaDispatchGate();
+    const readRcsStagedUploadFile = deps.readStagedUploadFile ?? readStagedUploadFile;
     const messagingGateway = createMessagingGateway({
         imessageTransport: () => deps.sender,
         rcsTransport: () => deps.rcsSender ?? undefined,
@@ -2775,7 +2888,8 @@ export function mountAttachmentUploadRoute(app: FastifyInstance, deps: Attachmen
         onRcsSendError: deps.onRcsSendError
     });
     const configuredTimeout = deps.uploadTimeoutMs ?? DEFAULT_UPLOAD_TIMEOUT_MS;
-    const uploadTimeoutMs = Number.isFinite(configuredTimeout) && configuredTimeout > 0 ? configuredTimeout : DEFAULT_UPLOAD_TIMEOUT_MS;
+    const uploadTimeoutMs =
+        Number.isFinite(configuredTimeout) && configuredTimeout > 0 ? configuredTimeout : DEFAULT_UPLOAD_TIMEOUT_MS;
     const configuredRcsMediaMaxBytes = deps.rcsMediaMaxBytes ?? RCS_MEDIA_MAX_BYTES;
     const rcsMediaMaxBytes =
         Number.isSafeInteger(configuredRcsMediaMaxBytes) && configuredRcsMediaMaxBytes > 0
@@ -2792,15 +2906,16 @@ export function mountAttachmentUploadRoute(app: FastifyInstance, deps: Attachmen
         const admission = messagingGateway.admitStagedAttachmentSend(chatGuid);
         if (admission.kind === "ready") return { admission };
         return {
-            response: admission.reason === "rcs-bridge-unavailable"
-                ? rcsBridgeUnavailableUploadResponse()
-                : rcsUnavailableUploadResponse()
+            response:
+                admission.reason === "rcs-bridge-unavailable"
+                    ? rcsBridgeUnavailableUploadResponse()
+                    : rcsUnavailableUploadResponse()
         };
     };
 
     app.post("/api/v1/message/attachment/upload", async (request, reply) => {
         // Reuses the pre-body onRequest decision in production; standalone tests evaluate once here.
-        const requestAuth = authenticateFastifyRequest(request, deps.auth);
+        const requestAuth = await authenticateFastifyRequest(request, deps.auth);
         if (rejectFastifyAuth(reply, requestAuth)) return reply;
 
         if (!request.isMultipart()) {
@@ -2815,17 +2930,18 @@ export function mountAttachmentUploadRoute(app: FastifyInstance, deps: Attachmen
             stagingRoot = await prepareSecureStagingRoot(deps.imessageStagingDir ?? os.tmpdir());
         } catch (error) {
             logSafely(() =>
-                deps.logger.error(
-                    `attachment staging initialization failed; ${formatSafeErrorMetadata(error)}`
-                )
+                deps.logger.error(`attachment staging initialization failed; ${formatSafeErrorMetadata(error)}`)
             );
-            return reply.header("Connection", "close").status(503).send(
-                failure(503, ResponseMessage.SERVICE_UNAVAILABLE, {
-                    type: "staging_check_failed",
-                    retryable: true,
-                    message: "upload staging directory is unavailable"
-                })
-            );
+            return reply
+                .header("Connection", "close")
+                .status(503)
+                .send(
+                    failure(503, ResponseMessage.SERVICE_UNAVAILABLE, {
+                        type: "staging_check_failed",
+                        retryable: true,
+                        message: "upload staging directory is unavailable"
+                    })
+                );
         }
         const stagingBase = stagingRoot.path;
         let releaseUploadSlot: (() => Promise<void>) | null;
@@ -2837,13 +2953,16 @@ export function mountAttachmentUploadRoute(app: FastifyInstance, deps: Attachmen
             return reply.header("Connection", "close").status(clientError.statusCode).send(clientError.body);
         }
         if (!releaseUploadSlot) {
-            return reply.header("Connection", "close").status(503).send(
-                failure(503, ResponseMessage.SERVICE_UNAVAILABLE, {
-                    type: "upload_busy",
-                    retryable: true,
-                    message: "too many attachment uploads are already in progress"
-                })
-            );
+            return reply
+                .header("Connection", "close")
+                .status(503)
+                .send(
+                    failure(503, ResponseMessage.SERVICE_UNAVAILABLE, {
+                        type: "upload_busy",
+                        retryable: true,
+                        message: "too many attachment uploads are already in progress"
+                    })
+                );
         }
 
         const fields: Record<string, string> = {};
@@ -2865,6 +2984,14 @@ export function mountAttachmentUploadRoute(app: FastifyInstance, deps: Attachmen
         // staging directory is removed immediately.
         let deferCleanup = false;
         let rcsPreparationBarrier: Promise<void> | undefined;
+        let rcsPreparationDisposition: MessagingStagedRcsDispatchAttempt["preparationDisposition"] | undefined;
+        let rcsPreparationCleanupHandoff:
+            | {
+                  preparation: Promise<void>;
+                  stagingDirectory: SecureStagingDirectory;
+                  reservation: UploadStagingReservation;
+              }
+            | undefined;
         const uploadAbort = new AbortController();
         const onClientAbort = (): void => uploadAbort.abort(new UploadAbortedError());
         // Node normally emits `aborted` for an incomplete request, but `close` is the definitive
@@ -2887,8 +3014,11 @@ export function mountAttachmentUploadRoute(app: FastifyInstance, deps: Attachmen
                 // The byte budget is shared with group icons, so either route must be able to
                 // reclaim any old staging directory that would otherwise keep the shared quota full.
                 for (const prefix of ["gator-upload-", "gator-icon-"] as const) {
-                    await sweepOldStagingDirs(stagingBase, prefix, stagingSweepAgeMs, async cleanedPath =>
-                        await uploadGate.noteStagingPathCleaned(cleanedPath)
+                    await sweepOldStagingDirs(
+                        stagingBase,
+                        prefix,
+                        stagingSweepAgeMs,
+                        async cleanedPath => await uploadGate.noteStagingPathCleaned(cleanedPath)
                     ).catch(() => {});
                 }
                 if (uploadAbort.signal.aborted) throw abortReason(uploadAbort.signal);
@@ -2908,11 +3038,10 @@ export function mountAttachmentUploadRoute(app: FastifyInstance, deps: Attachmen
                 // classify the excess itself. The plugin's exact-limit event can otherwise leave its
                 // async iterator pending after it unpipes an unread request body.
                 request.raw.pause();
-                const closingBoundary = trackMultipartClosingBoundary(
-                    request.raw,
-                    request.headers["content-type"]
-                );
-                const parts = request.parts({ limits: { files: 2, fields: 21 } });
+                const closingBoundary = trackMultipartClosingBoundary(request.raw, request.headers["content-type"]);
+                const parts = request.parts({
+                    limits: { files: 2, fields: 21, fieldSize: MULTIPART_FIELD_MAX_BYTES }
+                });
                 const stopParts = (): void => {
                     request.raw.pause();
                     try {
@@ -2988,7 +3117,9 @@ export function mountAttachmentUploadRoute(app: FastifyInstance, deps: Attachmen
                                         }
                                         return new Promise<never>(() => {});
                                     },
-                                    error => { throw error; }
+                                    error => {
+                                        throw error;
+                                    }
                                 );
                                 // Custom test/development writers may intentionally ignore the
                                 // optional parser-failure seam. Keep that independent promise
@@ -3003,7 +3134,7 @@ export function mountAttachmentUploadRoute(app: FastifyInstance, deps: Attachmen
                                     sendViaRcs ? rcsMediaMaxBytes : undefined,
                                     parserFailure
                                 );
-                                stagedFile = staged ?? await identifyStagedUploadFile(filePath);
+                                stagedFile = staged ?? (await identifyStagedUploadFile(filePath));
                                 await assertSecureStagingDirectory(stagingRoot, stagedDirectory);
                             } finally {
                                 uploadAbort.signal.removeEventListener("abort", abortFile);
@@ -3013,10 +3144,25 @@ export function mountAttachmentUploadRoute(app: FastifyInstance, deps: Attachmen
                         } else {
                             fieldParts += 1;
                             if (fieldParts > 20) throw new MultipartLimitError("fields");
+                            if (part.valueTruncated) {
+                                const textField = part.fieldname === "text";
+                                throw new AttachmentRoutingFieldError(
+                                    textField ? "attachment_text_too_large" : "multipart_field_too_large",
+                                    textField
+                                        ? `text must be no larger than ${ATTACHMENT_TEXT_MAX_UTF8_BYTES} UTF-8 bytes`
+                                        : "multipart field exceeds the maximum size"
+                                );
+                            }
                             if (part.fieldname === "chatGuid" && fields.chatGuid !== undefined) {
                                 throw new AttachmentRoutingFieldError(
                                     "duplicate_chat_guid",
                                     "chatGuid may only be provided once"
+                                );
+                            }
+                            if (UNIQUE_ATTACHMENT_FIELDS.has(part.fieldname) && fields[part.fieldname] !== undefined) {
+                                throw new AttachmentRoutingFieldError(
+                                    "duplicate_attachment_field",
+                                    `${part.fieldname} may only be provided once`
                                 );
                             }
                             fields[part.fieldname] = String(part.value);
@@ -3033,6 +3179,7 @@ export function mountAttachmentUploadRoute(app: FastifyInstance, deps: Attachmen
                 // Drop conservative multipart overhead / unused chunk windows. The remaining
                 // reservation equals bytes that stay on disk until this request's cleanup.
                 await activeReservation.finish();
+                if (uploadAbort.signal.aborted) throw abortReason(uploadAbort.signal);
 
                 // The deadline bounds body receipt + disk staging, not downstream dispatch (whose
                 // transports have their own timeouts). Once every part is safely staged, stop it.
@@ -3064,8 +3211,39 @@ export function mountAttachmentUploadRoute(app: FastifyInstance, deps: Attachmen
                     };
                     break upload;
                 }
-                const tempGuid = fields.tempGuid || undefined;
-                const subject = fields.subject || undefined;
+                const tempGuid = parseTempGuid(fields.tempGuid);
+                const clientAttemptGeneration = parseClientAttemptGeneration(fields.clientAttemptGeneration);
+                if (clientAttemptGeneration !== undefined && !tempGuid) {
+                    throw new AttachmentRoutingFieldError(
+                        "invalid_client_attempt_generation",
+                        "clientAttemptGeneration requires a non-empty tempGuid"
+                    );
+                }
+                // `subject` is the legacy spelling the RCS branch has historically forwarded as
+                // media text. Give it the exact same semantic byte bound as the additive `text`
+                // field so an alias cannot bypass the transport contract.
+                const subject = fields.subject ? parseAttachmentText(fields.subject, "subject") : undefined;
+                const text = parseAttachmentText(fields.text);
+                const selectedMessageGuid = parseSelectedMessageGuid(fields.selectedMessageGuid);
+                const partIndex = parseAttachmentPartIndex(fields.partIndex, selectedMessageGuid);
+                if (text !== undefined && subject !== undefined) {
+                    throw new AttachmentRoutingFieldError(
+                        "attachment_text_subject_conflict",
+                        "text and the legacy subject field cannot both be non-empty"
+                    );
+                }
+                if (sendViaRcs && selectedMessageGuid !== undefined) {
+                    throw new AttachmentRoutingFieldError(
+                        "rcs_reply_unsupported",
+                        "the RCS attachment transport does not support reply metadata"
+                    );
+                }
+                if (!sendViaRcs && text !== undefined) {
+                    throw new AttachmentRoutingFieldError(
+                        "attachment_text_unsupported",
+                        "attachment text is unavailable for the current iMessage transport"
+                    );
+                }
                 const name = safeUploadFilename(fields.name, fileName);
 
                 let rcsMediaBytes = 0;
@@ -3112,20 +3290,24 @@ export function mountAttachmentUploadRoute(app: FastifyInstance, deps: Attachmen
                             {
                                 name,
                                 mimeType,
-                                subject,
+                                text: text ?? subject,
                                 tempGuid,
+                                clientAttemptGeneration,
                                 encodedBytes: base64EncodedByteLength(rcsMediaBytes),
-                                loadDataBase64: async () => {
+                                loadDataBase64: async signal => {
                                     if (!stagedDirectory || !stagedFile) {
                                         throw new Error("staged RCS file identity is unavailable");
                                     }
-                                    return (await readStagedUploadFile(
-                                        stagingRoot,
-                                        stagedDirectory,
-                                        uploadedPath,
-                                        stagedFile,
-                                        rcsMediaMaxBytes
-                                    )).toString("base64");
+                                    return (
+                                        await readRcsStagedUploadFile(
+                                            stagingRoot,
+                                            stagedDirectory,
+                                            uploadedPath,
+                                            stagedFile,
+                                            rcsMediaMaxBytes,
+                                            signal
+                                        )
+                                    ).toString("base64");
                                 },
                                 onBackgroundSendError: (error, retryable) =>
                                     logSafely(() =>
@@ -3145,6 +3327,7 @@ export function mountAttachmentUploadRoute(app: FastifyInstance, deps: Attachmen
                         // Capture this synchronously before awaiting the forceable logical outcome.
                         // Cleanup below must not race a cancellation-insensitive staged-file read.
                         rcsPreparationBarrier = attempt.preparation;
+                        rcsPreparationDisposition = attempt.preparationDisposition;
                         return attempt.outcome;
                     }
 
@@ -3166,6 +3349,8 @@ export function mountAttachmentUploadRoute(app: FastifyInstance, deps: Attachmen
                             filePath: uploadedPath,
                             name,
                             subject,
+                            selectedMessageGuid,
+                            partIndex,
                             tempGuid
                         },
                         idempotencyLease,
@@ -3181,9 +3366,7 @@ export function mountAttachmentUploadRoute(app: FastifyInstance, deps: Attachmen
                     if (tmpDir) {
                         const handoffAt = new Date();
                         await touchSecureStagingDirectory(stagingRoot, stagedDirectory, handoffAt).catch(() =>
-                            logSafely(() =>
-                                deps.logger.warn("could not refresh attachment staging handoff time")
-                            )
+                            logSafely(() => deps.logger.warn("could not refresh attachment staging handoff time"))
                         );
                     }
                     return result;
@@ -3197,6 +3380,9 @@ export function mountAttachmentUploadRoute(app: FastifyInstance, deps: Attachmen
                     chatGuid,
                     name,
                     subject,
+                    text,
+                    selectedMessageGuid,
+                    partIndex,
                     sendViaRcs,
                     mimeType,
                     size: stagedFile?.size,
@@ -3210,7 +3396,20 @@ export function mountAttachmentUploadRoute(app: FastifyInstance, deps: Attachmen
             }
         } catch (e) {
             const reason = uploadAbort.signal.aborted ? abortReason(uploadAbort.signal) : e;
-            if (reason instanceof UploadTimeoutError) {
+            const preparationDisposition = rcsPreparationDisposition ? await rcsPreparationDisposition : "ordinary";
+            if (preparationDisposition !== "ordinary") {
+                if (!rcsPreparationBarrier || !stagedDirectory || !stagingReservation) {
+                    throw new Error("RCS media preparation cleanup handoff invariant failed", { cause: e });
+                }
+                rcsPreparationCleanupHandoff = {
+                    preparation: rcsPreparationBarrier,
+                    stagingDirectory: stagedDirectory,
+                    reservation: stagingReservation
+                };
+            }
+            if (preparationDisposition === "media_preparation_timeout" && isRcsMediaPreparationTimeout(reason)) {
+                response = rcsMediaPreparationTimeoutUploadResponse();
+            } else if (reason instanceof UploadTimeoutError) {
                 logSafely(() => deps.logger.warn("attachment upload timed out"));
                 // We deliberately stop consuming the body; close this connection after the 503 so
                 // unread attacker-controlled bytes cannot become the next keep-alive request.
@@ -3250,19 +3449,14 @@ export function mountAttachmentUploadRoute(app: FastifyInstance, deps: Attachmen
                 };
             } else if (reason instanceof IdempotencyCacheError) {
                 const retryable = reason.status === 503;
-                const message =
-                    retryable
-                        ? ResponseMessage.SERVICE_UNAVAILABLE
-                        : reason.status === 409
-                          ? ResponseMessage.CONFLICT
-                          : ResponseMessage.BAD_REQUEST;
+                const message = retryable
+                    ? ResponseMessage.SERVICE_UNAVAILABLE
+                    : reason.status === 409
+                      ? ResponseMessage.CONFLICT
+                      : ResponseMessage.BAD_REQUEST;
                 response = {
                     statusCode: reason.status,
-                    body: failure(
-                        reason.status,
-                        message,
-                        { type: reason.type, retryable, message: reason.message }
-                    )
+                    body: failure(reason.status, message, { type: reason.type, retryable, message: reason.message })
                 };
             } else if (reason instanceof IdempotencyOutcomeUnknownError) {
                 response = {
@@ -3303,6 +3497,22 @@ export function mountAttachmentUploadRoute(app: FastifyInstance, deps: Attachmen
             clearTimeout(uploadTimer);
             request.raw.off("aborted", onClientAbort);
             request.raw.off("close", onClientClose);
+            if (rcsPreparationCleanupHandoff) {
+                transferRcsPreparationCleanup(
+                    rcsPreparationCleanupHandoff.preparation,
+                    stagingRoot,
+                    rcsPreparationCleanupHandoff.stagingDirectory,
+                    rcsPreparationCleanupHandoff.reservation,
+                    uploadGate,
+                    deps.logger
+                );
+                // The observed continuation now exclusively owns these resources. Clearing the
+                // request-local references prevents the ordinary finally path from double-cleaning.
+                rcsPreparationBarrier = undefined;
+                tmpDir = undefined;
+                stagedDirectory = undefined;
+                stagingReservation = undefined;
+            }
             // Sender shutdown may force-settle the public outcome while the old generation's
             // loader is still physically pinned to this path. Keep route-owned staging until that
             // loader has either detached all bytes or failed closed.
@@ -3345,23 +3555,27 @@ export function mountAttachmentUploadRoute(app: FastifyInstance, deps: Attachmen
             }
             if (stagingReservation) {
                 if (stagingCleaned || !deferCleanup) {
-                    await stagingReservation.release().catch(error =>
-                        logSafely(() =>
-                            deps.logger.warn(
-                                `attachment staging manifest release failed; reconciliation=pending; ${formatSafeErrorMetadata(error)}`
+                    await stagingReservation
+                        .release()
+                        .catch(error =>
+                            logSafely(() =>
+                                deps.logger.warn(
+                                    `attachment staging manifest release failed; reconciliation=pending; ${formatSafeErrorMetadata(error)}`
+                                )
                             )
-                        )
-                    );
+                        );
                 } else if (tmpDir) {
                     // iMessage consumes the path asynchronously after its ack. The next age-based
                     // sweep releases these bytes only after the directory is actually removed.
-                    await uploadGate.deferReservationUntilCleanup(tmpDir, stagingReservation).catch(error =>
-                        logSafely(() =>
-                            deps.logger.warn(
-                                `attachment staging deferral manifest update failed; ${formatSafeErrorMetadata(error)}`
+                    await uploadGate
+                        .deferReservationUntilCleanup(tmpDir, stagingReservation)
+                        .catch(error =>
+                            logSafely(() =>
+                                deps.logger.warn(
+                                    `attachment staging deferral manifest update failed; ${formatSafeErrorMetadata(error)}`
+                                )
                             )
-                        )
-                    );
+                        );
                 }
             }
             await releaseUploadSlot().catch(error =>
@@ -3373,8 +3587,9 @@ export function mountAttachmentUploadRoute(app: FastifyInstance, deps: Attachmen
             );
         }
 
-        // Do not flush the response until partial staging data is gone and the shared upload slot
-        // is available to an immediate retry. This ordering is observable by the caller.
+        // Request-owned staging is gone before the response unless logical RCS authority settled
+        // before raw preparation. That observed continuation retains staging and media capacity,
+        // while this request returns only the ordinary upload slot.
         if (!response) return reply;
         if (response.closeConnection || !request.raw.complete) reply.header("Connection", "close");
         return reply.status(response.statusCode).send(response.body);

@@ -128,6 +128,13 @@ export function composeReadPath(options: ReadPathCompositionOptions): ReadPathCo
             }
 
             const listenerStatus = listener.status();
+            if (listenerStatus.pollOverdue) {
+                return {
+                    ok: false,
+                    detail: "read path poll has not settled within its health window",
+                    classification: { state: "degraded", requirement: "required" }
+                };
+            }
             if (listenerStatus.cursorSaveFailed) {
                 return {
                     ok: false,

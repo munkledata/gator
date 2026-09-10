@@ -113,6 +113,58 @@ test("byGuid hydrates specific messages", () => {
     assert.deepEqual(reader.byGuid([]), []);
 });
 
+test("ordinary message and chat reads exclude Recently Deleted rows", () => {
+    const db = new Database(":memory:");
+    db.exec(
+        `CREATE TABLE message(
+            ROWID INTEGER PRIMARY KEY AUTOINCREMENT,
+            guid TEXT, text TEXT, date INTEGER,
+            date_edited INTEGER DEFAULT 0, date_retracted INTEGER DEFAULT 0,
+            associated_message_type INTEGER DEFAULT 0, is_from_me INTEGER DEFAULT 0
+        );
+        CREATE TABLE chat(ROWID INTEGER PRIMARY KEY AUTOINCREMENT, guid TEXT);
+        CREATE TABLE chat_message_join(chat_id INTEGER, message_id INTEGER);
+        CREATE TABLE chat_recoverable_message_join(chat_id INTEGER, message_id INTEGER);
+        CREATE TABLE attachment(ROWID INTEGER PRIMARY KEY AUTOINCREMENT, guid TEXT);
+        CREATE TABLE message_attachment_join(message_id INTEGER, attachment_id INTEGER);
+        INSERT INTO chat(guid) VALUES ('chat-guid');
+        INSERT INTO message(guid, text, date) VALUES ('active', 'shared text', 1000);
+        INSERT INTO message(guid, text, date) VALUES ('deleted', 'shared text', 2000);
+        INSERT INTO chat_message_join(chat_id, message_id) VALUES (1, 1), (1, 2);
+        INSERT INTO chat_recoverable_message_join(chat_id, message_id) VALUES (1, 2);
+        INSERT INTO attachment(guid) VALUES ('active-attachment'), ('deleted-attachment');
+        INSERT INTO message_attachment_join(message_id, attachment_id) VALUES (1, 1), (2, 2);`
+    );
+    const message = introspectTable(db, "message");
+    const reader = new MessageReader(db, message);
+    const guids = (rows: Record<string, unknown>[]) => rows.map(row => row["guid"]);
+
+    assert.deepEqual(guids(reader.readSince(INITIAL_CURSOR).rows), ["active"]);
+    assert.deepEqual(guids(reader.queryAfter({ afterRowId: 0, limit: 10 })), ["active"]);
+    assert.deepEqual(
+        guids(reader.queryAfter({ afterTimestamp: Date.UTC(2001, 0, 1), limit: 10 })),
+        ["active"]
+    );
+    assert.deepEqual(guids(reader.queryAfter({ limit: 10 })), ["active"]);
+    assert.deepEqual(guids(reader.search({ text: "shared", limit: 10 })), ["active"]);
+    assert.deepEqual(guids(reader.searchBoundedText("shared")), ["active"]);
+    assert.deepEqual(guids(reader.byGuid(["active", "deleted"])), ["active"]);
+
+    const chats = new ChatReader(db, {
+        chat: introspectTable(db, "chat"),
+        message
+    });
+    assert.deepEqual(guids(chats.getChatMessages({ chatGuid: "chat-guid" })), ["active"]);
+    assert.equal(chats.getLastMessages([1]).get(1)?.["guid"], "active");
+
+    const attachments = new AttachmentReader(db, introspectTable(db, "attachment"));
+    assert.deepEqual(guids(attachments.getMessageAttachments("active")), ["active-attachment"]);
+    assert.deepEqual(attachments.getMessageAttachments("deleted"), []);
+    const attachmentBatch = attachments.getMessageAttachmentsBatch(["active", "deleted"]);
+    assert.deepEqual(guids(attachmentBatch.get("active") ?? []), ["active-attachment"]);
+    assert.equal(attachmentBatch.has("deleted"), false);
+});
+
 function chatIdentityReader(accountLogins: string[]): ChatReader {
     const db = new Database(":memory:");
     db.exec("CREATE TABLE chat(ROWID INTEGER PRIMARY KEY AUTOINCREMENT, account_login TEXT)");

@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { RcsReconciler, SidecarHttpError, type RcsReconcilerDeps } from "../src/rcs/RcsReconciler";
 import { RcsCacheStore } from "../src/rcs/RcsCacheStore";
+import { RcsPhoneEpochGate } from "../src/rcs/RcsPhoneEpochGate";
 import { ConfigService, type ConfigEvents } from "../src/config/ConfigService";
 import { InMemoryConfigStore } from "../src/data/config-db/ConfigStore";
 import { EventBus } from "../src/core/bus";
@@ -67,8 +68,9 @@ interface Harness {
     store: RcsCacheStore;
     rec: RcsReconciler;
     calls: string[];
-    recovered: { id: string; isNew: boolean }[];
+    recovered: { id: string; isNew: boolean; phoneID: string | undefined }[];
     prefetched: string[];
+    phoneEpochGate: RcsPhoneEpochGate;
     cleanup: () => void;
     setNow: (n: number) => void;
 }
@@ -80,15 +82,24 @@ interface Harness {
 function harness(opts: {
     routes: Record<string, unknown | (() => unknown)>;
     reconcileEnabled?: boolean;
-    enabled?: boolean;
+    enabled?: boolean | (() => boolean);
     running?: boolean;
     now?: number;
     logger?: Logger;
+    /** Most tests model one already-known phone; null exercises first-observation migration. */
+    initialPhoneId?: string | null;
+    resetPhoneEpoch?: (phoneId: string, store: RcsCacheStore) => Promise<boolean>;
 }): Harness {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-rcs-rec-"));
     const store = new RcsCacheStore(path.join(dir, "rcs.db"));
+    const phoneEpochGate = new RcsPhoneEpochGate();
+    if (opts.initialPhoneId !== null) {
+        const initialPhoneId = opts.initialPhoneId ?? "p1";
+        store.clearForPhoneEpoch(initialPhoneId);
+        assert.equal(store.phoneEpochDisposition(initialPhoneId), "current");
+    }
     const calls: string[] = [];
-    const recovered: { id: string; isNew: boolean }[] = [];
+    const recovered: { id: string; isNew: boolean; phoneID: string | undefined }[] = [];
     const prefetched: string[] = [];
     let now = opts.now ?? 1_000_000;
 
@@ -124,12 +135,18 @@ function harness(opts: {
         source: { baseUrl: () => "http://sidecar", secret: "s", isRunning: () => opts.running ?? true },
         cache: store,
         logger: opts.logger ?? silent,
-        enabled: () => opts.enabled ?? true,
+        enabled: () => (typeof opts.enabled === "function" ? opts.enabled() : (opts.enabled ?? true)),
         reconcileEnabled: () => opts.reconcileEnabled ?? true,
+        resetPhoneEpoch: async phoneId => {
+            if (opts.resetPhoneEpoch) return await opts.resetPhoneEpoch(phoneId, store);
+            store.clearForPhoneEpoch(phoneId);
+            return true;
+        },
+        phoneEpochGate,
         fetchImpl,
         now: () => now,
         requestTimeoutMs: 50,
-        onRecovered: (m, isNew) => recovered.push({ id: m.messageID, isNew }),
+        onRecovered: (m, isNew) => recovered.push({ id: m.messageID, isNew, phoneID: m.phoneID }),
         prefetchMedia: mediaID => prefetched.push(mediaID)
     };
     return {
@@ -138,6 +155,7 @@ function harness(opts: {
         calls,
         recovered,
         prefetched,
+        phoneEpochGate,
         setNow: (n: number) => {
             now = n;
         },
@@ -163,7 +181,7 @@ test("RCS discovery saves update the next tick without resetting the active time
         const url = String(input);
         requests.push(url.replace("http://sidecar", ""));
         assert.ok(init?.signal instanceof AbortSignal, "every runtime request remains bounded");
-        const body = url.endsWith("/status") ? { phoneID: "p1" } : [];
+        const body = url.endsWith("/status") ? { paired: true, phoneID: "p1" } : [];
         return { ok: true, status: 200, json: async () => body } as unknown as Response;
     }) as typeof fetch;
     const reconciler = new RcsReconciler({
@@ -172,6 +190,11 @@ test("RCS discovery saves update the next tick without resetting the active time
         logger: silent,
         enabled: () => configService.get().rcsEnabled,
         reconcileEnabled: () => configService.get().rcsReconcileEnabled,
+        resetPhoneEpoch: async phoneId => {
+            cache.clearForPhoneEpoch(phoneId);
+            return true;
+        },
+        phoneEpochGate: new RcsPhoneEpochGate(),
         discoveryMinutes: () => configService.get().rcsDiscoveryMinutes,
         fetchImpl,
         now: () => now,
@@ -272,7 +295,7 @@ test("RCS reconcile gate saves control the next tick without resetting the activ
 
         let body: unknown;
         if (request === "/status") {
-            body = { phoneID: "p1" };
+            body = { paired: true, phoneID: "p1" };
         } else if (request.includes("folder=inbox")) {
             body = [conv("gate", "1", now)];
         } else if (request.includes("folder=archive")) {
@@ -290,6 +313,11 @@ test("RCS reconcile gate saves control the next tick without resetting the activ
         logger: silent,
         enabled: () => configService.get().rcsEnabled,
         reconcileEnabled: () => configService.get().rcsReconcileEnabled,
+        resetPhoneEpoch: async phoneId => {
+            cache.clearForPhoneEpoch(phoneId);
+            return true;
+        },
+        phoneEpochGate: new RcsPhoneEpochGate(),
         discoveryMinutes: () => configService.get().rcsDiscoveryMinutes,
         fetchImpl,
         now: () => now,
@@ -327,10 +355,15 @@ test("RCS reconcile gate saves control the next tick without resetting the activ
         assert.equal(requests.length, 0, "starting the timer does not perform an immediate sidecar request");
 
         await reconciler.tick();
-        assert.equal(requests.length, 0, "the legacy alias cannot admit a runtime reconcile pass");
+        assert.deepEqual(
+            requests,
+            ["/status", "/status"],
+            "identity establishment and its post-cleanup confirmation remain active behind the recovery gate"
+        );
         assert.deepEqual(cache.listConversations(), [], "the rejected pass writes no conversations");
         assert.equal(cache.countMessages(), 0, "the rejected pass writes no messages");
         assert.deepEqual(cache.listSyncStates(), [], "the rejected pass writes no reconciliation state");
+        requests.length = 0;
 
         const enabled = await configService.update({
             rcsReconcileEnabled: true,
@@ -371,7 +404,7 @@ test("RCS reconcile gate saves control the next tick without resetting the activ
         // This checks only admission of a new pass. It intentionally makes no cancellation claim
         // about a pass that was already accepted before the flag changed.
         await reconciler.tick();
-        assert.equal(requests.length, 0, "the disabled canonical gate rejects the next explicit tick");
+        assert.deepEqual(requests, ["/status"], "the disabled recovery gate still checks the phone identity only");
         assert.equal(cache.countMessages(), 1, "disabling does not rewrite the completed pass's cache result");
         assert.equal(intervalRegistrations.length, 1, "disabling does not replace the active timer");
         assert.deepEqual(clearedTimers, [], "disabling leaves timer ownership to lifecycle shutdown");
@@ -389,19 +422,56 @@ test("RCS reconcile gate saves control the next tick without resetting the activ
     assert.deepEqual(clearedTimers, [fakeTimer], "lifecycle shutdown clears the intercepted timer exactly once");
 });
 
-test("the reconciler does NOTHING while its flag is off", async () => {
-    const h = harness({ routes: { "/status": { phoneID: "p1" } }, reconcileEnabled: false });
+test("the reconciler checks only phone identity while its recovery flag is off", async () => {
+    const h = harness({ routes: { "/status": { paired: true, phoneID: "p1" } }, reconcileEnabled: false });
     try {
         await h.rec.tick();
-        assert.deepEqual(h.calls, [], "flag off must mean zero sidecar traffic — this is the rollback path");
+        assert.deepEqual(h.calls, ["/status"], "the flag suppresses discovery and sweeps, not epoch safety");
     } finally {
         h.cleanup();
     }
 });
 
+test("startup phone verification explicitly binds an unbound cache and fails closed when status is unavailable", async () => {
+    const ready = harness({
+        initialPhoneId: null,
+        routes: { "/status": { paired: true, phoneID: "startup-phone" } }
+    });
+    try {
+        const order: string[] = [];
+        const established = await ready.rec.establishInitialPhoneEpoch(async phoneId => {
+            order.push("reset");
+            assert.equal(ready.phoneEpochGate.isReady(), false);
+            assert.equal(ready.store.phoneEpochDisposition(phoneId), "unbound");
+            ready.store.clearForPhoneEpoch(phoneId);
+            return true;
+        });
+        assert.equal(established, true);
+        assert.deepEqual(order, ["reset"]);
+        assert.equal(ready.phoneEpochGate.currentPhoneId(), "startup-phone");
+    } finally {
+        ready.cleanup();
+    }
+
+    const unavailable = harness({
+        routes: { "/status": new Error("sidecar unavailable") },
+        reconcileEnabled: false
+    });
+    try {
+        unavailable.phoneEpochGate.open("stale-phone");
+        const established = await unavailable.rec.establishInitialPhoneEpoch(async () => {
+            assert.fail("an unavailable identity probe cannot authorize cleanup");
+        });
+        assert.equal(established, false);
+        assert.equal(unavailable.phoneEpochGate.isReady(), false);
+    } finally {
+        unavailable.cleanup();
+    }
+});
+
 test("the reconciler does nothing while rcs is disabled or the sidecar is down", async () => {
     for (const opts of [{ enabled: false }, { running: false }]) {
-        const h = harness({ routes: { "/status": { phoneID: "p1" } }, ...opts });
+        const h = harness({ routes: { "/status": { paired: true, phoneID: "p1" } }, ...opts });
         try {
             await h.rec.tick();
             assert.deepEqual(h.calls, []);
@@ -416,7 +486,7 @@ test("THE ACCEPTANCE CASE: a conversation with a live snippet and zero stored me
     // so a gate written as `state.hwMsgId === 0` would read undefined and skip them forever.
     const h = harness({
         routes: {
-            "/status": { phoneID: "p1" },
+            "/status": { paired: true, phoneID: "p1" },
             "folder=inbox": [conv("39", "749")],
             "folder=archive": [],
             "/conversations/39/messages": { messages: [message("748", "39"), message("749", "39")] }
@@ -427,6 +497,10 @@ test("THE ACCEPTANCE CASE: a conversation with a live snippet and zero stored me
         await h.rec.tick();
         assert.equal(h.store.countMessages("39"), 2, "the empty conversation is populated");
         assert.equal(h.store.getMessage("749")?.text, "body 749");
+        assert.ok(
+            h.recovered.every(row => row.phoneID === "p1"),
+            "recovery fanout retains verified phone ownership"
+        );
         assert.deepEqual(h.recovered.map(r => r.id).sort(), ["748", "749"], "and each recovered message is fanned out");
         const st = h.store.getSyncState("39");
         assert.equal(st?.outcome, "clean");
@@ -467,7 +541,7 @@ test("RcsReconciler rejects malformed reactions before recovery persistence", as
     const h = harness({
         logger: capture.logger,
         routes: {
-            "/status": { phoneID: "p1" },
+            "/status": { paired: true, phoneID: "p1" },
             "folder=inbox": [conv("c1", "500")],
             "folder=archive": [],
             "/conversations/c1/messages": () => ({ messages: [pageCalls++ === 0 ? malformed : valid] })
@@ -533,7 +607,7 @@ test("RcsReconciler rejects malformed recovery page envelopes before cursor and 
     const h = harness({
         logger: capture.logger,
         routes: {
-            "/status": { phoneID: "p1" },
+            "/status": { paired: true, phoneID: "p1" },
             "folder=inbox": [conv("c1", "500")],
             "folder=archive": [],
             "/conversations/c1/messages": () => pages[pageCalls++]
@@ -569,7 +643,7 @@ test("RcsReconciler rejects malformed recovery page envelopes before cursor and 
 test("a conversation whose latestMessageID matches the watermark is NOT swept", async () => {
     const h = harness({
         routes: {
-            "/status": { phoneID: "p1" },
+            "/status": { paired: true, phoneID: "p1" },
             "folder=inbox": [conv("c1", "100")],
             "folder=archive": [],
             "/conversations/c1/messages": { messages: [] }
@@ -595,7 +669,7 @@ test("a CAPPED sweep does not advance the watermark", async () => {
     let page = 0;
     const h = harness({
         routes: {
-            "/status": { phoneID: "p1" },
+            "/status": { paired: true, phoneID: "p1" },
             "folder=inbox": [conv("c1", "9999")],
             "folder=archive": [],
             "/conversations/c1/messages": () => {
@@ -624,7 +698,7 @@ test("a CAPPED sweep does not advance the watermark", async () => {
 test("a failing sweep backs off, records the error, and stays retryable forever", async () => {
     const h = harness({
         routes: {
-            "/status": { phoneID: "p1" },
+            "/status": { paired: true, phoneID: "p1" },
             "folder=inbox": [conv("c1", "500")],
             "folder=archive": [],
             "/conversations/c1/messages": Object.assign(new Error("phone offline"), {
@@ -684,7 +758,7 @@ test("reconciler retry and sweep logs omit private prose, request paths, ids, to
         now: 2 * 24 * 60 * 60_000,
         logger: captured.logger,
         routes: {
-            "/status": { phoneID: "PRIVATE_PHONE_CANARY" },
+            "/status": { paired: true, phoneID: "PRIVATE_PHONE_CANARY" },
             "folder=inbox": [conv(privateConversation, privateMessageId)],
             "folder=archive": transientError,
             [`/conversations/${privateConversation}/messages`]: sweepError
@@ -726,8 +800,9 @@ test("RcsReconciler leaves a failed recovery member retryable before watermark o
     const captured = captureLogger();
     const h = harness({
         logger: captured.logger,
+        initialPhoneId: phoneId,
         routes: {
-            "/status": { phoneID: phoneId },
+            "/status": { paired: true, phoneID: phoneId },
             "folder=inbox": [conv(privateConversation, secondMessageId)],
             "folder=archive": [],
             [`/conversations/${privateConversation}/messages`]: {
@@ -799,7 +874,7 @@ test("RcsReconciler leaves a failed recovery member retryable before watermark o
 test("a wedged page aborts and does not stall the reconciler forever", async () => {
     const h = harness({
         routes: {
-            "/status": { phoneID: "p1" },
+            "/status": { paired: true, phoneID: "p1" },
             "folder=inbox": [conv("c1", "500")],
             "folder=archive": [],
             "/conversations/c1/messages": "HANG"
@@ -816,33 +891,125 @@ test("a wedged page aborts and does not stall the reconciler forever", async () 
     }
 });
 
-test("a changed phone identity resets every watermark", async () => {
-    // A re-pair gives a whole new message-id space. Keeping the old high numbers would suppress
-    // sweeps for every conversation under a stale, meaningless watermark.
+test("a changed phone identity clears the entire prior local epoch", async () => {
+    // A re-pair gives every RCS identifier a new namespace. Keeping any old rows could expose
+    // content or route actions to an unrelated conversation whose id was reused by the new phone.
     let phone = "PRIVATE_PHONE_OLD";
+    let resetAttempts = 0;
     const captured = captureLogger();
     const h = harness({
         logger: captured.logger,
+        initialPhoneId: phone,
+        resetPhoneEpoch: async (phoneId, store) => {
+            resetAttempts += 1;
+            if (resetAttempts === 1) return false;
+            if (resetAttempts === 2) {
+                store.clearForPhoneEpoch(phoneId);
+                throw new Error("post-commit cleanup failure");
+            }
+            store.clearForPhoneEpoch(phoneId);
+            return true;
+        },
         routes: {
-            "/status": () => ({ phoneID: phone }),
+            "/status": () => ({ paired: true, phoneID: phone }),
             "folder=inbox": [],
             "folder=archive": []
         }
     });
     try {
         h.store.advanceWatermark("c1", "900", 10, phone);
+        h.store.upsertMessage(message("800", "c1"));
+        h.store.setCursor("c1", "old-phone-cursor", false);
         await h.rec.tick(); // learns the first phone
+        assert.equal(h.phoneEpochGate.currentPhoneId(), phone);
         assert.equal(h.store.getSyncState("c1")?.hwMsgId, 900, "same phone: watermark stands");
+        h.calls.length = 0;
 
+        h.rec.setThrottled(true); // this alert-derived latch belongs only to the old phone
         phone = "PRIVATE_PHONE_NEW"; // re-paired
         await h.rec.tick();
-        const st = h.store.getSyncState("c1");
-        assert.equal(st?.hwMsgId, 0, "a new phone resets the watermark rather than comparing incomparable ids");
-        assert.equal(st?.phoneId, "PRIVATE_PHONE_NEW");
+        assert.equal(h.phoneEpochGate.isReady(), false, "busy cleanup keeps RCS data unavailable");
+        assert.deepEqual(h.calls, ["/status"], "a busy reset permits no new-phone discovery or writes");
+        assert.equal(h.store.getMessage("800")?.conversationID, "c1", "busy maintenance leaves old data intact");
+
+        await h.rec.tick();
+        assert.equal(h.phoneEpochGate.isReady(), false, "a failed maintenance callback keeps the gate closed");
+        assert.deepEqual(h.calls, ["/status", "/status"], "a post-commit error still permits no discovery");
+        assert.equal(h.store.phoneEpochDisposition(phone), "current", "the database swap itself committed");
+
+        await h.rec.tick();
+        assert.equal(h.phoneEpochGate.currentPhoneId(), phone, "only completed maintenance opens the new epoch");
+        assert.equal(h.store.getSyncState("c1"), undefined, "old forward state is erased");
+        assert.equal(h.store.getMessage("800"), undefined, "old message content is erased");
+        assert.equal(h.store.getCursor("c1"), undefined, "old backward cursor is erased");
+        assert.equal(h.store.phoneEpochDisposition(phone), "current", "the replacement epoch is durable");
+        assert.deepEqual(
+            h.calls,
+            [
+                "/status",
+                "/status",
+                "/status",
+                "/status",
+                "/conversations?count=100&folder=inbox",
+                "/conversations?count=100&folder=archive"
+            ],
+            "maintenance retries after the committed error before either forced discovery folder"
+        );
         const reachedLogger = JSON.stringify(captured.calls);
-        assert.match(reachedLogger, /phone identity changed; resetting every watermark/);
+        assert.match(reachedLogger, /phone identity changed; clearing the prior local RCS epoch/);
         assert.doesNotMatch(reachedLogger, /PRIVATE_PHONE_(?:OLD|NEW)/);
     } finally {
+        h.cleanup();
+    }
+});
+
+test("a phone change during epoch cleanup cannot open the stale sampled identity", async () => {
+    let phone = "phone-A";
+    let releaseFirstReset!: () => void;
+    const firstResetHold = new Promise<void>(resolve => {
+        releaseFirstReset = resolve;
+    });
+    let firstResetStarted!: () => void;
+    const resetStarted = new Promise<void>(resolve => {
+        firstResetStarted = resolve;
+    });
+    const resetPhones: string[] = [];
+    const h = harness({
+        initialPhoneId: phone,
+        resetPhoneEpoch: async (phoneId, store) => {
+            resetPhones.push(phoneId);
+            if (phoneId === "phone-B") {
+                firstResetStarted();
+                await firstResetHold;
+            }
+            store.clearForPhoneEpoch(phoneId);
+            return true;
+        },
+        routes: {
+            "/status": () => ({ paired: true, phoneID: phone }),
+            "folder=inbox": [],
+            "folder=archive": []
+        }
+    });
+    try {
+        phone = "phone-B";
+        const firstTick = h.rec.tick();
+        await resetStarted;
+        phone = "phone-C";
+        releaseFirstReset();
+        await firstTick;
+
+        assert.equal(h.phoneEpochGate.isReady(), false, "the stale phone-B sample never gains authority");
+        assert.equal(h.store.phoneEpochDisposition("phone-B"), "current");
+        assert.equal(h.store.phoneEpochDisposition("phone-C"), "reset-required");
+        assert.deepEqual(h.calls, ["/status", "/status"], "no discovery runs under the stale identity");
+
+        await h.rec.tick();
+        assert.equal(h.phoneEpochGate.currentPhoneId(), "phone-C");
+        assert.equal(h.store.phoneEpochDisposition("phone-C"), "current");
+        assert.deepEqual(resetPhones, ["phone-B", "phone-C"]);
+    } finally {
+        releaseFirstReset();
         h.cleanup();
     }
 });
@@ -856,8 +1023,9 @@ test("RcsReconciler clears persisted old-phone sweep authority on its first post
     const captured = captureLogger();
     const h = harness({
         logger: captured.logger,
+        initialPhoneId: oldPhone,
         routes: {
-            "/status": { phoneID: newPhone },
+            "/status": { paired: true, phoneID: newPhone },
             "folder=inbox": [conv("restart-gap", "5")],
             "folder=archive": [],
             "/conversations/restart-gap/messages": new Error("recovery remains retryable")
@@ -906,14 +1074,11 @@ test("RcsReconciler clears persisted old-phone sweep authority on its first post
         assert.equal(new URL(recoveryCall, "http://sidecar").searchParams.get("cursor"), null);
         assert.deepEqual(
             h.store.getCursor("restart-gap"),
-            {
-                cursor: backwardCursor,
-                backfilledComplete: false
-            },
-            "backward-history cursor state belongs to a separate process and remains intact"
+            undefined,
+            "an opaque backward cursor from the old phone loses all authority"
         );
-        assert.equal(h.store.getMessage("800")?.conversationID, "restart-gap", "cached messages remain intact");
-        assert.match(JSON.stringify(captured.calls), /phone identity changed; resetting every watermark/);
+        assert.equal(h.store.getMessage("800"), undefined, "old-phone cached content is not retained");
+        assert.match(JSON.stringify(captured.calls), /phone identity changed; clearing the prior local RCS epoch/);
         assert.doesNotMatch(
             JSON.stringify(captured.calls),
             /PRIVATE_RESTART_(?:OLD|NEW)_PHONE|PRIVATE_RESTART_OLD_(?:GAP_CURSOR|ERROR)/
@@ -927,9 +1092,10 @@ test("RcsReconciler clears persisted old-phone sweep authority on its first post
 test("RcsReconciler bounds status phone identity before watermark authority", async () => {
     const acceptedPhoneId = "猫".repeat(256);
     const replacementPhoneId = "+new.身份";
-    let statusBody: unknown = { phoneID: acceptedPhoneId };
+    let statusBody: unknown = { paired: true, phoneID: acceptedPhoneId };
     let rejectRecoveryPages = false;
     const h = harness({
+        initialPhoneId: acceptedPhoneId,
         routes: {
             "/status": () => statusBody,
             "folder=inbox": [conv("c1", "900")],
@@ -949,9 +1115,10 @@ test("RcsReconciler bounds status phone identity before watermark authority", as
         h.store.recordProbe("known-gap", "5", 1_000, acceptedPhoneId);
         for (const malformedStatus of [
             {},
-            { phoneID: 17 },
-            { phoneID: "contains a space" },
-            { phoneID: "A".repeat(257) }
+            { paired: false, phoneID: acceptedPhoneId },
+            { paired: true, phoneID: 17 },
+            { paired: true, phoneID: "contains a space" },
+            { paired: true, phoneID: "A".repeat(257) }
         ]) {
             statusBody = malformedStatus;
             await h.rec.tick();
@@ -959,9 +1126,9 @@ test("RcsReconciler bounds status phone identity before watermark authority", as
             assert.equal(state?.hwMsgId, 900, "an invalid identity cannot reset an established watermark");
             assert.equal(state?.phoneId, acceptedPhoneId, "an invalid identity is never persisted");
         }
-        assert.equal(h.store.getMessage("5")?.conversationID, "known-gap", "unknown identity still allows recovery");
+        assert.equal(h.store.getMessage("5"), undefined, "unknown identity cannot authorize new cache writes");
 
-        statusBody = { phoneID: replacementPhoneId };
+        statusBody = { paired: true, phoneID: replacementPhoneId };
         rejectRecoveryPages = true;
         await h.rec.tick();
 
@@ -977,7 +1144,7 @@ test("RcsReconciler bounds status phone identity before watermark authority", as
 test("push throttling is a hard stop, not a backoff", async () => {
     const h = harness({
         routes: {
-            "/status": { phoneID: "p1" },
+            "/status": { paired: true, phoneID: "p1" },
             "folder=inbox": [conv("c1", "500")],
             "folder=archive": [],
             "/conversations/c1/messages": { messages: [message("500", "c1")] }
@@ -986,7 +1153,7 @@ test("push throttling is a hard stop, not a backoff", async () => {
     try {
         h.rec.setThrottled(true);
         await h.rec.tick();
-        assert.deepEqual(h.calls, [], "while Google is throttling us we make zero requests");
+        assert.deepEqual(h.calls, ["/status"], "throttling permits only the identity safety check");
 
         h.rec.setThrottled(false);
         await h.rec.tick();
@@ -999,7 +1166,7 @@ test("push throttling is a hard stop, not a backoff", async () => {
 test("a sweep never regresses a message the live stream already advanced", async () => {
     const h = harness({
         routes: {
-            "/status": { phoneID: "p1" },
+            "/status": { paired: true, phoneID: "p1" },
             "folder=inbox": [conv("c1", "500")],
             "folder=archive": [],
             "/conversations/c1/messages": {
@@ -1027,7 +1194,7 @@ test("overlapping ticks cannot run concurrently", async () => {
                 inFlight += 1;
                 maxInFlight = Math.max(maxInFlight, inFlight);
                 inFlight -= 1;
-                return { phoneID: "p1" };
+                return { paired: true, phoneID: "p1" };
             },
             "folder=inbox": [],
             "folder=archive": []
@@ -1052,7 +1219,7 @@ test("pause waits for an accepted sweep and a late pre-pause page cannot repopul
     });
     const h = harness({
         routes: {
-            "/status": { phoneID: "p1" },
+            "/status": { paired: true, phoneID: "p1" },
             "folder=inbox": [conv("held", "2")],
             "/conversations/held/messages": () => {
                 pageRequested();
@@ -1088,6 +1255,63 @@ test("pause waits for an accepted sweep and a late pre-pause page cannot repopul
     }
 });
 
+test("config disable invalidates an accepted page before it can write or prefetch", async () => {
+    let enabled = true;
+    let pageRequested!: () => void;
+    const pageStarted = new Promise<void>(resolve => {
+        pageRequested = resolve;
+    });
+    let releasePage!: (body: { messages: RcsSidecarMessage[] }) => void;
+    const heldPage = new Promise<{ messages: RcsSidecarMessage[] }>(resolve => {
+        releasePage = resolve;
+    });
+    const late = message("2", "held", {
+        attachments: [
+            {
+                mediaID: "late-media",
+                mimeType: "image/jpeg",
+                fileName: "late.jpg",
+                decryptionKey: "a2V5"
+            }
+        ]
+    });
+    const h = harness({
+        enabled: () => enabled,
+        routes: {
+            "/status": { paired: true, phoneID: "p1" },
+            "folder=inbox": [conv("held", "2")],
+            "folder=archive": [],
+            "/conversations/held/messages": () => {
+                pageRequested();
+                return heldPage;
+            }
+        }
+    });
+    try {
+        const tick = h.rec.tick();
+        await pageStarted;
+
+        enabled = false;
+        h.rec.invalidateInFlight();
+        h.phoneEpochGate.close();
+        releasePage({ messages: [late] });
+        await tick;
+
+        assert.equal(h.phoneEpochGate.isReady(), false);
+        assert.equal(h.store.getMessage("2"), undefined);
+        assert.deepEqual(h.recovered, []);
+        assert.deepEqual(h.prefetched, []);
+
+        enabled = true;
+        await h.rec.tick();
+        assert.equal(h.store.getMessage("2")?.text, "body 2", "a fresh enabled generation can recover the row");
+        assert.deepEqual(h.prefetched, ["late-media"]);
+    } finally {
+        releasePage({ messages: [late] });
+        h.cleanup();
+    }
+});
+
 test("a sweep never resurrects a deleted message", async () => {
     // libgm's MESSAGE_DELETED (status 300) falls into shortStatus's `>= 100 -> received` bucket,
     // so a tombstone arrives looking like an ordinary received message with empty text. The phone
@@ -1095,7 +1319,7 @@ test("a sweep never resurrects a deleted message", async () => {
     // bubble as the visible result of a "recovery".
     const h = harness({
         routes: {
-            "/status": { phoneID: "p1" },
+            "/status": { paired: true, phoneID: "p1" },
             "folder=inbox": [conv("c1", "600")],
             "folder=archive": [],
             "/conversations/c1/messages": {
@@ -1136,7 +1360,7 @@ test("a capped sweep resumes instead of restarting, and backs off so it cannot s
     const seenCursors: (string | null)[] = [];
     const h = harness({
         routes: {
-            "/status": { phoneID: "p1" },
+            "/status": { paired: true, phoneID: "p1" },
             "folder=inbox": [conv("c1", "99999")],
             "folder=archive": [],
             "/conversations/c1/messages": () => {
@@ -1188,7 +1412,7 @@ test("the 24h deep-sweep backstop reads ONE page, not the whole history", async 
     let pages = 0;
     const h = harness({
         routes: {
-            "/status": { phoneID: "p1" },
+            "/status": { paired: true, phoneID: "p1" },
             "folder=inbox": [conv("c1", "100")],
             "folder=archive": [],
             "/conversations/c1/messages": () => {
@@ -1220,7 +1444,7 @@ test("an empty page with a next cursor is not end-of-history", async () => {
     let page = 0;
     const h = harness({
         routes: {
-            "/status": { phoneID: "p1" },
+            "/status": { paired: true, phoneID: "p1" },
             "folder=inbox": [conv("c1", "600")],
             "folder=archive": [],
             "/conversations/c1/messages": () => {
@@ -1250,7 +1474,7 @@ test("an empty page with a next cursor is not end-of-history", async () => {
 test("a push-throttle latch whose ENDED was dropped expires by itself", async () => {
     const h = harness({
         routes: {
-            "/status": { phoneID: "p1" },
+            "/status": { paired: true, phoneID: "p1" },
             "folder=inbox": [conv("c1", "500")],
             "folder=archive": [],
             "/conversations/c1/messages": { messages: [message("500", "c1")] }
@@ -1259,7 +1483,7 @@ test("a push-throttle latch whose ENDED was dropped expires by itself", async ()
     try {
         h.rec.setThrottled(true);
         await h.rec.tick();
-        assert.deepEqual(h.calls, [], "while throttled we make no requests at all");
+        assert.deepEqual(h.calls, ["/status"], "while throttled only the identity safety check runs");
 
         // _ENDED never arrives. Half an hour later the latch must let go on its own.
         h.setNow(1_000_000 + 31 * 60_000);
@@ -1278,7 +1502,7 @@ test("an UNREACHABLE latestMessageID does not make `clean` a fixpoint", async ()
     // tick, consumed the ENTIRE per-tick budget while recovering nothing.
     const h = harness({
         routes: {
-            "/status": { phoneID: "p1" },
+            "/status": { paired: true, phoneID: "p1" },
             "/conversations?": [conv("c1", "14871", 5000)],
             // End of history (no cursor) and the claimed id is absent — a deleted message or an
             // event type the sidecar drops.
@@ -1314,11 +1538,11 @@ test("an UNREACHABLE latestMessageID does not make `clean` a fixpoint", async ()
 // ---------------------------------------------------------------------------
 // Pass isolation (audit 2026-07-30). Discovery is the slowest, most
 // failure-prone request in the system, and its awaits used to be unguarded — so
-// ONE 502 discarded the identity check, discovery AND every sweep for that tick.
-// Prod showed exactly that: zero sweep lines on every tick logging `pass failed`.
+// ONE 502 used to discard otherwise-independent discovery and sweep phases. Phone identity is now
+// the deliberate exception: without it, rows cannot safely be assigned to the active namespace.
 // ---------------------------------------------------------------------------
 
-test("a /status failure does NOT abort the pass — sweeps still run", async () => {
+test("a /status failure postpones cache writes until phone identity is known", async () => {
     const h = harness({
         routes: {
             "/status": new Error("status boom"),
@@ -1331,8 +1555,12 @@ test("a /status failure does NOT abort the pass — sweeps still run", async () 
         h.store.advanceWatermark("c1", "50", 10, "p1");
         await h.rec.tick();
         const st = h.store.getSyncState("c1");
-        assert.equal(st?.outcome, "clean", "the sweep ran despite /status failing");
-        assert.equal(st?.hwMsgId, 500, "and advanced the watermark");
+        assert.equal(st?.outcome, "", "an unknown phone cannot authorize a sweep outcome");
+        assert.equal(st?.hwMsgId, 50, "the established watermark remains unchanged");
+        assert.ok(
+            h.calls.every(call => call === "/status"),
+            "no discovery or message page is requested"
+        );
     } finally {
         h.cleanup();
     }
@@ -1341,7 +1569,7 @@ test("a /status failure does NOT abort the pass — sweeps still run", async () 
 test("an inbox-discovery failure falls back to known conversations instead of killing the tick", async () => {
     const h = harness({
         routes: {
-            "/status": { phoneID: "p1" },
+            "/status": { paired: true, phoneID: "p1" },
             "folder=inbox": new Error("discovery 502"),
             "folder=archive": [],
             "/conversations/c1/messages": { messages: [message("500", "c1")] }
@@ -1376,7 +1604,7 @@ test("RcsReconciler rejects malformed discovery snapshots before probe and sweep
     const h = harness({
         logger: capture.logger,
         routes: {
-            "/status": { phoneID: "p1" },
+            "/status": { paired: true, phoneID: "p1" },
             "folder=inbox": () => {
                 inboxCalls += 1;
                 if (inboxCalls === 1) {
@@ -1430,7 +1658,7 @@ test("RcsReconciler retries a discovery whose conversation snapshot cannot persi
     const h = harness({
         now: 1_000_000,
         routes: {
-            "/status": { phoneID: "p1" },
+            "/status": { paired: true, phoneID: "p1" },
             "folder=inbox": () => {
                 inboxCalls += 1;
                 return inboxCalls === 1 ? [] : [conv(firstConversation, "101"), conv(secondConversation, "102")];
@@ -1490,7 +1718,7 @@ test("RcsReconciler re-arms discovery after a probe persistence failure", async 
         now: 1_000_000,
         logger: capture.logger,
         routes: {
-            "/status": { phoneID: "p1" },
+            "/status": { paired: true, phoneID: "p1" },
             "folder=inbox": () => {
                 inboxCalls += 1;
                 return inboxCalls === 1 ? [] : [conv(firstConversation, "201"), conv(secondConversation, "202")];
@@ -1552,7 +1780,7 @@ test("RcsReconciler re-arms a failed hint-triggered discovery", async () => {
     const h = harness({
         now: 1_000_000,
         routes: {
-            "/status": { phoneID: "p1" },
+            "/status": { paired: true, phoneID: "p1" },
             "folder=inbox": () => {
                 inboxCalls += 1;
                 if (inboxCalls === 1) return [];
@@ -1594,7 +1822,7 @@ test("a failed archive discovery does not consume the 24h archive interval", asy
     const h = harness({
         now: start,
         routes: {
-            "/status": { phoneID: "p1" },
+            "/status": { paired: true, phoneID: "p1" },
             "folder=inbox": [],
             "folder=archive": () => {
                 archiveCalls += 1;
@@ -1626,6 +1854,8 @@ test("RcsReconciler bounds native sidecar response bodies and later recovers", a
     const privateCanary = "PRIVATE_RECONCILER_BODY_CANARY_82f1";
     let now = 2 * 24 * 60 * 60_000;
 
+    cache.clearForPhoneEpoch("p1");
+    assert.equal(cache.phoneEpochDisposition("p1"), "current");
     cache.advanceWatermark("bounded", "100", 1_000, "p1");
     cache.recordProbe("bounded", "500", 5_000, "p1");
 
@@ -1651,7 +1881,7 @@ test("RcsReconciler bounds native sidecar response bodies and later recovers", a
     const fetchImpl = (async (input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
         const url = String(input);
         assert.ok(init?.signal instanceof AbortSignal, `every reconciler request remains bounded: ${url}`);
-        if (url.endsWith("/status")) return new Response(JSON.stringify({ phoneID: "p1" }));
+        if (url.endsWith("/status")) return new Response(JSON.stringify({ paired: true, phoneID: "p1" }));
         if (url.includes("folder=inbox")) {
             const body = {
                 getReader() {
@@ -1721,6 +1951,11 @@ test("RcsReconciler bounds native sidecar response bodies and later recovers", a
         logger: capture.logger,
         enabled: () => true,
         reconcileEnabled: () => true,
+        resetPhoneEpoch: async phoneId => {
+            cache.clearForPhoneEpoch(phoneId);
+            return true;
+        },
+        phoneEpochGate: new RcsPhoneEpochGate(),
         fetchImpl,
         now: () => now,
         responseMaxBytes,
@@ -1757,7 +1992,7 @@ test("a 502 from the sidecar is retried once; a 400 is not", async () => {
     let inboxCalls = 0;
     const h = harness({
         routes: {
-            "/status": { phoneID: "p1" },
+            "/status": { paired: true, phoneID: "p1" },
             "folder=inbox": () => {
                 inboxCalls += 1;
                 return { __status: 502 };
@@ -1775,7 +2010,7 @@ test("a 502 from the sidecar is retried once; a 400 is not", async () => {
     let badCalls = 0;
     const h2 = harness({
         routes: {
-            "/status": { phoneID: "p1" },
+            "/status": { paired: true, phoneID: "p1" },
             "folder=inbox": () => {
                 badCalls += 1;
                 return { __status: 400 };

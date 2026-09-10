@@ -11,6 +11,7 @@ import type { SanitizedConfigResult } from '@bluebubbles/admin-contract';
 const CANONICAL_CONFIG_KEY_MAP = {
     configSchemaVersion: 'config_schema_version',
     setupState: 'setup_state',
+    passwordConfigured: 'password_configured',
     socketPort: 'socket_port',
     serverAddress: 'server_address',
     autoCaffeinate: 'auto_caffeinate',
@@ -59,9 +60,7 @@ const CANONICAL_CONFIG_KEY_MAP = {
 
 type CanonicalConfigResponseKey = keyof typeof CANONICAL_CONFIG_KEY_MAP;
 type ReadableConfigValueMap = {
-    [K in CanonicalConfigResponseKey as (typeof CANONICAL_CONFIG_KEY_MAP)[K]]-?: NonNullable<
-        SanitizedConfigResult[K]
-    >;
+    [K in CanonicalConfigResponseKey as (typeof CANONICAL_CONFIG_KEY_MAP)[K]]-?: NonNullable<SanitizedConfigResult[K]>;
 };
 
 interface WriteOnlyConfigValueMap {
@@ -95,20 +94,23 @@ export type ConfigItem = {
         name: K;
         value: ConfigValueMap[K];
         saveToDb?: boolean;
-    }
+    };
 }[ConfigKey];
 
 type ValueGuard = (value: unknown) => boolean;
 
 const isBoolean: ValueGuard = value => typeof value === 'boolean';
 const isString: ValueGuard = value => typeof value === 'string';
-const isPositiveInteger: ValueGuard = value =>
-    typeof value === 'number' && Number.isInteger(value) && value > 0;
-const integerInRange = (minimum: number, maximum: number): ValueGuard => value =>
-    typeof value === 'number' && Number.isInteger(value) && value >= minimum && value <= maximum;
+const isPositiveInteger: ValueGuard = value => typeof value === 'number' && Number.isInteger(value) && value > 0;
+const integerInRange =
+    (minimum: number, maximum: number): ValueGuard =>
+    value =>
+        typeof value === 'number' && Number.isInteger(value) && value >= minimum && value <= maximum;
 const isRcsPingMinutes = integerInRange(1, 239);
-const oneOf = <T extends string>(values: readonly T[]): ValueGuard =>
-    (value: unknown): boolean => typeof value === 'string' && values.includes(value as T);
+const oneOf =
+    <T extends string>(values: readonly T[]): ValueGuard =>
+    (value: unknown): boolean =>
+        typeof value === 'string' && values.includes(value as T);
 
 const hasOnlyKeys = (value: Record<string, unknown>, allowed: readonly string[]): boolean =>
     Object.keys(value).every(key => allowed.includes(key));
@@ -127,17 +129,20 @@ const isPublicNotificationConfig: ValueGuard = value => {
         !notifications.webpush ||
         typeof notifications.webpush !== 'object' ||
         Array.isArray(notifications.webpush)
-    ) return false;
+    )
+        return false;
 
     const fcm = notifications.fcm as Record<string, unknown>;
     const webpush = notifications.webpush as Record<string, unknown>;
-    return hasOnlyKeys(fcm, ['enabled', 'oauthClientId']) &&
+    return (
+        hasOnlyKeys(fcm, ['enabled', 'oauthClientId']) &&
         typeof fcm.enabled === 'boolean' &&
         isOptionalString(fcm.oauthClientId) &&
         hasOnlyKeys(webpush, ['enabled', 'vapidPublicKey', 'vapidSubject']) &&
         typeof webpush.enabled === 'boolean' &&
         isOptionalString(webpush.vapidPublicKey) &&
-        isOptionalString(webpush.vapidSubject);
+        isOptionalString(webpush.vapidSubject)
+    );
 };
 
 /**
@@ -147,6 +152,7 @@ const isPublicNotificationConfig: ValueGuard = value => {
 export const CONFIG_VALUE_GUARDS: Readonly<Record<ConfigKey, ValueGuard>> = {
     config_schema_version: value => value === 1,
     setup_state: oneOf(['required', 'complete'] as const),
+    password_configured: isBoolean,
     socket_port: integerInRange(1, 65_535),
     server_address: isString,
     password: isString,
@@ -227,8 +233,7 @@ const RETIRED_ZROK_CONFIG_GUARDS: Readonly<Record<string, ValueGuard>> = {
     zrok_reserved_name: isString
 };
 
-const INVALID_RETIRED_ZROK_RESPONSE =
-    'The server returned an invalid retired Zrok configuration value';
+const INVALID_RETIRED_ZROK_RESPONSE = 'The server returned an invalid retired Zrok configuration value';
 
 /** Canonical spellings are forbidden too, even though the route contract excludes them. */
 const CANONICAL_WRITE_ONLY_CONFIG_KEY_MAP = {
@@ -236,10 +241,8 @@ const CANONICAL_WRITE_ONLY_CONFIG_KEY_MAP = {
     messageBackupSmbPassword: 'message_backup_smb_password'
 } as const satisfies Readonly<Record<string, ConfigKey>>;
 
-const ownMappedConfigKey = (
-    mapping: Readonly<Record<string, ConfigKey>>,
-    key: string
-): ConfigKey | undefined => Object.prototype.hasOwnProperty.call(mapping, key) ? mapping[key] : undefined;
+const ownMappedConfigKey = (mapping: Readonly<Record<string, ConfigKey>>, key: string): ConfigKey | undefined =>
+    Object.prototype.hasOwnProperty.call(mapping, key) ? mapping[key] : undefined;
 
 // A real get-config result always contains this fully-defaulted canonical core. Requiring a small
 // independent subset prevents `{}` or a partial/malformed response from being mistaken for a new
@@ -263,10 +266,8 @@ export const isConfigKey = (value: string): value is ConfigKey => CONFIG_KEYS.ha
 /** Secrets may be staged for a write, but must never be accepted from or retained after a read. */
 export const isWriteOnlyConfigKey = (key: ConfigKey): boolean => WRITE_ONLY_CONFIG_KEYS.has(key);
 
-export const isConfigValue = <K extends ConfigKey>(
-    key: K,
-    value: unknown
-): value is ConfigValueMap[K] => isConfigKey(String(key)) && CONFIG_VALUE_GUARDS[key](value);
+export const isConfigValue = <K extends ConfigKey>(key: K, value: unknown): value is ConfigValueMap[K] =>
+    isConfigKey(String(key)) && CONFIG_VALUE_GUARDS[key](value);
 
 /** Validate an action boundary while retaining the key/value relationship in its result type. */
 export const parseConfigItem = (input: unknown): ConfigItem | null => {
@@ -279,32 +280,23 @@ export const parseConfigItem = (input: unknown): ConfigItem | null => {
 };
 
 /** Build a checked item when a caller has a generic or runtime-selected key. */
-export const configItem = <K extends ConfigKey>(
-    name: K,
-    value: ConfigValueMap[K],
-    saveToDb?: boolean
-): ConfigItem => ({ name, value, ...(saveToDb === undefined ? {} : { saveToDb }) }) as ConfigItem;
+export const configItem = <K extends ConfigKey>(name: K, value: ConfigValueMap[K], saveToDb?: boolean): ConfigItem =>
+    ({ name, value, ...(saveToDb === undefined ? {} : { saveToDb }) }) as ConfigItem;
 
 export interface ParsedConfig {
     values: ConfigState;
     quarantinedKeys: string[];
 }
 
-export const summarizeQuarantinedConfigKeys = (
-    keys: readonly string[],
-    context = 'saved configuration'
-): string => `Ignored ${keys.length} unsupported ${context} field${keys.length === 1 ? '' : 's'}`;
+export const summarizeQuarantinedConfigKeys = (keys: readonly string[], context = 'saved configuration'): string =>
+    `Ignored ${keys.length} unsupported ${context} field${keys.length === 1 ? '' : 's'}`;
 
 /**
  * Fold only reviewed historical wire values into the dashboard's current state vocabulary.
  * Removed enum values are accepted only under their legacy snake_case spellings; a daemon that
  * returns them under a first-class canonical key still violates the current shared contract.
  */
-const normalizeConfigReadValue = (
-    sourceKey: string,
-    normalizedKey: ConfigKey,
-    value: unknown
-): unknown => {
+const normalizeConfigReadValue = (sourceKey: string, normalizedKey: ConfigKey, value: unknown): unknown => {
     if (sourceKey === 'auto_start_method') {
         if (value === 'launch-agent') return 'login-item';
         if (value === 'none') return 'unset';

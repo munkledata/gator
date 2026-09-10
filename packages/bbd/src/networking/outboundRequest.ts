@@ -514,6 +514,9 @@ export interface OutboundResponseLike {
     text?: () => Promise<string>;
 }
 
+/** Bound per-response object/iteration overhead independently of the byte ceiling. */
+const MAX_BOUNDED_RESPONSE_CHUNKS = 4_096;
+
 export interface PinnedOutboundRequestInit {
     method: string;
     headers: Record<string, string>;
@@ -863,8 +866,15 @@ export async function readBoundedResponseText(
                 await response.closed;
                 break;
             }
-            if (!chunk.value) continue;
+            if (!chunk.value) {
+                await reader.cancel().catch(() => undefined);
+                throw new OutboundRequestError("RESPONSE_READ_FAILED");
+            }
             const bytes = Buffer.from(chunk.value);
+            if (bytes.byteLength === 0 || chunks.length >= MAX_BOUNDED_RESPONSE_CHUNKS) {
+                await reader.cancel().catch(() => undefined);
+                throw new OutboundRequestError("RESPONSE_READ_FAILED");
+            }
             total += bytes.length;
             if (total > limit) {
                 await reader.cancel().catch(() => undefined);

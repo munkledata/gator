@@ -16,15 +16,29 @@ export interface SchedulerOptions {
     /** How often to check for due messages. */
     intervalMs?: number;
     now?: () => number;
+    /** Monotonic clock used only for retained active-tick health. */
+    healthNow?: () => number;
     /** Production's durable send ledger; optional only for isolated/unit compositions. */
     idempotency?: IdempotencyCache<unknown>;
     /** Notify live clients after (and only after) a scheduler lifecycle write succeeds. */
     onChange?: () => void | Promise<void>;
+    /** Maximum time to await the best-effort post-persistence live-client notification. */
+    changeNotificationTimeoutMs?: number;
 }
+
+const DEFAULT_CHANGE_NOTIFICATION_TIMEOUT_MS = 5_000;
+const MAX_TIMER_DELAY_MS = 2_147_483_647;
+const SCHEDULER_TICK_OVERDUE_MS = 60_000;
 
 interface CompletedScheduledPart {
     key: string;
     fingerprint: string;
+}
+
+interface ActiveTickTiming {
+    startedAt: number | null;
+    lastObservedAt: number | null;
+    clockUnreliable: boolean;
 }
 
 interface SchedulerStartCommand {
@@ -64,8 +78,10 @@ export class Scheduler {
     readonly #logger: Logger;
     readonly #intervalMs: number;
     readonly #now: () => number;
+    readonly #healthNow: () => number;
     readonly #idempotency?: IdempotencyCache<unknown>;
     readonly #onChange?: () => void | Promise<void>;
+    readonly #changeNotificationTimeoutMs: number;
     #timer: { handle: NodeJS.Timeout; owner: SchedulerStartCommand } | undefined;
     #stopping = false;
     #lifecycleTail: Promise<void> = Promise.resolve();
@@ -73,6 +89,7 @@ export class Scheduler {
     #activeGeneration: SchedulerStartCommand | null = null;
     #readyGeneration: SchedulerStartCommand | null = null;
     readonly #activeWork = new Set<Promise<unknown>>();
+    readonly #activeTickTimings = new Map<Promise<unknown>, ActiveTickTiming>();
     #nextTimerTickRevision = 0;
     #timerTickFailureRevision: number | null = null;
     #terminalWriteUnconfirmed = false;
@@ -83,8 +100,20 @@ export class Scheduler {
         this.#logger = logger.child({ component: "Scheduler" });
         this.#intervalMs = opts.intervalMs ?? 15_000;
         this.#now = opts.now ?? (() => Date.now());
+        this.#healthNow = opts.healthNow ?? (() => performance.now());
         this.#idempotency = opts.idempotency;
         this.#onChange = opts.onChange;
+        this.#changeNotificationTimeoutMs =
+            opts.changeNotificationTimeoutMs ?? DEFAULT_CHANGE_NOTIFICATION_TIMEOUT_MS;
+        if (
+            !Number.isSafeInteger(this.#changeNotificationTimeoutMs) ||
+            this.#changeNotificationTimeoutMs <= 0 ||
+            this.#changeNotificationTimeoutMs > MAX_TIMER_DELAY_MS
+        ) {
+            throw new RangeError(
+                `scheduler change-notification timeout must be an integer between 1 and ${MAX_TIMER_DELAY_MS}`
+            );
+        }
     }
 
     start(): Promise<void> {
@@ -235,6 +264,13 @@ export class Scheduler {
                     classification: { state: "degraded", requirement: "required" }
                 };
             }
+            if (this.#hasOverdueActiveTick()) {
+                return {
+                    ok: false,
+                    detail: "scheduled-message scheduler tick has not settled within its health window",
+                    classification: { state: "degraded", requirement: "required" }
+                };
+            }
             if (this.#timerTickFailureRevision !== null) {
                 return {
                     ok: false,
@@ -296,11 +332,57 @@ export class Scheduler {
 
     #trackWork<T>(work: Promise<T>): Promise<T> {
         this.#activeWork.add(work);
-        void work.then(
-            () => this.#activeWork.delete(work),
-            () => this.#activeWork.delete(work)
-        );
+        // Publish fail-closed health state before consulting an injected clock. If that dependency
+        // re-enters health or stop synchronously, the exact accepted work is already observable and
+        // owned by the existing shutdown drain.
+        const timing: ActiveTickTiming = {
+            startedAt: null,
+            lastObservedAt: null,
+            clockUnreliable: true
+        };
+        this.#activeTickTimings.set(work, timing);
+        const startedAt = this.#readHealthClock();
+        timing.startedAt = startedAt;
+        timing.lastObservedAt = startedAt;
+        timing.clockUnreliable = startedAt === null;
+
+        const release = (): void => {
+            this.#activeWork.delete(work);
+            this.#activeTickTimings.delete(work);
+        };
+        void work.then(release, release);
         return work;
+    }
+
+    #readHealthClock(): number | null {
+        try {
+            const now = this.#healthNow();
+            return Number.isFinite(now) ? now : null;
+        } catch {
+            return null;
+        }
+    }
+
+    #hasOverdueActiveTick(): boolean {
+        if (this.#activeTickTimings.size === 0) return false;
+        const now = this.#readHealthClock();
+        let overdue = false;
+        for (const timing of this.#activeTickTimings.values()) {
+            if (
+                timing.clockUnreliable ||
+                timing.startedAt === null ||
+                timing.lastObservedAt === null ||
+                now === null ||
+                now < timing.lastObservedAt
+            ) {
+                timing.clockUnreliable = true;
+                overdue = true;
+                continue;
+            }
+            timing.lastObservedAt = now;
+            if (now - timing.startedAt >= SCHEDULER_TICK_OVERDUE_MS) overdue = true;
+        }
+        return overdue;
     }
 
     async #drainActiveWork(): Promise<void> {
@@ -390,13 +472,29 @@ export class Scheduler {
     /** Notification is best-effort because the lifecycle write has already committed. */
     async #notifyChange(): Promise<void> {
         if (!this.#onChange) return;
+        let timer: ReturnType<typeof setTimeout> | undefined;
         try {
-            await this.#onChange();
+            // Invoke on the current stack, preserving the existing callback timing. The race keeps
+            // observing a late rejection even after the deadline wins.
+            const notification = Promise.resolve(this.#onChange());
+            const deadline = new Promise<true>(resolve => {
+                timer = setTimeout(() => resolve(true), this.#changeNotificationTimeoutMs);
+                timer.unref?.();
+            });
+            const deadlineExpired = await Promise.race([notification.then(() => false), deadline]);
+            if (deadlineExpired) {
+                this.#logSafely(
+                    "error",
+                    () => "scheduler: change notification deadline expired; persisted=true"
+                );
+            }
         } catch (error) {
             this.#logSafely(
                 "error",
                 () => `scheduler: change notification failed; persisted=true; ${formatSafeErrorMetadata(error)}`
             );
+        } finally {
+            if (timer) clearTimeout(timer);
         }
     }
 

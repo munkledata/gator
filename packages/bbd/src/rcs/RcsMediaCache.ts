@@ -7,6 +7,7 @@ import { formatSafeErrorMetadata } from "../core/safeError";
 import {
   assertOwnerOnlyDirectory,
   ensureOwnerOnlyDirectory,
+  fsyncOwnerOnlyDirectory,
   openOwnerOnlyFileReadStream,
   ownerOnlyFileStats,
   removeOwnerOnlyFile,
@@ -94,6 +95,9 @@ const DEFAULT_MAX_BYTES = 1024 * 1024 * 1024; // 1 GiB
 const DEFAULT_MAX_FILES = 10_000;
 const DEFAULT_MAX_AGE_MS = 30 * 24 * 60 * 60 * 1000;
 const DEFAULT_MAX_RESPONSE_BYTES = 100 * 1024 * 1024;
+// A normal 100 MiB fetch delivered in 16 KiB chunks uses about 6,400 iterations. Keep ample
+// compatibility headroom while preventing byte-at-a-time streams from monopolizing the loop.
+const MAX_BOUNDED_RESPONSE_CHUNKS = 16_384;
 const PRUNE_EVERY_WRITES = 20;
 const MEDIA_SHUTDOWN_DRAIN_TIMEOUT_MS = 5_000;
 const MEDIA_SHUTDOWN_INCOMPLETE_MESSAGE =
@@ -165,11 +169,24 @@ async function readResponseBodyBounded(
   );
   let bytes = Buffer.alloc(initialCapacity);
   let length = 0;
+  let chunksRead = 0;
 
   try {
     while (true) {
       const chunk = await reader.read();
       if (chunk.done) return bytes.subarray(0, length);
+      if (
+        chunk.value.byteLength === 0 ||
+        chunksRead >= MAX_BOUNDED_RESPONSE_CHUNKS
+      ) {
+        try {
+          void reader.cancel().catch(() => undefined);
+        } catch {
+          // Cancellation is best-effort; the invalid response remains unavailable.
+        }
+        return null;
+      }
+      chunksRead += 1;
       const nextLength = length + chunk.value.byteLength;
       if (nextLength > maxBytes) {
         try {
@@ -334,6 +351,16 @@ export class RcsMediaCache {
   }
 
   /**
+   * Revoke queued/in-flight reads and writes without deleting already-cached bytes. Phone-epoch
+   * admission uses this synchronously whenever its gate closes, so an old request cannot finish
+   * into a closed or newly paired namespace while later same-phone verification may reuse disk.
+   */
+  revoke(): void {
+    if (!this.#accepting) return;
+    this.#revokeCurrentGeneration();
+  }
+
+  /**
    * Delete the actual on-disk media cache. Entries that disappear concurrently are harmless;
    * any other unlink failure is surfaced so the dashboard cannot claim a successful clear. The
    * generation change revokes queued and in-flight fetch authority: work admitted before this
@@ -343,20 +370,8 @@ export class RcsMediaCache {
     if (!this.#accepting) {
       throw new Error("RCS media cache is stopping");
     }
-    const retiredGeneration = this.#generation;
-    this.#generation = { controller: new AbortController() };
-    for (const job of this.#queue) {
-      if (this.#inflight.get(job.mediaID) === job) {
-        this.#inflight.delete(job.mediaID);
-      }
-    }
-    this.#queue = [];
+    this.#revokeCurrentGeneration();
     this.#writesSincePrune = 0;
-    try {
-      retiredGeneration.controller.abort();
-    } catch {
-      // Logical authority was already revoked; filesystem deletion must still continue.
-    }
 
     let removed = 0n;
     let bytesFreed = 0n;
@@ -372,12 +387,32 @@ export class RcsMediaCache {
         bytesFreed += stat.size;
       }
     }
+    // A phone-epoch reset may publish its replacement database marker immediately after this
+    // returns. Flush even an apparently empty retry so a prior unlink whose flush failed cannot be
+    // reordered behind that marker across a crash and resurrect another phone's decrypted bytes.
+    fsyncOwnerOnlyDirectory(this.#directory);
     const remaining = this.info();
     return {
       removed: exactPublicInteger(removed),
       bytesFreed: exactPublicInteger(bytesFreed),
       remaining,
     };
+  }
+
+  #revokeCurrentGeneration(): void {
+    const retiredGeneration = this.#generation;
+    this.#generation = { controller: new AbortController() };
+    for (const job of this.#queue) {
+      if (this.#inflight.get(job.mediaID) === job) {
+        this.#inflight.delete(job.mediaID);
+      }
+    }
+    this.#queue = [];
+    try {
+      retiredGeneration.controller.abort();
+    } catch {
+      // Logical authority was already revoked by the generation change.
+    }
   }
 
   /**

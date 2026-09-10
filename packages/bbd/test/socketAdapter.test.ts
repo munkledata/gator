@@ -390,6 +390,79 @@ test("socket authentication rejection retains only its closed result", () => {
     ]);
 });
 
+test("socket credential authority failures return a generic correlated error and disconnect", () => {
+    const logger = new CapturingLogger();
+    const token = `bbd_device_v1_${"A".repeat(43)}`;
+    const privatePath = "/Users/private/SOCKET_AUTH_STORE_PATH_CANARY_9ff2/config.db";
+    const privateSql = "SELECT verifier FROM device_credentials WHERE token = 'SOCKET_AUTH_SQL_CANARY_76a1'";
+    const privateErrorProse = "SOCKET_AUTH_STORE_ERROR_CANARY_e120";
+    const authorityError = Object.assign(new Error(privateErrorProse), {
+        code: "EIO",
+        errno: -5,
+        path: privatePath,
+        sql: privateSql
+    });
+    const transport = fakeSocketIo({
+        id: "SOCKET_AUTH_STORE_ID_CANARY_4b8a",
+        auth: { token }
+    });
+
+    assert.doesNotThrow(() =>
+        mountSocket(transport.io, new OperationRegistry().register(authProbe), {
+            logger,
+            auth: {
+                password: "SOCKET_AUTH_CONFIGURED_PASSWORD_CANARY_39b8",
+                deviceCredentials: {
+                    authenticate: () => {
+                        throw authorityError;
+                    },
+                    authorize: () => ({ result: "unauthorized" })
+                }
+            }
+        })
+    );
+
+    assert.deepEqual(transport.joinedRooms, []);
+    assert.deepEqual(Object.keys(transport.handlers), []);
+    assert.deepEqual(transport.disconnectCalls, [true]);
+    assert.equal(transport.emitted.length, 1);
+    assert.equal(transport.emitted[0]?.event, "unauthorized");
+    type FailureEnvelope = {
+        status: number;
+        message: string;
+        error?: { type?: string; message?: string; retryable?: boolean; requestId?: string };
+    };
+    const envelope = transport.emitted[0]?.data as FailureEnvelope;
+    const requestId = envelope.error?.requestId;
+    assert.equal(envelope.status, 500);
+    assert.equal(envelope.message, "Server Error");
+    assert.match(requestId ?? "", REQUEST_ID_RE);
+    assert.deepEqual(envelope.error, {
+        type: "internal_error",
+        message: "an internal server error occurred",
+        retryable: false,
+        requestId
+    });
+
+    const privateCanaries = [
+        token,
+        privatePath,
+        privateSql,
+        "SOCKET_AUTH_SQL_CANARY_76a1",
+        privateErrorProse,
+        "SOCKET_AUTH_STORE_ID_CANARY_4b8a",
+        "SOCKET_AUTH_CONFIGURED_PASSWORD_CANARY_39b8"
+    ];
+    const responseText = JSON.stringify(envelope);
+    for (const canary of privateCanaries) {
+        assert.equal(responseText.includes(canary), false, `socket response leaked ${canary}`);
+    }
+    assert.equal(
+        assertReviewedLogs(logger, privateCanaries),
+        `socket operation failed; requestId=${requestId}; code=EIO errno=-5`
+    );
+});
+
 test("socket handler failures return a generic correlated error without retaining private input", async () => {
     const logger = new CapturingLogger();
     const password = "SOCKET_ACCEPTED_PASSWORD_CANARY_a5be";

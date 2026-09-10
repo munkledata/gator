@@ -1,13 +1,21 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { createDecipheriv } from "node:crypto";
+import {
+    decodeFcmPushEnvelopeIdentityV3,
+    FCM_PUSH_ENCRYPTION_TYPE,
+    FCM_PUSH_ENCRYPTION_TYPE_V3
+} from "@bluebubbles/protocol";
 import { FcmProvider, type FcmFetch, type FcmResponse } from "../src/notifications/FcmProvider";
 import { parseServiceAccount, type FcmServiceAccount } from "../src/notifications/fcm/serviceAccount";
 import { NotificationRegistry } from "../src/notifications/NotificationRegistry";
 import { buildNotificationRegistry } from "../src/notifications/buildNotificationRegistry";
+import { composeNotifications } from "../src/notifications/composeNotifications";
 import { WebPushProvider } from "../src/notifications/WebPushProvider";
 import { PushHttpError } from "../src/notifications/pushErrors";
 import { InMemoryConfigStore } from "../src/data/config-db/ConfigStore";
 import { NotificationsConfigSchema } from "../src/config/configSchema";
+import type { ConfigService } from "../src/config/ConfigService";
 import { createConsoleLogger, type Logger } from "../src/core/logger";
 import { err, ok } from "../src/core/result";
 import type { Device, FcmDevice, NotificationPayload, WebPushDevice } from "../src/notifications/types";
@@ -2097,6 +2105,211 @@ test("one duplicate prune rejection does not block the remaining duplicates or a
     assert.equal(logger.calls.filter(call => call.level === "warn").length, 1, "only the rejected row cleanup warns");
     assert.equal((logs.match(/provider=fcm target_state=dead; status=404/g) ?? []).length, 4);
     assert.equal((logs.match(/provider=fcm target_state=dead; code=EACCES/g) ?? []).length, 1);
+});
+
+test("V3 fanout binds one logical occurrence, suppresses unmanaged rows, and rejects new-server", async () => {
+    const installationId = "10000000-0000-4000-8000-000000000001";
+    const occurrenceId = "20000000-0000-4000-8000-000000000002";
+    const deviceOne = "30000000-0000-4000-8000-000000000003";
+    const deviceTwo = "40000000-0000-4000-8000-000000000004";
+    const unmanagedV3 = "50000000-0000-4000-8000-000000000005";
+    const unmanagedV2 = "60000000-0000-4000-8000-000000000006";
+    const principalOne = "70000000-0000-4000-8000-000000000007";
+    const principalTwo = "80000000-0000-4000-8000-000000000008";
+    const keyOne = Buffer.alloc(32, 0x44).toString("base64url");
+    const keyTwo = Buffer.alloc(32, 0x55).toString("base64url");
+    const unmanagedKey = Buffer.alloc(32, 0x66).toString("base64url");
+    const rotatedKeyOne = Buffer.alloc(32, 0x77).toString("base64url");
+    const store = new InMemoryConfigStore();
+    const notificationsConfig = NotificationsConfigSchema.parse({
+        fcm: { enabled: true, serviceAccount: ACCOUNT }
+    });
+    await store.setConfig({ notifications: notificationsConfig });
+    for (const [id, token, type, pushEncryptionKey] of [
+        [deviceOne, "v3-token-one", FCM_PUSH_ENCRYPTION_TYPE_V3, keyOne],
+        [deviceTwo, "v3-token-two", FCM_PUSH_ENCRYPTION_TYPE_V3, keyTwo],
+        [unmanagedV3, "v3-token-unmanaged", FCM_PUSH_ENCRYPTION_TYPE_V3, unmanagedKey],
+        [unmanagedV2, "v2-token-unmanaged", FCM_PUSH_ENCRYPTION_TYPE, unmanagedKey]
+    ] as const) {
+        await store.upsertDevice({
+            id,
+            name: id,
+            provider: "fcm",
+            token,
+            createdAt: 0,
+            pushEncryptionKey,
+            pushEncryptionType: type
+        });
+    }
+
+    const transport = fakeTransport();
+    const issuedAt = 1_700_000_000_000;
+    const authorityScopeSets: Set<string>[] = [];
+    const notifications = composeNotifications({
+        configStore: store,
+        configService: {} as ConfigService,
+        initialConfig: notificationsConfig,
+        redirectUri: "http://127.0.0.1/oauth/callback",
+        emitToAuthed: () => {},
+        logger: silent,
+        fcmFetch: transport.fetch,
+        fcmSign: () => "SIG",
+        readServerInstallationId: () => installationId,
+        now: () => issuedAt,
+        randomUuid: () => occurrenceId,
+        readPushDeviceAuthority: scopes => {
+            authorityScopeSets.push(new Set(scopes));
+            return {
+                managedDeviceIds: new Set([deviceOne, deviceTwo]),
+                authorizedDeviceIds: new Set([deviceOne, deviceTwo]),
+                authorizedPrincipalIdsByDeviceId: new Map([
+                    [deviceOne, principalOne],
+                    [deviceTwo, principalTwo]
+                ])
+            };
+        }
+    });
+
+    await notifications.pushMessage("new-message", { guid: "message-guid", text: "hello" });
+    assert.deepEqual(authorityScopeSets, [new Set(["messages:read", "push:self"])]);
+    const sends = transport.calls
+        .filter(call => call.url.includes(":send"))
+        .map(call => JSON.parse(call.body).message as { token: string; data: Record<string, string> });
+    assert.deepEqual(
+        new Set(sends.map(send => send.token)),
+        new Set(["v3-token-one", "v3-token-two", "v2-token-unmanaged"]),
+        "an unmanaged V3 row is suppressed while explicit unmanaged V2 compatibility remains"
+    );
+
+    const decryptV3 = (encoded: string, key: string): string => {
+        const frame = Buffer.from(encoded, "base64");
+        const aadLength = frame.readUInt16BE(1);
+        let offset = 3 + aadLength;
+        const aad = frame.subarray(3, offset);
+        const iv = frame.subarray(offset, (offset += 12));
+        const tag = frame.subarray(offset, (offset += 16));
+        const decipher = createDecipheriv("aes-256-gcm", Buffer.from(key, "base64url"), iv, {
+            authTagLength: 16
+        });
+        decipher.setAAD(aad);
+        decipher.setAuthTag(tag);
+        return Buffer.concat([decipher.update(frame.subarray(offset)), decipher.final()]).toString("utf8");
+    };
+
+    for (const [token, deviceId, principalId] of [
+        ["v3-token-one", deviceOne, principalOne],
+        ["v3-token-two", deviceTwo, principalTwo]
+    ] as const) {
+        const send = sends.find(candidate => candidate.token === token)!;
+        assert.equal(send.data.type, "new-message");
+        assert.equal(send.data.encryptionType, FCM_PUSH_ENCRYPTION_TYPE_V3);
+        const frame = Buffer.from(send.data.data!, "base64");
+        const aadLength = frame.readUInt16BE(1);
+        const identity = decodeFcmPushEnvelopeIdentityV3(frame.subarray(3, 3 + aadLength));
+        assert.deepEqual(identity, {
+            version: 3,
+            eventType: "new-message",
+            serverInstallationId: installationId,
+            principalId,
+            deviceId,
+            occurrenceId,
+            messageId: "message-guid",
+            issuedAt,
+            expiresAt: issuedAt + 24 * 60 * 60 * 1_000
+        });
+    }
+
+    const firstDeviceOneFrame = sends.find(candidate => candidate.token === "v3-token-one")!.data.data!;
+    const firstDeviceTwoFrame = sends.find(candidate => candidate.token === "v3-token-two")!.data.data!;
+    assert.equal(decryptV3(firstDeviceOneFrame, keyOne), JSON.stringify({ guid: "message-guid", text: "hello" }));
+    assert.equal(decryptV3(firstDeviceTwoFrame, keyTwo), JSON.stringify({ guid: "message-guid", text: "hello" }));
+    assert.throws(() => decryptV3(firstDeviceOneFrame, keyTwo));
+    assert.throws(() => decryptV3(firstDeviceTwoFrame, keyOne));
+
+    const v2 = sends.find(candidate => candidate.token === "v2-token-unmanaged")!;
+    assert.equal(v2.data.encryptionType, FCM_PUSH_ENCRYPTION_TYPE);
+    assert.equal(Buffer.from(v2.data.data!, "base64")[0], 0x02);
+
+    const sendCountBeforeNewServer = sends.length;
+    await notifications.pushNewServer("https://private-server.example.test");
+    assert.deepEqual(authorityScopeSets, [
+        new Set(["messages:read", "push:self"]),
+        new Set(["server:read", "push:self"])
+    ]);
+    const newServerSends = transport.calls
+        .filter(call => call.url.includes(":send"))
+        .slice(sendCountBeforeNewServer)
+        .map(call => JSON.parse(call.body).message as { token: string; data: Record<string, string> });
+    assert.deepEqual(
+        newServerSends.map(send => send.token),
+        ["v2-token-unmanaged"],
+        "V3 targets receive no new-server push, including no metadata-only fallback"
+    );
+    assert.equal(newServerSends[0]?.data.type, "new-server");
+    assert.equal(newServerSends[0]?.data.encryptionType, FCM_PUSH_ENCRYPTION_TYPE);
+    await notifications.beginStop();
+
+    await store.upsertDevice({
+        id: deviceOne,
+        name: deviceOne,
+        provider: "fcm",
+        token: "v3-token-one",
+        createdAt: 0,
+        pushEncryptionKey: rotatedKeyOne,
+        pushEncryptionType: FCM_PUSH_ENCRYPTION_TYPE_V3
+    });
+    const restartedOccurrenceId = "90000000-0000-4000-8000-000000000009";
+    const restartCallOffset = transport.calls.length;
+    const restarted = composeNotifications({
+        configStore: store,
+        configService: {} as ConfigService,
+        initialConfig: notificationsConfig,
+        redirectUri: "http://127.0.0.1/oauth/callback",
+        emitToAuthed: () => {},
+        logger: silent,
+        fcmFetch: transport.fetch,
+        fcmSign: () => "SIG",
+        readServerInstallationId: () => installationId,
+        now: () => issuedAt + 1,
+        randomUuid: () => restartedOccurrenceId,
+        readPushDeviceAuthority: () => ({
+            managedDeviceIds: new Set([deviceOne, deviceTwo]),
+            authorizedDeviceIds: new Set([deviceOne, deviceTwo]),
+            authorizedPrincipalIdsByDeviceId: new Map([
+                [deviceOne, principalOne],
+                [deviceTwo, principalTwo]
+            ])
+        })
+    });
+
+    await restarted.pushMessage("new-message", { guid: "restart-message", text: "after restart" });
+    const restartedSends = transport.calls
+        .slice(restartCallOffset)
+        .filter(call => call.url.includes(":send"))
+        .map(call => JSON.parse(call.body).message as { token: string; data: Record<string, string> });
+    const restartedOne = restartedSends.find(candidate => candidate.token === "v3-token-one")!;
+    const restartedTwo = restartedSends.find(candidate => candidate.token === "v3-token-two")!;
+    assert.equal(
+        decryptV3(restartedOne.data.data!, rotatedKeyOne),
+        JSON.stringify({ guid: "restart-message", text: "after restart" }),
+        "a fresh server runtime uses the rotated exact-device key"
+    );
+    assert.throws(() => decryptV3(restartedOne.data.data!, keyOne), "the superseded key cannot decrypt");
+    assert.equal(
+        decryptV3(restartedTwo.data.data!, keyTwo),
+        JSON.stringify({ guid: "restart-message", text: "after restart" })
+    );
+    assert.throws(() => decryptV3(restartedTwo.data.data!, rotatedKeyOne));
+    assert.equal(
+        decodeFcmPushEnvelopeIdentityV3(
+            Buffer.from(restartedOne.data.data!, "base64").subarray(
+                3,
+                3 + Buffer.from(restartedOne.data.data!, "base64").readUInt16BE(1)
+            )
+        ).occurrenceId,
+        restartedOccurrenceId
+    );
+    await restarted.beginStop();
 });
 
 test("buildNotificationRegistry: FCM is the default and is registered", () => {

@@ -5,7 +5,7 @@ import { FcmProvider, type FcmFetch } from "./FcmProvider";
 import { nodeRs256Signer, type JwtSigner } from "./fcm/sign";
 import { parseServiceAccount, type FcmServiceAccount } from "./fcm/serviceAccount";
 import { WebPushProvider, type WebPushTransport } from "./WebPushProvider";
-import type { Device, FcmDevice } from "./types";
+import type { Device, FcmDevice, NotificationPayload } from "./types";
 
 /** Injected SDK seams. Absent transports mean that provider can't be enabled. */
 export interface NotificationTransports {
@@ -26,7 +26,8 @@ export interface NotificationTransports {
     encryptData?: (
         device: FcmDevice,
         payloadData: unknown,
-        eventType: string
+        eventType: string,
+        identity: NotificationPayload["fcmV3Identity"]
     ) => { data: string; encryptionType: string } | null;
     webpush?: WebPushTransport;
     /** Live Web Push enabled-state accessor. Absent callers retain the startup snapshot. */

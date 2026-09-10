@@ -5,15 +5,22 @@ import { createConnection } from "node:net";
 import Fastify from "fastify";
 import { z } from "zod";
 import { isPublicHttpsUrl } from "@bluebubbles/admin-contract";
+import {
+    FCM_PUSH_ENCRYPTION_TYPE,
+    FCM_PUSH_ENCRYPTION_TYPE_V3,
+    FCM_PUSH_KEY_ROTATION_OVERLAP_MS
+} from "@bluebubbles/protocol";
 import { OperationRegistry } from "../src/api/registry";
 import { buildCoreOperations } from "../src/api/operations/coreOperations";
 import { defineOperation } from "../src/api/Operation";
 import { mountFastify } from "../src/api/fastifyAdapter";
 import { AUTHED_ROOM, mountSocket } from "../src/api/socketAdapter";
-import { executeOperation } from "../src/api/execute";
+import { executeOperation, type AuthConfig } from "../src/api/execute";
+import type { DeviceAuthPrincipal } from "../src/api/authPrincipal";
 import { RateLimiter } from "../src/api/auth";
 import { generatePartialOpenApi } from "../src/api/openapi";
 import { InMemoryConfigStore } from "../src/data/config-db/ConfigStore";
+import { SecretStorageUnavailableError } from "../src/data/config-db/VaultedConfigStore";
 import { createConsoleLogger, type Logger } from "../src/core/logger";
 import type { Device } from "../src/notifications/types";
 import { encryptAes128gcm } from "../src/notifications/webpush/encrypt";
@@ -30,8 +37,7 @@ const RFC8291_WEB_PUSH_KEYS = {
 type CoreOperationOptions = Parameters<typeof buildCoreOperations>[0];
 
 function buildTestCoreOperations(
-    options: Omit<CoreOperationOptions, "configService"> &
-        Partial<Pick<CoreOperationOptions, "configService">>
+    options: Omit<CoreOperationOptions, "configService"> & Partial<Pick<CoreOperationOptions, "configService">>
 ) {
     const { configStore, configService, ...rest } = options;
     return buildCoreOperations({
@@ -130,8 +136,34 @@ function registerDeviceOperation(store: InMemoryConfigStore) {
     return setup(store).ops.find(candidate => candidate.name === "register-device")!;
 }
 
-function invokeDeviceRegistration(operation: ReturnType<typeof registerDeviceOperation>, input: unknown, logger = silent) {
+function invokeDeviceRegistration(
+    operation: ReturnType<typeof registerDeviceOperation>,
+    input: unknown,
+    logger = silent
+) {
     return executeOperation(operation, { input, credential: PASSWORD }, { logger }, { password: PASSWORD });
+}
+
+function invokeScopedDeviceRegistration(
+    operation: ReturnType<typeof registerDeviceOperation>,
+    input: unknown,
+    principal: DeviceAuthPrincipal
+) {
+    const auth: AuthConfig = {
+        password: PASSWORD,
+        deviceCredentials: {
+            authenticate: () => null,
+            authorize: (identity, requiredScopes) => {
+                if (identity.credentialId !== principal.credentialId || identity.deviceId !== principal.deviceId) {
+                    return { result: "unauthorized" };
+                }
+                return requiredScopes.every(scope => principal.scopes.includes(scope))
+                    ? { result: "ok" }
+                    : { result: "insufficient_scope" };
+            }
+        }
+    };
+    return executeOperation(operation, { input, principal }, { logger: silent }, auth);
 }
 
 function fastifyApp(registry: OperationRegistry) {
@@ -173,7 +205,7 @@ async function incompleteChunkedResponse(app: ReturnType<typeof Fastify>, path: 
                     "Content-Type: application/json\r\n" +
                     "Connection: keep-alive\r\n\r\n" +
                     // Claim a 256-byte chunk, but never finish it or send the terminal zero chunk.
-                    "100\r\n{\"value\":\"unfinished"
+                    '100\r\n{"value":"unfinished'
             );
         });
         socket.on("data", chunk => chunks.push(Buffer.from(chunk)));
@@ -350,7 +382,11 @@ test("only reviewed API routes bypass the default-deny pre-body auth hook", asyn
     assert.equal(future.statusCode, 401, "new API routes are protected until deliberately allowlisted");
     assert.equal(future.headers.connection, "close");
     const concealed = await app.inject({ method: "GET", url: "/api/v1/attachment/missing/download" });
-    assert.equal(concealed.statusCode, 404, "concealed resource routes preserve their established not-found auth response");
+    assert.equal(
+        concealed.statusCode,
+        404,
+        "concealed resource routes preserve their established not-found auth response"
+    );
     assert.equal(concealed.headers.connection, "close");
     assert.equal((await app.inject({ method: "GET", url: "/oauth/callback" })).statusCode, 200);
     await app.close();
@@ -625,10 +661,12 @@ test("unexpected HTTP handler errors are generic and correlate with one safe loc
             requestId
         }
     });
-    assert.deepEqual(calls, [{
-        message: `operation "http-failure-probe" failed; requestId=${requestId}; code=EIO errno=-5`,
-        args: []
-    }]);
+    assert.deepEqual(calls, [
+        {
+            message: `operation "http-failure-probe" failed; requestId=${requestId}; code=EIO errno=-5`,
+            args: []
+        }
+    ]);
     const privateCanaries = [
         httpPassword,
         privateProse,
@@ -674,12 +712,14 @@ test("an empty configured password never authenticates any caller", async () => 
     mountFastify(app, registry, { logger: silent, auth: { password: "" } });
     // A caller presenting an empty password must NOT be let in.
     assert.equal(
-        (await app.inject({
-            method: "GET",
-            url: "/api/v1/config",
-            headers: { authorization: "Bearer " },
-            remoteAddress: "203.0.113.5"
-        })).statusCode,
+        (
+            await app.inject({
+                method: "GET",
+                url: "/api/v1/config",
+                headers: { authorization: "Bearer " },
+                remoteAddress: "203.0.113.5"
+            })
+        ).statusCode,
         401,
         "empty presented password does not authenticate against an empty configured password"
     );
@@ -709,17 +749,20 @@ test("local trust requires both the per-boot token and a raw loopback peer (audi
     assert.equal(trusted.statusCode, 200);
     // A leaked token presented by a non-loopback peer is not an administrator credential.
     assert.equal(
-        (await app.inject({
-            method: "GET",
-            url: "/api/v1/config",
-            headers: { "x-bbd-local-auth": LOCAL_TOKEN },
-            remoteAddress: "203.0.113.5"
-        })).statusCode,
+        (
+            await app.inject({
+                method: "GET",
+                url: "/api/v1/config",
+                headers: { "x-bbd-local-auth": LOCAL_TOKEN },
+                remoteAddress: "203.0.113.5"
+            })
+        ).statusCode,
         401
     );
     // A wrong token is not trusted.
     assert.equal(
-        (await app.inject({ method: "GET", url: "/api/v1/config", headers: { "x-bbd-local-auth": "nope" } })).statusCode,
+        (await app.inject({ method: "GET", url: "/api/v1/config", headers: { "x-bbd-local-auth": "nope" } }))
+            .statusCode,
         401
     );
     await app.close();
@@ -827,15 +870,30 @@ test("register-device rejects malformed Web Push keys before any persistence or 
     const app = fastifyApp(setup(store).registry);
     const invalidPoint = Buffer.concat([Buffer.from([4]), Buffer.alloc(64)]).toString("base64url");
     const malformed: Array<[string, { p256dh: string; auth: string }]> = [
-        ["wrong-length p256dh", { p256dh: Buffer.alloc(64, 1).toString("base64url"), auth: RFC8291_WEB_PUSH_KEYS.auth }],
+        [
+            "wrong-length p256dh",
+            { p256dh: Buffer.alloc(64, 1).toString("base64url"), auth: RFC8291_WEB_PUSH_KEYS.auth }
+        ],
         ["off-curve p256dh", { p256dh: invalidPoint, auth: RFC8291_WEB_PUSH_KEYS.auth }],
-        ["p256dh with noncanonical padding", { p256dh: `${RFC8291_WEB_PUSH_KEYS.p256dh}==`, auth: RFC8291_WEB_PUSH_KEYS.auth }],
-        ["p256dh with standard-base64 alphabet", { p256dh: `${RFC8291_WEB_PUSH_KEYS.p256dh.slice(0, -1)}/`, auth: RFC8291_WEB_PUSH_KEYS.auth }],
-        ["p256dh with noncanonical trailing bits", { p256dh: `${RFC8291_WEB_PUSH_KEYS.p256dh.slice(0, -1)}5`, auth: RFC8291_WEB_PUSH_KEYS.auth }],
+        [
+            "p256dh with noncanonical padding",
+            { p256dh: `${RFC8291_WEB_PUSH_KEYS.p256dh}==`, auth: RFC8291_WEB_PUSH_KEYS.auth }
+        ],
+        [
+            "p256dh with standard-base64 alphabet",
+            { p256dh: `${RFC8291_WEB_PUSH_KEYS.p256dh.slice(0, -1)}/`, auth: RFC8291_WEB_PUSH_KEYS.auth }
+        ],
+        [
+            "p256dh with noncanonical trailing bits",
+            { p256dh: `${RFC8291_WEB_PUSH_KEYS.p256dh.slice(0, -1)}5`, auth: RFC8291_WEB_PUSH_KEYS.auth }
+        ],
         ["15-byte auth", { p256dh: RFC8291_WEB_PUSH_KEYS.p256dh, auth: Buffer.alloc(15, 2).toString("base64url") }],
         ["17-byte auth", { p256dh: RFC8291_WEB_PUSH_KEYS.p256dh, auth: Buffer.alloc(17, 2).toString("base64url") }],
         ["auth with partial padding", { p256dh: RFC8291_WEB_PUSH_KEYS.p256dh, auth: `${RFC8291_WEB_PUSH_KEYS.auth}=` }],
-        ["auth with noncanonical trailing bits", { p256dh: RFC8291_WEB_PUSH_KEYS.p256dh, auth: `${RFC8291_WEB_PUSH_KEYS.auth.slice(0, -1)}h` }],
+        [
+            "auth with noncanonical trailing bits",
+            { p256dh: RFC8291_WEB_PUSH_KEYS.p256dh, auth: `${RFC8291_WEB_PUSH_KEYS.auth.slice(0, -1)}h` }
+        ],
         ["auth with whitespace", { p256dh: RFC8291_WEB_PUSH_KEYS.p256dh, auth: `${RFC8291_WEB_PUSH_KEYS.auth}\n` }]
     ];
     const before = structuredClone(await store.listDevices());
@@ -894,10 +952,7 @@ test("register-device accepts compatible field ceilings and rejects one-over bef
     assert.equal(isPublicHttpsUrl(endpointAt(4_096)), true);
     assert.equal(isPublicHttpsUrl(endpointAt(4_097)), true, "the shared host policy has no Web Push length cap");
 
-    assert.equal(
-        (await register({ name: "n".repeat(256), provider: "fcm", token: "t".repeat(4096) })).statusCode,
-        200
-    );
+    assert.equal((await register({ name: "n".repeat(256), provider: "fcm", token: "t".repeat(4096) })).statusCode, 200);
     assert.equal(
         (
             await register({
@@ -1050,25 +1105,31 @@ test("register-device updates FCM and rotates Web Push keys at the distinct-targ
     assert.equal(store.removeCalls, 0);
     const devices = await store.listDevices();
     assert.equal(devices.length, 256);
-    assert.deepEqual(devices.find(device => device.id === "existing-fcm"), {
-        id: "existing-fcm",
-        name: "Renamed phone",
-        provider: "fcm",
-        token: "existing-fcm-target",
-        createdAt: 500,
-        lastActiveAt: 1000
-    });
-    assert.deepEqual(devices.find(device => device.id === "existing-webpush"), {
-        id: "existing-webpush",
-        name: "Rotated browser",
-        provider: "webpush",
-        subscription: {
-            endpoint: "https://fcm.googleapis.com/wp/existing-at-cap",
-            keys: rotatedWebPushKeys
-        },
-        createdAt: 600,
-        lastActiveAt: 1000
-    });
+    assert.deepEqual(
+        devices.find(device => device.id === "existing-fcm"),
+        {
+            id: "existing-fcm",
+            name: "Renamed phone",
+            provider: "fcm",
+            token: "existing-fcm-target",
+            createdAt: 500,
+            lastActiveAt: 1000
+        }
+    );
+    assert.deepEqual(
+        devices.find(device => device.id === "existing-webpush"),
+        {
+            id: "existing-webpush",
+            name: "Rotated browser",
+            provider: "webpush",
+            subscription: {
+                endpoint: "https://fcm.googleapis.com/wp/existing-at-cap",
+                keys: rotatedWebPushKeys
+            },
+            createdAt: 600,
+            lastActiveAt: 1000
+        }
+    );
 });
 
 test("register-device permits over-cap duplicate collapse without pruning unrelated devices", async () => {
@@ -1102,7 +1163,10 @@ test("register-device permits over-cap duplicate collapse without pruning unrela
     assert.equal(store.removeCalls, 2, "only duplicates of the requested target are removed");
     const devices = await store.listDevices();
     assert.equal(devices.length, 256);
-    assert.ok(devices.some(device => device.id === "seeded-device-255"), "unrelated final target is preserved");
+    assert.ok(
+        devices.some(device => device.id === "seeded-device-255"),
+        "unrelated final target is preserved"
+    );
 });
 
 test("concurrent distinct registrations serialize the final slot to one success and one fixed 409", async () => {
@@ -1392,6 +1456,277 @@ test("register-device deterministically collapses historical target duplicates",
     await app.close();
 });
 
+test("a scoped device adopts an unmanaged legacy target without losing its enrolled FCM key", async () => {
+    class FailFirstLegacyCleanupStore extends InMemoryConfigStore {
+        readonly events: string[] = [];
+        #failCleanup = true;
+
+        async seedDevice(device: Device): Promise<void> {
+            await super.upsertDevice(device);
+        }
+
+        override async upsertDevice(device: Device): Promise<void> {
+            this.events.push(`upsert:${device.id}`);
+            await super.upsertDevice(device);
+        }
+
+        override async removeDevice(id: string): Promise<void> {
+            this.events.push(`remove:${id}`);
+            if (this.#failCleanup) {
+                this.#failCleanup = false;
+                throw new Error("injected legacy cleanup failure");
+            }
+            await super.removeDevice(id);
+        }
+    }
+
+    const legacyDeviceId = "10000000-0000-4000-8000-000000000001";
+    const scopedDeviceId = "20000000-0000-4000-8000-000000000002";
+    const pushEncryptionKey = Buffer.alloc(32, 17).toString("base64url");
+    const target = "legacy-fcm-target-for-scoped-adoption";
+    const store = new FailFirstLegacyCleanupStore();
+    await store.seedDevice({
+        id: legacyDeviceId,
+        name: "Legacy phone",
+        provider: "fcm",
+        token: target,
+        createdAt: 500,
+        pushEncryptionKey
+    });
+    const operation = buildTestCoreOperations({
+        configStore: store,
+        version: "9.9.9",
+        now: () => 1_000,
+        deviceCredentials: {
+            authorize: () => ({ result: "unauthorized" }),
+            serverInstallationId: () => "40000000-0000-4000-8000-000000000004",
+            pushDeviceAuthority: () => ({
+                managedDeviceIds: new Set<string>(),
+                authorizedDeviceIds: new Set([scopedDeviceId]),
+                authorizedPrincipalIdsByDeviceId: new Map([[scopedDeviceId, "30000000-0000-4000-8000-000000000003"]])
+            })
+        }
+    }).find(candidate => candidate.name === "register-device")!;
+    const principal: DeviceAuthPrincipal = {
+        kind: "device",
+        credentialId: "30000000-0000-4000-8000-000000000003",
+        deviceId: scopedDeviceId,
+        scopes: ["push:self"]
+    };
+    const input = { name: "Scoped phone", provider: "fcm", token: target };
+
+    const interrupted = await invokeScopedDeviceRegistration(operation, input, principal);
+    assert.deepEqual(interrupted, {
+        status: 503,
+        message: "Service Unavailable",
+        error: {
+            message: "push registration adoption is incomplete; retry the same registration",
+            type: "device_adoption_cleanup_incomplete",
+            retryable: true
+        }
+    });
+    assert.deepEqual(store.events, [`upsert:${scopedDeviceId}`, `remove:${legacyDeviceId}`]);
+    assert.deepEqual(
+        (await store.listDevices()).map(device => ({
+            id: device.id,
+            pushEncryptionKey: device.provider === "fcm" ? device.pushEncryptionKey : undefined
+        })),
+        [
+            { id: legacyDeviceId, pushEncryptionKey },
+            { id: scopedDeviceId, pushEncryptionKey }
+        ],
+        "the new credential-owned row is durable before a failed cleanup and inherits V2 enrollment"
+    );
+
+    const retried = await invokeScopedDeviceRegistration(operation, input, principal);
+    assert.deepEqual(retried, {
+        status: 200,
+        message: "Success",
+        data: { id: scopedDeviceId }
+    });
+    assert.deepEqual(await store.listDevices(), [
+        {
+            id: scopedDeviceId,
+            name: "Scoped phone",
+            provider: "fcm",
+            token: target,
+            createdAt: 500,
+            lastActiveAt: 1_000,
+            pushEncryptionKey,
+            pushEncryptionType: FCM_PUSH_ENCRYPTION_TYPE
+        }
+    ]);
+});
+
+test("omitted-key refresh makes V3 authoritative over a cleanup-interrupted V2 duplicate", async () => {
+    const deviceId = "20000000-0000-4000-8000-000000000002";
+    const credentialId = "30000000-0000-4000-8000-000000000003";
+    const target = "cleanup-interrupted-fcm-target";
+    const v2Key = Buffer.alloc(32, 0x22).toString("base64url");
+    const v3Key = Buffer.alloc(32, 0x33).toString("base64url");
+    const rotationId = "40000000-0000-4000-8000-000000000004";
+    const seedDuplicateState = async (): Promise<TrackingDeviceStore> => {
+        const store = new TrackingDeviceStore();
+        await store.seedDevice({
+            id: "legacy-v2-row",
+            name: "Legacy row",
+            provider: "fcm",
+            token: target,
+            createdAt: 100,
+            pushEncryptionKey: v2Key,
+            pushEncryptionType: FCM_PUSH_ENCRYPTION_TYPE
+        });
+        await store.seedDevice({
+            id: deviceId,
+            name: "Scoped V3 row",
+            provider: "fcm",
+            token: target,
+            createdAt: 500,
+            pushEncryptionKey: v3Key,
+            pushEncryptionType: FCM_PUSH_ENCRYPTION_TYPE_V3,
+            pushEncryptionKeyVersion: 2,
+            pushEncryptionRotationId: rotationId,
+            pushEncryptionPreviousKeyExpiresAt: 10_000
+        });
+        return store;
+    };
+    const operationFor = (store: TrackingDeviceStore) =>
+        buildTestCoreOperations({
+            configStore: store,
+            version: "9.9.9",
+            now: () => 2_000,
+            deviceCredentials: {
+                authorize: () => ({ result: "unauthorized" }),
+                serverInstallationId: () => "10000000-0000-4000-8000-000000000001",
+                pushDeviceAuthority: () => ({
+                    managedDeviceIds: new Set([deviceId]),
+                    authorizedDeviceIds: new Set([deviceId]),
+                    authorizedPrincipalIdsByDeviceId: new Map([[deviceId, credentialId]])
+                })
+            }
+        }).find(candidate => candidate.name === "register-device")!;
+    const expectedDevice = (name: string): Device => ({
+        id: deviceId,
+        name,
+        provider: "fcm",
+        token: target,
+        createdAt: 500,
+        lastActiveAt: 2_000,
+        pushEncryptionKey: v3Key,
+        pushEncryptionType: FCM_PUSH_ENCRYPTION_TYPE_V3,
+        pushEncryptionKeyVersion: 2,
+        pushEncryptionRotationId: rotationId,
+        pushEncryptionPreviousKeyExpiresAt: 10_000
+    });
+    const principal: DeviceAuthPrincipal = {
+        kind: "device",
+        credentialId,
+        deviceId,
+        scopes: ["push:self"]
+    };
+
+    const scopedStore = await seedDuplicateState();
+    assert.deepEqual(
+        await invokeScopedDeviceRegistration(
+            operationFor(scopedStore),
+            { name: "Scoped refresh", provider: "fcm", token: target },
+            principal
+        ),
+        { status: 200, message: "Success", data: { id: deviceId } }
+    );
+    assert.deepEqual(await scopedStore.listDevices(), [expectedDevice("Scoped refresh")]);
+    assert.equal(scopedStore.upsertCalls, 1);
+    assert.equal(scopedStore.removeCalls, 1);
+
+    const sharedStore = await seedDuplicateState();
+    assert.deepEqual(
+        await invokeDeviceRegistration(operationFor(sharedStore), {
+            name: "Shared refresh",
+            provider: "fcm",
+            token: target
+        }),
+        { status: 200, message: "Success", data: { id: deviceId } }
+    );
+    assert.deepEqual(await sharedStore.listDevices(), [expectedDevice("Shared refresh")]);
+    assert.equal(sharedStore.upsertCalls, 1);
+    assert.equal(sharedStore.removeCalls, 1);
+});
+
+test("scoped registration cannot adopt managed targets and reduced credentials cannot register", async () => {
+    const managedDeviceId = "40000000-0000-4000-8000-000000000004";
+    const claimantDeviceId = "50000000-0000-4000-8000-000000000005";
+    const store = new TrackingDeviceStore();
+    await store.seedDevice({
+        id: managedDeviceId,
+        name: "Managed phone",
+        provider: "fcm",
+        token: "managed-fcm-target",
+        createdAt: 500
+    });
+    const operation = buildTestCoreOperations({
+        configStore: store,
+        version: "9.9.9",
+        now: () => 1_000,
+        deviceCredentials: {
+            authorize: () => ({ result: "unauthorized" }),
+            serverInstallationId: () => "80000000-0000-4000-8000-000000000008",
+            pushDeviceAuthority: () => ({
+                // The durable inventory deliberately includes revoked credential tombstones.
+                managedDeviceIds: new Set([managedDeviceId]),
+                authorizedDeviceIds: new Set([claimantDeviceId]),
+                authorizedPrincipalIdsByDeviceId: new Map([[claimantDeviceId, "60000000-0000-4000-8000-000000000006"]])
+            })
+        }
+    }).find(candidate => candidate.name === "register-device")!;
+    const claimant: DeviceAuthPrincipal = {
+        kind: "device",
+        credentialId: "60000000-0000-4000-8000-000000000006",
+        deviceId: claimantDeviceId,
+        scopes: ["push:self"]
+    };
+
+    assert.deepEqual(
+        await invokeScopedDeviceRegistration(
+            operation,
+            { name: "Claimant", provider: "fcm", token: "managed-fcm-target" },
+            claimant
+        ),
+        {
+            status: 409,
+            message: "Conflict",
+            error: {
+                message: "push delivery target is already owned by another device",
+                type: "device_target_owned",
+                retryable: false
+            }
+        }
+    );
+
+    const reducedPrincipal: DeviceAuthPrincipal = {
+        ...claimant,
+        credentialId: "70000000-0000-4000-8000-000000000007",
+        scopes: ["server:read"]
+    };
+    assert.deepEqual(
+        await invokeScopedDeviceRegistration(
+            operation,
+            { name: "Reduced", provider: "fcm", token: "new-fcm-target" },
+            reducedPrincipal
+        ),
+        {
+            status: 403,
+            message: "Forbidden",
+            error: {
+                type: "insufficient_scope",
+                message: "device credential does not permit this operation"
+            }
+        }
+    );
+    assert.equal(store.upsertCalls, 0);
+    assert.equal(store.removeCalls, 0);
+    assert.equal((await store.listDevices())[0]?.id, managedDeviceId);
+});
+
 test("a failed registration does not poison later admission or expose delivery material", async () => {
     const failedEndpoint = "https://fcm.googleapis.com/wp/PRIVATE_FAILED_ENDPOINT_CANARY_61f3";
     const failedKeys = webPushKeys(9);
@@ -1447,6 +1782,329 @@ test("a failed registration does not poison later admission or expose delivery m
     for (const secret of [failedEndpoint, failedP256dh, failedAuth]) {
         assert.ok(!publicAndLogged.includes(secret), `registration failure must not expose ${secret}`);
     }
+});
+
+test("register-device reports a redacted retryable 503 when secure key storage is unavailable", async () => {
+    const privateCanary = "PRIVATE_DEVICE_KEYCHAIN_CANARY_45a9";
+    class UnavailableSecretStore extends InMemoryConfigStore {
+        override async upsertDevice(): Promise<void> {
+            throw new SecretStorageUnavailableError(privateCanary);
+        }
+    }
+
+    const operation = registerDeviceOperation(new UnavailableSecretStore());
+    assert.ok(operation.errors?.some(error => error.type === "secret_storage_unavailable"));
+    const response = await invokeDeviceRegistration(operation, {
+        name: "Encrypted phone",
+        provider: "fcm",
+        token: "PRIVATE_FCM_TARGET_CANARY_9861",
+        pushEncryption: {
+            type: FCM_PUSH_ENCRYPTION_TYPE,
+            key: Buffer.alloc(32, 7).toString("base64url")
+        }
+    });
+
+    assert.deepEqual(response, {
+        status: 503,
+        message: "Service Unavailable",
+        error: {
+            message: "Secure credential storage is unavailable. Unlock the macOS login Keychain and try again.",
+            type: "secret_storage_unavailable",
+            retryable: true
+        }
+    });
+    assert.doesNotMatch(JSON.stringify(response), /PRIVATE_/);
+});
+
+test("FCM V3 registration requires a live scoped principal and acknowledges its exact identity", async () => {
+    const serverInstallationId = "10000000-0000-4000-8000-000000000001";
+    const deviceId = "20000000-0000-4000-8000-000000000002";
+    const credentialId = "30000000-0000-4000-8000-000000000003";
+    const secondDeviceId = "50000000-0000-4000-8000-000000000005";
+    const secondCredentialId = "60000000-0000-4000-8000-000000000006";
+    const pushEncryptionKey = Buffer.alloc(32, 0x33).toString("base64url");
+    const store = new TrackingDeviceStore();
+    let active = true;
+    const operation = buildTestCoreOperations({
+        configStore: store,
+        version: "9.9.9",
+        now: () => 1_000,
+        deviceCredentials: {
+            serverInstallationId: () => serverInstallationId,
+            authorize: identity =>
+                active &&
+                ((identity.credentialId === credentialId && identity.deviceId === deviceId) ||
+                    (identity.credentialId === secondCredentialId && identity.deviceId === secondDeviceId))
+                    ? {
+                          result: "ok",
+                          credential: {
+                              credentialId: identity.credentialId,
+                              deviceId: identity.deviceId,
+                              scopes: ["push:self"] as const
+                          }
+                      }
+                    : { result: "unauthorized" },
+            pushDeviceAuthority: () => ({
+                managedDeviceIds: new Set([deviceId, secondDeviceId]),
+                authorizedDeviceIds: active ? new Set([deviceId, secondDeviceId]) : new Set<string>(),
+                authorizedPrincipalIdsByDeviceId: active
+                    ? new Map([
+                          [deviceId, credentialId],
+                          [secondDeviceId, secondCredentialId]
+                      ])
+                    : new Map<string, string>()
+            })
+        }
+    }).find(candidate => candidate.name === "register-device")!;
+    const input = {
+        name: "V3 phone",
+        provider: "fcm",
+        token: "v3-fcm-target",
+        pushEncryption: { type: FCM_PUSH_ENCRYPTION_TYPE_V3, key: pushEncryptionKey }
+    } as const;
+
+    assert.deepEqual(await invokeDeviceRegistration(operation, input), {
+        status: 403,
+        message: "Forbidden",
+        error: {
+            message: "FCM V3 encryption requires an active scoped device credential",
+            type: "fcm_v3_scoped_principal_required",
+            retryable: false
+        }
+    });
+    assert.equal(store.upsertCalls, 0, "shared-password V3 cannot create a push row");
+
+    const principal: DeviceAuthPrincipal = {
+        kind: "device",
+        credentialId,
+        deviceId,
+        scopes: ["push:self"]
+    };
+    const expectedAcknowledgement = {
+        status: 200,
+        message: "Success",
+        data: {
+            id: deviceId,
+            pushEncryptionType: FCM_PUSH_ENCRYPTION_TYPE_V3,
+            pushEncryptionIdentity: { serverInstallationId, principalId: credentialId, deviceId },
+            pushEncryptionKeyVersion: 1
+        }
+    } as const;
+    assert.deepEqual(await invokeScopedDeviceRegistration(operation, input, principal), expectedAcknowledgement);
+    assert.deepEqual(await store.listDevices(), [
+        {
+            id: deviceId,
+            name: "V3 phone",
+            provider: "fcm",
+            token: "v3-fcm-target",
+            createdAt: 1_000,
+            pushEncryptionKey,
+            pushEncryptionType: FCM_PUSH_ENCRYPTION_TYPE_V3,
+            pushEncryptionKeyVersion: 1
+        }
+    ]);
+    assert.deepEqual(
+        await invokeScopedDeviceRegistration(operation, input, principal),
+        expectedAcknowledgement,
+        "a token/key refresh keeps the active installation, principal, and device binding exact"
+    );
+    assert.deepEqual(
+        await invokeScopedDeviceRegistration(
+            operation,
+            { name: input.name, provider: input.provider, token: input.token },
+            principal
+        ),
+        { status: 200, message: "Success", data: { id: deviceId } },
+        "an omitted-key compatibility refresh remains available without selecting a weaker key"
+    );
+    const [afterOmittedKeyRefresh] = await store.listDevices();
+    assert.ok(afterOmittedKeyRefresh?.provider === "fcm");
+    assert.equal(afterOmittedKeyRefresh.pushEncryptionKey, pushEncryptionKey);
+    assert.equal(afterOmittedKeyRefresh.pushEncryptionType, FCM_PUSH_ENCRYPTION_TYPE_V3);
+    const v2DowngradeInput = {
+        ...input,
+        pushEncryption: {
+            type: FCM_PUSH_ENCRYPTION_TYPE,
+            key: Buffer.alloc(32, 0x55).toString("base64url")
+        }
+    } as const;
+    const v2DowngradeForbidden = {
+        status: 409,
+        message: "Conflict",
+        error: {
+            message: "scoped FCM registration cannot select V2 encryption",
+            type: "fcm_scoped_v2_downgrade_forbidden",
+            retryable: false
+        }
+    } as const;
+    assert.deepEqual(
+        await invokeScopedDeviceRegistration(operation, v2DowngradeInput, principal),
+        v2DowngradeForbidden,
+        "a scoped bearer cannot replace V3 with an attacker-selected V2 key"
+    );
+    const beforeSharedPasswordDowngrade = structuredClone(await store.listDevices());
+    assert.deepEqual(
+        await invokeDeviceRegistration(operation, v2DowngradeInput),
+        v2DowngradeForbidden,
+        "shared-password compatibility cannot replace an already-migrated token with V2"
+    );
+    assert.deepEqual(
+        await store.listDevices(),
+        beforeSharedPasswordDowngrade,
+        "the rejected compatibility request leaves the exact V3 key generation unchanged"
+    );
+    assert.equal(store.upsertCalls, 3);
+
+    const rotatedPushEncryptionKey = Buffer.alloc(32, 0x66).toString("base64url");
+    const rotationId = "40000000-0000-4000-8000-000000000004";
+    const rotationInput = {
+        ...input,
+        pushEncryption: {
+            type: FCM_PUSH_ENCRYPTION_TYPE_V3,
+            key: rotatedPushEncryptionKey,
+            rotation: { id: rotationId, previousKeyVersion: 1 }
+        }
+    } as const;
+    const rotationAcknowledgement = {
+        status: 200,
+        message: "Success",
+        data: {
+            id: deviceId,
+            pushEncryptionType: FCM_PUSH_ENCRYPTION_TYPE_V3,
+            pushEncryptionIdentity: { serverInstallationId, principalId: credentialId, deviceId },
+            pushEncryptionKeyVersion: 2,
+            pushEncryptionRotationId: rotationId,
+            pushEncryptionPreviousKeyExpiresAt: 1_000 + FCM_PUSH_KEY_ROTATION_OVERLAP_MS
+        }
+    } as const;
+    assert.deepEqual(
+        await invokeScopedDeviceRegistration(operation, rotationInput, principal),
+        rotationAcknowledgement
+    );
+    const durableRotation = structuredClone(await store.listDevices());
+    assert.deepEqual(
+        await invokeScopedDeviceRegistration(
+            operation,
+            {
+                ...rotationInput,
+                pushEncryption: {
+                    type: FCM_PUSH_ENCRYPTION_TYPE_V3,
+                    key: rotatedPushEncryptionKey
+                }
+            },
+            principal
+        ),
+        {
+            status: 200,
+            message: "Success",
+            data: {
+                id: deviceId,
+                pushEncryptionType: FCM_PUSH_ENCRYPTION_TYPE_V3,
+                pushEncryptionIdentity: { serverInstallationId, principalId: credentialId, deviceId },
+                pushEncryptionKeyVersion: 2
+            }
+        },
+        "an ordinary same-key refresh does not impersonate a rotation acknowledgement"
+    );
+    assert.deepEqual(
+        await store.listDevices(),
+        durableRotation,
+        "the same-key refresh preserves the exact durable rotation id and overlap deadline"
+    );
+    assert.deepEqual(
+        await invokeScopedDeviceRegistration(operation, rotationInput, principal),
+        rotationAcknowledgement,
+        "the exact lost-ack retry still returns the original pair without extending its overlap"
+    );
+    assert.deepEqual(
+        await invokeScopedDeviceRegistration(
+            operation,
+            {
+                ...rotationInput,
+                pushEncryption: {
+                    ...rotationInput.pushEncryption,
+                    key: Buffer.alloc(32, 0x77).toString("base64url")
+                }
+            },
+            principal
+        ),
+        {
+            status: 409,
+            message: "Conflict",
+            error: {
+                message: "FCM push key rotation conflicts with the active key version",
+                type: "fcm_push_key_rotation_conflict",
+                retryable: false
+            }
+        },
+        "a stale previous generation cannot replace the active key"
+    );
+    assert.deepEqual(await store.listDevices(), [
+        {
+            id: deviceId,
+            name: "V3 phone",
+            provider: "fcm",
+            token: "v3-fcm-target",
+            createdAt: 1_000,
+            lastActiveAt: 1_000,
+            pushEncryptionKey: rotatedPushEncryptionKey,
+            pushEncryptionType: FCM_PUSH_ENCRYPTION_TYPE_V3,
+            pushEncryptionKeyVersion: 2,
+            pushEncryptionRotationId: rotationId,
+            pushEncryptionPreviousKeyExpiresAt: 1_000 + FCM_PUSH_KEY_ROTATION_OVERLAP_MS
+        }
+    ]);
+    assert.equal(store.upsertCalls, 6);
+
+    const secondPrincipal: DeviceAuthPrincipal = {
+        kind: "device",
+        credentialId: secondCredentialId,
+        deviceId: secondDeviceId,
+        scopes: ["push:self"]
+    };
+    const secondKey = Buffer.alloc(32, 0x22).toString("base64url");
+    const secondInput = {
+        name: "Second V3 phone",
+        provider: "fcm",
+        token: "second-v3-fcm-target",
+        pushEncryption: { type: FCM_PUSH_ENCRYPTION_TYPE_V3, key: secondKey }
+    } as const;
+    const secondInitial = await invokeScopedDeviceRegistration(operation, secondInput, secondPrincipal);
+    assert.equal(secondInitial.status, 200);
+    assert.equal((secondInitial as { data?: { pushEncryptionKeyVersion?: number } }).data?.pushEncryptionKeyVersion, 1);
+    const secondRotationId = "70000000-0000-4000-8000-000000000007";
+    const secondRotatedKey = Buffer.alloc(32, 0x23).toString("base64url");
+    const secondRotation = await invokeScopedDeviceRegistration(
+        operation,
+        {
+            ...secondInput,
+            pushEncryption: {
+                type: FCM_PUSH_ENCRYPTION_TYPE_V3,
+                key: secondRotatedKey,
+                rotation: { id: secondRotationId, previousKeyVersion: 1 }
+            }
+        },
+        secondPrincipal
+    );
+    assert.equal(secondRotation.status, 200);
+    assert.equal(
+        (secondRotation as { data?: { pushEncryptionKeyVersion?: number } }).data?.pushEncryptionKeyVersion,
+        2
+    );
+    const afterSecondRotation = await store.listDevices();
+    const firstAfterSecondRotation = afterSecondRotation.find(device => device.id === deviceId);
+    const secondAfterRotation = afterSecondRotation.find(device => device.id === secondDeviceId);
+    assert.ok(firstAfterSecondRotation?.provider === "fcm");
+    assert.equal(firstAfterSecondRotation.pushEncryptionKey, rotatedPushEncryptionKey);
+    assert.equal(firstAfterSecondRotation.pushEncryptionRotationId, rotationId);
+    assert.ok(secondAfterRotation?.provider === "fcm");
+    assert.equal(secondAfterRotation.pushEncryptionKey, secondRotatedKey);
+    assert.equal(secondAfterRotation.pushEncryptionRotationId, secondRotationId);
+    assert.equal(store.upsertCalls, 8, "each device advances only its own durable key generation");
+
+    active = false;
+    assert.equal((await invokeScopedDeviceRegistration(operation, input, principal)).status, 403);
+    assert.equal(store.upsertCalls, 8, "a revoked durable principal cannot rotate the V3 key");
 });
 
 test("list-devices returns safe summaries without push targets or key material", async () => {
@@ -1509,7 +2167,12 @@ test("purge-devices requires local trust and reports the confirmed mutation", as
 test("REST and the shared core produce a byte-identical envelope", async () => {
     const { ops, registry } = setup();
     const app = fastifyApp(registry);
-    const direct = await executeOperation(ops.find(o => o.name === "ping")!, { input: {} }, { logger: silent }, { password: PASSWORD });
+    const direct = await executeOperation(
+        ops.find(o => o.name === "ping")!,
+        { input: {} },
+        { logger: silent },
+        { password: PASSWORD }
+    );
     const viaRest = (await app.inject({ method: "GET", url: "/api/v1/ping" })).json();
     assert.deepEqual(viaRest, direct);
     await app.close();
@@ -1528,7 +2191,10 @@ test("REST rate-limit keys on X-Forwarded-For behind a loopback proxy — one at
     const registry = new OperationRegistry().registerAll([authedOp]);
     const app = Fastify();
     const limiter = new RateLimiter(2, 60_000); // lock a key after 2 failures
-    mountFastify(app, registry, { logger: silent, auth: { password: PASSWORD, localToken: LOCAL_TOKEN, rateLimiter: limiter } });
+    mountFastify(app, registry, {
+        logger: silent,
+        auth: { password: PASSWORD, localToken: LOCAL_TOKEN, rateLimiter: limiter }
+    });
 
     // An attacker reaching us THROUGH the loopback proxy (so app.inject's default 127.0.0.1 peer,
     // with their real IP in X-Forwarded-For) trips the lockout for their OWN client IP.
@@ -1637,7 +2303,15 @@ function fakeSocketIo(handshake: Record<string, unknown>) {
             if (event === "connection") fn(fakeSocket);
         }
     };
-    return { fakeIo, handlers, joinedRooms, get disconnected() { return disconnected; }, emitted };
+    return {
+        fakeIo,
+        handlers,
+        joinedRooms,
+        get disconnected() {
+            return disconnected;
+        },
+        emitted
+    };
 }
 
 test("Socket.IO adapter routes through the same core and acks the envelope", async () => {
@@ -1866,6 +2540,7 @@ test("server-info returns version aliases and feature/proxy flags", async () => 
     assert.equal(data.supports_header_auth, true);
     assert.equal(data.supports_socket_auth, true);
     assert.equal(data.supports_download_grants, true);
+    assert.equal(data.supports_repair_snapshot, true);
     assert.equal(data.legacy_query_auth, false, "an omitted compatibility policy is securely off");
     assert.equal(data.legacy_query_auth_deprecated, true);
     assert.equal(data.supports_message_deleted, false, "capability defaults off when the reader isn't enabled (P6)");

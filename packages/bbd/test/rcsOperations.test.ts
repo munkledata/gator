@@ -96,6 +96,7 @@ function setup(
         resumeResult?: boolean;
         quiesceError?: Error;
         resumeError?: Error;
+        cleanupRequirementError?: Error;
         databaseCleanupError?: Error;
         mediaCleanupError?: Error;
         databaseCleanupWait?: Promise<void>;
@@ -112,6 +113,8 @@ function setup(
     const calls: Recorded[] = [];
     const order: string[] = [];
     const cleanupCalls: string[] = [];
+    let phoneEpochGateCloses = 0;
+    let reconciliationInvalidations = 0;
     const staged: string[] = [];
     let stagedClears = 0;
     let stagedAllowed = opts.stageAccepted ?? true;
@@ -143,12 +146,15 @@ function setup(
             : {})
     };
 
-    const fetchImpl = (async (url: string, init?: {
-        method?: string;
-        headers?: Record<string, string>;
-        body?: string;
-        signal?: AbortSignal;
-    }) => {
+    const fetchImpl = (async (
+        url: string,
+        init?: {
+            method?: string;
+            headers?: Record<string, string>;
+            body?: string;
+            signal?: AbortSignal;
+        }
+    ) => {
         const path = url.replace("http://127.0.0.1:8099", "");
         order.push(`sidecar:${path}`);
         const headers = init?.headers ?? {};
@@ -187,18 +193,30 @@ function setup(
     const deps: RcsOperationDeps = {
         rcs,
         enabled: () => enabled,
+        invalidateInFlightReconciliation: () => {
+            reconciliationInvalidations += 1;
+        },
+        closePhoneEpochGate: () => {
+            phoneEpochGateCloses += 1;
+        },
         logger,
         fetchImpl,
         ...(opts.controlTimeoutMs !== undefined ? { controlTimeoutMs: opts.controlTimeoutMs } : {}),
         ...(opts.statusTimeoutMs !== undefined ? { statusTimeoutMs: opts.statusTimeoutMs } : {}),
-        readCookies: opts.readCookies ?? (() => {
-            throw new Error("unexpected Firefox cookie read");
-        }),
+        readCookies:
+            opts.readCookies ??
+            (() => {
+                throw new Error("unexpected Firefox cookie read");
+            }),
         localCleanup: {
             async quiesce() {
                 order.push("local:quiesce");
                 if (opts.quiesceError) throw opts.quiesceError;
                 return opts.quiesceResult ?? true;
+            },
+            requirePhoneEpochCleanup() {
+                order.push("cleanup:required");
+                if (opts.cleanupRequirementError) throw opts.cleanupRequirementError;
             },
             resume() {
                 order.push("local:resume");
@@ -221,7 +239,10 @@ function setup(
     };
     const plane = createRcsControlPlane(deps);
     const list = plane.operations;
-    assert.ok(list.every(op => op.outputSchema), "every RCS control response is runtime validated");
+    assert.ok(
+        list.every(op => op.outputSchema),
+        "every RCS control response is runtime validated"
+    );
     return {
         calls,
         cleanupCalls,
@@ -230,7 +251,10 @@ function setup(
         staged,
         stagedAllowed: () => stagedAllowed,
         stagedClears: () => stagedClears,
+        reconciliationInvalidations: () => reconciliationInvalidations,
+        phoneEpochGateCloses: () => phoneEpochGateCloses,
         triggerFirefoxRefresh: plane.triggerFirefoxRefresh,
+        tryRunMaintenance: plane.tryRunMaintenance,
         by: (n: string) => list.find(o => o.name === n)!,
         ctx: { logger }
     };
@@ -309,12 +333,7 @@ test("rcs-unpair uses the exact shared admin contract and remains local-admin on
 test("rcs-unpair rejects extra input before queue, sidecar, or local cleanup effects", async () => {
     const t = setup();
     const privateCanary = "PRIVATE_RCS_UNPAIR_INPUT_CANARY";
-    const response = await executeOperation(
-        t.by("rcs-unpair"),
-        trustedReq({ privateCanary }),
-        t.ctx,
-        auth
-    );
+    const response = await executeOperation(t.by("rcs-unpair"), trustedReq({ privateCanary }), t.ctx, auth);
 
     assert.equal(response.status, 400);
     assert.deepEqual(t.calls, []);
@@ -487,12 +506,7 @@ test("rcs-reauth-cookies contains malformed HTTP 200 JSON as the existing fixed 
 test("a cookie refresh cannot re-stage credentials after explicit unpair", async () => {
     const privateCookies = "SID=must-not-return-after-unpair; Path=/Users/alice/private";
     const t = setup({ enabled: true, running: false, stageAccepted: false });
-    const r = await executeOperation(
-        t.by("rcs-reauth-cookies"),
-        trustedReq({ cookies: privateCookies }),
-        t.ctx,
-        auth
-    );
+    const r = await executeOperation(t.by("rcs-reauth-cookies"), trustedReq({ cookies: privateCookies }), t.ctx, auth);
 
     assert.equal(r.status, 503);
     assert.equal(r.error?.message, RCS_UNAVAILABLE_MESSAGE);
@@ -523,21 +537,51 @@ test("server-side Firefox refresh cannot re-stage credentials after explicit unp
     assert.ok(!t.lines.join("\n").includes(privateCanary));
 });
 
-test("the credential-free refresh is available to an ordinary password-authenticated caller", async () => {
+test("the credential-free refresh publishes only the strict applied-or-staged contract", async () => {
     const t = setup({
         readCookies: () => completeFirefoxJar(),
         responders: { "/reauth-cookies": { body: { ok: true, connected: true } } }
     });
-    const response = await executeOperation(
-        t.by("rcs-reauth-now"),
-        { input: {}, credential: "pw" },
-        t.ctx,
-        auth
-    );
+    const response = await executeOperation(t.by("rcs-reauth-now"), { input: {}, credential: "pw" }, t.ctx, auth);
 
     assert.equal(response.status, 200);
-    assert.equal((response.data as { reauthed?: boolean }).reauthed, true);
+    assert.deepEqual(t.by("rcs-reauth-now").outputSchema.parse(response.data), response.data);
+    assert.deepEqual(response.data, {
+        reauthed: true,
+        ok: true,
+        connected: true,
+        stale: false,
+        message: "Re-authenticated."
+    });
     assert.equal(t.calls.filter(call => call.url.endsWith("/reauth-cookies")).length, 1);
+
+    const staged = setup({ running: false, readCookies: () => completeFirefoxJar(true) });
+    const stagedResponse = await executeOperation(
+        staged.by("rcs-reauth-now"),
+        { input: {}, credential: "pw" },
+        staged.ctx,
+        auth
+    );
+    assert.equal(stagedResponse.status, 200);
+    assert.deepEqual(staged.by("rcs-reauth-now").outputSchema.parse(stagedResponse.data), stagedResponse.data);
+    assert.deepEqual(stagedResponse.data, {
+        reauthed: false,
+        staged: true,
+        connected: false,
+        stale: true,
+        message:
+            "The RCS bridge isn't running yet; fresh cookies are staged and will be applied as soon as it comes back. (Firefox's cookies look stale — its Google tab may be stuck; reload it if this keeps happening)"
+    });
+
+    for (const invalid of [
+        { reauthed: true, ok: true, staged: true, connected: true, stale: false, message: "invalid" },
+        { reauthed: false, staged: true, ok: true, connected: false, stale: false, message: "invalid" },
+        { reauthed: false, staged: true, connected: true, stale: false, message: "invalid" },
+        { reauthed: true, ok: true, connected: true, stale: false },
+        { reauthed: true, ok: true, connected: true, stale: false, message: "invalid", extra: true }
+    ]) {
+        assert.equal(t.by("rcs-reauth-now").outputSchema.safeParse(invalid).success, false);
+    }
 });
 
 test("server-owned Firefox refresh rejects malformed sidecar acknowledgements without granting applied or response authority", async () => {
@@ -649,6 +693,8 @@ test("the local refresh trigger returns only fixed outcomes and preserves the st
         responders: { "/reauth-cookies": { status: 409, body: { error: "PRIVATE_SIDECAR_PROSE" } } }
     });
     assert.deepEqual(await notPaired.triggerFirefoxRefresh(), { result: "unpaired", stale: true });
+    assert.equal(notPaired.reconciliationInvalidations(), 1);
+    assert.equal(notPaired.phoneEpochGateCloses(), 1);
     assert.doesNotMatch(notPaired.lines.join("\n"), /PRIVATE_SIDECAR_PROSE|sid-value/);
 });
 
@@ -664,12 +710,7 @@ test("concurrent local and HTTP refresh requests coalesce into one credential re
 
     const localOne = t.triggerFirefoxRefresh();
     const localTwo = t.triggerFirefoxRefresh();
-    const remote = executeOperation(
-        t.by("rcs-reauth-now"),
-        { input: {}, credential: "pw" },
-        t.ctx,
-        auth
-    );
+    const remote = executeOperation(t.by("rcs-reauth-now"), { input: {}, credential: "pw" }, t.ctx, auth);
     const [firstResult, secondResult, remoteResult] = await Promise.all([localOne, localTwo, remote]);
 
     assert.deepEqual(firstResult, { result: "applied", stale: false });
@@ -705,7 +746,10 @@ test("the local refresh trigger shares the FIFO and waits behind explicit unpair
     await Promise.resolve();
     try {
         assert.equal(cookieReads, 0, "the queued refresh must not read credentials during local erasure");
-        assert.deepEqual(t.calls.map(call => new URL(call.url).pathname), ["/unpair"]);
+        assert.deepEqual(
+            t.calls.map(call => new URL(call.url).pathname),
+            ["/unpair"]
+        );
     } finally {
         releaseDatabase();
     }
@@ -751,6 +795,8 @@ test("rcs-pair-start posts cookies to the sidecar with the bearer and redacts th
     const r = await executeOperation(t.by("rcs-pair-start"), trustedReq({ cookies }), t.ctx, auth);
     assert.equal(r.status, 200);
     assert.deepEqual(r.data, { started: true, state: "awaiting_emoji", emoji: "🍕" });
+    assert.equal(t.phoneEpochGateCloses(), 1, "pairing closes cached RCS access before sidecar mutation");
+    assert.deepEqual(t.order, ["local:quiesce", "sidecar:/pair/start", "sidecar:/pair/status", "local:resume"]);
     assert.equal(t.stagedAllowed(), true, "an accepted user pairing re-enables later outage recovery");
 
     // POSTed to the right URL, with the bearer, carrying the cookies in the body.
@@ -763,7 +809,25 @@ test("rcs-pair-start posts cookies to the sidecar with the bearer and redacts th
 
     // The cookies must NEVER appear in any log line.
     assert.ok(!t.lines.some(l => l.includes("super-secret-google-cookie")), "cookies leaked into logs");
-    assert.ok(t.lines.some(l => l.includes("redacted")), "expected a redacted pairing log line");
+    assert.ok(
+        t.lines.some(l => l.includes("redacted")),
+        "expected a redacted pairing log line"
+    );
+});
+
+test("rcs-pair-start leaves the sidecar untouched when local writers cannot drain", async () => {
+    const t = setup({ quiesceResult: false });
+    const result = await executeOperation(
+        t.by("rcs-pair-start"),
+        trustedReq({ cookies: "SID=must-not-be-sent" }),
+        t.ctx,
+        auth
+    );
+
+    assert.equal(result.status, 503);
+    assert.deepEqual(t.calls, []);
+    assert.deepEqual(t.order, ["local:quiesce", "local:resume"]);
+    assert.equal(t.phoneEpochGateCloses(), 1);
 });
 
 test("rcs-reauth-cookies posts fresh cookies to /reauth-cookies with the bearer and redacts them", async () => {
@@ -781,7 +845,10 @@ test("rcs-reauth-cookies posts fresh cookies to /reauth-cookies with the bearer 
     assert.ok(!t.calls.some(c => c.url.endsWith("/pair/start")), "reauth must not hit /pair/start");
     // The cookies must NEVER appear in any log line.
     assert.ok(!t.lines.some(l => l.includes("fresh-secret-cookie")), "cookies leaked into logs");
-    assert.ok(t.lines.some(l => l.includes("redacted")), "expected a redacted reauth log line");
+    assert.ok(
+        t.lines.some(l => l.includes("redacted")),
+        "expected a redacted reauth log line"
+    );
 });
 
 test("rcs-reauth-cookies maps a sidecar 409 to a clean 'pair first' typed error (not a stack)", async () => {
@@ -794,6 +861,8 @@ test("rcs-reauth-cookies maps a sidecar 409 to a clean 'pair first' typed error 
     assert.equal(r.error?.retryable, false);
     assert.match(r.error?.message ?? "", /pairing flow first|isn't paired yet/i);
     assert.equal(JSON.stringify(r).includes("nope"), false, "the sidecar error body must stay private");
+    assert.equal(t.reconciliationInvalidations(), 1);
+    assert.equal(t.phoneEpochGateCloses(), 1);
 });
 
 test("rcs-reauth-cookies fails cleanly when the bridge is disabled (no fetch)", async () => {
@@ -897,12 +966,7 @@ test("pair status accepts relational real sidecar states and normal single/compo
 test("pair status rejects sidecar states missing their required relational field", async () => {
     for (const body of [{ state: "awaiting_emoji" }, { state: "failed" }]) {
         const status = setup({ responders: { "/pair/status": { status: 200, body } } });
-        const statusResponse = await executeOperation(
-            status.by("rcs-pair-status"),
-            trustedReq({}),
-            status.ctx,
-            auth
-        );
+        const statusResponse = await executeOperation(status.by("rcs-pair-status"), trustedReq({}), status.ctx, auth);
         assert.equal(statusResponse.status, 200);
         assert.deepEqual(statusResponse.data, {
             state: "unreachable",
@@ -981,7 +1045,10 @@ test("malformed, private, and oversized pair status bodies fail closed on both o
             }
             assert.ok(!JSON.stringify(response).includes(privateCanary), `${testCase.name}: response leaked canary`);
             assert.ok(!t.lines.join("\n").includes(privateCanary), `${testCase.name}: logs leaked canary`);
-            assert.ok(!t.lines.join("\n").includes("private body stream stalled"), `${testCase.name}: logs leaked body prose`);
+            assert.ok(
+                !t.lines.join("\n").includes("private body stream stalled"),
+                `${testCase.name}: logs leaked body prose`
+            );
         }
     }
 });
@@ -1043,7 +1110,10 @@ test("malformed, private, and oversized sidecar status bodies use the fixed unre
         });
         assert.ok(!JSON.stringify(response).includes(privateCanary), `${testCase.name}: response leaked canary`);
         assert.ok(!t.lines.join("\n").includes(privateCanary), `${testCase.name}: logs leaked canary`);
-        assert.ok(!t.lines.join("\n").includes("private body stream stalled"), `${testCase.name}: logs leaked body prose`);
+        assert.ok(
+            !t.lines.join("\n").includes("private body stream stalled"),
+            `${testCase.name}: logs leaked body prose`
+        );
     }
 });
 
@@ -1142,8 +1212,10 @@ test("rcs-unpair deletes the sidecar session before clearing both local RCS stor
 
     assert.equal(result.status, 200);
     assert.deepEqual(result.data, RCS_UNPAIR_SUCCESS_FIXTURE);
+    assert.equal(t.phoneEpochGateCloses(), 1, "unpair closes cached RCS access before sidecar mutation");
     assert.deepEqual(t.order, [
         "local:quiesce",
+        "cleanup:required",
         "sidecar:/unpair",
         "cleanup:database",
         "cleanup:media",
@@ -1171,7 +1243,7 @@ test("concurrent unpairs serialize the entire pause-delete-clear-resume lifecycl
     try {
         assert.deepEqual(
             t.order,
-            ["local:quiesce", "sidecar:/unpair", "cleanup:database"],
+            ["local:quiesce", "cleanup:required", "sidecar:/unpair", "cleanup:database"],
             "the second request must not pause while the first still owns the lifecycle"
         );
     } finally {
@@ -1183,11 +1255,13 @@ test("concurrent unpairs serialize the entire pause-delete-clear-resume lifecycl
     assert.equal(secondResult.status, 200);
     assert.deepEqual(t.order, [
         "local:quiesce",
+        "cleanup:required",
         "sidecar:/unpair",
         "cleanup:database",
         "cleanup:media",
         "local:resume",
         "local:quiesce",
+        "cleanup:required",
         "sidecar:/unpair",
         "cleanup:database",
         "cleanup:media",
@@ -1198,6 +1272,60 @@ test("concurrent unpairs serialize the entire pause-delete-clear-resume lifecycl
         2,
         "each accepted pause must resume exactly once"
     );
+});
+
+test("automatic RCS maintenance never deadlocks with the serialized control lifecycle", async () => {
+    let releaseDatabase!: () => void;
+    const databaseHold = new Promise<void>(resolve => {
+        releaseDatabase = resolve;
+    });
+    let databaseStarted!: () => void;
+    const firstDatabaseStarted = new Promise<void>(resolve => {
+        databaseStarted = resolve;
+    });
+    const busy = setup({ databaseCleanupWait: databaseHold, onDatabaseCleanup: databaseStarted });
+
+    const unpair = executeOperation(busy.by("rcs-unpair"), trustedReq({}), busy.ctx, auth);
+    await firstDatabaseStarted;
+    let refusedWorkRan = false;
+    try {
+        assert.equal(
+            await busy.tryRunMaintenance(async () => {
+                refusedWorkRan = true;
+            }),
+            false,
+            "maintenance must refuse instead of queueing behind an unpair that may be draining its caller"
+        );
+        assert.equal(refusedWorkRan, false);
+    } finally {
+        releaseDatabase();
+    }
+    assert.equal((await unpair).status, 200);
+
+    let releaseMaintenance!: () => void;
+    const maintenanceHold = new Promise<void>(resolve => {
+        releaseMaintenance = resolve;
+    });
+    let maintenanceStarted!: () => void;
+    const firstMaintenanceStarted = new Promise<void>(resolve => {
+        maintenanceStarted = resolve;
+    });
+    const owned = setup();
+    const maintenance = owned.tryRunMaintenance(async () => {
+        maintenanceStarted();
+        await maintenanceHold;
+    });
+    await firstMaintenanceStarted;
+    const pair = executeOperation(owned.by("rcs-pair-start"), trustedReq({ cookies: "SID=pair" }), owned.ctx, auth);
+    await Promise.resolve();
+    await Promise.resolve();
+    try {
+        assert.equal(owned.calls.length, 0, "pairing waits until acquired maintenance releases the gate");
+    } finally {
+        releaseMaintenance();
+    }
+    assert.equal(await maintenance, true);
+    assert.equal((await pair).status, 200);
 });
 
 test("pair and cookie-reauth control calls wait until an in-flight unpair has resumed", async () => {
@@ -1218,12 +1346,7 @@ test("pair and cookie-reauth control calls wait until an in-flight unpair has re
     const unpair = executeOperation(t.by("rcs-unpair"), trustedReq({}), t.ctx, auth);
     await firstDatabaseStarted;
     const pair = executeOperation(t.by("rcs-pair-start"), trustedReq({ cookies: "SID=pair" }), t.ctx, auth);
-    const reauth = executeOperation(
-        t.by("rcs-reauth-cookies"),
-        trustedReq({ cookies: "SID=refresh" }),
-        t.ctx,
-        auth
-    );
+    const reauth = executeOperation(t.by("rcs-reauth-cookies"), trustedReq({ cookies: "SID=refresh" }), t.ctx, auth);
     await Promise.resolve();
     await Promise.resolve();
     try {
@@ -1242,32 +1365,46 @@ test("pair and cookie-reauth control calls wait until an in-flight unpair has re
     assert.equal(reauthResult.status, 200);
     assert.deepEqual(t.order, [
         "local:quiesce",
+        "cleanup:required",
         "sidecar:/unpair",
         "cleanup:database",
         "cleanup:media",
         "local:resume",
+        "local:quiesce",
         "sidecar:/pair/start",
         "sidecar:/pair/status",
+        "local:resume",
         "sidecar:/reauth-cookies"
     ]);
 });
 
-test("rcs-unpair never runs local cleanup when sidecar session deletion fails", async () => {
+test("rcs-unpair persists cleanup intent but never erases local stores when sidecar session deletion fails", async () => {
     const t = setup({ responders: { "/unpair": { status: 500, body: { error: "session delete failed" } } } });
     const result = await executeOperation(t.by("rcs-unpair"), trustedReq({}), t.ctx, auth);
 
     assert.equal(result.status, 500);
     assert.deepEqual(t.cleanupCalls, []);
-    assert.deepEqual(t.order, ["local:quiesce", "sidecar:/unpair", "local:resume"]);
+    assert.deepEqual(t.order, ["local:quiesce", "cleanup:required", "sidecar:/unpair", "local:resume"]);
     assert.equal(t.stagedClears(), 0, "failed sidecar unpair must not discard repair cookies");
+});
+
+test("rcs-unpair leaves the sidecar untouched when cleanup intent is not durably recorded", async () => {
+    const privateCanary = "/Users/alice/private/rcs.db Bearer cleanup-intent-secret";
+    const t = setup({ cleanupRequirementError: new Error(privateCanary) });
+
+    const result = await executeOperation(t.by("rcs-unpair"), trustedReq({}), t.ctx, auth);
+
+    assert.equal(result.status, 503);
+    assert.equal(result.error?.message, RCS_UNAVAILABLE_MESSAGE);
+    assert.deepEqual(t.calls, []);
+    assert.deepEqual(t.cleanupCalls, []);
+    assert.deepEqual(t.order, ["local:quiesce", "cleanup:required", "local:resume"]);
+    assert.ok(!t.lines.join("\n").includes(privateCanary));
 });
 
 test("rcs-unpair leaves the sidecar untouched when local writers cannot be drained", async () => {
     const privateCanary = "/Users/alice/private/messages.db Bearer secret-message-token";
-    for (const options of [
-        { quiesceResult: false },
-        { quiesceError: new Error(privateCanary) }
-    ]) {
+    for (const options of [{ quiesceResult: false }, { quiesceError: new Error(privateCanary) }]) {
         const t = setup(options);
         const result = await executeOperation(t.by("rcs-unpair"), trustedReq({}), t.ctx, auth);
 
@@ -1337,12 +1474,7 @@ test("rcs ops are admin-only: a remote password-authed caller (no local trust) i
 
 test("rcs-unpair denies password-only callers before every destructive effect", async () => {
     const t = setup();
-    const response = await executeOperation(
-        t.by("rcs-unpair"),
-        { input: {}, credential: "pw" },
-        t.ctx,
-        auth
-    );
+    const response = await executeOperation(t.by("rcs-unpair"), { input: {}, credential: "pw" }, t.ctx, auth);
 
     assert.equal(response.status, 403);
     assert.equal(response.error?.type, "admin_only");
@@ -1407,12 +1539,15 @@ test("a wedged sidecar times out the control-plane call as 503 instead of hangin
         const deps: RcsOperationDeps = {
             rcs,
             enabled: () => true,
+            invalidateInFlightReconciliation: () => {},
+            closePhoneEpochGate: () => {},
             logger,
             fetchImpl,
             localCleanup: {
                 async quiesce() {
                     return true;
                 },
+                requirePhoneEpochCleanup() {},
                 resume() {
                     return true;
                 },

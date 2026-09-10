@@ -6,8 +6,15 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import type { ContactCardV1, MessageV1, ServerInfoV1 } from "../src/v1/index";
-import type { MessageDeletedPageV1 } from "../src/index";
+import type { ContactCardV1, MessagePartTopologyV1, MessageV1, ServerInfoV1 } from "../src/v1/index";
+import {
+    MESSAGE_PART_ATTACHMENT_GUID_MAX_UTF8_BYTES,
+    MESSAGE_PART_INDEX_MAX,
+    MESSAGE_PART_TOPOLOGY_MAX_OWNERSHIP,
+    MESSAGE_PART_TOPOLOGY_MAX_PARTS,
+    REPAIR_SNAPSHOT_HEADER
+} from "../src/index";
+import type { MessageDeletedPageV1, RepairSnapshotRequestV1, RepairSnapshotResultV1 } from "../src/index";
 
 // entities.ts is compile-time-only (interfaces have no runtime footprint), so these tests lock the
 // additive contact-card contract via typed object literals: a rename/removal of a field breaks the
@@ -151,6 +158,30 @@ test("MessageV1.payloadData carries decoded rich-link metadata; the field is pre
         // @ts-expect-error videoUrl is string | null, not a number
         const badVideo: UrlData = { ...preview, videoUrl: 7 };
         void badVideo;
+        type MessageBase = Omit<
+            MessageV1,
+            "isFromMe" | "tempGuid" | "attemptGuid" | "clientAttemptGeneration"
+        >;
+        declare const base: MessageBase;
+        const ordinary: MessageV1 = { ...base, isFromMe: false };
+        const correlated: MessageV1 = {
+            ...base,
+            isFromMe: true,
+            tempGuid: "logical-send",
+            attemptGuid: "11111111-1111-4111-8111-111111111111",
+            clientAttemptGeneration: 1
+        };
+        void ordinary;
+        void correlated;
+        // @ts-expect-error RCS ownership fields must be emitted together
+        const partial: MessageV1 = { ...base, isFromMe: true, tempGuid: "logical-send" };
+        void partial;
+        // @ts-expect-error a generation cannot be emitted without both identities
+        const generationOnly: MessageV1 = { ...base, isFromMe: true, clientAttemptGeneration: 1 };
+        void generationOnly;
+        // @ts-expect-error RCS ownership is valid only on an outbound message
+        const inboundCorrelation: MessageV1 = { ...base, isFromMe: false, tempGuid: "logical-send", attemptGuid: "11111111-1111-4111-8111-111111111111", clientAttemptGeneration: 1 };
+        void inboundCorrelation;
     `);
 });
 
@@ -210,6 +241,7 @@ test("ServerInfoV1 carries required boolean capability flags", () => {
         supports_header_auth: true,
         supports_socket_auth: true,
         supports_download_grants: true,
+        supports_repair_snapshot: true,
         legacy_query_auth: true,
         legacy_query_auth_deprecated: true,
         legacy_query_auth_removal_date: "2027-02-01",
@@ -222,6 +254,12 @@ test("ServerInfoV1 carries required boolean capability flags", () => {
     assert.equal(typeof info.supports_send_contact, "boolean");
     assert.equal(info.supports_download_grants, true);
     assert.equal(typeof info.supports_download_grants, "boolean");
+    assert.equal(info.supports_repair_snapshot, true);
+    assert.equal(REPAIR_SNAPSHOT_HEADER, "x-gator-repair-snapshot");
+    const begin: RepairSnapshotRequestV1 = { action: "begin" };
+    const completed: RepairSnapshotResultV1 = { version: 1, action: "finish", stable: true };
+    assert.equal(begin.action, "begin");
+    assert.equal(completed.stable, true);
     assert.equal(info.supports_icloud_account, false);
     assert.equal(typeof info.supports_icloud_account, "boolean");
     assert.equal(info.supports_message_search, true);
@@ -256,5 +294,82 @@ test("ServerInfoV1 carries required boolean capability flags", () => {
         // @ts-expect-error supports_message_search is required, not optional
         const missingMessageSearch: Pick<ServerInfoV1, "supports_message_search"> = {};
         void missingMessageSearch;
+    `);
+});
+
+test("attachment-text capability negotiation is service-specific and old-server safe", () => {
+    const supported: Pick<
+        ServerInfoV1,
+        "supports_rcs_text_with_attachment" | "supports_imessage_text_with_attachment"
+    > = {
+        supports_rcs_text_with_attachment: true,
+        supports_imessage_text_with_attachment: false
+    };
+    const oldServer: Pick<
+        ServerInfoV1,
+        "supports_rcs_text_with_attachment" | "supports_imessage_text_with_attachment"
+    > = {};
+
+    assert.equal(supported.supports_rcs_text_with_attachment, true);
+    assert.equal(supported.supports_imessage_text_with_attachment, false);
+    assert.equal(oldServer.supports_rcs_text_with_attachment, undefined);
+    assert.equal(MESSAGE_PART_INDEX_MAX, 10_000);
+    assertContract(`
+        import type { ServerInfoV1 } from "__ENTITIES__";
+        const oldServer: Pick<ServerInfoV1, "supports_rcs_text_with_attachment"> = {};
+        void oldServer;
+        const wrong: Pick<ServerInfoV1, "supports_rcs_text_with_attachment"> = {
+            // @ts-expect-error capability flags are booleans when present
+            supports_rcs_text_with_attachment: "yes"
+        };
+        void wrong;
+    `);
+});
+
+test("message part topology preserves gapped Apple ids and remains old-server safe", () => {
+    const topology: MessagePartTopologyV1 = {
+        complete: true,
+        originalPartIndexes: [0, 2, 7],
+        currentParts: [
+            { index: 0, kind: "text" },
+            { index: 7, kind: "attachment", attachmentGuids: ["a"] }
+        ],
+        attachmentOwnership: [
+            // A removed attachment owner deliberately need not appear in currentParts.
+            { attachmentGuid: "removed", partIndex: 2 },
+            { attachmentGuid: "a", partIndex: 7 }
+        ]
+    };
+    const capable: Pick<ServerInfoV1, "supports_message_part_topology"> = {
+        supports_message_part_topology: true
+    };
+    const oldServer: Pick<ServerInfoV1, "supports_message_part_topology"> = {};
+
+    assert.deepEqual(topology.originalPartIndexes, [0, 2, 7]);
+    assert.equal(capable.supports_message_part_topology, true);
+    assert.equal(oldServer.supports_message_part_topology, undefined);
+    assert.equal(MESSAGE_PART_TOPOLOGY_MAX_PARTS, 128);
+    assert.equal(MESSAGE_PART_TOPOLOGY_MAX_OWNERSHIP, 256);
+    assert.equal(MESSAGE_PART_ATTACHMENT_GUID_MAX_UTF8_BYTES, 1_024);
+    assertContract(`
+        import type { MessagePartTopologyV1 } from "__ENTITIES__";
+        const valid: MessagePartTopologyV1 = {
+            complete: false,
+            originalPartIndexes: [5],
+            currentParts: [{ index: 5, kind: "unknown" }],
+            attachmentOwnership: []
+        };
+        void valid;
+        const wrongKind: MessagePartTopologyV1 = {
+            complete: true,
+            originalPartIndexes: [0],
+            currentParts: [{
+                index: 0,
+                // @ts-expect-error topology kinds are a closed union
+                kind: "video"
+            }],
+            attachmentOwnership: []
+        };
+        void wrongKind;
     `);
 });

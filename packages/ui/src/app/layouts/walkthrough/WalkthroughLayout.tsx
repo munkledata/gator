@@ -25,8 +25,11 @@ export const WalkthroughLayout = ({ ...rest }: BoxProps): React.JSX.Element => {
     const [finishError, setFinishError] = useState<{ message: string } | null>(null);
     const proxyService: string = useAppSelector(state => state.config.proxy_service ?? '');
     const password: string = useAppSelector(state => state.config.password ?? '');
+    const passwordConfigured = useAppSelector(state => state.config.password_configured) === true;
     const passwordMutationStatus = useAppSelector(state => state.configMutations.password?.status);
-    const passwordIsConfigured = passwordMutationStatus === 'confirmed' ||
+    const passwordIsConfigured =
+        passwordConfigured ||
+        passwordMutationStatus === 'confirmed' ||
         (password.length > 0 && passwordMutationStatus !== 'pending' && passwordMutationStatus !== 'failed');
     const bgColor = useBackground();
     const requirementId = useId();
@@ -70,12 +73,13 @@ export const WalkthroughLayout = ({ ...rest }: BoxProps): React.JSX.Element => {
     const showNext = step < steps.length && !requiresDependencies;
     const showPrevious = step > 0;
     const progressValue = Math.round(((step + 1) / steps.length) * 100);
-    const missingRequirements = step === 3
-        ? [
-            !passwordIsConfigured ? 'save a server password' : null,
-            proxyService.length === 0 ? 'choose and save a connection method' : null
-        ].filter((value): value is string => value !== null)
-        : [];
+    const missingRequirements =
+        step === 3
+            ? [
+                  !passwordIsConfigured ? 'save a server password' : null,
+                  proxyService.length === 0 ? 'choose and save a connection method' : null
+              ].filter((value): value is string => value !== null)
+            : [];
 
     // Make sure we start at the top
     useEffect(() => {
@@ -124,9 +128,7 @@ export const WalkthroughLayout = ({ ...rest }: BoxProps): React.JSX.Element => {
             type="button"
             disabled={!showNext || finishing}
             loading={finishing && step === steps.length - 1}
-            aria-describedby={missingRequirements.length > 0
-                ? requirementId
-                : finishError ? finishErrorId : undefined}
+            aria-describedby={missingRequirements.length > 0 ? requirementId : finishError ? finishErrorId : undefined}
             mt="20px"
             color="blue.9"
             onClick={() => {
@@ -153,14 +155,7 @@ export const WalkthroughLayout = ({ ...rest }: BoxProps): React.JSX.Element => {
                     </Text>
                 ) : null}
                 {finishError ? (
-                    <Text
-                        ref={finishErrorRef}
-                        id={finishErrorId}
-                        role="alert"
-                        tabIndex={-1}
-                        c="red"
-                        mt="md"
-                    >
+                    <Text ref={finishErrorRef} id={finishErrorId} role="alert" tabIndex={-1} c="red" mt="md">
                         {finishError.message}
                     </Text>
                 ) : null}

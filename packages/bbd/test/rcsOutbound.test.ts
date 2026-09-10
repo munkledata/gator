@@ -11,8 +11,10 @@ const ATTEMPT_A = "11111111-1111-4111-8111-111111111111";
 
 test("RCS send errors use the same attempt-aware DTO for socket, webhook, and push", async () => {
     const delivered: Array<{ sink: string; event: string; dto: unknown }> = [];
+    let identityReady = false;
     const outbound = composeRcsOutbound({
         enabled: () => true,
+        identityReady: () => identityReady,
         emitToAuthed: (event, dto) => delivered.push({ sink: "socket", event, dto }),
         webhook: {
             onEvent: async (event, dto) => {
@@ -24,6 +26,16 @@ test("RCS send errors use the same attempt-aware DTO for socket, webhook, and pu
         },
         logger: silent
     });
+    outbound.attachSidecar({
+        baseUrl: () => "http://sidecar",
+        secret: "secret",
+        isAvailable: () => true,
+        isRunning: () => true,
+        admissionGeneration: () => 1
+    });
+    assert.equal(outbound.isReady(), false, "a running sidecar cannot send before phone verification");
+    identityReady = true;
+    assert.equal(outbound.isReady(), true);
 
     outbound.emitSendError("temp-1", "RCS;-;chat-1", 42, false, ATTEMPT_A);
     await new Promise(resolve => setImmediate(resolve));
@@ -52,6 +64,7 @@ test("legacy temp-only failures remain socket/webhook only and omit attemptGuid"
     const delivered: Array<{ sink: string; dto: unknown }> = [];
     const outbound = composeRcsOutbound({
         enabled: () => true,
+        identityReady: () => true,
         emitToAuthed: (_event, dto) => delivered.push({ sink: "socket", dto }),
         webhook: {
             onEvent: async (_event, dto) => {
@@ -110,7 +123,8 @@ test("RCS send-error push requires exact messages:write authority and fails clos
             if (authorityCalls === 2) throw new Error("injected authority read failure");
             return {
                 managedDeviceIds: new Set([managedDeviceId]),
-                authorizedDeviceIds: new Set()
+                authorizedDeviceIds: new Set(),
+                authorizedPrincipalIdsByDeviceId: new Map<string, string>()
             };
         }
     });
@@ -127,6 +141,9 @@ test("RCS send-error push requires exact messages:write authority and fails clos
     await notifications.pushMessage("message-send-error", dto);
     await notifications.pushMessage("message-send-error", dto);
 
-    assert.deepEqual(requestedScopes, [["messages:write"], ["messages:write"]]);
+    assert.deepEqual(requestedScopes, [
+        ["messages:write", "push:self"],
+        ["messages:write", "push:self"]
+    ]);
     assert.equal(providerCalls, 0, "read-only and unknown-authority targets receive no private DTO");
 });

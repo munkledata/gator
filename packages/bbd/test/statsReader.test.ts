@@ -104,7 +104,12 @@ function seedRanges(): Database.Database {
         },
         {
             name: "Year",
-            dates: [RANGE_CUTOFFS.year, RANGE_CUTOFFS.year + DAY_MS, RANGE_CUTOFFS.year + 2 * DAY_MS, RANGE_CUTOFFS.month - 1]
+            dates: [
+                RANGE_CUTOFFS.year,
+                RANGE_CUTOFFS.year + DAY_MS,
+                RANGE_CUTOFFS.year + 2 * DAY_MS,
+                RANGE_CUTOFFS.month - 1
+            ]
         },
         {
             name: "Month",
@@ -125,14 +130,17 @@ function seedRanges(): Database.Database {
     const insertMessage = db.prepare("INSERT INTO message(guid, handle_id, is_from_me, date) VALUES (?, ?, 0, ?)");
     const insertChatJoin = db.prepare("INSERT INTO chat_message_join(chat_id, message_id) VALUES (?, ?)");
     const insertAttachment = db.prepare("INSERT INTO attachment(mime_type, uti) VALUES (?, ?)");
-    const insertAttachmentJoin = db.prepare("INSERT INTO message_attachment_join(message_id, attachment_id) VALUES (?, ?)");
+    const insertAttachmentJoin = db.prepare(
+        "INSERT INTO message_attachment_join(message_id, attachment_id) VALUES (?, ?)"
+    );
 
     for (const band of bands) {
         const handleId = Number(insertHandle.run(`${band.name} Friend`).lastInsertRowid);
         const chatId = Number(insertChat.run(`${band.name} Group`).lastInsertRowid);
         band.dates.forEach((date, index) => {
             const messageId = Number(
-                insertMessage.run(`${band.name.toLowerCase()}-${index + 1}`, handleId, unixMsToAppleNanos(date)).lastInsertRowid
+                insertMessage.run(`${band.name.toLowerCase()}-${index + 1}`, handleId, unixMsToAppleNanos(date))
+                    .lastInsertRowid
             );
             insertChatJoin.run(chatId, messageId);
 
@@ -236,6 +244,24 @@ test("snapshot applies one inclusive cutoff to messages, linked media, top group
     for (const expected of cases) {
         assert.deepEqual(stats.snapshot(expected.after), expected);
     }
+});
+
+test("snapshot excludes Recently Deleted messages from every message-derived statistic", () => {
+    const db = seed();
+    db.exec("CREATE TABLE chat_recoverable_message_join(chat_id INTEGER, message_id INTEGER)");
+    db.exec(
+        `INSERT INTO chat_recoverable_message_join(chat_id, message_id) VALUES
+         (1, 1), (1, 2), (1, 3)`
+    );
+
+    assert.deepEqual(new StatsReader(db).snapshot(), {
+        after: null,
+        messageCount: 2,
+        imageCount: 0,
+        videoCount: 0,
+        topGroup: "Work",
+        bestFriend: "+15552222"
+    });
 });
 
 test("snapshot degrades every field safely when chat.db schema is unavailable", () => {

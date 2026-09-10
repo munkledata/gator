@@ -1,3 +1,7 @@
+import {
+    isDeviceCredentialToken,
+    SERVER_PASSWORD_RESERVED_DEVICE_CREDENTIAL_MESSAGE
+} from "@bluebubbles/admin-contract";
 import { composeApiAuth } from "../api/composeApiAuth";
 import type { AuthConfig } from "../api/execute";
 import {
@@ -23,7 +27,7 @@ export interface BackendAccessRuntimeOptions {
 
 export interface BackendAccessCompositionOptions {
     runtimeOptions: BackendAccessRuntimeOptions;
-    configStore: Pick<ConfigStore, "getConfig">;
+    configStore: Pick<ConfigStore, "getConfig" | "verifySharedPassword">;
     configBus: Pick<EventBus<ConfigEvents>, "on">;
     logger: Pick<Logger, "info">;
     applicationDatabaseConnection: ApplicationDatabaseConnection;
@@ -56,11 +60,21 @@ export function composeBackendAccess(
     const { runtimeOptions, configStore, configBus, logger } = options;
     const config = configStore.getConfig();
     const port = runtimeOptions.port ?? config.socketPort;
+    if (isDeviceCredentialToken(runtimeOptions.password)) {
+        throw new Error(SERVER_PASSWORD_RESERVED_DEVICE_CREDENTIAL_MESSAGE);
+    }
     const deviceCredentials = new DeviceCredentialStore(options.applicationDatabaseConnection);
+    const persistedPasswordVerifier =
+        runtimeOptions.password === undefined && configStore.verifySharedPassword
+            ? (presented: string | undefined) => configStore.verifySharedPassword!(presented)
+            : undefined;
     const auth = composeApiAuth({
         // Keep the original runtime options object live: an explicit override still wins, while a
-        // stored password rotation revokes the previous value without restarting the daemon.
-        readPassword: () => runtimeOptions.password ?? configStore.getConfig().password,
+        // packaged store verifies its non-recoverable authority without exposing its in-memory
+        // change marker as a usable credential. Plain stores retain the test/headless fallback.
+        readPassword: () =>
+            runtimeOptions.password ?? (configStore.verifySharedPassword ? "" : configStore.getConfig().password),
+        verifySharedPassword: persistedPasswordVerifier,
         localToken: runtimeOptions.localAuthToken,
         uiSessionToken: runtimeOptions.uiSessionToken,
         legacyQueryAuth: runtimeOptions.legacyQueryAuth,

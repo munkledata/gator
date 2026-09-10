@@ -10,6 +10,24 @@ type LoadState = 'loading' | 'ready' | 'error';
 
 const ENVIRONMENT_ERROR = 'Could not determine whether Find My decryption keys are required. Try again.';
 const STATUS_ERROR = 'Could not check Find My decryption key status. Try again.';
+const FIND_MY_READ_VISIBLE_TIMEOUT_MS = 4_000;
+
+/**
+ * Bound only the visible wait. The physical GET remains observed by Promise.race, but its late
+ * settlement cannot resettle this logical request or regain UI authority.
+ */
+const withFindMyReadVisibleTimeout = async <T,>(read: () => Promise<T>): Promise<T> => {
+    let timeoutId: ReturnType<typeof setTimeout> | undefined;
+    const request = Promise.resolve().then(read);
+    const timeout = new Promise<never>((_resolve, reject) => {
+        timeoutId = setTimeout(() => reject(new Error()), FIND_MY_READ_VISIBLE_TIMEOUT_MS);
+    });
+    try {
+        return await Promise.race([request, timeout]);
+    } finally {
+        if (timeoutId !== undefined) clearTimeout(timeoutId);
+    }
+};
 
 const KEY_LABELS: Record<KeyType, string> = {
     LocalStorage: 'Friend Locations (LocalStorage.key)',
@@ -60,8 +78,11 @@ export const FindMyKeysField = (): React.JSX.Element => {
     const [statusPending, setStatusPending] = useState(false);
     const [status, setStatus] = useState<FindMyKeysStatus | null>(null);
     const [importing, setImporting] = useState(false);
+    const mountedRef = useRef(false);
     const environmentInFlight = useRef(false);
     const statusInFlight = useRef(false);
+    const environmentGenerationRef = useRef(0);
+    const statusGenerationRef = useRef(0);
     const importInFlight = useRef(false);
     const restoreEnvironmentRetryFocus = useRef(false);
     const restoreStatusRetryFocus = useRef(false);
@@ -83,43 +104,58 @@ export const FindMyKeysField = (): React.JSX.Element => {
     }, []);
 
     const refreshStatus = useCallback(async (): Promise<void> => {
-        if (statusInFlight.current) return;
+        if (!mountedRef.current || statusInFlight.current) return;
+        const generation = ++statusGenerationRef.current;
         statusInFlight.current = true;
         setStatusPending(true);
         try {
-            setStatus(await getFindMyKeysStatus());
+            const nextStatus = await withFindMyReadVisibleTimeout(() => getFindMyKeysStatus());
+            if (!mountedRef.current || generation !== statusGenerationRef.current) return;
+            setStatus(nextStatus);
             setStatusState('ready');
         } catch {
+            if (!mountedRef.current || generation !== statusGenerationRef.current) return;
             // Retain any last confirmed badges, but mark them as stale instead of inventing
             // three "Missing" results for a request that never completed.
             setStatusState('error');
         } finally {
-            statusInFlight.current = false;
-            setStatusPending(false);
+            if (generation === statusGenerationRef.current) {
+                statusInFlight.current = false;
+                if (mountedRef.current) setStatusPending(false);
+            }
         }
     }, []);
 
     const refreshEnvironment = useCallback(async (): Promise<void> => {
-        if (environmentInFlight.current) return;
+        if (!mountedRef.current || environmentInFlight.current) return;
+        const generation = ++environmentGenerationRef.current;
         environmentInFlight.current = true;
         setEnvironmentPending(true);
         try {
-            const result = await getEnv();
+            const result = await withFindMyReadVisibleTimeout(() => getEnv());
+            if (!mountedRef.current || generation !== environmentGenerationRef.current) return;
             const required = result.findmyNeedsKeys;
             setNeedsKeys(required);
             setEnvironmentState('ready');
             if (required) await refreshStatus();
         } catch {
+            if (!mountedRef.current || generation !== environmentGenerationRef.current) return;
             setNeedsKeys(null);
             setEnvironmentState('error');
         } finally {
-            environmentInFlight.current = false;
-            setEnvironmentPending(false);
+            if (generation === environmentGenerationRef.current) {
+                environmentInFlight.current = false;
+                if (mountedRef.current) setEnvironmentPending(false);
+            }
         }
     }, [refreshStatus]);
 
     useEffect(() => {
+        mountedRef.current = true;
         void refreshEnvironment();
+        return () => {
+            mountedRef.current = false;
+        };
     }, [refreshEnvironment]);
 
     useEffect(() => {

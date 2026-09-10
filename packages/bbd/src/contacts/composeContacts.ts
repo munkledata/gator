@@ -30,7 +30,7 @@ export interface ContactsComposition {
 /** Compose one lazy contacts source/cache and the shared host-permission authority. */
 export function composeContacts(options: ContactsCompositionOptions): ContactsComposition {
     const contacts = new ContactsService(options.source ?? new MacContactsSource(), options.logger);
-    const permissions = options.permissions ?? new MacPermissions();
+    const permissions = options.permissions ?? new MacPermissions({ logger: options.logger });
 
     return {
         permissions,

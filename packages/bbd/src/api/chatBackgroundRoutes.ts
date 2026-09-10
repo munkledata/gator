@@ -41,7 +41,7 @@ export function mountChatBackgroundRoutes(app: FastifyInstance, deps: ChatBackgr
             }
         },
         async (request, reply) => {
-            const requestAuth = authenticateFastifyRequest(request, deps.auth);
+            const requestAuth = await authenticateFastifyRequest(request, deps.auth);
             if (rejectFastifyAuth(reply, requestAuth, { concealUnauthorized: true })) return reply;
 
             const guid = (request.params as { guid: string }).guid;

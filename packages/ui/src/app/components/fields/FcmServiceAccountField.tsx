@@ -37,6 +37,23 @@ const AUTOMATIC_SETUP_START_FAILED_MESSAGE = 'Automatic Firebase setup could not
 const AUTOMATIC_SETUP_FAILED_MESSAGE = 'Automatic Firebase setup failed. Try again.';
 const FCM_STATUS_LOAD_FAILED_MESSAGE = 'Firebase configuration status could not be loaded. Try again.';
 const FIREBASE_SETUP_STATUS_LOAD_FAILED_MESSAGE = 'Automatic Firebase setup status could not be loaded. Try again.';
+export const FCM_READ_VISIBLE_TIMEOUT_MS = 4_000;
+const FCM_READ_VISIBLE_TIMEOUT = new Error('FCM read visible timeout');
+
+/** Release read-only UI state without retrying or pretending the physical request was cancelled. */
+const withFcmReadVisibleTimeout = async <T,>(request: Promise<T>): Promise<T> => {
+    let timeoutId: ReturnType<typeof setTimeout> | undefined;
+    try {
+        return await Promise.race([
+            request,
+            new Promise<never>((_resolve, reject) => {
+                timeoutId = setTimeout(() => reject(FCM_READ_VISIBLE_TIMEOUT), FCM_READ_VISIBLE_TIMEOUT_MS);
+            })
+        ]);
+    } finally {
+        if (timeoutId !== undefined) clearTimeout(timeoutId);
+    }
+};
 
 type StatusReadState = 'loading' | 'ready' | 'error';
 
@@ -72,6 +89,7 @@ export const FcmServiceAccountField = (): React.JSX.Element => {
     const clearInFlight = useRef(false);
     const statusRequestInFlight = useRef(false);
     const setupRequestInFlight = useRef(false);
+    const mountedRef = useRef(false);
     const statusGeneration = useRef(0);
     const setupGeneration = useRef(0);
     const loadAlertRef = useRef<HTMLDivElement>(null);
@@ -92,52 +110,53 @@ export const FcmServiceAccountField = (): React.JSX.Element => {
     const loadAlertId = useId();
 
     const refreshStatus = useCallback(async (supersede = false): Promise<void> => {
-        if (statusRequestInFlight.current && !supersede) return;
+        if (!mountedRef.current || (statusRequestInFlight.current && !supersede)) return;
         const generation = ++statusGeneration.current;
         statusRequestInFlight.current = true;
         setStatusPending(true);
         try {
-            const nextStatus = await getFcmStatus();
-            if (generation !== statusGeneration.current) return;
+            const nextStatus = await withFcmReadVisibleTimeout(getFcmStatus());
+            if (!mountedRef.current || generation !== statusGeneration.current) return;
             setStatus(nextStatus);
             setStatusReadState('ready');
         } catch {
-            if (generation !== statusGeneration.current) return;
+            if (!mountedRef.current || generation !== statusGeneration.current) return;
             // Retain the last confirmed configuration rather than inventing an unconfigured state.
             setStatusReadState('error');
             setLoadErrorVersion(version => version + 1);
         } finally {
             if (generation === statusGeneration.current) {
                 statusRequestInFlight.current = false;
-                setStatusPending(false);
+                if (mountedRef.current) setStatusPending(false);
             }
         }
     }, []);
 
     const refreshSetupStatus = useCallback(async (): Promise<void> => {
-        if (setupRequestInFlight.current) return;
+        if (!mountedRef.current || setupRequestInFlight.current) return;
         const generation = ++setupGeneration.current;
         setupRequestInFlight.current = true;
         setSetupPending(true);
         try {
-            const nextSetup = await getFirebaseSetupStatus();
-            if (generation !== setupGeneration.current) return;
+            const nextSetup = await withFcmReadVisibleTimeout(getFirebaseSetupStatus());
+            if (!mountedRef.current || generation !== setupGeneration.current) return;
             setSetup(nextSetup);
             setSetupReadState('ready');
         } catch {
-            if (generation !== setupGeneration.current) return;
+            if (!mountedRef.current || generation !== setupGeneration.current) return;
             // Retain a last confirmed setup state; arbitrary bridge rejection prose stays private.
             setSetupReadState('error');
             setLoadErrorVersion(version => version + 1);
         } finally {
             if (generation === setupGeneration.current) {
                 setupRequestInFlight.current = false;
-                setSetupPending(false);
+                if (mountedRef.current) setSetupPending(false);
             }
         }
     }, []);
 
     const applySetupState = useCallback((nextSetup: FirebaseSetupState): void => {
+        if (!mountedRef.current) return;
         // A pushed event or local transition is newer than any setup-status read already in flight.
         setupGeneration.current += 1;
         setupRequestInFlight.current = false;
@@ -147,7 +166,9 @@ export const FcmServiceAccountField = (): React.JSX.Element => {
     }, []);
 
     useEffect(() => {
+        mountedRef.current = true;
         const handler = (raw: unknown): void => {
+            if (!mountedRef.current) return;
             const s = parseFirebaseSetupState(raw);
             if (!s) return;
             applySetupState(s);
@@ -157,6 +178,7 @@ export const FcmServiceAccountField = (): React.JSX.Element => {
         void refreshStatus();
         void refreshSetupStatus();
         return () => {
+            mountedRef.current = false;
             offEvent(AdminDashboardEvents.firebaseSetupStatus.name, handler);
             statusGeneration.current += 1;
             setupGeneration.current += 1;
@@ -244,13 +266,21 @@ export const FcmServiceAccountField = (): React.JSX.Element => {
     };
 
     const reportUploadError = (description: string, showToast = true): void => {
+        if (!mountedRef.current) return;
         restoreUploadFocusGenerationRef.current = activeUploadFocusGenerationRef.current;
         setUploadError(description);
         if (showToast) showErrorToast({ id: 'fcm', description });
     };
 
     const ingest = async (file: File | undefined | null): Promise<void> => {
-        if (!file || uploadInFlight.current || credentialMutationInFlight.current || mutationsBlocked) return;
+        if (
+            !mountedRef.current ||
+            !file ||
+            uploadInFlight.current ||
+            credentialMutationInFlight.current ||
+            mutationsBlocked
+        )
+            return;
         uploadInFlight.current = true;
         credentialMutationInFlight.current = true;
         const uploadFocusGeneration = ++focusOwnershipGenerationRef.current;
@@ -273,6 +303,7 @@ export const FcmServiceAccountField = (): React.JSX.Element => {
                 reportUploadError('That file could not be read. Choose a readable JSON file and try again.');
                 return;
             }
+            if (!mountedRef.current) return;
 
             const serviceAccount = parseFcmServiceAccountFile(text);
             if (!serviceAccount) {
@@ -282,6 +313,7 @@ export const FcmServiceAccountField = (): React.JSX.Element => {
 
             try {
                 const ok = await saveFcmServiceAccount(serviceAccount);
+                if (!mountedRef.current) return;
                 if (ok) {
                     setUploadError('');
                     void refreshStatus(true);
@@ -298,7 +330,7 @@ export const FcmServiceAccountField = (): React.JSX.Element => {
             if (activeUploadFocusGenerationRef.current === uploadFocusGeneration) {
                 activeUploadFocusGenerationRef.current = null;
             }
-            setLoading(false);
+            if (mountedRef.current) setLoading(false);
         }
     };
 
@@ -340,7 +372,7 @@ export const FcmServiceAccountField = (): React.JSX.Element => {
     };
 
     const saveClient = async (): Promise<void> => {
-        if (!clientId.trim() || credentialMutationInFlight.current || mutationsBlocked) return;
+        if (!mountedRef.current || !clientId.trim() || credentialMutationInFlight.current || mutationsBlocked) return;
         credentialMutationInFlight.current = true;
         focusOwnershipGenerationRef.current += 1;
         restoreUploadFocusGenerationRef.current = null;
@@ -348,13 +380,16 @@ export const FcmServiceAccountField = (): React.JSX.Element => {
         setSavingClient(true);
         try {
             await setFcmOAuthClient(clientId.trim(), clientSecret.trim() || undefined);
+            if (!mountedRef.current) return;
             setEditingClient(false);
             void refreshStatus(true);
         } catch {
-            showErrorToast({ id: 'fcm', description: 'The OAuth client could not be saved. Try again.' });
+            if (mountedRef.current) {
+                showErrorToast({ id: 'fcm', description: 'The OAuth client could not be saved. Try again.' });
+            }
         } finally {
             credentialMutationInFlight.current = false;
-            setSavingClient(false);
+            if (mountedRef.current) setSavingClient(false);
         }
     };
 
@@ -412,7 +447,8 @@ export const FcmServiceAccountField = (): React.JSX.Element => {
     };
 
     const onClear = async (): Promise<void> => {
-        if (clearInFlight.current || credentialMutationInFlight.current || mutationsBlocked) return;
+        if (!mountedRef.current || clearInFlight.current || credentialMutationInFlight.current || mutationsBlocked)
+            return;
         clearInFlight.current = true;
         credentialMutationInFlight.current = true;
         focusOwnershipGenerationRef.current += 1;
@@ -421,13 +457,15 @@ export const FcmServiceAccountField = (): React.JSX.Element => {
         setClearing(true);
         try {
             const ok = await clearFcmConfiguration();
-            if (ok) void refreshStatus(true);
+            if (mountedRef.current && ok) void refreshStatus(true);
         } catch {
-            showErrorToast({ id: 'fcm', description: 'Failed to clear Firebase configuration. Try again.' });
+            if (mountedRef.current) {
+                showErrorToast({ id: 'fcm', description: 'Failed to clear Firebase configuration. Try again.' });
+            }
         } finally {
             clearInFlight.current = false;
             credentialMutationInFlight.current = false;
-            setClearing(false);
+            if (mountedRef.current) setClearing(false);
         }
     };
 

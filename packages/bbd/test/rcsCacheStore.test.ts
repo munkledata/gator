@@ -747,11 +747,13 @@ test("outbound attempt correlation is sticky within a phone epoch and cannot cro
     withStorePath((store, dbPath) => {
         const first = createRcsAttemptCorrelation(
             "temp-first",
-            "11111111-1111-4111-8111-111111111111"
+            "11111111-1111-4111-8111-111111111111",
+            1
         );
         const inconsistent = createRcsAttemptCorrelation(
             "temp-later",
-            "22222222-2222-4222-8222-222222222222"
+            "22222222-2222-4222-8222-222222222222",
+            2
         );
 
         store.upsertMessage(msg({ tmpID: first.wireTmpId, phoneID: "phone-A" }));
@@ -765,8 +767,23 @@ test("outbound attempt correlation is sticky within a phone epoch and cannot cro
         );
         assert.deepEqual(store.getOutboundAttempt("m1", "phone-A"), {
             tempGuid: first.tempGuid,
-            attemptGuid: first.attemptGuid
+            attemptGuid: first.attemptGuid,
+            clientAttemptGeneration: 1
         });
+        assert.deepEqual(store.getMessage("m1")?.outboundAttempt, {
+            tempGuid: first.tempGuid,
+            attemptGuid: first.attemptGuid,
+            clientAttemptGeneration: 1
+        });
+        assert.equal(Object.hasOwn(store.getMessage("m1") ?? {}, "tmpID"), false);
+        store.upsertMessage(
+            msg({
+                messageID: "old-phone-message",
+                conversationID: "old-phone-conversation",
+                tmpID: first.wireTmpId,
+                phoneID: "phone-A"
+            })
+        );
 
         store.upsertMessage(
             msg({
@@ -780,9 +797,12 @@ test("outbound attempt correlation is sticky within a phone epoch and cannot cro
 
         store.upsertMessage(msg({ tmpID: inconsistent.wireTmpId, phoneID: "phone-B" }));
         store.resetWatermarksForPhone("phone-B");
+        assert.equal(store.getMessage("old-phone-message")?.outboundAttempt, undefined);
+        assert.equal(store.getOutboundAttempt("old-phone-message", "phone-A"), undefined);
         assert.deepEqual(store.getOutboundAttempt("m1", "phone-B"), {
             tempGuid: inconsistent.tempGuid,
-            attemptGuid: inconsistent.attemptGuid
+            attemptGuid: inconsistent.attemptGuid,
+            clientAttemptGeneration: 2
         });
 
         store.close();
@@ -790,11 +810,27 @@ test("outbound attempt correlation is sticky within a phone epoch and cannot cro
         try {
             assert.deepEqual(reopened.getOutboundAttempt("m1", "phone-B"), {
                 tempGuid: inconsistent.tempGuid,
-                attemptGuid: inconsistent.attemptGuid
+                attemptGuid: inconsistent.attemptGuid,
+                clientAttemptGeneration: 2
+            });
+            assert.deepEqual(reopened.listMessages("conv1")[0]?.outboundAttempt, {
+                tempGuid: inconsistent.tempGuid,
+                attemptGuid: inconsistent.attemptGuid,
+                clientAttemptGeneration: 2
             });
         } finally {
             reopened.close();
         }
+    });
+});
+
+test("cache reads expose no modern ownership fields for a legacy temp-only correlation", () => {
+    withStore(store => {
+        store.upsertMessage(msg({ tmpID: "legacy-temp", phoneID: "phone-A" }));
+        assert.deepEqual(store.getOutboundAttempt("m1", "phone-A"), { tempGuid: "legacy-temp" });
+        const cached = store.getMessage("m1");
+        assert.equal(Object.hasOwn(cached ?? {}, "outboundAttempt"), false);
+        assert.equal(Object.hasOwn(cached ?? {}, "tmpID"), false);
     });
 });
 
@@ -2356,12 +2392,168 @@ test("RCS unpair cleanup clears every local metadata table and removes canaries 
     }
 });
 
+test("RCS phone epoch reset cannot merge a new phone into retained identifier-scoped data", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-rcs-phone-epoch-"));
+    const dbPath = path.join(dir, "rcs.db");
+    let now = 1_000;
+    let store: RcsCacheStore | undefined;
+    const oldAttempt = createRcsAttemptCorrelation("old-temp-guid", "11111111-1111-4111-8111-111111111111", 1);
+    try {
+        store = new RcsCacheStore(dbPath, { now: () => now, retentionMs: 100 });
+        assert.equal(store.phoneEpochDisposition("phone-A"), "unbound");
+        assert.equal(
+            store.phoneEpochDisposition("phone-B"),
+            "unbound",
+            "observing an empty cache does not bind it before the external media cache is cleared"
+        );
+        store.upsertConversation({
+            conversationID: "shared-conversation",
+            type: "RCS",
+            name: "Old phone conversation",
+            participants: ["old-phone-participant"],
+            isGroup: false,
+            lastMessageSnippet: "old phone text",
+            lastMessageTimestampMs: 1,
+            unread: true
+        });
+        store.upsertMessage(
+            msg({
+                messageID: "700",
+                conversationID: "shared-conversation",
+                text: "old phone text",
+                tmpID: oldAttempt.wireTmpId,
+                phoneID: "phone-A",
+                attachments: [
+                    {
+                        mediaID: "shared-media",
+                        mimeType: "image/jpeg",
+                        fileName: "old.jpg",
+                        decryptionKey: "old-phone-decryption-key"
+                    }
+                ]
+            })
+        );
+        store.replaceReactions("700", [{ sender: "old-phone-participant", emoji: "old-phone-reaction" }]);
+        store.setCursor("shared-conversation", "old-phone-cursor", false);
+        store.advanceWatermark("shared-conversation", "700", 1, "phone-A");
+        store.bumpIngestSeq("700");
+
+        const generationBefore = store.generation();
+        assert.equal(
+            store.phoneEpochDisposition("phone-B"),
+            "reset-required",
+            "an unbound legacy cache with rows cannot be guessed to belong to the observed phone"
+        );
+        assert.deepEqual(store.getOutboundAttempt("700", "phone-A"), {
+            tempGuid: oldAttempt.tempGuid,
+            attemptGuid: oldAttempt.attemptGuid,
+            clientAttemptGeneration: 1
+        });
+
+        assert.deepEqual(store.clearForPhoneEpoch("phone-B"), {
+            conversationsRemoved: 1,
+            messagesRemoved: 1,
+            attachmentsRemoved: 1,
+            reactionsRemoved: 1,
+            journalRowsRemoved: 1,
+            cursorsRemoved: 1,
+            syncStatesRemoved: 1
+        });
+        assert.equal(store.generation() === generationBefore, false);
+        assert.equal(store.currentSeq(), 0);
+        assert.equal(store.phoneEpochDisposition("phone-B"), "current");
+        assert.equal(store.phoneEpochDisposition("phone-C"), "reset-required");
+        assert.equal(store.getConversation("shared-conversation"), undefined);
+        assert.equal(store.getMessage("700"), undefined);
+        assert.equal(store.getAttachmentByMediaId("shared-media"), undefined);
+        assert.deepEqual(store.getReactions("700"), []);
+        assert.equal(store.getCursor("shared-conversation"), undefined);
+        assert.equal(store.getSyncState("shared-conversation"), undefined);
+        assert.deepEqual(store.listIngestedSince(0), []);
+
+        now = 10_000;
+        store.upsertConversation({
+            conversationID: "shared-conversation",
+            type: "RCS",
+            name: "New phone conversation",
+            participants: ["new-phone-participant"],
+            isGroup: false,
+            lastMessageSnippet: "new phone text",
+            lastMessageTimestampMs: 10_000,
+            unread: false
+        });
+        store.upsertMessage(
+            msg({
+                messageID: "700",
+                conversationID: "shared-conversation",
+                sender: "new-phone-participant",
+                senderIsMe: false,
+                text: "new phone text",
+                timestampMs: 10_000,
+                status: "received",
+                statusRaw: "INCOMING_COMPLETE",
+                attachments: [
+                    {
+                        mediaID: "shared-media",
+                        mimeType: "image/png",
+                        fileName: "new.png"
+                    }
+                ]
+            })
+        );
+        const replacement = store.getMessage("700");
+        assert.equal(replacement?.text, "new phone text");
+        assert.equal(replacement?.sender, "new-phone-participant");
+        assert.equal(Object.hasOwn(replacement ?? {}, "outboundAttempt"), false);
+        assert.deepEqual(store.getReactions("700"), []);
+        assert.deepEqual(replacement?.attachments, [
+            { mediaID: "shared-media", mimeType: "image/png", fileName: "new.png" }
+        ]);
+
+        store.close();
+        store = new RcsCacheStore(dbPath, { now: () => now, retentionMs: 100 });
+        assert.equal(store.phoneEpochDisposition("phone-B"), "current", "the phone epoch survives reopening");
+        now = 10_050;
+        assert.equal(store.runRetention().messagesRemoved, 0, "the reused id received a fresh retention age");
+        assert.equal(store.getMessage("700")?.text, "new phone text");
+
+        store.clearForUnpair();
+        assert.equal(
+            store.phoneEpochDisposition("phone-C"),
+            "unbound",
+            "explicit unpair removes the old phone marker without silently binding an empty cache"
+        );
+        assert.equal(store.phoneEpochDisposition("phone-D"), "unbound", "the disposition check is read-only");
+        store.upsertMessage(msg({ messageID: "malformed-epoch-row" }));
+        store.close();
+        store = undefined;
+        const corrupted = new Database(dbPath);
+        try {
+            corrupted
+                .prepare("INSERT OR REPLACE INTO rcs_meta (k, v) VALUES ('phone_epoch', ?)")
+                .run(Buffer.from([0]));
+        } finally {
+            corrupted.close();
+        }
+        store = new RcsCacheStore(dbPath);
+        assert.equal(
+            store.phoneEpochDisposition("phone-D"),
+            "reset-required",
+            "a malformed marker cannot claim retained logical rows"
+        );
+    } finally {
+        store?.close();
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+});
+
 test("RCS unpair database cleanup rolls every table and cursor back when one delete fails", () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-rcs-unpair-rollback-"));
     const dbPath = path.join(dir, "rcs.db");
     let store: RcsCacheStore | undefined;
     try {
         store = new RcsCacheStore(dbPath);
+        store.clearForPhoneEpoch("rollback-phone");
         store.upsertConversation({
             conversationID: "rollback-conv",
             type: "RCS",
@@ -2390,6 +2582,8 @@ test("RCS unpair database cleanup rolls every table and cursor back when one del
         store.setCursor("rollback-conv", "rollback-cursor", false);
         store.advanceWatermark("rollback-conv", "123", 1, "rollback-phone");
         store.bumpIngestSeq("rollback-message");
+        store.requirePhoneEpochCleanup();
+        assert.equal(store.phoneEpochDisposition("rollback-phone"), "reset-required");
         const generationBefore = store.generation();
         const identityBefore = fs.statSync(dbPath, { bigint: true });
         const raw = new Database(dbPath);
@@ -2414,6 +2608,11 @@ test("RCS unpair database cleanup rolls every table and cursor back when one del
         assert.deepEqual(store.listIngestedSince(0), [{ msgId: "rollback-message", seq: 1 }]);
         assert.equal(store.currentSeq(), 1);
         assert.equal(store.generation(), generationBefore);
+        assert.equal(
+            store.phoneEpochDisposition("rollback-phone"),
+            "reset-required",
+            "a failed local erase cannot forget the durable cleanup requirement"
+        );
         const identityAfter = fs.statSync(dbPath, { bigint: true });
         assert.deepEqual(
             { dev: identityAfter.dev, ino: identityAfter.ino, nlink: identityAfter.nlink },
@@ -2715,6 +2914,49 @@ test("RCS retention applies strict age then count limits and removes sensitive d
         assert.doesNotMatch(persisted, /DB_RETENTION_CANARY_M[12]|KEY_m[12]_RETENTION_CANARY/);
     } finally {
         store?.close();
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+test("RCS retention removes a NULL message identity without disabling the count cap", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-rcs-retention-null-id-"));
+    const dbPath = path.join(dir, "rcs.db");
+    const store = new RcsCacheStore(dbPath, {
+        now: () => 1_000,
+        retentionMs: 100,
+        maxMessages: 1
+    });
+    try {
+        store.upsertMessage(msg({ messageID: "older-valid", timestampMs: 1 }));
+        store.upsertMessage(msg({ messageID: "newest-valid", timestampMs: 2 }));
+        const raw = new Database(dbPath);
+        try {
+            raw.prepare(
+                `INSERT INTO rcs_messages (
+                    id, conv_id, sender, sender_is_me, text, ts_ms, type, status,
+                    status_raw, is_mms, cached_at_ms
+                 ) VALUES (NULL, 'malformed-conv', '+1555', 0, 'malformed', 0,
+                    'RCS', 'received', NULL, 0, 0)`
+            ).run();
+        } finally {
+            raw.close();
+        }
+
+        const result = store.runRetention();
+
+        assert.equal(result.failed, false);
+        assert.equal(result.ageRemoved, 1, "the malformed identity is removed before scratch selection");
+        assert.equal(result.countRemoved, 1, "the remaining valid rows still obey maxMessages");
+        assert.equal(result.remainingMessages, 1);
+        assert.deepEqual(store.listMessages("conv1").map(message => message.messageID), ["newest-valid"]);
+        const verify = new Database(dbPath, { readonly: true });
+        try {
+            assert.equal(verify.prepare("SELECT COUNT(*) FROM rcs_messages").pluck().get(), 1);
+        } finally {
+            verify.close();
+        }
+    } finally {
+        store.close();
         fs.rmSync(dir, { recursive: true, force: true });
     }
 });

@@ -31,6 +31,7 @@ const CORE_CONTRACT_NAMES = [
     "admin-get-fcm-status",
     "admin-get-vapid-status",
     "get-config",
+    "get-config-snapshot",
     "list-devices",
     "register-device",
     "admin-send-test-notification",
@@ -61,7 +62,9 @@ function contractOperations(
         supportsMessageDeleted: true,
         ...rest
     });
-    return operations.filter(operation => CORE_CONTRACT_NAMES.includes(operation.name as (typeof CORE_CONTRACT_NAMES)[number]));
+    return operations.filter(operation =>
+        CORE_CONTRACT_NAMES.includes(operation.name as (typeof CORE_CONTRACT_NAMES)[number])
+    );
 }
 
 test("status reads are ordinary authenticated operations with strict secret-free results", async () => {
@@ -99,25 +102,25 @@ test("status reads are ordinary authenticated operations with strict secret-free
         })
     });
     const expected = new Map<string, unknown>([
-        [
-            "admin-get-environment",
-            ENVIRONMENT_INFO_FIXTURE
-        ],
-        [
-            "admin-get-fcm-status",
-            FCM_STATUS_CONFIGURED_FIXTURE
-        ],
-        [
-            "admin-get-vapid-status",
-            WEBPUSH_STATUS_CONFIGURED_FIXTURE
-        ]
+        ["admin-get-environment", ENVIRONMENT_INFO_FIXTURE],
+        ["admin-get-fcm-status", FCM_STATUS_CONFIGURED_FIXTURE],
+        ["admin-get-vapid-status", WEBPUSH_STATUS_CONFIGURED_FIXTURE]
     ]);
-    const sharedContracts = new Map<string, {
-        readonly name: string;
-        readonly method: string;
-        readonly path: string;
-        readonly outputSchema: unknown;
-    }>([
+    const expectedDeviceScopes = new Map<string, readonly string[] | undefined>([
+        ["admin-get-environment", ["server:read"]],
+        // These identities are intentionally outside the ordinary companion health scope.
+        ["admin-get-fcm-status", undefined],
+        ["admin-get-vapid-status", undefined]
+    ]);
+    const sharedContracts = new Map<
+        string,
+        {
+            readonly name: string;
+            readonly method: string;
+            readonly path: string;
+            readonly outputSchema: unknown;
+        }
+    >([
         ["admin-get-environment", AdminDashboardOperations.getEnvironment],
         ["admin-get-fcm-status", AdminDashboardOperations.getFcmStatus],
         ["admin-get-vapid-status", AdminDashboardOperations.getWebPushStatus]
@@ -134,8 +137,12 @@ test("status reads are ordinary authenticated operations with strict secret-free
         assert.equal(operation.outputSchema, shared.outputSchema);
         assert.strictEqual(operation.examples?.[0]?.output, output, `${name} reuses its canonical fixture`);
         assert.equal(operation.adminOnly, undefined, `${name} is not local-admin-only`);
+        assert.deepEqual(operation.deviceScopes, expectedDeviceScopes.get(name));
         assert.ok(operation.outputSchema, `${name} has a runtime result contract`);
-        assert.equal(operation.outputSchema.safeParse({ ...(output as object), unexpectedSecret: "SECRET" }).success, false);
+        assert.equal(
+            operation.outputSchema.safeParse({ ...(output as object), unexpectedSecret: "SECRET" }).success,
+            false
+        );
         assert.equal(
             (await executeOperation(operation, { input: {} }, { logger: quietLogger }, auth)).status,
             401,
@@ -245,7 +252,10 @@ test("the bounded core slice has strict success contracts with the current acces
     const contracted = contractOperations(store);
 
     assert.equal(contracted.length, CORE_CONTRACT_NAMES.length);
-    assert.ok(contracted.every(operation => operation.outputSchema), "every selected core result is runtime validated");
+    assert.ok(
+        contracted.every(operation => operation.outputSchema),
+        "every selected core result is runtime validated"
+    );
     assert.deepEqual(
         contracted.filter(operation => !operation.auth).map(operation => operation.name),
         ["ping"],
@@ -294,10 +304,7 @@ test("single-device admin removal is strict, local-only, and leaves self-unregis
     assert.equal(selfUnregister.adminOnly, undefined);
     assert.deepEqual(selfUnregister.deviceScopes, ["push:self"]);
 
-    assert.equal(
-        (await executeOperation(operation, { input: {} }, { logger: quietLogger }, auth)).status,
-        401
-    );
+    assert.equal((await executeOperation(operation, { input: {} }, { logger: quietLogger }, auth)).status, 401);
     const passwordResponse = await executeOperation(
         operation,
         { input: { id: DEVICE_SUMMARY_FIXTURE.id }, credential: "shared-password" },
@@ -338,10 +345,7 @@ test("test notification is local-admin-only with a strict secret-free result", a
     assert.equal(operation.method, "POST");
     assert.equal(operation.path, "/api/v1/devices/test-notification");
     assert.equal(operation.adminOnly, true);
-    assert.equal(
-        (await executeOperation(operation, { input: {} }, { logger: quietLogger }, auth)).status,
-        401
-    );
+    assert.equal((await executeOperation(operation, { input: {} }, { logger: quietLogger }, auth)).status, 401);
 
     const passwordResponse = await executeOperation(
         operation,
@@ -359,12 +363,7 @@ test("test notification is local-admin-only with a strict secret-free result", a
     });
     assert.equal(calls, 0);
 
-    const response = await executeOperation(
-        operation,
-        { input: {}, trusted: true },
-        { logger: quietLogger },
-        auth
-    );
+    const response = await executeOperation(operation, { input: {}, trusted: true }, { logger: quietLogger }, auth);
     assert.equal(response.status, 200);
     assert.equal(calls, 1);
     assert.deepEqual(response.data, SEND_TEST_NOTIFICATION_SUCCESS_FIXTURE);
@@ -410,6 +409,25 @@ test("server-info advertises RCS only when it is enabled and the sidecar command
     assert.equal((disabled.data as { rcs?: boolean }).rcs, false);
 });
 
+test("server-info advertises RCS attachment text and keeps retired iMessage support closed", async () => {
+    const operation = contractOperations().find(candidate => candidate.name === "server-info")!;
+    const response = await executeOperation(
+        operation,
+        { input: {}, credential: "shared-password" },
+        { logger: quietLogger },
+        auth
+    );
+    assert.equal(response.status, 200);
+    const defaults = response.data as {
+        supports_rcs_text_with_attachment: boolean;
+        supports_imessage_text_with_attachment: boolean;
+        supports_message_part_topology: boolean;
+    };
+    assert.equal(defaults.supports_rcs_text_with_attachment, true);
+    assert.equal(defaults.supports_imessage_text_with_attachment, false);
+    assert.equal(defaults.supports_message_part_topology, true);
+});
+
 test("get-config keeps password auth and returns only its strict reviewed public projection", async () => {
     const privateValues = [
         "PRIVATE_PASSWORD_CANARY",
@@ -450,6 +468,14 @@ test("get-config keeps password auth and returns only its strict reviewed public
     assert.equal(BackendSanitizedConfigResultSchema, AdminDashboardOperations.getConfig.outputSchema);
     assert.equal(operation.auth, true);
     assert.equal(operation.adminOnly, undefined);
+    assert.equal(operation.deviceScopes, undefined, "broad configuration reads stay outside device authority");
+    const snapshotOperation = contractOperations(store).find(item => item.name === "get-config-snapshot");
+    assert.ok(snapshotOperation);
+    assert.equal(
+        snapshotOperation.deviceScopes,
+        undefined,
+        "configuration commit authority stays outside device authority"
+    );
     assert.equal(
         operation.input.safeParse({ password: "legacy-query-auth", futureQueryKey: "preserved" }).success,
         true,
@@ -502,12 +528,9 @@ test("get-config keeps password auth and returns only its strict reviewed public
             `${requiredField} is required by the canonical public response contract`
         );
     }
+    assert.equal((data.notifications as { fcm: Record<string, unknown> }).fcm.oauthClientId, "public-oauth-client");
     assert.equal(
-        ((data.notifications as { fcm: Record<string, unknown> }).fcm).oauthClientId,
-        "public-oauth-client"
-    );
-    assert.equal(
-        ((data.notifications as { webpush: Record<string, unknown> }).webpush).vapidPublicKey,
+        (data.notifications as { webpush: Record<string, unknown> }).webpush.vapidPublicKey,
         "public-vapid-key"
     );
     const serialized = JSON.stringify(data);
@@ -521,11 +544,13 @@ test("get-config keeps password auth and returns only its strict reviewed public
     });
     assert.equal(unreviewed.success, false, "strict output rejects fields outside the reviewed allowlist");
 
-    const requiredOperation = contractOperations(new InMemoryConfigStore({
-        configSchemaVersion: 1,
-        setupState: "required",
-        tutorial_is_done: true
-    })).find(item => item.name === "get-config")!;
+    const requiredOperation = contractOperations(
+        new InMemoryConfigStore({
+            configSchemaVersion: 1,
+            setupState: "required",
+            tutorial_is_done: true
+        })
+    ).find(item => item.name === "get-config")!;
     const requiredResponse = await executeOperation(
         requiredOperation,
         { input: {}, credential: "shared-password" },
@@ -566,8 +591,9 @@ test("get-config preserves historical aliases except when canonical proxy state 
     assert.equal(data.proxyService, "lan-url");
     assert.equal(Object.hasOwn(data, "proxy_service"), false, "canonical proxy state retires its shadow alias");
 
-    const aliasOnlyOperation = contractOperations(new InMemoryConfigStore({ proxy_service: null }))
-        .find(item => item.name === "get-config")!;
+    const aliasOnlyOperation = contractOperations(new InMemoryConfigStore({ proxy_service: null })).find(
+        item => item.name === "get-config"
+    )!;
     const aliasOnlyResponse = await executeOperation(
         aliasOnlyOperation,
         { input: {}, credential: "shared-password" },
@@ -611,12 +637,7 @@ test("get-config contains malformed stored output without logging its canary", a
         sink: (_level, line) => logs.push(line)
     });
 
-    const response = await executeOperation(
-        operation,
-        { input: {}, credential: "shared-password" },
-        { logger },
-        auth
-    );
+    const response = await executeOperation(operation, { input: {}, credential: "shared-password" }, { logger }, auth);
 
     assert.equal(response.status, 500);
     assert.equal(response.data, undefined);
@@ -721,10 +742,10 @@ test("a malformed stored device is contained as a typed contract error", async (
 });
 
 test("strict OpenAPI describes core results, safe examples, paths, and access rules", () => {
-    const document = generateOpenApi(
-        new OperationRegistry().registerAll(contractOperations()),
-        { title: "Core Contract Test", version: "1.0.0" }
-    ) as Record<string, any>;
+    const document = generateOpenApi(new OperationRegistry().registerAll(contractOperations()), {
+        title: "Core Contract Test",
+        version: "1.0.0"
+    }) as Record<string, any>;
     const ping = document.paths["/api/v1/ping"].get;
     const serverInfo = document.paths["/api/v1/server/info"].get;
     const environment = document.paths["/api/v1/server/environment"].get;
@@ -754,10 +775,7 @@ test("strict OpenAPI describes core results, safe examples, paths, and access ru
         false
     );
     assert.deepEqual(adminRemove.security, [{ localAdmin: [] }]);
-    assert.equal(
-        adminRemove.requestBody.content["application/json"].schema.additionalProperties,
-        false
-    );
+    assert.equal(adminRemove.requestBody.content["application/json"].schema.additionalProperties, false);
     assert.equal(
         adminRemove.responses["200"].content["application/json"].schema.properties.data.additionalProperties,
         false
@@ -766,10 +784,22 @@ test("strict OpenAPI describes core results, safe examples, paths, and access ru
     assert.deepEqual(remove.security, [{ bearerAuth: [] }, { localAdmin: [] }]);
 
     assert.equal(ping.responses["200"].content["application/json"].schema.properties.data.additionalProperties, false);
-    assert.equal(serverInfo.responses["200"].content["application/json"].schema.properties.data.additionalProperties, false);
-    assert.equal(environment.responses["200"].content["application/json"].schema.properties.data.additionalProperties, false);
-    assert.equal(fcmStatus.responses["200"].content["application/json"].schema.properties.data.additionalProperties, false);
-    assert.equal(vapidStatus.responses["200"].content["application/json"].schema.properties.data.additionalProperties, false);
+    assert.equal(
+        serverInfo.responses["200"].content["application/json"].schema.properties.data.additionalProperties,
+        false
+    );
+    assert.equal(
+        environment.responses["200"].content["application/json"].schema.properties.data.additionalProperties,
+        false
+    );
+    assert.equal(
+        fcmStatus.responses["200"].content["application/json"].schema.properties.data.additionalProperties,
+        false
+    );
+    assert.equal(
+        vapidStatus.responses["200"].content["application/json"].schema.properties.data.additionalProperties,
+        false
+    );
     assert.deepEqual(
         environment.responses["200"].content["application/json"].examples["macos-environment"].value.data,
         {
@@ -789,11 +819,13 @@ test("strict OpenAPI describes core results, safe examples, paths, and access ru
         WEBPUSH_STATUS_CONFIGURED_FIXTURE.publicKey
     );
     assert.equal(
-        serverInfo.responses["200"].content["application/json"].schema.properties.data.properties.supports_download_grants.type,
+        serverInfo.responses["200"].content["application/json"].schema.properties.data.properties
+            .supports_download_grants.type,
         "boolean"
     );
     assert.equal(
-        serverInfo.responses["200"].content["application/json"].examples["base-capabilities"].value.data.supports_download_grants,
+        serverInfo.responses["200"].content["application/json"].examples["base-capabilities"].value.data
+            .supports_download_grants,
         true
     );
     const configResult = config.responses["200"].content["application/json"];
@@ -816,7 +848,20 @@ test("strict OpenAPI describes core results, safe examples, paths, and access ru
             lastActiveAt: 1_800_000_100_000
         }
     ]);
-    assert.equal(devices.post.responses["200"].content["application/json"].schema.properties.data.properties.id.type, "string");
+    assert.equal(
+        devices.post.responses["200"].content["application/json"].schema.properties.data.properties.id.type,
+        "string"
+    );
+    const registerResultProperties =
+        devices.post.responses["200"].content["application/json"].schema.properties.data.properties;
+    for (const secretField of ["key", "token", "bearer", "verifier", "pushEncryptionKey"]) {
+        assert.equal(registerResultProperties[secretField], undefined, `registration response exposed ${secretField}`);
+    }
+    assert.deepEqual(Object.keys(registerResultProperties.pushEncryptionIdentity.properties).sort(), [
+        "deviceId",
+        "principalId",
+        "serverInstallationId"
+    ]);
     assert.equal(
         adminRemove.responses["200"].content["application/json"].schema.properties.data.properties.removed.type,
         "string"
@@ -825,7 +870,10 @@ test("strict OpenAPI describes core results, safe examples, paths, and access ru
         adminRemove.requestBody.content["application/json"].examples["removed-device"].value.id,
         DEVICE_SUMMARY_FIXTURE.id
     );
-    assert.equal(purge.responses["200"].content["application/json"].schema.properties.data.properties.removed.type, "integer");
+    assert.equal(
+        purge.responses["200"].content["application/json"].schema.properties.data.properties.removed.type,
+        "integer"
+    );
     assert.equal(remove.parameters[0].name, "id");
     assert.equal(remove.parameters[0].examples["removed-device"].value, "842b9cf8-4278-4ed1-98d8-c085bdb7874e");
 });

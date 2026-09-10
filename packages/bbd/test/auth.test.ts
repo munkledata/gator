@@ -1,6 +1,14 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { checkPasswordAuth, safeEqual, RateLimiter } from "../src/api/auth";
+import {
+    authorizeDevicePrincipal,
+    checkApiCredential,
+    checkApiCredentialAsync,
+    checkPasswordAuth,
+    safeEqual,
+    RateLimiter
+} from "../src/api/auth";
+import { composeBackendAccess } from "../src/bootstrap/composeBackendAccess";
 
 class TrackingRateLimiter extends RateLimiter {
     readonly calls: string[] = [];
@@ -72,6 +80,98 @@ test("explicitly presented password values retain failure, reset, and lockout se
         "locked",
         "an explicitly presented empty value still consumes the password budget"
     );
+});
+
+test("reserved device bearers never fall through to shared-password authority", () => {
+    const token = `bbd_device_v1_${"A".repeat(43)}`;
+    const limiter = new TrackingRateLimiter(1, 1_000, () => 0);
+    const deviceCredentials = {
+        authenticate: () => null,
+        authorize: () => ({ result: "unauthorized" as const })
+    };
+
+    assert.deepEqual(checkApiCredential(token, token, "client", limiter, deviceCredentials), {
+        result: "unauthorized"
+    });
+    assert.deepEqual(limiter.calls, [], "device bearer failures do not enter the password limiter");
+    assert.deepEqual(checkApiCredential("legacy-password", "legacy-password", "client", limiter, deviceCredentials), {
+        result: "ok",
+        principal: { kind: "shared-password" }
+    });
+    assert.throws(
+        () =>
+            composeBackendAccess({
+                runtimeOptions: { password: token },
+                configStore: { getConfig: () => ({ socketPort: 1234 }) }
+            } as never),
+        /reserved paired-device credential format/
+    );
+});
+
+test("the async shared-password authority is fail-closed and keeps device tokens out of its oracle", async () => {
+    const limiter = new TrackingRateLimiter(2, 1_000, () => 0);
+    const candidates: Array<string | undefined> = [];
+    const verify = async (candidate: string | undefined) => {
+        candidates.push(candidate);
+        return candidate === "correct" ? ("ok" as const) : ("unauthorized" as const);
+    };
+    const deviceCredentials = {
+        authenticate: () => null,
+        authorize: () => ({ result: "unauthorized" as const })
+    };
+
+    assert.deepEqual(
+        await checkApiCredentialAsync(
+            "correct",
+            "ignored-plaintext",
+            "client",
+            limiter,
+            deviceCredentials,
+            false,
+            verify
+        ),
+        { result: "ok", principal: { kind: "shared-password" } }
+    );
+    assert.deepEqual(
+        await checkApiCredentialAsync("wrong", "wrong", "client", limiter, deviceCredentials, false, verify),
+        { result: "unauthorized" }
+    );
+    const reserved = `bbd_device_v1_${"D".repeat(43)}`;
+    assert.deepEqual(
+        await checkApiCredentialAsync(reserved, reserved, "client", limiter, deviceCredentials, false, verify),
+        { result: "unauthorized" }
+    );
+    assert.deepEqual(candidates, ["correct", "wrong"], "reserved device bearers never reach the password verifier");
+});
+
+test("a revoked bearer is admitted only by the explicit self-revocation gate", () => {
+    const token = `bbd_device_v1_${"R".repeat(43)}`;
+    const deviceCredentials = {
+        authenticate: () => null,
+        authenticateForSelfRevocation: (presented: string | undefined) =>
+            presented === token
+                ? {
+                      credentialId: "00000000-0000-4000-8000-000000000001",
+                      deviceId: "00000000-0000-4000-8000-000000000002",
+                      scopes: ["push:self" as const]
+                  }
+                : null,
+        authorize: () => ({ result: "unauthorized" as const }),
+        authorizeForSelfRevocation: () => ({ result: "ok" as const })
+    };
+
+    assert.deepEqual(checkApiCredential(token, "password", "client", undefined, deviceCredentials), {
+        result: "unauthorized"
+    });
+    const admitted = checkApiCredential(token, "password", "client", undefined, deviceCredentials, true);
+    assert.equal(admitted.result, "ok");
+    assert.equal(
+        admitted.result === "ok" && admitted.principal.kind === "device" && admitted.principal.revocationOnly,
+        true
+    );
+    if (admitted.result !== "ok" || admitted.principal.kind !== "device") return;
+    assert.equal(authorizeDevicePrincipal(admitted.principal, ["push:self"], deviceCredentials), "unauthorized");
+    assert.equal(authorizeDevicePrincipal(admitted.principal, ["push:self"], deviceCredentials, true), "ok");
 });
 
 test("RateLimiter locks after max failures and expires", () => {

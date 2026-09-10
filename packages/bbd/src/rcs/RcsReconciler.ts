@@ -4,11 +4,9 @@ import type { HealthStatus, Service } from "../core/lifecycle";
 import type { Logger } from "../core/logger";
 import { formatSafeErrorMetadata } from "../core/safeError";
 import type { RcsCacheStore } from "./RcsCacheStore";
+import type { RcsPhoneEpochGate } from "./RcsPhoneEpochGate";
 import type { RcsSidecarConversation, RcsSidecarMessage } from "./rcsTypes";
-import {
-    classifyRcsSidecarMessageCore,
-    classifyRcsSidecarReactionSnapshot
-} from "./rcsMessageClassification";
+import { classifyRcsSidecarMessageCore, classifyRcsSidecarReactionSnapshot } from "./rcsMessageClassification";
 import { classifyRcsSidecarConversation } from "./rcsConversationClassification";
 import {
     needsSweep,
@@ -39,6 +37,12 @@ export interface RcsReconcilerDeps {
     enabled: () => boolean;
     /** THE PHASE-3 FLAG — `rcsReconcileEnabled`, default FALSE. Read fresh each tick. */
     reconcileEnabled: () => boolean;
+    /** Clear every local artifact from an older paired-phone namespace before new discovery. */
+    resetPhoneEpoch: (phoneId: string) => Promise<boolean>;
+    /** Process-local proof that cached data belongs to the phone verified by this process. */
+    phoneEpochGate: Pick<RcsPhoneEpochGate, "close" | "open">;
+    /** Wake consumers immediately after the verified phone epoch becomes readable. */
+    onPhoneEpochReady?: () => void;
     /** Minutes between conversation-list discoveries. Default 5. */
     discoveryMinutes?: () => number;
     /** Fan a recovered message out to socket + webhook. No push — see the sweep doc. */
@@ -67,6 +71,7 @@ const ARCHIVE_SWEEP_INTERVAL_MS = 24 * 60 * 60_000;
 /** How long a CAPPED conversation waits before resuming, so it cannot monopolise the queue. */
 const CAPPED_RETRY_MS = 5 * 60_000;
 const RCS_RECONCILE_PAUSE_TIMEOUT_MS = 5_000;
+const INITIAL_PHONE_IDENTITY_TIMEOUT_MS = 10_000;
 const INVALID_RECOVERY_REACTIONS_MESSAGE = "invalid RCS recovery reaction snapshot";
 const INVALID_RECOVERY_PAGE_MESSAGE = "invalid RCS recovery page";
 const INVALID_DISCOVERY_SNAPSHOT_MESSAGE = "invalid RCS discovery snapshot";
@@ -226,10 +231,18 @@ function classifyRecoveryPage(value: unknown): UnclassifiedRcsMessagesPage | und
 
         const messages = Object.getOwnPropertyDescriptor(value, "messages");
         const cursor = Object.getOwnPropertyDescriptor(value, "cursor");
-        if (!messages || !Object.hasOwn(messages, "value") || !Array.isArray(messages.value) || utilTypes.isProxy(messages.value)) {
+        if (
+            !messages ||
+            !Object.hasOwn(messages, "value") ||
+            !Array.isArray(messages.value) ||
+            utilTypes.isProxy(messages.value)
+        ) {
             return undefined;
         }
-        if (cursor && (!Object.hasOwn(cursor, "value") || typeof cursor.value !== "string" || cursor.value.length === 0)) {
+        if (
+            cursor &&
+            (!Object.hasOwn(cursor, "value") || typeof cursor.value !== "string" || cursor.value.length === 0)
+        ) {
             return undefined;
         }
 
@@ -272,6 +285,8 @@ function classifyStatusPhoneId(value: unknown): string {
         }
         const prototype: unknown = Object.getPrototypeOf(value);
         if (prototype !== Object.prototype && prototype !== null) return "";
+        const paired = Object.getOwnPropertyDescriptor(value, "paired");
+        if (!paired || !Object.hasOwn(paired, "value") || paired.value !== true) return "";
         const phoneId = Object.getOwnPropertyDescriptor(value, "phoneID");
         if (!phoneId || !Object.hasOwn(phoneId, "value")) return "";
         const phoneIdValue: unknown = phoneId.value;
@@ -342,7 +357,10 @@ export class RcsReconciler implements Service {
     #sweeping = false;
     #lastDiscoveryAt = 0;
     #lastArchiveAt = 0;
-    #knownPhoneId = "";
+    /** A new phone gets both folders immediately, even if ordinary cadences have not elapsed. */
+    #phoneEpochDiscoveryPending = false;
+    /** Retain cleanup ownership across a post-database-commit error until writers also recover. */
+    #phoneEpochMaintenanceTarget = "";
     /**
      * Set by a `PUSH_THROTTLE_STARTED` alert and cleared by `_ENDED`. Google is telling us it is
      * rate-limiting; continuing to page would make that worse and can get the session throttled
@@ -387,15 +405,34 @@ export class RcsReconciler implements Service {
         this.#timer.unref?.();
     }
 
+    /**
+     * Verify the paired-phone namespace once during ordered startup, before RCS producers start.
+     * This deliberately returns false instead of failing the whole daemon when the optional
+     * sidecar is unavailable; the process-local data gate remains closed and periodic ticks retry.
+     */
+    async establishInitialPhoneEpoch(resetPhoneEpoch: (phoneId: string) => Promise<boolean>): Promise<boolean> {
+        this.#deps.phoneEpochGate.close();
+        try {
+            if (!this.#deps.enabled() || !this.#deps.source.isRunning()) return false;
+            const identity = await this.#establishPhoneEpoch(
+                this.#reconcileGeneration,
+                AbortSignal.timeout(INITIAL_PHONE_IDENTITY_TIMEOUT_MS),
+                resetPhoneEpoch
+            );
+            return identity !== undefined;
+        } catch (error) {
+            this.#deps.phoneEpochGate.close();
+            this.#logPassFailure(error);
+            return false;
+        }
+    }
+
     async stop(): Promise<void> {
         this.#stopped = true;
         this.#beginPause();
         if (this.#timer) clearInterval(this.#timer);
         this.#timer = null;
-        const drained = await settlesWithin(
-            this.#activeTick ? [this.#activeTick] : [],
-            RCS_RECONCILE_PAUSE_TIMEOUT_MS
-        );
+        const drained = await settlesWithin(this.#activeTick ? [this.#activeTick] : [], RCS_RECONCILE_PAUSE_TIMEOUT_MS);
         if (!drained) throw new Error("RCS reconciler shutdown did not complete");
     }
 
@@ -404,6 +441,17 @@ export class RcsReconciler implements Service {
         const boundedTimeout = positiveSafeInteger(timeoutMs, "RCS reconciler pause timeout");
         this.#beginPause();
         return await settlesWithin(this.#activeTick ? [this.#activeTick] : [], boundedTimeout);
+    }
+
+    /**
+     * Synchronously revoke an accepted pass after RCS is disabled without claiming the shared
+     * pause state. A later re-enable can run a fresh generation, while a response that ignored
+     * abort can no longer write or enqueue media work.
+     */
+    invalidateInFlight(): void {
+        this.#reconcileGeneration += 1;
+        this.#resetHealthEvidence();
+        this.#requestAbort?.abort();
     }
 
     /** Resume with a fresh generation; a late pre-pause request remains permanently stale. */
@@ -428,11 +476,7 @@ export class RcsReconciler implements Service {
             // Read each authority once even when the other accessor is unavailable.
         }
         if (enabled === null || reconcileEnabled === null) {
-            return rcsReconcilerHealth(
-                "unhealthy",
-                "required",
-                "RCS reconciliation configuration is unavailable"
-            );
+            return rcsReconcilerHealth("unhealthy", "required", "RCS reconciliation configuration is unavailable");
         }
 
         const required = enabled && reconcileEnabled;
@@ -443,11 +487,7 @@ export class RcsReconciler implements Service {
                 : rcsReconcilerHealth("healthy", "optional", "RCS reconciliation is disabled");
         }
         if (this.#stopped || this.#timer === null) {
-            return rcsReconcilerHealth(
-                "unhealthy",
-                "required",
-                "RCS reconciliation is unavailable"
-            );
+            return rcsReconcilerHealth("unhealthy", "required", "RCS reconciliation is unavailable");
         }
 
         let sidecarRunning = false;
@@ -457,11 +497,7 @@ export class RcsReconciler implements Service {
             // A throwing availability boundary is unavailable, not public diagnostic text.
         }
         if (!sidecarRunning) {
-            return rcsReconcilerHealth(
-                "unhealthy",
-                "required",
-                "RCS reconciliation sidecar is unavailable"
-            );
+            return rcsReconcilerHealth("unhealthy", "required", "RCS reconciliation sidecar is unavailable");
         }
         if (this.#paused) {
             return rcsReconcilerHealth("degraded", "required", "RCS reconciliation is paused");
@@ -475,24 +511,12 @@ export class RcsReconciler implements Service {
             return rcsReconcilerHealth("degraded", "required", "RCS reconciliation is pending");
         }
         if (outcome.outcome === "failed") {
-            return rcsReconcilerHealth(
-                "degraded",
-                "required",
-                "RCS reconciliation failed and will retry"
-            );
+            return rcsReconcilerHealth("degraded", "required", "RCS reconciliation failed and will retry");
         }
         if (outcome.outcome === "incomplete") {
-            return rcsReconcilerHealth(
-                "degraded",
-                "required",
-                "RCS reconciliation is incomplete"
-            );
+            return rcsReconcilerHealth("degraded", "required", "RCS reconciliation is incomplete");
         }
-        return rcsReconcilerHealth(
-            "healthy",
-            "required",
-            "RCS reconciliation pass completed"
-        );
+        return rcsReconcilerHealth("healthy", "required", "RCS reconciliation pass completed");
     }
 
     #beginPause(): void {
@@ -518,11 +542,7 @@ export class RcsReconciler implements Service {
         this.#phaseHealth = { identity: null, inbox: null, archive: null };
     }
 
-    #recordHealthOutcome(
-        generation: number,
-        revision: number,
-        outcome: RcsReconcilePassOutcome
-    ): void {
+    #recordHealthOutcome(generation: number, revision: number, outcome: RcsReconcilePassOutcome): void {
         if (!this.#canReconcile(generation) || revision !== this.#healthRevision) return;
         this.#lastSettledHealthOutcome = { generation, revision, outcome };
     }
@@ -531,9 +551,7 @@ export class RcsReconciler implements Service {
         if (!complete || Object.values(this.#phaseHealth).some(value => value === false)) {
             return "incomplete";
         }
-        return this.#deps.cache.listSyncStates().some(state => state.outcome !== "clean")
-            ? "incomplete"
-            : "clean";
+        return this.#deps.cache.listSyncStates().some(state => state.outcome !== "clean") ? "incomplete" : "clean";
     }
 
     #logPassFailure(error: unknown): void {
@@ -555,7 +573,9 @@ export class RcsReconciler implements Service {
             this.#invalidateHealthOutcome();
             this.#throttled = on;
             this.#throttledAt = on ? this.#now() : 0;
-            this.#deps.logger.info(`rcs-reconcile: push throttle ${on ? "STARTED — pausing sweeps" : "ENDED — resuming"}`);
+            this.#deps.logger.info(
+                `rcs-reconcile: push throttle ${on ? "STARTED — pausing sweeps" : "ENDED — resuming"}`
+            );
             return;
         }
         this.#throttled = on;
@@ -592,28 +612,43 @@ export class RcsReconciler implements Service {
         if (this.#stopped || this.#paused) return;
         const generation = this.#reconcileGeneration;
         try {
-            if (!this.#deps.enabled() || !this.#deps.reconcileEnabled()) {
+            if (!this.#deps.enabled()) {
+                this.#deps.phoneEpochGate.close();
                 this.#invalidateHealthOutcome();
                 return;
             }
             if (!this.#deps.source.isRunning()) {
-                this.#invalidateHealthOutcome();
-                return;
-            }
-            if (this.#throttleActive()) {
+                this.#deps.phoneEpochGate.close();
                 this.#invalidateHealthOutcome();
                 return;
             }
             if (!this.#canReconcile(generation)) return;
             if (this.#activeTick) return; // a previous tick is still working; never overlap
 
+            const reconcileEnabled = this.#deps.reconcileEnabled();
             const revision = ++this.#healthRevision;
             const requestAbort = new AbortController();
-            this.#sweeping = true;
             const task = (async (): Promise<void> => {
                 let outcome: RcsReconcilePassOutcome = "failed";
                 try {
-                    outcome = await this.#runPass(generation, requestAbort.signal);
+                    const identity = await this.#establishPhoneEpoch(generation, requestAbort.signal);
+                    if (!identity) {
+                        outcome = "incomplete";
+                        return;
+                    }
+                    if (identity.reset) this.#phoneEpochDiscoveryPending = true;
+                    // Identity cleanup is a safety boundary, not optional history recovery. Keep
+                    // observing it while the heavier discovery/sweep feature flag is off.
+                    if (!reconcileEnabled) {
+                        outcome = "clean";
+                        return;
+                    }
+                    if (this.#throttleActive()) {
+                        outcome = "incomplete";
+                        return;
+                    }
+                    this.#sweeping = true;
+                    outcome = await this.#runPass(generation, requestAbort.signal, identity.phoneId);
                 } catch (error) {
                     outcome = "failed";
                     if (this.#canReconcile(generation) && !requestAbort.signal.aborted) {
@@ -641,59 +676,109 @@ export class RcsReconciler implements Service {
         }
     }
 
-    async #runPass(
+    /** Establish one durable phone namespace before any discovery or sweep can write. */
+    async #establishPhoneEpoch(
         generation: number,
-        signal: AbortSignal
-    ): Promise<Exclude<RcsReconcilePassOutcome, "failed">> {
-        const now = this.#now();
-        let complete = true;
-
-        // 1. IDENTITY. A different phone means a different message-id space entirely; comparing
-        //    watermarks across a re-pair would suppress sweeps for conversations we hold nothing
-        //    for. Reset rather than reason about incomparable numbers.
-        // Each phase is isolated. Previously these awaits were bare, so a single 502 on the
-        // slowest, most failure-prone request in the system discarded identity checking,
-        // discovery AND all three sweeps for the tick — the whole pass, every time. Prod showed
-        // exactly that: zero sweep lines on every tick that logged `pass failed`.
-        let status: unknown = null;
+        signal: AbortSignal,
+        resetPhoneEpoch: (phoneId: string) => Promise<boolean> = this.#deps.resetPhoneEpoch
+    ): Promise<{ phoneId: string; reset: boolean } | undefined> {
+        let status: unknown;
         try {
             status = await this.#json("/status", signal);
         } catch (error) {
-            if (!this.#canReconcile(generation)) return "incomplete";
-            complete = false;
+            if (!this.#canReconcile(generation)) return undefined;
+            this.#deps.phoneEpochGate.close();
             this.#phaseHealth.identity = false;
-            // An unknown phone id only disables the re-pair watermark reset below; sweeping the
-            // conversations we already know about is still worth doing.
             this.#deps.logger.warn(
-                `rcs-reconcile: identity check failed; continuing without it; ${formatSafeErrorMetadata(error)}`
+                `rcs-reconcile: identity check failed; postponing local writes; ${formatSafeErrorMetadata(error)}`
             );
+            return undefined;
         }
-        if (!this.#canReconcile(generation)) return "incomplete";
+        if (!this.#canReconcile(generation) || signal.aborted) return undefined;
+
         const phoneId = classifyStatusPhoneId(status);
         if (!phoneId) {
-            complete = false;
+            this.#deps.phoneEpochGate.close();
             this.#phaseHealth.identity = false;
-        } else {
-            this.#phaseHealth.identity = true;
+            return undefined;
         }
-        if (phoneId) {
-            const persistedIdentityChanged = this.#knownPhoneId === "" && this.#deps.cache
-                .listSyncStates()
-                .some(state => state.phoneId !== "" && (
-                    !isBoundedRcsPhoneId(state.phoneId) || state.phoneId !== phoneId
-                ));
-            if (persistedIdentityChanged || (this.#knownPhoneId !== "" && phoneId !== this.#knownPhoneId)) {
-                this.#deps.logger.warn("rcs-reconcile: phone identity changed; resetting every watermark");
-                this.#deps.cache.resetWatermarksForPhone(phoneId);
-            }
-            this.#knownPhoneId = phoneId;
+        this.#phaseHealth.identity = true;
+        const maintenancePending = this.#phoneEpochMaintenanceTarget === phoneId;
+        if (!maintenancePending && this.#deps.cache.phoneEpochDisposition(phoneId) === "current") {
+            this.#openPhoneEpoch(phoneId);
+            return { phoneId, reset: false };
         }
+
+        this.#deps.phoneEpochGate.close();
+        // Set this before the callback. Database rotation can commit the new marker and then throw
+        // while fsyncing or resuming writers; a marker-only check must not skip that recovery.
+        this.#phoneEpochMaintenanceTarget = phoneId;
+        this.#deps.logger.warn("rcs-reconcile: phone identity changed; clearing the prior local RCS epoch");
+        const reset = await resetPhoneEpoch(phoneId);
+        if (!this.#canReconcile(generation) || signal.aborted) return undefined;
+        if (!reset) {
+            this.#phaseHealth.identity = false;
+            this.#deps.logger.warn("rcs-reconcile: phone-epoch cleanup is busy; retrying next tick");
+            return undefined;
+        }
+        if (this.#deps.cache.phoneEpochDisposition(phoneId) !== "current") {
+            this.#phaseHealth.identity = false;
+            throw new Error("RCS phone-epoch cleanup did not establish the current identity");
+        }
+        this.#phoneEpochMaintenanceTarget = "";
+        let confirmedStatus: unknown;
+        try {
+            confirmedStatus = await this.#json("/status", signal);
+        } catch (error) {
+            if (!this.#canReconcile(generation)) return undefined;
+            this.#phaseHealth.identity = false;
+            this.#deps.logger.warn(
+                `rcs-reconcile: identity recheck failed after cleanup; postponing local writes; ${formatSafeErrorMetadata(error)}`
+            );
+            return undefined;
+        }
+        if (!this.#canReconcile(generation) || signal.aborted) return undefined;
+        if (classifyStatusPhoneId(confirmedStatus) !== phoneId) {
+            this.#phaseHealth.identity = false;
+            this.#deps.logger.warn("rcs-reconcile: phone identity changed during cleanup; retrying safely");
+            return undefined;
+        }
+        this.#resetPhoneEpochSignals();
+        this.#openPhoneEpoch(phoneId);
+        return { phoneId, reset: true };
+    }
+
+    /** Drop alert-derived state that belonged to the prior, now-erased phone namespace. */
+    #resetPhoneEpochSignals(): void {
+        this.#throttled = false;
+        this.#throttledAt = 0;
+        this.#discoveryHint = false;
+    }
+
+    #openPhoneEpoch(phoneId: string): void {
+        this.#deps.phoneEpochGate.open(phoneId);
+        try {
+            this.#deps.onPhoneEpochReady?.();
+        } catch (error) {
+            this.#deps.phoneEpochGate.close();
+            throw error;
+        }
+    }
+
+    async #runPass(
+        generation: number,
+        signal: AbortSignal,
+        phoneId: string
+    ): Promise<Exclude<RcsReconcilePassOutcome, "failed">> {
+        const now = this.#now();
+        let complete = true;
 
         // 2. DISCOVER, on its own slower cadence (or immediately on a hint).
         const discoveryEveryMs = (this.#deps.discoveryMinutes?.() ?? DEFAULT_DISCOVERY_MINUTES) * 60_000;
         const convs: RcsSidecarConversation[] = [];
         let discovered = false;
-        if (this.#discoveryHint || now - this.#lastDiscoveryAt >= discoveryEveryMs) {
+        const forceEpochDiscovery = this.#phoneEpochDiscoveryPending;
+        if (forceEpochDiscovery || this.#discoveryHint || now - this.#lastDiscoveryAt >= discoveryEveryMs) {
             const consumedDiscoveryHint = this.#discoveryHint;
             // Clear before awaiting so a newer alert can independently request another pass.
             this.#discoveryHint = false;
@@ -720,7 +805,7 @@ export class RcsReconciler implements Service {
             }
             // ARCHIVE is invisible to everything else in the system. Once a day is enough to stop
             // an archived-then-active thread being permanently unreachable.
-            if (now - this.#lastArchiveAt >= ARCHIVE_SWEEP_INTERVAL_MS) {
+            if (forceEpochDiscovery || now - this.#lastArchiveAt >= ARCHIVE_SWEEP_INTERVAL_MS) {
                 try {
                     convs.push(...(await this.#discover("archive", phoneId, generation, signal)));
                     if (!this.#canReconcile(generation)) return "incomplete";
@@ -736,6 +821,9 @@ export class RcsReconciler implements Service {
                         `rcs-reconcile: archive discovery failed; retrying next tick; ${formatSafeErrorMetadata(error)}`
                     );
                 }
+            }
+            if (forceEpochDiscovery && this.#phaseHealth.inbox === true && this.#phaseHealth.archive === true) {
+                this.#phoneEpochDiscoveryPending = false;
             }
         }
         if (!discovered) {
@@ -806,7 +894,8 @@ export class RcsReconciler implements Service {
                 item.decision.deep,
                 item.decision.reason,
                 generation,
-                signal
+                signal,
+                phoneId
             );
             recoveredTotal += result.recovered;
             if (!result.complete) complete = false;
@@ -825,10 +914,7 @@ export class RcsReconciler implements Service {
         generation: number,
         signal: AbortSignal
     ): Promise<RcsSidecarConversation[]> {
-        const value = await this.#json(
-            `/conversations?count=${DISCOVERY_COUNT}&folder=${folder}`,
-            signal
-        );
+        const value = await this.#json(`/conversations?count=${DISCOVERY_COUNT}&folder=${folder}`, signal);
         if (!this.#canReconcile(generation)) return [];
         const rows = classifyDiscoverySnapshot(value);
         if (!rows) throw new Error(INVALID_DISCOVERY_SNAPSHOT_MESSAGE);
@@ -866,7 +952,8 @@ export class RcsReconciler implements Service {
         deep: boolean,
         reason: SweepReason | undefined,
         generation: number,
-        signal: AbortSignal
+        signal: AbortSignal,
+        phoneId: string
     ): Promise<RcsReconcileSweepResult> {
         const convId = conv.conversationID;
         const state = this.#deps.cache.getSyncState(convId);
@@ -942,14 +1029,17 @@ export class RcsReconciler implements Service {
                     }
                     const core = classifyRcsSidecarMessageCore(value);
                     if (!core) throw new Error(INVALID_RECOVERY_PAGE_MESSAGE);
-                    let m: RcsSidecarMessage = core;
+                    if (core.phoneID !== undefined && core.phoneID !== phoneId) {
+                        throw new Error(INVALID_RECOVERY_PAGE_MESSAGE);
+                    }
+                    let m: RcsSidecarMessage = { ...core, phoneID: phoneId };
                     // Keep tombstone handling ahead of reaction classification: a deleted row is
                     // deliberately ignored even when its optional reaction field is malformed.
                     if (core.statusRaw !== "MESSAGE_DELETED") {
                         const reactionSnapshot = classifyRcsSidecarReactionSnapshot(value);
                         if (!reactionSnapshot) throw new Error(INVALID_RECOVERY_REACTIONS_MESSAGE);
                         if (reactionSnapshot.present) {
-                            m = { ...core, reactions: reactionSnapshot.reactions };
+                            m = { ...m, reactions: reactionSnapshot.reactions };
                         }
                     }
                     classifiedMessages.push(m);

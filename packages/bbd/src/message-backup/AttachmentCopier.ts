@@ -75,7 +75,9 @@ export class AttachmentCopier {
             root = resolved;
         }
         this.#attachmentRoot = root;
-        const streamer = new AttachmentStreamer(db, attachmentRoot);
+        // Backups are intentional archives: unlike public attachment routes, they preserve bytes
+        // after a parent enters Recently Deleted (and never remove an already archived file).
+        const streamer = new AttachmentStreamer(db, attachmentRoot, { includeRecoverableMessages: true });
         this.#openAttachmentForRead = options.openAttachmentForRead ?? (guid => streamer.openForRead(guid));
         this.#closeAttachment = options.closeAttachment ?? (fd => fs.closeSync(fd));
         this.#beforeDestinationCommit = options.beforeDestinationCommit;

@@ -35,10 +35,7 @@ export function normalizeCredentialFreeSmbUrl(value: unknown): string | null {
           : `smb://${slashes}`;
     const authorityStart = candidate.indexOf("//") + 2;
     const authorityEnd = candidate.indexOf("/", authorityStart);
-    const rawAuthority = candidate.slice(
-        authorityStart,
-        authorityEnd === -1 ? candidate.length : authorityEnd
-    );
+    const rawAuthority = candidate.slice(authorityStart, authorityEnd === -1 ? candidate.length : authorityEnd);
     // WHATWG URL parsing drops an empty `@` marker, so inspect the raw authority as well as the
     // parsed username/password. An `@` in the share path remains a valid ordinary path byte.
     // Percent encoding is useful in a share path, but has no required hostname compatibility use
@@ -64,7 +61,10 @@ export function normalizeCredentialFreeSmbUrl(value: unknown): string | null {
         return null;
     }
 
-    const withoutScheme = slashes.replace(/^smb:\/\//iu, "").replace(/^\/\//u, "").replace(/\/+$/u, "");
+    const withoutScheme = slashes
+        .replace(/^smb:\/\//iu, "")
+        .replace(/^\/\//u, "")
+        .replace(/\/+$/u, "");
     return `smb://${withoutScheme}`;
 }
 
@@ -178,18 +178,17 @@ const PUBLIC_TOP_LEVEL_KEYS = [
 ] as const satisfies readonly (keyof Config)[];
 
 const CONFIG_NOTIFICATION_CONTAINER_KEYS = ["notifications"] as const satisfies readonly (keyof Config)[];
-const NOTIFICATION_CONTAINER_KEYS = ["fcm", "webpush"] as const satisfies readonly (
-    keyof Config["notifications"]
-)[];
-const PUBLIC_NOTIFICATION_KEYS = ["defaultProvider"] as const satisfies readonly (
-    keyof Config["notifications"]
-)[];
-const PUBLIC_FCM_KEYS = ["enabled", "oauthClientId"] as const satisfies readonly (
-    keyof Config["notifications"]["fcm"]
-)[];
-const PUBLIC_WEBPUSH_KEYS = ["enabled", "vapidPublicKey", "vapidSubject"] as const satisfies readonly (
-    keyof Config["notifications"]["webpush"]
-)[];
+const NOTIFICATION_CONTAINER_KEYS = ["fcm", "webpush"] as const satisfies readonly (keyof Config["notifications"])[];
+const PUBLIC_NOTIFICATION_KEYS = ["defaultProvider"] as const satisfies readonly (keyof Config["notifications"])[];
+const PUBLIC_FCM_KEYS = [
+    "enabled",
+    "oauthClientId"
+] as const satisfies readonly (keyof Config["notifications"]["fcm"])[];
+const PUBLIC_WEBPUSH_KEYS = [
+    "enabled",
+    "vapidPublicKey",
+    "vapidSubject"
+] as const satisfies readonly (keyof Config["notifications"]["webpush"])[];
 
 /** Copy only own fields named by a reviewed schema; malformed/non-object input is rejected. */
 function pickOwn(source: unknown, keys: readonly string[]): Record<string, unknown> | null {
@@ -225,6 +224,9 @@ function pickOwn(source: unknown, keys: readonly string[]): Record<string, unkno
  */
 export function sanitizeConfig(config: Config): Record<string, unknown> {
     const out = pickOwn(config, PUBLIC_TOP_LEVEL_KEYS) ?? {};
+    // `password` may be plaintext only while migrating an old database, or a non-secret internal
+    // configured marker after the one-way verifier migration. Publish only this boolean.
+    out.passwordConfigured = config.password.length > 0;
     const canonicalSmbUrl = normalizeCredentialFreeSmbUrl(out.messageBackupSmbUrl);
     if (canonicalSmbUrl === null || canonicalSmbUrl === "") out.messageBackupSmbUrl = "";
 

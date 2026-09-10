@@ -28,6 +28,8 @@ const TLS_CONFIG_SAVE_CONFIRMED =
     'HTTPS settings saved. Most changes take effect after a server restart; this does not confirm what the HTTPS listener is currently serving.';
 const TLS_CONFIG_SAVE_ERROR =
     'An HTTPS setting change could not be confirmed. The dashboard restored the previous confirmed value, but the server may already have saved the change. Reload or re-save the settings before issuing or renewing a certificate.';
+export const TLS_STATUS_VISIBLE_TIMEOUT_MS = 4_000;
+const TLS_STATUS_VISIBLE_TIMEOUT = new Error('TLS status visible timeout');
 const TLS_CONFIG_KEYS = [
     'tls_enabled',
     'tls_mode',
@@ -39,6 +41,22 @@ const TLS_CONFIG_KEYS = [
     'tls_key_path'
 ] as const satisfies readonly ConfigKey[];
 type TlsStatusRefreshReason = 'initial' | 'manual' | 'issuance-recovery';
+
+/** Release read-only UI state without retrying or pretending the physical request was cancelled. */
+const readTlsStatusWithVisibleTimeout = async (): Promise<TlsRuntimeStatus> => {
+    let timeoutId: ReturnType<typeof setTimeout> | undefined;
+    const physicalRequest = Promise.resolve().then(() => adminContractClient.getTlsStatus());
+    try {
+        return await Promise.race([
+            physicalRequest,
+            new Promise<never>((_resolve, reject) => {
+                timeoutId = setTimeout(() => reject(TLS_STATUS_VISIBLE_TIMEOUT), TLS_STATUS_VISIBLE_TIMEOUT_MS);
+            })
+        ]);
+    } finally {
+        if (timeoutId !== undefined) clearTimeout(timeoutId);
+    }
+};
 
 /** Format an ISO expiry as a friendly date + an "in N days" / "expired" hint. */
 function expiryLabel(iso: string | null): { text: string; known: boolean; soon: boolean; expired: boolean } {
@@ -113,6 +131,7 @@ export const TlsField = (): React.JSX.Element => {
     const issueButtonRef = useRef<HTMLButtonElement>(null);
     const statusRegionRef = useRef<HTMLDivElement>(null);
     const restoreIssueFocusRef = useRef(false);
+    const mountedRef = useRef(false);
     const statusRequestVersion = useRef(0);
     const statusRequestRef = useRef<Promise<TlsRuntimeStatus> | null>(null);
     const manualStatusAdmissionRef = useRef(false);
@@ -146,6 +165,7 @@ export const TlsField = (): React.JSX.Element => {
 
     const refreshStatus = useCallback(async (reason: TlsStatusRefreshReason): Promise<void> => {
         const manual = reason === 'manual';
+        if (!mountedRef.current) return;
         if (
             manual &&
             (manualStatusAdmissionRef.current ||
@@ -170,7 +190,7 @@ export const TlsField = (): React.JSX.Element => {
                     !configSaveAdmittedRef.current &&
                     !configSaveInProgressRef.current
                 ) {
-                    request = Promise.resolve().then(() => adminContractClient.getTlsStatus());
+                    request = readTlsStatusWithVisibleTimeout();
                     statusRequestRef.current = request;
                 }
             } finally {
@@ -178,7 +198,7 @@ export const TlsField = (): React.JSX.Element => {
             }
             if (request === null) return;
         } else {
-            request = Promise.resolve().then(() => adminContractClient.getTlsStatus());
+            request = readTlsStatusWithVisibleTimeout();
             statusRequestRef.current = request;
         }
         const version = ++statusRequestVersion.current;
@@ -186,18 +206,26 @@ export const TlsField = (): React.JSX.Element => {
         setStatusError(null);
         try {
             const nextStatus = await request;
-            if (version !== statusRequestVersion.current) return;
+            if (!mountedRef.current || version !== statusRequestVersion.current) return;
             setStatus(nextStatus);
         } catch {
-            if (version !== statusRequestVersion.current) return;
+            if (!mountedRef.current || version !== statusRequestVersion.current) return;
             setStatusError(CERTIFICATE_STATUS_ERROR);
         } finally {
             if (statusRequestRef.current === request) statusRequestRef.current = null;
-            if (version === statusRequestVersion.current) setStatusPending(false);
+            if (mountedRef.current && version === statusRequestVersion.current) setStatusPending(false);
         }
     }, []);
     useEffect(() => {
+        mountedRef.current = true;
         void refreshStatus('initial');
+        return () => {
+            mountedRef.current = false;
+            statusRequestVersion.current += 1;
+            statusRequestRef.current = null;
+            manualStatusAdmissionRef.current = false;
+            restoreIssueFocusRef.current = false;
+        };
     }, [refreshStatus]);
     useEffect(() => {
         if (issuing || !restoreIssueFocusRef.current) return;
@@ -222,7 +250,8 @@ export const TlsField = (): React.JSX.Element => {
     };
 
     const issueLetsEncrypt = async (): Promise<void> => {
-        if (issuingRef.current || configSaveAdmittedRef.current || configBlocksCertificate) return;
+        if (!mountedRef.current || issuingRef.current || configSaveAdmittedRef.current || configBlocksCertificate)
+            return;
         const missingDomain = domainInput.trim().length === 0;
         const missingEmail = emailInput.trim().length === 0;
         setDomainError(missingDomain ? 'Enter a domain.' : '');
@@ -244,6 +273,7 @@ export const TlsField = (): React.JSX.Element => {
                 email: emailInput.trim(),
                 staging: acmeStaging
             });
+            if (!mountedRef.current) return;
             if (issuanceVersion === statusRequestVersion.current) {
                 setStatus(result.status);
                 setStatusError(null);
@@ -255,6 +285,7 @@ export const TlsField = (): React.JSX.Element => {
                 description: 'Certificate issued. Check HTTPS status.'
             });
         } catch (error) {
+            if (!mountedRef.current) return;
             let type: string | undefined;
             try {
                 if (error instanceof ApiError) type = error.type;
@@ -271,12 +302,12 @@ export const TlsField = (): React.JSX.Element => {
                           ? CERTIFICATE_ISSUANCE_UNCONFIRMED
                           : CERTIFICATE_ISSUANCE_ERROR
             });
-            if (issuanceVersion === statusRequestVersion.current) {
+            if (mountedRef.current && issuanceVersion === statusRequestVersion.current) {
                 await refreshStatus('issuance-recovery');
             }
         } finally {
             issuingRef.current = false;
-            setIssuing(false);
+            if (mountedRef.current) setIssuing(false);
         }
     };
 

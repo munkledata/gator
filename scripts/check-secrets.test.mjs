@@ -44,21 +44,18 @@ test("does not fire on code that merely NAMES secret keys — the whole codebase
     assert.deepEqual(scanDiff(diff("packages/bbd/src/config/sanitize.ts", ...lines)), []);
 });
 
-test("allowlisted paths (the audit report describing the incident) are skipped", () => {
-    const f = scanDiff(diff("SECURITY_AUDIT_2026-07-30.md", "leaked cookie set: __Secure-3PSID=g.a000_examplevaluehere123456"));
-    assert.deepEqual(f, []);
+test("incident reports are scanned rather than blanket allowlisted", () => {
+    const f = scanDiff(
+        diff("SECURITY_AUDIT_2026-07-30.md", "leaked cookie set: __Secure-3PSID=g.a000_examplevaluehere123456")
+    );
+    assert.equal(f.length, 1);
+    assert.equal(f[0].rule, "Google auth cookie");
 });
 
 test("allows the exact Keychain integration fixture without exempting neighboring tests", () => {
     const fixtureLine = ['const value = "-----BEGIN ', 'PRIVATE KEY-----";'].join("");
-    assert.deepEqual(
-        scanDiff(diff("packages/bbd/test/secretStore.keychain.integration.ts", fixtureLine)),
-        []
-    );
-    assert.equal(
-        scanDiff(diff("packages/bbd/test/unreviewed.keychain.integration.ts", fixtureLine)).length,
-        1
-    );
+    assert.deepEqual(scanDiff(diff("packages/bbd/test/secretStore.keychain.integration.ts", fixtureLine)), []);
+    assert.equal(scanDiff(diff("packages/bbd/test/unreviewed.keychain.integration.ts", fixtureLine)).length, 1);
 });
 
 test("ignores removed lines and unstaged context — only ADDED lines count", () => {

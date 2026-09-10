@@ -32,6 +32,25 @@ import { PageTitle, SectionTitle } from 'app/components/PageHeading';
 import { PagePagination } from 'app/components/PagePagination';
 
 const perPage = 25;
+const CONTACTS_VISIBLE_TIMEOUT_MS = 4_000;
+const CONTACTS_VISIBLE_TIMEOUT = Symbol('contacts-visible-timeout');
+
+/**
+ * Bound visible loading without claiming that the uncancellable physical read stopped. Promise.race
+ * keeps observing that read after the timeout, but its late settlement cannot regain caller authority.
+ * The caller's existing generation fence still orders overlapping logical loads.
+ */
+const withContactsVisibleTimeout = async <T,>(request: Promise<T>): Promise<T> => {
+    let timeoutId: ReturnType<typeof setTimeout> | undefined;
+    const timeout = new Promise<never>((_resolve, reject) => {
+        timeoutId = setTimeout(() => reject(CONTACTS_VISIBLE_TIMEOUT), CONTACTS_VISIBLE_TIMEOUT_MS);
+    });
+    try {
+        return await Promise.race([request, timeout]);
+    } finally {
+        if (timeoutId !== undefined) clearTimeout(timeoutId);
+    }
+};
 
 const buildIdentifier = (contact: ContactItem) => {
     const addresses = [...contact.phoneNumbers, ...contact.emails];
@@ -69,8 +88,10 @@ export const ContactsLayout = (): React.JSX.Element => {
     const permissionsButtonRef = useRef<HTMLButtonElement | null>(null);
     const permissionGenerationRef = useRef(0);
     const permissionMountedRef = useRef(true);
+    const permissionPromptInFlightRef = useRef(false);
     const [manageMenuOpen, setManageMenuOpen] = useState(false);
     const [permissionsMenuOpen, setPermissionsMenuOpen] = useState(false);
+    const [permissionPromptInFlight, setPermissionPromptInFlight] = useState(false);
     const [contacts, setContacts] = useState<ContactItem[]>([]);
     const [loadError, setLoadError] = useState<string | null>(null);
     const [permission, setPermission] = useState((): PermissionViewStatus => {
@@ -118,12 +139,22 @@ export const ContactsLayout = (): React.JSX.Element => {
     }, []);
 
     const refreshPermissionStatus = useCallback((manual = false): Promise<void> => {
-        return runPermissionRequest(getContactPermissionStatus, manual);
+        return runPermissionRequest(
+            () => withContactsVisibleTimeout(getContactPermissionStatus()),
+            manual
+        );
     }, [runPermissionRequest]);
 
-    const requestPermission = (): Promise<void> => {
-        if (!canRequestPermission) return Promise.resolve();
-        return runPermissionRequest(requestContactPermission, true);
+    const requestPermission = async (): Promise<void> => {
+        if (!canRequestPermission || permissionPromptInFlightRef.current) return;
+        permissionPromptInFlightRef.current = true;
+        setPermissionPromptInFlight(true);
+        try {
+            await runPermissionRequest(requestContactPermission, true);
+        } finally {
+            permissionPromptInFlightRef.current = false;
+            if (permissionMountedRef.current) setPermissionPromptInFlight(false);
+        }
     };
 
     const loadContacts = useCallback(async (
@@ -144,7 +175,7 @@ export const ContactsLayout = (): React.JSX.Element => {
         setIsLoading(true);
         setLoadError(null);
         try {
-            const listed = await getContacts();
+            const listed = await withContactsVisibleTimeout(getContacts());
             if (generation !== loadGenerationRef.current) return;
             setContacts(listed);
             if (showToast) {
@@ -283,7 +314,12 @@ export const ContactsLayout = (): React.JSX.Element => {
                             >
                                 Refresh Permission Status
                             </Menu.Item>
-                            {(canRequestPermission && permission !== null && permission !== 'authorized') ? (
+                            {(
+                                canRequestPermission &&
+                                !permissionPromptInFlight &&
+                                permission !== null &&
+                                permission !== 'authorized'
+                            ) ? (
                                 <Menu.Item
                                     type='button'
                                     leftSection={<BsUnlockFill aria-hidden='true' focusable='false' />}

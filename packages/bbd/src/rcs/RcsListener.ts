@@ -4,16 +4,19 @@ import type { HealthStatus, Service } from "../core/lifecycle";
 import { EventBus } from "../core/bus";
 import { formatSafeErrorMetadata } from "../core/safeError";
 import type { RcsCacheStore } from "./RcsCacheStore";
-import type { RcsSidecarConversation, RcsSidecarMessage, RcsSidecarReaction } from "./rcsTypes";
+import type {
+    CachedRcsSidecarMessage,
+    RcsSidecarConversation,
+    RcsSidecarMessage,
+    RcsSidecarReaction
+} from "./rcsTypes";
 import {
+    exactRcsAttemptCorrelation,
     parseRcsAttemptCorrelation,
     type RcsAttemptCorrelation
 } from "./rcsAttemptCorrelation";
 import type { ChatV1 } from "@bluebubbles/protocol";
-import {
-    classifyRcsSidecarMessageCore,
-    classifyRcsSidecarReactionSnapshot
-} from "./rcsMessageClassification";
+import { classifyRcsSidecarMessageCore, classifyRcsSidecarReactionSnapshot } from "./rcsMessageClassification";
 import { classifyRcsSidecarConversation } from "./rcsConversationClassification";
 import {
     mapRcsConversationToChat,
@@ -314,7 +317,8 @@ export interface RcsFanoutSinks {
         bubbleGuid: string,
         chatGuid: string,
         errorCode: number,
-        attemptGuid?: string
+        attemptGuid?: string,
+        clientAttemptGeneration?: number
     ) => void;
 }
 
@@ -322,6 +326,12 @@ export interface RcsListenerDeps {
     source: RcsEventSource;
     /** Live config gate (`rcsEnabled`) — no connection is opened while disabled. */
     enabled: () => boolean;
+    /** Process-local proof that the cache is bound to a phone verified during this boot. */
+    identityReady: () => boolean;
+    /** Reject phone-stamped frames from any namespace other than the verified phone. */
+    acceptsPhone: (phoneId: unknown) => boolean;
+    /** The exact phone identity accepted by the current process, when verified. */
+    currentPhoneId: () => string | undefined;
     cache: RcsCacheStore;
     fanout: RcsFanoutSinks;
     logger: Logger;
@@ -420,7 +430,9 @@ export class RcsListener implements Service {
     readonly #queuedBackfillIds = new Set<string>();
     #activeBackfillId: string | null = null;
     #activeBackfillRetryRequested = false;
+    #orphanRepairPending = true;
     #wakeLoop: (() => void) | null = null;
+    #phoneEpochWakePending = false;
     /** The most recent `alertType` seen on the stream — surfaced in the server-health `rcs` block. */
     #lastAlert: string | null = null;
     /** The down-alert type we last pushed for, so we don't re-notify until a recovery clears it. */
@@ -484,19 +496,8 @@ export class RcsListener implements Service {
         this.#stopped = false;
         this.#paused = false;
         this.#acceptingFanout = true;
-        // One-shot repair for threads that only ever existed as an in-memory DTO (see
-        // #syntheticConv). Cheap — a single grouped anti-join — and a no-op once clean. Guarded
-        // so a cache problem can never stop the listener from starting.
-        try {
-            const repaired = this.#deps.cache.repairOrphanedConversations();
-            if (repaired.length > 0) {
-                this.#deps.logger.warn(
-                    `rcs-listener: orphan repair complete; repairedCount=${retainedLogCount(repaired.length)}`
-                );
-            }
-        } catch (e) {
-            this.#deps.logger.error(`rcs-listener: orphan repair failed; ${formatSafeErrorMetadata(e)}`);
-        }
+        this.#orphanRepairPending = true;
+        this.#repairOrphanedConversationsIfReady();
         // Detached: never block the daemon's ordered startup on a long-lived stream.
         this.#loop = this.#runForever().catch(e => {
             this.#deps.logger.warn(`rcs-listener: loop crashed; ${formatSafeErrorMetadata(e)}`);
@@ -527,7 +528,7 @@ export class RcsListener implements Service {
                 `rcs-listener: shutdown owned-task drain incomplete; status=${result.status}; ` +
                     `pendingCount=${retainedLogCount(result.pending)}; ` +
                     `timeoutMs=${retainedLogTimeoutMs(this.#ownedTaskDrainTimeoutMs)}`
-                );
+            );
         }
         if (incomplete) throw new Error("RCS listener shutdown did not complete");
     }
@@ -540,10 +541,14 @@ export class RcsListener implements Service {
     async pauseIngestion(timeoutMs = RCS_INGESTION_PAUSE_TIMEOUT_MS): Promise<boolean> {
         const boundedTimeout = positiveSafeInteger(timeoutMs, "RCS listener pause timeout");
         this.#beginPause();
-        return await settlesWithin(
-            [this.#consumeTask, this.#backfillTask].filter((task): task is Promise<void> => task !== null),
-            boundedTimeout
-        );
+        const [ingestionDrained, ownedTaskDrain] = await Promise.all([
+            settlesWithin(
+                [this.#consumeTask, this.#backfillTask].filter((task): task is Promise<void> => task !== null),
+                boundedTimeout
+            ),
+            this.#ownedTasks.drain({ timeoutMs: boundedTimeout })
+        ]);
+        return ingestionDrained && ownedTaskDrain.status === "drained";
     }
 
     /** Resume fresh-generation ingestion after an explicit local cleanup attempt. */
@@ -556,19 +561,43 @@ export class RcsListener implements Service {
         return true;
     }
 
+    /** Wake the reconnect loop as soon as the reconciler publishes a verified phone epoch. */
+    phoneEpochReady(): void {
+        this.#phoneEpochWakePending = true;
+        this.#wakeLoop?.();
+    }
+
+    /**
+     * Revoke the current sidecar child's stream/backfill generation without claiming the
+     * maintenance pause latch. A replacement child can reconnect automatically after its phone
+     * epoch is verified, while buffered frames from the retired child remain permanently stale.
+     */
+    invalidateInFlight(): void {
+        this.#ingestionGeneration += 1;
+        this.#lastAlert = null;
+        this.#pushedDownAlert = null;
+        this.#retireInFlightIngestion();
+    }
+
     #beginPause(): void {
         if (!this.#paused) {
             this.#paused = true;
             this.#ingestionGeneration += 1;
         }
+        this.#lastAlert = null;
+        this.#pushedDownAlert = null;
+        this.#acceptingFanout = false;
+        this.#retireInFlightIngestion();
+    }
+
+    #retireInFlightIngestion(): void {
         this.#backfillQueue.length = 0;
         this.#queuedBackfillIds.clear();
-        // Pause is the ownership barrier used before destructive unpair cleanup. Do not let an
-        // in-memory correlation outlive the cache rows or session generation it was learned from.
+        // Do not let an in-memory correlation outlive the sidecar child or cache generation it was
+        // learned from. Abort is best effort; the generation is the authoritative write barrier.
         this.#attemptByMessageKey.clear();
         this.#activeBackfillId = null;
         this.#activeBackfillRetryRequested = false;
-        this.#acceptingFanout = false;
         this.#abort?.abort();
         this.#backfillAbort?.abort();
         this.#connected = false;
@@ -576,7 +605,29 @@ export class RcsListener implements Service {
     }
 
     #canIngest(generation: number): boolean {
-        return !this.#stopped && !this.#paused && generation === this.#ingestionGeneration;
+        return (
+            !this.#stopped &&
+            !this.#paused &&
+            this.#deps.enabled() &&
+            this.#deps.identityReady() &&
+            generation === this.#ingestionGeneration
+        );
+    }
+
+    /** Run the one-shot cache repair only after this process has verified cache ownership. */
+    #repairOrphanedConversationsIfReady(): void {
+        if (!this.#orphanRepairPending || !this.#deps.identityReady()) return;
+        this.#orphanRepairPending = false;
+        try {
+            const repaired = this.#deps.cache.repairOrphanedConversations();
+            if (repaired.length > 0) {
+                this.#deps.logger.warn(
+                    `rcs-listener: orphan repair complete; repairedCount=${retainedLogCount(repaired.length)}`
+                );
+            }
+        } catch (e) {
+            this.#deps.logger.error(`rcs-listener: orphan repair failed; ${formatSafeErrorMetadata(e)}`);
+        }
     }
 
     health(): HealthStatus {
@@ -619,6 +670,13 @@ export class RcsListener implements Service {
             return {
                 ok: false,
                 detail: "rcs listener ingestion is paused",
+                classification: { state: "degraded", requirement }
+            };
+        }
+        if (!this.#deps.identityReady()) {
+            return {
+                ok: false,
+                detail: "rcs listener is waiting for paired-phone verification",
                 classification: { state: "degraded", requirement }
             };
         }
@@ -686,7 +744,9 @@ export class RcsListener implements Service {
     /** Reconnect loop: (re)open `/events` while enabled + running; back off between attempts. */
     async #runForever(): Promise<void> {
         while (!this.#stopped) {
-            if (!this.#paused && this.#deps.enabled() && this.#deps.source.isRunning()) {
+            this.#phoneEpochWakePending = false;
+            if (!this.#paused && this.#deps.enabled() && this.#deps.identityReady() && this.#deps.source.isRunning()) {
+                this.#repairOrphanedConversationsIfReady();
                 const generation = this.#ingestionGeneration;
                 const consumeTask = this.#consume(generation);
                 this.#consumeTask = consumeTask;
@@ -703,6 +763,9 @@ export class RcsListener implements Service {
             }
             this.#connected = false;
             if (this.#stopped) return;
+            // Do not miss a readiness notification delivered after the loop's gate check but
+            // before #sleep installs its wake callback.
+            if (this.#phoneEpochWakePending) continue;
             await this.#sleep(this.#reconnectMs);
         }
     }
@@ -732,10 +795,7 @@ export class RcsListener implements Service {
             const nextLength = pendingBytes + bytes.length;
             if (nextLength > this.#eventFrameMaxBytes) return false;
             if (nextLength > pending.length) {
-                const nextCapacity = Math.min(
-                    this.#eventFrameMaxBytes,
-                    Math.max(nextLength, pending.length * 2)
-                );
+                const nextCapacity = Math.min(this.#eventFrameMaxBytes, Math.max(nextLength, pending.length * 2));
                 const grown = new Uint8Array(nextCapacity);
                 grown.set(pending.subarray(0, pendingBytes));
                 pending = grown;
@@ -799,15 +859,17 @@ export class RcsListener implements Service {
                     this.#deps.logger.debug("rcs-listener: stream frame skipped; classification=invalid-message");
                     return;
                 }
+                if (!this.#deps.acceptsPhone(core.phoneID)) {
+                    this.#deps.logger.debug("rcs-listener: stream frame skipped; classification=wrong-phone-epoch");
+                    return;
+                }
                 this.#ingestMessage({ ...core, reactions: reactionSnapshot.reactions }, generation);
                 return;
             }
             case "conversation": {
                 const conversation = classifyRcsSidecarConversation(evt);
                 if (!conversation) {
-                    this.#deps.logger.debug(
-                        "rcs-listener: stream frame skipped; classification=invalid-conversation"
-                    );
+                    this.#deps.logger.debug("rcs-listener: stream frame skipped; classification=invalid-conversation");
                     return;
                 }
                 this.#deps.cache.upsertConversation(conversation);
@@ -855,11 +917,7 @@ export class RcsListener implements Service {
     }
 
     /** Remember one decoded outbound attempt, evicting the oldest in-memory entry past the cap. */
-    #rememberAttempt(
-        messageID: string,
-        phoneID: string | undefined,
-        attempt: RcsAttemptCorrelation
-    ): void {
+    #rememberAttempt(messageID: string, phoneID: string | undefined, attempt: RcsAttemptCorrelation): void {
         const key = this.#attemptKey(messageID, phoneID);
         // A message id belongs to one physical attempt. A later inconsistent frame must not relabel it.
         if (this.#attemptByMessageKey.has(key)) return;
@@ -873,12 +931,21 @@ export class RcsListener implements Service {
     /** Upsert a live message into the cache, then fan it out (new vs updated by first-sight). */
     #ingestMessage(msg: RcsSidecarMessage, generation: number): void {
         if (!this.#canIngest(generation) || !msg.messageID || !msg.conversationID) return;
+        const incomingAttempt = msg.senderIsMe ? parseRcsAttemptCorrelation(msg.tmpID) : undefined;
         let isNew: boolean;
         let changed: boolean;
         try {
             ({ isNew, changed } = this.#deps.cache.upsertMessage(msg));
         } catch (e) {
             this.#deps.logger.error(`rcs-listener: cache message upsert failed; ${formatSafeErrorMetadata(e)}`);
+            // A terminal exact-v2 frame remains authoritative even when SQLite is unavailable.
+            // Emit it before returning so the app can settle the optimistic bubble and the exact
+            // idempotency reservation can be released. Legacy/unscoped ownership stays untrusted.
+            this.#emitOutboundFailure(
+                msg,
+                rcsChatGuid(msg.conversationID),
+                exactRcsAttemptCorrelation(incomingAttempt)
+            );
             return;
         }
 
@@ -917,7 +984,6 @@ export class RcsListener implements Service {
 
         // Track the app + attempt identities for this OUTBOUND message so a later status-only
         // `failed` update (which libgm may send without tmpID) retains the exact attempt.
-        const incomingAttempt = msg.senderIsMe ? parseRcsAttemptCorrelation(msg.tmpID) : undefined;
         const attemptKey = this.#attemptKey(msg.messageID, msg.phoneID);
         let retainedAttempt: RcsAttemptCorrelation | undefined;
         if (msg.senderIsMe) {
@@ -948,16 +1014,9 @@ export class RcsListener implements Service {
                     // The real RCS message id below remains a safe, non-exact fallback.
                 }
             }
-            this.#attemptByMessageKey.delete(attemptKey); // terminal — stop tracking in memory
-            const failConv = this.#deps.cache.getConversation(msg.conversationID) ?? this.#syntheticConv(msg);
-            const failChat = mapRcsConversationToChat(failConv);
-            this.#deps.fanout.sendError(
-                attempt?.tempGuid ?? rcsMessageGuid(msg.messageID),
-                failChat.guid,
-                RCS_DELIVERY_FAILED_CODE,
-                attempt?.attemptGuid
-            );
-            return; // failure surfaced; do NOT also fan it out as a normal (looks-sent) message
+            if (this.#emitOutboundFailure(msg, rcsChatGuid(msg.conversationID), attempt)) {
+                return; // failure surfaced; do NOT also fan it out as a normal (looks-sent) message
+            }
         }
         // A terminal success ends tracking too (keeps the tmpID map bounded to in-flight sends).
         if (msg.senderIsMe && (msg.status === "delivered" || msg.status === "read")) {
@@ -967,7 +1026,10 @@ export class RcsListener implements Service {
         const type = isNew ? "new-message" : "updated-message";
         const conv = this.#deps.cache.getConversation(msg.conversationID) ?? this.#syntheticConv(msg);
         const chat = mapRcsConversationToChat(conv);
-        const dto = { ...mapRcsMessageToMessageV1(msg, chat), chatGuid: chat.guid };
+        const dto = {
+            ...mapRcsMessageToMessageV1(this.#cachedMessageForFanout(msg), chat),
+            chatGuid: chat.guid
+        };
 
         // Push a fresh insert (wakes + notifies) AND any real status/text advance (delivered/read/
         // edit), but as a SILENT status sync — the app writes delivered/read/edited to its DB with
@@ -1004,13 +1066,54 @@ export class RcsListener implements Service {
      * backward backfill does today, which fans out nothing at all.
      */
     fanoutRecovered(msg: RcsSidecarMessage, isNew: boolean): void {
+        if (!this.#deps.identityReady() || !this.#deps.acceptsPhone(msg.phoneID)) return;
         try {
+            const cachedMessage = this.#cachedMessageForFanout(msg);
+            const recoveredAttempt =
+                cachedMessage.outboundAttempt ??
+                (msg.senderIsMe ? exactRcsAttemptCorrelation(parseRcsAttemptCorrelation(msg.tmpID)) : undefined);
+            if (this.#emitOutboundFailure(msg, rcsChatGuid(msg.conversationID), recoveredAttempt)) return;
             const conv = this.#deps.cache.getConversation(msg.conversationID) ?? this.#syntheticConv(msg);
             const chat = mapRcsConversationToChat(conv);
-            const dto = { ...mapRcsMessageToMessageV1(msg, chat), chatGuid: chat.guid };
+            const mappedMessage =
+                recoveredAttempt && !cachedMessage.outboundAttempt
+                    ? { ...cachedMessage, outboundAttempt: recoveredAttempt }
+                    : cachedMessage;
+            const dto = {
+                ...mapRcsMessageToMessageV1(mappedMessage, chat),
+                chatGuid: chat.guid
+            };
             this.#fanoutMessage(isNew ? "new-message" : "updated-message", dto, { push: false });
         } catch (e) {
             this.#deps.logger.debug(`rcs-listener: recovered fanout failed; ${formatSafeErrorMetadata(e)}`);
+        }
+    }
+
+    /** Publish one terminal outbound failure instead of serializing it as an ordinary message. */
+    #emitOutboundFailure(
+        msg: RcsSidecarMessage,
+        chatGuid: string,
+        attempt: RcsAttemptCorrelation | undefined
+    ): boolean {
+        if (!msg.senderIsMe || msg.status !== "failed" || !this.#deps.fanout.sendError) return false;
+        this.#attemptByMessageKey.delete(this.#attemptKey(msg.messageID, msg.phoneID));
+        this.#deps.fanout.sendError(
+            attempt?.tempGuid ?? rcsMessageGuid(msg.messageID),
+            chatGuid,
+            RCS_DELIVERY_FAILED_CODE,
+            attempt?.attemptGuid,
+            attempt?.clientAttemptGeneration
+        );
+        return true;
+    }
+
+    /** Read back the just-persisted row so fanout can expose only its safe decoded v2 ownership. */
+    #cachedMessageForFanout(msg: RcsSidecarMessage): CachedRcsSidecarMessage {
+        try {
+            return this.#deps.cache.getMessage(msg.messageID) ?? msg;
+        } catch {
+            // Fanout remains available on a read-back failure, but cannot claim durable ownership.
+            return msg;
         }
     }
 
@@ -1215,12 +1318,9 @@ export class RcsListener implements Service {
             try {
                 const state = this.#deps.cache.getCursor(conversationId);
                 if (state?.backfilledComplete) continue;
-                failed = await this.#backfillOne(
-                    conversationId,
-                    state?.cursor ?? undefined,
-                    generation,
-                    signal
-                ) === "failed";
+                failed =
+                    (await this.#backfillOne(conversationId, state?.cursor ?? undefined, generation, signal)) ===
+                    "failed";
             } catch (error) {
                 failed = true;
                 throw error;
@@ -1229,10 +1329,7 @@ export class RcsListener implements Service {
                 // for the same ID if a fresh-generation ready frame queued it after resume.
                 if (generation === this.#ingestionGeneration) {
                     const retry =
-                        failed &&
-                        this.#activeBackfillRetryRequested &&
-                        this.#canIngest(generation) &&
-                        !signal.aborted;
+                        failed && this.#activeBackfillRetryRequested && this.#canIngest(generation) && !signal.aborted;
                     if (this.#activeBackfillId === conversationId) {
                         this.#activeBackfillId = null;
                         this.#activeBackfillRetryRequested = false;
@@ -1265,8 +1362,13 @@ export class RcsListener implements Service {
                     if (!reactionSnapshot) throw new Error(INVALID_BACKFILL_REACTIONS_MESSAGE);
                     const core = classifyRcsSidecarMessageCore(value);
                     if (!core) throw new Error(INVALID_BACKFILL_PAGE_MESSAGE);
+                    const phoneId = this.#deps.currentPhoneId();
+                    if (!phoneId || (core.phoneID !== undefined && !this.#deps.acceptsPhone(core.phoneID))) {
+                        throw new Error(INVALID_BACKFILL_PAGE_MESSAGE);
+                    }
                     const m: RcsSidecarMessage = {
                         ...core,
+                        phoneID: phoneId,
                         ...(reactionSnapshot.present ? { reactions: reactionSnapshot.reactions } : {})
                     };
                     try {

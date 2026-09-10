@@ -73,12 +73,14 @@ The proof performs these bounded steps:
    path-relative manifests, and compare them.
 
 The reviewed native-add-on rebuild explicitly targets Darwin ARM64 and limits the rebuild to
-`node-mac-contacts` and `node-mac-permissions`. It sets `ZERO_AR_DATE=1` and passes `-no_uuid` plus
-`-S` to the macOS linker. Those settings remove fresh linker UUIDs and debug-symbol object timestamps
-while retaining the runtime code and exported symbols. Every packaging entry point runs that rebuild
-once before Electron Builder, whose own duplicate dependency rebuild is disabled so it cannot replace
-the reviewed outputs with newly linked bytes. The release-workflow guard pins that ordering for the
-production path.
+`node-mac-contacts` and `node-mac-permissions`. It sets `ZERO_AR_DATE=1` and passes `-S` to the macOS
+linker, removing debug-symbol object timestamps while retaining the runtime code, exported symbols,
+and the `LC_UUID` load command required by current macOS. Apple's linker derives that UUID from the
+linked content; identical same-path inputs produce identical addon bytes and UUIDs. Every packaging
+entry point runs that rebuild once before Electron Builder, whose own duplicate dependency rebuild is
+disabled so it cannot replace the reviewed outputs with newly linked bytes. The package verifier both
+requires `LC_UUID` and loads all four packaged addon copies with the matching Electron runtime. The
+release-workflow guard pins that ordering for the production path.
 
 The manifests hash every regular file's contents, record explicit symlink targets, and compare file
 types and permission modes. They intentionally ignore filesystem modification times and ownership,

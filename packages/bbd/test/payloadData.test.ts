@@ -167,9 +167,7 @@ test("parsePayloadData is total: garbage, non-Buffer, non-bplist, cyclic → nul
     assert.equal(parsePayloadData(Buffer.from("definitely not a plist")), null);
     assert.equal(parsePayloadData(Buffer.from("bplist_truncated_garbage")), null);
     // A cyclic archive (root → dict whose value points back at itself) must not recurse forever.
-    const cyclic = archive(
-        `<string>$null</string>` + `<dict><key>title</key>${uid(1)}<key>URL</key>${uid(1)}</dict>`
-    );
+    const cyclic = archive(`<string>$null</string>` + `<dict><key>title</key>${uid(1)}<key>URL</key>${uid(1)}</dict>`);
     assert.equal(parsePayloadData(cyclic), null);
 });
 
@@ -219,6 +217,17 @@ test("serializeMessage emits payloadData only for URL balloons with decodable da
         )
     });
     assert.equal("payloadData" in placeholder, false);
+
+    const retracted = serializeMessage({
+        ...base,
+        text: "STALE LINK BODY",
+        subject: "STALE LINK SUBJECT",
+        balloon_bundle_id: "com.apple.messages.URLBalloonProvider",
+        date_retracted: 1
+    });
+    assert.equal(retracted.text, null);
+    assert.equal(retracted.subject, null);
+    assert.equal("payloadData" in retracted, false, "retraction evidence suppresses rich-link content metadata");
 
     // Ordinary message: byte-identical with or without the (ignored) blob present.
     const plain = serializeMessage({ guid: "g", text: "hi" });

@@ -1,6 +1,7 @@
 import type DatabaseType from "better-sqlite3";
 import type { StatsSnapshotV1 } from "@bluebubbles/protocol";
 import { unixMsToAppleNanos } from "./appleConstants";
+import { hasRecoverableMessageIdentity } from "./schema";
 
 /** The reader owns every snapshot field except the API's validated range label. */
 export type StatsSnapshot = Omit<StatsSnapshotV1, "range">;
@@ -12,9 +13,20 @@ export type StatsSnapshot = Omit<StatsSnapshotV1, "range">;
  */
 export class StatsReader {
     readonly #db: DatabaseType.Database;
+    readonly #hasRecoverableMessageIdentity: boolean;
 
     constructor(db: DatabaseType.Database) {
         this.#db = db;
+        this.#hasRecoverableMessageIdentity = hasRecoverableMessageIdentity(db);
+    }
+
+    #visibleMessagePredicate(): string {
+        return this.#hasRecoverableMessageIdentity
+            ? "NOT EXISTS (" +
+                  "SELECT 1 FROM chat_recoverable_message_join crmj " +
+                  "WHERE crmj.message_id = message.ROWID" +
+                  ")"
+            : "1 = 1";
     }
 
     #safe<T>(fn: () => T, fallback: T): T {
@@ -32,15 +44,13 @@ export class StatsReader {
     }
 
     #snapshotMessageCount(afterAppleNanos: number | null): number {
-        return this.#safe(
-            () =>
-                afterAppleNanos == null
-                    ? this.#count("SELECT COUNT(*) c FROM message")
-                    : this.#count("SELECT COUNT(*) c FROM message WHERE message.date >= @after", {
-                          after: afterAppleNanos
-                      }),
-            0
-        );
+        return this.#safe(() => {
+            const cutoff = afterAppleNanos == null ? "" : " AND message.date >= @after";
+            return this.#count(
+                `SELECT COUNT(*) c FROM message WHERE ${this.#visibleMessagePredicate()}${cutoff}`,
+                afterAppleNanos == null ? {} : { after: afterAppleNanos }
+            );
+        }, 0);
     }
 
     /**
@@ -58,7 +68,8 @@ export class StatsReader {
                        SELECT 1
                        FROM message_attachment_join maj
                        JOIN message ON message.ROWID = maj.message_id
-                       WHERE maj.attachment_id = attachment.ROWID${cutoff}
+                       WHERE maj.attachment_id = attachment.ROWID
+                         AND ${this.#visibleMessagePredicate()}${cutoff}
                    )`,
                 {
                     mimePattern,
@@ -77,14 +88,14 @@ export class StatsReader {
                      FROM chat
                      JOIN chat_message_join cmj ON cmj.chat_id = chat.ROWID
                      JOIN message ON message.ROWID = cmj.message_id
-                     WHERE chat.display_name IS NOT NULL AND chat.display_name != ''${cutoff}
+                     WHERE chat.display_name IS NOT NULL
+                       AND chat.display_name != ''
+                       AND ${this.#visibleMessagePredicate()}${cutoff}
                      GROUP BY chat.ROWID
                      ORDER BY message_count DESC, chat.ROWID ASC
                      LIMIT 1`
                 )
-                .get(afterAppleNanos == null ? {} : { after: afterAppleNanos }) as
-                | { group_name?: string }
-                | undefined;
+                .get(afterAppleNanos == null ? {} : { after: afterAppleNanos }) as { group_name?: string } | undefined;
             return row?.group_name ?? "N/A";
         }, "N/A");
     }
@@ -97,7 +108,8 @@ export class StatsReader {
                     `SELECT handle.id AS id, COUNT(message.ROWID) AS message_count
                      FROM message
                      JOIN handle ON handle.ROWID = message.handle_id
-                     WHERE message.is_from_me = 0${cutoff}
+                     WHERE message.is_from_me = 0
+                       AND ${this.#visibleMessagePredicate()}${cutoff}
                      GROUP BY handle.ROWID
                      ORDER BY message_count DESC, handle.ROWID ASC
                      LIMIT 1`
@@ -123,16 +135,14 @@ export class StatsReader {
             topGroup: "N/A",
             bestFriend: "N/A"
         };
-        const read = this.#db.transaction(
-            (): StatsSnapshot => ({
-                after,
-                messageCount: this.#snapshotMessageCount(afterAppleNanos),
-                imageCount: this.#snapshotMediaCount("image/%", afterAppleNanos),
-                videoCount: this.#snapshotMediaCount("video/%", afterAppleNanos),
-                topGroup: this.#snapshotTopGroup(afterAppleNanos),
-                bestFriend: this.#snapshotBestFriend(afterAppleNanos)
-            })
-        );
+        const read = this.#db.transaction((): StatsSnapshot => ({
+            after,
+            messageCount: this.#snapshotMessageCount(afterAppleNanos),
+            imageCount: this.#snapshotMediaCount("image/%", afterAppleNanos),
+            videoCount: this.#snapshotMediaCount("video/%", afterAppleNanos),
+            topGroup: this.#snapshotTopGroup(afterAppleNanos),
+            bestFriend: this.#snapshotBestFriend(afterAppleNanos)
+        }));
         return this.#safe(() => read(), fallback);
     }
 
@@ -178,9 +188,7 @@ export class StatsReader {
         return this.#safe(
             () => [
                 {
-                    media_count: this.#count(
-                        "SELECT COUNT(*) c FROM attachment WHERE mime_type LIKE 'image/%'"
-                    )
+                    media_count: this.#count("SELECT COUNT(*) c FROM attachment WHERE mime_type LIKE 'image/%'")
                 }
             ],
             [{ media_count: 0 }]
@@ -191,9 +199,7 @@ export class StatsReader {
         return this.#safe(
             () => [
                 {
-                    media_count: this.#count(
-                        "SELECT COUNT(*) c FROM attachment WHERE mime_type LIKE 'video/%'"
-                    )
+                    media_count: this.#count("SELECT COUNT(*) c FROM attachment WHERE mime_type LIKE 'video/%'")
                 }
             ],
             [{ media_count: 0 }]

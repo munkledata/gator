@@ -1,5 +1,5 @@
 import type DatabaseType from "better-sqlite3";
-import type { ColumnSet } from "./schema";
+import { hasRecoverableMessageIdentity, type ColumnSet } from "./schema";
 
 export const WANTED_ATTACHMENT_COLUMNS: readonly string[] = [
     "ROWID",
@@ -23,10 +23,18 @@ export const WANTED_ATTACHMENT_COLUMNS: readonly string[] = [
 export class AttachmentReader {
     readonly #db: DatabaseType.Database;
     readonly #cols: string[];
+    readonly #hasRecoverableMessageJoin: boolean;
 
     constructor(db: DatabaseType.Database, attachment: ColumnSet) {
         this.#db = db;
         this.#cols = attachment.project(WANTED_ATTACHMENT_COLUMNS);
+        this.#hasRecoverableMessageJoin = hasRecoverableMessageIdentity(db);
+    }
+
+    #visibleMessagePredicate(): string {
+        return this.#hasRecoverableMessageJoin
+            ? "NOT EXISTS (SELECT 1 FROM chat_recoverable_message_join crmj WHERE crmj.message_id = message.ROWID)"
+            : "1 = 1";
     }
 
     /** Attachments for a given message GUID (metadata only — bytes are streamed separately). */
@@ -37,7 +45,7 @@ export class AttachmentReader {
             `SELECT ${cols} FROM attachment ` +
             `JOIN message_attachment_join maj ON maj.attachment_id = attachment.ROWID ` +
             `JOIN message ON message.ROWID = maj.message_id ` +
-            `WHERE message.guid = @messageGuid`;
+            `WHERE message.guid = @messageGuid AND ${this.#visibleMessagePredicate()}`;
         return this.#db.prepare(sql).all({ messageGuid }) as Record<string, unknown>[];
     }
 
@@ -59,7 +67,8 @@ export class AttachmentReader {
             `SELECT message.guid AS __mguid, ${cols} FROM attachment ` +
             `JOIN message_attachment_join maj ON maj.attachment_id = attachment.ROWID ` +
             `JOIN message ON message.ROWID = maj.message_id ` +
-            `WHERE message.guid IN (${placeholders}) ORDER BY attachment.ROWID ASC`;
+            `WHERE message.guid IN (${placeholders}) AND ${this.#visibleMessagePredicate()} ` +
+            `ORDER BY attachment.ROWID ASC`;
         const rows = this.#db.prepare(sql).all(...messageGuids) as Record<string, unknown>[];
         for (const row of rows) {
             const mguid = String(row["__mguid"]);

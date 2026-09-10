@@ -16,6 +16,31 @@ export type ScheduledMessage = ScheduledMessageResult;
 export type ScheduledMessageSchedule = NonNullable<ScheduledMessage['schedule']>;
 export type ScheduledMessageSendMethod = NonNullable<CreateScheduledMessageInput['method']>;
 
+/** Match the dashboard's existing bounded visible wait for local status/action requests. */
+export const SCHEDULED_MESSAGE_VISIBLE_TIMEOUT_MS = 4_000;
+export const SCHEDULED_MESSAGE_TIMEOUT_MESSAGE =
+    'The scheduled-message request timed out; its outcome could not be confirmed.';
+
+/**
+ * Release visible UI ownership without abandoning the already-admitted physical request. The race
+ * keeps that promise observed after timeout; create callers reconcile server truth and block a
+ * duplicate attempt because cancellation cannot prove whether persistence already completed.
+ */
+async function withScheduledMessageVisibleTimeout<T>(start: () => Promise<T>): Promise<T> {
+    let timeoutId: ReturnType<typeof setTimeout> | undefined;
+    const timeout = new Promise<never>((_resolve, reject) => {
+        timeoutId = setTimeout(
+            () => reject(new Error(SCHEDULED_MESSAGE_TIMEOUT_MESSAGE)),
+            SCHEDULED_MESSAGE_VISIBLE_TIMEOUT_MS
+        );
+    });
+    try {
+        return await Promise.race([Promise.resolve().then(start), timeout]);
+    } finally {
+        if (timeoutId !== undefined) clearTimeout(timeoutId);
+    }
+}
+
 /**
  * Flat JSON patch accepted by PUT /api/v1/scheduled-message/:id.
  *
@@ -30,13 +55,12 @@ export async function listChatsForScheduling(): Promise<ChatV1[]> {
 }
 
 export async function listScheduledMessages(): Promise<ScheduledMessage[]> {
-    return (await adminContractClient.listScheduledMessages()).scheduledMessages;
+    return (await withScheduledMessageVisibleTimeout(() => adminContractClient.listScheduledMessages()))
+        .scheduledMessages;
 }
 
-export async function createScheduledMessage(
-    input: CreateScheduledMessageInput
-): Promise<ScheduledMessage> {
-    return await adminContractClient.createScheduledMessage(input);
+export async function createScheduledMessage(input: CreateScheduledMessageInput): Promise<ScheduledMessage> {
+    return await withScheduledMessageVisibleTimeout(() => adminContractClient.createScheduledMessage(input));
 }
 
 export async function updateScheduledMessage(

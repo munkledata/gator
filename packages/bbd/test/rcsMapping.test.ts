@@ -10,7 +10,10 @@ import {
     mapRcsConversationToChat,
     mapRcsMessageToMessageV1
 } from "../src/rcs/rcsMapping";
-import type { RcsSidecarConversation, RcsSidecarMessage } from "../src/rcs/rcsTypes";
+import type {
+    CachedRcsSidecarMessage,
+    RcsSidecarConversation
+} from "../src/rcs/rcsTypes";
 
 const conv = (over: Partial<RcsSidecarConversation> = {}): RcsSidecarConversation => ({
     conversationID: "conv1",
@@ -24,7 +27,7 @@ const conv = (over: Partial<RcsSidecarConversation> = {}): RcsSidecarConversatio
     ...over
 });
 
-const msg = (over: Partial<RcsSidecarMessage> = {}): RcsSidecarMessage => ({
+const msg = (over: Partial<CachedRcsSidecarMessage> = {}): CachedRcsSidecarMessage => ({
     messageID: "m1",
     conversationID: "conv1",
     sender: "+15551234567",
@@ -184,6 +187,25 @@ test("outbound (from-me) MMS message → isFromMe, null handle, MMS carried", ()
     assert.equal(m.isSent, true);
     assert.equal(m.isDelivered, true);
     assert.ok(!("chats" in m), "chats omitted when no chat supplied");
+});
+
+test("an exact cached RCS attempt maps its bounded ownership triple but never maps tmpID", () => {
+    const mapped = mapRcsMessageToMessageV1(
+        msg({
+            senderIsMe: true,
+            sender: "me",
+            tmpID: "opaque-private-token",
+            outboundAttempt: {
+                tempGuid: "app-temp",
+                attemptGuid: "11111111-1111-4111-8111-111111111111",
+                clientAttemptGeneration: 7
+            }
+        })
+    );
+    assert.equal(mapped.tempGuid, "app-temp");
+    assert.equal(mapped.attemptGuid, "11111111-1111-4111-8111-111111111111");
+    assert.equal(mapped.clientAttemptGeneration, 7);
+    assert.equal(Object.hasOwn(mapped, "tmpID"), false);
 });
 
 test("degenerate message → null text and null dates for empty text / zero timestamp", () => {

@@ -421,6 +421,13 @@ test("an in-flight exact release wins over a later ambiguous rejection and survi
         });
 
         first.releaseFailedAttempt("race", firstAttempt);
+        let retryAttempt = "";
+        const retryResult = first.run("race", "request-race", async lease => {
+            retryAttempt = lease.attemptGuid;
+            return "retry admitted";
+        });
+        assert.notEqual(retryAttempt, firstAttempt, "an immediate retry owns a fresh physical attempt");
+
         rejectFirst();
         await assert.rejects(
             firstResult,
@@ -429,21 +436,22 @@ test("an in-flight exact release wins over a later ambiguous rejection and survi
                 !(error instanceof IdempotencyOutcomeUnknownError) &&
                 error.message === "late ambiguous owner rejection"
         );
+        assert.equal(await retryResult, "retry admitted");
         first.close();
         first = undefined;
 
         reopened = new IdempotencyCache<string>({
             persistence: new SqliteIdempotencyStore<string>(dbPath)
         });
-        let retryAttempt = "";
+        let reopenedCalls = 0;
         assert.equal(
-            await reopened.run("race", "request-race", async lease => {
-                retryAttempt = lease.attemptGuid;
-                return "retry admitted";
+            await reopened.run("race", "request-race", async () => {
+                reopenedCalls += 1;
+                return "unexpected redispatch";
             }),
             "retry admitted"
         );
-        assert.notEqual(retryAttempt, firstAttempt, "the retry owns a fresh physical attempt");
+        assert.equal(reopenedCalls, 0, "the successful retry is replayed after reopen");
     } finally {
         first?.close();
         reopened?.close();
@@ -963,6 +971,25 @@ test("a post-work removal failure fails closed instead of replaying a retryable 
         IdempotencyOutcomeUnknownError
     );
     assert.equal(calls, 1);
+
+    let releasedAttempt = "";
+    let resolveReleased!: (value: number) => void;
+    const releasedOwner = cache.run("release-remove-fault", "request", lease => {
+        calls += 1;
+        releasedAttempt = lease.attemptGuid;
+        return new Promise<number>(resolve => {
+            resolveReleased = resolve;
+        });
+    });
+    cache.releaseFailedAttempt("release-remove-fault", releasedAttempt);
+    assert.equal(persistence.entries.get("release-remove-fault")?.state, "failure");
+    await assert.rejects(
+        cache.run("release-remove-fault", "request", async () => ++calls),
+        IdempotencyOutcomeUnknownError
+    );
+    assert.equal(calls, 2, "a retry cannot attach to or redispatch the released attempt");
+    resolveReleased(2);
+    await assert.rejects(releasedOwner, IdempotencyOutcomeUnknownError);
 });
 
 test("SQLite settlement and removal fence missing, stale-token, and stale-state writers", () => {

@@ -2,7 +2,12 @@ import type { BetterSQLite3Database } from "drizzle-orm/better-sqlite3";
 import { eq, sql } from "drizzle-orm";
 import { configTable, devicesTable } from "./tables";
 import { type Config, migrateConfigPayloadWithUnknownFields, parseConfig } from "../../config/configSchema";
-import type { ConfigPersistencePatch, ConfigStore, PersistedDeviceRecord } from "./ConfigStore";
+import {
+    SHARED_PASSWORD_VERIFIER_CONFIG_KEY,
+    type ConfigPersistencePatch,
+    type ConfigStore,
+    type PersistedDeviceRecord
+} from "./ConfigStore";
 import type { Device } from "../../notifications/types";
 import type { ApplicationDatabaseConnection } from "./ApplicationDatabase";
 import { isPublicHttpsUrl } from "../../networking/webhook";
@@ -15,6 +20,7 @@ import {
 import { WebhookSecretSchema } from "@bluebubbles/admin-contract";
 import { isEnvelope, maximumSecretEnvelopeStorageBytes } from "./secretEnvelope";
 import { FCM_PUSH_ENCRYPTION_KEY_STORAGE_PLAINTEXT_BYTES } from "../../notifications/fcm/fcmPayloadCrypto";
+import { isCanonicalFcmPushUuidV4 } from "@bluebubbles/protocol";
 
 const CONFIG_KEY = "config";
 /** Presence is the durable one-way boundary: legacy Keychain compatibility must never rerun. */
@@ -34,6 +40,7 @@ const MAX_DEVICE_PUSH_KEY_ENVELOPE_BYTES = maximumSecretEnvelopeStorageBytes(
     FCM_PUSH_ENCRYPTION_KEY_STORAGE_PLAINTEXT_BYTES
 );
 const PERSISTED_CONFIG_JSON_MAX_BYTES = 1 * 1024 * 1024;
+const SHARED_PASSWORD_VERIFIER_MAX_BYTES = 512;
 
 interface ExternalSecretEnvelopeRow {
     secret: unknown;
@@ -107,6 +114,16 @@ class ConfigPayloadMetadataError extends Error {
     constructor() {
         super("Saved configuration metadata is invalid.");
         this.name = "ConfigPayloadMetadataError";
+    }
+}
+
+/** Fixed, value-free failure for a malformed private password-verifier row. */
+class SharedPasswordVerifierMetadataError extends Error {
+    readonly code = "EINVAL";
+
+    constructor() {
+        super("Saved shared-password verifier metadata is invalid.");
+        this.name = "SharedPasswordVerifierMetadataError";
     }
 }
 
@@ -309,17 +326,13 @@ export class DrizzleConfigStore implements ConfigStore {
                     "FROM devices WHERE push_encryption_key_envelope IS NOT NULL ORDER BY rowid"
             )
             .all(MAX_DEVICE_PUSH_KEY_ENVELOPE_BYTES) as ExternalDevicePushKeyEnvelopeRow[];
-        return [
-            ...webhookEnvelopes,
-            ...deviceRows.map(row => row.pushEncryptionKeyEnvelope)
-        ];
+        return [...webhookEnvelopes, ...deviceRows.map(row => row.pushEncryptionKeyEnvelope)];
     }
 
     hasExternalSecretEnvelopeStorage(): boolean {
         return (
-            this.#database.sqlite
-                .prepare("SELECT 1 FROM webhooks WHERE secret_envelope IS NOT NULL LIMIT 1")
-                .get() !== undefined ||
+            this.#database.sqlite.prepare("SELECT 1 FROM webhooks WHERE secret_envelope IS NOT NULL LIMIT 1").get() !==
+                undefined ||
             this.#database.sqlite
                 .prepare("SELECT 1 FROM devices WHERE push_encryption_key_envelope IS NOT NULL LIMIT 1")
                 .get() !== undefined
@@ -380,9 +393,7 @@ export class DrizzleConfigStore implements ConfigStore {
             migrated.quarantinedUnknownFields
         );
         const quarantineValue =
-            newUnknownFieldCount > 0
-                ? serializeConfigUnknownQuarantine(mergedQuarantineFields)
-                : storedQuarantineValue;
+            newUnknownFieldCount > 0 ? serializeConfigUnknownQuarantine(mergedQuarantineFields) : storedQuarantineValue;
         const configNeedsWrite = !row || canonicalValue !== storedConfigValue;
         const quarantineNeedsWrite =
             newUnknownFieldCount > 0 && (!quarantineRow || quarantineValue !== storedQuarantineValue);
@@ -489,21 +500,49 @@ export class DrizzleConfigStore implements ConfigStore {
         return Object.fromEntries(entries);
     }
 
+    getSharedPasswordVerifier(): string | null {
+        const row = this.#db
+            .select(CONFIG_VALUE_READ_PROJECTION)
+            .from(configTable)
+            .where(eq(configTable.key, SHARED_PASSWORD_VERIFIER_CONFIG_KEY))
+            .get();
+        if (!row) return null;
+        const value: unknown = row.value;
+        if (
+            typeof value !== "string" ||
+            value.length === 0 ||
+            Buffer.byteLength(value, "utf8") > SHARED_PASSWORD_VERIFIER_MAX_BYTES
+        ) {
+            throw new SharedPasswordVerifierMetadataError();
+        }
+        return value;
+    }
+
     async setConfigAndSecrets(patch: ConfigPersistencePatch, blob: Record<string, string>): Promise<Config> {
-        return this.#commitConfigAndSecrets(patch, blob, false);
+        return this.#commitConfigAndSecrets(patch, blob, false, undefined);
     }
 
     async setConfigAndSecretsAndMarkKeychainNamespaceEvaluated(
         patch: ConfigPersistencePatch,
         blob: Record<string, string>
     ): Promise<Config> {
-        return this.#commitConfigAndSecrets(patch, blob, true);
+        return this.#commitConfigAndSecrets(patch, blob, true, undefined);
+    }
+
+    async setConfigAndSecretsAndSharedPasswordVerifier(
+        patch: ConfigPersistencePatch,
+        blob: Record<string, string>,
+        verifier: string | null,
+        markKeychainNamespaceEvaluated = false
+    ): Promise<Config> {
+        return this.#commitConfigAndSecrets(patch, blob, markKeychainNamespaceEvaluated, verifier);
     }
 
     #commitConfigAndSecrets(
         patch: ConfigPersistencePatch,
         blob: Record<string, string>,
-        markKeychainNamespaceEvaluated: boolean
+        markKeychainNamespaceEvaluated: boolean,
+        sharedPasswordVerifier: string | null | undefined
     ): Config {
         const merged = parseConfig({ ...this.#config, ...patch });
         const configValue = JSON.stringify(merged);
@@ -513,6 +552,14 @@ export class DrizzleConfigStore implements ConfigStore {
         }
         if (typeof secretsValue !== "string" || exceedsPersistedConfigJsonLimit(secretsValue)) {
             throw new EncryptedSecretsMetadataError();
+        }
+        if (
+            sharedPasswordVerifier !== undefined &&
+            sharedPasswordVerifier !== null &&
+            (sharedPasswordVerifier.length === 0 ||
+                Buffer.byteLength(sharedPasswordVerifier, "utf8") > SHARED_PASSWORD_VERIFIER_MAX_BYTES)
+        ) {
+            throw new SharedPasswordVerifierMetadataError();
         }
         const commit = this.#database.sqlite.transaction(() => {
             this.#db
@@ -525,6 +572,20 @@ export class DrizzleConfigStore implements ConfigStore {
                 .values({ key: CONFIG_KEY, value: configValue })
                 .onConflictDoUpdate({ target: configTable.key, set: { value: configValue } })
                 .run();
+            if (sharedPasswordVerifier !== undefined) {
+                if (sharedPasswordVerifier === null) {
+                    this.#db.delete(configTable).where(eq(configTable.key, SHARED_PASSWORD_VERIFIER_CONFIG_KEY)).run();
+                } else {
+                    this.#db
+                        .insert(configTable)
+                        .values({ key: SHARED_PASSWORD_VERIFIER_CONFIG_KEY, value: sharedPasswordVerifier })
+                        .onConflictDoUpdate({
+                            target: configTable.key,
+                            set: { value: sharedPasswordVerifier }
+                        })
+                        .run();
+                }
+            }
             if (markKeychainNamespaceEvaluated) {
                 this.#db
                     .insert(configTable)
@@ -572,9 +633,7 @@ export class DrizzleConfigStore implements ConfigStore {
             .all()
             .flatMap(row => {
                 const device = rowToDevice(row);
-                return device === null
-                    ? []
-                    : [{ device, pushEncryptionKeyEnvelope: row.pushEncryptionKeyEnvelope }];
+                return device === null ? [] : [{ device, pushEncryptionKeyEnvelope: row.pushEncryptionKeyEnvelope }];
             });
     }
 
@@ -637,7 +696,18 @@ export class DrizzleConfigStore implements ConfigStore {
 function registrationJson(device: Device): string {
     switch (device.provider) {
         case "fcm":
-            return JSON.stringify({ token: device.token });
+            return JSON.stringify({
+                token: device.token,
+                ...(device.pushEncryptionKeyVersion === undefined
+                    ? {}
+                    : { pushEncryptionKeyVersion: device.pushEncryptionKeyVersion }),
+                ...(device.pushEncryptionRotationId === undefined
+                    ? {}
+                    : { pushEncryptionRotationId: device.pushEncryptionRotationId }),
+                ...(device.pushEncryptionPreviousKeyExpiresAt === undefined
+                    ? {}
+                    : { pushEncryptionPreviousKeyExpiresAt: device.pushEncryptionPreviousKeyExpiresAt })
+            });
         case "webpush":
             return JSON.stringify({ subscription: device.subscription });
     }
@@ -671,11 +741,37 @@ function rowToDevice(row: DeviceReadRow): Device | null {
     switch (row.provider) {
         case "fcm": {
             const registration = parseRegistrationObject(row.registration);
-            const token = registration && ownDataValue(registration, "token");
+            if (registration === null) return null;
+            const token = ownDataValue(registration, "token");
             if (typeof token !== "string" || token.length === 0 || token.length > MAX_FCM_TOKEN_LENGTH) {
                 return null;
             }
-            return { ...base, provider: "fcm", token };
+            const keyVersion = ownDataValue(registration, "pushEncryptionKeyVersion");
+            const rotationId = ownDataValue(registration, "pushEncryptionRotationId");
+            const previousKeyExpiresAt = ownDataValue(registration, "pushEncryptionPreviousKeyExpiresAt");
+            if (
+                (keyVersion !== undefined &&
+                    (!Number.isSafeInteger(keyVersion) || typeof keyVersion !== "number" || keyVersion < 1)) ||
+                (rotationId !== undefined && !isCanonicalFcmPushUuidV4(rotationId)) ||
+                (previousKeyExpiresAt !== undefined &&
+                    (typeof previousKeyExpiresAt !== "number" ||
+                        !Number.isSafeInteger(previousKeyExpiresAt) ||
+                        previousKeyExpiresAt < 0)) ||
+                (rotationId === undefined) !== (previousKeyExpiresAt === undefined) ||
+                (rotationId !== undefined && (typeof keyVersion !== "number" || keyVersion < 2))
+            ) {
+                return null;
+            }
+            return {
+                ...base,
+                provider: "fcm",
+                token,
+                ...(keyVersion === undefined ? {} : { pushEncryptionKeyVersion: keyVersion }),
+                ...(rotationId === undefined ? {} : { pushEncryptionRotationId: rotationId }),
+                ...(previousKeyExpiresAt === undefined
+                    ? {}
+                    : { pushEncryptionPreviousKeyExpiresAt: previousKeyExpiresAt })
+            };
         }
         case "webpush": {
             const registration = parseRegistrationObject(row.registration);
@@ -712,10 +808,7 @@ function rowToDevice(row: DeviceReadRow): Device | null {
 }
 
 function parseRegistrationObject(value: unknown): Record<string, unknown> | null {
-    if (
-        typeof value !== "string" ||
-        Buffer.byteLength(value, "utf8") > MAX_DEVICE_REGISTRATION_JSON_BYTES
-    ) {
+    if (typeof value !== "string" || Buffer.byteLength(value, "utf8") > MAX_DEVICE_REGISTRATION_JSON_BYTES) {
         return null;
     }
     try {

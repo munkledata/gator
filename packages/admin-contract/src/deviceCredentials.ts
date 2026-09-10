@@ -17,6 +17,14 @@ export const DEVICE_CREDENTIAL_SCOPE_VALUES = [
 
 export type DeviceCredentialScope = (typeof DEVICE_CREDENTIAL_SCOPE_VALUES)[number];
 
+/** Reserved wire format for a 256-bit per-device bearer. */
+export const DEVICE_CREDENTIAL_TOKEN_PREFIX = "bbd_device_v1_";
+const DEVICE_CREDENTIAL_TOKEN_PATTERN = /^bbd_device_v1_[A-Za-z0-9_-]{43}$/;
+
+export function isDeviceCredentialToken(value: unknown): value is string {
+    return typeof value === "string" && DEVICE_CREDENTIAL_TOKEN_PATTERN.test(value);
+}
+
 /** The ordinary first-party client profile; administrative capabilities are intentionally absent. */
 export const DEFAULT_DEVICE_CREDENTIAL_SCOPES: readonly DeviceCredentialScope[] =
     DEVICE_CREDENTIAL_SCOPE_VALUES;

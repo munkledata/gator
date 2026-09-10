@@ -48,10 +48,11 @@ vi.mock("lib/apiClient", () => ({
 }));
 
 import { showErrorToast } from "../../utils/ToastUtils";
-import { FcmServiceAccountField } from "./FcmServiceAccountField";
+import { FCM_READ_VISIBLE_TIMEOUT_MS, FcmServiceAccountField } from "./FcmServiceAccountField";
 
 afterEach(() => {
     cleanup();
+    vi.useRealTimers();
     vi.restoreAllMocks();
 });
 beforeEach(() => {
@@ -189,6 +190,65 @@ describe("FcmServiceAccountField", () => {
         expect(await screen.findByLabelText("OAuth Client ID")).toBeEnabled();
         await waitFor(() => expect(screen.queryByRole("alert")).not.toBeInTheDocument());
         expect(region).toHaveAttribute("aria-busy", "false");
+    });
+
+    test("read-only status waits release at the visible deadline and ignore late old results after one retry", async () => {
+        vi.useFakeTimers();
+        const oldConfiguration = deferred<{
+            configured: boolean;
+            projectId: null;
+            clientEmail: null;
+            oauthClientConfigured: boolean;
+        }>();
+        const oldSetup = deferred<{ status: "provisioning"; step: string }>();
+        getFcmStatus.mockReturnValueOnce(oldConfiguration.promise).mockResolvedValueOnce({
+            configured: true,
+            projectId: "confirmed-project",
+            clientEmail: "svc@confirmed-project.iam",
+            oauthClientConfigured: true
+        });
+        getFirebaseSetupStatus.mockReturnValueOnce(oldSetup.promise).mockResolvedValueOnce({ status: "idle" });
+        renderWithProviders(<FcmServiceAccountField />);
+
+        const region = screen.getByRole("region", { name: "Firebase Cloud Messaging configuration" });
+        expect(region).toHaveAttribute("aria-busy", "true");
+
+        await act(async () => {
+            await vi.advanceTimersByTimeAsync(FCM_READ_VISIBLE_TIMEOUT_MS);
+        });
+        expect(region).toHaveAttribute("aria-busy", "false");
+        expect(screen.getByRole("alert")).toHaveTextContent(
+            "Firebase configuration status could not be loaded. Try again."
+        );
+        expect(screen.getByRole("alert")).toHaveTextContent(
+            "Automatic Firebase setup status could not be loaded. Try again."
+        );
+
+        fireEvent.click(screen.getByRole("button", { name: "Retry Firebase status checks" }));
+        await act(async () => {
+            await Promise.resolve();
+        });
+        expect(getFcmStatus).toHaveBeenCalledTimes(2);
+        expect(getFirebaseSetupStatus).toHaveBeenCalledTimes(2);
+        expect(screen.getByText("confirmed-project")).toBeInTheDocument();
+        expect(region).toHaveAttribute("aria-busy", "false");
+
+        await act(async () => {
+            oldConfiguration.resolve({
+                configured: false,
+                projectId: null,
+                clientEmail: null,
+                oauthClientConfigured: false
+            });
+            oldSetup.resolve({ status: "provisioning", step: "Stale setup state" });
+            await vi.advanceTimersByTimeAsync(0);
+        });
+        expect(screen.getByText("confirmed-project")).toBeInTheDocument();
+        expect(screen.queryByText("Stale setup state")).not.toBeInTheDocument();
+        expect(screen.queryByLabelText("OAuth Client ID")).not.toBeInTheDocument();
+        expect(region).toHaveAttribute("aria-busy", "false");
+        expect(getFcmStatus).toHaveBeenCalledTimes(2);
+        expect(getFirebaseSetupStatus).toHaveBeenCalledTimes(2);
     });
 
     test("shows the configured card and can clear the configuration", async () => {
@@ -511,6 +571,31 @@ describe("FcmServiceAccountField", () => {
         expect(fileInput).toBeEnabled();
         await userEvent.upload(fileInput, new File(["{}"], "retry.json", { type: "application/json" }));
         await waitFor(() => expect(saveFcmServiceAccount).toHaveBeenCalledTimes(1));
+    });
+
+    test("a clear completion after unmount cannot start another status read or publish UI feedback", async () => {
+        getFcmStatus.mockResolvedValue({
+            configured: true,
+            oauthClientConfigured: true,
+            projectId: "configured-project",
+            clientEmail: "svc@configured-project.iam"
+        });
+        const clearResult = deferred<boolean>();
+        clearFcmConfiguration.mockReturnValueOnce(clearResult.promise);
+        const rendered = renderWithProviders(<FcmServiceAccountField />);
+
+        await userEvent.click(await screen.findByRole("button", { name: "Clear" }));
+        await waitFor(() => expect(clearFcmConfiguration).toHaveBeenCalledTimes(1));
+        const statusReadsBeforeUnmount = getFcmStatus.mock.calls.length;
+        rendered.unmount();
+
+        await act(async () => {
+            clearResult.resolve(true);
+            await clearResult.promise;
+        });
+
+        expect(getFcmStatus).toHaveBeenCalledTimes(statusReadsBeforeUnmount);
+        expect(showErrorToast).not.toHaveBeenCalled();
     });
 
     test.each([

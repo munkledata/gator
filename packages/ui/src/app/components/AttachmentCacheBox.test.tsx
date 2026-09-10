@@ -82,6 +82,56 @@ describe("AttachmentCacheBox", () => {
         expect(screen.getByText("1.00")).toBeInTheDocument();
     });
 
+    test("releases a timed-out cache read and ignores its late result after retry", async () => {
+        vi.useFakeTimers();
+        const staleInitial = deferred<{ count: number; size: number }>();
+        vi.mocked(getAttachmentCacheInfo)
+            .mockReturnValueOnce(staleInitial.promise)
+            .mockResolvedValueOnce({ count: 7, size: 1048576 } as never);
+
+        try {
+            renderWithProviders(<AttachmentCacheBox />);
+            const region = screen.getByRole("region", { name: "RCS Attachment Cache" });
+            const refresh = screen.getByRole("button", { name: "Refresh attachment cache information" });
+            const clear = screen.getByRole("button", { name: "Clear attachment cache" });
+
+            expect(region).toHaveAttribute("aria-busy", "true");
+            expect(refresh).toBeDisabled();
+            expect(clear).toBeDisabled();
+
+            await act(async () => {
+                await vi.advanceTimersByTimeAsync(4_000);
+            });
+
+            expect(screen.getByRole("alert")).toHaveTextContent("Unable to load the RCS attachment cache information.");
+            expect(region).toHaveAttribute("aria-busy", "false");
+            expect(refresh).toBeEnabled();
+            expect(clear).toBeEnabled();
+
+            await act(async () => {
+                refresh.click();
+            });
+
+            expect(getAttachmentCacheInfo).toHaveBeenCalledTimes(2);
+            expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+            expect(screen.getByText("7")).toBeInTheDocument();
+            expect(screen.getByText("1.00")).toBeInTheDocument();
+            expect(region).toHaveAttribute("aria-busy", "false");
+
+            await act(async () => {
+                staleInitial.resolve({ count: 99, size: 9437184 });
+                await staleInitial.promise;
+            });
+
+            expect(screen.getByText("7")).toBeInTheDocument();
+            expect(screen.getByText("1.00")).toBeInTheDocument();
+            expect(screen.queryByText("99")).not.toBeInTheDocument();
+            expect(screen.queryByText("9.00")).not.toBeInTheDocument();
+        } finally {
+            vi.useRealTimers();
+        }
+    });
+
     test.each([
         { reducedMotion: false, expectedLoadingAnimation: true },
         { reducedMotion: true, expectedLoadingAnimation: false }

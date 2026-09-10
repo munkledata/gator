@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
 import fs from "node:fs";
 import { createServer } from "node:http";
+import type { IncomingMessage } from "node:http";
 import test from "node:test";
 import type { Server as SocketServer } from "socket.io";
 import { io as createSocketClient, type Socket as ClientSocket } from "socket.io-client";
@@ -13,20 +14,21 @@ import {
     createSocketServerOptions,
     SOCKET_POLICY_CAPACITY_MESSAGE,
     SOCKET_POLICY_MAX_CONNECTIONS,
+    SOCKET_POLICY_REQUEST_REJECTION_MESSAGE,
     SocketPolicyTelemetry,
     SOCKET_POLICY_TIMEOUTS,
     type SocketListenerName
 } from "../src/api/socketPolicy";
 
-function capturingLogger(lines: string[], throwOnDebug = false): Logger {
+function capturingLogger(lines: string[], throwOnReport = false): Logger {
     const noop = (): void => undefined;
     const logger: Logger = {
         trace: noop,
-        debug: message => {
-            if (throwOnDebug) throw new Error("PRIVATE-logger-prose");
+        debug: noop,
+        info: message => {
+            if (throwOnReport) throw new Error("PRIVATE-logger-prose");
             lines.push(message);
         },
-        info: noop,
         warn: noop,
         error: noop,
         fatal: noop,
@@ -35,9 +37,9 @@ function capturingLogger(lines: string[], throwOnDebug = false): Logger {
     return logger;
 }
 
-test("the shared Socket.IO policy preserves compatibility and pins finite current-default deadlines", () => {
+test("the shared Socket.IO policy requires Engine.IO 4 and pins finite current-default deadlines", () => {
     assert.deepEqual(createSocketServerOptions(1_048_576), {
-        allowEIO3: true,
+        allowEIO3: false,
         maxHttpBufferSize: 1_048_576,
         serveClient: false,
         pingTimeout: 20_000,
@@ -74,7 +76,7 @@ test("the production creator applies the policy, including disabling the unused 
                 connectTimeout: io._opts.connectTimeout
             },
             {
-                allowEIO3: true,
+                allowEIO3: false,
                 maxHttpBufferSize: 1_048_576,
                 pingTimeout: 20_000,
                 pingInterval: 25_000,
@@ -82,6 +84,109 @@ test("the production creator applies the policy, including disabling the unused 
                 connectTimeout: 45_000
             }
         );
+    } finally {
+        io.close();
+    }
+});
+
+test("Socket.IO request admission allows native missing Origin and only matching browser origins", () => {
+    const privateCanary = "PRIVATE_SOCKET_ORIGIN_CANARY_4ea9";
+    const server = createServer();
+    const io = createPolicySocketServer(server, {
+        listener: "primary",
+        logger: capturingLogger([]),
+        maxHttpBufferSize: 1_048_576
+    });
+    const allowRequest = io._opts.allowRequest;
+    assert.ok(allowRequest);
+
+    const decide = (request: object): { error: string | null | undefined; allowed: boolean } => {
+        let decision: { error: string | null | undefined; allowed: boolean } | undefined;
+        allowRequest(request as IncomingMessage, (error, allowed) => {
+            decision = { error, allowed };
+        });
+        assert.ok(decision, "the admission policy decides synchronously");
+        return decision;
+    };
+    const rawRequest = (...rawHeaders: string[]): object => ({ rawHeaders, headers: {} });
+
+    try {
+        for (const request of [
+            rawRequest("Host", "native.example:1234"),
+            rawRequest("Host", "browser.example", "Origin", "http://browser.example"),
+            rawRequest("hOsT", "BROWSER.example:8443", "oRiGiN", "https://browser.example:8443/"),
+            {
+                rawHeaders: [],
+                headersDistinct: { host: ["[::1]:1234"], origin: ["http://[::1]:1234"] },
+                headers: {}
+            }
+        ]) {
+            assert.deepEqual(decide(request), { error: null, allowed: true });
+        }
+
+        for (const request of [
+            rawRequest("Connection", "upgrade"),
+            rawRequest("Host", "first.example", "Host", "first.example"),
+            rawRequest("Host", "malformed host"),
+            rawRequest("Host", "first.example", "Origin", "null"),
+            rawRequest("Host", "first.example", "Origin", "ftp://first.example"),
+            rawRequest("Host", "first.example", "Origin", "https://first.example/path"),
+            rawRequest("Host", "first.example", "Origin", `https://${privateCanary}`),
+            rawRequest("Host", "first.example:443", "Origin", "https://first.example"),
+            rawRequest("Host", "first.example", "Origin", "https://first.example", "Origin", "https://first.example"),
+            {
+                rawHeaders: [],
+                headersDistinct: { host: ["first.example", "first.example"] },
+                headers: { host: "first.example" }
+            },
+            {
+                rawHeaders: [],
+                headersDistinct: {
+                    host: ["first.example"],
+                    origin: ["https://first.example", "https://first.example"]
+                },
+                headers: { host: "first.example", origin: "https://first.example" }
+            }
+        ]) {
+            const decision = decide(request);
+            assert.deepEqual(decision, { error: SOCKET_POLICY_REQUEST_REJECTION_MESSAGE, allowed: false });
+            assert.equal(decision.error?.includes(privateCanary), false);
+        }
+    } finally {
+        io.close();
+    }
+});
+
+test("Socket.IO request rejection happens before capacity reservation", () => {
+    const server = createServer();
+    const io = createPolicySocketServer(server, {
+        listener: "primary",
+        logger: capturingLogger([]),
+        maxHttpBufferSize: 1_048_576,
+        maxConnections: 1
+    });
+    const allowRequest = io._opts.allowRequest;
+    assert.ok(allowRequest);
+
+    const decide = (rawHeaders: string[]): { error: string | null | undefined; allowed: boolean } => {
+        let decision: { error: string | null | undefined; allowed: boolean } | undefined;
+        allowRequest({ rawHeaders, headers: {} } as IncomingMessage, (error, allowed) => {
+            decision = { error, allowed };
+        });
+        assert.ok(decision);
+        return decision;
+    };
+
+    try {
+        assert.deepEqual(decide(["Origin", "https://missing-host.example"]), {
+            error: SOCKET_POLICY_REQUEST_REJECTION_MESSAGE,
+            allowed: false
+        });
+        assert.deepEqual(decide(["Host", "native.example"]), { error: null, allowed: true });
+        assert.deepEqual(decide(["Host", "native.example"]), {
+            error: SOCKET_POLICY_CAPACITY_MESSAGE,
+            allowed: false
+        });
     } finally {
         io.close();
     }
@@ -157,9 +262,7 @@ test("shared Socket.IO connection admission caps live clients and releases slots
         await firstIdStarted;
         assert.equal(io.engine.clientsCount, 0, "the first handshake is reserved but not connected yet");
 
-        const rejected = await fetch(
-            `${baseUrl}/socket.io/?EIO=4&transport=polling&canary=${privateCanary}`
-        );
+        const rejected = await fetch(`${baseUrl}/socket.io/?EIO=4&transport=polling&canary=${privateCanary}`);
         assert.equal(rejected.status, 403);
         assert.deepEqual(await rejected.json(), { code: 4, message: SOCKET_POLICY_CAPACITY_MESSAGE });
         releaseFirstId();
@@ -185,11 +288,7 @@ test("shared Socket.IO connection admission caps live clients and releases slots
 });
 
 test("all three production listeners go through the shared policy-and-telemetry creator", () => {
-    const source = [
-        "composePrimaryHttpListener.ts",
-        "composeTlsApiListener.ts",
-        "composeTunnelApiListener.ts"
-    ]
+    const source = ["composePrimaryHttpListener.ts", "composeTlsApiListener.ts", "composeTunnelApiListener.ts"]
         .map(file => fs.readFileSync(new URL(`../src/api/${file}`, import.meta.url), "utf8"))
         .join("\n");
     assert.equal(source.match(/createPolicySocketServer\(/g)?.length, 3);
@@ -200,7 +299,7 @@ test("all three production listeners go through the shared policy-and-telemetry 
     assert.doesNotMatch(source, /allowEIO3/, "compatibility policy leaked back into the composition root");
 });
 
-test("report-only telemetry uses fixed buckets, saturates, and never logs observed values", () => {
+test("enforced-policy telemetry uses fixed buckets, saturates, and never logs observed values", () => {
     const lines: string[] = [];
     const telemetry = new SocketPolicyTelemetry(
         "PRIVATE-listener-value" as SocketListenerName,
@@ -237,7 +336,7 @@ test("report-only telemetry uses fixed buckets, saturates, and never logs observ
     });
     assert.equal(lines.length, 2, "only the first and each configured aggregate checkpoint are logged");
     for (const line of lines) {
-        assert.match(line, /^socket policy observation; listener=unknown; mode=report-only;/);
+        assert.match(line, /^socket policy observation; listener=unknown; mode=enforced;/);
         assert.equal(line.includes(privateHost), false);
         assert.equal(line.includes(privateOrigin), false);
         assert.equal(line.includes(privateQuery), false);

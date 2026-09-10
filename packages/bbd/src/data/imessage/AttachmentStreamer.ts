@@ -2,6 +2,7 @@ import os from "node:os";
 import path from "node:path";
 import fs from "node:fs";
 import type DatabaseType from "better-sqlite3";
+import { hasMessageAttachmentIdentity, hasRecoverableMessageIdentity } from "./schema";
 
 // Darwin's O_NOFOLLOW_ANY rejects symlinks in every path component. Node exposes only
 // O_NOFOLLOW, which protects the final component, so use the macOS SDK value already reviewed in
@@ -23,6 +24,8 @@ export interface OpenAttachmentLocation extends AttachmentLocation {
 /** Narrow filesystem seam used to exercise races at the actual open boundary. */
 export interface AttachmentStreamerOptions {
     openFileForRead?: (filePath: string, flags: number) => number;
+    /** Archive-only policy: retain attachments whose sole parent is in Recently Deleted. */
+    includeRecoverableMessages?: boolean;
 }
 
 /**
@@ -37,6 +40,7 @@ export class AttachmentStreamer {
     readonly #db: DatabaseType.Database;
     readonly #root: string;
     readonly #openFileForRead: (filePath: string, flags: number) => number;
+    readonly #hasRecoverableMessageJoin: boolean;
 
     constructor(
         db: DatabaseType.Database,
@@ -45,6 +49,10 @@ export class AttachmentStreamer {
     ) {
         this.#db = db;
         this.#openFileForRead = options.openFileForRead ?? ((filePath, flags) => fs.openSync(filePath, flags));
+        this.#hasRecoverableMessageJoin =
+            options.includeRecoverableMessages !== true &&
+            hasRecoverableMessageIdentity(db) &&
+            hasMessageAttachmentIdentity(db);
         // Canonicalize the root through realpath so the post-symlink containment check
         // below compares like-for-like (e.g. on macOS the temp/Messages dir may itself be a
         // symlink — /var -> /private/var — and a resolved file path would otherwise never
@@ -59,8 +67,24 @@ export class AttachmentStreamer {
     }
 
     resolve(guid: string): AttachmentLocation | null {
+        const visibility = this.#hasRecoverableMessageJoin
+            ? ` AND (` +
+              `NOT EXISTS (` +
+              `SELECT 1 FROM message_attachment_join any_maj ` +
+              `WHERE any_maj.attachment_id = attachment.ROWID` +
+              `) OR EXISTS (` +
+              `SELECT 1 FROM message_attachment_join visible_maj ` +
+              `WHERE visible_maj.attachment_id = attachment.ROWID AND NOT EXISTS (` +
+              `SELECT 1 FROM chat_recoverable_message_join crmj ` +
+              `WHERE crmj.message_id = visible_maj.message_id` +
+              `)` +
+              `))`
+            : "";
         const row = this.#db
-            .prepare("SELECT filename, mime_type, transfer_name FROM attachment WHERE guid = @guid LIMIT 1")
+            .prepare(
+                `SELECT filename, mime_type, transfer_name FROM attachment ` +
+                `WHERE guid = @guid${visibility} LIMIT 1`
+            )
             .get({ guid }) as { filename?: unknown; mime_type?: unknown; transfer_name?: unknown } | undefined;
         if (!row || typeof row.filename !== "string" || row.filename.length === 0) return null;
 

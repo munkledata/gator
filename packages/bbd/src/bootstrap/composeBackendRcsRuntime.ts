@@ -26,7 +26,8 @@ export interface BackendRcsRuntimeOptions {
     logger: Logger;
     outbound: Pick<RcsOutboundComposition, "attachSidecar">;
     cache: RcsCacheStore;
-    enabled: () => boolean;
+    /** RCS data gate: config enabled and the current process has verified the phone epoch. */
+    dataEnabled: () => boolean;
     registry: Pick<OperationRegistry, "registerAll">;
 }
 
@@ -53,7 +54,7 @@ export function composeBackendRcsRuntime(
     const media = composeRcsMedia({
         cache: options.cache,
         sidecar,
-        enabled: options.enabled,
+        enabled: options.dataEnabled,
         cacheDir: path.join(options.userDataDirectory, "cache", "rcs-media"),
         logger: options.logger
     });

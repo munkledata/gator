@@ -3,10 +3,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import {
-    excludeFromBackups,
-    type BackupExclusionRunner
-} from "../src/host-platform/backupExclusion";
+import { excludeFromBackups, type BackupExclusionRunner } from "../src/host-platform/backupExclusion";
 import { composeBackendEnvironment } from "../src/bootstrap/composeBackendEnvironment";
 import type { Logger, LogLevel } from "../src/core/logger";
 
@@ -46,18 +43,24 @@ test("backup exclusion prepares, deduplicates, and invokes bounded sticky tmutil
         timeout: number;
         env: NodeJS.ProcessEnv;
     }> = [];
+    let activeRunners = 0;
+    let maximumActiveRunners = 0;
     const run: BackupExclusionRunner = async (command, args, options) => {
         invocations.push({ command, args, timeout: options.timeout, env: options.env });
+        activeRunners += 1;
+        maximumActiveRunners = Math.max(maximumActiveRunners, activeRunners);
+        await new Promise<void>(resolve => setImmediate(resolve));
+        activeRunners -= 1;
     };
     const { logger, calls } = recordingLogger();
 
     fs.mkdirSync(privateRoot, { mode: 0o755 });
     try {
-        await excludeFromBackups(
-            [nestedRoot, privateRoot, siblingRoot, privateRoot],
-            logger,
-            { platform: () => "darwin", run }
-        );
+        await excludeFromBackups([nestedRoot, privateRoot, siblingRoot, privateRoot], logger, {
+            platform: () => "darwin",
+            run,
+            isExcluded: async () => false
+        });
 
         assert.equal(fs.statSync(privateRoot).mode & 0o777, 0o700);
         assert.equal(fs.statSync(nestedRoot).mode & 0o777, 0o700);
@@ -77,8 +80,15 @@ test("backup exclusion prepares, deduplicates, and invokes bounded sticky tmutil
                 }
             ]
         );
-        assert.ok(invocations.every(call => !call.args.includes("-p")), "the unprivileged exclusion stays sticky");
-        assert.ok(invocations.every(call => call.env !== process.env), "child processes receive a fresh allowlisted env");
+        assert.equal(maximumActiveRunners, 1, "tmutil requests must be serialized");
+        assert.ok(
+            invocations.every(call => !call.args.includes("-p")),
+            "the unprivileged exclusion stays sticky"
+        );
+        assert.ok(
+            invocations.every(call => call.env !== process.env),
+            "child processes receive a fresh allowlisted env"
+        );
         assert.deepEqual(
             calls,
             Array.from({ length: 2 }, () => ({
@@ -88,6 +98,39 @@ test("backup exclusion prepares, deduplicates, and invokes bounded sticky tmutil
         );
         assert.ok(!JSON.stringify(calls).includes(privateCanary));
         assert.ok(!JSON.stringify(calls).includes(canonicalPrivateRoot));
+    } finally {
+        fs.rmSync(tempRoot, { recursive: true, force: true });
+    }
+});
+
+test("backup exclusion skips mutation when the current directory is already excluded", async () => {
+    const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-backup-already-excluded-"));
+    const excludedRoot = path.join(tempRoot, "excluded-root");
+    const canonicalExcludedRoot = path.join(fs.realpathSync(tempRoot), "excluded-root");
+    const statusChecks: string[] = [];
+    let mutations = 0;
+    const { logger, calls } = recordingLogger();
+
+    try {
+        await excludeFromBackups([excludedRoot], logger, {
+            platform: () => "darwin",
+            isExcluded: async directory => {
+                statusChecks.push(directory);
+                return true;
+            },
+            run: async () => {
+                mutations += 1;
+            }
+        });
+
+        assert.deepEqual(statusChecks, [canonicalExcludedRoot]);
+        assert.equal(mutations, 0);
+        assert.deepEqual(calls, [
+            {
+                level: "debug",
+                args: ["excluded sensitive runtime directory from Time Machine backups"]
+            }
+        ]);
     } finally {
         fs.rmSync(tempRoot, { recursive: true, force: true });
     }
@@ -114,7 +157,8 @@ test("backup exclusion isolates runner failures and logs only safe metadata", as
         await assert.doesNotReject(
             excludeFromBackups([failingRoot, successfulRoot], logger, {
                 platform: () => "darwin",
-                run
+                run,
+                isExcluded: async () => false
             })
         );
 
@@ -132,6 +176,41 @@ test("backup exclusion isolates runner failures and logs only safe metadata", as
         assert.ok(!JSON.stringify(calls).includes(privateCanary));
         assert.ok(!JSON.stringify(calls).includes(canonicalFailingRoot));
         assert.ok(calls.every(call => call.args.length === 1 && typeof call.args[0] === "string"));
+    } finally {
+        fs.rmSync(tempRoot, { recursive: true, force: true });
+    }
+});
+
+test("backup exclusion classifies execFile timeouts without logging private data", async () => {
+    const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-backup-timeout-"));
+    const privateCanary = "PRIVATE_BACKUP_TIMEOUT_954b";
+    const timeoutRoot = path.join(tempRoot, privateCanary);
+    const { logger, calls } = recordingLogger();
+
+    try {
+        await excludeFromBackups([timeoutRoot], logger, {
+            platform: () => "darwin",
+            isExcluded: async () => false,
+            run: async () => {
+                const error = new Error(privateCanary) as Error & {
+                    code: null;
+                    killed: boolean;
+                    signal: string;
+                };
+                error.code = null;
+                error.killed = true;
+                error.signal = "SIGTERM";
+                throw error;
+            }
+        });
+
+        assert.deepEqual(calls, [
+            {
+                level: "warn",
+                args: ["sensitive runtime backup exclusion failed; non-fatal; code=ETIMEDOUT"]
+            }
+        ]);
+        assert.ok(!JSON.stringify(calls).includes(privateCanary));
     } finally {
         fs.rmSync(tempRoot, { recursive: true, force: true });
     }
@@ -192,10 +271,7 @@ test("backup exclusion is a silent no-op without filesystem changes off macOS", 
 test("both production entrypoints explicitly opt into backup exclusions", () => {
     for (const relativePath of ["../src/main.ts", "../src/daemon-entry.ts"]) {
         const source = fs.readFileSync(new URL(relativePath, import.meta.url), "utf8");
-        assert.match(
-            source,
-            /import \{ excludeFromBackups \} from "\.\/host-platform\/backupExclusion";/
-        );
+        assert.match(source, /import \{ excludeFromBackups \} from "\.\/host-platform\/backupExclusion";/);
         assert.match(source, /backupExcluder:\s*excludeFromBackups/);
     }
 });

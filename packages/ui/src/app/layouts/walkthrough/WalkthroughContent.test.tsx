@@ -15,11 +15,7 @@ vi.mock("lib/apiClient", async importOriginal => {
 vi.mock("../../actions/GeneralActions", () => ({
     toggleTutorialCompleted: (toggle: boolean) => async () => {
         const requestedState = toggle ? "complete" : "required";
-        const result = await finishRequestMock(
-            "POST",
-            "/api/v1/admin/config",
-            { setup_state: requestedState }
-        );
+        const result = await finishRequestMock("POST", "/api/v1/admin/config", { setup_state: requestedState });
         if (
             !result ||
             typeof result !== "object" ||
@@ -142,11 +138,13 @@ describe("walkthrough content", () => {
 
         expect(screen.getByRole("heading", { level: 1, name: "Welcome to Gator!" })).toBeInTheDocument();
         expect(screen.getByRole("heading", { level: 2, name: "Useful Resources" })).toBeInTheDocument();
-        expect(screen.getByText(
-            "These BlueBubbles resources cover compatible clients and the original BlueBubbles Server. " +
-            "Gator's setup screens and supported server options may differ.",
-            { exact: true }
-        )).toBeInTheDocument();
+        expect(
+            screen.getByText(
+                "These BlueBubbles resources cover compatible clients and the original BlueBubbles Server. " +
+                    "Gator's setup screens and supported server options may differ.",
+                { exact: true }
+            )
+        ).toBeInTheDocument();
 
         const links = screen.getAllByRole("link");
         expect(links).toHaveLength(INTRO_RESOURCE_MATRIX.length);
@@ -175,12 +173,11 @@ describe("walkthrough content", () => {
     test("renders the retired Private API boundary without an obsolete setup link", () => {
         renderWithProviders(<PrivateApiWalkthrough />);
 
-        expect(screen.getByRole("heading", { level: 1, name: "Private API (Retired)" }))
-            .toBeInTheDocument();
-        expect(screen.queryByRole("link", { name: /Private API Documentation/i }))
-            .not.toBeInTheDocument();
-        expect(screen.getByText(/does not package or inject the historical Messages and FaceTime helper libraries/))
-            .toBeInTheDocument();
+        expect(screen.getByRole("heading", { level: 1, name: "Private API (Retired)" })).toBeInTheDocument();
+        expect(screen.queryByRole("link", { name: /Private API Documentation/i })).not.toBeInTheDocument();
+        expect(
+            screen.getByText(/does not package or inject the historical Messages and FaceTime helper libraries/)
+        ).toBeInTheDocument();
     });
 
     test("explains why retired helpers cannot be restored by weakening macOS", () => {
@@ -211,11 +208,10 @@ describe("walkthrough content", () => {
         );
     });
 
-    test("accepts a confirmed password without retaining the secret in config state", async () => {
+    test("accepts the server's configured-password signal without retaining the secret", async () => {
         renderWithProviders(<WalkthroughLayout />, {
             preloadedState: {
-                config: { proxy_service: "lan" },
-                configMutations: { password: { status: "confirmed", error: null } }
+                config: { proxy_service: "lan", password_configured: true }
             }
         });
 
@@ -277,9 +273,11 @@ describe("walkthrough content", () => {
 
     test("keeps Finish pending, busy, and single-submit through the confirmed navigation handoff", async () => {
         let resolveFinish!: (value: unknown) => void;
-        finishRequestMock.mockReturnValue(new Promise<unknown>(resolve => {
-            resolveFinish = resolve;
-        }));
+        finishRequestMock.mockReturnValue(
+            new Promise<unknown>(resolve => {
+                resolveFinish = resolve;
+            })
+        );
         renderWithProviders(<WalkthroughLayout />, { preloadedState: configuredSetupState });
         const finish = await advanceToFinish();
         const back = screen.getByRole("button", { name: /Back/ });
@@ -287,11 +285,9 @@ describe("walkthrough content", () => {
 
         await userEvent.click(finish);
 
-        expect(finishRequestMock).toHaveBeenCalledExactlyOnceWith(
-            "POST",
-            "/api/v1/admin/config",
-            { setup_state: "complete" }
-        );
+        expect(finishRequestMock).toHaveBeenCalledExactlyOnceWith("POST", "/api/v1/admin/config", {
+            setup_state: "complete"
+        });
         expect(controls).toHaveAttribute("aria-busy", "true");
         expect(finish).toBeDisabled();
         expect(back).toBeDisabled();
@@ -309,9 +305,7 @@ describe("walkthrough content", () => {
 
     test("focuses fixed Finish guidance without exposing rejection detail and allows retry", async () => {
         const rawDetail = "SETUP_FINISH_CANARY /Users/alice/Library/Application Support/Gator/config.db token=private";
-        finishRequestMock
-            .mockRejectedValueOnce(new Error(rawDetail))
-            .mockResolvedValueOnce(completedConfigResponse());
+        finishRequestMock.mockRejectedValueOnce(new Error(rawDetail)).mockResolvedValueOnce(completedConfigResponse());
         renderWithProviders(<WalkthroughLayout />, { preloadedState: configuredSetupState });
         const finish = await advanceToFinish();
         const controls = screen.getByRole("group", { name: "Setup step controls" });
@@ -340,9 +334,7 @@ describe("walkthrough content", () => {
         ["wrong", { setupState: "required" }],
         ["malformed", { setupState: 7 }]
     ])("rejects a %s 2xx Finish result and accepts a later confirmed retry", async (_label, result) => {
-        finishRequestMock
-            .mockResolvedValueOnce(result)
-            .mockResolvedValueOnce(completedConfigResponse());
+        finishRequestMock.mockResolvedValueOnce(result).mockResolvedValueOnce(completedConfigResponse());
         renderWithProviders(<WalkthroughLayout />, { preloadedState: configuredSetupState });
         const finish = await advanceToFinish();
 
@@ -361,21 +353,27 @@ describe("walkthrough content", () => {
     test("describes LAN and remote connection modes without requiring a proxy", () => {
         renderWithProviders(<ConnectionWalkthrough />);
 
-        expect(screen.getByText(
-            "Choose how clients will connect to this Gator server. LAN URL keeps connections on your local " +
-            "network and does not require a public tunnel. For remote access, configure Dynamic DNS / Custom URL " +
-            "or use Zrok. Zrok creates a public tunnel and routes your server traffic through its service.",
-            { exact: true }
-        )).toBeInTheDocument();
-        expect(screen.getByText(
-            "To protect your Gator server, we have set up password-based authentication. Each client must provide " +
-            "the password to use the Gator Server API.",
-            { exact: true }
-        )).toBeInTheDocument();
-        expect(screen.getByText("Below, set a password and choose a connection mode.", { exact: true }))
-            .toBeInTheDocument();
-        expect(screen.getByText("To continue, set a password and choose a connection mode.", { exact: true }))
-            .toBeInTheDocument();
+        expect(
+            screen.getByText(
+                "Choose how clients will connect to this Gator server. LAN URL keeps connections on your local " +
+                    "network and does not require a public tunnel. For remote access, configure Dynamic DNS / Custom URL " +
+                    "or use Zrok. Zrok creates a public tunnel and routes your server traffic through its service.",
+                { exact: true }
+            )
+        ).toBeInTheDocument();
+        expect(
+            screen.getByText(
+                "To protect your Gator server, we have set up password-based authentication. Each client must provide " +
+                    "the password to use the Gator Server API.",
+                { exact: true }
+            )
+        ).toBeInTheDocument();
+        expect(
+            screen.getByText("Below, set a password and choose a connection mode.", { exact: true })
+        ).toBeInTheDocument();
+        expect(
+            screen.getByText("To continue, set a password and choose a connection mode.", { exact: true })
+        ).toBeInTheDocument();
         expect(document.body).not.toHaveTextContent("you'll need to either setup");
         expect(document.body).not.toHaveTextContent("we have setup password-based authentication");
         expect(document.body).not.toHaveTextContent("set a password and a proxy service");
@@ -388,8 +386,9 @@ describe("walkthrough content", () => {
 
         expect(screen.getByText(/Zrok uses the v2 profile already enrolled on this Mac/)).toBeInTheDocument();
         expect(screen.getByText(/Gator creates open public shares only/)).toBeInTheDocument();
-        expect(screen.getByText(/does not request, use, or forward saved legacy enrollment tokens/))
-            .toBeInTheDocument();
+        expect(
+            screen.getByText(/does not request, use, or forward saved legacy enrollment tokens/)
+        ).toBeInTheDocument();
         expect(screen.getByText(/does not alter names in your profile/)).toBeInTheDocument();
         expect(screen.queryByRole("checkbox", { name: /reserved/i })).not.toBeInTheDocument();
         expect(screen.queryByRole("textbox", { name: /reserved/i })).not.toBeInTheDocument();
@@ -400,24 +399,30 @@ describe("walkthrough content", () => {
 
         expect(screen.getByText("Full Disk Access", { selector: "strong" }).parentElement).toHaveTextContent(
             "Gator requires Full Disk Access to read the Messages database and detect new iMessage activity. " +
-            "Accessibility is optional and is not required for basic messaging."
+                "Accessibility is optional and is not required for basic messaging."
         );
-        expect(screen.getByText(
-            "The permission check below reports this Mac's current status. Full Disk Access must pass before " +
-            "Gator can read or serve iMessage data.",
-            { exact: true }
-        )).toBeInTheDocument();
-        expect(screen.getByText(
-            "Use the gear button next to Full Disk Access or Accessibility to open that permission in System " +
-            "Settings. Turn on Gator in the app list. If Gator is not listed, use the add button and choose Gator " +
-            "from Applications.",
-            { exact: true }
-        )).toBeInTheDocument();
-        expect(screen.getByText(
-            "Return to Gator and choose Refresh macOS permissions. If macOS asks you to quit and reopen Gator " +
-            "after changing Full Disk Access, do so before continuing.",
-            { exact: true }
-        )).toBeInTheDocument();
+        expect(
+            screen.getByText(
+                "The permission check below reports this Mac's current status. Full Disk Access must pass before " +
+                    "Gator can read or serve iMessage data.",
+                { exact: true }
+            )
+        ).toBeInTheDocument();
+        expect(
+            screen.getByText(
+                "Use the gear button next to Full Disk Access or Accessibility to open that permission in System " +
+                    "Settings. Turn on Gator in the app list. If Gator is not listed, use the add button and choose Gator " +
+                    "from Applications.",
+                { exact: true }
+            )
+        ).toBeInTheDocument();
+        expect(
+            screen.getByText(
+                "Return to Gator and choose Refresh macOS permissions. If macOS asks you to quit and reopen Gator " +
+                    "after changing Full Disk Access, do so before continuing.",
+                { exact: true }
+            )
+        ).toBeInTheDocument();
         expect(document.body).not.toHaveTextContent("able to use Gator");
         expect(document.body).not.toHaveTextContent("System Preferences");
         expect(document.body).not.toHaveTextContent("BlueBubble App");
@@ -427,8 +432,7 @@ describe("walkthrough content", () => {
     test("uses the two-word check out verb in the completion guidance", () => {
         renderWithProviders(<ConfigurationsWalkthrough />);
 
-        expect(screen.getByText(/you may want to check out to customize your Gator experience/i))
-            .toBeInTheDocument();
+        expect(screen.getByText(/you may want to check out to customize your Gator experience/i)).toBeInTheDocument();
         expect(document.body).not.toHaveTextContent("you may want to checkout");
     });
 
@@ -452,13 +456,9 @@ describe("walkthrough content", () => {
         });
 
         await userEvent.click(screen.getByRole("button", { name: "Show QR Code" }));
-        await userEvent.type(
-            await screen.findByLabelText("Current server password"),
-            "test-password"
-        );
+        await userEvent.type(await screen.findByLabelText("Current server password"), "test-password");
         await userEvent.click(screen.getByRole("button", { name: "Generate QR code" }));
 
-        expect(await screen.findByRole("img", { name: "Server connection QR code" }))
-            .toBeInTheDocument();
+        expect(await screen.findByRole("img", { name: "Server connection QR code" })).toBeInTheDocument();
     });
 });

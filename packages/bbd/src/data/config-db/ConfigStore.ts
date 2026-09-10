@@ -1,6 +1,10 @@
 import { type Config, DEFAULT_CONFIG, parseConfig } from "../../config/configSchema";
 import type { Device } from "../../notifications/types";
+import type { SharedPasswordVerification } from "../../api/sharedPasswordAuthority";
 import type { SecretEnvelopeVault } from "./secretEnvelope";
+
+/** Storage-private row; older binaries ignore it and therefore fail closed with a blank password. */
+export const SHARED_PASSWORD_VERIFIER_CONFIG_KEY = "shared_password_verifier_v1";
 
 type OptionalConfigKey = {
     [Key in keyof Config]-?: Pick<Config, Key> extends Required<Pick<Config, Key>> ? never : Key;
@@ -84,6 +88,8 @@ export interface ConfigStore {
      * secret's own path stays blanked from the config blob exactly as before.
      */
     getSecretsBlob?(): Record<string, string>;
+    /** Read the opaque, non-recoverable shared-password verifier from its dedicated private row. */
+    getSharedPasswordVerifier?(): string | null;
     /**
      * Atomically replace the encrypted-secrets map and update the public config. Implementations
      * must commit both writes or neither write. VaultedConfigStore requires this capability for
@@ -99,6 +105,21 @@ export interface ConfigStore {
         patch: ConfigPersistencePatch,
         blob: Record<string, string>
     ): Promise<Config>;
+    /**
+     * Atomically update config, encrypted envelopes, and the dedicated password-verifier row. A
+     * null verifier deletes that row. The optional marker belongs to the same transaction so a
+     * one-time legacy Keychain import cannot be acknowledged before its verifier is durable.
+     */
+    setConfigAndSecretsAndSharedPasswordVerifier?(
+        patch: ConfigPersistencePatch,
+        blob: Record<string, string>,
+        verifier: string | null,
+        markKeychainNamespaceEvaluated?: boolean
+    ): Promise<Config>;
+    /** Present only on the composed secure store; raw persistence stores do not authenticate. */
+    verifySharedPassword?(presented: string | undefined): Promise<SharedPasswordVerification>;
+    /** Credential-free status for internal composition and the sanitized dashboard projection. */
+    sharedPasswordConfigured?(): boolean;
     listDevices(): Promise<Device[]>;
     upsertDevice(device: Device): Promise<void>;
     /** Narrow persistence seam used only by the Keychain-backed device-key decorator. */
@@ -117,6 +138,7 @@ export interface ConfigStore {
 export class InMemoryConfigStore implements ConfigStore {
     #config: Config;
     #secrets: Record<string, string> = {};
+    #sharedPasswordVerifier: string | null = null;
     readonly #persistedConfigAtOpen: boolean;
     #keychainNamespaceEvaluated = false;
     readonly #devices = new Map<string, Device>();
@@ -147,6 +169,10 @@ export class InMemoryConfigStore implements ConfigStore {
         return { ...this.#secrets };
     }
 
+    getSharedPasswordVerifier(): string | null {
+        return this.#sharedPasswordVerifier;
+    }
+
     async compact(): Promise<void> {
         // No backing file exists. Providing the capability keeps the vault's durable purge-marker
         // lifecycle representative without pretending that in-memory bytes need SQLite cleanup.
@@ -174,6 +200,21 @@ export class InMemoryConfigStore implements ConfigStore {
         return merged;
     }
 
+    async setConfigAndSecretsAndSharedPasswordVerifier(
+        patch: ConfigPersistencePatch,
+        blob: Record<string, string>,
+        verifier: string | null,
+        markKeychainNamespaceEvaluated = false
+    ): Promise<Config> {
+        const merged = parseConfig({ ...this.#config, ...patch });
+        const nextSecrets = { ...blob };
+        this.#config = merged;
+        this.#secrets = nextSecrets;
+        this.#sharedPasswordVerifier = verifier;
+        if (markKeychainNamespaceEvaluated) this.#keychainNamespaceEvaluated = true;
+        return merged;
+    }
+
     async listDevices(): Promise<Device[]> {
         return [...this.#devices.values()];
     }
@@ -185,7 +226,25 @@ export class InMemoryConfigStore implements ConfigStore {
             device.pushEncryptionKey === undefined &&
             existing?.provider === "fcm" &&
             existing.pushEncryptionKey !== undefined
-                ? { ...device, pushEncryptionKey: existing.pushEncryptionKey }
+                ? {
+                      ...device,
+                      pushEncryptionKey: existing.pushEncryptionKey,
+                      ...(existing.pushEncryptionType === undefined
+                          ? {}
+                          : { pushEncryptionType: existing.pushEncryptionType }),
+                      ...(device.pushEncryptionKeyVersion !== undefined ||
+                      existing.pushEncryptionKeyVersion === undefined
+                          ? {}
+                          : { pushEncryptionKeyVersion: existing.pushEncryptionKeyVersion }),
+                      ...(device.pushEncryptionRotationId !== undefined ||
+                      existing.pushEncryptionRotationId === undefined
+                          ? {}
+                          : { pushEncryptionRotationId: existing.pushEncryptionRotationId }),
+                      ...(device.pushEncryptionPreviousKeyExpiresAt !== undefined ||
+                      existing.pushEncryptionPreviousKeyExpiresAt === undefined
+                          ? {}
+                          : { pushEncryptionPreviousKeyExpiresAt: existing.pushEncryptionPreviousKeyExpiresAt })
+                  }
                 : device;
         this.#devices.set(device.id, next);
     }
@@ -199,9 +258,7 @@ export class InMemoryConfigStore implements ConfigStore {
 
     async upsertDeviceWithPushEncryptionKeyEnvelope(device: Device, envelope?: string): Promise<void> {
         if (device.provider === "fcm" && device.pushEncryptionKey !== undefined) {
-            throw new Error(
-                "plaintext FCM push-encryption keys cannot cross the persisted-device boundary"
-            );
+            throw new Error("plaintext FCM push-encryption keys cannot cross the persisted-device boundary");
         }
         if (device.provider !== "fcm" && envelope !== undefined) {
             throw new Error("only an FCM device can own a push-encryption key envelope");
@@ -225,13 +282,22 @@ export class InMemoryConfigStore implements ConfigStore {
 }
 
 function withoutPushEncryptionKey(device: Device): Device {
-    if (device.provider !== "fcm" || device.pushEncryptionKey === undefined) return device;
+    if (device.provider !== "fcm") return device;
     return {
         id: device.id,
         name: device.name,
         createdAt: device.createdAt,
         ...(device.lastActiveAt === undefined ? {} : { lastActiveAt: device.lastActiveAt }),
         provider: "fcm",
-        token: device.token
+        token: device.token,
+        ...(device.pushEncryptionKeyVersion === undefined
+            ? {}
+            : { pushEncryptionKeyVersion: device.pushEncryptionKeyVersion }),
+        ...(device.pushEncryptionRotationId === undefined
+            ? {}
+            : { pushEncryptionRotationId: device.pushEncryptionRotationId }),
+        ...(device.pushEncryptionPreviousKeyExpiresAt === undefined
+            ? {}
+            : { pushEncryptionPreviousKeyExpiresAt: device.pushEncryptionPreviousKeyExpiresAt })
     };
 }

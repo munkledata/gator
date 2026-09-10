@@ -20,6 +20,7 @@ import {
     RcsReauthCookiesResultSchema,
     RcsStatusInputSchema,
     RcsStatusResultSchema,
+    type RcsPairStartResult,
     type RcsPairStatusResult,
     type RcsStatusResult,
     type RcsUnpairResult
@@ -34,9 +35,7 @@ import type { RcsRefreshActionResult, RcsRefreshOutcome } from "../../rcs/rcsRef
 
 const SidecarStateSchema = z.enum(RCS_SIDECAR_STATES);
 const SidecarErrorSchema = z.string().min(1).max(1_024);
-const SidecarEmojiSchema = z
-    .string()
-    .refine(isRcsPairingEmoji, "emoji must be one short emoji-shaped grapheme");
+const SidecarEmojiSchema = z.string().refine(isRcsPairingEmoji, "emoji must be one short emoji-shaped grapheme");
 const SidecarPairStatusSchema = z
     .object({
         state: SidecarStateSchema,
@@ -61,19 +60,31 @@ const SidecarPairStatusSchema = z
             });
         }
     });
-const SidecarReauthResultSchema = z
-    .object({ ok: z.literal(true), connected: z.boolean() })
-    .strict();
-const ReauthNowResultSchema = z
+const SidecarReauthResultSchema = z.object({ ok: z.literal(true), connected: z.boolean() }).strict();
+const ReauthNowAppliedResultSchema = z
     .object({
-        reauthed: z.boolean(),
-        staged: z.boolean().optional(),
-        connected: z.boolean().optional(),
-        ok: z.boolean().optional(),
-        message: z.string().optional(),
-        stale: z.boolean()
+        reauthed: z.literal(true),
+        ok: z.literal(true),
+        staged: z.undefined().optional(),
+        connected: z.boolean(),
+        stale: z.boolean(),
+        message: z.string()
     })
     .strict();
+const ReauthNowStagedResultSchema = z
+    .object({
+        reauthed: z.literal(false),
+        staged: z.literal(true),
+        ok: z.undefined().optional(),
+        connected: z.literal(false),
+        stale: z.boolean(),
+        message: z.string()
+    })
+    .strict();
+const ReauthNowResultSchema = z.discriminatedUnion("reauthed", [
+    ReauthNowAppliedResultSchema,
+    ReauthNowStagedResultSchema
+]);
 /**
  * The slice of {@link RcsSidecarService} these ops need to reach the loopback sidecar HTTP API.
  * A narrow interface (not the concrete class) so the operations are trivially fakeable in tests;
@@ -107,10 +118,16 @@ export interface RcsOperationDeps {
     logger: Logger;
     /** Production starts control admission only after every borrowed RCS dependency is supervised. */
     startClosed?: boolean;
+    /** Revoke any accepted reconciliation pass before an observed session loss can be reused. */
+    invalidateInFlightReconciliation(): void;
+    /** Close RCS data access synchronously before a pairing namespace can change. */
+    closePhoneEpochGate(): void;
     /** Explicit local RCS lifecycle barrier and erasure around sidecar session deletion. */
     localCleanup: {
         /** Stop accepting cache writes and finitely drain work already accepted. */
         quiesce(): Promise<boolean>;
+        /** Persist cleanup intent before the remote session can be deleted. */
+        requirePhoneEpochCleanup(): void | Promise<void>;
         /** Resume both local ingestion paths; false means at least one could not resume. */
         resume(): boolean | Promise<boolean>;
         clearDatabase(): void | Promise<void>;
@@ -202,7 +219,9 @@ function ensureUp(deps: RcsOperationDeps): void {
         throw new RcsUnavailableError("The RCS bridge is disabled. Enable it on the Google Messages (RCS) page first.");
     }
     if (!deps.rcs.isRunning()) {
-        throw new RcsUnavailableError("The RCS sidecar is not running yet. Give it a moment after enabling, then retry.");
+        throw new RcsUnavailableError(
+            "The RCS sidecar is not running yet. Give it a moment after enabling, then retry."
+        );
     }
 }
 
@@ -407,10 +426,23 @@ async function readSidecarPairStatus(
     }
 }
 
+interface ExclusiveRunResult<T> {
+    acquired: true;
+    value: T;
+}
+
+interface ExclusiveRunner {
+    run<T>(work: () => Promise<T>): Promise<T>;
+    /** Refuse immediately while control work owns or is already waiting for the gate. */
+    tryRun<T>(work: () => Promise<T>): Promise<ExclusiveRunResult<T> | { acquired: false }>;
+}
+
 /** FIFO, rejection-safe serialization for session-mutating RCS control operations. */
-function createExclusiveRunner(): <T>(work: () => Promise<T>) => Promise<T> {
+function createExclusiveRunner(): ExclusiveRunner {
     let tail = Promise.resolve();
-    return async <T>(work: () => Promise<T>): Promise<T> => {
+    let pending = 0;
+
+    const enqueue = async <T>(work: () => Promise<T>): Promise<T> => {
         const previous = tail;
         let release!: () => void;
         tail = new Promise<void>(resolve => {
@@ -421,6 +453,26 @@ function createExclusiveRunner(): <T>(work: () => Promise<T>) => Promise<T> {
             return await work();
         } finally {
             release();
+        }
+    };
+
+    return {
+        run<T>(work: () => Promise<T>): Promise<T> {
+            pending += 1;
+            return enqueue(work).finally(() => {
+                pending -= 1;
+            });
+        },
+        tryRun<T>(work: () => Promise<T>): Promise<ExclusiveRunResult<T> | { acquired: false }> {
+            // The check and reservation are synchronous. A reconciler that is itself being
+            // drained by unpair must never queue behind that unpair and deadlock the lifecycle.
+            if (pending !== 0) return Promise.resolve({ acquired: false });
+            pending += 1;
+            return enqueue(work)
+                .then(value => ({ acquired: true as const, value }))
+                .finally(() => {
+                    pending -= 1;
+                });
         }
     };
 }
@@ -501,12 +553,7 @@ async function refreshFromFirefox(deps: RcsOperationDeps): Promise<ReauthNowResu
     }
 
     try {
-        const rawResult = await sidecarFetch(
-            deps,
-            "POST",
-            "/reauth-cookies",
-            { cookies: header }
-        );
+        const rawResult = await sidecarFetch(deps, "POST", "/reauth-cookies", { cookies: header });
         const result = SidecarReauthResultSchema.safeParse(rawResult);
         if (!result.success) throw new Error("invalid sidecar re-authentication acknowledgement");
         return {
@@ -518,6 +565,8 @@ async function refreshFromFirefox(deps: RcsOperationDeps): Promise<ReauthNowResu
         };
     } catch (error) {
         if (isSidecarControlHttpStatus(error, 409)) {
+            deps.invalidateInFlightReconciliation();
+            deps.closePhoneEpochGate();
             throw new RcsNotPairedError(
                 "The RCS bridge isn't paired yet — pair Google Messages on the server dashboard first.",
                 jar.stale
@@ -538,6 +587,8 @@ export interface RcsControlPlane {
     operations: Operation[];
     /** Fixed-result local trigger used by the owner-only RCS refresh socket. Never throws. */
     triggerFirefoxRefresh(): Promise<RcsRefreshOutcome>;
+    /** Run automatic local maintenance only when no pair, unpair, or reauth work owns the gate. */
+    tryRunMaintenance(work: () => Promise<void>): Promise<boolean>;
     /** Owns admission and exact draining for every control-plane entry point. */
     service: Service;
 }
@@ -565,16 +616,14 @@ export function createRcsControlPlane(deps: RcsOperationDeps): RcsControlPlane {
     let lifecycleIntent = 0;
     let stopPromise: Promise<void> | null = null;
 
-    const owns = (candidate: RcsControlGeneration): boolean =>
-        phase === "open" && generation === candidate;
-    const unavailable = (): RcsUnavailableError =>
-        new RcsUnavailableError(RCS_UNAVAILABLE_ERROR.fallbackMessage);
+    const owns = (candidate: RcsControlGeneration): boolean => phase === "open" && generation === candidate;
+    const unavailable = (): RcsUnavailableError => new RcsUnavailableError(RCS_UNAVAILABLE_ERROR.fallbackMessage);
     const rejectedUnavailable = <T>(): Promise<T> => {
         const rejected = Promise.reject<T>(unavailable());
         void rejected.catch(() => undefined);
         return rejected;
     };
-    const admitGeneration = (): RcsControlGeneration | null => owns(generation) ? generation : null;
+    const admitGeneration = (): RcsControlGeneration | null => (owns(generation) ? generation : null);
     const trackOwned = <T>(owned: RcsControlGeneration, operation: Promise<T>): Promise<T> => {
         owned.pending.add(operation);
         void operation.then(
@@ -586,7 +635,10 @@ export function createRcsControlPlane(deps: RcsOperationDeps): RcsControlPlane {
     const runOwned = <T>(work: (owned: RcsControlGeneration) => Promise<T>): Promise<T> => {
         const owned = admitGeneration();
         if (!owned) return rejectedUnavailable();
-        return trackOwned(owned, Promise.resolve().then(() => work(owned)));
+        return trackOwned(
+            owned,
+            Promise.resolve().then(() => work(owned))
+        );
     };
     const runOwnedOr = <T>(closed: () => T, work: () => Promise<T>): Promise<T> => {
         const owned = admitGeneration();
@@ -598,13 +650,23 @@ export function createRcsControlPlane(deps: RcsOperationDeps): RcsControlPlane {
     };
     const runControlOperation = <T>(work: () => Promise<T>): Promise<T> =>
         runOwned(owned =>
-            runExclusive(async () => {
+            runExclusive.run(async () => {
                 // Work admitted before stop but still queued has not begun a side effect. Do not
                 // let it extend teardown or run against a later generation's dependencies.
                 assertOwned(owned);
                 return await work();
             })
         );
+    const tryRunMaintenance = (work: () => Promise<void>): Promise<boolean> => {
+        const owned = admitGeneration();
+        if (!owned) return Promise.resolve(false);
+        const attempt = runExclusive.tryRun(async () => {
+            assertOwned(owned);
+            await work();
+            assertOwned(owned);
+        });
+        return trackOwned(owned, attempt).then(result => result.acquired);
+    };
     const startIfCurrent = (intent: number): void => {
         if (lifecycleIntent !== intent || phase !== "stopped") return;
         generation = newGeneration();
@@ -629,6 +691,7 @@ export function createRcsControlPlane(deps: RcsOperationDeps): RcsControlPlane {
             return Promise.resolve();
         },
         stop() {
+            deps.closePhoneEpochGate();
             lifecycleIntent += 1;
             if (stopPromise) return stopPromise;
             if (phase === "stopped") return Promise.resolve();
@@ -667,7 +730,7 @@ export function createRcsControlPlane(deps: RcsOperationDeps): RcsControlPlane {
         const refresh = trackOwned(
             owned,
             Promise.resolve().then(() =>
-                runExclusive(async () => {
+                runExclusive.run(async () => {
                     assertOwned(owned);
                     return await refreshFromFirefox(deps);
                 })
@@ -694,7 +757,8 @@ export function createRcsControlPlane(deps: RcsOperationDeps): RcsControlPlane {
             adminOnly: true,
             input: RcsStatusInputSchema,
             outputSchema: RcsStatusResultSchema,
-            summary: "RCS bridge capability and liveness (available / enabled / running / paired / connected / phoneID)",
+            summary:
+                "RCS bridge capability and liveness (available / enabled / running / paired / connected / phoneID)",
             examples: [
                 {
                     name: "disabled-bridge",
@@ -814,7 +878,9 @@ export function createRcsControlPlane(deps: RcsOperationDeps): RcsControlPlane {
                         );
                         return publicPairStatus(body);
                     } catch (error) {
-                        deps.logger.debug(`rcs-pair-status: sidecar status unreachable; ${formatSafeErrorMetadata(error)}`);
+                        deps.logger.debug(
+                            `rcs-pair-status: sidecar status unreachable; ${formatSafeErrorMetadata(error)}`
+                        );
                         return {
                             state: "unreachable",
                             error: RCS_STATUS_UNREACHABLE_MESSAGE
@@ -828,9 +894,7 @@ export function createRcsControlPlane(deps: RcsOperationDeps): RcsControlPlane {
             adminOnly: true,
             input: RcsPairStartInputSchema,
             outputSchema: RcsPairStartResultSchema,
-            errors: [
-                RCS_UNAVAILABLE_ERROR
-            ],
+            errors: [RCS_UNAVAILABLE_ERROR],
             summary: "Begin Gaia pairing with pasted Google cookies / copy-as-cURL",
             examples: [
                 {
@@ -839,16 +903,53 @@ export function createRcsControlPlane(deps: RcsOperationDeps): RcsControlPlane {
                     output: { started: true, state: "pairing" }
                 }
             ],
-            handler: async (_ctx, input) => await runControlOperation(async () => {
-                ensureUp(deps);
-                // CRITICAL: never log `input.cookies` — they are live Google session credentials.
-                deps.logger.info("rcs-pair-start: kicking off Gaia pairing (cookies redacted)");
-                await sidecarFetch(deps, "POST", "/pair/start", { cookies: input.cookies });
-                deps.rcs.allowStagedCookies();
-                // Return the initial pair state so the UI can render it immediately, then poll.
-                const status = await readSidecarPairStatus(deps);
-                return { started: true as const, ...publicPairStatus(status) };
-            })
+            handler: async (_ctx, input) =>
+                await runControlOperation(async () => {
+                    ensureUp(deps);
+                    deps.closePhoneEpochGate();
+                    let outcome: { ok: true; value: RcsPairStartResult } | { ok: false; error: unknown };
+                    try {
+                        let quiesced = false;
+                        try {
+                            quiesced = await deps.localCleanup.quiesce();
+                        } catch (error) {
+                            deps.logger.error(
+                                `rcs-pair-start: local RCS writer drain failed; ${formatSafeErrorMetadata(error)}`
+                            );
+                        }
+                        if (!quiesced) {
+                            throw new RcsUnavailableError(
+                                "Local RCS sync could not be paused and drained safely. Pairing was not started; retry."
+                            );
+                        }
+
+                        // CRITICAL: never log `input.cookies` — they are live Google session credentials.
+                        deps.logger.info("rcs-pair-start: kicking off Gaia pairing (cookies redacted)");
+                        await sidecarFetch(deps, "POST", "/pair/start", { cookies: input.cookies });
+                        deps.rcs.allowStagedCookies();
+                        // Return the initial pair state so the UI can render it immediately, then poll.
+                        const status = await readSidecarPairStatus(deps);
+                        outcome = { ok: true, value: { started: true as const, ...publicPairStatus(status) } };
+                    } catch (error) {
+                        outcome = { ok: false, error };
+                    }
+
+                    let resumed = false;
+                    try {
+                        resumed = await deps.localCleanup.resume();
+                    } catch (error) {
+                        deps.logger.error(
+                            `rcs-pair-start: local RCS writer resume failed; ${formatSafeErrorMetadata(error)}`
+                        );
+                    }
+                    if (!resumed) {
+                        throw new RcsUnavailableError(
+                            "Local RCS sync did not resume safely after pairing. Try again in a moment."
+                        );
+                    }
+                    if (!outcome.ok) throw outcome.error;
+                    return outcome.value;
+                })
         }),
         defineContractOperation({
             ...reauthCookiesContract,
@@ -880,70 +981,73 @@ export function createRcsControlPlane(deps: RcsOperationDeps): RcsControlPlane {
                     }
                 }
             ],
-            handler: async (_ctx, input) => await runControlOperation(async () => {
-                if (!deps.enabled()) {
-                    throw new RcsUnavailableError(
-                        "The RCS bridge is disabled. Enable it on the Google Messages (RCS) page first."
+            handler: async (_ctx, input) =>
+                await runControlOperation(async () => {
+                    if (!deps.enabled()) {
+                        throw new RcsUnavailableError(
+                            "The RCS bridge is disabled. Enable it on the Google Messages (RCS) page first."
+                        );
+                    }
+                    // STAGE, don't discard. The refresh LaunchAgent fires every 15 min regardless of
+                    // the child's state; rejecting its delivery threw away the exact credential that
+                    // would have repaired the bridge (388 times over four days). Hold it and apply it
+                    // the moment the child answers /status again.
+                    if (!deps.rcs.isRunning()) {
+                        if (deps.rcs.stageCookies) {
+                            const staged = deps.rcs.stageCookies(input.cookies);
+                            if (staged !== true) {
+                                throw new RcsUnavailableError(
+                                    "The RCS bridge was explicitly unpaired. Run pairing first before refreshing cookies."
+                                );
+                            }
+                            return {
+                                reauthed: false,
+                                staged: true,
+                                connected: false,
+                                message:
+                                    "The RCS sidecar is not running; these cookies are staged and will be applied as soon as it comes back."
+                            } as const;
+                        }
+                        throw new RcsUnavailableError(
+                            "The RCS sidecar is not running yet. Give it a moment after enabling, then retry."
+                        );
+                    }
+                    // CRITICAL: never log `input.cookies` — they are live Google session credentials.
+                    deps.logger.info(
+                        "rcs-reauth-cookies: applying fresh cookies to the live session (cookies redacted)"
                     );
-                }
-                // STAGE, don't discard. The refresh LaunchAgent fires every 15 min regardless of
-                // the child's state; rejecting its delivery threw away the exact credential that
-                // would have repaired the bridge (388 times over four days). Hold it and apply it
-                // the moment the child answers /status again.
-                if (!deps.rcs.isRunning()) {
-                    if (deps.rcs.stageCookies) {
-                        const staged = deps.rcs.stageCookies(input.cookies);
-                        if (staged !== true) {
+                    try {
+                        // The sidecar applies the cookies + reconnects asynchronously; the UI re-polls
+                        // `rcs-status` for the settled connection state (reconnect is not instantaneous).
+                        const rawResult = await sidecarFetch(deps, "POST", "/reauth-cookies", {
+                            cookies: input.cookies
+                        });
+                        const result = SidecarReauthResultSchema.safeParse(rawResult);
+                        if (!result.success) {
                             throw new RcsUnavailableError(
-                                "The RCS bridge was explicitly unpaired. Run pairing first before refreshing cookies."
+                                "The RCS bridge did not confirm that refreshed cookies were applied."
                             );
                         }
                         return {
-                            reauthed: false,
-                            staged: true,
-                            connected: false,
-                            message: "The RCS sidecar is not running; these cookies are staged and will be applied as soon as it comes back."
+                            reauthed: true,
+                            ok: true,
+                            connected: result.data.connected
                         } as const;
-                    }
-                    throw new RcsUnavailableError(
-                        "The RCS sidecar is not running yet. Give it a moment after enabling, then retry."
-                    );
-                }
-                // CRITICAL: never log `input.cookies` — they are live Google session credentials.
-                deps.logger.info("rcs-reauth-cookies: applying fresh cookies to the live session (cookies redacted)");
-                try {
-                    // The sidecar applies the cookies + reconnects asynchronously; the UI re-polls
-                    // `rcs-status` for the settled connection state (reconnect is not instantaneous).
-                    const rawResult = await sidecarFetch(
-                        deps,
-                        "POST",
-                        "/reauth-cookies",
-                        { cookies: input.cookies }
-                    );
-                    const result = SidecarReauthResultSchema.safeParse(rawResult);
-                    if (!result.success) {
+                    } catch (e) {
+                        // 409 = the bridge isn't paired; refreshing cookies is meaningless there.
+                        if (isSidecarControlHttpStatus(e, 409)) {
+                            deps.invalidateInFlightReconciliation();
+                            deps.closePhoneEpochGate();
+                            throw new RcsNotPairedError(
+                                "The RCS bridge isn't paired yet — run the pairing flow first, then refresh cookies."
+                            );
+                        }
+                        if (e instanceof RcsUnavailableError) throw e;
                         throw new RcsUnavailableError(
-                            "The RCS bridge did not confirm that refreshed cookies were applied."
+                            "The RCS bridge did not return a valid re-authentication result."
                         );
                     }
-                    return {
-                        reauthed: true,
-                        ok: true,
-                        connected: result.data.connected
-                    } as const;
-                } catch (e) {
-                    // 409 = the bridge isn't paired; refreshing cookies is meaningless there.
-                    if (isSidecarControlHttpStatus(e, 409)) {
-                        throw new RcsNotPairedError(
-                            "The RCS bridge isn't paired yet — run the pairing flow first, then refresh cookies."
-                        );
-                    }
-                    if (e instanceof RcsUnavailableError) throw e;
-                    throw new RcsUnavailableError(
-                        "The RCS bridge did not return a valid re-authentication result."
-                    );
-                }
-            })
+                })
         }),
         defineContractOperation({
             name: "rcs-reauth-now",
@@ -970,7 +1074,8 @@ export function createRcsControlPlane(deps: RcsOperationDeps): RcsControlPlane {
                     fallbackMessage: "The RCS bridge isn't paired yet — pair Google Messages first."
                 }
             ],
-            summary: "Re-authenticate the RCS bridge using the server's own Firefox cookies (no credentials from the caller)",
+            summary:
+                "Re-authenticate the RCS bridge using the server's own Firefox cookies (no credentials from the caller)",
             examples: [
                 {
                     name: "server-reauthenticated",
@@ -992,9 +1097,7 @@ export function createRcsControlPlane(deps: RcsOperationDeps): RcsControlPlane {
             adminOnly: true,
             input: RcsUnpairInputSchema,
             outputSchema: RcsUnpairResultSchema,
-            errors: [
-                RCS_UNAVAILABLE_ERROR
-            ],
+            errors: [RCS_UNAVAILABLE_ERROR],
             summary: "Disconnect, delete the session, and clear local RCS metadata and decrypted media",
             examples: [
                 {
@@ -1015,68 +1118,85 @@ export function createRcsControlPlane(deps: RcsOperationDeps): RcsControlPlane {
                     }
                 }
             ],
-            handler: async (): Promise<RcsUnpairResult> => await runControlOperation(async () => {
-                ensureUp(deps);
-                let quiesced = false;
-                let resumed = false;
-                let databaseCleared = false;
-                let mediaCleared = false;
-                try {
+            handler: async (): Promise<RcsUnpairResult> =>
+                await runControlOperation(async () => {
+                    deps.closePhoneEpochGate();
+                    ensureUp(deps);
+                    let quiesced = false;
+                    let resumed = false;
+                    let databaseCleared = false;
+                    let mediaCleared = false;
                     try {
-                        quiesced = await deps.localCleanup.quiesce();
-                    } catch (error) {
-                        deps.logger.error(
-                            `rcs-unpair: local RCS writer drain failed; ${formatSafeErrorMetadata(error)}`
-                        );
-                    }
-                    if (!quiesced) {
-                        deps.logger.warn("rcs-unpair: local RCS writer drain was not assured; sidecar left untouched");
-                        throw new RcsUnavailableError(
-                            "Local RCS sync could not be paused and drained safely. Nothing was unpaired or cleared; retry."
-                        );
-                    }
+                        try {
+                            quiesced = await deps.localCleanup.quiesce();
+                        } catch (error) {
+                            deps.logger.error(
+                                `rcs-unpair: local RCS writer drain failed; ${formatSafeErrorMetadata(error)}`
+                            );
+                        }
+                        if (!quiesced) {
+                            deps.logger.warn(
+                                "rcs-unpair: local RCS writer drain was not assured; sidecar left untouched"
+                            );
+                            throw new RcsUnavailableError(
+                                "Local RCS sync could not be paused and drained safely. Nothing was unpaired or cleared; retry."
+                            );
+                        }
 
-                    deps.logger.info("rcs-unpair: local writers drained; deleting the session and local RCS cache");
-                    await sidecarFetch(deps, "POST", "/unpair", {});
-                    deps.rcs.clearStagedCookies();
+                        try {
+                            await deps.localCleanup.requirePhoneEpochCleanup();
+                        } catch (error) {
+                            deps.logger.error(
+                                `rcs-unpair: cleanup requirement could not be persisted; ${formatSafeErrorMetadata(error)}`
+                            );
+                            throw new RcsUnavailableError(
+                                "Local RCS cleanup could not be made durable. Nothing was unpaired or cleared; retry."
+                            );
+                        }
 
-                    try {
-                        await deps.localCleanup.clearDatabase();
-                        databaseCleared = true;
-                    } catch (error) {
-                        deps.logger.error(
-                            `rcs-unpair: local database cleanup failed after session deletion; ${formatSafeErrorMetadata(
-                                error
-                            )}`
-                        );
+                        deps.logger.info("rcs-unpair: local writers drained; deleting the session and local RCS cache");
+                        await sidecarFetch(deps, "POST", "/unpair", {});
+                        deps.rcs.clearStagedCookies();
+
+                        try {
+                            await deps.localCleanup.clearDatabase();
+                            databaseCleared = true;
+                        } catch (error) {
+                            deps.logger.error(
+                                `rcs-unpair: local database cleanup failed after session deletion; ${formatSafeErrorMetadata(
+                                    error
+                                )}`
+                            );
+                        }
+                        try {
+                            await deps.localCleanup.clearMedia();
+                            mediaCleared = true;
+                        } catch (error) {
+                            deps.logger.error(
+                                `rcs-unpair: decrypted-media cleanup failed after session deletion; ${formatSafeErrorMetadata(
+                                    error
+                                )}`
+                            );
+                        }
+                    } finally {
+                        try {
+                            resumed = await deps.localCleanup.resume();
+                            if (!resumed) deps.logger.error("rcs-unpair: one or more local RCS writers did not resume");
+                        } catch (error) {
+                            deps.logger.error(
+                                `rcs-unpair: local RCS writer resume failed; ${formatSafeErrorMetadata(error)}`
+                            );
+                        }
                     }
-                    try {
-                        await deps.localCleanup.clearMedia();
-                        mediaCleared = true;
-                    } catch (error) {
-                        deps.logger.error(
-                            `rcs-unpair: decrypted-media cleanup failed after session deletion; ${formatSafeErrorMetadata(
-                                error
-                            )}`
-                        );
-                    }
-                } finally {
-                    try {
-                        resumed = await deps.localCleanup.resume();
-                        if (!resumed) deps.logger.error("rcs-unpair: one or more local RCS writers did not resume");
-                    } catch (error) {
-                        deps.logger.error(`rcs-unpair: local RCS writer resume failed; ${formatSafeErrorMetadata(error)}`);
-                    }
-                }
-                return {
-                    unpaired: true as const,
-                    quiesced: true as const,
-                    resumed,
-                    localDataCleared: databaseCleared && mediaCleared,
-                    databaseCleared,
-                    mediaCleared
-                };
-            })
+                    return {
+                        unpaired: true as const,
+                        quiesced: true as const,
+                        resumed,
+                        localDataCleared: databaseCleared && mediaCleared,
+                        databaseCleared,
+                        mediaCleared
+                    };
+                })
         })
     ];
 
@@ -1099,7 +1219,7 @@ export function createRcsControlPlane(deps: RcsOperationDeps): RcsControlPlane {
         }
     };
 
-    return { operations, triggerFirefoxRefresh, service };
+    return { operations, triggerFirefoxRefresh, tryRunMaintenance, service };
 }
 
 /**

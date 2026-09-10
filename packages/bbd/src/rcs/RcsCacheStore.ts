@@ -15,6 +15,7 @@ import {
     rcsSyncStateTable
 } from "./rcsTables";
 import type {
+    CachedRcsSidecarMessage,
     RcsSidecarAttachment,
     RcsSidecarConversation,
     RcsSidecarMessage,
@@ -23,6 +24,7 @@ import type {
 import { classifyRcsSidecarMessageCore } from "./rcsMessageClassification";
 import { statusRank } from "./rcsGap";
 import {
+    exactRcsAttemptCorrelation,
     parseRcsAttemptCorrelation,
     type RcsAttemptCorrelation
 } from "./rcsAttemptCorrelation";
@@ -84,6 +86,8 @@ export interface RcsCacheClearResult {
     cursorsRemoved: number;
     syncStatesRemoved: number;
 }
+
+export type RcsPhoneEpochDisposition = "current" | "unbound" | "reset-required";
 
 const DEFAULT_RETENTION_MS = 90 * 24 * 60 * 60 * 1000;
 const DEFAULT_MAX_MESSAGES = 50_000;
@@ -1646,7 +1650,7 @@ export class RcsCacheStore {
         })();
     }
 
-    getMessage(id: string): RcsSidecarMessage | undefined {
+    getMessage(id: string): CachedRcsSidecarMessage | undefined {
         const admittedMessageId = classifyRcsMessageId(id);
         if (!admittedMessageId) return undefined;
         const row = this.#db
@@ -1696,7 +1700,7 @@ export class RcsCacheStore {
      * `limit` are returned (still oldest→newest within that window) — the shape Prompt 6
      * pages for `get-chat-messages`.
      */
-    listMessages(convId: string, limit?: number): RcsSidecarMessage[] {
+    listMessages(convId: string, limit?: number): CachedRcsSidecarMessage[] {
         const admittedConvId = classifyRcsConversationIdentity(convId);
         if (!admittedConvId) return [];
         const admittedLimit = limit == null ? undefined : nonnegativeSafeInteger(limit, "limit");
@@ -1717,7 +1721,7 @@ export class RcsCacheStore {
             )
             .orderBy(desc(rcsMessagesTable.tsMs));
         const rows = (admittedLimit === undefined ? q.all() : q.limit(admittedLimit).all()).reverse();
-        const messages: RcsSidecarMessage[] = [];
+        const messages: CachedRcsSidecarMessage[] = [];
         for (const row of rows) {
             const message = rowToMessage(row, () => this.getAttachments(row.id));
             if (message) messages.push(message);
@@ -1812,7 +1816,17 @@ export class RcsCacheStore {
                      );
                      DELETE FROM rcs_retention_pruned;`
                 );
-                const ageRemoved = this.#sqlite
+                // SQLite permits NULL in a non-INTEGER PRIMARY KEY. Remove malformed identities
+                // before populating the TEXT scratch table: one NULL scratch value would make the
+                // later `id NOT IN (...)` predicate unknown for every row and disable the cap.
+                let ageRemoved = this.#sqlite
+                    .prepare(
+                        `DELETE FROM rcs_messages
+                         WHERE typeof(id) <> 'text'
+                            OR id = ''`
+                    )
+                    .run().changes;
+                ageRemoved += this.#sqlite
                     .prepare(
                         `INSERT OR IGNORE INTO rcs_retention_pruned (msg_id, reason)
                          SELECT id, 'age' FROM rcs_messages
@@ -1828,7 +1842,10 @@ export class RcsCacheStore {
                     .prepare(
                         `INSERT OR IGNORE INTO rcs_retention_pruned (msg_id, reason)
                          SELECT id, 'count' FROM rcs_messages
-                         WHERE id NOT IN (SELECT msg_id FROM rcs_retention_pruned)
+                         WHERE NOT EXISTS (
+                             SELECT 1 FROM rcs_retention_pruned
+                             WHERE msg_id = rcs_messages.id
+                         )
                          ORDER BY cached_at_ms DESC, ts_ms DESC, id DESC
                          LIMIT -1 OFFSET ?`
                     )
@@ -1929,15 +1946,61 @@ export class RcsCacheStore {
         }
     }
 
-    /**
-     * Explicit local erase used only after the sidecar has successfully unpaired. Unlike idle
-     * retention, this is all-or-nothing for logical rows and surfaces any failure to its caller.
-     * The journal generation changes and its sequence returns to zero, so no pre-unpair cursor can
-     * be mistaken for the new pairing's history. After `secure_delete=ON`, WAL truncation, and
-     * VACUUM scrub the live database, a fully initialized sibling is atomically renamed over it so
-     * the old database, WAL, and SHM inodes are no longer reachable by pathname.
-     */
+    /** Explicit local erase after the sidecar has successfully unpaired. */
     clearForUnpair(): RcsCacheClearResult {
+        return this.#clearSessionData();
+    }
+
+    /**
+     * Persist a fail-closed cleanup latch before asking the sidecar to delete its phone session.
+     * A lost response, process exit, or later local erase failure must never let a same-phone
+     * re-pair treat pre-unpair identifiers and decrypted-media references as current.
+     */
+    requirePhoneEpochCleanup(): void {
+        this.start();
+        this.#sqlite
+            .prepare("INSERT OR REPLACE INTO rcs_meta (k, v) VALUES ('phone_epoch_cleanup_required', '1')")
+            .run();
+        this.#checkpointWalTruncate();
+    }
+
+    /**
+     * Erase every identifier-scoped row before accepting a different paired phone. Message,
+     * conversation, attachment, reaction, and cursor identifiers are only unique inside one phone
+     * epoch, so retaining any of them would let a reused id inherit the old phone's content.
+     */
+    clearForPhoneEpoch(phoneId: string): RcsCacheClearResult {
+        const admittedPhoneId = this.#admitPhoneEpoch(phoneId);
+        return this.#clearSessionData(admittedPhoneId);
+    }
+
+    /**
+     * Compare the persisted cache owner without changing it. A missing/malformed marker grants no
+     * ownership over retained rows: old installations get one conservative reset instead of
+     * guessing that unscoped identifiers belong to the current phone. Even an empty unbound cache
+     * must pass through the caller's media-first reset because decrypted files live outside SQLite.
+     */
+    phoneEpochDisposition(phoneId: string): RcsPhoneEpochDisposition {
+        const admittedPhoneId = this.#admitPhoneEpoch(phoneId);
+        const cleanupRequired = this.#sqlite
+            .prepare("SELECT 1 FROM rcs_meta WHERE k = 'phone_epoch_cleanup_required' LIMIT 1")
+            .get();
+        if (cleanupRequired !== undefined) return "reset-required";
+        const row = this.#sqlite.prepare("SELECT v FROM rcs_meta WHERE k = 'phone_epoch'").get() as
+            { v: unknown } | undefined;
+        if (isBoundedRcsPhoneId(row?.v) && row.v.length > 0) {
+            return row.v === admittedPhoneId ? "current" : "reset-required";
+        }
+        return this.#hasLogicalSessionData() ? "reset-required" : "unbound";
+    }
+
+    /**
+     * Shared all-or-nothing logical erase and physical scrub for unpair and observed phone changes.
+     * The journal generation changes and its sequence returns to zero, so no previous epoch cursor
+     * can be mistaken for current history. The replacement database optionally carries the new
+     * phone marker in the same atomic pathname swap.
+     */
+    #clearSessionData(phoneEpoch?: string): RcsCacheClearResult {
         this.start();
         const result = this.#sqlite.transaction((): RcsCacheClearResult => {
             // The idle-retention scratch table is connection-local, but drop it as part of this
@@ -1952,9 +2015,7 @@ export class RcsCacheStore {
             const cursorsRemoved = this.#sqlite.prepare("DELETE FROM rcs_cursor").run().changes;
             const syncStatesRemoved = this.#sqlite.prepare("DELETE FROM rcs_sync_state").run().changes;
 
-            this.#sqlite
-                .prepare("INSERT OR REPLACE INTO rcs_meta (k, v) VALUES ('generation', ?)")
-                .run(randomUUID());
+            this.#sqlite.prepare("INSERT OR REPLACE INTO rcs_meta (k, v) VALUES ('generation', ?)").run(randomUUID());
             this.#sqlite.prepare("INSERT OR REPLACE INTO rcs_meta (k, v) VALUES ('seq', '0')").run();
 
             return {
@@ -1974,7 +2035,7 @@ export class RcsCacheStore {
         this.#checkpointWalTruncate();
         this.#sqlite.exec("VACUUM");
         this.#checkpointWalTruncate();
-        this.#rotateDatabaseFiles();
+        this.#rotateDatabaseFiles(phoneEpoch);
         return result;
     }
 
@@ -1985,7 +2046,7 @@ export class RcsCacheStore {
      * unpair lifecycle must drain every other SQLite user first: WAL companions cannot safely be
      * rotated while another process or connection owns the old database.
      */
-    #rotateDatabaseFiles(): void {
+    #rotateDatabaseFiles(phoneEpoch?: string): void {
         const temporaryName = `.${this.#storage.fileName}-reset-${randomUUID()}`;
         const temporaryStorage: PreparedSqlitePath = {
             directory: this.#storage.directory,
@@ -1997,6 +2058,11 @@ export class RcsCacheStore {
 
         try {
             temporary = this.#openInitialized(temporaryStorage);
+            if (phoneEpoch !== undefined) {
+                temporary.sqlite
+                    .prepare("INSERT OR REPLACE INTO rcs_meta (k, v) VALUES ('phone_epoch', ?)")
+                    .run(phoneEpoch);
+            }
             this.#checkpointWalTruncate(temporary.sqlite);
             temporary.owner.close();
             this.#removeSqliteCompanions(temporary.storage);
@@ -2073,6 +2139,31 @@ export class RcsCacheStore {
         } catch {
             return 0;
         }
+    }
+
+    #admitPhoneEpoch(phoneId: string): string {
+        const admittedPhoneId: unknown = phoneId;
+        if (!isBoundedRcsPhoneId(admittedPhoneId) || admittedPhoneId.length === 0) {
+            throw new Error(INVALID_RCS_PHONE_EPOCH_RESET_MESSAGE);
+        }
+        return admittedPhoneId;
+    }
+
+    #hasLogicalSessionData(): boolean {
+        const row = this.#sqlite
+            .prepare(
+                `SELECT CASE WHEN
+                    EXISTS (SELECT 1 FROM rcs_conversations) OR
+                    EXISTS (SELECT 1 FROM rcs_messages) OR
+                    EXISTS (SELECT 1 FROM rcs_attachments) OR
+                    EXISTS (SELECT 1 FROM rcs_reactions) OR
+                    EXISTS (SELECT 1 FROM rcs_cursor) OR
+                    EXISTS (SELECT 1 FROM rcs_sync_state) OR
+                    EXISTS (SELECT 1 FROM rcs_ingest_log)
+                 THEN 1 ELSE 0 END AS present`
+            )
+            .get() as { present: unknown };
+        return row.present === 1;
     }
 
     #retentionNow(): number {
@@ -2585,30 +2676,40 @@ export class RcsCacheStore {
     }
 
     /**
-     * Reset every watermark to 0 — used when `/status` reports a different `phoneID` than the one
-     * the watermarks were recorded under. A new pairing means a new message-id space, so keeping
-     * the old numbers would suppress sweeps for conversations we have nothing for.
+     * Reset every watermark to 0 and drop send ownership from other phone epochs. Used when
+     * `/status` reports a different `phoneID` than the one the watermarks were recorded under. A
+     * new pairing means a new message-id space, so old cursors and correlations are not comparable.
      */
     resetWatermarksForPhone(phoneId: string): void {
         const admittedPhoneId: unknown = phoneId;
         if (!isBoundedRcsPhoneId(admittedPhoneId) || admittedPhoneId.length === 0) {
             throw new Error(INVALID_RCS_PHONE_EPOCH_RESET_MESSAGE);
         }
-        this.#sqlite
-            .prepare(
-                `UPDATE rcs_sync_state SET
-                    phone_id       = ?,
-                    hw_msg_id      = 0,
-                    hw_ts_ms       = 0,
-                    swept_at       = 0,
-                    deep_swept_at  = 0,
-                    attempts       = 0,
-                    next_attempt_at = 0,
-                    outcome        = '',
-                    last_error     = NULL,
-                    gap_cursor     = NULL`
-            )
-            .run(admittedPhoneId);
+        this.#sqlite.transaction(() => {
+            this.#sqlite
+                .prepare(
+                    `UPDATE rcs_sync_state SET
+                        phone_id       = ?,
+                        hw_msg_id      = 0,
+                        hw_ts_ms       = 0,
+                        swept_at       = 0,
+                        deep_swept_at  = 0,
+                        attempts       = 0,
+                        next_attempt_at = 0,
+                        outcome        = '',
+                        last_error     = NULL,
+                        gap_cursor     = NULL`
+                )
+                .run(admittedPhoneId);
+            this.#sqlite
+                .prepare(
+                    `UPDATE rcs_messages
+                     SET outbound_correlation = NULL, outbound_correlation_phone_id = NULL
+                     WHERE outbound_correlation IS NOT NULL
+                       AND (outbound_correlation_phone_id IS NULL OR outbound_correlation_phone_id <> ?)`
+                )
+                .run(admittedPhoneId);
+        })();
     }
 
     /** The handle opens eagerly for composition; supervision still verifies it before listeners start. */
@@ -2702,7 +2803,7 @@ function rowToConversation(
 function rowToMessage(
     row: typeof rcsMessagesTable.$inferSelect,
     loadAttachments: () => RcsSidecarAttachment[]
-): RcsSidecarMessage | undefined {
+): CachedRcsSidecarMessage | undefined {
     const identity = classifyRcsMessageIdentity(row.id, row.convId);
     if (!identity) return undefined;
     if (!isAdmittedRcsMessageTimestamp(row.tsMs)) return undefined;
@@ -2719,6 +2820,12 @@ function rowToMessage(
     if (!statusPair) return undefined;
     const senderIsMe = projectRcsMessageDirection(row.senderIsMe);
     if (senderIsMe === undefined) return undefined;
+    const outboundAttempt =
+        senderIsMe &&
+        isBoundedRcsPhoneId(row.outboundCorrelationPhoneId) &&
+        row.outboundCorrelationPhoneId.length > 0
+            ? exactRcsAttemptCorrelation(parseRcsAttemptCorrelation(row.outboundCorrelation))
+            : undefined;
     return {
         messageID: identity.messageID,
         conversationID: identity.conversationID,
@@ -2729,6 +2836,7 @@ function rowToMessage(
         type: messageType,
         status: statusPair.status,
         statusRaw: statusPair.statusRaw,
+        ...(outboundAttempt ? { outboundAttempt } : {}),
         isOld: false,
         attachments: loadAttachments()
     };

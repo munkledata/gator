@@ -13,12 +13,71 @@
  * drops or renames a field versus this contract.
  */
 
+/** Public RCS optimistic-send identity bounds shared by server schemas and clients. */
+export const RCS_TEMP_GUID_MAX_BYTES = 256;
+export const RCS_ATTEMPT_GUID_MAX_CHARS = 128;
+export const RCS_CLIENT_ATTEMPT_GENERATION_MAX = 2_147_483_647;
+/** Defensive ceiling shared by received reply normalization and outbound reply validation. */
+export const MESSAGE_PART_INDEX_MAX = 10_000;
+/** Maximum number of original/current part identities emitted for one aggregate message. */
+export const MESSAGE_PART_TOPOLOGY_MAX_PARTS = 128;
+/** Maximum number of attachment-to-part ownership rows emitted for one aggregate message. */
+export const MESSAGE_PART_TOPOLOGY_MAX_OWNERSHIP = 256;
+/** Maximum UTF-8 size of one opaque Apple attachment GUID in normalized topology. */
+export const MESSAGE_PART_ATTACHMENT_GUID_MAX_UTF8_BYTES = 1_024;
+/** Maximum revisions retained for one Apple message part. */
+export const MESSAGE_SUMMARY_MAX_REVISIONS_PER_PART = 64;
+/** Maximum revisions retained across all parts of one aggregate message. */
+export const MESSAGE_SUMMARY_MAX_TOTAL_REVISIONS = 512;
+/** Maximum decoded UTF-8 text retained for one edit-history revision. */
+export const MESSAGE_SUMMARY_REVISION_TEXT_MAX_UTF8_BYTES = 65_536;
+
+export type MessagePartKindV1 = "text" | "attachment" | "unknown";
+
+/**
+ * Bounded, additive Apple aggregate-message topology. Consumers may classify partial retraction
+ * only when `complete` is true; false explicitly means some part or attachment owner was ambiguous.
+ */
+export interface MessagePartTopologyV1 {
+    complete: boolean;
+    /** Exact original Apple part ids, sorted numerically; gaps and non-zero starts are preserved. */
+    originalPartIndexes: number[];
+    /** Current/surviving parts in attributed-body order. */
+    currentParts: {
+        index: number;
+        kind: MessagePartKindV1;
+        /** Present only when one or more file-transfer GUIDs were proven for this Apple part. */
+        attachmentGuids?: string[];
+    }[];
+    /** Complete GUID → original Apple-part ownership when `complete` is true. */
+    attachmentOwnership: { attachmentGuid: string; partIndex: number }[];
+}
+
 /**
  * The v1 message DTO clients receive. Field shapes are wire-compatible with the
  * legacy `MessageResponse` (this is a representative subset; more fields are added
  * as the message read operations are migrated).
  */
-export interface MessageV1 {
+export type MessageV1 = MessageV1Fields & MessageRcsAttemptOwnershipV1;
+
+type MessageRcsAttemptOwnershipV1 =
+    | {
+          isFromMe: boolean;
+          tempGuid?: never;
+          attemptGuid?: never;
+          clientAttemptGeneration?: never;
+      }
+    | {
+          isFromMe: true;
+          /** The app's logical optimistic-bubble identity. */
+          tempGuid: string;
+          /** The server-admitted physical RCS send attempt. */
+          attemptGuid: string;
+          /** The app's compare-and-set generation for rejecting a delayed older result. */
+          clientAttemptGeneration: number;
+      };
+
+interface MessageV1Fields {
     guid: string;
     /**
      * The chat.db ROWID under the legacy BlueBubbles field name. Always emitted (null only
@@ -34,7 +93,6 @@ export interface MessageV1 {
     dateEdited: number | null;
     /** When the message was unsent (macOS 13+ "retract"), Unix ms; null otherwise. */
     dateRetracted: number | null;
-    isFromMe: boolean;
     isDelivered: boolean;
     isRead: boolean;
     isSent: boolean;
@@ -63,7 +121,19 @@ export interface MessageV1 {
     balloonBundleId: string | null;
     expressiveSendStyleId: string | null;
     threadOriginatorGuid: string | null;
+    /**
+     * Additive: the zero-based part of `threadOriginatorGuid` targeted by this reply. Apple stores
+     * this as a composite text value in chat.db; the server emits only a conservatively validated,
+     * bounded numeric part and otherwise emits null. Old servers omit this key.
+     */
+    threadOriginatorPart: number | null;
     partCount: number | null;
+    /**
+     * Additive normalized multipart identity. Current capable servers emit `complete: false` rather
+     * than guessing when a lean payload, malformed archive, or incomplete attachment hydration
+     * prevents exact ownership. Old servers omit this field entirely.
+     */
+    messagePartTopology?: MessagePartTopologyV1;
     /**
      * Additive (macOS 13+): per-part edit history and unsent ("retracted") part indexes,
      * parsed from the `message_summary_info` blob. Presence-driven (style (b)) — present only
@@ -241,6 +311,25 @@ export interface AttachmentV1 {
     emojiImageShortDescription?: string;
 }
 
+/** Header that binds a paged repair read to an active version-1 snapshot lease. */
+export const REPAIR_SNAPSHOT_HEADER = "x-gator-repair-snapshot" as const;
+
+/** Request body for the authenticated repair-snapshot control endpoint. */
+export type RepairSnapshotRequestV1 =
+    { action: "begin" } | { action: "finish"; token: string } | { action: "cancel"; token: string };
+
+/** Successful result from the repair-snapshot control endpoint. */
+export type RepairSnapshotResultV1 =
+    | {
+          version: 1;
+          action: "begin";
+          token: string;
+          /** Lease expiry as Unix epoch milliseconds. */
+          expiresAt: number;
+      }
+    | { version: 1; action: "finish"; stable: true }
+    | { version: 1; action: "cancel"; cancelled: boolean };
+
 /** Exact FCM wire-version marker shared by capability negotiation and device registration. */
 export const FCM_PUSH_ENCRYPTION_TYPE = "AEAD_GCM_V2_DEVICE" as const;
 
@@ -272,11 +361,44 @@ export interface ServerInfoV1 {
     /** Additive: authenticated clients can mint short-lived, resource-scoped byte-route URLs. */
     supports_download_grants: boolean;
     /**
+     * Additive: the streamed upload route can send one RCS media attachment and its text in one
+     * transport mutation. Old servers omit this field, which clients must treat as false.
+     */
+    supports_rcs_text_with_attachment?: boolean;
+    /**
+     * Additive: a reviewed, connected iMessage transport can send attachment + text as one message.
+     * The current retired-helper build emits false. Old servers omit it and clients must fail closed.
+     */
+    supports_imessage_text_with_attachment?: boolean;
+    /** Additive: message payloads use the bounded {@link MessagePartTopologyV1} contract. */
+    supports_message_part_topology?: boolean;
+    /**
+     * Additive: the server supports token-bound repair pages and the repair-snapshot control
+     * endpoint. Old servers omit this field, which clients must treat as unsupported.
+     */
+    supports_repair_snapshot?: boolean;
+    /**
+     * Additive: RCS sends can round-trip a durable ownership triple through acknowledgements,
+     * live message events, failure events, and cached message queries. Old servers omit it.
+     */
+    supports_rcs_send_attempt_ownership?: boolean;
+    /**
      * Additive: FCM registration accepts {@link FcmPushEncryptionRegistrationV2}, stores its
      * random device key behind the server's Keychain-backed vault, and acknowledges the exact
      * version. Old servers omit this field, which clients must treat as unsupported.
      */
     supports_fcm_device_encryption?: boolean;
+    /**
+     * Additive: FCM registration accepts the final scoped V3 identity/key contract and returns its
+     * exact device/principal/installation binding. Old servers omit this field; clients must not
+     * attempt V3 enrollment unless its value is exactly true.
+     */
+    supports_fcm_push_encryption_v3?: boolean;
+    /**
+     * Additive: an enrolled V3 device can replace its push key with an idempotent, version-bound
+     * rotation while retaining only a bounded receive overlap for already-issued envelopes.
+     */
+    supports_fcm_push_key_rotation?: boolean;
     /**
      * Additive: the local dashboard can issue a revocable per-device bearer whose access is
      * limited to explicit non-admin scopes. Old servers omit this field.

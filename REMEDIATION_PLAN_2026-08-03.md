@@ -1,8 +1,8 @@
 # Gator Repository Remediation Plan
 
 > **Created:** 2026-08-03
-> **Status:** Implementation in progress; 54 of 70 work items are complete. The complete ledger was
-> reconciled against the current tree and verification evidence through 2026-09-01; 16 items
+> **Status:** Implementation in progress; 55 of 70 work items are complete. The complete ledger was
+> reconciled against the current tree and verification evidence through 2026-09-09; 15 items
 > remain open for the exact owner, client, hosted, native-provenance, or live-host evidence recorded
 > below.
 > **Scope:** Architecture, security, feature correctness, packages, build/release, testing,
@@ -128,8 +128,9 @@ reopen source-complete work merely because final verification is deferred.
   `UI-05`, `UI-06`, `UI-09`, `LIVE-01`, `LIVE-02`, `LIVE-03`, `FEATURE-09`, `DOC-03`, `DOC-04`, `SEC-06`, `SEC-08`,
   `SEC-10`, `SEC-12`, `SEC-13`, `SEC-14`, `SEC-15`, `SEC-16`, `REL-02`, `RELEASE-05`, `PKG-03`,
   `PKG-04`.
-  `SEC-03`, `SEC-04`, and `SEC-09` have complete current-repository server/dashboard source but
-  remain open for their explicit first-party client migration and owner evidence.
+  `SEC-03`, `SEC-04`, and `SEC-09` have complete current-repository server/dashboard source. The
+  current first-party SEC-03 client transport is reconciled below; all three remain open for their
+  recorded compatibility, deployment, and owner evidence.
   These stay unchecked and must not receive speculative production rewrites during the testing pause.
 - **Repository-local acceptance work closed (1):** `TEST-02` now has a source-derived inventory of
   117 declaration sites expanding to 120 runtime operations. All 120 cross a real Fastify adapter;
@@ -2680,8 +2681,10 @@ does not lose them.
   item remains open for verified upstream/source-built helper provenance, code-signing identity and
   Team ID enforcement, entitlement minimization, a signed production-bundle replacement test, and the
   documented privileged-process separation decision.
-- **SEC-15:** secret writes now fail before persistence with a typed retryable 503 when Keychain or
-  envelope storage is unavailable; unrelated public writes remain possible, existing ciphertext is
+- **SEC-15:** when the storage layer reports a Keychain/envelope outage, admin credential changes,
+  webhook create/update/list, and encrypted FCM device registration now return the same fixed,
+  redacted, retryable 503 instead of a generic 500. Secret writes still fail before persistence;
+  unrelated public writes remain possible, existing ciphertext is
   preserved across outages/lost keys, and encryption/blob failures never fall back to plaintext or
   partially persist sibling changes. Config responses use reviewed top-level and nested allowlists,
   excluding unknown and misleading fields by default, and historical zrok spellings are treated as
@@ -2697,7 +2700,8 @@ does not lose them.
   only the changed key, never the old or new value. This removes the fragile event-specific secret
   denylist and protects known, nested, and future passthrough credential values by construction; all
   six production subscribers already consume only the key. Focused config/admin coverage passes
-  24/24 and the complete BBD unit suite passes 1,915/1,915 with typecheck and scoped lint. Unknown
+  24/24, focused device/webhook outage mapping passes 2/2, and the BBD typecheck passes. The earlier
+  complete BBD unit suite passed 1,915/1,915 with scoped lint. Unknown
   passthrough fields can still be stored until ARCH-04 removes that compatibility boundary. The
   encrypted-metadata guard prevents silent discard but cannot recover an already-corrupt
   row. A 2026-09-01 current-Mac preflight found no encrypted `secrets` row in the live database or
@@ -4728,6 +4732,21 @@ Use a compatibility migration rather than abruptly breaking deployed clients:
 **Done when:** normal HTTP, socket, and attachment flows contain no reusable password in URLs, Referer,
 logs, process arguments, or event bodies; compatibility behavior has an explicit removal date.
 
+**First-party client checkpoint (2026-09-09; partial):** A production-source audit of companion app
+commit `1f4c77c648a7b80ad3c5e7dd21a99a0899d6db67` found that every current `HttpClient` composition site
+uses the secure default, so REST, background work, native uploads, and native downloads carry the
+reusable account credential in `Authorization: Bearer` rather than a URL query. No production app call
+site supplies `useHeaderAuth: () => false` or literal `legacyQueryAuth: true`. The sole production
+Socket.IO open derives its mode from that same captured HTTP transport, so current shared credentials
+use `auth.password`, scoped credentials use `auth.token`, and neither uses the handshake query. The
+focused HTTP and Socket.IO auth suites pass **2 suites / 16 tests**. Dormant explicit legacy-query APIs
+remain in app production source for compatibility, but no current first-party runtime path activates
+them; the parsed `supports_header_auth` capability also does not select that fallback.
+
+An explicit compatibility removal version/date, the planned server-side fallback retirement, owner
+password rotation, Caddy historical-log filtering/disposition, and final live URL/log capture remain.
+`SEC-03` remains unchecked.
+
 ### [ ] SEC-04 — Replace the coarse shared-password authorization model — P1, L, [dev/client]
 
 - Issue per-device, scoped, revocable credentials after local-admin approval.
@@ -4830,6 +4849,33 @@ the tunnel still starts and stops normally.
 **Done when:** no sensitive push payload is plaintext or uses the SHA-256 password KDF; downgrade tests
 cannot force the legacy mode; captured payloads provide no cheap password oracle; `config.db` contains
 no recoverable shared password after migration; rotation and multi-device tests pass.
+
+**Current-device checkpoint (2026-09-09; partial):** A locally built, nondebuggable Android release
+variant (`0.1.42`, version code `1`, APK SHA-256
+`572f7c05232812a70020cabdab1dafd4a25b3274efda3163bb7a71db2f4a6de2`) was installed in place on the
+API-36 Samsung. It uses the local development signing certificate and is not a production-signed or
+Play candidate. Real Firebase sends in foreground, alive background, and after `am kill` each returned
+`{configured:true,total:1,sent:1,failed:0}`; the killed run began with the old process absent, started a
+new process through the Firebase receiver, and displayed the fixed app-authored test notice without a
+force-stop. The exact live registration's vaulted envelope authenticated and parsed as
+`AEAD_GCM_V3_IDENTITY`, and the production lookup/parser succeeded again after a normal server restart.
+This proves retained-key use across the in-place app update and process death plus server-side V3 vault
+persistence. It does not prove fresh key generation/enrollment because app state was retained.
+
+The running `/Applications/Gator.app` exactly matches the retained local
+`packages/server/releases/mac-arm64/Gator.app`: each canonical logical bundle contains 469 files, 405
+directories, and 14 symlinks with SHA-256
+`ebe9808586e8fded512467977f591c8e9ada41f9bfeac8315ba25a263e560c3c`. Its `app.asar` SHA-256 is
+`43384972b2b774988bb092f765545d09bb0f756c2b0f689f415cd6f6163ebaac`, and its external server daemon
+SHA-256 is `5a71d5ee47ef250854c7e2144afcf2e57e73f2877c24983681553916c24b6fdb`. The valid ad-hoc-sealed
+bundle records version `2.0.15`, commit `e55f12106b9844b4c56d55c8ed233b77fa6ea4c1`, Node `24.19.0`,
+Electron `42.10.1`, and `sourceDirty:true`. This binds the phone evidence to exact running server bytes,
+but the unrecorded dirty patch prevents clean-source provenance.
+
+Clean/reproducible running-server source provenance, fresh release-build Expo Crypto key generation/enrollment,
+replay after app restart, locked admission and unlock drain, physical cross-account/device rejection,
+rotation/overlap/expiry/revocation/isolation, same-candidate no-downgrade, and HTTPS enrollment remain.
+`SEC-09` remains unchecked.
 
 ### [x] SEC-10 — Apply owner-only permissions to all sensitive runtime data — P1, M, [dev/prod-mac]
 
@@ -4966,7 +5012,7 @@ erase purge, and recommend FileVault for offline-disk protection. SEC-14 product
 complete. Its checkbox stays open for the deferred final canary/quota/erase evidence rather than
 another speculative implementation batch.
 
-### [ ] SEC-15 — Fail safely when Keychain storage is unavailable — P1, M, [dev/prod-mac]
+### [x] SEC-15 — Fail safely when Keychain storage is unavailable — P1, M, [dev/prod-mac]
 
 - Do not silently write newly entered cloud credentials to plaintext configuration when Keychain is
   locked or unavailable. Fail clearly, or require an explicit time-bounded insecure-storage opt-in.
@@ -4990,6 +5036,24 @@ fail-closed write, ciphertext-preservation, and response/event-redaction policie
 not currently supply the nonempty ciphertext fixture required to validate their packaged locked-
 Keychain composition. SEC-15 remains unchecked; do not replace this missing evidence with a vacuous
 empty-vault launch or by inventing a credential in the owner's live configuration.
+
+**Current-Mac closure (2026-09-09):** A final locally packaged arm64 `Gator.app` supplied the
+previously missing nonempty encrypted-envelope fixture. Four copied SQLite databases returned `ok`
+from read-only `PRAGMA quick_check` before the outage exercise. The first launch was rejected as
+evidence when the login Keychain became unlocked during startup; that migrated state was preserved
+separately and the exact pre-lock backup was restored. On the controlled retry, a detached,
+noninteractive Keychain read remained blocked, packaged Gator reached health, the existing
+ciphertext was byte-for-byte unchanged, no verifier or plaintext password appeared, and the
+encrypted password envelope remained present. A synthetic OAuth-secret save then failed visibly in
+the UI and committed neither its public ID nor secret envelope; the existing ciphertext stayed
+unchanged and a filesystem scan found no plaintext canary. After explicitly unlocking the Keychain
+and relaunching, migration created exactly one canonical scrypt verifier, removed the recoverable
+password envelope and purge marker, left no plaintext password, and removed the legacy password
+Keychain item. A further packaged restart remained healthy with the same verifier and no recoverable
+password envelope. Recoverable before/after state copies were retained under
+`~/Library/Application Support/gator-state-backups/`. This closes the packaged locked-Keychain,
+fail-closed write, ciphertext-preservation, migration/tombstoning, and restart evidence required by
+SEC-15.
 
 ### [ ] SEC-16 — Close protocol and network hardening residuals — P2, L, [dev]
 
@@ -5496,27 +5560,35 @@ dated unsuccessful-observation alternative without guessing or modifying a real 
 
 The original scalar-watermark catch-up is containment, not lossless completion. The additive server
 continuation closes timestamp-tie starvation and unsafe-number cursor precision for capable clients
-while preserving the exact legacy response. `FEATURE-08` remains open until the companion app uses
-that cursor, commits each page and cursor atomically, and starts from a history-consistent checkpoint.
+while preserving the exact legacy response. The companion app now consumes that cursor and commits
+each page plus cursor atomically. `FEATURE-08` remains open for a history-consistent initial boundary,
+exact-device verification, and the explicit product residuals below.
 
 - [x] Server: opaque exact cursor, hard 500-row pages, byte-compatible legacy behavior,
   malformed-cursor rejection, durable terminal checkpoints, and values above `2^53` are implemented
   with focused protocol/reader/operation coverage.
-- [ ] App: request and persist the continuation cursor while retaining an older-server scalar
+- [x] App: request and persist the continuation cursor while retaining an older-server scalar
   fallback.
-- [ ] App: apply every page's tombstones and returned cursor in one account-guarded database
+- [x] App: apply every page's tombstones and returned cursor in one account-guarded database
   transaction, so a crash cannot persist only half of the page.
 - [ ] Initial sync: make the cursor/history boundary snapshot-consistent for a clock-ahead device,
   a capability upgrade, and a fresh install racing with deletion history sync.
-- [ ] Multi-request consistency: resolve or explicitly document a deletion inserted behind an
-  already-issued cursor between HTTP pages; the server does not hold one SQLite snapshot across
-  requests.
+- [x] Multi-request consistency: a server-advertised repair lease now binds every required page to
+  one observed source version. A deletion inserted behind an already-issued cursor changes the
+  source stamp and invalidates the crawl instead of authorizing absence-based reconciliation.
 - [ ] Verification: shared contract tests and killed/reconnected-device proof pass with no duplicate
   user-visible tombstone effects.
 - [ ] Product residuals: implement or explicitly defer per-message notification withdrawal,
   whole-chat/hard-delete detection, and recovery behavior so age-out is never mistaken for recovery.
 
 Do not infer a hard delete from disappearance without measuring false positives on real data.
+
+**Source reconciliation (2026-09-08):** Companion commits `6aced26` and `820ede3` implement and
+host-verify opaque cursor persistence, older-server scalar fallback, and atomic
+page/tombstone/cursor ownership. The companion work plan keeps `DELETE-SYNC-01` in progress solely
+for its exact-device killed-process/reconnect procedure. That evidence does not close the initial
+history boundary, device verification, or product-residual bullets here, so this parent remains
+unchecked.
 
 **Done when:** lossless continuation is shipped end-to-end and live-verified, the page/cursor write is
 atomic, first-sync races have an evidence-backed boundary, and every optional or investigation-gated
@@ -23576,3 +23648,387 @@ opaque continuation, persist each page and cursor atomically, and replace its de
 seed with a history-consistent checkpoint. The multi-request late-insertion race also needs resolution
 or an explicit limitation. Optional hard-delete, recovery, and notification behavior still needs
 implementation or owner deferral. The ledger remains **54 of 70 complete with 16 open parents**.
+
+> **Superseded client clauses (2026-09-08):** The historical checkpoints below that call companion
+> cursor/capability adoption, actual companion implementation, or atomic page-plus-cursor persistence
+> missing are superseded by the September 8 source reconciliation of companion commits `6aced26` and
+> `820ede3`. The history-consistent initial-sync boundary, reconnect/device proof, and remaining
+> product decisions are still open, so the `FEATURE-08` parent remains unchecked.
+
+---
+
+## 2026-09-07 FEATURE-08 server repair-safety checkpoint
+
+A follow-up repository audit found server-local work after the September 1 blocker reconciliation,
+so that reconciliation's statement that no unchecked item had an unimplemented local change is now
+superseded. `FEATURE-08` remains open, but its multi-request consistency child is complete.
+
+The authenticated version-1 repair-snapshot protocol now issues a bounded, owner-bound lease and
+requires its token on every chat, message, and deletion page used by a destructive repair crawl.
+Begin, each page, and finish compare the same long-lived Apple database connection's change version,
+the configuration generation/revision, and the deletion ledger's runtime epoch/head. Any change,
+expiry, process replacement, failed bound page, invalid token, unavailable Apple database, or active
+RCS authority fails closed. Successful pages echo the exact binding header. Server info advertises
+`supports_repair_snapshot`, and the header plus request/result types are exported by the shared
+protocol package so an older server safely falls back to additive-only refresh.
+
+Ordinary message, chat, search, GUID hydration, attachment-metadata, attachment-download, and live
+fanout paths now exclude rows in Apple's Recently Deleted relation while the dedicated deletion feed
+retains them. Deletion observation also preserves a tombstone when a deleted message no longer has a
+resolvable chat row, rather than silently losing the deletion. Incremental conversation backups use
+the same visible-row fingerprint, so moving a non-newest message into Recently Deleted rewrites its
+JSON instead of incorrectly skipping it. Public attachment routes conceal deleted-only parents;
+the explicitly archival backup copier still preserves their bytes under its documented never-delete
+policy. Focused repair HTTP/OpenAPI/fence, reader/listener, attachment-route, backup, and type checks
+pass; no phone, message send, or production-state mutation was required.
+
+The parent still requires companion-app cursor and capability adoption, atomic page-plus-cursor
+commits, a history-consistent initial-sync boundary, reconnect/device proof, and implementation or
+explicit owner deferral of the remaining product residuals. The ledger therefore remains **54 of 70
+complete with 16 open parents**.
+
+---
+
+## 2026-09-07 repair-client precedence and local settlement checkpoint
+
+The repair protocol now states the exact durable deletion crawl: begin with
+`after=0&ledger=1`, continue with each opaque version-2 cursor until `hasMore` is false, and never
+substitute the legacy timestamp watermark. It also defines the required recovered-message conflict
+rule before client adoption. The client must stage both complete sets until stable finish, then let a
+GUID present in the complete current-message crawl override any retained historical tombstone for
+that GUID. Destructive page-by-page application or deletion-page ordering cannot therefore erase a
+message that was deleted and later recovered. The server fence itself received an independent
+skeptical review with no authorization, consistency, redaction, lifecycle, or lease-bound defect.
+
+Electron's local-administrator proxy now owns a 15-minute total deadline beginning after native
+confirmation and covering fetch, bounded body read, decode, and JSON parse. Its combined abort signal
+reaches transport work, while an independent Promise race releases IPC even if cancellation is
+ignored. Timeout returns only fixed outcome-not-confirmed guidance and never retries; the existing
+outer authority and renderer-owner fences still take precedence. The focused deadline and real-main
+wiring checks pass 2/2 under Node 24, as do server TypeScript and targeted lint.
+
+Scheduled-message list reads and creates now use the dashboard's existing four-second visible-wait
+convention. A late physical Promise stays observed; an ambiguous create still follows the existing
+quiet reconciliation and duplicate-blocking path, while a reconciliation read can no longer leave
+that dialog pending forever. The focused utility file passes 13/13 under Node 24, as do UI TypeScript,
+targeted lint, formatting, and diff hygiene. These changes close the recorded local-settlement child
+gaps, but `FEATURE-08` remains open for actual companion implementation and recovery/realtime product
+semantics, and `SEC-16` remains open for client compatibility and aggregate evidence. The ledger
+remains **54 of 70 complete with 16 open parents**.
+
+---
+
+## 2026-09-07 durable RCS replay-identity checkpoint (partial SEC-16)
+
+The durable send-result validator now receives the exact database key and reservation token on both
+write and restart load. An RCS acknowledgement is admissible only when its public `attemptGuid`
+equals that physical reservation token and its logical identity—`tempGuid` for new-chat, otherwise
+`guid`—equals the row key. A valid-looking result can therefore no longer be stored or replayed as
+authority for a different logical send or physical attempt. The text, attachment, and contact API
+examples now reflect the runtime rule that an RCS send acknowledgement's `guid` is the client-owned
+logical ID.
+
+Focused checks reject mismatched logical identities during settlement, reject a token-mismatched
+row during restart, and still replay a correctly owned RCS success after restart and beyond the
+ordinary 15-minute horizon. The focused replay and action-contract tests pass, as does the BBD
+TypeScript check. `SEC-16` remains unchecked for the client-inventory, Engine.IO 3 cutover, strict
+Origin policy, and aggregate evidence conditions; the ledger remains **54 of 70 complete with 16
+open parents**.
+
+---
+
+## 2026-09-07 FEATURE-08 continuation and repair follow-up
+
+Three additional server-local correctness gaps found during skeptical review are now closed. A
+version-2 deletion cursor is rejected when its sequence is beyond its own fixed history boundary;
+the durable store applies the same invariant to direct callers and conservatively restarts the
+bounded replay instead of skipping retained tombstones. A request with `ledger=1` now selects the
+durable deletion feed even when the redundant `continuation=1` flag is absent.
+
+Repair-snapshot admission now maps failures from Apple's `data_version` and Recently Deleted source
+reads to the fixed, redacted `repair_snapshot_unavailable` 503 response. Failures in Gator's own
+configuration or deletion-observation storage remain internal errors, so local corruption is not
+misreported as a temporarily unavailable Apple database. Focused cursor, observation-store,
+operation, and repair-fence checks pass, as does the BBD TypeScript check; an independent review
+found no required follow-up.
+
+The backup skip fingerprint now also includes a domain-separated SHA-256 digest of the ordered
+visible message ROWIDs on Recently Deleted-capable schemas. This closes the equal-count/equal-newest-
+date collision where one hidden message is restored while a same-date visible message is deleted:
+the readable JSON can no longer keep the deleted member and omit the restored one. Existing manifests
+without the additive digest re-export once, and the parser retains only canonical lowercase digests.
+The focused membership-swap and manifest-persistence checks pass, as do formatting and the BBD
+TypeScript check; independent review found no required follow-up.
+
+The authenticated dashboard statistics snapshot now applies the same Recently Deleted exclusion to
+message totals, linked image/video totals, top-group ranking, and best-friend ranking. On older or
+partial Apple schemas without a usable recoverable-message identity it retains the prior behavior
+instead of failing the dashboard. A focused seeded regression proves deleted-only contributors no
+longer affect any current snapshot field; its test, formatting, TypeScript, and diff checks pass.
+
+`FEATURE-08` remains open for companion-client adoption, atomic page-plus-cursor persistence,
+history-consistent first sync, reconnect/device proof, and implementation or explicit owner
+deferral of the remaining product residuals. The ledger remains **54 of 70 complete with 16 open
+parents**.
+
+---
+
+## 2026-09-07 RCS child-stream authority checkpoint (partial SEC-16)
+
+Sidecar request-authority invalidation and configuration disable now synchronously retire the RCS
+listener's current stream/backfill generation in addition to closing the phone gate and invalidating
+the reconciler. Abort remains best effort, but the generation fence permanently rejects buffered
+frames from an old child even if a test double, platform fetch, or already-flushed response ignores
+cancellation. This is required because `conversation` and `ready` frames do not carry a phone ID and
+could otherwise write after a replacement phone reopened the gate. Child-scoped attempt correlation,
+backfill ownership, and bridge-alert state are retired at the same boundary without taking ownership
+of the separate maintenance pause/resume latch.
+
+A focused cancellation-ignoring stream regression proves an old child's buffered conversation is
+rejected after phone B becomes ready while phone B's fresh conversation is accepted. The focused
+test, formatting check, BBD TypeScript check, and independent skeptical review pass. `SEC-16` remains
+open for its recorded client, compatibility-cutover, and aggregate evidence conditions; the ledger
+remains **54 of 70 complete with 16 open parents**.
+
+The reconciler now also clears the prior phone's push-throttle latch and discovery hint only after a
+reset-required phone epoch is durably cleaned and the second status sample confirms the same
+replacement identity. Failed or busy cleanup retains the closed gate and old latch; an ordinary
+same-phone child restart does not discard a still-relevant upstream throttle. The existing
+different-phone regression now proves the latch survives two incomplete cleanup attempts but cannot
+suppress the replacement phone's forced inbox/archive discovery. Its focused test, formatting,
+TypeScript, diff checks, and independent review pass.
+
+Pair-start cleanup no longer throws from `finally`. It captures either the validated pairing result
+or the original failure, always attempts to resume local writers, preserves the prior safety rule
+that a resume failure takes precedence, and otherwise returns or rethrows the captured outcome. This
+removes a full-lint blocker without changing sidecar calls or public results. The pair-start success
+and quiesce-failure checks, BBD typecheck, full BBD lint, formatting, diff hygiene, and independent
+review pass.
+
+---
+
+## 2026-09-07 backup source-snapshot checkpoint (partial FEATURE-08)
+
+Conversation export no longer pairs a pre-I/O fingerprint with messages read later from a different
+SQLite state. On every export branch, the authoritative visible-message fingerprint, participants,
+messages, attachment metadata, and JSON bytes are now materialized inside one short synchronous
+read transaction. The transaction ends before any destination filesystem await, and the manifest
+publishes only the state paired with the successfully committed bytes. The earlier cheap fingerprint
+remains only a skip candidate.
+
+A WAL-backed two-connection regression moves a message into Recently Deleted exactly at the message
+statement boundary and then restores it. It proves the exported JSON and manifest fingerprint share
+one source snapshot, so a later run cannot incorrectly skip an omitted restored message. The focused
+test, targeted lint, BBD TypeScript check, and diff hygiene pass. `FEATURE-08` remains open for the
+same companion-client and product-decision conditions above; the ledger remains **54 of 70 complete
+with 16 open parents**.
+
+---
+
+## 2026-09-07 credential-boundary and RCS media durability checkpoint
+
+Additional repository-controlled security gaps found during skeptical review are closed. A
+scoped device credential's SQLite authentication/read failure at Socket.IO connection time now stays
+inside a fail-closed transport boundary: it admits no room or event handler, cannot downgrade to the
+shared password, emits only the standard generic correlated error, and disconnects best effort. A
+focused regression proves that database paths, SQL, token values, socket IDs, and raw error prose
+reach neither the peer nor retained diagnostics.
+
+When a dashboard-backed password change commits, the running daemon now disconnects every existing
+Socket.IO connection admitted by that shared password across the primary, TLS, and tunnel listeners.
+Scoped device and UI-session principals remain independent. A fixed runtime password override also
+remains authoritative, so an unrelated stored-password write does not disconnect its sessions. The
+existing real-backend rotation regression proves the old socket works before rotation, is closed on
+commit, and cannot use the old password for a new HTTP request while the replacement password works.
+
+Old-phone decrypted RCS media deletion is now durably ordered before publication of a replacement
+phone marker. `RcsMediaCache.clear()` flushes its verified directory after unlinking and before
+reporting success, including on an empty retry after a prior unconfirmed flush. A flush failure
+propagates so phone-epoch cleanup cannot advance the database marker. One focused regression proves
+both the successful directory flush and failed-flush propagation.
+
+Production rotation instructions no longer direct operators to scrape a local-admin capability from
+process environment that intentionally never contains it. They use the local dashboard and document
+the current automatic socket revocation, with restart retained as defense in depth for an exposure or
+an old/unverified installed build; the legacy log scan now includes the enabled `token=` alias. The
+previously compromised shared password is redacted from the current incident report, and the staged-
+diff secret guard no longer exempts entire incident-report or analysis documents. Its eight focused
+checks pass, and an exact current-tree search confirms the compromised value is absent.
+
+The focused socket and media regressions pass, as do BBD TypeScript, targeted ESLint, changed
+test/document formatting, and diff-hygiene checks. This advances partial `SEC-03`, `SEC-04`,
+`SEC-12`, and `SEC-16` source evidence but does not replace their required first-party client
+migration, owner rotation/remote-object and hosted-protection evidence, compatibility cutover, live
+revocation proof, or final aggregate gate. The ledger remains **54 of 70 complete with 16 open
+parents**.
+
+---
+
+## 2026-09-07 mutable-message cursor audit (open FEATURE-08 design residual)
+
+A skeptical follow-up rejected a proposed snapshot-only `MessageReader.readSince()` change before
+source or test files were edited. The current cursor keeps one global maximum for each mutable Apple
+timestamp. If an already-seen low-ROWID message becomes visible with a field value at or below the
+maximum previously supplied by another row, neither the ROWID arm nor the strict timestamp arm can
+select it. A two-connection WAL reproduction proved that wrapping all pages in one read transaction
+does not close the loss window: a lower-valued edit committed during, immediately after, or after
+cursor persistence remains below the durable maximum on the next poll and after restart.
+
+The transaction would prevent a torn multi-page view, but it would not make this cursor lossless.
+Closing the actual limitation requires evidence that Apple's tracked mutable fields are monotonic in
+database commit order, an Apple-owned change sequence, or a separately designed durable per-message
+revision/reconciliation ledger with migration and resource bounds. A bounded lookback or
+`data_version` retry only narrows the window. No false fix was landed, and `FEATURE-08` remains open
+for this evidence/design decision in addition to its recorded companion-client and product work.
+
+A separate resource-bound review found that the current durable deletion ledger retains one row per
+unique deletion observation without an age or count cap. Every daemon start deliberately rotates the
+cursor epoch, so a returning version-2 client conservatively replays all retained rows from sequence
+zero. Adding a server-only pruning cap would silently lose tombstones for an offline client because
+the current wire contract has no history-truncated/full-repair-required signal, and recovery has no
+matching restore event. No speculative cap was landed. `FEATURE-08` must pair a retention policy with
+client resynchronization and recovery semantics before this storage can be safely bounded. The ledger
+remains **54 of 70 complete with 16 open parents**.
+
+---
+
+## 2026-09-07 bounded response-fragmentation checkpoint (partial SEC-16)
+
+All three remaining bounded response readers now cap iteration and allocation metadata independently
+of their byte ceilings. The shared BBD outbound reader and Electron privileged renderer bridge reject
+an empty nonterminal chunk or a 4,097th data chunk with their existing fixed, content-safe failure.
+The RCS media reader similarly makes the response unavailable after an empty chunk or a 16,385th
+data chunk; its larger limit preserves a normal 100 MiB transfer delivered in 16 KiB chunks. Every
+rejection cancels the reader best effort and exposes no response bytes or provider text.
+
+One focused regression in each existing suite covers both no-progress and excessive-fragmentation
+behavior. All three pass under Node 24, as do the BBD and server TypeScript checks, targeted ESLint,
+the repository formatting check, and diff hygiene. Follow-up confirmed that the shared BBD outbound
+and RCS media paths already place the complete body read inside total wall-clock deadlines; the
+Electron proxy gap is closed by the separate 15-minute logical-settlement boundary recorded above.
+`SEC-16` remains open for its recorded client/compatibility and aggregate evidence conditions; the
+ledger remains **54 of 70 complete with 16 open parents**.
+
+---
+
+## 2026-09-07 bounded local-settlement and active-work health checkpoint
+
+Several local waits now have narrow, fixed caller-visible boundaries without claiming physical
+cancellation. Contacts list loads and contact-permission GETs leave their busy state after four
+seconds and use request-generation fencing so late results cannot overwrite newer state. The native
+permission POST remains physically awaited and is guarded to one prompt per mounted component; it is
+not timed out or retried. Clipboard writes are still invoked synchronously to preserve browser user
+activation, but their visible wait ends after four seconds with one write and no retry; any late
+settlement remains observed and silent.
+
+The scheduler's post-commit change notification now has a five-second logical deadline, so persisted
+work can finish even if an optional observer never settles. Late observer rejection remains observed.
+Scheduler health separately becomes degraded when an exact active tick remains unsettled for 60
+seconds. IMessage read-path health similarly reports a fixed degraded state when the currently
+executing FIFO head exceeds 15 seconds; queued polls receive fresh timing only when they begin. These
+health signals do not cancel work, release FIFO ownership, bound orderly stop, or prevent additional
+hung overlaps.
+
+Attachment-dimension hydration now gives each caller a four-second deadline and returns its stable
+partial or empty result when optional metadata is late. Exact-GUID physical single-flight and cache
+ownership continue until the real loader settles, so late success may still populate the cache and
+late rejection remains observed. No timer is created when every requested dimension is already
+available.
+
+The historical manual Re-inject deadline residual is superseded by the completed Private API
+retirement. `PrivateApiField` offers no Re-inject action, production constructs no helper injector,
+and the retained endpoint returns fixed `trusted_helper_unavailable` without process effects. The
+dormant coordinator's bounded behavior is historical source only; restoring a helper UI or payload
+would require a new owner-approved security design.
+
+Focused regressions, the relevant UI and BBD TypeScript checks, targeted lint, and changed-range/diff
+hygiene pass. These are source-local child checkpoints only: they do not supply the remaining client,
+compatibility-cutover, owner, live-host, or release evidence and do not change a parent checkbox. The
+ledger remains **54 of 70 complete with 16 open parents**.
+
+---
+
+## 2026-09-07 RCS pre-dispatch preparation-authority checkpoint (partial SEC-16)
+
+Staged RCS media now has a separate 12-minute deadline for reading and base64-encoding local bytes
+before transport dispatch. The best-effort cancellation signal reaches the staged-file reader, while
+the sender-generation fence permanently prevents a deadline- or lifecycle-detached loader from later
+reaching the sidecar. Logical outcome and raw preparation have separate barriers: shutdown or a
+verified sender replacement can release the HTTP caller without pretending that a cancellation-
+ignoring loader has physically released its source.
+
+The upload route hands raw cleanup off for either the exact branded preparation timeout or a
+lifecycle detach. Only the branded timeout remains a fixed retryable 503, and only when durable
+idempotency cleanup remains authoritative; a failed reservation removal instead preserves the
+existing non-retryable `idempotency_outcome_unknown` result. The ordinary upload slot is released,
+but staging bytes and RCS media capacity remain charged until raw work physically settles. Cleanup
+rechecks the originally captured staging-directory identity, marks that exact reservation deferred
+before registering path-keyed cleanup, and never adopts or deletes a replacement at the same path.
+An upload deadline that fires during the final staging-reservation commit is now rechecked before
+the timer is cleared, so expired upload authority cannot enter preparation.
+
+Five focused route regressions prove safe timeout retry, durable-removal precedence, lifecycle
+detach, same-path replacement rejection, and the final staging-commit deadline fence. The focused
+checks pass 5/5 under Node 24.19.0, as do BBD TypeScript, targeted ESLint, formatting of the new
+ranges, diff hygiene, and an independent skeptical review. JavaScript timers still cannot preempt a
+synchronously blocked event loop; a loader that never settles deliberately retains in-process media
+capacity, and cleanup identity or persistence failure stays fail-closed for reconciliation.
+`SEC-16` still requires its recorded client/compatibility and aggregate evidence; the ledger remains
+**54 of 70 complete with 16 open parents**.
+
+---
+
+## 2026-09-07 optional-maintenance health and read-only API settlement checkpoint
+
+Error-report health now retains failure of the latest top-level index maintenance pass and reports
+fixed optional/degraded text until a later pass successfully reads, updates, and commits the index.
+An inactive scheduler remains the stronger unhealthy state. Retry cadence, ingestion, filesystem
+behavior, and individually best-effort orphan removals are unchanged; the health claim does not
+pretend that every orphan deletion succeeded.
+
+The API dashboard's webhook list and OpenAPI download now use the same four-second visible-wait
+boundary as other read-only dashboard requests. Each action still issues one request, webhook
+generation fencing remains authoritative, and a late settlement cannot overwrite a newer list or
+trigger a late download. Webhook create/update/delete and the underlying client are unchanged. This
+is a caller-visible deadline rather than physical GET cancellation, so an old harmless read may
+remain active when the owner retries.
+
+One focused failure-and-recovery health regression and one focused dashboard regression pass under
+Node 24.19.0, as do the relevant BBD/UI TypeScript checks, targeted ESLint, changed-range formatting,
+and diff hygiene. These source-local children do not supply any remaining owner, client, live-host,
+hosted-CI, signing, or release evidence and change no parent checkbox. The ledger remains **54 of 70
+complete with 16 open parents**.
+
+---
+
+## 2026-09-07 dashboard read ownership and Auto Start health checkpoint
+
+Four more dashboard status surfaces now have bounded caller-visible settlement without changing
+their mutation authority. Private API requirements, Firebase configuration/setup status, Find My
+environment/key status, and TLS runtime status each leave visible loading after four seconds, admit
+one fresh read-only retry, and keep late physical settlement observed but inert. Existing request-
+generation, pushed-event, retained-snapshot, fixed-error, and focus ownership remains authoritative.
+Private API retirement is unchanged; no helper or Re-inject action was restored.
+
+Mounted-lifetime fencing now also prevents a completed Firebase credential upload, OAuth-client save,
+or clear from starting a new status GET after its component is removed. The TLS screen similarly
+revokes status ownership at unmount, so a late certificate-issuance success or rejection cannot
+publish detached UI feedback or start a recovery read. The physical mutations are still awaited by
+their original promises and are not claimed to be cancelled. Find My import/open actions, Firebase
+setup and credential mutations, TLS issuance/renewal and configuration saves, and all underlying
+clients/backends otherwise remain unchanged.
+
+Auto Start now exposes its existing fixed, redacted latest-attempt status through supervised health.
+A configured login item is required and an unset method is optional; reconciliation is degraded,
+confirmed enable/disable is healthy, and unreconciled, unavailable, failed, or outcome-unconfirmed
+state is unhealthy. One detached status snapshot is read per health check. LaunchAgent filesystem
+work, configuration reaction, retry/FIFO behavior, startup, and shutdown are unchanged.
+
+Eight focused selected cases pass under Node 24.19.0 across the five existing suites, including
+timeout/retry/late-result, pushed-event, unmount, issuance-recovery, and exhaustive Auto Start status
+coverage. Relevant UI and BBD TypeScript checks, targeted ESLint, new-range formatting, independent
+skeptical reviews, and diff hygiene pass. These logical deadlines do not cancel their physical GETs,
+and JavaScript event-loop blocking can delay their timers. Auto Start health remains the latest
+in-memory reconciliation result rather than direct `launchd` truth; a never-settling reconciliation
+retains its existing degraded/unbounded-stop residual. No parent checkbox changes, so the ledger
+remains **54 of 70 complete with 16 open parents**.

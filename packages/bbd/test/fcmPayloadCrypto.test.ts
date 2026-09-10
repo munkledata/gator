@@ -1,6 +1,20 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { encryptFcmPayload, decryptFcmPayload, FCM_ENCRYPTION_TYPE } from "../src/notifications/fcm/fcmPayloadCrypto";
+import { createDecipheriv } from "node:crypto";
+import {
+    decodeFcmPushEnvelopeIdentityV3,
+    FCM_PUSH_ENCRYPTION_TYPE,
+    FCM_PUSH_ENCRYPTION_TYPE_V3
+} from "@bluebubbles/protocol";
+import {
+    decryptFcmPayload,
+    encryptFcmPayload,
+    encryptFcmPayloadV3,
+    FCM_ENCRYPTION_TYPE,
+    parseSerializedFcmPushEncryptionKey,
+    parseSerializedFcmPushEncryptionKeyMaterial,
+    serializeFcmPushEncryptionKey
+} from "../src/notifications/fcm/fcmPayloadCrypto";
 
 const DEVICE_KEY = Buffer.alloc(32, 0x11).toString("base64url");
 const OTHER_DEVICE_KEY = Buffer.alloc(32, 0x22).toString("base64url");
@@ -53,8 +67,76 @@ test("a frame shorter than the header is rejected", () => {
 test("an unsupported frame version is rejected", () => {
     const buf = Buffer.from(encryptFcmPayload("{}", DEVICE_KEY, EVENT_TYPE), "base64");
     buf.writeUInt8(0x03, 0); // bump the version byte past what this implementation understands
-    assert.throws(
-        () => decryptFcmPayload(buf.toString("base64"), DEVICE_KEY, EVENT_TYPE),
-        /unsupported frame version/
+    assert.throws(() => decryptFcmPayload(buf.toString("base64"), DEVICE_KEY, EVENT_TYPE), /unsupported frame version/);
+});
+
+test("V3 emits the canonical identity-bound frame and authenticates its exact AAD bytes", () => {
+    const plaintext = JSON.stringify({ guid: "message-guid", text: "hello" });
+    const context = {
+        serverInstallationId: "10000000-0000-4000-8000-000000000001",
+        principalId: "20000000-0000-4000-8000-000000000002",
+        deviceId: "30000000-0000-4000-8000-000000000003",
+        occurrenceId: "40000000-0000-4000-8000-000000000004",
+        messageId: "message-guid",
+        issuedAt: 1_700_000_000_000,
+        expiresAt: 1_700_000_060_000
+    } as const;
+    const encoded = encryptFcmPayloadV3(plaintext, DEVICE_KEY, EVENT_TYPE, context);
+    const frame = Buffer.from(encoded, "base64");
+
+    assert.equal(frame.toString("base64"), encoded, "the standard base64 spelling is canonical");
+    assert.equal(frame[0], 0x03);
+    const aadLength = frame.readUInt16BE(1);
+    const aad = frame.subarray(3, 3 + aadLength);
+    assert.deepEqual(decodeFcmPushEnvelopeIdentityV3(aad), {
+        version: 3,
+        eventType: EVENT_TYPE,
+        ...context
+    });
+
+    let offset = 3 + aadLength;
+    const iv = frame.subarray(offset, (offset += 12));
+    const tag = frame.subarray(offset, (offset += 16));
+    const decipher = createDecipheriv("aes-256-gcm", Buffer.from(DEVICE_KEY, "base64url"), iv, {
+        authTagLength: 16
+    });
+    decipher.setAAD(aad);
+    decipher.setAuthTag(tag);
+    assert.equal(
+        Buffer.concat([decipher.update(frame.subarray(offset)), decipher.final()]).toString("utf8"),
+        plaintext
+    );
+
+    const tamperedAad = Buffer.from(aad);
+    const tamperedIndex = tamperedAad.length - 1;
+    tamperedAad[tamperedIndex] = tamperedAad[tamperedIndex]! ^ 1;
+    const tampered = createDecipheriv("aes-256-gcm", Buffer.from(DEVICE_KEY, "base64url"), iv, {
+        authTagLength: 16
+    });
+    tampered.setAAD(tamperedAad);
+    tampered.setAuthTag(tag);
+    assert.throws(() => Buffer.concat([tampered.update(frame.subarray(offset)), tampered.final()]));
+});
+
+test("vault plaintext retains the exact V2 or V3 scheme while admitting historical V2 rows", () => {
+    const historicalV2 = serializeFcmPushEncryptionKey(DEVICE_KEY);
+    assert.deepEqual(parseSerializedFcmPushEncryptionKeyMaterial(historicalV2), {
+        type: FCM_PUSH_ENCRYPTION_TYPE,
+        key: DEVICE_KEY
+    });
+    const v3 = serializeFcmPushEncryptionKey(DEVICE_KEY, FCM_PUSH_ENCRYPTION_TYPE_V3);
+    assert.deepEqual(parseSerializedFcmPushEncryptionKeyMaterial(v3), {
+        type: FCM_PUSH_ENCRYPTION_TYPE_V3,
+        key: DEVICE_KEY
+    });
+    assert.equal(parseSerializedFcmPushEncryptionKey(historicalV2), DEVICE_KEY);
+    assert.equal(
+        parseSerializedFcmPushEncryptionKey(v3),
+        null,
+        "the historical V2-only helper cannot erase a V3 key's persisted scheme"
+    );
+    assert.equal(
+        parseSerializedFcmPushEncryptionKeyMaterial(`gator:fcm-push-key:AEAD_GCM_V99_UNKNOWN:${DEVICE_KEY}`),
+        null
     );
 });

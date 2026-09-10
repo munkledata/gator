@@ -5,10 +5,10 @@ import {
 } from "../api/operations/runtimeStatusOperations";
 import type { ConfigEvents } from "../config/ConfigService";
 import type { EventBus } from "../core/bus";
-import type { Service } from "../core/lifecycle";
+import type { HealthStatus, Service } from "../core/lifecycle";
 import type { Logger } from "../core/logger";
 import type { ConfigStore } from "../data/config-db/ConfigStore";
-import { AutoStartService } from "../host-platform/autoStart";
+import { AutoStartService, type AutoStartRuntimeStatus } from "../host-platform/autoStart";
 
 export interface AutoStartCompositionOptions {
     configStore: Pick<ConfigStore, "getConfig">;
@@ -23,6 +23,57 @@ export interface AutoStartComposition {
     service: Service;
     /** Subscribe once to live canonical changes; the supervised service owns boot reconciliation. */
     activate(): void;
+}
+
+/** Reduce one already-redacted latest-attempt snapshot to fixed health policy. */
+function classifyAutoStartHealth(status: AutoStartRuntimeStatus): HealthStatus {
+    if (status.state === "not_reconciled") {
+        return {
+            ok: false,
+            detail: "auto-start has not reconciled",
+            classification: { state: "unhealthy", requirement: "optional" }
+        };
+    }
+
+    const requirement = status.configuredMethod === "login-item" ? "required" : "optional";
+    switch (status.state) {
+        case "reconciling":
+            return {
+                ok: false,
+                detail: "auto-start reconciliation is in progress",
+                classification: { state: "degraded", requirement }
+            };
+        case "enabled_next_login":
+            return {
+                ok: true,
+                detail: "auto-start is enabled for next login",
+                classification: { state: "healthy", requirement }
+            };
+        case "disabled_next_login":
+            return {
+                ok: true,
+                detail: "auto-start is disabled for next login",
+                classification: { state: "healthy", requirement }
+            };
+        case "program_unavailable":
+            return {
+                ok: false,
+                detail: "auto-start program is unavailable",
+                classification: { state: "unhealthy", requirement }
+            };
+        case "failed":
+            return {
+                ok: false,
+                detail: "auto-start reconciliation failed",
+                classification: { state: "unhealthy", requirement }
+            };
+        case "outcome_unconfirmed":
+            return {
+                ok: false,
+                detail: "auto-start reconciliation outcome is unconfirmed",
+                classification: { state: "unhealthy", requirement }
+            };
+    }
 }
 
 /** Compose the Auto Start filesystem authority, public controls, and live config reaction. */
@@ -85,7 +136,8 @@ export function composeAutoStart(options: AutoStartCompositionOptions): AutoStar
                 }
             })();
             return stopPromise;
-        }
+        },
+        health: () => classifyAutoStartHealth(reconciler.status())
     };
 
     return {

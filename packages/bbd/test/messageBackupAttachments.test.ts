@@ -138,7 +138,11 @@ test("manifest: load of missing/corrupt file yields empty; save round-trips atom
         assert.deepEqual(await loadManifest(root), emptyManifest());
 
         const m = emptyManifest();
-        m.chats["chat-1"] = { maxMessageDate: 42, messageCount: 7 };
+        m.chats["chat-1"] = {
+            maxMessageDate: 42,
+            messageCount: 7,
+            visibleMessageRowIdsSha256: "a".repeat(64)
+        };
         m.attachments["g1"] = { path: "ab/x.png", size: 10 };
         await saveManifest(root, m);
         assert.deepEqual(await loadManifest(root), m);
@@ -647,6 +651,30 @@ test("first run copies all resolvable attachments, mirrors layout, counts the mi
         assert.equal(readFileSync(photoCopy, "utf8"), "heic-bytes");
         assert.equal(existsSync(path.join(f.backupRoot, "attachments", "ab", "movie.mov")), true);
         assert.equal(manifest.attachments["g-photo"]!.size, "heic-bytes".length);
+    } finally {
+        f.cleanup();
+    }
+});
+
+test("archive copying retains an attachment whose parent is in Recently Deleted", async () => {
+    const f = makeFixture();
+    try {
+        f.db.exec(
+            `CREATE TABLE message_attachment_join(message_id INTEGER, attachment_id INTEGER);
+             CREATE TABLE chat_recoverable_message_join(chat_id INTEGER, message_id INTEGER);
+             INSERT INTO message_attachment_join(message_id, attachment_id) VALUES (1, 1);
+             INSERT INTO chat_recoverable_message_join(chat_id, message_id) VALUES (1, 1);`
+        );
+
+        const manifest = emptyManifest();
+        const result = await new AttachmentCopier(f.db, f.attRoot).copyNew(f.backupRoot, manifest);
+
+        assert.equal(result.copied, 2);
+        assert.equal(
+            readFileSync(path.join(f.backupRoot, "attachments", "ab", "cd", "photo.heic"), "utf8"),
+            "heic-bytes"
+        );
+        assert.ok(manifest.attachments["g-photo"]);
     } finally {
         f.cleanup();
     }

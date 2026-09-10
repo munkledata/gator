@@ -5,12 +5,18 @@ import os from "node:os";
 import path from "node:path";
 import { createECDH, randomBytes } from "node:crypto";
 import Database from "better-sqlite3";
+import { FCM_PUSH_ENCRYPTION_TYPE_V3, FCM_PUSH_KEY_ROTATION_OVERLAP_MS } from "@bluebubbles/protocol";
+import { buildCoreOperations } from "../src/api/operations/coreOperations";
+import { executeOperation } from "../src/api/execute";
+import type { DeviceAuthPrincipal } from "../src/api/authPrincipal";
+import { OperationRegistry } from "../src/api/registry";
 import { DrizzleWebhookStore } from "../src/webhooks/DrizzleWebhookStore";
 import { DrizzleScheduledMessageStore } from "../src/scheduled/DrizzleScheduledMessageStore";
 import type { ScheduledMessageStore } from "../src/scheduled/ScheduledMessage";
 import { DrizzleBackupStore } from "../src/backups/DrizzleBackupStore";
 import { BACKUP_SLOT_LIMITS, BackupCapacityExceededError, BackupRevisionConflictError } from "../src/backups/Backup";
 import { CONFIG_UNKNOWN_QUARANTINE_KEY, DrizzleConfigStore } from "../src/data/config-db/DrizzleConfigStore";
+import { DeviceCredentialStore } from "../src/data/config-db/DeviceCredentialStore";
 import { InMemorySecretStore } from "../src/data/config-db/SecretStore";
 import { SecretStorageUnavailableError, VaultedConfigStore } from "../src/data/config-db/VaultedConfigStore";
 import { unwrap, wrap } from "../src/data/config-db/secretEnvelope";
@@ -3532,6 +3538,159 @@ test(
 );
 
 test(
+    "PUSH-CRYPTO-01D keeps a lost rotation acknowledgement exact after a full store restart",
+    withDb(async (dbPath, database) => {
+        const secrets = new InMemorySecretStore();
+        let clock = 1_000;
+        const buildRegistry = (configStore: VaultedConfigStore, deviceCredentials: DeviceCredentialStore) =>
+            new OperationRegistry().registerAll(
+                buildCoreOperations({
+                    configStore,
+                    configService: {
+                        snapshot: () => ({
+                            authority: {
+                                generation: deviceCredentials.serverInstallationId(),
+                                revision: 0
+                            },
+                            config: structuredClone(configStore.getConfig())
+                        })
+                    },
+                    deviceCredentials,
+                    version: "9.9.9",
+                    now: () => clock
+                })
+            );
+        const invoke = (
+            registry: OperationRegistry,
+            deviceCredentials: DeviceCredentialStore,
+            principal: DeviceAuthPrincipal,
+            input: unknown
+        ) => {
+            const operation = registry.get("register-device");
+            assert.ok(operation);
+            return executeOperation(
+                operation,
+                { input, principal },
+                { logger: silentLogger },
+                { password: "unused-compatibility-password", deviceCredentials }
+            );
+        };
+
+        const firstStore = await VaultedConfigStore.create(
+            new DrizzleConfigStore(database.connection),
+            secrets,
+            silentLogger
+        );
+        const firstCredentials = new DeviceCredentialStore(database.connection, () => clock);
+        const issued = firstCredentials.issue("Rotation phone", ["push:self"]);
+        const principal: DeviceAuthPrincipal = {
+            kind: "device",
+            credentialId: issued.credential.id,
+            deviceId: issued.credential.deviceId,
+            scopes: issued.credential.scopes
+        };
+        const serverInstallationId = firstCredentials.serverInstallationId();
+        const firstRegistry = buildRegistry(firstStore, firstCredentials);
+        const initialKey = Buffer.alloc(32, 0x31).toString("base64url");
+        const rotatedKey = Buffer.alloc(32, 0x32).toString("base64url");
+        const rotationId = "40000000-0000-4000-8000-000000000004";
+        const baseInput = {
+            name: "Rotation phone",
+            provider: "fcm",
+            token: "restart-rotation-target"
+        } as const;
+        assert.deepEqual(
+            await invoke(firstRegistry, firstCredentials, principal, {
+                ...baseInput,
+                pushEncryption: { type: FCM_PUSH_ENCRYPTION_TYPE_V3, key: initialKey }
+            }),
+            {
+                status: 200,
+                message: "Success",
+                data: {
+                    id: principal.deviceId,
+                    pushEncryptionType: FCM_PUSH_ENCRYPTION_TYPE_V3,
+                    pushEncryptionIdentity: {
+                        serverInstallationId,
+                        principalId: principal.credentialId,
+                        deviceId: principal.deviceId
+                    },
+                    pushEncryptionKeyVersion: 1
+                }
+            }
+        );
+
+        const rotationInput = {
+            ...baseInput,
+            pushEncryption: {
+                type: FCM_PUSH_ENCRYPTION_TYPE_V3,
+                key: rotatedKey,
+                rotation: { id: rotationId, previousKeyVersion: 1 }
+            }
+        } as const;
+        const originalExpiry = clock + FCM_PUSH_KEY_ROTATION_OVERLAP_MS;
+        const rotationAcknowledgement = {
+            status: 200,
+            message: "Success",
+            data: {
+                id: principal.deviceId,
+                pushEncryptionType: FCM_PUSH_ENCRYPTION_TYPE_V3,
+                pushEncryptionIdentity: {
+                    serverInstallationId,
+                    principalId: principal.credentialId,
+                    deviceId: principal.deviceId
+                },
+                pushEncryptionKeyVersion: 2,
+                pushEncryptionRotationId: rotationId,
+                pushEncryptionPreviousKeyExpiresAt: originalExpiry
+            }
+        } as const;
+        assert.deepEqual(
+            await invoke(firstRegistry, firstCredentials, principal, rotationInput),
+            rotationAcknowledgement
+        );
+
+        database.close();
+        clock = originalExpiry + 7 * 24 * 60 * 60 * 1_000;
+        assert.ok(clock > originalExpiry, "the lost acknowledgement retry is deliberately later than the overlap");
+        const restartedDatabase = new TestApplicationDatabase(dbPath);
+        try {
+            const restartedStore = await VaultedConfigStore.create(
+                new DrizzleConfigStore(restartedDatabase.connection),
+                secrets,
+                silentLogger
+            );
+            const restartedCredentials = new DeviceCredentialStore(restartedDatabase.connection, () => clock);
+            assert.equal(restartedCredentials.serverInstallationId(), serverInstallationId);
+            const restartedRegistry = buildRegistry(restartedStore, restartedCredentials);
+
+            assert.deepEqual(
+                await invoke(restartedRegistry, restartedCredentials, principal, rotationInput),
+                rotationAcknowledgement,
+                "the restarted server returns the original persisted pair instead of extending its overlap"
+            );
+            assert.deepEqual(await restartedStore.listDevices(), [
+                {
+                    id: principal.deviceId,
+                    name: "Rotation phone",
+                    provider: "fcm",
+                    token: "restart-rotation-target",
+                    createdAt: 1_000,
+                    lastActiveAt: clock,
+                    pushEncryptionKey: rotatedKey,
+                    pushEncryptionType: FCM_PUSH_ENCRYPTION_TYPE_V3,
+                    pushEncryptionKeyVersion: 2,
+                    pushEncryptionRotationId: rotationId,
+                    pushEncryptionPreviousKeyExpiresAt: originalExpiry
+                }
+            ]);
+        } finally {
+            restartedDatabase.close();
+        }
+    })
+);
+
+test(
     "Drizzle device reads isolate malformed persisted rows without suppressing valid devices",
     withDb(async (dbPath, database) => {
         const store = new DrizzleConfigStore(database.connection);
@@ -3546,7 +3705,10 @@ test(
             name: "Valid FCM",
             provider: "fcm",
             token: "valid-token",
-            createdAt: 100
+            createdAt: 100,
+            pushEncryptionKeyVersion: 2,
+            pushEncryptionRotationId: "90000000-0000-4000-8000-000000000009",
+            pushEncryptionPreviousKeyExpiresAt: 86_701_000
         });
         await store.upsertDevice({
             id: "valid-webpush",
@@ -3671,7 +3833,10 @@ test(
                 provider: "fcm",
                 token: "valid-token",
                 createdAt: 100,
-                lastActiveAt: undefined
+                lastActiveAt: undefined,
+                pushEncryptionKeyVersion: 2,
+                pushEncryptionRotationId: "90000000-0000-4000-8000-000000000009",
+                pushEncryptionPreviousKeyExpiresAt: 86_701_000
             },
             {
                 id: "valid-webpush",

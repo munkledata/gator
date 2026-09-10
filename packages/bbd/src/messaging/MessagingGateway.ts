@@ -10,12 +10,14 @@ import { isRcsChatGuid, rcsChatGuid, rcsConversationIdFromGuid } from "../rcs/rc
 import { resolveOutboundReaction } from "../rcs/rcsReactions";
 import {
     isRetryableRcsSendError,
+    isRcsMediaPreparationTimeout,
     rcsSendErrorCode,
+    type RcsDispatchAdmission,
     type RcsPreparedMediaSendAttempt,
     type RcsPreparedMediaSendInput
 } from "../rcs/RcsSender";
 import type { RcsSidecarConversation } from "../rcs/rcsTypes";
-import { createRcsAttemptCorrelation } from "../rcs/rcsAttemptCorrelation";
+import { createRcsAttemptCorrelation, RCS_SEND_ATTEMPT_REPLAY_TTL_MS } from "../rcs/rcsAttemptCorrelation";
 
 /** The `rcs-` message-guid prefix minted by `rcsMessageGuid`. */
 const RCS_MESSAGE_GUID_PREFIX = "rcs-";
@@ -67,11 +69,26 @@ export interface MessagingNewChatInput {
     message: string;
     service?: string;
     tempGuid?: string;
+    clientAttemptGeneration?: number;
 }
 
 export interface MessagingSendResult {
     guid?: string;
     viaPrivateApi: boolean;
+    /** Public physical-attempt identity; never the sidecar's opaque wire tmpID. */
+    attemptGuid?: string;
+    /** App-owned retry generation round-tripped only for a v2 RCS attempt. */
+    clientAttemptGeneration?: number;
+}
+
+export interface MessagingNewChatResult {
+    guid: string;
+    /** Logical client message identity for the admitted RCS initial message. */
+    tempGuid?: string;
+    /** Present only when an RCS initial message was admitted. */
+    attemptGuid?: string;
+    /** App-owned retry generation round-tripped only for a v2 RCS attempt. */
+    clientAttemptGeneration?: number;
 }
 
 export interface IMessageMutationTransport {
@@ -97,25 +114,18 @@ export interface IMessageMutationTransport {
         backwardsCompatText?: string;
         partIndex?: number;
     }): Promise<MessagingSendResult>;
-    unsendMessage(input: {
-        chatGuid: string;
-        messageGuid: string;
-        partIndex?: number;
-    }): Promise<void>;
+    unsendMessage(input: { chatGuid: string; messageGuid: string; partIndex?: number }): Promise<void>;
     renameChat(chatGuid: string, newName: string): Promise<void>;
     addParticipant(chatGuid: string, address: string): Promise<void>;
     removeParticipant(chatGuid: string, address: string): Promise<void>;
     leaveChat(chatGuid: string): Promise<void>;
     setGroupPhoto(chatGuid: string, filePath?: string): Promise<MessagingSendResult>;
     deleteChat(chatGuid: string): Promise<void>;
-    deleteMessage(input: {
-        chatGuid: string;
-        messageGuid: string;
-        partIndex?: number;
-    }): Promise<void>;
+    deleteMessage(input: { chatGuid: string; messageGuid: string; partIndex?: number }): Promise<void>;
 }
 
 export interface RcsMutationTransport {
+    captureAdmission(): RcsDispatchAdmission | undefined;
     sendText(conversationId: string, text: string, tempGuid?: string): Promise<{ tmpID: string }>;
     sendMedia(
         conversationId: string,
@@ -129,12 +139,7 @@ export interface RcsMutationTransport {
     getOrCreateConversation(address: string): Promise<RcsSidecarConversation>;
     setTyping(conversationId: string, active: boolean): Promise<void>;
     markRead(conversationId: string): Promise<void>;
-    sendReaction(
-        conversationId: string,
-        messageId: string,
-        emoji: string,
-        action: "add" | "remove"
-    ): Promise<unknown>;
+    sendReaction(conversationId: string, messageId: string, emoji: string, action: "add" | "remove"): Promise<unknown>;
 }
 
 export interface MessagingGatewayDependencies {
@@ -154,7 +159,8 @@ export interface MessagingGatewayDependencies {
         chatGuid: string,
         errorCode: number,
         retryable?: boolean,
-        attemptGuid?: string
+        attemptGuid?: string,
+        clientAttemptGeneration?: number
     ) => void;
 }
 
@@ -170,10 +176,7 @@ export type UnsupportedRcsActionName =
     | "delete-chat"
     | "delete-message";
 
-type IMessageOnlyActionName = Exclude<
-    UnsupportedRcsActionName,
-    "stop-typing" | "mark-chat-unread"
->;
+type IMessageOnlyActionName = Exclude<UnsupportedRcsActionName, "stop-typing" | "mark-chat-unread">;
 
 export type MessagingMutationResult =
     | { kind: "performed"; transport: "imessage" | "rcs" }
@@ -188,6 +191,7 @@ export type MessagingReactionResult =
 export interface MessagingSendAttemptOwner {
     readonly attemptGuid: string;
     retainRejection(): void;
+    retainSuccessFor(ttlMs: number): void;
 }
 
 export type MessagingTextSendAdmission =
@@ -202,7 +206,7 @@ export type MessagingNewChatAdmission =
     | {
           kind: "ready";
           transport: "imessage" | "rcs";
-          dispatch(owner?: MessagingSendAttemptOwner): Promise<{ guid: string }>;
+          dispatch(owner?: MessagingSendAttemptOwner): Promise<MessagingNewChatResult>;
       }
     | Extract<MessagingMutationResult, { kind: "unavailable" }>;
 
@@ -229,11 +233,13 @@ export type MessagingAttachmentAdmission =
 export interface MessagingStagedRcsAttachmentInput {
     name: string;
     mimeType: string;
-    subject?: string;
+    /** Message text carried beside the one media part by the RCS sidecar. */
+    text?: string;
     tempGuid?: string;
+    clientAttemptGeneration?: number;
     /** Encoded payload bytes reserved before the staged file is read into memory. */
     encodedBytes: number;
-    loadDataBase64(): Promise<string>;
+    loadDataBase64(signal?: AbortSignal): Promise<string>;
     onBackgroundSendError?: (error: unknown, retryable: boolean) => void;
     onBackgroundCompletionError?: (error: unknown) => void;
 }
@@ -242,6 +248,8 @@ export interface MessagingStagedRcsDispatchAttempt {
     outcome: Promise<MessagingSendResult>;
     /** Always fulfills once the staged loader can no longer touch its source path. */
     preparation: Promise<void>;
+    /** Lets the HTTP owner hand off cleanup when logical authority settles before raw preparation. */
+    preparationDisposition: Promise<"ordinary" | "media_preparation_timeout" | "detached_preparation">;
 }
 
 export type MessagingStagedAttachmentAdmission =
@@ -273,18 +281,14 @@ export type MessagingGroupIconUpdateAdmission =
     | { kind: "unsupported"; action: "set-group-icon" };
 
 export type MessagingIMessageOnlyResult =
-    | { kind: "performed"; transport: "imessage" }
-    | { kind: "unsupported"; action: IMessageOnlyActionName };
+    { kind: "performed"; transport: "imessage" } | { kind: "unsupported"; action: IMessageOnlyActionName };
 
 export type MessagingEditResult =
     | { kind: "performed"; transport: "imessage"; result: MessagingSendResult }
     | { kind: "unsupported"; action: "edit-message" };
 
 export interface MessagingGateway {
-    admitTextSend(
-        input: SendTextInput,
-        multipartParts?: () => MultipartPart[]
-    ): MessagingTextSendAdmission;
+    admitTextSend(input: SendTextInput, multipartParts?: () => MultipartPart[]): MessagingTextSendAdmission;
     admitNewChat(input: MessagingNewChatInput): MessagingNewChatAdmission;
     admitAttachmentSend(chatGuid: string): MessagingAttachmentAdmission;
     admitStagedAttachmentSend(chatGuid: string): MessagingStagedAttachmentAdmission;
@@ -321,16 +325,17 @@ export interface MessagingGateway {
 }
 
 type RcsAdmission =
-    | { kind: "ready"; transport: RcsMutationTransport }
+    | { kind: "ready"; transport: RcsMutationTransport; dispatchAdmission: RcsDispatchAdmission }
     | Extract<MessagingMutationResult, { kind: "unavailable" }>;
 
 interface PreparedRcsMediaDispatchInput {
     name: string;
     mimeType: string;
     encodedBytes: number;
-    loadDataBase64(): Promise<string>;
-    subject?: string;
+    loadDataBase64(signal?: AbortSignal): Promise<string>;
+    text?: string;
     tempGuid?: string;
+    clientAttemptGeneration?: number;
     onBackgroundSendError?: (error: unknown, retryable: boolean) => void;
     onBackgroundCompletionError?: (error: unknown) => void;
 }
@@ -338,6 +343,7 @@ interface PreparedRcsMediaDispatchInput {
 interface PreparedRcsMediaDispatchAttempt {
     outcome: Promise<MessagingSendResult>;
     preparation: Promise<void>;
+    preparationDisposition: Promise<"ordinary" | "media_preparation_timeout" | "detached_preparation">;
 }
 
 /**
@@ -356,7 +362,14 @@ export function createMessagingGateway(deps: MessagingGatewayDependencies): Mess
         if (!deps.rcsReady()) {
             return { kind: "unavailable", reason: "rcs-bridge-unavailable" };
         }
-        return { kind: "ready", transport };
+        const dispatchAdmission = transport.captureAdmission();
+        if (!dispatchAdmission) {
+            return { kind: "unavailable", reason: "rcs-bridge-unavailable" };
+        }
+        return { kind: "ready", transport, dispatchAdmission };
+    };
+    const assertRcsDispatchReady = (admission: Extract<RcsAdmission, { kind: "ready" }>): void => {
+        admission.dispatchAdmission.assertReady(deps.rcsEnabled() && deps.rcsReady());
     };
     const unsupportedIMessageOnly = <Action extends IMessageOnlyActionName>(
         chatGuid: string,
@@ -369,21 +382,24 @@ export function createMessagingGateway(deps: MessagingGatewayDependencies): Mess
         return null;
     };
     const dispatchPreparedRcsMedia = (
-        transport: RcsMutationTransport,
+        admission: Extract<RcsAdmission, { kind: "ready" }>,
         chatGuid: string,
         input: PreparedRcsMediaDispatchInput,
         settlementOwner: MessagingAttachmentSettlementOwner | undefined
     ): PreparedRcsMediaDispatchAttempt => {
+        settlementOwner?.retainSuccessFor(RCS_SEND_ATTEMPT_REPLAY_TTL_MS);
         const conversationId = rcsConversationIdFromGuid(chatGuid);
         const correlation = createRcsAttemptCorrelation(
             input.tempGuid,
-            settlementOwner?.attemptGuid
+            settlementOwner?.attemptGuid,
+            input.clientAttemptGeneration
         );
         const detached =
             input.tempGuid && deps.onRcsSendError && settlementOwner
                 ? {
                       tempGuid: input.tempGuid,
                       attemptGuid: correlation.attemptGuid,
+                      clientAttemptGeneration: correlation.clientAttemptGeneration,
                       onSendError: deps.onRcsSendError,
                       settlementOwner
                   }
@@ -408,38 +424,42 @@ export function createMessagingGateway(deps: MessagingGatewayDependencies): Mess
             }
         };
 
-        const attempt = transport.sendPreparedMedia({
+        assertRcsDispatchReady(admission);
+        const attempt = admission.transport.sendPreparedMedia({
             conversationID: conversationId,
-            text: input.subject ?? "",
+            text: input.text ?? "",
             fileName: input.name,
             mimeType: input.mimeType,
             tmpID: correlation.wireTmpId,
-            prepareDataBase64: async assertCurrent => {
+            prepareDataBase64: async (assertCurrent, signal) => {
                 const dispatchGate = deps.mediaDispatchGate;
                 if (!dispatchGate) throw new Error("RCS media dispatch capacity is unavailable");
                 releaseDispatch = dispatchGate.acquire(input.encodedBytes);
                 assertCurrent();
-                return input.loadDataBase64();
+                return input.loadDataBase64(signal);
             },
-            beforeDispatch: detached
-                ? () => {
-                      deferred = detached.settlementOwner.deferSettlement();
-                  }
-                : undefined
+            beforeDispatch: () => {
+                assertRcsDispatchReady(admission);
+                if (detached) {
+                    deferred = detached.settlementOwner.deferSettlement();
+                }
+            }
         });
         // The logical outcome may be force-settled during shutdown. Capacity follows the raw
         // preparation/fetch/body Promise instead and therefore cannot be released prematurely.
         void attempt.physical.then(releaseAfterPhysicalCompletion, releaseAfterPhysicalCompletion);
         let preparationCompleted = false;
-        void attempt.preparation.then(
+        let preparationSettled = false;
+        // Register this observer before the mapped outcome below. When ordinary preparation rejects,
+        // Promise FIFO ordering marks the raw barrier settled before its logical rejection is mapped.
+        const preparation = attempt.preparation.then(
             () => {
                 preparationCompleted = true;
+                preparationSettled = true;
             },
-            () => undefined
-        );
-        const preparation = attempt.preparation.then(
-            () => undefined,
-            () => undefined
+            () => {
+                preparationSettled = true;
+            }
         );
         const outcome = (async (): Promise<MessagingSendResult> => {
             if (detached) {
@@ -474,7 +494,8 @@ export function createMessagingGateway(deps: MessagingGatewayDependencies): Mess
                                     chatGuid,
                                     rcsSendErrorCode(error),
                                     retryable,
-                                    detached.attemptGuid
+                                    detached.attemptGuid,
+                                    detached.clientAttemptGeneration
                                 );
                             } catch (reportingError) {
                                 if (!completionFailed) completionError = reportingError;
@@ -484,12 +505,26 @@ export function createMessagingGateway(deps: MessagingGatewayDependencies): Mess
                         }
                     )
                     .catch(reportCompletionError);
-                return { guid: detached.tempGuid, viaPrivateApi: false };
+                return {
+                    guid: detached.tempGuid,
+                    viaPrivateApi: false,
+                    attemptGuid: correlation.attemptGuid,
+                    ...(correlation.clientAttemptGeneration !== undefined
+                        ? { clientAttemptGeneration: correlation.clientAttemptGeneration }
+                        : {})
+                };
             }
 
             try {
                 await attempt.outcome;
-                return { guid: correlation.tempGuid, viaPrivateApi: false };
+                return {
+                    guid: correlation.tempGuid,
+                    viaPrivateApi: false,
+                    attemptGuid: correlation.attemptGuid,
+                    ...(correlation.clientAttemptGeneration !== undefined
+                        ? { clientAttemptGeneration: correlation.clientAttemptGeneration }
+                        : {})
+                };
             } catch (error) {
                 if (preparationCompleted && !isRetryableRcsSendError(error)) {
                     settlementOwner?.retainRejection();
@@ -497,7 +532,14 @@ export function createMessagingGateway(deps: MessagingGatewayDependencies): Mess
                 throw error;
             }
         })();
-        return { outcome, preparation };
+        const preparationDisposition = outcome.then(
+            () => (preparationSettled ? ("ordinary" as const) : ("detached_preparation" as const)),
+            (error: unknown) => {
+                if (isRcsMediaPreparationTimeout(error)) return "media_preparation_timeout" as const;
+                return preparationSettled ? ("ordinary" as const) : ("detached_preparation" as const);
+            }
+        );
+        return { outcome, preparation, preparationDisposition };
     };
 
     return {
@@ -509,17 +551,27 @@ export function createMessagingGateway(deps: MessagingGatewayDependencies): Mess
                     kind: "ready",
                     transport: "rcs",
                     async dispatch(owner) {
+                        owner?.retainSuccessFor(RCS_SEND_ATTEMPT_REPLAY_TTL_MS);
                         const correlation = createRcsAttemptCorrelation(
                             input.tempGuid,
-                            owner?.attemptGuid
+                            owner?.attemptGuid,
+                            input.clientAttemptGeneration
                         );
                         try {
+                            assertRcsDispatchReady(admission);
                             await admission.transport.sendText(
                                 rcsConversationIdFromGuid(input.chatGuid),
                                 input.text ?? "",
                                 correlation.wireTmpId
                             );
-                            return { guid: correlation.tempGuid, viaPrivateApi: false };
+                            return {
+                                guid: correlation.tempGuid,
+                                viaPrivateApi: false,
+                                attemptGuid: correlation.attemptGuid,
+                                ...(correlation.clientAttemptGeneration !== undefined
+                                    ? { clientAttemptGeneration: correlation.clientAttemptGeneration }
+                                    : {})
+                            };
                         } catch (error) {
                             if (!isRetryableRcsSendError(error)) owner?.retainRejection();
                             throw error;
@@ -560,28 +612,43 @@ export function createMessagingGateway(deps: MessagingGatewayDependencies): Mess
                     kind: "ready",
                     transport: "rcs",
                     async dispatch(owner) {
-                        const address = input.addresses[0];
-                        if (!address) {
-                            throw new Error("new-chat: an address is required to start an RCS conversation");
+                        if (input.addresses.length !== 1 || !input.addresses[0]) {
+                            throw new Error("new-chat: RCS chat creation requires exactly one address");
                         }
+                        owner?.retainSuccessFor(RCS_SEND_ATTEMPT_REPLAY_TTL_MS);
+                        const address = input.addresses[0];
                         let initialSendAttempted = false;
                         try {
+                            assertRcsDispatchReady(admission);
                             const conversation = await admission.transport.getOrCreateConversation(address);
+                            assertRcsDispatchReady(admission);
                             deps.cacheRcsConversation?.(conversation);
-                            const result = { guid: rcsChatGuid(conversation.conversationID) };
+                            let tempGuid: string | undefined;
+                            let attemptGuid: string | undefined;
+                            let clientAttemptGeneration: number | undefined;
                             if (input.message) {
                                 const correlation = createRcsAttemptCorrelation(
                                     input.tempGuid,
-                                    owner?.attemptGuid
+                                    owner?.attemptGuid,
+                                    input.clientAttemptGeneration
                                 );
+                                tempGuid = correlation.tempGuid;
+                                attemptGuid = correlation.attemptGuid;
+                                clientAttemptGeneration = correlation.clientAttemptGeneration;
                                 initialSendAttempted = true;
+                                assertRcsDispatchReady(admission);
                                 await admission.transport.sendText(
                                     conversation.conversationID,
                                     input.message,
                                     correlation.wireTmpId
                                 );
                             }
-                            return result;
+                            return {
+                                guid: rcsChatGuid(conversation.conversationID),
+                                ...(tempGuid ? { tempGuid } : {}),
+                                ...(attemptGuid ? { attemptGuid } : {}),
+                                ...(clientAttemptGeneration !== undefined ? { clientAttemptGeneration } : {})
+                            };
                         } catch (error) {
                             if (initialSendAttempted && !isRetryableRcsSendError(error)) {
                                 owner?.retainRejection();
@@ -622,15 +689,18 @@ export function createMessagingGateway(deps: MessagingGatewayDependencies): Mess
                     async dispatch(input, settlementOwner) {
                         const mimeType = mimeFromName(input.name);
                         return dispatchPreparedRcsMedia(
-                            admission.transport,
+                            admission,
                             chatGuid,
                             {
                                 name: input.name,
                                 mimeType,
                                 encodedBytes: Buffer.byteLength(input.dataBase64, "utf8"),
                                 loadDataBase64: async () => input.dataBase64,
-                                subject: input.subject,
-                                tempGuid: input.tempGuid
+                                // The legacy JSON route named its RCS media caption `subject`.
+                                // Preserve that wire input while keeping the gateway semantic exact.
+                                text: input.subject,
+                                tempGuid: input.tempGuid,
+                                clientAttemptGeneration: input.clientAttemptGeneration
                             },
                             settlementOwner
                         ).outcome;
@@ -661,15 +731,16 @@ export function createMessagingGateway(deps: MessagingGatewayDependencies): Mess
                     transport: "rcs",
                     dispatch(input, settlementOwner) {
                         return dispatchPreparedRcsMedia(
-                            admission.transport,
+                            admission,
                             chatGuid,
                             {
                                 name: input.name,
                                 mimeType: input.mimeType,
                                 encodedBytes: input.encodedBytes,
-                                loadDataBase64: () => input.loadDataBase64(),
-                                subject: input.subject,
+                                loadDataBase64: signal => input.loadDataBase64(signal),
+                                text: input.text,
                                 tempGuid: input.tempGuid,
+                                clientAttemptGeneration: input.clientAttemptGeneration,
                                 onBackgroundSendError: input.onBackgroundSendError,
                                 onBackgroundCompletionError: input.onBackgroundCompletionError
                             },
@@ -720,6 +791,7 @@ export function createMessagingGateway(deps: MessagingGatewayDependencies): Mess
             if (!active) return { kind: "unsupported", action: "stop-typing" };
             const admission = admitRcs();
             if (admission.kind !== "ready") return admission;
+            assertRcsDispatchReady(admission);
             await admission.transport.setTyping(rcsConversationIdFromGuid(chatGuid), true);
             return { kind: "performed", transport: "rcs" };
         },
@@ -737,6 +809,7 @@ export function createMessagingGateway(deps: MessagingGatewayDependencies): Mess
             if (!read) return { kind: "unsupported", action: "mark-chat-unread" };
             const admission = admitRcs();
             if (admission.kind !== "ready") return admission;
+            assertRcsDispatchReady(admission);
             await admission.transport.markRead(rcsConversationIdFromGuid(chatGuid));
             return { kind: "performed", transport: "rcs" };
         },
@@ -762,6 +835,7 @@ export function createMessagingGateway(deps: MessagingGatewayDependencies): Mess
             const messageId = isRcsMessageTargetGuid(input.messageGuid)
                 ? input.messageGuid.slice(RCS_MESSAGE_GUID_PREFIX.length)
                 : input.messageGuid;
+            assertRcsDispatchReady(admission);
             await admission.transport.sendReaction(
                 rcsConversationIdFromGuid(input.chatGuid),
                 messageId,
@@ -776,22 +850,14 @@ export function createMessagingGateway(deps: MessagingGatewayDependencies): Mess
         },
 
         async editMessage(input) {
-            const unsupported = unsupportedIMessageOnly(
-                input.chatGuid,
-                "edit-message",
-                input.messageGuid
-            );
+            const unsupported = unsupportedIMessageOnly(input.chatGuid, "edit-message", input.messageGuid);
             if (unsupported) return unsupported;
             const result = await deps.imessageTransport().editMessage(input);
             return { kind: "performed", transport: "imessage", result };
         },
 
         async unsendMessage(input) {
-            const unsupported = unsupportedIMessageOnly(
-                input.chatGuid,
-                "unsend-message",
-                input.messageGuid
-            );
+            const unsupported = unsupportedIMessageOnly(input.chatGuid, "unsend-message", input.messageGuid);
             if (unsupported) return unsupported;
             await deps.imessageTransport().unsendMessage(input);
             return { kind: "performed", transport: "imessage" };
@@ -835,11 +901,7 @@ export function createMessagingGateway(deps: MessagingGatewayDependencies): Mess
         },
 
         async deleteMessage(input) {
-            const unsupported = unsupportedIMessageOnly(
-                input.chatGuid,
-                "delete-message",
-                input.messageGuid
-            );
+            const unsupported = unsupportedIMessageOnly(input.chatGuid, "delete-message", input.messageGuid);
             if (unsupported) return unsupported;
             await deps.imessageTransport().deleteMessage(input);
             return { kind: "performed", transport: "imessage" };

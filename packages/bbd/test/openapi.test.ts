@@ -6,15 +6,16 @@ import { test } from "node:test";
 import Fastify from "fastify";
 import ts from "typescript";
 import { z } from "zod";
-import {
-    ACCEPTED_CONFIG_PATCH_KEYS,
-    UpdateConfigInputSchema
-} from "@bluebubbles/admin-contract";
+import { ACCEPTED_CONFIG_PATCH_KEYS, UpdateConfigInputSchema } from "@bluebubbles/admin-contract";
+import { MESSAGE_PART_INDEX_MAX } from "@bluebubbles/protocol";
 import { defineContractOperation, defineOperation, type Operation } from "../src/api/Operation";
+import { ATTACHMENT_TEXT_MAX_UTF8_BYTES } from "../src/api/attachmentUploadRoutes";
 import { mountFastify } from "../src/api/fastifyAdapter";
 import { generateCompleteOpenApi, MANUAL_ROUTE_CONTRACTS } from "../src/api/manualOpenApi";
 import { mountLocalOpenApiDocs, OPEN_API_DOCUMENT_PATH } from "../src/api/openApiDocs";
 import { generateOpenApi, generatePartialOpenApi, schemaForOpenApi } from "../src/api/openapi";
+import { REPAIR_SNAPSHOT_HEADER, withRepairSnapshotPageFence } from "../src/api/operations/recoveryOperations";
+import type { RepairSnapshotFence } from "../src/recovery/RepairSnapshotFence";
 import { OperationRegistry } from "../src/api/registry";
 import { createConsoleLogger } from "../src/core/logger";
 
@@ -93,6 +94,62 @@ function contractRegistry(): OperationRegistry {
     ]);
 }
 
+test("repair page contracts publish the optional request token and successful echo header", () => {
+    const operation = (name: string, method: "GET" | "POST", path: string, input: z.ZodTypeAny) =>
+        defineOperation({
+            name,
+            method,
+            path,
+            auth: true,
+            input,
+            outputSchema: z.object({}).strict(),
+            handler: () => ({})
+        });
+    const registry = new OperationRegistry().registerAll(
+        withRepairSnapshotPageFence(
+            [
+                operation("get-chats", "POST", "/api/v1/chat/query", z.object({}).strict()),
+                operation(
+                    "get-chat-messages",
+                    "GET",
+                    "/api/v1/chat/:guid/message",
+                    z.object({ guid: z.string() }).strict()
+                ),
+                operation("get-deleted-messages", "GET", "/api/v1/message/deleted", z.object({}).strict())
+            ],
+            {} as RepairSnapshotFence
+        )
+    );
+    const document = generateOpenApi(registry, info) as {
+        paths: Record<string, Record<string, Record<string, unknown>>>;
+    };
+
+    for (const [path, method] of [
+        ["/api/v1/chat/query", "post"],
+        ["/api/v1/chat/{guid}/message", "get"],
+        ["/api/v1/message/deleted", "get"]
+    ] as const) {
+        const contract = document.paths[path]![method]! as {
+            parameters?: Array<Record<string, unknown>>;
+            responses: Record<string, { headers?: Record<string, Record<string, unknown>> }>;
+        };
+        const requestHeader = contract.parameters?.find(
+            parameter => parameter["name"] === REPAIR_SNAPSHOT_HEADER && parameter["in"] === "header"
+        );
+        assert.deepEqual(requestHeader, {
+            name: REPAIR_SNAPSHOT_HEADER,
+            in: "header",
+            required: false,
+            description: "Opaque repair snapshot UUID binding this page to an unchanged crawl.",
+            schema: { type: "string", format: "uuid" }
+        });
+        assert.deepEqual(contract.responses["200"]?.headers?.[REPAIR_SNAPSHOT_HEADER], {
+            description: "Exact repair snapshot UUID echoed only when a token-bound page succeeds.",
+            schema: { type: "string", format: "uuid" }
+        });
+    }
+});
+
 function walkTypeScriptFiles(directory: string): string[] {
     const files: string[] = [];
     for (const entry of readdirSync(directory, { withFileTypes: true })) {
@@ -127,9 +184,8 @@ function staticText(expression: ts.Expression | undefined): string | undefined {
 function objectProperty(object: ts.ObjectLiteralExpression, name: string): ts.Expression | undefined {
     for (const property of object.properties) {
         if (!ts.isPropertyAssignment(property)) continue;
-        const propertyName = ts.isIdentifier(property.name) || ts.isStringLiteralLike(property.name)
-            ? property.name.text
-            : undefined;
+        const propertyName =
+            ts.isIdentifier(property.name) || ts.isStringLiteralLike(property.name) ? property.name.text : undefined;
         if (propertyName === name) return property.initializer;
     }
     return undefined;
@@ -228,7 +284,10 @@ test("strict OpenAPI derives parameter locations, envelopes, examples, errors, a
         message: "Success",
         data: { widget: { id: "widget-1", name: "Example" } }
     });
-    assert.equal(get.responses["404"].content["application/json"].schema.properties.error.$ref, "#/components/schemas/ResponseError");
+    assert.equal(
+        get.responses["404"].content["application/json"].schema.properties.error.$ref,
+        "#/components/schemas/ResponseError"
+    );
     assert.deepEqual(get.responses["404"].content["application/json"].examples.widget_not_found.value, {
         status: 404,
         message: "Not Found",
@@ -239,8 +298,14 @@ test("strict OpenAPI derives parameter locations, envelopes, examples, errors, a
     assert.deepEqual(update.security, [{ localAdmin: [] }]);
     assert.equal(update.responses["401"], undefined);
     assert.ok(update.responses["403"], "admin-only operations advertise the local-admin denial");
-    assert.deepEqual(update.parameters.map((parameter: Record<string, unknown>) => parameter.name), ["id"]);
-    assert.deepEqual(Object.keys(update.requestBody.content["application/json"].schema.properties).sort(), ["count", "name"]);
+    assert.deepEqual(
+        update.parameters.map((parameter: Record<string, unknown>) => parameter.name),
+        ["id"]
+    );
+    assert.deepEqual(Object.keys(update.requestBody.content["application/json"].schema.properties).sort(), [
+        "count",
+        "name"
+    ]);
     assert.deepEqual(update.requestBody.content["application/json"].schema.required, ["name"]);
     assert.deepEqual(update.requestBody.content["application/json"].examples.rename.value, {
         name: "Renamed",
@@ -380,9 +445,23 @@ test("the complete document covers every registry operation and every honest man
         false,
         "ordinary authenticated routes do not advertise download grants"
     );
-    assert.equal(upload.requestBody.content["multipart/form-data"].schema.properties.file.format, "binary");
-    assert.deepEqual(upload.requestBody.content["multipart/form-data"].schema.required.sort(), ["chatGuid", "file"]);
-    assert.equal(upload.responses["200"].content["application/json"].schema.properties.data.properties.viaPrivateApi.type, "boolean");
+    const uploadSchema = upload.requestBody.content["multipart/form-data"].schema;
+    assert.equal(uploadSchema.properties.file.format, "binary");
+    assert.equal(uploadSchema.properties.text.type, "string");
+    assert.equal(uploadSchema.properties.text.minLength, 1);
+    assert.equal(uploadSchema.properties.text.maxLength, ATTACHMENT_TEXT_MAX_UTF8_BYTES);
+    assert.equal(uploadSchema.properties.selectedMessageGuid.type, "string");
+    assert.equal(uploadSchema.properties.selectedMessageGuid.minLength, 1);
+    assert.equal(uploadSchema.properties.partIndex.type, "integer");
+    assert.equal(uploadSchema.properties.partIndex.minimum, 0);
+    assert.equal(uploadSchema.properties.partIndex.maximum, MESSAGE_PART_INDEX_MAX);
+    assert.deepEqual(uploadSchema.required.sort(), ["chatGuid", "file"]);
+    const uploadResultBranches = upload.responses["200"].content["application/json"].schema.properties.data.anyOf;
+    assert.equal(uploadResultBranches.length, 2);
+    assert.deepEqual(uploadResultBranches[0].required, ["viaPrivateApi"]);
+    assert.deepEqual(uploadResultBranches[1].required, ["guid", "viaPrivateApi", "attemptGuid"]);
+    assert.deepEqual(uploadResultBranches[1].properties.viaPrivateApi.enum, [false]);
+    assert.equal(uploadResultBranches[1].properties.clientAttemptGeneration.type, "integer");
     assert.deepEqual(doc.components.schemas.ResponseError.properties.requestId, {
         type: "string",
         format: "uuid",
@@ -405,12 +484,12 @@ test("the complete document covers every registry operation and every honest man
 });
 
 test("manual OpenAPI schemas have a reviewed deterministic snapshot", () => {
-    const document = generateCompleteOpenApi(
-        new OperationRegistry(),
-        { title: "Manual Route Snapshot", version: "1.0.0" }
-    );
+    const document = generateCompleteOpenApi(new OperationRegistry(), {
+        title: "Manual Route Snapshot",
+        version: "1.0.0"
+    });
     const digest = createHash("sha256").update(JSON.stringify(document)).digest("hex");
-    assert.equal(digest, "5fc05f056771c3959abda018249616d871fff907203d0a4e8f9589eb2ebe67f1");
+    assert.equal(digest, "dd5b3828385180884ece89fcdd7eda85a37e494d62203911b8f69a41fc505bb8");
 });
 
 test("manual route inventory recognizes generic receivers, object routes, and every registration method", () => {
@@ -541,24 +620,31 @@ test("published examples are canonical schema output, not unchecked source objec
 });
 
 test("bare JSON null schemas remain null-only in OpenAPI 3.0", () => {
-    assert.deepEqual(schemaForOpenApi(z.object({
-        value: z.null(),
-        nullableText: z.string().nullable(),
-        literalNullText: z.literal("null")
-    }).strict()), {
-        type: "object",
-        properties: {
-            value: {
-                nullable: true,
-                type: "string",
-                enum: [null]
+    assert.deepEqual(
+        schemaForOpenApi(
+            z
+                .object({
+                    value: z.null(),
+                    nullableText: z.string().nullable(),
+                    literalNullText: z.literal("null")
+                })
+                .strict()
+        ),
+        {
+            type: "object",
+            properties: {
+                value: {
+                    nullable: true,
+                    type: "string",
+                    enum: [null]
+                },
+                nullableText: { type: "string", nullable: true },
+                literalNullText: { type: "string", enum: ["null"] }
             },
-            nullableText: { type: "string", nullable: true },
-            literalNullText: { type: "string", enum: ["null"] }
-        },
-        required: ["value", "nullableText", "literalNullText"],
-        additionalProperties: false
-    });
+            required: ["value", "nullableText", "literalNullText"],
+            additionalProperties: false
+        }
+    );
 });
 
 test("operation definitions fail closed before an output-less descriptor can reach OpenAPI", () => {
@@ -571,10 +657,7 @@ test("operation definitions fail closed before an output-less descriptor can rea
         handler: () => ({ ok: true })
     } as unknown as Operation;
 
-    assert.throws(
-        () => defineOperation(legacy),
-        /operation "legacy-only" requires outputSchema/
-    );
+    assert.throws(() => defineOperation(legacy), /operation "legacy-only" requires outputSchema/);
 });
 
 test("the explicitly partial generator marks the document while retaining typed success responses", () => {
@@ -591,9 +674,7 @@ test("the explicitly partial generator marks the document while retaining typed 
 
     assert.equal(doc["x-gator-partial-contract"], true);
     const operation = doc.paths["/api/v1/partial-inspection/{id}"].get;
-    assert.deepEqual(operation.parameters, [
-        { name: "id", in: "path", required: true, schema: { type: "string" } }
-    ]);
+    assert.deepEqual(operation.parameters, [{ name: "id", in: "path", required: true, schema: { type: "string" } }]);
     assert.deepEqual(operation.responses["200"].content["application/json"].schema.properties.data, {
         type: "object",
         properties: { inspected: { type: "boolean" } },

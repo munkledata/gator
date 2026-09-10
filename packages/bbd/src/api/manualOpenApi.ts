@@ -1,5 +1,11 @@
-import { ResponseMessage } from "@bluebubbles/protocol";
+import { MESSAGE_PART_INDEX_MAX, ResponseMessage } from "@bluebubbles/protocol";
 import { z, type ZodType } from "zod";
+import {
+    RCS_ATTEMPT_GUID_MAX_CHARS,
+    RCS_CLIENT_ATTEMPT_GENERATION_MAX,
+    RCS_TEMP_GUID_MAX_BYTES
+} from "../rcs/rcsAttemptCorrelation";
+import { ATTACHMENT_REPLY_GUID_MAX_UTF8_BYTES, ATTACHMENT_TEXT_MAX_UTF8_BYTES } from "./attachmentUploadRoutes";
 import type { OpenApiInfo } from "./openapi";
 import { generateOpenApi, schemaForOpenApi } from "./openapi";
 import type { OperationRegistry } from "./registry";
@@ -56,6 +62,35 @@ export interface ManualRouteContract {
 }
 
 const IdentifierSchema = z.string().min(1);
+const AttachmentTextSchema = z
+    .string()
+    .min(1)
+    .max(ATTACHMENT_TEXT_MAX_UTF8_BYTES)
+    .refine(
+        value =>
+            Buffer.byteLength(value, "utf8") <= ATTACHMENT_TEXT_MAX_UTF8_BYTES &&
+            Buffer.from(value, "utf8").toString("utf8") === value,
+        `text must be well-formed UTF-8 up to ${ATTACHMENT_TEXT_MAX_UTF8_BYTES} bytes`
+    );
+const AttachmentSubjectSchema = z
+    .string()
+    .max(ATTACHMENT_TEXT_MAX_UTF8_BYTES)
+    .refine(
+        value =>
+            Buffer.byteLength(value, "utf8") <= ATTACHMENT_TEXT_MAX_UTF8_BYTES &&
+            Buffer.from(value, "utf8").toString("utf8") === value,
+        `subject must be well-formed UTF-8 up to ${ATTACHMENT_TEXT_MAX_UTF8_BYTES} bytes`
+    );
+const AttachmentReplyGuidSchema = z
+    .string()
+    .min(1)
+    .max(ATTACHMENT_REPLY_GUID_MAX_UTF8_BYTES)
+    .refine(
+        value =>
+            Buffer.byteLength(value, "utf8") <= ATTACHMENT_REPLY_GUID_MAX_UTF8_BYTES &&
+            Buffer.from(value, "utf8").toString("utf8") === value,
+        `selectedMessageGuid must be well-formed UTF-8 up to ${ATTACHMENT_REPLY_GUID_MAX_UTF8_BYTES} bytes`
+    );
 const BinarySchema: JsonObject = { type: "string", format: "binary" };
 const HtmlSchema: JsonObject = { type: "string" };
 const OpenApiDocumentSchema: JsonObject = {
@@ -70,26 +105,37 @@ const OpenApiDocumentSchema: JsonObject = {
     additionalProperties: true
 };
 
-const FailureErrorSchema = z.object({
-    type: z.string().optional(),
-    message: z.string(),
-    retryable: z.boolean().optional(),
-    requestId: z.string().uuid().optional()
-}).strict();
+const FailureErrorSchema = z
+    .object({
+        type: z.string().optional(),
+        message: z.string(),
+        retryable: z.boolean().optional(),
+        requestId: z.string().uuid().optional()
+    })
+    .strict();
 
-const failureEnvelope = (status: number, message: ResponseMessage): ZodType => z.object({
-    status: z.literal(status),
-    message: z.literal(message),
-    error: FailureErrorSchema.optional()
-}).strict();
+const failureEnvelope = (status: number, message: ResponseMessage): ZodType =>
+    z
+        .object({
+            status: z.literal(status),
+            message: z.literal(message),
+            error: FailureErrorSchema.optional()
+        })
+        .strict();
 
-const successEnvelope = (data: ZodType): ZodType => z.object({
-    status: z.literal(200),
-    message: z.literal(ResponseMessage.SUCCESS),
-    data
-}).strict();
+const successEnvelope = (data: ZodType): ZodType =>
+    z
+        .object({
+            status: z.literal(200),
+            message: z.literal(ResponseMessage.SUCCESS),
+            data
+        })
+        .strict();
 
-const standardJsonError = (status: 400 | 401 | 403 | 404 | 409 | 413 | 500 | 503, description: string): ManualResponseContract => {
+const standardJsonError = (
+    status: 400 | 401 | 403 | 404 | 409 | 413 | 500 | 503,
+    description: string
+): ManualResponseContract => {
     const messages = {
         400: ResponseMessage.BAD_REQUEST,
         401: ResponseMessage.UNAUTHORIZED,
@@ -117,24 +163,54 @@ const concealedReadErrors = [
     standardJsonError(404, "The resource is absent, unavailable, or the caller is not authenticated.")
 ] as const;
 
-const AttachmentMetadataSchema = successEnvelope(z.object({
-    mimeType: z.string().nullable(),
-    transferName: z.string().nullable(),
-    size: z.number().int().nonnegative().nullable(),
-    width: z.number().int().nonnegative().nullable(),
-    height: z.number().int().nonnegative().nullable()
-}).strict());
+const AttachmentMetadataSchema = successEnvelope(
+    z
+        .object({
+            mimeType: z.string().nullable(),
+            transferName: z.string().nullable(),
+            size: z.number().int().nonnegative().nullable(),
+            width: z.number().int().nonnegative().nullable(),
+            height: z.number().int().nonnegative().nullable()
+        })
+        .strict()
+);
 
-const SendResultEnvelopeSchema = successEnvelope(z.object({
-    guid: z.string().min(1).optional(),
-    viaPrivateApi: z.boolean()
-}).strict());
+const SendResultEnvelopeSchema = successEnvelope(
+    z.union([
+        z
+            .object({
+                guid: z.string().min(1).optional(),
+                viaPrivateApi: z.boolean()
+            })
+            .strict(),
+        z
+            .object({
+                guid: z.string().min(1),
+                viaPrivateApi: z.literal(false),
+                attemptGuid: z
+                    .string()
+                    .uuid()
+                    .max(RCS_ATTEMPT_GUID_MAX_CHARS)
+                    .describe("Server-owned UUID for the admitted RCS physical send attempt."),
+                clientAttemptGeneration: z
+                    .number()
+                    .int()
+                    .min(1)
+                    .max(RCS_CLIENT_ATTEMPT_GENERATION_MAX)
+                    .describe("App-owned retry generation round-tripped for the admitted RCS physical send attempt.")
+                    .optional()
+            })
+            .strict()
+    ])
+);
 
 const GroupIconResultEnvelopeSchema = successEnvelope(z.object({ updated: z.literal(true) }).strict());
 
-export const HealthResponseSchema = z.object({
-    ok: z.literal(true)
-}).strict();
+export const HealthResponseSchema = z
+    .object({
+        ok: z.literal(true)
+    })
+    .strict();
 
 const attachmentGuidParameter = (): ManualParameterContract => ({
     name: "guid",
@@ -161,22 +237,27 @@ export const MANUAL_ROUTE_CONTRACTS: readonly ManualRouteContract[] = [
         description: "Unauthenticated liveness only; it exposes no uptime or local subsystem state.",
         security: "public",
         networkScope: "all-api-listeners",
-        responses: [{
-            status: 200,
-            description: "The daemon is running.",
-            content: [{
-                mediaType: "application/json",
-                zodSchema: HealthResponseSchema,
-                example: { ok: true }
-            }]
-        }]
+        responses: [
+            {
+                status: 200,
+                description: "The daemon is running.",
+                content: [
+                    {
+                        mediaType: "application/json",
+                        zodSchema: HealthResponseSchema,
+                        example: { ok: true }
+                    }
+                ]
+            }
+        ]
     },
     {
         operationId: "download-attachment-bytes",
         method: "GET",
         path: "/api/v1/attachment/:guid/download",
         summary: "Stream iMessage attachment bytes",
-        description: "Streams the original attachment, an optional image transform, or one byte range. This is a binary route, not a v1 JSON operation.",
+        description:
+            "Streams the original attachment, an optional image transform, or one byte range. This is a binary route, not a v1 JSON operation.",
         security: "download-grant",
         networkScope: "all-api-listeners",
         parameters: [
@@ -187,7 +268,11 @@ export const MANUAL_ROUTE_CONTRACTS: readonly ManualRouteContract[] = [
             { name: "Range", in: "header", required: false, schema: z.string(), example: "bytes=0-1023" }
         ],
         responses: [
-            { status: 200, description: "Complete or transformed attachment bytes.", content: [{ mediaType: "application/octet-stream", rawSchema: BinarySchema }] },
+            {
+                status: 200,
+                description: "Complete or transformed attachment bytes.",
+                content: [{ mediaType: "application/octet-stream", rawSchema: BinarySchema }]
+            },
             {
                 status: 206,
                 description: "The requested byte range.",
@@ -214,15 +299,23 @@ export const MANUAL_ROUTE_CONTRACTS: readonly ManualRouteContract[] = [
             {
                 status: 200,
                 description: "Attachment metadata.",
-                content: [{
-                    mediaType: "application/json",
-                    zodSchema: AttachmentMetadataSchema,
-                    example: {
-                        status: 200,
-                        message: ResponseMessage.SUCCESS,
-                        data: { mimeType: "image/jpeg", transferName: "photo.jpg", size: 24576, width: 800, height: 600 }
+                content: [
+                    {
+                        mediaType: "application/json",
+                        zodSchema: AttachmentMetadataSchema,
+                        example: {
+                            status: 200,
+                            message: ResponseMessage.SUCCESS,
+                            data: {
+                                mimeType: "image/jpeg",
+                                transferName: "photo.jpg",
+                                size: 24576,
+                                width: 800,
+                                height: 600
+                            }
+                        }
                     }
-                }]
+                ]
             },
             ...concealedReadErrors
         ]
@@ -231,24 +324,68 @@ export const MANUAL_ROUTE_CONTRACTS: readonly ManualRouteContract[] = [
         operationId: "upload-message-attachment",
         method: "POST",
         path: "/api/v1/message/attachment/upload",
-        summary: "Send a streamed RCS attachment; the iMessage helper path is retired",
-        description: "Stages one multipart file to disk and dispatches it through the enabled RCS bridge. The retained iMessage compatibility path returns unavailable because the Private API helper is retired. Text fields must precede the file.",
+        summary: "Send a streamed attachment",
+        description:
+            "Stages one multipart file to disk. RCS supports one nonempty text field alongside media but rejects reply metadata. The retained iMessage path accepts reply metadata but rejects attachment text and returns unavailable while the trusted helper transport is retired. Routing fields must precede the file.",
         security: "authenticated",
         networkScope: "all-api-listeners",
         requestBody: {
             mediaType: "multipart/form-data",
-            schema: z.object({
-                chatGuid: IdentifierSchema,
-                tempGuid: z.string().min(1).optional(),
-                name: z.string().min(1).optional(),
-                subject: z.string().optional(),
-                file: z.string()
-            }).strict(),
+            schema: z
+                .object({
+                    chatGuid: IdentifierSchema,
+                    tempGuid: z
+                        .string()
+                        .min(1)
+                        .max(RCS_TEMP_GUID_MAX_BYTES)
+                        .describe(`Logical send identity, limited to ${RCS_TEMP_GUID_MAX_BYTES} UTF-8 bytes.`)
+                        .optional(),
+                    clientAttemptGeneration: z
+                        .number()
+                        .int()
+                        .min(1)
+                        .max(RCS_CLIENT_ATTEMPT_GENERATION_MAX)
+                        .describe("App-owned retry generation; requires a nonempty tempGuid.")
+                        .optional(),
+                    name: z.string().min(1).optional(),
+                    subject: AttachmentSubjectSchema.describe(
+                        `Legacy attachment subject; when RCS-routed it is media text and shares the ${ATTACHMENT_TEXT_MAX_UTF8_BYTES}-byte limit.`
+                    ).optional(),
+                    text: AttachmentTextSchema.describe(
+                        `RCS media text, limited to ${ATTACHMENT_TEXT_MAX_UTF8_BYTES} UTF-8 bytes.`
+                    ).optional(),
+                    selectedMessageGuid: AttachmentReplyGuidSchema.describe(
+                        "iMessage reply target; unsupported for RCS media."
+                    ).optional(),
+                    partIndex: z
+                        .number()
+                        .int()
+                        .min(0)
+                        .max(MESSAGE_PART_INDEX_MAX)
+                        .describe("Reply part; requires selectedMessageGuid and is unsupported for RCS media.")
+                        .optional(),
+                    file: z.string()
+                })
+                .strict()
+                .refine(value => value.clientAttemptGeneration === undefined || Boolean(value.tempGuid), {
+                    path: ["clientAttemptGeneration"],
+                    message: "clientAttemptGeneration requires a nonempty tempGuid"
+                })
+                .refine(value => value.partIndex === undefined || Boolean(value.selectedMessageGuid), {
+                    path: ["partIndex"],
+                    message: "partIndex requires a nonempty selectedMessageGuid"
+                })
+                .refine(value => !(value.text !== undefined && Boolean(value.subject)), {
+                    path: ["text"],
+                    message: "text and the legacy subject field cannot both be non-empty"
+                }),
             binaryProperties: ["file"],
             example: {
                 chatGuid: "RCS;-;example-conversation",
                 tempGuid: "client-generated-id",
+                clientAttemptGeneration: 1,
                 name: "photo.jpg",
+                text: "A caption sent with the photo",
                 file: "(binary)"
             }
         },
@@ -256,11 +393,22 @@ export const MANUAL_ROUTE_CONTRACTS: readonly ManualRouteContract[] = [
             {
                 status: 200,
                 description: "The attachment was handed off for delivery.",
-                content: [{
-                    mediaType: "application/json",
-                    zodSchema: SendResultEnvelopeSchema,
-                    example: { status: 200, message: ResponseMessage.SUCCESS, data: { guid: "message-guid", viaPrivateApi: false } }
-                }]
+                content: [
+                    {
+                        mediaType: "application/json",
+                        zodSchema: SendResultEnvelopeSchema,
+                        example: {
+                            status: 200,
+                            message: ResponseMessage.SUCCESS,
+                            data: {
+                                guid: "message-guid",
+                                viaPrivateApi: false,
+                                attemptGuid: "00000000-0000-4000-8000-000000000004",
+                                clientAttemptGeneration: 1
+                            }
+                        }
+                    }
+                ]
             },
             standardJsonError(400, "The multipart request, routing fields, filename, or idempotency key is invalid."),
             ...authenticatedErrors,
@@ -275,10 +423,13 @@ export const MANUAL_ROUTE_CONTRACTS: readonly ManualRouteContract[] = [
         method: "POST",
         path: "/api/v1/chat/:guid/icon",
         summary: "Retired/unavailable: setting an iMessage group icon requires the Private API helper",
-        description: "Retains the authenticated multipart compatibility route, but the current product packages and starts no Private API helper and cannot apply the staged icon.",
+        description:
+            "Retains the authenticated multipart compatibility route, but the current product packages and starts no Private API helper and cannot apply the staged icon.",
         security: "authenticated",
         networkScope: "all-api-listeners",
-        parameters: [{ name: "guid", in: "path", required: true, schema: IdentifierSchema, example: "iMessage;+;chat123" }],
+        parameters: [
+            { name: "guid", in: "path", required: true, schema: IdentifierSchema, example: "iMessage;+;chat123" }
+        ],
         requestBody: {
             mediaType: "multipart/form-data",
             schema: z.object({ name: z.string().min(1).optional(), file: z.string() }).strict(),
@@ -289,10 +440,12 @@ export const MANUAL_ROUTE_CONTRACTS: readonly ManualRouteContract[] = [
             {
                 status: 200,
                 description: "Legacy success schema retained for wire compatibility; unavailable in this build.",
-                content: [{
-                    mediaType: "application/json",
-                    zodSchema: GroupIconResultEnvelopeSchema
-                }]
+                content: [
+                    {
+                        mediaType: "application/json",
+                        zodSchema: GroupIconResultEnvelopeSchema
+                    }
+                ]
             },
             standardJsonError(400, "The multipart request or decoded image is invalid."),
             ...authenticatedErrors,
@@ -306,12 +459,17 @@ export const MANUAL_ROUTE_CONTRACTS: readonly ManualRouteContract[] = [
         method: "GET",
         path: "/api/v1/rcs/attachment/:mediaID/download",
         summary: "Stream RCS attachment bytes",
-        description: "Streams decrypted RCS media from the bounded local cache or loopback sidecar. This is a binary route, not a v1 JSON operation.",
+        description:
+            "Streams decrypted RCS media from the bounded local cache or loopback sidecar. This is a binary route, not a v1 JSON operation.",
         security: "download-grant",
         networkScope: "all-api-listeners",
         parameters: [{ name: "mediaID", in: "path", required: true, schema: IdentifierSchema, example: "media-123" }],
         responses: [
-            { status: 200, description: "Decrypted media bytes.", content: [{ mediaType: "application/octet-stream", rawSchema: BinarySchema }] },
+            {
+                status: 200,
+                description: "Decrypted media bytes.",
+                content: [{ mediaType: "application/octet-stream", rawSchema: BinarySchema }]
+            },
             ...concealedReadErrors,
             standardJsonError(500, "The sidecar media fetch failed.")
         ]
@@ -321,7 +479,8 @@ export const MANUAL_ROUTE_CONTRACTS: readonly ManualRouteContract[] = [
         method: "GET",
         path: "/api/v1/contact/:id/avatar",
         summary: "Read a contact avatar",
-        description: "Returns JPEG or PNG avatar bytes. Missing resources and unauthenticated callers are intentionally indistinguishable.",
+        description:
+            "Returns JPEG or PNG avatar bytes. Missing resources and unauthenticated callers are intentionally indistinguishable.",
         security: "download-grant",
         networkScope: "all-api-listeners",
         parameters: [
@@ -329,10 +488,14 @@ export const MANUAL_ROUTE_CONTRACTS: readonly ManualRouteContract[] = [
             { name: "size", in: "query", required: false, schema: z.enum(["thumb", "full"]), example: "thumb" }
         ],
         responses: [
-            { status: 200, description: "JPEG or PNG avatar bytes.", content: [
-                { mediaType: "image/jpeg", rawSchema: BinarySchema },
-                { mediaType: "image/png", rawSchema: BinarySchema }
-            ] },
+            {
+                status: 200,
+                description: "JPEG or PNG avatar bytes.",
+                content: [
+                    { mediaType: "image/jpeg", rawSchema: BinarySchema },
+                    { mediaType: "image/png", rawSchema: BinarySchema }
+                ]
+            },
             ...concealedReadErrors
         ]
     },
@@ -346,7 +509,13 @@ export const MANUAL_ROUTE_CONTRACTS: readonly ManualRouteContract[] = [
         networkScope: "all-api-listeners",
         parameters: [
             { name: "guid", in: "path", required: true, schema: IdentifierSchema, example: "iMessage;+;chat123" },
-            { name: "If-None-Match", in: "header", required: false, schema: z.string(), example: "\"background-version\"" }
+            {
+                name: "If-None-Match",
+                in: "header",
+                required: false,
+                schema: z.string(),
+                example: '"background-version"'
+            }
         ],
         responses: [
             {
@@ -355,7 +524,11 @@ export const MANUAL_ROUTE_CONTRACTS: readonly ManualRouteContract[] = [
                 content: [{ mediaType: "image/jpeg", rawSchema: BinarySchema }],
                 headers: { ETag: { schema: { type: "string" } } }
             },
-            { status: 304, description: "The caller already has the current background.", headers: { ETag: { schema: { type: "string" } } } },
+            {
+                status: 304,
+                description: "The caller already has the current background.",
+                headers: { ETag: { schema: { type: "string" } } }
+            },
             ...concealedReadErrors
         ]
     },
@@ -364,7 +537,8 @@ export const MANUAL_ROUTE_CONTRACTS: readonly ManualRouteContract[] = [
         method: "GET",
         path: "/oauth/callback",
         summary: "Complete local Firebase OAuth setup",
-        description: "Google redirects the local browser here. The route is mounted only on the primary listener and rejects non-loopback peers; state validation is completed by the setup service.",
+        description:
+            "Google redirects the local browser here. The route is mounted only on the primary listener and rejects non-loopback peers; state validation is completed by the setup service.",
         security: "public",
         networkScope: "loopback-oauth-callback",
         parameters: [
@@ -373,8 +547,16 @@ export const MANUAL_ROUTE_CONTRACTS: readonly ManualRouteContract[] = [
             { name: "error", in: "query", required: false, schema: z.string(), example: "access_denied" }
         ],
         responses: [
-            { status: 200, description: "A local HTML status page; provisioning continues in the background.", content: [{ mediaType: "text/html", rawSchema: HtmlSchema }] },
-            { status: 404, description: "The peer is not loopback.", content: [{ mediaType: "text/plain", rawSchema: HtmlSchema }] }
+            {
+                status: 200,
+                description: "A local HTML status page; provisioning continues in the background.",
+                content: [{ mediaType: "text/html", rawSchema: HtmlSchema }]
+            },
+            {
+                status: 404,
+                description: "The peer is not loopback.",
+                content: [{ mediaType: "text/plain", rawSchema: HtmlSchema }]
+            }
         ]
     },
     {
@@ -382,11 +564,16 @@ export const MANUAL_ROUTE_CONTRACTS: readonly ManualRouteContract[] = [
         method: "GET",
         path: "/api/v1/openapi.json",
         summary: "Download this complete OpenAPI document",
-        description: "Available only through Electron main's privileged proxy on the primary listener. It is deliberately absent from public TLS and tunnel listeners.",
+        description:
+            "Available only through Electron main's privileged proxy on the primary listener. It is deliberately absent from public TLS and tunnel listeners.",
         security: "local-admin",
         networkScope: "primary-listener",
         responses: [
-            { status: 200, description: "The current generated OpenAPI document.", content: [{ mediaType: "application/json", rawSchema: OpenApiDocumentSchema }] },
+            {
+                status: 200,
+                description: "The current generated OpenAPI document.",
+                content: [{ mediaType: "application/json", rawSchema: OpenApiDocumentSchema }]
+            },
             standardJsonError(401, "No valid credential was supplied."),
             standardJsonError(403, "The caller did not use Electron main's privileged local proxy.")
         ]
@@ -434,18 +621,21 @@ function manualOperationObject(route: ManualRouteContract): JsonObject {
         operationId: route.operationId,
         summary: route.summary,
         description: route.description,
-        security: route.security === "public"
-            ? []
-            : route.security === "local-admin"
-              ? [{ localAdmin: [] }]
-              : route.security === "download-grant"
-                ? [{ bearerAuth: [] }, { localAdmin: [] }, { downloadGrant: [] }]
-                : [{ bearerAuth: [] }, { localAdmin: [] }],
+        security:
+            route.security === "public"
+                ? []
+                : route.security === "local-admin"
+                  ? [{ localAdmin: [] }]
+                  : route.security === "download-grant"
+                    ? [{ bearerAuth: [] }, { localAdmin: [] }, { downloadGrant: [] }]
+                    : [{ bearerAuth: [] }, { localAdmin: [] }],
         "x-gator-route-kind": "manual-fastify",
         "x-gator-network-scope": route.networkScope,
         ...(parameters.length > 0 ? { parameters: parameters.map(parameterObject) } : {}),
         ...(route.requestBody ? { requestBody: requestBodyObject(route.requestBody) } : {}),
-        responses: Object.fromEntries(route.responses.map(response => [String(response.status), responseObject(route, response)]))
+        responses: Object.fromEntries(
+            route.responses.map(response => [String(response.status), responseObject(route, response)])
+        )
     };
 }
 
@@ -455,7 +645,9 @@ function parameterObject(parameter: ManualParameterContract): JsonObject {
         in: parameter.in,
         required: parameter.required,
         schema: schemaForOpenApi(parameter.schema),
-        ...(parameter.example === undefined ? {} : { example: parseContractExample(parameter.schema, parameter.example, `parameter ${parameter.name}`) })
+        ...(parameter.example === undefined
+            ? {}
+            : { example: parseContractExample(parameter.schema, parameter.example, `parameter ${parameter.name}`) })
     };
 }
 
@@ -483,16 +675,31 @@ function responseObject(route: ManualRouteContract, response: ManualResponseCont
     return {
         description: response.description,
         ...(response.headers ? { headers: response.headers } : {}),
-        ...(response.content ? {
-            content: Object.fromEntries(response.content.map(content => [content.mediaType, {
-                schema: content.zodSchema ? schemaForOpenApi(content.zodSchema) : content.rawSchema ?? {},
-                ...(content.example === undefined ? {} : {
-                    example: content.zodSchema
-                        ? parseContractExample(content.zodSchema, content.example, `${route.operationId} response ${response.status}`)
-                        : content.example
-                })
-            }]))
-        } : {})
+        ...(response.content
+            ? {
+                  content: Object.fromEntries(
+                      response.content.map(content => [
+                          content.mediaType,
+                          {
+                              schema: content.zodSchema
+                                  ? schemaForOpenApi(content.zodSchema)
+                                  : (content.rawSchema ?? {}),
+                              ...(content.example === undefined
+                                  ? {}
+                                  : {
+                                        example: content.zodSchema
+                                            ? parseContractExample(
+                                                  content.zodSchema,
+                                                  content.example,
+                                                  `${route.operationId} response ${response.status}`
+                                              )
+                                            : content.example
+                                    })
+                          }
+                      ])
+                  )
+              }
+            : {})
     };
 }
 

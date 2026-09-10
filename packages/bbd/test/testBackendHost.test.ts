@@ -30,6 +30,11 @@ import {
     type MessageBackupStatusResult,
     type RunMessageBackupNowResult
 } from "@bluebubbles/admin-contract";
+import {
+    FCM_PUSH_ENCRYPTION_TYPE,
+    FCM_PUSH_ENCRYPTION_TYPE_V3,
+    FCM_PUSH_KEY_ROTATION_OVERLAP_MS
+} from "@bluebubbles/protocol";
 import { buildDeviceCredentialOperations } from "../src/api/operations/deviceCredentialOperations";
 import { createConsoleLogger } from "../src/core/logger";
 import type { FcmResponse } from "../src/notifications/FcmProvider";
@@ -1602,8 +1607,9 @@ test("the real backend enforces the full scoped device-credential lifecycle", as
         sockets: { disconnectDeviceCredential: () => 0 },
         logger: { warn: () => undefined }
     });
+    const adminInventory = inventory.filter(operation => operation.adminOnly);
     assert.deepEqual(
-        inventory.map(operation => ({
+        adminInventory.map(operation => ({
             name: operation.name,
             method: operation.method,
             path: operation.path,
@@ -1631,6 +1637,24 @@ test("the real backend enforces the full scoped device-credential lifecycle", as
         ],
         "the complete three-operation device-credential inventory remains local-admin-only"
     );
+    const selfRevoke = inventory.find(operation => operation.name === "revoke-current-device-credential");
+    assert.deepEqual(
+        selfRevoke && {
+            method: selfRevoke.method,
+            path: selfRevoke.path,
+            restOnly: selfRevoke.restOnly,
+            adminOnly: selfRevoke.adminOnly,
+            deviceScopes: selfRevoke.deviceScopes
+        },
+        {
+            method: "POST",
+            path: "/api/v1/device-credentials/revoke-self",
+            restOnly: true,
+            adminOnly: undefined,
+            deviceScopes: ["push:self"]
+        },
+        "current-device revocation is a narrow REST-only scoped operation"
+    );
 
     const adminOnlyDenied = {
         status: 403,
@@ -1651,6 +1675,7 @@ test("the real backend enforces the full scoped device-credential lifecycle", as
     const uuidV4Pattern = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
     let host: TestBackendHost | null = null;
     let deviceSocket: Socket | null = null;
+    let compatibilitySocket: Socket | null = null;
     let ownedRoot: string | undefined;
     let cancelDisconnectWait: (() => void) | undefined;
 
@@ -1658,7 +1683,7 @@ test("the real backend enforces the full scoped device-credential lifecycle", as
         host = await TestBackendHost.create();
         ownedRoot = host.userDataPath;
 
-        for (const operation of inventory) {
+        for (const operation of adminInventory) {
             const input = deniedInputs.get(operation.name);
             const init: RequestInit = { method: operation.method };
             if (input !== undefined) {
@@ -1769,6 +1794,27 @@ test("the real backend enforces the full scoped device-credential lifecycle", as
         );
 
         const inertPushToken = "inert-device-credential-registration";
+        const legacyPushEncryptionKey = Buffer.alloc(32, 23).toString("base64url");
+        const legacyRegisterResponse = await host.fetch("/api/v1/devices", {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({
+                name: "Lifecycle phone before scoped credential",
+                provider: "fcm",
+                token: inertPushToken,
+                pushEncryption: {
+                    type: FCM_PUSH_ENCRYPTION_TYPE,
+                    key: legacyPushEncryptionKey
+                }
+            })
+        });
+        assert.equal(legacyRegisterResponse.status, 200);
+        const legacyRegisterEnvelope = (await legacyRegisterResponse.json()) as {
+            data: { id: string; pushEncryptionType?: string };
+        };
+        assert.notEqual(legacyRegisterEnvelope.data.id, issuedCredential.deviceId);
+        assert.equal(legacyRegisterEnvelope.data.pushEncryptionType, FCM_PUSH_ENCRYPTION_TYPE);
+
         const registerResponse = await host.fetch(
             "/api/v1/devices",
             {
@@ -1796,6 +1842,123 @@ test("the real backend enforces the full scoped device-credential lifecycle", as
             "the scoped push:self bearer registers only its bound device ID"
         );
 
+        const v3PushEncryptionKey = Buffer.alloc(32, 29).toString("base64url");
+        const v3RegistrationBody = JSON.stringify({
+            name: "Lifecycle phone",
+            provider: "fcm",
+            token: inertPushToken,
+            pushEncryption: {
+                type: FCM_PUSH_ENCRYPTION_TYPE_V3,
+                key: v3PushEncryptionKey
+            }
+        });
+        const registerV3 = () =>
+            host!.fetch(
+                "/api/v1/devices",
+                {
+                    method: "POST",
+                    headers: {
+                        authorization: `Bearer ${issuedToken}`,
+                        "content-type": "application/json"
+                    },
+                    body: v3RegistrationBody
+                },
+                "none"
+            );
+        const v3RegisterResponse = await registerV3();
+        assert.equal(v3RegisterResponse.status, 200);
+        const v3RegisterEnvelope = (await v3RegisterResponse.json()) as {
+            status: number;
+            message: string;
+            data: {
+                id: string;
+                pushEncryptionType: string;
+                pushEncryptionIdentity: { serverInstallationId: string; principalId: string; deviceId: string };
+                pushEncryptionKeyVersion: number;
+            };
+        };
+        assert.match(v3RegisterEnvelope.data.pushEncryptionIdentity.serverInstallationId, uuidV4Pattern);
+        assert.deepEqual(v3RegisterEnvelope, {
+            status: 200,
+            message: "Success",
+            data: {
+                id: issuedCredential.deviceId,
+                pushEncryptionType: FCM_PUSH_ENCRYPTION_TYPE_V3,
+                pushEncryptionIdentity: {
+                    serverInstallationId: v3RegisterEnvelope.data.pushEncryptionIdentity.serverInstallationId,
+                    principalId: issuedCredential.id,
+                    deviceId: issuedCredential.deviceId
+                },
+                pushEncryptionKeyVersion: 1
+            }
+        });
+        const repeatedV3RegisterResponse = await registerV3();
+        assert.equal(repeatedV3RegisterResponse.status, 200);
+        assert.deepEqual(
+            await repeatedV3RegisterResponse.json(),
+            v3RegisterEnvelope,
+            "a vaulted V3 key reload keeps the exact acknowledged installation/principal/device binding"
+        );
+
+        const rotatedV3PushEncryptionKey = Buffer.alloc(32, 31).toString("base64url");
+        const rotationId = "81000000-0000-4000-8000-000000000081";
+        const v3RotationBody = JSON.stringify({
+            name: "Lifecycle phone",
+            provider: "fcm",
+            token: inertPushToken,
+            pushEncryption: {
+                type: FCM_PUSH_ENCRYPTION_TYPE_V3,
+                key: rotatedV3PushEncryptionKey,
+                rotation: { id: rotationId, previousKeyVersion: 1 }
+            }
+        });
+        const rotateV3 = () =>
+            host!.fetch(
+                "/api/v1/devices",
+                {
+                    method: "POST",
+                    headers: {
+                        authorization: `Bearer ${issuedToken}`,
+                        "content-type": "application/json"
+                    },
+                    body: v3RotationBody
+                },
+                "none"
+            );
+        const rotationStartedAt = Date.now();
+        const v3RotationResponse = await rotateV3();
+        const rotationFinishedAt = Date.now();
+        assert.equal(v3RotationResponse.status, 200);
+        const v3RotationEnvelope = (await v3RotationResponse.json()) as {
+            status: number;
+            message: string;
+            data: {
+                id: string;
+                pushEncryptionType: string;
+                pushEncryptionIdentity: { serverInstallationId: string; principalId: string; deviceId: string };
+                pushEncryptionKeyVersion: number;
+                pushEncryptionRotationId: string;
+                pushEncryptionPreviousKeyExpiresAt: number;
+            };
+        };
+        assert.equal(v3RotationEnvelope.data.pushEncryptionKeyVersion, 2);
+        assert.equal(v3RotationEnvelope.data.pushEncryptionRotationId, rotationId);
+        assert.ok(
+            v3RotationEnvelope.data.pushEncryptionPreviousKeyExpiresAt >=
+                rotationStartedAt + FCM_PUSH_KEY_ROTATION_OVERLAP_MS
+        );
+        assert.ok(
+            v3RotationEnvelope.data.pushEncryptionPreviousKeyExpiresAt <=
+                rotationFinishedAt + FCM_PUSH_KEY_ROTATION_OVERLAP_MS
+        );
+        const repeatedV3RotationResponse = await rotateV3();
+        assert.equal(repeatedV3RotationResponse.status, 200);
+        assert.deepEqual(
+            await repeatedV3RotationResponse.json(),
+            v3RotationEnvelope,
+            "the persisted key version and rotation id make a lost acknowledgement retry idempotent"
+        );
+
         const registeredDeviceResponse = await host.fetch(AdminDashboardOperations.listDevices.path, {}, "local-admin");
         assert.equal(registeredDeviceResponse.status, 200);
         const registeredDeviceEnvelope = (await registeredDeviceResponse.json()) as {
@@ -1806,6 +1969,7 @@ test("the real backend enforces the full scoped device-credential lifecycle", as
         const registeredDevice = registeredDeviceEnvelope.data.devices[0];
         assert.ok(registeredDevice);
         assert.ok(Number.isSafeInteger(registeredDevice.createdAt) && Number(registeredDevice.createdAt) >= 0);
+        assert.ok(Number.isSafeInteger(registeredDevice.lastActiveAt) && Number(registeredDevice.lastActiveAt) >= 0);
         assert.deepEqual(
             registeredDeviceEnvelope,
             {
@@ -1817,7 +1981,8 @@ test("the real backend enforces the full scoped device-credential lifecycle", as
                             id: issuedCredential.deviceId,
                             name: "Lifecycle phone",
                             provider: "fcm",
-                            createdAt: registeredDevice.createdAt
+                            createdAt: registeredDevice.createdAt,
+                            lastActiveAt: registeredDevice.lastActiveAt
                         }
                     ]
                 }
@@ -1827,6 +1992,46 @@ test("the real backend enforces the full scoped device-credential lifecycle", as
         const serializedDeviceList = JSON.stringify(registeredDeviceEnvelope);
         assert.equal(serializedDeviceList.includes(inertPushToken), false, "the push target stays private");
         assert.doesNotMatch(serializedDeviceList, /"verifier"/i);
+        const configDatabase = new Database(path.join(host.userDataPath, "config.db"), { readonly: true });
+        try {
+            const durableRows = configDatabase
+                .prepare(
+                    "SELECT id, registration, push_encryption_key_envelope AS pushEncryptionKeyEnvelope " +
+                        "FROM devices ORDER BY id"
+                )
+                .all() as Array<{ id: string; registration: string; pushEncryptionKeyEnvelope: unknown }>;
+            assert.equal(durableRows.length, 1);
+            assert.equal(durableRows[0]?.id, issuedCredential.deviceId);
+            assert.equal(typeof durableRows[0]?.pushEncryptionKeyEnvelope, "string");
+            assert.notEqual(
+                durableRows[0]?.pushEncryptionKeyEnvelope,
+                rotatedV3PushEncryptionKey,
+                "the rotated V3 key stays in its encrypted envelope"
+            );
+            assert.equal(
+                String(durableRows[0]?.pushEncryptionKeyEnvelope).includes(rotatedV3PushEncryptionKey),
+                false,
+                "the durable envelope exposes no V3 key substring"
+            );
+            assert.equal(
+                String(durableRows[0]?.pushEncryptionKeyEnvelope).includes(v3PushEncryptionKey),
+                false,
+                "the previous V3 key is absent from current server custody"
+            );
+            assert.equal(
+                String(durableRows[0]?.pushEncryptionKeyEnvelope).includes(legacyPushEncryptionKey),
+                false,
+                "the superseded V2 key is absent from the durable V3 row"
+            );
+            assert.deepEqual(JSON.parse(durableRows[0]!.registration), {
+                token: inertPushToken,
+                pushEncryptionKeyVersion: 2,
+                pushEncryptionRotationId: rotationId,
+                pushEncryptionPreviousKeyExpiresAt: v3RotationEnvelope.data.pushEncryptionPreviousKeyExpiresAt
+            });
+        } finally {
+            configDatabase.close();
+        }
 
         deviceSocket = await connectSocketWithAuth(host, { token: issuedToken });
         assert.equal(deviceSocket.connected, true, "the issued bearer opens a real scoped Socket.IO connection");
@@ -1847,6 +2052,49 @@ test("the real backend enforces the full scoped device-credential lifecycle", as
             }),
             scopedInfoEnvelope,
             "the real device socket can invoke an operation granted by server:read"
+        );
+
+        for (const path of ["/api/v1/config", "/api/v1/config/snapshot"] as const) {
+            const deniedConfigRead = await host.fetch(
+                path,
+                { headers: { authorization: `Bearer ${issuedToken}` } },
+                "none"
+            );
+            assert.equal(deniedConfigRead.status, 403, `${path} stays outside normal device authority`);
+            assert.deepEqual(await deniedConfigRead.json(), {
+                status: 403,
+                message: "Forbidden",
+                error: {
+                    type: "insufficient_scope",
+                    message: "device credential does not permit this operation"
+                }
+            });
+        }
+
+        compatibilitySocket = await connectSocket(host);
+        const scopedConfigEvents: unknown[] = [];
+        const onScopedConfigUpdate = (value: unknown): void => {
+            scopedConfigEvents.push(value);
+        };
+        deviceSocket.on("config-update", onScopedConfigUpdate);
+        const compatibilityConfigUpdate = nextSocketEvent(compatibilitySocket, "config-update");
+        const configMutation = await host.fetch(
+            AdminDashboardOperations.updateConfig.path,
+            {
+                method: AdminDashboardOperations.updateConfig.method,
+                headers: { "content-type": "application/json" },
+                body: JSON.stringify({ startMinimized: true })
+            },
+            "local-admin"
+        );
+        assert.equal(configMutation.status, 200);
+        await compatibilityConfigUpdate;
+        await new Promise<void>(resolve => setImmediate(resolve));
+        deviceSocket.off("config-update", onScopedConfigUpdate);
+        assert.deepEqual(
+            scopedConfigEvents,
+            [],
+            "sanitized config broadcasts remain in the compatibility/dashboard room"
         );
 
         const disconnected = new Promise<string>((resolve, reject) => {
@@ -1917,8 +2165,95 @@ test("the real backend enforces the full scoped device-credential lifecycle", as
             },
             "the revoked one-time bearer cannot authenticate again"
         );
+
+        const claimantIssueResponse = await host.fetch(
+            AdminDashboardOperations.issueDeviceCredential.path,
+            {
+                method: AdminDashboardOperations.issueDeviceCredential.method,
+                headers: { "content-type": "application/json" },
+                body: JSON.stringify({ name: "Claimant phone", scopes: ["push:self"] })
+            },
+            "local-admin"
+        );
+        assert.equal(claimantIssueResponse.status, 200);
+        const claimantIssue = (await claimantIssueResponse.json()) as {
+            data: IssueDeviceCredentialResult;
+        };
+        const staleDatabase = new Database(path.join(host.userDataPath, "config.db"));
+        try {
+            staleDatabase
+                .prepare(
+                    "INSERT INTO devices " +
+                        "(id, name, provider, registration, created_at, last_active_at) " +
+                        "VALUES (?, ?, 'fcm', ?, ?, NULL)"
+                )
+                .run(
+                    issuedCredential.deviceId,
+                    "Restored revoked phone",
+                    JSON.stringify({ token: inertPushToken }),
+                    issuedCredential.createdAt
+                );
+        } finally {
+            staleDatabase.close();
+        }
+        const revokedTargetClaim = await host.fetch(
+            "/api/v1/devices",
+            {
+                method: "POST",
+                headers: {
+                    authorization: `Bearer ${claimantIssue.data.token}`,
+                    "content-type": "application/json"
+                },
+                body: JSON.stringify({
+                    name: "Claimant phone",
+                    provider: "fcm",
+                    token: inertPushToken
+                })
+            },
+            "none"
+        );
+        assert.equal(revokedTargetClaim.status, 409);
+        assert.deepEqual(await revokedTargetClaim.json(), {
+            status: 409,
+            message: "Conflict",
+            error: {
+                message: "push delivery target is already owned by another device",
+                type: "device_target_owned",
+                retryable: false
+            }
+        });
+
+        const selfRevokeResponse = await host.fetch(
+            "/api/v1/device-credentials/revoke-self",
+            {
+                method: "POST",
+                headers: {
+                    authorization: `Bearer ${claimantIssue.data.token}`,
+                    "content-type": "application/json"
+                },
+                body: "{}"
+            },
+            "none"
+        );
+        assert.equal(selfRevokeResponse.status, 200);
+        assert.deepEqual(await selfRevokeResponse.json(), {
+            status: 200,
+            message: "Success",
+            data: {
+                revoked: true,
+                deviceId: claimantIssue.data.credential.deviceId,
+                deviceRemoved: true
+            }
+        });
+        const selfRevokedBearer = await host.fetch(
+            "/api/v1/server/info",
+            { headers: { authorization: `Bearer ${claimantIssue.data.token}` } },
+            "none"
+        );
+        assert.equal(selfRevokedBearer.status, 401, "self-revocation invalidates the exact bearer before return");
     } finally {
         cancelDisconnectWait?.();
+        compatibilitySocket?.disconnect();
         deviceSocket?.disconnect();
         await host?.close();
         if (ownedRoot) assert.equal(fs.existsSync(ownedRoot), false, "credential lifecycle host removes its root");

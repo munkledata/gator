@@ -1,5 +1,5 @@
 import { describe, test, expect, vi, beforeEach, afterEach } from "vitest";
-import { renderWithProviders, screen, userEvent, cleanup, waitFor } from "../../../test/testUtils";
+import { act, renderWithProviders, screen, userEvent, cleanup, waitFor } from "../../../test/testUtils";
 
 const getEnv = vi.fn();
 const getFindMyKeysStatus = vi.fn();
@@ -28,7 +28,10 @@ vi.mock("../../utils/ToastUtils", () => ({
 import { showSuccessToast, showErrorToast } from "../../utils/ToastUtils";
 import { FindMyKeysField } from "./FindMyKeysField";
 
-afterEach(cleanup);
+afterEach(() => {
+    cleanup();
+    vi.useRealTimers();
+});
 beforeEach(() => {
     vi.clearAllMocks();
     getEnv.mockResolvedValue({ findmyNeedsKeys: true });
@@ -177,6 +180,97 @@ describe("FindMyKeysField", () => {
         await waitFor(() => expect(fallback).toHaveFocus());
         expect(screen.queryByRole("button", { name: /Import Keys/i })).not.toBeInTheDocument();
         expect(getFindMyKeysStatus).not.toHaveBeenCalled();
+    });
+
+    test("times out both read-only checks and ignores their late results after fresh retries", async () => {
+        vi.useFakeTimers();
+        const deferred = <T,>() => {
+            let resolve!: (value: T) => void;
+            const promise = new Promise<T>(resolvePromise => {
+                resolve = resolvePromise;
+            });
+            return { promise, resolve };
+        };
+        const oldEnvironment = deferred<{ findmyNeedsKeys: boolean }>();
+        const oldStatus = deferred<Record<string, { present: boolean; valid: boolean }>>();
+        const currentStatus = deferred<Record<string, { present: boolean; valid: boolean }>>();
+        getEnv.mockReturnValueOnce(oldEnvironment.promise).mockResolvedValueOnce({ findmyNeedsKeys: true });
+        getFindMyKeysStatus.mockReturnValueOnce(oldStatus.promise).mockReturnValueOnce(currentStatus.promise);
+
+        renderWithProviders(<FindMyKeysField />);
+        await act(async () => vi.advanceTimersByTimeAsync(0));
+        expect(getEnv).toHaveBeenCalledTimes(1);
+        expect(screen.getByRole("region", { name: "Find My decryption key requirements" })).toHaveAttribute(
+            "aria-busy",
+            "true"
+        );
+
+        await act(async () => vi.advanceTimersByTimeAsync(4_000));
+
+        expect(screen.getByRole("alert")).toHaveTextContent(
+            "Could not determine whether Find My decryption keys are required. Try again."
+        );
+        expect(getFindMyKeysStatus).not.toHaveBeenCalled();
+
+        const environmentRetry = screen.getByRole("button", { name: "Retry requirement check" });
+        await act(async () => {
+            environmentRetry.click();
+            await vi.advanceTimersByTimeAsync(0);
+        });
+        const region = screen.getByRole("region", { name: "Find My Decryption Keys" });
+        expect(getEnv).toHaveBeenCalledTimes(2);
+        expect(getFindMyKeysStatus).toHaveBeenCalledTimes(1);
+        expect(region).toHaveAttribute("aria-busy", "true");
+
+        await act(async () => {
+            oldEnvironment.resolve({ findmyNeedsKeys: false });
+            await vi.advanceTimersByTimeAsync(0);
+        });
+        expect(screen.getByRole("region", { name: "Find My Decryption Keys" })).toBe(region);
+        expect(getFindMyKeysStatus).toHaveBeenCalledTimes(1);
+        expect(region).toHaveAttribute("aria-busy", "true");
+
+        await act(async () => vi.advanceTimersByTimeAsync(4_000));
+
+        expect(region).toHaveAttribute("aria-busy", "false");
+        expect(screen.getByRole("alert")).toHaveTextContent(
+            "Could not check Find My decryption key status. Try again."
+        );
+
+        const statusRetry = screen.getByRole("button", { name: "Retry key status check" });
+        await act(async () => {
+            statusRetry.click();
+            await vi.advanceTimersByTimeAsync(0);
+        });
+        expect(getFindMyKeysStatus).toHaveBeenCalledTimes(2);
+        expect(region).toHaveAttribute("aria-busy", "true");
+
+        await act(async () => {
+            oldStatus.resolve({
+                LocalStorage: { present: false, valid: false },
+                FMIP: { present: false, valid: false },
+                FMF: { present: false, valid: false }
+            });
+            await vi.advanceTimersByTimeAsync(0);
+        });
+        expect(region).toHaveAttribute("aria-busy", "true");
+        expect(screen.getByRole("alert")).toHaveTextContent(
+            "Could not check Find My decryption key status. Try again."
+        );
+        expect(screen.queryByText("Missing")).not.toBeInTheDocument();
+
+        await act(async () => {
+            currentStatus.resolve({
+                LocalStorage: { present: true, valid: true },
+                FMIP: { present: true, valid: true },
+                FMF: { present: true, valid: true }
+            });
+            await vi.advanceTimersByTimeAsync(0);
+        });
+        expect(region).toHaveAttribute("aria-busy", "false");
+        expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+        expect(screen.getAllByText("Imported")).toHaveLength(3);
+        expect(screen.getByRole("button", { name: /Import Keys/i })).toHaveFocus();
     });
 
     test("a cancelled import triggers no toast", async () => {

@@ -88,6 +88,18 @@ export interface RcsSidecarMessage {
     reactions?: RcsSidecarReaction[];
 }
 
+/**
+ * A cache read may add the safe, decoded v2 ownership triple. The opaque sidecar `tmpID` is never
+ * restored onto this shape, so callers cannot accidentally serialize it to an API or fanout DTO.
+ */
+export interface CachedRcsSidecarMessage extends RcsSidecarMessage {
+    outboundAttempt?: {
+        tempGuid: string;
+        attemptGuid: string;
+        clientAttemptGeneration: number;
+    };
+}
+
 /** `GET /conversations/{id}/messages` response: messages oldest→newest + an opaque next cursor. */
 export interface RcsMessagesPage {
     messages: RcsSidecarMessage[];

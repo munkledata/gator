@@ -8,7 +8,7 @@ import {
     type TransportRequest,
     type TransportResponse
 } from "../src/private-api/PrivateApiTransport";
-import { serializeMessage } from "../src/serialize/messageSerializer";
+import { normalizeThreadOriginatorPart, serializeMessage } from "../src/serialize/messageSerializer";
 import { unixMsToAppleNanos } from "../src/data/imessage/appleConstants";
 import { createConsoleLogger, type Logger, type LogLevel } from "../src/core/logger";
 import { FakeAttachmentStager } from "./fixtures/fakeAttachmentStager";
@@ -40,9 +40,11 @@ interface MessageSenderLogCapture {
 function makeMessageSenderLogCapture(): MessageSenderLogCapture {
     const entries: MessageSenderLogEntry[] = [];
     const childBindings: Record<string, unknown>[] = [];
-    const write = (level: LogLevel) => (message: string, ...args: unknown[]): void => {
-        entries.push({ level, message, args });
-    };
+    const write =
+        (level: LogLevel) =>
+        (message: string, ...args: unknown[]): void => {
+            entries.push({ level, message, args });
+        };
     const logger: Logger = {
         trace: write("trace"),
         debug: write("debug"),
@@ -124,10 +126,7 @@ test("sendText helper fallback logs only a fixed method and reason", async () =>
         text: MESSAGE_SENDER_PRIVATE_CANARIES[1]
     });
     assert.equal(res.viaPrivateApi, false);
-    assert.deepEqual(runner.calls[0]!.args, [
-        MESSAGE_SENDER_PRIVATE_CANARIES[0],
-        MESSAGE_SENDER_PRIVATE_CANARIES[1]
-    ]);
+    assert.deepEqual(runner.calls[0]!.args, [MESSAGE_SENDER_PRIVATE_CANARIES[0], MESSAGE_SENDER_PRIVATE_CANARIES[1]]);
     assertReviewedMessageSenderLogs(capture, [
         {
             level: "debug",
@@ -149,10 +148,7 @@ test('sendText method:"apple-script" logs only the fixed explicit-selection reas
     // Forced AppleScript: plain text via the runner, no Private-API call, no GUID ack.
     assert.equal(res.viaPrivateApi, false);
     assert.equal(t.lastRequest, undefined, "the Private API must not be called when apple-script is forced");
-    assert.deepEqual(runner.calls[0]!.args, [
-        MESSAGE_SENDER_PRIVATE_CANARIES[0],
-        MESSAGE_SENDER_PRIVATE_CANARIES[1]
-    ]);
+    assert.deepEqual(runner.calls[0]!.args, [MESSAGE_SENDER_PRIVATE_CANARIES[0], MESSAGE_SENDER_PRIVATE_CANARIES[1]]);
     assertReviewedMessageSenderLogs(capture, [
         {
             level: "debug",
@@ -201,7 +197,10 @@ test("createChat throws when the helper returns no chat guid, and requires the P
     const sender = new MessageSender(t, new AppleScriptFallback(new FakeRunner(), silent), silent);
     await assert.rejects(() => sender.createChat({ addresses: ["x@y.com"], message: "hi" }), /no chat guid/);
     t.connected = false;
-    await assert.rejects(() => sender.createChat({ addresses: ["x@y.com"], message: "hi" }), /requires the Private API/);
+    await assert.rejects(
+        () => sender.createChat({ addresses: ["x@y.com"], message: "hi" }),
+        /requires the Private API/
+    );
 });
 
 test("sendText forwards fidelity fields (effect, reply, ddScan) and omits undefined", async () => {
@@ -621,7 +620,8 @@ test("serializeMessage decodes emoji + sticker tapbacks (macOS 15+) and carries 
 
     // Defensive: a stray glyph on a non-emoji type is not surfaced (gated on isEmojiReaction).
     assert.equal(
-        serializeMessage({ guid: "g", associated_message_type: 2000, associated_message_emoji: "🎉" }).associatedMessageEmoji,
+        serializeMessage({ guid: "g", associated_message_type: 2000, associated_message_emoji: "🎉" })
+            .associatedMessageEmoji,
         null
     );
 });
@@ -634,6 +634,25 @@ test("serializeMessage maps missing columns to null without throwing", () => {
     // delivered-tier flags default to false when the columns are absent (older macOS)
     assert.equal(dto.wasDeliveredQuietly, false);
     assert.equal(dto.didNotifyRecipient, false);
+});
+
+test("serializeMessage emits only a canonical bounded numeric reply part", () => {
+    assert.equal(
+        serializeMessage({
+            guid: "reply",
+            thread_originator_guid: "origin",
+            thread_originator_part: "7:12:3"
+        }).threadOriginatorPart,
+        7
+    );
+    assert.equal(normalizeThreadOriginatorPart("0:0:0"), 0);
+    for (const value of ["01:0:0", "1", "1:-1:0", "10001:0:0", "1:9007199254740992:0", 1, null]) {
+        assert.equal(normalizeThreadOriginatorPart(value), null, String(value));
+    }
+    assert.equal(
+        serializeMessage({ guid: "not-a-reply", thread_originator_part: "7:12:3" }).threadOriginatorPart,
+        null
+    );
 });
 
 test("serializeMessage emits dateRetracted (unsend) as Unix ms, and null when absent/zero", () => {

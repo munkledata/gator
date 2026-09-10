@@ -1,23 +1,25 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import Database from "better-sqlite3";
+import { isCanonicalFcmPushUuidV4 } from "@bluebubbles/protocol";
 import {
+    DEVICE_CREDENTIAL_TOKEN_PREFIX,
     DEVICE_CREDENTIAL_SCOPE_VALUES,
     isDeviceCredentialScope,
+    isDeviceCredentialToken,
     type DeviceCredentialScope,
     type DeviceCredentialSummary
 } from "@bluebubbles/admin-contract";
 import type { ApplicationDatabaseConnection } from "./ApplicationDatabase";
 
-export const DEVICE_CREDENTIAL_TOKEN_PREFIX = "bbd_device_v1_";
+export { DEVICE_CREDENTIAL_TOKEN_PREFIX } from "@bluebubbles/admin-contract";
 export const MAX_ACTIVE_DEVICE_CREDENTIALS = 256;
 export const MAX_LISTED_DEVICE_CREDENTIALS = 1_024;
 
-const DEVICE_CREDENTIAL_TOKEN_PATTERN = /^bbd_device_v1_[A-Za-z0-9_-]{43}$/;
-const DEVICE_CREDENTIAL_UUID_PATTERN =
-    /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const DEVICE_CREDENTIAL_UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const TOKEN_GENERATION_ATTEMPTS = 8;
 const LAST_USED_WRITE_INTERVAL_MS = 60_000;
 const VERIFIER_DOMAIN = "gator:device-credential:v1:";
+const SERVER_INSTALLATION_ID_CONFIG_KEY = "server-installation-id-v1";
 
 interface DeviceCredentialRow {
     id: unknown;
@@ -34,9 +36,14 @@ interface CountRow {
 }
 
 interface PushAuthorityRow {
+    id: unknown;
     deviceId: unknown;
     scopes: unknown;
     revokedAt: unknown;
+}
+
+interface ConfigValueRow {
+    value: unknown;
 }
 
 export interface AuthenticatedDeviceCredential {
@@ -66,6 +73,8 @@ export interface PushDeviceAuthoritySnapshot {
     managedDeviceIds: ReadonlySet<string>;
     /** Managed IDs whose credential is active and carries every requested scope. */
     authorizedDeviceIds: ReadonlySet<string>;
+    /** Durable active credential UUID for each authorized device ID. */
+    authorizedPrincipalIdsByDeviceId: ReadonlyMap<string, string>;
 }
 
 export class DeviceCredentialCapacityError extends Error {
@@ -143,8 +152,10 @@ function verifierFor(token: string): string {
 }
 
 function isUniqueCollision(error: unknown): boolean {
-    return error instanceof Database.SqliteError &&
-        (error.code === "SQLITE_CONSTRAINT_PRIMARYKEY" || error.code === "SQLITE_CONSTRAINT_UNIQUE");
+    return (
+        error instanceof Database.SqliteError &&
+        (error.code === "SQLITE_CONSTRAINT_PRIMARYKEY" || error.code === "SQLITE_CONSTRAINT_UNIQUE")
+    );
 }
 
 function rowCount(value: unknown): number {
@@ -176,8 +187,10 @@ export class DeviceCredentialStore {
         // after older entries fall outside this view, so a restored stale push row cannot revive.
         const rows = this.#connection.sqlite
             .prepare(
-                "SELECT " + SUMMARY_PROJECTION + " FROM device_credentials " +
-                "ORDER BY (revoked_at IS NOT NULL), created_at DESC, id LIMIT ?"
+                "SELECT " +
+                    SUMMARY_PROJECTION +
+                    " FROM device_credentials " +
+                    "ORDER BY (revoked_at IS NOT NULL), created_at DESC, id LIMIT ?"
             )
             .all(MAX_LISTED_DEVICE_CREDENTIALS) as DeviceCredentialRow[];
         return rows.map(parseSummary);
@@ -200,15 +213,17 @@ export class DeviceCredentialStore {
             try {
                 const insert = sqlite.transaction(() => {
                     const active = rowCount(
-                        sqlite.prepare("SELECT COUNT(*) AS count FROM device_credentials WHERE revoked_at IS NULL").get()
+                        sqlite
+                            .prepare("SELECT COUNT(*) AS count FROM device_credentials WHERE revoked_at IS NULL")
+                            .get()
                     );
                     if (active >= MAX_ACTIVE_DEVICE_CREDENTIALS) throw new DeviceCredentialCapacityError();
 
                     sqlite
                         .prepare(
                             "INSERT INTO device_credentials " +
-                            "(id, device_id, name, verifier, scopes, created_at, last_used_at, revoked_at) " +
-                            "VALUES (?, ?, ?, ?, ?, ?, NULL, NULL)"
+                                "(id, device_id, name, verifier, scopes, created_at, last_used_at, revoked_at) " +
+                                "VALUES (?, ?, ?, ?, ?, ?, NULL, NULL)"
                         )
                         .run(id, deviceId, normalizedName, verifier, JSON.stringify(normalizedScopes), createdAt);
                 });
@@ -234,11 +249,13 @@ export class DeviceCredentialStore {
     }
 
     authenticate(token: string | undefined): AuthenticatedDeviceCredential | null {
-        if (typeof token !== "string" || !DEVICE_CREDENTIAL_TOKEN_PATTERN.test(token)) return null;
+        if (!isDeviceCredentialToken(token)) return null;
         const row = this.#connection.sqlite
             .prepare(
-                "SELECT " + SUMMARY_PROJECTION + " FROM device_credentials " +
-                "WHERE verifier = ? AND revoked_at IS NULL LIMIT 1"
+                "SELECT " +
+                    SUMMARY_PROJECTION +
+                    " FROM device_credentials " +
+                    "WHERE verifier = ? AND revoked_at IS NULL LIMIT 1"
             )
             .get(verifierFor(token)) as DeviceCredentialRow | undefined;
         if (!row) return null;
@@ -251,14 +268,51 @@ export class DeviceCredentialStore {
         };
     }
 
+    authenticateForSelfRevocation(token: string | undefined): AuthenticatedDeviceCredential | null {
+        if (!isDeviceCredentialToken(token)) return null;
+        const row = this.#connection.sqlite
+            .prepare(
+                "SELECT " +
+                    SUMMARY_PROJECTION +
+                    " FROM device_credentials " +
+                    "WHERE verifier = ? AND revoked_at IS NOT NULL LIMIT 1"
+            )
+            .get(verifierFor(token)) as DeviceCredentialRow | undefined;
+        if (!row) return null;
+        const summary = parseSummary(row);
+        return {
+            credentialId: summary.id,
+            deviceId: summary.deviceId,
+            scopes: summary.scopes
+        };
+    }
+
+    authorizeForSelfRevocation(
+        identity: Pick<AuthenticatedDeviceCredential, "credentialId" | "deviceId">
+    ): { result: "ok" | "unauthorized" } {
+        const row = this.#connection.sqlite
+            .prepare(
+                "SELECT " +
+                    SUMMARY_PROJECTION +
+                    " FROM device_credentials " +
+                    "WHERE id = ? AND revoked_at IS NOT NULL LIMIT 1"
+            )
+            .get(identity.credentialId) as DeviceCredentialRow | undefined;
+        if (!row) return { result: "unauthorized" };
+        const summary = parseSummary(row);
+        return { result: summary.deviceId === identity.deviceId ? "ok" : "unauthorized" };
+    }
+
     authorize(
         identity: Pick<AuthenticatedDeviceCredential, "credentialId" | "deviceId">,
         requiredScopes: readonly DeviceCredentialScope[]
     ): DeviceCredentialAuthorizationResult {
         const row = this.#connection.sqlite
             .prepare(
-                "SELECT " + SUMMARY_PROJECTION + " FROM device_credentials " +
-                "WHERE id = ? AND revoked_at IS NULL LIMIT 1"
+                "SELECT " +
+                    SUMMARY_PROJECTION +
+                    " FROM device_credentials " +
+                    "WHERE id = ? AND revoked_at IS NULL LIMIT 1"
             )
             .get(identity.credentialId) as DeviceCredentialRow | undefined;
         if (!row) return { result: "unauthorized" };
@@ -299,36 +353,60 @@ export class DeviceCredentialStore {
     }
 
     /** One bulk query per fanout; unmanaged legacy push rows retain shared-password compatibility. */
-    pushDeviceAuthority(
-        requiredScopes: readonly DeviceCredentialScope[]
-    ): PushDeviceAuthoritySnapshot {
+    pushDeviceAuthority(requiredScopes: readonly DeviceCredentialScope[]): PushDeviceAuthoritySnapshot {
         const normalizedScopes = canonicalScopes(requiredScopes);
         const rows = this.#connection.sqlite
-            .prepare(
-                "SELECT device_id AS deviceId, scopes, revoked_at AS revokedAt " +
-                "FROM device_credentials"
-            )
+            .prepare("SELECT id, device_id AS deviceId, scopes, revoked_at AS revokedAt " + "FROM device_credentials")
             .all() as PushAuthorityRow[];
         const managedDeviceIds = new Set<string>();
         const authorizedDeviceIds = new Set<string>();
+        const authorizedPrincipalIdsByDeviceId = new Map<string, string>();
         for (const row of rows) {
             if (
+                typeof row.id !== "string" ||
+                !isCanonicalFcmPushUuidV4(row.id) ||
                 typeof row.deviceId !== "string" ||
-                !DEVICE_CREDENTIAL_UUID_PATTERN.test(row.deviceId) ||
+                !isCanonicalFcmPushUuidV4(row.deviceId) ||
                 (row.revokedAt !== null && !safeTimestamp(row.revokedAt))
             ) {
                 throw new Error("device credential storage is invalid");
             }
             const scopes = parseScopes(row.scopes);
             managedDeviceIds.add(row.deviceId);
-            if (
-                row.revokedAt === null &&
-                normalizedScopes.every(scope => scopes.includes(scope))
-            ) {
+            if (row.revokedAt === null && normalizedScopes.every(scope => scopes.includes(scope))) {
                 authorizedDeviceIds.add(row.deviceId);
+                authorizedPrincipalIdsByDeviceId.set(row.deviceId, row.id);
             }
         }
-        return { managedDeviceIds, authorizedDeviceIds };
+        return { managedDeviceIds, authorizedDeviceIds, authorizedPrincipalIdsByDeviceId };
+    }
+
+    /**
+     * Stable, nonsecret installation identity used only inside authenticated V3 push AAD and its
+     * registration acknowledgement. The generic config table already provides an atomic durable
+     * key/value namespace, so this does not require a schema migration or share the config blob.
+     */
+    serverInstallationId(): string {
+        const sqlite = this.#connection.sqlite;
+        const readOrCreate = sqlite.transaction((): string => {
+            const existing = sqlite
+                .prepare("SELECT value FROM config WHERE key = ? LIMIT 1")
+                .get(SERVER_INSTALLATION_ID_CONFIG_KEY) as ConfigValueRow | undefined;
+            if (existing !== undefined) {
+                if (typeof existing.value !== "string" || !isCanonicalFcmPushUuidV4(existing.value)) {
+                    throw new Error("server installation identity storage is invalid");
+                }
+                return existing.value;
+            }
+
+            const id = randomUUID();
+            if (!isCanonicalFcmPushUuidV4(id)) {
+                throw new Error("server installation identity generation failed");
+            }
+            sqlite.prepare("INSERT INTO config (key, value) VALUES (?, ?)").run(SERVER_INSTALLATION_ID_CONFIG_KEY, id);
+            return id;
+        });
+        return readOrCreate.immediate();
     }
 
     #touch(summary: DeviceCredentialSummary): void {
@@ -337,7 +415,7 @@ export class DeviceCredentialStore {
         this.#connection.sqlite
             .prepare(
                 "UPDATE device_credentials SET last_used_at = ? WHERE id = ? AND revoked_at IS NULL " +
-                "AND (last_used_at IS NULL OR last_used_at <= ?)"
+                    "AND (last_used_at IS NULL OR last_used_at <= ?)"
             )
             .run(now, summary.id, now - LAST_USED_WRITE_INTERVAL_MS);
     }

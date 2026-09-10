@@ -365,6 +365,22 @@ test("response streaming enforces the cap with missing and dishonest Content-Len
     assert.equal(neverRead.wasCancelled(), false);
 });
 
+test("response streaming rejects no-progress and excessively fragmented streams", async () => {
+    const stalled = bodyReader([new Uint8Array(0)]);
+    await assert.rejects(
+        policy.readBoundedResponseBytes(stalled.body, null, 1),
+        /contained an invalid chunk/
+    );
+    assert.equal(stalled.wasCancelled(), true);
+
+    const fragmented = bodyReader(Array.from({ length: 4_097 }, () => new Uint8Array([1])));
+    await assert.rejects(
+        policy.readBoundedResponseBytes(fragmented.body, null, 8 * 1_024),
+        /contained an invalid chunk/
+    );
+    assert.equal(fragmented.wasCancelled(), true);
+});
+
 test("native confirmations cover destructive, public-exposure, and unknown config actions", () => {
     const zrok = policy.nativeConfirmationFor({
         kind: "admin-route",
@@ -589,6 +605,103 @@ function deferred() {
     });
     return { promise, resolve, reject };
 }
+
+test("privileged request deadline settles timeout, authority abort, and fast-success cleanup", async () => {
+    assert.equal(policy.PRIVILEGED_REQUEST_DEADLINE_MS, 15 * 60 * 1_000);
+    const controlledTimers = () => {
+        let timer = null;
+        let clearCalls = 0;
+        return {
+            timers: {
+                set(callback, timeoutMs) {
+                    timer = { callback, timeoutMs, active: true };
+                    return timer;
+                },
+                clear(handle) {
+                    assert.equal(handle, timer);
+                    clearCalls += 1;
+                    timer.active = false;
+                }
+            },
+            timeoutMs: () => timer?.timeoutMs,
+            clearCalls: () => clearCalls,
+            fire() {
+                if (!timer?.active) return false;
+                timer.active = false;
+                timer.callback();
+                return true;
+            }
+        };
+    };
+
+    const timeoutAuthority = new AbortController();
+    const timeoutPhysical = deferred();
+    const timeoutTimers = controlledTimers();
+    let timeoutSignal;
+    const timedOut = policy.runPrivilegedRequestWithDeadline(
+        timeoutAuthority.signal,
+        signal => {
+            timeoutSignal = signal;
+            return timeoutPhysical.promise;
+        },
+        timeoutTimers.timers
+    );
+    await Promise.resolve();
+    assert.equal(timeoutTimers.timeoutMs(), policy.PRIVILEGED_REQUEST_DEADLINE_MS);
+    assert.equal(timeoutTimers.fire(), true);
+    await assert.rejects(
+        timedOut,
+        error => error instanceof Error && error.message === policy.PRIVILEGED_REQUEST_TIMEOUT_MESSAGE
+    );
+    assert.equal(timeoutSignal.aborted, true, "the physical transport receives deadline cancellation");
+    assert.equal(timeoutTimers.clearCalls(), 1);
+    timeoutPhysical.reject(new Error("PRIVATE_LATE_PHYSICAL_FAILURE"));
+    await new Promise(resolve => setImmediate(resolve));
+
+    const privateAuthorityReason = "PRIVATE_AUTHORITY_ABORT_REASON";
+    const abortedAuthority = new AbortController();
+    const abortPhysical = deferred();
+    const abortTimers = controlledTimers();
+    let abortSignal;
+    const aborted = policy.runPrivilegedRequestWithDeadline(
+        abortedAuthority.signal,
+        signal => {
+            abortSignal = signal;
+            return abortPhysical.promise;
+        },
+        abortTimers.timers
+    );
+    await Promise.resolve();
+    abortedAuthority.abort(new Error(privateAuthorityReason));
+    await assert.rejects(
+        aborted,
+        error =>
+            error instanceof Error &&
+            error.message === "backend authority changed" &&
+            !error.message.includes(privateAuthorityReason)
+    );
+    assert.equal(abortSignal.aborted, true, "backend revocation reaches the physical transport");
+    assert.equal(abortTimers.clearCalls(), 1);
+    abortPhysical.resolve("late ignored authority result");
+
+    const successAuthority = new AbortController();
+    const successTimers = controlledTimers();
+    let successSignal;
+    assert.equal(
+        await policy.runPrivilegedRequestWithDeadline(
+            successAuthority.signal,
+            async signal => {
+                successSignal = signal;
+                return "completed";
+            },
+            successTimers.timers
+        ),
+        "completed"
+    );
+    assert.equal(successTimers.clearCalls(), 1);
+    assert.equal(successTimers.fire(), false, "successful settlement clears the deadline");
+    assert.equal(successSignal.aborted, false);
+});
 
 test("Keep Awake and Auto Start use independent physical-task leases", async () => {
     const keepAwakeLease = policy.createGenerationScopedSingleFlight();
@@ -1175,7 +1288,10 @@ test("main keeps both reconcile routes separate inside one backend authority and
     assert.match(proxy, /assertBackendAuthority\(expectedBackendAuthority\)/);
     assert.match(proxy, /const origin = expectedBackendAuthority\.origin/);
     assert.match(proxy, /const requestLocalAuthToken = expectedBackendAuthority\.localAuthToken/);
-    assert.match(proxy, /signal: expectedBackendAuthority\.requestAbortController\.signal/);
+    assert.match(
+        proxy,
+        /runPrivilegedRequestWithDeadline\([\s\S]*expectedBackendAuthority\.requestAbortController\.signal,[\s\S]*async requestSignal =>[\s\S]*signal: requestSignal/
+    );
     assert.doesNotMatch(proxy, /\?\?\s*(?:backendOrigin|localAuthToken)/);
 
     const handler = ipcHandlerSource(mainSource, "main.ts", "RENDERER_BRIDGE_CHANNELS.adminRoute");

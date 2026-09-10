@@ -1,7 +1,4 @@
-import {
-    composeOperationRegistry,
-    type OperationRegistryCompositionOptions
-} from "../api/composeOperationRegistry";
+import { composeOperationRegistry, type OperationRegistryCompositionOptions } from "../api/composeOperationRegistry";
 import type { OperationRegistry } from "../api/registry";
 import {
     composeBackendDeliveryRuntime,
@@ -23,6 +20,9 @@ import type { CoreOperationDeps } from "../api/operations/coreOperations";
 import { buildDeviceCredentialOperations } from "../api/operations/deviceCredentialOperations";
 import type { ConfigStore } from "../data/config-db/ConfigStore";
 import type { DeletionObservationStore } from "../data/config-db/DeletionObservationStore";
+import { readRepairSnapshotSource, RepairSnapshotFence } from "../recovery/RepairSnapshotFence";
+import type { EventBus } from "../core/bus";
+import type { ConfigEvents } from "../config/ConfigService";
 
 export interface BackendOperationCapabilityAvailability {
     rcsAvailable: boolean;
@@ -34,6 +34,8 @@ export interface BackendOperationRuntimeOptions {
     readPersistAllLogs: () => boolean;
     configStore: ConfigStore;
     configService: BackendDeliveryRuntimeOptions["configService"];
+    configBus: Pick<EventBus<ConfigEvents>, "on">;
+    revokeSharedPasswordSocketsOnPasswordChange: boolean;
     readNotificationsConfig: BackendDeliveryRuntimeOptions["readNotificationsConfig"];
     port: BackendDeliveryRuntimeOptions["port"];
     logger: BackendDeliveryRuntimeOptions["logger"];
@@ -72,6 +74,8 @@ export interface BackendOperationRuntimeComposition {
     rcsCache: BackendOperationCapabilitiesComposition["rcsCache"];
     errorReports: BackendOperationCapabilitiesComposition["errorReports"];
     rcsEnabled: BackendOperationCapabilitiesComposition["rcsEnabled"];
+    rcsDataEnabled: BackendOperationCapabilitiesComposition["rcsDataEnabled"];
+    rcsPhoneEpochGate: BackendOperationCapabilitiesComposition["rcsPhoneEpochGate"];
     rcsOutbound: BackendOperationCapabilitiesComposition["rcsOutbound"];
     rcsSender: BackendOperationCapabilitiesComposition["rcsSender"];
     emitRcsSendError: BackendOperationCapabilitiesComposition["emitRcsSendError"];
@@ -85,8 +89,9 @@ export function composeBackendOperationRuntime(
     options: BackendOperationRuntimeOptions
 ): BackendOperationRuntimeComposition {
     const deliveryRuntime = composeBackendDeliveryRuntime({
-        activateRuntimeLogging: () =>
-            options.backendLogging.activateRuntime(options.readPersistAllLogs()),
+        activateRuntimeLogging: () => options.backendLogging.activateRuntime(options.readPersistAllLogs()),
+        configBus: options.configBus,
+        revokeSharedPasswordSocketsOnPasswordChange: options.revokeSharedPasswordSocketsOnPasswordChange,
         configStore: options.configStore,
         configService: options.configService,
         readNotificationsConfig: options.readNotificationsConfig,
@@ -100,13 +105,7 @@ export function composeBackendOperationRuntime(
         applicationDatabaseConnection: options.applicationDatabaseConnection,
         deviceCredentials: options.access.deviceCredentials
     });
-    const {
-        authenticatedSockets,
-        emitToAuthed,
-        emitToDeviceScopes,
-        notifications,
-        webhooks
-    } = deliveryRuntime;
+    const { authenticatedSockets, emitToAuthed, emitToDeviceScopes, notifications, webhooks } = deliveryRuntime;
 
     const operationCapabilities = composeBackendOperationCapabilities({
         userDataDirectory: options.userDataDirectory,
@@ -114,8 +113,7 @@ export function composeBackendOperationRuntime(
         logBuffer: options.logBuffer,
         fileLogSink: options.fileLogSink,
         configStore: options.configStore,
-        emitToAuthed: (event, data) =>
-            emitToDeviceScopes(["messages:write"], event, data),
+        emitToAuthed: (event, data) => emitToDeviceScopes(["messages:write"], event, data),
         webhook: webhooks.subscriber,
         notify: notifications.pushMessage,
         logger: options.logger,
@@ -128,6 +126,8 @@ export function composeBackendOperationRuntime(
         errorReports,
         alerts,
         rcsEnabled,
+        rcsDataEnabled,
+        rcsPhoneEpochGate,
         rcsOutbound,
         rcsSender,
         emitRcsSendError,
@@ -148,9 +148,7 @@ export function composeBackendOperationRuntime(
         }
         readZrokAvailable = candidate;
     };
-    const capabilityMatrix = (): ReturnType<
-        NonNullable<CoreOperationDeps["capabilityMatrix"]>
-    > => {
+    const capabilityMatrix = (): ReturnType<NonNullable<CoreOperationDeps["capabilityMatrix"]>> => {
         let zrokAvailable = false;
         try {
             zrokAvailable = readZrokAvailable?.() ?? false;
@@ -169,11 +167,27 @@ export function composeBackendOperationRuntime(
         sockets: authenticatedSockets,
         logger: options.logger
     });
+    const repairSnapshotFence = new RepairSnapshotFence({
+        chatDatabaseAvailable: () => !readModel.unavailable && readModel.database.open,
+        readChatDataVersion: () => readModel.database.pragma("data_version", { simple: true }) as number,
+        readConfigAuthority: () => options.configService.snapshot().authority,
+        prepareDeletionLedger: () => {
+            // Classify only the Apple source read as temporarily unavailable. A failure in Gator's
+            // durable observation ledger remains an internal error instead of being hidden as chat.db.
+            const sourceRows = readRepairSnapshotSource(() =>
+                readModel.deletedMessageReader.enabled ? readModel.deletedMessageReader.readCurrentExact() : []
+            );
+            options.deletionObservationStore.observe(sourceRows);
+        },
+        readDeletionAuthority: () => options.deletionObservationStore.readAuthority(),
+        readRcsEnabled: rcsEnabled
+    });
     const registry = composeOperationRegistry({
         downloadGrantOperations: options.access.downloadGrants.operations,
         core: {
             configStore: options.configStore,
             configService: options.configService,
+            deviceCredentials: options.access.deviceCredentials,
             version: options.version,
             // Stored opt-in is not a capability until the verified sidecar is attached.
             rcsAvailable: rcsOutbound.isAvailable,
@@ -196,9 +210,10 @@ export function composeBackendOperationRuntime(
             deletedMessageReader: readModel.deletedMessageReader,
             deletionObservationStore: options.deletionObservationStore,
             rcsCacheStore: rcsCache,
-            rcsEnabled,
+            rcsEnabled: rcsDataEnabled,
             attachmentDimensions: readModel.attachmentReads.dimensions
         },
+        repairSnapshotFence,
         statsOperations: readModel.stats.operations,
         action: {
             sender,
@@ -233,6 +248,8 @@ export function composeBackendOperationRuntime(
         rcsCache,
         errorReports,
         rcsEnabled,
+        rcsDataEnabled,
+        rcsPhoneEpochGate,
         rcsOutbound,
         rcsSender,
         emitRcsSendError,

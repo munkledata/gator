@@ -76,16 +76,14 @@ import {
     type AdminCapabilityEntry
 } from "./capabilities";
 
-function canonicalFixture<Schema extends z.ZodTypeAny>(
-    schema: Schema,
-    candidate: z.input<Schema>
-): z.output<Schema> {
+function canonicalFixture<Schema extends z.ZodTypeAny>(schema: Schema, candidate: z.input<Schema>): z.output<Schema> {
     return schema.parse(candidate);
 }
 
 export const SANITIZED_CONFIG_FIXTURE = canonicalFixture(SanitizedConfigResultSchema, {
     configSchemaVersion: 1,
     setupState: "required",
+    passwordConfigured: false,
     socketPort: 1234,
     serverAddress: "",
     autoCaffeinate: false,
@@ -131,13 +129,10 @@ export const SANITIZED_CONFIG_FIXTURE = canonicalFixture(SanitizedConfigResultSc
     }
 });
 
-export const UPDATE_CONFIG_INPUT_FIXTURE = canonicalFixture(
-    UpdateConfigInputSchema,
-    {
-        socketPort: 4321,
-        autoStartMethod: "login-item"
-    } satisfies ConfigPatch
-);
+export const UPDATE_CONFIG_INPUT_FIXTURE = canonicalFixture(UpdateConfigInputSchema, {
+    socketPort: 4321,
+    autoStartMethod: "login-item"
+} satisfies ConfigPatch);
 
 export const ENVIRONMENT_INFO_FIXTURE = canonicalFixture(EnvironmentInfoSchema, {
     version: "2.0.15",
@@ -147,46 +142,43 @@ export const ENVIRONMENT_INFO_FIXTURE = canonicalFixture(EnvironmentInfoSchema, 
     isMinMonterey: true
 });
 
-export const ADMIN_CAPABILITY_MATRIX_FIXTURE = canonicalFixture(
-    AdminCapabilityMatrixResultSchema,
-    {
-        schemaVersion: 1,
-        runtime: {
+export const ADMIN_CAPABILITY_MATRIX_FIXTURE = canonicalFixture(AdminCapabilityMatrixResultSchema, {
+    schemaVersion: 1,
+    runtime: {
+        platform: "darwin",
+        architecture: "arm64",
+        deploymentMode: "packaged",
+        primaryListener: "loopback",
+        localAdminAvailable: true
+    },
+    capabilities: ADMIN_CAPABILITY_DEFINITIONS.map(definition => {
+        const unavailableReason = staticUnavailableReasonForCapability(definition, {
             platform: "darwin",
             architecture: "arm64",
-            deploymentMode: "packaged",
-            primaryListener: "loopback",
-            localAdminAvailable: true
-        },
-        capabilities: ADMIN_CAPABILITY_DEFINITIONS.map(definition => {
-            const unavailableReason = staticUnavailableReasonForCapability(definition, {
-                platform: "darwin",
-                architecture: "arm64",
-                deploymentMode: "packaged"
-            });
-            const shared = {
-                ...definition,
-                transports: [...definition.transports],
-                listeners: [...definition.listeners],
-                architectures: [...definition.architectures],
-                modes: [...definition.modes],
-                liveValidation: liveValidationForCapabilityStatus(definition.status)
-            };
-            if (unavailableReason === null) {
-                return {
-                    ...shared,
-                    availability: "available",
-                    unavailableReason: null
-                } satisfies AdminCapabilityEntry;
-            }
+            deploymentMode: "packaged"
+        });
+        const shared = {
+            ...definition,
+            transports: [...definition.transports],
+            listeners: [...definition.listeners],
+            architectures: [...definition.architectures],
+            modes: [...definition.modes],
+            liveValidation: liveValidationForCapabilityStatus(definition.status)
+        };
+        if (unavailableReason === null) {
             return {
                 ...shared,
-                availability: "unavailable",
-                unavailableReason
+                availability: "available",
+                unavailableReason: null
             } satisfies AdminCapabilityEntry;
-        })
-    }
-);
+        }
+        return {
+            ...shared,
+            availability: "unavailable",
+            unavailableReason
+        } satisfies AdminCapabilityEntry;
+    })
+});
 
 export const RUNTIME_IDENTITY_DETECTED_FIXTURE = canonicalFixture(RuntimeIdentityResultSchema, {
     computerId: "bluebubbles-mac.local",
@@ -196,20 +188,20 @@ export const RUNTIME_IDENTITY_DETECTED_FIXTURE = canonicalFixture(RuntimeIdentit
     }
 });
 
-export const AUTO_START_RUNTIME_STATUS_DISABLED_FIXTURE = canonicalFixture(
-    AutoStartRuntimeStatusSchema,
-    { configuredMethod: "unset", state: "disabled_next_login" }
-);
+export const AUTO_START_RUNTIME_STATUS_DISABLED_FIXTURE = canonicalFixture(AutoStartRuntimeStatusSchema, {
+    configuredMethod: "unset",
+    state: "disabled_next_login"
+});
 
-export const KEEP_AWAKE_RUNTIME_STATUS_DISABLED_FIXTURE = canonicalFixture(
-    KeepAwakeRuntimeStatusSchema,
-    { configuredEnabled: false, state: "disabled" }
-);
+export const KEEP_AWAKE_RUNTIME_STATUS_DISABLED_FIXTURE = canonicalFixture(KeepAwakeRuntimeStatusSchema, {
+    configuredEnabled: false,
+    state: "disabled"
+});
 
-export const KEEP_AWAKE_RUNTIME_STATUS_RUNNING_FIXTURE = canonicalFixture(
-    KeepAwakeRuntimeStatusSchema,
-    { configuredEnabled: true, state: "running" }
-);
+export const KEEP_AWAKE_RUNTIME_STATUS_RUNNING_FIXTURE = canonicalFixture(KeepAwakeRuntimeStatusSchema, {
+    configuredEnabled: true,
+    state: "running"
+});
 
 export const FCM_STATUS_CONFIGURED_FIXTURE = canonicalFixture(FcmStatusSchema, {
     configured: true,
@@ -306,32 +298,25 @@ export const WEBPUSH_MUTATION_SUCCESS_FIXTURE = canonicalFixture(WebPushMutation
     success: true
 });
 
-export const SET_FCM_SERVICE_ACCOUNT_SUCCESS_FIXTURE = canonicalFixture(
-    SetFcmServiceAccountResultSchema,
-    {
-        success: true,
-        projectId: "example-firebase-project",
-        clientEmail: "firebase-adminsdk@example-firebase-project.iam.gserviceaccount.com"
-    }
-);
+export const SET_FCM_SERVICE_ACCOUNT_SUCCESS_FIXTURE = canonicalFixture(SetFcmServiceAccountResultSchema, {
+    success: true,
+    projectId: "example-firebase-project",
+    clientEmail: "firebase-adminsdk@example-firebase-project.iam.gserviceaccount.com"
+});
 
 export const FCM_MUTATION_SUCCESS_FIXTURE = canonicalFixture(FcmMutationResultSchema, {
     success: true
 });
 
-export const SET_FCM_OAUTH_CLIENT_SUCCESS_FIXTURE = canonicalFixture(
-    SetFcmOAuthClientResultSchema,
-    { success: true, configured: true }
-);
+export const SET_FCM_OAUTH_CLIENT_SUCCESS_FIXTURE = canonicalFixture(SetFcmOAuthClientResultSchema, {
+    success: true,
+    configured: true
+});
 
-export const START_FIREBASE_SETUP_SUCCESS_FIXTURE = canonicalFixture(
-    StartFirebaseSetupResultSchema,
-    {
-        success: true,
-        url:
-            "https://accounts.google.com/o/oauth2/v2/auth?response_type=code&client_id=example-client&redirect_uri=http%3A%2F%2F127.0.0.1%3A1234%2Foauth%2Fcallback&scope=example-scope&state=example-state&code_challenge=example-challenge&code_challenge_method=S256&access_type=offline&prompt=consent"
-    }
-);
+export const START_FIREBASE_SETUP_SUCCESS_FIXTURE = canonicalFixture(StartFirebaseSetupResultSchema, {
+    success: true,
+    url: "https://accounts.google.com/o/oauth2/v2/auth?response_type=code&client_id=example-client&redirect_uri=http%3A%2F%2F127.0.0.1%3A1234%2Foauth%2Fcallback&scope=example-scope&state=example-state&code_challenge=example-challenge&code_challenge_method=S256&access_type=offline&prompt=consent"
+});
 
 export const FIREBASE_SETUP_IDLE_FIXTURE = canonicalFixture(FirebaseSetupStateSchema, {
     status: "idle"
@@ -345,17 +330,14 @@ export const PUBLIC_IP_UNAVAILABLE_FIXTURE = canonicalFixture(PublicIpResultSche
     ip: null
 });
 
-export const CLOUDFLARE_DDNS_SYNC_CHANGED_FIXTURE = canonicalFixture(
-    CloudflareDdnsSyncResultSchema,
-    {
-        ok: true,
-        changed: true,
-        ip: "8.8.4.4",
-        previous: "1.1.1.1",
-        record: "bb.example.com",
-        message: "bb.example.com -> 8.8.4.4 (was 1.1.1.1)"
-    }
-);
+export const CLOUDFLARE_DDNS_SYNC_CHANGED_FIXTURE = canonicalFixture(CloudflareDdnsSyncResultSchema, {
+    ok: true,
+    changed: true,
+    ip: "8.8.4.4",
+    previous: "1.1.1.1",
+    record: "bb.example.com",
+    message: "bb.example.com -> 8.8.4.4 (was 1.1.1.1)"
+});
 
 export const ACTIVATE_LAN_SUCCESS_FIXTURE = canonicalFixture(ActivateLanResultSchema, {
     success: true,
@@ -397,28 +379,25 @@ export const PERMISSIONS_SUCCESS_FIXTURE = canonicalFixture(PermissionsResultSch
     { name: "Contacts", pass: true }
 ]);
 
-export const PRIVATE_API_REQUIREMENTS_SUCCESS_FIXTURE = canonicalFixture(
-    PrivateApiRequirementsResultSchema,
-    [
-        {
-            name: "Trusted helper available",
-            pass: false,
-            solution:
-                "Private API helpers are retired in this build because no source-complete payload is approved. Use the supported fallbacks."
-        },
-        {
-            name: "Private API enabled with trusted helper",
-            pass: false,
-            solution:
-                "The retired helper cannot be enabled; an older saved toggle has no injection target and may be turned off."
-        },
-        {
-            name: "Helper connected to Messages",
-            pass: false,
-            solution: "This build cannot connect because Private API helper injection is retired."
-        }
-    ]
-);
+export const PRIVATE_API_REQUIREMENTS_SUCCESS_FIXTURE = canonicalFixture(PrivateApiRequirementsResultSchema, [
+    {
+        name: "Trusted helper available",
+        pass: false,
+        solution:
+            "Private API helpers are retired in this build because no source-complete payload is approved. Use the supported fallbacks."
+    },
+    {
+        name: "Private API enabled with trusted helper",
+        pass: false,
+        solution:
+            "The retired helper cannot be enabled; an older saved toggle has no injection target and may be turned off."
+    },
+    {
+        name: "Helper connected to Messages",
+        pass: false,
+        solution: "This build cannot connect because Private API helper injection is retired."
+    }
+]);
 
 export const PRIVATE_API_STATUS_UNAVAILABLE_FIXTURE = canonicalFixture(PrivateApiStatusSchema, {
     available: false,
@@ -606,14 +585,11 @@ export const MESSAGE_BACKUP_RUN_SUCCESS_FIXTURE = canonicalFixture(MessageBackup
     snapshotName: "chat-2027-01-15T08-00-00.db"
 });
 
-export const MESSAGE_BACKUP_RUN_NOW_STARTED_FIXTURE = canonicalFixture(
-    RunMessageBackupNowResultSchema,
-    {
-        started: true,
-        alreadyRunning: false,
-        runId: MESSAGE_BACKUP_RUN_SUCCESS_FIXTURE.id
-    }
-);
+export const MESSAGE_BACKUP_RUN_NOW_STARTED_FIXTURE = canonicalFixture(RunMessageBackupNowResultSchema, {
+    started: true,
+    alreadyRunning: false,
+    runId: MESSAGE_BACKUP_RUN_SUCCESS_FIXTURE.id
+});
 
 export const MESSAGE_BACKUP_STATUS_FIXTURE = canonicalFixture(MessageBackupStatusResultSchema, {
     running: false,
@@ -696,49 +672,39 @@ export const SCHEDULED_MESSAGE_FIXTURE = canonicalFixture(ScheduledMessageResult
     method: "apple-script"
 });
 
-export const CREATE_SCHEDULED_MESSAGE_INPUT_FIXTURE = canonicalFixture(
-    CreateScheduledMessageInputSchema,
-    {
-        chatGuid: SCHEDULED_MESSAGE_FIXTURE.chatGuid,
-        text: SCHEDULED_MESSAGE_FIXTURE.text,
-        scheduledFor: SCHEDULED_MESSAGE_FIXTURE.scheduledFor,
-        schedule: { type: "once" },
-        method: "apple-script"
-    }
-) as CreateScheduledMessageInput;
+export const CREATE_SCHEDULED_MESSAGE_INPUT_FIXTURE = canonicalFixture(CreateScheduledMessageInputSchema, {
+    chatGuid: SCHEDULED_MESSAGE_FIXTURE.chatGuid,
+    text: SCHEDULED_MESSAGE_FIXTURE.text,
+    scheduledFor: SCHEDULED_MESSAGE_FIXTURE.scheduledFor,
+    schedule: { type: "once" },
+    method: "apple-script"
+}) as CreateScheduledMessageInput;
 
-export const UPDATE_SCHEDULED_MESSAGE_INPUT_FIXTURE = canonicalFixture(
-    UpdateScheduledMessageInputSchema,
-    {
-        id: SCHEDULED_MESSAGE_FIXTURE.id,
-        text: "Updated reminder"
-    }
-);
+export const UPDATE_SCHEDULED_MESSAGE_INPUT_FIXTURE = canonicalFixture(UpdateScheduledMessageInputSchema, {
+    id: SCHEDULED_MESSAGE_FIXTURE.id,
+    text: "Updated reminder"
+});
 
 export const UPDATED_SCHEDULED_MESSAGE_FIXTURE = canonicalFixture(ScheduledMessageResultSchema, {
     ...SCHEDULED_MESSAGE_FIXTURE,
     text: UPDATE_SCHEDULED_MESSAGE_INPUT_FIXTURE.text ?? SCHEDULED_MESSAGE_FIXTURE.text
 });
 
-export const LIST_SCHEDULED_MESSAGES_SUCCESS_FIXTURE = canonicalFixture(
-    ListScheduledMessagesResultSchema,
-    { scheduledMessages: [SCHEDULED_MESSAGE_FIXTURE] }
-);
+export const LIST_SCHEDULED_MESSAGES_SUCCESS_FIXTURE = canonicalFixture(ListScheduledMessagesResultSchema, {
+    scheduledMessages: [SCHEDULED_MESSAGE_FIXTURE]
+});
 
-export const DELETE_SCHEDULED_MESSAGE_INPUT_FIXTURE = canonicalFixture(
-    DeleteScheduledMessageInputSchema,
-    { id: "842b9cf8-4278-4ed1-98d8-c085bdb7874e" }
-);
+export const DELETE_SCHEDULED_MESSAGE_INPUT_FIXTURE = canonicalFixture(DeleteScheduledMessageInputSchema, {
+    id: "842b9cf8-4278-4ed1-98d8-c085bdb7874e"
+});
 
-export const DELETE_SCHEDULED_MESSAGE_SUCCESS_FIXTURE = canonicalFixture(
-    DeleteScheduledMessageResultSchema,
-    { removed: true }
-);
+export const DELETE_SCHEDULED_MESSAGE_SUCCESS_FIXTURE = canonicalFixture(DeleteScheduledMessageResultSchema, {
+    removed: true
+});
 
-export const DELETE_ALL_SCHEDULED_MESSAGES_SUCCESS_FIXTURE = canonicalFixture(
-    DeleteAllScheduledMessagesResultSchema,
-    { removed: 2 }
-);
+export const DELETE_ALL_SCHEDULED_MESSAGES_SUCCESS_FIXTURE = canonicalFixture(DeleteAllScheduledMessagesResultSchema, {
+    removed: 2
+});
 
 export const RCS_REAUTH_COOKIES_APPLIED_FIXTURE = canonicalFixture(RcsReauthCookiesResultSchema, {
     reauthed: true,

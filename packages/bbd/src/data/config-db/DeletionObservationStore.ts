@@ -28,12 +28,18 @@ export interface DeletionObservationPage {
     hasMore: boolean;
 }
 
+export interface DeletionObservationAuthority {
+    readonly epoch: string;
+    readonly head: bigint;
+}
+
 export interface DeletionObservationStoreOptions {
     now?: () => number;
     createEpoch?: () => string;
 }
 
 interface StoredObservationRow {
+    identity: unknown;
     sequence: unknown;
     messageGuid: unknown;
     chatGuid: unknown;
@@ -77,12 +83,16 @@ function parseStoredObservation(row: StoredObservationRow): DeletionObservationI
     ) {
         throw new Error("deletion observation storage is invalid");
     }
-    return {
+    const parsed = {
         sequence: row.sequence,
         guid: row.messageGuid,
         chatGuid: row.chatGuid,
         deleteDate: row.deleteDate
     };
+    if (typeof row.identity !== "string" || row.identity !== canonicalIdentity(parsed)) {
+        throw new Error("deletion observation storage is invalid");
+    }
+    return parsed;
 }
 
 /**
@@ -139,6 +149,16 @@ export class DeletionObservationStore {
         write.immediate();
     }
 
+    /** Read the process generation and durable head as one serialized repair authority. */
+    readAuthority(): DeletionObservationAuthority {
+        const sqlite = this.#connection.sqlite;
+        const read = sqlite.transaction(() => ({
+            epoch: this.#readOrRepairEpoch(),
+            head: this.#readHead()
+        }));
+        return read.immediate();
+    }
+
     observeAndReadPage(
         sourceRows: readonly DeletionObservationInput[],
         requested: DeletionObservationCheckpoint | null,
@@ -168,7 +188,8 @@ export class DeletionObservationStore {
                 requested !== null &&
                 requested.epoch === epoch &&
                 requested.historyBoundary <= preInsertHead &&
-                requested.sequence <= preInsertHead;
+                requested.sequence <= preInsertHead &&
+                requested.sequence <= requested.historyBoundary;
 
             this.#insertPrepared(prepared, observedAt);
             const head = this.#readHead();
@@ -176,7 +197,12 @@ export class DeletionObservationStore {
             // epoch before background ingestion starts, so a restored database cannot reuse an old
             // process's sequence stream. Never let an untrusted cursor rotate global state.
             const start: DeletionObservationCheckpoint = canResume
-                ? requested
+                ? requested.sequence < requested.historyBoundary
+                    ? requested
+                    : {
+                          ...requested,
+                          historyBoundary: head
+                      }
                 : {
                       epoch,
                       historyBoundary: head,
@@ -186,14 +212,16 @@ export class DeletionObservationStore {
 
             const raw = sqlite
                 .prepare(
-                    "SELECT sequence, message_guid AS messageGuid, chat_guid AS chatGuid," +
+                    "SELECT identity, sequence, message_guid AS messageGuid, chat_guid AS chatGuid," +
                         " delete_date AS deleteDate FROM " +
                         DELETION_OBSERVATIONS_TABLE +
-                        " WHERE sequence > @sequence ORDER BY sequence LIMIT @pageLimit"
+                        " WHERE sequence > @sequence AND sequence <= @historyBoundary" +
+                        " ORDER BY sequence LIMIT @pageLimit"
                 )
                 .safeIntegers()
                 .all({
                     sequence: start.sequence,
+                    historyBoundary: start.historyBoundary,
                     pageLimit: limit + 1
                 }) as StoredObservationRow[];
             const rows = raw.slice(0, limit).map(parseStoredObservation);
@@ -220,14 +248,37 @@ export class DeletionObservationStore {
                 " (identity, message_guid, chat_guid, delete_date, observed_at) VALUES (?, ?, ?, ?, ?) " +
                 "ON CONFLICT(identity) DO NOTHING"
         );
-        const identityExists = sqlite.prepare(
-            "SELECT 1 FROM " + DELETION_OBSERVATIONS_TABLE + " WHERE identity = ? LIMIT 1"
+        const readIdentity = sqlite
+            .prepare(
+                "SELECT identity, sequence, message_guid AS messageGuid, chat_guid AS chatGuid," +
+                    " delete_date AS deleteDate FROM " +
+                    DELETION_OBSERVATIONS_TABLE +
+                    " WHERE identity = ? LIMIT 1"
+            )
+            .safeIntegers();
+        const deleteIdentity = sqlite.prepare(
+            "DELETE FROM " + DELETION_OBSERVATIONS_TABLE + " WHERE identity = ?"
         );
         for (const candidate of prepared) {
             // SQLite consumes an AUTOINCREMENT value even when ON CONFLICT suppresses the row. The
             // immediate transaction serializes writers, so this preflight avoids sequence gaps;
             // the unique index remains the final corruption/concurrency safeguard.
-            if (identityExists.get(candidate.identity) !== undefined) continue;
+            const stored = readIdentity.get(candidate.identity) as StoredObservationRow | undefined;
+            if (stored !== undefined) {
+                let exact = false;
+                try {
+                    const parsed = parseStoredObservation(stored);
+                    exact =
+                        parsed.guid === candidate.row.guid &&
+                        parsed.chatGuid === candidate.row.chatGuid &&
+                        parsed.deleteDate === candidate.row.deleteDate;
+                } catch {
+                    // A matching identity with a mismatched/malformed payload is corrupt. Replace
+                    // it at a fresh sequence so clients already past the old row can observe repair.
+                }
+                if (exact) continue;
+                deleteIdentity.run(candidate.identity);
+            }
             insert.run(
                 candidate.identity,
                 candidate.row.guid,

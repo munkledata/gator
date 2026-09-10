@@ -43,7 +43,7 @@ export function mountContactAvatarRoutes(app: FastifyInstance, deps: ContactAvat
             }
         },
         async (request, reply) => {
-            const requestAuth = authenticateFastifyRequest(request, deps.auth);
+            const requestAuth = await authenticateFastifyRequest(request, deps.auth);
             if (rejectFastifyAuth(reply, requestAuth, { concealUnauthorized: true })) return reply;
 
             const id = (request.params as { id: string }).id;

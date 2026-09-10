@@ -40,7 +40,15 @@ const REPLAY_VALUE_READ_SQL = `
 /** Old rows predate request fingerprints, so they must never match a newly fingerprinted request. */
 const LEGACY_UNKNOWN_FINGERPRINT = "__bbd_legacy_unknown_fingerprint_v0__";
 
-export type IdempotencyReplayValueGuard = (value: unknown) => boolean;
+export interface IdempotencyReplayValueContext {
+    readonly key: string;
+    readonly token: string;
+}
+
+export type IdempotencyReplayValueGuard = (
+    value: unknown,
+    context: IdempotencyReplayValueContext
+) => boolean;
 
 function errno(error: unknown, code: string): boolean {
     return error instanceof Error && "code" in error && (error as NodeJS.ErrnoException).code === code;
@@ -237,7 +245,7 @@ export class SqliteIdempotencyStore<T> implements IdempotencyPersistence<T> {
             } catch {
                 throw new Error("send idempotency database contains an invalid replay value");
             }
-            if (!this.#isAdmittedReplayValue(value)) {
+            if (!this.#isAdmittedReplayValue(value, { key: row.key, token: row.token })) {
                 throw new Error("send idempotency database contains an invalid replay value");
             }
             return {
@@ -331,8 +339,8 @@ export class SqliteIdempotencyStore<T> implements IdempotencyPersistence<T> {
         return reserve();
     }
 
-    #serialized(value: T): string {
-        if (!this.#isAdmittedReplayValue(value)) {
+    #serialized(value: T, context: IdempotencyReplayValueContext): string {
+        if (!this.#isAdmittedReplayValue(value, context)) {
             throw new Error("send idempotency result has an invalid replay value");
         }
         const serialized = JSON.stringify(value);
@@ -343,10 +351,10 @@ export class SqliteIdempotencyStore<T> implements IdempotencyPersistence<T> {
         return serialized;
     }
 
-    #isAdmittedReplayValue(value: unknown): boolean {
+    #isAdmittedReplayValue(value: unknown, context: IdempotencyReplayValueContext): boolean {
         if (!this.#replayValueGuard) return true;
         try {
-            return this.#replayValueGuard(value);
+            return this.#replayValueGuard(value, context);
         } catch {
             return false;
         }
@@ -363,7 +371,7 @@ export class SqliteIdempotencyStore<T> implements IdempotencyPersistence<T> {
                     SET state = 'provisional', value_json = ?, expires_at = NULL
                   WHERE key = ? AND token = ? AND state = 'reserved'`
             )
-            .run(this.#serialized(value), key, token);
+            .run(this.#serialized(value, { key, token }), key, token);
         this.#assertOneChange(result.changes, "provisional settlement");
     }
 
@@ -374,7 +382,7 @@ export class SqliteIdempotencyStore<T> implements IdempotencyPersistence<T> {
                     SET state = 'success', value_json = ?, expires_at = ?
                   WHERE key = ? AND token = ? AND state IN ('reserved', 'provisional')`
             )
-            .run(this.#serialized(value), expiresAt, key, token);
+            .run(this.#serialized(value, { key, token }), expiresAt, key, token);
         this.#assertOneChange(result.changes, "success settlement");
     }
 

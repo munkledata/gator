@@ -29,6 +29,7 @@ import {
 } from "../src/api/operations/webhookOperations";
 import { OperationRegistry } from "../src/api/registry";
 import { createConsoleLogger } from "../src/core/logger";
+import { SecretStorageUnavailableError } from "../src/data/config-db/VaultedConfigStore";
 import { InMemoryWebhookStore, type WebhookStore } from "../src/webhooks/Webhook";
 
 const quietLogger = createConsoleLogger("webhook-operations-test", { level: "fatal" });
@@ -242,6 +243,58 @@ test("webhook list, create, and update spread the exact shared contracts and fix
     for (const operation of [list, create, update]) {
         assert.equal(operation.auth, true);
         assert.equal(operation.adminOnly, true);
+    }
+});
+
+test("webhook secret reads and writes report a redacted retryable 503 when Keychain storage is unavailable", async () => {
+    const privateCanary = "PRIVATE_WEBHOOK_KEYCHAIN_CANARY_2b70";
+    const unavailable = (): never => {
+        throw new SecretStorageUnavailableError(privateCanary);
+    };
+    const store: WebhookStore = {
+        async create() {
+            return unavailable();
+        },
+        async update() {
+            return unavailable();
+        },
+        async list() {
+            return unavailable();
+        },
+        async delete() {
+            throw new Error("delete is outside this focused Keychain test");
+        },
+        async markUsed() {
+            throw new Error("markUsed is outside this focused Keychain test");
+        }
+    };
+    const operations = buildWebhookOperations({ store });
+    const cases = [
+        { name: "create-webhook", input: { url: "https://hooks.example.com/keychain", secret: privateCanary } },
+        { name: "update-webhook", input: { id: "webhook-id", secret: privateCanary } },
+        { name: "list-webhooks", input: {} }
+    ] as const;
+    const expected = {
+        status: 503,
+        message: "Service Unavailable",
+        error: {
+            message: "Secure credential storage is unavailable. Unlock the macOS login Keychain and try again.",
+            type: "secret_storage_unavailable",
+            retryable: true
+        }
+    };
+
+    for (const testCase of cases) {
+        const operation = operations.find(candidate => candidate.name === testCase.name)!;
+        assert.ok(operation.errors?.some(error => error.type === "secret_storage_unavailable"));
+        const response = await executeOperation(
+            operation,
+            { input: testCase.input, trusted: true },
+            { logger: quietLogger },
+            { password: PASSWORD }
+        );
+        assert.deepEqual(response, expected, testCase.name);
+        assert.doesNotMatch(JSON.stringify(response), /PRIVATE_/);
     }
 });
 

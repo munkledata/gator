@@ -1,6 +1,9 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { AttachmentDimensionService } from "../src/data/imessage/attachmentDimensions";
+import {
+    ATTACHMENT_DIMENSION_HYDRATION_TIMEOUT_MS,
+    AttachmentDimensionService
+} from "../src/data/imessage/attachmentDimensions";
 import { serializeMessage } from "../src/serialize/messageSerializer";
 
 /** Fake file resolver + dimension reader that record their calls, so we can assert caching/gating. */
@@ -124,6 +127,55 @@ test("overlapping calls share one successful lookup and later calls use its posi
     assert.deepEqual((await first).get("a"), { width: 80, height: 60 });
     assert.deepEqual((await second).get("a"), { width: 80, height: 60 });
     assert.deepEqual((await svc.dimensionsFor(rows)).get("a"), { width: 80, height: 60 });
+    assert.equal(resolveCalls, 1);
+    assert.equal(readCalls, 1);
+});
+
+test("a caller deadline releases its wait while retries join the physical read and late success fills the cache", async t => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const read = deferred<{ width: number; height: number } | null>();
+    const readStarted = deferred<void>();
+    let resolveCalls = 0;
+    let readCalls = 0;
+    const svc = new AttachmentDimensionService(
+        {
+            resolve(guid) {
+                resolveCalls += 1;
+                return { path: `/att/${guid}`, mimeType: "image/jpeg" };
+            }
+        },
+        {
+            dimensions() {
+                readCalls += 1;
+                readStarted.resolve();
+                return read.promise;
+            }
+        }
+    );
+    const rows = [{ guid: "slow", mime_type: "image/png" }];
+
+    const first = svc.dimensionsFor(rows);
+    let firstSettled = false;
+    void first.then(() => {
+        firstSettled = true;
+    });
+    await readStarted.promise;
+
+    t.mock.timers.tick(ATTACHMENT_DIMENSION_HYDRATION_TIMEOUT_MS - 1);
+    await Promise.resolve();
+    assert.equal(firstSettled, false);
+    t.mock.timers.tick(1);
+    const firstResult = await first;
+    assert.equal(firstResult.has("slow"), false);
+
+    const retry = svc.dimensionsFor(rows);
+    assert.equal(resolveCalls, 1);
+    assert.equal(readCalls, 1, "the retry joins the exact pending GUID instead of reopening the reader");
+
+    read.resolve({ width: 80, height: 60 });
+    assert.deepEqual((await retry).get("slow"), { width: 80, height: 60 });
+    assert.equal(firstResult.has("slow"), false, "the timed-out caller's returned map remains stable");
+    assert.deepEqual((await svc.dimensionsFor(rows)).get("slow"), { width: 80, height: 60 });
     assert.equal(resolveCalls, 1);
     assert.equal(readCalls, 1);
 });

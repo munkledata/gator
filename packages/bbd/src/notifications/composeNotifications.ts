@@ -1,7 +1,12 @@
+import { AdminDashboardEvents, type DeviceCredentialScope } from "@bluebubbles/admin-contract";
+import { randomUUID } from "node:crypto";
 import {
-    AdminDashboardEvents,
-    type DeviceCredentialScope
-} from "@bluebubbles/admin-contract";
+    FCM_PUSH_ENCRYPTION_TYPE,
+    FCM_PUSH_ENCRYPTION_TYPE_V3,
+    FCM_PUSH_ENVELOPE_MAX_LIFETIME_MS,
+    FCM_PUSH_MESSAGE_ID_MAX_UTF8_BYTES,
+    isCanonicalFcmPushUuidV4
+} from "@bluebubbles/protocol";
 import {
     createFcmFirebaseMutationCoordinator,
     createWebPushMutationCoordinator,
@@ -21,10 +26,13 @@ import { capMessagePushPayload } from "../serialize/pushPayloadCap";
 import { buildNotificationRegistry } from "./buildNotificationRegistry";
 import type { FcmFetch } from "./FcmProvider";
 import type { NotificationRegistry } from "./NotificationRegistry";
+import type { NotificationPayload } from "./types";
 import { FirebaseSetupService } from "./fcm/FirebaseSetupService";
 import {
     encryptFcmPayload,
+    encryptFcmPayloadV3,
     FCM_ENCRYPTION_TYPE,
+    FCM_ENCRYPTION_TYPE_V3,
     isCanonicalFcmPushEncryptionKey
 } from "./fcm/fcmPayloadCrypto";
 import type { OAuthFetch } from "./fcm/googleOAuth";
@@ -37,8 +45,16 @@ import {
 } from "./webpush/WebPushSender";
 
 const NOTIFICATION_RETAINED_LOG_COUNT_MAX = 10_000;
-const TEST_PUSH_FAILURE_MESSAGE =
-    "One or more test notifications could not be delivered. Check the local server logs.";
+const TEST_PUSH_FAILURE_MESSAGE = "One or more test notifications could not be delivered. Check the local server logs.";
+const FCM_V3_EVENT_TTL_MS = {
+    "new-message": FCM_PUSH_ENVELOPE_MAX_LIFETIME_MS,
+    "updated-message": FCM_PUSH_ENVELOPE_MAX_LIFETIME_MS,
+    "message-deleted": FCM_PUSH_ENVELOPE_MAX_LIFETIME_MS,
+    "message-send-error": FCM_PUSH_ENVELOPE_MAX_LIFETIME_MS,
+    "test-notification": 5 * 60 * 1_000,
+    "rcs-bridge-down": 60 * 60 * 1_000
+} as const;
+type FcmV3EventType = keyof typeof FCM_V3_EVENT_TTL_MS;
 
 export type PushMessageEvent = MessageFanoutEvent | "message-send-error";
 
@@ -66,18 +82,23 @@ export interface NotificationsCompositionOptions {
     redirectUri: string;
     /** Dashboard-only events such as the live OAuth setup state. */
     emitToAuthed: (event: string, data: unknown) => void;
-    /** Credential-free config projections; production includes `server:read` device rooms. */
+    /** Credential-free config projections; production keeps them dashboard/compatibility-only. */
     emitConfig?: (event: string, data: unknown) => void;
     logger: Logger;
     firebaseSetupFetch?: OAuthFetch;
     fcmFetch?: FcmFetch;
     fcmSign?: JwtSigner;
+    /** Stable nonsecret UUID read from the application DB; absent test compositions cannot emit V3. */
+    readServerInstallationId?: () => string;
+    now?: () => number;
+    randomUuid?: () => string;
     webPushTestFetch?: TestOnlyWebPushFetch;
     webPushTestResolver?: OutboundResolver;
     /** Bulk scoped authority; a read failure suppresses the complete fanout rather than leaking. */
     readPushDeviceAuthority?: (requiredScopes: readonly DeviceCredentialScope[]) => {
         managedDeviceIds: ReadonlySet<string>;
         authorizedDeviceIds: ReadonlySet<string>;
+        authorizedPrincipalIdsByDeviceId: ReadonlyMap<string, string>;
     };
 }
 
@@ -99,6 +120,75 @@ export interface NotificationsComposition {
 function retainedNotificationLogCount(value: number): number {
     if (!Number.isSafeInteger(value) || value <= 0) return 0;
     return Math.min(value, NOTIFICATION_RETAINED_LOG_COUNT_MAX);
+}
+
+function ownDataProperty(value: unknown, key: string): unknown {
+    if (typeof value !== "object" || value === null || Array.isArray(value)) return undefined;
+    try {
+        const descriptor = Object.getOwnPropertyDescriptor(value, key);
+        return descriptor && "value" in descriptor ? descriptor.value : undefined;
+    } catch {
+        return undefined;
+    }
+}
+
+function ownNonemptyString(value: unknown, key: string): string | undefined {
+    const candidate = ownDataProperty(value, key);
+    return typeof candidate === "string" && candidate.length > 0 ? candidate : undefined;
+}
+
+function messageIdForV3(type: FcmV3EventType, data: unknown): string | undefined {
+    let messageId: string | undefined;
+    if (type === "new-message" || type === "updated-message" || type === "message-deleted") {
+        messageId = ownNonemptyString(data, "guid");
+    } else if (type === "message-send-error") {
+        messageId = ownNonemptyString(data, "messageGuid") ?? ownNonemptyString(data, "guid");
+        if (messageId === undefined) {
+            messageId = ownNonemptyString(ownDataProperty(data, "message"), "guid");
+        }
+        messageId ??= ownNonemptyString(data, "tempGuid");
+    }
+    if (messageId === undefined) return undefined;
+    if (
+        messageId.includes("\0") ||
+        Buffer.byteLength(messageId, "utf8") > FCM_PUSH_MESSAGE_ID_MAX_UTF8_BYTES ||
+        Buffer.from(messageId, "utf8").toString("utf8") !== messageId
+    ) {
+        return undefined;
+    }
+    return messageId;
+}
+
+function fcmV3IdentityForEvent(
+    type: FcmV3EventType,
+    data: unknown,
+    now: () => number,
+    randomUuid: () => string
+): NonNullable<NotificationPayload["fcmV3Identity"]> | undefined {
+    const issuedAt = now();
+    const expiresAt = issuedAt + FCM_V3_EVENT_TTL_MS[type];
+    const occurrenceId = randomUuid();
+    if (
+        !Number.isSafeInteger(issuedAt) ||
+        issuedAt < 0 ||
+        !Number.isSafeInteger(expiresAt) ||
+        !isCanonicalFcmPushUuidV4(occurrenceId)
+    ) {
+        return undefined;
+    }
+    const requiresMessageId =
+        type === "new-message" ||
+        type === "updated-message" ||
+        type === "message-deleted" ||
+        type === "message-send-error";
+    const messageId = messageIdForV3(type, data);
+    if (requiresMessageId && messageId === undefined) return undefined;
+    return {
+        occurrenceId,
+        ...(messageId === undefined ? {} : { messageId }),
+        issuedAt,
+        expiresAt
+    };
 }
 
 function classifyWebPushTransportHealth(
@@ -227,9 +317,7 @@ function classifyNotificationRegistryHealth(
             registryStatus.hasCurrentWork ||
             registryStatus.hasRetiredWork ||
             (fcmStatus !== null &&
-                (fcmStatus.phase === "stopping" ||
-                    fcmStatus.hasCurrentWork ||
-                    fcmStatus.hasRetiredWork))
+                (fcmStatus.phase === "stopping" || fcmStatus.hasCurrentWork || fcmStatus.hasRetiredWork))
         ) {
             return {
                 ok: false,
@@ -285,9 +373,7 @@ function classifyNotificationRegistryHealth(
     if (!fcmEnabled) {
         if (
             fcmStatus !== null &&
-            (fcmStatus.phase === "stopping" ||
-                fcmStatus.hasCurrentWork ||
-                fcmStatus.hasRetiredWork)
+            (fcmStatus.phase === "stopping" || fcmStatus.hasCurrentWork || fcmStatus.hasRetiredWork)
         ) {
             return {
                 ok: false,
@@ -370,24 +456,43 @@ function classifyNotificationRegistryHealth(
 
 /** Compose Firebase setup, push providers, sinks, and their independently ordered services. */
 export function composeNotifications(options: NotificationsCompositionOptions): NotificationsComposition {
+    const now = options.now ?? Date.now;
+    const randomUuid = options.randomUuid ?? randomUUID;
+    const serverInstallationId = options.readServerInstallationId?.();
+    if (serverInstallationId !== undefined && !isCanonicalFcmPushUuidV4(serverInstallationId)) {
+        throw new Error("server installation identity is invalid");
+    }
     const listAuthorizedDevices = async (requiredScopes: readonly DeviceCredentialScope[]) => {
         const devices = await options.configStore.listDevices();
-        if (!options.readPushDeviceAuthority) return devices;
+        if (!options.readPushDeviceAuthority) {
+            return devices.filter(
+                device => device.provider !== "fcm" || device.pushEncryptionType !== FCM_PUSH_ENCRYPTION_TYPE_V3
+            );
+        }
         let authority: ReturnType<NonNullable<typeof options.readPushDeviceAuthority>>;
         try {
-            authority = options.readPushDeviceAuthority(requiredScopes);
+            authority = options.readPushDeviceAuthority([
+                ...new Set<DeviceCredentialScope>([...requiredScopes, "push:self"])
+            ]);
         } catch {
             return [];
         }
-        return devices.filter(
-            device =>
-                !authority.managedDeviceIds.has(device.id) ||
-                authority.authorizedDeviceIds.has(device.id)
-        );
+        return devices.flatMap(device => {
+            const managed = authority.managedDeviceIds.has(device.id);
+            const authorized = authority.authorizedDeviceIds.has(device.id);
+            if (managed && !authorized) return [];
+            if (device.provider !== "fcm" || device.pushEncryptionType !== FCM_PUSH_ENCRYPTION_TYPE_V3) {
+                return [device];
+            }
+            // V3 is never a shared-password/unmanaged compatibility path. Its identity must resolve
+            // from the durable active credential that owns this exact device and required scopes.
+            if (!managed || !authorized) return [];
+            const principalId = authority.authorizedPrincipalIdsByDeviceId.get(device.id);
+            if (!isCanonicalFcmPushUuidV4(principalId)) return [];
+            return [{ ...device, pushEncryptionPrincipalId: principalId }];
+        });
     };
-    let saveProvisionedServiceAccount:
-        | ((account: FcmServiceAccount) => Promise<void>)
-        | null = null;
+    let saveProvisionedServiceAccount: ((account: FcmServiceAccount) => Promise<void>) | null = null;
     const firebaseSetup = new FirebaseSetupService({
         fetch: options.firebaseSetupFetch ?? globalThis.fetch,
         redirectUri: options.redirectUri,
@@ -407,8 +512,7 @@ export function composeNotifications(options: NotificationsCompositionOptions): 
         emit: options.emitConfig ?? options.emitToAuthed,
         logger: options.logger
     });
-    saveProvisionedServiceAccount = account =>
-        fcmFirebaseMutations.saveProvisionedServiceAccount(account);
+    saveProvisionedServiceAccount = account => fcmFirebaseMutations.saveProvisionedServiceAccount(account);
     const webPushMutations = createWebPushMutationCoordinator({
         configService: options.configService,
         emit: options.emitConfig ?? options.emitToAuthed
@@ -438,19 +542,42 @@ export function composeNotifications(options: NotificationsCompositionOptions): 
             const fcm = options.configStore.getConfig().notifications.fcm;
             return fcm.enabled === true ? parseServiceAccount(fcm.serviceAccount ?? null) : null;
         },
-        encryptData: (device, payloadData, eventType) => {
+        encryptData: (device, payloadData, eventType, identity) => {
             const pushEncryptionKey = device.pushEncryptionKey;
             if (!isCanonicalFcmPushEncryptionKey(pushEncryptionKey)) return null;
             const json = JSON.stringify(payloadData);
             if (typeof json !== "string") throw new Error("FCM payload is not JSON serializable");
+            const encryptionType = device.pushEncryptionType ?? FCM_PUSH_ENCRYPTION_TYPE;
+            if (encryptionType === FCM_PUSH_ENCRYPTION_TYPE_V3) {
+                const principalId = device.pushEncryptionPrincipalId;
+                if (
+                    serverInstallationId === undefined ||
+                    !isCanonicalFcmPushUuidV4(principalId) ||
+                    identity === undefined
+                ) {
+                    return null;
+                }
+                return {
+                    data: encryptFcmPayloadV3(json, pushEncryptionKey, eventType, {
+                        serverInstallationId,
+                        principalId,
+                        deviceId: device.id,
+                        occurrenceId: identity.occurrenceId,
+                        ...(identity.messageId === undefined ? {} : { messageId: identity.messageId }),
+                        issuedAt: identity.issuedAt,
+                        expiresAt: identity.expiresAt
+                    }),
+                    encryptionType: FCM_ENCRYPTION_TYPE_V3
+                };
+            }
+            if (encryptionType !== FCM_PUSH_ENCRYPTION_TYPE) return null;
             return {
                 data: encryptFcmPayload(json, pushEncryptionKey, eventType),
                 encryptionType: FCM_ENCRYPTION_TYPE
             };
         },
         webpush: webPushTransport,
-        webpushEnabled: () =>
-            options.configStore.getConfig().notifications.webpush.enabled === true,
+        webpushEnabled: () => options.configStore.getConfig().notifications.webpush.enabled === true,
         onDeadDevice: device => options.configStore.removeDevice(device.id)
     });
 
@@ -468,9 +595,7 @@ export function composeNotifications(options: NotificationsCompositionOptions): 
             warmupTask ??= registry
                 .warmUp()
                 .catch(error =>
-                    options.logger.warn(
-                        `backend: notification warm-up failed; ${formatSafeErrorMetadata(error)}`
-                    )
+                    options.logger.warn(`backend: notification warm-up failed; ${formatSafeErrorMetadata(error)}`)
                 );
         },
         stop: async () => {
@@ -498,19 +623,18 @@ export function composeNotifications(options: NotificationsCompositionOptions): 
                 parseServiceAccount(liveNotifications.fcm.serviceAccount ?? null) !== null) ||
             (registry.has("webpush") &&
                 liveNotifications.webpush.enabled === true &&
-                Boolean(
-                    liveNotifications.webpush.vapidPublicKey &&
-                    liveNotifications.webpush.vapidPrivateKey
-                ));
+                Boolean(liveNotifications.webpush.vapidPublicKey && liveNotifications.webpush.vapidPrivateKey));
         if (!configured) {
             return { total: 0, sent: 0, failed: 0, errors: [], configured: false };
         }
 
         const devices = await listAuthorizedDevices(["push:self"]);
+        const data = { title: "Gator", body: "Test notification from your Gator server 🐊" };
         const results = await registry.dispatch(devices, {
             type: "test-notification",
-            data: { title: "Gator", body: "Test notification from your Gator server 🐊" },
-            priority: "high"
+            data,
+            priority: "high",
+            fcmV3Identity: fcmV3IdentityForEvent("test-notification", data, now, randomUuid)
         });
         const sent = results.filter(result => result.result.ok).length;
         const failed = results.length - sent;
@@ -534,7 +658,12 @@ export function composeNotifications(options: NotificationsCompositionOptions): 
             type === "new-message" && dto !== null && typeof dto === "object"
                 ? capMessagePushPayload(dto as Record<string, unknown>)
                 : dto;
-        const results = await registry.dispatch(devices, { type, data, priority });
+        const results = await registry.dispatch(devices, {
+            type,
+            data,
+            priority,
+            fcmV3Identity: fcmV3IdentityForEvent(type, data, now, randomUuid)
+        });
         const failed = results.filter(result => !result.result.ok).length;
         if (failed > 0) {
             options.logger.warn(
@@ -545,24 +674,30 @@ export function composeNotifications(options: NotificationsCompositionOptions): 
         }
     };
 
-    const pushBridgeAlert = async (
-        info: { alertType: string; title: string; body: string }
-    ): Promise<void> => {
+    const pushBridgeAlert = async (info: { alertType: string; title: string; body: string }): Promise<void> => {
         const devices = await listAuthorizedDevices(["server:read"]);
         if (devices.length === 0) return;
+        const data = { title: info.title, body: info.body, reason: info.alertType };
         await registry.dispatch(devices, {
             type: "rcs-bridge-down",
-            data: { title: info.title, body: info.body, reason: info.alertType },
-            priority: "high"
+            data,
+            priority: "high",
+            fcmV3Identity: fcmV3IdentityForEvent("rcs-bridge-down", data, now, randomUuid)
         });
     };
 
     const pushNewServer = async (url: string): Promise<void> => {
-        const devices = await listAuthorizedDevices(["server:read"]);
+        // A server-address rotation cannot enter the companion's durable replay queue without
+        // retaining the private URL. V3 therefore rejects this FCM path entirely; the approved
+        // socket rotation remains authoritative, while legacy V2/Web Push stay compatible.
+        const devices = (await listAuthorizedDevices(["server:read"])).filter(
+            device => device.provider !== "fcm" || device.pushEncryptionType !== FCM_PUSH_ENCRYPTION_TYPE_V3
+        );
         if (devices.length === 0) return;
+        const data = { server_address: url };
         await registry.dispatch(devices, {
             type: "new-server",
-            data: { server_address: url },
+            data,
             priority: "high"
         });
     };

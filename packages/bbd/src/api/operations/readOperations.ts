@@ -14,7 +14,17 @@ import { serializeMessage, type MessageExtra } from "../../serialize/messageSeri
 import { serializeHandle } from "../../serialize/handleSerializer";
 import { serializeAttachment, type AttachmentDimensions } from "../../serialize/attachmentSerializer";
 import type { AttachmentDimensionService } from "../../data/imessage/attachmentDimensions";
-import type { ChatV1, MessageDeletedPageV1 } from "@bluebubbles/protocol";
+import {
+    MESSAGE_PART_ATTACHMENT_GUID_MAX_UTF8_BYTES,
+    MESSAGE_PART_INDEX_MAX,
+    MESSAGE_PART_TOPOLOGY_MAX_OWNERSHIP,
+    MESSAGE_PART_TOPOLOGY_MAX_PARTS,
+    MESSAGE_SUMMARY_MAX_REVISIONS_PER_PART,
+    MESSAGE_SUMMARY_MAX_TOTAL_REVISIONS,
+    MESSAGE_SUMMARY_REVISION_TEXT_MAX_UTF8_BYTES,
+    type ChatV1,
+    type MessageDeletedPageV1
+} from "@bluebubbles/protocol";
 import {
     DELETION_CURSOR_MAX_LENGTH,
     SQLITE_INT64_MAX,
@@ -25,6 +35,11 @@ import {
     type DeletionContinuation
 } from "../deletionCursor";
 import type { RcsSidecarConversation, RcsSidecarMessage } from "../../rcs/rcsTypes";
+import {
+    RCS_ATTEMPT_GUID_MAX_CHARS,
+    RCS_CLIENT_ATTEMPT_GENERATION_MAX,
+    RCS_TEMP_GUID_MAX_BYTES
+} from "../../rcs/rcsAttemptCorrelation";
 import {
     isRcsChatGuid,
     mapRcsConversationToChat,
@@ -46,11 +61,13 @@ const hasSafePaginationWindow = (input: { limit?: number; offset?: number }): bo
 // "chats,chats.participants,attachments,attributedBody,..."); an array is also tolerated.
 // Normalized to a Set by {@link wantSet}; only the `attachments` token is acted on, the
 // rest are ignored, so it's forward-compatible with future hydration kinds.
-const GetChatMessagesInput = z.object({
-    guid: z.string().min(1),
-    with: z.union([z.string(), z.array(z.string())]).optional(),
-    ...Pagination
-}).refine(hasSafePaginationWindow, "offset plus limit must be a safe integer");
+const GetChatMessagesInput = z
+    .object({
+        guid: z.string().min(1),
+        with: z.union([z.string(), z.array(z.string())]).optional(),
+        ...Pagination
+    })
+    .refine(hasSafePaginationWindow, "offset plus limit must be a safe integer");
 const GetHandlesInput = z
     .object({ ...Pagination })
     .refine(hasSafePaginationWindow, "offset plus limit must be a safe integer");
@@ -76,8 +93,9 @@ const QueryMessagesInput = z.object({
 // Deletion catch-up sync (R1). A `message-deleted` event that fires while the app is dead or
 // locked is otherwise lost forever — the FCM locked path never touches the app DB, and no other
 // sync surface signals deletions. Legacy clients retain their Unix-ms watermark response exactly.
-// New clients opt into a hard-capped, exact keyset cursor by sending `continuation=1`; subsequent
-// pages send the opaque cursor. The cursor avoids both timestamp-tie overflow and JS precision loss.
+// New clients opt into a hard-capped cursor by sending `continuation=1`, or directly request the
+// durable ordering with `ledger=1`; subsequent pages send the opaque cursor. The cursor avoids both
+// timestamp-tie overflow and JS precision loss.
 const DELETED_MESSAGES_MAX = 500;
 const DeletionCursorToken = z
     .string()
@@ -195,20 +213,166 @@ const AttachmentSchema = z
     .strict();
 const GetMessageAttachmentsResult = z.object({ attachments: z.array(AttachmentSchema) }).strict();
 const NullableFiniteNumber = z.number().finite().nullable();
+const BoundedUtf8String = (maxBytes: number) =>
+    z
+        .string()
+        .refine(
+            value =>
+                Buffer.byteLength(value, "utf8") <= maxBytes && Buffer.from(value, "utf8").toString("utf8") === value,
+            `must be well-formed UTF-8 up to ${maxBytes} bytes`
+        );
 const MessageRevisionSchema = z
     .object({
         date: NullableFiniteNumber,
-        text: z.string().nullable()
+        text: BoundedUtf8String(MESSAGE_SUMMARY_REVISION_TEXT_MAX_UTF8_BYTES).nullable()
     })
     .strict();
 const MessageSummaryInfoSchema = z
     .object({
         editedParts: z
-            .record(z.coerce.number().int().nonnegative(), z.array(MessageRevisionSchema))
+            .record(
+                z.coerce.number().int().min(0).max(MESSAGE_PART_INDEX_MAX),
+                z.array(MessageRevisionSchema).min(1).max(MESSAGE_SUMMARY_MAX_REVISIONS_PER_PART)
+            )
+            .refine(
+                value =>
+                    Object.keys(value).length <= MESSAGE_PART_TOPOLOGY_MAX_PARTS &&
+                    Object.values(value).reduce((total, revisions) => total + revisions.length, 0) <=
+                        MESSAGE_SUMMARY_MAX_TOTAL_REVISIONS,
+                "edited part history exceeds aggregate bounds"
+            )
             .optional(),
-        retractedParts: z.array(z.number().int()).optional()
+        retractedParts: z
+            .array(z.number().int().min(0).max(MESSAGE_PART_INDEX_MAX))
+            .max(MESSAGE_PART_TOPOLOGY_MAX_PARTS)
+            .refine(values => new Set(values).size === values.length, "retracted part indexes must be unique")
+            .refine(
+                values => values.every((value, position) => position === 0 || value > values[position - 1]!),
+                "retracted part indexes must be strictly increasing"
+            )
+            .optional()
     })
     .strict();
+const AttachmentGuidSchema = z
+    .string()
+    .min(1)
+    .refine(
+        value =>
+            Buffer.byteLength(value, "utf8") <= MESSAGE_PART_ATTACHMENT_GUID_MAX_UTF8_BYTES &&
+            Buffer.from(value, "utf8").toString("utf8") === value,
+        `must be well-formed UTF-8 up to ${MESSAGE_PART_ATTACHMENT_GUID_MAX_UTF8_BYTES} bytes`
+    );
+const MessagePartTopologySchema = z
+    .object({
+        complete: z.boolean(),
+        originalPartIndexes: z
+            .array(z.number().int().min(0).max(MESSAGE_PART_INDEX_MAX))
+            .max(MESSAGE_PART_TOPOLOGY_MAX_PARTS)
+            .refine(values => new Set(values).size === values.length, "original part indexes must be unique"),
+        currentParts: z
+            .array(
+                z
+                    .object({
+                        index: z.number().int().min(0).max(MESSAGE_PART_INDEX_MAX),
+                        kind: z.enum(["text", "attachment", "unknown"]),
+                        attachmentGuids: z
+                            .array(AttachmentGuidSchema)
+                            .max(MESSAGE_PART_TOPOLOGY_MAX_OWNERSHIP)
+                            .refine(
+                                values => new Set(values).size === values.length,
+                                "part attachment GUIDs must be unique"
+                            )
+                            .optional()
+                    })
+                    .strict()
+            )
+            .max(MESSAGE_PART_TOPOLOGY_MAX_PARTS)
+            .refine(
+                parts => new Set(parts.map(part => part.index)).size === parts.length,
+                "current part indexes must be unique"
+            ),
+        attachmentOwnership: z
+            .array(
+                z
+                    .object({
+                        attachmentGuid: AttachmentGuidSchema,
+                        partIndex: z.number().int().min(0).max(MESSAGE_PART_INDEX_MAX)
+                    })
+                    .strict()
+            )
+            .max(MESSAGE_PART_TOPOLOGY_MAX_OWNERSHIP)
+            .refine(
+                owners => new Set(owners.map(owner => owner.attachmentGuid)).size === owners.length,
+                "attachment ownership GUIDs must be unique"
+            )
+    })
+    .strict()
+    .superRefine((topology, ctx) => {
+        const totalCurrentAttachmentGuids = topology.currentParts.reduce(
+            (total, part) => total + (part.attachmentGuids?.length ?? 0),
+            0
+        );
+        if (totalCurrentAttachmentGuids > MESSAGE_PART_TOPOLOGY_MAX_OWNERSHIP) {
+            ctx.addIssue({
+                code: "custom",
+                path: ["currentParts"],
+                message: "aggregate current attachment GUIDs exceed ownership bounds"
+            });
+        }
+        if (!topology.complete) return;
+
+        const original = new Set(topology.originalPartIndexes);
+        const owners = new Map(topology.attachmentOwnership.map(owner => [owner.attachmentGuid, owner.partIndex]));
+        if (
+            topology.originalPartIndexes.length === 0 ||
+            topology.originalPartIndexes.some(
+                (index, position) => position > 0 && index <= topology.originalPartIndexes[position - 1]!
+            )
+        ) {
+            ctx.addIssue({
+                code: "custom",
+                path: ["originalPartIndexes"],
+                message: "complete original part indexes must be nonempty and strictly increasing"
+            });
+        }
+        for (const [position, part] of topology.currentParts.entries()) {
+            if (!original.has(part.index) || part.kind === "unknown") {
+                ctx.addIssue({
+                    code: "custom",
+                    path: ["currentParts", position],
+                    message: "complete current parts must be known members of the original set"
+                });
+            }
+            if (
+                (part.kind === "attachment" && (!part.attachmentGuids || part.attachmentGuids.length === 0)) ||
+                (part.kind !== "attachment" && part.attachmentGuids !== undefined)
+            ) {
+                ctx.addIssue({
+                    code: "custom",
+                    path: ["currentParts", position, "attachmentGuids"],
+                    message: "complete attachment GUIDs must be present exactly on attachment parts"
+                });
+            }
+            for (const guid of part.attachmentGuids ?? []) {
+                if (owners.get(guid) !== part.index) {
+                    ctx.addIssue({
+                        code: "custom",
+                        path: ["currentParts", position, "attachmentGuids"],
+                        message: "complete current attachment GUIDs must have the same proven owner"
+                    });
+                }
+            }
+        }
+        for (const [position, owner] of topology.attachmentOwnership.entries()) {
+            if (!original.has(owner.partIndex)) {
+                ctx.addIssue({
+                    code: "custom",
+                    path: ["attachmentOwnership", position, "partIndex"],
+                    message: "complete attachment owners must be original parts"
+                });
+            }
+        }
+    });
 const UrlPreviewSchema = z
     .object({
         url: z.string().nullable(),
@@ -223,12 +387,49 @@ const UrlPreviewSchema = z
     })
     .strict();
 const PayloadDataSchema = z.object({ urlData: z.array(UrlPreviewSchema) }).strict();
+const RcsTempGuidSchema = z
+    .string()
+    .min(1)
+    .max(RCS_TEMP_GUID_MAX_BYTES)
+    .refine(
+        value =>
+            Buffer.byteLength(value, "utf8") <= RCS_TEMP_GUID_MAX_BYTES &&
+            Buffer.from(value, "utf8").toString("utf8") === value,
+        `tempGuid must be well-formed UTF-8 up to ${RCS_TEMP_GUID_MAX_BYTES} bytes`
+    );
+interface RcsAttemptCorrelatedMessage {
+    tempGuid?: string;
+    attemptGuid?: string;
+    clientAttemptGeneration?: number;
+    isFromMe: boolean;
+}
+function validateRcsAttemptCorrelation(message: RcsAttemptCorrelatedMessage, ctx: z.RefinementCtx): void {
+    const correlationFieldCount = [message.tempGuid, message.attemptGuid, message.clientAttemptGeneration].filter(
+        value => value !== undefined
+    ).length;
+    if (correlationFieldCount !== 0 && correlationFieldCount !== 3) {
+        ctx.addIssue({
+            code: "custom",
+            path: ["tempGuid"],
+            message: "RCS attempt correlation fields must be emitted together"
+        });
+    } else if (correlationFieldCount === 3 && !message.isFromMe) {
+        ctx.addIssue({
+            code: "custom",
+            path: ["isFromMe"],
+            message: "RCS attempt correlation is valid only on an outbound message"
+        });
+    }
+}
 // `get-chat-messages` never hydrates a message's `chats` field. Keeping that key out of this
 // operation-specific schema avoids accepting a shape this endpoint cannot emit while still
 // covering every presence-driven field produced by serializeMessage and the RCS mapper.
-const ChatMessageSchema = z
+const ChatMessageBaseSchema = z
     .object({
         guid: z.string(),
+        tempGuid: RcsTempGuidSchema.optional(),
+        attemptGuid: z.string().uuid().max(RCS_ATTEMPT_GUID_MAX_CHARS).optional(),
+        clientAttemptGeneration: z.number().int().min(1).max(RCS_CLIENT_ATTEMPT_GENERATION_MAX).optional(),
         originalROWID: NullableFiniteNumber,
         text: z.string().nullable(),
         subject: z.string().nullable(),
@@ -253,7 +454,9 @@ const ChatMessageSchema = z
         balloonBundleId: z.string().nullable(),
         expressiveSendStyleId: z.string().nullable(),
         threadOriginatorGuid: z.string().nullable(),
+        threadOriginatorPart: z.number().int().min(0).max(MESSAGE_PART_INDEX_MAX).nullable(),
         partCount: NullableFiniteNumber,
+        messagePartTopology: MessagePartTopologySchema.optional(),
         messageSummaryInfo: MessageSummaryInfoSchema.optional(),
         isScheduled: z.boolean().optional(),
         payloadData: PayloadDataSchema.optional(),
@@ -261,6 +464,87 @@ const ChatMessageSchema = z
         handle: HandleSchema.nullable().optional()
     })
     .strict();
+
+function validateMessageContentProjection(message: z.infer<typeof ChatMessageBaseSchema>, ctx: z.RefinementCtx): void {
+    validateRcsAttemptCorrelation(message, ctx);
+    const topology = message.messagePartTopology;
+    if (!topology) return;
+
+    const retractedParts = message.messageSummaryInfo?.retractedParts ?? [];
+    const retractionEvidence = message.dateRetracted !== null || retractedParts.length > 0;
+    if (topology.complete) {
+        const currentPartIndexes = new Set(topology.currentParts.map(part => part.index));
+        const removedPartIndexes = topology.originalPartIndexes.filter(index => !currentPartIndexes.has(index));
+        if (
+            removedPartIndexes.length !== retractedParts.length ||
+            removedPartIndexes.some(index => !retractedParts.includes(index))
+        ) {
+            ctx.addIssue({
+                code: "custom",
+                path: ["messagePartTopology", "currentParts"],
+                message: "complete current parts must exactly exclude the summarized retracted parts"
+            });
+        }
+
+        const currentAttachmentGuids = topology.currentParts.flatMap(part => part.attachmentGuids ?? []);
+        const emittedAttachmentGuids = message.attachments?.map(attachment => attachment.guid) ?? [];
+        if (
+            message.attachments === undefined ||
+            new Set(currentAttachmentGuids).size !== currentAttachmentGuids.length ||
+            new Set(emittedAttachmentGuids).size !== emittedAttachmentGuids.length ||
+            currentAttachmentGuids.length !== emittedAttachmentGuids.length ||
+            currentAttachmentGuids.some(guid => !emittedAttachmentGuids.includes(guid))
+        ) {
+            ctx.addIssue({
+                code: "custom",
+                path: ["attachments"],
+                message: "complete topology requires exactly the surviving hydrated attachments"
+            });
+        }
+    }
+
+    if (!retractionEvidence) return;
+    if (message.subject !== null) {
+        ctx.addIssue({ code: "custom", path: ["subject"], message: "retracted message subject must be cleared" });
+    }
+    if (message.payloadData !== undefined) {
+        ctx.addIssue({
+            code: "custom",
+            path: ["payloadData"],
+            message: "retracted rich-link payload data must be omitted"
+        });
+    }
+
+    const editedParts = message.messageSummaryInfo?.editedParts ?? {};
+    if (!topology.complete) {
+        if (message.text !== null || (message.attachments !== undefined && message.attachments.length > 0)) {
+            ctx.addIssue({
+                code: "custom",
+                path: ["messagePartTopology"],
+                message: "incomplete retraction topology must clear body and attachment content"
+            });
+        }
+        if (Object.values(editedParts).some(revisions => revisions.some(revision => revision.text !== null))) {
+            ctx.addIssue({
+                code: "custom",
+                path: ["messageSummaryInfo", "editedParts"],
+                message: "incomplete retraction topology must clear revision text"
+            });
+        }
+        return;
+    }
+
+    const currentPartIndexes = new Set(topology.currentParts.map(part => part.index));
+    if (Object.keys(editedParts).some(partIndex => !currentPartIndexes.has(Number(partIndex)))) {
+        ctx.addIssue({
+            code: "custom",
+            path: ["messageSummaryInfo", "editedParts"],
+            message: "complete retraction topology may retain history only for surviving parts"
+        });
+    }
+}
+
+const ChatMessageSchema = ChatMessageBaseSchema.superRefine(validateMessageContentProjection);
 const GetChatMessagesResult = z.object({ messages: z.array(ChatMessageSchema) }).strict();
 const ChatSchema = z
     .object({
@@ -277,9 +561,10 @@ const ChatSchema = z
     })
     .strict();
 const GetChatResult = z.object({ chat: ChatSchema }).strict();
-const HydratedMessageSchema = ChatMessageSchema.extend({
+const HydratedMessageBaseSchema = ChatMessageBaseSchema.extend({
     chats: z.array(ChatSchema).optional()
 }).strict();
+const HydratedMessageSchema = HydratedMessageBaseSchema.superRefine(validateMessageContentProjection);
 const MessagePageResult = z.object({ messages: z.array(HydratedMessageSchema) }).strict();
 
 const SEARCH_MESSAGES_DEFAULT_LIMIT = 100;
@@ -318,11 +603,13 @@ const BoundedSearchMessagesInput = z
     })
     .strict();
 const BoundedSearchChatSchema = ChatSchema.extend({ guid: z.string().min(1) }).strict();
-const BoundedSearchMessageSchema = HydratedMessageSchema.extend({
+const BoundedSearchMessageSchema = HydratedMessageBaseSchema.extend({
     guid: z.string().min(1),
     chats: z.array(BoundedSearchChatSchema).min(1),
     handle: HandleSchema.nullable()
-}).strict();
+})
+    .strict()
+    .superRefine(validateRcsAttemptCorrelation);
 const BoundedSearchMessagePageResult = z
     .object({ messages: z.array(BoundedSearchMessageSchema).max(BOUNDED_SEARCH_MESSAGES_LIMIT) })
     .strict();
@@ -409,7 +696,12 @@ function serializeChatPage(chats: Record<string, unknown>[], want: Set<string>, 
  * `want` tokens are matched case-sensitively for get-chats (`participants`/`lastMessage`)
  * and lower-cased for get-chat (`participants`/`lastmessage`); pass whichever the caller uses.
  */
-function serializeRcsChat(conv: RcsSidecarConversation, store: RcsReadStore, wantParticipants: boolean, wantLastMessage: boolean): ChatV1 {
+function serializeRcsChat(
+    conv: RcsSidecarConversation,
+    store: RcsReadStore,
+    wantParticipants: boolean,
+    wantLastMessage: boolean
+): ChatV1 {
     const chat = mapRcsConversationToChat(conv, { withParticipants: wantParticipants });
     if (wantLastMessage) {
         const recent = store.listMessages(conv.conversationID, 1); // oldest→newest, so the newest is last
@@ -624,6 +916,7 @@ export function buildReadOperations(deps: ReadOperationDeps): Operation[] {
                                 balloonBundleId: null,
                                 expressiveSendStyleId: null,
                                 threadOriginatorGuid: null,
+                                threadOriginatorPart: null,
                                 partCount: null
                             }
                         ]
@@ -669,9 +962,7 @@ export function buildReadOperations(deps: ReadOperationDeps): Operation[] {
                 if (wantHandle) {
                     const handleIds = [
                         ...new Set(
-                            messages
-                                .map(row => Number(row["handle_id"]))
-                                .filter(id => Number.isFinite(id) && id > 0)
+                            messages.map(row => Number(row["handle_id"])).filter(id => Number.isFinite(id) && id > 0)
                         )
                     ];
                     handlesByRowId = deps.handleReader.getHandlesByRowIds(handleIds);
@@ -731,6 +1022,7 @@ export function buildReadOperations(deps: ReadOperationDeps): Operation[] {
                                 balloonBundleId: null,
                                 expressiveSendStyleId: null,
                                 threadOriginatorGuid: null,
+                                threadOriginatorPart: null,
                                 partCount: null
                             }
                         ]
@@ -775,9 +1067,7 @@ export function buildReadOperations(deps: ReadOperationDeps): Operation[] {
                 if (wantHandle) {
                     const handleIds = [
                         ...new Set(
-                            messages
-                                .map(row => Number(row["handle_id"]))
-                                .filter(id => Number.isFinite(id) && id > 0)
+                            messages.map(row => Number(row["handle_id"])).filter(id => Number.isFinite(id) && id > 0)
                         )
                     ];
                     handlesByRowId = deps.handleReader.getHandlesByRowIds(handleIds);
@@ -839,6 +1129,7 @@ export function buildReadOperations(deps: ReadOperationDeps): Operation[] {
                                 balloonBundleId: null,
                                 expressiveSendStyleId: null,
                                 threadOriginatorGuid: null,
+                                threadOriginatorPart: null,
                                 partCount: null
                             }
                         ]
@@ -872,7 +1163,9 @@ export function buildReadOperations(deps: ReadOperationDeps): Operation[] {
                 let handlesByRowId: Map<number, Record<string, unknown>> | undefined;
                 if (wantHandle) {
                     const handleIds = [
-                        ...new Set(messages.map(row => Number(row["handle_id"])).filter(id => Number.isFinite(id) && id > 0))
+                        ...new Set(
+                            messages.map(row => Number(row["handle_id"])).filter(id => Number.isFinite(id) && id > 0)
+                        )
                     ];
                     handlesByRowId = deps.handleReader.getHandlesByRowIds(handleIds);
                 }
@@ -932,6 +1225,7 @@ export function buildReadOperations(deps: ReadOperationDeps): Operation[] {
                                 balloonBundleId: null,
                                 expressiveSendStyleId: null,
                                 threadOriginatorGuid: null,
+                                threadOriginatorPart: null,
                                 partCount: null,
                                 chats: [
                                     {
@@ -1020,15 +1314,14 @@ export function buildReadOperations(deps: ReadOperationDeps): Operation[] {
             // terminal pages; only `hasMore` tells a client whether to continue immediately.
             handler: (_ctx, input) => {
                 const reader = deps.deletedMessageReader;
-                const wantsContinuation = input.cursor !== undefined || input.continuation === 1;
+                const wantsContinuation = input.cursor !== undefined || input.continuation === 1 || input.ledger === 1;
 
                 if (!wantsContinuation) {
                     // The schema guarantees `after` in this branch. Keep the established soft-tie
                     // expansion and exact response shape for every deployed legacy client.
                     const afterNanos = unixMsToAppleNanos(Math.floor(input.after!));
-                    const rows = !reader || !reader.enabled
-                        ? []
-                        : reader.readAfterMark(afterNanos, DELETED_MESSAGES_MAX).rows;
+                    const rows =
+                        !reader || !reader.enabled ? [] : reader.readAfterMark(afterNanos, DELETED_MESSAGES_MAX).rows;
                     const response: MessageDeletedPageV1 = {
                         deleted: rows.map(r => ({
                             guid: r.guid,
@@ -1074,9 +1367,10 @@ export function buildReadOperations(deps: ReadOperationDeps): Operation[] {
                 const start = input.cursor
                     ? decodeDeletionCursor(input.cursor)!
                     : deletionContinuationFromAfter(input.after!);
-                const page = !reader || !reader.enabled
-                    ? { rows: [], cursor: start, hasMore: false }
-                    : reader.readPageAfter(start, DELETED_MESSAGES_MAX);
+                const page =
+                    !reader || !reader.enabled
+                        ? { rows: [], cursor: start, hasMore: false }
+                        : reader.readPageAfter(start, DELETED_MESSAGES_MAX);
                 const response: MessageDeletedPageV1 = {
                     deleted: page.rows.map(r => ({
                         guid: r.guid,
@@ -1174,7 +1468,9 @@ export function buildReadOperations(deps: ReadOperationDeps): Operation[] {
             summary: "Attachment metadata for a message",
             handler: async (_ctx, input) => {
                 const rows = deps.attachmentReader.getMessageAttachments(input.guid);
-                const dims = deps.attachmentDimensions ? await deps.attachmentDimensions.dimensionsFor(rows) : undefined;
+                const dims = deps.attachmentDimensions
+                    ? await deps.attachmentDimensions.dimensionsFor(rows)
+                    : undefined;
                 return { attachments: rows.map(row => serializeAttachment(row, dims?.get(String(row["guid"])))) };
             }
         })

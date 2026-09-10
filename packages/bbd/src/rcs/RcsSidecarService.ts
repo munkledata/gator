@@ -404,6 +404,7 @@ export class RcsSidecarService implements Service {
     readonly #secret: string;
     #run: ActiveRun | null = null;
     #generation = 0;
+    readonly #requestAuthorityInvalidationListeners = new Set<() => void>();
     /** Shared by every concurrent stop/refresh/start admission for the current run. */
     #stopPromise: Promise<void> | null = null;
     /** Logical precedence: a later stop invalidates every older start/restart continuation. */
@@ -551,8 +552,36 @@ export class RcsSidecarService implements Service {
         return `http://127.0.0.1:${this.#port}`;
     }
 
+    /** Monotonic child-process identity used to bind delayed outbound admissions to one run. */
+    admissionGeneration(): number {
+        return this.#generation;
+    }
+
+    /** Observe the synchronous loss of authority to use the current child and phone namespace. */
+    onRequestAuthorityInvalidated(listener: () => void): () => void {
+        this.#requestAuthorityInvalidationListeners.add(listener);
+        return () => this.#requestAuthorityInvalidationListeners.delete(listener);
+    }
+
+    #invalidateRequestAuthority(): void {
+        for (const listener of [...this.#requestAuthorityInvalidationListeners]) {
+            try {
+                listener();
+            } catch (error) {
+                this.#logSafely(
+                    "error",
+                    () => `rcs sidecar authority invalidation failed; ${formatSafeErrorMetadata(error)}`
+                );
+            }
+        }
+    }
+
+    /** True only while the owned child is still admitted for sidecar requests. */
     isRunning(): boolean {
-        return this.#run != null;
+        const run = this.#run;
+        // An intentional stop retains process ownership until exit/close, but readiness must close
+        // before SIGTERM so callers cannot admit work to a child that refresh is terminating.
+        return run !== null && !run.intentionalStop;
     }
 
     /** The last `GET /status` we observed (null before the first successful poll). */
@@ -730,6 +759,8 @@ export class RcsSidecarService implements Service {
         this.#cancelCookieReplay(run, true);
         run.resolveExit();
         if (!this.#ownsRun(run)) return;
+
+        if (!run.intentionalStop) this.#invalidateRequestAuthority();
 
         const reason = run.errorMetadata ? `process error; ${run.errorMetadata}` : `${status}; ${metadata}`;
         this.#lastExitReason = reason;
@@ -1035,10 +1066,13 @@ export class RcsSidecarService implements Service {
         this.#slowAttempts = 0;
         this.#onSlowLadder = false;
 
-        if (this.#stopPromise) return this.#stopPromise;
         const run = this.#run;
+        if (run && !run.intentionalStop) {
+            run.intentionalStop = true;
+            this.#invalidateRequestAuthority();
+        }
+        if (this.#stopPromise) return this.#stopPromise;
         if (!run) return Promise.resolve();
-        run.intentionalStop = true;
         const stopping = this.#stopRun(run);
         this.#stopPromise = stopping;
         // Closing lifecycle admission also cancels the exact run's probe. Its physical Promise is

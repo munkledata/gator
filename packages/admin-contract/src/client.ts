@@ -89,6 +89,7 @@ import type {
 } from "./contracts";
 import {
     DEVICE_CREDENTIAL_SCOPE_VALUES,
+    isDeviceCredentialToken,
     isDeviceCredentialScope,
     type DeviceCredentialScope
 } from "./deviceCredentials";
@@ -141,11 +142,7 @@ import {
 
 export type AdminContractMethod = "GET" | "POST" | "PUT" | "DELETE";
 
-export type AdminContractTransport = (
-    method: AdminContractMethod,
-    path: string,
-    body?: unknown
-) => Promise<unknown>;
+export type AdminContractTransport = (method: AdminContractMethod, path: string, body?: unknown) => Promise<unknown>;
 
 /** Safe, stable UI error for a request or response that disagrees with the shared contract. */
 export class AdminContractViolationError extends Error {
@@ -177,8 +174,7 @@ function hasExactOwnKeys(
     optional: readonly string[] = []
 ): boolean {
     const allowed = new Set([...required, ...optional]);
-    return required.every(key => Object.hasOwn(value, key)) &&
-        Object.keys(value).every(key => allowed.has(key));
+    return required.every(key => Object.hasOwn(value, key)) && Object.keys(value).every(key => allowed.has(key));
 }
 
 type UnknownGuard = (value: unknown) => boolean;
@@ -215,20 +211,15 @@ const isPositiveConfigInteger: UnknownGuard = value =>
 const isRcsPingMinutes: UnknownGuard = value =>
     typeof value === "number" && Number.isInteger(value) && value >= 1 && value <= 239;
 const isCloudflareDdnsIntervalSeconds: UnknownGuard = value =>
-    typeof value === "number" &&
-    Number.isInteger(value) &&
-    value >= 60 &&
-    value <= 2_147_483;
-const oneOfConfigStrings = (values: ReadonlySet<string>): UnknownGuard =>
-    value => typeof value === "string" && values.has(value);
+    typeof value === "number" && Number.isInteger(value) && value >= 60 && value <= 2_147_483;
+const oneOfConfigStrings =
+    (values: ReadonlySet<string>): UnknownGuard =>
+    value =>
+        typeof value === "string" && values.has(value);
 const isAutoStartMethod = oneOfConfigStrings(new Set(["unset", "login-item"]));
-const isLegacyAutoStartMethodAlias = oneOfConfigStrings(
-    new Set(["unset", "login-item", "none", "launch-agent"])
-);
+const isLegacyAutoStartMethodAlias = oneOfConfigStrings(new Set(["unset", "login-item", "none", "launch-agent"]));
 const isTunnelProvider = oneOfConfigStrings(new Set(["zrok", "lan", "none"]));
-const isLegacyTunnelProviderAlias = oneOfConfigStrings(
-    new Set(["cloudflare", "zrok", "lan", "none"])
-);
+const isLegacyTunnelProviderAlias = oneOfConfigStrings(new Set(["cloudflare", "zrok", "lan", "none"]));
 const isTlsMode = oneOfConfigStrings(new Set(["self-signed", "letsencrypt", "custom"]));
 const isMessageBackupDestinationType = oneOfConfigStrings(new Set(["folder", "smb"]));
 const isMessageBackupInterval = oneOfConfigStrings(new Set(["hourly", "daily", "weekly"]));
@@ -257,6 +248,7 @@ const isPublicNotificationConfig: UnknownGuard = value => {
 const REQUIRED_CONFIG_RESULT_GUARDS: Readonly<Record<string, UnknownGuard>> = {
     configSchemaVersion: value => value === 1,
     setupState: oneOfConfigStrings(new Set(["required", "complete"])),
+    passwordConfigured: isConfigBoolean,
     socketPort: isConfigPort,
     serverAddress: isConfigString,
     autoCaffeinate: isConfigBoolean,
@@ -380,24 +372,17 @@ function isJsonDataValue(value: unknown, ancestors = new WeakSet<object>()): boo
             valid = Object.hasOwn(value, index) && isJsonDataValue(value[index], ancestors);
         }
     } else {
-        valid = Object.keys(value).every(key =>
-            isJsonDataValue((value as Record<string, unknown>)[key], ancestors)
-        );
+        valid = Object.keys(value).every(key => isJsonDataValue((value as Record<string, unknown>)[key], ancestors));
     }
     ancestors.delete(value);
     return valid;
 }
 
 const isConfigPatch: RuntimeGuard<ConfigPatch> = (value: unknown): value is ConfigPatch =>
-    isRecord(value) &&
-    hasOnlyAcceptedConfigPatchKeys(value) &&
-    isJsonDataValue(value);
+    isRecord(value) && hasOnlyAcceptedConfigPatchKeys(value) && isJsonDataValue(value);
 
 const isNonNegativeSafeInteger = (value: unknown): value is number =>
-    typeof value === "number" &&
-    Number.isInteger(value) &&
-    value >= 0 &&
-    value <= Number.MAX_SAFE_INTEGER;
+    typeof value === "number" && Number.isInteger(value) && value >= 0 && value <= Number.MAX_SAFE_INTEGER;
 
 const CONFIG_AUTHORITY_GENERATION_PATTERN =
     /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/;
@@ -409,9 +394,7 @@ const isConfigAuthority: RuntimeGuard<ConfigAuthority> = (value): value is Confi
     CONFIG_AUTHORITY_GENERATION_PATTERN.test(value.generation) &&
     isNonNegativeSafeInteger(value.revision);
 
-const isConfigSnapshotResult: RuntimeGuard<ConfigSnapshotResult> = (
-    value
-): value is ConfigSnapshotResult =>
+const isConfigSnapshotResult: RuntimeGuard<ConfigSnapshotResult> = (value): value is ConfigSnapshotResult =>
     isRecord(value) &&
     hasExactOwnKeys(value, ["authority", "config"]) &&
     isConfigAuthority(value.authority) &&
@@ -424,20 +407,16 @@ const isAdminHealthService = (value: unknown): boolean => {
         !hasExactOwnKeys(value, ["ok", "classification"]) ||
         !isRecord(value.classification) ||
         !hasExactOwnKeys(value.classification, ["state", "requirement"]) ||
-        (value.classification.requirement !== "required" &&
-            value.classification.requirement !== "optional")
+        (value.classification.requirement !== "required" && value.classification.requirement !== "optional")
     ) {
         return false;
     }
     return value.ok
         ? value.classification.state === "healthy"
-        : value.classification.state === "degraded" ||
-              value.classification.state === "unhealthy";
+        : value.classification.state === "degraded" || value.classification.state === "unhealthy";
 };
 
-const isAdminHealthResult: RuntimeGuard<AdminHealthResult> = (
-    value
-): value is AdminHealthResult => {
+const isAdminHealthResult: RuntimeGuard<AdminHealthResult> = (value): value is AdminHealthResult => {
     if (
         !isRecord(value) ||
         !hasExactOwnKeys(value, ["ready", "state", "services"]) ||
@@ -448,8 +427,9 @@ const isAdminHealthResult: RuntimeGuard<AdminHealthResult> = (
         return false;
     }
     const services = Object.entries(value.services);
-    return services.length <= 64 && services.every(([name, status]) =>
-        name.length >= 1 && name.length <= 128 && isAdminHealthService(status)
+    return (
+        services.length <= 64 &&
+        services.every(([name, status]) => name.length >= 1 && name.length <= 128 && isAdminHealthService(status))
     );
 };
 
@@ -461,19 +441,19 @@ const isDeviceSummary: RuntimeGuard<DeviceSummary> = (value: unknown): value is 
     if (!isRecord(value) || !hasExactOwnKeys(value, ["id", "name", "provider", "createdAt"], ["lastActiveAt"])) {
         return false;
     }
-    return typeof value.id === "string" &&
+    return (
+        typeof value.id === "string" &&
         value.id.length >= 1 &&
         value.id.length <= 256 &&
         typeof value.name === "string" &&
         (value.provider === "fcm" || value.provider === "webpush") &&
         isNonNegativeSafeInteger(value.createdAt) &&
-        (value.lastActiveAt === undefined || isNonNegativeSafeInteger(value.lastActiveAt));
+        (value.lastActiveAt === undefined || isNonNegativeSafeInteger(value.lastActiveAt))
+    );
 };
 
 const isListDevicesResult: RuntimeGuard<ListDevicesResult> = (value: unknown): value is ListDevicesResult =>
-    isRecord(value) &&
-    hasExactOwnKeys(value, ["devices"]) &&
-    isDenseArray(value.devices, isDeviceSummary);
+    isRecord(value) && hasExactOwnKeys(value, ["devices"]) && isDenseArray(value.devices, isDeviceSummary);
 
 const isSendTestNotificationResult: RuntimeGuard<SendTestNotificationResult> = (
     value: unknown
@@ -512,9 +492,7 @@ const isPurgeDevicesResult: RuntimeGuard<PurgeDevicesResult> = (value: unknown):
     Number.isInteger(value.removed) &&
     value.removed >= 0;
 
-const DEVICE_CREDENTIAL_UUID =
-    /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-const DEVICE_CREDENTIAL_TOKEN = /^bbd_device_v1_[A-Za-z0-9_-]{43}$/;
+const DEVICE_CREDENTIAL_UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 const isDeviceCredentialScopes = (value: unknown): value is DeviceCredentialScope[] =>
     Array.isArray(value) &&
@@ -558,9 +536,7 @@ const isIssueDeviceCredentialInput: RuntimeGuard<IssueDeviceCredentialInput> = (
     value.name === value.name.trim() &&
     isDeviceCredentialScopes(value.scopes);
 
-const isRawIssueDeviceCredentialInput = (
-    value: unknown
-): value is { name: string; scopes: DeviceCredentialScope[] } =>
+const isRawIssueDeviceCredentialInput = (value: unknown): value is { name: string; scopes: DeviceCredentialScope[] } =>
     isRecord(value) &&
     hasExactOwnKeys(value, ["name", "scopes"]) &&
     typeof value.name === "string" &&
@@ -574,8 +550,7 @@ const isIssueDeviceCredentialResult: RuntimeGuard<IssueDeviceCredentialResult> =
     isRecord(value) &&
     hasExactOwnKeys(value, ["credential", "token"]) &&
     isDeviceCredentialSummary(value.credential) &&
-    typeof value.token === "string" &&
-    DEVICE_CREDENTIAL_TOKEN.test(value.token);
+    isDeviceCredentialToken(value.token);
 
 const isRevokeDeviceCredentialInput: RuntimeGuard<RevokeDeviceCredentialInput> = (
     value: unknown
@@ -605,9 +580,7 @@ const isGenerateVapidKeysResult: RuntimeGuard<GenerateVapidKeysResult> = (
     value.publicKey.length >= 1 &&
     value.publicKey.length <= 512;
 
-const isWebPushMutationResult: RuntimeGuard<WebPushMutationResult> = (
-    value: unknown
-): value is WebPushMutationResult =>
+const isWebPushMutationResult: RuntimeGuard<WebPushMutationResult> = (value: unknown): value is WebPushMutationResult =>
     isRecord(value) && hasExactOwnKeys(value, ["success"]) && value.success === true;
 
 const isBoundedString = (value: unknown, maximum: number): value is string =>
@@ -622,17 +595,10 @@ const isEnvironmentInfo: RuntimeGuard<EnvironmentInfo> = (value): value is Envir
     typeof value.findmyNeedsKeys === "boolean" &&
     typeof value.isMinMonterey === "boolean";
 
-const ADMIN_CAPABILITY_DEPLOYMENT_MODES = new Set<string>(
-    ADMIN_CAPABILITY_DEPLOYMENT_MODE_VALUES
-);
-const ADMIN_CAPABILITY_UNAVAILABLE_REASONS = new Set<string>(
-    ADMIN_CAPABILITY_UNAVAILABLE_REASON_VALUES
-);
+const ADMIN_CAPABILITY_DEPLOYMENT_MODES = new Set<string>(ADMIN_CAPABILITY_DEPLOYMENT_MODE_VALUES);
+const ADMIN_CAPABILITY_UNAVAILABLE_REASONS = new Set<string>(ADMIN_CAPABILITY_UNAVAILABLE_REASON_VALUES);
 
-const hasExactOrderedStringValues = (
-    value: unknown,
-    expected: readonly string[]
-): boolean =>
+const hasExactOrderedStringValues = (value: unknown, expected: readonly string[]): boolean =>
     isDenseArray(value, (item): item is string => typeof item === "string") &&
     value.length === expected.length &&
     value.every((item, index) => item === expected[index]);
@@ -658,8 +624,7 @@ const isAdminCapabilityMatrixResult: RuntimeGuard<AdminCapabilityMatrixResult> =
             value.runtime.architecture !== "other") ||
         typeof value.runtime.deploymentMode !== "string" ||
         !ADMIN_CAPABILITY_DEPLOYMENT_MODES.has(value.runtime.deploymentMode) ||
-        (value.runtime.primaryListener !== "loopback" &&
-            value.runtime.primaryListener !== "all_interfaces") ||
+        (value.runtime.primaryListener !== "loopback" && value.runtime.primaryListener !== "all_interfaces") ||
         typeof value.runtime.localAdminAvailable !== "boolean" ||
         !isDenseArray(value.capabilities, (entry): entry is Record<string, unknown> => isRecord(entry)) ||
         value.capabilities.length !== ADMIN_CAPABILITY_DEFINITIONS.length
@@ -701,17 +666,14 @@ const isAdminCapabilityMatrixResult: RuntimeGuard<AdminCapabilityMatrixResult> =
             value.runtime as unknown as AdminCapabilityRuntime
         );
         if (staticUnavailableReason) {
-            return entry.availability === "unavailable" &&
-                entry.unavailableReason === staticUnavailableReason;
+            return entry.availability === "unavailable" && entry.unavailableReason === staticUnavailableReason;
         }
-        const requiredRuntimeUnavailableReason =
-            requiredRuntimeUnavailableReasonForCapability(
-                expected.id,
-                value.runtime as unknown as AdminCapabilityRuntime
-            );
+        const requiredRuntimeUnavailableReason = requiredRuntimeUnavailableReasonForCapability(
+            expected.id,
+            value.runtime as unknown as AdminCapabilityRuntime
+        );
         if (requiredRuntimeUnavailableReason) {
-            return entry.availability === "unavailable" &&
-                entry.unavailableReason === requiredRuntimeUnavailableReason;
+            return entry.availability === "unavailable" && entry.unavailableReason === requiredRuntimeUnavailableReason;
         }
         if (entry.availability === "available") return entry.unavailableReason === null;
         if (
@@ -731,9 +693,7 @@ const isAdminCapabilityMatrixResult: RuntimeGuard<AdminCapabilityMatrixResult> =
     });
 };
 
-const isRuntimeIdentityResult: RuntimeGuard<RuntimeIdentityResult> = (
-    value
-): value is RuntimeIdentityResult => {
+const isRuntimeIdentityResult: RuntimeGuard<RuntimeIdentityResult> = (value): value is RuntimeIdentityResult => {
     if (
         !isRecord(value) ||
         !hasExactOwnKeys(value, ["computerId", "imessageAccount"]) ||
@@ -745,17 +705,18 @@ const isRuntimeIdentityResult: RuntimeGuard<RuntimeIdentityResult> = (
 
     const account = value.imessageAccount;
     if (account.status === "detected") {
-        return hasExactOwnKeys(account, ["status", "address"]) &&
-            isBoundedString(account.address, RUNTIME_IDENTITY_IMESSAGE_ADDRESS_MAX_LENGTH);
+        return (
+            hasExactOwnKeys(account, ["status", "address"]) &&
+            isBoundedString(account.address, RUNTIME_IDENTITY_IMESSAGE_ADDRESS_MAX_LENGTH)
+        );
     }
-    return (account.status === "not_detected" || account.status === "unavailable") &&
-        hasExactOwnKeys(account, ["status"]);
+    return (
+        (account.status === "not_detected" || account.status === "unavailable") && hasExactOwnKeys(account, ["status"])
+    );
 };
 
 const KEEP_AWAKE_RUNTIME_STATE_SET = new Set<string>(KEEP_AWAKE_RUNTIME_STATES);
-const isKeepAwakeRuntimeStatus: RuntimeGuard<KeepAwakeRuntimeStatus> = (
-    value
-): value is KeepAwakeRuntimeStatus =>
+const isKeepAwakeRuntimeStatus: RuntimeGuard<KeepAwakeRuntimeStatus> = (value): value is KeepAwakeRuntimeStatus =>
     isRecord(value) &&
     hasExactOwnKeys(value, ["configuredEnabled", "state"]) &&
     typeof value.configuredEnabled === "boolean" &&
@@ -763,9 +724,7 @@ const isKeepAwakeRuntimeStatus: RuntimeGuard<KeepAwakeRuntimeStatus> = (
     KEEP_AWAKE_RUNTIME_STATE_SET.has(value.state);
 
 const AUTO_START_RUNTIME_STATE_SET = new Set<string>(AUTO_START_RUNTIME_STATES);
-const isAutoStartRuntimeStatus: RuntimeGuard<AutoStartRuntimeStatus> = (
-    value
-): value is AutoStartRuntimeStatus => {
+const isAutoStartRuntimeStatus: RuntimeGuard<AutoStartRuntimeStatus> = (value): value is AutoStartRuntimeStatus => {
     if (
         !isRecord(value) ||
         !hasExactOwnKeys(value, ["configuredMethod", "state"]) ||
@@ -776,17 +735,21 @@ const isAutoStartRuntimeStatus: RuntimeGuard<AutoStartRuntimeStatus> = (
     }
     if (value.configuredMethod === null) return value.state === "not_reconciled";
     if (value.configuredMethod === "login-item") {
-        return value.state === "reconciling" ||
+        return (
+            value.state === "reconciling" ||
             value.state === "enabled_next_login" ||
             value.state === "program_unavailable" ||
             value.state === "failed" ||
-            value.state === "outcome_unconfirmed";
+            value.state === "outcome_unconfirmed"
+        );
     }
     if (value.configuredMethod === "unset") {
-        return value.state === "reconciling" ||
+        return (
+            value.state === "reconciling" ||
             value.state === "disabled_next_login" ||
             value.state === "failed" ||
-            value.state === "outcome_unconfirmed";
+            value.state === "outcome_unconfirmed"
+        );
     }
     return false;
 };
@@ -799,7 +762,7 @@ const isFcmStatus: RuntimeGuard<FcmStatus> = (value): value is FcmStatus => {
         typeof value.oauthClientConfigured !== "boolean" ||
         !(value.projectId === null || isBoundedString(value.projectId, 256)) ||
         !(value.clientEmail === null || isBoundedString(value.clientEmail, 512)) ||
-        ((value.projectId === null) !== (value.clientEmail === null))
+        (value.projectId === null) !== (value.clientEmail === null)
     ) {
         return false;
     }
@@ -816,9 +779,7 @@ const isWebPushStatus: RuntimeGuard<WebPushStatus> = (value): value is WebPushSt
     value.subject.length <= 2_048 &&
     (!value.configured || value.publicKey !== null);
 
-const isAttachmentCacheInfo: RuntimeGuard<AttachmentCacheInfo> = (
-    value
-): value is AttachmentCacheInfo =>
+const isAttachmentCacheInfo: RuntimeGuard<AttachmentCacheInfo> = (value): value is AttachmentCacheInfo =>
     isRecord(value) &&
     hasExactOwnKeys(value, ["count", "size"]) &&
     isNonNegativeSafeInteger(value.count) &&
@@ -836,25 +797,24 @@ const isAttachmentCacheClearResult: RuntimeGuard<AttachmentCacheClearResult> = (
     (value.removed !== 0 || value.bytesFreed === 0);
 
 const isStatisticsRange = (value: unknown): value is StatisticsSnapshotInput["range"] =>
-    value === "all-time" || value === "today" || value === "7-days" ||
-    value === "30-days" || value === "365-days";
+    value === "all-time" || value === "today" || value === "7-days" || value === "30-days" || value === "365-days";
 
 const isStatisticsSnapshotResult = (
     value: unknown,
     expectedRange: StatisticsSnapshotInput["range"]
 ): value is StatisticsSnapshotResult =>
     isRecord(value) &&
-    hasExactOwnKeys(value, [
-        "range", "after", "messageCount", "imageCount", "videoCount", "topGroup", "bestFriend"
-    ]) &&
+    hasExactOwnKeys(value, ["range", "after", "messageCount", "imageCount", "videoCount", "topGroup", "bestFriend"]) &&
     value.range === expectedRange &&
     isStatisticsRange(value.range) &&
     (value.range === "all-time" ? value.after === null : isNonNegativeSafeInteger(value.after)) &&
     isNonNegativeSafeInteger(value.messageCount) &&
     isNonNegativeSafeInteger(value.imageCount) &&
     isNonNegativeSafeInteger(value.videoCount) &&
-    typeof value.topGroup === "string" && value.topGroup.length <= 2_048 &&
-    typeof value.bestFriend === "string" && value.bestFriend.length <= 2_048;
+    typeof value.topGroup === "string" &&
+    value.topGroup.length <= 2_048 &&
+    typeof value.bestFriend === "string" &&
+    value.bestFriend.length <= 2_048;
 
 const isSetFcmServiceAccountInput: RuntimeGuard<SetFcmServiceAccountInput> = (
     value
@@ -872,15 +832,11 @@ type FcmOwnDataValue = { ok: true; value: unknown } | { ok: false };
 function fcmOwnDataValue(record: Record<string, unknown>, key: string): FcmOwnDataValue {
     const descriptor = Object.getOwnPropertyDescriptor(record, key);
     if (!descriptor) return { ok: true, value: undefined };
-    return Object.hasOwn(descriptor, "value")
-        ? { ok: true, value: descriptor.value }
-        : { ok: false };
+    return Object.hasOwn(descriptor, "value") ? { ok: true, value: descriptor.value } : { ok: false };
 }
 
 /** Parse and detach the three credential fields from a Firebase service-account file or record. */
-export function parseFcmServiceAccountCredential(
-    input: unknown
-): SetFcmServiceAccountInput | null {
+export function parseFcmServiceAccountCredential(input: unknown): SetFcmServiceAccountInput | null {
     try {
         let value = input;
         if (typeof input === "string") {
@@ -888,7 +844,8 @@ export function parseFcmServiceAccountCredential(
                 input.length > FCM_SERVICE_ACCOUNT_FILE_MAX_BYTES ||
                 new TextEncoder().encode(input).byteLength > FCM_SERVICE_ACCOUNT_FILE_MAX_BYTES ||
                 input.trim() === ""
-            ) return null;
+            )
+                return null;
             value = JSON.parse(input) as unknown;
         }
         if (!isRecord(value)) return null;
@@ -908,7 +865,8 @@ export function parseFcmServiceAccountCredential(
             !camelClientEmail.ok ||
             !snakePrivateKey.ok ||
             !camelPrivateKey.ok
-        ) return null;
+        )
+            return null;
 
         const candidate = {
             projectId: snakeProjectId.value ?? camelProjectId.value,
@@ -930,15 +888,11 @@ const isSetFcmServiceAccountResult: RuntimeGuard<SetFcmServiceAccountResult> = (
     isBoundedString(value.projectId, 256) &&
     isBoundedString(value.clientEmail, 512);
 
-const isFcmMutationResult: RuntimeGuard<FcmMutationResult> = (
-    value: unknown
-): value is FcmMutationResult =>
+const isFcmMutationResult: RuntimeGuard<FcmMutationResult> = (value: unknown): value is FcmMutationResult =>
     isRecord(value) && hasExactOwnKeys(value, ["success"]) && value.success === true;
 
 const isPublicIpResult: RuntimeGuard<PublicIpResult> = (value): value is PublicIpResult =>
-    isRecord(value) &&
-    hasExactOwnKeys(value, ["ip"]) &&
-    (value.ip === null || isCanonicalGloballyPublicIpv4(value.ip));
+    isRecord(value) && hasExactOwnKeys(value, ["ip"]) && (value.ip === null || isCanonicalGloballyPublicIpv4(value.ip));
 
 const isCloudflareDdnsSyncResult: RuntimeGuard<CloudflareDdnsSyncResult> = (
     value
@@ -956,31 +910,23 @@ const isCloudflareDdnsSyncResult: RuntimeGuard<CloudflareDdnsSyncResult> = (
     }
     if (!value.changed && hasExactOwnKeys(value, ["ok", "changed", "message"])) return true;
     if (!value.changed) {
-        return hasExactOwnKeys(value, ["ok", "changed", "ip", "record", "message"]) &&
+        return (
+            hasExactOwnKeys(value, ["ok", "changed", "ip", "record", "message"]) &&
             isCanonicalGloballyPublicIpv4(value.ip) &&
-            isBoundedString(value.record, 253);
+            isBoundedString(value.record, 253)
+        );
     }
-    return hasExactOwnKeys(
-        value,
-        ["ok", "changed", "ip", "record", "message"],
-        ["previous"]
-    ) &&
+    return (
+        hasExactOwnKeys(value, ["ok", "changed", "ip", "record", "message"], ["previous"]) &&
         isCanonicalGloballyPublicIpv4(value.ip) &&
         isBoundedString(value.record, 253) &&
-        (value.previous === undefined || (
-            typeof value.previous === "string" && value.previous.length <= 45
-        ));
+        (value.previous === undefined || (typeof value.previous === "string" && value.previous.length <= 45))
+    );
 };
 
 const isActivateLanResult: RuntimeGuard<ActivateLanResult> = (value): value is ActivateLanResult =>
     isRecord(value) &&
-    hasExactOwnKeys(value, [
-        "success",
-        "serverAddress",
-        "proxyService",
-        "tunnelProvider",
-        "restartRequired"
-    ]) &&
+    hasExactOwnKeys(value, ["success", "serverAddress", "proxyService", "tunnelProvider", "restartRequired"]) &&
     value.success === true &&
     isCanonicalLanServerAddress(value.serverAddress) &&
     value.proxyService === "lan-url" &&
@@ -994,15 +940,7 @@ const isZrokStartResult: RuntimeGuard<ZrokStartResult> = (value): value is ZrokS
         typeof value.running !== "boolean" ||
         typeof value.available !== "boolean" ||
         typeof value.readiness !== "string" ||
-        ![
-            "disabled",
-            "unavailable",
-            "ready",
-            "timed_out",
-            "exited",
-            "error",
-            "stopped"
-        ].includes(value.readiness) ||
+        !["disabled", "unavailable", "ready", "timed_out", "exited", "error", "stopped"].includes(value.readiness) ||
         (value.url !== null && !isCredentialFreeHttpsUrl(value.url))
     ) {
         return false;
@@ -1027,10 +965,7 @@ function checkedFcmOAuthClientInput(operation: string, input: unknown): SetFcmOA
         };
         const clientId = normalize(detached.clientId, 2_048);
         const clientSecret = normalize(detached.clientSecret, 4_096);
-        if (
-            clientId !== undefined &&
-            (clientId.length > 1_024 || !/^[A-Za-z0-9._-]+$/.test(clientId))
-        ) {
+        if (clientId !== undefined && (clientId.length > 1_024 || !/^[A-Za-z0-9._-]+$/.test(clientId))) {
             throw new Error("invalid input");
         }
         return {
@@ -1059,14 +994,18 @@ const isStartFirebaseSetupResult: RuntimeGuard<StartFirebaseSetupResult> = (
 ): value is StartFirebaseSetupResult => {
     if (!isRecord(value)) return false;
     if (value.success === true) {
-        return hasExactOwnKeys(value, ["success", "url"]) &&
+        return (
+            hasExactOwnKeys(value, ["success", "url"]) &&
             isBoundedString(value.url, 2_048) &&
-            isGoogleFirebaseConsentUrl(value.url);
+            isGoogleFirebaseConsentUrl(value.url)
+        );
     }
-    return value.success === false &&
+    return (
+        value.success === false &&
         hasExactOwnKeys(value, ["success", "message"]) &&
         typeof value.message === "string" &&
-        FIREBASE_SETUP_FAILURE_MESSAGES.has(value.message);
+        FIREBASE_SETUP_FAILURE_MESSAGES.has(value.message)
+    );
 };
 
 type NonErrorFirebaseSetupState = Exclude<FirebaseSetupState, { status: "error" }>;
@@ -1113,17 +1052,22 @@ function checkedFirebaseSetupState(operation: string, value: unknown): FirebaseS
 }
 
 const isContact: RuntimeGuard<Contact> = (value: unknown): value is Contact => {
-    if (!isRecord(value) || !hasExactOwnKeys(value, [
-        "id",
-        "displayName",
-        "firstName",
-        "lastName",
-        "phoneNumbers",
-        "emails",
-        "hasAvatar",
-        "avatarEtag"
-    ])) return false;
-    return typeof value.id === "string" &&
+    if (
+        !isRecord(value) ||
+        !hasExactOwnKeys(value, [
+            "id",
+            "displayName",
+            "firstName",
+            "lastName",
+            "phoneNumbers",
+            "emails",
+            "hasAvatar",
+            "avatarEtag"
+        ])
+    )
+        return false;
+    return (
+        typeof value.id === "string" &&
         value.id.length >= 1 &&
         typeof value.displayName === "string" &&
         (value.firstName === null || typeof value.firstName === "string") &&
@@ -1131,15 +1075,12 @@ const isContact: RuntimeGuard<Contact> = (value: unknown): value is Contact => {
         isDenseArray(value.phoneNumbers, (item): item is string => typeof item === "string") &&
         isDenseArray(value.emails, (item): item is string => typeof item === "string") &&
         typeof value.hasAvatar === "boolean" &&
-        (value.avatarEtag === null || (
-            typeof value.avatarEtag === "string" && /^[a-f0-9]{40}$/.test(value.avatarEtag)
-        ));
+        (value.avatarEtag === null || (typeof value.avatarEtag === "string" && /^[a-f0-9]{40}$/.test(value.avatarEtag)))
+    );
 };
 
 const isContactsResult: RuntimeGuard<ContactsResult> = (value: unknown): value is ContactsResult =>
-    isRecord(value) &&
-    hasExactOwnKeys(value, ["contacts"]) &&
-    isDenseArray(value.contacts, isContact);
+    isRecord(value) && hasExactOwnKeys(value, ["contacts"]) && isDenseArray(value.contacts, isContact);
 
 const PERMISSION_STATUSES = new Set(["authorized", "denied", "restricted", "not determined"]);
 const isContactPermissionResult: RuntimeGuard<ContactPermissionResult> = (
@@ -1159,9 +1100,7 @@ const isPermissionStatus = (value: unknown): value is PermissionsResult[number] 
     typeof value.pass === "boolean";
 
 const isPermissionsResult: RuntimeGuard<PermissionsResult> = (value): value is PermissionsResult =>
-    Array.isArray(value) &&
-    value.length <= MAX_RUNTIME_STATUS_ITEMS &&
-    isDenseArray(value, isPermissionStatus);
+    Array.isArray(value) && value.length <= MAX_RUNTIME_STATUS_ITEMS && isDenseArray(value, isPermissionStatus);
 
 const isPrivateApiRequirement = (value: unknown): value is PrivateApiRequirementsResult[number] =>
     isRecord(value) &&
@@ -1177,21 +1116,23 @@ const isPrivateApiRequirement = (value: unknown): value is PrivateApiRequirement
 const isPrivateApiRequirementsResult: RuntimeGuard<PrivateApiRequirementsResult> = (
     value
 ): value is PrivateApiRequirementsResult =>
-    Array.isArray(value) &&
-    value.length <= MAX_RUNTIME_STATUS_ITEMS &&
-    isDenseArray(value, isPrivateApiRequirement);
+    Array.isArray(value) && value.length <= MAX_RUNTIME_STATUS_ITEMS && isDenseArray(value, isPrivateApiRequirement);
 
 const isPrivateApiStatus: RuntimeGuard<PrivateApiStatus> = (value): value is PrivateApiStatus => {
-    if (!isRecord(value) || !hasExactOwnKeys(value, [
-        "available",
-        "connected",
-        "enabled",
-        "unavailable_reason",
-        "ft_available",
-        "ft_connected",
-        "ft_enabled",
-        "ft_unavailable_reason"
-    ])) return false;
+    if (
+        !isRecord(value) ||
+        !hasExactOwnKeys(value, [
+            "available",
+            "connected",
+            "enabled",
+            "unavailable_reason",
+            "ft_available",
+            "ft_connected",
+            "ft_enabled",
+            "ft_unavailable_reason"
+        ])
+    )
+        return false;
     if (
         typeof value.available !== "boolean" ||
         typeof value.connected !== "boolean" ||
@@ -1199,63 +1140,59 @@ const isPrivateApiStatus: RuntimeGuard<PrivateApiStatus> = (value): value is Pri
         typeof value.ft_available !== "boolean" ||
         typeof value.ft_connected !== "boolean" ||
         typeof value.ft_enabled !== "boolean"
-    ) return false;
+    )
+        return false;
     const messagesReasonValid = value.available
         ? value.unavailable_reason === null
         : value.unavailable_reason === "trusted_helper_unavailable";
     const faceTimeReasonValid = value.ft_available
         ? value.ft_unavailable_reason === null
         : value.ft_unavailable_reason === "trusted_helper_unavailable";
-    return messagesReasonValid &&
+    return (
+        messagesReasonValid &&
         faceTimeReasonValid &&
         (!value.connected || value.available) &&
-        (!value.ft_connected || value.ft_available);
+        (!value.ft_connected || value.ft_available)
+    );
 };
 
 const HELPER_TARGETS = new Set(["Messages", "FaceTime"]);
 const isHelperTarget = (value: unknown): value is ReinjectHelperResult["injected"][number] =>
     typeof value === "string" && HELPER_TARGETS.has(value);
 
-const isHelperTargetList = (
-    value: unknown
-): value is ReinjectHelperResult["injected"] =>
+const isHelperTargetList = (value: unknown): value is ReinjectHelperResult["injected"] =>
     Array.isArray(value) &&
     value.length <= 2 &&
     isDenseArray(value, isHelperTarget) &&
     new Set(value).size === value.length;
 
-const isReinjectHelperResult: RuntimeGuard<ReinjectHelperResult> = (
-    value
-): value is ReinjectHelperResult => {
-    if (!isRecord(value) || !hasExactOwnKeys(value, [
-        "success",
-        "injected",
-        "skipped",
-        "unavailable_reason"
-    ])) return false;
+const isReinjectHelperResult: RuntimeGuard<ReinjectHelperResult> = (value): value is ReinjectHelperResult => {
+    if (!isRecord(value) || !hasExactOwnKeys(value, ["success", "injected", "skipped", "unavailable_reason"]))
+        return false;
     if (value.success === false) {
-        return Array.isArray(value.injected) &&
+        return (
+            Array.isArray(value.injected) &&
             value.injected.length === 0 &&
             isDenseArray(value.injected, isHelperTarget) &&
             Array.isArray(value.skipped) &&
             value.skipped.length === 0 &&
             isDenseArray(value.skipped, isHelperTarget) &&
-            value.unavailable_reason === "trusted_helper_unavailable";
+            value.unavailable_reason === "trusted_helper_unavailable"
+        );
     }
     if (
         value.success !== true ||
         value.unavailable_reason !== null ||
         !isHelperTargetList(value.injected) ||
         !isHelperTargetList(value.skipped)
-    ) return false;
+    )
+        return false;
     const injected = new Set(value.injected);
     return !value.skipped.some(target => injected.has(target));
 };
 
 const TLS_CERTIFICATE_SOURCES = new Set(["self-signed", "letsencrypt", "custom"]);
-const isTlsCertificateSource = (
-    value: unknown
-): value is TlsRuntimeStatus["configuredCertificateSource"] =>
+const isTlsCertificateSource = (value: unknown): value is TlsRuntimeStatus["configuredCertificateSource"] =>
     typeof value === "string" && TLS_CERTIFICATE_SOURCES.has(value);
 
 const isTlsPort = (value: unknown): value is number =>
@@ -1270,9 +1207,7 @@ const isCanonicalIsoDateTime = (value: unknown): value is string =>
     Number.isFinite(Date.parse(value)) &&
     new Date(value).toISOString() === value;
 
-const isTlsCertificateSummary = (
-    value: unknown
-): value is NonNullable<TlsRuntimeStatus["certificate"]> =>
+const isTlsCertificateSummary = (value: unknown): value is NonNullable<TlsRuntimeStatus["certificate"]> =>
     isRecord(value) &&
     hasExactOwnKeys(value, ["domain", "certExpiry", "issuer", "subjectAltName"]) &&
     isNullableBoundedString(value.domain, 2_048) &&
@@ -1281,19 +1216,23 @@ const isTlsCertificateSummary = (
     isNullableBoundedString(value.subjectAltName, 32_768);
 
 const isTlsRuntimeStatus: RuntimeGuard<TlsRuntimeStatus> = (value): value is TlsRuntimeStatus => {
-    if (!isRecord(value) || !hasExactOwnKeys(value, [
-        "configuredEnabled",
-        "configuredPort",
-        "configuredMode",
-        "configuredCertificateSource",
-        "serving",
-        "boundPort",
-        "effectiveCertificateSource",
-        "certificate",
-        "fallback",
-        "degraded",
-        "restartRequired"
-    ])) return false;
+    if (
+        !isRecord(value) ||
+        !hasExactOwnKeys(value, [
+            "configuredEnabled",
+            "configuredPort",
+            "configuredMode",
+            "configuredCertificateSource",
+            "serving",
+            "boundPort",
+            "effectiveCertificateSource",
+            "certificate",
+            "fallback",
+            "degraded",
+            "restartRequired"
+        ])
+    )
+        return false;
     if (
         typeof value.configuredEnabled !== "boolean" ||
         !isTlsPort(value.configuredPort) ||
@@ -1306,7 +1245,8 @@ const isTlsRuntimeStatus: RuntimeGuard<TlsRuntimeStatus> = (value): value is Tls
         typeof value.fallback !== "boolean" ||
         typeof value.degraded !== "boolean" ||
         typeof value.restartRequired !== "boolean"
-    ) return false;
+    )
+        return false;
 
     const liveFields = [
         value.boundPort !== null,
@@ -1317,10 +1257,8 @@ const isTlsRuntimeStatus: RuntimeGuard<TlsRuntimeStatus> = (value): value is Tls
     if (!value.serving && value.fallback) return false;
     if (value.fallback && value.effectiveCertificateSource !== "self-signed") return false;
     if (value.fallback && !value.degraded) return false;
-    if (
-        value.configuredCertificateSource !== value.configuredMode &&
-        value.configuredCertificateSource !== "custom"
-    ) return false;
+    if (value.configuredCertificateSource !== value.configuredMode && value.configuredCertificateSource !== "custom")
+        return false;
     if (value.configuredEnabled !== value.serving && !value.restartRequired) return false;
     if (value.serving && value.boundPort !== value.configuredPort && !value.restartRequired) return false;
     return !(
@@ -1330,9 +1268,7 @@ const isTlsRuntimeStatus: RuntimeGuard<TlsRuntimeStatus> = (value): value is Tls
     );
 };
 
-const isRawIssueLetsEncryptInput: RuntimeGuard<IssueLetsEncryptInput> = (
-    value
-): value is IssueLetsEncryptInput =>
+const isRawIssueLetsEncryptInput: RuntimeGuard<IssueLetsEncryptInput> = (value): value is IssueLetsEncryptInput =>
     isRecord(value) &&
     hasExactOwnKeys(value, ["email", "domain", "staging"]) &&
     typeof value.email === "string" &&
@@ -1347,9 +1283,7 @@ const isIssueLetsEncryptInput = (value: IssueLetsEncryptInput): boolean =>
     value.domain.length <= 253 &&
     value.domain.trim() === value.domain;
 
-const isIssueLetsEncryptResult: RuntimeGuard<IssueLetsEncryptResult> = (
-    value
-): value is IssueLetsEncryptResult =>
+const isIssueLetsEncryptResult: RuntimeGuard<IssueLetsEncryptResult> = (value): value is IssueLetsEncryptResult =>
     isRecord(value) &&
     hasExactOwnKeys(value, ["success", "certExpiry", "status"]) &&
     value.success === true &&
@@ -1370,19 +1304,13 @@ const isFindMyKeysStatus: RuntimeGuard<FindMyKeysStatus> = (value): value is Fin
     isFindMyKeyStatus(value.FMIP) &&
     isFindMyKeyStatus(value.FMF);
 
-const isImportFindMyKeysInput: RuntimeGuard<ImportFindMyKeysInput> = (
-    value
-): value is ImportFindMyKeysInput =>
-    isRecord(value) &&
-    hasExactOwnKeys(value, ["sourceDir"]) &&
-    isBoundedAbsoluteFindMyImportPath(value.sourceDir);
+const isImportFindMyKeysInput: RuntimeGuard<ImportFindMyKeysInput> = (value): value is ImportFindMyKeysInput =>
+    isRecord(value) && hasExactOwnKeys(value, ["sourceDir"]) && isBoundedAbsoluteFindMyImportPath(value.sourceDir);
 
 const isFindMyKeyImportResult = (value: unknown): boolean =>
     value === "imported" || value === "invalid" || value === "missing";
 
-const isImportFindMyKeysResult: RuntimeGuard<ImportFindMyKeysResult> = (
-    value
-): value is ImportFindMyKeysResult =>
+const isImportFindMyKeysResult: RuntimeGuard<ImportFindMyKeysResult> = (value): value is ImportFindMyKeysResult =>
     isRecord(value) &&
     hasExactOwnKeys(value, ["LocalStorage", "FMIP", "FMF"]) &&
     isFindMyKeyImportResult(value.LocalStorage) &&
@@ -1391,8 +1319,7 @@ const isImportFindMyKeysResult: RuntimeGuard<ImportFindMyKeysResult> = (
 
 function isRcsPairResult(value: unknown, started: boolean): boolean {
     if (!isRecord(value) || (started && value.started !== true)) return false;
-    const exact = (...keys: string[]): boolean =>
-        hasExactOwnKeys(value, started ? ["started", ...keys] : keys);
+    const exact = (...keys: string[]): boolean => hasExactOwnKeys(value, started ? ["started", ...keys] : keys);
     if (value.state === "awaiting_emoji") {
         return exact("state", "emoji") && isRcsPairingEmoji(value.emoji);
     }
@@ -1403,39 +1330,31 @@ function isRcsPairResult(value: unknown, started: boolean): boolean {
         return exact("state");
     }
     if (!started && value.state === "disabled") return exact("state");
-    return !started && value.state === "unreachable" &&
-        exact("state", "error") && value.error === RCS_STATUS_UNREACHABLE_MESSAGE;
+    return (
+        !started &&
+        value.state === "unreachable" &&
+        exact("state", "error") &&
+        value.error === RCS_STATUS_UNREACHABLE_MESSAGE
+    );
 }
 
-const isRcsPairStatusResult: RuntimeGuard<RcsPairStatusResult> = (
-    value
-): value is RcsPairStatusResult => isRcsPairResult(value, false);
+const isRcsPairStatusResult: RuntimeGuard<RcsPairStatusResult> = (value): value is RcsPairStatusResult =>
+    isRcsPairResult(value, false);
 
-const isRcsCookieInput: RuntimeGuard<RcsReauthCookiesInput> = (
-    value
-): value is RcsReauthCookiesInput =>
+const isRcsCookieInput: RuntimeGuard<RcsReauthCookiesInput> = (value): value is RcsReauthCookiesInput =>
     isRecord(value) &&
     hasExactOwnKeys(value, ["cookies"]) &&
     typeof value.cookies === "string" &&
     value.cookies.length >= 1 &&
     value.cookies.length <= RCS_REAUTH_COOKIES_MAX_LENGTH;
 
-const isRcsPairStartInput: RuntimeGuard<RcsPairStartInput> = (
-    value
-): value is RcsPairStartInput =>
-    isRcsCookieInput(value) &&
-    value.cookies.trim().length > 0;
+const isRcsPairStartInput: RuntimeGuard<RcsPairStartInput> = (value): value is RcsPairStartInput =>
+    isRcsCookieInput(value) && value.cookies.trim().length > 0;
 
-const isRcsPairStartResult: RuntimeGuard<RcsPairStartResult> = (
-    value
-): value is RcsPairStartResult => isRcsPairResult(value, true);
+const isRcsPairStartResult: RuntimeGuard<RcsPairStartResult> = (value): value is RcsPairStartResult =>
+    isRcsPairResult(value, true);
 
-const RCS_UNPAIR_BOOLEAN_KEYS = [
-    "resumed",
-    "localDataCleared",
-    "databaseCleared",
-    "mediaCleared"
-] as const;
+const RCS_UNPAIR_BOOLEAN_KEYS = ["resumed", "localDataCleared", "databaseCleared", "mediaCleared"] as const;
 const RCS_UNPAIR_KEYS = ["unpaired", "quiesced", ...RCS_UNPAIR_BOOLEAN_KEYS] as const;
 
 const isRcsUnpairResult: RuntimeGuard<RcsUnpairResult> = (value): value is RcsUnpairResult =>
@@ -1458,8 +1377,7 @@ const isMessageBackupString = (value: unknown): value is string =>
 const isMessageBackupTimestamp = (value: unknown): value is number =>
     isNonNegativeSafeInteger(value) && value <= MESSAGE_BACKUP_RENDERABLE_TIMESTAMP_MAX;
 
-export const MESSAGE_BACKUP_FAILURE_MESSAGE =
-    "Backup failed. Check the destination settings and try again.";
+export const MESSAGE_BACKUP_FAILURE_MESSAGE = "Backup failed. Check the destination settings and try again.";
 
 const NEW_LOG_MESSAGE_MAX_BYTES = 16 * 1024;
 const NEW_LOG_TYPE_PATTERN = /^[a-z]{1,16}$/u;
@@ -1471,8 +1389,7 @@ const isNewLogMessage = (value: unknown): value is string =>
     value.length <= NEW_LOG_MESSAGE_MAX_BYTES &&
     new TextEncoder().encode(value).byteLength <= NEW_LOG_MESSAGE_MAX_BYTES;
 
-const isNewLogType = (value: unknown): value is string =>
-    typeof value === "string" && NEW_LOG_TYPE_PATTERN.test(value);
+const isNewLogType = (value: unknown): value is string => typeof value === "string" && NEW_LOG_TYPE_PATTERN.test(value);
 
 const isNewLogEvent: RuntimeGuard<NewLogEvent> = (value): value is NewLogEvent =>
     isRecord(value) &&
@@ -1499,7 +1416,8 @@ export function parseNewLogEvent(value: unknown): NewLogEvent | null {
             !type.enumerable ||
             !Object.hasOwn(type, "value") ||
             !isNewLogType(type.value)
-        ) return null;
+        )
+            return null;
         const detached: unknown = structuredClone(value);
         return isNewLogEvent(detached) ? detached : null;
     } catch {
@@ -1516,22 +1434,22 @@ type MessageBackupEventIdentity = {
 type MessageBackupRunningStatusEvent = MessageBackupEventIdentity & {
     state: "running";
 } & (
-    | {
-        phase: "mounting" | "snapshot" | "conversations";
-        copied?: never;
-        total?: never;
-    }
-    | {
-        phase: "attachments";
-        copied?: never;
-        total?: never;
-    }
-    | {
-        phase: "attachments";
-        copied: number;
-        total: number;
-    }
-);
+        | {
+              phase: "mounting" | "snapshot" | "conversations";
+              copied?: never;
+              total?: never;
+          }
+        | {
+              phase: "attachments";
+              copied?: never;
+              total?: never;
+          }
+        | {
+              phase: "attachments";
+              copied: number;
+              total: number;
+          }
+    );
 
 type MessageBackupSuccessStatusEvent = MessageBackupEventIdentity & {
     state: "success";
@@ -1551,15 +1469,12 @@ type MessageBackupFailedStatusEvent = MessageBackupEventIdentity & {
 };
 
 export type MessageBackupStatusEvent =
-    | MessageBackupRunningStatusEvent
-    | MessageBackupSuccessStatusEvent
-    | MessageBackupFailedStatusEvent;
+    MessageBackupRunningStatusEvent | MessageBackupSuccessStatusEvent | MessageBackupFailedStatusEvent;
 
 const isMessageBackupEventIdentity = (
     value: Record<string, unknown>
 ): value is Record<string, unknown> & MessageBackupEventIdentity =>
-    isMessageBackupId(value.runId) &&
-    (value.trigger === "manual" || value.trigger === "scheduled");
+    isMessageBackupId(value.runId) && (value.trigger === "manual" || value.trigger === "scheduled");
 
 const isMessageBackupStatusEvent: RuntimeGuard<MessageBackupStatusEvent> = (
     value
@@ -1572,32 +1487,36 @@ const isMessageBackupStatusEvent: RuntimeGuard<MessageBackupStatusEvent> = (
             value.phase !== "snapshot" &&
             value.phase !== "conversations" &&
             value.phase !== "attachments"
-        ) return false;
+        )
+            return false;
 
         const hasProgress = Object.hasOwn(value, "copied") || Object.hasOwn(value, "total");
         if (!hasProgress) {
             return hasExactOwnKeys(value, ["state", "phase", "runId", "trigger"]);
         }
-        return value.phase === "attachments" &&
+        return (
+            value.phase === "attachments" &&
             hasExactOwnKeys(value, ["state", "phase", "runId", "trigger", "copied", "total"]) &&
             isNonNegativeSafeInteger(value.copied) &&
-            isNonNegativeSafeInteger(value.total);
+            isNonNegativeSafeInteger(value.total)
+        );
     }
 
     if (value.state === "success") {
-        return hasExactOwnKeys(value, [
-            "state",
-            "runId",
-            "trigger",
-            "finishedAt",
-            "snapshotName",
-            "snapshotBytes",
-            "chatsExported",
-            "chatsSkipped",
-            "attachmentsCopied",
-            "attachmentsMissing",
-            "bytesCopied"
-        ]) &&
+        return (
+            hasExactOwnKeys(value, [
+                "state",
+                "runId",
+                "trigger",
+                "finishedAt",
+                "snapshotName",
+                "snapshotBytes",
+                "chatsExported",
+                "chatsSkipped",
+                "attachmentsCopied",
+                "attachmentsMissing",
+                "bytesCopied"
+            ]) &&
             isMessageBackupTimestamp(value.finishedAt) &&
             isMessageBackupString(value.snapshotName) &&
             isNonNegativeSafeInteger(value.snapshotBytes) &&
@@ -1605,12 +1524,15 @@ const isMessageBackupStatusEvent: RuntimeGuard<MessageBackupStatusEvent> = (
             isNonNegativeSafeInteger(value.chatsSkipped) &&
             isNonNegativeSafeInteger(value.attachmentsCopied) &&
             isNonNegativeSafeInteger(value.attachmentsMissing) &&
-            isNonNegativeSafeInteger(value.bytesCopied);
+            isNonNegativeSafeInteger(value.bytesCopied)
+        );
     }
 
-    return value.state === "failed" &&
+    return (
+        value.state === "failed" &&
         hasExactOwnKeys(value, ["state", "runId", "trigger", "error"]) &&
-        value.error === MESSAGE_BACKUP_FAILURE_MESSAGE;
+        value.error === MESSAGE_BACKUP_FAILURE_MESSAGE
+    );
 };
 
 /** Validate and detach one untrusted message-backup socket event. */
@@ -1630,14 +1552,7 @@ const isMessageBackupRun: RuntimeGuard<MessageBackupRun> = (value): value is Mes
     hasExactOwnKeys(
         value,
         ["id", "trigger", "status", "startedAt"],
-        [
-            "finishedAt",
-            "error",
-            "chatsExported",
-            "attachmentsCopied",
-            "bytesCopied",
-            "snapshotName"
-        ]
+        ["finishedAt", "error", "chatsExported", "attachmentsCopied", "bytesCopied", "snapshotName"]
     ) &&
     isMessageBackupId(value.id) &&
     (value.trigger === "manual" || value.trigger === "scheduled") &&
@@ -1660,7 +1575,8 @@ const isRunMessageBackupNowResult: RuntimeGuard<RunMessageBackupNowResult> = (
         typeof value.alreadyRunning !== "boolean" ||
         (value.busy !== undefined && value.busy !== "backup" && value.busy !== "connection-test") ||
         (value.runId !== undefined && !isMessageBackupId(value.runId))
-    ) return false;
+    )
+        return false;
     if (value.started && (value.alreadyRunning || value.busy !== undefined)) return false;
     if (value.busy === "connection-test" && (value.alreadyRunning || value.runId !== undefined)) {
         return false;
@@ -1697,15 +1613,13 @@ const isTestMessageBackupConnectionResult: RuntimeGuard<TestMessageBackupConnect
 const isWebhookEvents = (value: unknown): value is string[] =>
     Array.isArray(value) &&
     value.length <= 64 &&
-    isDenseArray(value, (event): event is string =>
-        typeof event === "string" && event.length >= 1 && event.length <= 128
+    isDenseArray(
+        value,
+        (event): event is string => typeof event === "string" && event.length >= 1 && event.length <= 128
     );
 
 const isWebhookInputUrl = (value: unknown): value is string =>
-    typeof value === "string" &&
-    value.length >= 1 &&
-    value.length <= 2_048 &&
-    isPublicHttpsUrl(value);
+    typeof value === "string" && value.length >= 1 && value.length <= 2_048 && isPublicHttpsUrl(value);
 
 const isLegacyWebhookOutputUrl = (value: unknown): value is string => {
     if (typeof value !== "string" || value.length < 1 || value.length > 2_048) return false;
@@ -1728,18 +1642,15 @@ const isWebhookResult: RuntimeGuard<WebhookResult> = (value): value is WebhookRe
     typeof value.secretConfigured === "boolean";
 
 const isListWebhooksResult: RuntimeGuard<ListWebhooksResult> = (value): value is ListWebhooksResult =>
-    isRecord(value) &&
-    hasExactOwnKeys(value, ["webhooks"]) &&
-    isDenseArray(value.webhooks, isWebhookResult);
+    isRecord(value) && hasExactOwnKeys(value, ["webhooks"]) && isDenseArray(value.webhooks, isWebhookResult);
 
 const isCreateWebhookInput: RuntimeGuard<CreateWebhookInput> = (value): value is CreateWebhookInput =>
     isRecord(value) &&
     hasExactOwnKeys(value, ["url"], ["events", "secret"]) &&
     isWebhookInputUrl(value.url) &&
     (value.events === undefined || isWebhookEvents(value.events)) &&
-    (value.secret === undefined || (
-        typeof value.secret === "string" && value.secret.length >= 1 && value.secret.length <= 4_096
-    ));
+    (value.secret === undefined ||
+        (typeof value.secret === "string" && value.secret.length >= 1 && value.secret.length <= 4_096));
 
 const isUpdateWebhookInput: RuntimeGuard<UpdateWebhookInput> = (value): value is UpdateWebhookInput =>
     isRecord(value) &&
@@ -1747,9 +1658,9 @@ const isUpdateWebhookInput: RuntimeGuard<UpdateWebhookInput> = (value): value is
     isWebhookDeletionId(value.id) &&
     (value.url === undefined || isWebhookInputUrl(value.url)) &&
     (value.events === undefined || isWebhookEvents(value.events)) &&
-    (value.secret === undefined || value.secret === null || (
-        typeof value.secret === "string" && value.secret.length >= 1 && value.secret.length <= 4_096
-    )) &&
+    (value.secret === undefined ||
+        value.secret === null ||
+        (typeof value.secret === "string" && value.secret.length >= 1 && value.secret.length <= 4_096)) &&
     (value.url !== undefined || value.events !== undefined || value.secret !== undefined);
 
 const isDeleteWebhookInput: RuntimeGuard<DeleteWebhookInput> = (value): value is DeleteWebhookInput =>
@@ -1790,54 +1701,38 @@ const isSchedulingChat: RuntimeGuard<SchedulingChat> = (value): value is Schedul
         value.lastReadMessageTimestamp === null ||
         (typeof value.lastReadMessageTimestamp === "number" && Number.isFinite(value.lastReadMessageTimestamp)));
 
-const isSchedulingChatsResult: RuntimeGuard<SchedulingChatsResult> = (
-    value
-): value is SchedulingChatsResult =>
-    isRecord(value) &&
-    hasExactOwnKeys(value, ["chats"]) &&
-    isDenseArray(value.chats, isSchedulingChat);
+const isSchedulingChatsResult: RuntimeGuard<SchedulingChatsResult> = (value): value is SchedulingChatsResult =>
+    isRecord(value) && hasExactOwnKeys(value, ["chats"]) && isDenseArray(value.chats, isSchedulingChat);
 
-const SCHEDULED_MESSAGE_UUID =
-    /^[0-9a-f]{8}\b-[0-9a-f]{4}\b-[0-9a-f]{4}\b-[0-9a-f]{4}\b-[0-9a-f]{12}$/i;
-const isScheduledMessageMethod = (value: unknown): boolean =>
-    value === "private-api" || value === "apple-script";
+const SCHEDULED_MESSAGE_UUID = /^[0-9a-f]{8}\b-[0-9a-f]{4}\b-[0-9a-f]{4}\b-[0-9a-f]{4}\b-[0-9a-f]{12}$/i;
+const isScheduledMessageMethod = (value: unknown): boolean => value === "private-api" || value === "apple-script";
 const isScheduledMessageIntervalType = (value: unknown): boolean =>
-    value === "hourly" ||
-    value === "daily" ||
-    value === "weekly" ||
-    value === "monthly" ||
-    value === "yearly";
+    value === "hourly" || value === "daily" || value === "weekly" || value === "monthly" || value === "yearly";
 
 const isScheduledMessageScheduleInput = (value: unknown): boolean => {
     if (!isRecord(value)) return false;
     if (value.type === "once") return hasExactOwnKeys(value, ["type"]);
-    return value.type === "recurring" &&
+    return (
+        value.type === "recurring" &&
         hasExactOwnKeys(value, ["type", "interval", "intervalType"]) &&
         typeof value.interval === "number" &&
         Number.isInteger(value.interval) &&
         value.interval > 0 &&
-        isScheduledMessageIntervalType(value.intervalType);
+        isScheduledMessageIntervalType(value.intervalType)
+    );
 };
 
-function hasValidScheduledMessageFidelity(
-    value: Record<string, unknown>,
-    allowAttachmentRemoval: boolean
-): boolean {
+function hasValidScheduledMessageFidelity(value: Record<string, unknown>, allowAttachmentRemoval: boolean): boolean {
     const name = value.attachmentName;
     const data = value.attachmentData;
     const preserves = name === undefined && data === undefined;
     const removes = allowAttachmentRemoval && name === null && data === null;
-    const replaces = typeof name === "string" &&
-        name.length >= 1 &&
-        typeof data === "string" &&
-        isCanonicalBase64(data);
+    const replaces =
+        typeof name === "string" && name.length >= 1 && typeof data === "string" && isCanonicalBase64(data);
     if (!preserves && !removes && !replaces) return false;
-    return value.method !== "apple-script" || !(
-        name ||
-        value.subject ||
-        value.effectId ||
-        value.selectedMessageGuid ||
-        value.partIndex !== undefined
+    return (
+        value.method !== "apple-script" ||
+        !(name || value.subject || value.effectId || value.selectedMessageGuid || value.partIndex !== undefined)
     );
 }
 
@@ -1869,15 +1764,11 @@ const isCreateScheduledMessageInput: RuntimeGuard<CreateScheduledMessageInput> =
     (value.method === undefined || isScheduledMessageMethod(value.method)) &&
     (value.effectId === undefined || typeof value.effectId === "string") &&
     (value.selectedMessageGuid === undefined || typeof value.selectedMessageGuid === "string") &&
-    (value.partIndex === undefined || (
-        typeof value.partIndex === "number" && Number.isInteger(value.partIndex)
-    )) &&
-    (value.attachmentName === undefined || (
-        typeof value.attachmentName === "string" && value.attachmentName.length >= 1
-    )) &&
-    (value.attachmentData === undefined || (
-        typeof value.attachmentData === "string" && isCanonicalBase64(value.attachmentData)
-    )) &&
+    (value.partIndex === undefined || (typeof value.partIndex === "number" && Number.isInteger(value.partIndex))) &&
+    (value.attachmentName === undefined ||
+        (typeof value.attachmentName === "string" && value.attachmentName.length >= 1)) &&
+    (value.attachmentData === undefined ||
+        (typeof value.attachmentData === "string" && isCanonicalBase64(value.attachmentData))) &&
     hasValidScheduledMessageFidelity(value, false);
 
 function isScheduledMessagePathId(value: unknown): value is string {
@@ -1914,34 +1805,28 @@ const isUpdateScheduledMessageInput: RuntimeGuard<UpdateScheduledMessageInput> =
     isScheduledMessagePathId(value.id) &&
     (value.chatGuid === undefined || typeof value.chatGuid === "string") &&
     (value.text === undefined || typeof value.text === "string") &&
-    (value.scheduledFor === undefined || (
-        typeof value.scheduledFor === "number" &&
-        Number.isInteger(value.scheduledFor) &&
-        value.scheduledFor > 0
-    )) &&
+    (value.scheduledFor === undefined ||
+        (typeof value.scheduledFor === "number" && Number.isInteger(value.scheduledFor) && value.scheduledFor > 0)) &&
     (value.schedule === undefined || isScheduledMessageScheduleInput(value.schedule)) &&
     (value.subject === undefined || typeof value.subject === "string") &&
     (value.method === undefined || isScheduledMessageMethod(value.method)) &&
     (value.effectId === undefined || typeof value.effectId === "string") &&
     (value.selectedMessageGuid === undefined || typeof value.selectedMessageGuid === "string") &&
-    (value.partIndex === undefined || (
-        typeof value.partIndex === "number" && Number.isInteger(value.partIndex)
-    )) &&
-    (value.attachmentName === undefined || value.attachmentName === null || (
-        typeof value.attachmentName === "string" && value.attachmentName.length >= 1
-    )) &&
-    (value.attachmentData === undefined || value.attachmentData === null || (
-        typeof value.attachmentData === "string" && isCanonicalBase64(value.attachmentData)
-    )) &&
+    (value.partIndex === undefined || (typeof value.partIndex === "number" && Number.isInteger(value.partIndex))) &&
+    (value.attachmentName === undefined ||
+        value.attachmentName === null ||
+        (typeof value.attachmentName === "string" && value.attachmentName.length >= 1)) &&
+    (value.attachmentData === undefined ||
+        value.attachmentData === null ||
+        (typeof value.attachmentData === "string" && isCanonicalBase64(value.attachmentData))) &&
     hasValidScheduledMessageFidelity(value, true);
 
 const isScheduledMessageSchedule = (value: unknown): boolean =>
     isRecord(value) &&
     hasExactOwnKeys(value, ["type"], ["interval", "intervalType"]) &&
     (value.type === "once" || value.type === "recurring") &&
-    (value.interval === undefined || (
-        typeof value.interval === "number" && Number.isInteger(value.interval) && value.interval > 0
-    )) &&
+    (value.interval === undefined ||
+        (typeof value.interval === "number" && Number.isInteger(value.interval) && value.interval > 0)) &&
     (value.intervalType === undefined ||
         value.intervalType === "hourly" ||
         value.intervalType === "daily" ||
@@ -1949,50 +1834,59 @@ const isScheduledMessageSchedule = (value: unknown): boolean =>
         value.intervalType === "monthly" ||
         value.intervalType === "yearly");
 
-const isScheduledMessageResult: RuntimeGuard<ScheduledMessageResult> = (
-    value
-): value is ScheduledMessageResult => {
-    if (!isRecord(value) || !hasExactOwnKeys(
-        value,
-        ["id", "chatGuid", "text", "scheduledFor", "status"],
-        [
-            "schedule",
-            "subject",
-            "method",
-            "effectId",
-            "selectedMessageGuid",
-            "partIndex",
-            "sentAt",
-            "attachmentName",
-            "error"
-        ]
-    )) return false;
-    return typeof value.id === "string" && SCHEDULED_MESSAGE_UUID.test(value.id) &&
+const isScheduledMessageResult: RuntimeGuard<ScheduledMessageResult> = (value): value is ScheduledMessageResult => {
+    if (
+        !isRecord(value) ||
+        !hasExactOwnKeys(
+            value,
+            ["id", "chatGuid", "text", "scheduledFor", "status"],
+            [
+                "schedule",
+                "subject",
+                "method",
+                "effectId",
+                "selectedMessageGuid",
+                "partIndex",
+                "sentAt",
+                "attachmentName",
+                "error"
+            ]
+        )
+    )
+        return false;
+    return (
+        typeof value.id === "string" &&
+        SCHEDULED_MESSAGE_UUID.test(value.id) &&
         typeof value.chatGuid === "string" &&
         typeof value.text === "string" &&
         typeof value.scheduledFor === "number" &&
         Number.isInteger(value.scheduledFor) &&
         value.scheduledFor >= 0 &&
-        (value.status === "pending" || value.status === "sending" ||
-            value.status === "sent" || value.status === "failed") &&
+        (value.status === "pending" ||
+            value.status === "sending" ||
+            value.status === "sent" ||
+            value.status === "failed") &&
         (value.schedule === undefined || isScheduledMessageSchedule(value.schedule)) &&
         (value.subject === undefined || value.subject === null || typeof value.subject === "string") &&
-        (value.method === undefined || value.method === null ||
-            value.method === "private-api" || value.method === "apple-script") &&
+        (value.method === undefined ||
+            value.method === null ||
+            value.method === "private-api" ||
+            value.method === "apple-script") &&
         (value.effectId === undefined || value.effectId === null || typeof value.effectId === "string") &&
         (value.selectedMessageGuid === undefined ||
             value.selectedMessageGuid === null ||
             typeof value.selectedMessageGuid === "string") &&
-        (value.partIndex === undefined || value.partIndex === null || (
-            typeof value.partIndex === "number" && Number.isInteger(value.partIndex)
-        )) &&
-        (value.sentAt === undefined || value.sentAt === null || (
-            typeof value.sentAt === "number" && Number.isInteger(value.sentAt) && value.sentAt >= 0
-        )) &&
+        (value.partIndex === undefined ||
+            value.partIndex === null ||
+            (typeof value.partIndex === "number" && Number.isInteger(value.partIndex))) &&
+        (value.sentAt === undefined ||
+            value.sentAt === null ||
+            (typeof value.sentAt === "number" && Number.isInteger(value.sentAt) && value.sentAt >= 0)) &&
         (value.attachmentName === undefined ||
             value.attachmentName === null ||
             typeof value.attachmentName === "string") &&
-        (value.error === undefined || typeof value.error === "string");
+        (value.error === undefined || typeof value.error === "string")
+    );
 };
 
 const isListScheduledMessagesResult: RuntimeGuard<ListScheduledMessagesResult> = (
@@ -2005,11 +1899,7 @@ const isListScheduledMessagesResult: RuntimeGuard<ListScheduledMessagesResult> =
 const isDeleteScheduledMessageInput: RuntimeGuard<DeleteScheduledMessageInput> = (
     value
 ): value is DeleteScheduledMessageInput => {
-    if (
-        !isRecord(value) ||
-        !hasExactOwnKeys(value, ["id"]) ||
-        !isScheduledMessagePathId(value.id)
-    ) {
+    if (!isRecord(value) || !hasExactOwnKeys(value, ["id"]) || !isScheduledMessagePathId(value.id)) {
         return false;
     }
     return true;
@@ -2034,46 +1924,64 @@ const isRcsStatusResult: RuntimeGuard<RcsStatusResult> = (value): value is RcsSt
     const stopped = !flags.running && disconnected;
     const active = flags.available && flags.enabled;
     if (value.state === "unavailable") {
-        return hasExactOwnKeys(value, RCS_STATUS_BASE_KEYS) &&
-            !flags.available && stopped;
+        return hasExactOwnKeys(value, RCS_STATUS_BASE_KEYS) && !flags.available && stopped;
     }
     if (value.state === "disabled" || value.state === "starting") {
-        return hasExactOwnKeys(value, RCS_STATUS_BASE_KEYS) &&
-            flags.available && stopped && flags.enabled === (value.state === "starting");
+        return (
+            hasExactOwnKeys(value, RCS_STATUS_BASE_KEYS) &&
+            flags.available &&
+            stopped &&
+            flags.enabled === (value.state === "starting")
+        );
     }
     if (value.state === "unreachable") {
-        return hasExactOwnKeys(value, RCS_STATUS_ERROR_KEYS) &&
-            active && flags.running && disconnected && value.error === RCS_STATUS_UNREACHABLE_MESSAGE;
+        return (
+            hasExactOwnKeys(value, RCS_STATUS_ERROR_KEYS) &&
+            active &&
+            flags.running &&
+            disconnected &&
+            value.error === RCS_STATUS_UNREACHABLE_MESSAGE
+        );
     }
     if (value.state === "failed" && !flags.running) {
-        return hasExactOwnKeys(value, RCS_STATUS_ERROR_KEYS) &&
-            active && disconnected && value.error === RCS_STATUS_LAUNCH_FAILED_MESSAGE;
+        return (
+            hasExactOwnKeys(value, RCS_STATUS_ERROR_KEYS) &&
+            active &&
+            disconnected &&
+            value.error === RCS_STATUS_LAUNCH_FAILED_MESSAGE
+        );
     }
-    return hasExactOwnKeys(value, RCS_STATUS_RUNNING_KEYS) &&
-        active && flags.running &&
+    return (
+        hasExactOwnKeys(value, RCS_STATUS_RUNNING_KEYS) &&
+        active &&
+        flags.running &&
         RCS_SIDECAR_STATES.includes(value.state as (typeof RCS_SIDECAR_STATES)[number]) &&
         isBoundedRcsPhoneId(value.phoneID) &&
         isRcsLastPhoneResponse(value.lastPhoneResponse) &&
-        typeof value.phoneResponding === "boolean" && typeof value.browserActive === "boolean" &&
-        (!flags.connected || (flags.paired && value.phoneID !== ""));
+        typeof value.phoneResponding === "boolean" &&
+        typeof value.browserActive === "boolean" &&
+        (!flags.connected || (flags.paired && value.phoneID !== ""))
+    );
 };
 
-const isRcsReauthCookiesResult: RuntimeGuard<RcsReauthCookiesResult> = (
-    value
-): value is RcsReauthCookiesResult => {
+const isRcsReauthCookiesResult: RuntimeGuard<RcsReauthCookiesResult> = (value): value is RcsReauthCookiesResult => {
     if (!isRecord(value)) return false;
     if (value.reauthed === true) {
-        return hasExactOwnKeys(value, ["reauthed", "ok", "connected"]) &&
+        return (
+            hasExactOwnKeys(value, ["reauthed", "ok", "connected"]) &&
             value.ok === true &&
-            typeof value.connected === "boolean";
+            typeof value.connected === "boolean"
+        );
     }
-    return value.reauthed === false &&
+    return (
+        value.reauthed === false &&
         hasExactOwnKeys(value, ["reauthed", "staged", "connected", "message"]) &&
         value.staged === true &&
         value.connected === false &&
         typeof value.message === "string" &&
         value.message.length >= 1 &&
-        value.message.length <= RCS_REAUTH_MESSAGE_MAX_LENGTH;
+        value.message.length <= RCS_REAUTH_MESSAGE_MAX_LENGTH
+    );
 };
 
 const isQueryContactsInput: RuntimeGuard<QueryContactsInput> = (value: unknown): value is QueryContactsInput =>
@@ -2081,15 +1989,14 @@ const isQueryContactsInput: RuntimeGuard<QueryContactsInput> = (value: unknown):
     hasExactOwnKeys(value, ["addresses"]) &&
     Array.isArray(value.addresses) &&
     value.addresses.length > 0 &&
-    isDenseArray(value.addresses, (address): address is string =>
-        typeof address === "string" && address.length > 0
-    );
+    isDenseArray(value.addresses, (address): address is string => typeof address === "string" && address.length > 0);
 
 const isAdminAlert: RuntimeGuard<AdminAlert> = (value: unknown): value is AdminAlert => {
     if (!isRecord(value) || !hasExactOwnKeys(value, ["id", "type", "value", "created", "isRead"])) {
         return false;
     }
-    return typeof value.id === "string" &&
+    return (
+        typeof value.id === "string" &&
         value.id.length >= 1 &&
         value.id.length <= 256 &&
         typeof value.type === "string" &&
@@ -2098,31 +2005,24 @@ const isAdminAlert: RuntimeGuard<AdminAlert> = (value: unknown): value is AdminA
         typeof value.value === "string" &&
         value.value.length <= 16_384 &&
         isNonNegativeSafeInteger(value.created) &&
-        typeof value.isRead === "boolean";
+        typeof value.isRead === "boolean"
+    );
 };
 
 const isListAlertsResult: RuntimeGuard<ListAlertsResult> = (value: unknown): value is ListAlertsResult =>
-    isRecord(value) &&
-    hasExactOwnKeys(value, ["alerts"]) &&
-    isDenseArray(value.alerts, isAdminAlert);
+    isRecord(value) && hasExactOwnKeys(value, ["alerts"]) && isDenseArray(value.alerts, isAdminAlert);
 
 const isClearAlertsResult: RuntimeGuard<ClearAlertsResult> = (value: unknown): value is ClearAlertsResult =>
     isRecord(value) && hasExactOwnKeys(value, ["removed"]) && isNonNegativeSafeInteger(value.removed);
 
-const isMarkAlertsReadInput: RuntimeGuard<MarkAlertsReadInput> = (
-    value: unknown
-): value is MarkAlertsReadInput =>
+const isMarkAlertsReadInput: RuntimeGuard<MarkAlertsReadInput> = (value: unknown): value is MarkAlertsReadInput =>
     isRecord(value) &&
     hasExactOwnKeys(value, ["ids"]) &&
     Array.isArray(value.ids) &&
     value.ids.length <= 1_000 &&
-    isDenseArray(value.ids, (id): id is string =>
-        typeof id === "string" && id.length >= 1 && id.length <= 256
-    );
+    isDenseArray(value.ids, (id): id is string => typeof id === "string" && id.length >= 1 && id.length <= 256);
 
-const isMarkAlertsReadResult: RuntimeGuard<MarkAlertsReadResult> = (
-    value: unknown
-): value is MarkAlertsReadResult =>
+const isMarkAlertsReadResult: RuntimeGuard<MarkAlertsReadResult> = (value: unknown): value is MarkAlertsReadResult =>
     isRecord(value) && hasExactOwnKeys(value, ["updated"]) && isNonNegativeSafeInteger(value.updated);
 
 const isClearLogsResult: RuntimeGuard<ClearLogsResult> = (value: unknown): value is ClearLogsResult =>
@@ -2157,10 +2057,7 @@ function checkedValue<T>(operation: string, guard: RuntimeGuard<T>, value: unkno
 const PLAIN_DATA_REJECTED = Symbol("plain-data-rejected");
 
 /** Build a detached JSON-like graph without evaluating accessors or retaining source identities. */
-function snapshotPlainDataGraph(
-    value: unknown,
-    seen = new WeakMap<object, object>()
-): unknown {
+function snapshotPlainDataGraph(value: unknown, seen = new WeakMap<object, object>()): unknown {
     if (value === null) return null;
     if (typeof value === "symbol" || typeof value === "function") return PLAIN_DATA_REJECTED;
     if (typeof value !== "object") return value;
@@ -2172,10 +2069,7 @@ function snapshotPlainDataGraph(
         const expectedPrototype = isArray ? Array.prototype : Object.prototype;
         const prototype = Object.getPrototypeOf(value);
         if (prototype !== expectedPrototype && prototype !== null) return PLAIN_DATA_REJECTED;
-        const descriptors = Object.getOwnPropertyDescriptors(value) as Record<
-            PropertyKey,
-            PropertyDescriptor
-        >;
+        const descriptors = Object.getOwnPropertyDescriptors(value) as Record<PropertyKey, PropertyDescriptor>;
         Object.setPrototypeOf(descriptors, null);
 
         let detached: Record<PropertyKey, unknown> | unknown[];
@@ -2187,7 +2081,8 @@ function snapshotPlainDataGraph(
                 typeof length.value !== "number" ||
                 !Number.isInteger(length.value) ||
                 length.value < 0
-            ) return PLAIN_DATA_REJECTED;
+            )
+                return PLAIN_DATA_REJECTED;
             detached = new Array(length.value);
         } else {
             detached = Object.create(null) as Record<PropertyKey, unknown>;
@@ -2275,45 +2170,43 @@ export function createAdminContractClient(transport: AdminContractTransport) {
         guard: RuntimeGuard<T>,
         checker: ValueChecker,
         ...body: [] | [unknown]
-    ): Promise<T> => checker(
-        operation.name,
-        guard,
-        await transport(operation.method, operation.path, ...body)
-    );
-    const noBody = <T>(
-        operation: DashboardRoute,
-        guard: RuntimeGuard<T>,
-        checker: ValueChecker = checkedValue
-    ): (() => Promise<T>) => () => checkedRequest(operation, guard, checker);
-    const emptyBody = <T>(
-        operation: DashboardRoute,
-        guard: RuntimeGuard<T>,
-        checker: ValueChecker = checkedValue
-    ): (() => Promise<T>) => () => checkedRequest(operation, guard, checker, {});
-    const strictInput = <I, O>(
-        operation: DashboardRoute,
-        inputGuard: RuntimeGuard<I>,
-        outputGuard: RuntimeGuard<O>,
-        checker: ValueChecker = checkedValue
-    ): ((input: I) => Promise<O>) => async input => {
-        const detached = checker(`${operation.name} input`, inputGuard, input);
-        return checkedRequest(operation, outputGuard, checker, detached);
-    };
+    ): Promise<T> => checker(operation.name, guard, await transport(operation.method, operation.path, ...body));
+    const noBody =
+        <T>(
+            operation: DashboardRoute,
+            guard: RuntimeGuard<T>,
+            checker: ValueChecker = checkedValue
+        ): (() => Promise<T>) =>
+        () =>
+            checkedRequest(operation, guard, checker);
+    const emptyBody =
+        <T>(
+            operation: DashboardRoute,
+            guard: RuntimeGuard<T>,
+            checker: ValueChecker = checkedValue
+        ): (() => Promise<T>) =>
+        () =>
+            checkedRequest(operation, guard, checker, {});
+    const strictInput =
+        <I, O>(
+            operation: DashboardRoute,
+            inputGuard: RuntimeGuard<I>,
+            outputGuard: RuntimeGuard<O>,
+            checker: ValueChecker = checkedValue
+        ): ((input: I) => Promise<O>) =>
+        async input => {
+            const detached = checker(`${operation.name} input`, inputGuard, input);
+            return checkedRequest(operation, outputGuard, checker, detached);
+        };
 
     return {
         async getConfig(): Promise<SanitizedConfigResult> {
             const operation = AdminDashboardRoutes.getConfig;
-            return checkedSanitizedConfigResult(
-                operation.name,
-                await transport(operation.method, operation.path)
-            );
+            return checkedSanitizedConfigResult(operation.name, await transport(operation.method, operation.path));
         },
         async getConfigSnapshot(): Promise<ConfigSnapshotResult> {
             const operation = AdminDashboardRoutes.getConfigSnapshot;
-            return checkedConfigSnapshotResult(
-                operation.name,
-                await transport(operation.method, operation.path)
-            );
+            return checkedConfigSnapshotResult(operation.name, await transport(operation.method, operation.path));
         },
         async updateConfig(input: ConfigPatch): Promise<SanitizedConfigResult> {
             const operation = AdminDashboardRoutes.updateConfig;
@@ -2323,11 +2216,7 @@ export function createAdminContractClient(transport: AdminContractTransport) {
                 await transport(operation.method, operation.path, detached)
             );
         },
-        getAdminHealth: noBody(
-            AdminDashboardRoutes.getAdminHealth,
-            isAdminHealthResult,
-            checkedPlainDataValue
-        ),
+        getAdminHealth: noBody(AdminDashboardRoutes.getAdminHealth, isAdminHealthResult, checkedPlainDataValue),
         getEnvironment: noBody(AdminDashboardRoutes.getEnvironment, isEnvironmentInfo, checkedPlainDataValue),
         getCapabilityMatrix: noBody(
             AdminDashboardRoutes.getCapabilityMatrix,
@@ -2375,18 +2264,9 @@ export function createAdminContractClient(transport: AdminContractTransport) {
         sendTestNotification: noBody(AdminDashboardRoutes.sendTestNotification, isSendTestNotificationResult),
         async removeDevice(input: AdminRemoveDeviceInput): Promise<AdminRemoveDeviceResult> {
             const operation = AdminDashboardRoutes.removeDevice;
-            const detached = checkedPlainDataValue(
-                `${operation.name} input`,
-                isAdminRemoveDeviceInput,
-                input
-            );
+            const detached = checkedPlainDataValue(`${operation.name} input`, isAdminRemoveDeviceInput, input);
             const expectedId = detached.id;
-            const result = await checkedRequest(
-                operation,
-                isAdminRemoveDeviceResult,
-                checkedPlainDataValue,
-                detached
-            );
+            const result = await checkedRequest(operation, isAdminRemoveDeviceResult, checkedPlainDataValue, detached);
             if (result.removed !== expectedId) throw new AdminContractViolationError(operation.name);
             return result;
         },
@@ -2398,11 +2278,7 @@ export function createAdminContractClient(transport: AdminContractTransport) {
         ),
         async issueDeviceCredential(input: IssueDeviceCredentialInput): Promise<IssueDeviceCredentialResult> {
             const operation = AdminDashboardRoutes.issueDeviceCredential;
-            const detached = checkedPlainDataValue(
-                `${operation.name} input`,
-                isRawIssueDeviceCredentialInput,
-                input
-            );
+            const detached = checkedPlainDataValue(`${operation.name} input`, isRawIssueDeviceCredentialInput, input);
             const canonical: IssueDeviceCredentialInput = {
                 name: detached.name.trim(),
                 scopes: detached.scopes
@@ -2422,9 +2298,8 @@ export function createAdminContractClient(transport: AdminContractTransport) {
         ),
         async generateVapidKeys(subject?: string): Promise<GenerateVapidKeysResult> {
             const operation = AdminDashboardRoutes.generateVapidKeys;
-            const input: GenerateVapidKeysInput = subject === undefined
-                ? {}
-                : { subject: checkedWebPushSubject(operation.name, subject) };
+            const input: GenerateVapidKeysInput =
+                subject === undefined ? {} : { subject: checkedWebPushSubject(operation.name, subject) };
             return checkedRequest(operation, isGenerateVapidKeysResult, checkedValue, input);
         },
         async setWebPushSubject(subject: string): Promise<WebPushMutationResult> {
@@ -2449,10 +2324,7 @@ export function createAdminContractClient(transport: AdminContractTransport) {
         startFirebaseSetup: emptyBody(AdminDashboardRoutes.startFirebaseSetup, isStartFirebaseSetupResult),
         async getFirebaseSetupStatus(): Promise<FirebaseSetupState> {
             const operation = AdminDashboardRoutes.getFirebaseSetupStatus;
-            return checkedFirebaseSetupState(
-                operation.name,
-                await transport(operation.method, operation.path)
-            );
+            return checkedFirebaseSetupState(operation.name, await transport(operation.method, operation.path));
         },
         getPublicIp: noBody(AdminDashboardRoutes.getPublicIp, isPublicIpResult),
         syncCloudflareDdns: emptyBody(AdminDashboardRoutes.syncCloudflareDdns, isCloudflareDdnsSyncResult),
@@ -2483,11 +2355,7 @@ export function createAdminContractClient(transport: AdminContractTransport) {
             }
             return checkedRequest(operation, isIssueLetsEncryptResult, checkedPlainDataValue, canonical);
         },
-        getFindMyKeyStatus: noBody(
-            AdminDashboardRoutes.getFindMyKeyStatus,
-            isFindMyKeysStatus,
-            checkedPlainDataValue
-        ),
+        getFindMyKeyStatus: noBody(AdminDashboardRoutes.getFindMyKeyStatus, isFindMyKeysStatus, checkedPlainDataValue),
         importFindMyKeys: strictInput(
             AdminDashboardRoutes.importFindMyKeys,
             isImportFindMyKeysInput,
@@ -2495,11 +2363,7 @@ export function createAdminContractClient(transport: AdminContractTransport) {
             checkedPlainDataValue
         ),
         getRcsStatus: noBody(AdminDashboardRoutes.getRcsStatus, isRcsStatusResult, checkedPlainDataValue),
-        getRcsPairStatus: noBody(
-            AdminDashboardRoutes.getRcsPairStatus,
-            isRcsPairStatusResult,
-            checkedPlainDataValue
-        ),
+        getRcsPairStatus: noBody(AdminDashboardRoutes.getRcsPairStatus, isRcsPairStatusResult, checkedPlainDataValue),
         startRcsPairing: strictInput(
             AdminDashboardRoutes.startRcsPairing,
             isRcsPairStartInput,
@@ -2522,17 +2386,11 @@ export function createAdminContractClient(transport: AdminContractTransport) {
             isTestMessageBackupConnectionResult,
             checkedPlainDataValue
         ),
-        listWebhooks: noBody(
-            AdminDashboardRoutes.listWebhooks,
-            isListWebhooksResult,
-            checkedPlainDataValue
-        ),
-        queryChats: () => checkedRequest(
-            AdminDashboardRoutes.queryChats,
-            isSchedulingChatsResult,
-            checkedPlainDataValue,
-            { with: ["participants"] }
-        ),
+        listWebhooks: noBody(AdminDashboardRoutes.listWebhooks, isListWebhooksResult, checkedPlainDataValue),
+        queryChats: () =>
+            checkedRequest(AdminDashboardRoutes.queryChats, isSchedulingChatsResult, checkedPlainDataValue, {
+                with: ["participants"]
+            }),
         listScheduledMessages: noBody(
             AdminDashboardRoutes.listScheduledMessages,
             isListScheduledMessagesResult,
@@ -2546,11 +2404,7 @@ export function createAdminContractClient(transport: AdminContractTransport) {
         ),
         async updateScheduledMessage(input: UpdateScheduledMessageInput): Promise<ScheduledMessageResult> {
             const operation = AdminDashboardRoutes.updateScheduledMessage;
-            const detached = checkedPlainDataValue(
-                `${operation.name} input`,
-                isUpdateScheduledMessageInput,
-                input
-            );
+            const detached = checkedPlainDataValue(`${operation.name} input`, isUpdateScheduledMessageInput, input);
             const { id, ...body } = detached;
             const path = operation.path.replace(":id", encodeURIComponent(id));
             const result = checkedPlainDataValue(
@@ -2593,15 +2447,9 @@ export function createAdminContractClient(transport: AdminContractTransport) {
                 await transport(operation.method, path)
             );
         },
-        async deleteScheduledMessage(
-            input: DeleteScheduledMessageInput
-        ): Promise<DeleteScheduledMessageResult> {
+        async deleteScheduledMessage(input: DeleteScheduledMessageInput): Promise<DeleteScheduledMessageResult> {
             const operation = AdminDashboardRoutes.deleteScheduledMessage;
-            const detached = checkedPlainDataValue(
-                `${operation.name} input`,
-                isDeleteScheduledMessageInput,
-                input
-            );
+            const detached = checkedPlainDataValue(`${operation.name} input`, isDeleteScheduledMessageInput, input);
             const path = operation.path.replace(":id", encodeURIComponent(detached.id));
             return checkedPlainDataValue(
                 operation.name,
@@ -2620,19 +2468,14 @@ export function createAdminContractClient(transport: AdminContractTransport) {
             isRcsReauthCookiesResult,
             checkedPlainDataValue
         ),
-        async getStatisticsSnapshot(
-            range: StatisticsSnapshotInput["range"]
-        ): Promise<StatisticsSnapshotResult> {
+        async getStatisticsSnapshot(range: StatisticsSnapshotInput["range"]): Promise<StatisticsSnapshotResult> {
             const operation = AdminDashboardRoutes.getStatisticsSnapshot;
             if (!isStatisticsRange(range)) {
                 throw new AdminContractViolationError(`${operation.name} input`);
             }
-            return checkedRequest(
-                operation,
-                value => isStatisticsSnapshotResult(value, range),
-                checkedPlainDataValue,
-                { range }
-            );
+            return checkedRequest(operation, value => isStatisticsSnapshotResult(value, range), checkedPlainDataValue, {
+                range
+            });
         },
         listAlerts: noBody(AdminDashboardRoutes.listAlerts, isListAlertsResult),
         clearAlerts: noBody(AdminDashboardRoutes.clearAlerts, isClearAlertsResult),

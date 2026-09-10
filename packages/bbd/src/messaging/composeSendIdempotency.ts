@@ -1,8 +1,24 @@
 import path from "node:path";
 import { types as utilTypes } from "node:util";
 import type { HealthStatus, Service } from "../core/lifecycle";
+import {
+    isRcsAttemptGuid,
+    RCS_CLIENT_ATTEMPT_GENERATION_MAX,
+    RCS_TEMP_GUID_MAX_BYTES
+} from "../rcs/rcsAttemptCorrelation";
 import { IdempotencyCache } from "./IdempotencyCache";
-import { SqliteIdempotencyStore } from "./SqliteIdempotencyStore";
+import {
+    SqliteIdempotencyStore,
+    type IdempotencyReplayValueContext
+} from "./SqliteIdempotencyStore";
+
+/**
+ * The RCS cache supports 50,000 correlated messages over its 90-day window. Keep the shared
+ * client-send ledger above that whole supported set, with headroom for short-lived iMessage
+ * successes and the fail-closed unknown outcomes that require operator review. Scheduled sends use
+ * their separate default-sized ledger below.
+ */
+export const SEND_IDEMPOTENCY_MAX_ENTRIES = 65_536;
 
 function ownReplayValues(value: unknown): ReadonlyMap<string, unknown> | null {
     try {
@@ -32,17 +48,69 @@ function hasOnly(values: ReadonlyMap<string, unknown>, keys: readonly string[]):
     return values.size === keys.length && keys.every(key => values.has(key));
 }
 
-function isSendReplayValue(value: unknown): boolean {
+function isSendReplayValue(value: unknown, context: IdempotencyReplayValueContext): boolean {
     const values = ownReplayValues(value);
     if (!values) return false;
     const guid = values.get("guid");
+    const tempGuid = values.get("tempGuid");
     const viaPrivateApi = values.get("viaPrivateApi");
+    const attemptGuid = values.get("attemptGuid");
+    const clientAttemptGeneration = values.get("clientAttemptGeneration");
+    const validGeneration =
+        typeof clientAttemptGeneration === "number" &&
+        Number.isInteger(clientAttemptGeneration) &&
+        clientAttemptGeneration >= 1 &&
+        clientAttemptGeneration <= RCS_CLIENT_ATTEMPT_GENERATION_MAX;
+    const validTempGuid =
+        typeof tempGuid === "string" &&
+        tempGuid.length > 0 &&
+        Buffer.byteLength(tempGuid, "utf8") <= RCS_TEMP_GUID_MAX_BYTES &&
+        Buffer.from(tempGuid, "utf8").toString("utf8") === tempGuid;
+    const exactAttemptOwner = isRcsAttemptGuid(attemptGuid) && attemptGuid === context.token;
+    const exactLogicalOwner = values.has("tempGuid") ? tempGuid === context.key : guid === context.key;
     return (
         (hasOnly(values, ["viaPrivateApi"]) && typeof viaPrivateApi === "boolean") ||
         (hasOnly(values, ["guid", "viaPrivateApi"]) &&
             (guid === undefined || (typeof guid === "string" && guid.length > 0)) &&
             typeof viaPrivateApi === "boolean") ||
-        (hasOnly(values, ["guid"]) && typeof guid === "string" && guid.length > 0)
+        (hasOnly(values, ["guid"]) && typeof guid === "string" && guid.length > 0) ||
+        (hasOnly(values, ["guid", "viaPrivateApi", "attemptGuid"]) &&
+            typeof guid === "string" &&
+            guid.length > 0 &&
+            viaPrivateApi === false &&
+            exactLogicalOwner &&
+            exactAttemptOwner) ||
+        (hasOnly(values, ["guid", "attemptGuid"]) &&
+            typeof guid === "string" &&
+            guid.length > 0 &&
+            exactLogicalOwner &&
+            exactAttemptOwner) ||
+        (hasOnly(values, ["guid", "tempGuid", "attemptGuid"]) &&
+            typeof guid === "string" &&
+            guid.length > 0 &&
+            validTempGuid &&
+            exactLogicalOwner &&
+            exactAttemptOwner) ||
+        (hasOnly(values, ["guid", "viaPrivateApi", "attemptGuid", "clientAttemptGeneration"]) &&
+            typeof guid === "string" &&
+            guid.length > 0 &&
+            viaPrivateApi === false &&
+            exactLogicalOwner &&
+            exactAttemptOwner &&
+            validGeneration) ||
+        (hasOnly(values, ["guid", "attemptGuid", "clientAttemptGeneration"]) &&
+            typeof guid === "string" &&
+            guid.length > 0 &&
+            exactLogicalOwner &&
+            exactAttemptOwner &&
+            validGeneration) ||
+        (hasOnly(values, ["guid", "tempGuid", "attemptGuid", "clientAttemptGeneration"]) &&
+            typeof guid === "string" &&
+            guid.length > 0 &&
+            validTempGuid &&
+            exactLogicalOwner &&
+            exactAttemptOwner &&
+            validGeneration)
     );
 }
 
@@ -54,6 +122,8 @@ function isScheduledReplayValue(value: unknown): boolean {
 export interface SendIdempotencyCompositionOptions {
     readonly directory: string;
     readonly ttlMs: number;
+    /** Deterministic clock seam for durable expiry/restart tests. */
+    readonly now?: () => number;
 }
 
 export interface SendIdempotencyComposition {
@@ -67,16 +137,16 @@ export interface SendIdempotencyComposition {
 }
 
 /** Own both durable send-deduplication databases as one lifecycle unit. */
-export function composeSendIdempotency(
-    options: SendIdempotencyCompositionOptions
-): SendIdempotencyComposition {
+export function composeSendIdempotency(options: SendIdempotencyCompositionOptions): SendIdempotencyComposition {
     const sendStore = new SqliteIdempotencyStore<unknown>(
         path.join(options.directory, "send-idempotency.db"),
         isSendReplayValue
     );
     const send = new IdempotencyCache<unknown>({
         ttlMs: options.ttlMs,
-        persistence: sendStore
+        maxEntries: SEND_IDEMPOTENCY_MAX_ENTRIES,
+        persistence: sendStore,
+        now: options.now
     });
 
     let scheduled: IdempotencyCache<unknown>;
@@ -88,7 +158,8 @@ export function composeSendIdempotency(
         );
         scheduled = new IdempotencyCache<unknown>({
             ttlMs: options.ttlMs,
-            persistence: scheduledStore
+            persistence: scheduledStore,
+            now: options.now
         });
     } catch (error) {
         // Preserve the scheduled-cache construction failure while releasing the first database.

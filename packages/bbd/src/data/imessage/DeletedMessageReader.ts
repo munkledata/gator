@@ -59,6 +59,7 @@ function isAppleNanosecondDeleteDate(value: unknown): value is number {
 
 const DELETION_CANDIDATE_SQL =
     `typeof(crmj.delete_date) = 'integer' AND crmj.delete_date >= 0 ` +
+    `AND typeof(crmj.chat_id) = 'integer' AND crmj.chat_id >= 0 ` +
     `AND typeof(m.guid) = 'text' AND m.guid <> ''`;
 
 /**
@@ -129,7 +130,7 @@ export class DeletedMessageReader {
             const row = this.#db.prepare(
                 `SELECT MAX(crmj.delete_date) AS m FROM ${RECOVERABLE_JOIN_TABLE} crmj ` +
                 `JOIN message m ON m.ROWID = crmj.message_id ` +
-                `JOIN chat c ON c.ROWID = crmj.chat_id ` +
+                `LEFT JOIN chat c ON c.ROWID = crmj.chat_id ` +
                 `WHERE ${DELETION_CANDIDATE_SQL}`
             ).get() as
                 | { m: unknown }
@@ -158,9 +159,9 @@ export class DeletedMessageReader {
                 `SELECT m.guid AS guid, c.guid AS chatGuid, crmj.delete_date AS deleteDate ` +
                     `FROM ${RECOVERABLE_JOIN_TABLE} crmj ` +
                     `JOIN message m ON m.ROWID = crmj.message_id ` +
-                    `JOIN chat c ON c.ROWID = crmj.chat_id ` +
+                    `LEFT JOIN chat c ON c.ROWID = crmj.chat_id ` +
                     `WHERE ${DELETION_CANDIDATE_SQL} ` +
-                    `ORDER BY crmj.delete_date ASC, m.ROWID ASC, c.ROWID ASC`
+                    `ORDER BY crmj.delete_date ASC, m.ROWID ASC, crmj.chat_id ASC`
             )
             .safeIntegers()
             .all() as Array<{ guid: unknown; chatGuid: unknown; deleteDate: unknown }>;
@@ -247,7 +248,7 @@ export class DeletedMessageReader {
             `SELECT m.guid AS guid, c.guid AS chatGuid, crmj.delete_date AS deleteDate ` +
             `FROM ${RECOVERABLE_JOIN_TABLE} crmj ` +
             `JOIN message m ON m.ROWID = crmj.message_id ` +
-            `JOIN chat c ON c.ROWID = crmj.chat_id `;
+            `LEFT JOIN chat c ON c.ROWID = crmj.chat_id `;
         const sql =
             select + `WHERE ${DELETION_CANDIDATE_SQL} AND crmj.delete_date > @maxDeleteDate ` +
             `ORDER BY crmj.delete_date ASC` + (limit != null ? ` LIMIT @limit` : "");
@@ -290,10 +291,11 @@ export class DeletedMessageReader {
      * Hard-capped keyset page for the additive REST continuation contract.
      *
      * Unlike {@link readAfterMark}, this path never expands a timestamp tie beyond `limit`. The
-     * exact raw-nanosecond date plus the joined message/chat primary identities form a deterministic
-     * cursor, so more than 500 rows at one timestamp can drain across pages without converting the
-     * cursor through an unsafe JavaScript number. The query reads one extra row only to establish
-     * `hasMore`; that row is returned by the next call.
+     * exact raw-nanosecond date plus the message identity and source chat id form a deterministic
+     * cursor, so a tombstone remains pageable even after its chat row disappears. More than 500 rows
+     * at one timestamp can drain across pages without converting the cursor through an unsafe
+     * JavaScript number. The query reads one extra row only to establish `hasMore`; that row is
+     * returned by the next call.
      */
     readPageAfter(cursor: DeletedMessagePageCursor, limit: number): DeletedMessagePageResult {
         if (!this.#enabled) return { rows: [], cursor, hasMore: false };
@@ -304,15 +306,15 @@ export class DeletedMessageReader {
         const raw = this.#db
             .prepare(
                 `SELECT m.guid AS guid, c.guid AS chatGuid, crmj.delete_date AS deleteDate, ` +
-                    `m.ROWID AS messageRowId, c.ROWID AS chatRowId ` +
+                    `m.ROWID AS messageRowId, crmj.chat_id AS chatRowId ` +
                     `FROM ${RECOVERABLE_JOIN_TABLE} crmj ` +
                     `JOIN message m ON m.ROWID = crmj.message_id ` +
-                    `JOIN chat c ON c.ROWID = crmj.chat_id ` +
+                    `LEFT JOIN chat c ON c.ROWID = crmj.chat_id ` +
                     `WHERE ${DELETION_CANDIDATE_SQL} AND (` +
                     `crmj.delete_date > @deleteDate OR ` +
                     `(crmj.delete_date = @deleteDate AND m.ROWID > @messageRowId) OR ` +
-                    `(crmj.delete_date = @deleteDate AND m.ROWID = @messageRowId AND c.ROWID > @chatRowId)` +
-                    `) ORDER BY crmj.delete_date ASC, m.ROWID ASC, c.ROWID ASC LIMIT @pageLimit`
+                    `(crmj.delete_date = @deleteDate AND m.ROWID = @messageRowId AND crmj.chat_id > @chatRowId)` +
+                    `) ORDER BY crmj.delete_date ASC, m.ROWID ASC, crmj.chat_id ASC LIMIT @pageLimit`
             )
             .safeIntegers()
             .all({

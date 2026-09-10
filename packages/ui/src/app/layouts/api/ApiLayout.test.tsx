@@ -22,7 +22,7 @@ vi.mock("app/utils/ToastUtils", () => ({
     showErrorToast: vi.fn()
 }));
 
-import { ApiLayout } from "./ApiLayout";
+import { API_READ_VISIBLE_TIMEOUT_MS, ApiLayout } from "./ApiLayout";
 import { DARK_SEMANTIC_COLORS } from "../../../theme";
 import { showErrorToast, showSuccessToast } from "../../utils/ToastUtils";
 import type { CreateWebhookInput, UpdateWebhookInput, WebhookItem } from "../../utils/WebhooksApi";
@@ -128,6 +128,7 @@ beforeEach(() => {
 
 afterEach(() => {
     cleanup();
+    vi.useRealTimers();
     restoreUrlMethod("createObjectURL", originalCreateObjectUrl);
     restoreUrlMethod("revokeObjectURL", originalRevokeObjectUrl);
     vi.restoreAllMocks();
@@ -152,6 +153,75 @@ describe("ApiLayout webhook management", () => {
         expect(region).toHaveAttribute("aria-busy", "false");
         expect(screen.getByRole("button", { name: "Manage" })).toBeEnabled();
         expect(screen.queryByRole("status", { name: "Loading webhooks" })).not.toBeInTheDocument();
+    });
+
+    test("read-only webhook and OpenAPI waits release at the visible deadline and ignore late settlement", async () => {
+        vi.useFakeTimers();
+        let releaseOldList!: () => void;
+        listGate = new Promise<void>(resolve => {
+            releaseOldList = resolve;
+        });
+        let resolveOpenApi!: (value: Record<string, unknown>) => void;
+        const openApiRequest = new Promise<Record<string, unknown>>(resolve => {
+            resolveOpenApi = resolve;
+        });
+        requestJsonDocumentMock.mockReturnValueOnce(openApiRequest);
+        const createObjectUrl = vi.fn().mockReturnValue("blob:gator-late-openapi");
+        Object.defineProperty(URL, "createObjectURL", { configurable: true, value: createObjectUrl });
+        const click = vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(() => undefined);
+
+        renderWithProviders(<ApiLayout />);
+        const webhooksRegion = screen.getByRole("region", { name: "Webhooks" });
+        expect(webhooksRegion).toHaveAttribute("aria-busy", "true");
+
+        await act(async () => {
+            await vi.advanceTimersByTimeAsync(API_READ_VISIBLE_TIMEOUT_MS);
+        });
+        expect(webhooksRegion).toHaveAttribute("aria-busy", "false");
+        expect(screen.getByRole("alert")).toHaveTextContent("Webhooks could not be loaded. Please try again.");
+
+        listGate = null;
+        await act(async () => {
+            fireEvent.click(screen.getByRole("button", { name: "Retry loading webhooks" }));
+            await vi.advanceTimersByTimeAsync(0);
+        });
+        expect(webhooksRegion).toHaveAttribute("aria-busy", "false");
+        expect(screen.getByText(initialWebhook().url)).toBeInTheDocument();
+        expect(requestMock.mock.calls.filter(call => call[0] === "GET")).toHaveLength(2);
+
+        const staleWebhook = { ...initialWebhook(), url: "https://late.example.com/hook" };
+        serverWebhooks = [staleWebhook];
+        await act(async () => {
+            releaseOldList();
+            await vi.advanceTimersByTimeAsync(0);
+        });
+        expect(screen.getByText(initialWebhook().url)).toBeInTheDocument();
+        expect(screen.queryByText(staleWebhook.url)).not.toBeInTheDocument();
+
+        const docsRegion = screen.getByRole("region", { name: "Local API documentation" });
+        fireEvent.click(within(docsRegion).getByRole("button", { name: "Download OpenAPI JSON" }));
+        expect(docsRegion).toHaveAttribute("aria-busy", "true");
+        expect(requestJsonDocumentMock).toHaveBeenCalledTimes(1);
+
+        await act(async () => {
+            await vi.advanceTimersByTimeAsync(API_READ_VISIBLE_TIMEOUT_MS);
+        });
+        const docsAlert = within(docsRegion).getByRole("alert");
+        expect(docsRegion).toHaveAttribute("aria-busy", "false");
+        expect(docsAlert).toHaveTextContent("The local API document could not be downloaded. Please try again.");
+        expect(createObjectUrl).not.toHaveBeenCalled();
+        expect(click).not.toHaveBeenCalled();
+
+        await act(async () => {
+            resolveOpenApi({ openapi: "3.0.3", info: {}, paths: {} });
+            await vi.advanceTimersByTimeAsync(0);
+        });
+        expect(docsRegion).toHaveAttribute("aria-busy", "false");
+        expect(within(docsRegion).getByRole("alert")).toHaveTextContent(
+            "The local API document could not be downloaded. Please try again."
+        );
+        expect(createObjectUrl).not.toHaveBeenCalled();
+        expect(click).not.toHaveBeenCalled();
     });
 
     test("loads the first-class webhook list on mount with safe string-id data", async () => {

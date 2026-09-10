@@ -292,6 +292,86 @@ test("a rejected notification and throwing logger cannot turn markSent into mark
     );
 });
 
+test("a never-settling change notification is deadline-bounded after persistence", { concurrency: false }, async () => {
+    const capture = makeSchedulerLogCapture();
+    const events: string[] = [];
+    const persistence: IdempotencyPersistence<unknown> = {
+        load: () => [],
+        lookup: () => undefined,
+        reserve: () => {
+            events.push("idempotency:reserve");
+            return { kind: "reserved" };
+        },
+        settleProvisional: () => events.push("idempotency:provisional"),
+        settleSuccess: () => events.push("idempotency:success"),
+        settleFailure: () => events.push("idempotency:failure"),
+        remove: () => events.push("idempotency:remove")
+    };
+    const idempotency = new IdempotencyCache<unknown>({ persistence, now: () => 1_000 });
+    const store = new InMemoryScheduledMessageStore();
+    const message = await store.create({ chatGuid: "c", text: "notify once", scheduledFor: 0 });
+    const transport = new FakeTransport();
+    let enterNotification: () => void = () => {};
+    const notificationEntered = new Promise<void>(resolve => {
+        enterNotification = resolve;
+    });
+    let rejectNotification: (reason?: unknown) => void = () => {};
+    const notification = new Promise<never>((_resolve, reject) => {
+        rejectNotification = reject;
+    });
+    const scheduler = new Scheduler(store, senderWith(transport), capture.logger, {
+        now: () => 1_000,
+        idempotency,
+        changeNotificationTimeoutMs: 10,
+        onChange: () => {
+            events.push("notification:entered");
+            enterNotification();
+            return notification;
+        }
+    });
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown): void => void unhandled.push(reason);
+    let watchdog: ReturnType<typeof setTimeout> | undefined;
+
+    process.on("unhandledRejection", onUnhandled);
+    try {
+        const timed = new Promise<never>((_resolve, reject) => {
+            watchdog = setTimeout(() => reject(new Error("scheduler notification deadline test timed out")), 1_000);
+        });
+        const ticking = scheduler.tick();
+        await Promise.race([notificationEntered, timed]);
+        const stopping = scheduler.stop();
+        const settled = Promise.all([ticking, stopping]);
+
+        const [sent] = await Promise.race([settled, timed]);
+        assert.equal(sent, 1);
+        assert.equal((await store.get(message.id))!.status, "sent");
+        assert.equal(transport.requests.length, 1, "the committed delivery remains single-shot");
+        assert.deepEqual(events, [
+            "idempotency:reserve",
+            "idempotency:provisional",
+            "notification:entered",
+            "idempotency:success"
+        ]);
+        assert.equal(await scheduler.tick(), 0, "the completed stop keeps later ticks suppressed");
+        assertReviewedSchedulerLogs(capture, [
+            {
+                level: "error",
+                message: "scheduler: change notification deadline expired; persisted=true"
+            }
+        ]);
+
+        rejectNotification(schedulerPrivateError("late notification private failure", "EIO"));
+        await new Promise<void>(resolve => setImmediate(resolve));
+        await new Promise<void>(resolve => setImmediate(resolve));
+        assert.deepEqual(unhandled, [], "a rejection after the deadline remains observed");
+    } finally {
+        if (watchdog) clearTimeout(watchdog);
+        process.off("unhandledRejection", onUnhandled);
+        idempotency.close();
+    }
+});
+
 test("a committed one-time terminal write whose response is lost is reconciled without a failure overwrite", async () => {
     const capture = makeSchedulerLogCapture();
     const store = new InMemoryScheduledMessageStore({ genId: () => SCHEDULER_PRIVATE_CANARIES[4] });
@@ -851,6 +931,91 @@ test("overlapping ticks claim each due row exactly once (no double-send) (audit 
     assert.equal(a + b, 1, "exactly one tick sent the row");
     assert.equal(transport.requests.length, 1, "the message was sent exactly once");
     assert.equal((await store.list())[0]!.status, "sent");
+});
+
+test("overlapping active ticks receive independent health windows", async () => {
+    const store = new InMemoryScheduledMessageStore();
+    let enterFirstDue: () => void = () => {};
+    let enterSecondDue: () => void = () => {};
+    let releaseFirstDue: () => void = () => {};
+    let releaseSecondDue: () => void = () => {};
+    const firstDueEntered = new Promise<void>(resolve => {
+        enterFirstDue = resolve;
+    });
+    const secondDueEntered = new Promise<void>(resolve => {
+        enterSecondDue = resolve;
+    });
+    const firstDueGate = new Promise<void>(resolve => {
+        releaseFirstDue = resolve;
+    });
+    const secondDueGate = new Promise<void>(resolve => {
+        releaseSecondDue = resolve;
+    });
+    let dueCalls = 0;
+    store.due = async () => {
+        dueCalls += 1;
+        if (dueCalls === 1) {
+            enterFirstDue();
+            await firstDueGate;
+        } else if (dueCalls === 2) {
+            enterSecondDue();
+            await secondDueGate;
+        }
+        return [];
+    };
+
+    let healthNow = 10_000;
+    const scheduler = new Scheduler(store, senderWith(new FakeTransport()), silent, {
+        intervalMs: 60_000,
+        now: () => 1_000,
+        healthNow: () => healthNow
+    });
+    const healthy = {
+        ok: true,
+        detail: "scheduled-message scheduler is running",
+        classification: { state: "healthy", requirement: "required" }
+    } as const;
+    const overdue = {
+        ok: false,
+        detail: "scheduled-message scheduler tick has not settled within its health window",
+        classification: { state: "degraded", requirement: "required" }
+    } as const;
+    let firstTick: Promise<number> | undefined;
+    let secondTick: Promise<number> | undefined;
+
+    try {
+        await scheduler.start();
+        firstTick = scheduler.tick();
+        await firstDueEntered;
+        assert.deepEqual(scheduler.health(), healthy);
+
+        healthNow += 30_000;
+        secondTick = scheduler.tick();
+        assert.notEqual(firstTick, secondTick, "overlapping ticks retain distinct work leases");
+        await secondDueEntered;
+        healthNow += 29_999;
+        assert.deepEqual(scheduler.health(), healthy, "the oldest active tick remains healthy at 59,999ms");
+        healthNow += 1;
+        assert.deepEqual(scheduler.health(), overdue, "the oldest active tick becomes overdue at 60,000ms");
+
+        releaseFirstDue();
+        assert.equal(await firstTick, 0);
+        assert.deepEqual(scheduler.health(), healthy, "the younger active tick does not inherit the settled age");
+        healthNow += 29_999;
+        assert.deepEqual(scheduler.health(), healthy, "the younger tick retains its own full health window");
+        healthNow += 1;
+        assert.deepEqual(scheduler.health(), overdue, "the younger tick reaches only its own deadline");
+
+        releaseSecondDue();
+        assert.equal(await secondTick, 0);
+        assert.equal(dueCalls, 2);
+        assert.deepEqual(scheduler.health(), healthy, "settling every active tick clears the age signal");
+    } finally {
+        releaseFirstDue();
+        releaseSecondDue();
+        await Promise.allSettled([firstTick, secondTick].filter((tick): tick is Promise<number> => tick !== undefined));
+        await scheduler.stop();
+    }
 });
 
 test("a repeated start cannot reset an actively sending row or duplicate its delivery", async () => {

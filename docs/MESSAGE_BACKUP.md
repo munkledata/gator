@@ -32,8 +32,10 @@ messages and attachments"**.
   prunes only this folder.
 - **Conversation JSONs** use the same serializers as the API (Unix-ms dates, decoded
   message text, attachment metadata whose `guid` locates the file under
-  `attachments/`). A chat is re-exported only when its message count or newest message
-  date changed.
+  `attachments/`). A chat is re-exported when its message count, newest message date,
+  or visible membership changes. The fingerprint and JSON payload come from the same
+  short database snapshot, so a concurrent Recently Deleted change cannot pair content
+  with the wrong incremental state.
 - **Attachments** copy incrementally: a file is copied when it is new or its size
   changed, and is **never deleted from the backup** — the backup is an archive, so
   attachments deleted on the Mac stay backed up. Path resolution goes through the same

@@ -9,11 +9,7 @@ import {
     type TunnelApiListenerComposition,
     type TunnelApiListenerOptions
 } from "../api/composeTunnelApiListener";
-import {
-    composeZrok,
-    type ZrokComposition,
-    type ZrokCompositionOptions
-} from "../networking/composeZrok";
+import { composeZrok, type ZrokComposition, type ZrokCompositionOptions } from "../networking/composeZrok";
 
 export interface BackendRemoteAccessOptions {
     bodyLimit: TunnelApiListenerOptions["bodyLimit"];
@@ -29,6 +25,7 @@ export interface BackendRemoteAccessOptions {
     configStore: ZrokCompositionOptions["configStore"];
     configService: ZrokCompositionOptions["configService"];
     emitToAuthed: ZrokCompositionOptions["emitToAuthed"];
+    emitConfig: ZrokCompositionOptions["emitConfig"];
     pushNewServer: ZrokCompositionOptions["pushNewServer"];
     readGetLanIpv4: () => ZrokCompositionOptions["getLanIpv4"];
     webPushMutations: AdminOperationsCompositionOptions["webPushMutations"];
@@ -46,9 +43,7 @@ export interface BackendRemoteAccessComposition {
 }
 
 /** Compose the tunnel target, Zrok control plane, then its registered admin operations. */
-export function composeBackendRemoteAccess(
-    options: BackendRemoteAccessOptions
-): BackendRemoteAccessComposition {
+export function composeBackendRemoteAccess(options: BackendRemoteAccessOptions): BackendRemoteAccessComposition {
     const tunnelApi = composeTunnelApiListener({
         bodyLimit: options.bodyLimit,
         connectionTimeout: options.connectionTimeout,
@@ -67,6 +62,7 @@ export function composeBackendRemoteAccess(
         configService: options.configService,
         getBackendTarget: tunnelApi.backendTarget,
         emitToAuthed: options.emitToAuthed,
+        emitConfig: options.emitConfig,
         pushNewServer: options.pushNewServer,
         getLanIpv4: options.readGetLanIpv4(),
         logger: options.logger
@@ -74,7 +70,7 @@ export function composeBackendRemoteAccess(
 
     const adminOperations = composeAdminOperations({
         configService: options.configService,
-        emit: options.emitToAuthed,
+        emit: options.emitConfig,
         webPushMutations: options.webPushMutations,
         fcmFirebaseMutations: options.fcmFirebaseMutations,
         cloudflareDdns: options.cloudflareDdns,

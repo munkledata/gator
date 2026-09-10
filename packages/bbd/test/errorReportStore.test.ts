@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
 import { ErrorReportStore } from "../src/errors/ErrorReportStore";
+import { composeErrorReports } from "../src/errors/composeErrorReports";
 import { fingerprintReport } from "../src/errors/fingerprint";
 
 function tmpDir(): string {
@@ -807,6 +808,41 @@ test("maintenance scheduler and tick failures never escape lifecycle methods", (
     });
     assert.doesNotThrow(() => unscheduled.startMaintenance());
     assert.doesNotThrow(() => unscheduled.stopMaintenance());
+});
+
+test("maintenance health retains a failed top-level pass until a later pass succeeds", () => {
+    const dir = tmpDir();
+    const indexPath = path.join(dir, "index.json");
+    const composition = composeErrorReports({
+        directory: dir,
+        logBuffer: { clear: () => 0 },
+        fileLogSink: {
+            purge: () => ({ filesRemoved: 0, bytesRemoved: 0, complete: true })
+        },
+        isIngestionEnabled: () => false
+    });
+    fs.mkdirSync(indexPath);
+
+    try {
+        assert.doesNotThrow(() => composition.service.start());
+        assert.deepEqual(composition.service.health?.(), {
+            ok: false,
+            detail: "Error report maintenance pass failed; retry is scheduled",
+            classification: { state: "degraded", requirement: "optional" }
+        });
+
+        composition.service.stop?.();
+        fs.rmdirSync(indexPath);
+        assert.doesNotThrow(() => composition.service.start());
+        assert.deepEqual(composition.service.health?.(), {
+            ok: true,
+            detail: "Error report maintenance scheduling is active",
+            classification: { state: "healthy", requirement: "optional" }
+        });
+    } finally {
+        composition.service.stop?.();
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
 });
 
 test("the total category quota evicts oldest files and removes unindexed files", () => {

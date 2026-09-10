@@ -1283,6 +1283,14 @@ test("update rejects an invalid patch and emits nothing", async () => {
             error => error instanceof z.ZodError
         );
     }
+    await assert.rejects(
+        () => svc.update({ password: `bbd_device_v1_${"A".repeat(43)}` }),
+        error =>
+            error instanceof z.ZodError &&
+            error.issues.some(issue =>
+                issue.message.includes("reserved paired-device credential format")
+            )
+    );
     for (const value of ["launchd", true, 1, null, { method: "login-item" }]) {
         await assert.rejects(
             () => svc.update({ auto_start_method: value } as never),

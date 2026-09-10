@@ -82,6 +82,7 @@ import {
     parseDaemonLogMessage,
     readBoundedResponseBytes,
     runAuthorityBoundTask,
+    runPrivilegedRequestWithDeadline,
     stripRendererSessionHeader,
     type BridgeHttpResponse,
     type PrivilegedCall,
@@ -1020,30 +1021,35 @@ async function proxyPrivilegedRequest(
     const target = new URL(routePath, origin);
     if (target.origin !== origin) throw new Error("privileged route denied");
 
-    const hasBody = method === "POST" || method === "PUT";
-    const response = await net.fetch(target.toString(), {
-        method,
-        headers: {
-            "x-bbd-local-auth": requestLocalAuthToken,
-            ...(hasBody ? { "Content-Type": "application/json" } : {})
-        },
-        redirect: "error",
-        signal: expectedBackendAuthority.requestAbortController.signal,
-        ...(hasBody ? { body: JSON.stringify(data ?? {}) } : {})
-    });
-    const lengthHeader = response.headers.get("content-length");
-    const declaredLength = lengthHeader === null ? null : Number(lengthHeader);
-    const bytes = await readBoundedResponseBytes(response.body, declaredLength, MAX_BRIDGE_RESPONSE_BYTES);
-    const text = new TextDecoder().decode(bytes);
-    let body: unknown = null;
-    if (text) {
-        try {
-            body = JSON.parse(text) as unknown;
-        } catch {
-            throw new Error("privileged response was not valid JSON");
+    return await runPrivilegedRequestWithDeadline(
+        expectedBackendAuthority.requestAbortController.signal,
+        async requestSignal => {
+            const hasBody = method === "POST" || method === "PUT";
+            const response = await net.fetch(target.toString(), {
+                method,
+                headers: {
+                    "x-bbd-local-auth": requestLocalAuthToken,
+                    ...(hasBody ? { "Content-Type": "application/json" } : {})
+                },
+                redirect: "error",
+                signal: requestSignal,
+                ...(hasBody ? { body: JSON.stringify(data ?? {}) } : {})
+            });
+            const lengthHeader = response.headers.get("content-length");
+            const declaredLength = lengthHeader === null ? null : Number(lengthHeader);
+            const bytes = await readBoundedResponseBytes(response.body, declaredLength, MAX_BRIDGE_RESPONSE_BYTES);
+            const text = new TextDecoder().decode(bytes);
+            let body: unknown = null;
+            if (text) {
+                try {
+                    body = JSON.parse(text) as unknown;
+                } catch {
+                    throw new Error("privileged response was not valid JSON");
+                }
+            }
+            return { status: response.status, body };
         }
-    }
-    return { status: response.status, body };
+    );
 }
 
 type ShellHandlerMap = {

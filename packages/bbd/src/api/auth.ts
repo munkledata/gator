@@ -1,12 +1,13 @@
 import { timingSafeEqual } from "node:crypto";
 import { isIP } from "node:net";
-import type { DeviceCredentialScope } from "@bluebubbles/admin-contract";
+import { isDeviceCredentialToken, type DeviceCredentialScope } from "@bluebubbles/admin-contract";
 import type {
     AuthPrincipal,
     DeviceAuthPrincipal,
     DeviceCredentialAuthority,
     DevicePrincipalAuthorization
 } from "./authPrincipal";
+import type { SharedPasswordVerification } from "./sharedPasswordAuthority";
 
 /** Network-boundary header carrying the non-admin Electron renderer session. */
 export const UI_SESSION_HEADER = "x-bbd-ui-session";
@@ -268,34 +269,104 @@ export function checkPasswordAuth(
 
 /**
  * Authenticate a high-entropy device bearer before consulting the shared-password limiter. A
- * valid device cannot be locked out by password guesses from the same network address; an invalid
- * value still follows the established password path for backward compatibility.
+ * valid device cannot be locked out by password guesses from the same network address. The exact
+ * device-token namespace is reserved: an unknown or revoked device bearer fails closed instead of
+ * falling through to shared-password authority. Other values retain the legacy password path.
  */
 export function checkApiCredential(
     presented: string | undefined,
     password: string,
     key: string,
     rateLimiter?: RateLimiter,
-    deviceCredentials?: DeviceCredentialAuthority
+    deviceCredentials?: DeviceCredentialAuthority,
+    allowRevokedSelfRevocation = false
 ): ApiCredentialAuthResult {
     const device = deviceCredentials?.authenticate(presented);
     if (device) {
         rateLimiter?.reset(key);
         return { result: "ok", principal: { kind: "device", ...device } };
     }
+    if (allowRevokedSelfRevocation) {
+        const revokedDevice = deviceCredentials?.authenticateForSelfRevocation?.(presented);
+        if (revokedDevice) {
+            rateLimiter?.reset(key);
+            return {
+                result: "ok",
+                principal: { kind: "device", ...revokedDevice, revocationOnly: true }
+            };
+        }
+    }
+    if (isDeviceCredentialToken(presented)) return { result: "unauthorized" };
     const passwordResult = checkPasswordAuth(presented, password, key, rateLimiter);
     return passwordResult === "ok"
         ? { result: "ok", principal: { kind: "shared-password" } }
         : { result: passwordResult };
 }
 
+/**
+ * Async production variant of {@link checkApiCredential}. Device credentials remain the fast,
+ * first-priority authority. Shared-password candidates use the versioned slow verifier when one
+ * is configured; the plaintext comparison remains only as the explicit runtime/test fallback.
+ */
+export async function checkApiCredentialAsync(
+    presented: string | undefined,
+    password: string,
+    key: string,
+    rateLimiter?: RateLimiter,
+    deviceCredentials?: DeviceCredentialAuthority,
+    allowRevokedSelfRevocation = false,
+    verifySharedPassword?: (presented: string | undefined) => Promise<SharedPasswordVerification>
+): Promise<ApiCredentialAuthResult> {
+    const device = deviceCredentials?.authenticate(presented);
+    if (device) {
+        rateLimiter?.reset(key);
+        return { result: "ok", principal: { kind: "device", ...device } };
+    }
+    if (allowRevokedSelfRevocation) {
+        const revokedDevice = deviceCredentials?.authenticateForSelfRevocation?.(presented);
+        if (revokedDevice) {
+            rateLimiter?.reset(key);
+            return {
+                result: "ok",
+                principal: { kind: "device", ...revokedDevice, revocationOnly: true }
+            };
+        }
+    }
+    if (isDeviceCredentialToken(presented)) return { result: "unauthorized" };
+    if (!verifySharedPassword) {
+        const passwordResult = checkPasswordAuth(presented, password, key, rateLimiter);
+        return passwordResult === "ok"
+            ? { result: "ok", principal: { kind: "shared-password" } }
+            : { result: passwordResult };
+    }
+
+    // Anonymous probes do not spend the password-guess budget. An explicitly presented empty
+    // string is a real failed attempt and follows the normal limiter path.
+    if (presented === undefined) return { result: "unauthorized" };
+    if (rateLimiter?.isLocked(key)) return { result: "locked" };
+    const verification = await verifySharedPassword(presented);
+    if (verification === "ok") {
+        rateLimiter?.reset(key);
+        return { result: "ok", principal: { kind: "shared-password" } };
+    }
+    // `busy` deliberately fails closed and consumes one guess. It cannot become a way to spray
+    // distinct candidates around the authority's single in-flight KDF.
+    rateLimiter?.recordFailure(key);
+    return { result: "unauthorized" };
+}
+
 /** Absence of an operation scope is a deliberate denial, not a wildcard. */
 export function authorizeDevicePrincipal(
     principal: DeviceAuthPrincipal,
     requiredScopes: readonly DeviceCredentialScope[] | undefined,
-    authority: DeviceCredentialAuthority | undefined
+    authority: DeviceCredentialAuthority | undefined,
+    allowRevokedSelfRevocation = false
 ): DevicePrincipalAuthorization {
     if (!authority) return "unauthorized";
+    if (principal.revocationOnly) {
+        if (!allowRevokedSelfRevocation) return "unauthorized";
+        return authority.authorizeForSelfRevocation?.(principal).result ?? "unauthorized";
+    }
     if (!requiredScopes || requiredScopes.length === 0) return "insufficient_scope";
     return authority.authorize(principal, requiredScopes).result;
 }

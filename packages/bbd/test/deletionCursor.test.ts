@@ -99,15 +99,15 @@ test("deletion ledger cursor round-trips its epoch, replay boundary, and exact s
     const value: DeletionLedgerContinuation = {
         epoch: LEDGER_EPOCH,
         historyAfterDeleteDate: null,
-        historyBoundary: 9_007_199_254_740_993n,
-        sequence: SQLITE_INT64_MAX
+        historyBoundary: SQLITE_INT64_MAX,
+        sequence: 9_007_199_254_740_993n
     };
     const token = encodeDeletionLedgerCursor(value);
     assert.match(token, /^v2\.[A-Za-z0-9_-]+$/);
     assert.equal(token.includes("="), false);
     assert.equal(
         Buffer.from(token.slice(3), "base64url").toString("utf8"),
-        '[2,"00000000-0000-4000-8000-000000000001",null,"9007199254740993","9223372036854775807"]'
+        '[2,"00000000-0000-4000-8000-000000000001",null,"9223372036854775807","9007199254740993"]'
     );
     assert.deepEqual(decodeDeletionLedgerCursor(token), value);
     assert.equal(decodeDeletionCursor(token), null, "v1 decoding remains version-specific");
@@ -124,6 +124,7 @@ test("deletion ledger cursor rejects malformed epochs, fields, and noncanonical 
         { ...valid, epoch: "not-an-epoch" },
         { ...valid, historyAfterDeleteDate: -1n as unknown as null },
         { ...valid, historyBoundary: SQLITE_INT64_MAX + 1n },
+        { ...valid, historyBoundary: 0n },
         { ...valid, sequence: 1 as unknown as bigint }
     ]) {
         assert.throws(() => encodeDeletionLedgerCursor(value), {
@@ -138,6 +139,7 @@ test("deletion ledger cursor rejects malformed epochs, fields, and noncanonical 
         ledgerTokenForJson(`[2,"${LEDGER_EPOCH}","-1","2","1"]`),
         ledgerTokenForJson(`[2,"${LEDGER_EPOCH}",null,"02","1"]`),
         ledgerTokenForJson(`[2,"${LEDGER_EPOCH}",null,"2",1]`),
+        ledgerTokenForJson(`[2,"${LEDGER_EPOCH}",null,"1","2"]`),
         ledgerTokenForJson(`[2, "${LEDGER_EPOCH}",null,"2","1"]`),
         encodeDeletionCursor({ deleteDate: 1n, messageRowId: 2n, chatRowId: 3n })
     ];

@@ -101,6 +101,74 @@ describe("ContactsLayout (read-only)", () => {
         await waitFor(() => expect(directory).toHaveAttribute("aria-busy", "false"));
     });
 
+    test("a hung older load stops deferring the current manual error after four seconds", async () => {
+        const initial = deferred<{ contacts: ReturnType<typeof makeContacts> }>();
+        const deadlineCallbacks: Array<() => void> = [];
+        const nativeSetTimeout = globalThis.setTimeout;
+        const setTimeoutSpy = vi.spyOn(globalThis, "setTimeout").mockImplementation(((
+            callback: (...args: unknown[]) => void,
+            delay?: number,
+            ...args: unknown[]
+        ): ReturnType<typeof setTimeout> => {
+            if (delay === 4_000) {
+                deadlineCallbacks.push(() => callback(...args));
+                return -1 as unknown as ReturnType<typeof setTimeout>;
+            }
+            return nativeSetTimeout(callback, delay, ...args);
+        }) as typeof setTimeout);
+        let contactLoads = 0;
+        requestMock.mockImplementation((method: string, path: string) => {
+            if (method === "GET" && path === "/api/v1/contact") {
+                contactLoads += 1;
+                return contactLoads === 1
+                    ? initial.promise
+                    : Promise.reject(new Error("CONTACT_TIMEOUT_PRIVATE_CANARY"));
+            }
+            if (method === "GET" && path === "/api/v1/contact/permission") {
+                return Promise.resolve({ status: "authorized" });
+            }
+            return Promise.reject(new Error(`Unexpected API request: ${method} ${path}`));
+        });
+
+        try {
+            renderWithProviders(<ContactsLayout />);
+            await waitFor(() => expect(contactLoads).toBe(1));
+
+            await userEvent.click(screen.getByRole("button", { name: "Manage" }));
+            await userEvent.click(await screen.findByRole("menuitem", { name: "Refresh Contacts" }));
+            await waitFor(() => expect(showErrorToast).toHaveBeenCalledTimes(1));
+
+            const directory = screen.getByRole("region", { name: "Contacts directory" });
+            expect(directory).toHaveAttribute("aria-busy", "true");
+            expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+            // Initial contact and permission reads plus the manual contact read each own a deadline.
+            expect(deadlineCallbacks).toHaveLength(3);
+
+            await act(async () => {
+                deadlineCallbacks[0]();
+                await Promise.resolve();
+            });
+            const alert = screen.getByRole("alert");
+            expect(directory).toHaveAttribute("aria-busy", "false");
+            expect(alert).toHaveTextContent(
+                "Could not load contacts: The address book is temporarily unavailable. " +
+                    "Use Refresh Contacts to try again."
+            );
+            expect(alert).toHaveFocus();
+            expect(document.body).not.toHaveTextContent("CONTACT_TIMEOUT_PRIVATE_CANARY");
+
+            await act(async () => {
+                initial.resolve({ contacts: makeContacts() });
+                await initial.promise;
+                await Promise.resolve();
+            });
+            expect(screen.getByRole("alert")).toBe(alert);
+            expect(screen.queryByText("Alice Anderson")).not.toBeInTheDocument();
+        } finally {
+            setTimeoutSpy.mockRestore();
+        }
+    });
+
     test("loads and renders a row per contact", async () => {
         renderWithProviders(<ContactsLayout />);
 
@@ -377,6 +445,103 @@ describe("ContactsLayout (read-only)", () => {
 
         expect(await screen.findByText("Unknown")).toBeInTheDocument();
         expect(invokeMock).not.toHaveBeenCalled();
+    });
+
+    test("a permission-status deadline cannot time out or duplicate an active native prompt", async () => {
+        const initialStatus = deferred<{ status: string }>();
+        const newerStatus = deferred<{ status: string }>();
+        const nativePrompt = deferred<{ status: string }>();
+        const deadlineCallbacks: Array<() => void> = [];
+        const nativeSetTimeout = globalThis.setTimeout;
+        const setTimeoutSpy = vi.spyOn(globalThis, "setTimeout").mockImplementation(((
+            callback: (...args: unknown[]) => void,
+            delay?: number,
+            ...args: unknown[]
+        ): ReturnType<typeof setTimeout> => {
+            if (delay === 4_000) {
+                deadlineCallbacks.push(() => callback(...args));
+                return -1 as unknown as ReturnType<typeof setTimeout>;
+            }
+            return nativeSetTimeout(callback, delay, ...args);
+        }) as typeof setTimeout);
+        let statusReads = 0;
+        requestMock.mockImplementation((method: string, path: string) => {
+            if (method === "GET" && path === "/api/v1/contact") {
+                return Promise.resolve({ contacts: makeContacts() });
+            }
+            if (method === "GET" && path === "/api/v1/contact/permission") {
+                statusReads += 1;
+                if (statusReads === 1) return initialStatus.promise;
+                if (statusReads === 2) return newerStatus.promise;
+                return Promise.resolve({ status: "authorized" });
+            }
+            if (method === "POST" && path === "/api/v1/contact/permission/request") {
+                return nativePrompt.promise;
+            }
+            return Promise.reject(new Error(`Unexpected API request: ${method} ${path}`));
+        });
+        const promptCalls = () => requestMock.mock.calls.filter(
+            ([method, path]) => method === "POST" && path === "/api/v1/contact/permission/request"
+        );
+
+        try {
+            renderWithProviders(<ContactsLayout />);
+            await screen.findByText("Alice Anderson");
+            await waitFor(() => expect(statusReads).toBe(1));
+            expect(screen.getByRole("status")).toHaveTextContent("Status: Checking...");
+            expect(deadlineCallbacks).toHaveLength(2);
+
+            await act(async () => {
+                deadlineCallbacks[1]();
+                await Promise.resolve();
+            });
+            expect(screen.getByRole("status")).toHaveTextContent("Status: Unknown");
+
+            const permissionsButton = screen.getByRole("button", { name: "Permissions" });
+            await userEvent.click(permissionsButton);
+            await userEvent.click(await screen.findByRole("menuitem", { name: "Request Permission" }));
+            await waitFor(() => expect(promptCalls()).toHaveLength(1));
+            expect(screen.getByRole("status")).toHaveTextContent("Status: Checking...");
+            // The native POST prompt deliberately has no UI deadline.
+            expect(deadlineCallbacks).toHaveLength(2);
+
+            await userEvent.click(permissionsButton);
+            await userEvent.click(await screen.findByRole("menuitem", { name: "Refresh Permission Status" }));
+            await waitFor(() => expect(statusReads).toBe(2));
+            expect(deadlineCallbacks).toHaveLength(3);
+            await act(async () => {
+                deadlineCallbacks[2]();
+                await Promise.resolve();
+            });
+            expect(screen.getByRole("status")).toHaveTextContent("Status: Unknown");
+
+            await userEvent.click(permissionsButton);
+            expect(screen.queryByRole("menuitem", { name: "Request Permission" })).not.toBeInTheDocument();
+            expect(promptCalls()).toHaveLength(1);
+
+            await act(async () => {
+                nativePrompt.resolve({ status: "authorized" });
+                await nativePrompt.promise;
+                await Promise.resolve();
+            });
+            expect(screen.getByRole("status")).toHaveTextContent("Status: Unknown");
+            expect(promptCalls()).toHaveLength(1);
+
+            expect(await screen.findByRole("menuitem", { name: "Request Permission" })).toBeInTheDocument();
+            await userEvent.click(screen.getByRole("menuitem", { name: "Refresh Permission Status" }));
+            await waitFor(() => expect(screen.getByRole("status")).toHaveTextContent("Status: Authorized"));
+            expect(promptCalls()).toHaveLength(1);
+
+            await act(async () => {
+                initialStatus.resolve({ status: "denied" });
+                newerStatus.resolve({ status: "denied" });
+                await Promise.all([initialStatus.promise, newerStatus.promise]);
+                await Promise.resolve();
+            });
+            expect(screen.getByRole("status")).toHaveTextContent("Status: Authorized");
+        } finally {
+            setTimeoutSpy.mockRestore();
+        }
     });
 
     test("permission menu actions announce only the newest result and preserve trigger and Escape focus", async () => {

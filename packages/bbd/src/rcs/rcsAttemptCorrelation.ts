@@ -1,24 +1,60 @@
 import { randomUUID } from "node:crypto";
+import {
+    RCS_ATTEMPT_GUID_MAX_CHARS,
+    RCS_CLIENT_ATTEMPT_GENERATION_MAX,
+    RCS_TEMP_GUID_MAX_BYTES
+} from "@bluebubbles/protocol";
 
-const RCS_ATTEMPT_PREFIX = "gator-rcs-attempt-v1:";
-const MAX_TEMP_GUID_BYTES = 256;
-const MAX_ENCODED_TEMP_GUID_CHARS = Math.ceil((MAX_TEMP_GUID_BYTES * 4) / 3);
-const MAX_WIRE_TMP_ID_CHARS = RCS_ATTEMPT_PREFIX.length + 36 + 1 + MAX_ENCODED_TEMP_GUID_CHARS;
+export {
+    RCS_ATTEMPT_GUID_MAX_CHARS,
+    RCS_CLIENT_ATTEMPT_GENERATION_MAX,
+    RCS_TEMP_GUID_MAX_BYTES
+};
+
+const RCS_ATTEMPT_RESERVED_PREFIX = "gator-rcs-attempt-v";
+const RCS_ATTEMPT_V1_PREFIX = `${RCS_ATTEMPT_RESERVED_PREFIX}1:`;
+const RCS_ATTEMPT_V2_PREFIX = `${RCS_ATTEMPT_RESERVED_PREFIX}2:`;
+const MAX_ENCODED_TEMP_GUID_CHARS = Math.ceil((RCS_TEMP_GUID_MAX_BYTES * 4) / 3);
+const MAX_V1_WIRE_TMP_ID_CHARS = RCS_ATTEMPT_V1_PREFIX.length + 36 + 1 + MAX_ENCODED_TEMP_GUID_CHARS;
+const MAX_CLIENT_ATTEMPT_GENERATION_DIGITS = 10;
+const MAX_V2_WIRE_TMP_ID_CHARS =
+    RCS_ATTEMPT_V2_PREFIX.length +
+    36 +
+    1 +
+    MAX_CLIENT_ATTEMPT_GENERATION_DIGITS +
+    1 +
+    MAX_ENCODED_TEMP_GUID_CHARS;
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+
+/** Confirmed RCS sends remain replayable for the same 90-day horizon as cached correlation rows. */
+export const RCS_SEND_ATTEMPT_REPLAY_TTL_MS = 90 * 24 * 60 * 60 * 1000;
+
+export function isRcsAttemptGuid(value: unknown): value is string {
+    return typeof value === "string" && UUID_PATTERN.test(value);
+}
 
 export interface RcsAttemptCorrelation {
     tempGuid: string;
     attemptGuid?: string;
+    clientAttemptGeneration?: number;
 }
 
 export interface CreatedRcsAttemptCorrelation {
     tempGuid: string;
     attemptGuid: string;
+    clientAttemptGeneration?: number;
     wireTmpId: string;
 }
 
+/** Correlation strong enough for compare-and-set ownership of one optimistic RCS send. */
+export interface ExactRcsAttemptCorrelation {
+    tempGuid: string;
+    attemptGuid: string;
+    clientAttemptGeneration: number;
+}
+
 function validTempGuid(value: string): boolean {
-    if (value.length === 0 || Buffer.byteLength(value, "utf8") > MAX_TEMP_GUID_BYTES) {
+    if (value.length === 0 || Buffer.byteLength(value, "utf8") > RCS_TEMP_GUID_MAX_BYTES) {
         return false;
     }
     // Reject lone UTF-16 surrogates: UTF-8 encoding would replace them and change the identity.
@@ -43,18 +79,29 @@ function decodeCanonicalBase64Url(value: string): string | undefined {
  */
 export function createRcsAttemptCorrelation(
     requestedTempGuid: string | undefined,
-    ownedAttemptGuid?: string
+    ownedAttemptGuid?: string,
+    clientAttemptGeneration?: number
 ): CreatedRcsAttemptCorrelation {
     if (requestedTempGuid) {
-        if (Buffer.byteLength(requestedTempGuid, "utf8") > MAX_TEMP_GUID_BYTES) {
-            throw new RangeError(`RCS tempGuid exceeds the ${MAX_TEMP_GUID_BYTES}-byte limit`);
+        if (Buffer.byteLength(requestedTempGuid, "utf8") > RCS_TEMP_GUID_MAX_BYTES) {
+            throw new RangeError(`RCS tempGuid exceeds the ${RCS_TEMP_GUID_MAX_BYTES}-byte limit`);
         }
         if (!validTempGuid(requestedTempGuid)) {
             throw new TypeError("RCS tempGuid must be a well-formed Unicode identity");
         }
     }
-    if (ownedAttemptGuid !== undefined && !UUID_PATTERN.test(ownedAttemptGuid)) {
+    if (ownedAttemptGuid !== undefined && !isRcsAttemptGuid(ownedAttemptGuid)) {
         throw new TypeError("RCS attempt owner supplied an invalid attemptGuid");
+    }
+    if (
+        clientAttemptGeneration !== undefined &&
+        (!Number.isSafeInteger(clientAttemptGeneration) ||
+            clientAttemptGeneration < 1 ||
+            clientAttemptGeneration > RCS_CLIENT_ATTEMPT_GENERATION_MAX)
+    ) {
+        throw new RangeError(
+            `RCS clientAttemptGeneration must be an integer from 1 to ${RCS_CLIENT_ATTEMPT_GENERATION_MAX}`
+        );
     }
     const tempGuid = requestedTempGuid || randomUUID();
     const attemptGuid = ownedAttemptGuid ?? randomUUID();
@@ -62,7 +109,11 @@ export function createRcsAttemptCorrelation(
     return {
         tempGuid,
         attemptGuid,
-        wireTmpId: `${RCS_ATTEMPT_PREFIX}${attemptGuid}:${encodedTempGuid}`
+        ...(clientAttemptGeneration !== undefined ? { clientAttemptGeneration } : {}),
+        wireTmpId:
+            clientAttemptGeneration === undefined
+                ? `${RCS_ATTEMPT_V1_PREFIX}${attemptGuid}:${encodedTempGuid}`
+                : `${RCS_ATTEMPT_V2_PREFIX}${attemptGuid}:${clientAttemptGeneration}:${encodedTempGuid}`
     };
 }
 
@@ -72,16 +123,53 @@ export function createRcsAttemptCorrelation(
  */
 export function parseRcsAttemptCorrelation(value: unknown): RcsAttemptCorrelation | undefined {
     if (typeof value !== "string" || value.length === 0) return undefined;
-    if (!value.startsWith(RCS_ATTEMPT_PREFIX)) {
+    if (!value.startsWith(RCS_ATTEMPT_RESERVED_PREFIX)) {
         return validTempGuid(value) ? { tempGuid: value } : undefined;
     }
-    if (value.length > MAX_WIRE_TMP_ID_CHARS) return undefined;
 
-    const encoded = value.slice(RCS_ATTEMPT_PREFIX.length);
-    const separator = encoded.indexOf(":");
-    if (separator < 0 || separator !== encoded.lastIndexOf(":")) return undefined;
-    const attemptGuid = encoded.slice(0, separator);
-    if (!UUID_PATTERN.test(attemptGuid)) return undefined;
-    const tempGuid = decodeCanonicalBase64Url(encoded.slice(separator + 1));
-    return tempGuid ? { tempGuid, attemptGuid } : undefined;
+    if (value.startsWith(RCS_ATTEMPT_V1_PREFIX)) {
+        if (value.length > MAX_V1_WIRE_TMP_ID_CHARS) return undefined;
+        const encoded = value.slice(RCS_ATTEMPT_V1_PREFIX.length);
+        const separator = encoded.indexOf(":");
+        if (separator < 0 || separator !== encoded.lastIndexOf(":")) return undefined;
+        const attemptGuid = encoded.slice(0, separator);
+        if (!isRcsAttemptGuid(attemptGuid)) return undefined;
+        const tempGuid = decodeCanonicalBase64Url(encoded.slice(separator + 1));
+        return tempGuid ? { tempGuid, attemptGuid } : undefined;
+    }
+
+    if (!value.startsWith(RCS_ATTEMPT_V2_PREFIX) || value.length > MAX_V2_WIRE_TMP_ID_CHARS) {
+        return undefined;
+    }
+    const encoded = value.slice(RCS_ATTEMPT_V2_PREFIX.length);
+    const firstSeparator = encoded.indexOf(":");
+    const secondSeparator = encoded.indexOf(":", firstSeparator + 1);
+    if (
+        firstSeparator < 0 ||
+        secondSeparator < 0 ||
+        secondSeparator !== encoded.lastIndexOf(":")
+    ) {
+        return undefined;
+    }
+    const attemptGuid = encoded.slice(0, firstSeparator);
+    if (!isRcsAttemptGuid(attemptGuid)) return undefined;
+    const generationText = encoded.slice(firstSeparator + 1, secondSeparator);
+    if (!/^[1-9][0-9]{0,9}$/.test(generationText)) return undefined;
+    const clientAttemptGeneration = Number(generationText);
+    if (clientAttemptGeneration > RCS_CLIENT_ATTEMPT_GENERATION_MAX) return undefined;
+    const tempGuid = decodeCanonicalBase64Url(encoded.slice(secondSeparator + 1));
+    return tempGuid ? { tempGuid, attemptGuid, clientAttemptGeneration } : undefined;
+}
+
+/** Project only v2 correlations that can safely drive app-side ownership compare-and-set. */
+export function exactRcsAttemptCorrelation(
+    value: RcsAttemptCorrelation | undefined
+): ExactRcsAttemptCorrelation | undefined {
+    return value?.attemptGuid && value.clientAttemptGeneration !== undefined
+        ? {
+              tempGuid: value.tempGuid,
+              attemptGuid: value.attemptGuid,
+              clientAttemptGeneration: value.clientAttemptGeneration
+          }
+        : undefined;
 }

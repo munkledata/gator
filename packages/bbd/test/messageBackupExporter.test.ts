@@ -24,8 +24,8 @@ import { ConversationExporter, chatFileName } from "../src/message-backup/Conver
 import { emptyManifest } from "../src/message-backup/manifest";
 
 /** A 2-chat fixture in the readOperations.test.ts style. */
-function seed(): Database.Database {
-    const db = new Database(":memory:");
+function seed(filename = ":memory:"): Database.Database {
+    const db = new Database(filename);
     db.exec(`
         CREATE TABLE chat(ROWID INTEGER PRIMARY KEY AUTOINCREMENT, guid TEXT, chat_identifier TEXT,
             display_name TEXT, style INTEGER, is_archived INTEGER DEFAULT 0, group_id TEXT);
@@ -47,8 +47,12 @@ function seed(): Database.Database {
     m.run("g-1", "group msg", 1500, 0); // msg 3 → chat 2
     db.prepare("INSERT INTO chat_message_join(chat_id, message_id) VALUES (1,1),(1,2),(2,3)").run();
     db.prepare("INSERT INTO chat_handle_join(chat_id, handle_id) VALUES (1,1)").run();
-    db.prepare("INSERT INTO attachment(guid, mime_type, transfer_name, total_bytes) VALUES (?,?,?,?)")
-        .run("att-1", "image/png", "pic.png", 4096);
+    db.prepare("INSERT INTO attachment(guid, mime_type, transfer_name, total_bytes) VALUES (?,?,?,?)").run(
+        "att-1",
+        "image/png",
+        "pic.png",
+        4096
+    );
     db.prepare("INSERT INTO message_attachment_join(message_id, attachment_id) VALUES (2,1)").run();
     return db;
 }
@@ -58,8 +62,7 @@ function tmpRoot() {
 }
 
 const EXPORT_SAVE_ERROR = "Conversation export could not be safely saved.";
-const EXPORT_OUTCOME_UNKNOWN_ERROR =
-    "Conversation export save outcome could not be confirmed.";
+const EXPORT_OUTCOME_UNKNOWN_ERROR = "Conversation export save outcome could not be confirmed.";
 const ALICE_GUID = "iMessage;-;+1111";
 
 function seedSingleChat(): Database.Database {
@@ -106,7 +109,10 @@ async function completesWithin<T>(promise: Promise<T>, timeoutMs = 1_000): Promi
         return await Promise.race([
             promise,
             new Promise<never>((_resolve, reject) => {
-                timer = setTimeout(() => reject(new Error("operation did not settle within the test bound")), timeoutMs);
+                timer = setTimeout(
+                    () => reject(new Error("operation did not settle within the test bound")),
+                    timeoutMs
+                );
             })
         ]);
     } finally {
@@ -116,10 +122,12 @@ async function completesWithin<T>(promise: Promise<T>, timeoutMs = 1_000): Promi
 
 async function makeFifo(filePath: string): Promise<void> {
     const child = spawn("mkfifo", [filePath]);
-    await completesWithin(new Promise<void>((resolve, reject) => {
-        child.once("exit", code => code === 0 ? resolve() : reject(new Error("mkfifo failed")));
-        child.once("error", reject);
-    }));
+    await completesWithin(
+        new Promise<void>((resolve, reject) => {
+            child.once("exit", code => (code === 0 ? resolve() : reject(new Error("mkfifo failed"))));
+            child.once("error", reject);
+        })
+    );
 }
 
 async function terminateChild(child: ReturnType<typeof spawn> | undefined): Promise<void> {
@@ -144,10 +152,16 @@ test("export writes one JSON per chat: chronological messages, participants, att
         const files = readdirSync(dir).sort();
         assert.equal(files.length, 2);
         // Sanitized name + guid hash; no .partial leftovers.
-        assert.ok(files.every(f => /^[A-Za-z0-9._-]+-[0-9a-f]{8}\.json$/.test(f)), `bad names: ${files}`);
+        assert.ok(
+            files.every(f => /^[A-Za-z0-9._-]+-[0-9a-f]{8}\.json$/.test(f)),
+            `bad names: ${files}`
+        );
 
         const alice = JSON.parse(
-            readFileSync(path.join(dir, chatFileName({ display_name: "Alice", chat_identifier: "+1111" }, "iMessage;-;+1111")), "utf8")
+            readFileSync(
+                path.join(dir, chatFileName({ display_name: "Alice", chat_identifier: "+1111" }, "iMessage;-;+1111")),
+                "utf8"
+            )
         );
         assert.equal(alice.exportedAt, 12345);
         assert.equal(alice.chat.guid, "iMessage;-;+1111");
@@ -155,7 +169,10 @@ test("export writes one JSON per chat: chronological messages, participants, att
         assert.equal(alice.chat.participants.length, 1);
         assert.equal(alice.chat.participants[0].address, "+1111");
         // Chronological (oldest first), wire-shaped fields.
-        assert.deepEqual(alice.messages.map((m: { guid: string }) => m.guid), ["m-old", "m-new"]);
+        assert.deepEqual(
+            alice.messages.map((m: { guid: string }) => m.guid),
+            ["m-old", "m-new"]
+        );
         assert.equal(alice.messages[0].text, "hello");
         assert.equal(alice.messages[1].isFromMe, true);
         // Attachment metadata is embedded so its guid locates the file under attachments/.
@@ -466,7 +483,10 @@ test("a conversations-directory swap during unchanged verification fails closed"
         assert.equal(swapped, true);
         assert.equal(finalCloseCalls, 1);
         assert.equal(readFileSync(path.join(conversations, "canary"), "utf8"), replacementCanary);
-        assert.equal(JSON.parse(readFileSync(path.join(movedConversations, aliceFileName()), "utf8")).exportedAt, 12345);
+        assert.equal(
+            JSON.parse(readFileSync(path.join(movedConversations, aliceFileName()), "utf8")).exportedAt,
+            12345
+        );
         assert.equal(JSON.stringify(manifest), beforeManifest);
         assert.deepEqual(randomConversationStages(conversations, aliceFileName()), []);
         assert.deepEqual(randomConversationStages(movedConversations, aliceFileName()), []);
@@ -622,7 +642,9 @@ test("deleting a non-newest message re-exports the chat: messageCount alone trip
 
         // Delete m-old (date 1000), the OLDER of Alice's two messages: maxMessageDate stays 2000,
         // only messageCount drops (2 → 1). If the fingerprint ignored count, this would be missed.
-        db.prepare("DELETE FROM chat_message_join WHERE message_id = (SELECT ROWID FROM message WHERE guid = 'm-old')").run();
+        db.prepare(
+            "DELETE FROM chat_message_join WHERE message_id = (SELECT ROWID FROM message WHERE guid = 'm-old')"
+        ).run();
         db.prepare("DELETE FROM message WHERE guid = 'm-old'").run();
 
         const second = await exporter.exportChanged(root, manifest);
@@ -630,10 +652,159 @@ test("deleting a non-newest message re-exports the chat: messageCount alone trip
         assert.equal(second.skipped, 1, "the unchanged group chat stays skipped");
 
         const alice = JSON.parse(readFileSync(aliceFile, "utf8"));
-        assert.deepEqual(alice.messages.map((m: { guid: string }) => m.guid), ["m-new"]);
+        assert.deepEqual(
+            alice.messages.map((m: { guid: string }) => m.guid),
+            ["m-new"]
+        );
     } finally {
         db.close();
         rmSync(root, { recursive: true, force: true });
+    }
+});
+
+test("moving a message to Recently Deleted re-exports the chat without that message", async () => {
+    const db = seed();
+    const root = tmpRoot();
+    db.exec("CREATE TABLE chat_recoverable_message_join(chat_id INTEGER, message_id INTEGER)");
+    try {
+        const exporter = new ConversationExporter(db);
+        const manifest = emptyManifest();
+        await exporter.exportChanged(root, manifest);
+
+        const aliceFile = path.join(root, "conversations", aliceFileName());
+        assert.deepEqual(
+            JSON.parse(readFileSync(aliceFile, "utf8")).messages.map((message: { guid: string }) => message.guid),
+            ["m-old", "m-new"]
+        );
+
+        db.prepare(
+            `INSERT INTO chat_recoverable_message_join(chat_id, message_id)
+             SELECT 1, ROWID FROM message WHERE guid = 'm-old'`
+        ).run();
+
+        const second = await exporter.exportChanged(root, manifest);
+        assert.deepEqual(second, { exported: 1, skipped: 1 });
+        assert.deepEqual(
+            JSON.parse(readFileSync(aliceFile, "utf8")).messages.map((message: { guid: string }) => message.guid),
+            ["m-new"]
+        );
+    } finally {
+        db.close();
+        rmSync(root, { recursive: true, force: true });
+    }
+});
+
+test("an equal-count Recently Deleted restore/delete swap re-exports exact visible membership", async () => {
+    const db = seed();
+    const root = tmpRoot();
+    db.exec("CREATE TABLE chat_recoverable_message_join(chat_id INTEGER, message_id INTEGER)");
+    try {
+        const restoredRowId = db
+            .prepare("INSERT INTO message(guid, text, date) VALUES (?,?,?)")
+            .run("m-restored", "restored", 1000).lastInsertRowid;
+        db.prepare("INSERT INTO chat_message_join(chat_id, message_id) VALUES (1, ?)").run(restoredRowId);
+        db.prepare("INSERT INTO chat_recoverable_message_join(chat_id, message_id) VALUES (1, ?)").run(restoredRowId);
+
+        const exporter = new ConversationExporter(db);
+        const manifest = emptyManifest();
+        await exporter.exportChanged(root, manifest);
+        const aliceFile = path.join(root, "conversations", aliceFileName());
+        const firstDigest = manifest.chats[ALICE_GUID]?.visibleMessageRowIdsSha256;
+        assert.match(firstDigest ?? "", /^[0-9a-f]{64}$/);
+        assert.deepEqual(
+            JSON.parse(readFileSync(aliceFile, "utf8")).messages.map((message: { guid: string }) => message.guid),
+            ["m-old", "m-new"]
+        );
+
+        db.prepare("DELETE FROM chat_recoverable_message_join WHERE message_id = ?").run(restoredRowId);
+        db.prepare(
+            `INSERT INTO chat_recoverable_message_join(chat_id, message_id)
+             SELECT 1, ROWID FROM message WHERE guid = 'm-old'`
+        ).run();
+
+        const second = await exporter.exportChanged(root, manifest);
+        assert.deepEqual(second, { exported: 1, skipped: 1 });
+        assert.notEqual(manifest.chats[ALICE_GUID]?.visibleMessageRowIdsSha256, firstDigest);
+        assert.deepEqual(
+            JSON.parse(readFileSync(aliceFile, "utf8")).messages.map((message: { guid: string }) => message.guid),
+            ["m-restored", "m-new"]
+        );
+    } finally {
+        db.close();
+        rmSync(root, { recursive: true, force: true });
+    }
+});
+
+test("Recently Deleted fingerprint and exported message rows share one SQLite snapshot", async () => {
+    const container = tmpRoot();
+    const databasePath = path.join(container, "chat.db");
+    const setup = seed(databasePath);
+    setup.exec("CREATE TABLE chat_recoverable_message_join(chat_id INTEGER, message_id INTEGER)");
+    setup.pragma("journal_mode = WAL");
+    setup.close();
+
+    const db = new Database(databasePath, { readonly: true, fileMustExist: true });
+    const writer = new Database(databasePath);
+    const backupRoot = path.join(container, "backup");
+    let injectVisibilityChange = false;
+    let injected = false;
+    const interceptedDb = new Proxy(db, {
+        get(target, property) {
+            if (property === "prepare") {
+                return (sql: string) => {
+                    const statement = target.prepare(sql);
+                    if (!sql.includes("ORDER BY message.date DESC")) return statement;
+                    return new Proxy(statement, {
+                        get(statementTarget, statementProperty) {
+                            const value = Reflect.get(statementTarget, statementProperty, statementTarget);
+                            if (statementProperty === "all" && typeof value === "function") {
+                                return (...args: unknown[]) => {
+                                    if (injectVisibilityChange && !injected) {
+                                        writer
+                                            .prepare("INSERT INTO chat_recoverable_message_join VALUES (?, ?)")
+                                            .run(1, 1);
+                                        injected = true;
+                                    }
+                                    return Reflect.apply(value, statementTarget, args);
+                                };
+                            }
+                            return typeof value === "function" ? value.bind(statementTarget) : value;
+                        }
+                    });
+                };
+            }
+            const value = Reflect.get(target, property, target);
+            return typeof value === "function" ? value.bind(target) : value;
+        }
+    }) as Database.Database;
+
+    try {
+        const exporter = new ConversationExporter(interceptedDb);
+        const manifest = emptyManifest();
+        await exporter.exportChanged(backupRoot, manifest, { nowMs: 1 });
+
+        const aliceFile = path.join(backupRoot, "conversations", aliceFileName());
+        rmSync(aliceFile);
+        injectVisibilityChange = true;
+        assert.deepEqual(await exporter.exportChanged(backupRoot, manifest, { nowMs: 2 }), {
+            exported: 1,
+            skipped: 1
+        });
+        assert.equal(injected, true);
+
+        writer.prepare("DELETE FROM chat_recoverable_message_join WHERE message_id = ?").run(1);
+        assert.deepEqual(await exporter.exportChanged(backupRoot, manifest, { nowMs: 3 }), {
+            exported: 0,
+            skipped: 2
+        });
+        assert.deepEqual(
+            JSON.parse(readFileSync(aliceFile, "utf8")).messages.map((message: { guid: string }) => message.guid),
+            ["m-old", "m-new"]
+        );
+    } finally {
+        writer.close();
+        db.close();
+        rmSync(container, { recursive: true, force: true });
     }
 });
 
@@ -702,10 +873,12 @@ test("legacy deterministic partial links and FIFOs remain inert while a random s
                 } else {
                     await makeFifo(legacyPartial);
                     fifoReader = spawn("cat", [legacyPartial], { stdio: ["ignore", "ignore", "ignore"] });
-                    await completesWithin(new Promise<void>((resolve, reject) => {
-                        fifoReader!.once("spawn", resolve);
-                        fifoReader!.once("error", reject);
-                    }));
+                    await completesWithin(
+                        new Promise<void>((resolve, reject) => {
+                            fifoReader!.once("spawn", resolve);
+                            fifoReader!.once("error", reject);
+                        })
+                    );
                 }
 
                 const result = await completesWithin(
@@ -759,9 +932,7 @@ test("unsafe existing final conversation objects reject without replacement or d
                 }
 
                 await assert.rejects(
-                    () => completesWithin(
-                        new ConversationExporter(db).exportChanged(root, manifest, { nowMs: 12345 })
-                    ),
+                    () => completesWithin(new ConversationExporter(db).exportChanged(root, manifest, { nowMs: 12345 })),
                     error => assertFixedError(error, EXPORT_SAVE_ERROR, canary)
                 );
 
@@ -817,7 +988,10 @@ test("descriptor writes complete short progress and reject zero progress before 
             assert.equal(result.exported, 1);
             assert.ok(writeCalls >= 2, "a short write is completed through the held descriptor");
             assert.ok(Object.hasOwn(manifest.chats, ALICE_GUID));
-            assert.equal(JSON.parse(readFileSync(path.join(root, "conversations", finalName), "utf8")).exportedAt, 12345);
+            assert.equal(
+                JSON.parse(readFileSync(path.join(root, "conversations", finalName), "utf8")).exportedAt,
+                12345
+            );
         } finally {
             mutableFsp.open = originalOpen;
             db.close();
@@ -939,7 +1113,9 @@ test("pre-commit sync and identity failures preserve the prior conversation and 
                 mkdirSync(conversations, { recursive: true });
                 writeFileSync(finalPath, prior);
                 mutableFsp.open = (async (...args: unknown[]) => {
-                    const handle = (await Reflect.apply(originalOpen, fsp, args)) as Awaited<ReturnType<typeof fsp.open>>;
+                    const handle = (await Reflect.apply(originalOpen, fsp, args)) as Awaited<
+                        ReturnType<typeof fsp.open>
+                    >;
                     if (isRandomConversationStage(args[0], finalName)) {
                         const originalSync = handle.sync.bind(handle);
                         Object.defineProperty(handle, "sync", {
@@ -1094,8 +1270,11 @@ test("pre-commit sync and identity failures preserve the prior conversation and 
             );
             assert.equal(swapped, true);
             assert.equal(readFileSync(movedPrior, "utf8"), prior);
-            assert.ok(readFileSync(finalPath).subarray(0, Math.min(decoyCanary.length, prior.length))
-                .equals(Buffer.from(decoyCanary.slice(0, prior.length))));
+            assert.ok(
+                readFileSync(finalPath)
+                    .subarray(0, Math.min(decoyCanary.length, prior.length))
+                    .equals(Buffer.from(decoyCanary.slice(0, prior.length)))
+            );
             assert.deepEqual(manifest.chats, {});
             assert.deepEqual(randomConversationStages(conversations, finalName), []);
         } finally {
@@ -1471,7 +1650,10 @@ test("verified success uses one canonical private stage, syncs, closes, then adv
         assert.ok(conversationsHandle, "the canonical conversations directory is pinned");
         assert.equal(conversationsHandle!.syncCalls, 1);
         assert.equal(manifestWasEmptyAtDirectorySync, true);
-        assert.ok(opened.every(record => record.closeCalls === 1), "every opened descriptor closes exactly once");
+        assert.ok(
+            opened.every(record => record.closeCalls === 1),
+            "every opened descriptor closes exactly once"
+        );
         assert.ok(
             opened.every(record => record.manifestEmptyAtClose === true),
             "the manifest advances only after every opened descriptor closes"

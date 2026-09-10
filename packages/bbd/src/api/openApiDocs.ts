@@ -21,14 +21,16 @@ export interface OpenApiDocsDeps {
  */
 export function mountLocalOpenApiDocs(app: FastifyInstance, deps: OpenApiDocsDeps): void {
     app.get("/api/v1/openapi.json", async (request, reply) => {
-        const requestAuth = getFastifyRequestAuth(request) ?? authenticateFastifyRequest(request, deps.auth);
+        const requestAuth = getFastifyRequestAuth(request) ?? (await authenticateFastifyRequest(request, deps.auth));
         if (rejectFastifyAuth(reply, requestAuth)) return reply;
         if (!requestAuth.trusted) {
-            return reply.status(403).send(failure(403, ResponseMessage.FORBIDDEN, {
-                type: "local_admin_required",
-                retryable: false,
-                message: "the API document is available only through the privileged local shell"
-            }));
+            return reply.status(403).send(
+                failure(403, ResponseMessage.FORBIDDEN, {
+                    type: "local_admin_required",
+                    retryable: false,
+                    message: "the API document is available only through the privileged local shell"
+                })
+            );
         }
 
         reply.header("Cache-Control", "no-store");

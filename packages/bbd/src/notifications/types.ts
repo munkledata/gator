@@ -1,4 +1,5 @@
 import type { DeviceSummary } from "@bluebubbles/admin-contract";
+import type { FCM_PUSH_ENCRYPTION_TYPE, FCM_PUSH_ENCRYPTION_TYPE_V3 } from "@bluebubbles/protocol";
 
 /**
  * Notification domain types.
@@ -18,6 +19,13 @@ export interface NotificationPayload {
     /** Already-serialized event data. */
     data: unknown;
     priority: "normal" | "high";
+    /** One authenticated lifetime/occurrence shared by every target of this logical FCM event. */
+    fcmV3Identity?: {
+        occurrenceId: string;
+        messageId?: string;
+        issuedAt: number;
+        expiresAt: number;
+    };
 }
 
 export interface DeviceBase {
@@ -40,6 +48,16 @@ export interface FcmDevice extends DeviceBase {
      * persistence encrypts it with the Keychain-backed vault; public projections omit it.
      */
     pushEncryptionKey?: string;
+    /** Absent historical key metadata is interpreted only as the explicit V2 compatibility scheme. */
+    pushEncryptionType?: typeof FCM_PUSH_ENCRYPTION_TYPE | typeof FCM_PUSH_ENCRYPTION_TYPE_V3;
+    /** Monotonic server-acknowledged version of this device's current V3 key. */
+    pushEncryptionKeyVersion?: number;
+    /** Last accepted rotation request, retained so an acknowledgement retry is idempotent. */
+    pushEncryptionRotationId?: string;
+    /** Exclusive deadline advertised for client custody of the immediately previous V3 key. */
+    pushEncryptionPreviousKeyExpiresAt?: number;
+    /** Transient durable credential owner added during fanout; never projected or persisted. */
+    pushEncryptionPrincipalId?: string;
 }
 
 /** Web Push (VAPID) for browser/PWA/desktop clients. */

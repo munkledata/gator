@@ -21,7 +21,10 @@ import { migrateApplicationDatabase } from "../src/data/config-db/applicationDat
 import { buildReadOperations, type RcsReadStore } from "../src/api/operations/readOperations";
 import { executeOperation } from "../src/api/execute";
 import { createConsoleLogger } from "../src/core/logger";
-import type { RcsSidecarConversation, RcsSidecarMessage } from "../src/rcs/rcsTypes";
+import type {
+    CachedRcsSidecarMessage,
+    RcsSidecarConversation
+} from "../src/rcs/rcsTypes";
 
 const ctx = { logger: createConsoleLogger("t", { level: "fatal" }) };
 const auth = { password: "pw" };
@@ -797,7 +800,9 @@ function rcsConv(over: Partial<RcsSidecarConversation> & { conversationID: strin
         ...over
     };
 }
-function rcsMsg(over: Partial<RcsSidecarMessage> & { messageID: string; conversationID: string }): RcsSidecarMessage {
+function rcsMsg(
+    over: Partial<CachedRcsSidecarMessage> & { messageID: string; conversationID: string }
+): CachedRcsSidecarMessage {
     return {
         sender: "+1999",
         senderIsMe: false,
@@ -813,7 +818,10 @@ function rcsMsg(over: Partial<RcsSidecarMessage> & { messageID: string; conversa
 }
 
 /** A fake cache mirroring RcsCacheStore's read semantics (conversations most-recent-first; listMessages oldest→newest, most-recent `limit`). */
-function fakeRcsStore(convs: RcsSidecarConversation[], msgs: Record<string, RcsSidecarMessage[]>): RcsReadStore {
+function fakeRcsStore(
+    convs: RcsSidecarConversation[],
+    msgs: Record<string, CachedRcsSidecarMessage[]>
+): RcsReadStore {
     const sortedConvs = convs.slice().sort((a, b) => b.lastMessageTimestampMs - a.lastMessageTimestampMs);
     return {
         listConversations: () => sortedConvs,
@@ -889,7 +897,22 @@ test("get-chats limit/offset page the COMBINED (RCS + iMessage) list", async () 
 test("get-chats WITH participants/lastMessage hydrates RCS chats too", async () => {
     const store = fakeRcsStore(
         [rcsConv({ conversationID: "conv-a", name: "Bob", participants: ["+1888"], lastMessageTimestampMs: 9000 })],
-        { "conv-a": [rcsMsg({ messageID: "m-new", conversationID: "conv-a", text: "hi", timestampMs: 9000 })] }
+        {
+            "conv-a": [
+                rcsMsg({
+                    messageID: "m-new",
+                    conversationID: "conv-a",
+                    text: "hi",
+                    timestampMs: 9000,
+                    senderIsMe: true,
+                    outboundAttempt: {
+                        tempGuid: "temp-query",
+                        attemptGuid: "11111111-1111-4111-8111-111111111111",
+                        clientAttemptGeneration: 6
+                    }
+                })
+            ]
+        }
     );
     const by = opsRcs(seed(), store);
     const r = await executeOperation(
@@ -899,11 +922,23 @@ test("get-chats WITH participants/lastMessage hydrates RCS chats too", async () 
         auth
     );
     assert.equal(r.status, 200);
-    type Row = { guid: string; participants?: { address: string; service: string }[]; lastMessage?: { guid: string } | null };
+    type Row = {
+        guid: string;
+        participants?: { address: string; service: string }[];
+        lastMessage?: {
+            guid: string;
+            tempGuid?: string;
+            attemptGuid?: string;
+            clientAttemptGeneration?: number;
+        } | null;
+    };
     const rcs = (r.data as { chats: Row[] }).chats.find(c => c.guid === "RCS;-;conv-a")!;
     assert.deepEqual(rcs.participants!.map(p => p.address), ["+1888"]);
     assert.equal(rcs.participants![0]!.service, "RCS");
     assert.equal(rcs.lastMessage!.guid, "rcs-m-new");
+    assert.equal(rcs.lastMessage!.tempGuid, "temp-query");
+    assert.equal(rcs.lastMessage!.attemptGuid, "11111111-1111-4111-8111-111111111111");
+    assert.equal(rcs.lastMessage!.clientAttemptGeneration, 6);
 });
 
 test("get-chats contains malformed hydrated output without logging chat data", async () => {
@@ -1018,23 +1053,55 @@ test("get-chat-messages serves an RCS;-; guid, newest-first, with attachments + 
                 conversationID: "conv-a",
                 text: "three",
                 timestampMs: 3000,
+                senderIsMe: true,
+                outboundAttempt: {
+                    tempGuid: "temp-page",
+                    attemptGuid: "22222222-2222-4222-8222-222222222222",
+                    clientAttemptGeneration: 8
+                },
                 attachments: [{ mediaID: "media-9", mimeType: "image/jpeg", fileName: "x.jpg" }]
             })
         ]
     });
     const by = opsRcs(seed(), store);
+    const operation = by("get-chat-messages");
     const r = await executeOperation(
-        by("get-chat-messages"),
+        operation,
         { input: { guid: "RCS;-;conv-a" }, credential: "pw" },
         ctx,
         auth
     );
     assert.equal(r.status, 200);
-    type Row = { guid: string; text: string; isFromMe: boolean; handle: { address: string } | null; attachments: { guid: string }[] };
-    const msgs = (r.data as { messages: Row[] }).messages;
+    type Row = {
+        guid: string;
+        text: string;
+        isFromMe: boolean;
+        handle: { address: string } | null;
+        attachments: { guid: string }[];
+        tempGuid?: string;
+        attemptGuid?: string;
+        clientAttemptGeneration?: number;
+    };
+    const page = r.data as { messages: Row[] };
+    const msgs = page.messages;
     assert.deepEqual(msgs.map(m => m.guid), ["rcs-m3", "rcs-m2", "rcs-m1"]); // newest first
-    assert.equal(msgs[0]!.handle!.address, "+1999"); // inbound sender hydrated
+    assert.equal(msgs[0]!.handle, null); // outbound rows correctly have no sender handle
+    assert.equal(msgs[1]!.handle!.address, "+1999"); // inbound sender remains hydrated
     assert.deepEqual(msgs[0]!.attachments.map(a => a.guid), ["media-9"]); // attachment guid = mediaID
+    assert.equal(msgs[0]!.tempGuid, "temp-page");
+    assert.equal(msgs[0]!.attemptGuid, "22222222-2222-4222-8222-222222222222");
+    assert.equal(msgs[0]!.clientAttemptGeneration, 8);
+    assert.equal(Object.hasOwn(msgs[0]!, "tmpID"), false);
+
+    const partialAttempt = structuredClone(page);
+    delete partialAttempt.messages[0]!.attemptGuid;
+    assert.equal(operation.outputSchema.safeParse(partialAttempt).success, false);
+    const inboundAttempt = structuredClone(page);
+    inboundAttempt.messages[0]!.isFromMe = false;
+    assert.equal(operation.outputSchema.safeParse(inboundAttempt).success, false);
+    const oversizedAttempt = structuredClone(page);
+    oversizedAttempt.messages[0]!.tempGuid = "é".repeat(129);
+    assert.equal(operation.outputSchema.safeParse(oversizedAttempt).success, false);
 
     // limit + offset page the newest-first list.
     const paged = await executeOperation(
@@ -1513,7 +1580,7 @@ test("get-deleted-messages: ledger opt-in emits the canonical digest-locked v2 f
     );
     const response = await executeOperation(
         harness.operation("get-deleted-messages"),
-        { input: { after: 0, continuation: "1", ledger: "1" }, credential: "pw" },
+        { input: { after: 0, ledger: "1" }, credential: "pw" },
         ctx,
         auth
     );

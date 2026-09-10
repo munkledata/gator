@@ -29,6 +29,10 @@ class TrackingAlertStore extends InMemoryAlertStore {
 test("alert operations expose the shared strict descriptors and exact mutation counts", async () => {
     const store = new InMemoryAlertStore([ADMIN_ALERT_FIXTURE]);
     const operations = buildAlertOperations({ store });
+    assert.ok(
+        operations.every(operation => operation.deviceScopes === undefined),
+        "alert prose and every alert mutation stay outside scoped device credentials"
+    );
     const registry = new OperationRegistry().registerAll(operations);
     const app = Fastify();
     mountFastify(app, registry, { logger, auth: { password: "pw" } });

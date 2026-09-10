@@ -28,7 +28,10 @@ vi.mock("../../utils/ToastUtils", () => ({
 
 import { apiClient } from "lib/apiClient";
 import { showSuccessToast } from "../../utils/ToastUtils";
+import { setConfig } from "../../slices/ConfigSlice";
 import { ServerPasswordField } from "./ServerPasswordField";
+
+const CONFIRMED_PASSWORD_CONFIG = { ...SANITIZED_CONFIG_FIXTURE, passwordConfigured: true };
 
 afterEach(cleanup);
 beforeEach(() => {
@@ -76,6 +79,14 @@ describe("ServerPasswordField", () => {
         expect(input).toHaveAccessibleDescription("Enter a password, then select Save password");
     });
 
+    test("the credential-free configured flag suppresses the empty-password warning", () => {
+        renderWithProviders(<ServerPasswordField errorOnEmpty />, {
+            preloadedState: { config: { password_configured: true } }
+        });
+
+        expect(screen.queryByText("Enter a password, then select Save password")).not.toBeInTheDocument();
+    });
+
     test("view-password button toggles the input between password and text", async () => {
         renderWithProviders(<ServerPasswordField />, withPassword("secretpw1"));
         const input = screen.getByLabelText("Server Password");
@@ -86,8 +97,54 @@ describe("ServerPasswordField", () => {
         expect(screen.getByRole("button", { name: "Hide password" })).toBeInTheDocument();
     });
 
+    test("generates a high-entropy password locally without saving it automatically", async () => {
+        renderWithProviders(<ServerPasswordField />, withPassword(""));
+
+        await userEvent.click(screen.getByRole("button", { name: "Generate secure password" }));
+
+        const input = screen.getByLabelText<HTMLInputElement>("Server Password");
+        expect(input.value).toMatch(/^[A-Za-z0-9_-]{32}$/);
+        expect(input).toHaveFocus();
+        expect(apiClient.request).not.toHaveBeenCalled();
+    });
+
+    test("pre-populates a confirmed unconfigured server with a masked generated password without saving", async () => {
+        renderWithProviders(<ServerPasswordField errorOnEmpty />, {
+            preloadedState: { config: { password_configured: false } }
+        });
+
+        const input = screen.getByLabelText<HTMLInputElement>("Server Password");
+        await waitFor(() => expect(input.value).toMatch(/^[A-Za-z0-9_-]{32}$/));
+        expect(input).toHaveAttribute("type", "password");
+        expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+        expect(apiClient.request).not.toHaveBeenCalled();
+    });
+
+    test("does not generate over a configured server or a draft typed before configuration loads", async () => {
+        const configured = renderWithProviders(<ServerPasswordField />, {
+            preloadedState: { config: { password_configured: true } }
+        });
+        expect(screen.getByLabelText("Server Password")).toHaveValue("");
+        configured.unmount();
+
+        const { store } = renderWithProviders(<ServerPasswordField />);
+        const input = screen.getByLabelText("Server Password");
+        await userEvent.type(input, "owner-written-password");
+        act(() => {
+            store.dispatch(setConfig({ name: "password_configured", value: false, saveToDb: false }));
+        });
+
+        expect(input).toHaveValue("owner-written-password");
+        expect(apiClient.request).not.toHaveBeenCalled();
+    });
+
     test.each([
         ["too short", "short", "The server password must contain at least 15 characters."],
+        [
+            "reserved device credential",
+            `bbd_device_v1_${"A".repeat(43)}`,
+            "The server password cannot use the reserved paired-device credential format."
+        ]
     ])("rejects an invalid password (%s) and does not save", async (_label, value, message) => {
         renderWithProviders(<ServerPasswordField />, withPassword(EXISTING_PASSWORD));
         const input = screen.getByLabelText("Server Password");
@@ -108,9 +165,7 @@ describe("ServerPasswordField", () => {
 
         await userEvent.click(screen.getByRole("button", { name: "Save password" }));
 
-        expect(
-            screen.getByText("You have not changed the password since your last save!")
-        ).toBeInTheDocument();
+        expect(screen.getByText("You have not changed the password since your last save!")).toBeInTheDocument();
         expect(screen.getByLabelText("Server Password")).toHaveFocus();
         expect(apiClient.request).not.toHaveBeenCalled();
     });
@@ -122,10 +177,13 @@ describe("ServerPasswordField", () => {
         vi.mocked(apiClient.request)
             .mockReturnValueOnce(failedWrite.promise)
             .mockReturnValueOnce(successfulWrite.promise);
-        const { store } = renderWithProviders(<>
-            <button type="button">Outside focus target</button>
-            <ServerPasswordField errorOnEmpty />
-        </>, withPassword(""));
+        const { store } = renderWithProviders(
+            <>
+                <button type="button">Outside focus target</button>
+                <ServerPasswordField errorOnEmpty />
+            </>,
+            withPassword("")
+        );
         const input = screen.getByLabelText("Server Password");
         const form = screen.getByRole("form", { name: "Server password" });
         const outside = screen.getByRole("button", { name: "Outside focus target" });
@@ -143,11 +201,11 @@ describe("ServerPasswordField", () => {
         expect(inputFocus).toHaveBeenCalled();
         expect(form).toHaveAttribute("aria-busy", "true");
         expect(save).toBeDisabled();
-        await waitFor(() => expect(apiClient.request).toHaveBeenCalledExactlyOnceWith(
-            "POST",
-            "/api/v1/admin/config",
-            { password: "brand-new-password" }
-        ));
+        await waitFor(() =>
+            expect(apiClient.request).toHaveBeenCalledExactlyOnceWith("POST", "/api/v1/admin/config", {
+                password: "brand-new-password"
+            })
+        );
 
         outside.focus();
         expect(outside).toHaveFocus();
@@ -173,7 +231,7 @@ describe("ServerPasswordField", () => {
 
         outside.focus();
         await act(async () => {
-            successfulWrite.resolve(SANITIZED_CONFIG_FIXTURE);
+            successfulWrite.resolve(CONFIRMED_PASSWORD_CONFIG);
             await successfulWrite.promise;
         });
 
@@ -195,14 +253,10 @@ describe("ServerPasswordField", () => {
         const input = screen.getByLabelText("Server Password");
 
         await userEvent.click(screen.getByRole("button", { name: "Save password" }));
-        expect(
-            screen.getByText("You have not changed the password since your last save!")
-        ).toBeInTheDocument();
+        expect(screen.getByText("You have not changed the password since your last save!")).toBeInTheDocument();
 
         await userEvent.type(input, "x");
-        expect(
-            screen.queryByText("You have not changed the password since your last save!")
-        ).not.toBeInTheDocument();
+        expect(screen.queryByText("You have not changed the password since your last save!")).not.toBeInTheDocument();
     });
 
     test("submits from the password field with Enter and focuses an invalid value", async () => {
@@ -212,9 +266,7 @@ describe("ServerPasswordField", () => {
         await userEvent.clear(input);
         await userEvent.type(input, "short{Enter}");
 
-        expect(screen.getByRole("alert")).toHaveTextContent(
-            "The server password must contain at least 15 characters."
-        );
+        expect(screen.getByRole("alert")).toHaveTextContent("The server password must contain at least 15 characters.");
         expect(input).toHaveFocus();
         expect(apiClient.request).not.toHaveBeenCalled();
     });

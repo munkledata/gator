@@ -6,10 +6,10 @@ import { types as utilTypes } from "node:util";
 import type DatabaseType from "better-sqlite3";
 import { ChatReader } from "../data/imessage/ChatReader";
 import { AttachmentReader } from "../data/imessage/AttachmentReader";
-import { introspectSchema, type IMessageSchema } from "../data/imessage/schema";
+import { hasRecoverableMessageIdentity, introspectSchema, type IMessageSchema } from "../data/imessage/schema";
 import { serializeChat } from "../serialize/chatSerializer";
 import { serializeMessage } from "../serialize/messageSerializer";
-import type { BackupManifest } from "./manifest";
+import type { BackupManifest, ChatExportState } from "./manifest";
 
 export interface ExportResult {
     exported: number;
@@ -20,9 +20,9 @@ const MESSAGE_PAGE = 500;
 const CONVERSATION_FILE_MODE = 0o600;
 const MACOS_O_NOFOLLOW_ANY = 0x20000000;
 const EXPORT_SAVE_ERROR = "Conversation export could not be safely saved.";
-const EXPORT_OUTCOME_UNKNOWN_ERROR =
-    "Conversation export save outcome could not be confirmed.";
+const EXPORT_OUTCOME_UNKNOWN_ERROR = "Conversation export save outcome could not be confirmed.";
 const INVALID_CHAT_STATE_ROW_ERROR = "Conversation export chat state is invalid.";
+const VISIBLE_MESSAGE_ROW_IDS_DIGEST_DOMAIN = Buffer.from("gator-visible-message-rowids-v1\0", "utf8");
 
 type FileHandle = Awaited<ReturnType<typeof fsp.open>>;
 
@@ -45,16 +45,9 @@ interface ConversationDestination {
 
 class ConversationExportOutcomeUnknownError extends Error {}
 
-function admitChatStateRow(
-    value: unknown
-): { maxMessageDate: number; messageCount: number } {
+function admitChatStateRow(value: unknown): { maxMessageDate: number; messageCount: number } {
     try {
-        if (
-            value === null ||
-            typeof value !== "object" ||
-            utilTypes.isProxy(value) ||
-            Array.isArray(value)
-        ) {
+        if (value === null || typeof value !== "object" || utilTypes.isProxy(value) || Array.isArray(value)) {
             throw new Error(INVALID_CHAT_STATE_ROW_ERROR);
         }
         const prototype = Object.getPrototypeOf(value);
@@ -63,11 +56,7 @@ function admitChatStateRow(
         }
 
         const keys = Reflect.ownKeys(value);
-        if (
-            keys.length !== 2 ||
-            !keys.includes("maxDate") ||
-            !keys.includes("n")
-        ) {
+        if (keys.length !== 2 || !keys.includes("maxDate") || !keys.includes("n")) {
             throw new Error(INVALID_CHAT_STATE_ROW_ERROR);
         }
         const maxDateDescriptor = Object.getOwnPropertyDescriptor(value, "maxDate");
@@ -104,8 +93,9 @@ function admitChatStateRow(
  * export matches the documented wire shape (dates in Unix ms, decoded message text,
  * attachment metadata whose `guid` locates the file under `attachments/`).
  *
- * Incrementality is skip-unchanged: each chat's `{maxMessageDate, messageCount}` is
- * recorded in the destination manifest. A matching fingerprint is only a skip candidate:
+ * Incrementality is skip-unchanged: each chat's newest date, count, and (where Apple's schema
+ * exposes Recently Deleted) digest of visible message ROWIDs are recorded in the destination
+ * manifest. A matching fingerprint is only a skip candidate:
  * the expected nonempty export must also be a stable, safe file. Missing and zero-byte
  * outputs are rebuilt immediately. This deliberately does not parse unchanged JSON.
  */
@@ -114,12 +104,14 @@ export class ConversationExporter {
     readonly #schema: IMessageSchema;
     readonly #reader: ChatReader;
     readonly #attachments: AttachmentReader;
+    readonly #hasRecoverableMessageJoin: boolean;
 
     constructor(db: DatabaseType.Database) {
         this.#db = db;
         this.#schema = introspectSchema(db);
         this.#reader = new ChatReader(db, this.#schema);
         this.#attachments = new AttachmentReader(db, this.#schema.attachment);
+        this.#hasRecoverableMessageJoin = hasRecoverableMessageIdentity(db);
     }
 
     async exportChanged(
@@ -128,10 +120,7 @@ export class ConversationExporter {
         opts: { nowMs?: number } = {}
     ): Promise<ExportResult> {
         let destination: ConversationDestination | undefined;
-        const pendingStates = new Map<
-            string,
-            { maxMessageDate: number; messageCount: number }
-        >();
+        const pendingStates = new Map<string, ChatExportState>();
         let exported = 0;
         let skipped = 0;
         let primaryError: unknown;
@@ -147,22 +136,21 @@ export class ConversationExporter {
                     : Object.hasOwn(manifest.chats, guid)
                       ? manifest.chats[guid]
                       : undefined;
-                const targetPath = path.join(
-                    destination.conversations.canonicalPath,
-                    chatFileName(chatRow, guid)
-                );
+                const targetPath = path.join(destination.conversations.canonicalPath, chatFileName(chatRow, guid));
                 if (
                     known &&
                     known.maxMessageDate === state.maxMessageDate &&
                     known.messageCount === state.messageCount &&
+                    known.visibleMessageRowIdsSha256 === state.visibleMessageRowIdsSha256 &&
                     (await hasVerifiedConversationFile(destination, targetPath))
                 ) {
                     skipped++;
                     continue;
                 }
 
-                await this.#exportChat(destination, targetPath, chatRow, guid, opts.nowMs ?? Date.now());
-                pendingStates.set(guid, state);
+                const prepared = this.#prepareChatExport(chatRow, guid, opts.nowMs ?? Date.now());
+                await commitConversationFile(destination, targetPath, prepared.payload);
+                pendingStates.set(guid, prepared.state);
                 exported++;
             }
         } catch (error) {
@@ -202,54 +190,100 @@ export class ConversationExporter {
         return all;
     }
 
-    /** The chat's change fingerprint: message count + newest Apple-epoch message date. */
-    #chatState(guid: string): { maxMessageDate: number; messageCount: number } {
+    /** The chat's change fingerprint, including exact visible membership when the schema exposes it. */
+    #chatState(guid: string): ChatExportState {
         const dateExpr = this.#schema.message.has("date") ? "COALESCE(MAX(message.date), 0)" : "0";
+        const visibleMessage = this.#hasRecoverableMessageJoin
+            ? " AND NOT EXISTS (" +
+              "SELECT 1 FROM chat_recoverable_message_join crmj WHERE crmj.message_id = message.ROWID" +
+              ")"
+            : "";
         const row = this.#db
             .prepare(
                 `SELECT COUNT(*) AS n, ${dateExpr} AS maxDate FROM message ` +
                     `JOIN chat_message_join cmj ON cmj.message_id = message.ROWID ` +
-                    `JOIN chat ON chat.ROWID = cmj.chat_id WHERE chat.guid = @guid`
+                    `JOIN chat ON chat.ROWID = cmj.chat_id WHERE chat.guid = @guid${visibleMessage}`
             )
             .get({ guid });
-        return admitChatStateRow(row);
+        const state: ChatExportState = admitChatStateRow(row);
+        if (this.#hasRecoverableMessageJoin) {
+            state.visibleMessageRowIdsSha256 = this.#visibleMessageRowIdsSha256(guid);
+        }
+        return state;
     }
 
-    async #exportChat(
-        destination: ConversationDestination,
-        targetPath: string,
+    #visibleMessageRowIdsSha256(guid: string): string {
+        const digest = createHash("sha256").update(VISIBLE_MESSAGE_ROW_IDS_DIGEST_DOMAIN);
+        const rows = this.#db
+            .prepare(
+                `SELECT message.ROWID AS rowId FROM message ` +
+                    `JOIN chat_message_join cmj ON cmj.message_id = message.ROWID ` +
+                    `JOIN chat ON chat.ROWID = cmj.chat_id WHERE chat.guid = @guid ` +
+                    `AND NOT EXISTS (` +
+                    `SELECT 1 FROM chat_recoverable_message_join crmj WHERE crmj.message_id = message.ROWID` +
+                    `) ORDER BY message.ROWID`
+            )
+            .safeIntegers()
+            .iterate({ guid });
+        for (const raw of rows) {
+            if (raw === null || typeof raw !== "object" || utilTypes.isProxy(raw) || Array.isArray(raw)) {
+                throw new Error(INVALID_CHAT_STATE_ROW_ERROR);
+            }
+            const keys = Reflect.ownKeys(raw);
+            const descriptor = Object.getOwnPropertyDescriptor(raw, "rowId");
+            if (
+                keys.length !== 1 ||
+                keys[0] !== "rowId" ||
+                !descriptor ||
+                !Object.hasOwn(descriptor, "value") ||
+                typeof descriptor.value !== "bigint"
+            ) {
+                throw new Error(INVALID_CHAT_STATE_ROW_ERROR);
+            }
+            const encoded = Buffer.allocUnsafe(8);
+            encoded.writeBigInt64BE(descriptor.value);
+            digest.update(encoded);
+        }
+        return digest.digest("hex");
+    }
+
+    /** Pair the visible-message fingerprint and exported message reads in one short SQLite snapshot. */
+    #prepareChatExport(
         chatRow: Record<string, unknown>,
         guid: string,
         nowMs: number
-    ): Promise<void> {
-        const rowId = Number(chatRow["ROWID"]);
-        const participants = this.#reader.getParticipants([rowId]).get(rowId) ?? [];
+    ): { state: ChatExportState; payload: Buffer } {
+        const read = this.#db.transaction(() => {
+            const state = this.#chatState(guid);
+            const rowId = Number(chatRow["ROWID"]);
+            const participants = this.#reader.getParticipants([rowId]).get(rowId) ?? [];
 
-        // Page newest-first (the reader's order), then reverse to chronological.
-        const rawMessages: Record<string, unknown>[] = [];
-        for (let offset = 0; ; offset += MESSAGE_PAGE) {
-            const page = this.#reader.getChatMessages({ chatGuid: guid, limit: MESSAGE_PAGE, offset });
-            rawMessages.push(...page);
-            if (page.length < MESSAGE_PAGE) break;
-        }
-        rawMessages.reverse();
+            // Page newest-first (the reader's order), then reverse to chronological.
+            const rawMessages: Record<string, unknown>[] = [];
+            for (let offset = 0; ; offset += MESSAGE_PAGE) {
+                const page = this.#reader.getChatMessages({ chatGuid: guid, limit: MESSAGE_PAGE, offset });
+                rawMessages.push(...page);
+                if (page.length < MESSAGE_PAGE) break;
+            }
+            rawMessages.reverse();
 
-        const attachmentsByGuid = this.#attachments.getMessageAttachmentsBatch(
-            rawMessages.map(m => m["guid"]).filter((g): g is string => typeof g === "string")
-        );
-        const messages = rawMessages.map(row => {
-            const mguid = typeof row["guid"] === "string" ? (row["guid"] as string) : "";
-            return serializeMessage(row, { attachments: attachmentsByGuid.get(mguid) ?? [] });
+            const attachmentsByGuid = this.#attachments.getMessageAttachmentsBatch(
+                rawMessages.map(m => m["guid"]).filter((g): g is string => typeof g === "string")
+            );
+            const messages = rawMessages.map(row => {
+                const mguid = typeof row["guid"] === "string" ? (row["guid"] as string) : "";
+                return serializeMessage(row, { attachments: attachmentsByGuid.get(mguid) ?? [] });
+            });
+
+            const doc = {
+                exportedAt: nowMs,
+                chat: serializeChat(chatRow, { participants }),
+                messages
+            };
+
+            return { state, payload: Buffer.from(JSON.stringify(doc, null, 2), "utf8") };
         });
-
-        const doc = {
-            exportedAt: nowMs,
-            chat: serializeChat(chatRow, { participants }),
-            messages
-        };
-
-        const payload = Buffer.from(JSON.stringify(doc, null, 2), "utf8");
-        await commitConversationFile(destination, targetPath, payload);
+        return read();
     }
 }
 
@@ -302,10 +336,7 @@ async function closeConversationDestination(destination: ConversationDestination
     if (closeError !== undefined) throw closeError;
 }
 
-async function openPinnedDirectory(
-    requestedPath: string,
-    allowRequestedAlias: boolean
-): Promise<PinnedDirectory> {
+async function openPinnedDirectory(requestedPath: string, allowRequestedAlias: boolean): Promise<PinnedDirectory> {
     const canonicalPath = await fsp.realpath(requestedPath);
     if (!allowRequestedAlias) {
         const requestedStats = await fsp.lstat(requestedPath, { bigint: true });
@@ -330,10 +361,7 @@ async function openPinnedDirectory(
         assertDirectory(descriptorStats);
         assertDirectory(pathStats);
         const identity = identityOf(descriptorStats);
-        if (
-            currentCanonicalPath !== canonicalPath ||
-            !sameIdentity(identity, identityOf(pathStats))
-        ) {
+        if (currentCanonicalPath !== canonicalPath || !sameIdentity(identity, identityOf(pathStats))) {
             throw new Error("Conversation destination directory changed identity.");
         }
         return { requestedPath, canonicalPath, identity, handle };
@@ -369,18 +397,12 @@ async function assertConversationDestination(destination: ConversationDestinatio
     await assertPinnedDirectory(destination.root);
 }
 
-async function hasVerifiedConversationFile(
-    destination: ConversationDestination,
-    targetPath: string
-): Promise<boolean> {
+async function hasVerifiedConversationFile(destination: ConversationDestination, targetPath: string): Promise<boolean> {
     await assertConversationDestination(destination);
 
     let handle: FileHandle;
     try {
-        handle = await fsp.open(
-            targetPath,
-            noFollowFlags(fs.constants.O_RDONLY | fs.constants.O_NONBLOCK)
-        );
+        handle = await fsp.open(targetPath, noFollowFlags(fs.constants.O_RDONLY | fs.constants.O_NONBLOCK));
     } catch (error) {
         if (isMissing(error)) {
             await assertConversationDestination(destination);
@@ -440,12 +462,7 @@ async function commitConversationFile(
         );
         temporaryHandle = await fsp.open(
             temporaryPath,
-            noFollowFlags(
-                fs.constants.O_WRONLY |
-                    fs.constants.O_CREAT |
-                    fs.constants.O_EXCL |
-                    fs.constants.O_NONBLOCK
-            ),
+            noFollowFlags(fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_NONBLOCK),
             CONVERSATION_FILE_MODE
         );
         const openedStats = await temporaryHandle.stat({ bigint: true });
@@ -455,20 +472,10 @@ async function commitConversationFile(
         await assertSafeFilePath(temporaryPath, temporaryHandle, temporaryIdentity, 0n);
 
         await writeComplete(temporaryHandle, payload);
-        await assertSafeFilePath(
-            temporaryPath,
-            temporaryHandle,
-            temporaryIdentity,
-            BigInt(payload.byteLength)
-        );
+        await assertSafeFilePath(temporaryPath, temporaryHandle, temporaryIdentity, BigInt(payload.byteLength));
         await assertConversationDestination(destination);
         await temporaryHandle.sync();
-        await assertSafeFilePath(
-            temporaryPath,
-            temporaryHandle,
-            temporaryIdentity,
-            BigInt(payload.byteLength)
-        );
+        await assertSafeFilePath(temporaryPath, temporaryHandle, temporaryIdentity, BigInt(payload.byteLength));
         await assertConversationDestination(destination);
 
         const completedHandle = temporaryHandle;
@@ -526,17 +533,8 @@ async function commitConversationFile(
 async function writeComplete(handle: FileHandle, payload: Buffer): Promise<void> {
     let offset = 0;
     while (offset < payload.byteLength) {
-        const { bytesWritten } = await handle.write(
-            payload,
-            offset,
-            payload.byteLength - offset,
-            offset
-        );
-        if (
-            !Number.isSafeInteger(bytesWritten) ||
-            bytesWritten <= 0 ||
-            bytesWritten > payload.byteLength - offset
-        ) {
+        const { bytesWritten } = await handle.write(payload, offset, payload.byteLength - offset, offset);
+        if (!Number.isSafeInteger(bytesWritten) || bytesWritten <= 0 || bytesWritten > payload.byteLength - offset) {
             throw new Error("Conversation write did not make valid progress.");
         }
         offset += bytesWritten;
@@ -554,10 +552,7 @@ async function replaceableFinalIdentity(targetPath: string): Promise<PathIdentit
     }
 }
 
-async function assertFinalUnchanged(
-    targetPath: string,
-    expected: PathIdentity | null
-): Promise<void> {
+async function assertFinalUnchanged(targetPath: string, expected: PathIdentity | null): Promise<void> {
     try {
         const stats = await fsp.lstat(targetPath, { bigint: true });
         assertSafeRegularFile(stats);
@@ -592,11 +587,7 @@ async function assertSafeFilePath(
     }
 }
 
-async function assertOwnedPath(
-    filePath: string,
-    expected: PathIdentity,
-    expectedSize: bigint
-): Promise<void> {
+async function assertOwnedPath(filePath: string, expected: PathIdentity, expectedSize: bigint): Promise<void> {
     const stats = await fsp.lstat(filePath, { bigint: true });
     assertSafeRegularFile(stats);
     if (!sameIdentity(expected, identityOf(stats)) || stats.size !== expectedSize) {
@@ -672,7 +663,11 @@ export function chatFileName(chatRow: Record<string, unknown>, guid: string): st
         (typeof chatRow["chat_identifier"] === "string" && (chatRow["chat_identifier"] as string)) ||
         "chat";
     // Leading dots would make hidden files (".._.._etc_passwd" from a hostile name).
-    const safe = base.replace(/[^A-Za-z0-9._-]/g, "_").replace(/^\.+/, "").slice(0, 80) || "chat";
+    const safe =
+        base
+            .replace(/[^A-Za-z0-9._-]/g, "_")
+            .replace(/^\.+/, "")
+            .slice(0, 80) || "chat";
     const hash = createHash("sha1").update(guid).digest("hex").slice(0, 8);
     return `${safe}-${hash}.json`;
 }

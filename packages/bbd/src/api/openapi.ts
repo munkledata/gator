@@ -3,6 +3,7 @@ import type { ZodType } from "zod";
 import { zodToJsonSchema } from "zod-to-json-schema";
 import {
     assertOperationErrorContracts,
+    assertOperationHeaderContracts,
     type Operation,
     type OperationErrorContract,
     type OperationExample,
@@ -66,6 +67,7 @@ function generate(registry: OperationRegistry, info: OpenApiInfo, options: Gener
 
     for (const op of registry.all()) {
         assertOperationErrorContracts(op);
+        assertOperationHeaderContracts(op);
         const examples = validatedOperationExamples(op);
 
         const pathParameterNames = routeParameterNames(op.path);
@@ -166,6 +168,16 @@ function requestContract(
             required: true,
             schema: schema ?? { type: "string" },
             ...parameterExamples(examples, name)
+        });
+    }
+
+    for (const header of op.requestHeaders ?? []) {
+        parameters.push({
+            name: header.name,
+            in: "header",
+            required: header.required,
+            description: header.description,
+            schema: schemaForOpenApi(header.schema)
         });
     }
 
@@ -313,8 +325,15 @@ function successResponse(op: Operation, operationExamples: readonly OperationExa
             value: { status: 200, message: ResponseMessage.SUCCESS, data: example.output }
         };
     }
+    const headers = Object.fromEntries(
+        (op.successHeaders ?? []).map(header => [
+            header.name,
+            { description: header.description, schema: schemaForOpenApi(header.schema) }
+        ])
+    );
     return {
         description: "Success",
+        ...(Object.keys(headers).length > 0 ? { headers } : {}),
         content: {
             "application/json": {
                 schema: {

@@ -1,5 +1,5 @@
 import type DatabaseType from "better-sqlite3";
-import { introspectTable, tableExists, type ColumnSet } from "./schema";
+import { hasRecoverableMessageIdentity, introspectTable, tableExists, type ColumnSet } from "./schema";
 import {
     type Cursor,
     MAX_PENDING_SCHEDULED_ROW_IDS,
@@ -131,11 +131,7 @@ export class MessageReader {
             const chat = introspectTable(db, "chat");
             const chatMessageJoin = introspectTable(db, "chat_message_join");
             const recoverableExists = tableExists(db, "chat_recoverable_message_join");
-            const recoverable = recoverableExists
-                ? introspectTable(db, "chat_recoverable_message_join")
-                : undefined;
-            hasRecoverableMessageJoin =
-                recoverable?.has("message_id") === true && recoverable.has("chat_id");
+            hasRecoverableMessageJoin = hasRecoverableMessageIdentity(db);
             supportsRouting =
                 chat.has("ROWID") &&
                 chat.has("guid") &&
@@ -164,6 +160,13 @@ export class MessageReader {
 
     #select(): string {
         return this.#columns.map(c => `message.${c}`).join(", ");
+    }
+
+    /** Keep rows in Apple's Recently Deleted store out of every ordinary message surface. */
+    #visibleMessagePredicate(): string {
+        return this.#hasRecoverableMessageJoin
+            ? "NOT EXISTS (SELECT 1 FROM chat_recoverable_message_join crmj WHERE crmj.message_id = message.ROWID)"
+            : "1 = 1";
     }
 
     #tracksScheduledMessages(): boolean {
@@ -198,6 +201,7 @@ export class MessageReader {
         const pendingSql =
             "SELECT message.ROWID AS ROWID FROM message " +
             "WHERE message.ROWID <= @lastRowId AND message.schedule_type = @scheduledType " +
+            `AND ${this.#visibleMessagePredicate()} ` +
             `AND message.schedule_state IN (${stateParams.map(([key]) => `@${key}`).join(", ")}) ` +
             "ORDER BY message.ROWID ASC LIMIT @migrationLimit";
         const params: Record<string, number> = {
@@ -223,6 +227,7 @@ export class MessageReader {
             const sentSql =
                 `SELECT ${this.#select()} FROM message ` +
                 "WHERE message.ROWID <= @lastRowId AND message.schedule_type = @scheduledType " +
+                `AND ${this.#visibleMessagePredicate()} ` +
                 "AND message.schedule_state = @sentScheduleState AND message.date >= @maxDate " +
                 "ORDER BY message.ROWID ASC LIMIT @migrationLimit";
             sentRowsToReplay = this.#db.prepare(sentSql).all({
@@ -255,7 +260,8 @@ export class MessageReader {
             });
             const sql =
                 `SELECT ${this.#select()} FROM message ` +
-                `WHERE message.ROWID IN (${placeholders.join(", ")}) ORDER BY message.ROWID ASC`;
+                `WHERE message.ROWID IN (${placeholders.join(", ")}) ` +
+                `AND ${this.#visibleMessagePredicate()} ORDER BY message.ROWID ASC`;
             rows.push(...(this.#db.prepare(sql).all(params) as Record<string, unknown>[]));
         }
         return rows;
@@ -282,7 +288,8 @@ export class MessageReader {
         const { where, params } = buildDeltaQuery(workingCursor, this.#message);
         const sql =
             `SELECT ${this.#select()} FROM message ` +
-            `WHERE (${where}) AND message.ROWID > @afterRowId ORDER BY message.ROWID ASC LIMIT @pageSize`;
+            `WHERE (${where}) AND message.ROWID > @afterRowId ` +
+            `AND ${this.#visibleMessagePredicate()} ORDER BY message.ROWID ASC LIMIT @pageSize`;
         const stmt = this.#db.prepare(sql);
 
         const rows: Record<string, unknown>[] = [];
@@ -388,19 +395,23 @@ export class MessageReader {
         if (opts.afterRowId !== undefined) {
             const sql =
                 `SELECT ${this.#select()} FROM message ` +
-                `WHERE message.ROWID > @afterRowId ORDER BY message.ROWID ASC LIMIT @limit`;
+                `WHERE message.ROWID > @afterRowId AND ${this.#visibleMessagePredicate()} ` +
+                `ORDER BY message.ROWID ASC LIMIT @limit`;
             return this.#db.prepare(sql).all({ afterRowId: opts.afterRowId, limit }) as Record<string, unknown>[];
         }
         if (opts.afterTimestamp !== undefined && this.#message.has("date")) {
             const cocoa = unixMsToAppleNanos(opts.afterTimestamp);
             const sql =
                 `SELECT ${this.#select()} FROM message ` +
-                `WHERE message.date > @cocoa ORDER BY message.date ASC, message.ROWID ASC LIMIT @limit`;
+                `WHERE message.date > @cocoa AND ${this.#visibleMessagePredicate()} ` +
+                `ORDER BY message.date ASC, message.ROWID ASC LIMIT @limit`;
             return this.#db.prepare(sql).all({ cocoa, limit }) as Record<string, unknown>[];
         }
         // No usable cursor (or no date column for the ms fallback) — page from the start,
         // oldest-first. Still bounded by LIMIT so the app can drain it incrementally.
-        const sql = `SELECT ${this.#select()} FROM message ORDER BY message.ROWID ASC LIMIT @limit`;
+        const sql =
+            `SELECT ${this.#select()} FROM message WHERE ${this.#visibleMessagePredicate()} ` +
+            "ORDER BY message.ROWID ASC LIMIT @limit";
         return this.#db.prepare(sql).all({ limit }) as Record<string, unknown>[];
     }
 
@@ -431,7 +442,7 @@ export class MessageReader {
         if (opts.text != null && opts.text !== "" && !this.#message.has("text")) return [];
         const hasDate = this.#message.has("date");
         const params: Record<string, unknown> = { limit: opts.limit, offset: opts.offset ?? 0 };
-        const where: string[] = [];
+        const where: string[] = [this.#visibleMessagePredicate()];
 
         if (opts.chatGuid) {
             where.push("chat.guid = @chatGuid");
@@ -499,11 +510,7 @@ export class MessageReader {
         if (this.#message.has("date_retracted")) {
             where.push("COALESCE(message.date_retracted, 0) = 0");
         }
-        if (this.#hasRecoverableMessageJoin) {
-            where.push(
-                "NOT EXISTS (SELECT 1 FROM chat_recoverable_message_join crmj WHERE crmj.message_id = message.ROWID)"
-            );
-        }
+        where.push(this.#visibleMessagePredicate());
         const sql =
             `SELECT ${this.#select()} FROM message WHERE ${where.join(" AND ")} ` +
             "ORDER BY message.date DESC, message.guid ASC, message.ROWID ASC LIMIT @limit";
@@ -514,7 +521,9 @@ export class MessageReader {
     byGuid(guids: readonly string[]): Record<string, unknown>[] {
         if (guids.length === 0 || this.#columns.length === 0) return [];
         const placeholders = guids.map(() => "?").join(",");
-        const sql = `SELECT ${this.#select()} FROM message WHERE message.guid IN (${placeholders})`;
+        const sql =
+            `SELECT ${this.#select()} FROM message WHERE message.guid IN (${placeholders}) ` +
+            `AND ${this.#visibleMessagePredicate()}`;
         return this.#db.prepare(sql).all(...guids) as Record<string, unknown>[];
     }
 }

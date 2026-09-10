@@ -2,7 +2,9 @@ import { randomUUID } from "node:crypto";
 import { z } from "zod";
 import {
     hasOnlyAcceptedConfigPatchKeys,
+    isDeviceCredentialToken,
     SERVER_PASSWORD_MINIMUM_MESSAGE,
+    SERVER_PASSWORD_RESERVED_DEVICE_CREDENTIAL_MESSAGE,
     serverPasswordMeetsMinimum,
     type ConfigAuthority
 } from "@bluebubbles/admin-contract";
@@ -33,6 +35,9 @@ const SecureServerAddressSchema = z.unknown().refine(
 const ServerPasswordPatchValueSchema = z.unknown().refine(
     serverPasswordMeetsMinimum,
     SERVER_PASSWORD_MINIMUM_MESSAGE
+).refine(
+    value => !isDeviceCredentialToken(value),
+    SERVER_PASSWORD_RESERVED_DEVICE_CREDENTIAL_MESSAGE
 );
 const UNSUPPORTED_CONFIG_PATCH_MESSAGE = "Unsupported fields cannot be updated through configuration";
 const CONFIG_REVISION_EXHAUSTED_MESSAGE = "Configuration revision space is exhausted";

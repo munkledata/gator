@@ -752,6 +752,60 @@ test("response reads stop at the byte cap and cancel the stream", async () => {
     assert.equal(cancelled, true);
 });
 
+test("response reads reject no-progress and excessively fragmented streams", async () => {
+    let reads = 0;
+    let cancelled = false;
+    const response = {
+        ok: true,
+        status: 200,
+        body: {
+            cancel: async () => {
+                cancelled = true;
+            },
+            getReader: () => ({
+                read: async () => {
+                    reads += 1;
+                    return { done: false as const, value: new Uint8Array(0) };
+                },
+                cancel: async () => {
+                    cancelled = true;
+                }
+            })
+        }
+    };
+
+    await assert.rejects(
+        () => readBoundedResponseText(response, 1),
+        (error: unknown) => error instanceof OutboundRequestError && error.code === "RESPONSE_READ_FAILED"
+    );
+    assert.equal(reads, 1);
+    assert.equal(cancelled, true);
+
+    reads = 0;
+    cancelled = false;
+    const fragmented = {
+        ...response,
+        body: {
+            ...response.body,
+            getReader: () => ({
+                read: async () => {
+                    reads += 1;
+                    return { done: false as const, value: new Uint8Array([1]) };
+                },
+                cancel: async () => {
+                    cancelled = true;
+                }
+            })
+        }
+    };
+    await assert.rejects(
+        () => readBoundedResponseText(fragmented, 64 * 1_024),
+        (error: unknown) => error instanceof OutboundRequestError && error.code === "RESPONSE_READ_FAILED"
+    );
+    assert.equal(reads, 4_097);
+    assert.equal(cancelled, true);
+});
+
 test("the concurrency gate bounds active and queued work", async () => {
     const gate = new OutboundConcurrencyGate(1, 1);
     let active = 0;

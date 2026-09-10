@@ -51,8 +51,9 @@ history** (`messageSummaryInfo`, parsed from the binary plist), **Genmoji** iden
 attachments, per-chat **last-read** timestamps, corrected `item_type`/`group_action_type` constants
 (SharePlay, background changed/removed), Apple **Send Later** rows suppressed from live events with
 cursor-safety, and **deletion detection** — a new `message-deleted` event plus a
-`supports_message_deleted` capability flag on server-info. The companion app work is complete in
-`bluebubbles-rn` (see its `docs/APP_SERVER_PARITY.md`).
+`supports_message_deleted` capability flag on server-info. The companion app handles ordinary
+deletion tombstones, but its lossless full-repair path is not complete; see `FEATURE-08` in
+`REMEDIATION_PLAN_2026-08-03.md` and the [repair snapshot protocol](docs/REPAIR_SNAPSHOT.md).
 
 ## Prerequisites
 

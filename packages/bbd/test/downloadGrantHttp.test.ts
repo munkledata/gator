@@ -6,11 +6,7 @@ import { RateLimiter } from "../src/api/auth";
 import { DownloadGrantService } from "../src/api/downloadGrant";
 import { defineContractOperation } from "../src/api/Operation";
 import { buildDownloadGrantOperations } from "../src/api/operations/downloadGrantOperations";
-import {
-    authenticateFastifyRequest,
-    getFastifyRequestAuth,
-    mountFastify
-} from "../src/api/fastifyAdapter";
+import { authenticateFastifyRequest, getFastifyRequestAuth, mountFastify } from "../src/api/fastifyAdapter";
 import { OperationRegistry } from "../src/api/registry";
 import type { AuthConfig } from "../src/api/execute";
 import type { Logger } from "../src/core/logger";
@@ -48,16 +44,14 @@ function buildApp(options: { now: () => number; legacyQueryAuth?: boolean; limit
         outputSchema: z.object({ ok: z.literal(true) }).strict(),
         handler: () => ({ ok: true as const })
     });
-    const registry = new OperationRegistry()
-        .registerAll(buildDownloadGrantOperations(grants))
-        .register(probe);
+    const registry = new OperationRegistry().registerAll(buildDownloadGrantOperations(grants)).register(probe);
     const app = Fastify();
     mountFastify(app, registry, { logger: silent, auth, downloadGrants: grants });
 
     // Mirrors a separately-mounted production byte route. Calling the normal auth helper again
     // proves the global hook's grant result is cached without exposing the token as a credential.
     app.get("/api/v1/attachment/:guid/download", async (request, reply) => {
-        const state = authenticateFastifyRequest(request, auth);
+        const state = await authenticateFastifyRequest(request, auth);
         assert.equal(state, getFastifyRequestAuth(request));
         reply.header("Cache-Control", "private, max-age=86400");
         return {

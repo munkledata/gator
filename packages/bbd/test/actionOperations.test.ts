@@ -118,6 +118,32 @@ test("supported action results have runtime response contracts and examples", ()
     assert.ok(exampled.every(operation => operation.outputSchema));
     assert.ok(exampled.every(operation => (operation.examples?.length ?? 0) > 0));
 
+    const sendMessageOutput = operations.find(operation => operation.name === "send-message")!.outputSchema;
+    assert.equal(
+        sendMessageOutput.safeParse({
+            guid: "message-guid",
+            viaPrivateApi: false,
+            clientAttemptGeneration: 1
+        }).success,
+        false
+    );
+    assert.equal(
+        sendMessageOutput.safeParse({
+            guid: "message-guid",
+            viaPrivateApi: true,
+            attemptGuid: "00000000-0000-4000-8000-000000000000"
+        }).success,
+        false
+    );
+    const newChatOutput = operations.find(operation => operation.name === "new-chat")!.outputSchema;
+    assert.equal(
+        newChatOutput.safeParse({
+            guid: "RCS;-;conversation",
+            attemptGuid: "00000000-0000-4000-8000-000000000001"
+        }).success,
+        false
+    );
+
     const retired = operations.filter(operation =>
         Object.hasOwn(UNSUPPORTED_RCS_ACTION_ERRORS, operation.name)
     );
@@ -612,9 +638,39 @@ test("send-message falls back to AppleScript for plain text when not connected",
 });
 
 test("action operations require auth and validate input", async () => {
-    const { by } = setup();
+    const { by, transport } = setup();
     assert.equal((await executeOperation(by("send-message"), { input: { chatGuid: "c" } }, ctx, auth)).status, 401);
     assert.equal((await executeOperation(by("send-reaction"), { input: { chatGuid: "c" }, credential: "pw" }, ctx, auth)).status, 400);
+    const oversizedTempGuid = await executeOperation(
+        by("send-message"),
+        { input: { chatGuid: "c", text: "hello", tempGuid: "é".repeat(129) }, credential: "pw" },
+        ctx,
+        auth
+    );
+    assert.equal(oversizedTempGuid.status, 400);
+    assert.equal(oversizedTempGuid.error?.type, "idempotency_key_invalid");
+    assert.equal(transport.requests.length, 0, "invalid tempGuid must fail before message dispatch");
+    const unboundGeneration = await executeOperation(
+        by("send-message"),
+        { input: { chatGuid: "c", text: "hello", clientAttemptGeneration: 1 }, credential: "pw" },
+        ctx,
+        auth
+    );
+    assert.equal(unboundGeneration.status, 400);
+    assert.equal(unboundGeneration.error?.type, "idempotency_key_invalid");
+    assert.equal(transport.requests.length, 0, "an unbound retry generation must fail before dispatch");
+    assert.equal(
+        (
+            await executeOperation(
+                by("send-message"),
+                { input: { chatGuid: "c", text: "hello", tempGuid: "" }, credential: "pw" },
+                ctx,
+                auth
+            )
+        ).status,
+        200,
+        "an empty compatibility tempGuid remains equivalent to an omitted one"
+    );
 });
 
 // --- Feature B: @mentions via send-multipart ---
@@ -756,6 +812,72 @@ test("send-contact builds a vCard and routes it through send-attachment", async 
     assert.equal(attachmentStager.staged[0]!.prepared, true);
     assert.equal(attachmentStager.staged[0]!.preserved, true);
     assert.equal(attachmentStager.staged[0]!.discarded, false);
+});
+
+test("send-contact preserves an exact nonzero iMessage reply target", async () => {
+    const { transport, by } = setup();
+    const response = await executeOperation(
+        by("send-contact"),
+        {
+            input: {
+                chatGuid: "c",
+                firstName: "Ada",
+                selectedMessageGuid: "reply-target",
+                partIndex: 10_000
+            },
+            credential: "pw"
+        },
+        ctx,
+        auth
+    );
+
+    assert.equal(response.status, 200);
+    const data = transport.requests[0]!.data as Record<string, unknown>;
+    assert.equal(data.selectedMessageGuid, "reply-target");
+    assert.equal(data.partIndex, 10_000);
+});
+
+test("send-contact rejects an over-bound reply part before dispatch", async () => {
+    const { transport, by } = setup();
+    const response = await executeOperation(
+        by("send-contact"),
+        {
+            input: {
+                chatGuid: "c",
+                firstName: "Ada",
+                selectedMessageGuid: "reply-target",
+                partIndex: 10_001
+            },
+            credential: "pw"
+        },
+        ctx,
+        auth
+    );
+
+    assert.equal(response.status, 400);
+    assert.equal(response.error?.type, "validation");
+    assert.equal(transport.requests.length, 0);
+});
+
+test("send-contact rejects half-specified reply targets before dispatch", async t => {
+    for (const input of [
+        { chatGuid: "c", firstName: "Ada", selectedMessageGuid: "reply-target" },
+        { chatGuid: "c", firstName: "Ada", partIndex: 3 }
+    ]) {
+        await t.test(Object.hasOwn(input, "selectedMessageGuid") ? "missing partIndex" : "missing message guid", async () => {
+            const { transport, by } = setup();
+            const response = await executeOperation(
+                by("send-contact"),
+                { input, credential: "pw" },
+                ctx,
+                auth
+            );
+
+            assert.equal(response.status, 400);
+            assert.equal(response.error?.type, "validation");
+            assert.equal(transport.requests.length, 0);
+        });
+    }
 });
 
 test("send-contact accepts a phone-only contact (name derived from the number)", async () => {
@@ -996,6 +1118,11 @@ function setupRcs(
         return sendMedia();
     };
     const rcsSender = {
+        captureAdmission: () => ({
+            assertReady: (liveReady: boolean) => {
+                if (!liveReady) throw new RcsSendError("sender_stopped_not_dispatched", "RCS sender stopped before dispatch");
+            }
+        }),
         sendMedia: (...args: unknown[]) => dispatch(...args),
         sendPreparedMedia: (input: {
             tmpID?: string;
@@ -1049,6 +1176,29 @@ function setupRcs(
     };
 }
 
+test("send-contact rejects a targeted RCS contact before media dispatch", async () => {
+    const h = setupRcs(() => Promise.resolve({ status: "SUCCESS", tmpID: "unexpected", type: "RCS" }));
+    const response = await executeOperation(
+        h.by("send-contact"),
+        {
+            input: {
+                chatGuid: RCS_GUID,
+                firstName: "Ada",
+                selectedMessageGuid: "rcs-reply-target",
+                partIndex: 4
+            },
+            credential: "pw"
+        },
+        ctx,
+        auth
+    );
+
+    assert.equal(response.status, 400);
+    assert.equal(response.error?.type, "validation");
+    assert.equal(h.calls(), 0);
+    assert.equal(h.gate.active, 0);
+});
+
 /** Let queued microtasks/timers flush so a background .catch can run. */
 const flush = () => new Promise(r => setTimeout(r, 10));
 
@@ -1063,7 +1213,11 @@ test("send-attachment (RCS, with tempGuid) acks IMMEDIATELY without awaiting the
         auth
     );
     assert.equal(res.status, 200, "acks 200 even though the send has not settled");
-    assert.equal((res.data as { guid: string }).guid, "temp-1", "acks back the tempGuid immediately");
+    const ack = res.data as SendResult;
+    assert.equal(ack.guid, "temp-1", "acks back the tempGuid immediately");
+    const correlation = parseRcsAttemptCorrelation(h.wireTmpIds[0]);
+    assert.equal(ack.attemptGuid, correlation?.attemptGuid, "the ack owns the exact admitted attempt");
+    assert.equal(Object.hasOwn(ack, "tmpID"), false, "the opaque sidecar correlation stays private");
     assert.equal(h.calls(), 1, "the send was dispatched");
     assert.equal(h.gate.active, 1, "the detached send remains charged while it is pending");
     assert.equal(h.sendErrors.length, 0, "no failure reported yet");
@@ -1091,6 +1245,7 @@ test("send-attachment (RCS, with tempGuid): a background send FAILURE surfaces a
     assert.equal(h.sendErrors[0]!.retryable, false, "an accepted request with an unknown outcome cannot auto-retry");
     const correlation = parseRcsAttemptCorrelation(h.wireTmpIds[0]);
     assert.equal(correlation?.tempGuid, "temp-2");
+    assert.equal((res.data as SendResult).attemptGuid, correlation?.attemptGuid);
     assert.equal(h.sendErrors[0]!.attemptGuid, correlation?.attemptGuid);
 });
 

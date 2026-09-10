@@ -1,5 +1,5 @@
 import type DatabaseType from "better-sqlite3";
-import type { ColumnSet } from "./schema";
+import { hasRecoverableMessageIdentity, type ColumnSet } from "./schema";
 import { WANTED_MESSAGE_COLUMNS } from "./MessageReader";
 import { WANTED_HANDLE_COLUMNS } from "./HandleReader";
 
@@ -36,9 +36,7 @@ export interface GetChatMessagesParams {
 }
 
 export type ImessageAccountDetection =
-    | { status: "detected"; address: string }
-    | { status: "not_detected" }
-    | { status: "unavailable" };
+    { status: "detected"; address: string } | { status: "not_detected" } | { status: "unavailable" };
 
 /**
  * Read-only chat/message queries over chat.db, the read counterpart used by the
@@ -54,6 +52,7 @@ export class ChatReader {
     readonly #chatCols: string[];
     readonly #messageCols: string[];
     readonly #handleCols: string[];
+    readonly #hasRecoverableMessageJoin: boolean;
 
     constructor(db: DatabaseType.Database, schema: { chat: ColumnSet; message: ColumnSet; handle?: ColumnSet }) {
         this.#db = db;
@@ -63,6 +62,13 @@ export class ChatReader {
         this.#chatCols = this.#chat.project(WANTED_CHAT_COLUMNS);
         this.#messageCols = this.#message.project(WANTED_MESSAGE_COLUMNS);
         this.#handleCols = this.#handle ? this.#handle.project(WANTED_HANDLE_COLUMNS) : [];
+        this.#hasRecoverableMessageJoin = hasRecoverableMessageIdentity(db);
+    }
+
+    #visibleMessagePredicate(alias: "message" | "m2"): string {
+        return this.#hasRecoverableMessageJoin
+            ? `NOT EXISTS (SELECT 1 FROM chat_recoverable_message_join crmj WHERE crmj.message_id = ${alias}.ROWID)`
+            : "1 = 1";
     }
 
     /** Read the Mac's current iMessage account identity without changing persisted config. */
@@ -111,9 +117,8 @@ export class ChatReader {
      */
     getPropertiesBlob(guid: string): Buffer | null {
         if (!this.#chat.has("properties")) return null;
-        const row = this.#db
-            .prepare("SELECT properties FROM chat WHERE guid = @guid LIMIT 1")
-            .get({ guid }) as { properties?: unknown } | undefined;
+        const row = this.#db.prepare("SELECT properties FROM chat WHERE guid = @guid LIMIT 1").get({ guid }) as
+            { properties?: unknown } | undefined;
         const p = row?.properties;
         return Buffer.isBuffer(p) ? p : null;
     }
@@ -125,7 +130,8 @@ export class ChatReader {
             `SELECT ${cols} FROM message ` +
             `JOIN chat_message_join cmj ON cmj.message_id = message.ROWID ` +
             `JOIN chat ON chat.ROWID = cmj.chat_id ` +
-            `WHERE chat.guid = @chatGuid ORDER BY message.date DESC LIMIT @limit OFFSET @offset`;
+            `WHERE chat.guid = @chatGuid AND ${this.#visibleMessagePredicate("message")} ` +
+            `ORDER BY message.date DESC, message.ROWID DESC LIMIT @limit OFFSET @offset`;
         return this.#db
             .prepare(sql)
             .all({ chatGuid: params.chatGuid, limit: params.limit ?? 25, offset: params.offset ?? 0 }) as Record<
@@ -187,11 +193,13 @@ export class ChatReader {
             `WITH mx AS (` +
             `SELECT cmj2.chat_id AS cid, MAX(m2.date) AS d FROM message m2 ` +
             `JOIN chat_message_join cmj2 ON cmj2.message_id = m2.ROWID ` +
-            `WHERE cmj2.chat_id IN (${placeholders}) GROUP BY cmj2.chat_id` +
+            `WHERE cmj2.chat_id IN (${placeholders}) AND ${this.#visibleMessagePredicate("m2")} ` +
+            `GROUP BY cmj2.chat_id` +
             `) ` +
             `SELECT cmj.chat_id AS chat_id, ${cols} FROM message ` +
             `JOIN chat_message_join cmj ON cmj.message_id = message.ROWID ` +
             `JOIN mx ON mx.cid = cmj.chat_id AND message.date = mx.d ` +
+            `WHERE ${this.#visibleMessagePredicate("message")} ` +
             `ORDER BY message.ROWID DESC`;
         const rows = this.#db.prepare(sql).all(...chatRowIds) as Record<string, unknown>[];
         for (const row of rows) {

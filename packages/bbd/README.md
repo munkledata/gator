@@ -20,20 +20,21 @@ HTTP operations through its [admin API client](../ui/src/lib/apiClient.ts).
 
 ### The daemon (feature areas)
 
-| Area | What it does |
-|---|---|
-| `api/` + `api/operations/` | The unified API: 22 operation modules on one `OperationRegistry`. Fastify mounts all descriptors; Socket.IO mounts the compatible subset and omits `/api/v1/admin/*`. Manual binary/multipart routes, the local UI, and OAuth are mounted separately. |
-| `data/imessage/` | Read-only access to the Mac's `chat.db` — column-projected readers (messages, chats, handles, attachments, stats) plus the change-detection cursor/listener. A missing database degrades read operations to empty/zero results. |
-| `private-api/` | Retained, fail-closed compatibility source for the retired helper protocol. Production constructs no injector, packages no helper dylib, and starts no helper transport. Supported writes use AppleScript or the RCS sidecar. |
-| `serialize/` | Turns rows into the frozen v1 wire DTOs and fans a message out **once** to three sinks (Socket.IO / push registry / webhook) via `messageFanout.ts`; the push registry routes to FCM or Web Push. |
-| `notifications/` | Push: hand-rolled **FCM HTTP v1** (RS256 JWT on `node:crypto`) and **Web Push** (VAPID), with dead-target pruning. |
-| `networking/` | Remote access: Cloudflare **Dynamic DNS**, a **zrok** tunnel, and built-in **TLS** including auto-renewing Let's Encrypt via the Cloudflare dns-01 challenge (`networking/acme/`). |
-| `scheduled/` | The server's own scheduled-message store + scheduler (recurring, edit, attachments). |
-| `rcs/` | The RCS bridge: supervises the Go sidecar, consumes its event stream, caches, and maps RCS ↔ v1/iMessage shapes. |
-| `findmy/` | Find My friends/devices, including the cache-decryption pipeline (`findmy/decrypt/`). |
-| `webhooks/`, `backups/`, `contacts/`, `facetime/`, `messaging/` | Webhook delivery (with SSRF guard), theme/settings backup store, contacts + avatars, FaceTime, and send-idempotency. |
-| `message-backup/` | Automatic message/attachment backup: dated `chat.db` snapshots (SQLite online-backup API), per-conversation JSON exports, and incremental attachment copies to a local folder or a self-mounted SMB share. See `docs/MESSAGE_BACKUP.md`. **Distinct from `backups/`** (client theme/settings blobs). |
-| `data/config-db/` | The SQLite config store (Drizzle + better-sqlite3), with cloud credentials vaulted into the macOS Keychain. If Keychain access is unavailable, existing plaintext state is preserved rather than destructively redacted, and the daemon reports the degraded vault. |
+| Area                                                            | What it does                                                                                                                                                                                                                                                                                         |
+| --------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `api/` + `api/operations/`                                      | The unified API: 23 operation modules on one `OperationRegistry`. Fastify mounts all descriptors; Socket.IO mounts the compatible subset and omits REST-only descriptors and `/api/v1/admin/*`. Manual binary/multipart routes, the local UI, and OAuth are mounted separately.                      |
+| `data/imessage/`                                                | Read-only access to the Mac's `chat.db` — column-projected readers (messages, chats, handles, attachments, stats) plus the change-detection cursor/listener. A missing database degrades read operations to empty/zero results.                                                                      |
+| `private-api/`                                                  | Retained, fail-closed compatibility source for the retired helper protocol. Production constructs no injector, packages no helper dylib, and starts no helper transport. Supported writes use AppleScript or the RCS sidecar.                                                                        |
+| `serialize/`                                                    | Turns rows into the frozen v1 wire DTOs and fans a message out **once** to three sinks (Socket.IO / push registry / webhook) via `messageFanout.ts`; the push registry routes to FCM or Web Push.                                                                                                    |
+| `notifications/`                                                | Push: hand-rolled **FCM HTTP v1** (RS256 JWT on `node:crypto`) and **Web Push** (VAPID), with dead-target pruning.                                                                                                                                                                                   |
+| `networking/`                                                   | Remote access: Cloudflare **Dynamic DNS**, a **zrok** tunnel, and built-in **TLS** including auto-renewing Let's Encrypt via the Cloudflare dns-01 challenge (`networking/acme/`).                                                                                                                   |
+| `scheduled/`                                                    | The server's own scheduled-message store + scheduler (recurring, edit, attachments).                                                                                                                                                                                                                 |
+| `rcs/`                                                          | The RCS bridge: supervises the Go sidecar, consumes its event stream, caches, and maps RCS ↔ v1/iMessage shapes.                                                                                                                                                                                     |
+| `findmy/`                                                       | Find My friends/devices, including the cache-decryption pipeline (`findmy/decrypt/`).                                                                                                                                                                                                                |
+| `webhooks/`, `backups/`, `contacts/`, `facetime/`, `messaging/` | Webhook delivery (with SSRF guard), theme/settings backup store, contacts + avatars, FaceTime, and send-idempotency.                                                                                                                                                                                 |
+| `message-backup/`                                               | Automatic message/attachment backup: dated `chat.db` snapshots (SQLite online-backup API), per-conversation JSON exports, and incremental attachment copies to a local folder or a self-mounted SMB share. See `docs/MESSAGE_BACKUP.md`. **Distinct from `backups/`** (client theme/settings blobs). |
+| `data/config-db/`                                               | The SQLite config store (Drizzle + better-sqlite3), with cloud credentials vaulted into the macOS Keychain. If Keychain access is unavailable, existing plaintext state is preserved rather than destructively redacted, and the daemon reports the degraded vault.                                  |
+| `recovery/`                                                     | Process-local stability leases for destructive app repair. See the [repair snapshot protocol](../../docs/REPAIR_SNAPSHOT.md).                                                                                                                                                                        |
 
 Bundled to CommonJS with esbuild (`npm run build` → `dist/daemon-entry.cjs`, which the shell forks).
 
@@ -42,13 +43,13 @@ Bundled to CommonJS with esbuild (`npm run build` → `dist/daemon-entry.cjs`, w
 Under all of that sits a dependency-free, unit-tested core — the primitives that broke the
 legacy server's structural problems:
 
-| Module | Replaces / fixes in the legacy server |
-|---|---|
-| `core/bus.ts` | `emitMessage()` multiplexer + duplicated `startChatListeners` fan-out → one typed `EventBus` |
-| `core/logger.ts` | `Logger → Server` circular dependency → logging is an interface passed explicitly to its consumers |
-| `core/lifecycle.ts` | Linear `try/catch-and-continue` startup with no rollback → ordered start + rollback |
-| `core/result.ts` | Swallowed exceptions / half-initialized state → explicit `Result<T,E>` |
-| `host-platform/capabilities.ts` | 65+ scattered `isMin*` version checks → one capability registry |
+| Module                              | Replaces / fixes in the legacy server                                                                      |
+| ----------------------------------- | ---------------------------------------------------------------------------------------------------------- |
+| `core/bus.ts`                       | `emitMessage()` multiplexer + duplicated `startChatListeners` fan-out → one typed `EventBus`               |
+| `core/logger.ts`                    | `Logger → Server` circular dependency → logging is an interface passed explicitly to its consumers         |
+| `core/lifecycle.ts`                 | Linear `try/catch-and-continue` startup with no rollback → ordered start + rollback                        |
+| `core/result.ts`                    | Swallowed exceptions / half-initialized state → explicit `Result<T,E>`                                     |
+| `host-platform/capabilities.ts`     | 65+ scattered `isMin*` version checks → one capability registry                                            |
 | `host-platform/electron-adapter.ts` | Process paths and shutdown behind `HostPlatform`; production uses the Electron-free `HeadlessHostPlatform` |
 
 ## The Electron boundary
@@ -84,26 +85,26 @@ slot.
 
 ### Listener boundaries
 
-| Listener | Bind and surfaces |
-|---|---|
-| Primary HTTP | Loopback by default; an explicit LAN URL/`bindAll` choice may bind `0.0.0.0`. Serves REST, eligible Socket.IO operations, manual media/upload routes, health, the unauthenticated static admin UI, the loopback-guarded OAuth callback, and the local-admin-token-guarded OpenAPI document. |
-| Built-in TLS | Binds `0.0.0.0` only when enabled. Serves API, Socket.IO, manual media/upload routes, and health; never the UI or OAuth callback. |
-| zrok tunnel target | Separate loopback listener proxied by zrok. Serves the same API-only surface as TLS; never the UI or OAuth callback. |
+| Listener           | Bind and surfaces                                                                                                                                                                                                                                                                           |
+| ------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Primary HTTP       | Loopback by default; an explicit LAN URL/`bindAll` choice may bind `0.0.0.0`. Serves REST, eligible Socket.IO operations, manual media/upload routes, health, the unauthenticated static admin UI, the loopback-guarded OAuth callback, and the local-admin-token-guarded OpenAPI document. |
+| Built-in TLS       | Binds `0.0.0.0` only when enabled. Serves API, Socket.IO, manual media/upload routes, and health; never the UI or OAuth callback.                                                                                                                                                           |
+| zrok tunnel target | Separate loopback listener proxied by zrok. Serves the same API-only surface as TLS; never the UI or OAuth callback.                                                                                                                                                                        |
 
 Admin-path operation descriptors are REST-only. The socket adapter deliberately
 skips `/api/v1/admin/*`; local-admin checks still apply independently at execution.
 
 ### Resource ownership
 
-| Resource | Current owner | Startup and teardown boundary |
-|---|---|---|
-| App window, tray, native navigation policy, and daemon child process | Electron [entrypoint](../server/src/main.ts) | Electron creates these after app readiness and terminates the child while quitting. |
-| Fatal process handlers and the top-level backend handle | [daemon entrypoint](src/daemon-entry.ts) plus `HeadlessHostPlatform` | The entrypoint owns fatal-error reporting; the host is the single SIGTERM/SIGINT owner and invokes the daemon's idempotent stop operation before exiting. |
-| HTTP, TLS, tunnel, and Socket.IO listeners | Service wrappers in [backend composition](src/backend.ts) | The [supervisor](src/core/lifecycle.ts) starts them in dependency order, rolls back partial startup, and stops them in reverse order. |
-| Schedulers, backup jobs, upload sweeper, Find My refresh, DDNS, zrok, and RCS children/listeners | Their feature service, registered by [backend composition](src/backend.ts) | Each service owns its timer/process/socket and exposes `start()`/`stop()` to the supervisor. The historical Private API transport is not registered. |
-| Accepted domain-event work and configuration listeners | [event bus](src/core/bus.ts) plus drain barriers in [backend composition](src/backend.ts) | Config listeners quiesce before dependencies stop; accepted domain fan-out drains before HTTP/socket and persistence dependencies close. |
-| Application `config.db` and its configuration, schedule, webhook, and backup stores | [`composeApplicationConfig`](src/config/composeApplicationConfig.ts) and its `ApplicationDatabase` | One eagerly opened connection is borrowed by the stores. Its supervised service stops after every borrower, and the composer exposes immediate cleanup for failures before Supervisor ownership. |
-| Read-only `chat.db`, writable `rcs.db`, and the two send-idempotency databases | [`composeChatDatabase`](src/data/imessage/composeChatDatabase.ts), [`composeRcsCache`](src/rcs/composeRcsCache.ts), and [`composeSendIdempotency`](src/messaging/composeSendIdempotency.ts) | Each feature owns its exact database handle or handle pair, supplies the supervised close at the dependency-safe slot, and exposes idempotent emergency cleanup for composition failure. |
+| Resource                                                                                         | Current owner                                                                                                                                                                               | Startup and teardown boundary                                                                                                                                                                    |
+| ------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| App window, tray, native navigation policy, and daemon child process                             | Electron [entrypoint](../server/src/main.ts)                                                                                                                                                | Electron creates these after app readiness and terminates the child while quitting.                                                                                                              |
+| Fatal process handlers and the top-level backend handle                                          | [daemon entrypoint](src/daemon-entry.ts) plus `HeadlessHostPlatform`                                                                                                                        | The entrypoint owns fatal-error reporting; the host is the single SIGTERM/SIGINT owner and invokes the daemon's idempotent stop operation before exiting.                                        |
+| HTTP, TLS, tunnel, and Socket.IO listeners                                                       | Service wrappers in [backend composition](src/backend.ts)                                                                                                                                   | The [supervisor](src/core/lifecycle.ts) starts them in dependency order, rolls back partial startup, and stops them in reverse order.                                                            |
+| Schedulers, backup jobs, upload sweeper, Find My refresh, DDNS, zrok, and RCS children/listeners | Their feature service, registered by [backend composition](src/backend.ts)                                                                                                                  | Each service owns its timer/process/socket and exposes `start()`/`stop()` to the supervisor. The historical Private API transport is not registered.                                             |
+| Accepted domain-event work and configuration listeners                                           | [event bus](src/core/bus.ts) plus drain barriers in [backend composition](src/backend.ts)                                                                                                   | Config listeners quiesce before dependencies stop; accepted domain fan-out drains before HTTP/socket and persistence dependencies close.                                                         |
+| Application `config.db` and its configuration, schedule, webhook, and backup stores              | [`composeApplicationConfig`](src/config/composeApplicationConfig.ts) and its `ApplicationDatabase`                                                                                          | One eagerly opened connection is borrowed by the stores. Its supervised service stops after every borrower, and the composer exposes immediate cleanup for failures before Supervisor ownership. |
+| Read-only `chat.db`, writable `rcs.db`, and the two send-idempotency databases                   | [`composeChatDatabase`](src/data/imessage/composeChatDatabase.ts), [`composeRcsCache`](src/rcs/composeRcsCache.ts), and [`composeSendIdempotency`](src/messaging/composeSendIdempotency.ts) | Each feature owns its exact database handle or handle pair, supplies the supervised close at the dependency-safe slot, and exposes idempotent emergency cleanup for composition failure.         |
 
 ### Contract boundaries
 
@@ -157,6 +158,24 @@ migration path so external API consumers can distinguish an outdated upload meth
 server failure. The generated local OpenAPI document remains authoritative for the multipart fields,
 authentication, size limits, and currently available transport capabilities.
 
+The streamed upload accepts additive `text`, `selectedMessageGuid`, and `partIndex` fields. `text` is
+nonempty and limited to 65,536 UTF-8 bytes. The legacy `subject` alias shares that byte limit because
+RCS treats it as media text. A reply GUID is nonempty and limited to 1,024 UTF-8 bytes; its part is a
+canonical decimal integer from 0 through 10,000 and defaults to 0 when omitted. RCS supports media
+plus `text` but not reply metadata. The retired iMessage helper path accepts reply metadata but rejects
+media plus text. Clients must require both the matching service capability
+(`rcs` or `private_api`) and `supports_rcs_text_with_attachment` or
+`supports_imessage_text_with_attachment`; a lone combined-send flag is never transport authority.
+
+Current iMessage reads also advertise `supports_message_part_topology`. `messagePartTopology`
+preserves actual Apple part ids, surviving part order, and attachment GUID ownership. An owner may
+refer to a retracted original part that is absent from `currentParts`. Consumers may classify a
+partial retraction only when `complete` is true; lean hydration, malformed/oversized metadata, or an
+attachment mismatch in either direction emits `complete: false`. The contract allows at most 128
+original/current parts, 256 ownership rows, and 1,024 UTF-8 bytes per GUID. Retraction projection
+removes stale aggregate text, subject, rich-link metadata, retracted attachment DTOs, and retracted
+revision bodies. An incomplete projection clears every content-bearing field rather than guessing.
+
 ### Scoped device credentials
 
 `server-info.supports_scoped_device_credentials` advertises the server foundation for locally
@@ -207,13 +226,13 @@ storage, and registers its canonical unpadded base64url form with:
 
 ```json
 {
-  "name": "Example phone",
-  "provider": "fcm",
-  "token": "firebase-registration-token",
-  "pushEncryption": {
-    "type": "AEAD_GCM_V2_DEVICE",
-    "key": "<43-character canonical base64url key>"
-  }
+    "name": "Example phone",
+    "provider": "fcm",
+    "token": "firebase-registration-token",
+    "pushEncryption": {
+        "type": "AEAD_GCM_V2_DEVICE",
+        "key": "<43-character canonical base64url key>"
+    }
 }
 ```
 
@@ -257,7 +276,7 @@ authoritative implementation and signature rules are in
 
 ## Logging note
 
-The core depends on the `Logger` *interface*, not on any concrete logger. In production the
+The core depends on the `Logger` _interface_, not on any concrete logger. In production the
 daemon registers a **console logger** (`createConsoleLogger`) whose sink feeds an in-memory
 `LogBuffer`; `LogBuffer.onPush` emits authenticated `new-log` updates. A rotating file sink always
 persists warnings/errors/fatal lines and includes lower levels when `persistLogs` is enabled.

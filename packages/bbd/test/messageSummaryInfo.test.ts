@@ -4,7 +4,12 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
-import { parseMessageSummaryInfo } from "../src/data/imessage/messageSummaryInfo";
+import {
+    MESSAGE_SUMMARY_MAX_REVISIONS_PER_PART,
+    MESSAGE_SUMMARY_REVISION_TEXT_MAX_UTF8_BYTES,
+    parseMessageSummaryInfo,
+    parseMessageSummaryMetadata
+} from "../src/data/imessage/messageSummaryInfo";
 import { attributedBodyText } from "../src/data/imessage/attributedBody";
 import { appleDateToUnixMs } from "../src/data/imessage/appleConstants";
 import { serializeMessage } from "../src/serialize/messageSerializer";
@@ -20,11 +25,27 @@ import { serializeMessage } from "../src/serialize/messageSerializer";
 /** "streamtyped" magic + NSString class name + '+' (0x2B) marker + length byte + UTF-8 bytes. */
 function typedStreamString(text: string): Buffer {
     const body = Buffer.from(text, "utf8");
-    assert.ok(body.length < 0x80, "fixture text must be < 128 UTF-8 bytes");
+    const encodedLength =
+        body.length < 0x80
+            ? Buffer.from([body.length])
+            : body.length <= 0xffff
+              ? (() => {
+                    const value = Buffer.alloc(3);
+                    value[0] = 0x81;
+                    value.writeUInt16LE(body.length, 1);
+                    return value;
+                })()
+              : (() => {
+                    const value = Buffer.alloc(5);
+                    value[0] = 0x82;
+                    value.writeUInt32LE(body.length, 1);
+                    return value;
+                })();
     return Buffer.concat([
         Buffer.from("streamtyped", "latin1"),
         Buffer.from("NSString", "latin1"),
-        Buffer.from([0x2b, body.length]),
+        Buffer.from([0x2b]),
+        encodedLength,
         body
     ]);
 }
@@ -84,7 +105,10 @@ test("parseMessageSummaryInfo: `d` is scaled as Cocoa SECONDS (not nanoseconds)"
     const date = parseMessageSummaryInfo(blob)!.editedParts![0]![0]!.date!;
     // Seconds-scaled → mid-2024. A nanosecond misread would land in the year 2001.
     assert.equal(date, appleDateToUnixMs(D_EDIT, "seconds"));
-    assert.ok(date > Date.UTC(2024, 0, 1) && date < Date.UTC(2025, 0, 1), `expected 2024, got ${new Date(date).toISOString()}`);
+    assert.ok(
+        date > Date.UTC(2024, 0, 1) && date < Date.UTC(2025, 0, 1),
+        `expected 2024, got ${new Date(date).toISOString()}`
+    );
 });
 
 test("parseMessageSummaryInfo: retracted (unsent) parts → retractedParts, editedParts omitted", () => {
@@ -107,6 +131,40 @@ test("parseMessageSummaryInfo: rp keeps only safe nonnegative integer part index
     const parsed = parseMessageSummaryInfo(blob)!;
     assert.deepEqual(parsed.retractedParts, [0, 3]);
     assert.equal("editedParts" in parsed, false);
+    assert.equal(parseMessageSummaryMetadata(blob)?.retractedPartIndexesComplete, false);
+});
+
+test("parseMessageSummaryInfo: rp is sorted/deduplicated and never truncates an over-bound set", () => {
+    const bounded = binaryPlist(
+        `<key>rp</key><array><integer>7</integer><integer>2</integer><integer>7</integer><integer>0</integer></array>`
+    );
+    const boundedMetadata = parseMessageSummaryMetadata(bounded)!;
+    assert.deepEqual(boundedMetadata.messageSummaryInfo, { retractedParts: [0, 2, 7] });
+    assert.equal(boundedMetadata.retractedPartIndexesComplete, true);
+
+    const tooMany = Array.from({ length: 129 }, (_, index) => `<integer>${index}</integer>`).join("");
+    const overBoundMetadata = parseMessageSummaryMetadata(binaryPlist(`<key>rp</key><array>${tooMany}</array>`))!;
+    assert.equal(overBoundMetadata.messageSummaryInfo, null);
+    assert.deepEqual(overBoundMetadata.retractedPartIndexes, []);
+    assert.equal(overBoundMetadata.retractedPartIndexesComplete, false);
+});
+
+test("parseMessageSummaryMetadata records rejected edit-history bounds as incomplete", () => {
+    const tooManyRevisions = Array.from({ length: MESSAGE_SUMMARY_MAX_REVISIONS_PER_PART + 1 }, () =>
+        revXml(typedStreamString("x"), D_EDIT)
+    ).join("");
+    const overCount = parseMessageSummaryMetadata(binaryPlist(ecXml(0, tooManyRevisions)))!;
+    assert.equal(overCount.hasEditedPartField, true);
+    assert.equal(overCount.editedPartsComplete, false);
+    assert.equal(overCount.messageSummaryInfo, null);
+
+    const oversizedText = typedStreamString("x".repeat(MESSAGE_SUMMARY_REVISION_TEXT_MAX_UTF8_BYTES + 1));
+    const overText = parseMessageSummaryMetadata(binaryPlist(ecXml(0, revXml(oversizedText, D_EDIT))))!;
+    assert.equal(overText.hasEditedPartField, true);
+    assert.equal(overText.editedPartsComplete, false);
+    assert.deepEqual(overText.messageSummaryInfo, {
+        editedParts: { 0: [{ date: appleDateToUnixMs(D_EDIT, "seconds"), text: null }] }
+    });
 });
 
 test("parseMessageSummaryInfo: ec accepts only canonical safe unsigned-decimal part keys", () => {
@@ -122,14 +180,15 @@ test("parseMessageSummaryInfo: ec accepts only canonical safe unsigned-decimal p
         "1e0",
         " 1",
         "1 ",
+        "10001",
         "9007199254740992"
     ]) {
         assert.equal(parseMessageSummaryInfo(binaryPlist(ecXml(key, revision))), null, key);
     }
 
-    assert.deepEqual(parseMessageSummaryInfo(binaryPlist(ecXml(String(Number.MAX_SAFE_INTEGER), revision))), {
+    assert.deepEqual(parseMessageSummaryInfo(binaryPlist(ecXml("10000", revision))), {
         editedParts: {
-            [Number.MAX_SAFE_INTEGER]: [{ date: appleDateToUnixMs(D_EDIT, "seconds"), text: "x" }]
+            10000: [{ date: appleDateToUnixMs(D_EDIT, "seconds"), text: "x" }]
         }
     });
 });
@@ -147,10 +206,7 @@ test("parseMessageSummaryInfo: malformed numeric aliases cannot overwrite a cano
 
     assert.deepEqual(
         parseMessageSummaryInfo(
-            binaryPlist(
-                `<key>ec</key><dict>${alias}</dict>` +
-                    `<key>rp</key><array><integer>2</integer></array>`
-            )
+            binaryPlist(`<key>ec</key><dict>${alias}</dict>` + `<key>rp</key><array><integer>2</integer></array>`)
         ),
         { retractedParts: [2] }
     );
@@ -196,7 +252,9 @@ test("parseMessageSummaryInfo: an optional `bcg` GUID on a revision is ignored, 
 
 test("parseMessageSummaryInfo: a revision with a missing/garbage `d` or `t` degrades to null field, not a throw", () => {
     // `t` present but not a typedstream → text null; `d` absent → date null.
-    const blob = binaryPlist(`<key>ec</key><dict><key>0</key><array><dict><key>t</key>${dataXml(Buffer.from("junk"))}</dict></array></dict>`);
+    const blob = binaryPlist(
+        `<key>ec</key><dict><key>0</key><array><dict><key>t</key>${dataXml(Buffer.from("junk"))}</dict></array></dict>`
+    );
     assert.deepEqual(parseMessageSummaryInfo(blob), { editedParts: { 0: [{ date: null, text: null }] } });
 });
 
@@ -221,10 +279,12 @@ test("parseMessageSummaryInfo: total on junk — null, never throws (invariant 5
     assert.equal(parseMessageSummaryInfo(Buffer.from("bplist00\x00\x01truncated-garbage")), null);
 });
 
-// --- serializeMessage integration: presence-driven, double-gated emission (plan step 4.2.3) ---
+// --- serializeMessage integration: presence-driven emission (plan step 4.2.3) ---
 
 test("serializeMessage: emits messageSummaryInfo only on an edited/unsent message whose blob parses", () => {
-    const editBlob = binaryPlist(ecXml(0, revXml(typedStreamString("test one"), D_ORIGINAL) + revXml(typedStreamString("test two"), D_EDIT)));
+    const editBlob = binaryPlist(
+        ecXml(0, revXml(typedStreamString("test one"), D_ORIGINAL) + revXml(typedStreamString("test two"), D_EDIT))
+    );
     const rpBlob = binaryPlist(`<key>rp</key><array><integer>0</integer></array>`);
 
     // Edited (date_edited non-zero) + valid blob → key present with the parsed shape.
@@ -242,11 +302,25 @@ test("serializeMessage: emits messageSummaryInfo only on an edited/unsent messag
     const unsent = serializeMessage({ guid: "g", date_retracted: 748222558210354800, message_summary_info: rpBlob });
     assert.deepEqual(unsent.messageSummaryInfo, { retractedParts: [0] });
 
-    // Unedited row (date_edited/date_retracted zero) even WITH a blob → key omitted (date gate).
-    assert.equal("messageSummaryInfo" in serializeMessage({ guid: "g", date_edited: 0, message_summary_info: editBlob }), false);
+    // A valid summary is self-authenticating metadata; a missing/stale date column must not hide it.
+    assert.deepEqual(
+        serializeMessage({ guid: "g", date_edited: 0, message_summary_info: editBlob }).messageSummaryInfo,
+        {
+            editedParts: {
+                0: [
+                    { date: appleDateToUnixMs(D_ORIGINAL, "seconds"), text: "test one" },
+                    { date: appleDateToUnixMs(D_EDIT, "seconds"), text: "test two" }
+                ]
+            }
+        }
+    );
 
     // Edited row + garbage blob → key omitted (parser returns null).
-    assert.equal("messageSummaryInfo" in serializeMessage({ guid: "g", date_edited: 123, message_summary_info: Buffer.from("nope") }), false);
+    assert.equal(
+        "messageSummaryInfo" in
+            serializeMessage({ guid: "g", date_edited: 123, message_summary_info: Buffer.from("nope") }),
+        false
+    );
 
     // Edited row but the column was never projected (older macOS) → key omitted, no throw.
     assert.equal("messageSummaryInfo" in serializeMessage({ guid: "g", date_edited: 123 }), false);

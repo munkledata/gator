@@ -7,10 +7,17 @@ import Database from "better-sqlite3";
 import { buildActionOperations, type RcsChatCache } from "../src/api/operations/actionOperations";
 import { executeOperation } from "../src/api/execute";
 import { MessageSender, type SendResult } from "../src/messaging/MessageSender";
-import { IdempotencyCache } from "../src/messaging/IdempotencyCache";
-import { SqliteIdempotencyStore } from "../src/messaging/SqliteIdempotencyStore";
+import { composeSendIdempotency } from "../src/messaging/composeSendIdempotency";
+import { IdempotencyCache, IdempotencyOutcomeUnknownError } from "../src/messaging/IdempotencyCache";
 import { AppleScriptFallback, type AppleScriptRunner } from "../src/messaging/appleScriptFallback";
-import { isRetryableRcsSendError, rcsSendErrorCode, RcsSender, RcsSendError } from "../src/rcs/RcsSender";
+import {
+    isRetryableRcsSendError,
+    isRcsMediaPreparationTimeout,
+    RCS_MEDIA_PREPARATION_TIMEOUT_MS,
+    rcsSendErrorCode,
+    RcsSender,
+    RcsSendError
+} from "../src/rcs/RcsSender";
 import { parseRcsAttemptCorrelation } from "../src/rcs/rcsAttemptCorrelation";
 import type { PrivateApiTransport, TransportRequest, TransportResponse } from "../src/private-api/PrivateApiTransport";
 import type { RcsSidecarConversation } from "../src/rcs/rcsTypes";
@@ -154,7 +161,8 @@ function setup(
             chatGuid: string,
             errorCode: number,
             retryable?: boolean,
-            attemptGuid?: string
+            attemptGuid?: string,
+            clientAttemptGeneration?: number
         ) => void;
     } = {}
 ) {
@@ -419,6 +427,132 @@ test("RcsSender requires truthful mark-read and typing acknowledgements", async 
     );
 });
 
+test(
+    "RcsSender bounds raw media preparation without releasing its physical resource early",
+    { timeout: 1_000 },
+    async () => {
+        const preparationTimeoutMs = 20;
+        const timeoutMessage = "RCS media preparation timed out before dispatch; delivery was not attempted";
+        assert.equal(RCS_MEDIA_PREPARATION_TIMEOUT_MS, 12 * 60_000);
+        assert.throws(
+            () => new RcsSender({ source, logger: silent, mediaPreparationTimeoutMs: 0 }),
+            /mediaPreparationTimeoutMs must be an integer/
+        );
+        assert.throws(
+            () =>
+                new RcsSender({
+                    source,
+                    logger: silent,
+                    mediaPreparationTimeoutMs: RCS_MEDIA_PREPARATION_TIMEOUT_MS + 1
+                }),
+            /mediaPreparationTimeoutMs must be an integer/
+        );
+
+        const { calls, fetchImpl } = makeFetch(call => ({
+            json: { status: "SUCCESS", tmpID: call.body?.["tmpID"], type: "RCS" }
+        }));
+        const sender = new RcsSender({
+            source,
+            logger: silent,
+            fetchImpl,
+            mediaPreparationTimeoutMs: preparationTimeoutMs
+        });
+        let resolveRawPreparation!: (dataBase64: string) => void;
+        let preparationSignal: AbortSignal | undefined;
+        let beforeDispatchCalls = 0;
+        const timedOut = sender.sendPreparedMedia({
+            conversationID: "conv-timeout",
+            text: "",
+            fileName: "timeout.jpg",
+            mimeType: "image/jpeg",
+            tmpID: "tmp-timeout",
+            prepareDataBase64: async (_assertCurrent, signal) => {
+                preparationSignal = signal;
+                return new Promise<string>(resolve => {
+                    resolveRawPreparation = resolve;
+                });
+            },
+            beforeDispatch: () => {
+                beforeDispatchCalls += 1;
+            }
+        });
+        let preparationSettled = false;
+        let resourcePhysicalSettled = false;
+        void timedOut.preparation.then(
+            () => {
+                preparationSettled = true;
+            },
+            () => {
+                preparationSettled = true;
+            }
+        );
+        void timedOut.physical.then(
+            () => {
+                resourcePhysicalSettled = true;
+            },
+            () => {
+                resourcePhysicalSettled = true;
+            }
+        );
+
+        const timeoutError = await timedOut.outcome.then(
+            () => assert.fail("a never-settling raw loader must hit the preparation deadline"),
+            (error: unknown) => error
+        );
+        assert.ok(timeoutError instanceof RcsSendError);
+        assert.equal(timeoutError.status, "media_preparation_timeout");
+        assert.equal(timeoutError.message, timeoutMessage);
+        assert.equal(rcsSendErrorCode(timeoutError), 503);
+        assert.equal(isRetryableRcsSendError(timeoutError), true);
+        assert.equal(isRcsMediaPreparationTimeout(timeoutError), true);
+        assert.equal(isRcsMediaPreparationTimeout({ status: "media_preparation_timeout" }), false);
+        assert.ok(preparationSignal);
+        assert.equal(preparationSignal.aborted, true, "the loader receives deadline cancellation");
+        assert.equal(beforeDispatchCalls, 0);
+        assert.equal(calls.length, 0, "a preparation timeout cannot reach fetch");
+        await new Promise<void>(resolve => setImmediate(resolve));
+        assert.equal(preparationSettled, false, "cleanup still waits for the raw source-touching loader");
+        assert.equal(resourcePhysicalSettled, false, "media capacity still waits for the raw loader");
+        assert.equal(await sender.pauseAndDrain(), true, "the bounded generation can drain independently");
+
+        resolveRawPreparation("QUFB");
+        await assert.rejects(
+            timedOut.preparation,
+            (error: unknown) =>
+                error instanceof RcsSendError &&
+                error.status === "media_preparation_timeout" &&
+                error.message === timeoutMessage
+        );
+        await assert.rejects(
+            timedOut.physical,
+            (error: unknown) => error instanceof RcsSendError && error.status === "media_preparation_timeout"
+        );
+        assert.equal(beforeDispatchCalls, 0, "late loader settlement cannot regain dispatch authority");
+        assert.equal(calls.length, 0);
+
+        await sender.resumeAfterPause();
+        let fastPreparationSignal: AbortSignal | undefined;
+        const fast = sender.sendPreparedMedia({
+            conversationID: "conv-fast",
+            text: "",
+            fileName: "fast.jpg",
+            mimeType: "image/jpeg",
+            tmpID: "tmp-fast",
+            prepareDataBase64: async (_assertCurrent, signal) => {
+                fastPreparationSignal = signal;
+                return "QUFB";
+            }
+        });
+        assert.equal((await fast.outcome).status, "SUCCESS");
+        await fast.preparation;
+        await fast.physical;
+        await new Promise<void>(resolve => setTimeout(resolve, preparationTimeoutMs * 2));
+        assert.ok(fastPreparationSignal);
+        assert.equal(fastPreparationSignal.aborted, false, "fast success clears its preparation timer");
+        assert.equal(calls.length, 1);
+    }
+);
+
 test("send-message on an RCS guid sends one attempt envelope and keeps the app tempGuid", async () => {
     const { calls, fetchImpl } = makeFetch(call => ({
         json: { status: "SUCCESS", tmpID: call.body?.["tmpID"], messageID: "", type: "RCS" }
@@ -429,17 +563,20 @@ test("send-message on an RCS guid sends one attempt envelope and keeps the app t
         input: {
             chatGuid: "RCS;-;conv1",
             text: "hi there",
-            tempGuid: "temp-abc"
+            tempGuid: "temp-abc",
+            clientAttemptGeneration: 3
         },
         credential: "pw"
     };
     try {
         const first = await executeOperation(by("send-message"), request, ctx, auth);
         const replay = await executeOperation(by("send-message"), request, ctx, auth);
+        const firstData = first.data as SendResult;
+        const replayData = replay.data as SendResult;
         assert.equal(first.status, 200);
-        assert.equal((first.data as { guid: string }).guid, "temp-abc");
-        assert.equal((replay.data as { guid: string }).guid, "temp-abc");
-        assert.equal((first.data as { viaPrivateApi: boolean }).viaPrivateApi, false);
+        assert.equal(firstData.guid, "temp-abc");
+        assert.equal(replayData.guid, "temp-abc");
+        assert.equal(firstData.viaPrivateApi, false);
         assert.equal(calls.length, 1, "the same tempGuid reuses one admitted physical attempt");
         assert.equal(calls[0]!.url, "http://127.0.0.1:8099/send");
         assert.equal(calls[0]!.method, "POST");
@@ -449,6 +586,11 @@ test("send-message on an RCS guid sends one attempt envelope and keeps the app t
         const correlation = parseRcsAttemptCorrelation(calls[0]!.body?.["tmpID"]);
         assert.equal(correlation?.tempGuid, "temp-abc");
         assert.ok(correlation?.attemptGuid, "the wire correlation owns an immutable attempt id");
+        assert.equal(correlation.clientAttemptGeneration, 3);
+        assert.equal(firstData.attemptGuid, correlation.attemptGuid);
+        assert.equal(firstData.clientAttemptGeneration, 3);
+        assert.deepEqual(replayData, firstData, "idempotent replay returns the same public attempt id");
+        assert.equal(Object.hasOwn(firstData, "tmpID"), false, "the opaque sidecar correlation stays private");
     } finally {
         idempotency.close();
     }
@@ -468,6 +610,7 @@ test("send-message on an iMessage guid still hits the MessageSender unchanged (r
     );
     assert.equal(r.status, 200);
     assert.equal((r.data as { guid: string }).guid, "GUID-1");
+    assert.equal(Object.hasOwn(r.data as object, "attemptGuid"), false);
     assert.equal(transport.requests[0]!.action, "send-message");
     // The sidecar was never touched.
     assert.equal(calls.length, 0);
@@ -476,7 +619,12 @@ test("send-message on an iMessage guid still hits the MessageSender unchanged (r
 const IDEMPOTENT_RCS_TARGET_CASES = [
     {
         name: "send-message",
-        input: { chatGuid: "RCS;-;conv1", text: "hi", tempGuid: "unavailable-text" }
+        input: {
+            chatGuid: "RCS;-;conv1",
+            text: "hi",
+            tempGuid: "unavailable-text",
+            clientAttemptGeneration: 1
+        }
     },
     {
         name: "new-chat",
@@ -484,7 +632,8 @@ const IDEMPOTENT_RCS_TARGET_CASES = [
             addresses: ["+15551234567"],
             message: "hi",
             service: "rCs",
-            tempGuid: "unavailable-new-chat"
+            tempGuid: "unavailable-new-chat",
+            clientAttemptGeneration: 1
         }
     },
     {
@@ -493,12 +642,18 @@ const IDEMPOTENT_RCS_TARGET_CASES = [
             chatGuid: "RCS;-;conv1",
             name: "note.txt",
             data: "QQ==",
-            tempGuid: "unavailable-attachment"
+            tempGuid: "unavailable-attachment",
+            clientAttemptGeneration: 1
         }
     },
     {
         name: "send-contact",
-        input: { chatGuid: "RCS;-;conv1", firstName: "Ada", tempGuid: "unavailable-contact" }
+        input: {
+            chatGuid: "RCS;-;conv1",
+            firstName: "Ada",
+            tempGuid: "unavailable-contact",
+            clientAttemptGeneration: 1
+        }
     }
 ] as const;
 
@@ -577,7 +732,7 @@ test("active idempotent RCS targets keep the single pre-idempotency route decisi
         lastMessageTimestampMs: 0,
         unread: false
     };
-    const { fetchImpl } = makeFetch(call =>
+    const { calls, fetchImpl } = makeFetch(call =>
         call.url.endsWith("/conversations")
             ? { json: conversation }
             : { json: { status: "SUCCESS", tmpID: call.body?.["tmpID"] ?? "active-route", type: "RCS" } }
@@ -592,9 +747,17 @@ test("active idempotent RCS targets keep the single pre-idempotency route decisi
             return true;
         }
     });
+    const expectedReadinessChecks = {
+        "send-message": 2,
+        "new-chat": 4,
+        "send-attachment": 3,
+        "send-contact": 3
+    } as const;
 
     try {
         for (const fixture of IDEMPOTENT_RCS_TARGET_CASES) {
+            const firstNewCall = calls.length;
+            const checksBeforeRequest = readinessChecks;
             const response = await executeOperation(
                 harness.by(fixture.name),
                 { input: fixture.input, credential: "pw" },
@@ -602,10 +765,73 @@ test("active idempotent RCS targets keep the single pre-idempotency route decisi
                 auth
             );
             assert.equal(response.status, 200, `${fixture.name}: ${JSON.stringify(response)}`);
+            const correlation = calls
+                .slice(firstNewCall)
+                .map(call => parseRcsAttemptCorrelation(call.body?.["tmpID"]))
+                .find(candidate => candidate?.attemptGuid);
+            assert.ok(correlation?.attemptGuid, `${fixture.name}: one exact attempt reaches the sidecar`);
+            assert.equal(correlation.clientAttemptGeneration, 1, fixture.name);
+            const data = response.data as Record<string, unknown>;
+            assert.equal(data["attemptGuid"], correlation.attemptGuid, fixture.name);
+            assert.equal(data["clientAttemptGeneration"], 1, fixture.name);
+            assert.equal(Object.hasOwn(data, "tmpID"), false, fixture.name);
+            assert.equal(
+                readinessChecks - checksBeforeRequest,
+                expectedReadinessChecks[fixture.name],
+                `${fixture.name}: admission and every post-await dispatch boundary recheck readiness`
+            );
         }
-        assert.equal(readinessChecks, 4, "each idempotent RCS request classifies readiness exactly once");
     } finally {
         idempotency.close();
+    }
+});
+
+test("durable RCS replay values remain bound to their database key and attempt token", async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), "bbd-rcs-replay-owner-"));
+    const dbPath = path.join(dir, "send-idempotency.db");
+    const composition = composeSendIdempotency({ directory: dir, ttlMs: 60_000 });
+    try {
+        await assert.rejects(
+            composition.send.run("logical-zero", "request-zero", async lease => ({
+                guid: "different-logical-send",
+                viaPrivateApi: false,
+                attemptGuid: lease.attemptGuid,
+                clientAttemptGeneration: 1
+            })),
+            IdempotencyOutcomeUnknownError
+        );
+        await assert.rejects(
+            composition.send.run("logical-one", "request-one", async lease => ({
+                guid: "RCS;-;conversation",
+                tempGuid: "different-logical-send",
+                attemptGuid: lease.attemptGuid,
+                clientAttemptGeneration: 1
+            })),
+            IdempotencyOutcomeUnknownError
+        );
+        await composition.send.run("logical-two", "request-two", async lease => ({
+            guid: "RCS;-;conversation",
+            tempGuid: "logical-two",
+            attemptGuid: lease.attemptGuid,
+            clientAttemptGeneration: 1
+        }));
+    } finally {
+        composition.close();
+    }
+
+    try {
+        const db = new Database(dbPath);
+        try {
+            db.prepare("UPDATE send_idempotency SET token = ? WHERE key = ?").run(
+                "00000000-0000-4000-8000-000000000000",
+                "logical-two"
+            );
+        } finally {
+            db.close();
+        }
+        assert.throws(() => composeSendIdempotency({ directory: dir, ttlMs: 60_000 }), /invalid replay value/);
+    } finally {
+        await fs.rm(dir, { recursive: true, force: true });
     }
 });
 
@@ -667,7 +893,13 @@ test("new-chat with service RCS creates via the sidecar, caches it, and returns 
     const r = await executeOperation(
         by("new-chat"),
         {
-            input: { addresses: ["+15559998888"], message: "hello", service: "RCS" },
+            input: {
+                addresses: ["+15559998888"],
+                message: "hello",
+                service: "RCS",
+                tempGuid: "new-chat-direct",
+                clientAttemptGeneration: 2
+            },
             credential: "pw"
         },
         ctx,
@@ -680,12 +912,43 @@ test("new-chat with service RCS creates via the sidecar, caches it, and returns 
     assert.deepEqual(calls[0]!.body, { address: "+15559998888" });
     assert.equal(cached.length, 1);
     assert.equal(cached[0]!.conversationID, "conv-new");
-    assert.ok(calls.some(c => c.url.endsWith("/send")));
+    const sendCall = calls.find(c => c.url.endsWith("/send"));
+    assert.ok(sendCall);
+    const correlation = parseRcsAttemptCorrelation(sendCall.body?.["tmpID"]);
+    assert.equal((r.data as { tempGuid?: string }).tempGuid, correlation?.tempGuid);
+    assert.equal((r.data as { attemptGuid?: string }).attemptGuid, correlation?.attemptGuid);
+    assert.equal(correlation?.clientAttemptGeneration, 2);
+    assert.equal((r.data as { clientAttemptGeneration?: number }).clientAttemptGeneration, 2);
+    assert.equal(Object.hasOwn(r.data as object, "tmpID"), false);
 });
 
-test("idempotent RCS new-chat persists only its minimal guid replay", async () => {
+test("new-chat with service RCS rejects multiple addresses instead of silently dropping recipients", async () => {
+    const { calls, fetchImpl } = makeFetch(() => ({ json: {} }));
+    const { by, transport, runner } = setup({ fetchImpl });
+    const response = await executeOperation(
+        by("new-chat"),
+        {
+            input: {
+                addresses: ["+15550001111", "+15550002222"],
+                message: "hello",
+                service: "RCS"
+            },
+            credential: "pw"
+        },
+        ctx,
+        auth
+    );
+
+    assert.equal(response.status, 400);
+    assert.deepEqual(calls, []);
+    assert.deepEqual(transport.requests, []);
+    assert.deepEqual(runner.calls, []);
+});
+
+test("RCS success survives restart and >15m, replaying the original attempt for a new client generation", async () => {
     const dir = await fs.mkdtemp(path.join(os.tmpdir(), "bbd-rcs-new-chat-idempotency-"));
     const dbPath = path.join(dir, "send-idempotency.db");
+    let now = 10_000;
     const conv: RcsSidecarConversation = {
         conversationID: "conv-private",
         type: "RCS",
@@ -696,7 +959,7 @@ test("idempotent RCS new-chat persists only its minimal guid replay", async () =
         lastMessageTimestampMs: 0,
         unread: false
     };
-    const { fetchImpl } = makeFetch(call =>
+    const { calls, fetchImpl } = makeFetch(call =>
         call.url.endsWith("/conversations")
             ? { json: conv }
             : {
@@ -708,45 +971,88 @@ test("idempotent RCS new-chat persists only its minimal guid replay", async () =
                   }
               }
     );
-    const idempotency = new IdempotencyCache<SendResult>({
-        persistence: new SqliteIdempotencyStore<SendResult>(dbPath)
+    const firstComposition = composeSendIdempotency({
+        directory: dir,
+        ttlMs: 15 * 60_000,
+        now: () => now
     });
 
-    try {
-        const { by } = setup({ fetchImpl, idempotency });
-        const response = await executeOperation(
-            by("new-chat"),
-            {
-                input: {
-                    addresses: ["+15559998888"],
-                    message: "private initial message",
-                    service: "RCS",
-                    tempGuid: "new-chat-private"
-                },
-                credential: "pw"
-            },
-            ctx,
-            auth
-        );
-        assert.equal(response.status, 200);
-    } finally {
-        idempotency.close();
-    }
+    const request = {
+        input: {
+            addresses: ["+15559998888"],
+            message: "private initial message",
+            service: "RCS",
+            tempGuid: "new-chat-private",
+            clientAttemptGeneration: 1
+        },
+        credential: "pw"
+    };
+    let firstData: Record<string, unknown> | undefined;
 
     try {
+        const { by } = setup({
+            fetchImpl,
+            idempotency: firstComposition.send as IdempotencyCache<SendResult>
+        });
+        const response = await executeOperation(by("new-chat"), request, ctx, auth);
+        assert.equal(response.status, 200);
+        firstData = response.data as Record<string, unknown>;
+    } finally {
+        firstComposition.close();
+    }
+
+    {
         const db = new Database(dbPath, { readonly: true });
         try {
-            const row = db.prepare("SELECT value_json FROM send_idempotency").get() as {
+            const row = db.prepare("SELECT value_json, expires_at FROM send_idempotency").get() as {
                 value_json: string;
+                expires_at: number;
             };
-            assert.deepEqual(JSON.parse(row.value_json), {
-                guid: "RCS;-;conv-private"
-            });
+            assert.deepEqual(JSON.parse(row.value_json), firstData);
+            assert.equal(firstData?.["tempGuid"], "new-chat-private");
+            assert.equal(typeof firstData?.["attemptGuid"], "string");
+            assert.equal(firstData?.["clientAttemptGeneration"], 1);
+            assert.ok(
+                row.expires_at >= now + 90 * 24 * 60 * 60 * 1000,
+                "RCS success uses the 90-day correlation horizon instead of the 15-minute default"
+            );
             assert.doesNotMatch(row.value_json, /15559998888|Private Group Name|private initial message/);
         } finally {
             db.close();
         }
+    }
+
+    now += 16 * 60_000;
+    const replayComposition = composeSendIdempotency({
+        directory: dir,
+        ttlMs: 15 * 60_000,
+        now: () => now
+    });
+    try {
+        const callsBeforeReplay = calls.length;
+        const { by } = setup({
+            fetchImpl,
+            idempotency: replayComposition.send as IdempotencyCache<SendResult>
+        });
+        const replay = await executeOperation(
+            by("new-chat"),
+            {
+                ...request,
+                input: { ...request.input, clientAttemptGeneration: 2 }
+            },
+            ctx,
+            auth
+        );
+        assert.equal(replay.status, 200);
+        assert.deepEqual(replay.data, firstData);
+        assert.equal(
+            (replay.data as Record<string, unknown>)["clientAttemptGeneration"],
+            1,
+            "durable replay returns the generation that owns the retained physical attempt"
+        );
+        assert.equal(calls.length, callsBeforeReplay, "restart replay does not dial the sidecar again");
     } finally {
+        replayComposition.close();
         await fs.rm(dir, { recursive: true, force: true });
     }
 });
@@ -976,7 +1282,8 @@ test("send-attachment on an RCS guid routes to /send-media with an inferred MIME
                 name: "photo.jpg",
                 data: "AAAA",
                 subject: "look!",
-                tempGuid: "t-9"
+                tempGuid: "t-9",
+                clientAttemptGeneration: 5
             },
             credential: "pw"
         },
@@ -1001,6 +1308,8 @@ test("send-attachment on an RCS guid routes to /send-media with an inferred MIME
     const correlation = parseRcsAttemptCorrelation(tmpID);
     assert.equal(correlation?.tempGuid, "t-9");
     assert.ok(correlation?.attemptGuid);
+    assert.equal(correlation?.clientAttemptGeneration, 5);
+    assert.equal((r.data as SendResult).clientAttemptGeneration, 5);
     assert.equal(transport.requests.length, 0);
 });
 
@@ -1322,8 +1631,9 @@ test("timeout abort is typed 504 but not automatically retryable because deliver
     }
 });
 
-test("isRetryableRcsSendError only retries a proven pre-dispatch connection refusal", () => {
+test("isRetryableRcsSendError only classifies proven pre-dispatch failures as retryable", () => {
     assert.equal(isRetryableRcsSendError(new RcsSendError("sidecar_connection_refused", "x")), true);
+    assert.equal(isRetryableRcsSendError(new RcsSendError("media_preparation_timeout", "x")), true);
     assert.equal(isRetryableRcsSendError(new RcsSendError("http_504", "x")), false);
     assert.equal(isRetryableRcsSendError(new RcsSendError("http_502", "x")), false);
     assert.equal(isRetryableRcsSendError(new RcsSendError("http_500", "x")), false);

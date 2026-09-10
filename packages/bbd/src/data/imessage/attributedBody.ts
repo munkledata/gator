@@ -1,3 +1,224 @@
+import { NSAttributedString, Unarchiver } from "@parseaple/typedstream";
+import {
+    MESSAGE_PART_ATTACHMENT_GUID_MAX_UTF8_BYTES,
+    MESSAGE_PART_INDEX_MAX,
+    MESSAGE_PART_TOPOLOGY_MAX_OWNERSHIP,
+    MESSAGE_PART_TOPOLOGY_MAX_PARTS,
+    type MessagePartKindV1
+} from "@bluebubbles/protocol";
+
+/** Hard input bound before invoking the synchronous NSArchiver decoder. */
+export const MESSAGE_METADATA_BLOB_MAX_BYTES = 1024 * 1024;
+const MESSAGE_PART_TOPOLOGY_MAX_RUNS = MESSAGE_PART_TOPOLOGY_MAX_PARTS * 4;
+const MESSAGE_PART_ATTRIBUTE = "__kIMMessagePartAttributeName";
+const FILE_TRANSFER_GUID_ATTRIBUTE = "__kIMFileTransferGUIDAttributeName";
+
+export interface DecodedAttributedBodyPart {
+    index: number;
+    kind: MessagePartKindV1;
+    attachmentGuids?: string[];
+    /** Exact UTF-16 range covered by this contiguous Apple part. */
+    location: number;
+    length: number;
+    /** Internal only: the exact attributed-body text covered by this Apple part. */
+    text: string;
+}
+
+export interface DecodedAttributedBodyTopology {
+    complete: boolean;
+    parts: DecodedAttributedBodyPart[];
+    attachmentOwnership: { attachmentGuid: string; partIndex: number }[];
+}
+
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+    value !== null && typeof value === "object" && !Array.isArray(value);
+
+function isBoundedAttachmentGuid(value: unknown): value is string {
+    return (
+        typeof value === "string" &&
+        value.length > 0 &&
+        Buffer.byteLength(value, "utf8") <= MESSAGE_PART_ATTACHMENT_GUID_MAX_UTF8_BYTES &&
+        Buffer.from(value, "utf8").toString("utf8") === value
+    );
+}
+
+function attributedStrings(decoded: unknown): NSAttributedString[] {
+    if (!Array.isArray(decoded)) return [];
+    const strings: NSAttributedString[] = [];
+    for (const root of decoded) {
+        if (root instanceof NSAttributedString) {
+            strings.push(root);
+            continue;
+        }
+        if (!isRecord(root) || !Array.isArray(root["values"])) continue;
+        for (const value of root["values"]) {
+            if (value instanceof NSAttributedString) strings.push(value);
+        }
+    }
+    return strings;
+}
+
+/**
+ * Decode only the stable Apple attributes needed for aggregate part identity. Raw attributed text,
+ * formatting, and unknown attributes never cross the wire. The result is bounded and total; any
+ * structural ambiguity keeps the useful subset but clears `complete` so consumers cannot classify
+ * a partial retraction from guessed ownership.
+ */
+export function decodeAttributedBodyTopology(blob: unknown): DecodedAttributedBodyTopology | null {
+    if (!Buffer.isBuffer(blob) || blob.length === 0 || blob.length > MESSAGE_METADATA_BLOB_MAX_BYTES) {
+        return null;
+    }
+
+    try {
+        const decoded = Unarchiver.open(blob, Unarchiver.BinaryDecoding.none).decodeAll();
+        const strings = attributedStrings(decoded);
+        if (strings.length !== 1) return null;
+        const body = strings[0]!;
+        if (
+            typeof body.string !== "string" ||
+            Buffer.byteLength(body.string, "utf8") > MESSAGE_METADATA_BLOB_MAX_BYTES ||
+            Buffer.from(body.string, "utf8").toString("utf8") !== body.string ||
+            !Array.isArray(body.runs) ||
+            body.runs.length > MESSAGE_PART_TOPOLOGY_MAX_RUNS
+        ) {
+            return null;
+        }
+
+        let complete = true;
+        let cursor = 0;
+        const order: number[] = [];
+        const parts = new Map<
+            number,
+            { kind: MessagePartKindV1; attachmentGuids: string[]; location: number; length: number; text: string }
+        >();
+        const owners = new Map<string, number>();
+        const ambiguousOwners = new Set<string>();
+        let lastPartIndex: number | null = null;
+
+        for (const candidate of body.runs as unknown[]) {
+            if (!isRecord(candidate) || !Array.isArray(candidate["range"]) || !isRecord(candidate["attributes"])) {
+                complete = false;
+                continue;
+            }
+            const range = candidate["range"];
+            const location = range[0];
+            const length = range[1];
+            if (
+                range.length !== 2 ||
+                !Number.isSafeInteger(location) ||
+                !Number.isSafeInteger(length) ||
+                (location as number) !== cursor ||
+                (length as number) <= 0 ||
+                cursor + (length as number) > body.string.length
+            ) {
+                complete = false;
+                continue;
+            }
+            cursor += length as number;
+
+            const attributes = candidate["attributes"];
+            const index = attributes[MESSAGE_PART_ATTRIBUTE];
+            if (!Number.isSafeInteger(index) || (index as number) < 0 || (index as number) > MESSAGE_PART_INDEX_MAX) {
+                complete = false;
+                continue;
+            }
+            const partIndex = index as number;
+            const hasAttachmentAttribute = Object.prototype.hasOwnProperty.call(
+                attributes,
+                FILE_TRANSFER_GUID_ATTRIBUTE
+            );
+            const rawAttachmentGuid = attributes[FILE_TRANSFER_GUID_ATTRIBUTE];
+            const attachmentGuid = isBoundedAttachmentGuid(rawAttachmentGuid) ? rawAttachmentGuid : undefined;
+            const rangeText = body.string.slice(location as number, cursor);
+            let kind: MessagePartKindV1;
+            if (hasAttachmentAttribute && !attachmentGuid) {
+                kind = "unknown";
+                complete = false;
+            } else if (attachmentGuid) {
+                kind = "attachment";
+            } else if (rangeText.includes("\uFFFC")) {
+                kind = "unknown";
+                complete = false;
+            } else {
+                kind = "text";
+            }
+
+            let part = parts.get(partIndex);
+            if (!part) {
+                if (parts.size >= MESSAGE_PART_TOPOLOGY_MAX_PARTS) return null;
+                part = {
+                    kind,
+                    attachmentGuids: [],
+                    location: location as number,
+                    length: length as number,
+                    text: ""
+                };
+                parts.set(partIndex, part);
+                order.push(partIndex);
+            } else {
+                // Formatting may split one logical part into adjacent runs. If an Apple part id
+                // reappears after another part, merging it would reorder the visible projection.
+                if (lastPartIndex !== partIndex || part.location + part.length !== (location as number)) {
+                    complete = false;
+                }
+                part.length += length as number;
+                if (part.kind !== kind) {
+                    part.kind = "unknown";
+                    complete = false;
+                }
+            }
+            part.text += rangeText.replace(/\uFFFC/g, "");
+            lastPartIndex = partIndex;
+
+            if (attachmentGuid && !part.attachmentGuids.includes(attachmentGuid)) {
+                const alreadyKnown = owners.has(attachmentGuid) || ambiguousOwners.has(attachmentGuid);
+                if (!alreadyKnown && owners.size + ambiguousOwners.size >= MESSAGE_PART_TOPOLOGY_MAX_OWNERSHIP) {
+                    return null;
+                }
+                part.attachmentGuids.push(attachmentGuid);
+                const priorOwner = owners.get(attachmentGuid);
+                if (priorOwner === undefined) {
+                    if (!ambiguousOwners.has(attachmentGuid)) owners.set(attachmentGuid, partIndex);
+                } else if (priorOwner !== partIndex) {
+                    owners.delete(attachmentGuid);
+                    ambiguousOwners.add(attachmentGuid);
+                    complete = false;
+                }
+            }
+        }
+
+        if (cursor !== body.string.length || ambiguousOwners.size > 0) complete = false;
+        const currentParts = order.map(index => {
+            const part = parts.get(index)!;
+            return {
+                index,
+                kind: part.kind,
+                ...(part.attachmentGuids.length > 0 ? { attachmentGuids: part.attachmentGuids } : {}),
+                location: part.location,
+                length: part.length,
+                text: part.text
+            };
+        });
+        const partOrder = new Map(order.map((index, position) => [index, position]));
+        const attachmentOwnership = [...owners]
+            .map(([attachmentGuid, partIndex]) => ({ attachmentGuid, partIndex }))
+            .sort((left, right) => {
+                const byPart =
+                    (partOrder.get(left.partIndex) ?? Number.MAX_SAFE_INTEGER) -
+                    (partOrder.get(right.partIndex) ?? Number.MAX_SAFE_INTEGER);
+                if (byPart !== 0) return byPart;
+                return left.attachmentGuid < right.attachmentGuid
+                    ? -1
+                    : left.attachmentGuid > right.attachmentGuid
+                      ? 1
+                      : 0;
+            });
+        return { complete, parts: currentParts, attachmentOwnership };
+    } catch {
+        return null;
+    }
+}
+
 /**
  * Recover plain text from an Apple `typedstream`-encoded NSAttributedString blob
  * (chat.db `message.attributedBody`).
@@ -52,6 +273,9 @@ export function attributedBodyText(blob: unknown): string | null {
 
     // U+FFFC is the inline-attachment placeholder, not real text — strip it so an attachment-only
     // message doesn't decode to a lone glyph.
-    const text = blob.subarray(p, p + len).toString("utf8").replace(/￼/g, "");
+    const text = blob
+        .subarray(p, p + len)
+        .toString("utf8")
+        .replace(/￼/g, "");
     return text.length > 0 ? text : null;
 }

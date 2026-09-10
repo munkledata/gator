@@ -59,6 +59,7 @@ test("deletion observations deduplicate, retain exact integers, and replay after
             2,
             "re-observing the same snapshot allocates no sequence"
         );
+        assert.deepEqual(store.readAuthority(), { epoch: EPOCH_A, head: 2n });
 
         database.close();
         const reopened = new ApplicationDatabase(dbPath);
@@ -176,6 +177,116 @@ test("background observations survive source removal before the first client pag
 
         assert.deepEqual(page.rows, [{ ...observed, sequence: 1n }]);
         assert.equal(page.hasMore, false);
+    });
+});
+
+test("a page stream finishes at its fixed history boundary before advancing to new observations", () => {
+    withDatabase(database => {
+        setEpoch(database, EPOCH_A);
+        const firstTwo: DeletionObservationInput[] = [
+            { guid: "m1", chatGuid: null, deleteDate: 1n },
+            { guid: "m2", chatGuid: null, deleteDate: 2n }
+        ];
+        const store = new DeletionObservationStore(database.connection, { now: () => 1234 });
+
+        const first = store.observeAndReadPage(firstTwo, null, 1);
+        assert.deepEqual(first.rows.map(row => row.guid), ["m1"]);
+        assert.deepEqual(first.checkpoint, {
+            epoch: EPOCH_A,
+            historyAfterDeleteDate: null,
+            historyBoundary: 2n,
+            sequence: 1n
+        });
+
+        const third = { guid: "m3", chatGuid: null, deleteDate: 3n };
+        const bounded = store.observeAndReadPage([...firstTwo, third], first.checkpoint, 1);
+        assert.deepEqual(bounded.rows.map(row => row.guid), ["m2"]);
+        assert.equal(bounded.hasMore, false, "a new tail row cannot prolong the established page stream");
+        assert.deepEqual(bounded.checkpoint, {
+            epoch: EPOCH_A,
+            historyAfterDeleteDate: null,
+            historyBoundary: 2n,
+            sequence: 2n
+        });
+
+        const tail = store.observeAndReadPage([...firstTwo, third], bounded.checkpoint, 1);
+        assert.deepEqual(tail.rows.map(row => row.guid), ["m3"]);
+        assert.deepEqual(tail.checkpoint, {
+            epoch: EPOCH_A,
+            historyAfterDeleteDate: null,
+            historyBoundary: 3n,
+            sequence: 3n
+        });
+
+        const fourth = { guid: "m4", chatGuid: null, deleteDate: 4n };
+        const impossibleAhead = store.observeAndReadPage(
+            [...firstTwo, third, fourth],
+            { ...tail.checkpoint, historyBoundary: 2n },
+            1
+        );
+        assert.deepEqual(
+            impossibleAhead.rows.map(row => row.guid),
+            ["m1"],
+            "a sequence beyond its claimed boundary safely replays instead of skipping history"
+        );
+        assert.equal(impossibleAhead.hasMore, true);
+        assert.deepEqual(impossibleAhead.checkpoint, {
+            epoch: EPOCH_A,
+            historyAfterDeleteDate: null,
+            historyBoundary: 4n,
+            sequence: 1n
+        });
+    });
+});
+
+test("stored identity corruption is re-appended from source and otherwise fails closed", () => {
+    withDatabase(database => {
+        setEpoch(database, EPOCH_A);
+        const identity = JSON.stringify(["real-guid", "real-chat", "123"]);
+        database.sqlite
+            .prepare(
+                `INSERT INTO deletion_observations
+                    (identity, message_guid, chat_guid, delete_date, observed_at)
+                 VALUES (?, 'decoy-guid', 'decoy-chat', 999, 1)`
+            )
+            .run(identity);
+        const store = new DeletionObservationStore(database.connection, { now: () => 1234 });
+        const alreadyPastPoison: DeletionObservationCheckpoint = {
+            epoch: EPOCH_A,
+            historyAfterDeleteDate: null,
+            historyBoundary: 1n,
+            sequence: 1n
+        };
+        const legitimate = { guid: "real-guid", chatGuid: "real-chat", deleteDate: 123n };
+
+        const repaired = store.observeAndReadPage([legitimate], alreadyPastPoison, 10);
+
+        assert.deepEqual(repaired.rows, [{ ...legitimate, sequence: 2n }]);
+        assert.deepEqual(repaired.checkpoint, {
+            epoch: EPOCH_A,
+            historyAfterDeleteDate: null,
+            historyBoundary: 2n,
+            sequence: 2n
+        });
+        assert.equal(repaired.hasMore, false);
+    });
+
+    withDatabase(database => {
+        setEpoch(database, EPOCH_A);
+        database.sqlite
+            .prepare(
+                `INSERT INTO deletion_observations
+                    (identity, message_guid, chat_guid, delete_date, observed_at)
+                 VALUES (?, 'decoy-guid', 'decoy-chat', 999, 1)`
+            )
+            .run(JSON.stringify(["unseen-real-guid", null, "123"]));
+        const store = new DeletionObservationStore(database.connection, { now: () => 1234 });
+
+        assert.throws(
+            () => store.observeAndReadPage([], null, 10),
+            /deletion observation storage is invalid/,
+            "a poison row without a current-source correction is never emitted"
+        );
     });
 });
 

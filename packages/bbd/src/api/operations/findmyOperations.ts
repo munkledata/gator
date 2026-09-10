@@ -132,6 +132,7 @@ export function buildFindMyOperations(deps: FindMyOperationDeps): Operation[] {
             method: keyStatus.method,
             path: keyStatus.path,
             auth: true,
+            deviceScopes: ["server:read"],
             input: StrictNoInput,
             outputSchema: keyStatus.outputSchema,
             summary: "Find My decryption key presence and structural validity",

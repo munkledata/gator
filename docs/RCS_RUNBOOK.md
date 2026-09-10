@@ -109,20 +109,21 @@ application build: deploy/reload and live-host verification remain explicit oper
 
 ## Failure modes
 
-| Symptom | Cause | Fix |
-|---|---|---|
-| `paired:true, connected:false`, auth-expired alert | Google cookies expired (most common) | Cookie re-auth (above) |
-| Refresh log says `result=unavailable` | Gator is stopped, the new socket is unavailable, or the helper/daemon versions were migrated out of order | Start/restart the upgraded app, verify `~/Library/Application Support/gator-server` is owner-only, then run the helper once by hand |
-| Refresh log says `result=unpaired`, `disabled`, or `missing-cookies` | The daemon intentionally refused a credential read or Firefox is not fully signed in | Enable/pair RCS as appropriate; keep a normal Firefox profile signed in to messages.google.com |
-| `connected:false` right after pairing, HTTP 401 on start | Cookies were stale/Chrome-DBSC-bound at capture | Re-capture in Firefox private, don't log out |
-| `ErrNoDevicesFound` during pairing | Phone not in "Google Account pairing" mode | Switch the phone's Device pairing mode, retry |
-| `ErrHadMultipleDevices` | Multiple phones on the Google account | Known libgm edge case; ensure the intended phone is the primary paired device |
-| `PhoneNotResponding` / phone-offline alert | Phone offline/asleep/battery-optimized | Bring the phone online; disable battery optimization for Messages; keep on charger |
-| No new messages but connected | Phone offline, or RCS off on the phone | Check phone connectivity + RCS chats enabled |
-| Sidecar process not running | Crash / disabled | `RcsSidecarService` auto-restarts (capped backoff); check server logs; confirm `rcsEnabled` |
-| Reactions from your OTHER Google surfaces look like they're from the peer | libgm can't always resolve `me` for reaction senders | Cosmetic, documented limitation |
+| Symptom                                                                   | Cause                                                                                                     | Fix                                                                                                                                 |
+| ------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------- |
+| `paired:true, connected:false`, auth-expired alert                        | Google cookies expired (most common)                                                                      | Cookie re-auth (above)                                                                                                              |
+| Refresh log says `result=unavailable`                                     | Gator is stopped, the new socket is unavailable, or the helper/daemon versions were migrated out of order | Start/restart the upgraded app, verify `~/Library/Application Support/gator-server` is owner-only, then run the helper once by hand |
+| Refresh log says `result=unpaired`, `disabled`, or `missing-cookies`      | The daemon intentionally refused a credential read or Firefox is not fully signed in                      | Enable/pair RCS as appropriate; keep a normal Firefox profile signed in to messages.google.com                                      |
+| `connected:false` right after pairing, HTTP 401 on start                  | Cookies were stale/Chrome-DBSC-bound at capture                                                           | Re-capture in Firefox private, don't log out                                                                                        |
+| `ErrNoDevicesFound` during pairing                                        | Phone not in "Google Account pairing" mode                                                                | Switch the phone's Device pairing mode, retry                                                                                       |
+| `ErrHadMultipleDevices`                                                   | Multiple phones on the Google account                                                                     | Known libgm edge case; ensure the intended phone is the primary paired device                                                       |
+| `PhoneNotResponding` / phone-offline alert                                | Phone offline/asleep/battery-optimized                                                                    | Bring the phone online; disable battery optimization for Messages; keep on charger                                                  |
+| No new messages but connected                                             | Phone offline, or RCS off on the phone                                                                    | Check phone connectivity + RCS chats enabled                                                                                        |
+| Sidecar process not running                                               | Crash / disabled                                                                                          | `RcsSidecarService` auto-restarts (capped backoff); check server logs; confirm `rcsEnabled`                                         |
+| Reactions from your OTHER Google surfaces look like they're from the peer | libgm can't always resolve `me` for reaction senders                                                      | Cosmetic, documented limitation                                                                                                     |
 
 Notes:
+
 - **History depth** is bounded by the phone's local Messages database; the server cache
   (`rcs.db`) accretes forward from the pairing day.
 - **Typing is start-only** (libgm has no stop-typing wire message) and **reactions are
@@ -189,6 +190,7 @@ the ops-relevant summary of what the server half now does.
 
 **Sidecar (deployed to prod 2026-07-22, hot-swap; backup
 `gator-rcs.bak-pre-rcs-hardening-0722`):**
+
 - Media uploads self-heal expired tokens like texts do. libgm's `StartUploadMedia` returns
   UNTYPED `"unexpected status code 401"` strings that `isAuthError` couldn't see, so an
   expired-token picture send 502'd with no refresh while a text on the same token recovered.
@@ -201,6 +203,7 @@ the ops-relevant summary of what the server half now does.
   with an opaque "invalid JSON body" 400.
 
 **bbd (ships with the next Gator build):**
+
 - `RcsSender` calls carry timeouts (5 min send / 12 min media / 60 s aux) and wrap transport
   failures into typed `RcsSendError`s: `sidecar_unreachable` → error code 503,
   `timeout` → 504 (previously a bare "fetch failed" → generic code 1).
@@ -209,12 +212,22 @@ the ops-relevant summary of what the server half now does.
   envelope (new `BridgeUnavailableError` in execute.ts) instead of an ECONNREFUSED 500.
 - RCS media over 100 MB → `413 { type: "media_too_large", retryable: false }` BEFORE the
   whole-file base64 read (also an OOM guard; the 2 GiB multipart cap is for iMessage).
+- Staged RCS media has a separate 12-minute pre-dispatch deadline for reading and encoding local
+  bytes. Cancellation is best effort, but the sender-generation fence permanently prevents a late
+  loader from reaching the sidecar. The streamed endpoint returns the fixed retryable
+  `media_preparation_timeout` 503 only when the exact pre-dispatch timeout remains authoritative and
+  durable idempotency cleanup succeeds. If that cleanup cannot be persisted, the non-retryable
+  `idempotency_outcome_unknown` response takes precedence.
 - The streamed upload route is idempotent by client `tempGuid` and shares the client-send ledger.
   Reservations are committed to an owner-only SQLite file before dispatch. In-flight,
   crash-interrupted, and ambiguous records do **not** expire; only a confirmed result receives the
-  15-minute replay TTL. A retry therefore replays a confirmed/provisional acknowledgement or returns
-  `idempotency_outcome_unknown` with `retryable: false` instead of sending the picture twice. A key
-  reused for different content returns `409 idempotency_key_reused`.
+  bounded replay TTL. Ordinary confirmed sends keep the 15-minute default; attempt-aware RCS sends
+  keep the same 90-day horizon as their correlation rows. The shared client-send ledger holds 65,536
+  entries—above the correlation cache's entire 50,000-message supported set, with headroom for
+  short-lived ordinary sends and operator-reviewed unknown outcomes. A retry therefore replays a
+  confirmed/provisional acknowledgement or returns `idempotency_outcome_unknown` with
+  `retryable: false` instead of sending the picture twice. A key reused for different content returns
+  `409 idempotency_key_reused`.
 - Each admitted RCS send receives one server-owned UUID attempt identity. BBD combines that identity
   with the logical `tempGuid` inside the sidecar's opaque `tmpID`, then decodes the echoed value from
   outbound status frames. The sidecar atomically stamps each live message event with the paired
@@ -246,7 +259,14 @@ the ops-relevant summary of what the server half now does.
   state rather than displaying a new-message alert. Legacy temp-only failures remain socket/webhook
   only because the app cannot safely deduplicate those copies across transports.
 - Detached RCS media dispatch is limited to one maximum-size encoded payload at a time. Additional
-  work receives a typed, retryable 503 instead of multiplying peak raw/base64/JSON memory.
+  work receives a typed, retryable 503 instead of multiplying peak raw/base64/JSON memory. If a
+  preparation deadline or sender lifecycle transition settles the HTTP caller while a raw loader
+  ignores cancellation, the route releases its ordinary upload slot and hands cleanup off without
+  waiting for that loader. A lifecycle detach keeps its original lifecycle or generic response and
+  is never mislabeled as a preparation timeout. The staging-byte reservation and media-dispatch
+  capacity remain charged until raw work physically settles. Cleanup stays bound to the originally
+  captured directory identity; a same-path replacement is never adopted or deleted, and an identity
+  or cleanup failure remains charged for reconciliation.
 - Protocol envelope additions (additive, backward-compatible): statuses 409 + 413 + 503, and an
   optional `error.retryable` boolean; RCS `message-send-error` may also carry top-level
   `attemptGuid`.
@@ -264,9 +284,10 @@ native/service evidence.
 
 ### Recovering idempotency capacity
 
-Unknown/crash records deliberately consume one of 4,096 bounded slots indefinitely. There is no
-automatic or public clear endpoint because deleting an unresolved record can send the same message
-twice. If the server reports `idempotency_capacity_exhausted`:
+Unknown/crash records deliberately consume one of 65,536 bounded client-send slots indefinitely
+(scheduled sends have a separate 4,096-slot ledger). There is no automatic or public clear endpoint
+because deleting an unresolved record can send the same message twice. If the server reports
+`idempotency_capacity_exhausted`:
 
 1. Stop Gator and back up `send-idempotency.db` and `scheduled-send-idempotency.db` from the daemon's
    application-data directory.
@@ -281,9 +302,15 @@ This is intentionally an expert recovery procedure. A future operator tool shoul
 checks rather than exposing an unsafe “clear all” button.
 
 **Diagnosing a send failure now:** a 503 `bridge_unavailable` = sidecar child restarting
-(supervisor relaunches with backoff); error code 503/504 on `message-send-error` = sidecar
-unreachable/wedged; 413 = the file is over Google's media cap (permanent — don't retry the
-same file); `connected:false` on `/status` still means cookie/long-poll trouble → the reauth
-flow above. Prod's Caddy has NO explicit timeouts/body caps configured, and its access log
-showed zero `/api/v1/message` 502s — an app-visible 502 most likely originates at the zrok
-tunnel frontend (backend unreachable) or a Gator restart window, not Caddy.
+(supervisor relaunches with backoff). A 503 `media_preparation_timeout` means the 12-minute local
+preparation deadline expired before dispatch and durable cleanup proved the same key safe to retry.
+`idempotency_outcome_unknown` means that proof failed; do not automatically reuse that key. A
+lifecycle or generic failure during staging can mean shutdown or replacement detached the HTTP
+caller and is intentionally not reported as a preparation timeout. Error code 503/504 on
+`message-send-error` = sidecar unreachable/wedged; 413 = the file is over Google's media cap
+(permanent — don't retry the same file). The HTTP response can finish while a cancellation-ignoring
+loader still retains staging and media capacity; identity-bound cleanup will not claim a same-path
+replacement. `connected:false` on `/status` still means cookie/long-poll trouble → the reauth flow
+above. Prod's Caddy has NO explicit timeouts/body caps configured, and its access log showed zero
+`/api/v1/message` 502s — an app-visible 502 most likely originates at the zrok tunnel frontend
+(backend unreachable) or a Gator restart window, not Caddy.

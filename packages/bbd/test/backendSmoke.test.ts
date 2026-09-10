@@ -1484,10 +1484,7 @@ test("composition root boots; ping/health open, password + local-token trusted, 
             "upload-message-attachment"
         );
         assert.equal(openApi.paths["/oauth/callback"]?.get?.operationId, "firebase-oauth-callback");
-        assert.equal(
-            openApi.paths["/api/v1/admin/devices/remove"]?.post?.operationId,
-            "admin-remove-device"
-        );
+        assert.equal(openApi.paths["/api/v1/admin/devices/remove"]?.post?.operationId, "admin-remove-device");
         assert.equal(
             openApi.paths["/api/v1/admin/notifications/fcm/service-account"]?.post?.operationId,
             "admin-set-fcm-service-account"
@@ -1625,19 +1622,19 @@ test("composition root boots; ping/health open, password + local-token trusted, 
             "admin-get-findmy-key-status"
         );
         assert.equal(openApi.paths["/api/v1/admin/findmy/keys/import"]?.post?.operationId, "admin-import-findmy-keys");
-        assert.equal(Object.keys(openApi.paths).length, 118, "the complete document has every reviewed path");
+        assert.equal(Object.keys(openApi.paths).length, 120, "the complete document has every reviewed path");
         const operationIds = Object.values(openApi.paths).flatMap(pathItem =>
             Object.values(pathItem).flatMap(operation =>
                 operation.operationId === undefined ? [] : [operation.operationId]
             )
         );
-        assert.equal(operationIds.length, 132, "the complete document has every reviewed operation");
+        assert.equal(operationIds.length, 134, "the complete document has every reviewed operation");
         const manualOperationIds = new Set(MANUAL_ROUTE_CONTRACTS.map(route => route.operationId));
         assert.equal(manualOperationIds.size, 10, "the manual-route inventory remains exact");
         assert.equal(
             operationIds.filter(operationId => !manualOperationIds.has(operationId)).length,
-            122,
-            "the real OperationRegistry contributes exactly 122 operations"
+            124,
+            "the real OperationRegistry contributes exactly 124 operations"
         );
         assert.equal(openApi.components.securitySchemes["apiKey"], undefined, "query-password auth is not advertised");
         assert.doesNotMatch(JSON.stringify(openApi), /[?&](?:password|guid|token)=/i);
@@ -5085,11 +5082,23 @@ test("rotating the password takes effect immediately on the running daemon (no r
         secretStore: new InMemorySecretStore(),
         logger: silent
     });
+    let oldPasswordSocket: ReturnType<typeof io> | undefined;
     try {
         const base = `http://127.0.0.1:${running.port}`;
         const get = (pw: string) => fetch(`${base}/api/v1/config`, { headers: { authorization: `Bearer ${pw}` } });
 
         assert.equal((await get("original-pass-123")).status, 200, "original password works");
+        oldPasswordSocket = io(base, {
+            auth: { password: "original-pass-123" },
+            transports: ["websocket"],
+            forceNew: true,
+            reconnection: false
+        });
+        await waitFor(() => oldPasswordSocket?.connected === true, "old-password Socket.IO client did not connect");
+        const socketConfig = await new Promise<{ status: number }>(resolve => {
+            oldPasswordSocket!.emit("get-config", {}, resolve);
+        });
+        assert.equal(socketConfig.status, 200, "the pre-rotation socket has shared-password authority");
 
         // Rotate through the real first-class production path,
         // which is how the dashboard persists a new password.
@@ -5099,6 +5108,10 @@ test("rotating the password takes effect immediately on the running daemon (no r
             body: JSON.stringify({ password: "rotated-pass-456" })
         });
         assert.equal(rotate.status, 200, "admin config update accepted over the trusted local channel");
+        await waitFor(
+            () => oldPasswordSocket?.connected === false,
+            "the committed password rotation did not revoke the old shared-password socket"
+        );
 
         assert.equal((await get("rotated-pass-456")).status, 200, "new password works right away");
         assert.equal(
@@ -5107,6 +5120,7 @@ test("rotating the password takes effect immediately on the running daemon (no r
             "the OLD password must be revoked immediately — a stale snapshot would still accept it"
         );
     } finally {
+        oldPasswordSocket?.close();
         await running.stop();
         fs.rmSync(dir, { recursive: true, force: true });
     }

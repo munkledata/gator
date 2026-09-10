@@ -42,18 +42,14 @@ const RULES = [
 const PLACEHOLDER = /(?:example|placeholder|redacted|dummy|changeme|your[_-]?|xxx+|<[^>]+>|\{\{|\$\{|env\.)/i;
 
 /**
- * Paths where a match is expected and harmless.
+ * Exact fixture paths where a match is expected and harmless.
  *
- * Deliberately a short, specific list rather than a blanket "any test file" rule — tests are a
- * perfectly good place to accidentally commit a real credential. The two exact secret-store test
- * files are here because their entire purpose is exercising secret storage, so they will always
- * carry PEM-shaped fixtures; the audit docs are here because they describe the incident in detail.
+ * Deliberately a short, specific list rather than a blanket documentation or test-directory rule:
+ * either is a perfectly good place to accidentally commit a real credential. These exact scanner
+ * and secret-store fixtures exercise secret-shaped values and receive separate review.
  */
 const ALLOWED_PATHS = [
-    /^SECURITY_AUDIT_[\d-]+\.md$/,
-    /^docs\/SECURITY_REMEDIATION_[\d-]+\.md$/,
     /^scripts\/check-secrets\.(mjs|test\.mjs)$/,
-    /^analysis\.md$/,
     /^packages\/bbd\/test\/secretStore\.test\.ts$/,
     /^packages\/bbd\/test\/secretStore\.keychain\.integration\.ts$/,
     /^packages\/bbd\/test\/secretEnvelope\.test\.ts$/,

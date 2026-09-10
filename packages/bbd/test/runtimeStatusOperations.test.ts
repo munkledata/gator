@@ -175,13 +175,34 @@ test("runtime-status routes use the shared descriptors, password auth, and stric
             method: operation.method,
             path: operation.path,
             auth: operation.auth,
-            adminOnly: operation.adminOnly
+            adminOnly: operation.adminOnly,
+            deviceScopes: operation.deviceScopes
         })),
         [
-            { ...AdminDashboardOperations.getRuntimeIdentity, auth: true, adminOnly: undefined },
-            { ...AdminDashboardOperations.getPermissions, auth: true, adminOnly: undefined },
-            { ...AdminDashboardOperations.getPrivateApiRequirements, auth: true, adminOnly: undefined },
-            { ...AdminDashboardOperations.getPrivateApiStatus, auth: true, adminOnly: undefined }
+            {
+                ...AdminDashboardOperations.getRuntimeIdentity,
+                auth: true,
+                adminOnly: undefined,
+                deviceScopes: undefined
+            },
+            {
+                ...AdminDashboardOperations.getPermissions,
+                auth: true,
+                adminOnly: undefined,
+                deviceScopes: undefined
+            },
+            {
+                ...AdminDashboardOperations.getPrivateApiRequirements,
+                auth: true,
+                adminOnly: undefined,
+                deviceScopes: undefined
+            },
+            {
+                ...AdminDashboardOperations.getPrivateApiStatus,
+                auth: true,
+                adminOnly: undefined,
+                deviceScopes: ["server:read"]
+            }
         ].map(({ outputSchema: _outputSchema, ...operation }) => operation)
     );
 
@@ -273,14 +294,16 @@ test("TLS status is one separately registered password-authenticated runtime sna
             method: operation.method,
             path: operation.path,
             auth: operation.auth,
-            adminOnly: operation.adminOnly
+            adminOnly: operation.adminOnly,
+            deviceScopes: operation.deviceScopes
         })),
         [{
             name: "admin-get-tls-status",
             method: "GET",
             path: "/api/v1/tls/status",
             auth: true,
-            adminOnly: undefined
+            adminOnly: undefined,
+            deviceScopes: ["server:read"]
         }]
     );
 

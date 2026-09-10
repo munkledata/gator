@@ -92,7 +92,8 @@ export interface FcmProviderDeps {
     encryptData?: (
         device: FcmDevice,
         payloadData: unknown,
-        eventType: string
+        eventType: string,
+        identity: NotificationPayload["fcmV3Identity"]
     ) => { data: string; encryptionType: string } | null;
     /** Sleep between retries. Injected so tests run instantly; defaults to an abort-aware timer. */
     sleep?: (ms: number, signal: AbortSignal) => Promise<void>;
@@ -175,8 +176,7 @@ function safeHttpStatus(status: number): string {
 }
 
 type TokenResponseClassification =
-    | { ok: true; token: string; expiresIn: number }
-    | { ok: false; reason: "invalid" | "missing_access_token" };
+    { ok: true; token: string; expiresIn: number } | { ok: false; reason: "invalid" | "missing_access_token" };
 
 function classifyTokenResponse(value: unknown): TokenResponseClassification {
     if (typeof value !== "object" || value === null || Array.isArray(value) || utilTypes.isProxy(value)) {
@@ -195,13 +195,9 @@ function classifyTokenResponse(value: unknown): TokenResponseClassification {
         }
 
         const expiryProperty = Object.getOwnPropertyDescriptor(record, "expires_in");
-        const expiry = expiryProperty && Object.hasOwn(expiryProperty, "value")
-            ? expiryProperty.value
-            : undefined;
+        const expiry = expiryProperty && Object.hasOwn(expiryProperty, "value") ? expiryProperty.value : undefined;
         const expiresIn =
-            typeof expiry === "number" && Number.isFinite(expiry) && expiry > 0
-                ? Math.min(expiry, 86_400)
-                : 3600;
+            typeof expiry === "number" && Number.isFinite(expiry) && expiry > 0 ? Math.min(expiry, 86_400) : 3600;
         return { ok: true, token: tokenProperty.value, expiresIn };
     } catch {
         return { ok: false, reason: "invalid" };
@@ -290,11 +286,10 @@ export class FcmProvider implements NotificationProvider<FcmDevice> {
             // client-side routing. If encryption is unavailable, preserve the legacy parseable
             // `data` field but send an empty object so sender/message content never crosses FCM
             // in plaintext. Avoid serializing the private payload at all when no encryptor exists.
-            const enc = this.#deps.encryptData
-                ? this.#deps.encryptData(device, payload.data, payload.type)
-                : null;
-            this.#assertActive(generation);
             const type = payload.type;
+            const payloadData = payload.data;
+            const identity = payload.fcmV3Identity;
+            const enc = this.#deps.encryptData ? this.#deps.encryptData(device, payloadData, type, identity) : null;
             this.#assertActive(generation);
             const data: Record<string, string> = enc
                 ? { type, data: enc.data, encrypted: "true", encryptionType: enc.encryptionType }
@@ -379,19 +374,23 @@ export class FcmProvider implements NotificationProvider<FcmDevice> {
             this.#assertActive(generation);
             let response: { ok: boolean; status: number; retryAfter: string | null | undefined };
             try {
-                response = await withOutboundTimeout(this.#requestTimeoutMs(), async signal => {
-                    this.#assertActive(generation);
-                    const res = await this.#deps.fetch(url, {
-                        method: "POST",
-                        headers,
-                        body,
-                        signal,
-                        redirect: "manual"
-                    });
-                    const retryAfter = res.headers?.get?.("retry-after");
-                    await discardOutboundResponse(res);
-                    return { ok: res.ok, status: res.status, retryAfter };
-                }, generation.controller.signal);
+                response = await withOutboundTimeout(
+                    this.#requestTimeoutMs(),
+                    async signal => {
+                        this.#assertActive(generation);
+                        const res = await this.#deps.fetch(url, {
+                            method: "POST",
+                            headers,
+                            body,
+                            signal,
+                            redirect: "manual"
+                        });
+                        const retryAfter = res.headers?.get?.("retry-after");
+                        await discardOutboundResponse(res);
+                        return { ok: res.ok, status: res.status, retryAfter };
+                    },
+                    generation.controller.signal
+                );
                 this.#assertActive(generation);
             } catch (e) {
                 if (!this.#isActive(generation)) {
@@ -485,22 +484,26 @@ export class FcmProvider implements NotificationProvider<FcmDevice> {
 
         let text: string;
         try {
-            text = await withOutboundTimeout(this.#requestTimeoutMs(), async signal => {
-                this.#assertActive(generation);
-                const res = await this.#deps.fetch(TOKEN_URL, {
-                    method: "POST",
-                    headers: { "Content-Type": "application/x-www-form-urlencoded" },
-                    body: new URLSearchParams({ grant_type: JWT_BEARER_GRANT, assertion }).toString(),
-                    signal,
-                    redirect: "manual"
-                });
-                if (!res.ok) {
-                    const status = safeHttpStatus(res.status);
-                    await discardOutboundResponse(res);
-                    throw new SafeFcmError(`Google OAuth token request failed; http_status=${status}`);
-                }
-                return readBoundedResponseText(res, this.#maxResponseBytes());
-            }, generation.controller.signal);
+            text = await withOutboundTimeout(
+                this.#requestTimeoutMs(),
+                async signal => {
+                    this.#assertActive(generation);
+                    const res = await this.#deps.fetch(TOKEN_URL, {
+                        method: "POST",
+                        headers: { "Content-Type": "application/x-www-form-urlencoded" },
+                        body: new URLSearchParams({ grant_type: JWT_BEARER_GRANT, assertion }).toString(),
+                        signal,
+                        redirect: "manual"
+                    });
+                    if (!res.ok) {
+                        const status = safeHttpStatus(res.status);
+                        await discardOutboundResponse(res);
+                        throw new SafeFcmError(`Google OAuth token request failed; http_status=${status}`);
+                    }
+                    return readBoundedResponseText(res, this.#maxResponseBytes());
+                },
+                generation.controller.signal
+            );
             this.#assertActive(generation);
         } catch (e) {
             if (e instanceof SafeFcmError) throw e;
@@ -533,9 +536,7 @@ export class FcmProvider implements NotificationProvider<FcmDevice> {
     async #sleep(generation: FcmGeneration, ms: number): Promise<void> {
         this.#assertActive(generation);
         const signal = generation.controller.signal;
-        const sleeper = Promise.resolve(
-            (this.#deps.sleep ?? defaultAbortableSleep)(ms, signal)
-        );
+        const sleeper = Promise.resolve((this.#deps.sleep ?? defaultAbortableSleep)(ms, signal));
         // Keep the dependency observed even if it ignores abort and settles after this generation.
         void sleeper.catch(() => undefined);
         let onAbort: (() => void) | undefined;
@@ -564,19 +565,10 @@ export class FcmProvider implements NotificationProvider<FcmDevice> {
         };
     }
 
-    #publishReadiness(
-        generation: FcmGeneration,
-        revision: number,
-        identity: string,
-        state: "ready" | "failed"
-    ): void {
+    #publishReadiness(generation: FcmGeneration, revision: number, identity: string, state: "ready" | "failed"): void {
         if (!this.#isActive(generation)) return;
         const current = generation.readiness;
-        if (
-            !current ||
-            current.revision !== revision ||
-            current.credentialIdentity !== identity
-        ) return;
+        if (!current || current.revision !== revision || current.credentialIdentity !== identity) return;
         generation.readiness = { revision, credentialIdentity: identity, state };
     }
 

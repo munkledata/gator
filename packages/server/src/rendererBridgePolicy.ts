@@ -79,6 +79,88 @@ export async function runAuthorityBoundTask<T>(options: AuthorityBoundTaskOption
     return result;
 }
 
+export const PRIVILEGED_REQUEST_DEADLINE_MS = 15 * 60 * 1_000;
+export const PRIVILEGED_REQUEST_TIMEOUT_MESSAGE =
+    "Local administrator request timed out; its outcome could not be confirmed.";
+
+export interface PrivilegedRequestTimers {
+    set(callback: () => void, timeoutMs: number): unknown;
+    clear(handle: unknown): void;
+}
+
+const defaultPrivilegedRequestTimers: PrivilegedRequestTimers = {
+    set(callback, timeoutMs) {
+        const timer = setTimeout(callback, timeoutMs);
+        timer.unref?.();
+        return timer;
+    },
+    clear: handle => clearTimeout(handle as ReturnType<typeof setTimeout>)
+};
+
+function fixedPrivilegedRequestAbortError(authoritySignal: AbortSignal, deadlineSignal: AbortSignal): Error {
+    if (authoritySignal.aborted) return new Error("backend authority changed");
+    if (deadlineSignal.aborted) return new Error(PRIVILEGED_REQUEST_TIMEOUT_MESSAGE);
+    return new Error("local administrator request was cancelled");
+}
+
+/**
+ * Give one already-confirmed administrator request a hard wall-clock boundary. The explicit race
+ * settles the renderer even if a transport ignores AbortSignal; the physical promise remains
+ * observed because Promise.race retains both settlement handlers. A timeout cannot prove whether
+ * a mutating daemon handler completed, so its fixed error deliberately reports an unknown outcome.
+ */
+export async function runPrivilegedRequestWithDeadline<T>(
+    authoritySignal: AbortSignal,
+    operation: (signal: AbortSignal) => Promise<T>,
+    timers: PrivilegedRequestTimers = defaultPrivilegedRequestTimers
+): Promise<T> {
+    const deadlineController = new AbortController();
+    const deadlineSignal = deadlineController.signal;
+    const requestSignal = AbortSignal.any([authoritySignal, deadlineSignal]);
+    let onAbort!: () => void;
+    const cancelled = new Promise<never>((_resolve, reject) => {
+        onAbort = () => reject(fixedPrivilegedRequestAbortError(authoritySignal, deadlineSignal));
+        if (requestSignal.aborted) onAbort();
+        else requestSignal.addEventListener("abort", onAbort, { once: true });
+    });
+
+    let timerHandle: unknown;
+    let timerArmed = false;
+    try {
+        timerHandle = timers.set(
+            () => deadlineController.abort(new Error(PRIVILEGED_REQUEST_TIMEOUT_MESSAGE)),
+            PRIVILEGED_REQUEST_DEADLINE_MS
+        );
+        timerArmed = true;
+    } catch {
+        // Without a reliable deadline, do not admit the physical administrator request.
+        deadlineController.abort(new Error(PRIVILEGED_REQUEST_TIMEOUT_MESSAGE));
+    }
+
+    const physical = Promise.resolve().then(async () => {
+        if (requestSignal.aborted) throw fixedPrivilegedRequestAbortError(authoritySignal, deadlineSignal);
+        try {
+            return await operation(requestSignal);
+        } catch (error) {
+            if (requestSignal.aborted) throw fixedPrivilegedRequestAbortError(authoritySignal, deadlineSignal);
+            throw error;
+        }
+    });
+
+    try {
+        return await Promise.race([physical, cancelled]);
+    } finally {
+        requestSignal.removeEventListener("abort", onAbort);
+        if (timerArmed) {
+            try {
+                timers.clear(timerHandle);
+            } catch {
+                // Settlement is already authoritative; late cancellation has no caller to affect.
+            }
+        }
+    }
+}
+
 export interface GenerationScopedSingleFlight<T> {
     run(generation: number, start: () => Promise<T>): Promise<T>;
 }
@@ -279,6 +361,9 @@ interface BoundedReadableBody {
     getReader(): BoundedBodyReader;
 }
 
+/** Bound per-response object/iteration overhead independently of the byte ceiling. */
+const MAX_BOUNDED_RESPONSE_CHUNKS = 4_096;
+
 /**
  * Read a response incrementally so an absent or dishonest Content-Length cannot
  * allocate an unbounded ArrayBuffer before the limit is enforced.
@@ -306,6 +391,14 @@ export async function readBoundedResponseBytes(
         if (!(chunk instanceof Uint8Array)) {
             try {
                 await reader.cancel("invalid response chunk");
+            } catch {
+                // Cancellation is best-effort; the invalid response is still rejected.
+            }
+            throw new Error("privileged response contained an invalid chunk");
+        }
+        if (chunk.byteLength === 0 || chunks.length >= MAX_BOUNDED_RESPONSE_CHUNKS) {
+            try {
+                await reader.cancel("response made no bounded progress");
             } catch {
                 // Cancellation is best-effort; the invalid response is still rejected.
             }

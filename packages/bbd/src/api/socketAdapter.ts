@@ -4,6 +4,7 @@ import type { OperationRegistry } from "./registry";
 import { createInternalErrorEnvelope, executeOperation, type AuthConfig } from "./execute";
 import {
     checkApiCredential,
+    checkApiCredentialAsync,
     clientIpForRateLimit,
     isLoopbackAddress,
     isUiSession,
@@ -29,8 +30,7 @@ export interface SocketOperationOwner {
 }
 
 const SOCKET_OPERATION_DRAIN_TIMEOUT_MS = 5_000;
-const SOCKET_OPERATION_DRAIN_INCOMPLETE_MESSAGE =
-    "socket operation shutdown did not complete";
+const SOCKET_OPERATION_DRAIN_INCOMPLETE_MESSAGE = "socket operation shutdown did not complete";
 
 function createSocketOperationOwner(): SocketOperationOwner & {
     admit(operation: () => Promise<void>): boolean;
@@ -212,11 +212,7 @@ function extractUiSessionHeader(socket: Socket): PresentedUiSession {
  * a local-administrator side door. Electron main performs privileged work through its closed REST
  * proxy instead. A socket request produces the same v1 envelope as its REST counterpart.
  */
-export function mountSocket(
-    io: Server,
-    registry: OperationRegistry,
-    deps: SocketAdapterDeps
-): SocketOperationOwner {
+export function mountSocket(io: Server, registry: OperationRegistry, deps: SocketAdapterDeps): SocketOperationOwner {
     const operationOwner = createSocketOperationOwner();
     // The source vocabulary is closed and finite, so one warning per deprecated source is a hard
     // bound even under connection floods. Messages contain no peer-controlled values.
@@ -231,7 +227,7 @@ export function mountSocket(
         deps.logger.warn(`socket authentication used deprecated credential transport; source=${deprecated}`);
     };
 
-    io.on("connection", (socket: Socket) => {
+    io.on("connection", async (socket: Socket) => {
         const allowLegacyAliases = legacyQueryAuthEnabled(deps.auth.legacyQueryAuth);
         const explicitCredential = extractAuthObjectCredential(socket, allowLegacyAliases);
         const uiSession = extractUiSessionHeader(socket);
@@ -255,9 +251,7 @@ export function mountSocket(
         // keys per-client rather than one shared bucket (audit S3) — same helper as the REST path.
         const rateKey = clientIpForRateLimit(socket.handshake.address, socket.handshake.headers["x-forwarded-for"]);
 
-        let principal: AuthPrincipal | undefined = uiSessionAuthenticated
-            ? { kind: "ui-session" }
-            : undefined;
+        let principal: AuthPrincipal | undefined = uiSessionAuthenticated ? { kind: "ui-session" } : undefined;
         // A credential-bearing handshake enforces the SAME brute-force lockout as REST (audit F8).
         // The UI session is a separate, per-boot capability and never reads or mutates that limiter.
         if (!uiSessionAuthenticated) {
@@ -270,13 +264,42 @@ export function mountSocket(
                 socket.disconnect(true);
                 return;
             }
-            const decision = checkApiCredential(
-                credential.value,
-                deps.auth.password,
-                rateKey,
-                deps.auth.rateLimiter,
-                deps.auth.deviceCredentials
-            );
+            let decision: Awaited<ReturnType<typeof checkApiCredentialAsync>>;
+            try {
+                decision = deps.auth.verifySharedPassword
+                    ? await checkApiCredentialAsync(
+                          credential.value,
+                          deps.auth.password,
+                          rateKey,
+                          deps.auth.rateLimiter,
+                          deps.auth.deviceCredentials,
+                          false,
+                          deps.auth.verifySharedPassword
+                      )
+                    : checkApiCredential(
+                          credential.value,
+                          deps.auth.password,
+                          rateKey,
+                          deps.auth.rateLimiter,
+                          deps.auth.deviceCredentials
+                      );
+            } catch (error) {
+                // The scoped-device verifier performs a SQLite read and last-used write. A storage
+                // failure is an unavailable authentication authority, never permission to fall
+                // through to the shared password or escape into the daemon's fatal process handler.
+                const envelope = createInternalErrorEnvelope(deps.logger, error, { kind: "socket-operation" });
+                try {
+                    socket.emit("unauthorized", envelope);
+                } catch {
+                    // A peer transport failure cannot undo the fail-closed authentication decision.
+                }
+                try {
+                    socket.disconnect(true);
+                } catch {
+                    // Disconnect is best-effort at this already-denied connection boundary.
+                }
+                return;
+            }
             // `auth.token` is the supported device-bearer field. Reusing it for the shared password
             // remains available only behind the explicit legacy-alias switch.
             const legacySharedPasswordToken =
@@ -315,7 +338,7 @@ export function mountSocket(
             // forwards. Keeping admin-path ops off the socket makes the edge filter meaningful
             // instead of cosmetic (audit 2026-07-30 #2). Electron main's privileged proxy drives
             // admin over REST with `x-bbd-local-auth`; it never needs an admin socket event.
-            if (op.path?.startsWith(ADMIN_PATH_PREFIX)) continue;
+            if (op.restOnly || op.path?.startsWith(ADMIN_PATH_PREFIX)) continue;
             const event = op.socketEvent ?? op.name;
             socket.on(event, (data: unknown, ack?: (response: unknown) => void) => {
                 operationOwner.admit(async () => {

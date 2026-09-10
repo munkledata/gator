@@ -17,9 +17,8 @@ you're off the home network. First connect to a new address may need
 
 > **Backend port:** `localhost:1235`, **verified on this host 2026-07-17** (`lsof` shows the
 > daemon LISTENing plain-HTTP on 1235 and `/api/v1/ping` answers there; nothing on 1234). Note
-> this is a per-host *setting*, not the code default — a fresh install defaults `socketPort` to
-> **1234** (1235 is the default TLS port in `configSchema.ts`); this prod host is configured to
-> 1235.
+> this is a per-host _setting_, not the code default — a fresh install defaults `socketPort` to
+> **1234** (1235 is the default TLS port in `configSchema.ts`); this prod host is configured to 1235.
 
 ---
 
@@ -44,24 +43,27 @@ The watchdog reopens it automatically within ~30 seconds.
 Verified 2026-07-23 by `SIGSTOP`-ing the daemon helper on prod: the watchdog logged 3 probe
 failures and restored a healthy daemon.
 
-| Piece | Path |
-|-------|------|
-| LaunchAgent | `~/Library/LaunchAgents/com.gator.watchdog.plist` |
-| Script | `~/bin/gator-watchdog.sh` (historical host file; the repository path is now a quarantined, non-installable marker) |
-| Log (one line per relaunch / probe failure) | `~/Library/Logs/gator-watchdog.log` |
+| Piece                                       | Path                                                                                                               |
+| ------------------------------------------- | ------------------------------------------------------------------------------------------------------------------ |
+| LaunchAgent                                 | `~/Library/LaunchAgents/com.gator.watchdog.plist`                                                                  |
+| Script                                      | `~/bin/gator-watchdog.sh` (historical host file; the repository path is now a quarantined, non-installable marker) |
+| Log (one line per relaunch / probe failure) | `~/Library/Logs/gator-watchdog.log`                                                                                |
 
 **Check it's active:**
+
 ```bash
 launchctl print gui/$(id -u)/com.gator.watchdog | grep -E "state|run interval"
 tail ~/Library/Logs/gator-watchdog.log      # see when it last relaunched Gator
 ```
 
 **Disable it — temporarily (until next login):**
+
 ```bash
 launchctl bootout gui/$(id -u)/com.gator.watchdog
 ```
 
 **Disable it — permanently** (bootout + remove the plist so it doesn't reload at login):
+
 ```bash
 launchctl bootout gui/$(id -u)/com.gator.watchdog 2>/dev/null
 rm ~/Library/LaunchAgents/com.gator.watchdog.plist
@@ -69,6 +71,7 @@ rm ~/Library/LaunchAgents/com.gator.watchdog.plist
 ```
 
 **Re-enable it:**
+
 ```bash
 launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.gator.watchdog.plist
 ```
@@ -93,18 +96,22 @@ no access log, so there was no way to tell whether anyone hit the exposed dashbo
 `~/caddy/logs/caddy.err.log` (access requests are excluded from it).
 
 **Read it:**
+
 ```bash
 tail -f ~/caddy/logs/access.log                       # live
 ```
+
 ```bash
 # who is hitting the server, by source IP (most frequent first)
 grep -o '"remote_ip":"[^"]*"' ~/caddy/logs/access.log | sort | uniq -c | sort -rn
 ```
+
 Your own traffic looks like: LAN `192.168.1.x`, Tailscale `100.x.x.x`, loopback `127.0.0.1`/`::1`
 (and `192.168.1.1` is the router when the Mac reaches its own public domain). **Anything else is
 an outside visitor.**
 
 **How it's configured:** in the Caddy JSON config `~/caddy/caddyfile.json` —
+
 - the `munkledata` server has `"logs": {}` (turns on access logging), and
 - a top-level `"logging"` block routes the `http.log.access` logger to the file above and
   excludes it from the default (stderr) log.
@@ -126,28 +133,29 @@ Now it serves a static landing page for `/` and every non-API path; only `/api/*
 > That is **not** what the edge config does. It still forwards two historical paths above the 404
 > rule, although the daemon no longer implements the command dispatcher:
 >
-> | Route | Public? |
-> |-------|---------|
+> | Route                        | Public?                       |
+> | ---------------------------- | ----------------------------- |
 > | `POST /api/v1/admin/command` | proxied, then returns **404** |
-> | `GET /api/v1/admin/status` | **proxied to :1235** |
-> | any other `/api/v1/admin/*` | static 404 |
+> | `GET /api/v1/admin/status`   | **proxied to :1235**          |
+> | any other `/api/v1/admin/*`  | static 404                    |
 >
 > `GET /api/v1/admin/status` remains password-authenticated. First-class `/api/v1/admin/*`
 > operations enforce their own authentication and local-admin policy; do not rely on the edge
 > path filter as the admin boundary.
 >
 > **The edge filter is path-only and cannot be the whole defence.** Every operation is also
-> published as a Socket.IO event under `/socket.io/*`, which Caddy *does* forward. As of
+> published as a Socket.IO event under `/socket.io/*`, which Caddy _does_ forward. As of
 > 2026-07-30 the daemon no longer mounts any `/api/v1/admin/` operation as a socket event
 > (`ADMIN_PATH_PREFIX` in `packages/bbd/src/api/socketAdapter.ts`), which is what makes the edge
 > rule meaningful. See `SECURITY_AUDIT_2026-07-30.md` finding #2.
 
-| Piece | Path |
-|-------|------|
-| Landing page HTML | `~/gator-web/index.html` |
-| Caddy config | `~/caddy/caddyfile.json` (the `gator.munkledata.com` route) |
+| Piece             | Path                                                        |
+| ----------------- | ----------------------------------------------------------- |
+| Landing page HTML | `~/gator-web/index.html`                                    |
+| Caddy config      | `~/caddy/caddyfile.json` (the `gator.munkledata.com` route) |
 
 **Reach the admin dashboard privately** (it's no longer on the public URL):
+
 - open the **Gator app window** directly on the Mac, or
 - tunnel over SSH/Tailscale: `ssh -L 1235:localhost:1235 bubbles@100.88.163.43`, then open
   `http://localhost:1235` in your browser.
@@ -185,45 +193,46 @@ query value from Caddy, proxy, and support logs. Clients should mint grants thro
 `POST /api/v1/download-grants` using HTTP Bearer or Socket.IO handshake auth.
 
 **Check whether the current password is in the logs:**
+
 ```bash
 ssh bubbles@100.88.163.43 'cd ~/caddy/logs; { gzcat access*.gz; cat access.log caddy.err.log; } \
-  | grep -c "guid=\|password=\|downloadGrant="'
+  | grep -c "guid=\|password=\|token=\|downloadGrant="'
 ```
+
 > Use **`gzcat`**, not `zcat` — on macOS `zcat` expects `.Z` and fails on `.gz` (silently producing
 > nothing, which will make a scrub look like it succeeded when it did nothing).
 
-**Rotate it** (from the Gator dashboard on the Mac, or over SSH via the local admin channel):
-```bash
-ssh bubbles@100.88.163.43 'bash -s' <<'EOF'
-for p in $(pgrep -f Gator); do
-  t=$(ps eww -p "$p" -o command | tr " " "\n" | grep "^BBD_LOCAL_AUTH=" | head -1 | cut -d= -f2)
-  [ -n "$t" ] && TOKEN="$t" && break
-done
-# put {"password":"<NEW>"} in a 0600 file first; never pass it on the command line
-curl -s -X POST http://127.0.0.1:1235/api/v1/admin/config \
-  -H "content-type: application/json" -H "x-bbd-local-auth: $TOKEN" \
-  -d @/tmp/newpw.json
-EOF
-```
+**Rotate it** from the local Gator dashboard on the Mac under **Settings → Connection**, then use
+**Save password** and confirm the setting updated. Do not try to recover the local admin capability
+from `ps` or the process environment: production transfers it once over a private in-process channel
+and intentionally never places it in arguments or environment variables.
+
+On current dashboard-backed builds, the durable save immediately changes new HTTP authentication,
+disconnects every existing Socket.IO session admitted by the old shared password across all active
+listeners, and invalidates outstanding short-lived download grants. Scoped device-credential
+sessions use independent credentials and are not disconnected by a shared-password rotation; review
+and revoke those credentials separately when the incident scope requires it.
 
 **Then verify the old one is actually dead:**
+
 ```bash
 curl -s -o /dev/null -w "old: %{http_code}\n" -H "Authorization: Bearer <OLD>" \
   https://gator.munkledata.com/api/v1/server/info    # want 401
 curl -s -o /dev/null -w "new: %{http_code}\n" -H "Authorization: Bearer <NEW>" \
   https://gator.munkledata.com/api/v1/server/info    # want 200
 ```
+
 Use the `Authorization` header for these checks, never `?password=` — Caddy redacts the header but
 logs the query string.
 
-> **On builds before 2.0.13 you MUST restart Gator after rotating.** The daemon captured
-> `auth.password` once at boot, so the old password kept working until restart — silently, with no
-> error. This was observed on prod: after the rotation the leaked password still returned 200. Fixed
-> in `packages/bbd/src/backend.ts` (the password is now read live from config on every check), so on
-> 2.0.13+ rotation takes effect immediately. If in doubt, run the verification above.
+Run the verification immediately after the save. If an old shared-password Socket.IO client remains
+connected, treat the installed build as old or unverified: restart Gator to close every session and
+investigate before restoring public access. A restart is also a reasonable defense-in-depth step for
+a credential-exposure incident, but current source no longer relies on it for ordinary rotation.
 
 **Scrub the old password from the logs afterwards** (rotate first — otherwise you destroy the
 evidence while the credential is still live):
+
 ```bash
 # guard the replace: refuse unless the result is non-empty AND lost exactly the matching lines
 printf 'OLD-PASSWORD\n' > /tmp/.pat && chmod 600 /tmp/.pat
@@ -246,11 +255,11 @@ rm -f /tmp/.e /tmp/.pat
 with `getpass(3)`, which caps at 128 characters, discards the rest, and **still exits 0** — so an
 oversized write reports success while storing a truncated prefix. Measured:
 
-| raw bytes | base64 | exit | read back |
-|-----------|--------|------|-----------|
-| 96 | 128 | 0 | 96 — intact |
-| 97 | 132 | 0 | **96 — silently truncated** |
-| 1704 | 2272 | 0 | **96 — silently truncated** |
+| raw bytes | base64 | exit | read back                   |
+| --------- | ------ | ---- | --------------------------- |
+| 96        | 128    | 0    | 96 — intact                 |
+| 97        | 132    | 0    | **96 — silently truncated** |
+| 1704      | 2272   | 0    | **96 — silently truncated** |
 
 So since 2.0.14: **the Keychain holds one 32-byte data key; `config.db` holds the ciphertext.**
 Secrets are AES-256-GCM envelopes in a `secrets` row, separate from the config blob.
@@ -269,7 +278,7 @@ ssh bubbles@100.88.163.43 'cd ~/Library/Application\ Support/gator-server; \
 ```
 
 **If you ever see a non-zero count**, the plaintext is lingering in stale pages. Purge it with the
-daemon STOPPED (a VACUUM in WAL mode needs a checkpoint *after* it, or the main file keeps the old
+daemon STOPPED (a VACUUM in WAL mode needs a checkpoint _after_ it, or the main file keeps the old
 bytes — this was a real bug fixed in 2.0.15):
 
 ```bash
@@ -297,6 +306,7 @@ CADDY=~/caddy/caddy_darwin_arm64_custom
 "$CADDY" validate --config ~/caddy/caddyfile.json    # check before applying
 "$CADDY" reload   --config ~/caddy/caddyfile.json    # graceful, no dropped connections
 ```
+
 Caddy runs under the `com.munkledata.caddy` LaunchAgent. The config is native JSON — edits with
 `plutil`/Python must keep it valid JSON, and temp files must end in `.json` (or `validate`
 mis-parses them as Caddyfile syntax).

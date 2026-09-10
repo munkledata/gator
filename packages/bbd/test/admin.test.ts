@@ -458,7 +458,8 @@ test("final REST-only admin operations traverse real Fastify without live host w
             method: operation.method,
             path: operation.path,
             auth: operation.auth,
-            adminOnly: operation.adminOnly
+            adminOnly: operation.adminOnly,
+            deviceScopes: operation.deviceScopes
         })),
         [
             {
@@ -466,21 +467,24 @@ test("final REST-only admin operations traverse real Fastify without live host w
                 method: "GET",
                 path: "/api/v1/admin/status",
                 auth: true,
-                adminOnly: undefined
+                adminOnly: undefined,
+                deviceScopes: ["server:read"]
             },
             {
                 name: "admin-health",
                 method: "GET",
                 path: "/api/v1/admin/health",
                 auth: true,
-                adminOnly: true
+                adminOnly: true,
+                deviceScopes: undefined
             },
             {
                 name: "admin-issue-letsencrypt",
                 method: "POST",
                 path: "/api/v1/admin/tls/letsencrypt/issue",
                 auth: true,
-                adminOnly: true
+                adminOnly: true,
+                deviceScopes: undefined
             }
         ]
     );
@@ -997,6 +1001,7 @@ test("first-class Cloudflare routes preserve auth, strict input, and every servi
     assert.ok(getPublicIp);
     assert.equal(getPublicIp.auth, true);
     assert.equal(getPublicIp.adminOnly, undefined);
+    assert.deepEqual(getPublicIp.deviceScopes, ["server:read"]);
     assert.ok(getPublicIp.path.startsWith(ADMIN_PATH_PREFIX));
     assert.ok(syncCloudflare);
     assert.equal(syncCloudflare.auth, true);

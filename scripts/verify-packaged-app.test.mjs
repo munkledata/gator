@@ -13,11 +13,14 @@ import {
     ARCHITECTURE_SPECIFIC_RESOURCES,
     ELECTRON_RUNTIME_FILES,
     NATIVE_LICENSE_POLICIES,
+    PACKAGED_MAC_NATIVE_ADDON_MODULES,
+    PACKAGED_MAC_NATIVE_ADDONS,
     PACKAGED_RUNTIME_PACKAGE_POLICIES,
     REQUIRED_FILES,
     REQUIRED_FRAMEWORK_SYMLINKS,
     REQUIRED_NATIVE_PAYLOADS,
     REVIEWED_NATIVE_PAYLOAD_ARCHITECTURES,
+    TRUSTED_ELECTRON_BINARY,
     UNSUPPORTED_NATIVE_PAYLOADS,
     verifyPackagedApp as verifyPackagedAppImpl
 } from "./verify-packaged-app.mjs";
@@ -40,6 +43,13 @@ const SQLITE_PROBE_RESULT = JSON.stringify({
         { name: "app", sqliteVersion: "3.53.4" },
         { name: "bbd", sqliteVersion: "3.53.4" }
     ]
+});
+const MAC_NATIVE_ADDON_PROBE_RESULT = JSON.stringify({
+    schemaVersion: 1,
+    modules: ["app-contacts", "app-permissions", "bbd-contacts", "bbd-permissions"].map(name => ({
+        name,
+        loaded: true
+    }))
 });
 const ELECTRON_FUSE_SENTINEL = Buffer.from("dL7pKGdnNz796PbbjQWNKmHXBZaB9tsX", "ascii");
 const EXPECTED_ENTITLEMENTS = {
@@ -387,6 +397,11 @@ function successfulRun(app, architecture = "arm64", calls = []) {
             }
             return `${architecture}\n`;
         }
+        if (command === "/usr/bin/otool") {
+            assert.equal(args[0], "-l");
+            assert.ok(PACKAGED_MAC_NATIVE_ADDONS.includes(path.relative(app, args[1])));
+            return "Load command 1\n      cmd LC_UUID\n  cmdsize 24\n     uuid 00000000-0000-0000-0000-000000000000\n";
+        }
         if (command === process.execPath) {
             assert.equal(options?.env?.ELECTRON_RUN_AS_NODE, undefined);
             assert.equal(options?.env?.NODE_OPTIONS, undefined);
@@ -402,6 +417,18 @@ function successfulRun(app, architecture = "arm64", calls = []) {
                 ].map(relative => path.join(app, relative))
             );
             return SQLITE_PROBE_RESULT;
+        }
+        if (command === TRUSTED_ELECTRON_BINARY) {
+            assert.equal(options?.env?.ELECTRON_RUN_AS_NODE, "1");
+            assert.equal(options?.env?.NODE_OPTIONS, undefined);
+            assert.equal(options?.timeout, 10_000);
+            assert.equal(options?.maxBuffer, 64 * 1024);
+            assert.equal(options?.killSignal, "SIGKILL");
+            assert.deepEqual(
+                args.slice(2),
+                PACKAGED_MAC_NATIVE_ADDON_MODULES.map(relative => path.join(app, relative))
+            );
+            return MAC_NATIVE_ADDON_PROBE_RESULT;
         }
         throw new Error(`unexpected command: ${command}`);
     };
@@ -446,7 +473,11 @@ test("packaging smoke independently verifies the signature and curated runtime a
             args: ["-archs", path.join(app, relative)]
         }))
     );
-    assert.equal(calls.at(-1).command, process.execPath);
+    assert.deepEqual(
+        calls.filter(({ command }) => command === "/usr/bin/otool").map(({ args }) => args),
+        PACKAGED_MAC_NATIVE_ADDONS.map(relative => ["-l", path.join(app, relative)])
+    );
+    assert.equal(calls.at(-1).command, TRUSTED_ELECTRON_BINARY);
     assert.ok(ELECTRON_RUNTIME_FILES.some(relative => relative.includes("Electron Framework")));
     assert.ok(ELECTRON_RUNTIME_FILES.some(relative => relative.includes("chrome_crashpad_handler")));
 });
@@ -989,6 +1020,23 @@ test("packaging smoke rejects an invalid packaged SQLite runtime result", () => 
     };
 
     assert.throws(() => verifyPackagedApp(root, { run }), /packaged SQLite probe returned an invalid SQLite version/);
+});
+
+test("packaging smoke rejects a macOS native addon without an LC_UUID load command", () => {
+    const { root, app } = fakePackage();
+    const missingUuid = PACKAGED_MAC_NATIVE_ADDONS[1];
+    const base = successfulRun(app);
+    const run = (command, args, options) => {
+        if (command === "/usr/bin/otool" && path.relative(app, args[1]) === missingUuid) {
+            return "Load command 1\n      cmd LC_SEGMENT_64\n";
+        }
+        return base(command, args, options);
+    };
+
+    assert.throws(
+        () => verifyPackagedApp(root, { run }),
+        /node-mac-permissions\/build\/Release\/permissions\.node has no LC_UUID load command/
+    );
 });
 
 test("packaging smoke verification rejects an invalid code signature", () => {

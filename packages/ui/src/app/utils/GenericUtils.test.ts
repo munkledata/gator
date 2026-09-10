@@ -11,6 +11,7 @@ vi.mock("./ToastUtils", () => ({
 }));
 
 import {
+    CLIPBOARD_WRITE_TIMEOUT_MS,
     readFile,
     getRandomInt,
     buildQrData,
@@ -22,6 +23,7 @@ describe("copyToClipboard", () => {
     afterEach(() => {
         toastMocks.success.mockReset();
         toastMocks.error.mockReset();
+        vi.useRealTimers();
         vi.unstubAllGlobals();
     });
 
@@ -64,6 +66,52 @@ describe("copyToClipboard", () => {
         expect(toastMocks.success).not.toHaveBeenCalled();
         expect(toastMocks.error).toHaveBeenCalledOnce();
         expect(toastMocks.error).toHaveBeenCalledWith({ description: "Failed to copy to clipboard." });
+    });
+
+    it("ends the visible wait while keeping a late clipboard rejection observed and silent", async () => {
+        vi.useFakeTimers();
+        const dataCanary = "PRIVATE_LATE_CLIPBOARD_DATA_CANARY_ae42";
+        const rejectionCanary = "PRIVATE_LATE_CLIPBOARD_ERROR_CANARY_1d75";
+        let rejectWrite!: (reason?: unknown) => void;
+        const writeText = vi.fn(
+            () =>
+                new Promise<void>((_resolve, reject) => {
+                    rejectWrite = reject;
+                })
+        );
+        vi.stubGlobal("navigator", { clipboard: { writeText } });
+
+        const result = copyToClipboard(dataCanary);
+        let visibleWaitSettled = false;
+        void result.then(() => {
+            visibleWaitSettled = true;
+        });
+
+        expect(writeText).toHaveBeenCalledOnce();
+        expect(writeText).toHaveBeenCalledWith(dataCanary);
+        await vi.advanceTimersByTimeAsync(CLIPBOARD_WRITE_TIMEOUT_MS - 1);
+        expect(visibleWaitSettled).toBe(false);
+        expect(toastMocks.success).not.toHaveBeenCalled();
+        expect(toastMocks.error).not.toHaveBeenCalled();
+
+        await vi.advanceTimersByTimeAsync(1);
+        await expect(result).resolves.toBeUndefined();
+        expect(toastMocks.success).not.toHaveBeenCalled();
+        expect(toastMocks.error).toHaveBeenCalledOnce();
+        expect(toastMocks.error).toHaveBeenCalledWith({
+            description: "The browser did not confirm the clipboard copy."
+        });
+
+        rejectWrite(new Error(rejectionCanary));
+        await Promise.resolve();
+        await Promise.resolve();
+
+        expect(writeText).toHaveBeenCalledOnce();
+        expect(toastMocks.success).not.toHaveBeenCalled();
+        expect(toastMocks.error).toHaveBeenCalledOnce();
+        const publicToast = JSON.stringify(toastMocks.error.mock.calls);
+        expect(publicToast).not.toContain(dataCanary);
+        expect(publicToast).not.toContain(rejectionCanary);
     });
 });
 

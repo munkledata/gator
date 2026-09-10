@@ -66,7 +66,7 @@ vi.mock("../../utils/ToastUtils", () => ({
 
 import { ApiError, apiClient, invoke } from "lib/apiClient";
 import { showSuccessToast, showErrorToast } from "../../utils/ToastUtils";
-import { TlsField } from "./TlsField";
+import { TLS_STATUS_VISIBLE_TIMEOUT_MS, TlsField } from "./TlsField";
 
 const runtimeStatus = (overrides: Record<string, unknown> = {}) => ({
     configuredEnabled: true,
@@ -105,7 +105,10 @@ let issueResult: any = {
     status: runtimeStatus()
 };
 
-afterEach(cleanup);
+afterEach(() => {
+    cleanup();
+    vi.useRealTimers();
+});
 beforeEach(() => {
     vi.clearAllMocks();
     confirmedTlsConfig = { tlsEnabled: true, tlsMode: "self-signed" };
@@ -626,6 +629,34 @@ describe("TlsField", () => {
         expect(document.body).not.toHaveTextContent(/PRIVATE_|Users\/alice|private\.key/);
     });
 
+    test("letsencrypt mode: an issuance rejection after unmount has no toast or recovery status read", async () => {
+        let rejectIssue!: (error: Error) => void;
+        const issueRequest = new Promise<never>((_resolve, reject) => {
+            rejectIssue = reject;
+        });
+        issueLetsEncrypt.mockReturnValueOnce(issueRequest);
+        const rendered = renderWithProviders(
+            <TlsField />,
+            enabled({ tls_mode: "letsencrypt", tls_domain: "bb.example.com", acme_email: "me@example.com" })
+        );
+        await screen.findByText("Not serving");
+        const statusReads = getTlsStatus.mock.calls.length;
+
+        await userEvent.click(screen.getByRole("button", { name: "Issue certificate" }));
+        expect(issueLetsEncrypt).toHaveBeenCalledTimes(1);
+        rendered.unmount();
+
+        await act(async () => {
+            rejectIssue(new Error("PRIVATE_UNMOUNTED_ISSUANCE_CANARY"));
+            await issueRequest.catch(() => undefined);
+            await Promise.resolve();
+        });
+
+        expect(showErrorToast).not.toHaveBeenCalled();
+        expect(showSuccessToast).not.toHaveBeenCalled();
+        expect(getTlsStatus).toHaveBeenCalledTimes(statusReads);
+    });
+
     test("shows the active certificate, configured/effective source, and bound port", async () => {
         tlsStatus = servingStatus({
             configuredPort: 8443,
@@ -858,6 +889,58 @@ describe("TlsField", () => {
 
         resolveStatus(runtimeStatus());
         await waitFor(() => expect(region).toHaveAttribute("aria-busy", "false"));
+    });
+
+    test("a timed-out status read permits one fresh retry and ignores its late physical result", async () => {
+        tlsStatus = servingStatus({
+            certificate: { domain: "initial.example.test", certExpiry: null, issuer: null, subjectAltName: null }
+        });
+        renderWithProviders(<TlsField />, enabled({ tls_mode: "self-signed" }));
+        expect(await screen.findByText("initial.example.test")).toBeInTheDocument();
+
+        vi.useFakeTimers();
+        let resolveOld!: (value: ReturnType<typeof servingStatus>) => void;
+        const oldRequest = new Promise<ReturnType<typeof servingStatus>>(resolve => {
+            resolveOld = resolve;
+        });
+        getTlsStatus.mockReturnValueOnce(oldRequest).mockResolvedValueOnce(
+            servingStatus({
+                certificate: { domain: "newer.example.test", certExpiry: null, issuer: null, subjectAltName: null }
+            })
+        );
+        const region = screen.getByRole("region", { name: "HTTPS runtime status" });
+        const refresh = screen.getByRole("button", { name: "Refresh" });
+
+        await act(async () => {
+            fireEvent.click(refresh);
+            await Promise.resolve();
+        });
+        expect(region).toHaveAttribute("aria-busy", "true");
+
+        await act(async () => {
+            await vi.advanceTimersByTimeAsync(TLS_STATUS_VISIBLE_TIMEOUT_MS);
+        });
+        expect(region).toHaveAttribute("aria-busy", "false");
+        expect(screen.getByRole("alert")).toHaveTextContent(/HTTPS status unavailable.*snapshot may be stale/i);
+
+        await act(async () => {
+            fireEvent.click(refresh);
+            await vi.advanceTimersByTimeAsync(0);
+        });
+        expect(getTlsStatus).toHaveBeenCalledTimes(3);
+        expect(screen.getByText("newer.example.test")).toBeInTheDocument();
+
+        await act(async () => {
+            resolveOld(
+                servingStatus({
+                    certificate: { domain: "older.example.test", certExpiry: null, issuer: null, subjectAltName: null }
+                })
+            );
+            await vi.advanceTimersByTimeAsync(0);
+        });
+        expect(screen.queryByText("older.example.test")).not.toBeInTheDocument();
+        expect(screen.getByText("newer.example.test")).toBeInTheDocument();
+        expect(getTlsStatus).toHaveBeenCalledTimes(3);
     });
 
     test("shows fixed guidance when TLS status cannot be loaded", async () => {

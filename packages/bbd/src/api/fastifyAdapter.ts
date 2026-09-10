@@ -4,7 +4,7 @@ import type { OperationRegistry } from "./registry";
 import { executeOperation, type AuthConfig } from "./execute";
 import {
     authorizeDevicePrincipal,
-    checkApiCredential,
+    checkApiCredentialAsync,
     clientIpForRateLimit,
     isLoopbackAddress,
     isTrustedLocal,
@@ -17,11 +17,8 @@ import type { DeviceCredentialScope } from "@bluebubbles/admin-contract";
 import { installSafeFastifyErrorHandler } from "./frameworkErrors";
 import type { Logger } from "../core/logger";
 import { legacyQueryAuthEnabled } from "./authCompatibility";
-import {
-    DOWNLOAD_GRANT_MINT_PATH,
-    DOWNLOAD_GRANT_QUERY_PARAMETER,
-    type DownloadGrantService
-} from "./downloadGrant";
+import { DOWNLOAD_GRANT_MINT_PATH, DOWNLOAD_GRANT_QUERY_PARAMETER, type DownloadGrantService } from "./downloadGrant";
+import { REPAIR_SNAPSHOT_HEADER } from "./operations/recoveryOperations";
 
 export interface FastifyAdapterDeps {
     logger: Logger;
@@ -67,9 +64,7 @@ function selectCredential(
     const authz = request.headers["authorization"];
     if (authz !== undefined) {
         return {
-            ...(typeof authz === "string" && authz.startsWith("Bearer ")
-                ? { credential: authz.slice(7) }
-                : {}),
+            ...(typeof authz === "string" && authz.startsWith("Bearer ") ? { credential: authz.slice(7) } : {}),
             source: "authorization"
         };
     }
@@ -97,6 +92,13 @@ export function extractCredential(
 export function extractLocalToken(request: FastifyRequest): string | undefined {
     const h = request.headers[LOCAL_AUTH_HEADER];
     return typeof h === "string" ? h : undefined;
+}
+
+/** Preserve malformed presence as an invalid token instead of silently dropping the page fence. */
+function extractRepairSnapshotToken(request: FastifyRequest): string | undefined {
+    const value = request.headers[REPAIR_SNAPSHOT_HEADER];
+    if (value === undefined) return undefined;
+    return typeof value === "string" ? value : "";
 }
 
 interface PresentedUiSession {
@@ -232,13 +234,14 @@ export function getFastifyRequestAuth(request: FastifyRequest): FastifyRequestAu
  * Evaluate Fastify request auth once, then carry the exact password/local-trust decision through
  * later hooks and separately-mounted route handlers on a symbol-keyed request property.
  */
-export function authenticateFastifyRequest(
+export async function authenticateFastifyRequest(
     request: FastifyRequest,
     auth: AuthConfig,
     downloadGrants?: DownloadGrantService,
     allowUiSession = false,
-    allowLocalAdmin = false
-): FastifyRequestAuthState {
+    allowLocalAdmin = false,
+    allowRevokedSelfRevocation = false
+): Promise<FastifyRequestAuthState> {
     const cached = getFastifyRequestAuth(request);
     if (cached) return cached;
 
@@ -302,7 +305,15 @@ export function authenticateFastifyRequest(
     const credential = selection.credential;
     const decision = trusted
         ? { result: "ok" as const, principal: { kind: "local-admin" as const } }
-        : checkApiCredential(credential, auth.password, rateLimitKey, auth.rateLimiter, auth.deviceCredentials);
+        : await checkApiCredentialAsync(
+              credential,
+              auth.password,
+              rateLimitKey,
+              auth.rateLimiter,
+              auth.deviceCredentials,
+              allowRevokedSelfRevocation,
+              auth.verifySharedPassword
+          );
     const state: FastifyRequestAuthState = {
         result: decision.result,
         trusted,
@@ -364,7 +375,16 @@ export function mountFastify(app: FastifyInstance, registry: OperationRegistry, 
     };
 
     const operationDeviceScopes = new Map<string, readonly DeviceCredentialScope[] | undefined>(
-        registry.all().filter(op => op.auth).map(op => [`${op.method} ${op.path}`, op.deviceScopes])
+        registry
+            .all()
+            .filter(op => op.auth)
+            .map(op => [`${op.method} ${op.path}`, op.deviceScopes])
+    );
+    const revokedDeviceCredentialRoutes = new Set(
+        registry
+            .all()
+            .filter(op => op.allowRevokedDeviceCredential === true)
+            .map(op => `${op.method} ${op.path}`)
     );
     const manualDeviceScopes = new Map<string, readonly DeviceCredentialScope[]>([
         ["GET /api/v1/attachment/:guid/download", ["messages:read"]],
@@ -395,11 +415,12 @@ export function mountFastify(app: FastifyInstance, registry: OperationRegistry, 
             ? operationDeviceScopes.get(key)
             : operationDeviceScopes.has(getKey)
               ? operationDeviceScopes.get(getKey)
-            : manualDeviceScopes.get(key);
+              : manualDeviceScopes.get(key);
         const decision = authorizeDevicePrincipal(
             state.principal,
             requiredScopes,
-            deps.auth.deviceCredentials
+            deps.auth.deviceCredentials,
+            revokedDeviceCredentialRoutes.has(key) || revokedDeviceCredentialRoutes.has(getKey)
         );
         if (decision === "ok") return false;
         reply.header("Connection", "close");
@@ -423,12 +444,15 @@ export function mountFastify(app: FastifyInstance, registry: OperationRegistry, 
     // Fastify runs `onRequest` before its content-type parser. This closes the unauthenticated
     // memory-DoS gap where a large JSON body was buffered before executeOperation checked auth.
     const authenticateBeforeBody = async (request: FastifyRequest, reply: FastifyReply): Promise<void> => {
-        const state = authenticateFastifyRequest(
+        const route = request.routeOptions.url;
+        const key = `${request.method.toUpperCase()} ${route}`;
+        const state = await authenticateFastifyRequest(
             request,
             deps.auth,
             deps.downloadGrants,
             deps.allowUiSession === true,
-            deps.allowLocalAdmin === true
+            deps.allowLocalAdmin === true,
+            revokedDeviceCredentialRoutes.has(key)
         );
         warnLegacyCredentialSource(state.credentialSource);
         if (rejectFastifyAuth(reply, state, { concealUnauthorized: concealsUnauthorized(request) })) return;
@@ -488,9 +512,7 @@ export function mountFastify(app: FastifyInstance, registry: OperationRegistry, 
                     op,
                     {
                         input: operationInput(request),
-                        credential: requestAuth
-                            ? requestAuth.credential
-                            : extractCredential(request, deps.auth),
+                        credential: requestAuth ? requestAuth.credential : extractCredential(request, deps.auth),
                         rateLimitKey:
                             requestAuth?.rateLimitKey ??
                             clientIpForRateLimit(request.ip, request.headers["x-forwarded-for"]),
@@ -499,9 +521,13 @@ export function mountFastify(app: FastifyInstance, registry: OperationRegistry, 
                             (deps.allowLocalAdmin === true &&
                                 isLoopback(request.raw.socket.remoteAddress) &&
                                 isTrustedLocal(extractLocalToken(request), deps.auth.localToken)),
-                        principal: requestAuth?.principal
+                        principal: requestAuth?.principal,
+                        repairSnapshotToken: extractRepairSnapshotToken(request)
                     },
-                    { logger: deps.logger },
+                    {
+                        logger: deps.logger,
+                        acknowledgeRepairSnapshotPage: token => reply.header(REPAIR_SNAPSHOT_HEADER, token)
+                    },
                     deps.auth
                 );
                 await reply.status(envelope.status).send(envelope);

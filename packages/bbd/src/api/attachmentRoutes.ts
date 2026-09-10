@@ -40,8 +40,11 @@ function applyAttachmentResponseHeaders(reply: FastifyReply): void {
  */
 export function mountAttachmentRoutes(app: FastifyInstance, deps: AttachmentRoutesDeps): void {
     /** Shared auth gate. Returns one verified descriptor, or null after sending the error reply. */
-    const authorizeAndOpen = (request: FastifyRequest, reply: FastifyReply): OpenAttachmentLocation | null => {
-        const requestAuth = authenticateFastifyRequest(request, deps.auth);
+    const authorizeAndOpen = async (
+        request: FastifyRequest,
+        reply: FastifyReply
+    ): Promise<OpenAttachmentLocation | null> => {
+        const requestAuth = await authenticateFastifyRequest(request, deps.auth);
         // Collapse unauthorized into 404 (same as a missing attachment) so this route is NOT a
         // password oracle — an attacker can't tell "wrong password" from "no such guid" (audit F8).
         if (rejectFastifyAuth(reply, requestAuth, { concealUnauthorized: true })) return null;
@@ -68,7 +71,7 @@ export function mountAttachmentRoutes(app: FastifyInstance, deps: AttachmentRout
         async (request, reply) => {
             applyAttachmentResponseHeaders(reply);
 
-            const location = authorizeAndOpen(request, reply);
+            const location = await authorizeAndOpen(request, reply);
             if (!location) return reply;
 
             const query = request.query as Record<string, unknown>;
@@ -135,7 +138,7 @@ export function mountAttachmentRoutes(app: FastifyInstance, deps: AttachmentRout
         async (request, reply) => {
             applyAttachmentResponseHeaders(reply);
 
-            const location = authorizeAndOpen(request, reply);
+            const location = await authorizeAndOpen(request, reply);
             if (!location) return reply;
 
             try {

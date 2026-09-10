@@ -16,6 +16,7 @@ import {
     type WebhookResult
 } from "@bluebubbles/admin-contract";
 import { defineContractOperation, type Operation, type OperationErrorContract } from "../Operation";
+import { SECRET_STORAGE_UNAVAILABLE_ERROR } from "../operationErrors";
 import type { Webhook, WebhookStore } from "../../webhooks/Webhook";
 
 export interface WebhookOperationDeps {
@@ -72,6 +73,7 @@ export function buildWebhookOperations(deps: WebhookOperationDeps): Operation[] 
             adminOnly: true,
             input: createWebhookContract.inputSchema,
             outputSchema: createWebhookContract.outputSchema,
+            errors: [SECRET_STORAGE_UNAVAILABLE_ERROR],
             examples: [
                 {
                     name: "signed-message-webhook",
@@ -95,7 +97,7 @@ export function buildWebhookOperations(deps: WebhookOperationDeps): Operation[] 
             adminOnly: true,
             input: updateWebhookContract.inputSchema,
             outputSchema: updateWebhookContract.outputSchema,
-            errors: [WEBHOOK_NOT_FOUND_ERROR],
+            errors: [WEBHOOK_NOT_FOUND_ERROR, SECRET_STORAGE_UNAVAILABLE_ERROR],
             examples: [
                 {
                     name: "change-subscriptions",
@@ -120,6 +122,7 @@ export function buildWebhookOperations(deps: WebhookOperationDeps): Operation[] 
             adminOnly: true,
             input: listWebhooksContract.inputSchema,
             outputSchema: listWebhooksContract.outputSchema,
+            errors: [SECRET_STORAGE_UNAVAILABLE_ERROR],
             examples: [
                 {
                     name: "registered-webhooks",

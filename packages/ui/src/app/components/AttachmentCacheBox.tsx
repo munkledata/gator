@@ -10,6 +10,24 @@ import { clearAttachmentCache, getAttachmentCacheInfo, type AttachmentCacheInfo 
 import { showSuccessToast } from 'app/utils/ToastUtils';
 import { CardValue, RuntimeCardFrame } from './RequirementsCard';
 
+const ATTACHMENT_CACHE_INFO_VISIBLE_TIMEOUT_MS = 4_000;
+
+/** Release the visible wait without claiming that the underlying read was cancelled. */
+const readAttachmentCacheInfoWithVisibleTimeout = async (): Promise<AttachmentCacheInfo | null> => {
+    let timeoutId: ReturnType<typeof setTimeout> | undefined;
+    const physicalRequest = Promise.resolve().then(() => getAttachmentCacheInfo());
+    try {
+        return await Promise.race([
+            physicalRequest,
+            new Promise<never>((_resolve, reject) => {
+                timeoutId = setTimeout(() => reject(new Error()), ATTACHMENT_CACHE_INFO_VISIBLE_TIMEOUT_MS);
+            })
+        ]);
+    } finally {
+        if (timeoutId !== undefined) clearTimeout(timeoutId);
+    }
+};
+
 export const AttachmentCacheBox = (): React.JSX.Element => {
     const [refreshing, setRefreshing] = useState(true);
     const [clearing, setClearing] = useState(false);
@@ -18,6 +36,7 @@ export const AttachmentCacheBox = (): React.JSX.Element => {
         return null;
     });
     const operationInFlight = useRef(false);
+    const mountedRef = useRef(false);
     const cardRef = useRef<HTMLDivElement>(null);
     const cardBusy = refreshing || clearing;
     const reducedMotion = useReducedMotion(undefined, { getInitialValueInEffect: false });
@@ -29,13 +48,15 @@ export const AttachmentCacheBox = (): React.JSX.Element => {
         setRefreshing(true);
         setActionError(null);
         try {
-            const info = await getAttachmentCacheInfo();
+            const info = await readAttachmentCacheInfoWithVisibleTimeout();
+            if (!mountedRef.current) return;
             setMeta(info);
         } catch {
+            if (!mountedRef.current) return;
             setActionError('Unable to load the RCS attachment cache information.');
         } finally {
             operationInFlight.current = false;
-            setRefreshing(false);
+            if (mountedRef.current) setRefreshing(false);
         }
     };
 
@@ -58,7 +79,11 @@ export const AttachmentCacheBox = (): React.JSX.Element => {
     };
 
     useEffect(() => {
-        refreshInfo();
+        mountedRef.current = true;
+        void refreshInfo();
+        return () => {
+            mountedRef.current = false;
+        };
     }, []);
 
     return (

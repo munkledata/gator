@@ -12,6 +12,8 @@ import type { RcsSidecarConversation } from "./rcsTypes";
 export interface RcsSidecarSource {
     baseUrl(): string;
     readonly secret: string;
+    /** Monotonic identity of the currently owned child process, when the source exposes one. */
+    admissionGeneration?(): number;
 }
 
 /** The `POST /send` JSON body the sidecar answers with (status enum only — NO synchronous messageID). */
@@ -31,7 +33,7 @@ export interface RcsPreparedMediaSendInput {
     fileName: string;
     mimeType: string;
     tmpID?: string;
-    prepareDataBase64(assertCurrent: () => void): Promise<string>;
+    prepareDataBase64(assertCurrent: () => void, signal?: AbortSignal): Promise<string>;
     /** Runs after preparation and the lifecycle fence, immediately before transport starts. */
     beforeDispatch?(): void;
 }
@@ -41,6 +43,15 @@ export interface RcsPreparedMediaSendAttempt {
     preparation: Promise<void>;
     outcome: Promise<RcsSendOutcome>;
     physical: Promise<RcsSendOutcome>;
+}
+
+/**
+ * A generation-bound permit captured when the public messaging gateway admits an RCS action.
+ * The gateway rechecks this permit immediately before each physical sidecar mutation so work
+ * delayed by idempotency or file staging cannot migrate onto a later phone/session generation.
+ */
+export interface RcsDispatchAdmission {
+    assertReady(liveReady: boolean): void;
 }
 
 /** The `POST /send-reaction` JSON body the sidecar answers with. */
@@ -66,6 +77,7 @@ const SEND_STATUS_SUCCESS = "SUCCESS";
  */
 const SEND_TIMEOUT_MS = 5 * 60_000;
 export const RCS_MEDIA_SEND_TIMEOUT_MS = 12 * 60_000;
+export const RCS_MEDIA_PREPARATION_TIMEOUT_MS = 12 * 60_000;
 const AUX_TIMEOUT_MS = 60_000;
 const RCS_RESPONSE_MAX_BYTES = 64 * 1024;
 const INVALID_RCS_RESPONSE_MESSAGE = "RCS bridge returned an invalid response body";
@@ -73,6 +85,8 @@ const DEFAULT_STOP_DRAIN_MS = 1_000;
 const MAX_STOP_DRAIN_MS = 30_000;
 const STOPPED_NOT_DISPATCHED = "sender_stopped_not_dispatched";
 const STOPPED_OUTCOME_UNKNOWN = "sender_stopped_outcome_unknown";
+const MEDIA_PREPARATION_TIMEOUT = "media_preparation_timeout";
+const MEDIA_PREPARATION_TIMEOUT_MESSAGE = "RCS media preparation timed out before dispatch; delivery was not attempted";
 
 /** Fixed labels for the only sidecar actions this class can issue. */
 type RcsPostOperation = "send" | "create-conversation" | "send-media" | "send-reaction" | "mark-read" | "typing";
@@ -125,6 +139,10 @@ function stoppedBeforeDispatch(): RcsSendError {
 
 function stoppedAfterDispatch(): RcsSendError {
     return new RcsSendError(STOPPED_OUTCOME_UNKNOWN, "RCS sender stopped after dispatch; delivery is unconfirmed");
+}
+
+function mediaPreparationTimedOut(): RcsSendError {
+    return new RcsSendError(MEDIA_PREPARATION_TIMEOUT, MEDIA_PREPARATION_TIMEOUT_MESSAGE);
 }
 
 type ClassifiedSendResponse =
@@ -229,8 +247,9 @@ const rcsSendErrorStatuses = new WeakMap<object, string>();
  * status ("FAILURE_3", "reaction_failed", …), or the transport classes minted here —
  * `timeout` (our request deadline fired), `sidecar_connection_refused` (the loopback TCP
  * connection was rejected before the sidecar accepted the request), `sidecar_unreachable` (any
- * other fetch rejection whose dispatch state is unknown), and the two fixed sender-lifecycle
- * classes (stopped before dispatch versus stopped after dispatch with an unknown outcome).
+ * other fetch rejection whose dispatch state is unknown), `media_preparation_timeout` (the raw
+ * media loader exceeded its pre-dispatch deadline), and the two fixed sender-lifecycle classes
+ * (stopped before dispatch versus stopped after dispatch with an unknown outcome).
  */
 export class RcsSendError extends Error {
     readonly status: string;
@@ -248,6 +267,11 @@ function safeRcsSendErrorStatus(error: unknown): string | undefined {
     return rcsSendErrorStatuses.get(error as object);
 }
 
+/** Exact constructor-branded classification for the safe pre-dispatch media deadline. */
+export function isRcsMediaPreparationTimeout(error: unknown): boolean {
+    return safeRcsSendErrorStatus(error) === MEDIA_PREPARATION_TIMEOUT;
+}
+
 /** Fetch adapters may reject with any JavaScript value, including a hostile or revoked Proxy. */
 function safeRejectionField(error: unknown, key: "cause" | "code" | "name"): unknown {
     if ((typeof error !== "object" || error === null) && typeof error !== "function") return undefined;
@@ -262,9 +286,10 @@ function safeRejectionField(error: unknown, key: "cause" | "code" | "name"): unk
  * Derive a numeric error code for the app's `message-send-error` from a failed RCS send. An
  * HTTP-status failure (e.g. the sidecar's 502 on an ack-timeout) maps to that status so the app
  * can label it (502→"Bad Gateway", 504→"Gateway Timeout"); the transport classes map to their
- * conventional statuses (timeout→504, unreachable→503); any other failure → a generic non-zero
- * code so the bubble still shows failed + retry. Kept beside {@link RcsSendError} so the immediate-
- * ack media path and the `failed`-frame path in RcsListener classify failures identically.
+ * conventional statuses (timeout→504, unreachable/preparation-timeout→503); any other failure →
+ * a generic non-zero code so the bubble still shows failed + retry. Kept beside
+ * {@link RcsSendError} so the immediate-ack media path and the `failed`-frame path in RcsListener
+ * classify failures identically.
  */
 export function rcsSendErrorCode(err: unknown): number {
     const status = safeRcsSendErrorStatus(err);
@@ -278,24 +303,30 @@ export function rcsSendErrorCode(err: unknown): number {
         if (
             status === "sidecar_connection_refused" ||
             status === "sidecar_unreachable" ||
+            status === MEDIA_PREPARATION_TIMEOUT ||
             status === STOPPED_NOT_DISPATCHED ||
             status === STOPPED_OUTCOME_UNKNOWN
-        ) return 503;
+        )
+            return 503;
     }
     return 1;
 }
 
 /**
- * Whether a failed send can be retried automatically without risking a duplicate. The safe cases
- * are a refused loopback TCP connection and lifecycle rejection before fetch was invoked: neither
- * reached the sidecar. A timeout, a reset/other transport failure, a post-dispatch stop, and every
- * HTTP response may follow dispatch. In particular, the sidecar documents its HTTP 504 as "may have
- * reached Google", so those ambiguous outcomes require an explicit user retry with a new
- * idempotency key.
+ * Whether a failed send is proven safe to retry without risking a duplicate. This classifier does
+ * not dispatch a retry. The safe cases are a refused loopback TCP connection, a media-preparation
+ * deadline, and lifecycle rejection before fetch was invoked: none reached the sidecar. A request
+ * timeout, a reset/other transport failure, a post-dispatch stop, and every HTTP response may follow
+ * dispatch. In particular, the sidecar documents its HTTP 504 as "may have reached Google", so
+ * those ambiguous outcomes require an explicit user retry with a new idempotency key.
  */
 export function isRetryableRcsSendError(err: unknown): boolean {
     const status = safeRcsSendErrorStatus(err);
-    return status === "sidecar_connection_refused" || status === STOPPED_NOT_DISPATCHED;
+    return (
+        status === "sidecar_connection_refused" ||
+        status === MEDIA_PREPARATION_TIMEOUT ||
+        status === STOPPED_NOT_DISPATCHED
+    );
 }
 
 export interface RcsSenderDeps {
@@ -306,12 +337,17 @@ export interface RcsSenderDeps {
     fetchImpl?: typeof fetch;
     /** Finite shutdown budget for actions admitted before sender admission closes. */
     stopDrainMs?: number;
+    /** Pre-dispatch deadline for raw media loading; production defaults to twelve minutes. */
+    mediaPreparationTimeoutMs?: number;
     /** Begin with admission closed until a supervising lifecycle calls start(). */
     startClosed?: boolean;
 }
 
 interface RcsSenderGeneration {
     readonly controller: AbortController;
+    /** Settles when this generation is superseded, even if its raw transport ignores abort. */
+    readonly retirement: Promise<void>;
+    retire(): void;
     readonly physical: Set<Promise<unknown>>;
     readonly pending: Set<Promise<unknown>>;
     readonly forceLifecycleSettlement: Set<() => void>;
@@ -365,6 +401,7 @@ export class RcsSender {
     readonly #fetch: typeof fetch;
     readonly #logger: Logger;
     readonly #stopDrainMs: number;
+    readonly #mediaPreparationTimeoutMs: number;
     #generation: RcsSenderGeneration;
     #phase: "open" | "stopping" | "stopped";
     #admissionOpen: boolean;
@@ -381,9 +418,54 @@ export class RcsSender {
             throw new RangeError(`stopDrainMs must be an integer from 1 through ${MAX_STOP_DRAIN_MS}`);
         }
         this.#stopDrainMs = stopDrainMs;
+        const mediaPreparationTimeoutMs = deps.mediaPreparationTimeoutMs ?? RCS_MEDIA_PREPARATION_TIMEOUT_MS;
+        if (
+            !Number.isSafeInteger(mediaPreparationTimeoutMs) ||
+            mediaPreparationTimeoutMs < 1 ||
+            mediaPreparationTimeoutMs > RCS_MEDIA_PREPARATION_TIMEOUT_MS
+        ) {
+            throw new RangeError(
+                `mediaPreparationTimeoutMs must be an integer from 1 through ${RCS_MEDIA_PREPARATION_TIMEOUT_MS}`
+            );
+        }
+        this.#mediaPreparationTimeoutMs = mediaPreparationTimeoutMs;
         this.#generation = this.#newGeneration();
         this.#phase = deps.startClosed ? "stopped" : "open";
         this.#admissionOpen = !deps.startClosed;
+    }
+
+    /** Capture the exact sender generation that authorized an outer gateway admission. */
+    captureAdmission(): RcsDispatchAdmission | undefined {
+        const generation = this.#generation;
+        if (!this.#admissionOpen || !this.#owns(generation)) return undefined;
+        let sourceGeneration: number | undefined;
+        try {
+            const source = this.#deps.source();
+            sourceGeneration = source.admissionGeneration?.();
+        } catch {
+            return undefined;
+        }
+        if (
+            sourceGeneration !== undefined &&
+            (!Number.isSafeInteger(sourceGeneration) || sourceGeneration < 0)
+        ) {
+            return undefined;
+        }
+        return {
+            assertReady: liveReady => {
+                if (!liveReady || !this.#admissionOpen) throw stoppedBeforeDispatch();
+                this.#assertBeforeDispatch(generation);
+                if (sourceGeneration !== undefined) {
+                    try {
+                        if (this.#deps.source().admissionGeneration?.() !== sourceGeneration) {
+                            throw stoppedBeforeDispatch();
+                        }
+                    } catch {
+                        throw stoppedBeforeDispatch();
+                    }
+                }
+            }
+        };
     }
 
     start(): Promise<void> {
@@ -408,6 +490,7 @@ export class RcsSender {
             () => this.#finishStop(generation)
         );
         generation.controller.abort();
+        generation.retire();
         return stopping;
     }
 
@@ -422,7 +505,11 @@ export class RcsSender {
         const generation = this.#generation;
         this.#admissionOpen = false;
         const pausing = Promise.resolve().then(async () => {
-            await Promise.allSettled([...generation.physical]);
+            const drained = await Promise.race([
+                Promise.allSettled([...generation.physical]).then(() => true),
+                generation.retirement.then(() => false)
+            ]);
+            if (!drained) return false;
             return (
                 this.#phase === "open" &&
                 this.#generation === generation &&
@@ -444,13 +531,40 @@ export class RcsSender {
 
     /** Resume only a completed live-unpair pause; lifecycle start remains a clean restart boundary. */
     resumeAfterPause(): Promise<void> {
+        return this.#resumeAfterPause(true);
+    }
+
+    /**
+     * Reopen after the sidecar process was replaced and its phone identity was freshly verified.
+     * The dead child's ambiguous-dispatch marker cannot represent live local work in this new run;
+     * its delivery uncertainty remains owned separately by the send's idempotency outcome. Retire
+     * the old generation immediately: a fetch implementation may ignore cancellation forever, but
+     * a request already bound to the dead child cannot migrate onto the verified replacement.
+     */
+    resumeAfterVerifiedReplacement(): Promise<void> {
+        if (this.#phase !== "open" || this.#admissionOpen) return Promise.resolve();
+
+        this.#intent += 1;
+        const retired = this.#generation;
+        // Detach an exact live-pause waiter before aborting. Its identity-guarded cleanup may still
+        // run if the raw transport eventually settles, but it cannot close or replace this generation.
+        this.#exactPausePromise = null;
+        retired.controller.abort();
+        for (const settle of [...retired.forceLifecycleSettlement]) settle();
+        retired.retire();
+        this.#generation = this.#newGeneration();
+        this.#admissionOpen = true;
+        return Promise.resolve();
+    }
+
+    #resumeAfterPause(preserveUnpairUnsafe: boolean): Promise<void> {
         // Cleanup may unwind while a lifecycle stop/start already owns the sender. A resume that
         // cannot act must not supersede that newer lifecycle intent.
         if (this.#phase !== "open" || this.#admissionOpen) return Promise.resolve();
         const intent = ++this.#intent;
         const resume = (): void => {
             if (this.#intent !== intent || this.#phase !== "open" || this.#admissionOpen) return;
-            const unpairUnsafe = this.#generation.unpairUnsafe;
+            const unpairUnsafe = preserveUnpairUnsafe && this.#generation.unpairUnsafe;
             this.#generation = this.#newGeneration(unpairUnsafe);
             this.#admissionOpen = true;
         };
@@ -463,8 +577,19 @@ export class RcsSender {
     }
 
     #newGeneration(unpairUnsafe = false): RcsSenderGeneration {
+        let retired = false;
+        let resolveRetirement!: () => void;
+        const retirement = new Promise<void>(resolve => {
+            resolveRetirement = resolve;
+        });
         return {
             controller: new AbortController(),
+            retirement,
+            retire: () => {
+                if (retired) return;
+                retired = true;
+                resolveRetirement();
+            },
             physical: new Set(),
             pending: new Set(),
             forceLifecycleSettlement: new Set(),
@@ -896,8 +1021,10 @@ export class RcsSender {
 
     /**
      * Capture sender ownership before a staged payload is read. `preparation` is deliberately
-     * separate from the forceable caller outcome so the staging owner can wait until the bytes are
-     * detached, while `physical` keeps capacity charged if fetch/body cancellation is ignored.
+     * separate from the forceable caller outcome so the staging owner can wait until the raw loader
+     * has stopped touching its source. The generation owns a bounded mutation barrier so lifecycle
+     * drain cannot hang on a cancellation-ignoring loader; returned `physical` composes that barrier
+     * with truthful raw preparation so shared media capacity is not released prematurely.
      */
     sendPreparedMedia(input: RcsPreparedMediaSendInput): RcsPreparedMediaSendAttempt {
         let resolvePreparation!: () => void;
@@ -909,39 +1036,116 @@ export class RcsSender {
         // The gateway observes this barrier, but contain a contract-violating ignored attempt too.
         void preparation.catch(() => undefined);
 
-        const attempt = this.#runOwnedAttempt(
-            async (generation, dispatch) => {
-                let dataBase64: string;
+        const attempt = this.#runOwnedAttempt(async (generation, dispatch) => {
+            let dataBase64!: string;
+            let rawPreparation: Promise<string> | undefined;
+            let preparationDetached = false;
+            const deadlineController = new AbortController();
+            const timeoutError = mediaPreparationTimedOut();
+            let deadlineExpired = false;
+            let interruptionSettled = false;
+            let resolveInterruption!: (result: { kind: "deadline" } | { kind: "lifecycle" }) => void;
+            const interruption = new Promise<{ kind: "deadline" } | { kind: "lifecycle" }>(resolve => {
+                resolveInterruption = resolve;
+            });
+            const interrupt = (result: { kind: "deadline" } | { kind: "lifecycle" }): void => {
+                if (interruptionSettled) return;
+                interruptionSettled = true;
+                resolveInterruption(result);
+            };
+            const onLifecycleAbort = (): void => interrupt({ kind: "lifecycle" });
+            const preparationSignal = AbortSignal.any([generation.controller.signal, deadlineController.signal]);
+            generation.controller.signal.addEventListener("abort", onLifecycleAbort, { once: true });
+            const timeout = setTimeout(() => {
+                deadlineExpired = true;
+                // Establish the fixed logical result before best-effort cancellation can make an
+                // abort-aware loader reject with its own environment-specific error.
+                interrupt({ kind: "deadline" });
                 try {
-                    this.#assertBeforeDispatch(generation);
-                    dataBase64 = await input.prepareDataBase64(() =>
-                        this.#assertBeforeDispatch(generation)
-                    );
-                    this.#assertBeforeDispatch(generation);
-                    input.beforeDispatch?.();
-                } catch (error) {
-                    const failure = this.#owns(generation) ? error : this.#lifecycleError(dispatch);
+                    deadlineController.abort(timeoutError);
+                } catch {
+                    // The deadline already revoked dispatch authority; cancellation is advisory.
+                }
+            }, this.#mediaPreparationTimeoutMs);
+            timeout.unref?.();
+
+            const assertPreparationCurrent = (): void => {
+                // Preserve lifecycle ownership precedence when both authorities are stale.
+                this.#assertBeforeDispatch(generation);
+                if (deadlineExpired) throw timeoutError;
+            };
+            const settlePreparationAfterRaw = (failure: unknown): void => {
+                const raw = rawPreparation;
+                if (!raw) {
                     rejectPreparation(failure);
+                    return;
+                }
+                // This is intentionally not the logical deadline. Staging cleanup must remain
+                // blocked until a cancellation-ignoring loader physically releases its source.
+                void raw.then(
+                    () => rejectPreparation(failure),
+                    () => rejectPreparation(failure)
+                );
+            };
+
+            try {
+                assertPreparationCurrent();
+                rawPreparation = Promise.resolve().then(() => {
+                    assertPreparationCurrent();
+                    return input.prepareDataBase64(assertPreparationCurrent, preparationSignal);
+                });
+                const winner = await Promise.race([
+                    rawPreparation.then(
+                        prepared => ({ kind: "prepared" as const, dataBase64: prepared }),
+                        error => ({ kind: "failed" as const, error })
+                    ),
+                    interruption
+                ]);
+                if (winner.kind === "deadline" || winner.kind === "lifecycle") {
+                    const failure =
+                        winner.kind === "deadline" && this.#owns(generation)
+                            ? timeoutError
+                            : this.#lifecycleError(dispatch);
+                    preparationDetached = true;
+                    settlePreparationAfterRaw(failure);
                     throw failure;
                 }
+                if (winner.kind === "failed") throw winner.error;
 
-                // Promise reactions cannot interleave before #sendMediaOwned enters its own final
-                // pre-dispatch fence, so a successful barrier means staged bytes may be unlinked.
-                resolvePreparation();
-                return this.#sendMediaOwned(
-                    generation,
-                    dispatch,
-                    input.conversationID,
-                    input.text,
-                    input.fileName,
-                    input.mimeType,
-                    dataBase64,
-                    input.tmpID
-                );
-            },
-            rejectPreparation
-        );
-        return { preparation, outcome: attempt.outcome, physical: attempt.physical };
+                assertPreparationCurrent();
+                input.beforeDispatch?.();
+                dataBase64 = winner.dataBase64;
+            } catch (error) {
+                if (preparationDetached) throw error;
+                const failure = this.#owns(generation) ? error : this.#lifecycleError(dispatch);
+                rejectPreparation(failure);
+                throw failure;
+            } finally {
+                clearTimeout(timeout);
+                generation.controller.signal.removeEventListener("abort", onLifecycleAbort);
+            }
+
+            // Promise reactions cannot interleave before #sendMediaOwned enters its own final
+            // pre-dispatch fence, so a successful barrier means staged bytes may be unlinked.
+            resolvePreparation();
+            return this.#sendMediaOwned(
+                generation,
+                dispatch,
+                input.conversationID,
+                input.text,
+                input.fileName,
+                input.mimeType,
+                dataBase64,
+                input.tmpID
+            );
+        }, rejectPreparation);
+        const physical = Promise.allSettled([preparation, attempt.physical]).then(([, mutation]) => {
+            if (mutation.status === "fulfilled") return mutation.value;
+            throw mutation.reason;
+        });
+        // The gateway observes this composite, but contain a contract-violating ignored attempt too.
+        void physical.catch(() => undefined);
+        return { preparation, outcome: attempt.outcome, physical };
     }
 
     async #sendMediaOwned(

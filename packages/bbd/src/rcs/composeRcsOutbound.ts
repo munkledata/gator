@@ -6,10 +6,13 @@ import { RcsSender, type RcsSidecarSource } from "./RcsSender";
 export interface RcsOutboundSidecar extends RcsSidecarSource {
     isAvailable(): boolean;
     isRunning(): boolean;
+    admissionGeneration(): number;
 }
 
 export interface RcsOutboundCompositionOptions {
     enabled: () => boolean;
+    /** Process-local proof that cached identifiers belong to the currently paired phone. */
+    identityReady: () => boolean;
     emitToAuthed: (event: string, data: unknown) => void;
     webhook: Pick<WebhookSubscriber, "onEvent">;
     /** Deliver the same error DTO to registered devices that were not socket-connected. */
@@ -28,7 +31,8 @@ export interface RcsOutboundComposition {
         chatGuid: string,
         errorCode: number,
         retryable?: boolean,
-        attemptGuid?: string
+        attemptGuid?: string,
+        clientAttemptGeneration?: number
     ): void;
 }
 
@@ -57,9 +61,16 @@ export function composeRcsOutbound(
             sidecar = candidate;
         },
         isAvailable: () => sidecar?.isAvailable() ?? false,
-        isReady: () => sidecar?.isRunning() ?? false,
+        isReady: () => Boolean(sidecar?.isRunning() && options.identityReady()),
         isActive: () => Boolean(options.enabled() && sender),
-        emitSendError(tempGuid, chatGuid, errorCode, retryable = false, attemptGuid) {
+        emitSendError(
+            tempGuid,
+            chatGuid,
+            errorCode,
+            retryable = false,
+            attemptGuid,
+            clientAttemptGeneration
+        ) {
             // `retryable` is true only when dispatch provably never began. Ambiguous send failures
             // and delivery-phase failures remain false so callers retain their idempotency entry.
             const dto = {
@@ -69,7 +80,10 @@ export function composeRcsOutbound(
                 error: errorCode || 1,
                 isFromMe: true,
                 retryable,
-                ...(attemptGuid ? { attemptGuid } : {})
+                ...(attemptGuid ? { attemptGuid } : {}),
+                ...(attemptGuid && clientAttemptGeneration !== undefined
+                    ? { clientAttemptGeneration }
+                    : {})
             };
             // Preserve the established fanout boundary: the socket gets this exact object first;
             // a synchronous socket failure prevents webhook delivery rather than changing order.

@@ -36,6 +36,8 @@ import {
     deleteScheduledMessage,
     listChatsForScheduling,
     listScheduledMessages,
+    SCHEDULED_MESSAGE_TIMEOUT_MESSAGE,
+    SCHEDULED_MESSAGE_VISIBLE_TIMEOUT_MS,
     updateScheduledMessage,
     type CreateScheduledMessageInput,
     type UpdateScheduledMessageInput
@@ -56,20 +58,24 @@ beforeEach(() => vi.clearAllMocks());
 
 describe("ScheduledMessagesApi", () => {
     it("delegates hydrated chat loading to the zero-argument strict shared client", async () => {
-        const chats: SchedulingChatsResult["chats"] = [{
-            guid: "iMessage;-;chat123",
-            chatIdentifier: "chat123",
-            displayName: null,
-            style: 43,
-            isArchived: false,
-            groupId: "group123",
-            participants: [{
-                address: "+15550001111",
-                country: "US",
-                uncanonicalizedId: null,
-                service: "iMessage"
-            }]
-        }];
+        const chats: SchedulingChatsResult["chats"] = [
+            {
+                guid: "iMessage;-;chat123",
+                chatIdentifier: "chat123",
+                displayName: null,
+                style: 43,
+                isArchived: false,
+                groupId: "group123",
+                participants: [
+                    {
+                        address: "+15550001111",
+                        country: "US",
+                        uncanonicalizedId: null,
+                        service: "iMessage"
+                    }
+                ]
+            }
+        ];
         const result: SchedulingChatsResult = { chats };
         queryChatsMock.mockResolvedValue(result);
 
@@ -123,6 +129,33 @@ describe("ScheduledMessagesApi", () => {
         expect(requestMock).not.toHaveBeenCalled();
     });
 
+    it("bounds a never-settling create while keeping its late physical result observed", async () => {
+        vi.useFakeTimers();
+        let resolveCreate!: (value: ReturnType<typeof message>) => void;
+        const physical = new Promise<ReturnType<typeof message>>(resolve => {
+            resolveCreate = resolve;
+        });
+        createScheduledMessageMock.mockReturnValue(physical);
+        const input: CreateScheduledMessageInput = {
+            chatGuid: "iMessage;-;+15551234567",
+            text: "Hello later",
+            scheduledFor: 4_086_144_000_000
+        };
+
+        try {
+            const request = createScheduledMessage(input);
+            const rejection = expect(request).rejects.toThrow(SCHEDULED_MESSAGE_TIMEOUT_MESSAGE);
+            await vi.advanceTimersByTimeAsync(SCHEDULED_MESSAGE_VISIBLE_TIMEOUT_MS);
+            await rejection;
+
+            resolveCreate(message());
+            await Promise.resolve();
+            expect(createScheduledMessageMock).toHaveBeenCalledTimes(1);
+        } finally {
+            vi.useRealTimers();
+        }
+    });
+
     it("delegates update with the URL id merged into the shared input and preserves the result", async () => {
         const input: UpdateScheduledMessageInput = {
             text: "Edited later",
@@ -159,13 +192,14 @@ describe("ScheduledMessagesApi", () => {
         createScheduledMessageMock.mockRejectedValueOnce(createFailure);
         updateScheduledMessageMock.mockRejectedValueOnce(updateFailure);
 
-        await expect(createScheduledMessage({
-            chatGuid: "iMessage;-;+15551234567",
-            text: "Hello later",
-            scheduledFor: 4_086_144_000_000
-        })).rejects.toBe(createFailure);
-        await expect(updateScheduledMessage(UUID_ONE, { text: "Edited" }))
-            .rejects.toBe(updateFailure);
+        await expect(
+            createScheduledMessage({
+                chatGuid: "iMessage;-;+15551234567",
+                text: "Hello later",
+                scheduledFor: 4_086_144_000_000
+            })
+        ).rejects.toBe(createFailure);
+        await expect(updateScheduledMessage(UUID_ONE, { text: "Edited" })).rejects.toBe(updateFailure);
         expect(requestMock).not.toHaveBeenCalled();
     });
 

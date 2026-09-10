@@ -9,7 +9,11 @@
  * strings map onto the boolean/date `MessageV1` fields the app reads.
  */
 import type { AttachmentV1, ChatV1, HandleV1, MessageV1 } from "@bluebubbles/protocol";
-import type { RcsSidecarAttachment, RcsSidecarConversation, RcsSidecarMessage } from "./rcsTypes";
+import type {
+    CachedRcsSidecarMessage,
+    RcsSidecarAttachment,
+    RcsSidecarConversation
+} from "./rcsTypes";
 
 /** The service label RCS chats/handles carry on the wire (the app switches on it). */
 export const RCS_SERVICE = "RCS";
@@ -140,10 +144,19 @@ export function rcsStatusFields(status: string, timestampMs: number, senderIsMe:
  * are always carried (possibly `[]`) so the app can render media. `chats` is attached only
  * when the caller supplies the resolved chat DTO; `handle` is the sender (null for from-me).
  */
-export function mapRcsMessageToMessageV1(msg: RcsSidecarMessage, chat?: ChatV1): MessageV1 {
+export function mapRcsMessageToMessageV1(msg: CachedRcsSidecarMessage, chat?: ChatV1): MessageV1 {
     const sf = rcsStatusFields(msg.status, msg.timestampMs, msg.senderIsMe);
+    const outboundAttempt = msg.senderIsMe ? msg.outboundAttempt : undefined;
     const out: MessageV1 = {
         guid: rcsMessageGuid(msg.messageID),
+        ...(outboundAttempt
+            ? {
+                  isFromMe: true as const,
+                  tempGuid: outboundAttempt.tempGuid,
+                  attemptGuid: outboundAttempt.attemptGuid,
+                  clientAttemptGeneration: outboundAttempt.clientAttemptGeneration
+              }
+            : { isFromMe: msg.senderIsMe }),
         originalROWID: null,
         text: msg.text ? msg.text : null,
         subject: null,
@@ -154,7 +167,6 @@ export function mapRcsMessageToMessageV1(msg: RcsSidecarMessage, chat?: ChatV1):
         // RCS/SMS/MMS has no unsend, so retraction never applies (matches the frozen contract's
         // number | null shape without leaking an iMessage-only concept onto a bridged message).
         dateRetracted: null,
-        isFromMe: msg.senderIsMe,
         isDelivered: sf.isDelivered,
         isRead: sf.isRead,
         isSent: sf.isSent,
@@ -170,6 +182,7 @@ export function mapRcsMessageToMessageV1(msg: RcsSidecarMessage, chat?: ChatV1):
         balloonBundleId: null,
         expressiveSendStyleId: null,
         threadOriginatorGuid: null,
+        threadOriginatorPart: null,
         partCount: null,
         attachments: msg.attachments.map(mapRcsAttachment),
         handle: msg.senderIsMe ? null : rcsHandle(msg.sender)

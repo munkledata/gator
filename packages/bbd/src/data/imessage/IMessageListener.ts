@@ -20,9 +20,16 @@ export interface IMessageListenerStatus {
     deletionReadFailed: boolean;
     pollFailed: boolean;
     cursorSaveFailed: boolean;
+    pollOverdue: boolean;
+}
+
+export interface IMessageListenerOptions {
+    /** Injectable monotonic clock for deterministic poll-age health checks. */
+    now?: () => number;
 }
 
 const asNumber = (v: unknown): number => (typeof v === "number" ? v : 0);
+const IMESSAGE_POLL_OVERDUE_MS = 15_000;
 
 /**
  * Turns chat.db deltas into domain events.
@@ -46,8 +53,13 @@ export class IMessageListener {
     readonly #bus: EventBus<DomainEvents>;
     readonly #logger: Logger;
     readonly #observeDeletedMessages: DeletionObservationWriter | undefined;
+    readonly #now: () => number;
     #cursor: Cursor = INITIAL_CURSOR;
     #pollTail: Promise<void> = Promise.resolve();
+    #pollExecuting = false;
+    #activePollStartedAt: number | null = null;
+    #lastActivePollClockAt: number | null = null;
+    #pollTimingUnreliable = false;
     #messageReadFailed = false;
     #deletionReadFailed = false;
     #pollFailed = false;
@@ -59,7 +71,8 @@ export class IMessageListener {
         bus: EventBus<DomainEvents>,
         logger: Logger,
         deletedReader?: DeletedMessageReader,
-        observeDeletedMessages?: DeletionObservationWriter
+        observeDeletedMessages?: DeletionObservationWriter,
+        options: IMessageListenerOptions = {}
     ) {
         this.#reader = reader;
         this.#cursorStore = cursorStore;
@@ -67,6 +80,7 @@ export class IMessageListener {
         this.#logger = logger.child({ component: "IMessageListener" });
         this.#deletedReader = deletedReader;
         this.#observeDeletedMessages = observeDeletedMessages;
+        this.#now = options.now ?? (() => performance.now());
     }
 
     async init(): Promise<void> {
@@ -77,26 +91,49 @@ export class IMessageListener {
         return this.#cursor;
     }
 
-    /** Retained poll outcomes only; no database, cursor-store, or event-bus work. */
+    /** Retained poll outcomes and age only; no database, cursor-store, or event-bus work. */
     status(): IMessageListenerStatus {
+        let pollOverdue = false;
+        if (this.#pollExecuting) {
+            const now = this.#readClock();
+            if (
+                this.#pollTimingUnreliable ||
+                this.#activePollStartedAt === null ||
+                now === null ||
+                this.#lastActivePollClockAt === null ||
+                now < this.#lastActivePollClockAt
+            ) {
+                this.#pollTimingUnreliable = true;
+                pollOverdue = true;
+            } else {
+                this.#lastActivePollClockAt = now;
+                pollOverdue = now - this.#activePollStartedAt >= IMESSAGE_POLL_OVERDUE_MS;
+            }
+        }
         return {
             messageReadFailed: this.#messageReadFailed,
             deletionReadFailed: this.#deletionReadFailed,
             pollFailed: this.#pollFailed,
-            cursorSaveFailed: this.#cursorSaveFailed
+            cursorSaveFailed: this.#cursorSaveFailed,
+            pollOverdue
         };
     }
 
     /** Read the delta since the cursor, emit events, advance + persist the cursor. */
     poll(): Promise<number> {
-        const result = this.#pollTail.then(() => this.#pollOnce());
+        const result = this.#pollTail.then(() => {
+            this.#recordPollStart();
+            return this.#pollOnce();
+        });
         const observed = result.then(
             count => {
                 this.#pollFailed = false;
+                this.#recordPollSettlement();
                 return count;
             },
             error => {
                 this.#pollFailed = true;
+                this.#recordPollSettlement();
                 throw error;
             }
         );
@@ -106,6 +143,30 @@ export class IMessageListener {
             () => undefined
         );
         return observed;
+    }
+
+    #readClock(): number | null {
+        try {
+            const now = this.#now();
+            return Number.isFinite(now) ? now : null;
+        } catch {
+            return null;
+        }
+    }
+
+    #recordPollStart(): void {
+        const startedAt = this.#readClock();
+        this.#pollExecuting = true;
+        this.#activePollStartedAt = startedAt;
+        this.#lastActivePollClockAt = startedAt;
+        this.#pollTimingUnreliable = startedAt === null;
+    }
+
+    #recordPollSettlement(): void {
+        this.#pollExecuting = false;
+        this.#activePollStartedAt = null;
+        this.#lastActivePollClockAt = null;
+        this.#pollTimingUnreliable = false;
     }
 
     /** Settle only after every poll admitted before watcher shutdown has finished its physical work. */

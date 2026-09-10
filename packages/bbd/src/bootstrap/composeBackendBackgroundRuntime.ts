@@ -31,6 +31,7 @@ export interface BackendBackgroundRuntimeOptions {
     readAutoStartReconciler: SystemRuntimeCompositionOptions["readAutoStartReconciler"];
     rcsSidecar: RcsControlRuntimeOptions["sidecar"];
     rcsEnabled: RcsControlRuntimeOptions["enabled"];
+    rcsPhoneEpochGate: RcsControlRuntimeOptions["phoneEpochGate"];
     rcsCache: RcsControlRuntimeOptions["cache"];
     rcsSender: RcsControlRuntimeOptions["sender"];
     rcsMedia: Pick<RcsMediaComposition, "mediaCache">;
@@ -58,6 +59,30 @@ export interface BackendBackgroundRuntimeComposition {
     readPath: ReadPathComposition;
 }
 
+type RcsDeliveryErrorForwarderOptions = Pick<
+    BackendBackgroundRuntimeOptions,
+    "emitRcsSendError" | "releaseFailedRcsAttempt"
+>;
+
+/** Preserve the listener's exact attempt identity while releasing and publishing a terminal failure. */
+export function composeRcsDeliveryErrorForwarder(
+    options: RcsDeliveryErrorForwarderOptions
+): NonNullable<RcsControlRuntimeOptions["fanout"]["sendError"]> {
+    return (bubbleGuid, chatGuid, errorCode, attemptGuid, clientAttemptGeneration) => {
+        // A downstream delivery failure proves this physical attempt is terminal. Release its
+        // exact reservation before fanout so a retry can reserve a fresh attempt id.
+        if (attemptGuid) options.releaseFailedRcsAttempt(bubbleGuid, attemptGuid);
+        options.emitRcsSendError(
+            bubbleGuid,
+            chatGuid,
+            errorCode,
+            false,
+            attemptGuid,
+            clientAttemptGeneration
+        );
+    };
+}
+
 /** Compose post-sidecar system, RCS-control, and iMessage read-path owners in order. */
 export function composeBackendBackgroundRuntime(
     options: BackendBackgroundRuntimeOptions
@@ -74,6 +99,8 @@ export function composeBackendBackgroundRuntime(
     const rcsControlRuntime = composeRcsControlRuntime({
         sidecar: options.rcsSidecar,
         enabled: options.rcsEnabled,
+        configEvents: options.configBus,
+        phoneEpochGate: options.rcsPhoneEpochGate,
         cache: options.rcsCache,
         sender: options.rcsSender,
         media: options.rcsMedia.mediaCache,
@@ -83,18 +110,7 @@ export function composeBackendBackgroundRuntime(
             notify: options.notifications.pushMessage,
             // RCS typing retains the exact validated helper relay used by both private transports.
             relayEvent: options.helperEvents.relayEvent,
-            sendError: (bubbleGuid, chatGuid, errorCode, attemptGuid) => {
-                // A downstream delivery failure proves this physical attempt is terminal. Release
-                // its exact reservation before fanout so a retry can reserve a fresh attempt id.
-                if (attemptGuid) options.releaseFailedRcsAttempt(bubbleGuid, attemptGuid);
-                options.emitRcsSendError(
-                    bubbleGuid,
-                    chatGuid,
-                    errorCode,
-                    false,
-                    attemptGuid
-                );
-            }
+            sendError: composeRcsDeliveryErrorForwarder(options)
         },
         notifyBridgeDown: options.notifications.pushBridgeAlert,
         reconcileEnabled: options.reconcileEnabled,

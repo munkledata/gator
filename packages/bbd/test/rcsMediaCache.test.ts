@@ -259,6 +259,8 @@ test("ensureCached serves a hit without re-fetching (lazy path shares the cache)
         assert.equal(first?.source, "memory", "miss returns freshly-fetched bytes");
         if (first?.source === "memory") assert.equal(first.bytes.toString(), "BYTES");
         assert.equal(calls.length, 1);
+        cache.revoke();
+        assert.equal(cache.isCached(ATT.mediaID), true, "revocation preserves same-phone reusable disk bytes");
         const second = await cache.ensureCached(ATT);
         assert.equal(second?.source, "disk", "hit returns an already-open disk stream");
         if (second?.source === "disk") {
@@ -272,7 +274,7 @@ test("ensureCached serves a hit without re-fetching (lazy path shares the cache)
     }
 });
 
-test("clear is a write barrier for a lazy fetch that started before it", async () => {
+test("revoke is a write barrier for a lazy fetch that started before it", async () => {
     const cacheDir = tmpDir();
     let releaseFetch!: () => void;
     const fetchGate = new Promise<void>(resolve => {
@@ -296,16 +298,12 @@ test("clear is a write barrier for a lazy fetch that started before it", async (
         const pendingRead = cache.ensureCached(ATT);
         await waitFor(() => fetchStarted);
 
-        assert.deepEqual(cache.clear(), {
-            removed: 0,
-            bytesFreed: 0,
-            remaining: { count: 0, size: 0 }
-        });
+        cache.revoke();
         releaseFetch();
 
         const result = await pendingRead;
-        assert.equal(result, null, "clear revokes the request that initiated the pre-clear fetch");
-        assert.deepEqual(cache.info(), { count: 0, size: 0 }, "the pre-clear fetch must not repopulate the cache");
+        assert.equal(result, null, "revoke retires the request that initiated the old-generation fetch");
+        assert.deepEqual(cache.info(), { count: 0, size: 0 }, "the retired fetch must not populate the cache");
         assert.equal(cache.isCached(ATT.mediaID), false);
     } finally {
         releaseFetch();
@@ -313,7 +311,7 @@ test("clear is a write barrier for a lazy fetch that started before it", async (
     }
 });
 
-test("clear cancels queued prefetches and blocks an active prefetch from writing later", async () => {
+test("revoke cancels queued prefetches and blocks an active prefetch from writing later", async () => {
     const cacheDir = tmpDir();
     const active: StoredRcsAttachment = { ...ATT, mediaID: "media-active" };
     const queued: StoredRcsAttachment = { ...ATT, mediaID: "media-queued" };
@@ -348,13 +346,13 @@ test("clear cancels queued prefetches and blocks an active prefetch from writing
         cache.prefetch(queued.mediaID);
         await waitFor(() => calls.length === 1);
 
-        cache.clear();
+        cache.revoke();
         releaseFetch();
         await cache.stop();
 
         assert.equal(calls.length, 1, "the queued pre-clear job never starts");
         assert.equal(bodyRead, false, "revocation avoids reading the retired response body");
-        assert.deepEqual(cache.info(), { count: 0, size: 0 }, "the active pre-clear job cannot write after clear");
+        assert.deepEqual(cache.info(), { count: 0, size: 0 }, "the active retired job cannot write after revoke");
         assert.equal(cache.isCached(active.mediaID), false);
         assert.equal(cache.isCached(queued.mediaID), false);
     } finally {
@@ -383,6 +381,53 @@ test("ensureCached returns null and writes nothing when the sidecar responds non
         assert.equal(calls.length, 1, "attempted the fetch once");
         assert.equal(fs.readdirSync(cacheDir).length, 0, "nothing persisted for unavailable media");
         assert.equal(cache.isCached(ATT.mediaID), false, "not reported cached");
+    } finally {
+        fs.rmSync(cacheDir, { recursive: true, force: true });
+    }
+});
+
+test("media body reads reject no-progress and excessively fragmented streams", async () => {
+    const cacheDir = tmpDir();
+    const reads = [0, 0];
+    const cancelled = [false, false];
+    let responseIndex = 0;
+    const impl = (async () => {
+        const index = responseIndex++;
+        return {
+            ok: true,
+            headers: new Headers(),
+            body: {
+                getReader: () => ({
+                    read: async () => {
+                        reads[index]! += 1;
+                        return {
+                            done: false as const,
+                            value: index === 0 ? new Uint8Array(0) : new Uint8Array([1])
+                        };
+                    },
+                    cancel: async () => {
+                        cancelled[index] = true;
+                    },
+                    releaseLock: () => undefined
+                })
+            }
+        } as unknown as Response;
+    }) as unknown as typeof fetch;
+    const cache = new RcsMediaCache({
+        cacheDir,
+        sidecar: fakeSidecar,
+        lookup: () => ATT,
+        fetchImpl: impl,
+        logger,
+        maxResponseBytes: 32 * 1_024
+    });
+
+    try {
+        assert.equal(await cache.ensureCached(ATT), null);
+        assert.equal(await cache.ensureCached(ATT), null);
+        assert.deepEqual(reads, [1, 16_385]);
+        assert.deepEqual(cancelled, [true, true]);
+        assert.deepEqual(cache.info(), { count: 0, size: 0 });
     } finally {
         fs.rmSync(cacheDir, { recursive: true, force: true });
     }
@@ -705,6 +750,42 @@ test("info and clear report the real on-disk cache and leave unrelated directori
         });
         assert.ok(fs.existsSync(path.join(cacheDir, "unrelated-directory")), "clear never recurses into directories");
     } finally {
+        fs.rmSync(cacheDir, { recursive: true, force: true });
+    }
+});
+
+test("explicit media clear flushes its directory and surfaces an unconfirmed durable deletion", () => {
+    const cacheDir = tmpDir();
+    const cache = new RcsMediaCache({
+        cacheDir,
+        sidecar: fakeSidecar,
+        lookup: () => undefined,
+        logger
+    });
+    const originalFsync = fs.fsyncSync;
+    let fsyncCalls = 0;
+    try {
+        fs.writeFileSync(path.join(cacheDir, "first-phone-media"), "PRIVATE");
+        fs.fsyncSync = fd => {
+            fsyncCalls += 1;
+            originalFsync(fd);
+        };
+        assert.deepEqual(cache.clear(), {
+            removed: 1,
+            bytesFreed: Buffer.byteLength("PRIVATE"),
+            remaining: { count: 0, size: 0 }
+        });
+        assert.equal(fsyncCalls, 1, "clear confirms the media-directory deletion before reporting success");
+
+        fs.writeFileSync(path.join(cacheDir, "second-phone-media"), "PRIVATE");
+        fs.fsyncSync = () => {
+            fsyncCalls += 1;
+            throw new Error("directory flush failed");
+        };
+        assert.throws(() => cache.clear(), /directory flush failed/);
+        assert.equal(fsyncCalls, 2, "a failed durability acknowledgement is not skipped");
+    } finally {
+        fs.fsyncSync = originalFsync;
         fs.rmSync(cacheDir, { recursive: true, force: true });
     }
 });

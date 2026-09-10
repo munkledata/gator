@@ -1,8 +1,9 @@
 import { randomUUID } from "node:crypto";
 import { type ResponseFormat, type ValidStatus, success, failure, ResponseMessage } from "@bluebubbles/protocol";
 import type { Operation, OperationContext } from "./Operation";
-import { authorizeDevicePrincipal, checkApiCredential, RateLimiter } from "./auth";
+import { authorizeDevicePrincipal, checkApiCredentialAsync, RateLimiter } from "./auth";
 import type { AuthPrincipal, DeviceCredentialAuthority } from "./authPrincipal";
+import type { SharedPasswordVerification } from "./sharedPasswordAuthority";
 import {
     IdempotencyCacheError,
     IdempotencyOutcomeUnknownError,
@@ -39,8 +40,10 @@ export class BridgeUnavailableError extends Error {
 }
 
 export interface AuthConfig {
-    /** The configured shared password (the frozen v1 model). */
+    /** Explicit runtime/test plaintext fallback. Packaged production keeps this empty. */
     password: string;
+    /** Versioned, non-recoverable shared-password authority used by packaged production. */
+    verifySharedPassword?: (presented: string | undefined) => Promise<SharedPasswordVerification>;
     /**
      * Explicit compatibility gate for reusable HTTP/Socket query credentials. Undefined remains
      * disabled; only true permits the legacy query transport.
@@ -79,6 +82,8 @@ export interface InvocationRequest {
     trusted?: boolean;
     /** A transport-authenticated principal; avoids repeating password or bearer verification. */
     principal?: AuthPrincipal;
+    /** Optional HTTP-only repair lease metadata. It never participates in authentication. */
+    repairSnapshotToken?: string;
 }
 
 /**
@@ -171,9 +176,7 @@ function readThrownField(value: unknown, key: string): unknown {
 }
 
 export type InternalErrorLogContext =
-    | { kind: "operation"; operationName: string }
-    | { kind: "http-request" }
-    | { kind: "socket-operation" };
+    { kind: "operation"; operationName: string } | { kind: "http-request" } | { kind: "socket-operation" };
 
 /**
  * Build the one public shape used when a reviewed boundary catches an unexpected failure.
@@ -206,8 +209,7 @@ export function createInternalErrorEnvelope(
 }
 
 type OutputContractFailure =
-    | { kind: "schema_mismatch"; issueCount: number; issueCodes: string }
-    | { kind: "schema_callback_failure" };
+    { kind: "schema_mismatch"; issueCount: number; issueCodes: string } | { kind: "schema_callback_failure" };
 
 /** Correlate an output-contract fault without retaining response values, issue paths, or callback errors. */
 function createOutputContractViolationEnvelope(
@@ -290,7 +292,7 @@ function declaredErrorResponse<I, O>(op: Operation<I, O>, error: unknown): Respo
         const message =
             typeof thrownMessage === "string" && publicMessages.includes(thrownMessage)
                 ? thrownMessage
-                : declared.fallbackMessage ?? mapped;
+                : (declared.fallbackMessage ?? mapped);
         return failure(wanted as Exclude<ValidStatus, 200 | 201>, mapped, {
             message,
             type: declared.type,
@@ -305,10 +307,9 @@ function declaredErrorResponse<I, O>(op: Operation<I, O>, error: unknown): Respo
 /** Let an operation's reviewed validation contract own public input-schema failure prose. */
 function declaredInputValidationResponse<I, O>(op: Operation<I, O>): ResponseFormat<never> | undefined {
     try {
-        const declared = op.errors?.find(candidate =>
-            candidate.status === 400 &&
-            candidate.type === "validation" &&
-            candidate.fallbackMessage !== undefined
+        const declared = op.errors?.find(
+            candidate =>
+                candidate.status === 400 && candidate.type === "validation" && candidate.fallbackMessage !== undefined
         );
         if (declared?.type !== "validation" || declared.fallbackMessage === undefined) return undefined;
         return failure(400, ResponseMessage.BAD_REQUEST, {
@@ -331,7 +332,16 @@ function declaredInputValidationResponse<I, O>(op: Operation<I, O>): ResponseFor
 export async function executeOperation<I, O>(
     op: Operation<I, O>,
     req: InvocationRequest,
-    ctx: Omit<OperationContext, "credential" | "trusted" | "rateLimitKey" | "principal">,
+    ctx: Omit<
+        OperationContext,
+        | "credential"
+        | "trusted"
+        | "rateLimitKey"
+        | "principal"
+        | "repairSnapshotToken"
+        | "completeRepairSnapshotPageOnSuccess"
+        | "cancelRepairSnapshotPageOnFailure"
+    >,
     auth: AuthConfig
 ): Promise<ResponseFormat<O>> {
     let principal = req.principal;
@@ -342,12 +352,14 @@ export async function executeOperation<I, O>(
     // compatibility credential here.
     if (op.auth && !req.trusted && principal === undefined) {
         const key = req.rateLimitKey ?? "global";
-        const decision = checkApiCredential(
+        const decision = await checkApiCredentialAsync(
             req.credential,
             auth.password,
             key,
             auth.rateLimiter,
-            auth.deviceCredentials
+            auth.deviceCredentials,
+            op.allowRevokedDeviceCredential === true,
+            auth.verifySharedPassword
         );
         if (decision.result === "ok") {
             principal = decision.principal;
@@ -378,7 +390,8 @@ export async function executeOperation<I, O>(
         const authorization = authorizeDevicePrincipal(
             principal,
             op.deviceScopes,
-            auth.deviceCredentials
+            auth.deviceCredentials,
+            op.allowRevokedDeviceCredential === true
         );
         if (authorization === "unauthorized") return failure(401, ResponseMessage.UNAUTHORIZED);
         if (authorization === "insufficient_scope") {
@@ -406,16 +419,29 @@ export async function executeOperation<I, O>(
     // 3. Handle. Forward the authenticated trust bit and adapter-computed source key so handlers
     // can apply their reviewed policy without trusting request payload data.
     try {
-        const data = await op.handler(
-            {
-                ...ctx,
-                credential: req.credential,
-                trusted: req.trusted,
-                principal,
-                rateLimitKey: req.rateLimitKey ?? "global"
+        let completeRepairSnapshotPage: (() => void) | undefined;
+        let cancelRepairSnapshotPage: (() => void) | undefined;
+        const operationContext: OperationContext = {
+            ...ctx,
+            credential: req.credential,
+            trusted: req.trusted,
+            principal,
+            repairSnapshotToken: req.repairSnapshotToken,
+            completeRepairSnapshotPageOnSuccess: effect => {
+                if (completeRepairSnapshotPage) {
+                    throw new Error("operation registered more than one repair snapshot page completion");
+                }
+                completeRepairSnapshotPage = effect;
             },
-            parsed.data
-        );
+            cancelRepairSnapshotPageOnFailure: effect => {
+                if (cancelRepairSnapshotPage) {
+                    throw new Error("operation registered more than one repair snapshot page cancellation");
+                }
+                cancelRepairSnapshotPage = effect;
+            },
+            rateLimitKey: req.rateLimitKey ?? "global"
+        };
+        const data = await op.handler(operationContext, parsed.data);
         // `await` gives TypeScript `Awaited<O>` while a Zod schema parses to the operation's
         // declared `O`. Operation outputs are value types, so keep that declared type through
         // validation (including schemas that transform or strip fields).
@@ -427,6 +453,7 @@ export async function executeOperation<I, O>(
                 // messages, addresses, tokens, or user-controlled record keys. The operation
                 // name, issue count, and issue codes are sufficient to diagnose schema drift.
                 const codes = [...new Set(checked.error.issues.map(issue => issue.code))].join(",");
+                cancelRepairSnapshotPage?.();
                 return createOutputContractViolationEnvelope(ctx.logger, op.name, {
                     kind: "schema_mismatch",
                     issueCount: checked.error.issues.length,
@@ -440,10 +467,12 @@ export async function executeOperation<I, O>(
         } catch {
             // A custom/async schema callback can itself throw. Treat that as the same server
             // contract fault without reflecting the thrown error or response data to logs.
+            cancelRepairSnapshotPage?.();
             return createOutputContractViolationEnvelope(ctx.logger, op.name, {
                 kind: "schema_callback_failure"
             });
         }
+        completeRepairSnapshotPage?.();
         return success(responseData);
     } catch (e) {
         const classified = classifiedErrorResponse(e);

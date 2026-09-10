@@ -39,6 +39,24 @@ interface OwnDataRecord {
     descriptors: PropertyDescriptorMap;
 }
 
+export const API_READ_VISIBLE_TIMEOUT_MS = 4_000;
+const API_READ_VISIBLE_TIMEOUT = new Error('API read visible timeout');
+
+/** Release read-only UI state without retrying or pretending the physical request was cancelled. */
+const withApiReadVisibleTimeout = async <T,>(request: Promise<T>): Promise<T> => {
+    let timeoutId: ReturnType<typeof setTimeout> | undefined;
+    try {
+        return await Promise.race([
+            request,
+            new Promise<never>((_resolve, reject) => {
+                timeoutId = setTimeout(() => reject(API_READ_VISIBLE_TIMEOUT), API_READ_VISIBLE_TIMEOUT_MS);
+            })
+        ]);
+    } finally {
+        if (timeoutId !== undefined) clearTimeout(timeoutId);
+    }
+};
+
 /** Inspect one plain object without invoking any of its properties or reflecting rejected values. */
 const ownDataRecord = (value: unknown): OwnDataRecord | null => {
     try {
@@ -129,7 +147,7 @@ export const ApiLayout = (): React.JSX.Element => {
         setIsLoading(true);
         setLoadError(null);
         try {
-            const result = await listWebhooks();
+            const result = await withApiReadVisibleTimeout(listWebhooks());
             if (loadGenerationRef.current !== generation) return;
             dispatch(replaceAll(result));
             manualFailureFocusGenerationRef.current = null;
@@ -203,7 +221,7 @@ export const ApiLayout = (): React.JSX.Element => {
         setDocsError(null);
         let objectUrl: string | null = null;
         try {
-            const response = await apiClient.requestJsonDocument('/api/v1/openapi.json');
+            const response = await withApiReadVisibleTimeout(apiClient.requestJsonDocument('/api/v1/openapi.json'));
             const contract = admittedOpenApiDocument(response);
             if (!contract) throw new Error('invalid OpenAPI document');
             const serialized = JSON.stringify(contract, null, 2);

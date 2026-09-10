@@ -12,12 +12,12 @@ items acted on, and the two steps that only you can complete (they need a browse
 
 ## Status
 
-| # | Item | State |
-|---|------|-------|
-| 1 | Google cookies public on GitHub | At the 2026-07-30 checkpoint, rotation/purge proof remained required; current external status is tracked by SEC-12. |
-| 2 | Socket.IO bypassed the admin block | Fixed in code + tests; deployment was still pending at the 2026-07-30 checkpoint. |
-| 3 | Live password in Caddy logs | ✅ Password rotated and verified; logs scrubbed (0 occurrences remain). |
-| — | Recurrence prevention | ✅ Pre-commit secret guard installed (`scripts/check-secrets.mjs`). |
+| #   | Item                               | State                                                                                                               |
+| --- | ---------------------------------- | ------------------------------------------------------------------------------------------------------------------- |
+| 1   | Google cookies public on GitHub    | At the 2026-07-30 checkpoint, rotation/purge proof remained required; current external status is tracked by SEC-12. |
+| 2   | Socket.IO bypassed the admin block | Fixed in code + tests; deployment was still pending at the 2026-07-30 checkpoint.                                   |
+| 3   | Live password in Caddy logs        | ✅ Password rotated and verified; logs scrubbed (0 occurrences remain).                                             |
+| —   | Recurrence prevention              | ✅ Pre-commit secret guard installed (`scripts/check-secrets.mjs`).                                                 |
 
 ---
 
@@ -55,10 +55,10 @@ account. Cookies survive a password change unless you explicitly kill the sessio
 5. Check **https://myaccount.google.com/permissions** for third-party apps you don't recognise.
 6. Re-pair the RCS bridge: sign Firefox on the prod Mac back into `messages.google.com`, then confirm
    the refresh job recovers:
-   ```bash
-   ssh bubbles@100.88.163.43 'tail -5 ~/Library/Logs/gator-rcs-refresh.log'
-   # upgraded helper: healthy line looks like: refresh result=applied stale=false
-   ```
+    ```bash
+    ssh bubbles@100.88.163.43 'tail -5 ~/Library/Logs/gator-rcs-refresh.log'
+    # upgraded helper: healthy line looks like: refresh result=applied stale=false
+    ```
 
 Assume anything that was public between 2026-07-17 and 2026-07-30 has been scraped. Treat the old
 cookies as burned regardless of what the account activity page shows.
@@ -105,11 +105,11 @@ done
 
 Three code changes, each covered by a test that fails without it:
 
-| Change | File |
-|--------|------|
-| `adminOnly: true` on `admin-update-config` | `packages/bbd/src/api/operations/adminOperations.ts` |
-| Admin-path ops are never mounted as socket events | `packages/bbd/src/api/socketAdapter.ts` |
-| Password read live from config, not a boot snapshot | `packages/bbd/src/backend.ts` |
+| Change                                              | File                                                 |
+| --------------------------------------------------- | ---------------------------------------------------- |
+| `adminOnly: true` on `admin-update-config`          | `packages/bbd/src/api/operations/adminOperations.ts` |
+| Admin-path ops are never mounted as socket events   | `packages/bbd/src/api/socketAdapter.ts`              |
+| Password read live from config, not a boot snapshot | `packages/bbd/src/backend.ts`                        |
 
 **At that checkpoint, the running server still had the old code.** The deployment routine recorded
 in the deploy notes was:
@@ -127,11 +127,11 @@ scp dist/Gator-*.dmg bubbles@100.88.163.43:/tmp/
 
 ## 3. Password rotation — done and verified
 
-The old password `Bubbles1701jeff!` appeared **16,690 times** in plaintext across
+The old password `[REDACTED — ROTATED]` appeared **16,690 times** in plaintext across
 `~/caddy/logs/` (8,235 lines in two rotated `.gz` archives, 8,431 in `caddy.err.log`), because the
 phone app sent it as a URL query parameter and Caddy logs full URIs.
 
-**A finding worth remembering:** rotating the password in the dashboard *did not revoke it*. The
+**A finding worth remembering:** rotating the password in the dashboard _did not revoke it_. The
 daemon captured `auth.password` once at boot, so the leaked password kept working. Confirmed live
 on prod:
 
@@ -140,7 +140,11 @@ after set-config, before restart:   OLD password -> 200   NEW password -> 401
 after restarting Gator:             OLD password -> 401   NEW password -> 200
 ```
 
-The `backend.ts` fix above makes rotation take effect immediately, with no restart.
+That live result records the older build's behavior. Current dashboard-backed builds read the saved
+password live for new HTTP checks and disconnect existing shared-password Socket.IO sessions when
+the durable change commits. Restart remains a safe defense-in-depth response for this kind of
+credential exposure, and is required if the installed build is old or has not been verified to have
+the current revocation behavior.
 
 Scrub result — only the matching lines were removed, archives remain valid gzip:
 
@@ -175,5 +179,5 @@ adds a cookie jar, PEM private key, cloud token, or a banned filename (`cookies.
 `npm test`). Verified end-to-end: a staged PEM key blocks the commit; `--no-verify` still lets a
 human through deliberately.
 
-Every rule requires an actual *value*, not just a well-known key name, so files that legitimately
+Every rule requires an actual _value_, not just a well-known key name, so files that legitimately
 discuss these keys (`config/sanitize.ts`, the audit reports, the tests) don't trip it.
