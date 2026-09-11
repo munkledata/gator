@@ -5135,7 +5135,9 @@ arbitrary Host without Origin remained accepted for native clients as documented
 socket policy, bounded outbound requests, Firebase/OAuth response handling, static serving, and
 generic error envelopes passed **91/91**. These results supply the measured/documented transport
 cutover and the final focused aggregate evidence required by this parent. Broader release signing,
-hosted-CI, and full packaged-live-session work remains under its own parents rather than SEC-16.
+hosted-CI, and full packaged-live-session work remains under its own parents rather than SEC-16. The
+privacy-safe environment, results, explicit focused command, and live-probe definition are retained in
+`docs/LIVE_SECURITY_VALIDATION_2026-09-10.md`.
 
 ---
 
@@ -5547,6 +5549,21 @@ messages or credentials into the repository.
 **Done when:** each item has reproducible evidence in a dated validation report and every failure has a
 new tracked work item rather than an optimistic documentation update.
 
+**Current-Mac checkpoint (2026-09-10):** The exact packaged source and current Play Android candidate
+completed fresh scoped enrollment and sync, authenticated HTTP and Socket.IO operations, attachment
+metadata/range transport, foreground/background/process-wake test notifications, revocation
+suppression, destructive client disconnect, and replacement pairing. This materially strengthens the
+client/push portion but does not substitute for a newly arriving iMessage fanned out exactly once over
+socket, webhook, and push. A subsequent temporary exact-label LaunchAgent drill started the installed
+package under launchd, returned healthy service, preserved the sealed device envelope and saved
+configuration, produced no Keychain/SecurityAgent failure, and delivered a newly timestamped encrypted
+test notification to the Samsung. Cleanup removed the exact job and restored a normal healthy launch
+without leaving a plist or changing pairing state. This closes the current-package launchd/Keychain
+seam, although it must be repeated on the final Developer-ID-signed candidate and did not perform a
+literal logout/login cycle. The public zrok hop, injected `chat.db`/helper failure recovery, aggregate
+watchdog behavior, and historical-host owner dispositions remain. Sanitized commands and evidence are
+in `docs/LIVE_SECURITY_VALIDATION_2026-09-10.md`; LIVE-01 therefore remains unchecked.
+
 ### [x] LIVE-02 — Pin Apple Send Later behavior — P2, M, [prod-mac]
 
 - Observe `schedule_type`, `schedule_state`, and date transitions at creation and send time.
@@ -5709,6 +5726,15 @@ remains. DOC-03 stays unchecked for final commands after the trusted release wor
 a matching binary-and-state rollback, credential/public-ingress incident drill, RCS recovery drill,
 any owner-adopted watchdog drill, and clean-Mac signed artifact acceptance. The current-Mac stopped
 whole-state backup/restore drill is recorded in the dated live-host report.
+
+**Current-Mac checkpoint (2026-09-10):** The scoped-credential half of the incident drill now has
+live evidence: an active credential and socket were revoked, the stored push target disappeared, the
+old HTTP request and a fresh Socket.IO attempt using the revoked bearer failed, and a later test
+notification had zero recipients. The replacement pairing proved recovery without restoring the
+revoked identity. The public-ingress
+shutdown half, matching binary-and-state rollback, RCS recovery, any retained watchdog drill, trusted
+release execution, and clean-Mac Developer-ID/notarized/stapled acceptance remain. See
+`docs/LIVE_SECURITY_VALIDATION_2026-09-10.md`; DOC-03 remains unchecked.
 
 ### [ ] DOC-04 — Close this plan with evidence — P2, ongoing
 
@@ -22594,6 +22620,13 @@ open**.
 ---
 
 ## 2026-08-30 macOS Dock activation-policy reliability (partial evidence)
+
+**Full ref re-audit (2026-09-10):** A content-based review of all 58 non-symbolic refs that are not
+ancestors of current local `master` found no branch that should be merged wholesale. Rewritten-history
+trees, stable patch IDs, and current-source review account for the retained behavior. One apparently
+complete missing voice-message conversion was preserved as an explicitly deferred product decision;
+it is not silently treated as merged remediation code. The dated ref/tip/tree snapshot and every
+disposition are in `docs/UNMERGED_BRANCH_AUDIT_2026-09-10.md`.
 
 Commit `c8c7eb219a245cea213d3481cdaa1552ec9aef8e` adapts the one current-code improvement retained from
 the historical branch audit instead of merging that branch wholesale. The Electron shell now uses

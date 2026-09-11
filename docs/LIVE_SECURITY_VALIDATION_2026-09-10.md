@@ -90,6 +90,109 @@ Six focused suites covering socket policy, outbound request bounds, Firebase set
 and generic framework errors passed **91/91** in 4.4 seconds. This closes the transport-removal,
 Origin/Host, bounded-request, OAuth, static-path, and generic-error residuals owned by SEC-16.
 
+### Sanitized command record
+
+The focused selection above is reproduced by this repository-root command. The six explicit files
+contain 8, 21, 37, 6, 12, and 7 cases respectively, totaling 91:
+
+```sh
+node_modules/.bin/tsx --test \
+  packages/bbd/test/socketPolicy.test.ts \
+  packages/bbd/test/outboundRequest.test.ts \
+  packages/bbd/test/firebaseSetup.test.ts \
+  packages/bbd/test/firebaseSetupRoutes.test.ts \
+  packages/bbd/test/staticUi.test.ts \
+  packages/bbd/test/frameworkErrors.test.ts
+```
+
+A documentation-boundary repeat on 2026-09-10 passed **91**, failed **0**, and finished in 4.1
+seconds under the current shell's Node 26.8.2. That repeat confirms the literal command and unchanged
+source behavior; it is not a substitute for the exact Node 24.19.0 hosted release gate.
+
+The live HTTP scope matrix was executed from an in-memory Node session with the base URL and bearer
+held outside URLs and process arguments. This is the retained, privacy-safe probe definition; the
+actual private address and one-time bearer were deliberately omitted and later cleared:
+
+```js
+const probes = [
+  ["GET", "/api/v1/server/info", 200],
+  ["GET", "/api/v1/admin/device-credentials", 403],
+  ["POST", "/api/v1/admin/device-credentials/issue", 403],
+  ["GET", "/api/v1/webhook", 403],
+  ["POST", "/api/v1/webhook", 403],
+  ["DELETE", "/api/v1/webhook/nonexistent-sec04", 403],
+  ["GET", "/api/v1/config", 403],
+  ["GET", "/api/v1/config/snapshot", 403],
+  ["POST", "/api/v1/admin/config", 403],
+  ["GET", "/api/v1/devices", 403],
+  ["DELETE", "/api/v1/devices/00000000-0000-4000-8000-000000000001", 403]
+];
+```
+
+The Socket.IO checks used the same in-memory bearer only through `auth.token`. The attachment check
+used the authenticated attachment metadata operation followed by an HTTP `Range: bytes=0-0` read.
+The Engine.IO/Host/Origin matrix used unauthenticated polling handshakes plus raw HTTP for duplicated
+and malformed `Host` fields. In each case, only the status, fixed error type, and header presence were
+retained; response bodies, private coordinates, identifiers, and user data were not logged.
+
+## LIVE-01 — partial launchd/Keychain closure
+
+The saved Auto Start method was `unset`; no Gator LaunchAgent job, plist, partial plist, or retired
+watchdog existed before the drill. The live database had one bound Android device with a nonempty V1
+at-rest push-key envelope, so this run could prove Keychain-backed use rather than only process
+startup. V1 names the Keychain-backed vault envelope stored in SQLite; the Android candidate
+separately uses the V3 encrypted push wire protocol.
+
+The current `AutoStartService` created a temporary `com.gator.server.plist` without changing saved
+configuration. It was a current-user-owned, regular, single-link `0644` file with the exact installed
+Gator executable, `RunAtLoad=true`, `KeepAlive=false`, and no environment or secondary log paths.
+After an identity-checked graceful stop, `launchctl bootstrap` started the exact installed executable
+as that job. Health returned 200 with exact `{"ok":true}`; the config and encrypted device envelope
+hashes were unchanged; no fixed Keychain, Auto Start, secret-storage, or backend-crash marker appeared;
+and no SecurityAgent prompt appeared during the bounded observation.
+
+While Gator was owned by the temporary launchd job, its dashboard sent one test notification. The
+server reported one successful device delivery, the Android process was awake, and Samsung's
+notification metadata showed a new package-owned record timestamped within 53 seconds. This proves
+the launchd-started package obtained the Keychain data key, authenticated the stored envelope, and
+used the unwrapped device key for a real encrypted push without an approval prompt.
+
+Cleanup used the exact job label. `launchctl bootout` stopped that PID, the saved `unset` setting had
+already reconciled the transient plist away, and a normal launch restored one exact installed Gator
+process plus healthy HTTP. Final checks found no loaded job or plist, no config/envelope change, no
+failure marker or SecurityAgent process, and the Samsung remained connected with its app process
+alive.
+
+The mutating command sequence, with the current user ID and home directory expanded by macOS, was:
+
+```sh
+/opt/homebrew/opt/node@24/bin/node --import tsx --input-type=module -e '
+import { AutoStartService } from "./packages/bbd/src/host-platform/autoStart.ts";
+import { createConsoleLogger } from "./packages/bbd/src/core/logger.ts";
+const service = new AutoStartService({
+  programPath: "/Applications/Gator.app/Contents/MacOS/Gator",
+  logger: createConsoleLogger("live01-autostart")
+});
+await service.apply("login-item");
+if (service.status().state !== "enabled_next_login") throw new Error("not enabled");
+'
+
+launchctl bootstrap "gui/$(id -u)" \
+  "$HOME/Library/LaunchAgents/com.gator.server.plist"
+launchctl print "gui/$(id -u)/com.gator.server"
+curl --max-time 5 http://127.0.0.1:1234/api/v1/health
+launchctl bootout "gui/$(id -u)/com.gator.server"
+```
+
+The process stop, dashboard action, bounded SecurityAgent observation, metadata-only database/hash
+checks, and normal relaunch were orchestrated in memory so no bearer, envelope, device identifier, or
+private UI content entered a command argument or this report.
+
+This closes the current-package launchd/Keychain seam in LIVE-01. It does not prove a literal
+logout/login cycle and must be repeated on the final Developer-ID-signed candidate. LIVE-01 remains
+open for the live iMessage fanout, public zrok hop or disable disposition, injected database/helper
+recovery, aggregate watchdog behavior, and historical-host owner dispositions.
+
 ## Security parents that remain open
 
 ### SEC-03
@@ -137,6 +240,7 @@ After the destructive revocation test, the owner separately approved the app's e
 warning and creation of a replacement scoped credential. The Samsung cleared its old local account,
 returned to `Get Started`, paired with the replacement, completed a fresh sync, and reached Messages
 without a reconnecting banner. The replacement returned 200 over HTTP and Socket.IO, has one active
-Keychain-sealed V3 FCM row, and retained Android notification permission. Contacts access remained
-unrequested. The one-time bearer was dismissed, never entered the clipboard, was cleared from test
-memory, and is not reproduced in this report.
+FCM row whose key is held in a V1 Keychain-backed at-rest envelope, uses the V3 encrypted push
+protocol, and retained Android notification permission. Contacts access remained unrequested. The
+one-time bearer was dismissed, never entered the clipboard, was cleared from test memory, and is not
+reproduced in this report.
