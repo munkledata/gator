@@ -133,6 +133,10 @@ Closing SEC-04 and SEC-16 moves the remediation ledger to **57 of 70 complete, w
 - packaged live/runbook closure: LIVE-01, DOC-03, DOC-04; and
 - separately deferred product feature work: FEATURE-08.
 
-The next reversible local action is to issue a replacement scoped credential and re-pair the Samsung.
-Creating that persistent credential requires a fresh owner confirmation. It is not evidence needed to
-keep SEC-04 closed; it restores normal phone access after the destructive revocation test.
+After the destructive revocation test, the owner separately approved the app's explicit Disconnect
+warning and creation of a replacement scoped credential. The Samsung cleared its old local account,
+returned to `Get Started`, paired with the replacement, completed a fresh sync, and reached Messages
+without a reconnecting banner. The replacement returned 200 over HTTP and Socket.IO, has one active
+Keychain-sealed V3 FCM row, and retained Android notification permission. Contacts access remained
+unrequested. The one-time bearer was dismissed, never entered the clipboard, was cleared from test
+memory, and is not reproduced in this report.
