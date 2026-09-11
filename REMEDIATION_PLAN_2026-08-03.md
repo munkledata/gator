@@ -1,8 +1,8 @@
 # Gator Repository Remediation Plan
 
 > **Created:** 2026-08-03
-> **Status:** Implementation in progress; 55 of 70 work items are complete. The complete ledger was
-> reconciled against the current tree and verification evidence through 2026-09-09; 15 items
+> **Status:** Implementation in progress; 57 of 70 work items are complete. The complete ledger was
+> reconciled against the current tree and verification evidence through 2026-09-10; 13 items
 > remain open for the exact owner, client, hosted, native-provenance, or live-host evidence recorded
 > below.
 > **Scope:** Architecture, security, feature correctness, packages, build/release, testing,
@@ -4747,7 +4747,7 @@ An explicit compatibility removal version/date, the planned server-side fallback
 password rotation, Caddy historical-log filtering/disposition, and final live URL/log capture remain.
 `SEC-03` remains unchecked.
 
-### [ ] SEC-04 — Replace the coarse shared-password authorization model — P1, L, [dev/client]
+### [x] SEC-04 — Replace the coarse shared-password authorization model — P1, L, [dev/client]
 
 - Issue per-device, scoped, revocable credentials after local-admin approval.
 - Separate normal message access from device registration, webhook management, log streaming, config
@@ -4766,6 +4766,29 @@ password rotation, Caddy historical-log filtering/disposition, and final live UR
 
 **Done when:** a normal paired client cannot create a wildcard webhook, register another device, read
 live logs, or retrieve stored webhook secrets; revocation stops future socket/push/webhook delivery.
+
+**Current-Mac/Samsung closure (2026-09-10):** Exact clean server commit `8efc5963` and the Play-installed
+Android candidate `0.1.45` (version code 62, source commit `8179d0a`) completed the scoped-client and
+revocation boundary. Eleven HTTP probes allowed only `server:read` and rejected local-admin webhook,
+configuration, credential, and other-device operations with `insufficient_scope` or
+`device_self_only`. The same scoped bearer authenticated through Socket.IO `auth.token`, while an
+attachment metadata request and one-byte range download kept the credential out of the URL and
+returned `Referrer-Policy: no-referrer`.
+
+Revoking that exact credential changed its durable row to revoked, disconnected its existing socket,
+made the old HTTP bearer return 401, and caused a fresh Socket.IO attempt to receive
+`unauthorized` followed by a server disconnect. The bound FCM row was deleted. A post-revocation test
+notification returned `total=0`, `sent=0`, and `failed=0`, and the Samsung notification state did not
+change. The dashboard refreshed to no registered Android devices. Stored webhook secrets remain
+write-only after creation, normal paired credentials cannot manage webhooks, and webhook deletion is
+the existing one-click delivery revocation. The complete redacted evidence is recorded in
+`docs/LIVE_SECURITY_VALIDATION_2026-09-10.md`.
+
+Socket authentication currently completes asynchronously just after the transport emits a transient
+client-side `connect`; rejected sockets receive no rooms or operation listeners and cannot obtain an
+operation acknowledgement. Moving this decision into Socket.IO connection middleware and making the
+phone treat terminal authentication failure as signed-out are recorded hardening/UX follow-ups, not
+retained delivery authority and not SEC-04 blockers.
 
 ### [x] SEC-05 — Make outbound webhook/Web Push validation resistant to SSRF — P1, L, [dev]
 
@@ -4876,6 +4899,21 @@ Clean/reproducible running-server source provenance, fresh release-build Expo Cr
 replay after app restart, locked admission and unlock drain, physical cross-account/device rejection,
 rotation/overlap/expiry/revocation/isolation, same-candidate no-downgrade, and HTTPS enrollment remain.
 `SEC-09` remains unchecked.
+
+**Fresh Play-candidate checkpoint (2026-09-10; partial):** Fresh pairing of Play-installed version
+`0.1.45`/62 generated and enrolled a new scoped V3 push identity on exact clean server commit
+`8efc5963`. The live server stored only the Keychain-sealed `v1.*.*.*` push-key envelope and a
+credential verifier; neither the raw device bearer nor a recoverable shared password was present.
+Real Firebase delivery succeeded in foreground, background, and after Android process death, including
+process wake and the app-authored fixed test notification. Revocation then removed the device row and
+made a further test send select zero recipients.
+
+This closes fresh Expo Crypto enrollment and this Mac's live storage/delivery proof, but not the whole
+parent. Exact-candidate locked-admission/unlock-drain, genuine replay injection, physical
+cross-account/cross-device rejection, live key rotation/overlap/expiry/isolation, same-candidate
+downgrade rejection, and HTTPS enrollment remain. Product-wide migration also requires an owner
+decision about deleting and vacuuming incompatible `config_legacy_backup`/`devices_legacy_backup`
+recovery tables that can retain old plaintext. SEC-09 therefore remains unchecked.
 
 ### [x] SEC-10 — Apply owner-only permissions to all sensitive runtime data — P1, M, [dev/prod-mac]
 
@@ -5055,7 +5093,7 @@ password envelope. Recoverable before/after state copies were retained under
 fail-closed write, ciphertext-preservation, migration/tombstoning, and restart evidence required by
 SEC-15.
 
-### [ ] SEC-16 — Close protocol and network hardening residuals — P2, L, [dev]
+### [x] SEC-16 — Close protocol and network hardening residuals — P2, L, [dev]
 
 - Inventory support for legacy Engine.IO 3, update first-party clients, announce a minimum version,
   then remove `allowEIO3`; apply strict packet/connection limits during the migration.
@@ -5086,7 +5124,18 @@ heuristically deleted until all daemon entrypoints share a data-root lease; full
 the exact Gator roots. The compatibility cutover remains evidence-gated: inventory first-party
 clients, publish a minimum version, remove Engine.IO 3, and then enforce the recorded Host/Origin
 policy rather than breaking unknown clients speculatively. SEC-16 is production-source complete and
-stays unchecked for that client/owner evidence and the final aggregate gate.
+remained unchecked at that checkpoint for client/owner evidence and the final aggregate gate. The
+live closure immediately below supersedes that status.
+
+**Current-Mac closure (2026-09-10):** The current first-party Android candidate uses Engine.IO 4.
+Against the exact packaged server, a native missing-Origin Engine.IO 4 handshake succeeded, an
+Engine.IO 3 handshake failed with 400, a cross-site Origin failed with 403, and same-origin localhost
+succeeded. Raw duplicate and malformed Host headers failed with 403, while a syntactically valid
+arbitrary Host without Origin remained accepted for native clients as documented. Focused tests for
+socket policy, bounded outbound requests, Firebase/OAuth response handling, static serving, and
+generic error envelopes passed **91/91**. These results supply the measured/documented transport
+cutover and the final focused aggregate evidence required by this parent. Broader release signing,
+hosted-CI, and full packaged-live-session work remains under its own parents rather than SEC-16.
 
 ---
 
