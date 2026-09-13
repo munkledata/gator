@@ -194,10 +194,33 @@ The process stop, dashboard action, bounded SecurityAgent observation, metadata-
 checks, and normal relaunch were orchestrated in memory so no bearer, envelope, device identifier, or
 private UI content entered a command argument or this report.
 
+### Read-only health and Caddy-tunnel checkpoint — 2026-09-13
+
+ARCH-05's recorded owner policy adds no health-polling watchdog. A read-only launchd inventory found
+no loaded `com.gator.watchdog` or `com.gator.server` job; the separately loaded
+`com.munkledata.gator-caddy-tunnel` job is an ingress transport, not a watchdog. The packaged
+dashboard's authenticated local-admin aggregate was observed successfully and reported the running
+required services ready with overall health healthy. Public liveness remained the deliberately
+minimal HTTP 200 response rather than exposing subsystem details.
+
+Both Gator listeners were loopback-only. The persistent SSH reverse tunnel connected Caddy's
+loopback-only `127.0.0.1:2284` upstream to Gator at `127.0.0.1:1234`; its loaded LaunchAgent, remote
+listener, and forwarded response were healthy. Through the selected Caddy ingress, public TLS and
+`/api/v1/ping` returned 200, the public root remained the static landing page, and the already-recorded
+authenticated API and Socket.IO Samsung traffic completed without a 5xx response. These were
+read-only status and request observations; this checkpoint changed no Gator setting, credential,
+device registration, process, LaunchAgent, Caddy configuration, or repository dependency.
+
+This supplies the current-package live health observation required by LIVE-01 and is consistent with
+ARCH-05's explicit no-watchdog policy. It does not silently substitute Caddy for the plan's
+zrok-specific requirement: the owner must still record that zrok is deliberately disabled/not
+applicable, or exercise it. Live iMessage socket/webhook/push fanout, injected `chat.db`/applicable
+helper recovery, and the historical-host hardening or explicit owner dispositions also remain open.
+
 This closes the current-package launchd/Keychain seam in LIVE-01. It does not prove a literal
 logout/login cycle and must be repeated on the final Developer-ID-signed candidate. LIVE-01 remains
-open for the live iMessage fanout, public zrok hop or disable disposition, injected database/helper
-recovery, aggregate watchdog behavior, and historical-host owner dispositions.
+unchecked for the live iMessage fanout, public zrok hop or disable disposition, injected
+database/applicable-helper recovery, and historical-host owner dispositions.
 
 ## SEC-03 — closed
 

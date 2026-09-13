@@ -168,17 +168,27 @@ Now it serves a static landing page for `/` and every non-API path; only `/api/*
 `https://gator-next.munkledata.com` is a separate validation endpoint for the Gator running on
 `munkles-macbook-pro`. It leaves `gator.munkledata.com` and the production Gator on this host
 unchanged. The staging route applies the same public path restrictions as production, but proxies
-the allowed API and Socket.IO paths over Tailscale to `100.106.4.78:1234`.
+the allowed API and Socket.IO paths to Caddy's loopback-only `127.0.0.1:2284` upstream. The local
+LaunchAgent at
+`/Users/munkle/Library/LaunchAgents/com.munkledata.gator-caddy-tunnel.plist` maintains an SSH reverse
+forward from that Caddy-host listener to Gator's loopback-only `127.0.0.1:1234` listener. Gator is not
+directly bound to the LAN or Tailscale interface.
 
-The route passed Caddy validation, public TLS, `/api/v1/ping`, static landing-page, and admin-path
-filter checks. Its initial Caddy access-log capture contained zero `password`, `guid`, `token`, or
-`downloadGrant` query markers. It depends on the staging Mac, its Gator app, and Tailscale remaining
-online.
+The revised route passed Caddy JSON validation and reload, and the remote loopback listener answered
+through the reverse forward. Public TLS and `/api/v1/ping` returned 200, the public root continued to
+serve the static landing page rather than Gator's private dashboard, authenticated API requests and
+Socket.IO upgrades succeeded from the Samsung, and the admin-path filter remained in place. The
+bounded Caddy access-log evidence contained no credential query marker or unredacted Authorization
+header. This endpoint depends on the staging Mac, its Gator app, the private SSH path, and the local
+tunnel LaunchAgent remaining healthy.
 
-The exact pre-change rollback copy is
-`~/caddy/caddyfile.json.bak-gator-next-20260913T170234Z`. Restoring that file and following the Caddy
-reload cheatsheet removes only the staging endpoint configuration and returns Caddy to its prior
-state.
+The exact pre-SSH-tunnel Caddy rollback copy is
+`/Users/bubbles/caddy/caddyfile.json.pre-gator-ssh-tunnel-20260913-final`. During rollback, restore
+and reload that Caddy configuration **before** stopping or unloading the local tunnel LaunchAgent;
+otherwise Caddy will continue sending requests to a listener that has disappeared. Confirm Caddy no
+longer targets `127.0.0.1:2284`, then boot out the exact local LaunchAgent label and remove its plist
+only if the tunnel is being retired permanently. The rollback copy restores the earlier upstream
+configuration, whose reachability must be verified separately before it is relied upon.
 
 ---
 
