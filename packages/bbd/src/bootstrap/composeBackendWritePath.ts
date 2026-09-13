@@ -1,7 +1,4 @@
-import {
-    composeAttachmentWrites,
-    type AttachmentWriteComposition
-} from "../api/composeAttachmentWrites";
+import { composeAttachmentWrites, type AttachmentWriteComposition } from "../api/composeAttachmentWrites";
 import type { Logger } from "../core/logger";
 import {
     composePrivateApiRuntime,
@@ -17,6 +14,7 @@ export interface BackendWritePathOptions {
     faceTimeContainer: string;
     privateApiOwnershipReceiptRoot: string;
     configStore: PrivateApiRuntimeCompositionOptions["configStore"];
+    appleScriptRunner?: PrivateApiRuntimeCompositionOptions["appleScriptRunner"];
     logger: Logger;
 }
 
@@ -26,9 +24,7 @@ export interface BackendWritePathComposition {
 }
 
 /** Compose attachment staging before the Private API sender that borrows its exact stager. */
-export function composeBackendWritePath(
-    options: BackendWritePathOptions
-): BackendWritePathComposition {
+export function composeBackendWritePath(options: BackendWritePathOptions): BackendWritePathComposition {
     const attachmentWrites = composeAttachmentWrites({
         stagingDirectory: options.attachmentStagingDirectory,
         uploadConcurrency: options.uploadConcurrency,
@@ -42,6 +38,7 @@ export function composeBackendWritePath(
         privateApiOwnershipReceiptRoot: options.privateApiOwnershipReceiptRoot,
         configStore: options.configStore,
         attachmentStager: attachmentWrites.stager,
+        appleScriptRunner: options.appleScriptRunner,
         logger: options.logger
     });
 

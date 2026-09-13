@@ -3,10 +3,7 @@ import { withDeviceScopes } from "../api/Operation";
 import { AdminDashboardEvents } from "@bluebubbles/admin-contract";
 import type { AuthenticatedSocketHub } from "../api/composeAuthenticatedSocketHub";
 import type { OperationRegistry } from "../api/registry";
-import {
-    composeBackups,
-    type BackupComposition
-} from "../backups/composeBackups";
+import { composeBackups, type BackupComposition } from "../backups/composeBackups";
 import type { Logger } from "../core/logger";
 import { formatSafeErrorMetadata } from "../core/safeError";
 import type { ConfigStore } from "../data/config-db/ConfigStore";
@@ -28,6 +25,7 @@ import {
     type MessageFanoutCompositionOptions
 } from "../serialize/composeMessageFanout";
 import type { WebhookComposition } from "../webhooks/composeWebhooks";
+import type { AppleScriptRunner } from "../messaging/appleScriptFallback";
 
 const DOMAIN_EVENT_DRAIN_TIMEOUT_MS = 5_000;
 
@@ -52,6 +50,7 @@ export interface BackendDomainWorkflowsOptions {
     chatDbPath: string;
     messagesDirectory: string;
     userDataDirectory: string;
+    appleScriptRunner?: AppleScriptRunner;
     readHelperTransports: () => HelperEventRelayCompositionOptions["transports"];
 }
 
@@ -78,10 +77,11 @@ export function composeBackendDomainWorkflows(
         options.emitToDeviceScopes(["client-state:read-write"], event, data);
     const captureScheduledMessageTick = options.captureScheduledMessageTick;
     const scheduledMessageNow = options.scheduledMessageNow ?? Date.now;
-    const emitScheduledMessageUpdate = (): void => emitMessagesWrite(
-        AdminDashboardEvents.scheduledMessageUpdate.name,
-        AdminDashboardEvents.scheduledMessageUpdate.payload
-    );
+    const emitScheduledMessageUpdate = (): void =>
+        emitMessagesWrite(
+            AdminDashboardEvents.scheduledMessageUpdate.name,
+            AdminDashboardEvents.scheduledMessageUpdate.payload
+        );
     const scheduledMessages = composeScheduledMessages({
         connection: options.connection,
         sender: options.sender,
@@ -129,7 +129,8 @@ export function composeBackendDomainWorkflows(
         attachmentRoot: path.join(options.messagesDirectory, "Attachments"),
         temporaryDirectory: path.join(options.userDataDirectory, "cache", "message-backup"),
         emitMessageBackupEvent: emitToAuthed,
-        logger
+        logger,
+        runner: options.appleScriptRunner
     });
     registry.registerAll(withDeviceScopes(backups.operations, ["client-state:read-write"]));
 

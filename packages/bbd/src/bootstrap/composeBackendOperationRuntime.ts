@@ -46,6 +46,7 @@ export interface BackendOperationRuntimeOptions {
     readFcmSign: BackendDeliveryRuntimeOptions["readFcmSign"];
     webPushTestFetch: BackendDeliveryRuntimeOptions["webPushTestFetch"];
     webPushTestResolver: BackendDeliveryRuntimeOptions["webPushTestResolver"];
+    urlPreviewProxy?: UrlPreviewProxy;
     applicationDatabaseConnection: BackendDeliveryRuntimeOptions["applicationDatabaseConnection"];
     deletionObservationStore: DeletionObservationStore;
     userDataDirectory: BackendOperationCapabilitiesOptions["userDataDirectory"];
@@ -185,7 +186,7 @@ export function composeBackendOperationRuntime(
         readDeletionAuthority: () => options.deletionObservationStore.readAuthority(),
         readRcsEnabled: rcsEnabled
     });
-    const urlPreview = createUrlPreviewProxy();
+    const urlPreview = options.urlPreviewProxy ?? createUrlPreviewProxy();
     const registry = composeOperationRegistry({
         downloadGrantOperations: options.access.downloadGrants.operations,
         urlPreviewOperations: buildUrlPreviewOperations({ proxy: urlPreview }),

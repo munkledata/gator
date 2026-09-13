@@ -16,8 +16,7 @@ import {
 } from "./composeBackendLocalCapabilities";
 
 export interface BackendLocalRuntimeOptions {
-    configStore: ShellSettingsCompositionOptions["configStore"] &
-        BackendLocalCapabilitiesOptions["configStore"];
+    configStore: ShellSettingsCompositionOptions["configStore"] & BackendLocalCapabilitiesOptions["configStore"];
     configBus: ShellSettingsCompositionOptions["configBus"];
     readShellSettingsChanged: ShellSettingsCompositionOptions["getOnChanged"];
     sendIdempotencyDirectory: SendIdempotencyCompositionOptions["directory"];
@@ -32,6 +31,8 @@ export interface BackendLocalRuntimeOptions {
     readContactsPermissions: BackendLocalCapabilitiesOptions["readContactsPermissions"];
     readFindMyKeyStatusReader: BackendLocalCapabilitiesOptions["readFindMyKeyStatusReader"];
     readFindMyKeyImporter: BackendLocalCapabilitiesOptions["readFindMyKeyImporter"];
+    findMyRunner?: BackendLocalCapabilitiesOptions["findMyRunner"];
+    findMyCachePaths?: BackendLocalCapabilitiesOptions["findMyCachePaths"];
 }
 
 export interface BackendLocalRuntimeComposition {
@@ -46,9 +47,7 @@ export interface BackendLocalRuntimeComposition {
 }
 
 /** Compose local shell settings, durable send reservations, then local capabilities in order. */
-export function composeBackendLocalRuntime(
-    options: BackendLocalRuntimeOptions
-): BackendLocalRuntimeComposition {
+export function composeBackendLocalRuntime(options: BackendLocalRuntimeOptions): BackendLocalRuntimeComposition {
     const shellSettings = composeShellSettings({
         configStore: options.configStore,
         configBus: options.configBus,
@@ -76,7 +75,9 @@ export function composeBackendLocalRuntime(
         readContactsSource: options.readContactsSource,
         readContactsPermissions: options.readContactsPermissions,
         readFindMyKeyStatusReader: options.readFindMyKeyStatusReader,
-        readFindMyKeyImporter: options.readFindMyKeyImporter
+        readFindMyKeyImporter: options.readFindMyKeyImporter,
+        findMyRunner: options.findMyRunner,
+        findMyCachePaths: options.findMyCachePaths
     });
     const { contacts, runtimeStatus, findMy } = localCapabilities;
 

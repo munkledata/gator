@@ -13,7 +13,7 @@ import { FindMyDevicesReader } from "./FindMyDevicesReader";
 import { FindMyItemGroupsReader } from "./FindMyItemGroupsReader";
 import { FindMyItemsReader } from "./FindMyItemsReader";
 import { FindMyKeyManager } from "./FindMyKeyManager";
-import { FindMyLauncher } from "./FindMyLauncher";
+import { FindMyLauncher, type FindMyRunner } from "./FindMyLauncher";
 import { FindMyService } from "./FindMyService";
 
 export interface FindMyCompositionOptions {
@@ -24,6 +24,15 @@ export interface FindMyCompositionOptions {
     privateTemporaryDirectory: string;
     keyStatusReader?: FindMyKeyStatusReader;
     keyImporter?: FindMyKeyImporter;
+    runner?: FindMyRunner;
+    /** All-or-nothing cache-path override for isolated hosts; production omission uses Apple caches. */
+    cachePaths?: Readonly<{
+        devices: string;
+        items: string;
+        itemGroups: string;
+        localStorage: string;
+        fmfFriends: string;
+    }>;
 }
 
 export interface FindMyComposition {
@@ -41,20 +50,24 @@ export function composeFindMy(options: FindMyCompositionOptions): FindMyComposit
         undefined,
         undefined,
         undefined,
-        keys
+        keys,
+        options.cachePaths?.localStorage,
+        options.cachePaths?.fmfFriends
     );
-    const launcher = new FindMyLauncher(options.logger);
+    const launcher = new FindMyLauncher(options.logger, { run: options.runner });
     const keyStatusReader: FindMyKeyStatusReader = options.keyStatusReader ?? {
         getStatus: () => keys.getStatus()
     };
-    const keyImporter = createFindMyKeyImportCoordinator(options.keyImporter ?? {
-        importFromDir: sourceDir => keys.importFromDir(sourceDir)
-    });
+    const keyImporter = createFindMyKeyImportCoordinator(
+        options.keyImporter ?? {
+            importFromDir: sourceDir => keys.importFromDir(sourceDir)
+        }
+    );
     const operations = buildFindMyOperations({
         findmy,
-        devices: new FindMyDevicesReader(undefined, undefined, keys),
-        items: new FindMyItemsReader(undefined, undefined, keys),
-        itemGroups: new FindMyItemGroupsReader(undefined, undefined, keys),
+        devices: new FindMyDevicesReader(options.cachePaths?.devices, undefined, keys),
+        items: new FindMyItemsReader(options.cachePaths?.items, undefined, keys),
+        itemGroups: new FindMyItemGroupsReader(options.cachePaths?.itemGroups, undefined, keys),
         launcher,
         keyStatusReader,
         keyImporter

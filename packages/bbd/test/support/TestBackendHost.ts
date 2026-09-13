@@ -10,6 +10,9 @@ import type { AvatarSize, ContactsSource } from "../../src/contacts/ContactsServ
 import { createConsoleLogger } from "../../src/core/logger";
 import { InMemorySecretStore } from "../../src/data/config-db/SecretStore";
 import { MacPermissions, type MacPermissionStatus } from "../../src/host-platform/MacPermissions";
+import type { AppleScriptRunner } from "../../src/messaging/appleScriptFallback";
+import type { UrlPreviewProxy } from "../../src/networking/urlPreviewProxy";
+import type { FindMyRunner } from "../../src/findmy/FindMyLauncher";
 
 const TEST_HOST_PARENT = "/tmp";
 const TEST_HOST_PREFIX = "bbd-th-";
@@ -35,6 +38,27 @@ const FAIL_CLOSED_WEB_PUSH_TEST_ADAPTER: NonNullable<BackendOptions["webPushTest
         throw new Error("TestBackendHost Web Push resolver was not injected");
     }
 };
+const FAIL_CLOSED_DDNS_FETCH: NonNullable<BackendOptions["cloudflareDdnsFetch"]> = async () => {
+    throw new Error("TestBackendHost DDNS transport was not injected");
+};
+const FAIL_CLOSED_URL_PREVIEW_PROXY: UrlPreviewProxy = {
+    service: {
+        name: "test-host-url-preview-disabled",
+        start: () => undefined,
+        stop: () => undefined
+    },
+    preview: async () => {
+        throw new Error("TestBackendHost URL preview transport was not injected");
+    }
+};
+const FAIL_CLOSED_APPLE_SCRIPT_RUNNER: AppleScriptRunner = {
+    run: async () => {
+        throw new Error("TestBackendHost AppleScript execution is disabled");
+    }
+};
+const FAIL_CLOSED_FIND_MY_RUNNER: FindMyRunner = async () => {
+    throw new Error("TestBackendHost Find My execution is disabled");
+};
 
 export interface TestBackendHostOptions {
     contacts?: readonly Contact[];
@@ -58,6 +82,10 @@ export interface TestBackendHostOptions {
     firebaseSetupFetch?: BackendOptions["firebaseSetupFetch"];
     /** Paired test-owned Web Push request and DNS adapters; omission fails closed. */
     webPushTestAdapter?: BackendOptions["webPushTestAdapter"];
+    /** Test-owned preview proxy; omission fails closed. */
+    urlPreviewProxy?: UrlPreviewProxy;
+    /** Test-owned DDNS/public-IP transport; omission fails closed. */
+    cloudflareDdnsFetch?: BackendOptions["cloudflareDdnsFetch"];
     /** Test-owned logger; omission keeps the real host quiet below fatal severity. */
     logger?: BackendOptions["logger"];
 }
@@ -110,6 +138,10 @@ export class TestPermissions extends MacPermissions {
         return this.#contactPermission;
     }
 
+    override status(type: string): MacPermissionStatus {
+        return type === "contacts" ? this.#contactPermission : "denied";
+    }
+
     override async requestContacts(): Promise<MacPermissionStatus> {
         this.#contactRequests += 1;
         return this.#contactPermission;
@@ -137,6 +169,8 @@ export class TestBackendHost {
     readonly #fcmSign: BackendOptions["fcmSign"];
     readonly #firebaseSetupFetch: NonNullable<BackendOptions["firebaseSetupFetch"]>;
     readonly #webPushTestAdapter: NonNullable<BackendOptions["webPushTestAdapter"]>;
+    readonly #urlPreviewProxy: UrlPreviewProxy;
+    readonly #cloudflareDdnsFetch: NonNullable<BackendOptions["cloudflareDdnsFetch"]>;
     readonly #logger: NonNullable<BackendOptions["logger"]>;
     #running: RunningBackend | null = null;
     #scheduledMessageTick: (() => Promise<number>) | null = null;
@@ -159,6 +193,8 @@ export class TestBackendHost {
             fetch: webPushTestAdapter.fetch,
             resolver: webPushTestAdapter.resolver
         };
+        this.#urlPreviewProxy = options.urlPreviewProxy ?? FAIL_CLOSED_URL_PREVIEW_PROXY;
+        this.#cloudflareDdnsFetch = options.cloudflareDdnsFetch ?? FAIL_CLOSED_DDNS_FETCH;
         this.#logger = options.logger ?? silentLogger;
         this.#rootPath = TestBackendHost.#makeRoot();
     }
@@ -253,18 +289,11 @@ export class TestBackendHost {
         fs.mkdirSync(this.messagesDir, { recursive: true, mode: 0o700 });
         const privateApiSocketPaths: string[] = [];
         for (const bundleId of PRIVATE_API_BUNDLE_IDS) {
-            const container = path.join(
-                this.privateApiHomeDir,
-                "Library",
-                "Containers",
-                bundleId,
-                "Data"
-            );
+            const container = path.join(this.privateApiHomeDir, "Library", "Containers", bundleId, "Data");
             fs.mkdirSync(container, { recursive: true, mode: 0o700 });
-            privateApiSocketPaths.push(path.join(
-                container,
-                bundleId === "com.apple.MobileSMS" ? "bb-pa.sock" : "bb-pa-ft.sock"
-            ));
+            privateApiSocketPaths.push(
+                path.join(container, bundleId === "com.apple.MobileSMS" ? "bb-pa.sock" : "bb-pa-ft.sock")
+            );
         }
         for (const socketPath of privateApiSocketPaths) {
             if (Buffer.byteLength(socketPath) >= DARWIN_SOCKADDR_UN_PATH_BYTES) {
@@ -290,6 +319,17 @@ export class TestBackendHost {
             fcmSign: this.#fcmSign,
             firebaseSetupFetch: this.#firebaseSetupFetch,
             webPushTestAdapter: this.#webPushTestAdapter,
+            urlPreviewProxy: this.#urlPreviewProxy,
+            cloudflareDdnsFetch: this.#cloudflareDdnsFetch,
+            appleScriptRunner: FAIL_CLOSED_APPLE_SCRIPT_RUNNER,
+            findMyRunner: FAIL_CLOSED_FIND_MY_RUNNER,
+            findMyCachePaths: {
+                devices: path.join(this.#rootPath, "findmy-cache", "Devices.data"),
+                items: path.join(this.#rootPath, "findmy-cache", "Items.data"),
+                itemGroups: path.join(this.#rootPath, "findmy-cache", "ItemGroups.data"),
+                localStorage: path.join(this.#rootPath, "findmy-cache", "LocalStorage.db"),
+                fmfFriends: path.join(this.#rootPath, "findmy-cache", "FriendCacheData.data")
+            },
             contactsSource: this.contacts,
             permissions: this.permissions,
             secretStore: new InMemorySecretStore(),
@@ -354,16 +394,19 @@ export class TestBackendHost {
                 );
                 CREATE TABLE message_attachment_join(message_id INTEGER, attachment_id INTEGER);
             `);
-            chatDb.prepare(
-                "INSERT INTO chat(guid, chat_identifier, display_name, style) VALUES (?, ?, ?, ?)"
-            ).run("iMessage;-;synthetic-backup", "synthetic-backup", "Synthetic Backup", 45);
-            chatDb.prepare("INSERT INTO message(guid, text, date) VALUES (?, ?, ?)")
+            chatDb
+                .prepare("INSERT INTO chat(guid, chat_identifier, display_name, style) VALUES (?, ?, ?, ?)")
+                .run("iMessage;-;synthetic-backup", "synthetic-backup", "Synthetic Backup", 45);
+            chatDb
+                .prepare("INSERT INTO message(guid, text, date) VALUES (?, ?, ?)")
                 .run("synthetic-message", "synthetic message", 1_000);
             chatDb.prepare("INSERT INTO chat_message_join(chat_id, message_id) VALUES (1, 1)").run();
-            chatDb.prepare(
-                "INSERT INTO attachment(guid, filename, mime_type, transfer_name, total_bytes) " +
-                "VALUES (?, ?, ?, ?, ?)"
-            ).run("synthetic-attachment", attachmentPath, "image/png", "pic.png", 9);
+            chatDb
+                .prepare(
+                    "INSERT INTO attachment(guid, filename, mime_type, transfer_name, total_bytes) " +
+                        "VALUES (?, ?, ?, ?, ?)"
+                )
+                .run("synthetic-attachment", attachmentPath, "image/png", "pic.png", 9);
             chatDb.prepare("INSERT INTO message_attachment_join(message_id, attachment_id) VALUES (1, 1)").run();
         } finally {
             chatDb.close();
@@ -393,7 +436,8 @@ export class TestBackendHost {
 
 /** Snapshot only this process's helper-owned roots; concurrent test processes own separate namespaces. */
 export function testBackendHostRoots(): string[] {
-    return fs.readdirSync(TEST_HOST_PARENT)
+    return fs
+        .readdirSync(TEST_HOST_PARENT)
         .filter(name => name.startsWith(TEST_HOST_PROCESS_PREFIX))
         .map(name => path.join(TEST_HOST_PARENT, name))
         .sort();

@@ -1,12 +1,6 @@
 import os from "node:os";
-import {
-    composeRuntimeStatus,
-    type RuntimeStatusComposition
-} from "../api/composeRuntimeStatus";
-import {
-    type FindMyKeyImporter,
-    type FindMyKeyStatusReader
-} from "../api/operations/findmyOperations";
+import { composeRuntimeStatus, type RuntimeStatusComposition } from "../api/composeRuntimeStatus";
+import { type FindMyKeyImporter, type FindMyKeyStatusReader } from "../api/operations/findmyOperations";
 import {
     composeContacts,
     type ContactsComposition,
@@ -15,10 +9,7 @@ import {
 } from "../contacts/composeContacts";
 import type { Logger } from "../core/logger";
 import type { ConfigStore } from "../data/config-db/ConfigStore";
-import {
-    composeFindMy,
-    type FindMyComposition
-} from "../findmy/composeFindMy";
+import { composeFindMy, type FindMyComposition, type FindMyCompositionOptions } from "../findmy/composeFindMy";
 import type { PrivateApiRuntimeComposition } from "../private-api/composePrivateApiRuntime";
 import type { BackendReadModelComposition } from "./composeBackendReadModel";
 
@@ -33,6 +24,8 @@ export interface BackendLocalCapabilitiesOptions {
     readContactsPermissions: () => ContactsPermissions | undefined;
     readFindMyKeyStatusReader: () => FindMyKeyStatusReader | undefined;
     readFindMyKeyImporter: () => FindMyKeyImporter | undefined;
+    findMyRunner?: FindMyCompositionOptions["runner"];
+    findMyCachePaths?: FindMyCompositionOptions["cachePaths"];
 }
 
 export interface BackendLocalCapabilitiesComposition {
@@ -65,7 +58,9 @@ export function composeBackendLocalCapabilities(
         keyDirectory: options.findMyKeysDirectory,
         privateTemporaryDirectory: options.privateTemporaryDirectory,
         keyStatusReader: options.readFindMyKeyStatusReader(),
-        keyImporter: options.readFindMyKeyImporter()
+        keyImporter: options.readFindMyKeyImporter(),
+        runner: options.findMyRunner,
+        cachePaths: options.findMyCachePaths
     });
 
     return { contacts, runtimeStatus, findMy };

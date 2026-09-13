@@ -6,7 +6,7 @@ import type { PrivateApiTransport } from "../private-api/PrivateApiTransport";
 import { callPrivateApi } from "../private-api/call";
 import { isMinSonoma14_4 } from "./macosVersion";
 import { FindMyKeyManager } from "./FindMyKeyManager";
-import { LOCAL_STORAGE_DB_PATH } from "./paths";
+import { FMF_FRIEND_CACHE_PATH, LOCAL_STORAGE_DB_PATH } from "./paths";
 import { readFriendLocations, type RawFriendLocation } from "./decrypt/localStorageReader";
 import { readFmfContacts } from "./decrypt/fmfReader";
 
@@ -34,17 +34,19 @@ async function settlesWithin(task: Promise<unknown>, timeoutMs: number): Promise
     });
 }
 
-export const FindMyFriendSchema = z.object({
-    handle: z.string().nullable(),
-    coordinates: z.tuple([z.number().finite(), z.number().finite()]).nullable(),
-    longAddress: z.string().nullable().optional(),
-    shortAddress: z.string().nullable().optional(),
-    /** Display name (FMF cache) — the app reads this as the friend's `name`. */
-    title: z.string().nullable().optional(),
-    lastUpdated: z.number().finite().nullable().optional(),
-    /** The app's normalizer reads snake_case `last_updated`. */
-    last_updated: z.number().finite().nullable().optional()
-}).strict();
+export const FindMyFriendSchema = z
+    .object({
+        handle: z.string().nullable(),
+        coordinates: z.tuple([z.number().finite(), z.number().finite()]).nullable(),
+        longAddress: z.string().nullable().optional(),
+        shortAddress: z.string().nullable().optional(),
+        /** Display name (FMF cache) — the app reads this as the friend's `name`. */
+        title: z.string().nullable().optional(),
+        lastUpdated: z.number().finite().nullable().optional(),
+        /** The app's normalizer reads snake_case `last_updated`. */
+        last_updated: z.number().finite().nullable().optional()
+    })
+    .strict();
 
 export type FindMyFriend = z.infer<typeof FindMyFriendSchema>;
 
@@ -98,6 +100,8 @@ export class FindMyService {
     readonly #shutdownTimeoutMs: number;
     readonly #keys: Pick<FindMyKeyManager, "loadLocalStorageKey" | "loadCacheKey">;
     readonly #privateTemporaryDirectory: string;
+    readonly #localStorageDbPath: string;
+    readonly #fmfFriendCachePath: string;
     #cache: FindMyFriend[] = [];
     #timer: ReturnType<typeof setTimeout> | null = null;
     #activeBackgroundRefresh: Promise<void> | null = null;
@@ -113,7 +117,9 @@ export class FindMyService {
         encrypted: boolean = isMinSonoma14_4(),
         intervalMs: number = 5 * 60_000,
         shutdownTimeoutMs: number = DEFAULT_SHUTDOWN_TIMEOUT_MS,
-        keys: Pick<FindMyKeyManager, "loadLocalStorageKey" | "loadCacheKey"> = FindMyKeyManager
+        keys: Pick<FindMyKeyManager, "loadLocalStorageKey" | "loadCacheKey"> = FindMyKeyManager,
+        localStorageDbPath: string = LOCAL_STORAGE_DB_PATH,
+        fmfFriendCachePath: string = FMF_FRIEND_CACHE_PATH
     ) {
         this.#transport = transport;
         this.#logger = logger.child({ component: "FindMyService" });
@@ -123,6 +129,8 @@ export class FindMyService {
         this.#shutdownTimeoutMs = boundedShutdownTimeout(shutdownTimeoutMs);
         this.#keys = keys;
         this.#privateTemporaryDirectory = privateTemporaryDirectory;
+        this.#localStorageDbPath = localStorageDbPath;
+        this.#fmfFriendCachePath = fmfFriendCachePath;
     }
 
     /**
@@ -265,14 +273,14 @@ export class FindMyService {
             return [];
         }
         try {
-            if (!fs.existsSync(LOCAL_STORAGE_DB_PATH)) {
+            if (!fs.existsSync(this.#localStorageDbPath)) {
                 if (shouldReport()) this.#logger.debug("FindMy LocalStorage.db not found");
                 return [];
             }
 
             let raw: RawFriendLocation[];
             try {
-                raw = readFriendLocations(lsKey, this.#privateTemporaryDirectory);
+                raw = readFriendLocations(lsKey, this.#privateTemporaryDirectory, this.#localStorageDbPath);
             } catch (ex) {
                 if (shouldReport()) {
                     this.#logger.debug(`FindMy friends decryption failed; ${formatSafeErrorMetadata(ex)}`);
@@ -284,7 +292,7 @@ export class FindMyService {
             const fmfKey = await this.#keys.loadCacheKey("FMF");
             if (fmfKey) {
                 try {
-                    names = await readFmfContacts(fmfKey);
+                    names = await readFmfContacts(fmfKey, this.#fmfFriendCachePath);
                 } catch {
                     // best effort — names are optional
                 } finally {
@@ -292,7 +300,7 @@ export class FindMyService {
                 }
             }
 
-            const friends = admitFindMyFriends(raw.map((r) => buildFriend(r, names)));
+            const friends = admitFindMyFriends(raw.map(r => buildFriend(r, names)));
             if (shouldReport()) this.#logger.debug(`decrypted ${friends.length} FindMy friend(s) from cache`);
             return friends;
         } finally {

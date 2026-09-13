@@ -516,6 +516,62 @@ test("real test hosts use independent ports, adapters, credentials, state, and c
     assert.equal(process.listenerCount("SIGINT"), baselineSigintListeners);
 });
 
+test("real test hosts fail closed outbound by default and preserve an explicit preview adapter", async () => {
+    const defaultHost = await TestBackendHost.create();
+    try {
+        assert.deepEqual(await callHttp(defaultHost, AdminDashboardOperations.getPublicIp), {
+            status: 200,
+            message: "Success",
+            data: { ip: null }
+        });
+        const rejected = await defaultHost.fetch("/api/v1/url-preview", {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ url: "https://must-not-resolve.example.test" })
+        });
+        assert.equal(rejected.status, 500);
+        assert.equal(((await rejected.json()) as { error?: { type?: string } }).error?.type, "internal_error");
+    } finally {
+        await defaultHost.close();
+    }
+
+    const previewCalls: string[] = [];
+    const injectedHost = await TestBackendHost.create({
+        urlPreviewProxy: {
+            service: { name: "injected-preview", start: () => undefined, stop: () => undefined },
+            preview: async url => {
+                previewCalls.push(url);
+                return {
+                    url,
+                    title: "Injected preview",
+                    description: null,
+                    siteName: null,
+                    imageDataUrl: null
+                };
+            }
+        }
+    });
+    try {
+        const requestPreview = async (): Promise<void> => {
+            const response = await injectedHost.fetch("/api/v1/url-preview", {
+                method: "POST",
+                headers: { "content-type": "application/json" },
+                body: JSON.stringify({ url: "https://fixture.example.test/article" })
+            });
+            assert.equal(response.status, 200);
+        };
+        await requestPreview();
+        await injectedHost.reset();
+        await requestPreview();
+        assert.deepEqual(previewCalls, [
+            "https://fixture.example.test/article",
+            "https://fixture.example.test/article"
+        ]);
+    } finally {
+        await injectedHost.close();
+    }
+});
+
 test("a real test host shares one deterministic scheduled-message clock and manual tick", async () => {
     let scheduledMessageNow = 4_000_000_000_000;
     let host: TestBackendHost | null = null;

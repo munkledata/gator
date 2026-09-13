@@ -34,6 +34,9 @@ import type { JwtSigner } from "./notifications/fcm/sign";
 import type { OutboundResolver } from "./networking/outboundRequest";
 import { buildAdminCapabilityMatrix } from "./api/capabilityMatrix";
 import { stopBackendExternalAdmission } from "./bootstrap/stopBackendExternalAdmission";
+import type { UrlPreviewProxy } from "./networking/urlPreviewProxy";
+import type { AppleScriptRunner } from "./messaging/appleScriptFallback";
+import type { FindMyRunner } from "./findmy/FindMyLauncher";
 
 // Reported to clients via GET /api/v1/server/info (the app's "Server version" row) and
 // GET /admin/status. Injected at bundle time by esbuild (scripts/build.mjs) from the root
@@ -109,6 +112,20 @@ export interface BackendOptions {
         fetch: TestOnlyWebPushFetch;
         resolver: OutboundResolver;
     }>;
+    /**
+     * Test-owned URL preview proxy. Production callers omit this and receive the hardened real
+     * network implementation; isolated device fixtures may inject deterministic DNS/HTTP outcomes.
+     */
+    urlPreviewProxy?: UrlPreviewProxy;
+    /**
+     * Test-owned AppleScript runner shared by messaging and Message Backup. Production callers
+     * omit this and receive the pinned macOS runner; isolated hosts inject a fail-closed runner.
+     */
+    appleScriptRunner?: AppleScriptRunner;
+    /** Test-owned native Find My launcher; isolated hosts inject a fail-closed runner. */
+    findMyRunner?: FindMyRunner;
+    /** All-or-nothing Find My cache-path override for isolated hosts. */
+    findMyCachePaths?: import("./findmy/composeFindMy").FindMyCompositionOptions["cachePaths"];
     /** Trusted process-owned public-IP/Cloudflare transport; tests inject a fully local fake. */
     cloudflareDdnsFetch?: DdnsFetch;
     /**
@@ -290,6 +307,7 @@ export async function startBbdBackend(options: BackendOptions = {}): Promise<Run
             faceTimeContainer: facetimeContainer,
             privateApiOwnershipReceiptRoot: path.join(userDataPath, "private-api-ownership"),
             configStore,
+            appleScriptRunner: options.appleScriptRunner,
             logger
         });
         const { attachmentWrites, privateApi } = writePath;
@@ -311,7 +329,9 @@ export async function startBbdBackend(options: BackendOptions = {}): Promise<Run
             readContactsSource: () => options.contactsSource,
             readContactsPermissions: () => options.permissions,
             readFindMyKeyStatusReader: () => options.findMyKeyStatusReader,
-            readFindMyKeyImporter: () => options.findMyKeyImporter
+            readFindMyKeyImporter: () => options.findMyKeyImporter,
+            findMyRunner: options.findMyRunner,
+            findMyCachePaths: options.findMyCachePaths
         });
         const { shellSettings, sendIdempotencyRuntime, sendIdempotency, scheduledSendIdempotency, contacts, findMy } =
             localRuntime;
@@ -334,6 +354,7 @@ export async function startBbdBackend(options: BackendOptions = {}): Promise<Run
             readFcmSign: () => options.fcmSign,
             webPushTestFetch,
             webPushTestResolver,
+            urlPreviewProxy: options.urlPreviewProxy,
             applicationDatabaseConnection,
             deletionObservationStore,
             userDataDirectory: userDataPath,
@@ -403,6 +424,7 @@ export async function startBbdBackend(options: BackendOptions = {}): Promise<Run
             chatDbPath,
             messagesDirectory: messagesDir,
             userDataDirectory: userDataPath,
+            appleScriptRunner: options.appleScriptRunner,
             readHelperTransports: () => [transport, transportFt]
         });
         const { scheduledMessages, messageFanout, domainBus, backups, helperEvents } = domainWorkflows;
