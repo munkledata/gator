@@ -36,6 +36,10 @@ permissions in an attempt to enable Private API. Those changes reduce macOS prot
 make the retired feature available. Gator continues to use its AppleScript send path and read-only
 fallbacks. An older saved enable setting has no helper target; use the dashboard to turn it off.
 
+For an Internet-facing Gator server, use a dedicated Mac or at least a dedicated macOS user account.
+Keeping the server separate limits how much personal data and system access could be exposed if it is
+compromised.
+
 Reintroduction requires pinned published source, reproducible ARM64 build inputs, an authenticated
 protocol version owned by both sides, descriptor-bound byte and path verification, an approved
 signer/Team ID policy, per-helper entitlement review, and a separate privileged process boundary.
