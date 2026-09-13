@@ -210,10 +210,13 @@ Two deployment facts keep SEC-03 open:
 
 1. the Samsung was absent from ADB after the exact package install, so its retained scoped credential
    still needs one physical-client request and credential-free URL/log capture; and
-2. the public Caddy hostname fronts a separate older Gator on another Mac, not this newly rotated
+2. the production Caddy hostname fronts a separate older Gator on another Mac, not this newly rotated
    listener. Its 62 credential-marker lines remain intact because one `guid` request succeeded on
-   2026-08-31. That separate password authority must be migrated and rotated, or explicitly retired,
-   before those exact lines can be safely removed and a clean public capture recorded.
+   2026-08-31. The owner directed that production remain unchanged until this build is proven. A new
+   `https://gator-next.munkledata.com` route now reaches this Mac over Tailscale with the production
+   path filters; public TLS, ping, landing-page, and admin-filter checks pass, and its first access-log
+   capture has zero credential query markers. The older authority still must be migrated and rotated,
+   or explicitly retired, before its historical lines can be safely removed.
 
 ### SEC-09
 

@@ -4673,13 +4673,16 @@ HTTP and Socket.IO attempts failed, and the final password worked over both tran
 orphan device credential was revoked, leaving one active credential, one bound Samsung device, and
 zero active orphans.
 
-The public Caddy hostname is not routed to this Mac. It fronts a separate older Gator installation on
-another Mac and therefore a different password authority. Its 62 historical credential-marker lines
-include one successful `guid` request on 2026-08-31, so they were deliberately preserved rather than
-being erased before that separate authority is migrated and rotated or explicitly retired. The
-Samsung was also absent from ADB after this install, so exact-package physical-client capture remains.
-`SEC-03` stays unchecked until those two deployment facts are resolved and the public Caddy capture is
-clean. The ledger remains **57 of 67 complete with 10 open items**.
+The production Caddy hostname fronts a separate older Gator installation on another Mac and therefore
+a different password authority. Its 62 historical credential-marker lines include one successful
+`guid` request on 2026-08-31, so the owner directed that production remain unchanged until this build
+is proven. A separate `https://gator-next.munkledata.com` Caddy route now applies the same public path
+filters and reaches this Mac over Tailscale. It passed public TLS, ping, landing-page, and admin-path
+filter checks, and its initial access-log capture contained zero credential query markers. The
+Samsung was absent from ADB after this install, so exact-package physical-client capture through that
+staging route remains. `SEC-03` stays unchecked until that capture succeeds and the older production
+authority is later migrated and rotated or explicitly retired. The ledger remains **57 of 67 complete
+with 10 open items**.
 
 ### [x] SEC-04 — Replace the coarse shared-password authorization model — P1, L, [dev/client]
 

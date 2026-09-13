@@ -163,6 +163,23 @@ Now it serves a static landing page for `/` and every non-API path; only `/api/*
 **Revert to serving the dashboard publicly** (not recommended): restore a
 `~/caddy/caddyfile.json.bak-*` backup and reload.
 
+### Parallel staging endpoint (2026-09-13)
+
+`https://gator-next.munkledata.com` is a separate validation endpoint for the Gator running on
+`munkles-macbook-pro`. It leaves `gator.munkledata.com` and the production Gator on this host
+unchanged. The staging route applies the same public path restrictions as production, but proxies
+the allowed API and Socket.IO paths over Tailscale to `100.106.4.78:1234`.
+
+The route passed Caddy validation, public TLS, `/api/v1/ping`, static landing-page, and admin-path
+filter checks. Its initial Caddy access-log capture contained zero `password`, `guid`, `token`, or
+`downloadGrant` query markers. It depends on the staging Mac, its Gator app, and Tailscale remaining
+online.
+
+The exact pre-change rollback copy is
+`~/caddy/caddyfile.json.bak-gator-next-20260913T170234Z`. Restoring that file and following the Caddy
+reload cheatsheet removes only the staging endpoint configuration and returns Caddy to its prior
+state.
+
 ---
 
 ## 4. Rotating the server password
