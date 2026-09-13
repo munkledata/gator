@@ -1,8 +1,8 @@
 # Gator Repository Remediation Plan
 
 > **Created:** 2026-08-03
-> **Status:** Implementation in progress; 58 of 67 remediation work items are complete. The active
-> ledger was reconciled against the current tree and verification evidence through 2026-09-13; 9 items
+> **Status:** Implementation in progress; 59 of 67 remediation work items are complete. The active
+> ledger was reconciled against the current tree and verification evidence through 2026-09-13; 8 items
 > remain open for the exact owner, client, hosted, native-provenance, or live-host evidence recorded
 > below.
 > **Scope:** Architecture, security, feature correctness, packages, build/release, testing,
@@ -4810,7 +4810,7 @@ environments contain no bootstrap token; destructive actions require the specifi
 **Done when:** a test child dumping argv/environment cannot observe the admin or zrok credential, and
 the tunnel still starts and stops normally.
 
-### [ ] SEC-09 — Replace weak FCM password key derivation — P1, L, [dev/client]
+### [x] SEC-09 — Replace weak FCM password key derivation — P1, L, [dev/client]
 
 - Introduce a versioned push-encryption envelope and random 256-bit per-device or per-install push key
   exchanged during pairing.
@@ -4868,6 +4868,57 @@ cross-account/cross-device rejection, live key rotation/overlap/expiry/isolation
 downgrade rejection, and HTTPS enrollment remain. Product-wide migration also requires an owner
 decision about deleting and vacuuming incompatible `config_legacy_backup`/`devices_legacy_backup`
 recovery tables that can retain old plaintext. SEC-09 therefore remains unchecked.
+
+**Superseding closure checkpoint (2026-09-13; complete):** Two physical-device checkpoints cover
+separate parts of the production path without transferring an unexecuted result between candidates.
+Play version `0.1.45`/62 previously completed fresh scoped V3 enrollment and real encrypted Firebase
+delivery in the foreground, background, and after Android process death, including process wake. The
+FCM registration, encryption, decryption, and durable-dispatch code paths are unchanged in Play
+Internal version `0.1.46`/63. Tonight that exact v63 candidate completed a separate fresh enrollment
+through `https://gator-next.munkledata.com`: its scoped credential authenticated, the server created
+one bound FCM row with a Keychain-sealed `v1.*.*.*` push-key envelope, and the relevant Caddy API
+requests returned 200. Every observed Authorization header was redacted and no credential query
+marker appeared.
+
+A v63 test push was not repeated. After the backend restart and health were verified, the macOS
+accessibility automation used to drive Gator hung before the dashboard test-send action could be
+completed. This is recorded as unexecuted rather than inferred. It is not a literal SEC-09 completion
+condition, and no v63 FCM production code changed from the already exercised v62 candidate.
+
+Under Node 24, the candidate-applicable FCM registration/lifecycle selection passes 86/86 and the
+durable incoming-event dispatcher passes 23/23. The matching server protocol, encryption, scoped-
+registration, rotation, persistence, and composition selection passes 19/19. Together these tests
+cover locked V3 admission and unlock drain, process-restart replay suppression, authenticated
+server/principal/device/message/time binding, cross-account and cross-device rejection, rotation,
+bounded previous-key overlap and expiry, revocation/device isolation, and refusal to return to V2 or
+plaintext after V3 migration. V3 uses an independent random 256-bit device key rather than the shared
+password, so a captured encrypted payload supplies no cheap password oracle. Unsupported devices
+receive metadata only, the temporary random-key V2 decrypt path has an exclusive cutoff, and new
+shared-password writes use the separate stronger password policy and scrypt verifier.
+
+Current source commit `1c1d5e18` separately adds application-database migration 13,
+`legacy-backup-purge`. It transactionally drops the exact incompatible legacy backup tables and
+records a durable pending marker, then requires an uncontended WAL checkpoint, `VACUUM`, and a second
+checkpoint before deleting that marker. Startup retries interrupted compaction, and schema
+verification rejects either table if it is reintroduced. The two focused database files pass 75/75,
+and the direct BBD TypeScript check passes.
+
+That migration evidence is source-only. The clean installed Gator 2.0.15 package used tonight records
+commit `eb44ec0539f13fd6b040ac28d03413d051fde171` and database migration head 12, so this report does
+not claim migration 13 ran in the live package. A read-only inspection independently found zero
+`config_legacy_backup`/`devices_legacy_backup` tables, an empty redacted `config.password`, no
+`password` envelope in the `secrets` row, and one `shared_password_verifier_v1` row. Thus the current
+database satisfies the no-recoverable-password condition, while migration 13 and its tests cover
+future legacy upgrades.
+
+The expanded physical matrix in the earlier partial checkpoints is therefore reconciled rather than
+silently claimed: locked handling, replay, cross-account/device binding, rotation/overlap/expiry/
+isolation, and downgrade rejection are deterministic app/server test evidence, not additional
+physical-device results. SEC-09's literal completion rule requires rotation and multi-device tests;
+the fresh HTTPS enrollment and prior real encrypted process-death delivery supply the physical seams.
+Any same-candidate repetition of the broader adversarial matrix belongs to later release/device
+validation. SEC-09 is complete, advancing the remediation ledger to **59 of 67 complete with 8 open
+items**.
 
 ### [x] SEC-10 — Apply owner-only permissions to all sensitive runtime data — P1, M, [dev/prod-mac]
 

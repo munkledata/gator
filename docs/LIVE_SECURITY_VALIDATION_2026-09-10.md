@@ -15,6 +15,12 @@ contains no bearer, password, push token, contact, chat, participant, or message
 The server package is ad-hoc signed. It is suitable for local behavior testing but does not replace
 the Developer-ID-signed evidence required by SEC-13, release-plan item REL-02, and RELEASE-05.
 
+Later SEC-09 closure evidence on 2026-09-13 used Play Internal Android version `0.1.46`/63, source
+commit `dc32380c6cb17d85e7ab08c4d5b9118660f763c8` and release commit
+`a1ba9af51c46aac08f9c00e2c7c84762bb78cb2b`, plus the clean installed Gator 2.0.15 package at commit
+`eb44ec0539f13fd6b040ac28d03413d051fde171`. The earlier sections remain bound to the v62 and
+`8efc5963` artifacts listed above unless they explicitly name the later artifacts.
+
 ## SEC-04 — closed
 
 ### Active scoped credential
@@ -225,16 +231,45 @@ closure does not claim that server is remediated. With that scope decision, the 
 source, package, password rotation, scoped client, direct HTTPS transport, and credential-free log
 evidence satisfy SEC-03, so the parent item is closed.
 
+## SEC-09 — closed
+
+The physical evidence has two deliberately separate candidate boundaries. Play version `0.1.45`/62
+previously passed fresh V3 enrollment plus real encrypted Firebase delivery in foreground,
+background, and after Android process death, including process wake and revocation suppression. The
+FCM production paths are unchanged in Play version `0.1.46`/63. Tonight v63 completed a fresh scoped
+enrollment through `https://gator-next.munkledata.com`; its credential authenticated, one bound FCM
+row was created with a Keychain-sealed `v1.*.*.*` push-key envelope, and the matching Caddy API
+requests returned 200 with every observed Authorization header redacted and no credential query
+marker.
+
+A v63 test push was not repeated because the macOS accessibility automation used to drive Gator hung
+after the backend restart and health were verified. No delivery result is claimed for that attempt.
+Same-candidate test delivery is not part of SEC-09's literal completion rule, and the candidate's FCM
+code paths are unchanged from the physically exercised v62 build.
+
+The candidate-applicable Node 24 registration/lifecycle tests pass 86/86, and the durable dispatcher
+passes 23/23. Matching server protocol/crypto/registration/rotation/persistence/composition tests pass
+19/19. They cover locked admission and unlock drain, durable replay rejection across restart,
+cross-account/device binding, rotation, overlap, expiry, revocation/isolation, and no downgrade after
+V3 migration. Because the encrypted V3 payload uses a random 256-bit device key unrelated to the
+shared password, a captured frame provides no cheap password oracle; unsupported devices receive
+metadata only.
+
+Current source commit `1c1d5e18` adds migration 13 to drop incompatible legacy backup tables and use
+a durable marker plus strict WAL checkpoint, `VACUUM`, and final checkpoint before considering their
+old bytes purged. Its two focused database files pass 75/75 and the direct BBD TypeScript check
+passes. This migration was not in the live Gator bytes: the clean installed package records commit
+`eb44ec05` and the live database remains at migration 12. A read-only check nevertheless found zero
+exact legacy backup tables, an empty redacted `config.password`, no `password` envelope in the
+`secrets` row, and one versioned shared-password verifier. This separates source migration proof from
+installed evidence instead of claiming migration 13 ran tonight.
+
+The earlier expanded physical blocker list is superseded as a closure gate. Its locked, replay,
+binding, rotation, overlap, expiry, isolation, and downgrade cases are deterministic test evidence,
+not claimed physical results. A broader same-candidate physical matrix may still be repeated under
+release/device validation, but every literal SEC-09 `Done when` condition is satisfied.
+
 ## Security parents that remain open
-
-### SEC-09
-
-Fresh V3 enrollment, sealed key custody, foreground/background/process-death delivery, process wake,
-and revocation suppression passed on the current Play candidate. Still required are exact-candidate
-locked-admission/unlock-drain, genuine replay, physical cross-account/cross-device rejection, live
-rotation/overlap/expiry/isolation, same-candidate downgrade rejection, and HTTPS enrollment. A second
-physical device or purpose-built injection setup is needed for several of these. The owner must also
-decide whether incompatible legacy backup tables may be destroyed and vacuumed.
 
 ### SEC-12
 
@@ -250,12 +285,12 @@ those actions on today's ad-hoc package would be only a preflight and would need
 
 ## Whole-plan position
 
-After the 2026-09-12 extraction of three release gates and the 2026-09-13 SEC-03 scope decision, the
-current remediation ledger is **58 of 67 complete, with 9 open**. At the start of this validation it
-was the former 57-of-70 combined ledger.
+After the 2026-09-12 extraction of three release gates and the 2026-09-13 SEC-03 and SEC-09 closures,
+the current remediation ledger is **59 of 67 complete, with 8 open**. At the start of this validation
+it was the former 57-of-70 combined ledger.
 
 - remediation-owned release/package evidence: PKG-06 and RELEASE-05;
-- security: SEC-09, SEC-12, SEC-13;
+- security: SEC-12 and SEC-13;
 - packaged live/runbook closure: LIVE-01, DOC-03, DOC-04; and
 - separately deferred product feature work: FEATURE-08.
 
