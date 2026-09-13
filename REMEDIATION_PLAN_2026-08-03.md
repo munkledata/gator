@@ -4678,10 +4678,19 @@ a different password authority. Its 62 historical credential-marker lines includ
 `guid` request on 2026-08-31, so the owner directed that production remain unchanged until this build
 is proven. A separate `https://gator-next.munkledata.com` Caddy route now applies the same public path
 filters and reaches this Mac over Tailscale. It passed public TLS, ping, landing-page, and admin-path
-filter checks, and its initial access-log capture contained zero credential query markers. The
-Samsung was absent from ADB after this install, so exact-package physical-client capture through that
-staging route remains. `SEC-03` stays unchecked until that capture succeeds and the older production
-authority is later migrated and rotated or explicitly retired. The ledger remains **57 of 67 complete
+filter checks, and its initial access-log capture contained zero credential query markers.
+
+**Physical staging checkpoint (2026-09-13; complete):** A same-signer local Android build from
+companion commit `dc32380` was installed on the physical Samsung without clearing its app data. The
+phone paired with a newly issued standard non-admin scoped credential and approved the exact
+`https://gator-next.munkledata.com` destination using the existing shared password. It then showed
+the staged server Reachable at 39 ms and its device credential Active. Removing the temporary ADB
+reverse mapping did not interrupt reachability through the same HTTPS route. The bounded Caddy and
+`bbd.log` deltas retained no credential query, device-token-prefix, or authorization-value markers;
+all 17 observed Authorization headers were redacted. This completes the physical-client staging
+capture. `SEC-03` itself remains unchecked solely because the older production authority and its 62
+historical credential-marker lines still require migration plus shared-password rotation, or explicit
+retirement and safe historical-log disposition. The ledger therefore remains **57 of 67 complete
 with 10 open items**.
 
 ### [x] SEC-04 — Replace the coarse shared-password authorization model — P1, L, [dev/client]

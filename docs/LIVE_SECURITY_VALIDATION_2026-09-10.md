@@ -193,6 +193,34 @@ logout/login cycle and must be repeated on the final Developer-ID-signed candida
 open for the live iMessage fanout, public zrok hop or disable disposition, injected database/helper
 recovery, aggregate watchdog behavior, and historical-host owner dispositions.
 
+## SEC-03 — physical staging route closed
+
+On 2026-09-13, a same-signer local Android build from companion commit `dc32380` was installed on the
+physical Samsung without clearing app data. The phone paired with one newly issued standard
+non-admin scoped credential. Its server-management screen then received and displayed the exact
+proposed destination `https://gator-next.munkledata.com`; approval required the existing shared
+password. After approval, the screen reported the scoped credential active and the staged server
+reachable. The temporary ADB reverse mapping was removed completely and the same HTTPS destination
+remained reachable, which rules out a hidden USB-tunnel dependency.
+
+The credential's privacy-safe metadata showed it was active and used after issuance. No bearer or
+password was printed, placed in a URL or command argument, or retained in the Mac clipboard. The
+bounded Caddy access-log delta was:
+
+- 64 requests for the staging hostname, including 16 API requests;
+- two Socket.IO requests and two successful WebSocket upgrades;
+- 63 successful responses and one unrelated 401 request to a nonexistent force-reset route;
+- zero other 4xx responses and zero 5xx responses;
+- 17 Authorization headers observed and all 17 redacted; and
+- zero credential query markers, unredacted Authorization headers, or device-token-prefix markers.
+
+The matching `bbd.log` delta added no lines and therefore contained zero new legacy-auth warnings,
+credential query markers, device-token-prefix markers, authorization values, or errors. This closes
+the physical-Samsung/staging condition for SEC-03. It does not close the parent item: the separate
+older production authority must still be migrated to the remediated build and have its shared
+password rotated, or be explicitly retired, before the 62 historical credential-marker lines receive
+their safe final disposition.
+
 ## Security parents that remain open
 
 ### SEC-03
@@ -206,17 +234,14 @@ and Socket.IO use, accepted the final password on both transports, and placed no
 in `bbd.log`. Credential inventory moved from two active/one orphan to one active/one bound/zero
 orphan; the Samsung registration remained present.
 
-Two deployment facts keep SEC-03 open:
-
-1. the Samsung was absent from ADB after the exact package install, so its retained scoped credential
-   still needs one physical-client request and credential-free URL/log capture; and
-2. the production Caddy hostname fronts a separate older Gator on another Mac, not this newly rotated
-   listener. Its 62 credential-marker lines remain intact because one `guid` request succeeded on
-   2026-08-31. The owner directed that production remain unchanged until this build is proven. A new
-   `https://gator-next.munkledata.com` route now reaches this Mac over Tailscale with the production
-   path filters; public TLS, ping, landing-page, and admin-filter checks pass, and its first access-log
-   capture has zero credential query markers. The older authority still must be migrated and rotated,
-   or explicitly retired, before its historical lines can be safely removed.
+The physical-Samsung capture through `https://gator-next.munkledata.com` is now complete: scoped
+pairing, address approval, direct HTTPS reachability without ADB forwarding, and credential-free
+Caddy/local-log deltas all passed. One deployment fact keeps SEC-03 open. The production Caddy
+hostname fronts a separate older Gator on another Mac, not this remediated listener. Its 62
+credential-marker lines remain intact because one `guid` request succeeded on 2026-08-31. The owner
+directed that production remain unchanged until the new build was proven; that proof now exists, but
+the older authority still must be migrated and have its shared password rotated, or be explicitly
+retired, before the historical lines can receive their safe final disposition.
 
 ### SEC-09
 
