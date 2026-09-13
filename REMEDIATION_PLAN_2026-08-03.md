@@ -1,8 +1,8 @@
 # Gator Repository Remediation Plan
 
 > **Created:** 2026-08-03
-> **Status:** Implementation in progress; 57 of 70 work items are complete. The complete ledger was
-> reconciled against the current tree and verification evidence through 2026-09-10; 13 items
+> **Status:** Implementation in progress; 57 of 67 remediation work items are complete. The active
+> ledger was reconciled against the current tree and verification evidence through 2026-09-10; 10 items
 > remain open for the exact owner, client, hosted, native-provenance, or live-host evidence recorded
 > below.
 > **Scope:** Architecture, security, feature correctness, packages, build/release, testing,
@@ -10,6 +10,12 @@
 > **Current source of truth:** This document supersedes the *priority ordering and open/closed
 > claims* in `OPEN_ITEMS_PLAN.md`, `AUDIT_FOLLOWUPS.md`, `analysis.md`, and the older audit plans.
 > Those files remain useful historical evidence and should not be deleted.
+
+> **Release-plan extraction (2026-09-12):** `REL-01`, `REL-02`, and `CI-03` moved to
+> [`RELEASE_PLAN_2026-09-12.md`](RELEASE_PLAN_2026-09-12.md). They remain mandatory release gates but
+> no longer count as remediation items. Dated 70-item ledger snapshots and historical discussions
+> below retain their original numbers and IDs as evidence of the state recorded at that time; the
+> current remediation count is the 67-item status above.
 
 ## Objective
 
@@ -3661,71 +3667,11 @@ tests prove unauthenticated packets cannot grow memory without a bound.
 normal requests still work; boundary tests cover default, upload, chunked, malformed, and slow-body
 cases; memory stays bounded during a repeatable load test.
 
-### [ ] REL-01 — Stop releases from bypassing verification — P0, S, [dev]
+### Release gates moved out of remediation
 
-- First, disable automatic production publishing or reduce the workflow to a non-publishing debug
-  build; this containment does not wait for the replacement CI graph.
-- Change the publish workflow so a push to `master` cannot immediately publish artifacts.
-- Use a version tag or manual approval as the release trigger.
-- Make release jobs depend on the complete CI workflow introduced in CI-03.
-- Add GitHub environment protection for production credentials and prevent parallel releases of the
-  same version.
-- Until REL-02 is complete, label artifacts as development-only and do not publish an unnotarized
-  production build.
-
-**Done when:** a deliberately failing CI check prevents publishing; an ordinary `master` push creates
-no release; a protected tag/manual run is the only publishing path.
-
-**Source reconciliation (updated 2026-08-31):** Production publication remains manual-only. The
-workflow requires a protected stable tag already reachable from the default branch, evaluates the
-complete reusable CI graph at that exact commit, serializes same-ref attempts without cancellation,
-uses the `production` environment for temporary signing/notarization credentials, attests the fixed
-candidate bytes, and creates an explicit-assets-only draft release last. Ordinary `master` pushes
-cannot invoke it. REL-01 is repository-source complete and remains unchecked for enforced required
-checks, protected-tag and environment settings, and controlled failing/clean hosted release-path
-proof; trusted signing and attestation evidence remain REL-02/RELEASE-05.
-
-**Hosted reconciliation (2026-08-31):** the manual-only trigger and aggregate CI are deployed on the
-default branch. Draft PR `#1` proved a root-test failure propagates through the aggregate CI gate, but
-it did not invoke the manual release workflow or its draft-publication terminal. REL-01 remains
-unchecked for enforced required checks, protected-tag and production-environment settings, and a
-controlled failing release-path proof that no draft or artifact publication occurs.
-
-### [ ] REL-02 — Add trusted production signing and contain local-development signing — P0, L, [network/owner/prod-mac]
-
-- Keep `setup-signing.sh` only as an explicitly local-development helper for stable TCC/privacy
-  grants; it is not a production signer and must never be used to publish artifacts.
-- Remove/revoke the existing stable self-signed identity, unencrypted raw key, P12, and dedicated
-  keychain after the trusted replacement and rollback artifact are verified.
-- If a development helper remains, use a protected ephemeral auto-locking keychain, random secrets,
-  no exported plaintext private key, no broad codesign ACL, and no promise that TCC grants persist
-  across builds.
-- Use a protected Apple Developer ID identity in CI, a temporary locking keychain, hardened runtime,
-  timestamping, notarization, and stapling.
-- Remove the ad-hoc production fallback, enable DMG signing, and stop clearing quarantine in the
-  installer.
-- Turn `asar` on for packaging hygiene, unpacking only native modules/resources that require it; do
-  not treat ASAR itself as a security boundary.
-- Audit and minimize entitlements, especially disabled library validation and automation/privacy
-  grants.
-- Install the production app as root-owned and non-writable by the service account.
-- Document credential rotation and emergency certificate revocation.
-
-**Done when:** `codesign --verify --deep --strict --verbose=2`, `spctl --assess --type execute`, and
-`xcrun stapler validate` pass on a clean downloaded artifact; Gatekeeper accepts it without clearing
-quarantine; changing a byte invalidates verification; the runtime account cannot modify the installed
-bundle; the retired identity/key material is absent; the dev helper cannot produce a reusable
-unencrypted identity with broad signing authority.
-
-**Source reconciliation (2026-08-29):** All owner-independent production source, configuration, and
-operator guidance above is complete. The old reusable development signer is retired from repository
-source rather than retained; local builds are explicit ad-hoc/nonpublishing artifacts. The manual
-protected-tag path has exact Developer ID signing, scoped entitlements, final app and DMG
-notarization/stapling, bounded ASAR admission, and a root-owned/user-immutable reversible installer
-that does not clear quarantine. The checkbox remains open for real protected-environment/Apple
-credentials, a clean downloaded artifact and tamper/Gatekeeper run, the production-like install and
-rollback drill, and delayed owner removal of old machine-local identity material after rollback
-retention permits it.
+`REL-01` and `REL-02` moved to [`RELEASE_PLAN_2026-09-12.md`](RELEASE_PLAN_2026-09-12.md). Their
+requirements and evidence remain mandatory before a production release, but they are no longer part
+of this remediation checklist or its totals.
 
 ---
 
@@ -4674,36 +4620,10 @@ fails.
 **Done when:** a known vulnerable fixture, fake secret, invalid dependency tree, missing binary hash,
 and oversized bundle each fail their intended test job.
 
-### [ ] CI-03 — Make CI and release one enforced graph — P1, M, [dev]
+### Release CI gate moved out of remediation
 
-The required checks must include:
-
-- bbd: typecheck, lint, test, build;
-- protocol: typecheck and test;
-- UI: typecheck, lint, unit test, coverage, and build;
-- server: typecheck, lint, build, and packaging smoke test;
-- RCS: format/vet where applicable, Go test, `govulncheck`, and the 9-test Python direct runner;
-- root script tests, dependency integrity, and secret scanning; and
-- Playwright admin smoke tests in a separate deterministic job.
-
-Update branch protection so these checks are required. Release must `need` the same verified commit,
-not rerun an unrelated subset.
-
-**Done when:** intentionally failing each workspace blocks merge and publish, then the complete clean
-matrix passes on Node 24.
-
-**Source reconciliation (2026-08-29):** The five substantive jobs already feed one fail-closed
-`Required CI gate`. CI is now reusable by the manual release workflow at the exact selected ref, and
-the nonpublishing package job rejects a non-ARM64 macOS host or Node runtime before installation or
-build work. CI-03 is repository-source complete and remains unchecked for owner-side branch/ruleset
-enforcement, protection of the referenced production environment, clean and intentionally failing
-hosted runs, timing/runner evidence, and final Node 24 aggregate verification.
-
-**Hosted reconciliation (2026-08-31):** clean default-branch runs now pass the complete Node 24 graph,
-including the ARM64 package-equivalence and aggregate gates. Disposable draft PR `#1` proved that a
-named root-test failure reaches the hosted Node job and makes `Required CI gate` fail while every
-other substantive result is exact success. CI-03 remains unchecked for enforced branch/ruleset and
-production-environment protection, plus the literal each-workspace merge-and-publish blocking proof.
+`CI-03` moved to [`RELEASE_PLAN_2026-09-12.md`](RELEASE_PLAN_2026-09-12.md). It remains required
+before publishing, but it is no longer part of this remediation checklist or its totals.
 
 ### [x] CI-04 — Expand pre-commit coverage without making it unusable — P2, S, [dev]
 
@@ -5834,11 +5754,11 @@ Completed items are omitted here and retained in the ledger above.
 
 1. **Deferred aggregate verification:** begin with PKG-03/PKG-04's clean install, deterministic
    tooling configuration, dependency security/inventory, compile, and package boundary, then perform
-   LIVE-01, configure and exercise REL-01/CI-03's
-   hosted protections, collect the client/owner evidence retained by source-complete parents, insert
-   DOC-03's final trusted release evidence, exercise REL-02/RELEASE-05 on the protected hosted and
-   clean-Mac boundaries, reconcile FEATURE-08/DOC-04, and close checkboxes only after the final
-   aggregate gate. No draft may be published before those external release gates are recorded.
+   LIVE-01, collect the client/owner evidence retained by source-complete parents, insert DOC-03's
+   final trusted release evidence, exercise RELEASE-05 with the separately tracked gates in
+   [`RELEASE_PLAN_2026-09-12.md`](RELEASE_PLAN_2026-09-12.md), reconcile FEATURE-08/DOC-04, and close
+   remediation checkboxes only after the final aggregate gate. No draft may be published before the
+   external release gates are recorded.
 
 The native-number cleanup increased measured retained bundle headroom from 2,835 to 23,452 bytes;
 the completed Scheduled Messages create/update migration retained 20,885 bytes of that reserve, and

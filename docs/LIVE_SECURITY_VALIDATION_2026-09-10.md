@@ -13,7 +13,7 @@ contains no bearer, password, push token, contact, chat, participant, or message
 - Android device: Samsung API 36, connected locally over USB for observation only
 
 The server package is ad-hoc signed. It is suitable for local behavior testing but does not replace
-the Developer-ID-signed evidence required by SEC-13, REL-02, and RELEASE-05.
+the Developer-ID-signed evidence required by SEC-13, release-plan item REL-02, and RELEASE-05.
 
 ## SEC-04 — closed
 
@@ -229,12 +229,17 @@ those actions on today's ad-hoc package would be only a preflight and would need
 
 ## Whole-plan position
 
-Closing SEC-04 and SEC-16 moves the remediation ledger to **57 of 70 complete, with 13 open**:
+After the 2026-09-12 extraction of three release gates, the current remediation ledger is **57 of 67
+complete, with 10 open**. At the time of this validation it was the former 57-of-70 combined ledger.
 
-- release/hosted/signing: REL-01, REL-02, CI-03, PKG-06, RELEASE-05;
+- remediation-owned release/package evidence: PKG-06 and RELEASE-05;
 - security: SEC-03, SEC-09, SEC-12, SEC-13;
 - packaged live/runbook closure: LIVE-01, DOC-03, DOC-04; and
 - separately deferred product feature work: FEATURE-08.
+
+REL-01, REL-02, and CI-03 retain their open status in
+[`../RELEASE_PLAN_2026-09-12.md`](../RELEASE_PLAN_2026-09-12.md); they no longer count as remediation
+items.
 
 After the destructive revocation test, the owner separately approved the app's explicit Disconnect
 warning and creation of a replacement scoped credential. The Samsung cleared its old local account,

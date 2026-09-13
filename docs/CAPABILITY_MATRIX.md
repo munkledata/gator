@@ -109,9 +109,10 @@ An empty transport or listener list is intentional for an unsupported or deferre
 
 ## Auto-update guardrail
 
-`release.auto_update` remains explicitly deferred until remediation item `REL-02` proves a safe,
-signed, reproducible release path. Do not add an updater control or change that status merely because
-a packaging library exposes updater APIs.
+`release.auto_update` remains explicitly deferred until
+[`REL-02` in the Release Plan](../RELEASE_PLAN_2026-09-12.md)
+proves a safe, signed, reproducible release path. Do not add an updater control or change that status
+merely because a packaging library exposes updater APIs.
 
 ## Changing the matrix
 

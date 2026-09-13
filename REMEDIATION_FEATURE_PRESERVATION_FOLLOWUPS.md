@@ -314,16 +314,17 @@ fail closed. This is appropriate temporary containment, not by itself a product 
 the remote default branch still had the older unsafe publishing workflow during the audit, while the
 safer disabled workflow existed only in the uncommitted tree.
 
-This work remains owned by active-plan items REL-01, REL-02, CI-03, and their packaging/provenance
-dependencies. Do not create a competing post-plan implementation.
+This work remains owned by `REL-01`, `REL-02`, and `CI-03` in
+[`RELEASE_PLAN_2026-09-12.md`](RELEASE_PLAN_2026-09-12.md), together with their retained
+packaging/provenance dependencies. Do not create a competing implementation.
 
 Before the plan is declared complete:
 
 - [ ] Ensure the unsafe remote workflow cannot publish from `master`.
-- [ ] Finish the active plan's CI, signing, notarization, artifact-provenance, and permission gates.
+- [ ] Finish the release plan's CI, signing, notarization, artifact-provenance, and permission gates.
 - [ ] Restore production release commands only after the complete gate is enforced.
 - [ ] Perform a non-publishing dry run followed by an explicitly approved production release test.
-- [ ] Import the active plan's final evidence here; if production publishing is intentionally still
+- [ ] Import the release plan's final evidence here; if production publishing is intentionally still
       disabled, record that as an explicit release blocker rather than silently closing this item.
 
 ### FP-009B — Import and verify RELEASE-04's headless-artifact decision
