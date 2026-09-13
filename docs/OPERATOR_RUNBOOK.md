@@ -20,8 +20,9 @@ treat a local artifact or an unaccepted draft as trusted.
 standalone Node SEA prototype and its disabled upload workflow are retired; there is no supported
 separate daemon executable or headless release artifact.
 
-DOC-03 remains open until these procedures have been exercised on a production-like Mac and a
-Developer-ID-signed, notarized, stapled artifact has passed upgrade, rollback, and restore drills.
+DOC-03 remains open for trusted release execution and clean-Mac acceptance with a Developer-ID-
+signed, notarized, stapled artifact; a matching binary-and-state rollback; public-ingress shutdown;
+RCS recovery; and any watchdog drill the owner retains, all on a production-like Mac.
 
 ### Private API helper retirement
 
@@ -88,6 +89,7 @@ helper has no accepted feature requirement or entitlement.
 | ------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Gator application state   | `~/Library/Application Support/gator-server`. This includes configuration, cursors, RCS state/cache, idempotency databases, generated certificates, and caches. A production entrypoint asks macOS to apply a best-effort Time Machine exclusion, so an operator must not assume this state is backed up.                                                                                |
 | Vaulted credentials       | Ciphertext is stored in `config.db`; one data-encryption key is stored separately in the macOS login Keychain. Both are required. The shared server password is represented only by a one-way verifier, not a recoverable value. Incompatible legacy recovery tables are deleted and the database is compacted during migration so their former plaintext is not retained. Treat `config.db` and its non-vaulted settings as sensitive state. |
+| Google Messages pairing session | `rcs-session.json` contains sensitive owner-only plaintext JSON, not Keychain-vaulted ciphertext. It is a single-link `0600` file beneath the `0700` Gator state root; use FileVault for offline-disk protection, and treat every stopped whole-state backup as containing the same live Google credential. |
 | Custom certificate files  | A custom certificate or private key may live outside Gator's state directory. Back it up and protect it according to the operator's certificate policy.                                                                                                                                                                                                                                  |
 | Apple Messages data       | `~/Library/Messages` is owned by macOS. Gator reads it; this runbook never replaces Apple's live `chat.db`.                                                                                                                                                                                                                                                                              |
 | Gator message archive     | The optional archive described in [MESSAGE_BACKUP.md](MESSAGE_BACKUP.md) contains snapshots, JSON exports, and copied attachments. It is not an application-state backup and has no in-app restore.                                                                                                                                                                                      |
@@ -176,6 +178,22 @@ Before a future approved upgrade:
 A rollback means restoring both the previous app artifact and its matching offline state. Preserve
 the failed post-upgrade state for diagnosis first. This rollback procedure remains unproven until the
 live Mac drill recorded under DOC-03 is complete.
+
+For a deliberate rollback, never let the older app open the newer state. With Gator and every
+watchdog stopped, preserve the post-upgrade state at a unique owner-only path and leave the canonical
+state path absent. Reinstall the previously verified DMG with the installer from its reviewed tagged
+commit, using the same approved Team ID as above:
+
+```bash
+GATOR_PREVIOUS_DMG="/path/to/Gator-vX.Y.Z-arm64.dmg"
+GATOR_PREVIOUS_INSTALLER="/path/to/reviewed-tag/packages/server/scripts/install-gator.sh"
+GATOR_EXPECTED_TEAM_ID="ABCDEFGHIJ" \
+  bash "$GATOR_PREVIOUS_INSTALLER" "$GATOR_PREVIOUS_DMG"
+```
+
+Quit the freshly started previous app, then use the restore procedure below with its matching
+pre-upgrade backup and verify every enabled health check before restoring public ingress. Preserve
+the temporary fresh state and the failed post-upgrade state until the rollback is accepted.
 
 ## Liveness and optional watchdog health
 
@@ -1330,5 +1348,7 @@ procedure. Do not delete the login Keychain or any broader Keychains directory.
 
 Until all hosted settings and live acceptance conditions are met, keep every release in draft and
 do not install by bypassing Gatekeeper. The broader dependency and binary policy is documented in
-[DEPENDENCY_SECURITY_POLICY.md](DEPENDENCY_SECURITY_POLICY.md), and open release/DOC-03 work is
-tracked in [REMEDIATION_PLAN_2026-08-03.md](../REMEDIATION_PLAN_2026-08-03.md).
+[DEPENDENCY_SECURITY_POLICY.md](DEPENDENCY_SECURITY_POLICY.md). `DOC-03`, `PKG-06`, and `RELEASE-05`
+remain tracked in [REMEDIATION_PLAN_2026-08-03.md](../REMEDIATION_PLAN_2026-08-03.md); `REL-01`,
+`CI-03`, and `REL-02` are tracked separately in
+[RELEASE_PLAN_2026-09-12.md](../RELEASE_PLAN_2026-09-12.md).

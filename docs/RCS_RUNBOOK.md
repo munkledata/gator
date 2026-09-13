@@ -46,10 +46,13 @@ phone. Do it from the **server dashboard** ("Google Messages (RCS)" page).
 8. Status flips to **Paired / Connected**. In Firefox, **close the private window WITHOUT
    logging out** (logging out invalidates the captured cookies).
 
-The paired session is one JSON blob (`libgm.AuthData`) persisted beside `config.db`
-(`rcs-session.json`, vaulted). It survives restarts indefinitely — the sidecar reconnects
-with the saved Tachyon token, no re-pair needed. The Tachyon token auto-refreshes ~1h
-before expiry.
+The paired session is one JSON blob (`libgm.AuthData`) persisted beside `config.db` as
+`rcs-session.json`. It is sensitive owner-only plaintext JSON, not Keychain-vaulted ciphertext: the
+file is `0600` beneath Gator's `0700` state directory, and FileVault is the supported protection for
+offline disk access. A stopped whole-state backup also contains this credential, so encrypt and
+restrict every backup and never copy or share the session file by itself. It survives restarts
+indefinitely — the sidecar reconnects with the saved Tachyon token, no re-pair needed. The Tachyon
+token auto-refreshes ~1h before expiry.
 
 ## RCS cache at-rest decision
 
