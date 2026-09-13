@@ -189,6 +189,43 @@ test("admin-update-config keeps its canonical response and emits validated legac
     assert.deepEqual(configUpdateEvents(emitted), [{ event: "config-update", data: legacyEvent }]);
 });
 
+test("admin-update-config offers each durable server-address save to paired devices", async () => {
+    const rotations: string[] = [];
+    const { svc, byName } = setup(
+        { serverAddress: "https://before.example.test" },
+        { publishServerAddressRotation: url => rotations.push(url) }
+    );
+    const operation = byName("admin-update-config");
+
+    const rejected = await executeOperation(
+        operation,
+        { input: { server_address: "http://public.example.test" }, trusted: true },
+        ctx,
+        auth
+    );
+    assert.equal(rejected.status, 400);
+    assert.deepEqual(rotations, [], "a rejected address never reaches devices");
+
+    const saved = await executeOperation(
+        operation,
+        { input: { server_address: "https://next.example.test" }, trusted: true },
+        ctx,
+        auth
+    );
+    assert.equal(saved.status, 200);
+    assert.equal(svc.get().serverAddress, "https://next.example.test");
+    assert.deepEqual(rotations, ["https://next.example.test"]);
+
+    const retried = await executeOperation(
+        operation,
+        { input: { serverAddress: "https://next.example.test" }, trusted: true },
+        ctx,
+        auth
+    );
+    assert.equal(retried.status, 200);
+    assert.deepEqual(rotations, ["https://next.example.test", "https://next.example.test"]);
+});
+
 test("admin operations expose the five first-class FCM and Firebase setup operations", () => {
     const { byName } = setup();
     for (const name of [

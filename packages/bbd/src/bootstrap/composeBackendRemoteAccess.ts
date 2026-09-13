@@ -71,6 +71,7 @@ export function composeBackendRemoteAccess(options: BackendRemoteAccessOptions):
     const adminOperations = composeAdminOperations({
         configService: options.configService,
         emit: options.emitConfig,
+        publishServerAddressRotation: url => options.emitToAuthed("new-server", url),
         webPushMutations: options.webPushMutations,
         fcmFirebaseMutations: options.fcmFirebaseMutations,
         cloudflareDdns: options.cloudflareDdns,

@@ -1008,6 +1008,8 @@ export function createFcmFirebaseMutationCoordinator(
 export interface AdminOperationDeps {
     configService: ConfigService;
     emit: ConfigEventEmitter;
+    /** Notify paired devices after a durable custom server-address save. */
+    publishServerAddressRotation?: (url: string) => void;
     version: string;
     startedAt: number;
     now?: () => number;
@@ -1129,8 +1131,13 @@ export function buildAdminOperations(deps: AdminOperationDeps): Operation[] {
                 }
                 let updated: Config;
                 try {
+                    const canonicalPatch = canonicalizeConfigPatch(input) as Partial<Config>;
+                    const publishServerAddressRotation = Object.prototype.hasOwnProperty.call(
+                        canonicalPatch,
+                        "serverAddress"
+                    );
                     updated = await deps.configService.update(
-                        canonicalizeConfigPatch(input) as Partial<Config>,
+                        canonicalPatch,
                         (committed, authority) => {
                             // Keep the long-standing socket event wire shape stable for existing
                             // clients, but publish only the exact committed value after it passes
@@ -1147,6 +1154,19 @@ export function buildAdminOperations(deps: AdminOperationDeps): Operation[] {
                                         : null;
                                 }
                             );
+                            if (publishServerAddressRotation && committed.serverAddress) {
+                                try {
+                                    deps.publishServerAddressRotation?.(committed.serverAddress);
+                                } catch {
+                                    // The address is already durable. A best-effort device prompt
+                                    // cannot truthfully turn that successful save into a failure.
+                                    try {
+                                        deps.logger?.warn("server address rotation publication failed");
+                                    } catch {
+                                        // Logging is best-effort after the authoritative commit too.
+                                    }
+                                }
+                            }
                         }
                     );
                 } catch (error) {
