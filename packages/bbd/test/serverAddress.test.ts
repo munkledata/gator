@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { isInsecurePublicUrl, assertSecureServerAddress } from "../src/config/serverAddress";
+import { isInsecurePublicUrl, assertSecureServerAddress, isSecureServerAddress } from "../src/config/serverAddress";
 
 test("https public URLs are allowed", () => {
     assert.equal(isInsecurePublicUrl("https://my.ddns.net:1234"), false);
@@ -42,4 +42,21 @@ test("assertSecureServerAddress throws only for insecure public URLs", () => {
     assert.throws(() => assertSecureServerAddress("http://public.example.com"));
     assert.doesNotThrow(() => assertSecureServerAddress("https://public.example.com"));
     assert.doesNotThrow(() => assertSecureServerAddress("http://localhost:1234"));
+});
+
+test("persisted server addresses reject query and fragment components", () => {
+    for (const value of [
+        "https://public.example.test?password=private",
+        "https://public.example.test/path?guid=private",
+        "https://public.example.test/?token=private",
+        "https://public.example.test/?downloadGrant=temporary",
+        "https://public.example.test?",
+        "https://public.example.test#private",
+        "http://192.168.1.50:1234/?password=private"
+    ]) {
+        assert.equal(isSecureServerAddress(value), false, value);
+    }
+
+    assert.equal(isSecureServerAddress("https://public.example.test/path"), true);
+    assert.equal(isSecureServerAddress("http://192.168.1.50:1234/path"), true);
 });

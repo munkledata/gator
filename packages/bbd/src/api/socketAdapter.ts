@@ -1,5 +1,5 @@
 import type { Server, Socket } from "socket.io";
-import type { DeviceCredentialScope } from "@bluebubbles/admin-contract";
+import { isDeviceCredentialToken, type DeviceCredentialScope } from "@bluebubbles/admin-contract";
 import type { OperationRegistry } from "./registry";
 import { createInternalErrorEnvelope, executeOperation, type AuthConfig } from "./execute";
 import {
@@ -13,7 +13,6 @@ import {
 import type { AuthPrincipal } from "./authPrincipal";
 import type { Logger } from "../core/logger";
 import { formatSafeErrorMetadata } from "../core/safeError";
-import { legacyQueryAuthEnabled } from "./authCompatibility";
 
 export interface SocketAdapterDeps {
     logger: Logger;
@@ -139,12 +138,11 @@ function asRecord(value: unknown): Record<string, unknown> | null {
  *
  * `auth.password` is the supported shared-password transport and `auth.token` is the supported
  * scoped-device transport. Reusing `auth.token` for the shared password, `auth.guid`, and the three
- * query spellings remain temporarily compatible only behind the same explicit operator opt-in.
- * They are classified even when disabled so deprecated uses produce fixed, redacted telemetry. A
- * recognized-but-invalid or disabled auth-object field blocks query fallback: an attacker cannot
- * make a higher-priority credential downgrade to a URL.
+ * query spellings are permanently rejected. They are still classified so deprecated attempts
+ * produce fixed, redacted telemetry. A recognized-but-invalid auth-object field blocks query
+ * fallback: an attacker cannot make a higher-priority credential downgrade to a URL.
  */
-function extractAuthObjectCredential(socket: Socket, allowLegacyAliases: boolean): SocketCredential | undefined {
+function extractAuthObjectCredential(socket: Socket): SocketCredential | undefined {
     const rawAuth = socket.handshake.auth;
     const auth = asRecord(rawAuth);
     if (rawAuth != null && auth === null) return { source: "invalid_auth" };
@@ -159,7 +157,7 @@ function extractAuthObjectCredential(socket: Socket, allowLegacyAliases: boolean
             if (!candidate.present) continue;
             if (typeof candidate.value !== "string") return { source: "invalid_auth" };
             return {
-                ...(source === "auth_password" || source === "auth_token" || allowLegacyAliases
+                ...(source === "auth_password" || (source === "auth_token" && isDeviceCredentialToken(candidate.value))
                     ? { value: candidate.value }
                     : {}),
                 source
@@ -170,7 +168,7 @@ function extractAuthObjectCredential(socket: Socket, allowLegacyAliases: boolean
     return undefined;
 }
 
-function extractQueryCredential(socket: Socket, allowLegacyQuery: boolean): SocketCredential {
+function extractQueryCredential(socket: Socket): SocketCredential {
     const query = asRecord(socket.handshake.query);
     if (!query) return { source: "none" };
     for (const [key, source] of [
@@ -180,11 +178,32 @@ function extractQueryCredential(socket: Socket, allowLegacyQuery: boolean): Sock
     ] as const) {
         const candidate = readOwn(query, key);
         if (!candidate.present) continue;
-        return typeof candidate.value === "string"
-            ? { ...(allowLegacyQuery ? { value: candidate.value } : {}), source }
-            : { source };
+        return { source };
     }
     return { source: "none" };
+}
+
+/** Classify every legacy query alias without retaining peer-controlled values. */
+function observedQueryCredentialSources(socket: Socket): SocketCredentialSource[] {
+    const query = asRecord(socket.handshake.query);
+    if (!query) return [];
+    return (["password", "token", "guid"] as const)
+        .filter(key => readOwn(query, key).present)
+        .map(key => `query_${key}` as const);
+}
+
+/** `auth.guid` is always legacy; detect it even when an earlier supported field owns precedence. */
+function observesAuthGuid(socket: Socket): boolean {
+    const auth = asRecord(socket.handshake.auth);
+    return auth !== null && readOwn(auth, "guid").present;
+}
+
+/** A non-device `auth.token` is the retired shared-password alias, never password authority. */
+function observesRetiredAuthToken(socket: Socket): boolean {
+    const auth = asRecord(socket.handshake.auth);
+    if (auth === null) return false;
+    const token = readOwn(auth, "token");
+    return token.present && typeof token.value === "string" && !isDeviceCredentialToken(token.value);
 }
 
 interface PresentedUiSession {
@@ -218,8 +237,8 @@ export function mountSocket(io: Server, registry: OperationRegistry, deps: Socke
     // bound even under connection floods. Messages contain no peer-controlled values.
     const warnedDeprecatedSources = new Set<DeprecatedSocketCredentialSource>();
     const warnDeprecatedSource = (source: SocketCredentialSource, force = false): void => {
-        // `auth.token` is deprecated only when it resolved to the shared password. The caller can
-        // make that decision only after authentication, so that one case is explicitly forced.
+        // `auth.token` is deprecated only for non-device values, so that one condition is forced
+        // by the caller after classifying its syntax without retaining the value.
         if (!force && !DEPRECATED_SOCKET_CREDENTIAL_SOURCES.has(source)) return;
         const deprecated = source as DeprecatedSocketCredentialSource;
         if (warnedDeprecatedSources.has(deprecated)) return;
@@ -228,17 +247,21 @@ export function mountSocket(io: Server, registry: OperationRegistry, deps: Socke
     };
 
     io.on("connection", async (socket: Socket) => {
-        const allowLegacyAliases = legacyQueryAuthEnabled(deps.auth.legacyQueryAuth);
-        const explicitCredential = extractAuthObjectCredential(socket, allowLegacyAliases);
+        // Warn on attempted URL aliases even when a supported higher-priority credential owns the
+        // decision. The bounded warning vocabulary cannot retain any peer-controlled value.
+        for (const source of observedQueryCredentialSources(socket)) warnDeprecatedSource(source);
+        if (observesAuthGuid(socket)) warnDeprecatedSource("auth_guid");
+        if (observesRetiredAuthToken(socket)) warnDeprecatedSource("auth_token", true);
+        const explicitCredential = extractAuthObjectCredential(socket);
         const uiSession = extractUiSessionHeader(socket);
         // Credential precedence is intentionally fixed: a recognized auth-object credential field
-        // owns the decision, then a presented renderer-session header, and only then a legacy query
-        // credential. A bad higher-priority value can never downgrade to a lower-priority one.
+        // owns the decision, then a presented renderer-session header, and only then a retired query
+        // alias that always fails. A bad higher-priority value can never downgrade to a lower one.
         const credential =
             explicitCredential ??
             (uiSession.present
                 ? { source: "ui_session" as const }
-                : extractQueryCredential(socket, allowLegacyAliases));
+                : extractQueryCredential(socket));
         warnDeprecatedSource(credential.source);
         const uiSessionAuthenticated =
             !explicitCredential &&
@@ -300,14 +323,7 @@ export function mountSocket(io: Server, registry: OperationRegistry, deps: Socke
                 }
                 return;
             }
-            // `auth.token` is the supported device-bearer field. Reusing it for the shared password
-            // remains available only behind the explicit legacy-alias switch.
-            const legacySharedPasswordToken =
-                credential.source === "auth_token" &&
-                decision.result === "ok" &&
-                decision.principal.kind === "shared-password";
-            if (legacySharedPasswordToken) warnDeprecatedSource("auth_token", true);
-            if (decision.result !== "ok" || (legacySharedPasswordToken && !allowLegacyAliases)) {
+            if (decision.result !== "ok") {
                 const locked = decision.result === "locked";
                 const reason = locked ? "too many failed attempts" : "authentication required";
                 const logResult = locked ? "locked" : "unauthorized";

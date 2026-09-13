@@ -313,9 +313,6 @@ function forkBackend(): Promise<number> {
                 // The folder "Open Log Location" opens, so the daemon's rolling file logger writes here.
                 BBD_LOGS_DIR: app.getPath("logs"),
                 BBD_MESSAGES_DIR: path.join(app.getPath("home"), "Library", "Messages"),
-                // Temporary SEC-03 migration switch. Only the exact non-secret owner setting is
-                // forwarded; the rest of the shell environment remains excluded.
-                BBD_LEGACY_QUERY_AUTH: process.env.BBD_LEGACY_QUERY_AUTH,
                 // The app executable the "Auto Start" LaunchAgent should relaunch at login (only
                 // the shell knows its own bundle path). A development Electron executable cannot
                 // relaunch this app without source argv, so the capability is packaged-only.

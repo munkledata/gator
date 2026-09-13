@@ -1,6 +1,4 @@
 import { withDeviceScopes, type Operation } from "./Operation";
-import { legacyQueryAuthEnabled } from "./authCompatibility";
-import type { AuthConfig } from "./execute";
 import { buildActionOperations, type ActionOperationDeps } from "./operations/actionOperations";
 import { buildCoreOperations, type CoreOperationDeps } from "./operations/coreOperations";
 import { buildHandleOperations, type HandleOperationDeps } from "./operations/handleOperations";
@@ -10,12 +8,9 @@ import { buildRecoveryOperations, withRepairSnapshotPageFence } from "./operatio
 import { OperationRegistry } from "./registry";
 import type { RepairSnapshotFence } from "../recovery/RepairSnapshotFence";
 
-type CoreOperationCompositionDeps = Omit<CoreOperationDeps, "legacyQueryAuthEnabled">;
-
 export interface OperationRegistryCompositionOptions {
     downloadGrantOperations: readonly Operation[];
-    core: CoreOperationCompositionDeps;
-    auth: Pick<AuthConfig, "legacyQueryAuth">;
+    core: CoreOperationDeps;
     diagnosticOperations: readonly Operation[];
     deviceCredentialOperations: readonly Operation[];
     alertOperations: readonly Operation[];
@@ -41,12 +36,7 @@ export function composeOperationRegistry(options: OperationRegistryCompositionOp
             // One mint route covers both message media and contact avatars. Requiring both scopes is
             // conservative for deliberately reduced credentials; the normal client profile has both.
             .registerAll(withDeviceScopes(options.downloadGrantOperations, ["messages:read", "personal-data:read"]))
-            .registerAll(
-                buildCoreOperations({
-                    ...options.core,
-                    legacyQueryAuthEnabled: () => legacyQueryAuthEnabled(options.auth.legacyQueryAuth)
-                })
-            )
+            .registerAll(buildCoreOperations(options.core))
             .registerAll(options.deviceCredentialOperations)
             .registerAll(options.diagnosticOperations)
             .registerAll(options.alertOperations)

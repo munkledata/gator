@@ -123,13 +123,6 @@ test("Electron launch sites use the allowlist and keep private bootstrap values 
             return "daemon-child-allowlist";
         }
         if (
-            ts.isPropertyAccessExpression(parent) &&
-            parent.expression === node &&
-            parent.name.text === "BBD_LEGACY_QUERY_AUTH"
-        ) {
-            return "legacy-query-auth-setting";
-        }
-        if (
             ts.isCallExpression(parent) &&
             parent.expression.getText(mainFile) === "buildGatorPrivacyEraseExternalLaunch" &&
             parent.arguments.at(-1) === node
@@ -140,7 +133,6 @@ test("Electron launch sites use the allowlist and keep private bootstrap values 
     });
     assert.deepEqual(processEnvironmentUses.sort(), [
         "daemon-child-allowlist",
-        "legacy-query-auth-setting",
         "privacy-erase-child-allowlist"
     ]);
 
@@ -164,7 +156,6 @@ test("Electron launch sites use the allowlist and keep private bootstrap values 
     assert.deepEqual(bbdNames, [
         "BBD_APP_EXE",
         "BBD_DEPLOYMENT_MODE",
-        "BBD_LEGACY_QUERY_AUTH",
         "BBD_LOGS_DIR",
         "BBD_MESSAGES_DIR",
         "BBD_RCS_BIN",

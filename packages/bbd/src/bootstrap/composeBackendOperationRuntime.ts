@@ -197,7 +197,6 @@ export function composeBackendOperationRuntime(
             supportsMessageSearch: readModel.messageReader.supportsTextSearch,
             capabilityMatrix
         },
-        auth: options.access.auth,
         deviceCredentialOperations,
         diagnosticOperations: errorReports.diagnosticsOperations,
         alertOperations: alerts.operations,

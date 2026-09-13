@@ -133,14 +133,13 @@ header authentication for compatible remote API calls. It does not advertise the
 server-password query aliases; its only query credential is the short-lived `downloadGrant` on the
 five concealed read routes described below.
 
-Reusable `?password=`, `?guid=`, and `?token=` credentials and the deprecated Socket.IO
-shared-password `auth.token`/`auth.guid` aliases are disabled by default. A temporary compatibility bridge remains
-available only when the operator explicitly sets `BBD_LEGACY_QUERY_AUTH=1` before launch; unset or
-`0` rejects all five alias spellings, and any other value fails startup. Accepted or rejected legacy
-aliases produce at most one fixed, redacted warning per alias. `server-info` reports the live policy
-through `legacy_query_auth` and advertises Socket.IO handshake-auth support. Shared-password clients
-should use `Authorization: Bearer` for HTTP and Socket.IO `auth.password`; a scoped device bearer uses
-the same HTTP header and the dedicated Socket.IO `auth.token` field.
+Reusable `?password=`, `?guid=`, and `?token=` credentials are permanently rejected. Socket.IO also
+rejects all query credentials, `auth.guid`, and attempts to reuse the shared password through
+`auth.token`. Retired aliases produce at most one fixed, redacted warning per alias, even when a
+supported higher-priority credential succeeds. `server-info.legacy_query_auth` is retained for wire
+compatibility but is always false; its removal date is `2026-09-13`. Shared-password clients must use
+`Authorization: Bearer` for HTTP and Socket.IO `auth.password`; a scoped device bearer uses the same
+HTTP header and the dedicated Socket.IO `auth.token` field.
 
 The shared password is a single authentication factor. Existing shorter persisted values remain
 readable for upgrade compatibility, but every new config write must contain at least 15 Unicode

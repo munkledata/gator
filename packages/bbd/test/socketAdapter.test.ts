@@ -95,7 +95,7 @@ const authProbe = defineOperation({
 
 function mountedSocketConnections(
     logger: Logger,
-    auth: { password: string; localToken?: string; legacyQueryAuth?: boolean },
+    auth: { password: string; localToken?: string; rateLimiter?: RateLimiter },
     registry: OperationRegistry = new OperationRegistry().register(authProbe)
 ): (options: Parameters<typeof fakeSocketIo>[0]) => ReturnType<typeof fakeSocketIo> {
     let connect: ((socket: unknown) => void) | undefined;
@@ -149,10 +149,13 @@ test("auth.password is the normal socket credential and emits no deprecation war
     assert.deepEqual(logger.calls, [], "the supported auth.password transport is not deprecated");
 });
 
-test("deprecated socket query and auth aliases remain compatible with bounded redacted warnings", () => {
+test("deprecated socket query and shared-password auth aliases are permanently rejected with safe warnings", () => {
     const logger = new CapturingLogger();
     const password = "SOCKET_DEPRECATED_SOURCE_PASSWORD_CANARY_5f4a";
-    const connect = mountedSocketConnections(logger, { password, legacyQueryAuth: true });
+    const connect = mountedSocketConnections(logger, {
+        password,
+        rateLimiter: new RateLimiter(1, 60_000, () => 1_000)
+    });
     const sources = [
         { expected: "auth_token", auth: { token: password } },
         { expected: "auth_guid", auth: { guid: password } },
@@ -171,8 +174,8 @@ test("deprecated socket query and auth aliases remain compatible with bounded re
                 auth: "auth" in source ? source.auth : undefined,
                 query: "query" in source ? source.query : undefined
             });
-            assert.deepEqual(peer.joinedRooms, [AUTHED_ROOM]);
-            assert.deepEqual(peer.disconnectCalls, []);
+            assert.deepEqual(peer.joinedRooms, [], source.expected);
+            assert.deepEqual(peer.disconnectCalls, [true], source.expected);
         }
     }
 
@@ -189,54 +192,40 @@ test("deprecated socket query and auth aliases remain compatible with bounded re
     for (const canary of [password, ...privateIds]) {
         assert.equal(retained.includes(canary), false, `deprecation telemetry leaked ${canary}`);
     }
+
+    const supported = connect({ id: "supported-after-retired-attempts", auth: { password } });
+    assert.deepEqual(supported.joinedRooms, [AUTHED_ROOM], "retired aliases cannot spend the password budget");
+    assert.deepEqual(supported.disconnectCalls, []);
 });
 
-test("legacy socket credential aliases require explicit opt-in while auth.password still works", () => {
+test("auth.password keeps precedence while retired Socket.IO query aliases are observed and ignored", () => {
     const password = "SOCKET_QUERY_DISABLED_PASSWORD_CANARY_c653";
-    for (const policy of [
-        { label: "omitted", auth: { password } },
-        { label: "false", auth: { password, legacyQueryAuth: false } }
-    ] as const) {
-        const logger = new CapturingLogger();
-        const connect = mountedSocketConnections(logger, policy.auth);
-        const privateIds: string[] = [];
+    const logger = new CapturingLogger();
+    const connect = mountedSocketConnections(logger, { password });
+    const privateIds: string[] = [];
 
-        for (const key of ["password", "token", "guid"] as const) {
-            const id = `SOCKET_QUERY_DISABLED_ID_CANARY_${policy.label}_${key}`;
-            privateIds.push(id);
-            const peer = connect({ id, query: { [key]: password } });
-            assert.deepEqual(peer.joinedRooms, [], `${policy.label} ${key}`);
-            assert.deepEqual(peer.disconnectCalls, [true], `${policy.label} ${key}`);
-        }
-        for (const key of ["token", "guid"] as const) {
-            const id = `SOCKET_AUTH_ALIAS_DISABLED_ID_CANARY_${policy.label}_${key}`;
-            privateIds.push(id);
-            const peer = connect({ id, auth: { [key]: password } });
-            assert.deepEqual(peer.joinedRooms, [], `${policy.label} auth.${key}`);
-            assert.deepEqual(peer.disconnectCalls, [true], `${policy.label} auth.${key}`);
-        }
-
-        const supported = connect({
-            id: `query-disabled-auth-password-${policy.label}`,
-            auth: { password }
-        });
-        assert.deepEqual(supported.joinedRooms, [AUTHED_ROOM], policy.label);
-        assert.deepEqual(supported.disconnectCalls, [], policy.label);
-        assert.deepEqual(
-            logger.calls.filter(call => call.level === "warn").map(call => call.message),
-            ["query_password", "query_token", "query_guid", "auth_token", "auth_guid"].map(
-                source => `socket authentication used deprecated credential transport; source=${source}`
-            ),
-            `${policy.label} rejected legacy attempts stay observable without retaining peer-controlled values`
-        );
-        assertReviewedLogs(logger, [password, ...privateIds]);
+    for (const key of ["password", "token", "guid"] as const) {
+        const id = `SOCKET_QUERY_IGNORED_ID_CANARY_${key}`;
+        privateIds.push(id);
+        const peer = connect({ id, auth: { password }, query: { [key]: `retired-${password}` } });
+        assert.deepEqual(peer.joinedRooms, [AUTHED_ROOM], key);
+        assert.deepEqual(peer.disconnectCalls, [], key);
     }
+
+    assert.deepEqual(
+        logger.calls.filter(call => call.level === "warn").map(call => call.message),
+        ["query_password", "query_token", "query_guid"].map(
+            source => `socket authentication used deprecated credential transport; source=${source}`
+        ),
+        "each ignored URL alias remains visible through one fixed redacted warning"
+    );
+    assertReviewedLogs(logger, [password, ...privateIds]);
 });
 
 test("an invalid auth-object credential cannot downgrade to a correct query credential", () => {
     const logger = new CapturingLogger();
     const password = "SOCKET_NO_DOWNGRADE_PASSWORD_CANARY_75c9";
-    const connect = mountedSocketConnections(logger, { password, legacyQueryAuth: true });
+    const connect = mountedSocketConnections(logger, { password });
 
     const malformed = connect({
         id: "invalid-auth-object",
@@ -254,9 +243,9 @@ test("an invalid auth-object credential cannot downgrade to a correct query cred
         assert.deepEqual(peer.disconnectCalls, [true]);
     }
     assert.equal(
-        logger.calls.some(call => call.level === "warn" && call.message.includes("source=query_password")),
-        false,
-        "the lower-priority query credential was never selected"
+        logger.calls.filter(call => call.level === "warn" && call.message.includes("source=query_password")).length,
+        1,
+        "the ignored lower-priority URL alias is observed once without becoming credential authority"
     );
 });
 

@@ -447,17 +447,18 @@ After the plan:
 
 **Priority:** Compatibility
 
-**Finding:** HTTP query credentials (`?password`, `?guid`, `?token`) and older Socket.IO `token`/`guid`
-aliases default to disabled. The temporary operator escape hatch is `BBD_LEGACY_QUERY_AUTH=1`.
+**Finding:** HTTP and Socket.IO query credentials (`?password`, `?guid`, `?token`), Socket.IO
+`auth.guid`, and shared-password reuse through `auth.token` were permanently removed on
+**2026-09-13**. Scoped device bearers continue to use Socket.IO `auth.token`.
 
-Evidence: `packages/bbd/src/api/authCompatibility.ts:1-15` and SEC-03.
+Evidence: `packages/bbd/src/api/authCompatibility.ts:1-2`, the HTTP/Socket adapters, and SEC-03.
 
 After the plan:
 
-- [ ] Test the current and previous supported client versions with the secure default.
+- [ ] Test the current and previous supported client versions with the removed transport.
 - [ ] Identify the minimum client versions using Bearer auth and Socket `auth.password`.
 - [x] Define a migration window, warning, release note, and final removal date.
-- [x] Ensure enabling compatibility is visible and does not silently override stronger credentials.
+- [x] Remove the operator escape hatch without changing stronger-credential precedence.
 
 ### FP-016 — Migrate large legacy JSON attachment clients
 
@@ -839,8 +840,9 @@ consumer-inventory, product-decision, hosted, or live-Mac requirement:
   dashboard's privileged log path remains inside the exact Electron bridge.
 - FP-014 now hides the local Contacts prompt action from remote browsers and gives fixed instructions
   to open the desktop app on the server Mac. Permission status remains remotely readable.
-- FP-015 has a documented and wire-advertised **2027-02-01** removal date, redacted per-alias warnings,
-  an explicit operator opt-in, and no precedence over accepted Bearer/handshake credentials.
+- FP-015 was completed early on **2026-09-13**: query and shared-password alias authority is removed,
+  redacted per-alias warnings remain, and retired fields cannot override accepted Bearer/handshake
+  credentials. The wire compatibility fields now report the actual removal date and a fixed false.
 - FP-016 now returns a route-specific, fixed 413 `payload_too_large` error that tells legacy JSON
   attachment clients to upgrade and use the multipart route for supported transports. The BBD API
   README documents the 1 MiB whole-JSON boundary and multipart migration without restoring the old

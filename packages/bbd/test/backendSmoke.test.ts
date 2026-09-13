@@ -4941,8 +4941,8 @@ test("composition root emits one authenticated scheduled update for CRUD and sch
     }
 });
 
-test("composition root defaults legacy query auth off while Bearer and Socket auth-object access remain", async () => {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-query-auth-off-"));
+test("composition root permanently rejects query auth while Bearer and Socket auth-object access remain", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-query-auth-removed-"));
     const running = await startBbdBackend({
         userDataPath: dir,
         messagesDir: path.join(dir, "no-messages"),
@@ -4959,19 +4959,25 @@ test("composition root defaults legacy query auth off while Bearer and Socket au
             assert.equal(
                 (await fetch(`${base}/api/v1/config?${alias}=query-policy-pass-123`)).status,
                 401,
-                `the real listener rejects the default-off ${alias} query credential`
+                `the real listener rejects the retired ${alias} query credential`
             );
         }
         const info = await fetch(`${base}/api/v1/server/info`, {
             headers: { authorization: "Bearer query-policy-pass-123" }
         });
-        assert.equal(info.status, 200, "Bearer remains available when query auth defaults off");
+        assert.equal(info.status, 200, "Bearer remains available after query auth removal");
         const envelope = (await info.json()) as {
-            data: { supports_header_auth: boolean; supports_socket_auth: boolean; legacy_query_auth: boolean };
+            data: {
+                supports_header_auth: boolean;
+                supports_socket_auth: boolean;
+                legacy_query_auth: boolean;
+                legacy_query_auth_removal_date: string;
+            };
         };
         assert.equal(envelope.data.supports_header_auth, true);
         assert.equal(envelope.data.supports_socket_auth, true);
         assert.equal(envelope.data.legacy_query_auth, false);
+        assert.equal(envelope.data.legacy_query_auth_removal_date, "2026-09-13");
 
         let rejectedNotice: { message?: unknown } | undefined;
         let rejectedDisconnect = false;
@@ -4991,7 +4997,7 @@ test("composition root defaults legacy query auth off while Bearer and Socket au
         rejectedSocket.connect();
         await waitFor(
             () => rejectedNotice !== undefined && rejectedDisconnect,
-            "default-off Socket.IO query credential was not rejected"
+            "retired Socket.IO query credential was not rejected"
         );
         assert.deepEqual(rejectedNotice, { message: "authentication required" });
         assert.equal(rejectedSocket.connected, false);
@@ -5010,56 +5016,6 @@ test("composition root defaults legacy query auth off while Bearer and Socket au
     } finally {
         rejectedSocket?.close();
         supportedSocket?.close();
-        await running.stop();
-        fs.rmSync(dir, { recursive: true, force: true });
-    }
-});
-
-test("composition root preserves explicit legacy query-auth opt-in for HTTP and Socket.IO", async () => {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-query-auth-on-"));
-    const running = await startBbdBackend({
-        userDataPath: dir,
-        messagesDir: path.join(dir, "no-messages"),
-        port: 0,
-        password: "query-opt-in-pass-123",
-        legacyQueryAuth: true,
-        secretStore: new InMemorySecretStore(),
-        logger: silent
-    });
-    let querySocket: ReturnType<typeof io> | undefined;
-    try {
-        const base = `http://127.0.0.1:${running.port}`;
-        for (const alias of ["password", "guid", "token"] as const) {
-            assert.equal(
-                (await fetch(`${base}/api/v1/config?${alias}=query-opt-in-pass-123`)).status,
-                200,
-                `explicit opt-in preserves the temporary ${alias} HTTP compatibility alias`
-            );
-        }
-
-        const info = await fetch(`${base}/api/v1/server/info`, {
-            headers: { authorization: "Bearer query-opt-in-pass-123" }
-        });
-        assert.equal(info.status, 200);
-        const envelope = (await info.json()) as { data: { legacy_query_auth: boolean } };
-        assert.equal(envelope.data.legacy_query_auth, true);
-
-        querySocket = io(base, {
-            query: { password: "query-opt-in-pass-123" },
-            transports: ["websocket"],
-            forceNew: true,
-            reconnection: false
-        });
-        await waitFor(
-            () => querySocket?.connected === true,
-            "explicitly enabled Socket.IO query client did not connect"
-        );
-        const socketConfig = await new Promise<{ status: number }>(resolve => {
-            querySocket!.emit("get-config", {}, resolve);
-        });
-        assert.equal(socketConfig.status, 200);
-    } finally {
-        querySocket?.close();
         await running.stop();
         fs.rmSync(dir, { recursive: true, force: true });
     }

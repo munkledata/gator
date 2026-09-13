@@ -25,13 +25,12 @@ const silent: Logger = {
     }
 };
 
-function buildApp(options: { now: () => number; legacyQueryAuth?: boolean; limiter?: RateLimiter }): {
+function buildApp(options: { now: () => number; limiter?: RateLimiter }): {
     app: FastifyInstance;
     grants: DownloadGrantService;
 } {
     const auth: AuthConfig = {
         password: PASSWORD,
-        legacyQueryAuth: options.legacyQueryAuth,
         rateLimiter: options.limiter
     };
     const grants = new DownloadGrantService({ key: KEY, now: options.now });
@@ -80,7 +79,7 @@ async function mint(app: FastifyInstance, resourceId = "attachment-123"): Promis
 
 test("authenticated clients mint relative scoped URLs reusable for GET, HEAD, and ranges", async () => {
     let now = 1_800_000_000_000;
-    const { app } = buildApp({ now: () => now, legacyQueryAuth: false });
+    const { app } = buildApp({ now: () => now });
     try {
         const issued = await mint(app);
         assert.equal(issued.expiresAt, now + 120_000);

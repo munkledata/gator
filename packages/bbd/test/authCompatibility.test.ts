@@ -3,7 +3,6 @@ import { test } from "node:test";
 import Fastify from "fastify";
 import { z } from "zod";
 import { defineOperation } from "../src/api/Operation";
-import { parseLegacyQueryAuthSetting } from "../src/api/authCompatibility";
 import { mountFastify } from "../src/api/fastifyAdapter";
 import { OperationRegistry } from "../src/api/registry";
 import type { AuthConfig } from "../src/api/execute";
@@ -47,17 +46,16 @@ function buildApp(auth: AuthConfig, logger: Logger) {
     return app;
 }
 
-test("explicit HTTP query compatibility is bounded and redacted while Bearer cannot downgrade", async () => {
+test("HTTP query credentials are permanently rejected, observed safely, and cannot override Bearer", async () => {
     const { logger, lines } = recordingLogger();
-    const app = buildApp({ password: PASSWORD_CANARY, legacyQueryAuth: true }, logger);
+    const app = buildApp({ password: PASSWORD_CANARY }, logger);
     try {
-        const bearer = await app.inject({
+        const bearerWithRetiredAlias = await app.inject({
             method: "GET",
-            url: "/api/v1/auth-compatibility-probe",
+            url: `/api/v1/auth-compatibility-probe?password=${encodeURIComponent(PASSWORD_CANARY)}`,
             headers: { authorization: `Bearer ${PASSWORD_CANARY}` }
         });
-        assert.equal(bearer.statusCode, 200);
-        assert.deepEqual(lines, [], "the preferred header transport emits no migration warning");
+        assert.equal(bearerWithRetiredAlias.statusCode, 200, "Bearer owns the authentication decision");
 
         for (const alias of ["password", "guid", "token"] as const) {
             for (let attempt = 0; attempt < 3; attempt += 1) {
@@ -65,9 +63,15 @@ test("explicit HTTP query compatibility is bounded and redacted while Bearer can
                     method: "GET",
                     url: `/api/v1/auth-compatibility-probe?${alias}=${encodeURIComponent(PASSWORD_CANARY)}`
                 });
-                assert.equal(response.statusCode, 200, `${alias} remains compatible during the migration window`);
+                assert.equal(response.statusCode, 401, `${alias} must never authenticate from a URL`);
             }
         }
+
+        const concealed = await app.inject({
+            method: "GET",
+            url: `/api/v1/attachment/file-canary/download?password=${encodeURIComponent(PASSWORD_CANARY)}`
+        });
+        assert.equal(concealed.statusCode, 404, "protected byte routes retain their concealed denial");
 
         assert.deepEqual(lines, [
             "legacy authentication transport observed; transport=http source=query alias=password deprecated=true",
@@ -76,57 +80,14 @@ test("explicit HTTP query compatibility is bounded and redacted while Bearer can
         ]);
         assert.equal(JSON.stringify(lines).includes(PASSWORD_CANARY), false, "telemetry retained the credential");
 
-        const noDowngrade = await app.inject({
+        const wrongBearer = await app.inject({
             method: "GET",
             url: `/api/v1/auth-compatibility-probe?password=${encodeURIComponent(PASSWORD_CANARY)}`,
             headers: { authorization: "Bearer definitely-wrong" }
         });
-        assert.equal(noDowngrade.statusCode, 401, "a supplied Authorization header owns the auth decision");
-        assert.equal(lines.length, 3, "the ignored query does not create another source observation");
+        assert.equal(wrongBearer.statusCode, 401, "a wrong Bearer cannot downgrade to the retired URL value");
+        assert.equal(lines.length, 3, "each retired alias warns at most once per listener");
     } finally {
         await app.close();
     }
-});
-
-test("legacy HTTP query auth defaults off and stays off when explicitly disabled", async () => {
-    for (const legacyQueryAuth of [undefined, false] as const) {
-        const { logger, lines } = recordingLogger();
-        const auth: AuthConfig = legacyQueryAuth === undefined
-            ? { password: PASSWORD_CANARY }
-            : { password: PASSWORD_CANARY, legacyQueryAuth };
-        const app = buildApp(auth, logger);
-        try {
-            for (const alias of ["password", "guid", "token"] as const) {
-                const response = await app.inject({
-                    method: "GET",
-                    url: `/api/v1/auth-compatibility-probe?${alias}=${encodeURIComponent(PASSWORD_CANARY)}`
-                });
-                assert.equal(response.statusCode, 401, `${alias} must not authenticate without explicit opt-in`);
-            }
-            const concealed = await app.inject({
-                method: "GET",
-                url: `/api/v1/attachment/file-canary/download?password=${encodeURIComponent(PASSWORD_CANARY)}`
-            });
-            assert.equal(concealed.statusCode, 404, "protected byte routes retain their concealed denial");
-
-            const bearer = await app.inject({
-                method: "GET",
-                url: "/api/v1/auth-compatibility-probe",
-                headers: { authorization: `Bearer ${PASSWORD_CANARY}` }
-            });
-            assert.equal(bearer.statusCode, 200);
-            assert.equal(lines.length, 3, "one fixed warning is retained for each observed disabled alias");
-            assert.equal(JSON.stringify(lines).includes(PASSWORD_CANARY), false);
-        } finally {
-            await app.close();
-        }
-    }
-});
-
-test("legacy query-auth environment setting accepts only an explicit binary choice", () => {
-    assert.equal(parseLegacyQueryAuthSetting(undefined), undefined);
-    assert.equal(parseLegacyQueryAuthSetting(""), undefined);
-    assert.equal(parseLegacyQueryAuthSetting("1"), true);
-    assert.equal(parseLegacyQueryAuthSetting("0"), false);
-    assert.throws(() => parseLegacyQueryAuthSetting("false"), /must be either 0 or 1/);
 });

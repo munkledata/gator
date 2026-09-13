@@ -397,8 +397,6 @@ export interface CoreOperationDeps {
      * builds that do not wire the sidecar never advertise a capability they cannot provide.
      */
     rcsAvailable?: () => boolean;
-    /** Current compatibility state for reusable query-string credentials. Defaults to enabled. */
-    legacyQueryAuthEnabled?: () => boolean;
     /** Injectable only so the environment contract can be tested without depending on the host OS. */
     environmentSnapshot?: () => EnvironmentSnapshot;
     /** Current product capability snapshot, derived by the composition root from runtime/build facts. */
@@ -557,7 +555,8 @@ export function buildCoreOperations(deps: CoreOperationDeps): Operation[] {
                     supports_fcm_push_encryption_v3: true,
                     supports_fcm_push_key_rotation: true,
                     supports_scoped_device_credentials: true,
-                    legacy_query_auth: deps.legacyQueryAuthEnabled?.() ?? false,
+                    // Retained as a protocol-compatibility field. Runtime support was removed.
+                    legacy_query_auth: false,
                     legacy_query_auth_deprecated: true,
                     legacy_query_auth_removal_date: LEGACY_QUERY_AUTH_REMOVAL_DATE,
                     // Deletion detection active (Recently-Deleted table present + reader enabled),

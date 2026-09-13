@@ -45,9 +45,7 @@ function isPrivateHost(parsed: URL): boolean {
     if (!mapped) return false;
     const high = Number.parseInt(mapped[1]!, 16);
     const low = Number.parseInt(mapped[2]!, 16);
-    return isPrivateIpv4OrName(
-        `${high >>> 8}.${high & 0xff}.${low >>> 8}.${low & 0xff}`
-    );
+    return isPrivateIpv4OrName(`${high >>> 8}.${high & 0xff}.${low >>> 8}.${low & 0xff}`);
 }
 
 /** True if `value` is an insecure http:// URL aimed at a public (non-LAN) host. */
@@ -67,21 +65,23 @@ export function isInsecurePublicUrl(value: unknown): boolean {
  * Whether a value is safe to persist as the public server address.
  *
  * Undefined means the setting was not part of a patch and the empty string clears it. Every
- * non-empty value must otherwise be a canonical HTTP(S) URL with no surrounding whitespace or
- * userinfo. Public endpoints require HTTPS; loopback and private-LAN endpoints may use HTTP.
+ * non-empty value must otherwise be a canonical HTTP(S) URL with no surrounding whitespace,
+ * userinfo, query, or fragment. A reusable credential must never enter a public address that can
+ * be copied into QR codes, events, pushes, or proxy logs. Public endpoints require HTTPS; loopback
+ * and private-LAN endpoints may use HTTP.
  */
 export function isSecureServerAddress(value: unknown): boolean {
     if (value === undefined || value === "") return true;
-    if (
-        typeof value !== "string" ||
-        value !== value.trim() ||
-        SERVER_ADDRESS_CONTROL_CHARACTERS.test(value)
-    ) {
+    if (typeof value !== "string" || value !== value.trim() || SERVER_ADDRESS_CONTROL_CHARACTERS.test(value)) {
         return false;
     }
 
     const parsed = parseHttpServerAddress(value);
     if (!parsed || parsed.hostname.length === 0) return false;
+
+    // Reject even empty `?` / `#` delimiters. Persisted server addresses are base locations, not
+    // request URLs; callers add reviewed paths and short-lived download grants separately.
+    if (value.includes("?") || value.includes("#")) return false;
 
     // WHATWG drops an empty `@` marker, so inspect the raw authority as well as the parsed fields.
     const authorityMatch = /^[a-z][a-z0-9+.-]*:\/\/([^/?#]*)/iu.exec(value);

@@ -21,7 +21,6 @@ export interface BackendAccessRuntimeOptions {
     password?: string;
     localAuthToken?: string;
     uiSessionToken?: string;
-    legacyQueryAuth?: boolean;
     bindAll?: boolean;
 }
 
@@ -77,7 +76,6 @@ export function composeBackendAccess(
         verifySharedPassword: persistedPasswordVerifier,
         localToken: runtimeOptions.localAuthToken,
         uiSessionToken: runtimeOptions.uiSessionToken,
-        legacyQueryAuth: runtimeOptions.legacyQueryAuth,
         deviceCredentials
     });
     const downloadGrants = composeDownloadGrants({

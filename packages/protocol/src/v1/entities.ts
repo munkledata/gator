@@ -404,11 +404,11 @@ export interface ServerInfoV1 {
      * limited to explicit non-admin scopes. Old servers omit this field.
      */
     supports_scoped_device_credentials?: boolean;
-    /** Temporary compatibility state: reusable query-string credentials are currently accepted. */
+    /** Compatibility field retained for older clients; current servers always report false. */
     legacy_query_auth: boolean;
     /** Always true while `legacy_query_auth` exists so clients know to migrate away from it. */
     legacy_query_auth_deprecated: boolean;
-    /** ISO date after which the temporary query-credential compatibility switch is removed. */
+    /** ISO date on which reusable query-credential support was removed. */
     legacy_query_auth_removal_date: string;
     /**
      * Additive (schema-gaps P6): true when the server can detect message deletions and emit the

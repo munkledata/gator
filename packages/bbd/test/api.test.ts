@@ -663,6 +663,11 @@ test("unexpected HTTP handler errors are generic and correlate with one safe loc
     });
     assert.deepEqual(calls, [
         {
+            message:
+                "legacy authentication transport observed; transport=http source=query alias=token deprecated=true",
+            args: []
+        },
+        {
             message: `operation "http-failure-probe" failed; requestId=${requestId}; code=EIO errno=-5`,
             args: []
         }
@@ -2541,34 +2546,12 @@ test("server-info returns version aliases and feature/proxy flags", async () => 
     assert.equal(data.supports_socket_auth, true);
     assert.equal(data.supports_download_grants, true);
     assert.equal(data.supports_repair_snapshot, true);
-    assert.equal(data.legacy_query_auth, false, "an omitted compatibility policy is securely off");
+    assert.equal(data.legacy_query_auth, false, "the retired compatibility transport remains unavailable");
     assert.equal(data.legacy_query_auth_deprecated, true);
+    assert.equal(data.legacy_query_auth_removal_date, "2026-09-13");
     assert.equal(data.supports_message_deleted, false, "capability defaults off when the reader isn't enabled (P6)");
     assert.equal(data.supports_message_search, false, "capability defaults off without a live searchable reader");
     assert.equal(data.supports_icloud_account, false, "icloud/account capability off when Private API is disabled");
-    await app.close();
-});
-
-test("server-info truthfully reports an operator-enabled legacy query-auth policy", async () => {
-    const store = new InMemoryConfigStore();
-    const operations = buildTestCoreOperations({
-        configStore: store,
-        version: "9.9.9",
-        legacyQueryAuthEnabled: () => true
-    });
-    const app = Fastify();
-    mountFastify(app, new OperationRegistry().registerAll(operations), {
-        logger: silent,
-        auth: { password: PASSWORD, legacyQueryAuth: true }
-    });
-    const response = await app.inject({
-        method: "GET",
-        url: "/api/v1/server/info",
-        headers: { authorization: `Bearer ${PASSWORD}` }
-    });
-    assert.equal(response.statusCode, 200);
-    assert.equal(response.json().data.legacy_query_auth, true);
-    assert.equal(response.json().data.legacy_query_auth_deprecated, true);
     await app.close();
 });
 

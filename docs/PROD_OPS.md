@@ -167,12 +167,13 @@ Now it serves a static landing page for `/` and every non-API path; only `/api/*
 
 ## 4. Rotating the server password
 
-**Rotate whenever the password may have been exposed.** Reusable query credentials are now off by
-default, but a Gator process explicitly launched with `BBD_LEGACY_QUERY_AUTH=1` accepts the credential
-as a URL query parameter (`?password=` / `?guid=` / `?token=`), and Caddy logs full request URIs. A
-legacy client using that form writes the live password
-into `~/caddy/logs/access.log` on every request. That is exactly how it leaked in July 2026
-(16,690 plaintext copies across the access archives and `caddy.err.log`).
+**Rotate whenever the password may have been exposed.** Reusable query credentials were permanently
+removed on **2026-09-13**. The former `BBD_LEGACY_QUERY_AUTH` setting is no longer read or forwarded,
+so it cannot restore the retired behavior. Older builds could accept the credential as a URL query
+parameter (`?password=` / `?guid=` / `?token=`), and Caddy logs full request URIs. A legacy client
+using that form wrote the live password into `~/caddy/logs/access.log` on every request. That is
+exactly how it leaked in July 2026 (16,690 plaintext copies across the access archives and
+`caddy.err.log`).
 
 Every new password save requires at least 15 Unicode characters because this password is a single
 authentication factor. Prefer a long generated value or passphrase and do not add predictable
@@ -181,9 +182,9 @@ usable after upgrade, but it cannot be replaced by another value below the curre
 [NIST SP 800-63B](https://pages.nist.gov/800-63-4/sp800-63b.html) for the current single-factor
 password requirements.
 
-The temporary compatibility switch is scheduled for removal on **2027-02-01**. The authenticated
-`server-info` response exposes the same value as `legacy_query_auth_removal_date`; migrate or retire
-every remaining query-auth client before that date rather than treating the opt-in as permanent.
+The authenticated `server-info` response retains `legacy_query_auth: false` and reports
+`legacy_query_auth_removal_date: "2026-09-13"` for client compatibility. Retire any client that still
+tries query authentication rather than weakening the server to accommodate it.
 
 Short-lived `downloadGrant` URLs are safer than putting the reusable server password in a URL, but
 they are still credentials. A grant is a relative URL scoped to one resource for at most 120

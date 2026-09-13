@@ -45,11 +45,6 @@ export interface AuthConfig {
     /** Versioned, non-recoverable shared-password authority used by packaged production. */
     verifySharedPassword?: (presented: string | undefined) => Promise<SharedPasswordVerification>;
     /**
-     * Explicit compatibility gate for reusable HTTP/Socket query credentials. Undefined remains
-     * disabled; only true permits the legacy query transport.
-     */
-    legacyQueryAuth?: boolean;
-    /**
      * Per-boot secret owned by Electron main's closed privileged proxy. It is never exposed to
      * renderer JavaScript and never derived from source IP (see {@link file://./auth.ts}
      * `isTrustedLocal`). Undefined in headless runs: password-authenticated traffic remains

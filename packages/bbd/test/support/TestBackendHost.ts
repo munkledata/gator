@@ -281,7 +281,6 @@ export class TestBackendHost {
             port: this.#port,
             password: this.password,
             localAuthToken: this.localAuthToken,
-            legacyQueryAuth: false,
             schedulerIntervalMs: this.#schedulerIntervalMs,
             scheduledMessageNow: this.#scheduledMessageNow,
             captureScheduledMessageTick: tick => {

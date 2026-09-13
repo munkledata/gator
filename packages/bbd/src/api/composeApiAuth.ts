@@ -9,7 +9,6 @@ export interface ApiAuthCompositionOptions {
     verifySharedPassword?: (presented: string | undefined) => Promise<SharedPasswordVerification>;
     localToken?: string;
     uiSessionToken?: string;
-    legacyQueryAuth?: boolean;
     deviceCredentials?: DeviceCredentialAuthority;
 }
 
@@ -21,7 +20,6 @@ export function composeApiAuth(options: ApiAuthCompositionOptions): AuthConfig {
         },
         localToken: options.localToken,
         uiSessionToken: options.uiSessionToken,
-        legacyQueryAuth: options.legacyQueryAuth ?? false,
         verifySharedPassword: options.verifySharedPassword,
         deviceCredentials: options.deviceCredentials,
         rateLimiter: new RateLimiter()

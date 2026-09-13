@@ -996,16 +996,12 @@ continuing. This follows the single-factor length and no-composition-rule guidan
 3. Update every retained client over a trusted channel. Never place a password in a URL query string;
    use the client's password field or an `Authorization: Bearer` header.
 
-Query-string password compatibility is off by default. Confirm
-`server-info.legacy_query_auth` is false and keep every retained shared-password client on HTTP
-Bearer auth or Socket.IO `auth.password`. Scoped device credentials use Socket.IO `auth.token`
-without enabling legacy query authentication. Set `BBD_LEGACY_QUERY_AUTH=1` and restart only as a temporary exception for
-a known client that must still be migrated; accepted aliases emit fixed
-`legacy authentication transport observed` warnings containing no credential, URL, client address,
-or request identifier. The compatibility switch is scheduled for removal on **2027-02-01**; the
-same date is advertised as `server-info.legacy_query_auth_removal_date` so clients can surface the
-deadline. Remove the opt-in and restart as soon as the client is updated, and never copy a live
-query URL into a ticket or log.
+Query-string password compatibility was permanently removed on **2026-09-13**. Confirm
+`server-info.legacy_query_auth` is false and keep every shared-password client on HTTP Bearer auth or
+Socket.IO `auth.password`. Scoped device credentials use Socket.IO `auth.token`; that field never
+accepts the shared password. Retired aliases emit fixed `legacy authentication transport observed`
+warnings containing no credential, URL, client address, or request identifier. There is no runtime
+switch to restore query authentication. Never copy a live query URL into a ticket or log.
 
 For attachment bytes, attachment metadata, RCS media, contact avatars, and chat backgrounds, a
 client should authenticate with HTTP Bearer auth or Socket.IO `auth.password`, then mint a relative

@@ -11,7 +11,6 @@ import {
     reportDaemonEntryReady,
     reportDaemonEntryStartupFailure
 } from "./bootstrap/daemon";
-import { parseLegacyQueryAuthSetting } from "./api/authCompatibility";
 import { excludeFromBackups } from "./host-platform/backupExclusion";
 import {
     receiveDaemonPrivateBootstrap,
@@ -94,8 +93,6 @@ async function runDaemonEntry(): Promise<void> {
         password: process.env.BBD_PASSWORD,
         localAuthToken: privateBootstrap?.localAuthToken,
         uiSessionToken: privateBootstrap?.uiSessionToken,
-        // Secure default is off; only the exact operator opt-in `BBD_LEGACY_QUERY_AUTH=1` enables it.
-        legacyQueryAuth: parseLegacyQueryAuthSetting(process.env.BBD_LEGACY_QUERY_AUTH),
         // Plain HTTP stays loopback-only unless the host explicitly opts in (audit S4).
         bindAll: process.env.BBD_BIND_ALL === "1",
         zrokBinPath: process.env.BBD_ZROK_BIN || undefined,

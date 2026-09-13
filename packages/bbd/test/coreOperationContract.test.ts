@@ -479,7 +479,7 @@ test("get-config keeps password auth and returns only its strict reviewed public
     assert.equal(
         operation.input.safeParse({ password: "legacy-query-auth", futureQueryKey: "preserved" }).success,
         true,
-        "the shared GET input remains passthrough for legacy query authentication"
+        "the shared GET input remains passthrough so harmless unknown query fields stay compatible"
     );
     assert.ok(operation.outputSchema, "config reads have a runtime response contract");
     assert.equal(operation.examples?.length, 1, "config reads publish one checked canonical example");

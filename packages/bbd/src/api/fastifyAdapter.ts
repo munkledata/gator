@@ -16,7 +16,6 @@ import type { AuthPrincipal } from "./authPrincipal";
 import type { DeviceCredentialScope } from "@bluebubbles/admin-contract";
 import { installSafeFastifyErrorHandler } from "./frameworkErrors";
 import type { Logger } from "../core/logger";
-import { legacyQueryAuthEnabled } from "./authCompatibility";
 import { DOWNLOAD_GRANT_MINT_PATH, DOWNLOAD_GRANT_QUERY_PARAMETER, type DownloadGrantService } from "./downloadGrant";
 import { REPAIR_SNAPSHOT_HEADER } from "./operations/recoveryOperations";
 
@@ -55,10 +54,7 @@ interface FastifyCredentialSelection {
     source: FastifyCredentialSource;
 }
 
-function selectCredential(
-    request: FastifyRequest,
-    auth?: Pick<AuthConfig, "legacyQueryAuth">
-): FastifyCredentialSelection {
+function selectCredential(request: FastifyRequest): FastifyCredentialSelection {
     // The presence of Authorization owns the decision even when it is malformed or wrong. Never
     // downgrade from a supplied header to a query credential an intermediary could append.
     const authz = request.headers["authorization"];
@@ -73,7 +69,6 @@ function selectCredential(
     for (const key of ["password", "guid", "token"] as const) {
         if (typeof q[key] === "string") {
             return {
-                ...(legacyQueryAuthEnabled(auth?.legacyQueryAuth) ? { credential: q[key] } : {}),
                 source: `http-query-${key}`
             };
         }
@@ -81,11 +76,16 @@ function selectCredential(
     return { source: "none" };
 }
 
-export function extractCredential(
-    request: FastifyRequest,
-    auth?: Pick<AuthConfig, "legacyQueryAuth">
-): string | undefined {
-    return selectCredential(request, auth).credential;
+export function extractCredential(request: FastifyRequest): string | undefined {
+    return selectCredential(request).credential;
+}
+
+/** Classify legacy query aliases without ever reading or retaining their values. */
+function observedLegacyQuerySources(request: FastifyRequest): FastifyCredentialSource[] {
+    const query = (request.query ?? {}) as Record<string, unknown>;
+    return (["password", "guid", "token"] as const)
+        .filter(key => Object.hasOwn(query, key))
+        .map(key => `http-query-${key}` as const);
 }
 
 /** Electron main's privileged token (header only — never query/body or renderer-visible state). */
@@ -301,7 +301,7 @@ export async function authenticateFastifyRequest(
         return state;
     }
 
-    const selection = selectCredential(request, auth);
+    const selection = selectCredential(request);
     const credential = selection.credential;
     const decision = trusted
         ? { result: "ok" as const, principal: { kind: "local-admin" as const } }
@@ -454,7 +454,9 @@ export function mountFastify(app: FastifyInstance, registry: OperationRegistry, 
             deps.allowLocalAdmin === true,
             revokedDeviceCredentialRoutes.has(key)
         );
-        warnLegacyCredentialSource(state.credentialSource);
+        // Observe attempted URL credentials even when a safer, higher-priority header owns the
+        // authentication decision. The warning contains only a closed alias name, never its value.
+        for (const source of observedLegacyQuerySources(request)) warnLegacyCredentialSource(source);
         if (rejectFastifyAuth(reply, state, { concealUnauthorized: concealsUnauthorized(request) })) return;
         if (rejectDeviceAuthorization(request, reply, state)) return;
     };
@@ -512,7 +514,7 @@ export function mountFastify(app: FastifyInstance, registry: OperationRegistry, 
                     op,
                     {
                         input: operationInput(request),
-                        credential: requestAuth ? requestAuth.credential : extractCredential(request, deps.auth),
+                        credential: requestAuth ? requestAuth.credential : extractCredential(request),
                         rateLimitKey:
                             requestAuth?.rateLimitKey ??
                             clientIpForRateLimit(request.ip, request.headers["x-forwarded-for"]),

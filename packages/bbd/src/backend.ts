@@ -124,11 +124,6 @@ export interface BackendOptions {
      */
     uiSessionToken?: string;
     /**
-     * Temporary migration gate for HTTP/Socket query credentials. The secure default is off;
-     * only an explicit true preserves legacy compatibility during the bounded migration window.
-     */
-    legacyQueryAuth?: boolean;
-    /**
      * Bind the plain-HTTP listener to all interfaces (`0.0.0.0`) instead of loopback.
      * Default is `127.0.0.1` (audit S4): plain HTTP must not be reachable off-host —
      * remote clients use the TLS listener or an external reverse proxy. Opt in only for

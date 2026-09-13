@@ -1,6 +1,5 @@
 import { startBbdBackend } from "./backend";
 import { handleBbdStartupFailure } from "./bootstrap/startupFailure";
-import { parseLegacyQueryAuthSetting } from "./api/authCompatibility";
 import { excludeFromBackups } from "./host-platform/backupExclusion";
 
 /**
@@ -11,7 +10,6 @@ import { excludeFromBackups } from "./host-platform/backupExclusion";
 Promise.resolve()
     .then(() =>
         startBbdBackend({
-            legacyQueryAuth: parseLegacyQueryAuthSetting(process.env.BBD_LEGACY_QUERY_AUTH),
             backupExcluder: excludeFromBackups
         })
     )
