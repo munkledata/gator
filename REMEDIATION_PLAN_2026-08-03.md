@@ -1,8 +1,8 @@
 # Gator Repository Remediation Plan
 
 > **Created:** 2026-08-03
-> **Status:** Implementation in progress; 57 of 67 remediation work items are complete. The active
-> ledger was reconciled against the current tree and verification evidence through 2026-09-10; 10 items
+> **Status:** Implementation in progress; 58 of 67 remediation work items are complete. The active
+> ledger was reconciled against the current tree and verification evidence through 2026-09-13; 9 items
 > remain open for the exact owner, client, hosted, native-provenance, or live-host evidence recorded
 > below.
 > **Scope:** Architecture, security, feature correctness, packages, build/release, testing,
@@ -134,10 +134,11 @@ reopen source-complete work merely because final verification is deferred.
   `UI-05`, `UI-06`, `UI-09`, `LIVE-01`, `LIVE-02`, `LIVE-03`, `FEATURE-09`, `DOC-03`, `DOC-04`, `SEC-06`, `SEC-08`,
   `SEC-10`, `SEC-12`, `SEC-13`, `SEC-14`, `SEC-15`, `SEC-16`, `REL-02`, `RELEASE-05`, `PKG-03`,
   `PKG-04`.
-  `SEC-03`, `SEC-04`, and `SEC-09` have complete current-repository server/dashboard source. The
-  current first-party SEC-03 client transport is reconciled below; all three remain open for their
-  recorded compatibility, deployment, and owner evidence.
-  These stay unchecked and must not receive speculative production rewrites during the testing pause.
+  `SEC-03`, `SEC-04`, and `SEC-09` had complete current-repository server/dashboard source at this
+  checkpoint. The current first-party SEC-03 client transport is reconciled below; all three were
+  still open then for their recorded compatibility, deployment, and owner evidence.
+  At that checkpoint, these stayed unchecked and were not to receive speculative production rewrites
+  during the testing pause.
 - **Repository-local acceptance work closed (1):** `TEST-02` now has a source-derived inventory of
   117 declaration sites expanding to 120 runtime operations. All 120 cross a real Fastify adapter;
   all 95 Socket-eligible operations cross a real authenticated Socket.IO client; the 25
@@ -4638,7 +4639,7 @@ file is rewritten.
 
 ## Phase 3 — Security boundary hardening
 
-### [ ] SEC-03 — Remove credentials from URLs and payload fallbacks — P1, L, [dev/client/owner]
+### [x] SEC-03 — Remove credentials from URLs and payload fallbacks — P1, L, [dev/client/owner]
 
 The original plan called for a compatibility migration. On 2026-09-13, the sole owner explicitly
 approved removing the unused compatibility bridge immediately because no other users depend on it.
@@ -4650,12 +4651,14 @@ Complete the accelerated cutover as follows:
 4. remove query/body password fallback now, while keeping protocol deprecation fields fixed to the
    documented removal date;
 5. use short-lived, purpose-scoped download URLs for browser image/attachment elements; and
-6. rotate the shared password and filter old credential parameters from Caddy logs after migration.
+6. rotate the shared password on the active remediated authority and ensure its Caddy logs redact
+   authorization headers and retain no credential parameters.
 
-**Done when:** normal HTTP, socket, and attachment flows contain no reusable password in URLs, Referer,
-logs, process arguments, or event bodies; compatibility behavior has an explicit removal date.
+**Done when:** on the active remediated authority, normal HTTP, socket, and attachment flows contain no
+reusable password in URLs, Referer, logs, process arguments, or event bodies; compatibility behavior
+has an explicit removal date.
 
-**Removal and local-host checkpoint (2026-09-13; partial):** The sole owner approved an accelerated
+**Removal and local-host checkpoint (2026-09-13; complete):** The sole owner approved an accelerated
 compatibility cutover. Local `master` commit `2e4f287a96ec1ccfdf19d9f00f5993c601059c6f` permanently
 removes the `BBD_LEGACY_QUERY_AUTH` switch and every HTTP/Socket query, `auth.guid`, and shared-password
 `auth.token` authority. The wire fields remain shape-compatible and fixed to
@@ -4688,10 +4691,15 @@ the staged server Reachable at 39 ms and its device credential Active. Removing 
 reverse mapping did not interrupt reachability through the same HTTPS route. The bounded Caddy and
 `bbd.log` deltas retained no credential query, device-token-prefix, or authorization-value markers;
 all 17 observed Authorization headers were redacted. This completes the physical-client staging
-capture. `SEC-03` itself remains unchecked solely because the older production authority and its 62
-historical credential-marker lines still require migration plus shared-password rotation, or explicit
-retirement and safe historical-log disposition. The ledger therefore remains **57 of 67 complete
-with 10 open items**.
+capture.
+
+**Owner scope decision and closure (2026-09-13):** The sole owner removed migration, rotation,
+retirement, and historical-log disposition for the separate older production authority from
+`SEC-03`'s acceptance scope. That authority and its 62 historical credential-marker lines remain an
+explicitly accepted, unvalidated residual; this checkbox does not assert that the older server is
+remediated. The active remediated authority satisfies the remaining `Done when` criteria through the
+removal, rotation, physical-client, and credential-free transport/log evidence above. `SEC-03` is
+complete, advancing the ledger to **58 of 67 complete with 9 open items**.
 
 ### [x] SEC-04 — Replace the coarse shared-password authorization model — P1, L, [dev/client]
 

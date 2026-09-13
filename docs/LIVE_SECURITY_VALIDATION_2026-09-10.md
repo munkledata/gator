@@ -193,7 +193,7 @@ logout/login cycle and must be repeated on the final Developer-ID-signed candida
 open for the live iMessage fanout, public zrok hop or disable disposition, injected database/helper
 recovery, aggregate watchdog behavior, and historical-host owner dispositions.
 
-## SEC-03 — physical staging route closed
+## SEC-03 — closed
 
 On 2026-09-13, a same-signer local Android build from companion commit `dc32380` was installed on the
 physical Samsung without clearing app data. The phone paired with one newly issued standard
@@ -216,32 +216,16 @@ bounded Caddy access-log delta was:
 
 The matching `bbd.log` delta added no lines and therefore contained zero new legacy-auth warnings,
 credential query markers, device-token-prefix markers, authorization values, or errors. This closes
-the physical-Samsung/staging condition for SEC-03. It does not close the parent item: the separate
-older production authority must still be migrated to the remediated build and have its shared
-password rotated, or be explicitly retired, before the 62 historical credential-marker lines receive
-their safe final disposition.
+the physical-Samsung/staging condition for SEC-03.
+
+On 2026-09-13, the sole owner removed migration, rotation, retirement, and historical-log disposition
+for the separate older production authority from SEC-03's acceptance scope. The older authority and
+its 62 historical credential-marker lines remain an explicitly accepted, unvalidated residual; this
+closure does not claim that server is remediated. With that scope decision, the active authority's
+source, package, password rotation, scoped client, direct HTTPS transport, and credential-free log
+evidence satisfy SEC-03, so the parent item is closed.
 
 ## Security parents that remain open
-
-### SEC-03
-
-Local source, packaging, installation, orphan cleanup, and password rotation are complete at commit
-`2e4f287a96ec1ccfdf19d9f00f5993c601059c6f`. The installed ARM64 package is clean-source and passed
-the package verifier. Live checks on this Mac proved all three HTTP query aliases and all five retired
-Socket.IO forms fail with fixed redacted warnings, while Bearer and `auth.password` remain usable.
-The two-save rotation disconnected the temporary password's existing socket, rejected its later HTTP
-and Socket.IO use, accepted the final password on both transports, and placed none of the test values
-in `bbd.log`. Credential inventory moved from two active/one orphan to one active/one bound/zero
-orphan; the Samsung registration remained present.
-
-The physical-Samsung capture through `https://gator-next.munkledata.com` is now complete: scoped
-pairing, address approval, direct HTTPS reachability without ADB forwarding, and credential-free
-Caddy/local-log deltas all passed. One deployment fact keeps SEC-03 open. The production Caddy
-hostname fronts a separate older Gator on another Mac, not this remediated listener. Its 62
-credential-marker lines remain intact because one `guid` request succeeded on 2026-08-31. The owner
-directed that production remain unchanged until the new build was proven; that proof now exists, but
-the older authority still must be migrated and have its shared password rotated, or be explicitly
-retired, before the historical lines can receive their safe final disposition.
 
 ### SEC-09
 
@@ -266,11 +250,12 @@ those actions on today's ad-hoc package would be only a preflight and would need
 
 ## Whole-plan position
 
-After the 2026-09-12 extraction of three release gates, the current remediation ledger is **57 of 67
-complete, with 10 open**. At the time of this validation it was the former 57-of-70 combined ledger.
+After the 2026-09-12 extraction of three release gates and the 2026-09-13 SEC-03 scope decision, the
+current remediation ledger is **58 of 67 complete, with 9 open**. At the start of this validation it
+was the former 57-of-70 combined ledger.
 
 - remediation-owned release/package evidence: PKG-06 and RELEASE-05;
-- security: SEC-03, SEC-09, SEC-12, SEC-13;
+- security: SEC-09, SEC-12, SEC-13;
 - packaged live/runbook closure: LIVE-01, DOC-03, DOC-04; and
 - separately deferred product feature work: FEATURE-08.
 
