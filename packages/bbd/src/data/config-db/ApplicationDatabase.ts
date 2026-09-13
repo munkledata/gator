@@ -2,7 +2,11 @@ import Database from "better-sqlite3";
 import { drizzle as createDrizzle, type BetterSQLite3Database } from "drizzle-orm/better-sqlite3";
 import type { HealthStatus } from "../../core/lifecycle";
 import { openOwnerOnlySqlite, type OwnerOnlySqliteHandle } from "./ownerOnlySqlite";
-import { migrateApplicationDatabase, verifyApplicationDatabaseSchema } from "./applicationDatabaseMigrations";
+import {
+    LEGACY_BACKUP_PURGE_PENDING_KEY,
+    migrateApplicationDatabase,
+    verifyApplicationDatabaseSchema
+} from "./applicationDatabaseMigrations";
 
 const WAL_SETUP_MAX_ATTEMPTS = 20;
 const WAL_SETUP_BUSY_TIMEOUT_MS = 100;
@@ -44,6 +48,20 @@ function enableWalMode(sqlite: Database.Database): void {
     }
 }
 
+function checkpointAndTruncateWal(sqlite: Database.Database): void {
+    const rows = sqlite.pragma("wal_checkpoint(TRUNCATE)");
+    if (
+        !Array.isArray(rows) ||
+        rows.length !== 1 ||
+        typeof rows[0] !== "object" ||
+        rows[0] === null ||
+        !("busy" in rows[0]) ||
+        rows[0].busy !== 0
+    ) {
+        throw new Error("application database WAL checkpoint did not complete without contention");
+    }
+}
+
 export type ApplicationDrizzleDatabase = BetterSQLite3Database;
 
 /**
@@ -77,6 +95,20 @@ export class ApplicationDatabase implements ApplicationDatabaseConnection {
         try {
             enableWalMode(this.sqlite);
             migrateApplicationDatabase(this.sqlite);
+            if (
+                this.sqlite.prepare("SELECT 1 FROM config WHERE key = ?").get(LEGACY_BACKUP_PURGE_PENDING_KEY) !==
+                undefined
+            ) {
+                this.compact();
+                this.sqlite.prepare("DELETE FROM config WHERE key = ?").run(LEGACY_BACKUP_PURGE_PENDING_KEY);
+                if (
+                    this.sqlite.prepare("SELECT 1 FROM config WHERE key = ?").get(
+                        LEGACY_BACKUP_PURGE_PENDING_KEY
+                    ) !== undefined
+                ) {
+                    throw new Error("application database legacy backup purge marker was not deleted");
+                }
+            }
             storage.verify();
             this.drizzle = createDrizzle(this.sqlite);
         } catch (error) {
@@ -127,9 +159,9 @@ export class ApplicationDatabase implements ApplicationDatabaseConnection {
      */
     compact(): void {
         if (this.#closed) throw new Error("application database is closed");
-        this.sqlite.pragma("wal_checkpoint(TRUNCATE)");
+        checkpointAndTruncateWal(this.sqlite);
         this.sqlite.exec("VACUUM");
-        this.sqlite.pragma("wal_checkpoint(TRUNCATE)");
+        checkpointAndTruncateWal(this.sqlite);
         this.#storage.verify();
     }
 

@@ -56,7 +56,7 @@ function totalChanges(database: TestApplicationDatabase): number {
     return (database.connection.sqlite.prepare("SELECT total_changes() AS value").get() as { value: number }).value;
 }
 
-test("an incompatible legacy config table is backed up, not dropped (no data loss)", async () => {
+test("an incompatible legacy config table is replaced and its recovery copy is retired", async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-cfg-"));
     const dbPath = path.join(dir, "config.db");
     const database = new TestApplicationDatabase(dbPath);
@@ -67,7 +67,7 @@ test("an incompatible legacy config table is backed up, not dropped (no data los
         legacy.prepare("INSERT INTO config (name, value) VALUES (?, ?)").run("server_port", "1234");
         legacy.close();
 
-        // Booting the new store must preserve the legacy rows in a backup table.
+        // Booting the new store replaces the old shape before retiring its temporary recovery copy.
         const store = new DrizzleConfigStore(database.connection);
         assert.equal(store.getConfig().socketPort, 1234, "fresh config table works (defaults)");
         assert.equal((await store.setConfig({ socketPort: 9000 })).socketPort, 9000, "new config table is writable");
@@ -76,11 +76,7 @@ test("an incompatible legacy config table is backed up, not dropped (no data los
         const backup = check
             .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='config_legacy_backup'")
             .get();
-        assert.ok(backup, "legacy table preserved as config_legacy_backup");
-        const row = check.prepare("SELECT value FROM config_legacy_backup WHERE name='server_port'").get() as {
-            value: string;
-        };
-        assert.equal(row.value, "1234", "legacy data preserved for manual recovery");
+        assert.equal(backup, undefined, "the temporary legacy recovery table is retired");
         check.close();
     } finally {
         database.close();
@@ -88,7 +84,7 @@ test("an incompatible legacy config table is backed up, not dropped (no data los
     }
 });
 
-test("a newer incompatible config table is dropped, not re-backed-up, when a backup already exists", async () => {
+test("an incompatible config table and a prior recovery copy are both retired", async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-cfg2-"));
     const dbPath = path.join(dir, "config.db");
     const database = new TestApplicationDatabase(dbPath);
@@ -103,8 +99,8 @@ test("a newer incompatible config table is dropped, not re-backed-up, when a bac
         seed.prepare("INSERT INTO config_legacy_backup (name, value) VALUES (?, ?)").run("server_port", "1234");
         seed.close();
 
-        // Booting must DROP the newer incompatible copy (recreating a clean, writable
-        // `config`) while leaving the original preserved backup rows untouched.
+        // Booting drops the newer incompatible copy, recreates a writable `config`, and retires
+        // the obsolete recovery copy.
         const store = new DrizzleConfigStore(database.connection);
         assert.equal((await store.setConfig({ socketPort: 9000 })).socketPort, 9000, "clean config table is writable");
 
@@ -122,15 +118,10 @@ test("a newer incompatible config table is dropped, not re-backed-up, when a bac
             };
             assert.equal(sentinel.n, 0, "the newer incompatible copy's rows were discarded (dropped, not renamed)");
 
-            // The ORIGINAL backup must survive intact (untouched, not clobbered by the new copy).
-            const backups = check
-                .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'config_legacy_backup%'")
-                .all() as Array<{ name: string }>;
-            assert.equal(backups.length, 1, "the original backup is not duplicated or overwritten");
-            const preserved = check
-                .prepare("SELECT value FROM config_legacy_backup WHERE name='server_port'")
-                .get() as { value: string };
-            assert.equal(preserved.value, "1234", "original preserved backup rows are unchanged");
+            const backup = check
+                .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='config_legacy_backup'")
+                .get();
+            assert.equal(backup, undefined, "the prior recovery copy is retired too");
         } finally {
             check.close();
         }

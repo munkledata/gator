@@ -3,6 +3,7 @@ import { isWebhookDeletionId } from "@bluebubbles/admin-contract";
 import Database from "better-sqlite3";
 
 export const APPLICATION_DATABASE_MIGRATION_TABLE = "bbd_schema_migrations";
+export const LEGACY_BACKUP_PURGE_PENDING_KEY = "__bbd_internal_legacy_backup_purge_pending_v1__";
 export const DELETION_OBSERVATION_STATE_TABLE = "deletion_observation_state";
 export const DELETION_OBSERVATIONS_TABLE = "deletion_observations";
 export const DELETION_OBSERVATIONS_IDENTITY_INDEX = "deletion_observations_identity_unique";
@@ -386,7 +387,7 @@ function assertAutoincrementPrimaryKey(sqlite: Database.Database, table: string,
     }
 }
 
-// Preserve the one-time legacy backup convention already used by DrizzleConfigStore.
+// Stage one legacy copy so a crash before the final retirement migration remains recoverable.
 function backupLegacyTableIfNeeded(
     sqlite: Database.Database,
     table: "config" | "devices",
@@ -400,8 +401,8 @@ function backupLegacyTableIfNeeded(
         .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?")
         .get(backup);
     if (existingBackup) {
-        // The first legacy copy is the recovery source. This matches the established one-time
-        // backup behavior and avoids overwriting it if another incompatible table reappears.
+        // Keep the first recovery source intact until version 13 retires it, rather than replacing
+        // it if another incompatible table appears between migration attempts.
         sqlite.exec("DROP TABLE " + table);
     } else {
         sqlite.exec("ALTER TABLE " + table + " RENAME TO " + backup);
@@ -681,6 +682,31 @@ function migrateWebhookLastUsed(sqlite: Database.Database): void {
     assertCurrentTable(sqlite, "webhooks", WEBHOOK_COLUMNS);
 }
 
+const LEGACY_BACKUP_TABLES = ["config_legacy_backup", "devices_legacy_backup"] as const;
+
+function mainTableExists(sqlite: Database.Database, table: string): boolean {
+    return (
+        sqlite
+            .prepare("SELECT 1 FROM main.sqlite_schema WHERE type = 'table' AND name = ?")
+            .get(table) !== undefined
+    );
+}
+
+function migrateLegacyBackupPurge(sqlite: Database.Database): void {
+    if (LEGACY_BACKUP_TABLES.some(table => mainTableExists(sqlite, table))) {
+        sqlite
+            .prepare(
+                "INSERT INTO config (key, value) VALUES (?, '1') " +
+                    "ON CONFLICT(key) DO UPDATE SET value = excluded.value"
+            )
+            .run(LEGACY_BACKUP_PURGE_PENDING_KEY);
+    }
+    sqlite.exec(
+        "DROP TABLE IF EXISTS main.config_legacy_backup;" +
+            "DROP TABLE IF EXISTS main.devices_legacy_backup;"
+    );
+}
+
 const APPLICATION_MIGRATIONS: readonly ApplicationMigration[] = [
     { version: 1, name: "config-and-devices", up: migrateConfigAndDevices },
     { version: 2, name: "scheduled-messages", up: migrateScheduledMessages },
@@ -697,7 +723,8 @@ const APPLICATION_MIGRATIONS: readonly ApplicationMigration[] = [
     { version: 9, name: "scoped-device-credentials", up: migrateDeviceCredentials },
     { version: 10, name: "webhook-last-used", up: migrateWebhookLastUsed },
     { version: 11, name: "deletion-observation-ledger", up: migrateDeletionObservations },
-    { version: 12, name: "client-backup-revisions", up: migrateBackupRevisions }
+    { version: 12, name: "client-backup-revisions", up: migrateBackupRevisions },
+    { version: 13, name: "legacy-backup-purge", up: migrateLegacyBackupPurge }
 ];
 
 function prepareMigrationTable(sqlite: Database.Database): void {
@@ -772,6 +799,11 @@ export function migrateApplicationDatabase(sqlite: Database.Database): void {
 }
 
 export function verifyApplicationDatabaseSchema(sqlite: Database.Database): void {
+    for (const table of LEGACY_BACKUP_TABLES) {
+        if (mainTableExists(sqlite, table)) {
+            throw new Error("application database schema retains forbidden legacy backup table " + table);
+        }
+    }
     assertCurrentTable(sqlite, "config", CONFIG_COLUMNS);
     assertCurrentTable(sqlite, "devices", DEVICE_COLUMNS);
     assertCurrentTable(sqlite, "scheduled_messages", SCHEDULED_COLUMNS);

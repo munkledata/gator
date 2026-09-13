@@ -10,6 +10,7 @@ import { eq } from "drizzle-orm";
 import { ApplicationDatabase } from "../src/data/config-db/ApplicationDatabase";
 import {
     APPLICATION_DATABASE_MIGRATION_TABLE,
+    LEGACY_BACKUP_PURGE_PENDING_KEY,
     migrateApplicationDatabase
 } from "../src/data/config-db/applicationDatabaseMigrations";
 import { configTable } from "../src/data/config-db/tables";
@@ -44,7 +45,8 @@ const EXPECTED_APPLICATION_MIGRATIONS = [
     { version: 9, name: "scoped-device-credentials" },
     { version: 10, name: "webhook-last-used" },
     { version: 11, name: "deletion-observation-ledger" },
-    { version: 12, name: "client-backup-revisions" }
+    { version: 12, name: "client-backup-revisions" },
+    { version: 13, name: "legacy-backup-purge" }
 ] as const;
 
 interface NativeDatabasePrototype {
@@ -113,6 +115,13 @@ function nativeDatabasePrototype(): NativeDatabasePrototype {
 
 function canonicalDatabasePath(dbPath: string): string {
     return path.join(fs.realpathSync(path.dirname(dbPath)), path.basename(dbPath));
+}
+
+function databaseFilesContain(dbPath: string, value: string): boolean {
+    const needle = Buffer.from(value);
+    return [dbPath, dbPath + "-wal", dbPath + "-shm"].some(
+        filePath => fs.existsSync(filePath) && fs.readFileSync(filePath).includes(needle)
+    );
 }
 
 interface WebhookInventoryRow {
@@ -278,7 +287,7 @@ function seedLegacyAndCurrentTables(dbPath: string): void {
     }
 }
 
-test("ApplicationDatabase upgrades legacy/current tables once and preserves their rows", () => {
+test("ApplicationDatabase upgrades current tables once and retires legacy recovery tables", () => {
     withTempDirectory(directory => {
         const dbPath = path.join(directory, "config.db");
         seedLegacyAndCurrentTables(dbPath);
@@ -293,12 +302,14 @@ test("ApplicationDatabase upgrades legacy/current tables once and preserves thei
             assert.deepEqual(migrations, EXPECTED_APPLICATION_MIGRATIONS);
 
             assert.deepEqual(
-                applicationDatabase.sqlite.prepare("SELECT name, value FROM config_legacy_backup").get(),
-                { name: "server_port", value: "4321" }
-            );
-            assert.deepEqual(
-                applicationDatabase.sqlite.prepare("SELECT id, name, token FROM devices_legacy_backup").get(),
-                { id: "legacy-device", name: "Legacy phone", token: "token-canary" }
+                applicationDatabase.sqlite
+                    .prepare(
+                        "SELECT name FROM main.sqlite_schema WHERE type = 'table' " +
+                            "AND name IN ('config_legacy_backup', 'devices_legacy_backup') ORDER BY name"
+                    )
+                    .all(),
+                [],
+                "legacy recovery tables are retired after the current schema is established"
             );
             assert.deepEqual(
                 applicationDatabase.sqlite
@@ -403,6 +414,115 @@ test("ApplicationDatabase upgrades legacy/current tables once and preserves thei
     });
 });
 
+test("legacy backup purge retries interrupted compaction and removes old secret bytes", () => {
+    withTempDirectory(directory => {
+        const dbPath = path.join(directory, "config.db");
+        const physicalCanary = "LEGACY_BACKUP_PHYSICAL_SECRET_CANARY_" + "x".repeat(512);
+        seedLegacyAndCurrentTables(dbPath);
+        const seeded = new Database(dbPath);
+        seeded.prepare("UPDATE devices SET token = ? WHERE id = 'legacy-device'").run(physicalCanary);
+        seeded.close();
+        assert.equal(databaseFilesContain(dbPath, physicalCanary), true, "the seed really wrote the canary");
+
+        const nativePrototype = nativeDatabasePrototype();
+        const originalPragma = nativePrototype.pragma;
+        const canonicalDbPath = canonicalDatabasePath(dbPath);
+        let makeNextPurgeCheckpointBusy = true;
+        nativePrototype.pragma = function (
+            this: Database.Database,
+            source: string,
+            options?: Database.PragmaOptions
+        ): unknown {
+            if (
+                this.name === canonicalDbPath &&
+                source === "wal_checkpoint(TRUNCATE)" &&
+                makeNextPurgeCheckpointBusy
+            ) {
+                makeNextPurgeCheckpointBusy = false;
+                return [{ busy: 1, log: 1, checkpointed: 0 }];
+            }
+            return originalPragma.call(this, source, options);
+        };
+
+        try {
+            assert.throws(
+                () => new ApplicationDatabase(dbPath),
+                /WAL checkpoint did not complete without contention/,
+                "a busy physical-purge checkpoint fails startup"
+            );
+        } finally {
+            nativePrototype.pragma = originalPragma;
+        }
+
+        const interrupted = new Database(dbPath);
+        try {
+            assert.deepEqual(
+                interrupted
+                    .prepare(
+                        "SELECT version, name FROM " +
+                            APPLICATION_DATABASE_MIGRATION_TABLE +
+                            " WHERE version = 13"
+                    )
+                    .get(),
+                { version: 13, name: "legacy-backup-purge" },
+                "the table drops and ledger record commit together before compaction"
+            );
+            assert.deepEqual(
+                interrupted
+                    .prepare(
+                        "SELECT name FROM main.sqlite_schema WHERE type = 'table' " +
+                            "AND name IN ('config_legacy_backup', 'devices_legacy_backup')"
+                    )
+                    .all(),
+                []
+            );
+            assert.equal(
+                (
+                    interrupted.prepare("SELECT value FROM config WHERE key = ?").get(
+                        LEGACY_BACKUP_PURGE_PENDING_KEY
+                    ) as { value: string }
+                ).value,
+                "1",
+                "the durable marker makes the next startup retry compaction"
+            );
+        } finally {
+            interrupted.close();
+        }
+
+        const recovered = new ApplicationDatabase(dbPath);
+        try {
+            assert.equal(
+                recovered.sqlite.prepare("SELECT 1 FROM config WHERE key = ?").get(
+                    LEGACY_BACKUP_PURGE_PENDING_KEY
+                ),
+                undefined,
+                "the marker is deleted only after the retry succeeds"
+            );
+            recovered.verify();
+        } finally {
+            recovered.close();
+        }
+        assert.equal(
+            databaseFilesContain(dbPath, physicalCanary),
+            false,
+            "checkpoint, VACUUM, and the final checkpoint remove the retired secret bytes"
+        );
+
+        const reopened = new ApplicationDatabase(dbPath);
+        try {
+            reopened.sqlite.exec("CREATE TABLE config_legacy_backup (secret TEXT)");
+            assert.throws(
+                () => reopened.verify(),
+                /retains forbidden legacy backup table config_legacy_backup/,
+                "schema verification rejects a reintroduced exact backup table"
+            );
+            reopened.sqlite.exec("DROP TABLE config_legacy_backup");
+        } finally {
+            reopened.close();
+        }
+    });
+});
+
 test("backup revision migration preserves rows, enforces canonical tokens, and safely reruns", () => {
     withTempDirectory(directory => {
         const upgradedPath = path.join(directory, "upgraded.db");
@@ -490,7 +610,7 @@ test("backup revision migration preserves rows, enforces canonical tokens, and s
         }
 
         const rewind = new Database(upgradedPath);
-        rewind.prepare("DELETE FROM " + APPLICATION_DATABASE_MIGRATION_TABLE + " WHERE version = 12").run();
+        rewind.prepare("DELETE FROM " + APPLICATION_DATABASE_MIGRATION_TABLE + " WHERE version >= 12").run();
         rewind.close();
 
         const reopened = new ApplicationDatabase(upgradedPath);
