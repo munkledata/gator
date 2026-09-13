@@ -197,14 +197,23 @@ recovery, aggregate watchdog behavior, and historical-host owner dispositions.
 
 ### SEC-03
 
-Current source and first-party live REST, Socket.IO, and attachment traffic are clean. The remaining
-work is owner/deployment work:
+Local source, packaging, installation, orphan cleanup, and password rotation are complete at commit
+`2e4f287a96ec1ccfdf19d9f00f5993c601059c6f`. The installed ARM64 package is clean-source and passed
+the package verifier. Live checks on this Mac proved all three HTTP query aliases and all five retired
+Socket.IO forms fail with fixed redacted warnings, while Bearer and `auth.password` remain usable.
+The two-save rotation disconnected the temporary password's existing socket, rejected its later HTTP
+and Socket.IO use, accepted the final password on both transports, and placed none of the test values
+in `bbd.log`. Credential inventory moved from two active/one orphan to one active/one bound/zero
+orphan; the Samsung registration remained present.
 
-1. confirm every retained client is migrated or retired;
-2. rotate the reusable shared password after the final possible legacy-query use;
-3. prove the old HTTP password fails and its existing sockets disconnect; and
-4. purge or safely filter the historical Caddy logs. The 2026-08-31 host audit found 27 plain and 59
-   compressed query-credential markers, so a clean local scan cannot clear that older host evidence.
+Two deployment facts keep SEC-03 open:
+
+1. the Samsung was absent from ADB after the exact package install, so its retained scoped credential
+   still needs one physical-client request and credential-free URL/log capture; and
+2. the public Caddy hostname fronts a separate older Gator on another Mac, not this newly rotated
+   listener. Its 62 credential-marker lines remain intact because one `guid` request succeeded on
+   2026-08-31. That separate password authority must be migrated and rotated, or explicitly retired,
+   before those exact lines can be safely removed and a clean public capture recorded.
 
 ### SEC-09
 

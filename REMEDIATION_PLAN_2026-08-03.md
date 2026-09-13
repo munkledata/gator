@@ -4640,32 +4640,46 @@ file is rewritten.
 
 ### [ ] SEC-03 — Remove credentials from URLs and payload fallbacks — P1, L, [dev/client/owner]
 
-Use a compatibility migration rather than abruptly breaking deployed clients:
+The original plan called for a compatibility migration. On 2026-09-13, the sole owner explicitly
+approved removing the unused compatibility bridge immediately because no other users depend on it.
+Complete the accelerated cutover as follows:
 
 1. support and document `Authorization: Bearer` for HTTP and Socket.IO's `auth` object;
 2. update first-party clients and add a capability indicating query-auth deprecation;
 3. issue redacted warnings/metrics for legacy use during a defined migration window;
-4. default query/body password fallback off, then remove it in the next compatible major release;
+4. remove query/body password fallback now, while keeping protocol deprecation fields fixed to the
+   documented removal date;
 5. use short-lived, purpose-scoped download URLs for browser image/attachment elements; and
 6. rotate the shared password and filter old credential parameters from Caddy logs after migration.
 
 **Done when:** normal HTTP, socket, and attachment flows contain no reusable password in URLs, Referer,
 logs, process arguments, or event bodies; compatibility behavior has an explicit removal date.
 
-**First-party client checkpoint (2026-09-09; partial):** A production-source audit of companion app
-commit `1f4c77c648a7b80ad3c5e7dd21a99a0899d6db67` found that every current `HttpClient` composition site
-uses the secure default, so REST, background work, native uploads, and native downloads carry the
-reusable account credential in `Authorization: Bearer` rather than a URL query. No production app call
-site supplies `useHeaderAuth: () => false` or literal `legacyQueryAuth: true`. The sole production
-Socket.IO open derives its mode from that same captured HTTP transport, so current shared credentials
-use `auth.password`, scoped credentials use `auth.token`, and neither uses the handshake query. The
-focused HTTP and Socket.IO auth suites pass **2 suites / 16 tests**. Dormant explicit legacy-query APIs
-remain in app production source for compatibility, but no current first-party runtime path activates
-them; the parsed `supports_header_auth` capability also does not select that fallback.
+**Removal and local-host checkpoint (2026-09-13; partial):** The sole owner approved an accelerated
+compatibility cutover. Local `master` commit `2e4f287a96ec1ccfdf19d9f00f5993c601059c6f` permanently
+removes the `BBD_LEGACY_QUERY_AUTH` switch and every HTTP/Socket query, `auth.guid`, and shared-password
+`auth.token` authority. The wire fields remain shape-compatible and fixed to
+`legacy_query_auth: false`, deprecated true, and removal date `2026-09-13`. Bounded fixed warnings
+observe retired attempts without retaining values, and persisted server addresses now reject every
+query or fragment. Current companion source uses HTTP Bearer, Socket.IO `auth.password`, and scoped
+device `auth.token`; no retained first-party production path uses the removed transport.
 
-An explicit compatibility removal version/date, the planned server-side fallback retirement, owner
-password rotation, Caddy historical-log filtering/disposition, and final live URL/log capture remain.
-`SEC-03` remains unchecked.
+A clean ARM64 local package for that exact commit passed the package verifier and was installed on
+this Mac. The live listener then returned 401 for correct `password`, `guid`, and `token` query values,
+disconnected all five retired Socket.IO forms, retained 200 Bearer and `auth.password` behavior, and
+emitted exactly one fixed warning per alias with zero test-password occurrences in `bbd.log`. A
+two-save in-memory rotation proved the temporary password's already-open socket disconnected, its new
+HTTP and Socket.IO attempts failed, and the final password worked over both transports. The sole
+orphan device credential was revoked, leaving one active credential, one bound Samsung device, and
+zero active orphans.
+
+The public Caddy hostname is not routed to this Mac. It fronts a separate older Gator installation on
+another Mac and therefore a different password authority. Its 62 historical credential-marker lines
+include one successful `guid` request on 2026-08-31, so they were deliberately preserved rather than
+being erased before that separate authority is migrated and rotated or explicitly retired. The
+Samsung was also absent from ADB after this install, so exact-package physical-client capture remains.
+`SEC-03` stays unchecked until those two deployment facts are resolved and the public Caddy capture is
+clean. The ledger remains **57 of 67 complete with 10 open items**.
 
 ### [x] SEC-04 — Replace the coarse shared-password authorization model — P1, L, [dev/client]
 
