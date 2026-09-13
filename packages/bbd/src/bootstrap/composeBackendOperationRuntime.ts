@@ -23,6 +23,8 @@ import type { DeletionObservationStore } from "../data/config-db/DeletionObserva
 import { readRepairSnapshotSource, RepairSnapshotFence } from "../recovery/RepairSnapshotFence";
 import type { EventBus } from "../core/bus";
 import type { ConfigEvents } from "../config/ConfigService";
+import { buildUrlPreviewOperations } from "../api/operations/urlPreviewOperations";
+import { createUrlPreviewProxy, type UrlPreviewProxy } from "../networking/urlPreviewProxy";
 
 export interface BackendOperationCapabilityAvailability {
     rcsAvailable: boolean;
@@ -80,6 +82,7 @@ export interface BackendOperationRuntimeComposition {
     rcsSender: BackendOperationCapabilitiesComposition["rcsSender"];
     emitRcsSendError: BackendOperationCapabilitiesComposition["emitRcsSendError"];
     ddns: BackendOperationCapabilitiesComposition["ddns"];
+    urlPreview: UrlPreviewProxy;
     /** Attach the one process owner after its listener and admin surface are composed. */
     attachZrokAvailability(readAvailable: () => boolean): void;
 }
@@ -182,8 +185,10 @@ export function composeBackendOperationRuntime(
         readDeletionAuthority: () => options.deletionObservationStore.readAuthority(),
         readRcsEnabled: rcsEnabled
     });
+    const urlPreview = createUrlPreviewProxy();
     const registry = composeOperationRegistry({
         downloadGrantOperations: options.access.downloadGrants.operations,
+        urlPreviewOperations: buildUrlPreviewOperations({ proxy: urlPreview }),
         core: {
             configStore: options.configStore,
             configService: options.configService,
@@ -253,6 +258,7 @@ export function composeBackendOperationRuntime(
         rcsSender,
         emitRcsSendError,
         ddns,
+        urlPreview,
         attachZrokAvailability
     };
 }

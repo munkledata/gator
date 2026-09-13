@@ -422,10 +422,12 @@ test("server-info advertises RCS attachment text and keeps retired iMessage supp
         supports_rcs_text_with_attachment: boolean;
         supports_imessage_text_with_attachment: boolean;
         supports_message_part_topology: boolean;
+        supports_url_preview_proxy: boolean;
     };
     assert.equal(defaults.supports_rcs_text_with_attachment, true);
     assert.equal(defaults.supports_imessage_text_with_attachment, false);
     assert.equal(defaults.supports_message_part_topology, true);
+    assert.equal(defaults.supports_url_preview_proxy, true);
 });
 
 test("get-config keeps password auth and returns only its strict reviewed public projection", async () => {
@@ -826,6 +828,16 @@ test("strict OpenAPI describes core results, safe examples, paths, and access ru
     assert.equal(
         serverInfo.responses["200"].content["application/json"].examples["base-capabilities"].value.data
             .supports_download_grants,
+        true
+    );
+    assert.equal(
+        serverInfo.responses["200"].content["application/json"].schema.properties.data.properties
+            .supports_url_preview_proxy.type,
+        "boolean"
+    );
+    assert.equal(
+        serverInfo.responses["200"].content["application/json"].examples["base-capabilities"].value.data
+            .supports_url_preview_proxy,
         true
     );
     const configResult = config.responses["200"].content["application/json"];

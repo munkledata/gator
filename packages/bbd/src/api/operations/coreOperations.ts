@@ -56,6 +56,7 @@ const ServerInfoResultSchema = z
         supports_header_auth: z.boolean(),
         supports_socket_auth: z.boolean(),
         supports_download_grants: z.boolean(),
+        supports_url_preview_proxy: z.boolean(),
         supports_rcs_text_with_attachment: z.boolean(),
         supports_imessage_text_with_attachment: z.boolean(),
         supports_message_part_topology: z.boolean(),
@@ -497,6 +498,7 @@ export function buildCoreOperations(deps: CoreOperationDeps): Operation[] {
                         supports_header_auth: true,
                         supports_socket_auth: true,
                         supports_download_grants: true,
+                        supports_url_preview_proxy: true,
                         supports_rcs_text_with_attachment: true,
                         supports_imessage_text_with_attachment: false,
                         supports_message_part_topology: true,
@@ -533,6 +535,9 @@ export function buildCoreOperations(deps: CoreOperationDeps): Operation[] {
                     supports_header_auth: true,
                     supports_socket_auth: true,
                     supports_download_grants: true,
+                    // The authenticated REST operation fetches only through the pinned outbound
+                    // transport and returns image bytes inline instead of exposing remote URLs.
+                    supports_url_preview_proxy: true,
                     // The reviewed RCS sidecar's single /send-media mutation carries one media part
                     // plus optional text. Clients must also require the live `rcs` capability.
                     supports_rcs_text_with_attachment: true,

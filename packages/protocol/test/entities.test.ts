@@ -241,6 +241,7 @@ test("ServerInfoV1 carries required boolean capability flags", () => {
         supports_header_auth: true,
         supports_socket_auth: true,
         supports_download_grants: true,
+        supports_url_preview_proxy: true,
         supports_repair_snapshot: true,
         legacy_query_auth: false,
         legacy_query_auth_deprecated: true,
@@ -254,6 +255,7 @@ test("ServerInfoV1 carries required boolean capability flags", () => {
     assert.equal(typeof info.supports_send_contact, "boolean");
     assert.equal(info.supports_download_grants, true);
     assert.equal(typeof info.supports_download_grants, "boolean");
+    assert.equal(info.supports_url_preview_proxy, true);
     assert.equal(info.supports_repair_snapshot, true);
     assert.equal(REPAIR_SNAPSHOT_HEADER, "x-gator-repair-snapshot");
     const begin: RepairSnapshotRequestV1 = { action: "begin" };
@@ -286,6 +288,13 @@ test("ServerInfoV1 carries required boolean capability flags", () => {
         // @ts-expect-error supports_download_grants is required, not optional
         const missingDownloadGrants: Pick<ServerInfoV1, "supports_download_grants"> = {};
         void missingDownloadGrants;
+        const previewProxy: Pick<ServerInfoV1, "supports_url_preview_proxy"> = { supports_url_preview_proxy: true };
+        void previewProxy;
+        const oldServerWithoutPreviewProxy: Pick<ServerInfoV1, "supports_url_preview_proxy"> = {};
+        void oldServerWithoutPreviewProxy;
+        // @ts-expect-error supports_url_preview_proxy must be a boolean when present
+        const wrongPreviewProxyType: Pick<ServerInfoV1, "supports_url_preview_proxy"> = { supports_url_preview_proxy: "yes" };
+        void wrongPreviewProxyType;
         const messageSearch: Pick<ServerInfoV1, "supports_message_search"> = { supports_message_search: true };
         void messageSearch;
         // @ts-expect-error supports_message_search must be a boolean, not a string

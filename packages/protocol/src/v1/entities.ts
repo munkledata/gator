@@ -361,6 +361,11 @@ export interface ServerInfoV1 {
     /** Additive: authenticated clients can mint short-lived, resource-scoped byte-route URLs. */
     supports_download_grants: boolean;
     /**
+     * Additive: authenticated clients can request bounded, public-address-pinned link metadata.
+     * Preview artwork is returned only as embedded validated bytes, never as a remote image URL.
+     */
+    supports_url_preview_proxy?: boolean;
+    /**
      * Additive: the streamed upload route can send one RCS media attachment and its text in one
      * transport mutation. Old servers omit this field, which clients must treat as false.
      */

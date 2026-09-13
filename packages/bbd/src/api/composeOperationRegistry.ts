@@ -10,6 +10,7 @@ import type { RepairSnapshotFence } from "../recovery/RepairSnapshotFence";
 
 export interface OperationRegistryCompositionOptions {
     downloadGrantOperations: readonly Operation[];
+    urlPreviewOperations: readonly Operation[];
     core: CoreOperationDeps;
     diagnosticOperations: readonly Operation[];
     deviceCredentialOperations: readonly Operation[];
@@ -37,6 +38,7 @@ export function composeOperationRegistry(options: OperationRegistryCompositionOp
             // conservative for deliberately reduced credentials; the normal client profile has both.
             .registerAll(withDeviceScopes(options.downloadGrantOperations, ["messages:read", "personal-data:read"]))
             .registerAll(buildCoreOperations(options.core))
+            .registerAll(options.urlPreviewOperations)
             .registerAll(options.deviceCredentialOperations)
             .registerAll(options.diagnosticOperations)
             .registerAll(options.alertOperations)

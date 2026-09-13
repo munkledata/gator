@@ -30,6 +30,7 @@
     "jpeg-js": "^0.4.4",
     "node-mac-contacts": "1.7.2",
     "node-mac-permissions": "2.5.0",
+    "parse5": "8.0.1",
     "plist": "5.0.0",
     "pngjs": "^7.0.0",
     "socket.io": "^4.7.0",

@@ -33,6 +33,7 @@ import type { OAuthFetch } from "./notifications/fcm/googleOAuth";
 import type { JwtSigner } from "./notifications/fcm/sign";
 import type { OutboundResolver } from "./networking/outboundRequest";
 import { buildAdminCapabilityMatrix } from "./api/capabilityMatrix";
+import { stopBackendExternalAdmission } from "./bootstrap/stopBackendExternalAdmission";
 
 // Reported to clients via GET /api/v1/server/info (the app's "Server version" row) and
 // GET /admin/status. Injected at bundle time by esbuild (scripts/build.mjs) from the root
@@ -377,6 +378,7 @@ export async function startBbdBackend(options: BackendOptions = {}): Promise<Run
             rcsSender,
             emitRcsSendError,
             ddns,
+            urlPreview,
             attachZrokAvailability
         } = operationRuntime;
 
@@ -575,6 +577,9 @@ export async function startBbdBackend(options: BackendOptions = {}): Promise<Run
                 // fetch/write, and only then terminates the sidecar dependency.
                 rcsSidecar,
                 rcsMedia.service,
+                // The daemon-wide admission barrier aborts this owner before listener drain begins.
+                // Its repeated reverse-order stop remains harmless and joins no new work.
+                urlPreview.service,
                 httpService,
                 // Keep general HTTP available, but verify or scrub the persisted phone namespace
                 // before any RCS listener, reconciliation, or sender producer starts. Failure leaves
@@ -617,23 +622,11 @@ export async function startBbdBackend(options: BackendOptions = {}): Promise<Run
             logger,
             configEvents: configBus,
             beginNotificationStop: () => notifications.beginStop(),
-            beginExternalAdmissionStop: async () => {
-                const beginListenerStop = (stop: () => Promise<void> | void): Promise<void> => {
-                    try {
-                        return Promise.resolve(stop());
-                    } catch (error) {
-                        return Promise.reject(error);
-                    }
-                };
-                const outcomes = await Promise.allSettled([
-                    beginListenerStop(() => httpService.stop?.()),
-                    beginListenerStop(() => tls.service.stop?.()),
-                    beginListenerStop(() => tunnelApi.service.stop?.())
-                ]);
-                if (outcomes.some(outcome => outcome.status === "rejected")) {
-                    throw new Error("backend external admission did not close");
-                }
-            },
+            beginExternalAdmissionStop: () =>
+                stopBackendExternalAdmission({
+                    urlPreview: urlPreview.service,
+                    listeners: [httpService, tls.service, tunnelApi.service]
+                }),
             revokeScheduledMessageTick: compositionGuard.revokeScheduledMessageTick,
             attachHealth: health => adminOperations.attachHealth(health)
         });
