@@ -292,14 +292,32 @@ binding, rotation, overlap, expiry, isolation, and downgrade cases are determini
 not claimed physical results. A broader same-candidate physical matrix may still be repeated under
 release/device validation, but every literal SEC-09 `Done when` condition is satisfied.
 
-## Security parents that remain open
+## Security reconciliation after the live session
 
-### SEC-12
+### SEC-12 — closed with an accepted residual risk
 
-This is external owner work: confirm Google session/password rotation, obtain GitHub Support's remote
-object purge/disposition, and enable repository push protection plus the history-aware secret gate.
+On 2026-09-13, the owner confirmed the leaked Google session cookies were revoked by signing the
+affected sessions out online and accepted not changing the account password as a defense-in-depth
+residual. GitHub Support ticket **Clear Cached Views**
+([`#4755306`](https://support.github.com/ticket/personal/0/4755306)) records the affected fork
+network, commit, paths, locally observed pull-request-ref count, and upstream raw URL without
+including credential contents. The local rewrite has no current branch or tag containing the old
+commit, but this clone retains the object through a rewrite-era reflog; the heads-only fetched
+rewrite set cannot prove GitHub's hidden pull-request-ref state. Header-only checks show both
+affected paths returning `404` through the cleaned private fork and `200` through the upstream
+network, so this does not claim remote or local object deletion. The owner accepts that continuing
+exposure pending GitHub's disposition. GitHub reports push protection, branch protection, and
+rulesets unavailable for the current private-repository plan, while hosted run
+[`33361093413`](https://github.com/munkledata/gator/actions/runs/33361093413)
+passed the harmless-canary, reachable-ref history, and checkout-tree secret-scanner steps. That CI
+is not a required server-side gate, and the local staged guard remains bypassable with
+`--no-verify`. The owner explicitly accepts those exceptions until the repository becomes eligible.
+These recorded external actions close SEC-12 by owner-approved exception and residual-risk
+acceptance, not by claiming deletion or enforceable push
+blocking. Record GitHub's response and recheck both paths; reopen SEC-12 for owner disposition if
+either remains reachable, and enable push protection when the repository becomes eligible.
 
-### SEC-13
+### SEC-13 — remains open
 
 Helper retirement, package exclusion, runtime absence, arm64 launch, and local role inspection pass.
 Formal closure still requires the final Developer-ID-signed arm64 package to exercise Contacts and one
@@ -308,12 +326,12 @@ those actions on today's ad-hoc package would be only a preflight and would need
 
 ## Whole-plan position
 
-After the 2026-09-12 extraction of three release gates and the 2026-09-13 SEC-03 and SEC-09 closures,
-the current remediation ledger is **59 of 67 complete, with 8 open**. At the start of this validation
-it was the former 57-of-70 combined ledger.
+After the 2026-09-12 extraction of three release gates and the 2026-09-13 SEC-03, SEC-09, and SEC-12
+closures, the current remediation ledger is **60 of 67 complete, with 7 open**. At the start of this
+validation it was the former 57-of-70 combined ledger.
 
 - remediation-owned release/package evidence: PKG-06 and RELEASE-05;
-- security: SEC-12 and SEC-13;
+- security: SEC-13;
 - packaged live/runbook closure: LIVE-01, DOC-03, DOC-04; and
 - separately deferred product feature work: FEATURE-08.
 

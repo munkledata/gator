@@ -1,8 +1,9 @@
 # Gator Repository Remediation Plan
 
 > **Created:** 2026-08-03
-> **Status:** Implementation in progress; 59 of 67 remediation work items are complete. The active
-> ledger was reconciled against the current tree and verification evidence through 2026-09-13; 8 items
+> **Status:** Implementation in progress; 60 of 67 remediation work items are complete. The active
+> ledger was reconciled against the current tree and verification evidence through 2026-09-13;
+> 7 items
 > remain open for the exact owner, client, hosted, native-provenance, or live-host evidence recorded
 > below.
 > **Scope:** Architecture, security, feature correctness, packages, build/release, testing,
@@ -4973,7 +4974,7 @@ every Gator-owned preference or cache path is excluded.
 **Done when:** canary values never appear in disk logs, current live subscriptions, historical
 `get-logs`, reports, or CI artifacts; normal paired clients cannot subscribe to or retrieve logs.
 
-### [ ] SEC-12 — Close historical-secret external actions — P1, S, [owner]
+### [x] SEC-12 — Close historical-secret external actions — P1, S, [owner]
 
 The old Google cookies are absent from the current tree, but source review cannot prove external
 rotation or deletion.
@@ -4986,6 +4987,39 @@ rotation or deletion.
 
 **Done when:** owner-supplied evidence confirms rotation and remote-object disposition, and a harmless
 canary secret is blocked before merge.
+
+**Owner/external reconciliation (2026-09-13; owner-approved exception):**
+The leaked credentials were Google session cookies. The sole owner confirmed that the affected
+sessions were invalidated by signing them out online, which revoked the leaked credential. The
+owner accepted not changing the account password as a defense-in-depth residual; this does not claim
+a password rotation. The
+history rewrite maps the affected commit to its cleaned replacement, and no current branch or tag
+contains the old commit. No pull-request ref was identified in the locally fetched rewrite set, but
+that heads-only evidence cannot prove the state of GitHub's hidden pull-request refs. This
+long-lived local clone still retains the old object through a rewrite-era reflog and its object
+database. This closure does not claim local physical erasure. Header-only, unauthenticated checks
+retrieved no credential contents: both affected paths return `404` through `munkledata/gator` and
+`200` through the upstream fork-network repository.
+
+GitHub Support ticket
+[`#4755306`](https://support.github.com/ticket/personal/0/4755306), **Clear Cached Views**, is open.
+Its complete follow-up records the repository, upstream fork-network root, commit, both affected
+paths, the locally observed pull-request-ref count, and the still-reachable upstream paths without
+copying any credential contents. The owner accepts the continuing residual public-object exposure
+pending GitHub's response; this closure does not assert that GitHub has purged the objects. GitHub's
+repository API reports the fork as private with push protection unavailable under its current plan;
+branch protection and rulesets are unavailable for the same plan limitation. Recurrence detection
+remains active: hosted run
+[`33361093413`](https://github.com/munkledata/gator/actions/runs/33361093413) passed the pinned
+scanner's harmless-canary rejection plus reachable-ref history and checkout-tree scans, alongside
+the local staged secret guard. However, CI is not a required server-side gate for direct pushes or
+merges, and the local hook can be bypassed with `--no-verify`. The owner explicitly accepts these
+exceptions to the original server-enforced canary and push-protection conditions until the
+repository becomes eligible. SEC-12 closes by owner-approved exception and residual-risk
+acceptance, not by claiming GitHub deletion, local object erasure, or server-side push enforcement.
+When GitHub responds, record its disposition and repeat header-only checks for both paths; reopen
+SEC-12 for owner disposition if either remains reachable. Enable push protection when the repository
+becomes eligible.
 
 ### [ ] SEC-13 — Treat Private API as an explicitly high-risk optional feature — P1, M, [dev/prod-mac]
 
