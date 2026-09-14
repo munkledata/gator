@@ -5617,6 +5617,16 @@ repeat. That repeat is presently blocked because this Mac has zero `Developer ID
 identities. Dated sanitized evidence and the current finding inventory are in
 `docs/LIVE_SECURITY_VALIDATION_2026-09-10.md`.
 
+**Shared-path preflight (2026-09-14):** The installed package and Play Android candidate completed one
+owner-approved outbound SMS through the selected Caddy ingress. The exact live `chat.db` thread gained
+one row; independent Socket.IO and signed public-HTTPS webhook observers each received one hydrated
+`new-message` with matching chat association, SMS service metadata, direction, and GUID digest; their
+counts remained one through an additional 31-second reconciliation window. The backgrounded Samsung
+recorded one same-window sanitized `new-message` FCM receipt, using its one active bound encrypted-push
+registration. No inbound reply arrived. This proves the shared three-sink machinery but does not
+satisfy the literal newly arriving iMessage requirement, so LIVE-01 remains unchecked. Sanitized
+evidence and exact temporary-resource cleanup are in `docs/LIVE_SECURITY_VALIDATION_2026-09-10.md`.
+
 ### [x] LIVE-02 — Pin Apple Send Later behavior — P2, M, [prod-mac]
 
 - Observe `schedule_type`, `schedule_state`, and date transitions at creation and send time.

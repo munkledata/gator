@@ -295,15 +295,53 @@ or setting was changed.
 Every still-open finding needs an owner decision: a controlled change or explicit risk acceptance
 with a rationale. The audit does not convert retained exposure into acceptance on the owner's behalf.
 
-### LIVE-01 remaining boundary — 2026-09-13
+### Live SMS shared-path preflight — 2026-09-14
+
+The installed Gator `2.0.15-bbd` package and Play-installed Android `0.1.47` (`versionCode 64`, source
+commit `fa6e907beb776fc690cc392f7268d772705bf717`, release commit
+`e22aacdca959c2e04f0a83a205bd7c012644acf6`) completed one owner-approved outbound SMS preflight
+through the selected Caddy ingress. The Samsung paired with a newly issued non-admin credential
+carrying the ordinary message and self-push scopes. The live database then held exactly one FCM
+device bound to that active credential with a nonempty V1 Keychain-backed at-rest key envelope, while
+Android notification access and the app's Message Notifications setting were enabled.
+
+One harmless one-word SMS was sent exactly once to an existing owner-approved five-digit short-code
+thread through the authenticated text-send operation with an idempotency key. The operation returned
+HTTP and envelope status 200 over the supported AppleScript path. The exact thread's live `chat.db`
+message count increased by one and its maximum row advanced. A reconnect-disabled Socket.IO observer
+and an owned public-HTTPS webhook each received exactly one `new-message`; both reported matching
+chat association, a present sender object, service `SMS`, and `isFromMe=true`, and both produced the
+same SHA-256 message-GUID digest. The webhook signature validated. Both counts remained one through
+an additional 31-second reconciliation window, and no inbound reply arrived.
+
+With Gator backgrounded at send time, the phone's sanitized App Logs recorded exactly one
+`fcm.push_received [event:new-message|source:background]` at the matching minute. A visible Android
+notification was neither expected nor used as evidence because the companion deliberately suppresses
+alerts for the account's own outgoing message. This breadcrumb proves physical FCM callback arrival;
+it does not independently instrument the V3 authentication/decryption step. The observer retained no
+message text, destination, raw payload, credential, or raw message GUID.
+
+The evidence used read-only SQLite queries, sanitized ADB state/screens, an in-memory scoped
+Socket.IO observer, and an in-memory HMAC-validating webhook receiver. The only external write was
+the single owner-approved authenticated send. No bearer, webhook secret, destination, raw payload,
+or raw message GUID was written to an evidence or repository file.
+
+This proves an exact-once live socket/webhook delivery and phone FCM arrival across the shared Apple
+Messages SMS path. It does **not** close LIVE-01: the checklist requires a newly arriving iMessage,
+whereas this event was outbound and its service was SMS. After evidence capture, the exact temporary
+webhook, runtime Caddy route, reverse tunnel, local receiver, and remote recovery snapshot were
+removed. The ordinary staging route remained healthy and the phone remained paired. A new bounded
+owned receiver/webhook must be created for the remaining inbound-iMessage run.
+
+### LIVE-01 remaining boundary — 2026-09-14
 
 The current-package launchd/Keychain and health/no-watchdog seams are closed. zrok and the retired
 helper are now explicitly not applicable, and bounded transient database recovery is proven above.
 LIVE-01 remains unchecked for:
 
 1. one newly arriving synthetic iMessage observed once over Socket.IO, an owned public-HTTPS webhook,
-   and encrypted push on the paired Samsung; the phone is connected, awake, and running, but an owned
-   webhook receiver and approved inbound test message are still prerequisites;
+   and encrypted push on the paired Samsung. The 2026-09-14 outbound-SMS preflight proved the shared
+   three-sink setup, but an approved inbound iMessage is still required;
 2. an owner disposition for every open historical-host finding above; and
 3. repeating the launchd/Keychain observation on the final Developer-ID-signed candidate. The current
    Keychain contains zero `Developer ID Application` signing identities, so that repeat is blocked on
