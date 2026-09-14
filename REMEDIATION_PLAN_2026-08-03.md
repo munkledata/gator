@@ -5601,7 +5601,21 @@ without leaving a plist or changing pairing state. This closes the current-packa
 seam, although it must be repeated on the final Developer-ID-signed candidate and did not perform a
 literal logout/login cycle. The public zrok hop, injected `chat.db`/helper failure recovery, aggregate
 watchdog behavior, and historical-host owner dispositions remain. Sanitized commands and evidence are
-in `docs/LIVE_SECURITY_VALIDATION_2026-09-10.md`; LIVE-01 therefore remains unchecked.
+in `docs/LIVE_SECURITY_VALIDATION_2026-09-10.md`.
+
+**Follow-up checkpoint (2026-09-13):** The selected Caddy ingress remains healthy, and the owner
+dispositioned zrok as deliberately disabled/not applicable; no zrok process or profile exists. The
+retired Private API helper is also not applicable: the current installed package and process inventory
+contain no matching helper artifact or process. A one-run isolated live daemon drill at source commit
+`7ba80144e786` used a synthetic database, observed bounded read-path degradation without daemon death,
+released the fault, recovered to healthy, and emitted one hydrated synthetic Socket.IO message with no
+duplicate after an extra reconciliation tick. It did not touch Apple's real Messages database or add a
+test. The current-package health/no-watchdog observation is also complete. LIVE-01 remains unchecked
+only for the exact live iMessage Socket.IO/webhook/encrypted-push observation, explicit owner
+dispositions for the still-open historical-host findings, and the final signed-candidate Keychain
+repeat. That repeat is presently blocked because this Mac has zero `Developer ID Application` signing
+identities. Dated sanitized evidence and the current finding inventory are in
+`docs/LIVE_SECURITY_VALIDATION_2026-09-10.md`.
 
 ### [x] LIVE-02 — Pin Apple Send Later behavior — P2, M, [prod-mac]
 

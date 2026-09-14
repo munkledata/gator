@@ -212,15 +212,104 @@ read-only status and request observations; this checkpoint changed no Gator sett
 device registration, process, LaunchAgent, Caddy configuration, or repository dependency.
 
 This supplies the current-package live health observation required by LIVE-01 and is consistent with
-ARCH-05's explicit no-watchdog policy. It does not silently substitute Caddy for the plan's
-zrok-specific requirement: the owner must still record that zrok is deliberately disabled/not
-applicable, or exercise it. Live iMessage socket/webhook/push fanout, injected `chat.db`/applicable
-helper recovery, and the historical-host hardening or explicit owner dispositions also remain open.
+ARCH-05's explicit no-watchdog policy. The following dated checkpoints disposition the zrok and
+retired-helper clauses and exercise bounded database recovery.
 
-This closes the current-package launchd/Keychain seam in LIVE-01. It does not prove a literal
-logout/login cycle and must be repeated on the final Developer-ID-signed candidate. LIVE-01 remains
-unchecked for the live iMessage fanout, public zrok hop or disable disposition, injected
-database/applicable-helper recovery, and historical-host owner dispositions.
+### zrok and retired-helper disposition — 2026-09-13
+
+The owner selected the already-validated Caddy path as this deployment's ingress and directed the
+audit to finish items that do not require another public transport. zrok is therefore deliberately
+disabled and not applicable to this deployment. A read-only check found zero zrok processes and no
+standard zrok v2 profile, while the selected Caddy-tunnel LaunchAgent and forwarded health response
+remained active. No zrok token was created and no zrok listener was started.
+
+The opaque Private API helper is retired and is also not applicable to the failure-injection clause.
+The installed current Gator package contained zero `private-api` directories, dynamic libraries, or
+matching helper files, and the process inventory contained zero matching helper processes. Injecting
+a failure into an absent component would not test a production path.
+
+### Isolated bounded `chat.db` recovery drill — 2026-09-13
+
+At source commit `7ba80144e786`, one temporary runner invoked the production `startBbdBackend`
+composition on this Mac with an isolated owner-only state root, a synthetic SQLite `chat.db`, an
+in-memory password and secret store, loopback-only networking, and fail-closed host/network adapters.
+It did not read, rename, lock, write, or change permissions on Apple's real Messages database, the
+installed Gator state, a Keychain item, a host service, or a registered device.
+
+The runner began an exclusive transaction on only the synthetic database and held it through the
+reader's bounded busy timeout. The read-path health then reported its fixed degraded/retry state and
+the contained failure log confirmed that the message cursor stayed unchanged. The loopback liveness
+route continued to return HTTP 200, proving the daemon remained alive. After the lock was released,
+one synthetic message was inserted. The read path returned to healthy and a reconnect-disabled
+Socket.IO observer received exactly one `new-message` whose top-level chat association matched its
+first hydrated chat and whose sender object was present. The count remained one through an additional
+six-second reconciliation tick. Strict daemon shutdown completed, and the temporary state and runner
+were removed; the repository worktree returned to clean.
+
+This is live execution of the production daemon composition rather than a repository test. It closes
+the transient-query retry mechanics without risking the real database. It does not claim that a
+startup failure automatically recovers: current startup behavior deliberately boots against an empty
+fallback database and requires restart after Full Disk Access becomes available.
+
+### Historical-host posture recheck — 2026-09-13
+
+The same bounded, read-only command families recorded in the 2026-08-31 historical-host report were
+rerun locally and, where applicable, through the existing authenticated host connection. Counts,
+booleans, policy states, and route classes were retained; no peer/device name, address, hostname,
+credential, private configuration body, log line, or protected user content was recorded. No service
+or setting was changed.
+
+- **SSH and inherited Full Disk Access — open.** The current Mac has no port 22 listener or matching
+  SSH FDA row. The historical Mac still has two wildcard port 22 listeners; only `UsePAM yes` was
+  explicitly readable, and its SSH wrapper retains FDA. SSH also carries the staging tunnel, so any
+  authentication, listener, or FDA change requires a lockout-safe maintenance window.
+- **Chrome Remote Desktop — open.** Three host processes remain on both Macs. Accessibility and Screen
+  Capture remain allowed; Remote Desktop is denied only on the current Mac. Disable/re-enroll or
+  explicitly accept the retained remote-control path.
+- **Tailscale — open except for the old stale-peer subfinding.** Both Macs are online with ShieldsUp
+  off. The prior greater-than-30-day stale peer is no longer present. The historical Mac still
+  advertises default/exit routes; the current Mac uses it as an exit node and staging uses this path.
+  A policy change can therefore break staging or current Internet routing.
+- **Caddy and local admin API — open.** The current Mac runs only the intentional staging reverse
+  tunnel. Historical Caddy still owns the public listeners, obsolete legacy route, loopback
+  unauthenticated admin API, and production/staging/media routes. Remove or harden one validated route
+  at a time, or explicitly accept each retained route and the admin API.
+- **AirPlay and Continuity — open.** AirPlay ports and two Continuity listeners remain non-loopback on
+  both Macs. Disable or explicitly accept the sharing surface.
+- **Firewall — open.** The current Mac firewall is disabled with seven exceptions. The historical
+  firewall is enabled but not stealth/block-all and retains 20 exceptions. Hardening needs explicit
+  allowances for Caddy, SSH/Tailscale, and the retained remote-control path.
+- **Docker helper — open.** Docker and `dockerd` are inactive, but root `vmnetd` and its mode-`0666`
+  socket remain on both Macs. Remove/unload or explicitly accept the dormant helper.
+- **Plex and Immich — open.** Neither runs locally. Historical Caddy still publishes both routes, and
+  Plex points to another LAN host. Confirm use before removing Plex; remove the unused Immich route or
+  explicitly accept it.
+- **Wildcard/origin DNS — open.** A random sibling still resolves to the same public origin as the
+  direct record. Inventory deliberate sibling names, then narrow DNS or explicitly accept
+  wildcard-like routing.
+- **Backups — open.** Neither Mac has a Time Machine destination or a detected common third-party
+  backup agent. Historical Gator state and Caddy now report Included with no exclusion xattr. This
+  contradicts the August claim that Gator state was excluded; no destination means the state is still
+  not backed up. Choose an encrypted backup and sensitive-state policy.
+
+Every still-open finding needs an owner decision: a controlled change or explicit risk acceptance
+with a rationale. The audit does not convert retained exposure into acceptance on the owner's behalf.
+
+### LIVE-01 remaining boundary — 2026-09-13
+
+The current-package launchd/Keychain and health/no-watchdog seams are closed. zrok and the retired
+helper are now explicitly not applicable, and bounded transient database recovery is proven above.
+LIVE-01 remains unchecked for:
+
+1. one newly arriving synthetic iMessage observed once over Socket.IO, an owned public-HTTPS webhook,
+   and encrypted push on the paired Samsung; the phone is connected, awake, and running, but an owned
+   webhook receiver and approved inbound test message are still prerequisites;
+2. an owner disposition for every open historical-host finding above; and
+3. repeating the launchd/Keychain observation on the final Developer-ID-signed candidate. The current
+   Keychain contains zero `Developer ID Application` signing identities, so that repeat is blocked on
+   release credentials rather than more local testing.
+
+A literal logout/login cycle remains unproven, but it is not a literal LIVE-01 checklist requirement.
 
 ## SEC-03 — closed
 
