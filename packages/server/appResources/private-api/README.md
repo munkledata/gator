@@ -1,27 +1,24 @@
-# Retired Private API helper payloads
+# Reviewed Private API helper boundary
 
-Gator does not package, load, or inject any file from this directory. Historical dylibs may remain
-in a developer checkout only as local audit material. Repository ignore rules cover untracked
-`*.dylib` files below this tree and the complete `private-api/local-audit/` directory. The local-audit
-directory is a convenient place for related untracked provenance notes or inspection output; it must
-not contain credentials or anything needed to build or run the product.
+Gator packages one exact, source-reviewed Messages artifact:
+`private-api/macos11/BlueBubblesHelper.dylib`. It is built from BlueBubbles helper revision
+`872669801fc4e4acf6b5ef4ffbd50f5c25164e68`, speaks the role-bound helper protocol v3, contains only
+`arm64e` code, and requires macOS 26 or newer. The native manifest pins its bytes, build metadata,
+`@rpath/BlueBubblesHelper.dylib` install name, Apache-2.0 license, and Apple Development Team ID
+`L7FS2LN3TW` with no entitlements.
 
-Ignored audit copies are not approved dependencies. The package configuration excludes the complete
-`private-api` tree, the signed native manifest does not declare it, and the package verifier rejects
-the directory if it appears in a product. Git LFS is reserved for the two approved native payloads
-named in the repository's `.gitattributes`; moving an opaque helper into LFS would not make it trusted.
+Packaged does not mean active. Production helper injection and helper transport startup remain
+disabled, so this dylib is inert: Gator does not load it, inject it into Messages, or publish a helper
+socket. Packaging it now establishes a reviewable, byte-pinned input for the later controlled
+activation step without silently enabling Private API behavior.
 
-The payloads were retired because their exact source revisions and reproducible build inputs are not
-available. A SHA-256 digest can detect changed bytes; it cannot establish what opaque code does. The
-production Electron and headless entrypoints therefore expose no resource-directory input, and
-production composition constructs no injector and never starts its compatibility transports. No
-handshake or socket is published for a separately injected helper to use. Private API status remains
-safely unavailable while the AppleScript send path and read-only fallbacks remain available.
+The admission is deliberately path-specific. Every FaceTime helper, older Messages helper, and other
+Private API dylib remains excluded from packaging, the native manifest, and Git tracking. Historical
+copies may stay only below the ignored `private-api/local-audit/` directory for local inspection;
+they are not approved dependencies or runtime inputs. Git LFS tracks only the exact admitted Messages
+path and does not itself establish trust.
 
-A future helper is a new security review, not a checksum update. Reintroduction requires pinned and
-published source, reproducible ARM64 build inputs, an authenticated protocol version owned by both
-sides, exact path and descriptor-bound byte verification, an approved signer and Team ID policy,
-per-helper entitlement review, and a separate privileged process boundary so an Internet-facing
-daemon does not load or inject the helper directly.
+Any replacement binary or source revision requires a new source, build, protocol, signing,
+entitlement, and process-boundary review. A checksum alone proves byte identity, not safe behavior.
 
-Historical upstream project: https://github.com/BlueBubblesApp/bluebubbles-helper
+Reviewed source: https://github.com/BlueBubblesApp/bluebubbles-helper/tree/872669801fc4e4acf6b5ef4ffbd50f5c25164e68

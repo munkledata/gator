@@ -117,9 +117,14 @@ module.exports = {
         {
             "from": "appResources",
             "to": "appResources",
-            // The historical Private API dylibs do not have source-complete provenance. Keep any
-            // ignored local copies available for audit, but never copy that directory into a build.
+            // Keep the helper tree excluded from this broad copy. The one admitted Messages helper
+            // is copied by the exact-file rule below, so no ignored audit or FaceTime payload can
+            // enter a package through a recursive resource match.
             "filter": ["**/*", "!private-api", "!private-api/**"]
+        },
+        {
+            "from": "appResources/private-api/macos11/BlueBubblesHelper.dylib",
+            "to": "appResources/private-api/macos11/BlueBubblesHelper.dylib"
         },
         {
             "from": "../rcs-sidecar/LICENSE",

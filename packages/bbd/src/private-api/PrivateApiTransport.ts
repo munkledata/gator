@@ -1,7 +1,7 @@
 import net from "node:net";
 import fs from "node:fs/promises";
 import { randomUUID } from "node:crypto";
-import { HELPER_PROTOCOL_VERSION } from "@bluebubbles/protocol";
+import { HELPER_PROTOCOL_VERSION, type HelperHandshake } from "@bluebubbles/protocol";
 import type { Logger } from "../core/logger";
 import { formatSafeErrorMetadata } from "../core/safeError";
 import { safeEqual } from "../api/auth";
@@ -67,6 +67,8 @@ export interface FramedUdsTransportOptions {
     socketPath: string;
     /** Shared secret the dylib must present in its handshake. */
     secret: string;
+    /** Exact helper role admitted on this socket. */
+    expectedProcess: HelperHandshake["process"];
     /** Exact role-scoped authority for the shared generic socket + rendezvous paths. */
     artifactOwnership: PrivateApiArtifactOwnership;
     logger: Logger;
@@ -82,6 +84,8 @@ export interface FramedUdsTransportOptions {
 const PRIVATE_API_CAPACITY_MESSAGE =
     "the private API request was not dispatched because the helper is busy; retry shortly";
 const PRIVATE_API_INVALID_REPLY_MESSAGE = "helper returned an invalid reply; request outcome is unknown";
+const PRIVATE_API_INVALID_REQUEST_MESSAGE =
+    "the private API request was not dispatched because its envelope is invalid";
 const PRIVATE_API_START_CANCELLED_MESSAGE =
     "private-api transport startup was cancelled because the transport is stopping";
 const PRIVATE_API_EVENT_DRAIN_INCOMPLETE_MESSAGE =
@@ -89,6 +93,7 @@ const PRIVATE_API_EVENT_DRAIN_INCOMPLETE_MESSAGE =
 export const PRIVATE_API_HANDSHAKE_TIMEOUT_MS = 30_000;
 const PRIVATE_API_EVENT_DRAIN_TIMEOUT_MS = 5_000;
 const PRIVATE_API_LIFECYCLE_DEADLINE_MS = 30_000;
+const MAX_HELPER_ACTION_BYTES = 128;
 const MAX_TIMER_DELAY_MS = 2_147_483_647;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -97,6 +102,25 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 function hasOwn(record: Record<string, unknown>, key: string): boolean {
     return Object.prototype.hasOwnProperty.call(record, key);
+}
+
+/**
+ * Validate only the generic envelope owned by this transport. Whether an action is supported and
+ * which fields its data needs remain the responsibility of the role-specific helper.
+ */
+function isValidTransportRequest(value: unknown): value is TransportRequest {
+    if (!isRecord(value)) return false;
+    const action = value["action"];
+    if (
+        typeof action !== "string" ||
+        action.length === 0 ||
+        action.length > MAX_HELPER_ACTION_BYTES ||
+        action.trim() !== action ||
+        Buffer.byteLength(action, "utf8") > MAX_HELPER_ACTION_BYTES
+    ) {
+        return false;
+    }
+    return !hasOwn(value, "data") || value["data"] === undefined || isRecord(value["data"]);
 }
 
 function classifyTransportResponse(message: Record<string, unknown>): TransportResponse | undefined {
@@ -187,6 +211,7 @@ async function settlesWithin(tasks: readonly Promise<void>[], timeoutMs: number)
 export class FramedUdsTransport implements PrivateApiTransport {
     readonly #socketPath: string;
     readonly #secret: string;
+    readonly #expectedProcess: HelperHandshake["process"];
     readonly #artifactOwnership: PrivateApiArtifactOwnership;
     readonly #logger: Logger;
     readonly #txn: TransactionManager<TransportResponse>;
@@ -205,6 +230,10 @@ export class FramedUdsTransport implements PrivateApiTransport {
     constructor(opts: FramedUdsTransportOptions) {
         this.#socketPath = opts.socketPath;
         this.#secret = opts.secret;
+        if (opts.expectedProcess !== "messages" && opts.expectedProcess !== "facetime") {
+            throw new RangeError("private API expected process must be messages or facetime");
+        }
+        this.#expectedProcess = opts.expectedProcess;
         this.#artifactOwnership = opts.artifactOwnership;
         this.#logger = opts.logger.child({ component: "FramedUdsTransport" });
         this.#eventDrainTimeoutMs = opts.eventDrainTimeoutMs ?? PRIVATE_API_EVENT_DRAIN_TIMEOUT_MS;
@@ -582,7 +611,8 @@ export class FramedUdsTransport implements PrivateApiTransport {
                 typeof provided === "string" &&
                 this.#secret.length > 0 &&
                 safeEqual(provided, this.#secret) &&
-                message["protocolVersion"] === HELPER_PROTOCOL_VERSION;
+                message["protocolVersion"] === HELPER_PROTOCOL_VERSION &&
+                message["process"] === this.#expectedProcess;
             if (!ok) {
                 this.#discardCandidate(connection);
                 this.#logSafely("warn", "private-api helper handshake rejected");
@@ -687,6 +717,11 @@ export class FramedUdsTransport implements PrivateApiTransport {
     }
 
     send(request: TransportRequest, timeoutMs?: number): Promise<TransportResponse> {
+        if (!isValidTransportRequest(request)) {
+            return Promise.reject(
+                new PrivateApiTransportError("not_dispatched", PRIVATE_API_INVALID_REQUEST_MESSAGE)
+            );
+        }
         const connection = this.#activeClient;
         if (!connection?.authenticated) {
             return Promise.reject(new PrivateApiTransportError("not_dispatched", "helper not connected"));

@@ -56,9 +56,11 @@ function fixture() {
     return { root, resources, binary, manifest, document };
 }
 
-function expectCode(code, operation) {
-    assert.throws(operation, error =>
-        error instanceof NativeBinaryIntegrityError && error.code === code
+function expectCode(code, operation, message) {
+    assert.throws(
+        operation,
+        error => error instanceof NativeBinaryIntegrityError && error.code === code,
+        message
     );
 }
 
@@ -135,8 +137,29 @@ function privateApiFixture() {
     Object.assign(current.document.files[0], {
         path: `packages/server/appResources/${relative}`,
         product: "BlueBubblesHelper",
+        version: "0.0.20",
+        architectures: ["arm64e"],
         helperProtocolVersion: PRIVATE_API_HELPER_PROTOCOL_VERSION,
-        provenance: { status: "same-commit-source" },
+        helperRole: "messages",
+        minimumMacOS: "26.0",
+        sdk: "27.0",
+        installName: "@rpath/BlueBubblesHelper.dylib",
+        machOUuid: "0F42E702-059D-3297-A916-52BB411660D7",
+        sourceSignature: {
+            kind: "apple-development",
+            identifier: "BlueBubblesHelper",
+            teamIdentifier: "L7FS2LN3TW",
+            certificateSha1: "250D123DD98D8292B2CB88D9224F9CF88496494D",
+            hardenedRuntime: false,
+            entitlements: [],
+            verification: "valid"
+        },
+        provenance: {
+            status: "pinned-external-source",
+            sourceRepository: "https://github.com/BlueBubblesApp/bluebubbles-helper.git",
+            sourceRevision: "872669801fc4e4acf6b5ef4ffbd50f5c25164e68",
+            sourceBinarySha256: "a7d017f86cc4cce8e9b1af264ef7a6ceef40a8f4c387686b96497a01351a78d5"
+        },
         securityReview: { status: "source-scanned-in-ci" }
     });
     fs.writeFileSync(current.manifest, JSON.stringify(current.document));
@@ -159,6 +182,56 @@ test("Private API helper verification requires reviewed source provenance", () =
     unknown.document.files[0].provenance = { status: "unknown-future-status" };
     fs.writeFileSync(unknown.manifest, JSON.stringify(unknown.document));
     expectCode("PROVENANCE_UNTRUSTED", () => verifyPrivateApiHelper(unknown.manifest, unknown.binary));
+});
+
+test("Private API helper verification requires the exact reviewed Messages helper profile", () => {
+    const mismatches = [
+        ["product", entry => { entry.product = "BlueBubblesFaceTimeHelper"; }],
+        ["version", entry => { entry.version = "0.0.21"; }],
+        ["role", entry => { entry.helperRole = "facetime"; }],
+        ["architecture", entry => { entry.architectures = ["arm64e", "x86_64"]; }],
+        ["minimum macOS", entry => { entry.minimumMacOS = "11.0"; }],
+        ["SDK", entry => { entry.sdk = "26.5"; }],
+        ["install name", entry => { entry.installName = "/tmp/BlueBubblesHelper.dylib"; }],
+        ["Mach-O UUID", entry => { entry.machOUuid = "00000000-0000-0000-0000-000000000000"; }],
+        ["source repository", entry => { entry.provenance.sourceRepository = "https://example.invalid/helper.git"; }],
+        ["source revision", entry => { entry.provenance.sourceRevision = "87266988f3"; }],
+        ["source artifact hash", entry => { entry.provenance.sourceBinarySha256 = "0".repeat(64); }],
+        ["signature kind", entry => { entry.sourceSignature.kind = "adhoc"; }],
+        ["signature identifier", entry => { entry.sourceSignature.identifier = "BlueBubblesHelper.dylib"; }],
+        ["signature Team ID", entry => { entry.sourceSignature.teamIdentifier = "WRONGTEAMID"; }],
+        ["signature certificate", entry => { entry.sourceSignature.certificateSha1 = "0".repeat(40); }],
+        ["hardened runtime", entry => { entry.sourceSignature.hardenedRuntime = true; }],
+        ["signature verification", entry => { delete entry.sourceSignature.verification; }],
+        ["missing entitlement metadata", entry => { delete entry.sourceSignature.entitlements; }],
+        ["non-empty entitlements", entry => {
+            entry.sourceSignature.entitlements = ["com.apple.security.cs.disable-library-validation"];
+        }]
+    ];
+
+    for (const [label, mutate] of mismatches) {
+        const mismatch = privateApiFixture();
+        mutate(mismatch.document.files[0]);
+        fs.writeFileSync(mismatch.manifest, JSON.stringify(mismatch.document));
+        expectCode(
+            "PROVENANCE_UNTRUSTED",
+            () => verifyPrivateApiHelper(mismatch.manifest, mismatch.binary),
+            `accepted mismatched helper ${label}`
+        );
+    }
+
+    const wrongPath = privateApiFixture();
+    const renamed = path.join(path.dirname(wrongPath.binary), "BlueBubblesHelper-copy.dylib");
+    fs.renameSync(wrongPath.binary, renamed);
+    wrongPath.binary = renamed;
+    wrongPath.document.files[0].path =
+        "packages/server/appResources/private-api/macos11/BlueBubblesHelper-copy.dylib";
+    fs.writeFileSync(wrongPath.manifest, JSON.stringify(wrongPath.document));
+    expectCode(
+        "PROVENANCE_UNTRUSTED",
+        () => verifyPrivateApiHelper(wrongPath.manifest, wrongPath.binary),
+        "accepted a helper from a non-reviewed path"
+    );
 });
 
 test("Private API helper verification accepts only the exact reviewed protocol", () => {

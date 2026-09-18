@@ -75,6 +75,7 @@ export function composePrivateApiRuntime(options: PrivateApiRuntimeCompositionOp
     const messagesTransport = new FramedUdsTransport({
         socketPath: messagesSocketPath,
         secret: randomBytes(24).toString("hex"),
+        expectedProcess: "messages",
         artifactOwnership: new PrivateApiArtifactOwnership({
             receiptRoot: options.privateApiOwnershipReceiptRoot,
             role: "messages",
@@ -86,6 +87,7 @@ export function composePrivateApiRuntime(options: PrivateApiRuntimeCompositionOp
     const faceTimeTransport = new FramedUdsTransport({
         socketPath: faceTimeSocketPath,
         secret: randomBytes(24).toString("hex"),
+        expectedProcess: "facetime",
         artifactOwnership: new PrivateApiArtifactOwnership({
             receiptRoot: options.privateApiOwnershipReceiptRoot,
             role: "facetime",

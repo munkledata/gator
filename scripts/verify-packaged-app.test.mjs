@@ -12,6 +12,8 @@ import {
     ARCHITECTURE_SPECIFIC_FILES,
     ARCHITECTURE_SPECIFIC_RESOURCES,
     ELECTRON_RUNTIME_FILES,
+    MESSAGES_HELPER_PACKAGED_PATH,
+    MESSAGES_HELPER_PAYLOAD,
     NATIVE_LICENSE_POLICIES,
     PACKAGED_MAC_NATIVE_ADDON_MODULES,
     PACKAGED_MAC_NATIVE_ADDONS,
@@ -19,6 +21,7 @@ import {
     REQUIRED_FILES,
     REQUIRED_FRAMEWORK_SYMLINKS,
     REQUIRED_NATIVE_PAYLOADS,
+    REQUIRED_PRIVATE_API_FILES,
     REVIEWED_NATIVE_PAYLOAD_ARCHITECTURES,
     TRUSTED_ELECTRON_BINARY,
     UNSUPPORTED_NATIVE_PAYLOADS,
@@ -62,6 +65,7 @@ const EXPECTED_JIT_ENTITLEMENTS = {
     "com.apple.security.cs.allow-jit": true
 };
 const NO_ENTITLEMENTS = {};
+const MESSAGES_HELPER_SOURCE_REVISION = "872669801fc4e4acf6b5ef4ffbd50f5c25164e68";
 const SIGNATURE_METADATA = [
     "Identifier=com.gator.server",
     "CodeDirectory v=20500 size=433 flags=0x10002(adhoc,runtime) hashes=3+7 location=embedded"
@@ -358,13 +362,42 @@ function fakePackage(outputDirectory = "mac-arm64") {
         files: REQUIRED_NATIVE_PAYLOADS.map(relative => {
             const target = path.join(appResources, ...relative.split("/"));
             const contents = fs.readFileSync(target);
+            const messagesHelper = relative === MESSAGES_HELPER_PAYLOAD;
+            const product = messagesHelper ? "BlueBubblesHelper" : path.basename(target);
             return {
                 path: `packages/server/appResources/${relative}`,
-                product: path.basename(target),
-                version: "fixture",
+                product,
+                version: messagesHelper ? "0.0.20" : "fixture",
                 size: contents.length,
                 sha256: createHash("sha256").update(contents).digest("hex"),
-                license: structuredClone(NATIVE_LICENSE_POLICIES[path.basename(target)])
+                license: structuredClone(NATIVE_LICENSE_POLICIES[product]),
+                ...(messagesHelper
+                    ? {
+                          architectures: ["arm64e"],
+                          minimumMacOS: "26.0",
+                          sdk: "27.0",
+                          installName: "@rpath/BlueBubblesHelper.dylib",
+                          machOUuid: "0F42E702-059D-3297-A916-52BB411660D7",
+                          helperRole: "messages",
+                          helperProtocolVersion: 3,
+                          sourceSignature: {
+                              kind: "apple-development",
+                              identifier: "BlueBubblesHelper",
+                              teamIdentifier: "L7FS2LN3TW",
+                              certificateSha1: "250D123DD98D8292B2CB88D9224F9CF88496494D",
+                              hardenedRuntime: false,
+                              entitlements: [],
+                              verification: "valid"
+                          },
+                          provenance: {
+                              status: "pinned-external-source",
+                              sourceRepository: "https://github.com/BlueBubblesApp/bluebubbles-helper.git",
+                              sourceRevision: MESSAGES_HELPER_SOURCE_REVISION,
+                              sourceBinarySha256: "a7d017f86cc4cce8e9b1af264ef7a6ceef40a8f4c387686b96497a01351a78d5"
+                          },
+                          securityReview: { status: "source-reviewed" }
+                      }
+                    : {})
             };
         })
     };
@@ -376,9 +409,7 @@ function fakePackage(outputDirectory = "mac-arm64") {
     for (const relative of ELECTRON_RUNTIME_FILES) {
         fs.chmodSync(path.join(app, relative), 0o755);
     }
-    for (const relative of REQUIRED_NATIVE_PAYLOADS.filter(
-        relative => relative.endsWith("/gator-rcs") || relative.endsWith("/zrok")
-    )) {
+    for (const relative of REQUIRED_NATIVE_PAYLOADS) {
         fs.chmodSync(path.join(appResources, relative), 0o755);
     }
     fakeApplications.set(path.resolve(root), app);
@@ -398,9 +429,16 @@ function successfulRun(app, architecture = "arm64", calls = []) {
             return `${architecture}\n`;
         }
         if (command === "/usr/bin/otool") {
+            if (args[0] === "-D" && path.relative(app, args[1]) === MESSAGES_HELPER_PACKAGED_PATH) {
+                return `${args[1]}:\n@rpath/BlueBubblesHelper.dylib\n`;
+            }
             assert.equal(args[0], "-l");
             assert.ok(PACKAGED_MAC_NATIVE_ADDONS.includes(path.relative(app, args[1])));
             return "Load command 1\n      cmd LC_UUID\n  cmdsize 24\n     uuid 00000000-0000-0000-0000-000000000000\n";
+        }
+        if (command === "/usr/bin/vtool") {
+            assert.deepEqual(args, ["-show-build", path.join(app, MESSAGES_HELPER_PACKAGED_PATH)]);
+            return "Load command 10\n      cmd LC_BUILD_VERSION\n platform MACOS\n    minos 26.0\n      sdk 27.0\n";
         }
         if (command === process.execPath) {
             assert.equal(options?.env?.ELECTRON_RUN_AS_NODE, undefined);
@@ -445,6 +483,8 @@ test("packaging smoke independently verifies the signature and curated runtime a
     assert.ok(!REQUIRED_FILES.includes("Contents/Resources/app/dist/index.html"));
     assert.ok(REQUIRED_FILES.includes("Contents/Resources/appResources/native-binary-manifest.json"));
     assert.ok(REQUIRED_FILES.includes("Contents/Resources/appResources/THIRD_PARTY_NOTICES.txt"));
+    assert.ok(REQUIRED_FILES.includes(MESSAGES_HELPER_PACKAGED_PATH));
+    assert.deepEqual(REQUIRED_PRIVATE_API_FILES, ["macos11/BlueBubblesHelper.dylib"]);
     for (const policy of Object.values(NATIVE_LICENSE_POLICIES)) {
         assert.ok(REQUIRED_FILES.includes(`Contents/Resources/appResources/${policy.packagedPath}`));
     }
@@ -475,7 +515,14 @@ test("packaging smoke independently verifies the signature and curated runtime a
     );
     assert.deepEqual(
         calls.filter(({ command }) => command === "/usr/bin/otool").map(({ args }) => args),
-        PACKAGED_MAC_NATIVE_ADDONS.map(relative => ["-l", path.join(app, relative)])
+        [
+            ["-D", path.join(app, MESSAGES_HELPER_PACKAGED_PATH)],
+            ...PACKAGED_MAC_NATIVE_ADDONS.map(relative => ["-l", path.join(app, relative)])
+        ]
+    );
+    assert.deepEqual(
+        calls.filter(({ command }) => command === "/usr/bin/vtool").map(({ args }) => args),
+        [["-show-build", path.join(app, MESSAGES_HELPER_PACKAGED_PATH)]]
     );
     assert.equal(calls.at(-1).command, TRUSTED_ELECTRON_BINARY);
     assert.ok(ELECTRON_RUNTIME_FILES.some(relative => relative.includes("Electron Framework")));
@@ -530,6 +577,97 @@ test("ARM64 packaging rejects every retired Intel daemon path", () => {
             new RegExp(`unexpectedly contains an unsupported native payload: ${retired.replaceAll("/", "\\/")}`)
         );
     }
+});
+
+test("packaging admits only the exact reviewed Messages helper file", () => {
+    for (const unexpectedRelative of [
+        "macos11/BlueBubblesFaceTimeHelper.dylib",
+        "macos10/BlueBubblesHelper.dylib",
+        "local-audit/macos11/BlueBubblesHelper.dylib",
+        "macos11/UnreviewedHelper.dylib"
+    ]) {
+        const { root, app } = fakePackage();
+        const unexpected = path.join(app, "Contents/Resources/appResources/private-api", unexpectedRelative);
+        fs.mkdirSync(path.dirname(unexpected), { recursive: true });
+        fs.writeFileSync(unexpected, "unreviewed helper payload");
+        assert.throws(
+            () => verifyPackagedApp(root, { run: signatureOnlyRun }),
+            /Private API helper inventory must contain only the reviewed Messages dylib/
+        );
+    }
+});
+
+test("packaged Messages helper must have no entitlements and a valid nested signature", () => {
+    const entitlementFixture = fakePackage();
+    const entitlementBase = successfulRun(entitlementFixture.app);
+    const changedEntitlements = (command, args, options) => {
+        if (
+            command === "/usr/bin/codesign" &&
+            args.includes("--entitlements") &&
+            path.relative(entitlementFixture.app, args.at(-1)) === MESSAGES_HELPER_PACKAGED_PATH
+        ) {
+            return buildPlist({ "com.apple.security.cs.allow-jit": true });
+        }
+        return entitlementBase(command, args, options);
+    };
+    assert.throws(
+        () => verifyPackagedApp(entitlementFixture.root, { run: changedEntitlements }),
+        /entitlements do not match the reviewed policy: .*BlueBubblesHelper\.dylib/
+    );
+
+    const signatureFixture = fakePackage();
+    const signatureBase = successfulRun(signatureFixture.app);
+    const invalidSignature = (command, args, options) => {
+        if (
+            command === "/usr/bin/codesign" &&
+            args.includes("--verify") &&
+            path.relative(signatureFixture.app, args.at(-1)) === MESSAGES_HELPER_PACKAGED_PATH
+        ) {
+            throw new Error("invalid helper signature");
+        }
+        return signatureBase(command, args, options);
+    };
+    assert.throws(
+        () => verifyPackagedApp(signatureFixture.root, { run: invalidSignature }),
+        /BlueBubblesHelper\.dylib signature verification failed/
+    );
+});
+
+test("a Developer-ID Messages helper must use the outer app Team ID", () => {
+    const { root, app } = fakePackage();
+    const outerTeam = "OUTERTEAM1";
+    const run = (command, args) => {
+        if (command === "/bin/sh") {
+            const relative = path.relative(app, args.at(-1));
+            const team = relative === MESSAGES_HELPER_PACKAGED_PATH ? "OTHERTEAM2" : outerTeam;
+            return [
+                "Identifier=com.gator.server",
+                "CodeDirectory v=20500 size=433 flags=0x10000(runtime) hashes=3+7 location=embedded",
+                "Authority=Developer ID Application: Example",
+                `TeamIdentifier=${team}`,
+                "Timestamp=Sep 18, 2026 at 1:00:00 PM"
+            ].join("\n");
+        }
+        if (command === "/usr/bin/codesign" && args.includes("--entitlements")) {
+            const targetName = path.basename(String(args.at(-1) ?? ""));
+            if (targetName === "Gator.app" || targetName === "Gator Helper.app") {
+                const developerIdEntitlements = { ...EXPECTED_ENTITLEMENTS };
+                delete developerIdEntitlements["com.apple.security.cs.disable-library-validation"];
+                return buildPlist(developerIdEntitlements);
+            }
+            if (targetName === "Gator Helper (Renderer).app" || targetName === "Gator Helper (GPU).app") {
+                return buildPlist(EXPECTED_JIT_ENTITLEMENTS);
+            }
+            return buildPlist(NO_ENTITLEMENTS);
+        }
+        if (command === "/usr/bin/codesign") return "";
+        throw new Error(`unexpected command before Team ID rejection: ${command}`);
+    };
+
+    assert.throws(
+        () => verifyPackagedApp(root, { run }),
+        /packaged component must use the outer app Team ID: .*BlueBubblesHelper\.dylib/
+    );
 });
 
 test("packaging smoke verification rejects an app missing a native runtime", () => {
@@ -713,6 +851,38 @@ test("packaging smoke verifies the Electron version and honest macOS floor", () 
     assert.throws(
         () => verifyPackagedApp(floorFixture.root, { run: signatureOnlyRun }),
         /application must require macOS 15\.0/
+    );
+});
+
+test("packaging pins the Messages helper install name and macOS deployment floor", () => {
+    const installNameFixture = fakePackage();
+    const installNameBase = successfulRun(installNameFixture.app);
+    const wrongInstallName = (command, args, options) => {
+        if (
+            command === "/usr/bin/otool" &&
+            args[0] === "-D" &&
+            path.relative(installNameFixture.app, args[1]) === MESSAGES_HELPER_PACKAGED_PATH
+        ) {
+            return `${args[1]}:\n/usr/local/lib/BlueBubblesHelper.dylib\n`;
+        }
+        return installNameBase(command, args, options);
+    };
+    assert.throws(
+        () => verifyPackagedApp(installNameFixture.root, { run: wrongInstallName }),
+        /Messages helper has the wrong Mach-O install name/
+    );
+
+    const minimumFixture = fakePackage();
+    const minimumBase = successfulRun(minimumFixture.app);
+    const wrongMinimum = (command, args, options) => {
+        if (command === "/usr/bin/vtool") {
+            return "Load command 10\n      cmd LC_BUILD_VERSION\n platform MACOS\n    minos 25.0\n      sdk 27.0\n";
+        }
+        return minimumBase(command, args, options);
+    };
+    assert.throws(
+        () => verifyPackagedApp(minimumFixture.root, { run: wrongMinimum }),
+        /Messages helper must require macOS 26\.0/
     );
 });
 
@@ -997,16 +1167,8 @@ test("packaging smoke pins both packaged better-sqlite3 trees to version 13.0.3"
 
 test("packaging smoke rejects an invalid packaged SQLite runtime result", () => {
     const { root, app } = fakePackage();
-    const run = (command, args) => {
-        const signatureResult = successfulSignatureCommand(command, args);
-        if (signatureResult !== undefined) return signatureResult;
-        if (command === "/usr/bin/lipo") {
-            const relative = path.relative(app, args[1]);
-            if (Object.hasOwn(REVIEWED_NATIVE_PAYLOAD_ARCHITECTURES, relative)) {
-                return `${REVIEWED_NATIVE_PAYLOAD_ARCHITECTURES[relative].join(" ")}\n`;
-            }
-            return "arm64\n";
-        }
+    const base = successfulRun(app);
+    const run = (command, args, options) => {
         if (command === process.execPath) {
             return JSON.stringify({
                 schemaVersion: 1,
@@ -1016,7 +1178,7 @@ test("packaging smoke rejects an invalid packaged SQLite runtime result", () => 
                 ]
             });
         }
-        throw new Error(`unexpected command: ${command} ${args.join(" ")}`);
+        return base(command, args, options);
     };
 
     assert.throws(() => verifyPackagedApp(root, { run }), /packaged SQLite probe returned an invalid SQLite version/);
@@ -1110,6 +1272,23 @@ test("packaging smoke rejects a reviewed native payload with the wrong architect
     assert.throws(
         () => verifyPackagedApp(root, { run }),
         /gator-rcs does not contain expected architecture arm64; found x86_64/
+    );
+});
+
+test("packaging smoke requires an arm64e Messages helper", () => {
+    const { root, app } = fakePackage();
+    assert.deepEqual(REVIEWED_NATIVE_PAYLOAD_ARCHITECTURES[MESSAGES_HELPER_PACKAGED_PATH], ["arm64e"]);
+    const base = successfulRun(app);
+    const run = (command, args, options) => {
+        if (command === "/usr/bin/lipo" && path.relative(app, args[1]) === MESSAGES_HELPER_PACKAGED_PATH) {
+            return "arm64\n";
+        }
+        return base(command, args, options);
+    };
+
+    assert.throws(
+        () => verifyPackagedApp(root, { run }),
+        /BlueBubblesHelper\.dylib does not contain expected architecture arm64e; found arm64/
     );
 });
 

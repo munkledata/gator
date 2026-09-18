@@ -13,8 +13,28 @@ interface NativeBinaryEntry {
     version: string;
     size: number;
     sha256: string;
+    architectures?: string[];
     helperProtocolVersion?: number;
-    provenance?: { status?: string };
+    helperRole?: string;
+    minimumMacOS?: string;
+    sdk?: string;
+    installName?: string;
+    machOUuid?: string;
+    sourceSignature?: {
+        kind?: string;
+        identifier?: string;
+        teamIdentifier?: string;
+        certificateSha1?: string;
+        hardenedRuntime?: boolean;
+        entitlements?: unknown[];
+        verification?: string;
+    };
+    provenance?: {
+        status?: string;
+        sourceRepository?: string;
+        sourceRevision?: string;
+        sourceBinarySha256?: string;
+    };
     securityReview?: { status?: string };
 }
 
@@ -40,10 +60,28 @@ export type NativeBinaryIntegrityCode =
     | "PROTOCOL_MISMATCH";
 
 /** Must stay equal to packages/protocol's helper handshake version; a root guard enforces this. */
-export const PRIVATE_API_HELPER_PROTOCOL_VERSION = 2;
+export const PRIVATE_API_HELPER_PROTOCOL_VERSION = 3;
 
-const PRIVATE_API_PATH_PREFIX = `${MANIFEST_PATH_PREFIX}private-api/`;
-const TRUSTED_HELPER_PROVENANCE = new Set(["same-commit-source", "verified-upstream-release"]);
+const PRIVATE_API_HELPER_PATH =
+    `${MANIFEST_PATH_PREFIX}private-api/macos11/BlueBubblesHelper.dylib`;
+const PRIVATE_API_HELPER_PRODUCT = "BlueBubblesHelper";
+const PRIVATE_API_HELPER_VERSION = "0.0.20";
+const PRIVATE_API_HELPER_ROLE = "messages";
+const PRIVATE_API_HELPER_ARCHITECTURES = ["arm64e"] as const;
+const PRIVATE_API_HELPER_MINIMUM_MACOS = "26.0";
+const PRIVATE_API_HELPER_SDK = "27.0";
+const PRIVATE_API_HELPER_INSTALL_NAME = "@rpath/BlueBubblesHelper.dylib";
+const PRIVATE_API_HELPER_MACH_O_UUID = "0F42E702-059D-3297-A916-52BB411660D7";
+const PRIVATE_API_HELPER_SOURCE_REPOSITORY =
+    "https://github.com/BlueBubblesApp/bluebubbles-helper.git";
+const PRIVATE_API_HELPER_SOURCE_REVISION = "872669801fc4e4acf6b5ef4ffbd50f5c25164e68";
+const PRIVATE_API_HELPER_SOURCE_BINARY_SHA256 =
+    "a7d017f86cc4cce8e9b1af264ef7a6ceef40a8f4c387686b96497a01351a78d5";
+const PRIVATE_API_HELPER_PROVENANCE = "pinned-external-source";
+const PRIVATE_API_HELPER_SOURCE_SIGNATURE = "apple-development";
+const PRIVATE_API_HELPER_SOURCE_IDENTIFIER = "BlueBubblesHelper";
+const PRIVATE_API_HELPER_SOURCE_TEAM_IDENTIFIER = "L7FS2LN3TW";
+const PRIVATE_API_HELPER_SOURCE_CERTIFICATE_SHA1 = "250D123DD98D8292B2CB88D9224F9CF88496494D";
 const TRUSTED_HELPER_SECURITY_REVIEWS = new Set(["source-reviewed", "source-scanned-in-ci"]);
 
 export class NativeBinaryIntegrityError extends Error {
@@ -292,6 +330,15 @@ function verifyPayloadDigestSnapshot(
 function copyNativeBinaryEntry(entry: Readonly<NativeBinaryEntry>): NativeBinaryEntry {
     return {
         ...entry,
+        ...(entry.architectures ? { architectures: [...entry.architectures] } : {}),
+        ...(entry.sourceSignature ? {
+            sourceSignature: {
+                ...entry.sourceSignature,
+                ...(Array.isArray(entry.sourceSignature.entitlements)
+                    ? { entitlements: [...entry.sourceSignature.entitlements] }
+                    : {})
+            }
+        } : {}),
         ...(entry.provenance ? { provenance: { ...entry.provenance } } : {}),
         ...(entry.securityReview ? { securityReview: { ...entry.securityReview } } : {})
     };
@@ -358,14 +405,41 @@ function verifyNativeBinaryFromGeneration(
 }
 
 function applyPrivateApiHelperPolicy(entry: NativeBinaryEntry): NativeBinaryEntry {
+    const exactArchitecture =
+        Array.isArray(entry.architectures) &&
+        entry.architectures.length === PRIVATE_API_HELPER_ARCHITECTURES.length &&
+        entry.architectures.every(
+            (architecture, index) => architecture === PRIVATE_API_HELPER_ARCHITECTURES[index]
+        );
+    const emptySourceEntitlements =
+        Array.isArray(entry.sourceSignature?.entitlements) &&
+        entry.sourceSignature.entitlements.length === 0;
     if (
-        !entry.path.startsWith(PRIVATE_API_PATH_PREFIX) ||
-        !TRUSTED_HELPER_PROVENANCE.has(entry.provenance?.status ?? "") ||
+        entry.path !== PRIVATE_API_HELPER_PATH ||
+        entry.product !== PRIVATE_API_HELPER_PRODUCT ||
+        entry.version !== PRIVATE_API_HELPER_VERSION ||
+        entry.helperRole !== PRIVATE_API_HELPER_ROLE ||
+        !exactArchitecture ||
+        entry.minimumMacOS !== PRIVATE_API_HELPER_MINIMUM_MACOS ||
+        entry.sdk !== PRIVATE_API_HELPER_SDK ||
+        entry.installName !== PRIVATE_API_HELPER_INSTALL_NAME ||
+        entry.machOUuid !== PRIVATE_API_HELPER_MACH_O_UUID ||
+        entry.provenance?.status !== PRIVATE_API_HELPER_PROVENANCE ||
+        entry.provenance.sourceRepository !== PRIVATE_API_HELPER_SOURCE_REPOSITORY ||
+        entry.provenance.sourceRevision !== PRIVATE_API_HELPER_SOURCE_REVISION ||
+        entry.provenance.sourceBinarySha256 !== PRIVATE_API_HELPER_SOURCE_BINARY_SHA256 ||
+        entry.sourceSignature?.kind !== PRIVATE_API_HELPER_SOURCE_SIGNATURE ||
+        entry.sourceSignature.identifier !== PRIVATE_API_HELPER_SOURCE_IDENTIFIER ||
+        entry.sourceSignature.teamIdentifier !== PRIVATE_API_HELPER_SOURCE_TEAM_IDENTIFIER ||
+        entry.sourceSignature.certificateSha1 !== PRIVATE_API_HELPER_SOURCE_CERTIFICATE_SHA1 ||
+        entry.sourceSignature.hardenedRuntime !== false ||
+        entry.sourceSignature.verification !== "valid" ||
+        !emptySourceEntitlements ||
         !TRUSTED_HELPER_SECURITY_REVIEWS.has(entry.securityReview?.status ?? "")
     ) {
         throw new NativeBinaryIntegrityError(
             "PROVENANCE_UNTRUSTED",
-            "Private API helper is not backed by reviewed source provenance"
+            "Private API helper does not match the reviewed Messages helper admission profile"
         );
     }
     if (entry.helperProtocolVersion !== PRIVATE_API_HELPER_PROTOCOL_VERSION) {

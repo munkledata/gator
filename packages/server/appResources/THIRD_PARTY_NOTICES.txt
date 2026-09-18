@@ -25,6 +25,19 @@ Release: https://github.com/openziti/zrok/releases/tag/v2.0.4
 
 The verified upstream source and binary archives contain LICENSE and no NOTICE file.
 
+
+BlueBubblesHelper 0.0.20 (Messages helper)
+-------------------------------------------
+
+License: Apache-2.0
+Packaged license: licenses/bluebubbles-helper-Apache-2.0.txt
+Source: https://github.com/BlueBubblesApp/bluebubbles-helper/tree/872669801fc4e4acf6b5ef4ffbd50f5c25164e68
+
+Only the reviewed macOS Messages helper built from this exact source revision is included. The
+FaceTime helper and all historical helper binaries are excluded from the application package.
+Production injection remains disabled, so the included Messages artifact is inert.
+
+
 uqr 0.1.3
 ---------
 

@@ -15,7 +15,7 @@ import {
     PrivateApiArtifactOwnershipConflictError
 } from "../src/private-api/PrivateApiArtifactOwnership";
 import { encodeFrame, FrameDecoder } from "../src/private-api/framing";
-import { HELPER_PROTOCOL_VERSION } from "@bluebubbles/protocol";
+import { HELPER_PROTOCOL_VERSION, type HelperHandshake } from "@bluebubbles/protocol";
 import { createConsoleLogger, type Logger } from "../src/core/logger";
 
 const silent = createConsoleLogger("t", { level: "fatal" });
@@ -92,7 +92,8 @@ function temporaryFixtureDirectory(): Promise<string> {
 
 type ArtifactOwnershipCall = "prepareForStart" | "publishSocketOwnership" | "publishHandshake" | "removeOwnedArtifacts";
 
-type TransportFixtureOptions = Omit<FramedUdsTransportOptions, "artifactOwnership"> & {
+type TransportFixtureOptions = Omit<FramedUdsTransportOptions, "artifactOwnership" | "expectedProcess"> & {
+    expectedProcess?: HelperHandshake["process"];
     handshakeFilePath?: string;
     onArtifactOwnershipCall?: (call: ArtifactOwnershipCall) => void;
 };
@@ -132,12 +133,14 @@ function createTransportFixture(options: TransportFixtureOptions): FramedUdsTran
     const ownershipRoot = `${options.socketPath}.ownership`;
     fixtureOwnershipRoots.add(ownershipRoot);
     const {
+        expectedProcess = "messages",
         handshakeFilePath = path.join(ownershipRoot, "handshake.json"),
         onArtifactOwnershipCall,
         ...transportOptions
     } = options;
     return new FramedUdsTransport({
         ...transportOptions,
+        expectedProcess,
         artifactOwnership: new ObservedArtifactOwnership(
             {
                 receiptRoot: ownershipRoot,
@@ -160,12 +163,13 @@ after(async () => {
 function fakeDylib(
     socketPath: string,
     secret: string,
-    onRequest: (msg: Record<string, unknown>, reply: (resp: unknown) => void) => void
+    onRequest: (msg: Record<string, unknown>, reply: (resp: unknown) => void) => void,
+    process: HelperHandshake["process"] = "messages"
 ): Promise<net.Socket> {
     return new Promise((resolve, reject) => {
         const sock = net.connect(socketPath, () => {
             sock.write(
-                encodeFrame({ protocolVersion: HELPER_PROTOCOL_VERSION, secret, process: "com.apple.MobileSMS" })
+                encodeFrame({ protocolVersion: HELPER_PROTOCOL_VERSION, secret, process })
             );
         });
         const decoder = new FrameDecoder();
@@ -748,6 +752,50 @@ test("handshake + send + real GUID ack over a Unix-domain socket", async () => {
     await transport.stop();
 });
 
+test("send rejects malformed transport envelopes before dispatch", async () => {
+    const socketPath = sockPath();
+    const transport = createTransportFixture({ socketPath, secret: "s", logger: silent });
+    const receivedActions: string[] = [];
+    let client: net.Socket | undefined;
+
+    try {
+        await transport.start();
+        client = await fakeDylib(socketPath, "s", (message, reply) => {
+            receivedActions.push(String(message["action"]));
+            reply({ transactionId: message["transactionId"], identifier: "valid-after-malformed" });
+        });
+
+        const malformedRequests: unknown[] = [
+            null,
+            {},
+            { action: "" },
+            { action: " leading-space" },
+            { action: "x".repeat(129) },
+            { action: "array-data", data: [] },
+            { action: "null-data", data: null }
+        ];
+        for (const request of malformedRequests) {
+            const error = await transport.send(request as Parameters<FramedUdsTransport["send"]>[0]).then(
+                () => undefined,
+                reason => reason
+            );
+            assert.ok(error instanceof PrivateApiTransportError);
+            assert.equal(error.dispatchState, "not_dispatched");
+            assert.equal(
+                error.message,
+                "the private API request was not dispatched because its envelope is invalid"
+            );
+        }
+        assert.deepEqual(receivedActions, [], "invalid envelopes never reach the helper");
+
+        assert.equal((await transport.send({ action: "valid-after-malformed" })).identifier, "valid-after-malformed");
+        assert.deepEqual(receivedActions, ["valid-after-malformed"]);
+    } finally {
+        client?.destroy();
+        await transport.stop().catch(() => undefined);
+    }
+});
+
 test("surfaces top-level reply siblings via `extra` (helper replies like { transactionId, available })", async () => {
     const socketPath = sockPath();
     const transport = createTransportFixture({ socketPath, secret: "s3cr3t", logger: silent });
@@ -908,7 +956,9 @@ test("rejects a client presenting the wrong secret", async () => {
     await transport.start();
     let closedByServer = false;
     const sock = net.connect(socketPath, () =>
-        sock.write(encodeFrame({ protocolVersion: HELPER_PROTOCOL_VERSION, secret: "wrong" }))
+        sock.write(
+            encodeFrame({ protocolVersion: HELPER_PROTOCOL_VERSION, secret: "wrong", process: "messages" })
+        )
     );
     sock.on("close", () => (closedByServer = true));
     await tick(40);
@@ -918,6 +968,59 @@ test("rejects a client presenting the wrong secret", async () => {
     assert.equal(closedByServer, true);
     sock.destroy();
     await transport.stop();
+});
+
+test("handshake requires the exact helper process role before acknowledgement", async () => {
+    const socketPath = sockPath();
+    const transport = createTransportFixture({
+        socketPath,
+        secret: "right",
+        expectedProcess: "facetime",
+        logger: silent
+    });
+    const clients: net.Socket[] = [];
+    let admitted: net.Socket | undefined;
+
+    try {
+        await transport.start();
+        const rejectedHandshakes: Record<string, unknown>[] = [
+            { protocolVersion: HELPER_PROTOCOL_VERSION, secret: "right" },
+            { protocolVersion: HELPER_PROTOCOL_VERSION, secret: "right", process: "messages" },
+            { protocolVersion: HELPER_PROTOCOL_VERSION, secret: "right", process: "com.apple.FaceTime" },
+            { protocolVersion: HELPER_PROTOCOL_VERSION, secret: "right", process: null }
+        ];
+
+        for (const handshake of rejectedHandshakes) {
+            const candidate = await connectRawClient(socketPath);
+            clients.push(candidate);
+            const decoder = new FrameDecoder();
+            let acknowledged = false;
+            candidate.on("data", chunk => {
+                for (const message of decoder.push(chunk)) {
+                    if (
+                        message !== null &&
+                        typeof message === "object" &&
+                        !Array.isArray(message) &&
+                        (message as Record<string, unknown>)["event"] === "handshake-ok"
+                    ) {
+                        acknowledged = true;
+                    }
+                }
+            });
+            const closed = new Promise<void>(resolve => candidate.once("close", () => resolve()));
+            candidate.write(encodeFrame(handshake));
+            await closed;
+            assert.equal(acknowledged, false, "a rejected role must not receive handshake-ok");
+            assert.equal(transport.isConnected(), false);
+        }
+
+        admitted = await fakeDylib(socketPath, "right", () => undefined, "facetime");
+        assert.equal(transport.isConnected(), true, "the exact configured FaceTime role is admitted");
+    } finally {
+        admitted?.destroy();
+        for (const client of clients) client.destroy();
+        await transport.stop().catch(() => undefined);
+    }
 });
 
 test("accepts only the exact numeric helper protocol version", async () => {
@@ -963,6 +1066,7 @@ test("accepts only the exact numeric helper protocol version", async () => {
                 encodeFrame({
                     protocolVersion,
                     secret: "right",
+                    process: "messages",
                     metadata: privateCanary
                 })
             );
@@ -1037,7 +1141,11 @@ test("idle and invalid candidates cannot evict authenticated A or lose A's ackno
         clients.push(invalidCandidate);
         const invalidClosed = new Promise<void>(resolve => invalidCandidate.once("close", () => resolve()));
         invalidCandidate.write(
-            encodeFrame({ protocolVersion: HELPER_PROTOCOL_VERSION, secret: "wrong-candidate-secret" })
+            encodeFrame({
+                protocolVersion: HELPER_PROTOCOL_VERSION,
+                secret: "wrong-candidate-secret",
+                process: "messages"
+            })
         );
         await Promise.all([idleClosed, invalidClosed]);
 
@@ -1094,7 +1202,8 @@ test("the total handshake deadline expires a trickling candidate without disturb
         );
         const handshake = encodeFrame({
             protocolVersion: HELPER_PROTOCOL_VERSION,
-            secret: privateCanary
+            secret: privateCanary,
+            process: "messages"
         });
         candidate.write(handshake.subarray(0, 1));
         await nextTurn();
@@ -1147,7 +1256,8 @@ test("candidate rejection physically closes sockets even when warning diagnostic
         rejected.write(
             encodeFrame({
                 protocolVersion: HELPER_PROTOCOL_VERSION,
-                secret: "wrong"
+                secret: "wrong",
+                process: "messages"
             })
         );
         await rejectedClosed;
@@ -1402,7 +1512,9 @@ test("a synchronous B handshake acknowledgement failure preserves authenticated 
         }) as typeof serverB.write;
         const bClosed = new Promise<void>(resolve => clientB.once("close", () => resolve()));
 
-        clientB.write(encodeFrame({ protocolVersion: HELPER_PROTOCOL_VERSION, secret: "s" }));
+        clientB.write(
+            encodeFrame({ protocolVersion: HELPER_PROTOCOL_VERSION, secret: "s", process: "messages" })
+        );
         await bClosed;
         serverB.write = originalWrite;
         await Promise.resolve();

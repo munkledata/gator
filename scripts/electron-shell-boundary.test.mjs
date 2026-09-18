@@ -394,7 +394,7 @@ test("Dock visibility uses the macOS activation policy that survives window crea
     );
 });
 
-test("Electron verifies bundled native child payloads and keeps retired helpers absent", () => {
+test("Electron verifies bundled native child payloads and keeps the admitted helper runtime disconnected", () => {
     const verifier = variableInitializer(mainFile, "verifiedBundledBinary");
     assert.ok(verifier && ts.isArrowFunction(verifier) && ts.isBlock(verifier.body));
     const verificationCalls = collect(

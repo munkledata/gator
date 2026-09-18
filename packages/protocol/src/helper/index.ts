@@ -6,16 +6,22 @@
  * being an undocumented magic string and versions the framing/handshake.
  */
 
-/** 1 = legacy newline-delimited TCP; 2 = length-prefixed framed Unix-domain socket. */
-export const HELPER_PROTOCOL_VERSION = 2;
+/**
+ * 1 = legacy newline-delimited TCP; 2 = length-prefixed framed Unix-domain socket;
+ * 3 = framed socket with a required, role-scoped helper identity.
+ */
+export const HELPER_PROTOCOL_VERSION = 3;
+
+/** The only host roles that may authenticate on a private-API helper socket. */
+export type HelperProcess = "messages" | "facetime";
 
 /** First frame the dylib sends after connecting. Authenticates + negotiates. */
 export interface HelperHandshake {
-    protocolVersion: number;
+    protocolVersion: typeof HELPER_PROTOCOL_VERSION;
     /** Shared secret (the daemon hands it to the dylib at injection time). */
     secret: string;
-    /** Bundle id of the host process, for per-app routing (Messages vs FaceTime). */
-    process?: string;
+    /** Role of the host process. The daemon checks it against the socket it owns. */
+    process: HelperProcess;
 }
 
 /** A request the daemon sends to the dylib (a private-API action). */

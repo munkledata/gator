@@ -8,7 +8,9 @@ import { fileURLToPath } from "node:url";
 
 const repositoryRoot = fileURLToPath(new URL("../", import.meta.url));
 const payloadRoot = path.join(repositoryRoot, "packages/server/appResources");
-const packagingExcludedRoot = path.join(payloadRoot, "private-api");
+const privateApiRoot = path.join(payloadRoot, "private-api");
+const privateApiAuditRoot = path.join(privateApiRoot, "local-audit");
+const approvedMessagesHelperPath = path.join(privateApiRoot, "macos11", "BlueBubblesHelper.dylib");
 const manifest = JSON.parse(fs.readFileSync(path.join(payloadRoot, "native-binary-manifest.json"), "utf8"));
 const expectedLicenses = {
     "gator-rcs": {
@@ -24,7 +26,107 @@ const expectedLicenses = {
         sourceFile: "packages/server/appResources/licenses/zrok-2.0.4-Apache-2.0.txt",
         packagedPath: "licenses/zrok-2.0.4-Apache-2.0.txt",
         sha256: "a1ac6968b53d0542a930420fc9933ee1ec3644bcf4278c77e8909c1876349dee"
+    },
+    BlueBubblesHelper: {
+        spdx: "Apache-2.0",
+        sourceFile: "packages/server/appResources/licenses/bluebubbles-helper-Apache-2.0.txt",
+        packagedPath: "licenses/bluebubbles-helper-Apache-2.0.txt",
+        sha256: "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4"
     }
+};
+const expectedZrokEntry = {
+    path: "packages/server/appResources/macos/daemons/zrok/arm64/zrok",
+    product: "zrok",
+    version: "2.0.4",
+    size: 91046448,
+    sha256: "e33e92b5510bf7854e38548c5e2f54f535bac62af8db5996ec65152378787104",
+    architectures: ["arm64"],
+    sourceSignature: {
+        kind: "adhoc",
+        identifier: "zrok2",
+        hardenedRuntime: true,
+        entitlements: [],
+        verification: "valid"
+    },
+    license: expectedLicenses.zrok,
+    provenance: {
+        status: "verified-upstream-release",
+        sourceRepository: "https://github.com/openziti/zrok",
+        sourceRevision: "6ff920390e77bf04b8e64871a049400cc417d871",
+        releaseUrl: "https://github.com/openziti/zrok/releases/tag/v2.0.4",
+        archiveUrl: "https://github.com/openziti/zrok/releases/download/v2.0.4/zrok_2.0.4_darwin_arm64.tar.gz",
+        archiveSha256: "ad90ee0730bdd066a0a95c1f57bb250bac1b2d5c474ba662043820ea0d2b7e86",
+        archiveMember: "zrok2",
+        upstreamPayloadSha256: "82fd31ae9f4c7e73dfd96f1206f4ec828a235c5ea1f9af3e9ed0131a11e1bb17",
+        sourceBinarySha256: "e33e92b5510bf7854e38548c5e2f54f535bac62af8db5996ec65152378787104",
+        sourceArchiveUrl: "https://github.com/openziti/zrok/releases/download/v2.0.4/source-v2.0.4.tar.gz",
+        sourceArchiveSha256: "4da44266316277b4f4b219dd22098534d273f52b08950fca1b22914aebf6f393",
+        sbomUrl: "https://github.com/openziti/zrok/releases/download/v2.0.4/sbom-v2.0.4.spdx.json",
+        sbomSha256: "ca672b464d946a166579a717e0951c12cf6435c379711e398d92cadf971d2bd6",
+        attestation: {
+            predicateType: "https://slsa.dev/provenance/v1",
+            signerWorkflow: "https://github.com/openziti/zrok/.github/workflows/release.yml@refs/tags/v2.0.4",
+            sourceRef: "refs/tags/v2.0.4",
+            sourceRevision: "6ff920390e77bf04b8e64871a049400cc417d871",
+            runnerEnvironment: "github-hosted",
+            transparencyLog: "https://rekor.sigstore.dev"
+        },
+        upstreamSourceSignature: {
+            kind: "developer-id",
+            teamIdentifier: "MN5S649TXM",
+            verification: "invalid",
+            note: "The checksum- and attestation-matched upstream payload reports this Team ID but fails macOS strict code-signature verification."
+        },
+        admissionTransform:
+            "codesign --force --sign - --identifier zrok2 --options runtime --timestamp=none <verified-upstream-payload>"
+    },
+    securityReview: {
+        status: "reviewed-v2-release",
+        note: "The adapter uses only the reviewed v2 public-share path with explicit open, headless, and force-local flags. Package verification is a release gate; live-tunnel verification is required only when zrok is selected for deployment."
+    }
+};
+const messagesHelperBuildCommand =
+    "pod install --deployment && xcodebuild -quiet -workspace BlueBubblesHelper.xcworkspace -scheme 'BlueBubblesHelper DyLib' -configuration Release -destination 'generic/platform=macOS' -derivedDataPath <derived-data> ARCHS=arm64e ONLY_ACTIVE_ARCH=NO EXCLUDED_ARCHS= MACOSX_DEPLOYMENT_TARGET=26.0 CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO ENABLE_USER_SCRIPT_SANDBOXING=NO SKIP_INSTALL=YES build";
+const expectedMessagesHelperContract = {
+    path: "packages/server/appResources/private-api/macos11/BlueBubblesHelper.dylib",
+    product: "BlueBubblesHelper",
+    version: "0.0.20",
+    size: 482704,
+    sha256: "a7d017f86cc4cce8e9b1af264ef7a6ceef40a8f4c387686b96497a01351a78d5",
+    architectures: ["arm64e"],
+    helperRole: "messages",
+    helperProtocolVersion: 3,
+    minimumMacOS: "26.0",
+    sdk: "27.0",
+    installName: "@rpath/BlueBubblesHelper.dylib",
+    machOUuid: "0F42E702-059D-3297-A916-52BB411660D7",
+    sourceSignature: {
+        kind: "apple-development",
+        identifier: "BlueBubblesHelper",
+        teamIdentifier: "L7FS2LN3TW",
+        certificateSha1: "250D123DD98D8292B2CB88D9224F9CF88496494D",
+        hardenedRuntime: false,
+        entitlements: [],
+        verification: "valid"
+    },
+    license: expectedLicenses.BlueBubblesHelper,
+    provenance: {
+        status: "pinned-external-source",
+        sourceRepository: "https://github.com/BlueBubblesApp/bluebubbles-helper.git",
+        sourceRevision: "872669801fc4e4acf6b5ef4ffbd50f5c25164e68",
+        sourceDirectory: "Messages/MacOS-11+",
+        sourceBundleSha256: "fd229e97b0be2a8384de5c29eb63893efa4b94e18940aa339f07429115e9f0fe",
+        sourceBinarySha256: "a7d017f86cc4cce8e9b1af264ef7a6ceef40a8f4c387686b96497a01351a78d5",
+        unsignedBuildSha256: "7914b26d3fd00b1fb09a5ee6eac839bafd72ff8deca05705214eb81a33e8e396",
+        buildCommand: messagesHelperBuildCommand,
+        buildEnvironment: {
+            xcode: "27.0 (27A266a)",
+            cocoaPods: "1.17.0"
+        },
+        admissionTransform:
+            "codesign --force --sign 250D123DD98D8292B2CB88D9224F9CF88496494D --identifier BlueBubblesHelper --timestamp=none <verified-build-output>"
+    },
+    securityReviewStatus: "source-reviewed"
 };
 
 function sha256(file) {
@@ -36,11 +138,12 @@ function nativePayloads(directory) {
     const visit = current => {
         for (const entry of fs.readdirSync(current, { withFileTypes: true })) {
             const absolute = path.join(current, entry.name);
-            // Electron Builder excludes this entire tree. Ignored historical helpers may remain
-            // here for local audit, but they are not packaged native payloads and must not be
-            // mistaken for manifest inventory.
-            if (entry.isDirectory() && absolute !== packagingExcludedRoot) visit(absolute);
+            // Packaging admits one exact reviewed Messages dylib. Historical audit copies and all
+            // other Private API files remain outside the native payload inventory.
+            if (entry.isDirectory() && absolute !== privateApiAuditRoot) visit(absolute);
             else if (entry.isFile()) {
+                const isPrivateApiFile = absolute.startsWith(`${privateApiRoot}${path.sep}`);
+                if (isPrivateApiFile && absolute !== approvedMessagesHelperPath) continue;
                 const mode = fs.statSync(absolute).mode;
                 if ((mode & 0o111) !== 0 || entry.name.endsWith(".dylib")) {
                     found.push(path.relative(repositoryRoot, absolute).split(path.sep).join("/"));
@@ -217,6 +320,55 @@ function manifestViolations(document, { hash = sha256 } = {}) {
             if (!/^[0-9a-f]{64}$/.test(entry.provenance.archiveSha256 ?? "")) {
                 violations.push(`${label}: invalid upstream archive SHA-256`);
             }
+        } else if (status === "pinned-external-source") {
+            for (const key of [
+                "sourceRepository",
+                "sourceRevision",
+                "sourceDirectory",
+                "sourceBundleSha256",
+                "sourceBinarySha256",
+                "unsignedBuildSha256",
+                "buildCommand",
+                "admissionTransform"
+            ]) {
+                if (typeof entry.provenance[key] !== "string" || entry.provenance[key].length === 0) {
+                    violations.push(`${label}: incomplete pinned external provenance (${key})`);
+                }
+            }
+            if (!/^[0-9a-f]{40}$/.test(entry.provenance.sourceRevision ?? "")) {
+                violations.push(`${label}: invalid pinned external source revision`);
+            }
+            for (const key of ["sourceBundleSha256", "sourceBinarySha256", "unsignedBuildSha256"]) {
+                if (!/^[0-9a-f]{64}$/.test(entry.provenance[key] ?? "")) {
+                    violations.push(`${label}: invalid pinned external ${key}`);
+                }
+            }
+            if (
+                /^[0-9a-f]{64}$/.test(entry.provenance.sourceBinarySha256 ?? "") &&
+                hash(absolute) !== entry.provenance.sourceBinarySha256
+            ) {
+                violations.push(`${label}: pinned external source binary SHA-256 mismatch`);
+            }
+            const sourceDirectory = entry.provenance.sourceDirectory;
+            if (
+                typeof sourceDirectory !== "string" ||
+                path.posix.normalize(sourceDirectory) !== sourceDirectory ||
+                path.posix.isAbsolute(sourceDirectory) ||
+                sourceDirectory === ".." ||
+                sourceDirectory.startsWith("../")
+            ) {
+                violations.push(`${label}: unsafe pinned external source directory`);
+            }
+            if (
+                !entry.provenance.buildEnvironment ||
+                typeof entry.provenance.buildEnvironment !== "object" ||
+                Array.isArray(entry.provenance.buildEnvironment)
+            ) {
+                violations.push(`${label}: missing pinned external build environment`);
+            }
+            if (entry.securityReview?.status !== "source-reviewed") {
+                violations.push(`${label}: pinned external payload must be source-reviewed`);
+            }
         } else if (status === "hash-only") {
             if (typeof entry.provenance.limitation !== "string" || entry.provenance.limitation.length < 20) {
                 violations.push(`${label}: hash-only provenance must state its limitation`);
@@ -233,6 +385,46 @@ function manifestViolations(document, { hash = sha256 } = {}) {
 
 test("every packaged native payload has exact, honest integrity metadata", () => {
     assert.deepEqual(manifestViolations(manifest), []);
+});
+
+test("native inventory admits only the exact reviewed helper path from the Private API tree", () => {
+    const privateApiPayloads = nativePayloads(payloadRoot).filter(value =>
+        value.startsWith("packages/server/appResources/private-api/")
+    );
+    assert.deepEqual(privateApiPayloads, [expectedMessagesHelperContract.path]);
+});
+
+test("zrok source provenance and admission transform stay pinned to the reviewed v2.0.4 payload", () => {
+    const zrokEntries = manifest.files.filter(entry => entry?.product === "zrok");
+    assert.equal(zrokEntries.length, 1, "the native manifest must contain exactly one zrok payload");
+    assert.deepEqual(zrokEntries[0], expectedZrokEntry);
+});
+
+test("the admitted Messages helper stays pinned to its reviewed protocol, source, and signing boundary", () => {
+    const entries = manifest.files.filter(entry => entry?.product === "BlueBubblesHelper");
+    assert.equal(entries.length, 1, "the native manifest must contain exactly one Messages helper");
+    const entry = entries[0];
+    assert.deepEqual(
+        {
+            path: entry.path,
+            product: entry.product,
+            version: entry.version,
+            size: entry.size,
+            sha256: entry.sha256,
+            architectures: entry.architectures,
+            helperRole: entry.helperRole,
+            helperProtocolVersion: entry.helperProtocolVersion,
+            minimumMacOS: entry.minimumMacOS,
+            sdk: entry.sdk,
+            installName: entry.installName,
+            machOUuid: entry.machOUuid,
+            sourceSignature: entry.sourceSignature,
+            license: entry.license,
+            provenance: entry.provenance,
+            securityReviewStatus: entry.securityReview?.status
+        },
+        expectedMessagesHelperContract
+    );
 });
 
 test("manifest architectures and source signatures match each pre-packaging Mach-O payload", () => {
@@ -255,6 +447,9 @@ test("manifest architectures and source signatures match each pre-packaging Mach
         const details = `${signatureCheck.stdout}\n${signatureCheck.stderr}`;
         if (entry.sourceSignature.kind === "developer-id" || entry.sourceSignature.kind === "apple-development") {
             assert.match(details, new RegExp(`TeamIdentifier=${entry.sourceSignature.teamIdentifier}\\b`));
+            if (entry.sourceSignature.identifier) {
+                assert.match(details, new RegExp(`Identifier=${entry.sourceSignature.identifier}\\b`));
+            }
             const verification = spawnSync("/usr/bin/codesign", ["--verify", "--strict", absolute], {
                 encoding: "utf8"
             });
@@ -266,6 +461,30 @@ test("manifest architectures and source signatures match each pre-packaging Mach
             } else {
                 assert.equal(entry.sourceSignature.kind, "adhoc", `${entry.path}: unknown signature kind`);
             }
+        }
+
+        if (entry.product === "BlueBubblesHelper") {
+            assert.match(details, /flags=0x0\(none\)/, `${entry.path}: hardened-runtime flags drifted`);
+            const entitlementsCheck = spawnSync("/usr/bin/codesign", ["-d", "--entitlements", "-", absolute], {
+                encoding: "utf8"
+            });
+            assert.equal(entitlementsCheck.status, 0, `${entry.path}: entitlement inspection failed`);
+            assert.equal(entitlementsCheck.stdout.trim(), "", `${entry.path}: unexpected entitlements`);
+
+            const buildCheck = spawnSync("/usr/bin/xcrun", ["vtool", "-show-build", absolute], {
+                encoding: "utf8"
+            });
+            assert.equal(buildCheck.status, 0, `${entry.path}: build-version inspection failed`);
+            assert.match(buildCheck.stdout, new RegExp(`\\bminos\\s+${entry.minimumMacOS.replace(".", "\\.")}\\b`));
+            assert.match(buildCheck.stdout, new RegExp(`\\bsdk\\s+${entry.sdk.replace(".", "\\.")}\\b`));
+
+            const installNameCheck = spawnSync("/usr/bin/otool", ["-D", absolute], { encoding: "utf8" });
+            assert.equal(installNameCheck.status, 0, `${entry.path}: install-name inspection failed`);
+            assert.equal(installNameCheck.stdout.trim().split(/\r?\n/).at(-1), entry.installName);
+
+            const uuidCheck = spawnSync("/usr/bin/dwarfdump", ["--uuid", absolute], { encoding: "utf8" });
+            assert.equal(uuidCheck.status, 0, `${entry.path}: Mach-O UUID inspection failed`);
+            assert.match(uuidCheck.stdout, new RegExp(`UUID: ${entry.machOUuid} \\(${entry.architectures[0]}\\)`));
         }
     }
 });

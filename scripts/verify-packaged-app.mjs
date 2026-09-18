@@ -24,7 +24,7 @@ const nativePolicyJavaScript = ts.transpileModule(nativePolicySource, {
     }
 }).outputText;
 const nativePolicyModuleUrl = `data:text/javascript;base64,${Buffer.from(nativePolicyJavaScript).toString("base64")}`;
-const { verifyNativeBinary } = await import(nativePolicyModuleUrl);
+const { verifyNativeBinary, verifyPrivateApiHelper } = await import(nativePolicyModuleUrl);
 
 const APP_RESOURCES_PREFIX = "packages/server/appResources/";
 const APP_ARCHIVE = "Contents/Resources/app.asar";
@@ -153,7 +153,14 @@ export const ELECTRON_RUNTIME_FILES = [
     "Contents/Frameworks/Squirrel.framework/Versions/A/Resources/ShipIt"
 ];
 
-export const REQUIRED_NATIVE_PAYLOADS = ["macos/daemons/gator-rcs/arm64/gator-rcs", "macos/daemons/zrok/arm64/zrok"];
+export const MESSAGES_HELPER_PAYLOAD = "private-api/macos11/BlueBubblesHelper.dylib";
+export const MESSAGES_HELPER_PACKAGED_PATH = `Contents/Resources/appResources/${MESSAGES_HELPER_PAYLOAD}`;
+export const REQUIRED_PRIVATE_API_FILES = ["macos11/BlueBubblesHelper.dylib"];
+export const REQUIRED_NATIVE_PAYLOADS = [
+    "macos/daemons/gator-rcs/arm64/gator-rcs",
+    "macos/daemons/zrok/arm64/zrok",
+    MESSAGES_HELPER_PAYLOAD
+];
 
 export const PACKAGED_MAC_NATIVE_ADDONS = [
     `${APP_UNPACKED}/node_modules/node-mac-contacts/build/Release/contacts.node`,
@@ -183,6 +190,12 @@ export const NATIVE_LICENSE_POLICIES = {
         sourceFile: "packages/server/appResources/licenses/zrok-2.0.4-Apache-2.0.txt",
         packagedPath: "licenses/zrok-2.0.4-Apache-2.0.txt",
         sha256: "a1ac6968b53d0542a930420fc9933ee1ec3644bcf4278c77e8909c1876349dee"
+    },
+    BlueBubblesHelper: {
+        spdx: "Apache-2.0",
+        sourceFile: "packages/server/appResources/licenses/bluebubbles-helper-Apache-2.0.txt",
+        packagedPath: "licenses/bluebubbles-helper-Apache-2.0.txt",
+        sha256: "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4"
     }
 };
 
@@ -234,7 +247,8 @@ const EXECUTABLE_FILES = [
     "Contents/Frameworks/Gator Helper (Renderer).app/Contents/MacOS/Gator Helper (Renderer)",
     "Contents/Frameworks/Squirrel.framework/Versions/A/Resources/ShipIt",
     "Contents/Resources/appResources/macos/daemons/gator-rcs/arm64/gator-rcs",
-    "Contents/Resources/appResources/macos/daemons/zrok/arm64/zrok"
+    "Contents/Resources/appResources/macos/daemons/zrok/arm64/zrok",
+    `Contents/Resources/appResources/${MESSAGES_HELPER_PAYLOAD}`
 ];
 
 /** Thin native payloads selected by the shell for each runtime architecture. */
@@ -266,7 +280,8 @@ export const ARCHITECTURE_SPECIFIC_RESOURCES = {
 
 export const REVIEWED_NATIVE_PAYLOAD_ARCHITECTURES = {
     "Contents/Resources/appResources/macos/daemons/gator-rcs/arm64/gator-rcs": ["arm64"],
-    "Contents/Resources/appResources/macos/daemons/zrok/arm64/zrok": ["arm64"]
+    "Contents/Resources/appResources/macos/daemons/zrok/arm64/zrok": ["arm64"],
+    [`Contents/Resources/appResources/${MESSAGES_HELPER_PAYLOAD}`]: ["arm64e"]
 };
 
 export const REQUIRED_FRAMEWORK_SYMLINKS = {
@@ -336,14 +351,13 @@ export const UNSUPPORTED_NATIVE_PAYLOADS = [
     APP_LOGICAL_ROOT,
     "Contents/Resources/default_app.asar",
     "Contents/Resources/appResources/macos/daemons/gator-rcs/x86/gator-rcs",
-    "Contents/Resources/appResources/macos/daemons/zrok/x86/zrok",
-    // No file from the retired opaque-helper directory may enter a signed product.
-    "Contents/Resources/appResources/private-api"
+    "Contents/Resources/appResources/macos/daemons/zrok/x86/zrok"
 ];
 
 const CODESIGN = "/usr/bin/codesign";
 const LIPO = "/usr/bin/lipo";
 const OTOOL = "/usr/bin/otool";
+const VTOOL = "/usr/bin/vtool";
 const ELECTRON_FUSE_SENTINEL = Buffer.from("dL7pKGdnNz796PbbjQWNKmHXBZaB9tsX", "ascii");
 const ELECTRON_FUSE_VERSION_V1 = 1;
 const ELECTRON_FUSE_DISABLED = "0".charCodeAt(0);
@@ -402,7 +416,8 @@ const EXPECTED_NESTED_ENTITLEMENT_POLICIES = [
         EXPECTED_NO_ENTITLEMENTS
     ],
     ["Contents/Resources/appResources/macos/daemons/gator-rcs/arm64/gator-rcs", EXPECTED_NO_ENTITLEMENTS],
-    ["Contents/Resources/appResources/macos/daemons/zrok/arm64/zrok", EXPECTED_NO_ENTITLEMENTS]
+    ["Contents/Resources/appResources/macos/daemons/zrok/arm64/zrok", EXPECTED_NO_ENTITLEMENTS],
+    [`Contents/Resources/appResources/${MESSAGES_HELPER_PAYLOAD}`, EXPECTED_NO_ENTITLEMENTS]
 ];
 const HARDENED_ELECTRON_HELPERS = [
     "Contents/Frameworks/Gator Helper.app",
@@ -1735,6 +1750,31 @@ function verifyNativeLicenseEvidence(app, nativeManifest) {
     }
 }
 
+function verifyMessagesHelperMachO(run, app) {
+    const helper = path.join(app, MESSAGES_HELPER_PACKAGED_PATH);
+    const installNameOutput = String(
+        runChecked(run, "could not inspect the packaged Messages helper install name", OTOOL, ["-D", helper])
+    );
+    const installNames = installNameOutput
+        .split(/\r?\n/)
+        .map(line => line.trim())
+        .filter(line => line.length > 0 && !line.endsWith(":"));
+    assert.deepEqual(
+        installNames,
+        ["@rpath/BlueBubblesHelper.dylib"],
+        "packaged Messages helper has the wrong Mach-O install name"
+    );
+
+    const buildOutput = String(
+        runChecked(run, "could not inspect the packaged Messages helper build version", VTOOL, ["-show-build", helper])
+    );
+    assert.equal(
+        /^\s*minos\s+(\S+)\s*$/m.exec(buildOutput)?.[1],
+        "26.0",
+        "packaged Messages helper must require macOS 26.0"
+    );
+}
+
 export function verifyPackagedApp(
     releasesDir,
     {
@@ -1845,6 +1885,11 @@ export function verifyPackagedApp(
         // Trust the manifest only after verifying the outer signature that seals it. The afterSign
         // hook refreshes the copied hashes after nested dylibs are signed and before this outer seal.
         const appResources = path.join(app, "Contents/Resources/appResources");
+        assert.deepEqual(
+            listSafeRegularFiles(path.join(appResources, "private-api"), "Private API helper tree"),
+            REQUIRED_PRIVATE_API_FILES,
+            "packaged Private API helper inventory must contain only the reviewed Messages dylib"
+        );
         const manifestPath = path.join(appResources, "native-binary-manifest.json");
         const nativeManifestSource = readBoundedUtf8(
             app,
@@ -1876,7 +1921,9 @@ export function verifyPackagedApp(
         );
         verifyNativeLicenseEvidence(app, nativeManifest);
         for (const relative of REQUIRED_NATIVE_PAYLOADS) {
-            verifyNativeBinary(manifestPath, path.join(appResources, ...relative.split("/")));
+            const binary = path.join(appResources, ...relative.split("/"));
+            if (relative === MESSAGES_HELPER_PAYLOAD) verifyPrivateApiHelper(manifestPath, binary);
+            else verifyNativeBinary(manifestPath, binary);
         }
 
         for (const relative of UNSUPPORTED_NATIVE_PAYLOADS) {
@@ -1924,6 +1971,7 @@ export function verifyPackagedApp(
         for (const [relative, architectures] of Object.entries(REVIEWED_NATIVE_PAYLOAD_ARCHITECTURES)) {
             inspectArchitectures(relative, architectures);
         }
+        verifyMessagesHelperMachO(run, app);
 
         verifyPackagedSqlite(run, app, expected, hostArchitecture, notice);
         verifyPackagedMacNativeAddons(run, app, expected, hostArchitecture, notice);

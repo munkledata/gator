@@ -315,6 +315,40 @@ test("Electron Builder owns the full identity-aware signing stage", () => {
     assert.match(source, /"npmRebuild": false/);
 });
 
+test("Electron Builder copies only the admitted Messages helper from the excluded Private API tree", () => {
+    const previousProfile = process.env.GATOR_SIGNING_PROFILE;
+    const previousSignId = process.env.GATOR_SIGN_ID;
+    process.env.GATOR_SIGNING_PROFILE = "local-compatible";
+    process.env.GATOR_SIGN_ID = "-";
+    let config;
+    try {
+        config = require("../packages/server/scripts/electron-builder-config.js");
+    } finally {
+        if (previousProfile === undefined) delete process.env.GATOR_SIGNING_PROFILE;
+        else process.env.GATOR_SIGNING_PROFILE = previousProfile;
+        if (previousSignId === undefined) delete process.env.GATOR_SIGN_ID;
+        else process.env.GATOR_SIGN_ID = previousSignId;
+    }
+
+    const broadCopies = config.extraResources.filter(entry => entry.from === "appResources");
+    assert.deepEqual(broadCopies, [
+        {
+            from: "appResources",
+            to: "appResources",
+            filter: ["**/*", "!private-api", "!private-api/**"]
+        }
+    ]);
+    assert.deepEqual(
+        config.extraResources.filter(entry => entry.from.startsWith("appResources/private-api")),
+        [
+            {
+                from: "appResources/private-api/macos11/BlueBubblesHelper.dylib",
+                to: "appResources/private-api/macos11/BlueBubblesHelper.dylib"
+            }
+        ]
+    );
+});
+
 test("ARM64 package preparation follows better-sqlite3 13 platform prebuilds instead of stale ABI swaps", () => {
     const ensureSource = readFileSync(new URL("./ensure-node-sqlite3.mjs", import.meta.url), "utf8");
     assert.match(ensureSource, /path\.join\(pkgDir, "prebuilds",/);

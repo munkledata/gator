@@ -20,6 +20,8 @@ release/
 *.cookies
 *cookies*.txt
 
-# Retired opaque Private API helpers are local audit material, never product input.
+# Private API native code is default-deny. Admit only the reviewed Messages helper path;
+# FaceTime, historical builds, and local audit material remain excluded.
 /packages/server/appResources/private-api/**/*.dylib
+!/packages/server/appResources/private-api/macos11/BlueBubblesHelper.dylib
 /packages/server/appResources/private-api/local-audit/
