@@ -199,6 +199,17 @@ export const NATIVE_LICENSE_POLICIES = {
     }
 };
 
+export const NATIVE_BUNDLED_LICENSE_POLICIES = {
+    BlueBubblesHelper: [
+        {
+            spdx: "LicenseRef-Public-Domain OR BSD-3-Clause",
+            sourceFile: "packages/server/appResources/licenses/CocoaAsyncSocket-7.6.5-Public-Domain-or-BSD-3-Clause.txt",
+            packagedPath: "licenses/CocoaAsyncSocket-7.6.5-Public-Domain-or-BSD-3-Clause.txt",
+            sha256: "a591e14acf21833e30d4dc8206bbbeaa36bc29e0447c6d05e544ea2f3ae4581d"
+        }
+    ]
+};
+
 export const REQUIRED_FILES = [
     "Contents/MacOS/Gator",
     "Contents/Info.plist",
@@ -218,6 +229,9 @@ export const REQUIRED_FILES = [
     ...Object.values(NATIVE_LICENSE_POLICIES).map(
         policy => `Contents/Resources/appResources/${policy.packagedPath}`
     ),
+    ...Object.values(NATIVE_BUNDLED_LICENSE_POLICIES)
+        .flat()
+        .map(policy => `Contents/Resources/appResources/${policy.packagedPath}`),
     "Contents/Resources/appResources/privacy-erase.sh",
     ...REQUIRED_ELECTRON_RESOURCE_FILES,
     "Contents/Frameworks/Electron Framework.framework/Versions/A/Libraries/vk_swiftshader_icd.json",
@@ -1731,6 +1745,67 @@ function verifyNativeLicenseEvidence(app, nativeManifest) {
         );
     }
 
+    for (const [product, policy] of Object.entries(NATIVE_BUNDLED_LICENSE_POLICIES)) {
+        const entry = nativeManifest.files.find(candidate => candidate?.product === product);
+        assert.ok(entry, `packaged native manifest is missing the ${product} entry`);
+        assert.deepEqual(
+            entry.bundledLicenses,
+            policy,
+            `${product} bundled license metadata does not match the reviewed policy`
+        );
+    }
+
+    for (const [entryIndex, nativeEntry] of nativeManifest.files.entries()) {
+        if (nativeEntry?.bundledLicenses === undefined) continue;
+        const nativeLabel =
+            typeof nativeEntry.product === "string" && nativeEntry.product.length > 0
+                ? nativeEntry.product
+                : `native manifest entry ${entryIndex}`;
+        assert.ok(Array.isArray(nativeEntry.bundledLicenses), `${nativeLabel} bundledLicenses must be an array`);
+
+        for (const [licenseIndex, bundledLicense] of nativeEntry.bundledLicenses.entries()) {
+            const description = `${nativeLabel} bundled license ${licenseIndex}`;
+            assert.ok(
+                bundledLicense && typeof bundledLicense === "object" && !Array.isArray(bundledLicense),
+                `${description} metadata must be an object`
+            );
+            assert.ok(
+                typeof bundledLicense.spdx === "string" &&
+                    bundledLicense.spdx.length > 0 &&
+                    typeof bundledLicense.sourceFile === "string" &&
+                    bundledLicense.sourceFile.length > 0 &&
+                    typeof bundledLicense.packagedPath === "string" &&
+                    bundledLicense.packagedPath.length > 0 &&
+                    typeof bundledLicense.sha256 === "string" &&
+                    /^[0-9a-f]{64}$/.test(bundledLicense.sha256),
+                `${description} must declare spdx, sourceFile, packagedPath, and a lowercase SHA-256`
+            );
+
+            const packagedPath = bundledLicense.packagedPath;
+            assert.ok(
+                !path.posix.isAbsolute(packagedPath) &&
+                    path.posix.normalize(packagedPath) === packagedPath &&
+                    packagedPath.startsWith("licenses/") &&
+                    packagedPath.length > "licenses/".length,
+                `${description} must stay inside appResources/licenses`
+            );
+            const relative = `Contents/Resources/appResources/${packagedPath}`;
+            const absolute = assertRegularContainedFile(app, relative, description);
+            const licensesRoot = fs.realpathSync(path.join(app, "Contents/Resources/appResources/licenses"));
+            assert.ok(
+                isContainedPath(licensesRoot, fs.realpathSync(absolute)),
+                `${description} resolves outside appResources/licenses`
+            );
+            const size = fs.statSync(absolute).size;
+            assert.ok(size > 0 && size <= MAX_NATIVE_LICENSE_BYTES, `${description} has an unsafe size`);
+            assert.equal(
+                createHash("sha256").update(fs.readFileSync(absolute)).digest("hex"),
+                bundledLicense.sha256,
+                `${description} SHA-256 does not match the manifest`
+            );
+        }
+    }
+
     const notices = readBoundedUtf8(
         app,
         "Contents/Resources/appResources/THIRD_PARTY_NOTICES.txt",
@@ -1744,7 +1819,11 @@ function verifyNativeLicenseEvidence(app, nativeManifest) {
         "zrok 2.0.4",
         "License: Apache-2.0",
         "https://github.com/openziti/zrok/tree/6ff920390e77bf04b8e64871a049400cc417d871",
-        "The verified upstream source and binary archives contain LICENSE and no NOTICE file."
+        "The verified upstream source and binary archives contain LICENSE and no NOTICE file.",
+        "BlueBubblesHelper 0.0.20 (Messages helper)",
+        "Exact source checkpoint: provenance/bluebubbles-helper/bluebubbles-helper-872669801fc4e4acf6b5ef4ffbd50f5c25164e68.bundle",
+        "CocoaAsyncSocket 7.6.5",
+        "License: Public Domain OR BSD-3-Clause"
     ]) {
         assert.ok(notices.includes(marker), `third-party notices are missing required native marker: ${marker}`);
     }

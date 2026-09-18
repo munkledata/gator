@@ -14,6 +14,7 @@ import {
     ELECTRON_RUNTIME_FILES,
     MESSAGES_HELPER_PACKAGED_PATH,
     MESSAGES_HELPER_PAYLOAD,
+    NATIVE_BUNDLED_LICENSE_POLICIES,
     NATIVE_LICENSE_POLICIES,
     PACKAGED_MAC_NATIVE_ADDON_MODULES,
     PACKAGED_MAC_NATIVE_ADDONS,
@@ -66,6 +67,13 @@ const EXPECTED_JIT_ENTITLEMENTS = {
 };
 const NO_ENTITLEMENTS = {};
 const MESSAGES_HELPER_SOURCE_REVISION = "872669801fc4e4acf6b5ef4ffbd50f5c25164e68";
+const OPTIONAL_BUNDLED_LICENSE_CONTENTS = "CocoaAsyncSocket fixture license\n";
+const OPTIONAL_BUNDLED_LICENSE = {
+    spdx: "BSD-3-Clause",
+    sourceFile: "vendor/CocoaAsyncSocket/LICENSE",
+    packagedPath: "licenses/CocoaAsyncSocket-BSD-3-Clause.txt",
+    sha256: createHash("sha256").update(OPTIONAL_BUNDLED_LICENSE_CONTENTS).digest("hex")
+};
 const SIGNATURE_METADATA = [
     "Identifier=com.gator.server",
     "CodeDirectory v=20500 size=433 flags=0x10002(adhoc,runtime) hashes=3+7 location=embedded"
@@ -247,6 +255,12 @@ function fakePackage(outputDirectory = "mac-arm64") {
             path.join(app, "Contents/Resources/appResources", ...policy.packagedPath.split("/"))
         );
     }
+    for (const policy of Object.values(NATIVE_BUNDLED_LICENSE_POLICIES).flat()) {
+        fs.copyFileSync(
+            path.join(repositoryRoot, ...policy.sourceFile.split("/")),
+            path.join(app, "Contents/Resources/appResources", ...policy.packagedPath.split("/"))
+        );
+    }
     fs.copyFileSync(
         path.join(repositoryRoot, "packages/server/appResources/THIRD_PARTY_NOTICES.txt"),
         path.join(app, "Contents/Resources/appResources/THIRD_PARTY_NOTICES.txt")
@@ -371,6 +385,9 @@ function fakePackage(outputDirectory = "mac-arm64") {
                 size: contents.length,
                 sha256: createHash("sha256").update(contents).digest("hex"),
                 license: structuredClone(NATIVE_LICENSE_POLICIES[product]),
+                ...(Object.hasOwn(NATIVE_BUNDLED_LICENSE_POLICIES, product)
+                    ? { bundledLicenses: structuredClone(NATIVE_BUNDLED_LICENSE_POLICIES[product]) }
+                    : {}),
                 ...(messagesHelper
                     ? {
                           architectures: ["arm64e"],
@@ -390,9 +407,12 @@ function fakePackage(outputDirectory = "mac-arm64") {
                               verification: "valid"
                           },
                           provenance: {
-                              status: "pinned-external-source",
+                              status: "pinned-repository-bundle",
                               sourceRepository: "https://github.com/BlueBubblesApp/bluebubbles-helper.git",
                               sourceRevision: MESSAGES_HELPER_SOURCE_REVISION,
+                              sourceBundlePath:
+                                  "provenance/bluebubbles-helper/bluebubbles-helper-872669801fc4e4acf6b5ef4ffbd50f5c25164e68.bundle",
+                              sourceBundleSha256: "fd229e97b0be2a8384de5c29eb63893efa4b94e18940aa339f07429115e9f0fe",
                               sourceBinarySha256: "a7d017f86cc4cce8e9b1af264ef7a6ceef40a8f4c387686b96497a01351a78d5"
                           },
                           securityReview: { status: "source-reviewed" }
@@ -414,6 +434,27 @@ function fakePackage(outputDirectory = "mac-arm64") {
     }
     fakeApplications.set(path.resolve(root), app);
     return { root, app };
+}
+
+function setNativeBundledLicenses(app, product, bundledLicenses) {
+    const manifestPath = path.join(app, "Contents/Resources/appResources/native-binary-manifest.json");
+    const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
+    const nativeEntry = manifest.files.find(entry => entry.product === product);
+    assert.ok(nativeEntry);
+    if (bundledLicenses === undefined) delete nativeEntry.bundledLicenses;
+    else nativeEntry.bundledLicenses = bundledLicenses;
+    fs.writeFileSync(manifestPath, JSON.stringify(manifest));
+}
+
+function writeBundledLicense(app, contents = OPTIONAL_BUNDLED_LICENSE_CONTENTS) {
+    const target = path.join(
+        app,
+        "Contents/Resources/appResources",
+        ...OPTIONAL_BUNDLED_LICENSE.packagedPath.split("/")
+    );
+    fs.mkdirSync(path.dirname(target), { recursive: true });
+    fs.writeFileSync(target, contents);
+    return target;
 }
 
 function successfulRun(app, architecture = "arm64", calls = []) {
@@ -486,6 +527,9 @@ test("packaging smoke independently verifies the signature and curated runtime a
     assert.ok(REQUIRED_FILES.includes(MESSAGES_HELPER_PACKAGED_PATH));
     assert.deepEqual(REQUIRED_PRIVATE_API_FILES, ["macos11/BlueBubblesHelper.dylib"]);
     for (const policy of Object.values(NATIVE_LICENSE_POLICIES)) {
+        assert.ok(REQUIRED_FILES.includes(`Contents/Resources/appResources/${policy.packagedPath}`));
+    }
+    for (const policy of Object.values(NATIVE_BUNDLED_LICENSE_POLICIES).flat()) {
         assert.ok(REQUIRED_FILES.includes(`Contents/Resources/appResources/${policy.packagedPath}`));
     }
     assert.deepEqual(
@@ -717,6 +761,85 @@ test("packaging smoke rejects missing or changed native license evidence", () =>
             new RegExp(`${product} packaged license SHA-256`)
         );
     }
+});
+
+test("packaging smoke requires the exact reviewed Messages helper bundled license policy", () => {
+    const replacement = [
+        {
+            ...NATIVE_BUNDLED_LICENSE_POLICIES.BlueBubblesHelper[0],
+            spdx: "BSD-3-Clause"
+        }
+    ];
+    for (const [name, bundledLicenses] of [
+        ["omitted", undefined],
+        ["empty", []],
+        ["replaced", replacement]
+    ]) {
+        const { root, app } = fakePackage();
+        setNativeBundledLicenses(app, "BlueBubblesHelper", bundledLicenses);
+        assert.throws(
+            () => verifyPackagedApp(root, { run: signatureOnlyRun }),
+            /BlueBubblesHelper bundled license metadata does not match the reviewed policy/,
+            `${name} Messages helper bundled license policy should fail closed`
+        );
+    }
+});
+
+test("packaging smoke verifies optional bundled native license evidence", () => {
+    const { root, app } = fakePackage();
+    writeBundledLicense(app);
+    setNativeBundledLicenses(app, "zrok", [structuredClone(OPTIONAL_BUNDLED_LICENSE)]);
+
+    assert.equal(verifyPackagedApp(root, { run: successfulRun(app) }), app);
+});
+
+test("packaging smoke requires complete and confined bundled license metadata", () => {
+    for (const bundledLicense of [
+        { ...OPTIONAL_BUNDLED_LICENSE, packagedPath: undefined },
+        { ...OPTIONAL_BUNDLED_LICENSE, sha256: undefined },
+        { ...OPTIONAL_BUNDLED_LICENSE, packagedPath: "licenses/../outside-license.txt" }
+    ]) {
+        const { root, app } = fakePackage();
+        setNativeBundledLicenses(app, "zrok", [bundledLicense]);
+        assert.throws(
+            () => verifyPackagedApp(root, { run: signatureOnlyRun }),
+            bundledLicense.packagedPath === "licenses/../outside-license.txt"
+                ? /bundled license 0 must stay inside appResources\/licenses/
+                : /bundled license 0 must declare spdx, sourceFile, packagedPath, and a lowercase SHA-256/
+        );
+    }
+});
+
+test("packaging smoke rejects missing, linked, or changed bundled license files", () => {
+    const missing = fakePackage();
+    setNativeBundledLicenses(missing.app, "zrok", [structuredClone(OPTIONAL_BUNDLED_LICENSE)]);
+    assert.throws(
+        () => verifyPackagedApp(missing.root, { run: signatureOnlyRun }),
+        /missing a regular zrok bundled license 0/
+    );
+
+    const linked = fakePackage();
+    const outside = path.join(linked.root, "outside-bundled-license.txt");
+    fs.writeFileSync(outside, OPTIONAL_BUNDLED_LICENSE_CONTENTS);
+    const linkedLicense = path.join(
+        linked.app,
+        "Contents/Resources/appResources",
+        ...OPTIONAL_BUNDLED_LICENSE.packagedPath.split("/")
+    );
+    fs.symlinkSync(outside, linkedLicense);
+    setNativeBundledLicenses(linked.app, "zrok", [structuredClone(OPTIONAL_BUNDLED_LICENSE)]);
+    assert.throws(
+        () => verifyPackagedApp(linked.root, { run: signatureOnlyRun }),
+        /application resources tree contains a symbolic link: .*CocoaAsyncSocket/
+    );
+
+    const changed = fakePackage();
+    writeBundledLicense(changed.app, "changed bundled license\n");
+    setNativeBundledLicenses(changed.app, "zrok", [structuredClone(OPTIONAL_BUNDLED_LICENSE)]);
+    assert.throws(
+        () => verifyPackagedApp(changed.root, { run: signatureOnlyRun }),
+        /bundled license 0 SHA-256 does not match the manifest/
+    );
 });
 
 test("packaging smoke requires the native source-delivery notice markers", () => {

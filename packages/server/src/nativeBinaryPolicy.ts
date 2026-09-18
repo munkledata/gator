@@ -33,6 +33,8 @@ interface NativeBinaryEntry {
         status?: string;
         sourceRepository?: string;
         sourceRevision?: string;
+        sourceBundlePath?: string;
+        sourceBundleSha256?: string;
         sourceBinarySha256?: string;
     };
     securityReview?: { status?: string };
@@ -75,9 +77,13 @@ const PRIVATE_API_HELPER_MACH_O_UUID = "0F42E702-059D-3297-A916-52BB411660D7";
 const PRIVATE_API_HELPER_SOURCE_REPOSITORY =
     "https://github.com/BlueBubblesApp/bluebubbles-helper.git";
 const PRIVATE_API_HELPER_SOURCE_REVISION = "872669801fc4e4acf6b5ef4ffbd50f5c25164e68";
+const PRIVATE_API_HELPER_SOURCE_BUNDLE_PATH =
+    "provenance/bluebubbles-helper/bluebubbles-helper-872669801fc4e4acf6b5ef4ffbd50f5c25164e68.bundle";
+const PRIVATE_API_HELPER_SOURCE_BUNDLE_SHA256 =
+    "fd229e97b0be2a8384de5c29eb63893efa4b94e18940aa339f07429115e9f0fe";
 const PRIVATE_API_HELPER_SOURCE_BINARY_SHA256 =
     "a7d017f86cc4cce8e9b1af264ef7a6ceef40a8f4c387686b96497a01351a78d5";
-const PRIVATE_API_HELPER_PROVENANCE = "pinned-external-source";
+const PRIVATE_API_HELPER_PROVENANCE = "pinned-repository-bundle";
 const PRIVATE_API_HELPER_SOURCE_SIGNATURE = "apple-development";
 const PRIVATE_API_HELPER_SOURCE_IDENTIFIER = "BlueBubblesHelper";
 const PRIVATE_API_HELPER_SOURCE_TEAM_IDENTIFIER = "L7FS2LN3TW";
@@ -427,6 +433,8 @@ function applyPrivateApiHelperPolicy(entry: NativeBinaryEntry): NativeBinaryEntr
         entry.provenance?.status !== PRIVATE_API_HELPER_PROVENANCE ||
         entry.provenance.sourceRepository !== PRIVATE_API_HELPER_SOURCE_REPOSITORY ||
         entry.provenance.sourceRevision !== PRIVATE_API_HELPER_SOURCE_REVISION ||
+        entry.provenance.sourceBundlePath !== PRIVATE_API_HELPER_SOURCE_BUNDLE_PATH ||
+        entry.provenance.sourceBundleSha256 !== PRIVATE_API_HELPER_SOURCE_BUNDLE_SHA256 ||
         entry.provenance.sourceBinarySha256 !== PRIVATE_API_HELPER_SOURCE_BINARY_SHA256 ||
         entry.sourceSignature?.kind !== PRIVATE_API_HELPER_SOURCE_SIGNATURE ||
         entry.sourceSignature.identifier !== PRIVATE_API_HELPER_SOURCE_IDENTIFIER ||

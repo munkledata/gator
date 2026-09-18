@@ -31,11 +31,20 @@ BlueBubblesHelper 0.0.20 (Messages helper)
 
 License: Apache-2.0
 Packaged license: licenses/bluebubbles-helper-Apache-2.0.txt
-Source: https://github.com/BlueBubblesApp/bluebubbles-helper/tree/872669801fc4e4acf6b5ef4ffbd50f5c25164e68
+Historical upstream: https://github.com/BlueBubblesApp/bluebubbles-helper.git
+Exact source checkpoint: provenance/bluebubbles-helper/bluebubbles-helper-872669801fc4e4acf6b5ef4ffbd50f5c25164e68.bundle
 
 Only the reviewed macOS Messages helper built from this exact source revision is included. The
 FaceTime helper and all historical helper binaries are excluded from the application package.
 Production injection remains disabled, so the included Messages artifact is inert.
+
+CocoaAsyncSocket 7.6.5
+----------------------
+
+The Messages helper statically includes CocoaAsyncSocket 7.6.5.
+License: Public Domain OR BSD-3-Clause
+Packaged license: licenses/CocoaAsyncSocket-7.6.5-Public-Domain-or-BSD-3-Clause.txt
+Source: https://github.com/robbiehanson/CocoaAsyncSocket/tree/7.6.5
 
 
 uqr 0.1.3

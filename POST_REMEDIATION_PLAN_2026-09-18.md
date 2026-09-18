@@ -174,9 +174,11 @@ Signed Messages artifact admission evidence (2026-09-18):
   `b0b535c`, and the reviewed protocol-v3 Messages source is checkpointed at
   `872669801fc4e4acf6b5ef4ffbd50f5c25164e68`. Dirty FaceTime work and the two-helper convenience
   script were intentionally excluded from those commits.
-- The checkpoint is preserved in the complete verified bundle
-  `/Users/munkle/github/bluebubbles-helper-messages-admission-2026-09-18.bundle`, SHA-256
+- The checkpoint is preserved in the complete verified, Git-LFS-tracked repository bundle
+  `provenance/bluebubbles-helper/bluebubbles-helper-872669801fc4e4acf6b5ef4ffbd50f5c25164e68.bundle`, SHA-256
   `fd229e97b0be2a8384de5c29eb63893efa4b94e18940aa339f07429115e9f0fe`.
+  This is the durable source of truth because the reviewed local continuation is not published by
+  the historical upstream remote.
 - A clean archive of that commit reproduced the locked CocoaPods graph and built with Xcode 27.0
   (`27A266a`) and CocoaPods 1.17.0. The unsigned `arm64e` output has SHA-256
   `7914b26d3fd00b1fb09a5ee6eac839bafd72ff8deca05705214eb81a33e8e396`, macOS minimum 26.0,
@@ -187,9 +189,10 @@ Signed Messages artifact admission evidence (2026-09-18):
   `L7FS2LN3TW` (the `85Z9TE23F3` suffix in the certificate display name is not its Team ID), a valid
   signature, no hardened-runtime flag, and no entitlements. Its signed SHA-256 is
   `a7d017f86cc4cce8e9b1af264ef7a6ceef40a8f4c387686b96497a01351a78d5`.
-- The native manifest, runtime admission policy, Git/LFS boundary, Apache-2.0 license, and package
-  rules admit only `private-api/macos11/BlueBubblesHelper.dylib`. FaceTime, macOS-10, local-audit,
-  and arbitrary helper files remain rejected.
+- The native manifest, runtime admission policy, Git/LFS boundary, helper Apache-2.0 license, bundled
+  CocoaAsyncSocket 7.6.5 Public-Domain-or-BSD-3-Clause license, and package rules admit only
+  `private-api/macos11/BlueBubblesHelper.dylib`. FaceTime, macOS-10, local-audit, and arbitrary helper
+  files remain rejected.
 - Under exact Node 24.19.0, the five focused admission/package test files passed **87/87**. The server
   typecheck and package-scoped lint passed. The required `package:smoke` build then copied exactly one
   Private API file, re-signed it under the local ad-hoc hardened-runtime package policy with empty
@@ -198,11 +201,16 @@ Signed Messages artifact admission evidence (2026-09-18):
 - The package was not installed or launched. Production composition still supplies no helper path,
   constructs no injector, starts no helper transport, and advertises no helper capability. A live
   `vmmap` check of Messages found no BlueBubbles helper mapping after the package verification.
+- Final provenance/legal correction checks passed **19/19** focused manifest/runtime tests and
+  **53/53** packaged-app verifier tests. A fresh local `package:smoke` run included and hash-verified
+  the CocoaAsyncSocket license, kept the source bundle outside the application package, sealed the
+  same three native payloads, and verified the complete app.
 
 Done when:
 
 - [x] The retained helper source/protocol was audited and a repair plan was recorded.
-- [x] The local-only helper commits are preserved in a verified complete Git recovery bundle.
+- [x] The local-only helper commits are preserved in a hash-pinned, verified complete Git bundle in
+      this repository.
 - [x] The owner accepted the narrowly scoped SIP-disabled design; AMFI must remain enabled.
 - [ ] Every required capability has an explicit supported or deliberately redesigned implementation.
 - [x] No unverified historical binary is packaged, loaded, or injected.

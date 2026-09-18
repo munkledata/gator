@@ -57,18 +57,21 @@ payload with Gator's selected identity, refreshes the signed manifest copy, and 
 nested-signature, same-Team Developer ID, and no-entitlement verification. This preserves upstream
 provenance without shipping or trusting a known-invalid code signature.
 
-`.gitattributes` applies Git LFS prospectively to exactly three admitted paths: ARM64 `gator-rcs`,
-ARM64 `zrok`, and the ARM64e Messages helper. New revisions of those paths must be added with Git LFS
-available. This policy deliberately does not rewrite repository history: a history rewrite would
-change existing commit IDs and disrupt active branches and release evidence. Older commits and
-existing clones may therefore still contain large blobs directly. That accepted storage residue is
-separate from the requirement that every current packaged payload match the native manifest.
+`.gitattributes` applies Git LFS prospectively to the three admitted native payload paths—ARM64
+`gator-rcs`, ARM64 `zrok`, and the ARM64e Messages helper—and to the exact helper source bundle.
+New revisions of those paths must be added with Git LFS available. This policy deliberately does not
+rewrite repository history: a history rewrite would change existing commit IDs and disrupt active
+branches and release evidence. Older commits and existing clones may therefore still contain large
+blobs directly. That accepted storage residue is separate from the requirement that every current
+packaged payload match the native manifest.
 
 One Private API artifact is now admitted: the macOS 26+ Messages helper at the exact
-`private-api/macos11/BlueBubblesHelper.dylib` path. Its external source revision, build command,
-unsigned and signed hashes, ARM64e architecture, protocol-v3 Messages role, install name, Apple
-Development Team ID, empty entitlement set, and Apache-2.0 license are pinned in the native manifest.
-It is packaged but inert: production injection and helper transport startup remain disabled until a
+`private-api/macos11/BlueBubblesHelper.dylib` path. Its complete source history is preserved in a
+hash-pinned repository Git bundle because the reviewed revision is not published by the historical
+upstream remote. The build command, unsigned and signed hashes, ARM64e architecture, protocol-v3
+Messages role, install name, Apple Development Team ID, empty entitlement set, Apache-2.0 helper
+license, and CocoaAsyncSocket 7.6.5 dual-license notice are pinned in the native manifest. It is
+packaged but inert: production injection and helper transport startup remain disabled until a
 separate activation review is completed.
 
 This narrow admission does not rehabilitate the historical helper collection. FaceTime helpers,

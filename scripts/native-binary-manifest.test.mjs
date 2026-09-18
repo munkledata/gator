@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
@@ -33,6 +34,17 @@ const expectedLicenses = {
         packagedPath: "licenses/bluebubbles-helper-Apache-2.0.txt",
         sha256: "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4"
     }
+};
+const expectedBundledLicenses = {
+    BlueBubblesHelper: [
+        {
+            spdx: "LicenseRef-Public-Domain OR BSD-3-Clause",
+            sourceFile:
+                "packages/server/appResources/licenses/CocoaAsyncSocket-7.6.5-Public-Domain-or-BSD-3-Clause.txt",
+            packagedPath: "licenses/CocoaAsyncSocket-7.6.5-Public-Domain-or-BSD-3-Clause.txt",
+            sha256: "a591e14acf21833e30d4dc8206bbbeaa36bc29e0447c6d05e544ea2f3ae4581d"
+        }
+    ]
 };
 const expectedZrokEntry = {
     path: "packages/server/appResources/macos/daemons/zrok/arm64/zrok",
@@ -110,11 +122,14 @@ const expectedMessagesHelperContract = {
         verification: "valid"
     },
     license: expectedLicenses.BlueBubblesHelper,
+    bundledLicenses: expectedBundledLicenses.BlueBubblesHelper,
     provenance: {
-        status: "pinned-external-source",
+        status: "pinned-repository-bundle",
         sourceRepository: "https://github.com/BlueBubblesApp/bluebubbles-helper.git",
         sourceRevision: "872669801fc4e4acf6b5ef4ffbd50f5c25164e68",
         sourceDirectory: "Messages/MacOS-11+",
+        sourceBundlePath:
+            "provenance/bluebubbles-helper/bluebubbles-helper-872669801fc4e4acf6b5ef4ffbd50f5c25164e68.bundle",
         sourceBundleSha256: "fd229e97b0be2a8384de5c29eb63893efa4b94e18940aa339f07429115e9f0fe",
         sourceBinarySha256: "a7d017f86cc4cce8e9b1af264ef7a6ceef40a8f4c387686b96497a01351a78d5",
         unsignedBuildSha256: "7914b26d3fd00b1fb09a5ee6eac839bafd72ff8deca05705214eb81a33e8e396",
@@ -233,6 +248,41 @@ function manifestViolations(document, { hash = sha256 } = {}) {
                 violations.push(`${label}: native license SHA-256 mismatch`);
             }
         }
+        const expectedAdditionalLicenses = expectedBundledLicenses[entry.product] ?? [];
+        const actualAdditionalLicenses = entry.bundledLicenses ?? [];
+        if (JSON.stringify(actualAdditionalLicenses) !== JSON.stringify(expectedAdditionalLicenses)) {
+            violations.push(`${label}: bundled native license metadata does not match the reviewed policy`);
+        } else {
+            for (const bundledLicense of actualAdditionalLicenses) {
+                const sourceFile = bundledLicense.sourceFile;
+                const packagedPath = bundledLicense.packagedPath;
+                if (
+                    typeof sourceFile !== "string" ||
+                    path.posix.normalize(sourceFile) !== sourceFile ||
+                    path.posix.isAbsolute(sourceFile) ||
+                    sourceFile === ".." ||
+                    sourceFile.startsWith("../")
+                ) {
+                    violations.push(`${label}: unsafe bundled native license source path`);
+                    continue;
+                }
+                if (
+                    typeof packagedPath !== "string" ||
+                    path.posix.normalize(packagedPath) !== packagedPath ||
+                    path.posix.isAbsolute(packagedPath) ||
+                    !packagedPath.startsWith("licenses/")
+                ) {
+                    violations.push(`${label}: unsafe packaged bundled native license path`);
+                    continue;
+                }
+                const absoluteLicense = path.join(repositoryRoot, ...sourceFile.split("/"));
+                if (!fs.existsSync(absoluteLicense) || !fs.lstatSync(absoluteLicense).isFile()) {
+                    violations.push(`${label}: bundled native license source file is missing`);
+                } else if (sha256(absoluteLicense) !== bundledLicense.sha256) {
+                    violations.push(`${label}: bundled native license SHA-256 mismatch`);
+                }
+            }
+        }
         if (typeof entry.version !== "string" || entry.version.length === 0) {
             violations.push(`${label}: missing version`);
         }
@@ -320,11 +370,12 @@ function manifestViolations(document, { hash = sha256 } = {}) {
             if (!/^[0-9a-f]{64}$/.test(entry.provenance.archiveSha256 ?? "")) {
                 violations.push(`${label}: invalid upstream archive SHA-256`);
             }
-        } else if (status === "pinned-external-source") {
+        } else if (status === "pinned-repository-bundle") {
             for (const key of [
                 "sourceRepository",
                 "sourceRevision",
                 "sourceDirectory",
+                "sourceBundlePath",
                 "sourceBundleSha256",
                 "sourceBinarySha256",
                 "unsignedBuildSha256",
@@ -332,22 +383,22 @@ function manifestViolations(document, { hash = sha256 } = {}) {
                 "admissionTransform"
             ]) {
                 if (typeof entry.provenance[key] !== "string" || entry.provenance[key].length === 0) {
-                    violations.push(`${label}: incomplete pinned external provenance (${key})`);
+                    violations.push(`${label}: incomplete repository-bundle provenance (${key})`);
                 }
             }
             if (!/^[0-9a-f]{40}$/.test(entry.provenance.sourceRevision ?? "")) {
-                violations.push(`${label}: invalid pinned external source revision`);
+                violations.push(`${label}: invalid repository-bundle source revision`);
             }
             for (const key of ["sourceBundleSha256", "sourceBinarySha256", "unsignedBuildSha256"]) {
                 if (!/^[0-9a-f]{64}$/.test(entry.provenance[key] ?? "")) {
-                    violations.push(`${label}: invalid pinned external ${key}`);
+                    violations.push(`${label}: invalid repository-bundle ${key}`);
                 }
             }
             if (
                 /^[0-9a-f]{64}$/.test(entry.provenance.sourceBinarySha256 ?? "") &&
                 hash(absolute) !== entry.provenance.sourceBinarySha256
             ) {
-                violations.push(`${label}: pinned external source binary SHA-256 mismatch`);
+                violations.push(`${label}: repository-bundle source binary SHA-256 mismatch`);
             }
             const sourceDirectory = entry.provenance.sourceDirectory;
             if (
@@ -357,17 +408,43 @@ function manifestViolations(document, { hash = sha256 } = {}) {
                 sourceDirectory === ".." ||
                 sourceDirectory.startsWith("../")
             ) {
-                violations.push(`${label}: unsafe pinned external source directory`);
+                violations.push(`${label}: unsafe repository-bundle source directory`);
+            }
+            const sourceBundlePath = entry.provenance.sourceBundlePath;
+            if (
+                typeof sourceBundlePath !== "string" ||
+                path.posix.normalize(sourceBundlePath) !== sourceBundlePath ||
+                path.posix.isAbsolute(sourceBundlePath) ||
+                !sourceBundlePath.startsWith("provenance/bluebubbles-helper/")
+            ) {
+                violations.push(`${label}: unsafe repository source bundle path`);
+            } else {
+                const sourceBundle = path.join(repositoryRoot, ...sourceBundlePath.split("/"));
+                if (!fs.existsSync(sourceBundle) || !fs.lstatSync(sourceBundle).isFile()) {
+                    violations.push(`${label}: repository source bundle is missing`);
+                } else if (sha256(sourceBundle) !== entry.provenance.sourceBundleSha256) {
+                    violations.push(`${label}: repository source bundle SHA-256 mismatch`);
+                } else {
+                    const bundleCheck = spawnSync("git", ["bundle", "verify", sourceBundle], { encoding: "utf8" });
+                    const bundleDetails = `${bundleCheck.stdout}\n${bundleCheck.stderr}`;
+                    if (bundleCheck.status !== 0) {
+                        violations.push(`${label}: repository source bundle is invalid`);
+                    } else if (
+                        !bundleDetails.includes(`${entry.provenance.sourceRevision} refs/heads/h1-transport-framing`)
+                    ) {
+                        violations.push(`${label}: repository source bundle does not contain the reviewed revision`);
+                    }
+                }
             }
             if (
                 !entry.provenance.buildEnvironment ||
                 typeof entry.provenance.buildEnvironment !== "object" ||
                 Array.isArray(entry.provenance.buildEnvironment)
             ) {
-                violations.push(`${label}: missing pinned external build environment`);
+                violations.push(`${label}: missing repository-bundle build environment`);
             }
             if (entry.securityReview?.status !== "source-reviewed") {
-                violations.push(`${label}: pinned external payload must be source-reviewed`);
+                violations.push(`${label}: repository-bundle payload must be source-reviewed`);
             }
         } else if (status === "hash-only") {
             if (typeof entry.provenance.limitation !== "string" || entry.provenance.limitation.length < 20) {
@@ -420,6 +497,7 @@ test("the admitted Messages helper stays pinned to its reviewed protocol, source
             machOUuid: entry.machOUuid,
             sourceSignature: entry.sourceSignature,
             license: entry.license,
+            bundledLicenses: entry.bundledLicenses,
             provenance: entry.provenance,
             securityReviewStatus: entry.securityReview?.status
         },
@@ -454,6 +532,28 @@ test("manifest architectures and source signatures match each pre-packaging Mach
                 encoding: "utf8"
             });
             assert.equal(verification.status, 0, `${entry.path}: source signature is invalid`);
+            if (entry.sourceSignature.certificateSha1) {
+                const certificateDirectory = fs.mkdtempSync(path.join(os.tmpdir(), "gator-native-cert-"));
+                try {
+                    const certificatePrefix = path.join(certificateDirectory, "certificate");
+                    const extraction = spawnSync(
+                        "/usr/bin/codesign",
+                        ["-d", `--extract-certificates=${certificatePrefix}`, absolute],
+                        { encoding: "utf8" }
+                    );
+                    assert.equal(extraction.status, 0, `${entry.path}: certificate extraction failed`);
+                    assert.equal(
+                        createHash("sha1")
+                            .update(fs.readFileSync(`${certificatePrefix}0`))
+                            .digest("hex")
+                            .toUpperCase(),
+                        entry.sourceSignature.certificateSha1,
+                        `${entry.path}: signing certificate SHA-1 drifted`
+                    );
+                } finally {
+                    fs.rmSync(certificateDirectory, { recursive: true, force: true });
+                }
+            }
         } else {
             assert.match(details, /Signature=adhoc\b/, `${entry.path}: expected an ad-hoc signature`);
             if (entry.sourceSignature.kind === "linker-signed-adhoc") {
@@ -531,6 +631,16 @@ test("native license metadata rejects missing, changed, and unsafe evidence", ()
     const unsafe = structuredClone(manifest);
     unsafe.files[0].license.packagedPath = "../LICENSE";
     assert.ok(manifestViolations(unsafe).some(violation => violation.includes("license metadata")));
+
+    const missingBundled = structuredClone(manifest);
+    delete missingBundled.files.find(entry => entry.product === "BlueBubblesHelper").bundledLicenses;
+    assert.ok(manifestViolations(missingBundled).some(violation => violation.includes("bundled native license")));
+
+    const changedBundled = structuredClone(manifest);
+    changedBundled.files.find(entry => entry.product === "BlueBubblesHelper").bundledLicenses[0].sha256 = "0".repeat(
+        64
+    );
+    assert.ok(manifestViolations(changedBundled).some(violation => violation.includes("bundled native license")));
 });
 
 test("legacy adjacent MD5 files cannot substitute for the trusted manifest", () => {

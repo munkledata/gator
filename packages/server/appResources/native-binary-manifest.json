@@ -117,11 +117,20 @@
         "packagedPath": "licenses/bluebubbles-helper-Apache-2.0.txt",
         "sha256": "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4"
       },
+      "bundledLicenses": [
+        {
+          "spdx": "LicenseRef-Public-Domain OR BSD-3-Clause",
+          "sourceFile": "packages/server/appResources/licenses/CocoaAsyncSocket-7.6.5-Public-Domain-or-BSD-3-Clause.txt",
+          "packagedPath": "licenses/CocoaAsyncSocket-7.6.5-Public-Domain-or-BSD-3-Clause.txt",
+          "sha256": "a591e14acf21833e30d4dc8206bbbeaa36bc29e0447c6d05e544ea2f3ae4581d"
+        }
+      ],
       "provenance": {
-        "status": "pinned-external-source",
+        "status": "pinned-repository-bundle",
         "sourceRepository": "https://github.com/BlueBubblesApp/bluebubbles-helper.git",
         "sourceRevision": "872669801fc4e4acf6b5ef4ffbd50f5c25164e68",
         "sourceDirectory": "Messages/MacOS-11+",
+        "sourceBundlePath": "provenance/bluebubbles-helper/bluebubbles-helper-872669801fc4e4acf6b5ef4ffbd50f5c25164e68.bundle",
         "sourceBundleSha256": "fd229e97b0be2a8384de5c29eb63893efa4b94e18940aa339f07429115e9f0fe",
         "sourceBinarySha256": "a7d017f86cc4cce8e9b1af264ef7a6ceef40a8f4c387686b96497a01351a78d5",
         "unsignedBuildSha256": "7914b26d3fd00b1fb09a5ee6eac839bafd72ff8deca05705214eb81a33e8e396",

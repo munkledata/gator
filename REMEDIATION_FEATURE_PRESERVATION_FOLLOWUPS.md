@@ -25,6 +25,13 @@ findings need especially careful treatment:
 2. the current packaged Electron application demonstrably withholds every bundled Private API helper,
    making helper-dependent Messages and FaceTime functionality unavailable.
 
+**Post-remediation artifact-admission update (2026-09-18):** The package now contains exactly one
+reviewed Messages-only helper as an inert admitted artifact. Production still passes no helper path,
+constructs no injector, and starts no helper transport; all helper-dependent capabilities
+remain unavailable. FaceTime and every historical helper binary remain excluded. Dated retirement
+and no-helper package evidence below remains the historical remediation record and is superseded only
+for the current package inventory by this note and `POST-01`.
+
 The GitHub branch previously used to inspect the work is also an invalid comparison baseline. It is
 years out of line with current `master` and makes many newer features appear deleted even though their
 source remains in the current tree.
@@ -190,9 +197,28 @@ demonstrates different bookmark behavior.
 
 ## C. Product capabilities currently unavailable or deliberately removed
 
-### FP-006 — Resolve Private API helper provenance and availability
+### FP-006 — Closed for remediation: retire the historical Private API helper runtime
 
-**Priority:** Blocker / Product decision
+**Priority:** Closed / Validated
+
+**Owner decision (2026-09-16):** The Private API helper was approved as permanently retired for this
+release at that checkpoint.
+Current Gator RN is the only supported client; the old Flutter app and old BlueBubbles Server are not
+compatibility targets. A future helper would be a separately scoped new feature with a new security,
+provenance, packaging, and product review—not restoration work required to close this item.
+
+**Superseding owner direction (2026-09-18):** Helper-dependent iMessage and FaceTime capabilities are
+still required product features. FP-006 remains closed only for the current remediation boundary:
+the unverified historical binaries stay disabled while safe restoration proceeds later under
+[`POST-01`](POST_REMEDIATION_PLAN_2026-09-18.md).
+This is a sequencing decision, not permanent feature retirement.
+
+**Superseding artifact-admission note (2026-09-18):** `POST-01` has admitted exactly one reviewed
+Messages-only helper to the package, but it remains inert. Runtime composition and injection are
+still disabled, no helper transport starts, and capability publication remains false. FaceTime and
+all historical helper binaries remain excluded. The original **Current finding**, source-audit, and
+device-evidence paragraphs below describe their dated remediation checkpoints; their claims that the
+manifest/package contains no helper are not the current package inventory.
 
 **Current finding:** The earlier audit described a conditional three-helper provenance gate and an
 all-or-nothing x86 helper requirement. That description is historical and no longer matches current
@@ -204,10 +230,10 @@ it cannot promote the retired runtime.
 
 Evidence:
 
-- `REMEDIATION_PLAN_2026-08-03.md:4799-4817`
-- `packages/bbd/src/backend.ts:282-287,366-368`
-- `packages/server/scripts/electron-builder-config.js:112-114`
-- `scripts/verify-packaged-app.mjs:315-324`
+- `REMEDIATION_PLAN_2026-08-03.md:5037-5096,22072-22126`
+- `packages/bbd/src/backend.ts:295-314,370-383`
+- `packages/server/scripts/electron-builder-config.js:115-123`
+- `scripts/verify-packaged-app.mjs:331-342,1882-1887`
 - `packages/server/appResources/native-binary-manifest.json`
 
 The 2026-09-08 source audit found a potentially useful but still untrusted local helper checkout at
@@ -237,26 +263,86 @@ restore or weaken the iMessage helper boundary. A future iMessage flag may becom
 immutable reviewed source release, reproducible signed artifact, protocol-level build/action
 attestation, and an SIP-on privileged-boundary feasibility proof.
 
-The remaining issue is an owner/client compatibility decision, not repair of the superseded gate.
-Helper-dependent Messages fidelity and FaceTime behavior are unavailable in the current build;
-plain-text AppleScript fallback is not feature parity. Retained helper-only routes fail closed, but
-the exact supported-client impact and release communication still require external evidence.
+The owner decision resolves the old restore-or-retire branch. Helper-dependent Messages fidelity and
+FaceTime behavior are intentionally unavailable; plain-text AppleScript is a narrower supported
+fallback, not feature parity. Retained helper-only route shapes fail closed and exist only to make the
+boundary inspectable while the supported client removes its obsolete controls.
+
+#### Exact route/action disposition
+
+| Public route(s) | Server action(s) | Current disposition |
+| --- | --- | --- |
+| `POST /api/v1/message/text` | `send-message`, `send-multipart` | Existing-chat, plain iMessage text uses AppleScript. Subject, effect, reply, mention, attributed-body, or forced Private API fidelity fails closed. RCS text remains supported when live RCS is advertised. |
+| `POST /api/v1/scheduled-message`, `PUT /api/v1/scheduled-message/:id` | scheduled `send-message`, `send-attachment` | New schedules are plain AppleScript text. Upgrade handling can remove a legacy attachment pair and convert compatible rows, but cannot add or replace helper-only fidelity; other stale rows fail closed and may be deleted/re-created as plain text. |
+| `POST /api/v1/chat/new` | `create-chat` | RCS one-recipient new chat is supported. New iMessage chat is unavailable. |
+| `POST /api/v1/message/attachment`, `POST /api/v1/message/attachment/upload`, `POST /api/v1/message/contact` | `send-attachment` | RCS media/contact dispatch remains supported. Every iMessage attachment, audio message, contact card, media caption/reply, and scheduled attachment dispatch is unavailable. |
+| `POST /api/v1/message/react` | `send-reaction` | Supported RCS reactions remain available; iMessage reactions are unavailable. |
+| `POST`/`DELETE /api/v1/chat/:guid/typing`, `POST /api/v1/chat/:guid/read`, `POST /api/v1/chat/:guid/unread` | `start-typing`, `stop-typing`, `mark-chat-read`, `mark-chat-unread` | RCS start-typing and mark-read remain supported. RCS stop-typing/mark-unread and every remote iMessage typing/read mutation are unavailable. Client-local read/unread state remains local and must not be presented as a Messages-on-Mac mutation. |
+| `POST /api/v1/message/:guid/edit`, `POST /api/v1/message/:guid/unsend`, `DELETE /api/v1/chat/:guid`, `DELETE /api/v1/message/:guid` | `edit-message`, `unsend-message`, `delete-chat`, `delete-message` | Remote iMessage edits, unsends, and deletions are unavailable. Client-local removal of a chat/message remains a separate local-only action and must not call these routes. |
+| `PUT /api/v1/chat/:guid`, `POST /api/v1/chat/:guid/participant/:action`, `POST /api/v1/chat/:guid/leave`, `POST`/`DELETE /api/v1/chat/:guid/icon` | `set-display-name`, `add-participant`, `remove-participant`, `leave-chat`, `update-group-photo` | All iMessage group mutations are unavailable; RCS does not substitute for them. |
+| `GET /api/v1/handle/availability/imessage`, `GET /api/v1/icloud/account`, `POST /api/v1/icloud/account/alias` | `check-imessage-availability`, `get-account-info`, `modify-active-alias` | iMessage reachability, account lookup, and send-from-alias changes are unavailable. |
+| `POST /api/v1/facetime/:uuid/answer`, `POST /api/v1/facetime/:uuid/leave`, `POST /api/v1/facetime/link`, `POST /api/v1/facetime/call` | `answer-facetime`, `leave-facetime`, `create-facetime-link`, `start-facetime` | Every FaceTime command and helper-originated FaceTime event is unavailable. |
+
+The release/migration rule is therefore simple: clients must treat `private_api: false` as
+authoritative, hide helper-only controls, preserve only the AppleScript, supported RCS, and clearly
+local-only actions above, and never retry through an old server/client. Saved Messages/FaceTime
+enablement values from an earlier install cannot start a helper; they may only be displayed long
+enough to clear. The BBD API README contains the client-facing form of this matrix.
+
+Current-client implementation evidence (2026-09-16): the Gator RN working tree normalizes every
+published server-info value so injected or stale helper flags remain false, removes helper-only and
+FaceTime controls, rejects retired actions before database or network work, and preserves only plain
+existing-chat AppleScript text, capability-gated RCS actions, and clearly local read/unread/delete
+actions. A final production-path source audit found no helper-dependent behavior that can still be
+authorized, and the required TypeScript compile check passed under Node 24. Device/upgrade evidence
+is recorded separately below and is not implied by this source result.
+
+Focused physical-device evidence from 2026-09-17 is recorded in
+[`docs/FP_006_DEVICE_EVIDENCE_2026-09-17.md`](docs/FP_006_DEVICE_EVIDENCE_2026-09-17.md). On the
+Samsung `SM-S938U1`, the current debug client connected to the installed `2.0.15-bbd` server, showed
+both Private API families as retired, exposed no helper/FaceTime/account controls, reduced a real
+iMessage conversation to plain text plus local actions, and completed an approved plain existing-chat
+send. The server published `private_api: false`, and no retired helper executable appeared after the
+run. The temporary scoped credential was revoked and rejected with HTTP 401 afterward.
+
+A follow-up installed-host drill seeded the two canonical legacy settings true while Gator was
+stopped. After restart, both legacy controls appeared checked with their retirement explanation, Home
+reported their required retired dependencies unhealthy, and each value was cleared through the real
+protected desktop control and confirmation. Both values persisted false, and no retired helper
+process, socket, handshake, or injected library appeared. A fresh Google Messages web session then
+paired the distinct RCS sidecar with the Samsung phone. Gator reported paired/connected with both phone
+and browser responding, and the owner-only session file had mode `0600`. After pairing, production
+Gator `0.1.53` build 73 connected using its existing active credential; opening a Google-backed SMS
+conversation cleared its unread badge. This is representative live RCS-backed conversation/cache plus
+local-state evidence, not proof of a phone-side remote read mutation or an RCS send, media, or reaction
+test. Cleanup returned Messages Private API, FaceTime Private API, and RCS enablement to false, stopped
+the sidecar, and preserved the pairing session for a future enabled run. A literal unsupported
+old-client installation was not upgraded in place: the saved-state drill and current supported client
+are the owner-approved migration boundary.
 
 After the plan:
 
-- [ ] Explicitly approve the current retirement or reopen a separately scoped trusted-helper
-      restoration; repository source cannot make that product decision.
-- [ ] If retirement is approved, update supported clients, the capability matrix, migration guidance,
-      and release notes with the exact unavailable actions and tested fallbacks.
-- [ ] If restoration is chosen, identify exact source revisions, produce reviewable builds, define the
-      per-OS/architecture helper set and independent Messages/FaceTime gates, and review signing,
-      Team ID, entitlements, protocol, and provenance before changing the current fail-closed policy.
-- [ ] Produce an exact route/action-to-helper capability matrix and verify the user-visible error or
-      fallback for every unavailable operation.
-- [ ] Test upgrades when Private API settings were previously enabled, including saved-state, disabled
-      controls, reinjection, and recovery after a trusted helper becomes available.
-- [ ] Run real Messages and FaceTime feature tests on supported macOS versions.
-- [ ] Do not weaken the provenance guard merely to make the toggles available.
+- [x] Retire the unverified historical helper for the current remediation release and queue safe
+      capability restoration as separately reviewed post-remediation work.
+- [x] Preserve the server/package fail-closed boundary and false capability publication until a
+      reviewed replacement is complete.
+- [x] Publish the exact route/action matrix, current-client migration rule, and release-note boundary.
+- [x] Update current Gator RN so server capability truth overrides its device-local preference and all
+      helper-only controls are absent, while plain existing-chat text, supported RCS, and explicitly
+      local actions remain.
+- [x] On the supported installed host and current client, verify the saved-state migration condition
+      with Messages and FaceTime values true: no helper/socket starts, both stale values can be
+      cleared through the protected desktop controls, helper-only controls stay absent, plain
+      existing-chat text uses AppleScript, and representative supported RCS/local actions remain. A
+      literal old-client installation upgrade is not required because older clients are outside the
+      supported boundary.
+- [x] Record focused current-client/device evidence for every route/action matrix row without broad
+      legacy-client or positive helper/FaceTime testing.
+- [x] Classify trusted-helper source/build, per-OS helper sets, SIP-on injection, independent
+      Messages/FaceTime gates, restoration recovery, and positive helper/FaceTime success tests as
+      **not applicable to this release**. They become mandatory only if the future feature is opened.
+- [x] Keep the provenance guard intact; no toggle, stale setting, route shape, or client preference can
+      restore helper authority.
 
 ### FP-007 — Confirm Apple-Silicon-only product support
 

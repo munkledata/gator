@@ -155,9 +155,12 @@ function privateApiFixture() {
             verification: "valid"
         },
         provenance: {
-            status: "pinned-external-source",
+            status: "pinned-repository-bundle",
             sourceRepository: "https://github.com/BlueBubblesApp/bluebubbles-helper.git",
             sourceRevision: "872669801fc4e4acf6b5ef4ffbd50f5c25164e68",
+            sourceBundlePath:
+                "provenance/bluebubbles-helper/bluebubbles-helper-872669801fc4e4acf6b5ef4ffbd50f5c25164e68.bundle",
+            sourceBundleSha256: "fd229e97b0be2a8384de5c29eb63893efa4b94e18940aa339f07429115e9f0fe",
             sourceBinarySha256: "a7d017f86cc4cce8e9b1af264ef7a6ceef40a8f4c387686b96497a01351a78d5"
         },
         securityReview: { status: "source-scanned-in-ci" }
@@ -196,6 +199,8 @@ test("Private API helper verification requires the exact reviewed Messages helpe
         ["Mach-O UUID", entry => { entry.machOUuid = "00000000-0000-0000-0000-000000000000"; }],
         ["source repository", entry => { entry.provenance.sourceRepository = "https://example.invalid/helper.git"; }],
         ["source revision", entry => { entry.provenance.sourceRevision = "87266988f3"; }],
+        ["source bundle path", entry => { entry.provenance.sourceBundlePath = "provenance/unreviewed.bundle"; }],
+        ["source bundle hash", entry => { entry.provenance.sourceBundleSha256 = "0".repeat(64); }],
         ["source artifact hash", entry => { entry.provenance.sourceBinarySha256 = "0".repeat(64); }],
         ["signature kind", entry => { entry.sourceSignature.kind = "adhoc"; }],
         ["signature identifier", entry => { entry.sourceSignature.identifier = "BlueBubblesHelper.dylib"; }],

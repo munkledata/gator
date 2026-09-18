@@ -18,6 +18,14 @@
 > below retain their original numbers and IDs as evidence of the state recorded at that time; the
 > current remediation count is the 67-item status above.
 
+> **Post-remediation Private API update (2026-09-18):** Exactly one reviewed Messages-only helper is
+> now packaged as an inert admitted artifact under `POST-01`. Production still supplies no helper
+> path, constructs no injector, starts no helper transport, and advertises no helper
+> capability. FaceTime and every historical helper binary remain excluded. Dated statements below
+> that the package or manifest contains no helper are preserved remediation evidence and are
+> superseded only for current package inventory by this note and
+> [`POST_REMEDIATION_PLAN_2026-09-18.md`](POST_REMEDIATION_PLAN_2026-09-18.md).
+
 ## Objective
 
 Turn the current repository into a release process we can trust:

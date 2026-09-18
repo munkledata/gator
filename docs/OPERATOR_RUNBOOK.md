@@ -24,27 +24,28 @@ DOC-03 remains open for trusted release execution and clean-Mac acceptance with 
 signed, notarized, stapled artifact; a matching binary-and-state rollback; public-ingress shutdown;
 RCS recovery; and any watchdog drill the owner retains, all on a production-like Mac.
 
-### Private API helper retirement
+### Private API artifact admission (runtime disabled)
 
-Gator does not ship, load, or inject the historical Messages or FaceTime Private API dylibs. Their
-exact source revisions and reproducible build inputs are unavailable, so checksums and local signing
-identities cannot establish their behavior. The package excludes the complete `private-api`
-resource directory, the signed native manifest declares no helper, both production entrypoints have
-no resource-directory activation input, and package verification rejects any reintroduced directory.
+Gator packages exactly one reviewed Messages-only Private API dylib as an inert admitted artifact.
+The signed native manifest pins that file's reviewed source and binary identity, and package
+verification rejects every other Private API payload. Production supplies no helper path,
+constructs no injector, and starts no helper transport, socket, or handshake. The FaceTime helper and
+all historical helper binaries remain excluded; the packaged Messages file is not loaded or injected.
 
-Do not disable System Integrity Protection (SIP), weaken AMFI or library validation, or grant extra
-permissions in an attempt to enable Private API. Those changes reduce macOS protection and cannot
-make the retired feature available. Gator continues to use its AppleScript send path and read-only
-fallbacks. An older saved enable setting has no helper target; use the dashboard to turn it off.
+Do not disable System Integrity Protection (SIP), weaken AMFI or library validation, grant extra
+permissions, or attempt manual injection merely because the reviewed file is present. Those changes
+are not an operator activation path. Gator continues to use its AppleScript send path and read-only
+fallbacks, and an older saved enable setting still cannot start a helper; use the dashboard to turn it
+off.
 
 For an Internet-facing Gator server, use a dedicated Mac or at least a dedicated macOS user account.
 Keeping the server separate limits how much personal data and system access could be exposed if it is
 compromised.
 
-Reintroduction requires pinned published source, reproducible ARM64 build inputs, an authenticated
-protocol version owned by both sides, descriptor-bound byte and path verification, an approved
-signer/Team ID policy, per-helper entitlement review, and a separate privileged process boundary.
-Treat that as a new security review rather than an operator installation procedure.
+The admitted Messages artifact satisfies the source/build/signature/package portion of its review,
+but runtime activation remains separately scoped post-remediation product work. It still requires the
+approved privileged-process design and complete capability acceptance evidence. Treat that work as a
+development and security boundary, not an operator installation procedure.
 
 ### macOS code-signing entitlement boundaries
 
@@ -57,7 +58,7 @@ whose outer app or reviewed nested code carries a different policy:
 | Outer Gator app and generic Gator utility helper                                                             | JIT, Apple Events automation, Contacts | The outer app hosts Electron; the generic helper runs `bbd`, which owns the reviewed Contacts and plain-text Messages automation paths.   | JIT permits generated executable code. Apple Events can command Messages. Contacts exposes the user's address book after macOS consent. |
 | Renderer and GPU helpers                                                                                     | JIT only                               | Their V8/Chromium work needs executable code generation, but they do not own Contacts or Apple Events access.                             | A compromised helper can generate executable code inside its own process.                                                               |
 | Plugin helper                                                                                                | None                                   | Gator does not launch a utility process with Electron's `allowLoadingUnsignedLibraries` option and has no reviewed Plugin-helper feature. | No entitlement exception is accepted merely because Electron ships this dormant helper.                                                 |
-| Electron/framework libraries, crash handler, updater frameworks, native Node bindings, RCS sidecar, and zrok | None                                   | They do not independently own a reviewed entitlement-dependent operation.                                                                 | No entitlement-specific weakening is accepted.                                                                                          |
+| Electron/framework libraries, crash handler, updater frameworks, native Node bindings, the inert Messages helper dylib, RCS sidecar, and zrok | None                                   | They do not independently own a reviewed entitlement-dependent operation.                                                                 | No entitlement-specific weakening is accepted.                                                                                          |
 
 Local ad-hoc packages use the `local-compatible` signing profile. It adds disabled library validation
 only to the outer app and generic utility helper because an ad-hoc identity may otherwise reject
@@ -72,16 +73,18 @@ The app is not sandboxed, so `com.apple.security.files.user-selected.read-write`
 boundary and has been removed. Full Disk Access and Accessibility are macOS Transparency, Consent,
 and Control (TCC) privacy grants, not code-signing entitlements. Full Disk Access remains necessary
 for Messages database access. Accessibility is used only for optional best-effort Find My window
-hiding; it is not needed for the retired Private API. Grant Contacts or Automation only when the
-corresponding feature is used.
+hiding; it is not needed while the Private API runtime is disabled. Grant Contacts or Automation
+only when the corresponding feature is used.
 
 Do not replace the scoped signer with one inherited entitlement plist. Any future process that
 needs another entitlement must identify the exact executable role and operation, document why an
 existing process boundary cannot own it, and add an exact packaged-artifact assertion. A final
 Developer-ID-signed ARM64 package must prove these assignments, launch the Electron window and
-daemon, load the dashboard, exercise Contacts, and complete a plain-text send before SEC-13 can
-close. Those actions exercise the retained JIT, Contacts, and Apple Events requirements; the Plugin
-helper has no accepted feature requirement or entitlement.
+daemon, load the dashboard, exercise Contacts, and complete a plain-text send before `REL-02` can
+close. That exact-artifact repetition was transferred from the completed `SEC-13` remediation item;
+it remains a mandatory release gate rather than being waived. Those actions exercise the retained
+JIT, Contacts, and Apple Events requirements; the Plugin helper has no accepted feature requirement
+or entitlement.
 
 ## Know which data you are handling
 
@@ -95,7 +98,7 @@ helper has no accepted feature requirement or entitlement.
 | Gator message archive     | The optional archive described in [MESSAGE_BACKUP.md](MESSAGE_BACKUP.md) contains snapshots, JSON exports, and copied attachments. It is not an application-state backup and has no in-app restore.                                                                                                                                                                                      |
 | Logs                      | In a packaged app, use **Server Logs → Manage → Open Log Location** to locate the rolling `bbd.log` files. They are separate from the application-state directory and receive their own best-effort exclusion.                                                                                                                                                                           |
 | Imported Find My keys     | New imports live under `~/Library/Application Support/gator-server/FindMyKeys`, inside Gator's owner-only state root. The former `bluebubbles-server/FindMyKeys` location is a shared BlueBubbles compatibility path: Gator neither imports from nor deletes it automatically.                                                                                                           |
-| Retired Private API state | Gator packages and injects no helper and does not bind the compatibility sockets or publish handshakes. Retained path-free role receipts live under Gator's private state so explicit privacy cleanup removes an older shared artifact only while its exact identity still matches. Attachment staging remains isolated under the exact `bluebubbles-helper/uploads/gator-server` child. |
+| Disabled Private API state | Gator packages one reviewed, inert Messages-only helper, injects none, and does not bind compatibility sockets or publish handshakes. FaceTime and historical helpers remain excluded. Retained path-free role receipts live under Gator's private state so explicit privacy cleanup removes an older shared artifact only while its exact identity still matches. Attachment staging remains isolated under the exact `bluebubbles-helper/uploads/gator-server` child. |
 
 These are ordinary sticky `tmutil addexclusion` exclusions, not fixed-path `-p` exclusions. Each
 production startup checks the current directory and reapplies the exclusion only when needed, because
@@ -218,7 +221,7 @@ They deliberately do not expose subsystem details. `GET /api/v1/admin/health` is
 aggregate, but it is restricted to the Electron shell's per-boot local-admin capability. Do not
 copy that capability into a watchdog file or weaken the route to make it scriptable. Review the
 dashboard's service status and alerts separately for RCS, notifications, TLS, a public tunnel, and
-retired Private API compatibility state that still needs cleanup. A service is required for that
+disabled Private API compatibility state that still needs cleanup. A service is required for that
 installation whenever the operator has enabled or configured it; a disabled service is optional.
 Failure of an enabled service is an incident, but it should not automatically restart an otherwise
 healthy iMessage server.
@@ -843,7 +846,7 @@ operator-managed watchdog first when the goal is for Gator to remain stopped. Fo
 API socket/handshake names, Gator keeps a path-free receipt containing exact filesystem identity and
 the handshake-byte digest. Normal shutdown and privacy erase remove a shared file only while it still
 matches that receipt. Missing, malformed, or mismatched evidence preserves the shared file rather
-than guessing ownership in a directory shared with BlueBubbles. The retired runtime launches no
+than guessing ownership in a directory shared with BlueBubbles. The disabled runtime launches no
 Messages or FaceTime process and never issues the old blanket process-name kill.
 
 New sensitive scratch work is created beneath Gator's erased `cache/private-temp` root. Older builds
@@ -1291,7 +1294,8 @@ Before a draft can be made public, the release owner must record all of the foll
   per-role entitlement assignments above;
 - successful Apple notarization and stapling, followed by Gatekeeper assessment on a clean Mac;
 - architecture/capability checks proving the only advertised target is a thin ARM64 build, every
-  enabled native feature has its reviewed ARM64 payload, and the retired Private API directory is absent;
+  enabled native feature has its reviewed ARM64 payload, and the Private API inventory contains only
+  the reviewed inert Messages helper while FaceTime, historical, and arbitrary helpers are absent;
 - install, upgrade, state restore, rollback, and public-ingress tests on production-like Macs; and
 - the protected workflow's checksum and GitHub attestation verification; and
 - independent approval to publish the exact already-attested draft without rebuilding it.
