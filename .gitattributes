@@ -3,3 +3,12 @@ packages/server/appResources/macos/daemons/gator-rcs/arm64/gator-rcs filter=lfs 
 packages/server/appResources/macos/daemons/zrok/arm64/zrok filter=lfs diff=lfs merge=lfs -text
 packages/server/appResources/private-api/macos11/BlueBubblesHelper.dylib filter=lfs diff=lfs merge=lfs -text
 provenance/bluebubbles-helper/bluebubbles-helper-872669801fc4e4acf6b5ef4ffbd50f5c25164e68.bundle filter=lfs diff=lfs merge=lfs -text
+provenance/bluebubbles-helper/bluebubbles-helper-a0b83cc051b91e2a9b5e749c564868f3ab2b4dd0.bundle filter=lfs diff=lfs merge=lfs -text
+provenance/bluebubbles-helper/bluebubbles-helper-7da713b76339577ffbdb1971fe288375a9cae5c8.bundle filter=lfs diff=lfs merge=lfs -text
+provenance/bluebubbles-helper/bluebubbles-helper-a88990a26402c87ff589705c720a9724ab3f5429.bundle filter=lfs diff=lfs merge=lfs -text
+provenance/bluebubbles-helper/bluebubbles-helper-53237ca9a1e2a00877dbaaf392aea3911f81d2b7.bundle filter=lfs diff=lfs merge=lfs -text
+provenance/bluebubbles-helper/bluebubbles-helper-cf6c79d9c75c53f8592346a908e43653cf035fe3.bundle filter=lfs diff=lfs merge=lfs -text
+provenance/bluebubbles-helper/bluebubbles-helper-a434d268c5f8d77205c58bff3b9adb1975f90f5b.bundle filter=lfs diff=lfs merge=lfs -text
+provenance/bluebubbles-helper/bluebubbles-helper-47f8b2b99cb9c24d6520ba1979566e5a803865b8.bundle filter=lfs diff=lfs merge=lfs -text
+provenance/bluebubbles-helper/bluebubbles-helper-e170955671645837ea6da13ead3e41d7fa485845.bundle filter=lfs diff=lfs merge=lfs -text
+provenance/bluebubbles-helper/bluebubbles-helper-4a18c827e56027428ac5371c76369b6bbca3e939.bundle filter=lfs diff=lfs merge=lfs -text
