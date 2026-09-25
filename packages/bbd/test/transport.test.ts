@@ -168,9 +168,7 @@ function fakeDylib(
 ): Promise<net.Socket> {
     return new Promise((resolve, reject) => {
         const sock = net.connect(socketPath, () => {
-            sock.write(
-                encodeFrame({ protocolVersion: HELPER_PROTOCOL_VERSION, secret, process })
-            );
+            sock.write(encodeFrame({ protocolVersion: HELPER_PROTOCOL_VERSION, secret, process }));
         });
         const decoder = new FrameDecoder();
         sock.on("data", chunk => {
@@ -621,6 +619,41 @@ test("transport success logs exclude socket, handshake, request, response, and c
     }
 });
 
+test("socket-only rendezvous omits the secret without weakening in-memory handshake auth", async () => {
+    const tempDir = await temporaryFixtureDirectory();
+    const socketPath = path.join(tempDir, "private-api.sock");
+    const handshakeFilePath = path.join(tempDir, "handshake.json");
+    const secret = "PRIVATE_SOCKET_ONLY_RENDEZVOUS_SECRET";
+    const transport = createTransportFixture({
+        socketPath,
+        secret,
+        rendezvousPublication: "socket-only",
+        handshakeFilePath,
+        logger: silent
+    });
+    let rejected: net.Socket | undefined;
+    let admitted: net.Socket | undefined;
+
+    try {
+        await transport.start();
+        assert.deepEqual(JSON.parse(await fs.readFile(handshakeFilePath, "utf8")), { socketPath });
+
+        rejected = await connectRawClient(socketPath);
+        const rejectedClosed = new Promise<void>(resolve => rejected!.once("close", () => resolve()));
+        rejected.write(encodeFrame({ protocolVersion: HELPER_PROTOCOL_VERSION, secret: "wrong", process: "messages" }));
+        await rejectedClosed;
+        assert.equal(transport.isConnected(), false);
+
+        admitted = await fakeDylib(socketPath, secret, () => undefined);
+        assert.equal(transport.isConnected(), true);
+    } finally {
+        rejected?.destroy();
+        admitted?.destroy();
+        await transport.stop().catch(() => undefined);
+        await fs.rm(tempDir, { recursive: true, force: true });
+    }
+});
+
 test("transport runtime failure logs omit handshake, framing, socket-error, and path prose", async () => {
     const privateCanary = "PRIVATE_TRANSPORT_FAILURE_93ce";
     const tempDir = await temporaryFixtureDirectory();
@@ -781,10 +814,7 @@ test("send rejects malformed transport envelopes before dispatch", async () => {
             );
             assert.ok(error instanceof PrivateApiTransportError);
             assert.equal(error.dispatchState, "not_dispatched");
-            assert.equal(
-                error.message,
-                "the private API request was not dispatched because its envelope is invalid"
-            );
+            assert.equal(error.message, "the private API request was not dispatched because its envelope is invalid");
         }
         assert.deepEqual(receivedActions, [], "invalid envelopes never reach the helper");
 
@@ -956,9 +986,7 @@ test("rejects a client presenting the wrong secret", async () => {
     await transport.start();
     let closedByServer = false;
     const sock = net.connect(socketPath, () =>
-        sock.write(
-            encodeFrame({ protocolVersion: HELPER_PROTOCOL_VERSION, secret: "wrong", process: "messages" })
-        )
+        sock.write(encodeFrame({ protocolVersion: HELPER_PROTOCOL_VERSION, secret: "wrong", process: "messages" }))
     );
     sock.on("close", () => (closedByServer = true));
     await tick(40);
@@ -1512,9 +1540,7 @@ test("a synchronous B handshake acknowledgement failure preserves authenticated 
         }) as typeof serverB.write;
         const bClosed = new Promise<void>(resolve => clientB.once("close", () => resolve()));
 
-        clientB.write(
-            encodeFrame({ protocolVersion: HELPER_PROTOCOL_VERSION, secret: "s", process: "messages" })
-        );
+        clientB.write(encodeFrame({ protocolVersion: HELPER_PROTOCOL_VERSION, secret: "s", process: "messages" }));
         await bClosed;
         serverB.write = originalWrite;
         await Promise.resolve();

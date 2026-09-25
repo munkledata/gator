@@ -66,7 +66,18 @@ const EXPECTED_JIT_ENTITLEMENTS = {
     "com.apple.security.cs.allow-jit": true
 };
 const NO_ENTITLEMENTS = {};
-const MESSAGES_HELPER_SOURCE_REVISION = "872669801fc4e4acf6b5ef4ffbd50f5c25164e68";
+const MESSAGES_HELPER_SOURCE_REVISION = "4a18c827e56027428ac5371c76369b6bbca3e939";
+const MESSAGES_HELPER_SOURCE_BUNDLE_PATH =
+    "provenance/bluebubbles-helper/bluebubbles-helper-4a18c827e56027428ac5371c76369b6bbca3e939.bundle";
+const MESSAGES_HELPER_SOURCE_BUNDLE_SHA256 = "c93f4038eadfc37c6a1f412b11484a65b8cf479aec018bf663b67195bf53f317";
+const MESSAGES_HELPER_SOURCE_BINARY_SHA256 = "75fee2fe775ca4966450e92d1a0fd54846d9bf360e4db7f2af2312a6e24e9521";
+const MESSAGES_HELPER_UNSIGNED_SHA256 = "ba9bdca9861827103612e92bd10e9975b8ffcba8330f0be7b0b938b0ddbad959";
+const MESSAGES_HELPER_SIZE = 502192;
+const MESSAGES_HELPER_MACH_O_UUID = "1CB7B0C1-258F-3D8C-BFBF-B8B2DC495E1E";
+const MESSAGES_HELPER_SOURCE_PATH = path.join(
+    repositoryRoot,
+    "packages/server/appResources/private-api/macos11/BlueBubblesHelper.dylib"
+);
 const OPTIONAL_BUNDLED_LICENSE_CONTENTS = "CocoaAsyncSocket fixture license\n";
 const OPTIONAL_BUNDLED_LICENSE = {
     spdx: "BSD-3-Clause",
@@ -78,9 +89,20 @@ const SIGNATURE_METADATA = [
     "Identifier=com.gator.server",
     "CodeDirectory v=20500 size=433 flags=0x10002(adhoc,runtime) hashes=3+7 location=embedded"
 ].join("\n");
+const MESSAGES_HELPER_SIGNATURE_METADATA = [
+    "Identifier=BlueBubblesHelper",
+    "CodeDirectory v=20500 size=433 flags=0x10000(runtime) hashes=3+7 location=embedded",
+    "Authority=Apple Development: Example (L7FS2LN3TW)",
+    "TeamIdentifier=L7FS2LN3TW",
+    "Timestamp=none"
+].join("\n");
 
 function successfulSignatureCommand(command, args) {
-    if (command === "/bin/sh") return SIGNATURE_METADATA;
+    if (command === "/bin/sh") {
+        return path.basename(String(args.at(-1) ?? "")) === "BlueBubblesHelper.dylib"
+            ? MESSAGES_HELPER_SIGNATURE_METADATA
+            : SIGNATURE_METADATA;
+    }
     if (command !== "/usr/bin/codesign") return undefined;
     if (args.includes("--entitlements")) {
         const targetName = path.basename(String(args.at(-1) ?? ""));
@@ -249,6 +271,14 @@ function fakePackage(outputDirectory = "mac-arm64") {
         fs.mkdirSync(path.dirname(target), { recursive: true });
         fs.writeFileSync(target, "fixture");
     }
+    const messagesHelperSource = fs.readFileSync(MESSAGES_HELPER_SOURCE_PATH);
+    assert.equal(messagesHelperSource.length, MESSAGES_HELPER_SIZE, "reviewed Messages helper fixture size changed");
+    assert.equal(
+        createHash("sha256").update(messagesHelperSource).digest("hex"),
+        MESSAGES_HELPER_SOURCE_BINARY_SHA256,
+        "reviewed Messages helper fixture digest changed"
+    );
+    fs.copyFileSync(MESSAGES_HELPER_SOURCE_PATH, path.join(app, MESSAGES_HELPER_PACKAGED_PATH));
     for (const policy of Object.values(NATIVE_LICENSE_POLICIES)) {
         fs.copyFileSync(
             path.join(repositoryRoot, ...policy.sourceFile.split("/")),
@@ -394,7 +424,7 @@ function fakePackage(outputDirectory = "mac-arm64") {
                           minimumMacOS: "26.0",
                           sdk: "27.0",
                           installName: "@rpath/BlueBubblesHelper.dylib",
-                          machOUuid: "0F42E702-059D-3297-A916-52BB411660D7",
+                          machOUuid: MESSAGES_HELPER_MACH_O_UUID,
                           helperRole: "messages",
                           helperProtocolVersion: 3,
                           sourceSignature: {
@@ -402,7 +432,7 @@ function fakePackage(outputDirectory = "mac-arm64") {
                               identifier: "BlueBubblesHelper",
                               teamIdentifier: "L7FS2LN3TW",
                               certificateSha1: "250D123DD98D8292B2CB88D9224F9CF88496494D",
-                              hardenedRuntime: false,
+                              hardenedRuntime: true,
                               entitlements: [],
                               verification: "valid"
                           },
@@ -410,10 +440,10 @@ function fakePackage(outputDirectory = "mac-arm64") {
                               status: "pinned-repository-bundle",
                               sourceRepository: "https://github.com/BlueBubblesApp/bluebubbles-helper.git",
                               sourceRevision: MESSAGES_HELPER_SOURCE_REVISION,
-                              sourceBundlePath:
-                                  "provenance/bluebubbles-helper/bluebubbles-helper-872669801fc4e4acf6b5ef4ffbd50f5c25164e68.bundle",
-                              sourceBundleSha256: "fd229e97b0be2a8384de5c29eb63893efa4b94e18940aa339f07429115e9f0fe",
-                              sourceBinarySha256: "a7d017f86cc4cce8e9b1af264ef7a6ceef40a8f4c387686b96497a01351a78d5"
+                              sourceBundlePath: MESSAGES_HELPER_SOURCE_BUNDLE_PATH,
+                              sourceBundleSha256: MESSAGES_HELPER_SOURCE_BUNDLE_SHA256,
+                              sourceBinarySha256: MESSAGES_HELPER_SOURCE_BINARY_SHA256,
+                              unsignedBuildSha256: MESSAGES_HELPER_UNSIGNED_SHA256
                           },
                           securityReview: { status: "source-reviewed" }
                       }
@@ -677,6 +707,69 @@ test("packaged Messages helper must have no entitlements and a valid nested sign
     );
 });
 
+test("local packaging rejects an altered Messages helper signing profile", () => {
+    const cases = [
+        {
+            name: "ad hoc signature",
+            metadata: [
+                "Identifier=BlueBubblesHelper",
+                "CodeDirectory v=20500 size=433 flags=0x10002(adhoc,runtime) hashes=3+7 location=embedded",
+                "TeamIdentifier=L7FS2LN3TW"
+            ].join("\n"),
+            expected: /must preserve its Apple Development signature/
+        },
+        {
+            name: "missing hardened runtime",
+            metadata: [
+                "Identifier=BlueBubblesHelper",
+                "CodeDirectory v=20500 size=433 flags=0x0(none) hashes=3+7 location=embedded",
+                "Authority=Apple Development: Example (L7FS2LN3TW)",
+                "TeamIdentifier=L7FS2LN3TW"
+            ].join("\n"),
+            expected: /Messages helper must enable the hardened runtime/
+        },
+        {
+            name: "wrong Apple Development Team ID",
+            metadata: [
+                "Identifier=BlueBubblesHelper",
+                "CodeDirectory v=20500 size=433 flags=0x10000(runtime) hashes=3+7 location=embedded",
+                "Authority=Apple Development: Example (OTHERTEAM2)",
+                "TeamIdentifier=OTHERTEAM2"
+            ].join("\n"),
+            expected: /must use the reviewed Apple Development Team ID/
+        }
+    ];
+
+    for (const signatureCase of cases) {
+        const { root } = fakePackage();
+        const run = (command, args) => {
+            if (
+                command === "/bin/sh" &&
+                path.basename(String(args.at(-1) ?? "")) === "BlueBubblesHelper.dylib"
+            ) {
+                return signatureCase.metadata;
+            }
+            const signatureResult = successfulSignatureCommand(command, args);
+            if (signatureResult !== undefined) return signatureResult;
+            throw new Error(`unexpected external verification before ${signatureCase.name} rejection: ${command}`);
+        };
+        assert.throws(() => verifyPackagedApp(root, { run }), signatureCase.expected, signatureCase.name);
+    }
+});
+
+test("local packaging rejects changed Messages helper bytes", () => {
+    const { root, app } = fakePackage();
+    const helper = path.join(app, MESSAGES_HELPER_PACKAGED_PATH);
+    const changed = fs.readFileSync(helper);
+    changed[0] ^= 0xff;
+    fs.writeFileSync(helper, changed);
+
+    assert.throws(
+        () => verifyPackagedApp(root, { run: signatureOnlyRun }),
+        /Messages helper bytes differ from the reviewed signed source helper/
+    );
+});
+
 test("a Developer-ID Messages helper must use the outer app Team ID", () => {
     const { root, app } = fakePackage();
     const outerTeam = "OUTERTEAM1";
@@ -685,7 +778,9 @@ test("a Developer-ID Messages helper must use the outer app Team ID", () => {
             const relative = path.relative(app, args.at(-1));
             const team = relative === MESSAGES_HELPER_PACKAGED_PATH ? "OTHERTEAM2" : outerTeam;
             return [
-                "Identifier=com.gator.server",
+                relative === MESSAGES_HELPER_PACKAGED_PATH
+                    ? "Identifier=BlueBubblesHelper"
+                    : "Identifier=com.gator.server",
                 "CodeDirectory v=20500 size=433 flags=0x10000(runtime) hashes=3+7 location=embedded",
                 "Authority=Developer ID Application: Example",
                 `TeamIdentifier=${team}`,

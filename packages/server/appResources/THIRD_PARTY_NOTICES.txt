@@ -32,11 +32,23 @@ BlueBubblesHelper 0.0.20 (Messages helper)
 License: Apache-2.0
 Packaged license: licenses/bluebubbles-helper-Apache-2.0.txt
 Historical upstream: https://github.com/BlueBubblesApp/bluebubbles-helper.git
-Exact source checkpoint: provenance/bluebubbles-helper/bluebubbles-helper-872669801fc4e4acf6b5ef4ffbd50f5c25164e68.bundle
+Exact source checkpoint: provenance/bluebubbles-helper/bluebubbles-helper-4a18c827e56027428ac5371c76369b6bbca3e939.bundle
+Signed binary SHA-256: 75fee2fe775ca4966450e92d1a0fd54846d9bf360e4db7f2af2312a6e24e9521
 
 Only the reviewed macOS Messages helper built from this exact source revision is included. The
 FaceTime helper and all historical helper binaries are excluded from the application package.
-Production injection remains disabled, so the included Messages artifact is inert.
+The prior admitted artifacts passed protocol-v3, one-to-one new-chat, and narrow JPEG/PNG/PDF
+upload checks. A separately gated plain-text caption passed one local Mac/Samsung development-client
+delivery check on 2026-09-20: one outgoing message contained the caption and one linked PDF
+attachment. The prior replacement added a separately gated, exact-target classic tapback command.
+That reaction path and read-only account status have since passed separate local acceptance gates.
+This source-reviewed and signed replacement includes vetted send-from-alias changes, bounded typing
+start/stop and incoming typing events, narrow voice attachment upload, fail-closed read-state
+acknowledgement, and a bounded macOS 27 STOP confirmation. Alias mutation remains off. Read-state is
+enabled only behind its separate exact-target live gate and has passed local packaged-Mac/Samsung
+state acceptance; typing retains its separate peer-visible exchange gate. It does not establish Developer-ID or
+Play-installed release acceptance. Broad helper mutations, general helper events, FaceTime, and
+public reinjection remain disabled.
 
 CocoaAsyncSocket 7.6.5
 ----------------------

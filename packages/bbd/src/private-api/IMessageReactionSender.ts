@@ -1,0 +1,83 @@
+import { PrivateApiTransportError, type PrivateApiTransport, type TransportResponse } from "./PrivateApiTransport";
+
+/** The first reaction slice excludes emoji, groups, and ambiguous multipart targets. */
+const CLASSIC_REACTION_TYPES = new Set([
+    "love",
+    "like",
+    "dislike",
+    "laugh",
+    "emphasize",
+    "question",
+    "-love",
+    "-like",
+    "-dislike",
+    "-laugh",
+    "-emphasize",
+    "-question"
+]);
+const ONE_TO_ONE_CHAT_GUID = /^(?:iMessage|any);-;.+$/;
+const hasControlCharacter = (value: string): boolean =>
+    Array.from(value).some(character => character.charCodeAt(0) < 32 || character.charCodeAt(0) === 127);
+
+export interface IMessageReactionRequest {
+    chatGuid: string;
+    messageGuid: string;
+    reactionType: string;
+    partIndex: number;
+    emoji?: string;
+}
+
+export interface IMessageReactionSender {
+    isConnected(): boolean;
+    sendReaction(input: IMessageReactionRequest): Promise<TransportResponse>;
+}
+
+/** A fixed-command view of the live Messages socket; never accepts a caller-selected action. */
+export class HelperIMessageReactionSender implements IMessageReactionSender {
+    readonly #transport: Pick<PrivateApiTransport, "isConnected" | "send">;
+
+    constructor(transport: Pick<PrivateApiTransport, "isConnected" | "send">) {
+        this.#transport = transport;
+    }
+
+    isConnected(): boolean {
+        return this.#transport.isConnected();
+    }
+
+    async sendReaction(input: IMessageReactionRequest): Promise<TransportResponse> {
+        const validChat =
+            typeof input.chatGuid === "string" &&
+            ONE_TO_ONE_CHAT_GUID.test(input.chatGuid) &&
+            !hasControlCharacter(input.chatGuid) &&
+            Buffer.byteLength(input.chatGuid, "utf8") <= 1024 &&
+            Buffer.from(input.chatGuid, "utf8").toString("utf8") === input.chatGuid;
+        const validTarget =
+            typeof input.messageGuid === "string" &&
+            input.messageGuid.length > 0 &&
+            input.messageGuid.trim() === input.messageGuid &&
+            !hasControlCharacter(input.messageGuid) &&
+            Buffer.byteLength(input.messageGuid, "utf8") <= 1024 &&
+            Buffer.from(input.messageGuid, "utf8").toString("utf8") === input.messageGuid;
+        if (
+            !validChat ||
+            !validTarget ||
+            input.partIndex !== 0 ||
+            !CLASSIC_REACTION_TYPES.has(input.reactionType) ||
+            input.emoji !== undefined
+        ) {
+            throw new PrivateApiTransportError("not_dispatched", "iMessage reaction input is invalid");
+        }
+        if (!this.#transport.isConnected()) {
+            throw new PrivateApiTransportError("not_dispatched", "iMessage reaction helper is unavailable");
+        }
+        return this.#transport.send({
+            action: "send-narrow-reaction",
+            data: {
+                chatGuid: input.chatGuid,
+                selectedMessageGuid: input.messageGuid,
+                partIndex: 0,
+                reactionType: input.reactionType
+            }
+        });
+    }
+}

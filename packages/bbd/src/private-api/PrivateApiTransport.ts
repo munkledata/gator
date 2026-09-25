@@ -38,7 +38,11 @@ export type PrivateApiDispatchState = "not_dispatched" | "outcome_unknown";
  * acknowledgement was lost or timed out, so the helper may already have performed the action.
  */
 export class PrivateApiTransportError extends Error {
-    constructor(readonly dispatchState: PrivateApiDispatchState, message: string, cause?: unknown) {
+    constructor(
+        readonly dispatchState: PrivateApiDispatchState,
+        message: string,
+        cause?: unknown
+    ) {
         super(message, { cause });
         this.name = "PrivateApiTransportError";
     }
@@ -63,10 +67,14 @@ export interface PrivateApiTransportStatus {
     connected: boolean;
 }
 
+export type FramedUdsRendezvousPublication = "socket-and-secret" | "socket-only";
+
 export interface FramedUdsTransportOptions {
     socketPath: string;
     /** Shared secret the dylib must present in its handshake. */
     secret: string;
+    /** Persist both fields by default; select socket-only only for a caller designed for that shape. */
+    rendezvousPublication?: FramedUdsRendezvousPublication;
     /** Exact helper role admitted on this socket. */
     expectedProcess: HelperHandshake["process"];
     /** Exact role-scoped authority for the shared generic socket + rendezvous paths. */
@@ -88,8 +96,7 @@ const PRIVATE_API_INVALID_REQUEST_MESSAGE =
     "the private API request was not dispatched because its envelope is invalid";
 const PRIVATE_API_START_CANCELLED_MESSAGE =
     "private-api transport startup was cancelled because the transport is stopping";
-const PRIVATE_API_EVENT_DRAIN_INCOMPLETE_MESSAGE =
-    "private-api event handler shutdown did not complete";
+const PRIVATE_API_EVENT_DRAIN_INCOMPLETE_MESSAGE = "private-api event handler shutdown did not complete";
 export const PRIVATE_API_HANDSHAKE_TIMEOUT_MS = 30_000;
 const PRIVATE_API_EVENT_DRAIN_TIMEOUT_MS = 5_000;
 const PRIVATE_API_LIFECYCLE_DEADLINE_MS = 30_000;
@@ -211,6 +218,7 @@ async function settlesWithin(tasks: readonly Promise<void>[], timeoutMs: number)
 export class FramedUdsTransport implements PrivateApiTransport {
     readonly #socketPath: string;
     readonly #secret: string;
+    readonly #rendezvousPublication: FramedUdsRendezvousPublication;
     readonly #expectedProcess: HelperHandshake["process"];
     readonly #artifactOwnership: PrivateApiArtifactOwnership;
     readonly #logger: Logger;
@@ -230,6 +238,10 @@ export class FramedUdsTransport implements PrivateApiTransport {
     constructor(opts: FramedUdsTransportOptions) {
         this.#socketPath = opts.socketPath;
         this.#secret = opts.secret;
+        this.#rendezvousPublication = opts.rendezvousPublication ?? "socket-and-secret";
+        if (this.#rendezvousPublication !== "socket-and-secret" && this.#rendezvousPublication !== "socket-only") {
+            throw new RangeError("private API rendezvous publication must be socket-and-secret or socket-only");
+        }
         if (opts.expectedProcess !== "messages" && opts.expectedProcess !== "facetime") {
             throw new RangeError("private API expected process must be messages or facetime");
         }
@@ -302,9 +314,7 @@ export class FramedUdsTransport implements PrivateApiTransport {
                 }
                 this.#logSafely("warn", `private-api transport ${kind} deadline expired`);
                 reject(
-                    new Error(
-                        `private-api transport ${kind} deadline expired; physical lifecycle work remains fenced`
-                    )
+                    new Error(`private-api transport ${kind} deadline expired; physical lifecycle work remains fenced`)
                 );
             }, this.#lifecycleDeadlineMs);
 
@@ -348,7 +358,7 @@ export class FramedUdsTransport implements PrivateApiTransport {
                     this.#logSafely(
                         "warn",
                         `private-api transport ${command.kind} settled after caller deadline; ` +
-                        `outcome=failed; ${formatSafeErrorMetadata(error)}`
+                            `outcome=failed; ${formatSafeErrorMetadata(error)}`
                     );
                 }
                 command.reject(error);
@@ -463,18 +473,12 @@ export class FramedUdsTransport implements PrivateApiTransport {
             // send(); such re-entry then fails as not dispatched.
             this.#revokeClients(reason);
         } catch (error) {
-            this.#logSafely(
-                "warn",
-                `private-api client revocation failed; ${formatSafeErrorMetadata(error)}`
-            );
+            this.#logSafely("warn", `private-api client revocation failed; ${formatSafeErrorMetadata(error)}`);
         }
         try {
             this.#closeEventAdmission(generation);
         } catch (error) {
-            this.#logSafely(
-                "warn",
-                `private-api event revocation failed; ${formatSafeErrorMetadata(error)}`
-            );
+            this.#logSafely("warn", `private-api event revocation failed; ${formatSafeErrorMetadata(error)}`);
         }
     }
 
@@ -494,14 +498,16 @@ export class FramedUdsTransport implements PrivateApiTransport {
     }
 
     /**
-     * Commit the exact socket path + secret into the role's fixed 0600 rendezvous file. The
-     * ownership manager publishes only its metadata and SHA-256; receipt bytes never contain the
-     * path or secret. Failure is fatal so helper injection cannot start without owned rendezvous.
+     * Commit the configured fields into the role's fixed 0600 rendezvous file. The ownership
+     * manager publishes only its metadata and SHA-256; receipt bytes never contain the path or
+     * secret. Failure is fatal so helper injection cannot start without owned rendezvous.
      */
     async #writeHandshakeFile(): Promise<void> {
-        this.#artifactOwnership.publishHandshake(
-            JSON.stringify({ socketPath: this.#socketPath, secret: this.#secret })
-        );
+        const rendezvous =
+            this.#rendezvousPublication === "socket-only"
+                ? { socketPath: this.#socketPath }
+                : { socketPath: this.#socketPath, secret: this.#secret };
+        this.#artifactOwnership.publishHandshake(JSON.stringify(rendezvous));
         this.#logSafely("info", "private-api handshake file written");
     }
 
@@ -524,7 +530,7 @@ export class FramedUdsTransport implements PrivateApiTransport {
         if (previousCandidate) this.#discardCandidate(previousCandidate);
         this.#armHandshakeDeadline(connection);
 
-        socket.on("data", (chunk) => {
+        socket.on("data", chunk => {
             if (!this.#ownsConnection(connection)) return;
             try {
                 for (const message of connection.decoder.push(chunk)) {
@@ -549,7 +555,7 @@ export class FramedUdsTransport implements PrivateApiTransport {
             this.#activeClient = null;
             this.#txn.rejectAll(new Error("helper disconnected"));
         });
-        socket.on("error", (error) => {
+        socket.on("error", error => {
             if (!this.#ownsConnection(connection)) return;
             this.#logSafely("debug", `private-api client socket error; ${formatSafeErrorMetadata(error)}`);
         });
@@ -718,9 +724,7 @@ export class FramedUdsTransport implements PrivateApiTransport {
 
     send(request: TransportRequest, timeoutMs?: number): Promise<TransportResponse> {
         if (!isValidTransportRequest(request)) {
-            return Promise.reject(
-                new PrivateApiTransportError("not_dispatched", PRIVATE_API_INVALID_REQUEST_MESSAGE)
-            );
+            return Promise.reject(new PrivateApiTransportError("not_dispatched", PRIVATE_API_INVALID_REQUEST_MESSAGE));
         }
         const connection = this.#activeClient;
         if (!connection?.authenticated) {
@@ -734,9 +738,7 @@ export class FramedUdsTransport implements PrivateApiTransport {
             pending = this.#txn.create(transactionId, timeoutMs);
         } catch (error) {
             if (error instanceof TransactionCapacityError) {
-                return Promise.reject(
-                    new PrivateApiTransportError("not_dispatched", PRIVATE_API_CAPACITY_MESSAGE)
-                );
+                return Promise.reject(new PrivateApiTransportError("not_dispatched", PRIVATE_API_CAPACITY_MESSAGE));
             }
             return Promise.reject(
                 new PrivateApiTransportError("not_dispatched", "helper request could not be admitted", error)
@@ -787,7 +789,8 @@ export class FramedUdsTransport implements PrivateApiTransport {
     /** Non-secret retained state for the owning lifecycle service's health reporter. */
     status(): PrivateApiTransportStatus {
         return {
-            listening: this.#acceptingConnections &&
+            listening:
+                this.#acceptingConnections &&
                 this.#server?.listening === true &&
                 this.#artifactOwnership.ownsListeningSocket(),
             connected: this.#activeClient?.authenticated === true

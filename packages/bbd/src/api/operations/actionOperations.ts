@@ -32,6 +32,19 @@ import { isRcsChatGuid } from "../../rcs/rcsMapping";
 import type { RcsSidecarConversation } from "../../rcs/rcsTypes";
 import type { RcsMediaDispatchGate } from "../attachmentUploadRoutes";
 import { RcsUnavailableError } from "./rcsOperations";
+import { IMessageNewChatInputSchema } from "../../private-api/IMessageNewChatCreator";
+import {
+    IMessageReadStateInvalidTargetError,
+    IMessageReadStateUnavailableError,
+    isValidIMessageReadStateGuid,
+    type IMessageReadStateSender
+} from "../../private-api/IMessageReadStateSender";
+import {
+    IMessageTypingInvalidTargetError,
+    IMessageTypingUnavailableError,
+    isValidIMessageTypingGuid,
+    type IMessageTypingSender
+} from "../../private-api/IMessageTypingSender";
 
 const RcsAttemptGuidSchema = z
     .string()
@@ -84,8 +97,76 @@ const NewChatResultSchema = z.union([
         })
         .strict()
 ]);
+const IMESSAGE_NEW_CHAT_UNAVAILABLE_ERROR = {
+    status: 503,
+    type: "imessage_new_chat_unavailable",
+    retryable: true,
+    description: "The narrow iMessage new-chat helper is not admitted or is disconnected.",
+    exampleMessage: "iMessage new-chat helper is temporarily unavailable",
+    fallbackMessage: "iMessage new-chat helper is temporarily unavailable"
+} as const satisfies OperationErrorContract;
 const StartedTypingResultSchema = z.object({ typing: z.literal(true) }).strict();
 const StoppedTypingResultSchema = z.object({ typing: z.literal(false) }).strict();
+const IMESSAGE_TYPING_ERRORS = [
+    {
+        status: 400,
+        type: "imessage_typing_invalid_target",
+        retryable: false,
+        description: "The target is not an existing one-to-one iMessage chat or its GUID is malformed.",
+        fallbackMessage: "The iMessage typing target is invalid or unavailable"
+    },
+    {
+        status: 503,
+        type: "imessage_typing_unavailable",
+        retryable: true,
+        description: "No typing command was dispatched because the narrow helper is disabled or disconnected.",
+        fallbackMessage: "iMessage typing is temporarily unavailable"
+    },
+    {
+        status: 409,
+        type: "imessage_typing_rejected",
+        retryable: false,
+        description: "The helper rejected the fixed typing command.",
+        fallbackMessage: "The iMessage typing command was rejected"
+    },
+    {
+        status: 409,
+        type: "imessage_typing_outcome_unknown",
+        retryable: false,
+        description: "A typing command may have run, but its acknowledgement was lost.",
+        fallbackMessage: "The iMessage typing outcome is unknown"
+    }
+] as const satisfies readonly OperationErrorContract[];
+const IMESSAGE_READ_STATE_ERRORS = [
+    {
+        status: 400,
+        type: "imessage_read_state_invalid_target",
+        retryable: false,
+        description: "The target is not an existing one-to-one iMessage chat or its GUID is malformed.",
+        fallbackMessage: "The iMessage read-state target is invalid or unavailable"
+    },
+    {
+        status: 503,
+        type: "imessage_read_state_unavailable",
+        retryable: true,
+        description: "No read-state command was dispatched because the narrow helper is disabled or disconnected.",
+        fallbackMessage: "iMessage read state is temporarily unavailable"
+    },
+    {
+        status: 409,
+        type: "imessage_read_state_rejected",
+        retryable: false,
+        description: "The helper rejected the fixed read-state command.",
+        fallbackMessage: "The iMessage read-state command was rejected"
+    },
+    {
+        status: 409,
+        type: "imessage_read_state_outcome_unknown",
+        retryable: false,
+        description: "A read-state command may have run, but its acknowledgement was lost.",
+        fallbackMessage: "The iMessage read-state outcome is unknown"
+    }
+] as const satisfies readonly OperationErrorContract[];
 const ReadResultSchema = z.object({ read: z.literal(true) }).strict();
 const UnsentResultSchema = z.object({ unsent: z.literal(true) }).strict();
 const LeftResultSchema = z.object({ left: z.literal(true) }).strict();
@@ -366,6 +447,10 @@ export interface RcsChatCache {
 
 export interface ActionOperationDeps {
     sender: MessageSender;
+    /** Independently gated fixed-action iMessage read/unread command; never the broad MessageSender. */
+    imessageReadState?: IMessageReadStateSender;
+    /** Independently gated fixed-action iMessage typing command; never the broad MessageSender. */
+    imessageTyping?: IMessageTypingSender;
     /** Read-only chat.db reader — used to return the updated chat after a group mutation. */
     chatReader: ChatBackReader;
     /**
@@ -519,6 +604,44 @@ export function buildActionOperations(deps: ActionOperationDeps): Operation[] {
         mediaDispatchGate: deps.rcsMediaDispatchGate,
         onRcsSendError: deps.onRcsSendError
     });
+    const setIMessageTyping = async (chatGuid: string, active: boolean): Promise<void> => {
+        if (!isValidIMessageTypingGuid(chatGuid)) throw new IMessageTypingInvalidTargetError();
+        const typing = deps.imessageTyping;
+        if (!typing?.isConnected()) throw new IMessageTypingUnavailableError();
+        // The read-only chat.db preflight avoids dispatching to unknown, SMS, or group chats.
+        // The native helper must repeat exact-existing-chat validation at dispatch time.
+        const chat = deps.chatReader.getChatByGuid(chatGuid);
+        if (
+            chat?.["guid"] !== chatGuid ||
+            chat["service_name"] !== "iMessage" ||
+            Number(chat["style"]) !== 45
+        ) {
+            throw new IMessageTypingInvalidTargetError();
+        }
+        await typing.setTyping(chatGuid, active);
+    };
+    const setIMessageReadState = async (chatGuid: string, read: boolean): Promise<void> => {
+        if (!isValidIMessageReadStateGuid(chatGuid)) throw new IMessageReadStateInvalidTargetError();
+        const readState = deps.imessageReadState;
+        if (!readState?.isConnected()) throw new IMessageReadStateUnavailableError();
+        // The read-only chat.db preflight avoids dispatching to unknown, SMS, or group chats.
+        // The native helper repeats exact-existing-chat validation before changing Messages.
+        let chat: Record<string, unknown> | undefined;
+        try {
+            chat = deps.chatReader.getChatByGuid(chatGuid);
+        } catch {
+            // A failed read cannot prove the exact target, so nothing is dispatched.
+            throw new IMessageReadStateUnavailableError();
+        }
+        if (
+            chat?.["guid"] !== chatGuid ||
+            chat["service_name"] !== "iMessage" ||
+            Number(chat["style"]) !== 45
+        ) {
+            throw new IMessageReadStateInvalidTargetError();
+        }
+        await readState.setReadState(chatGuid, read);
+    };
     const requirePerformedMessagingMutation = (result: MessagingMutationResult): void => {
         if (result.kind === "performed") return;
         if (result.kind === "unsupported") {
@@ -667,10 +790,40 @@ export function buildActionOperations(deps: ActionOperationDeps): Operation[] {
                         path: ["addresses"],
                         message: "RCS chat creation requires exactly one address"
                     });
+                } else if ((input.service ?? "").toUpperCase() !== "RCS") {
+                    const parsed = IMessageNewChatInputSchema.safeParse({
+                        addresses: input.addresses,
+                        service: input.service,
+                        message: input.message,
+                        tempGuid: input.tempGuid
+                    });
+                    if (!parsed.success) {
+                        for (const issue of parsed.error.issues) {
+                            context.addIssue({
+                                code: z.ZodIssueCode.custom,
+                                path: issue.path,
+                                message: issue.message
+                            });
+                        }
+                    }
+                    if (input.method !== undefined && input.method !== "private-api") {
+                        context.addIssue({
+                            code: z.ZodIssueCode.custom,
+                            path: ["method"],
+                            message: "iMessage new-chat supports only the reviewed helper method"
+                        });
+                    }
+                    if (input.clientAttemptGeneration !== undefined) {
+                        context.addIssue({
+                            code: z.ZodIssueCode.custom,
+                            path: ["clientAttemptGeneration"],
+                            message: "clientAttemptGeneration is reserved for RCS"
+                        });
+                    }
                 }
             }),
             outputSchema: NewChatResultSchema,
-            errors: actionOperationErrors("new-chat"),
+            errors: actionOperationErrors("new-chat", [IMESSAGE_NEW_CHAT_UNAVAILABLE_ERROR]),
             examples: [
                 {
                     name: "created-rcs-chat",
@@ -689,9 +842,15 @@ export function buildActionOperations(deps: ActionOperationDeps): Operation[] {
                     }
                 }
             ],
-            summary: "Create an RCS chat; iMessage chat creation requires the retired Private API",
+            summary: "Create an RCS chat or, when separately admitted, one plain one-to-one iMessage chat",
             handler: (_ctx, input) => {
                 validateSendAttemptInput(input.tempGuid, input.clientAttemptGeneration);
+                if ((input.service ?? "").toUpperCase() !== "RCS" && !deps.idempotency) {
+                    throw new IdempotencyCacheError(
+                        "idempotency_persistence_unavailable",
+                        "durable iMessage new-chat retry protection is unavailable"
+                    );
+                }
                 // Service classification and bridge admission occur before the durable tempGuid
                 // reservation. The bound gateway dispatch owns conversation creation/caching and
                 // the initial message's uncertain-outcome rule.
@@ -899,7 +1058,22 @@ export function buildActionOperations(deps: ActionOperationDeps): Operation[] {
                 .refine(v => /^-?emoji$/i.test(v.reactionType) || v.reactionEmoji === undefined, {
                     message: 'reactionEmoji is only valid when reactionType is "emoji" or "-emoji"',
                     path: ["reactionEmoji"]
-                }),
+                })
+                .refine(
+                    v =>
+                        isRcsChatGuid(v.chatGuid) ||
+                        (/^(?:iMessage|any);-;.+$/.test(v.chatGuid) &&
+                            !Array.from(v.chatGuid).some(
+                                character => character.charCodeAt(0) < 32 || character.charCodeAt(0) === 127
+                            ) &&
+                            v.partIndex === 0 &&
+                            v.reactionEmoji === undefined &&
+                            /^(?:-?)(?:love|like|dislike|laugh|emphasize|question)$/.test(v.reactionType)),
+                    {
+                        message: "iMessage reactions require a one-to-one chat, exact part zero, and a classic tapback",
+                        path: ["reactionType"]
+                    }
+                ),
             outputSchema: SendResultSchema,
             errors: actionOperationErrors("send-reaction", [UNSUPPORTED_RCS_REACTION_ERROR]),
             examples: [
@@ -913,7 +1087,7 @@ export function buildActionOperations(deps: ActionOperationDeps): Operation[] {
                     output: { guid: "example-message-guid", viaPrivateApi: false }
                 }
             ],
-            summary: "Send an RCS reaction; iMessage reactions require the retired Private API",
+            summary: "Send an RCS reaction or a separately gated classic iMessage tapback on exact part zero",
             handler: async (_ctx, input) => {
                 return requirePerformedMessagingReaction(await messagingGateway.sendReaction({
                     chatGuid: input.chatGuid,
@@ -931,7 +1105,7 @@ export function buildActionOperations(deps: ActionOperationDeps): Operation[] {
             auth: true,
             input: z.object({ guid: z.string().min(1) }),
             outputSchema: StartedTypingResultSchema,
-            errors: actionOperationErrors("start-typing"),
+            errors: actionOperationErrors("start-typing", IMESSAGE_TYPING_ERRORS),
             examples: [
                 {
                     name: "rcs-typing-started",
@@ -939,9 +1113,13 @@ export function buildActionOperations(deps: ActionOperationDeps): Operation[] {
                     output: { typing: true }
                 }
             ],
-            summary: "Start an RCS typing indicator; iMessage typing requires the retired Private API",
+            summary: "Start RCS typing or separately gated typing in an existing one-to-one iMessage chat",
             handler: async (_ctx, input) => {
-                requirePerformedMessagingMutation(await messagingGateway.setTyping(input.guid, true));
+                if (isRcsChatGuid(input.guid)) {
+                    requirePerformedMessagingMutation(await messagingGateway.setTyping(input.guid, true));
+                } else {
+                    await setIMessageTyping(input.guid, true);
+                }
                 return { typing: true as const };
             }
         }),
@@ -952,10 +1130,14 @@ export function buildActionOperations(deps: ActionOperationDeps): Operation[] {
             auth: true,
             input: z.object({ guid: z.string().min(1) }),
             outputSchema: StoppedTypingResultSchema,
-            errors: [UNSUPPORTED_RCS_ACTION_ERRORS["stop-typing"]],
-            summary: "Retired iMessage compatibility route; RCS stop-typing is unsupported",
+            errors: [UNSUPPORTED_RCS_ACTION_ERRORS["stop-typing"], ...IMESSAGE_TYPING_ERRORS],
+            summary: "Stop separately gated typing in an existing one-to-one iMessage chat; RCS stop is unsupported",
             handler: async (_ctx, input) => {
-                requirePerformedMessagingMutation(await messagingGateway.setTyping(input.guid, false));
+                if (isRcsChatGuid(input.guid)) {
+                    requirePerformedMessagingMutation(await messagingGateway.setTyping(input.guid, false));
+                } else {
+                    await setIMessageTyping(input.guid, false);
+                }
                 return { typing: false as const };
             }
         }),
@@ -966,7 +1148,7 @@ export function buildActionOperations(deps: ActionOperationDeps): Operation[] {
             auth: true,
             input: z.object({ guid: z.string().min(1) }),
             outputSchema: ReadResultSchema,
-            errors: actionOperationErrors("mark-chat-read"),
+            errors: actionOperationErrors("mark-chat-read", IMESSAGE_READ_STATE_ERRORS),
             examples: [
                 {
                     name: "rcs-marked-read",
@@ -974,9 +1156,13 @@ export function buildActionOperations(deps: ActionOperationDeps): Operation[] {
                     output: { read: true }
                 }
             ],
-            summary: "Mark an RCS chat read; iMessage read mutation requires the retired Private API",
+            summary: "Mark an RCS chat read or use the separately gated read state of an existing one-to-one iMessage chat",
             handler: async (_ctx, input) => {
-                requirePerformedMessagingMutation(await messagingGateway.setReadState(input.guid, true));
+                if (isRcsChatGuid(input.guid)) {
+                    requirePerformedMessagingMutation(await messagingGateway.setReadState(input.guid, true));
+                } else {
+                    await setIMessageReadState(input.guid, true);
+                }
                 return { read: true as const };
             }
         }),
@@ -1105,10 +1291,14 @@ export function buildActionOperations(deps: ActionOperationDeps): Operation[] {
             auth: true,
             input: z.object({ guid: z.string().min(1) }),
             outputSchema: UnreadResultSchema,
-            errors: [UNSUPPORTED_RCS_ACTION_ERRORS["mark-chat-unread"]],
-            summary: "Retired Private API compatibility route; RCS mark-unread is unsupported",
+            errors: [UNSUPPORTED_RCS_ACTION_ERRORS["mark-chat-unread"], ...IMESSAGE_READ_STATE_ERRORS],
+            summary: "Mark an existing one-to-one iMessage chat unread; RCS mark-unread is unsupported",
             handler: async (_ctx, input) => {
-                requirePerformedMessagingMutation(await messagingGateway.setReadState(input.guid, false));
+                if (isRcsChatGuid(input.guid)) {
+                    requirePerformedMessagingMutation(await messagingGateway.setReadState(input.guid, false));
+                } else {
+                    await setIMessageReadState(input.guid, false);
+                }
                 return { unread: true as const };
             }
         }),

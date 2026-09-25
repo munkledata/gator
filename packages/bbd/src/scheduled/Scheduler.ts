@@ -1,7 +1,7 @@
 import type { Logger } from "../core/logger";
 import type { HealthStatus } from "../core/lifecycle";
 import { formatSafeErrorMetadata } from "../core/safeError";
-import { messageDispatchMayHaveOccurred, type MessageSender } from "../messaging/MessageSender";
+import { messageDispatchMayHaveOccurred, type AttachmentStager, type MessageSender } from "../messaging/MessageSender";
 import type { IdempotencyCache, IdempotencyLease } from "../messaging/IdempotencyCache";
 import { idempotencyFingerprint } from "../messaging/idempotencyFingerprint";
 import {
@@ -11,6 +11,7 @@ import {
     type ScheduledMessage,
     type ScheduledMessageStore
 } from "./ScheduledMessage";
+import { validateNarrowScheduledAttachment } from "./NarrowScheduledAttachment";
 
 export interface SchedulerOptions {
     /** How often to check for due messages. */
@@ -24,6 +25,11 @@ export interface SchedulerOptions {
     onChange?: () => void | Promise<void>;
     /** Maximum time to await the best-effort post-persistence live-client notification. */
     changeNotificationTimeoutMs?: number;
+    /** Bounded staging and admission for the fixed scheduled attachment command. */
+    attachmentStager?: AttachmentStager;
+    isExistingOneToOneIMessageChat?: (chatGuid: string) => boolean;
+    supportsNarrowPdf?: () => boolean;
+    supportsNarrowCaption?: () => boolean;
 }
 
 const DEFAULT_CHANGE_NOTIFICATION_TIMEOUT_MS = 5_000;
@@ -82,6 +88,10 @@ export class Scheduler {
     readonly #idempotency?: IdempotencyCache<unknown>;
     readonly #onChange?: () => void | Promise<void>;
     readonly #changeNotificationTimeoutMs: number;
+    readonly #attachmentStager?: AttachmentStager;
+    readonly #isExistingOneToOneIMessageChat?: (chatGuid: string) => boolean;
+    readonly #supportsNarrowPdf?: () => boolean;
+    readonly #supportsNarrowCaption?: () => boolean;
     #timer: { handle: NodeJS.Timeout; owner: SchedulerStartCommand } | undefined;
     #stopping = false;
     #lifecycleTail: Promise<void> = Promise.resolve();
@@ -103,8 +113,11 @@ export class Scheduler {
         this.#healthNow = opts.healthNow ?? (() => performance.now());
         this.#idempotency = opts.idempotency;
         this.#onChange = opts.onChange;
-        this.#changeNotificationTimeoutMs =
-            opts.changeNotificationTimeoutMs ?? DEFAULT_CHANGE_NOTIFICATION_TIMEOUT_MS;
+        this.#changeNotificationTimeoutMs = opts.changeNotificationTimeoutMs ?? DEFAULT_CHANGE_NOTIFICATION_TIMEOUT_MS;
+        this.#attachmentStager = opts.attachmentStager;
+        this.#isExistingOneToOneIMessageChat = opts.isExistingOneToOneIMessageChat;
+        this.#supportsNarrowPdf = opts.supportsNarrowPdf;
+        this.#supportsNarrowCaption = opts.supportsNarrowCaption;
         if (
             !Number.isSafeInteger(this.#changeNotificationTimeoutMs) ||
             this.#changeNotificationTimeoutMs <= 0 ||
@@ -228,23 +241,13 @@ export class Scheduler {
         this.#logSafely("error", () => `scheduler: timer tick failed; ${formatSafeErrorMetadata(error)}`);
     }
 
-    #recordTimerTickSettlement(
-        owner: SchedulerStartCommand,
-        revision: number,
-        failed: boolean
-    ): void {
+    #recordTimerTickSettlement(owner: SchedulerStartCommand, revision: number, failed: boolean): void {
         if (!this.#ownsGeneration(owner) || this.#timer?.owner !== owner) return;
         if (failed) {
-            this.#timerTickFailureRevision = Math.max(
-                this.#timerTickFailureRevision ?? revision,
-                revision
-            );
+            this.#timerTickFailureRevision = Math.max(this.#timerTickFailureRevision ?? revision, revision);
             return;
         }
-        if (
-            this.#timerTickFailureRevision !== null &&
-            revision > this.#timerTickFailureRevision
-        ) {
+        if (this.#timerTickFailureRevision !== null && revision > this.#timerTickFailureRevision) {
             this.#timerTickFailureRevision = null;
         }
     }
@@ -453,6 +456,90 @@ export class Scheduler {
         return { key, fingerprint };
     }
 
+    async #sendNarrowScheduledAttachment(msg: ScheduledMessage, attachmentData: string): Promise<void> {
+        if (!msg.attachmentName || msg.method !== "narrow-attachment" || !this.#attachmentStager) {
+            throw new Error("scheduled narrow attachment admission is unavailable");
+        }
+        if (!this.#isExistingOneToOneIMessageChat?.(msg.chatGuid)) {
+            throw new Error("scheduled attachment target is no longer an existing one-to-one iMessage chat");
+        }
+        if (
+            !this.#sender.canSendNarrowAttachment() ||
+            (msg.attachmentName.toLowerCase().endsWith(".pdf") && this.#supportsNarrowPdf?.() !== true) ||
+            (msg.text.length > 0 && this.#supportsNarrowCaption?.() !== true)
+        ) {
+            throw new Error("scheduled iMessage attachment capability is unavailable");
+        }
+        const bytes = validateNarrowScheduledAttachment({
+            chatGuid: msg.chatGuid,
+            text: msg.text,
+            attachmentName: msg.attachmentName,
+            attachmentData,
+            schedule: msg.schedule,
+            subject: msg.subject,
+            effectId: msg.effectId,
+            selectedMessageGuid: msg.selectedMessageGuid,
+            partIndex: msg.partIndex
+        });
+        const staged = await this.#attachmentStager.stage(msg.attachmentName, bytes);
+        let preserve = false;
+        try {
+            await staged.prepareForHandoff();
+            try {
+                // Staging awaits disk/capacity work; target and helper admission can change meanwhile.
+                if (
+                    !this.#isExistingOneToOneIMessageChat?.(msg.chatGuid) ||
+                    !this.#sender.canSendNarrowAttachment() ||
+                    (msg.attachmentName.toLowerCase().endsWith(".pdf") && this.#supportsNarrowPdf?.() !== true) ||
+                    (msg.text.length > 0 && this.#supportsNarrowCaption?.() !== true)
+                ) {
+                    throw new Error("scheduled iMessage attachment admission changed before dispatch");
+                }
+                await this.#sender.sendNarrowAttachmentFile({
+                    chatGuid: msg.chatGuid,
+                    filePath: staged.filePath,
+                    ...(msg.text.length > 0 ? { message: msg.text } : {})
+                });
+                preserve = true;
+                await staged
+                    .preserve()
+                    .catch(error =>
+                        this.#logSafely(
+                            "error",
+                            () =>
+                                `scheduler: acknowledged attachment staging retention failed; ${formatSafeErrorMetadata(error)}`
+                        )
+                    );
+            } catch (error) {
+                if (messageDispatchMayHaveOccurred(error)) {
+                    preserve = true;
+                    await staged
+                        .preserve()
+                        .catch(cleanupError =>
+                            this.#logSafely(
+                                "error",
+                                () =>
+                                    `scheduler: uncertain attachment staging retention failed; ${formatSafeErrorMetadata(cleanupError)}`
+                            )
+                        );
+                }
+                throw error;
+            }
+        } finally {
+            if (!preserve) {
+                await staged
+                    .discard()
+                    .catch(error =>
+                        this.#logSafely(
+                            "error",
+                            () =>
+                                `scheduler: unsent attachment staging discard failed; ${formatSafeErrorMetadata(error)}`
+                        )
+                    );
+            }
+        }
+    }
+
     #confirmCompleted(parts: CompletedScheduledPart[]): void {
         for (const part of parts) {
             try {
@@ -462,8 +549,7 @@ export class Scheduler {
                 // a conservative capacity leak, never permission to redispatch the message.
                 this.#logSafely(
                     "error",
-                    () =>
-                        `scheduler: ledger finalization failed; provisional=true; ${formatSafeErrorMetadata(error)}`
+                    () => `scheduler: ledger finalization failed; provisional=true; ${formatSafeErrorMetadata(error)}`
                 );
             }
         }
@@ -483,10 +569,7 @@ export class Scheduler {
             });
             const deadlineExpired = await Promise.race([notification.then(() => false), deadline]);
             if (deadlineExpired) {
-                this.#logSafely(
-                    "error",
-                    () => "scheduler: change notification deadline expired; persisted=true"
-                );
+                this.#logSafely("error", () => "scheduler: change notification deadline expired; persisted=true");
             }
         } catch (error) {
             this.#logSafely(
@@ -498,7 +581,11 @@ export class Scheduler {
         }
     }
 
-    #matchesTerminalIntent(current: ScheduledMessage | undefined, claimed: ScheduledMessage, intent: TerminalIntent): boolean {
+    #matchesTerminalIntent(
+        current: ScheduledMessage | undefined,
+        claimed: ScheduledMessage,
+        intent: TerminalIntent
+    ): boolean {
         if (!current || current.id !== claimed.id) return false;
         if (intent.kind === "sent") {
             return (
@@ -522,10 +609,7 @@ export class Scheduler {
         );
     }
 
-    async #persistTerminal(
-        claimed: ScheduledMessage,
-        intent: TerminalIntent
-    ): Promise<TerminalPersistenceOutcome> {
+    async #persistTerminal(claimed: ScheduledMessage, intent: TerminalIntent): Promise<TerminalPersistenceOutcome> {
         let applied: ScheduledMessage | null;
         try {
             if (intent.kind === "sent") {
@@ -644,50 +728,24 @@ export class Scheduler {
                 // Carry the stored send fidelity (subject/effect/reply/partIndex) and chosen
                 // transport into the send. The store rejects unknown persisted method values before
                 // dispatch; a genuinely absent method keeps the sender's normal Private-API-first behavior.
-                const method = msg.method;
+                const method = msg.method === "narrow-attachment" ? undefined : msg.method;
                 if (msg.attachmentName) {
-                    // Attachment (#557): claim captured the base64 bytes with the exact row that
-                    // became `sending`; they remain outside the public domain object. Subject/effect/
-                    // reply ride WITH the attachment; a non-empty `text` follows as a plain caption
-                    // bubble. The validation above ensures this Private-API-only path never overrides
-                    // an AppleScript request.
+                    // Only the separately admitted narrow mode may dispatch a stored attachment.
+                    // Legacy private-api rows remain inert; captions go in the SAME message.
+                    if (msg.method !== "narrow-attachment") {
+                        throw new Error("legacy scheduled attachment transport is retired");
+                    }
                     const data = attachmentData;
                     if (!data) throw new Error("scheduled attachment data is missing or empty");
                     const key = `scheduled:${msg.id}:${msg.scheduledFor}:attachment`;
-                    const completed = await this.#sendPart(
-                        key,
-                        "scheduled-attachment",
-                        { ...occurrence, data },
-                        tempGuid =>
-                            this.#sender.sendAttachment({
-                                chatGuid: msg.chatGuid,
-                                name: msg.attachmentName!,
-                                dataBase64: data,
-                                subject: msg.subject,
-                                effectId: msg.effectId,
-                                selectedMessageGuid: msg.selectedMessageGuid,
-                                partIndex: msg.partIndex,
-                                tempGuid
-                            })
+                    const completed = await this.#sendPart(key, "scheduled-attachment", { ...occurrence, data }, () =>
+                        this.#sendNarrowScheduledAttachment(msg, data)
                     );
                     if (completed) completedParts.push(completed);
-                    if (msg.text.length > 0) {
-                        const key = `scheduled:${msg.id}:${msg.scheduledFor}:caption`;
-                        const completed = await this.#sendPart(
-                            key,
-                            "scheduled-caption",
-                            { ...occurrence, attachmentName: undefined },
-                            tempGuid =>
-                                this.#sender.sendText({
-                                    chatGuid: msg.chatGuid,
-                                    text: msg.text,
-                                    method,
-                                    tempGuid
-                                })
-                        );
-                        if (completed) completedParts.push(completed);
-                    }
                 } else {
+                    if (msg.method === "narrow-attachment") {
+                        throw new Error("scheduled narrow attachment data is missing");
+                    }
                     const key = `scheduled:${msg.id}:${msg.scheduledFor}:text`;
                     const completed = await this.#sendPart(key, "scheduled-text", occurrence, tempGuid =>
                         this.#sender.sendText({
@@ -708,9 +766,7 @@ export class Scheduler {
                 const sentAt = this.#now();
                 const next = this.#nextFuture(msg.scheduledFor, msg.schedule, sentAt);
                 terminalIntent =
-                    next == null
-                        ? { kind: "sent", sentAt }
-                        : { kind: "rescheduled", nextScheduledFor: next, sentAt };
+                    next == null ? { kind: "sent", sentAt } : { kind: "rescheduled", nextScheduledFor: next, sentAt };
             } catch (e) {
                 await this.#recordFailure(msg, completedParts, e);
                 continue;

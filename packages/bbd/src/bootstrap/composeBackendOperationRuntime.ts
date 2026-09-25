@@ -201,6 +201,18 @@ export function composeBackendOperationRuntime(
             // Reflect the live database capability rather than a static advertised flag.
             supportsMessageDeleted: readModel.deletedMessageReader.enabled,
             supportsMessageSearch: readModel.messageReader.supportsTextSearch,
+            supportsIMessageAvailability: () => privateApi.imessageAvailability.isConnected(),
+            supportsIMessageAccountStatus: privateApi.supportsIMessageAccountStatus,
+            supportsIMessageAliasChange: privateApi.supportsIMessageAliasChange,
+            supportsIMessageReadState: privateApi.supportsIMessageReadState,
+            supportsIMessageTyping: privateApi.supportsIMessageTyping,
+            supportsIMessageNewChat: privateApi.supportsIMessageNewChat,
+            supportsIMessageAttachmentUpload: privateApi.supportsIMessageAttachmentUpload,
+            supportsIMessageVoiceUpload: privateApi.supportsIMessageVoiceUpload,
+            supportsIMessagePdfAttachmentUpload: privateApi.supportsIMessagePdfAttachmentUpload,
+            supportsIMessageAttachmentCaptionUpload: privateApi.supportsIMessageAttachmentCaptionUpload,
+            supportsIMessageReactions: privateApi.supportsIMessageReactions,
+            supportsIMessageScheduledAttachment: privateApi.supportsIMessageScheduledAttachment,
             capabilityMatrix
         },
         deviceCredentialOperations,
@@ -222,6 +234,8 @@ export function composeBackendOperationRuntime(
         statsOperations: readModel.stats.operations,
         action: {
             sender,
+            imessageReadState: privateApi.imessageReadStateSender,
+            imessageTyping: privateApi.imessageTypingSender,
             chatReader: readModel.chatReader,
             rcsSender,
             rcsCache,
@@ -233,8 +247,10 @@ export function composeBackendOperationRuntime(
             // Down or restarting sidecars remain a fast unavailable response.
             rcsReady: rcsOutbound.isReady
         },
-        handle: { sender },
+        handle: { imessageAvailability: privateApi.imessageAvailability },
         icloud: { sender },
+        imessageAccount: { accountStatus: privateApi.imessageAccountStatus },
+        imessageAlias: { aliasChanger: privateApi.imessageAliasChanger },
         contactOperations: contacts.operations,
         faceTimeOperations: faceTime.operations,
         findMyOperations: findMy.operations

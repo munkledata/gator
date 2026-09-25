@@ -1,8 +1,9 @@
-import { startBbdBackend } from "./backend";
+import path from "node:path";
 import {
     createDaemonPrivacyEraseShutdownResult,
     parseDaemonPrivacyEraseShutdownRequest
 } from "@bluebubbles/admin-contract";
+import { startBbdBackend } from "./backend";
 import { createConsoleLogger } from "./core/logger";
 import { LogBuffer, bufferedConsoleSink } from "./core/logBuffer";
 import { createFatalProcessErrorHandlers } from "./bootstrap/processErrors";
@@ -31,6 +32,24 @@ const deploymentMode = (
     value: string | undefined
 ): "packaged" | "electron_development" | "headless" =>
     value === "packaged" || value === "electron_development" ? value : "headless";
+
+const verifiedMessagesHelperFromEnvironment = (
+    hasElectronParent: boolean
+): { path: string; sha256: string } | undefined => {
+    if (!hasElectronParent) return undefined;
+    const helperPath = process.env.BBD_MESSAGES_HELPER_PATH;
+    const sha256 = process.env.BBD_MESSAGES_HELPER_SHA256;
+    if (
+        !helperPath ||
+        !sha256 ||
+        !path.isAbsolute(helperPath) ||
+        path.resolve(helperPath) !== helperPath ||
+        !/^[0-9a-f]{64}$/.test(sha256)
+    ) {
+        return undefined;
+    }
+    return { path: helperPath, sha256 };
+};
 
 // Tee log lines into the bounded buffer used by durable logging, local clearing, and the closed
 // Electron child/preload live-log bridge (this same buffer is handed to the backend below). Without
@@ -95,6 +114,7 @@ async function runDaemonEntry(): Promise<void> {
         uiSessionToken: privateBootstrap?.uiSessionToken,
         // Plain HTTP stays loopback-only unless the host explicitly opts in (audit S4).
         bindAll: process.env.BBD_BIND_ALL === "1",
+        verifiedMessagesHelper: verifiedMessagesHelperFromEnvironment(parentPort !== undefined),
         zrokBinPath: process.env.BBD_ZROK_BIN || undefined,
         serveUiFrom: process.env.BBD_UI_DIR,
         // Where the rolling log file goes — the folder "Open Log Location" opens.

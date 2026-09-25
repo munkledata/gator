@@ -16,6 +16,7 @@ import {
     type IdempotencyLease
 } from "../messaging/IdempotencyCache";
 import {
+    messageDispatchMayHaveOccurred,
     type AttachmentStager,
     type AttachmentStagingLease,
     type MessageSender,
@@ -28,7 +29,13 @@ import {
     type MessagingStagedRcsDispatchAttempt
 } from "../messaging/MessagingGateway";
 import { isRcsMediaPreparationTimeout, type RcsSender } from "../rcs/RcsSender";
-import { RCS_CLIENT_ATTEMPT_GENERATION_MAX, RCS_TEMP_GUID_MAX_BYTES } from "../rcs/rcsAttemptCorrelation";
+import {
+    RCS_CLIENT_ATTEMPT_GENERATION_MAX,
+    RCS_SEND_ATTEMPT_REPLAY_TTL_MS,
+    RCS_TEMP_GUID_MAX_BYTES
+} from "../rcs/rcsAttemptCorrelation";
+import { isRcsChatGuid } from "../rcs/rcsMapping";
+import { IMESSAGE_ATTACHMENT_UPLOAD_MAX_BYTES } from "../private-api/IMessageAttachmentUploader";
 import { authenticateFastifyRequest, rejectFastifyAuth } from "./fastifyAdapter";
 import { createInternalErrorEnvelope, type AuthConfig } from "./execute";
 
@@ -42,8 +49,7 @@ function logSafely(invoke: () => void): void {
 
 /**
  * Remove staging subdirs older than `maxAgeMs`. Pre-retirement iMessage handoffs could outlive the
- * HTTP response while imagent copied the file to MMCS, so old deferred state must still be swept
- * conservatively. The current retired path fails before dispatch and discards its new staging state.
+ * HTTP response while imagent copied the file to MMCS, so deferred state is swept conservatively.
  */
 export async function sweepOldStagingDirs(
     dir: string,
@@ -1579,8 +1585,13 @@ class AttachmentRoutingFieldError extends Error {
             | "invalid_part_index"
             | "part_index_requires_selected_message_guid"
             | "rcs_reply_unsupported"
-            | "attachment_text_unsupported"
+            | "imessage_attachment_caption_unavailable"
             | "attachment_text_subject_conflict"
+            | "imessage_attachment_fields_unsupported"
+            | "imessage_attachment_type_unsupported"
+            | "imessage_voice_mode_invalid"
+            | "imessage_voice_type_unsupported"
+            | "imessage_retry_key_required"
             | "multipart_field_too_large",
         message: string
     ) {
@@ -1590,12 +1601,14 @@ class AttachmentRoutingFieldError extends Error {
 }
 
 const UNIQUE_ATTACHMENT_FIELDS = new Set([
+    "name",
     "subject",
     "text",
     "selectedMessageGuid",
     "partIndex",
     "tempGuid",
-    "clientAttemptGeneration"
+    "clientAttemptGeneration",
+    "uploadKind"
 ]);
 
 function isWellFormedBoundedUtf8(value: string, maxBytes: number): boolean {
@@ -1682,6 +1695,81 @@ function parseTempGuid(value: string | undefined): string | undefined {
         "idempotency_key_invalid",
         `tempGuid must be well-formed UTF-8 up to ${RCS_TEMP_GUID_MAX_BYTES} bytes`
     );
+}
+
+/** Only the explicitly enabled, narrowly validated formats reach the attachment helper. */
+async function assertNarrowIMessageAttachment(
+    filePath: string,
+    expected: StagedUploadFile,
+    name: string,
+    fileName: string,
+    mimeType: string,
+    allowPdf: boolean
+): Promise<void> {
+    const invalid = () =>
+        new AttachmentRoutingFieldError(
+            "imessage_attachment_type_unsupported",
+            allowPdf
+                ? "iMessage attachment upload accepts one JPEG, PNG, or PDF file only"
+                : "iMessage attachment upload accepts one JPEG or PNG image only"
+        );
+    // The helper receives only the staged path; a different display name would be ignored.
+    if (name !== fileName) throw invalid();
+    const extension = path.extname(name).toLowerCase();
+    if (path.extname(fileName).toLowerCase() !== extension) throw invalid();
+    const jpeg = (extension === ".jpg" || extension === ".jpeg") && mimeType === "image/jpeg";
+    const png = extension === ".png" && mimeType === "image/png";
+    const pdf = allowPdf && extension === ".pdf" && mimeType === "application/pdf";
+    if (!jpeg && !png && !pdf) throw invalid();
+    const opened = await openVerifiedRegularFile(filePath, expected);
+    try {
+        const signature = Buffer.alloc(8);
+        const { bytesRead } = await opened.handle.read(signature, 0, signature.length, 0);
+        const valid = jpeg
+            ? bytesRead >= 3 && signature[0] === 0xff && signature[1] === 0xd8 && signature[2] === 0xff
+            : png
+              ? bytesRead >= 8 && signature.equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))
+              : bytesRead >= 8 && /^%PDF-[0-9]\.[0-9]$/.test(signature.toString("ascii"));
+        if (!valid) throw invalid();
+        if (!sameFingerprint(fingerprintOf(await opened.handle.stat({ bigint: true })), opened.file)) {
+            throw new Error("upload staging file changed while checking its signature");
+        }
+    } finally {
+        await opened.handle.close();
+    }
+}
+
+/** M4A container check, in addition to the route's exact MIME/name and staged-file identity checks. */
+async function assertNarrowIMessageVoice(
+    filePath: string,
+    expected: StagedUploadFile,
+    name: string,
+    fileName: string,
+    mimeType: string
+): Promise<void> {
+    const invalid = () =>
+        new AttachmentRoutingFieldError(
+            "imessage_voice_type_unsupported",
+            "iMessage voice upload accepts one .m4a audio/mp4 file only"
+        );
+    if (name !== fileName || path.extname(name).toLowerCase() !== ".m4a" || mimeType !== "audio/mp4") {
+        throw invalid();
+    }
+    const opened = await openVerifiedRegularFile(filePath, expected);
+    try {
+        const signature = Buffer.alloc(12);
+        const { bytesRead } = await opened.handle.read(signature, 0, signature.length, 0);
+        if (
+            bytesRead < 12 ||
+            signature.readUInt32BE(0) < 12 ||
+            signature.toString("ascii", 4, 8) !== "ftyp"
+        ) throw invalid();
+        if (!sameFingerprint(fingerprintOf(await opened.handle.stat({ bigint: true })), opened.file)) {
+            throw new Error("upload staging file changed while checking its signature");
+        }
+    } finally {
+        await opened.handle.close();
+    }
 }
 
 interface UploadHttpResponse {
@@ -2809,6 +2897,12 @@ function nextWithAbort<T>(iterator: AsyncIterator<T>, signal: AbortSignal): Prom
 
 export interface AttachmentUploadDeps {
     sender: MessageSender;
+    /** Authoritative chat.db admission; only a one-to-one row with service_name=iMessage qualifies. */
+    isExistingOneToOneIMessageChat?: (chatGuid: string) => boolean;
+    /** Explicitly opt in only after the installed, pinned helper is verified to support PDF. */
+    allowNarrowIMessagePdf?: () => boolean;
+    /** Separate live gate for a plain caption in the same narrow iMessage attachment send. */
+    allowNarrowIMessageCaption?: () => boolean;
     rcsSender: RcsSender | null;
     /** Availability probe only; RCS target identity is always classified from the chat guid first. */
     rcsActive: () => boolean;
@@ -2861,9 +2955,8 @@ export interface AttachmentUploadDeps {
     /** Injectable reader seam; production uses the identity-checked, abort-aware staged-file reader. */
     readStagedUploadFile?: typeof readStagedUploadFile;
     /**
-     * Retained iMessage compatibility staging directory. The historical helper required this path
-     * inside the Messages sandbox container; the current product does not inject that helper or hand
-     * it a path. Falls back to the OS temp dir when unset (non-macOS / no container).
+     * Exact Messages-container staging directory for the narrowly admitted attachment helper.
+     * Falls back to the OS temp dir when unset (non-macOS / no container).
      */
     imessageStagingDir?: string;
 }
@@ -2871,9 +2964,9 @@ export interface AttachmentUploadDeps {
 /**
  * Streamed attachment upload — the multipart counterpart to the base64 JSON `send-attachment`
  * operation. RCS media is base64-relayed to the sidecar under a separate aggregate dispatch budget.
- * The retained iMessage branch still stages a bounded file for compatibility, but fails unavailable
- * because the Private API helper is retired and no Messages process consumes that path. Auth uses
- * the same password and lockout policy as the JSON operations, so this route is throttled too.
+ * The independently gated iMessage branch admits one small JPEG/PNG or PDF to an existing one-to-one
+ * chat, with PDF requiring its own live helper capability. Generic helper mutations
+ * remain disabled. Auth uses the JSON operations' password and lockout policy.
  */
 export function mountAttachmentUploadRoute(app: FastifyInstance, deps: AttachmentUploadDeps): void {
     const uploadGate = deps.uploadGate ?? new UploadConcurrencyGate();
@@ -2898,11 +2991,115 @@ export function mountAttachmentUploadRoute(app: FastifyInstance, deps: Attachmen
     // A directory's mtime does not advance while bytes are written inside its file. Never let a
     // concurrent request's orphan sweep remove a still-active upload before its deadline.
     const stagingSweepAgeMs = stagingSweepAgeMsForUploadTimeout(uploadTimeoutMs);
+    const assertNarrowIMessageCaption = (text: string | undefined): void => {
+        if (text === undefined) return;
+        if (text.trim().length === 0) {
+            throw new AttachmentRoutingFieldError(
+                "invalid_attachment_text",
+                "iMessage attachment caption must not be blank"
+            );
+        }
+        if (deps.allowNarrowIMessageCaption?.() !== true) {
+            throw new AttachmentRoutingFieldError(
+                "imessage_attachment_caption_unavailable",
+                "iMessage attachment captions are unavailable"
+            );
+        }
+    };
     const admitStagedUpload = (
-        chatGuid: string
+        chatGuid: string,
+        voiceUpload = false
     ):
         | { admission: Extract<MessagingStagedAttachmentAdmission, { kind: "ready" }> }
         | { response: UploadHttpResponse } => {
+        if (!isRcsChatGuid(chatGuid)) {
+            const unavailable = (): UploadHttpResponse => ({
+                statusCode: 503,
+                body: failure(503, ResponseMessage.SERVICE_UNAVAILABLE, {
+                    type: voiceUpload ? "imessage_voice_unavailable" : "imessage_attachment_unavailable",
+                    retryable: true,
+                    message: voiceUpload ? "iMessage voice upload is unavailable" : "iMessage attachment upload is unavailable"
+                })
+            });
+            if (
+                !(voiceUpload ? deps.sender.canSendNarrowVoice() : deps.sender.canSendNarrowAttachment()) ||
+                !deps.idempotency ||
+                !deps.isExistingOneToOneIMessageChat
+            ) {
+                return { response: unavailable() };
+            }
+            if (
+                !/^(?:iMessage|any);-;.+$/s.test(chatGuid) ||
+                chatGuid.includes("\0") ||
+                chatGuid.includes("\r") ||
+                chatGuid.includes("\n") ||
+                Buffer.byteLength(chatGuid, "utf8") > 1024 ||
+                Buffer.from(chatGuid, "utf8").toString("utf8") !== chatGuid
+            ) {
+                return {
+                    response: {
+                        statusCode: 400,
+                        body: failure(400, ResponseMessage.BAD_REQUEST, {
+                            type: "invalid_imessage_chat_guid",
+                            retryable: false,
+                            message: "attachment target must be an existing one-to-one iMessage chat"
+                        })
+                    }
+                };
+            }
+            try {
+                if (!deps.isExistingOneToOneIMessageChat(chatGuid)) {
+                    return {
+                        response: {
+                            statusCode: 404,
+                            body: failure(404, ResponseMessage.NOT_FOUND, {
+                                type: "imessage_chat_not_found",
+                                retryable: false,
+                                message: "one-to-one iMessage chat is unavailable"
+                            })
+                        }
+                    };
+                }
+            } catch {
+                return { response: unavailable() };
+            }
+            return {
+                admission: {
+                    kind: "ready",
+                    transport: "imessage",
+                    async dispatch(input, owner, onOutcomeUnknown) {
+                        try {
+                            owner?.retainSuccessFor(RCS_SEND_ATTEMPT_REPLAY_TTL_MS);
+                            return voiceUpload
+                                ? await deps.sender.sendNarrowVoiceFile({ chatGuid, filePath: input.filePath })
+                                : await deps.sender.sendNarrowAttachmentFile({
+                                      chatGuid,
+                                      filePath: input.filePath,
+                                      message: input.message
+                                  });
+                        } catch (error) {
+                            if (messageDispatchMayHaveOccurred(error)) {
+                                onOutcomeUnknown?.();
+                                owner?.retainRejection();
+                            }
+                            throw error;
+                        }
+                    }
+                }
+            };
+        }
+        if (voiceUpload) {
+            return {
+                response: {
+                    statusCode: 400,
+                    body: failure(400, ResponseMessage.BAD_REQUEST, {
+                        type: "imessage_voice_mode_invalid",
+                        retryable: false,
+                        message: "voice upload requires an existing one-to-one iMessage chat"
+                    })
+                }
+            };
+        }
         const admission = messagingGateway.admitStagedAttachmentSend(chatGuid);
         if (admission.kind === "ready") return { admission };
         return {
@@ -2979,6 +3176,7 @@ export function mountAttachmentUploadRoute(app: FastifyInstance, deps: Attachmen
         let routedChatGuid: string | undefined;
         let routedAdmission: Extract<MessagingStagedAttachmentAdmission, { kind: "ready" }> | undefined;
         let sendViaRcs = false;
+        let voiceUpload = false;
         // Preserve the historical outcome-unknown boundary: only a confirmed/ambiguous legacy
         // handoff may outlive `finally`. The current retired transport fails before dispatch, so its
         // staging directory is removed immediately.
@@ -3074,9 +3272,17 @@ export function mountAttachmentUploadRoute(app: FastifyInstance, deps: Attachmen
                                     "chatGuid must be provided before the attachment file"
                                 );
                             }
+                            if (fields.uploadKind !== undefined && fields.uploadKind !== "imessage_voice") {
+                                part.file.resume();
+                                throw new AttachmentRoutingFieldError(
+                                    "imessage_voice_mode_invalid",
+                                    "uploadKind must be imessage_voice when provided"
+                                );
+                            }
+                            voiceUpload = fields.uploadKind === "imessage_voice";
                             // Bind the transport before staging. An RCS guid may never inherit the
                             // legacy iMessage size limit or container path when its bridge is unavailable.
-                            const preflight = admitStagedUpload(routedChatGuid);
+                            const preflight = admitStagedUpload(routedChatGuid, voiceUpload);
                             if ("response" in preflight) {
                                 part.file.resume();
                                 response = { ...preflight.response, closeConnection: true };
@@ -3086,8 +3292,8 @@ export function mountAttachmentUploadRoute(app: FastifyInstance, deps: Attachmen
                             sendViaRcs = routedAdmission.transport === "rcs";
                             fileName = safeUploadFilename(part.filename || fields.name, "attachment");
                             mimeType = part.mimetype || mimeType;
-                            // Retain the reviewed Messages-container staging boundary for the legacy
-                            // iMessage branch; production has no helper that can consume this path.
+                            // Retain the reviewed Messages-container staging boundary for the gated
+                            // iMessage attachment path; generic helper mutations cannot consume it.
                             if (uploadAbort.signal.aborted) throw abortReason(uploadAbort.signal);
                             stagedDirectory = await createSecureStagingDirectory(stagingRoot, "gator-upload-");
                             tmpDir = stagedDirectory.path;
@@ -3131,7 +3337,7 @@ export function mountAttachmentUploadRoute(app: FastifyInstance, deps: Attachmen
                                     filePath,
                                     activeReservation,
                                     uploadAbort.signal,
-                                    sendViaRcs ? rcsMediaMaxBytes : undefined,
+                                    sendViaRcs ? rcsMediaMaxBytes : IMESSAGE_ATTACHMENT_UPLOAD_MAX_BYTES,
                                     parserFailure
                                 );
                                 stagedFile = staged ?? (await identifyStagedUploadFile(filePath));
@@ -3211,6 +3417,39 @@ export function mountAttachmentUploadRoute(app: FastifyInstance, deps: Attachmen
                     };
                     break upload;
                 }
+                if (sendViaRcs && fields.uploadKind !== undefined) {
+                    throw new AttachmentRoutingFieldError(
+                        "imessage_voice_mode_invalid",
+                        "uploadKind is only supported for iMessage voice uploads"
+                    );
+                }
+                if (!sendViaRcs) {
+                    const allowed = new Set(
+                        voiceUpload
+                            ? ["chatGuid", "tempGuid", "name", "uploadKind"]
+                            : ["chatGuid", "tempGuid", "name", "text"]
+                    );
+                    if (Object.keys(fields).some(field => !allowed.has(field))) {
+                        throw new AttachmentRoutingFieldError(
+                            "imessage_attachment_fields_unsupported",
+                            voiceUpload
+                                ? "iMessage voice upload accepts only chatGuid, tempGuid, uploadKind, and name"
+                                : "iMessage attachment upload accepts only chatGuid, tempGuid, name, and text"
+                        );
+                    }
+                    if (voiceUpload && fields.uploadKind !== "imessage_voice") {
+                        throw new AttachmentRoutingFieldError(
+                            "imessage_voice_mode_invalid",
+                            "uploadKind must precede the voice file"
+                        );
+                    }
+                    if (!fields.tempGuid?.trim()) {
+                        throw new AttachmentRoutingFieldError(
+                            "imessage_retry_key_required",
+                            "iMessage attachment upload requires a stable tempGuid"
+                        );
+                    }
+                }
                 const tempGuid = parseTempGuid(fields.tempGuid);
                 const clientAttemptGeneration = parseClientAttemptGeneration(fields.clientAttemptGeneration);
                 if (clientAttemptGeneration !== undefined && !tempGuid) {
@@ -3238,13 +3477,22 @@ export function mountAttachmentUploadRoute(app: FastifyInstance, deps: Attachmen
                         "the RCS attachment transport does not support reply metadata"
                     );
                 }
-                if (!sendViaRcs && text !== undefined) {
-                    throw new AttachmentRoutingFieldError(
-                        "attachment_text_unsupported",
-                        "attachment text is unavailable for the current iMessage transport"
-                    );
-                }
+                if (!sendViaRcs && !voiceUpload) assertNarrowIMessageCaption(text);
                 const name = safeUploadFilename(fields.name, fileName);
+
+                // A helper may disconnect or the chat may disappear during a slow body upload.
+                // Recheck the narrow admission immediately before any irreversible dispatch.
+                if (!sendViaRcs) {
+                    const preflight = admitStagedUpload(chatGuid, voiceUpload);
+                    if ("response" in preflight) {
+                        response = preflight.response;
+                        break upload;
+                    }
+                    if (preflight.admission.transport !== "imessage") {
+                        throw new Error("iMessage upload routing invariant failed");
+                    }
+                    routedAdmission = preflight.admission;
+                }
 
                 let rcsMediaBytes = 0;
                 // Pre-flights for an RCS-routed upload (an RCS;-; guid can never fall through to
@@ -3331,23 +3579,37 @@ export function mountAttachmentUploadRoute(app: FastifyInstance, deps: Attachmen
                         return attempt.outcome;
                     }
 
-                    // The legacy iMessage branch passes the on-disk path without a base64 copy. The
-                    // current stopped transport rejects it before any helper or imagent side effect.
+                    // The narrow iMessage branch passes the verified on-disk path without a base64 copy.
                     if (!stagedDirectory || !stagedFile) {
                         throw new Error("staged iMessage file identity is unavailable");
                     }
                     await assertSecureStagingDirectory(stagingRoot, stagedDirectory);
                     await identifyStagedUploadFile(uploadedPath, stagedFile);
-                    // Preserve the old uncertain-outcome retention boundary. This touch must succeed
+                    if (voiceUpload) {
+                        await assertNarrowIMessageVoice(uploadedPath, stagedFile, name, fileName, mimeType);
+                    } else {
+                        await assertNarrowIMessageAttachment(
+                            uploadedPath,
+                            stagedFile,
+                            name,
+                            fileName,
+                            mimeType,
+                            deps.allowNarrowIMessagePdf?.() === true
+                        );
+                    }
+                    // Capability loss during a slow upload must fail before the one-way helper call.
+                    if (!voiceUpload) assertNarrowIMessageCaption(text);
+                    // Preserve the uncertain-outcome retention boundary. This touch must succeed
                     // before durable state changes; a proven pre-dispatch failure is reclaimed below.
                     await touchSecureStagingDirectory(stagingRoot, stagedDirectory, new Date());
-                    // Persist deferred state immediately before compatibility dispatch so an old
+                    // Persist deferred state immediately before helper dispatch so an
                     // outcome-unknown handoff remains recoverable across a crash.
                     await activeReservation.markDeferred();
                     const result = await admission.dispatch(
                         {
                             filePath: uploadedPath,
                             name,
+                            message: text,
                             subject,
                             selectedMessageGuid,
                             partIndex,
@@ -3355,13 +3617,13 @@ export function mountAttachmentUploadRoute(app: FastifyInstance, deps: Attachmen
                         },
                         idempotencyLease,
                         () => {
-                            // An outcome-unknown legacy dispatch may have consumed the path. Preserve
+                            // An outcome-unknown dispatch may have consumed the path. Preserve
                             // both its staging lifetime and same-key failure tombstone.
                             deferCleanup = true;
                         }
                     );
                     deferCleanup = true;
-                    // Directory mtime is otherwise anchored to file creation. A legacy success gets
+                    // Directory mtime is otherwise anchored to file creation. A helper success gets
                     // its full historical retention window rather than borrowing upload time.
                     if (tmpDir) {
                         const handoffAt = new Date();
@@ -3378,6 +3640,7 @@ export function mountAttachmentUploadRoute(app: FastifyInstance, deps: Attachmen
                 // stays false on the replay path).
                 const fingerprint = idempotencyFingerprint("send-attachment-upload", {
                     chatGuid,
+                    ...(voiceUpload ? { voiceUpload: true } : {}),
                     name,
                     subject,
                     text,
@@ -3467,14 +3730,16 @@ export function mountAttachmentUploadRoute(app: FastifyInstance, deps: Attachmen
                         message: IDEMPOTENCY_OUTCOME_UNKNOWN_MESSAGE
                     })
                 };
-            } else if (reason instanceof UploadFileSizeLimitError && sendViaRcs) {
+            } else if (reason instanceof UploadFileSizeLimitError) {
                 response = {
                     statusCode: 413,
                     closeConnection: true,
                     body: failure(413, ResponseMessage.PAYLOAD_TOO_LARGE, {
-                        type: "media_too_large",
+                        type: sendViaRcs ? "media_too_large" : "imessage_attachment_too_large",
                         retryable: false,
-                        message: `RCS media exceeds the configured ${reason.maxBytes}-byte limit`
+                        message: sendViaRcs
+                            ? `RCS media exceeds the configured ${reason.maxBytes}-byte limit`
+                            : `iMessage attachment exceeds the configured ${reason.maxBytes}-byte limit`
                     })
                 };
             } else {

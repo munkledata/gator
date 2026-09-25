@@ -158,6 +158,136 @@ function assertConditionalNativeEnv(name, binding) {
     );
 }
 
+function assertPairedMessagesHelperEnv(sourceFile) {
+    const pathProperties = collect(
+        sourceFile,
+        node => ts.isPropertyAssignment(node) && node.name.getText(sourceFile) === "BBD_MESSAGES_HELPER_PATH"
+    );
+    const digestProperties = collect(
+        sourceFile,
+        node => ts.isPropertyAssignment(node) && node.name.getText(sourceFile) === "BBD_MESSAGES_HELPER_SHA256"
+    );
+    assert.equal(pathProperties.length, 1, "the helper path must be exported exactly once");
+    assert.equal(digestProperties.length, 1, "the helper digest must be exported exactly once");
+    assert.equal(pathProperties[0].initializer.getText(sourceFile), "messagesHelper.path");
+    assert.equal(digestProperties[0].initializer.getText(sourceFile), "messagesHelper.sha256");
+    assert.equal(pathProperties[0].parent, digestProperties[0].parent, "the verified helper pair must stay atomic");
+
+    const pair = pathProperties[0].parent;
+    const conditional = pair.parent;
+    assert.ok(ts.isObjectLiteralExpression(pair) && pair.properties.length === 2);
+    assert.ok(ts.isConditionalExpression(conditional) && conditional.whenTrue === pair);
+    assertIdentifier(conditional.condition, "messagesHelper", "the helper pair must be absent unless verified");
+    const absent = unwrapExpression(conditional.whenFalse);
+    assert.ok(absent && ts.isObjectLiteralExpression(absent) && absent.properties.length === 0);
+}
+
+function assertMessagesHelperRuntimeSelection(source) {
+    const sourceFile = ts.createSourceFile("main.ts", source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
+    const resolver = variableInitializer(sourceFile, "messagesHelperResource");
+    assert.ok(resolver && ts.isArrowFunction(resolver) && ts.isBlock(resolver.body));
+    const resolverSource = compact(resolver.body.getText(sourceFile));
+    const runtimeGate = variableInitializer(sourceFile, "MESSAGES_HELPER_RUNTIME_ENABLED");
+    assert.ok(
+        runtimeGate && runtimeGate.kind === ts.SyntaxKind.TrueKeyword,
+        "the reviewed read-only helper handoff must be explicitly enabled"
+    );
+    const firstStatement = resolver.body.statements[0];
+    assert.ok(ts.isIfStatement(firstStatement), "the explicit helper gate must run before host inspection");
+    assert.equal(compact(firstStatement.expression.getText(sourceFile)), "!MESSAGES_HELPER_RUNTIME_ENABLED");
+    assert.equal(
+        compact(firstStatement.thenStatement.getText(sourceFile)),
+        "return undefined;",
+        "disabling the helper gate must still return unavailable without side effects"
+    );
+    assert.match(
+        resolverSource,
+        /process\.platform !== "darwin" \|\| process\.arch !== "arm64"/,
+        "the helper must stay unavailable outside Apple Silicon macOS"
+    );
+    assert.match(
+        resolverSource,
+        /macOSMajor === undefined \|\| macOSMajor < MINIMUM_MESSAGES_HELPER_MACOS_MAJOR/,
+        "the helper must stay unavailable below its minimum macOS generation"
+    );
+    assert.match(
+        resolverSource,
+        /!isSystemIntegrityProtectionDisabled\(\)/,
+        "the helper must stay unavailable unless SIP is fully disabled"
+    );
+    assert.match(
+        resolverSource,
+        /macOSMajor >= 27 && !hasRequiredMessagesHelperBootArgs\(\)/,
+        "macOS 27+ must fail closed unless the exact reviewed host exception is present"
+    );
+
+    const helperPaths = collect(
+        resolver.body,
+        node => ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.name.text === "helperPath"
+    );
+    assert.equal(helperPaths.length, 1, "the helper must have one fixed path");
+    const [helperPath] = helperPaths;
+    assert.ok(helperPath?.initializer);
+    assertPathJoin(
+        helperPath.initializer,
+        sourceFile,
+        [
+            { identifier: "resourcesRoot" },
+            { literal: "private-api" },
+            { literal: "macos11" },
+            { literal: "BlueBubblesHelper.dylib" }
+        ],
+        "the helper resolver must use only the admitted Messages payload"
+    );
+
+    const strictVerificationCalls = collect(
+        resolver.body,
+        node =>
+            ts.isCallExpression(node) && node.expression.getText(sourceFile) === "verification.verifyPrivateApiHelper"
+    );
+    assert.equal(strictVerificationCalls.length, 1, "the helper must pass through its strict pinned policy once");
+    assertIdentifier(strictVerificationCalls[0].arguments[0], "helperPath", "the returned path must be verified");
+    assert.equal(
+        collect(
+            resolver.body,
+            node =>
+                ts.isCallExpression(node) && node.expression.getText(sourceFile) === "verification.verifyNativeBinary"
+        ).length,
+        0,
+        "the generic native verifier must never admit an injectable helper"
+    );
+    assert.match(
+        resolverSource,
+        /return \{ path: helperPath, sha256: entry\.sha256 \};/,
+        "the handoff digest must come from the same strict manifest entry as the helper path"
+    );
+
+    const minimum = variableInitializer(sourceFile, "MINIMUM_MESSAGES_HELPER_MACOS_MAJOR");
+    assert.ok(minimum && ts.isNumericLiteral(minimum) && minimum.text === "26");
+    const versionResolver = variableInitializer(sourceFile, "currentMacOSMajorVersion");
+    assert.match(versionResolver.getText(sourceFile), /process\.getSystemVersion\(\)/);
+    const sipResolver = variableInitializer(sourceFile, "isSystemIntegrityProtectionDisabled");
+    assert.match(sipResolver.getText(sourceFile), /execFileSync\("\/usr\/bin\/csrutil", \["status"\]/);
+    assert.match(
+        sipResolver.getText(sourceFile),
+        /status\.trim\(\) === "System Integrity Protection status: disabled\."/,
+        "partial or custom SIP states must not be accepted"
+    );
+    const requiredBootArgs = variableInitializer(sourceFile, "REQUIRED_MESSAGES_HELPER_BOOT_ARGS");
+    assert.ok(requiredBootArgs && ts.isStringLiteral(requiredBootArgs));
+    assert.equal(
+        requiredBootArgs.text,
+        "amfi_get_out_of_my_way=1 amfi_allow_any_signature=1 -arm64e_preview_abi ipc_control_port_options=0"
+    );
+    const bootArgsResolver = variableInitializer(sourceFile, "hasRequiredMessagesHelperBootArgs");
+    assert.match(bootArgsResolver.getText(sourceFile), /execFileSync\("\/usr\/sbin\/sysctl", \["-n", "kern\.bootargs"\]/);
+    assert.match(
+        bootArgsResolver.getText(sourceFile),
+        /bootArgs\.trim\(\) === REQUIRED_MESSAGES_HELPER_BOOT_ARGS/,
+        "extra, missing, or reordered boot arguments must fail closed"
+    );
+}
+
 function assertArm64BundledRuntimeSelection(source) {
     const sourceFile = ts.createSourceFile("main.ts", source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
     for (const [resolverName, pathParts, label] of [
@@ -374,12 +504,14 @@ test("Dock visibility uses the macOS activation policy that survives window crea
     const liveSettingsListeners = messageListeners.filter(listener => {
         const callback = unwrapExpression(listener.arguments[1]);
         if (!callback || (!ts.isArrowFunction(callback) && !ts.isFunctionExpression(callback))) return false;
-        return collect(
-            callback,
-            node =>
-                ts.isBinaryExpression(node) &&
-                compact(node.getText(mainFile)) === 'msg?.type === "shell-settings" && msg.shellSettings'
-        ).length === 1;
+        return (
+            collect(
+                callback,
+                node =>
+                    ts.isBinaryExpression(node) &&
+                    compact(node.getText(mainFile)) === 'msg?.type === "shell-settings" && msg.shellSettings'
+            ).length === 1
+        );
     });
     assert.equal(liveSettingsListeners.length, 1, "live shell settings must retain one reviewed message handler");
     const liveCallback = unwrapExpression(liveSettingsListeners[0].arguments[1]);
@@ -394,7 +526,7 @@ test("Dock visibility uses the macOS activation policy that survives window crea
     );
 });
 
-test("Electron verifies bundled native child payloads and keeps the admitted helper runtime disconnected", () => {
+test("Electron enables only the verified admitted Messages helper handoff", () => {
     const verifier = variableInitializer(mainFile, "verifiedBundledBinary");
     assert.ok(verifier && ts.isArrowFunction(verifier) && ts.isBlock(verifier.body));
     const verificationCalls = collect(
@@ -458,18 +590,23 @@ test("Electron verifies bundled native child payloads and keeps the admitted hel
         );
         assertIdentifier(resolverCalls[0].arguments[1], "resourcesRoot", `${resolverName} must use the pinned root`);
     }
+    const helperResolverCalls = collect(
+        generation.body,
+        node => ts.isCallExpression(node) && node.expression.getText(mainFile) === "messagesHelperResource"
+    );
+    assert.equal(helperResolverCalls.length, 1, "the Messages helper must consume the one pinned generation");
+    assertIdentifier(helperResolverCalls[0].arguments[0], "verification", "the helper must use the pinned generation");
+    assertIdentifier(helperResolverCalls[0].arguments[1], "resourcesRoot", "the helper must use the pinned root");
 
     assertArm64BundledRuntimeSelection(mainSource);
+    assertMessagesHelperRuntimeSelection(mainSource);
     assertConditionalNativeEnv("BBD_ZROK_BIN", "zrokBinary");
     assertConditionalNativeEnv("BBD_RCS_BIN", "rcsBinary");
+    assertPairedMessagesHelperEnv(mainFile);
+    assert.doesNotMatch(mainSource, /BBD_RESOURCES_DIR|privateApiResources/);
     assert.doesNotMatch(
         mainSource,
-        /BBD_RESOURCES_DIR|privateApiResources|verifyPrivateApiHelper/,
-        "the retired Private API helper must not regain an Electron runtime path"
-    );
-    assert.doesNotMatch(
-        mainSource,
-        /BBD_(?:ZROK|RCS)_BIN:\s*[^,}]*!/,
+        /BBD_(?:ZROK|RCS)_BIN:\s*[^,}]*!|BBD_MESSAGES_HELPER_(?:PATH|SHA256):\s*[^,}]*!/,
         "unverified non-null assertions must not bypass the gate"
     );
 });

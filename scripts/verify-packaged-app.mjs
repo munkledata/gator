@@ -155,6 +155,11 @@ export const ELECTRON_RUNTIME_FILES = [
 
 export const MESSAGES_HELPER_PAYLOAD = "private-api/macos11/BlueBubblesHelper.dylib";
 export const MESSAGES_HELPER_PACKAGED_PATH = `Contents/Resources/appResources/${MESSAGES_HELPER_PAYLOAD}`;
+const MESSAGES_HELPER_SOURCE_BUNDLE_PATH =
+    "provenance/bluebubbles-helper/bluebubbles-helper-4a18c827e56027428ac5371c76369b6bbca3e939.bundle";
+const MESSAGES_HELPER_SOURCE_BINARY_SHA256 = "75fee2fe775ca4966450e92d1a0fd54846d9bf360e4db7f2af2312a6e24e9521";
+const MESSAGES_HELPER_SOURCE_SIZE = 502192;
+const MESSAGES_HELPER_SOURCE_TEAM_IDENTIFIER = "L7FS2LN3TW";
 export const REQUIRED_PRIVATE_API_FILES = ["macos11/BlueBubblesHelper.dylib"];
 export const REQUIRED_NATIVE_PAYLOADS = [
     "macos/daemons/gator-rcs/arm64/gator-rcs",
@@ -203,7 +208,8 @@ export const NATIVE_BUNDLED_LICENSE_POLICIES = {
     BlueBubblesHelper: [
         {
             spdx: "LicenseRef-Public-Domain OR BSD-3-Clause",
-            sourceFile: "packages/server/appResources/licenses/CocoaAsyncSocket-7.6.5-Public-Domain-or-BSD-3-Clause.txt",
+            sourceFile:
+                "packages/server/appResources/licenses/CocoaAsyncSocket-7.6.5-Public-Domain-or-BSD-3-Clause.txt",
             packagedPath: "licenses/CocoaAsyncSocket-7.6.5-Public-Domain-or-BSD-3-Clause.txt",
             sha256: "a591e14acf21833e30d4dc8206bbbeaa36bc29e0447c6d05e544ea2f3ae4581d"
         }
@@ -226,9 +232,7 @@ export const REQUIRED_FILES = [
     ...PACKAGED_MAC_NATIVE_ADDONS,
     "Contents/Resources/appResources/native-binary-manifest.json",
     "Contents/Resources/appResources/THIRD_PARTY_NOTICES.txt",
-    ...Object.values(NATIVE_LICENSE_POLICIES).map(
-        policy => `Contents/Resources/appResources/${policy.packagedPath}`
-    ),
+    ...Object.values(NATIVE_LICENSE_POLICIES).map(policy => `Contents/Resources/appResources/${policy.packagedPath}`),
     ...Object.values(NATIVE_BUNDLED_LICENSE_POLICIES)
         .flat()
         .map(policy => `Contents/Resources/appResources/${policy.packagedPath}`),
@@ -246,11 +250,7 @@ export const REQUIRED_FILES = [
     ...REQUIRED_NATIVE_PAYLOADS.map(relative => `Contents/Resources/appResources/${relative}`)
 ];
 
-export const ARCHITECTURE_FILES = [
-    "Contents/MacOS/Gator",
-    ...ELECTRON_RUNTIME_FILES,
-    ...PACKAGED_MAC_NATIVE_ADDONS
-];
+export const ARCHITECTURE_FILES = ["Contents/MacOS/Gator", ...ELECTRON_RUNTIME_FILES, ...PACKAGED_MAC_NATIVE_ADDONS];
 
 const EXECUTABLE_FILES = [
     "Contents/MacOS/Gator",
@@ -1245,6 +1245,38 @@ function verifySignaturePolicy(run, app, { requireDeveloperId = false, expectedT
             );
             assertSecureTimestamp(componentMetadata, `production packaged component ${relative}`);
         }
+        if (relative === MESSAGES_HELPER_PACKAGED_PATH) {
+            assert.match(
+                componentMetadata,
+                /^Identifier=BlueBubblesHelper$/m,
+                "packaged Messages helper signature identifier is incorrect"
+            );
+            assertHardenedRuntime(componentMetadata, "packaged Messages helper");
+            if (requireDeveloperId) {
+                assert.match(
+                    componentMetadata,
+                    /^Authority=Developer ID Application:/m,
+                    "production packaged Messages helper must use Developer ID"
+                );
+                assert.equal(
+                    componentMetadata.match(/^TeamIdentifier=(.+)$/m)?.[1]?.trim(),
+                    outerTeamIdentifier,
+                    "production packaged Messages helper must use the outer app Team ID"
+                );
+                assertSecureTimestamp(componentMetadata, "production packaged Messages helper");
+            } else {
+                assert.match(
+                    componentMetadata,
+                    /^Authority=Apple Development:/m,
+                    "local packaged Messages helper must preserve its Apple Development signature"
+                );
+                assert.equal(
+                    componentMetadata.match(/^TeamIdentifier=(.+)$/m)?.[1]?.trim(),
+                    MESSAGES_HELPER_SOURCE_TEAM_IDENTIFIER,
+                    "local packaged Messages helper must use the reviewed Apple Development Team ID"
+                );
+            }
+        }
         const expectedEntitlements = policy === APP_AND_UTILITY_ENTITLEMENT_POLICY ? expectedAppEntitlements : policy;
         assert.deepEqual(
             readCodeEntitlements(run, executable, description),
@@ -1631,10 +1663,12 @@ function verifyPackagedMacNativeAddons(run, app, expectedArchitectures, hostArch
         assertRegularContainedFile(app, relative, "packaged macOS native binding")
     );
     for (const [index, nativeBinding] of nativeBindings.entries()) {
-        const output = runChecked(run, `could not inspect Mach-O load commands for ${PACKAGED_MAC_NATIVE_ADDONS[index]}`, OTOOL, [
-            "-l",
-            nativeBinding
-        ]);
+        const output = runChecked(
+            run,
+            `could not inspect Mach-O load commands for ${PACKAGED_MAC_NATIVE_ADDONS[index]}`,
+            OTOOL,
+            ["-l", nativeBinding]
+        );
         assert.ok(
             /(?:^|\n)\s*cmd LC_UUID(?:\n|$)/.test(String(output)),
             `${PACKAGED_MAC_NATIVE_ADDONS[index]} has no LC_UUID load command`
@@ -1821,7 +1855,7 @@ function verifyNativeLicenseEvidence(app, nativeManifest) {
         "https://github.com/openziti/zrok/tree/6ff920390e77bf04b8e64871a049400cc417d871",
         "The verified upstream source and binary archives contain LICENSE and no NOTICE file.",
         "BlueBubblesHelper 0.0.20 (Messages helper)",
-        "Exact source checkpoint: provenance/bluebubbles-helper/bluebubbles-helper-872669801fc4e4acf6b5ef4ffbd50f5c25164e68.bundle",
+        `Exact source checkpoint: ${MESSAGES_HELPER_SOURCE_BUNDLE_PATH}`,
         "CocoaAsyncSocket 7.6.5",
         "License: Public Domain OR BSD-3-Clause"
     ]) {
@@ -2001,8 +2035,23 @@ export function verifyPackagedApp(
         verifyNativeLicenseEvidence(app, nativeManifest);
         for (const relative of REQUIRED_NATIVE_PAYLOADS) {
             const binary = path.join(appResources, ...relative.split("/"));
-            if (relative === MESSAGES_HELPER_PAYLOAD) verifyPrivateApiHelper(manifestPath, binary);
-            else verifyNativeBinary(manifestPath, binary);
+            if (relative === MESSAGES_HELPER_PAYLOAD) {
+                if (!production) {
+                    assert.equal(
+                        fs.statSync(binary).size,
+                        MESSAGES_HELPER_SOURCE_SIZE,
+                        "local packaged Messages helper size differs from the reviewed signed source helper"
+                    );
+                    assert.equal(
+                        fileSha256(binary),
+                        MESSAGES_HELPER_SOURCE_BINARY_SHA256,
+                        "local packaged Messages helper bytes differ from the reviewed signed source helper"
+                    );
+                }
+                verifyPrivateApiHelper(manifestPath, binary);
+            } else {
+                verifyNativeBinary(manifestPath, binary);
+            }
         }
 
         for (const relative of UNSUPPORTED_NATIVE_PAYLOADS) {

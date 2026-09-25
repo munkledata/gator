@@ -265,7 +265,7 @@ export type MessagingStagedAttachmentAdmission =
           kind: "ready";
           transport: "imessage";
           dispatch(
-              input: Omit<SendAttachmentFileInput, "chatGuid">,
+              input: Omit<SendAttachmentFileInput, "chatGuid"> & { message?: string },
               settlementOwner?: MessagingAttachmentSettlementOwner,
               onOutcomeUnknown?: () => void
           ): Promise<MessagingSendResult>;
@@ -664,6 +664,10 @@ export function createMessagingGateway(deps: MessagingGatewayDependencies): Mess
                 transport: "imessage",
                 async dispatch(owner) {
                     try {
+                        // A helper acknowledgement proves the chat creation command was accepted,
+                        // not delivery of its initial message. Retain replay protection for the
+                        // same bounded 90-day horizon used by physical RCS send attempts.
+                        owner?.retainSuccessFor(RCS_SEND_ATTEMPT_REPLAY_TTL_MS);
                         const { guid } = await deps.imessageTransport().createChat({
                             addresses: input.addresses,
                             service: input.service,

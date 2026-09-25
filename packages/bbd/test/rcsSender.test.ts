@@ -1057,24 +1057,26 @@ test("RCS success survives restart and >15m, replaying the original attempt for 
     }
 });
 
-test("new-chat with service iMessage is unaffected by RCS routing (regression)", async () => {
+test("iMessage new-chat without a retry ledger fails closed without routing to RCS", async () => {
     const { calls, fetchImpl } = makeFetch(() => ({ json: {} }));
-    const { by } = setup({ fetchImpl });
+    const { by, transport } = setup({ fetchImpl });
     const r = await executeOperation(
         by("new-chat"),
         {
             input: {
                 addresses: ["+15551234567"],
                 message: "hi",
-                service: "iMessage"
+                service: "iMessage",
+                tempGuid: "imessage-without-ledger"
             },
             credential: "pw"
         },
         ctx,
         auth
     );
-    assert.equal(r.status, 200);
-    assert.equal((r.data as { guid: string }).guid, "iMessage;-;+15550001111");
+    assert.equal(r.status, 503);
+    assert.equal(r.error?.type, "idempotency_persistence_unavailable");
+    assert.equal(transport.requests.length, 0);
     assert.equal(calls.length, 0);
 });
 
@@ -1247,7 +1249,7 @@ test("send-reaction RCS: a sidecar success:false rejection maps to the standard 
     assert.equal(calls[0]!.url, "http://127.0.0.1:8099/send-reaction");
 });
 
-test("send-reaction on an iMessage guid still hits the MessageSender unchanged (regression)", async () => {
+test("send-reaction on an iMessage guid never falls through to RCS or the broad helper", async () => {
     const { calls, fetchImpl } = makeFetch(() => ({ json: {} }));
     const { transport, by } = setup({ fetchImpl });
     const r = await executeOperation(
@@ -1256,16 +1258,16 @@ test("send-reaction on an iMessage guid still hits the MessageSender unchanged (
             input: {
                 chatGuid: "iMessage;-;+15551234567",
                 reactionType: "like",
-                messageGuid: "p:0/GUID-9"
+                messageGuid: "GUID-9",
+                partIndex: 0
             },
             credential: "pw"
         },
         ctx,
         auth
     );
-    assert.equal(r.status, 200);
-    assert.equal(transport.requests[0]!.action, "send-reaction");
-    assert.equal(transport.requests[0]!.data!.reactionType, "like");
+    assertGenericInternalError(r, ["reaction helper is unavailable"]);
+    assert.equal(transport.requests.length, 0);
     assert.equal(calls.length, 0);
 });
 

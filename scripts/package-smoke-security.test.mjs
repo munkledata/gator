@@ -14,6 +14,9 @@ const {
     resolveSignId,
     signPackagedApp
 } = require("../packages/server/scripts/adhoc-sign.js");
+const { ignoreForProfile, SIGNING_PROFILES } = require(
+    "../packages/server/scripts/sign-scoped-entitlements.js"
+);
 const temporaryRoots = [];
 
 afterEach(() => {
@@ -313,6 +316,56 @@ test("Electron Builder owns the full identity-aware signing stage", () => {
     assert.match(source, /"arch": \[\s*"arm64"\s*\]/);
     assert.doesNotMatch(source, /"arch": \[\s*"(?:x64|universal)"\s*\]/);
     assert.match(source, /"npmRebuild": false/);
+});
+
+test("local packaging preserves only the reviewed Messages helper signature", () => {
+    const app = path.join(os.tmpdir(), "Gator.app");
+    const helper = path.join(
+        app,
+        "Contents/Resources/appResources/private-api/macos11/BlueBubblesHelper.dylib"
+    );
+    const existingPattern = /existing-pattern/u;
+    const existingPredicate = filePath => filePath.endsWith("existing-helper.dylib");
+    const existingRules = [existingPattern, existingPredicate];
+
+    const localRule = ignoreForProfile(app, existingRules, SIGNING_PROFILES.localCompatible);
+    assert.equal(typeof localRule, "function");
+    assert.equal(existingRules.length, 2);
+    assert.equal(localRule(helper), true);
+    assert.equal(localRule(path.join(app, "Contents", "existing-pattern")), true);
+    assert.equal(localRule(path.join(app, "Contents", "existing-helper.dylib")), true);
+    assert.equal(localRule(`${helper}.backup`), false);
+    assert.equal(
+        localRule(
+            path.join(app, "Contents/Resources/appResources/private-api/macos11/UnreviewedHelper.dylib")
+        ),
+        false
+    );
+    assert.equal(
+        localRule(
+            path.join(app, "Contents/Resources/appResources/private-api/macos12/BlueBubblesHelper.dylib")
+        ),
+        false
+    );
+    assert.equal(
+        localRule(
+            path.join(
+                path.dirname(app),
+                "Other.app/Contents/Resources/appResources/private-api/macos11/BlueBubblesHelper.dylib"
+            )
+        ),
+        false
+    );
+
+    assert.equal(typeof ignoreForProfile(app, undefined, SIGNING_PROFILES.localCompatible), "function");
+    assert.equal(
+        ignoreForProfile(app, existingPredicate, SIGNING_PROFILES.localCompatible)(
+            path.join(app, "Contents", "existing-helper.dylib")
+        ),
+        true
+    );
+    assert.equal(ignoreForProfile(app, existingRules, SIGNING_PROFILES.developerId), existingRules);
+    assert.equal(ignoreForProfile(app, undefined, SIGNING_PROFILES.developerId), undefined);
 });
 
 test("Electron Builder copies only the admitted Messages helper from the excluded Private API tree", () => {

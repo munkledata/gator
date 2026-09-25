@@ -64,8 +64,7 @@ export type NativeBinaryIntegrityCode =
 /** Must stay equal to packages/protocol's helper handshake version; a root guard enforces this. */
 export const PRIVATE_API_HELPER_PROTOCOL_VERSION = 3;
 
-const PRIVATE_API_HELPER_PATH =
-    `${MANIFEST_PATH_PREFIX}private-api/macos11/BlueBubblesHelper.dylib`;
+const PRIVATE_API_HELPER_PATH = `${MANIFEST_PATH_PREFIX}private-api/macos11/BlueBubblesHelper.dylib`;
 const PRIVATE_API_HELPER_PRODUCT = "BlueBubblesHelper";
 const PRIVATE_API_HELPER_VERSION = "0.0.20";
 const PRIVATE_API_HELPER_ROLE = "messages";
@@ -73,22 +72,20 @@ const PRIVATE_API_HELPER_ARCHITECTURES = ["arm64e"] as const;
 const PRIVATE_API_HELPER_MINIMUM_MACOS = "26.0";
 const PRIVATE_API_HELPER_SDK = "27.0";
 const PRIVATE_API_HELPER_INSTALL_NAME = "@rpath/BlueBubblesHelper.dylib";
-const PRIVATE_API_HELPER_MACH_O_UUID = "0F42E702-059D-3297-A916-52BB411660D7";
-const PRIVATE_API_HELPER_SOURCE_REPOSITORY =
-    "https://github.com/BlueBubblesApp/bluebubbles-helper.git";
-const PRIVATE_API_HELPER_SOURCE_REVISION = "872669801fc4e4acf6b5ef4ffbd50f5c25164e68";
+const PRIVATE_API_HELPER_MACH_O_UUID = "1CB7B0C1-258F-3D8C-BFBF-B8B2DC495E1E";
+const PRIVATE_API_HELPER_SOURCE_REPOSITORY = "https://github.com/BlueBubblesApp/bluebubbles-helper.git";
+const PRIVATE_API_HELPER_SOURCE_REVISION = "4a18c827e56027428ac5371c76369b6bbca3e939";
 const PRIVATE_API_HELPER_SOURCE_BUNDLE_PATH =
-    "provenance/bluebubbles-helper/bluebubbles-helper-872669801fc4e4acf6b5ef4ffbd50f5c25164e68.bundle";
-const PRIVATE_API_HELPER_SOURCE_BUNDLE_SHA256 =
-    "fd229e97b0be2a8384de5c29eb63893efa4b94e18940aa339f07429115e9f0fe";
-const PRIVATE_API_HELPER_SOURCE_BINARY_SHA256 =
-    "a7d017f86cc4cce8e9b1af264ef7a6ceef40a8f4c387686b96497a01351a78d5";
+    "provenance/bluebubbles-helper/bluebubbles-helper-4a18c827e56027428ac5371c76369b6bbca3e939.bundle";
+const PRIVATE_API_HELPER_SOURCE_BUNDLE_SHA256 = "c93f4038eadfc37c6a1f412b11484a65b8cf479aec018bf663b67195bf53f317";
+const PRIVATE_API_HELPER_SOURCE_BINARY_SHA256 = "75fee2fe775ca4966450e92d1a0fd54846d9bf360e4db7f2af2312a6e24e9521";
+const PRIVATE_API_HELPER_SOURCE_BINARY_SIZE = 502_192;
 const PRIVATE_API_HELPER_PROVENANCE = "pinned-repository-bundle";
 const PRIVATE_API_HELPER_SOURCE_SIGNATURE = "apple-development";
 const PRIVATE_API_HELPER_SOURCE_IDENTIFIER = "BlueBubblesHelper";
 const PRIVATE_API_HELPER_SOURCE_TEAM_IDENTIFIER = "L7FS2LN3TW";
 const PRIVATE_API_HELPER_SOURCE_CERTIFICATE_SHA1 = "250D123DD98D8292B2CB88D9224F9CF88496494D";
-const TRUSTED_HELPER_SECURITY_REVIEWS = new Set(["source-reviewed", "source-scanned-in-ci"]);
+const PRIVATE_API_HELPER_SECURITY_REVIEW = "source-reviewed";
 
 export class NativeBinaryIntegrityError extends Error {
     readonly code: NativeBinaryIntegrityCode;
@@ -101,19 +98,19 @@ export class NativeBinaryIntegrityError extends Error {
 }
 
 function boundedNoFollowReadFlags(): number {
-    if (
-        typeof fs.constants.O_NOFOLLOW !== "number" ||
-        typeof fs.constants.O_NONBLOCK !== "number"
-    ) {
+    if (typeof fs.constants.O_NOFOLLOW !== "number" || typeof fs.constants.O_NONBLOCK !== "number") {
         throw new Error("bounded no-follow reads are unavailable");
     }
-    return fs.constants.O_RDONLY |
+    return (
+        fs.constants.O_RDONLY |
         fs.constants.O_NONBLOCK |
-        (process.platform === "darwin" ? MACOS_O_NOFOLLOW_ANY : fs.constants.O_NOFOLLOW);
+        (process.platform === "darwin" ? MACOS_O_NOFOLLOW_ANY : fs.constants.O_NOFOLLOW)
+    );
 }
 
 function sameRegularFileSnapshot(left: fs.BigIntStats, right: fs.BigIntStats): boolean {
-    return right.isFile() &&
+    return (
+        right.isFile() &&
         !right.isSymbolicLink() &&
         left.nlink === BigInt(1) &&
         right.nlink === BigInt(1) &&
@@ -121,7 +118,8 @@ function sameRegularFileSnapshot(left: fs.BigIntStats, right: fs.BigIntStats): b
         right.ino === left.ino &&
         right.size === left.size &&
         right.mtimeNs === left.mtimeNs &&
-        right.ctimeNs === left.ctimeNs;
+        right.ctimeNs === left.ctimeNs
+    );
 }
 
 function readExactManifestBytes(descriptor: number, size: number): Buffer {
@@ -164,10 +162,7 @@ function readManifestSnapshot(manifestPath: string): Buffer {
 
         descriptor = fs.openSync(canonicalPath, boundedNoFollowReadFlags());
         const before = fs.fstatSync(descriptor, { bigint: true });
-        if (
-            before.size > BigInt(MAX_MANIFEST_BYTES) ||
-            !sameRegularFileSnapshot(requestedBefore, before)
-        ) {
+        if (before.size > BigInt(MAX_MANIFEST_BYTES) || !sameRegularFileSnapshot(requestedBefore, before)) {
             throw new Error("manifest changed while opening");
         }
 
@@ -184,10 +179,7 @@ function readManifestSnapshot(manifestPath: string): Buffer {
         // A second exact read protects filesystems whose timestamps are too coarse to expose a
         // same-length rewrite. No bytes are decoded or parsed until both snapshots agree.
         const confirmation = readExactManifestBytes(descriptor, size);
-        if (
-            !confirmation.equals(bytes) ||
-            fs.readSync(descriptor, Buffer.alloc(1), 0, 1, size) !== 0
-        ) {
+        if (!confirmation.equals(bytes) || fs.readSync(descriptor, Buffer.alloc(1), 0, 1, size) !== 0) {
             throw new Error("manifest bytes changed while reading");
         }
         const after = fs.fstatSync(descriptor, { bigint: true });
@@ -202,16 +194,16 @@ function readManifestSnapshot(manifestPath: string): Buffer {
         }
         snapshot = bytes;
     } catch (error) {
-        integrityFailure = error instanceof NativeBinaryIntegrityError
-            ? error
-            : new NativeBinaryIntegrityError("MANIFEST_INVALID", "manifest cannot be read");
+        integrityFailure =
+            error instanceof NativeBinaryIntegrityError
+                ? error
+                : new NativeBinaryIntegrityError("MANIFEST_INVALID", "manifest cannot be read");
     }
     if (descriptor !== null) {
         try {
             fs.closeSync(descriptor);
         } catch {
-            integrityFailure ??=
-                new NativeBinaryIntegrityError("MANIFEST_INVALID", "manifest cannot be read");
+            integrityFailure ??= new NativeBinaryIntegrityError("MANIFEST_INVALID", "manifest cannot be read");
         }
     }
     if (integrityFailure) throw integrityFailure;
@@ -230,7 +222,8 @@ function parseManifest(manifestPath: string): NativeBinaryManifest {
         throw new NativeBinaryIntegrityError("MANIFEST_INVALID", "manifest cannot be read");
     }
     if (
-        typeof parsed !== "object" || parsed === null ||
+        typeof parsed !== "object" ||
+        parsed === null ||
         (parsed as { schemaVersion?: unknown }).schemaVersion !== 1 ||
         !Array.isArray((parsed as { files?: unknown }).files)
     ) {
@@ -243,9 +236,12 @@ function parseManifest(manifestPath: string): NativeBinaryManifest {
             typeof entry?.path !== "string" ||
             !entry.path.startsWith(MANIFEST_PATH_PREFIX) ||
             path.posix.normalize(entry.path) !== entry.path ||
-            typeof entry.product !== "string" || entry.product.length === 0 ||
-            typeof entry.version !== "string" || entry.version.length === 0 ||
-            !Number.isSafeInteger(entry.size) || entry.size <= 0 ||
+            typeof entry.product !== "string" ||
+            entry.product.length === 0 ||
+            typeof entry.version !== "string" ||
+            entry.version.length === 0 ||
+            !Number.isSafeInteger(entry.size) ||
+            entry.size <= 0 ||
             !SHA256_PATTERN.test(entry.sha256) ||
             paths.has(entry.path)
         ) {
@@ -261,13 +257,7 @@ function hashExactPayloadBytes(descriptor: number, size: number): string {
     const buffer = Buffer.allocUnsafe(1024 * 1024);
     let offset = 0;
     while (offset < size) {
-        const bytesRead = fs.readSync(
-            descriptor,
-            buffer,
-            0,
-            Math.min(buffer.length, size - offset),
-            offset
-        );
+        const bytesRead = fs.readSync(descriptor, buffer, 0, Math.min(buffer.length, size - offset), offset);
         if (bytesRead <= 0) throw new Error("payload ended before its captured size");
         hash.update(buffer.subarray(0, bytesRead));
         offset += bytesRead;
@@ -318,16 +308,16 @@ function verifyPayloadDigestSnapshot(
             throw new NativeBinaryIntegrityError("PAYLOAD_HASH_MISMATCH", entry.path);
         }
     } catch (error) {
-        integrityFailure = error instanceof NativeBinaryIntegrityError
-            ? error
-            : new NativeBinaryIntegrityError("PAYLOAD_HASH_MISMATCH", entry.path);
+        integrityFailure =
+            error instanceof NativeBinaryIntegrityError
+                ? error
+                : new NativeBinaryIntegrityError("PAYLOAD_HASH_MISMATCH", entry.path);
     }
     if (descriptor !== null) {
         try {
             fs.closeSync(descriptor);
         } catch {
-            integrityFailure ??=
-                new NativeBinaryIntegrityError("PAYLOAD_HASH_MISMATCH", entry.path);
+            integrityFailure ??= new NativeBinaryIntegrityError("PAYLOAD_HASH_MISMATCH", entry.path);
         }
     }
     if (integrityFailure) throw integrityFailure;
@@ -337,14 +327,16 @@ function copyNativeBinaryEntry(entry: Readonly<NativeBinaryEntry>): NativeBinary
     return {
         ...entry,
         ...(entry.architectures ? { architectures: [...entry.architectures] } : {}),
-        ...(entry.sourceSignature ? {
-            sourceSignature: {
-                ...entry.sourceSignature,
-                ...(Array.isArray(entry.sourceSignature.entitlements)
-                    ? { entitlements: [...entry.sourceSignature.entitlements] }
-                    : {})
-            }
-        } : {}),
+        ...(entry.sourceSignature
+            ? {
+                  sourceSignature: {
+                      ...entry.sourceSignature,
+                      ...(Array.isArray(entry.sourceSignature.entitlements)
+                          ? { entitlements: [...entry.sourceSignature.entitlements] }
+                          : {})
+                  }
+              }
+            : {}),
         ...(entry.provenance ? { provenance: { ...entry.provenance } } : {}),
         ...(entry.securityReview ? { securityReview: { ...entry.securityReview } } : {})
     };
@@ -414,12 +406,9 @@ function applyPrivateApiHelperPolicy(entry: NativeBinaryEntry): NativeBinaryEntr
     const exactArchitecture =
         Array.isArray(entry.architectures) &&
         entry.architectures.length === PRIVATE_API_HELPER_ARCHITECTURES.length &&
-        entry.architectures.every(
-            (architecture, index) => architecture === PRIVATE_API_HELPER_ARCHITECTURES[index]
-        );
+        entry.architectures.every((architecture, index) => architecture === PRIVATE_API_HELPER_ARCHITECTURES[index]);
     const emptySourceEntitlements =
-        Array.isArray(entry.sourceSignature?.entitlements) &&
-        entry.sourceSignature.entitlements.length === 0;
+        Array.isArray(entry.sourceSignature?.entitlements) && entry.sourceSignature.entitlements.length === 0;
     if (
         entry.path !== PRIVATE_API_HELPER_PATH ||
         entry.product !== PRIVATE_API_HELPER_PRODUCT ||
@@ -436,14 +425,16 @@ function applyPrivateApiHelperPolicy(entry: NativeBinaryEntry): NativeBinaryEntr
         entry.provenance.sourceBundlePath !== PRIVATE_API_HELPER_SOURCE_BUNDLE_PATH ||
         entry.provenance.sourceBundleSha256 !== PRIVATE_API_HELPER_SOURCE_BUNDLE_SHA256 ||
         entry.provenance.sourceBinarySha256 !== PRIVATE_API_HELPER_SOURCE_BINARY_SHA256 ||
+        entry.size !== PRIVATE_API_HELPER_SOURCE_BINARY_SIZE ||
+        entry.sha256 !== PRIVATE_API_HELPER_SOURCE_BINARY_SHA256 ||
         entry.sourceSignature?.kind !== PRIVATE_API_HELPER_SOURCE_SIGNATURE ||
         entry.sourceSignature.identifier !== PRIVATE_API_HELPER_SOURCE_IDENTIFIER ||
         entry.sourceSignature.teamIdentifier !== PRIVATE_API_HELPER_SOURCE_TEAM_IDENTIFIER ||
         entry.sourceSignature.certificateSha1 !== PRIVATE_API_HELPER_SOURCE_CERTIFICATE_SHA1 ||
-        entry.sourceSignature.hardenedRuntime !== false ||
+        entry.sourceSignature.hardenedRuntime !== true ||
         entry.sourceSignature.verification !== "valid" ||
         !emptySourceEntitlements ||
-        !TRUSTED_HELPER_SECURITY_REVIEWS.has(entry.securityReview?.status ?? "")
+        entry.securityReview?.status !== PRIVATE_API_HELPER_SECURITY_REVIEW
     ) {
         throw new NativeBinaryIntegrityError(
             "PROVENANCE_UNTRUSTED",
@@ -463,9 +454,7 @@ function applyPrivateApiHelperPolicy(entry: NativeBinaryEntry): NativeBinaryEntr
  * Pin one validated manifest entry set for a single caller-owned verification generation.
  * Payload bytes are still independently opened and hashed when each method is invoked.
  */
-export function createNativeBinaryVerificationGeneration(
-    manifestPath: string
-): NativeBinaryVerificationGeneration {
+export function createNativeBinaryVerificationGeneration(manifestPath: string): NativeBinaryVerificationGeneration {
     const resourcesRoot = path.dirname(path.resolve(manifestPath));
     const manifest = parseManifest(manifestPath);
     const entriesByPath: ReadonlyMap<string, Readonly<NativeBinaryEntry>> = new Map(

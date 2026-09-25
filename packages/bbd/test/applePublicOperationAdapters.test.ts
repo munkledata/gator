@@ -20,6 +20,7 @@ import type { FindMyFriend } from "../src/findmy/FindMyService";
 import type { FindMyDevice } from "../src/findmy/FindMyDevicesReader";
 import { MessageSender } from "../src/messaging/MessageSender";
 import { AppleScriptFallback, type AppleScriptRunner } from "../src/messaging/appleScriptFallback";
+import { HelperIMessageAvailabilityReader } from "../src/private-api/IMessageAvailabilityReader";
 import type {
     EventHandler,
     PrivateApiTransport,
@@ -185,7 +186,9 @@ test("Apple public operations traverse real HTTP and Socket.IO adapters without 
         logger
     );
     const retiredOperations = [
-        ...buildHandleOperations({ sender }),
+        ...buildHandleOperations({
+            imessageAvailability: new HelperIMessageAvailabilityReader(messagesTransport)
+        }),
         ...buildIcloudOperations({ sender }),
         ...buildFaceTimeOperations({ facetime: new FaceTimeService(faceTimeTransport, logger) })
     ];
@@ -332,13 +335,14 @@ test("Apple public operations traverse real HTTP and Socket.IO adapters without 
     const privateRecipient = "PRIVATE_FACETIME_RECIPIENT_CANARY_928b@example.invalid";
     const privateSender = "PRIVATE_FACETIME_SENDER_CANARY_0ea4@example.invalid";
     const privateInputs = [privateHandle, privateAlias, privateUuid, privateRecipient, privateSender];
+    const availabilityScenario: OperationScenario = {
+        name: "check-imessage-availability",
+        method: "POST",
+        url: "/api/v1/handle/availability/imessage",
+        httpPayload: { address: privateHandle },
+        socketInput: { address: privateHandle }
+    };
     const retiredScenarios: OperationScenario[] = [
-        {
-            name: "check-imessage-availability",
-            method: "GET",
-            url: `/api/v1/handle/availability/imessage?address=${encodeURIComponent(privateHandle)}`,
-            socketInput: { address: privateHandle }
-        },
         {
             name: "icloud-account-info",
             method: "GET",
@@ -448,6 +452,49 @@ test("Apple public operations traverse real HTTP and Socket.IO adapters without 
                 retryable: false
             }
         };
+        const fixedAvailabilityUnavailable = {
+            status: 503,
+            message: "Service Unavailable",
+            error: {
+                type: "imessage_availability_unavailable",
+                message: "iMessage availability lookup is temporarily unavailable",
+                retryable: true
+            }
+        };
+        const availabilityHttp = await callHttp(app, availabilityScenario);
+        const availabilitySocket = await callSocket(
+            socket,
+            availabilityScenario.name,
+            availabilityScenario.socketInput
+        );
+        assert.deepEqual(availabilityHttp, fixedAvailabilityUnavailable);
+        assert.deepEqual(availabilitySocket, fixedAvailabilityUnavailable);
+        assert.equal(JSON.stringify(availabilityHttp).includes(privateHandle), false);
+        assert.equal(JSON.stringify(availabilitySocket).includes(privateHandle), false);
+
+        for (const scenario of [
+            {
+                name: "availability query-only rejection",
+                method: "POST" as const,
+                url: `/api/v1/handle/availability/imessage?address=${encodeURIComponent(privateHandle)}`,
+                httpPayload: {},
+                socketInput: {}
+            },
+            {
+                name: "availability query-override rejection",
+                method: "POST" as const,
+                url: `/api/v1/handle/availability/imessage?address=${encodeURIComponent(privateHandle)}`,
+                httpPayload: { address: "body-only@example.invalid" },
+                socketInput: {}
+            }
+        ]) {
+            const rejected = await callHttp(app, scenario);
+            assert.equal(rejected.status, 400);
+            assert.equal(rejected.error?.["type"], "validation");
+            assert.equal(JSON.stringify(rejected).includes(privateHandle), false);
+            assert.equal(JSON.stringify(rejected).includes("body-only@example.invalid"), false);
+        }
+
         for (const scenario of retiredScenarios) {
             const http = normalizeInternalError(await callHttp(app, scenario), privateInputs);
             const socketResult = normalizeInternalError(

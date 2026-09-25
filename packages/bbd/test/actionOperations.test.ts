@@ -32,6 +32,9 @@ import {
     UploadConcurrencyGate
 } from "../src/api/attachmentUploadRoutes";
 import { FakeAttachmentStager } from "./fixtures/fakeAttachmentStager";
+import { HelperIMessageReactionSender } from "../src/private-api/IMessageReactionSender";
+import { HelperIMessageReadStateSender } from "../src/private-api/IMessageReadStateSender";
+import { HelperIMessageTypingSender } from "../src/private-api/IMessageTypingSender";
 import { assertGenericInternalError } from "./fixtures/assertInternalError";
 
 const silent = createConsoleLogger("t", { level: "fatal" });
@@ -70,9 +73,14 @@ class FakeRunner implements AppleScriptRunner {
 
 // Minimal chat reader: one known chat with a single participant, for the group-mutation
 // read-back. Unknown guids return undefined (→ NotFoundError → 404).
+const fakeOneToOneGuid = "iMessage;-;+15551234567";
 const fakeChatReader = {
     getChatByGuid(guid: string) {
-        return guid === "c" ? { ROWID: 1, guid: "c", display_name: "Group" } : undefined;
+        if (guid === "c") return { ROWID: 1, guid: "c", display_name: "Group" };
+        if (guid === fakeOneToOneGuid) {
+            return { ROWID: 2, guid, service_name: "iMessage", style: 45 };
+        }
+        return undefined;
     },
     getParticipants(rowIds: number[]) {
         const m = new Map<number, Record<string, unknown>[]>();
@@ -86,8 +94,15 @@ function setup(connected = true) {
     transport.connected = connected;
     const runner = new FakeRunner();
     const attachmentStager = new FakeAttachmentStager();
-    const sender = new MessageSender(transport, new AppleScriptFallback(runner, silent), silent, attachmentStager);
-    const list = buildActionOperations({ sender, chatReader: fakeChatReader });
+    const sender = new MessageSender(
+        transport, new AppleScriptFallback(runner, silent), silent, attachmentStager,
+        undefined, undefined, new HelperIMessageReactionSender(transport)
+    );
+    const list = buildActionOperations({
+        sender,
+        imessageReadState: new HelperIMessageReadStateSender(transport, true),
+        chatReader: fakeChatReader
+    });
     return { transport, runner, attachmentStager, by: (n: string) => list.find(o => o.name === n)! };
 }
 
@@ -490,31 +505,194 @@ test("send-message routes to the Private API and returns the GUID", async () => 
     assert.equal(transport.requests[0]!.action, "send-message");
 });
 
-test("send-reaction / edit / unsend / typing / read map to the right actions", async () => {
+test("classic reaction and retained edit / unsend / read map to the right actions; typing stays gated", async () => {
     const { transport, by } = setup();
-    await executeOperation(by("send-reaction"), { input: { chatGuid: "c", messageGuid: "m", reactionType: "love" }, credential: "pw" }, ctx, auth);
-    await executeOperation(by("start-typing"), { input: { guid: "c" }, credential: "pw" }, ctx, auth);
-    await executeOperation(by("stop-typing"), { input: { guid: "c" }, credential: "pw" }, ctx, auth);
-    await executeOperation(by("mark-chat-read"), { input: { guid: "c" }, credential: "pw" }, ctx, auth);
+    await executeOperation(by("send-reaction"), { input: {
+        chatGuid: "iMessage;-;+15551234567", messageGuid: "m", reactionType: "love", partIndex: 0
+    }, credential: "pw" }, ctx, auth);
+    const start = await executeOperation(by("start-typing"), { input: { guid: "c" }, credential: "pw" }, ctx, auth);
+    const stop = await executeOperation(by("stop-typing"), { input: { guid: "c" }, credential: "pw" }, ctx, auth);
+    assert.equal(start.status, 400);
+    assert.equal(stop.status, 400);
+    await executeOperation(
+        by("mark-chat-read"),
+        { input: { guid: fakeOneToOneGuid }, credential: "pw" },
+        ctx,
+        auth
+    );
     await executeOperation(by("edit-message"), { input: { guid: "m", chatGuid: "c", editedText: "new" }, credential: "pw" }, ctx, auth);
     await executeOperation(by("unsend-message"), { input: { guid: "m", chatGuid: "c" }, credential: "pw" }, ctx, auth);
     assert.deepEqual(
         transport.requests.map(r => r.action),
-        ["send-reaction", "start-typing", "stop-typing", "mark-chat-read", "edit-message", "unsend-message"]
+        ["send-narrow-reaction", "mark-chat-read", "edit-message", "unsend-message"]
     );
 });
 
-test("send-reaction forwards an emoji tapback glyph to the helper", async () => {
-    const { transport, by } = setup();
-    const r = await executeOperation(
-        by("send-reaction"),
-        { input: { chatGuid: "c", messageGuid: "m", reactionType: "emoji", reactionEmoji: "🎉" }, credential: "pw" },
+test("typing routes use only the narrow helper for an exact existing one-to-one iMessage chat", async () => {
+    const broadTransport = new FakeTransport();
+    broadTransport.connected = false;
+    const typingTransport = new FakeTransport();
+    const sender = new MessageSender(
+        broadTransport,
+        new AppleScriptFallback(new FakeRunner(), silent),
+        silent,
+        new FakeAttachmentStager()
+    );
+    const knownGuid = "iMessage;-;+15551234567";
+    const operations = buildActionOperations({
+        sender,
+        imessageTyping: new HelperIMessageTypingSender(typingTransport, true),
+        chatReader: {
+            getChatByGuid: guid => guid === knownGuid
+                ? { ROWID: 1, guid, service_name: "iMessage", style: 45 }
+                : undefined,
+            getParticipants: () => new Map()
+        }
+    });
+    const by = (name: string) => operations.find(operation => operation.name === name)!;
+    const disabled = buildActionOperations({
+        sender,
+        chatReader: {
+            getChatByGuid: guid => guid === knownGuid
+                ? { ROWID: 1, guid, service_name: "iMessage", style: 45 }
+                : undefined,
+            getParticipants: () => new Map()
+        }
+    }).find(operation => operation.name === "start-typing")!;
+    const unavailable = await executeOperation(disabled, { input: { guid: knownGuid }, credential: "pw" }, ctx, auth);
+    assert.equal(unavailable.status, 503);
+    assert.equal(unavailable.error?.type, "imessage_typing_unavailable");
+    const start = await executeOperation(by("start-typing"), { input: { guid: knownGuid }, credential: "pw" }, ctx, auth);
+    const stop = await executeOperation(by("stop-typing"), { input: { guid: knownGuid }, credential: "pw" }, ctx, auth);
+    assert.equal(start.status, 200);
+    assert.deepEqual(start.data, { typing: true });
+    assert.equal(stop.status, 200);
+    assert.deepEqual(stop.data, { typing: false });
+    assert.deepEqual(typingTransport.requests, [
+        { action: "start-typing", data: { chatGuid: knownGuid } },
+        { action: "stop-typing", data: { chatGuid: knownGuid } }
+    ]);
+    assert.deepEqual(broadTransport.requests, []);
+
+    for (const guid of ["iMessage;+;group", "iMessage;-;+15550000000", "SMS;-;+15551234567"]) {
+        const rejected = await executeOperation(by("start-typing"), { input: { guid }, credential: "pw" }, ctx, auth);
+        assert.equal(rejected.status, 400);
+        assert.equal(rejected.error?.type, "imessage_typing_invalid_target");
+    }
+    assert.equal(typingTransport.requests.length, 2);
+});
+
+test("read-state routes use only the narrow helper for an exact existing one-to-one iMessage chat", async () => {
+    const broadTransport = new FakeTransport();
+    const readStateTransport = new FakeTransport();
+    const sender = new MessageSender(
+        broadTransport,
+        new AppleScriptFallback(new FakeRunner(), silent),
+        silent,
+        new FakeAttachmentStager()
+    );
+    const knownGuid = "iMessage;-;+15551234567";
+    const wrongServiceGuid = "iMessage;-;+15550000001";
+    const groupStyleGuid = "iMessage;-;+15550000002";
+    const chatReader = {
+        getChatByGuid: (guid: string) => {
+            if (guid === knownGuid) return { ROWID: 1, guid, service_name: "iMessage", style: 45 };
+            if (guid === wrongServiceGuid) return { ROWID: 2, guid, service_name: "SMS", style: 45 };
+            if (guid === groupStyleGuid) return { ROWID: 3, guid, service_name: "iMessage", style: 43 };
+            return undefined;
+        },
+        getParticipants: () => new Map<number, Record<string, unknown>[]>()
+    };
+    const operations = buildActionOperations({
+        sender,
+        imessageReadState: new HelperIMessageReadStateSender(readStateTransport, true),
+        chatReader
+    });
+    const by = (name: string) => operations.find(operation => operation.name === name)!;
+    const disabled = buildActionOperations({ sender, chatReader }).find(
+        operation => operation.name === "mark-chat-read"
+    )!;
+
+    const unavailable = await executeOperation(
+        disabled,
+        { input: { guid: knownGuid }, credential: "pw" },
         ctx,
         auth
     );
-    assert.equal(r.status, 200);
-    assert.equal(transport.requests[0]!.action, "send-reaction");
-    assert.equal((transport.requests[0]!.data as { reactionEmoji?: string }).reactionEmoji, "🎉");
+    assert.equal(unavailable.status, 503);
+    assert.equal(unavailable.error?.type, "imessage_read_state_unavailable");
+
+    const read = await executeOperation(
+        by("mark-chat-read"),
+        { input: { guid: knownGuid }, credential: "pw" },
+        ctx,
+        auth
+    );
+    const unread = await executeOperation(
+        by("mark-chat-unread"),
+        { input: { guid: knownGuid }, credential: "pw" },
+        ctx,
+        auth
+    );
+    assert.equal(read.status, 200);
+    assert.deepEqual(read.data, { read: true });
+    assert.equal(unread.status, 200);
+    assert.deepEqual(unread.data, { unread: true });
+    assert.deepEqual(readStateTransport.requests, [
+        { action: "mark-chat-read", data: { chatGuid: knownGuid } },
+        { action: "mark-chat-unread", data: { chatGuid: knownGuid } }
+    ]);
+    assert.deepEqual(broadTransport.requests, []);
+
+    for (const guid of [
+        "iMessage;+;group",
+        "iMessage;-;+15550000000",
+        "SMS;-;+15551234567",
+        wrongServiceGuid,
+        groupStyleGuid
+    ]) {
+        const rejected = await executeOperation(
+            by("mark-chat-read"),
+            { input: { guid }, credential: "pw" },
+            ctx,
+            auth
+        );
+        assert.equal(rejected.status, 400);
+        assert.equal(rejected.error?.type, "imessage_read_state_invalid_target");
+    }
+    assert.equal(readStateTransport.requests.length, 2);
+
+    const unavailablePreflight = buildActionOperations({
+        sender,
+        imessageReadState: new HelperIMessageReadStateSender(readStateTransport, true),
+        chatReader: {
+            getChatByGuid: () => {
+                throw new Error("private chat.db detail");
+            },
+            getParticipants: () => new Map<number, Record<string, unknown>[]>()
+        }
+    }).find(operation => operation.name === "mark-chat-read")!;
+    const preflightFailure = await executeOperation(
+        unavailablePreflight,
+        { input: { guid: knownGuid }, credential: "pw" },
+        ctx,
+        auth
+    );
+    assert.equal(preflightFailure.status, 503);
+    assert.equal(preflightFailure.error?.type, "imessage_read_state_unavailable");
+    assert.equal(readStateTransport.requests.length, 2, "a failed chat.db preflight never dispatches");
+});
+
+test("send-reaction rejects iMessage emoji tapbacks before helper dispatch", async () => {
+    const { transport, by } = setup();
+    const r = await executeOperation(
+        by("send-reaction"),
+        { input: { chatGuid: "iMessage;-;+15551234567", messageGuid: "m", reactionType: "emoji", reactionEmoji: "🎉", partIndex: 0 }, credential: "pw" },
+        ctx,
+        auth
+    );
+    assert.equal(r.status, 400);
+    assert.equal(transport.requests.length, 0);
 });
 
 test("send-reaction rejects an emoji tapback with no glyph (400)", async () => {
@@ -625,8 +803,10 @@ test("update-participant rejects a bad action", async () => {
 
 test("fidelity actions fail cleanly when the helper isn't connected", async () => {
     const { by } = setup(false);
-    const r = await executeOperation(by("send-reaction"), { input: { chatGuid: "c", messageGuid: "m", reactionType: "love" }, credential: "pw" }, ctx, auth);
-    assertGenericInternalError(r, ["requires the Private API"]);
+    const r = await executeOperation(by("send-reaction"), { input: {
+        chatGuid: "iMessage;-;+15551234567", messageGuid: "m", reactionType: "love", partIndex: 0
+    }, credential: "pw" }, ctx, auth);
+    assertGenericInternalError(r, ["reaction helper is unavailable"]);
 });
 
 test("send-message falls back to AppleScript for plain text when not connected", async () => {
@@ -1052,7 +1232,12 @@ test("remove-group-icon requires auth", async () => {
 
 test("mark-chat-unread / delete-chat / delete-message map to the right helper actions", async () => {
     const { transport, by } = setup();
-    const u = await executeOperation(by("mark-chat-unread"), { input: { guid: "c" }, credential: "pw" }, ctx, auth);
+    const u = await executeOperation(
+        by("mark-chat-unread"),
+        { input: { guid: fakeOneToOneGuid }, credential: "pw" },
+        ctx,
+        auth
+    );
     assert.equal(u.status, 200);
     assert.equal((u.data as { unread: boolean }).unread, true);
 
@@ -1416,6 +1601,48 @@ test("new-chat dedups a retried tempGuid — chat creation and its initial messa
     assert.equal((transport.requests[0]!.data as { tempGuid?: string }).tempGuid, "new-chat-once");
 });
 
+test("one-to-one iMessage new-chat requires explicit service, bounded input, and retry ownership", async () => {
+    const { transport, by } = setupIdempotent();
+    for (const invalid of [
+        { addresses: ["+15551234567"], message: "hello", tempGuid: "missing-service" },
+        { addresses: ["+15551234567"], service: "iMessage", message: "hello" },
+        { addresses: ["+15551234567", "+15557654321"], service: "iMessage", message: "hello", tempGuid: "group" },
+        { addresses: ["5551234567"], service: "iMessage", message: "hello", tempGuid: "local" },
+        { addresses: ["+15551234567"], service: "SMS", message: "hello", tempGuid: "sms" },
+        { addresses: ["+15551234567"], service: "iMessage", message: "  ", tempGuid: "blank" }
+    ]) {
+        const response = await executeOperation(by("new-chat"), { input: invalid, credential: "pw" }, ctx, auth);
+        assert.equal(response.status, 400);
+    }
+    assert.equal(transport.requests.length, 0, "invalid inputs never dispatch");
+});
+
+test("default-off iMessage new-chat returns retryable 503 without dispatch", async () => {
+    const transport = new FakeTransport();
+    transport.connected = false;
+    const sender = new MessageSender(transport, new AppleScriptFallback(new FakeRunner(), silent), silent);
+    const idempotency = new IdempotencyCache<SendResult>();
+    const operations = buildActionOperations({ sender, chatReader: fakeChatReader, idempotency });
+    const newChat = operations.find(operation => operation.name === "new-chat")!;
+    const input = { addresses: ["+15551234567"], service: "iMessage", message: "hello", tempGuid: "offline" };
+    const response = await executeOperation(newChat, { input, credential: "pw" }, ctx, auth);
+    assert.equal(response.status, 503);
+    assert.equal(response.error?.type, "imessage_new_chat_unavailable");
+    assert.equal(response.error?.retryable, true);
+    assert.equal(transport.requests.length, 0);
+});
+
+test("iMessage new-chat refuses a missing durable retry ledger before dispatch", async () => {
+    const { transport, by } = setup();
+    const response = await executeOperation(by("new-chat"), {
+        input: { addresses: ["+15551234567"], service: "iMessage", message: "hello", tempGuid: "no-ledger" },
+        credential: "pw"
+    }, ctx, auth);
+    assert.equal(response.status, 503);
+    assert.equal(response.error?.type, "idempotency_persistence_unavailable");
+    assert.equal(transport.requests.length, 0);
+});
+
 test("new-chat rejects reuse of a tempGuid for a different request fingerprint", async () => {
     const { transport, by } = setupIdempotent();
     transport.response = { data: { chatGuid: "iMessage;-;+15551234567" } };
@@ -1462,6 +1689,17 @@ test("ambiguous helper outcomes are retained for every idempotent iMessage opera
             operation: "send-message",
             input: { chatGuid: "c", text: "hi", tempGuid: "unknown-text" },
             action: "send-message"
+        },
+        {
+            name: "new iMessage chat",
+            operation: "new-chat",
+            input: {
+                addresses: ["+15551234567"],
+                service: "iMessage",
+                message: "hi",
+                tempGuid: "unknown-new-chat"
+            },
+            action: "create-chat"
         },
         {
             name: "mention text",

@@ -2081,7 +2081,7 @@ export type SchedulingChatsResult = z.infer<typeof SchedulingChatsResultSchema>;
 
 export const ScheduledMessageUuidSchema = z.string().uuid();
 export const ScheduledUnixMillisecondsSchema = z.number().int().nonnegative();
-export const ScheduledMessageMethodSchema = z.enum(["private-api", "apple-script"]);
+export const ScheduledMessageMethodSchema = z.enum(["private-api", "apple-script", "narrow-attachment"]);
 export const ScheduledMessageIntervalTypeSchema = z.enum(["hourly", "daily", "weekly", "monthly", "yearly"]);
 
 export const ScheduledMessageScheduleInputSchema = z.discriminatedUnion("type", [
@@ -2169,7 +2169,10 @@ function refineScheduledFidelity(input: ScheduledFidelityEnvelope<string | null>
     }
 }
 
-function refineRetiredScheduledCreate(input: ScheduledFidelityEnvelope<string>, context: z.RefinementCtx): void {
+function refineRetiredScheduledCreate(
+    input: ScheduledFidelityEnvelope<string> & { schedule?: z.infer<typeof ScheduledMessageScheduleInputSchema> },
+    context: z.RefinementCtx
+): void {
     const fields = effectiveScheduledFidelity(input);
     const name = fields.attachmentName;
     const data = fields.attachmentData;
@@ -2180,18 +2183,22 @@ function refineRetiredScheduledCreate(input: ScheduledFidelityEnvelope<string>, 
             message: "attachmentName and attachmentData must both be omitted or both be strings"
         });
     }
-    const hasPrivateApiFidelity =
-        name !== undefined ||
-        data !== undefined ||
+    const hasUnsupportedFidelity =
         fields.subject !== undefined ||
         fields.effectId !== undefined ||
         fields.selectedMessageGuid !== undefined ||
         fields.partIndex !== undefined;
-    if (fields.method === "private-api" || hasPrivateApiFidelity) {
+    const narrowAttachment = fields.method === "narrow-attachment";
+    if (
+        fields.method === "private-api" ||
+        hasUnsupportedFidelity ||
+        (narrowAttachment && (name === undefined || data === undefined || input.schedule?.type === "recurring")) ||
+        (!narrowAttachment && (name !== undefined || data !== undefined))
+    ) {
         context.addIssue({
             code: z.ZodIssueCode.custom,
             path: ["method"],
-            message: "new scheduled messages support plain-text apple-script delivery only"
+            message: "new scheduled messages support plain-text apple-script or one-time narrow attachments only"
         });
     }
 }
@@ -2199,11 +2206,14 @@ function refineRetiredScheduledCreate(input: ScheduledFidelityEnvelope<string>, 
 function refineRetiredScheduledUpdate(input: ScheduledFidelityEnvelope<string | null>, context: z.RefinementCtx): void {
     refineScheduledFidelity(input, context);
     const fields = effectiveScheduledFidelity(input);
-    if (fields.method === "private-api") {
+    if (fields.method === "private-api" || fields.method === "narrow-attachment") {
         context.addIssue({
             code: z.ZodIssueCode.custom,
             path: ["method"],
-            message: "private-api scheduled delivery is retired; convert the message to apple-script"
+            message:
+                fields.method === "private-api"
+                    ? "private-api scheduled delivery is retired; convert the message to apple-script"
+                    : "scheduled attachments cannot be edited"
         });
     }
     if (typeof fields.attachmentName === "string" || typeof fields.attachmentData === "string") {

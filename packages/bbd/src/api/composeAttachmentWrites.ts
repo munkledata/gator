@@ -24,6 +24,9 @@ export interface AttachmentWriteCompositionOptions {
 export type AttachmentWriteRouteOptions = Pick<
     AttachmentUploadDeps,
     | "sender"
+    | "isExistingOneToOneIMessageChat"
+    | "allowNarrowIMessagePdf"
+    | "allowNarrowIMessageCaption"
     | "rcsSender"
     | "rcsActive"
     | "rcsReady"
@@ -40,9 +43,7 @@ export interface AttachmentWriteComposition {
 }
 
 /** Own the shared staging and dispatch limits used by every attachment-write surface. */
-export function composeAttachmentWrites(
-    options: AttachmentWriteCompositionOptions
-): AttachmentWriteComposition {
+export function composeAttachmentWrites(options: AttachmentWriteCompositionOptions): AttachmentWriteComposition {
     const uploadGate = new UploadConcurrencyGate(options.uploadConcurrency);
     const stager = new SecureBufferedAttachmentStager(options.stagingDirectory, uploadGate);
     const rcsMediaDispatchGate = new RcsMediaDispatchGate();

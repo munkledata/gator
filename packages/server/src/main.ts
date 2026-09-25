@@ -28,7 +28,7 @@ import {
 import path from "path";
 import fs from "fs";
 import { randomBytes } from "crypto";
-import { execFile, spawn } from "child_process";
+import { execFile, execFileSync, spawn } from "child_process";
 import {
     createDaemonPrivacyEraseShutdownRequest,
     parseDaemonPrivacyEraseShutdownResult,
@@ -258,7 +258,85 @@ const rcsBinPath = (verification: NativeBinaryVerificationGeneration, resourcesR
 interface VerifiedBundledNativeResources {
     zrokBinary?: string;
     rcsBinary?: string;
+    messagesHelper?: {
+        path: string;
+        sha256: string;
+    };
 }
+
+const MINIMUM_MESSAGES_HELPER_MACOS_MAJOR = 26;
+const REQUIRED_MESSAGES_HELPER_BOOT_ARGS =
+    "amfi_get_out_of_my_way=1 amfi_allow_any_signature=1 -arm64e_preview_abi ipc_control_port_options=0";
+// The exact hardened helper passed a live protocol-v3 handshake on the owner-approved host.
+// Admit its isolated availability handoff and the daemon's separately gated one-to-one plain
+// iMessage new-chat command; broad mutation and event consumers remain disconnected.
+const MESSAGES_HELPER_RUNTIME_ENABLED = true;
+
+/** The injected helper is admitted only on the macOS generation it was built and reviewed for. */
+const currentMacOSMajorVersion = (): number | undefined => {
+    const match = /^(\d+)(?:\.\d+){0,2}$/.exec(process.getSystemVersion());
+    if (!match) return undefined;
+    const major = Number(match[1]);
+    return Number.isSafeInteger(major) ? major : undefined;
+};
+
+/** Accept only csrutil's exact fully-disabled state; custom/partial configurations fail closed. */
+const isSystemIntegrityProtectionDisabled = (): boolean => {
+    try {
+        const status = execFileSync("/usr/bin/csrutil", ["status"], {
+            encoding: "utf8",
+            env: minimalChildProcessEnv(undefined, {
+                LANG: "C",
+                LANGUAGE: "C",
+                LC_ALL: "C",
+                LC_CTYPE: "C"
+            }),
+            maxBuffer: 16 * 1024,
+            timeout: 2_000
+        });
+        return status.trim() === "System Integrity Protection status: disabled.";
+    } catch {
+        return false;
+    }
+};
+
+/** macOS 27+ mapped the reviewed arm64e helper only under this exact owner-approved host exception. */
+const hasRequiredMessagesHelperBootArgs = (): boolean => {
+    try {
+        const bootArgs = execFileSync("/usr/sbin/sysctl", ["-n", "kern.bootargs"], {
+            encoding: "utf8",
+            env: minimalChildProcessEnv(),
+            maxBuffer: 16 * 1024,
+            timeout: 2_000
+        });
+        return bootArgs.trim() === REQUIRED_MESSAGES_HELPER_BOOT_ARGS;
+    } catch {
+        return false;
+    }
+};
+
+/** Resolve only the reviewed Messages helper and bind its verified path to its manifest digest. */
+const messagesHelperResource = (
+    verification: NativeBinaryVerificationGeneration,
+    resourcesRoot: string
+): VerifiedBundledNativeResources["messagesHelper"] => {
+    if (!MESSAGES_HELPER_RUNTIME_ENABLED) return undefined;
+    if (process.platform !== "darwin" || process.arch !== "arm64") return undefined;
+    const macOSMajor = currentMacOSMajorVersion();
+    if (macOSMajor === undefined || macOSMajor < MINIMUM_MESSAGES_HELPER_MACOS_MAJOR) return undefined;
+    if (!isSystemIntegrityProtectionDisabled()) return undefined;
+    if (macOSMajor >= 27 && !hasRequiredMessagesHelperBootArgs()) return undefined;
+
+    const helperPath = path.join(resourcesRoot, "private-api", "macos11", "BlueBubblesHelper.dylib");
+    try {
+        const entry = verification.verifyPrivateApiHelper(helperPath);
+        return { path: helperPath, sha256: entry.sha256 };
+    } catch (error) {
+        const code = error instanceof NativeBinaryIntegrityError ? error.code : "VERIFY_FAILED";
+        logStartupError(`native-integrity: rejected private-api/macos11/BlueBubblesHelper.dylib (${code})`);
+        return undefined;
+    }
+};
 
 /** Verify every native capability against one immutable manifest snapshot for this daemon child. */
 const verifiedBundledNativeResources = (): VerifiedBundledNativeResources => {
@@ -276,7 +354,8 @@ const verifiedBundledNativeResources = (): VerifiedBundledNativeResources => {
 
     return {
         zrokBinary: zrokBinPath(verification, resourcesRoot),
-        rcsBinary: rcsBinPath(verification, resourcesRoot)
+        rcsBinary: rcsBinPath(verification, resourcesRoot),
+        messagesHelper: messagesHelperResource(verification, resourcesRoot)
     };
 };
 
@@ -302,7 +381,7 @@ function forkBackend(): Promise<number> {
         backendAuthorityGeneration += 1;
         localAuthToken = randomBytes(32).toString("hex");
         uiSessionToken = randomBytes(32).toString("hex");
-        const { zrokBinary, rcsBinary } = verifiedBundledNativeResources();
+        const { zrokBinary, rcsBinary, messagesHelper } = verifiedBundledNativeResources();
         const requestAbortController = new AbortController();
         const child = utilityProcess.fork(entry, [], {
             stdio: "inherit",
@@ -318,7 +397,13 @@ function forkBackend(): Promise<number> {
                 // relaunch this app without source argv, so the capability is packaged-only.
                 ...(app.isPackaged ? { BBD_APP_EXE: app.getPath("exe") } : {}),
                 ...(zrokBinary ? { BBD_ZROK_BIN: zrokBinary } : {}),
-                ...(rcsBinary ? { BBD_RCS_BIN: rcsBinary } : {})
+                ...(rcsBinary ? { BBD_RCS_BIN: rcsBinary } : {}),
+                ...(messagesHelper
+                    ? {
+                          BBD_MESSAGES_HELPER_PATH: messagesHelper.path,
+                          BBD_MESSAGES_HELPER_SHA256: messagesHelper.sha256
+                      }
+                    : {})
             })
         });
         backend = child;

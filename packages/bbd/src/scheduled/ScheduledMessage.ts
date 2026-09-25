@@ -9,7 +9,7 @@ import { randomUUID } from "node:crypto";
 export type ScheduledMessageStatus = "pending" | "sending" | "sent" | "failed";
 
 export type IntervalType = "hourly" | "daily" | "weekly" | "monthly" | "yearly";
-export type ScheduledMessageMethod = "private-api" | "apple-script";
+export type ScheduledMessageMethod = "private-api" | "apple-script" | "narrow-attachment";
 export const SCHEDULED_DELIVERY_UNCONFIRMED_MESSAGE =
     "Scheduled message delivery could not be confirmed. Check the conversation before trying again.";
 
@@ -82,14 +82,14 @@ export interface ScheduledMessageClaim {
     attachmentData?: string;
 }
 
-/** AppleScript can send plain text only; every listed fidelity field requires the Private API. */
+/** AppleScript can send plain text only; never silently drop the listed fidelity fields. */
 export function appleScriptCannotHonor(message: Readonly<ScheduledFidelity>): boolean {
     return Boolean(
         message.attachmentName ||
-            message.subject ||
-            message.effectId ||
-            message.selectedMessageGuid ||
-            message.partIndex !== undefined
+        message.subject ||
+        message.effectId ||
+        message.selectedMessageGuid ||
+        message.partIndex !== undefined
     );
 }
 
@@ -117,20 +117,18 @@ export interface UpdateScheduledMessage extends Omit<ScheduledFidelity, "attachm
 }
 
 export type ScheduledAttachmentUpdate =
-    | { kind: "preserve" }
-    | { kind: "replace"; name: string; data: string }
-    | { kind: "remove" };
+    { kind: "preserve" } | { kind: "replace"; name: string; data: string } | { kind: "remove" };
 
 /** Classify and defensively validate the attachment pair for direct store callers too. */
-export function scheduledAttachmentUpdate(patch: Pick<UpdateScheduledMessage, "attachmentName" | "attachmentData">): ScheduledAttachmentUpdate {
+export function scheduledAttachmentUpdate(
+    patch: Pick<UpdateScheduledMessage, "attachmentName" | "attachmentData">
+): ScheduledAttachmentUpdate {
     const name = patch.attachmentName;
     const data = patch.attachmentData;
     if (name === undefined && data === undefined) return { kind: "preserve" };
     if (name === null && data === null) return { kind: "remove" };
     if (typeof name === "string" && typeof data === "string") return { kind: "replace", name, data };
-    throw new TypeError(
-        "attachmentName and attachmentData must both be omitted, both be strings, or both be null"
-    );
+    throw new TypeError("attachmentName and attachmentData must both be omitted, both be strings, or both be null");
 }
 
 const HOUR_MS = 3_600_000;
@@ -204,7 +202,8 @@ export function nextScheduledFor(from: number, schedule: Schedule | undefined): 
             date.setFullYear(year, month, Math.min(requestedDay, lastDay));
             return advancingDateMs(from, date);
         }
-        default: return null;
+        default:
+            return null;
     }
 }
 
@@ -377,9 +376,7 @@ export class InMemoryScheduledMessageStore implements ScheduledMessageStore {
 
     async deleteAll(): Promise<number> {
         if ([...this.#items.values()].some(message => message.status === "sending")) {
-            throw new ScheduledMessageInFlightError(
-                "cannot delete scheduled messages while a dispatch is in progress"
-            );
+            throw new ScheduledMessageInFlightError("cannot delete scheduled messages while a dispatch is in progress");
         }
         const removed = this.#items.size;
         // Both maps are cleared synchronously with no await between them, which is the in-memory
@@ -401,10 +398,8 @@ export class InMemoryScheduledMessageStore implements ScheduledMessageStore {
         if (!m || m.status !== "pending" || m.scheduledFor > nowMs) return null;
         m.status = "sending";
         const message = { ...m };
-        const attachmentData = message.attachmentName &&
-            !(message.method === "apple-script" && appleScriptCannotHonor(message))
-            ? this.#attachmentData.get(id)
-            : undefined;
+        const attachmentData =
+            message.attachmentName && message.method === "narrow-attachment" ? this.#attachmentData.get(id) : undefined;
         return {
             message,
             ...(attachmentData !== undefined ? { attachmentData } : {})
@@ -422,11 +417,7 @@ export class InMemoryScheduledMessageStore implements ScheduledMessageStore {
         return n;
     }
 
-    async markSent(
-        id: string,
-        claimedScheduledFor: number,
-        sentAt: number
-    ): Promise<ScheduledMessage | null> {
+    async markSent(id: string, claimedScheduledFor: number, sentAt: number): Promise<ScheduledMessage | null> {
         const m = this.#items.get(id);
         if (!m || m.status !== "sending" || m.scheduledFor !== claimedScheduledFor) return null;
         m.status = "sent";

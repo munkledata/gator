@@ -1,10 +1,18 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { buildHandleOperations } from "../src/api/operations/handleOperations";
+import {
+    buildHandleOperations,
+    FixedWindowIMessageAvailabilityAdmissionGate,
+    type IMessageAvailabilityAdmissionGate
+} from "../src/api/operations/handleOperations";
 import { executeOperation } from "../src/api/execute";
-import { MessageSender } from "../src/messaging/MessageSender";
-import { AppleScriptFallback, type AppleScriptRunner } from "../src/messaging/appleScriptFallback";
-import type { PrivateApiTransport, TransportRequest, TransportResponse } from "../src/private-api/PrivateApiTransport";
+import {
+    PrivateApiTransportError,
+    type PrivateApiTransport,
+    type TransportRequest,
+    type TransportResponse
+} from "../src/private-api/PrivateApiTransport";
+import { HelperIMessageAvailabilityReader } from "../src/private-api/IMessageAvailabilityReader";
 import { createConsoleLogger, type Logger } from "../src/core/logger";
 import { assertGenericInternalError } from "./fixtures/assertInternalError";
 
@@ -34,8 +42,14 @@ class FakeTransport implements PrivateApiTransport {
     connected = true;
     requests: TransportRequest[] = [];
     response: TransportResponse = {};
+    failure?: unknown;
+    responsePromise?: Promise<TransportResponse>;
+    onSend?: () => void;
     async send(req: TransportRequest): Promise<TransportResponse> {
         this.requests.push(req);
+        this.onSend?.();
+        if (this.failure !== undefined) throw this.failure;
+        if (this.responsePromise) return await this.responsePromise;
         return this.response;
     }
     isConnected(): boolean {
@@ -45,21 +59,22 @@ class FakeTransport implements PrivateApiTransport {
     async stop(): Promise<void> {}
 }
 
-class FakeRunner implements AppleScriptRunner {
-    async run(): Promise<string> {
-        return "";
-    }
-}
-
-function setup(connected = true) {
+function setup(connected = true, admissionGate?: IMessageAvailabilityAdmissionGate) {
     const transport = new FakeTransport();
     transport.connected = connected;
-    const sender = new MessageSender(transport, new AppleScriptFallback(new FakeRunner(), silent), silent);
-    const ops = buildHandleOperations({ sender });
+    const reader = new HelperIMessageAvailabilityReader(transport);
+    const ops = buildHandleOperations({ imessageAvailability: reader, admissionGate });
     const op = ops.find(o => o.name === "check-imessage-availability")!;
     assert.ok(op.outputSchema, "availability responses are runtime validated");
-    return { transport, sender, op };
+    return { transport, reader, op };
 }
+
+test("availability grants paired devices only the read-only Messages scope", () => {
+    const { op } = setup();
+    assert.equal(op.method, "POST", "the private address must stay in the request body, not the URL");
+    assert.equal(op.rejectHttpQuery, true, "the HTTP adapter must reject every query parameter");
+    assert.deepEqual(op.deviceScopes, ["messages:read"]);
+});
 
 test("availability accepts only boolean and NSNumber 1/0 acknowledgements", async () => {
     const cases: Array<{
@@ -114,7 +129,7 @@ test("availability rejects malformed or missing acknowledgements without reflect
         const direct = setup();
         direct.transport.response = entry.response;
         await assert.rejects(
-            direct.sender.checkIMessageAvailability(addressCanary),
+            direct.reader.check(addressCanary),
             error => {
                 assert.ok(error instanceof Error);
                 assert.equal(error.name, "Error", entry.label);
@@ -151,8 +166,30 @@ test("availability errors cleanly when the helper isn't connected", async () => 
 
     const r = await executeOperation(op, { input: { address: "user@example.com" }, credential: "pw" }, ctx, auth);
 
-    assertGenericInternalError(r, ["requires the Private API"]);
+    assert.equal(r.status, 503);
+    assert.equal(r.error?.type, "imessage_availability_unavailable");
+    assert.equal(r.error?.retryable, true);
+    assert.equal(r.error?.message, "iMessage availability lookup is temporarily unavailable");
     assert.equal(transport.requests.length, 0);
+});
+
+test("availability maps a helper disconnect during the lookup to the same retryable 503", async () => {
+    const { transport, op } = setup();
+    transport.failure = new PrivateApiTransportError("outcome_unknown", "private transport detail");
+
+    const response = await executeOperation(
+        op,
+        { input: { address: "user@example.com" }, credential: "pw" },
+        ctx,
+        auth
+    );
+
+    assert.equal(response.status, 503);
+    assert.equal(response.error?.type, "imessage_availability_unavailable");
+    assert.equal(response.error?.retryable, true);
+    assert.equal(response.error?.message, "iMessage availability lookup is temporarily unavailable");
+    assert.equal(JSON.stringify(response).includes("private transport detail"), false);
+    assert.equal(transport.requests.length, 1);
 });
 
 test("availability: a helper-side error surfaces as a 500 envelope", async () => {
@@ -164,8 +201,109 @@ test("availability: a helper-side error surfaces as a 500 envelope", async () =>
     assertGenericInternalError(r, ["IDS query failed"]);
 });
 
-test("availability validates input: missing address is a 400", async () => {
+test("availability validates only bounded email or canonical E.164 input", async () => {
     const { op } = setup();
-    const r = await executeOperation(op, { input: {}, credential: "pw" }, ctx, auth);
-    assert.equal(r.status, 400);
+    for (const input of [
+        {},
+        { address: "" },
+        { address: "5551234567" },
+        { address: "+0123456789" },
+        { address: "+1" + "2".repeat(15) },
+        { address: "not-an-email" },
+        { address: `${"a".repeat(245)}@example.com` }
+    ]) {
+        const response = await executeOperation(op, { input, credential: "pw" }, ctx, auth);
+        assert.equal(response.status, 400);
+    }
+});
+
+test("availability applies per-source and global fixed-window limits before dispatch", async () => {
+    let now = 10_000;
+    const gate = new FixedWindowIMessageAvailabilityAdmissionGate({
+        maxPerSource: 1,
+        maxGlobally: 2,
+        windowMs: 1_000,
+        maxSources: 2,
+        maxActive: 1,
+        now: () => now
+    });
+    const { transport, op } = setup(true, gate);
+    transport.response = { extra: { available: true } };
+
+    const invoke = (rateLimitKey: string) =>
+        executeOperation(
+            op,
+            { input: { address: "user@example.com" }, credential: "pw", rateLimitKey },
+            ctx,
+            auth
+        );
+
+    assert.equal((await invoke("source-a")).status, 200);
+    const perSourceRejected = await invoke("source-a");
+    assert.equal(perSourceRejected.status, 503);
+    assert.equal(perSourceRejected.error?.type, "imessage_availability_capacity");
+    assert.equal(perSourceRejected.error?.retryable, true);
+    assert.equal(perSourceRejected.error?.message, "iMessage availability lookup capacity is temporarily exhausted");
+    assert.equal((await invoke("source-b")).status, 200);
+    assert.equal((await invoke("source-c")).status, 503, "the global window rejects a new source");
+    assert.equal(transport.requests.length, 2, "rejected lookups never reach the helper");
+
+    now += 1_000;
+    assert.equal((await invoke("source-a")).status, 200, "a new fixed window restores capacity");
+    assert.equal(transport.requests.length, 3);
+});
+
+test("availability rejects excess active work without dispatching and releases the slot", async () => {
+    const gate = new FixedWindowIMessageAvailabilityAdmissionGate({
+        maxPerSource: 10,
+        maxGlobally: 2,
+        windowMs: 1_000,
+        maxSources: 2,
+        maxActive: 1,
+        now: () => 10_000
+    });
+    const { transport, op } = setup(true, gate);
+    let resolveResponse!: (response: TransportResponse) => void;
+    transport.responsePromise = new Promise(resolve => {
+        resolveResponse = resolve;
+    });
+    const dispatched = new Promise<void>(resolve => {
+        transport.onSend = resolve;
+    });
+
+    const first = executeOperation(
+        op,
+        { input: { address: "first@example.com" }, credential: "pw", rateLimitKey: "source-a" },
+        ctx,
+        auth
+    );
+    await dispatched;
+
+    const rejected = await executeOperation(
+        op,
+        { input: { address: "second@example.com" }, credential: "pw", rateLimitKey: "source-b" },
+        ctx,
+        auth
+    );
+    assert.equal(rejected.status, 503);
+    assert.equal(rejected.error?.type, "imessage_availability_capacity");
+    assert.equal(transport.requests.length, 1, "the rejected lookup did not dispatch");
+
+    resolveResponse({ extra: { available: true } });
+    assert.equal((await first).status, 200);
+    transport.responsePromise = undefined;
+    transport.response = { extra: { available: true } };
+    assert.equal(
+        (
+            await executeOperation(
+                op,
+                { input: { address: "third@example.com" }, credential: "pw", rateLimitKey: "source-b" },
+                ctx,
+                auth
+            )
+        ).status,
+        200,
+        "settlement releases the active slot"
+    );
+    assert.equal(transport.requests.length, 2);
 });

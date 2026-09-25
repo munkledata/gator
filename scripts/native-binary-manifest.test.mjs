@@ -103,21 +103,21 @@ const expectedMessagesHelperContract = {
     path: "packages/server/appResources/private-api/macos11/BlueBubblesHelper.dylib",
     product: "BlueBubblesHelper",
     version: "0.0.20",
-    size: 482704,
-    sha256: "a7d017f86cc4cce8e9b1af264ef7a6ceef40a8f4c387686b96497a01351a78d5",
+    size: 502192,
+    sha256: "75fee2fe775ca4966450e92d1a0fd54846d9bf360e4db7f2af2312a6e24e9521",
     architectures: ["arm64e"],
     helperRole: "messages",
     helperProtocolVersion: 3,
     minimumMacOS: "26.0",
     sdk: "27.0",
     installName: "@rpath/BlueBubblesHelper.dylib",
-    machOUuid: "0F42E702-059D-3297-A916-52BB411660D7",
+    machOUuid: "1CB7B0C1-258F-3D8C-BFBF-B8B2DC495E1E",
     sourceSignature: {
         kind: "apple-development",
         identifier: "BlueBubblesHelper",
         teamIdentifier: "L7FS2LN3TW",
         certificateSha1: "250D123DD98D8292B2CB88D9224F9CF88496494D",
-        hardenedRuntime: false,
+        hardenedRuntime: true,
         entitlements: [],
         verification: "valid"
     },
@@ -126,20 +126,20 @@ const expectedMessagesHelperContract = {
     provenance: {
         status: "pinned-repository-bundle",
         sourceRepository: "https://github.com/BlueBubblesApp/bluebubbles-helper.git",
-        sourceRevision: "872669801fc4e4acf6b5ef4ffbd50f5c25164e68",
+        sourceRevision: "4a18c827e56027428ac5371c76369b6bbca3e939",
         sourceDirectory: "Messages/MacOS-11+",
         sourceBundlePath:
-            "provenance/bluebubbles-helper/bluebubbles-helper-872669801fc4e4acf6b5ef4ffbd50f5c25164e68.bundle",
-        sourceBundleSha256: "fd229e97b0be2a8384de5c29eb63893efa4b94e18940aa339f07429115e9f0fe",
-        sourceBinarySha256: "a7d017f86cc4cce8e9b1af264ef7a6ceef40a8f4c387686b96497a01351a78d5",
-        unsignedBuildSha256: "7914b26d3fd00b1fb09a5ee6eac839bafd72ff8deca05705214eb81a33e8e396",
+            "provenance/bluebubbles-helper/bluebubbles-helper-4a18c827e56027428ac5371c76369b6bbca3e939.bundle",
+        sourceBundleSha256: "c93f4038eadfc37c6a1f412b11484a65b8cf479aec018bf663b67195bf53f317",
+        sourceBinarySha256: "75fee2fe775ca4966450e92d1a0fd54846d9bf360e4db7f2af2312a6e24e9521",
+        unsignedBuildSha256: "ba9bdca9861827103612e92bd10e9975b8ffcba8330f0be7b0b938b0ddbad959",
         buildCommand: messagesHelperBuildCommand,
         buildEnvironment: {
             xcode: "27.0 (27A266a)",
             cocoaPods: "1.17.0"
         },
         admissionTransform:
-            "codesign --force --sign 250D123DD98D8292B2CB88D9224F9CF88496494D --identifier BlueBubblesHelper --timestamp=none <verified-build-output>"
+            "codesign --force --sign 250D123DD98D8292B2CB88D9224F9CF88496494D --identifier BlueBubblesHelper --options runtime --timestamp=none <verified-build-output>"
     },
     securityReviewStatus: "source-reviewed"
 };
@@ -564,7 +564,8 @@ test("manifest architectures and source signatures match each pre-packaging Mach
         }
 
         if (entry.product === "BlueBubblesHelper") {
-            assert.match(details, /flags=0x0\(none\)/, `${entry.path}: hardened-runtime flags drifted`);
+            assert.equal(entry.sourceSignature.hardenedRuntime, true);
+            assert.match(details, /flags=0x[0-9a-f]*10000\(runtime\)/, `${entry.path}: hardened-runtime flags drifted`);
             const entitlementsCheck = spawnSync("/usr/bin/codesign", ["-d", "--entitlements", "-", absolute], {
                 encoding: "utf8"
             });

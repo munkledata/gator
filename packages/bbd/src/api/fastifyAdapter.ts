@@ -509,6 +509,18 @@ export function mountFastify(app: FastifyInstance, registry: OperationRegistry, 
             ...(onRequest ? { onRequest } : {}),
             ...(bodyLimit == null ? {} : { bodyLimit }),
             handler: async (request, reply) => {
+                if (
+                    op.rejectHttpQuery === true &&
+                    Object.keys((request.query ?? {}) as Record<string, unknown>).length > 0
+                ) {
+                    await reply.status(400).send(
+                        failure(400, ResponseMessage.BAD_REQUEST, {
+                            type: "validation",
+                            message: "query parameters are not allowed for this operation"
+                        })
+                    );
+                    return;
+                }
                 const requestAuth = getFastifyRequestAuth(request);
                 const envelope = await executeOperation(
                     op,

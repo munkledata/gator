@@ -26,6 +26,8 @@ const JIT_HELPER_PATHS = new Set([
     "Contents/Frameworks/Gator Helper (GPU).app",
     "Contents/Frameworks/Gator Helper (GPU).app/Contents/MacOS/Gator Helper (GPU)"
 ]);
+const LOCAL_COMPATIBLE_PRESERVED_HELPER =
+    "Contents/Resources/appResources/private-api/macos11/BlueBubblesHelper.dylib";
 
 const normalizedRelativePath = (appPath, filePath) =>
     path.relative(path.resolve(appPath), path.resolve(filePath)).split(path.sep).join("/");
@@ -50,6 +52,22 @@ function entitlementsForFile(appPath, filePath, profile = SIGNING_PROFILES.local
     return ENTITLEMENT_FILES.none;
 }
 
+/** Keep the reviewed helper's existing local signature while retaining every caller-supplied rule. */
+function ignoreForProfile(appPath, existingIgnore, profile = SIGNING_PROFILES.localCompatible) {
+    if (profile !== SIGNING_PROFILES.localCompatible) return existingIgnore;
+    const existingRules =
+        existingIgnore === undefined
+            ? []
+            : Array.isArray(existingIgnore)
+              ? [...existingIgnore]
+              : [existingIgnore];
+    // @electron/osx-sign 2.0.1 normalizes a single rule but drops an array in validateOptsIgnore.
+    // Collapse every rule into one predicate so both caller rules and the exact helper exclusion run.
+    return filePath =>
+        existingRules.some(rule => (typeof rule === "function" ? rule(filePath) : filePath.match(rule) !== null)) ||
+        normalizedRelativePath(appPath, filePath) === LOCAL_COMPATIBLE_PRESERVED_HELPER;
+}
+
 /** Preserve electron-builder's signing identity/options while replacing its one-size inherited plist. */
 async function sign(configuration) {
     const profile = resolveSigningProfile();
@@ -62,6 +80,9 @@ async function sign(configuration) {
     const builderOptionsForFile = configuration.optionsForFile;
     await signAsync({
         ...configuration,
+        ...(profile === SIGNING_PROFILES.localCompatible
+            ? { ignore: ignoreForProfile(configuration.app, configuration.ignore, profile) }
+            : {}),
         optionsForFile(filePath) {
             return {
                 ...(builderOptionsForFile ? builderOptionsForFile(filePath) : {}),
@@ -74,6 +95,7 @@ async function sign(configuration) {
 module.exports = sign;
 module.exports.sign = sign;
 module.exports.entitlementsForFile = entitlementsForFile;
+module.exports.ignoreForProfile = ignoreForProfile;
 module.exports.resolveSigningProfile = resolveSigningProfile;
 module.exports.ENTITLEMENT_FILES = ENTITLEMENT_FILES;
 module.exports.SIGNING_PROFILES = SIGNING_PROFILES;

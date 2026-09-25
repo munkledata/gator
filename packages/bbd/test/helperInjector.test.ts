@@ -1,6 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import os from "node:os";
 import fs from "node:fs";
 import path from "node:path";
@@ -8,6 +9,7 @@ import {
     HelperInjector,
     MacHelperProcessRunner,
     helperChildProcessEnv,
+    type HelperLaunchMaterial,
     type HelperProcessRunner
 } from "../src/host-platform/HelperInjector";
 import { createConsoleLogger, type Logger } from "../src/core/logger";
@@ -86,6 +88,64 @@ function tmpDylib(tag: string, contents = "x"): string {
     return p;
 }
 
+function dylibSha256(filePath: string): string {
+    return createHash("sha256").update(fs.readFileSync(filePath)).digest("hex");
+}
+
+function writeLoadableTestDylib(filePath: string): void {
+    if (process.platform !== "darwin") {
+        fs.writeFileSync(filePath, "non-darwin DYLD fixture");
+        return;
+    }
+    execFileSync("/usr/bin/clang", ["-dynamiclib", "-x", "c", "-", "-o", filePath], {
+        input: "void gator_helper_runner_fixture(void) {}\n",
+        stdio: ["pipe", "ignore", "pipe"]
+    });
+}
+
+function writeRunnerFdProbe(binaryPath: string, markerPath: string): void {
+    const sourcePath = `${binaryPath}.c`;
+    const expectedCredential = `${helperSecret}:${process.pid}`;
+    const expectedCredentialLiteral = JSON.stringify(expectedCredential);
+    const expectedSocket = JSON.stringify(helperSocketPath);
+    const marker = JSON.stringify(markerPath);
+    fs.writeFileSync(
+        sourcePath,
+        `#include <fcntl.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+int main(void) {
+    const char *loader = getenv("DYLD_INSERT_LIBRARIES");
+    const char *socket_path = getenv("GATOR_HELPER_SOCKET_PATH");
+    if (loader == NULL || strcmp(loader, "/dev/fd/3") != 0) return 31;
+    if (socket_path == NULL || strcmp(socket_path, ${expectedSocket}) != 0) return 32;
+    struct stat helper;
+    if (fstat(3, &helper) != 0 || !S_ISREG(helper.st_mode) || helper.st_nlink != 0) return 33;
+    char credential[64];
+    size_t total = 0;
+    while (total < sizeof(credential)) {
+        ssize_t count = read(4, credential + total, sizeof(credential) - total);
+        if (count < 0) return 34;
+        if (count == 0) break;
+        total += (size_t)count;
+    }
+    if (total != ${expectedCredential.length} ||
+        memcmp(credential, ${expectedCredentialLiteral}, ${expectedCredential.length}) != 0) return 35;
+    int marker = open(${marker}, O_WRONLY | O_CREAT | O_EXCL, 0600);
+    if (marker < 0) return 36;
+    return close(marker) == 0 ? 0 : 37;
+}
+`
+    );
+    execFileSync("/usr/bin/clang", [sourcePath, "-o", binaryPath], { stdio: "ignore" });
+}
+
+const unavailableDylibSha256 = "0".repeat(64);
+const helperSecret = "a".repeat(48);
+const helperSocketPath = path.join(os.tmpdir(), "bb-helper-test.sock");
+
 test("helper child environments retain session values without inheriting daemon secrets", () => {
     const source = {
         HOME: "/Users/tester",
@@ -99,7 +159,8 @@ test("helper child environments retain session values without inheriting daemon 
         CSC_KEY_PASSWORD: "signing-password",
         SSH_AUTH_SOCK: "/tmp/ssh-agent",
         NODE_OPTIONS: "--require malicious.js",
-        DYLD_INSERT_LIBRARIES: "/tmp/untrusted.dylib"
+        DYLD_INSERT_LIBRARIES: "/tmp/untrusted.dylib",
+        GATOR_HELPER_SOCKET_PATH: "/tmp/untrusted.sock"
     };
 
     const ordinary = helperChildProcessEnv(source);
@@ -110,27 +171,73 @@ test("helper child environments retain session values without inheriting daemon 
         LANG: "en_US.UTF-8"
     });
 
-    const injected = helperChildProcessEnv(source, "/Applications/BlueBubbles/helper.dylib");
+    const injected = helperChildProcessEnv(source, "/dev/fd/3", helperSocketPath);
     assert.deepEqual(injected, {
         HOME: "/Users/tester",
         PATH: "/usr/bin:/bin",
         TMPDIR: "/tmp/helper-test",
         LANG: "en_US.UTF-8",
-        DYLD_INSERT_LIBRARIES: "/Applications/BlueBubbles/helper.dylib"
+        DYLD_INSERT_LIBRARIES: "/dev/fd/3",
+        GATOR_HELPER_SOCKET_PATH: helperSocketPath
     });
 });
 
-test("MacHelperProcessRunner rejects a numeric nonzero exit with fixed path-free metadata", async () => {
+test("MacHelperProcessRunner rejects a signaled or nonzero exit with fixed path-free metadata", async () => {
     const runner = new MacHelperProcessRunner();
-    const error = await rejectedError(runner.spawnInjected("/usr/bin/false", ""));
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), "bb-helper-runner-exit-"));
+    const dylib = path.join(directory, "fixture.dylib");
+    try {
+        writeLoadableTestDylib(dylib);
+        const launch = {
+            dylibPath: dylib,
+            expectedSha256: dylibSha256(dylib),
+            secret: helperSecret,
+            socketPath: helperSocketPath
+        };
+        const error = await rejectedError(runner.spawnInjected("/usr/bin/false", launch));
 
-    assert.equal(error.name, "HelperProcessExitError");
-    assert.equal(error.message, "injected helper process exited unsuccessfully");
-    assert.equal((error as Error & { exitCode?: number }).exitCode, 1);
-    assert.equal(error.message.includes("/usr/bin/false"), false);
-
-    await runner.spawnInjected("/usr/bin/true", "");
+        assert.equal(error.name, "HelperProcessExitError");
+        assert.equal(error.message, "injected helper process exited unsuccessfully");
+        assert.ok(
+            (error as Error & { exitCode?: number | null }).exitCode === null ||
+                (error as Error & { exitCode?: number | null }).exitCode === 1
+        );
+        assert.equal(error.message.includes("/usr/bin/false"), false);
+    } finally {
+        fs.rmSync(directory, { recursive: true, force: true });
+    }
 });
+
+test(
+    "MacHelperProcessRunner gives the child only anonymous helper and exact secret:launcher-PID credential",
+    { skip: process.platform !== "darwin" },
+    async () => {
+        const directory = fs.mkdtempSync(path.join(os.tmpdir(), "bb-helper-runner-fds-"));
+        const dylib = path.join(directory, "fixture.dylib");
+        const binary = path.join(directory, "probe");
+        const marker = path.join(directory, "probe-ran");
+        try {
+            writeLoadableTestDylib(dylib);
+            writeRunnerFdProbe(binary, marker);
+            const launch: HelperLaunchMaterial = {
+                dylibPath: dylib,
+                expectedSha256: "0".repeat(64),
+                secret: helperSecret,
+                socketPath: helperSocketPath
+            };
+            const rejected = await rejectedError(new MacHelperProcessRunner().spawnInjected(binary, launch));
+            assert.equal(rejected.name, "HelperLaunchMaterialError");
+            assert.equal(rejected.message, "helper launch material was rejected");
+            assert.equal(fs.existsSync(marker), false, "a wrong snapshot digest never starts the child");
+
+            launch.expectedSha256 = dylibSha256(dylib);
+            await new MacHelperProcessRunner().spawnInjected(binary, launch);
+            assert.equal(fs.existsSync(marker), true, "the child verified both anonymous descriptors");
+        } finally {
+            fs.rmSync(directory, { recursive: true, force: true });
+        }
+    }
+);
 
 /**
  * A faithful mock of the OS runner: `spawnInjected` returns a promise that stays pending
@@ -139,7 +246,13 @@ test("MacHelperProcessRunner rejects a numeric nonzero exit with fixed path-free
  */
 class MockRunner implements HelperProcessRunner {
     resolves: string[] = [];
-    spawns: Array<{ binary: string; dylib: string }> = [];
+    spawns: Array<{
+        binary: string;
+        dylib: string;
+        expectedSha256: string;
+        secret: string;
+        socketPath: string;
+    }> = [];
     kills: string[] = [];
     hides: string[] = [];
     #pending: Array<{ settle: () => void }> = [];
@@ -166,8 +279,14 @@ class MockRunner implements HelperProcessRunner {
     async hideApp(appName: string): Promise<void> {
         this.hides.push(appName);
     }
-    spawnInjected(binary: string, dylib: string, signal?: AbortSignal): Promise<void> {
-        this.spawns.push({ binary, dylib });
+    spawnInjected(binary: string, launch: HelperLaunchMaterial, signal?: AbortSignal): Promise<void> {
+        this.spawns.push({
+            binary,
+            dylib: launch.dylibPath,
+            expectedSha256: launch.expectedSha256,
+            secret: launch.secret,
+            socketPath: launch.socketPath
+        });
         this.onSpawn?.(this.spawns.length);
         if (this.rejectSpawn) return Promise.reject(this.spawnError);
         return new Promise<void>(resolve => {
@@ -230,7 +349,7 @@ class DeferredLifecycleRunner implements HelperProcessRunner {
         }
     }
 
-    spawnInjected(_binary: string, _dylib: string, signal?: AbortSignal): Promise<void> {
+    spawnInjected(_binary: string, _launch: HelperLaunchMaterial, signal?: AbortSignal): Promise<void> {
         let resolvePromise!: () => void;
         let rejectPromise!: (error: unknown) => void;
         const promise = new Promise<void>((resolve, reject) => {
@@ -304,13 +423,28 @@ test("injects an enabled target with DYLD_INSERT and relaunches when it exits", 
         logger,
         backoffMs: 0,
         hideDelayMs: 0,
-        targets: [{ appName: "Messages", dylibPath: dylib, isEnabled: () => true }]
+        targets: [
+            {
+                appName: "Messages",
+                dylibPath: dylib,
+                expectedSha256: dylibSha256(dylib),
+                secret: helperSecret,
+                socketPath: helperSocketPath,
+                isEnabled: () => true
+            }
+        ]
     });
 
     await injector.start();
     await flush();
     assert.equal(runner.spawns.length, 1, "spawned once on start");
-    assert.deepEqual(runner.spawns[0], { binary: privateBinary, dylib });
+    assert.deepEqual(runner.spawns[0], {
+        binary: privateBinary,
+        dylib,
+        expectedSha256: dylibSha256(dylib),
+        secret: helperSecret,
+        socketPath: helperSocketPath
+    });
 
     runner.exitOne(); // the app quit on its own
     await flush();
@@ -339,8 +473,22 @@ test("skips a disabled target (and reinject reports injected vs skipped)", async
         backoffMs: 0,
         hideDelayMs: 0,
         targets: [
-            { appName: "Messages", dylibPath: msg, isEnabled: () => true },
-            { appName: "FaceTime", dylibPath: ft, isEnabled: () => ftEnabled }
+            {
+                appName: "Messages",
+                dylibPath: msg,
+                expectedSha256: dylibSha256(msg),
+                secret: helperSecret,
+                socketPath: helperSocketPath,
+                isEnabled: () => true
+            },
+            {
+                appName: "FaceTime",
+                dylibPath: ft,
+                expectedSha256: dylibSha256(ft),
+                secret: helperSecret,
+                socketPath: helperSocketPath,
+                isEnabled: () => ftEnabled
+            }
         ]
     });
 
@@ -404,7 +552,16 @@ test("retries then gives up after MAX_FAILURES consecutive spawn failures", asyn
         logger,
         backoffMs: 0,
         hideDelayMs: 0,
-        targets: [{ appName: "Messages", dylibPath: dylib, isEnabled: () => true }]
+        targets: [
+            {
+                appName: "Messages",
+                dylibPath: dylib,
+                expectedSha256: dylibSha256(dylib),
+                secret: helperSecret,
+                socketPath: helperSocketPath,
+                isEnabled: () => true
+            }
+        ]
     });
 
     await injector.start();
@@ -439,79 +596,81 @@ test("retries then gives up after MAX_FAILURES consecutive spawn failures", asyn
     fs.unlinkSync(dylib);
 });
 
-test(
-    "production spawnInjected feeds numeric nonzero exits into the bounded failure cap",
-    { timeout: 5_000 },
-    async () => {
-        const directory = fs.mkdtempSync(path.join(os.tmpdir(), "bb-helper-real-exit-"));
-        const privateBinaryCanary = "HELPER_REAL_BINARY_PATH_CANARY_52bc";
-        const privateDylibCanary = "HELPER_REAL_DYLIB_PATH_CANARY_f18a";
-        const binary = path.join(directory, privateBinaryCanary);
-        const dylib = path.join(directory, `${privateDylibCanary}.dylib`);
-        fs.symlinkSync("/usr/bin/false", binary);
-        fs.writeFileSync(dylib, "integrity-admission fixture");
+test("production spawnInjected feeds unsuccessful exits into the bounded failure cap", { timeout: 5_000 }, async () => {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), "bb-helper-real-exit-"));
+    const privateBinaryCanary = "HELPER_REAL_BINARY_PATH_CANARY_52bc";
+    const privateDylibCanary = "HELPER_REAL_DYLIB_PATH_CANARY_f18a";
+    const binary = path.join(directory, privateBinaryCanary);
+    const dylib = path.join(directory, `${privateDylibCanary}.dylib`);
+    fs.symlinkSync("/usr/bin/false", binary);
+    writeLoadableTestDylib(dylib);
 
-        let enabled = true;
-        class BoundedProductionRunner extends MacHelperProcessRunner {
-            killCalls = 0;
+    let enabled = true;
+    class BoundedProductionRunner extends MacHelperProcessRunner {
+        killCalls = 0;
 
-            override resolveAppBinary(): string {
-                return binary;
-            }
-
-            override async killApp(): Promise<void> {
-                this.killCalls += 1;
-                // Safety valve for the red implementation, which misclassifies each nonzero exit
-                // as success and would otherwise relaunch forever.
-                if (this.killCalls >= 8) enabled = false;
-            }
-
-            override async hideApp(): Promise<void> {}
-
-            override spawnInjected(binaryPath: string, _dylibPath: string, signal?: AbortSignal): Promise<void> {
-                // Exercise the exact production spawn/exit callback without asking dyld to load a
-                // test fixture. The target path above still traverses the real integrity gate.
-                return super.spawnInjected(binaryPath, "", signal);
-            }
+        override resolveAppBinary(): string {
+            return binary;
         }
 
-        const runner = new BoundedProductionRunner();
-        const logger = new CapturingLogger();
-        const injector = new HelperInjector({
-            runner,
-            logger,
-            backoffMs: 0,
-            hideDelayMs: 60_000,
-            targets: [{ appName: "Messages", dylibPath: dylib, isEnabled: () => enabled }]
-        });
+        override async killApp(): Promise<void> {
+            this.killCalls += 1;
+            // Safety valve for the red implementation, which misclassifies each nonzero exit
+            // as success and would otherwise relaunch forever.
+            if (this.killCalls >= 8) enabled = false;
+        }
 
-        try {
-            await injector.start();
-            await waitFor(
-                () =>
-                    runner.killCalls >= 8 ||
-                    logger.calls.some(call => String(call.args[0]).includes("result=failure_cap")),
-                "the production runner neither reached the cap nor hit the red-test safety valve"
-            );
+        override async hideApp(): Promise<void> {}
 
-            assert.equal(runner.killCalls, 5, "five consecutive numeric exits stop at MAX_FAILURES");
-            const logs = assertSafeInjectorLogs(logger, [privateBinaryCanary, privateDylibCanary, binary, dylib]);
-            const failureLogs = logs.split("\n").filter(line => line.includes("helper injection failed;"));
-            assert.equal(failureLogs.length, 5);
-            assert.ok(
-                failureLogs.every(line => /exitCode=\d+/.test(line)),
-                "every failure keeps only numeric exit metadata"
-            );
-            assert.equal(logs.includes("helper injection process exited"), false, "nonzero exits are never success");
-            assert.match(logs, /helper injection stopped; target=messages attempts=5 result=failure_cap/);
-            assert.equal(logger.calls.length, 11, "five attempts, five failures, and one cap log prove no runaway");
-        } finally {
-            enabled = false;
-            await injector.stop();
-            fs.rmSync(directory, { recursive: true, force: true });
+        override spawnInjected(binaryPath: string, launch: HelperLaunchMaterial, signal?: AbortSignal): Promise<void> {
+            return super.spawnInjected(binaryPath, launch, signal);
         }
     }
-);
+
+    const runner = new BoundedProductionRunner();
+    const logger = new CapturingLogger();
+    const injector = new HelperInjector({
+        runner,
+        logger,
+        backoffMs: 0,
+        hideDelayMs: 60_000,
+        targets: [
+            {
+                appName: "Messages",
+                dylibPath: dylib,
+                expectedSha256: dylibSha256(dylib),
+                secret: helperSecret,
+                socketPath: helperSocketPath,
+                isEnabled: () => enabled
+            }
+        ]
+    });
+
+    try {
+        await injector.start();
+        await waitFor(
+            () =>
+                runner.killCalls >= 8 || logger.calls.some(call => String(call.args[0]).includes("result=failure_cap")),
+            "the production runner neither reached the cap nor hit the red-test safety valve"
+        );
+
+        assert.equal(runner.killCalls, 5, "five consecutive numeric exits stop at MAX_FAILURES");
+        const logs = assertSafeInjectorLogs(logger, [privateBinaryCanary, privateDylibCanary, binary, dylib]);
+        const failureLogs = logs.split("\n").filter(line => line.includes("helper injection failed;"));
+        assert.equal(failureLogs.length, 5);
+        assert.ok(
+            failureLogs.every(line => /(?:exitCode=\d+|details=omitted)/.test(line)),
+            "every failure keeps only reviewed exit metadata"
+        );
+        assert.equal(logs.includes("helper injection process exited"), false, "nonzero exits are never success");
+        assert.match(logs, /helper injection stopped; target=messages attempts=5 result=failure_cap/);
+        assert.equal(logger.calls.length, 11, "five attempts, five failures, and one cap log prove no runaway");
+    } finally {
+        enabled = false;
+        await injector.stop();
+        fs.rmSync(directory, { recursive: true, force: true });
+    }
+});
 
 test("runner kill failures retry to the same cap without leaking process or error details", async () => {
     const runner = new MockRunner();
@@ -531,7 +690,16 @@ test("runner kill failures retry to the same cap without leaking process or erro
         logger,
         backoffMs: 0,
         hideDelayMs: 0,
-        targets: [{ appName: "FaceTime", dylibPath: dylib, isEnabled: () => true }]
+        targets: [
+            {
+                appName: "FaceTime",
+                dylibPath: dylib,
+                expectedSha256: dylibSha256(dylib),
+                secret: helperSecret,
+                socketPath: helperSocketPath,
+                isEnabled: () => true
+            }
+        ]
     });
 
     await injector.start();
@@ -578,7 +746,16 @@ test("a spawn failure past the failure window resets the consecutive-failure cou
             logger: silent,
             backoffMs: 0,
             hideDelayMs: 0,
-            targets: [{ appName: "Messages", dylibPath: dylib, isEnabled: () => enabled }]
+            targets: [
+                {
+                    appName: "Messages",
+                    dylibPath: dylib,
+                    expectedSha256: dylibSha256(dylib),
+                    secret: helperSecret,
+                    socketPath: helperSocketPath,
+                    isEnabled: () => enabled
+                }
+            ]
         });
 
         await injector.start();
@@ -608,7 +785,16 @@ test("does not spawn when the app binary cannot be located", async () => {
         hideDelayMs: 0,
         // Deliberately cross the typed composition boundary to exercise runtime log redaction for
         // an unsupported target supplied by a hostile or stale caller.
-        targets: [{ appName: privateTarget as never, dylibPath: dylib, isEnabled: () => true }]
+        targets: [
+            {
+                appName: privateTarget as never,
+                dylibPath: dylib,
+                expectedSha256: dylibSha256(dylib),
+                secret: helperSecret,
+                socketPath: helperSocketPath,
+                isEnabled: () => true
+            }
+        ]
     });
 
     await injector.start();
@@ -638,7 +824,16 @@ test("does not spawn when the helper dylib file is missing", async () => {
         logger,
         backoffMs: 0,
         hideDelayMs: 0,
-        targets: [{ appName: "FaceTime", dylibPath: missing, isEnabled: () => true }]
+        targets: [
+            {
+                appName: "FaceTime",
+                dylibPath: missing,
+                expectedSha256: unavailableDylibSha256,
+                secret: helperSecret,
+                socketPath: helperSocketPath,
+                isEnabled: () => true
+            }
+        ]
     });
 
     assert.equal(injector.isAvailable("FaceTime"), false, "missing baseline is not advertised as available");
@@ -654,6 +849,47 @@ test("does not spawn when the helper dylib file is missing", async () => {
     );
 
     await injector.stop();
+});
+
+test("rejects a helper whose bytes do not match the shell-verified digest", async () => {
+    const dylib = tmpDylib("HELPER_SHA_MISMATCH_PATH_CANARY_20f1", "reviewed helper bytes");
+    const runner = new MockRunner();
+    const logger = new CapturingLogger();
+    const wrongSha256 = createHash("sha256").update("different helper bytes").digest("hex");
+    assert.notEqual(dylibSha256(dylib), wrongSha256);
+    const injector = new HelperInjector({
+        runner,
+        logger,
+        backoffMs: 0,
+        hideDelayMs: 0,
+        targets: [
+            {
+                appName: "Messages",
+                dylibPath: dylib,
+                expectedSha256: wrongSha256,
+                secret: helperSecret,
+                socketPath: helperSocketPath,
+                isEnabled: () => true
+            }
+        ]
+    });
+
+    try {
+        assert.equal(injector.isAvailable("Messages"), false);
+        await injector.start();
+        await flush();
+        assert.deepEqual(runner.resolves, []);
+        assert.deepEqual(runner.kills, []);
+        assert.deepEqual(runner.spawns, []);
+        assert.deepEqual(runner.hides, []);
+        assert.equal(
+            assertSafeInjectorLogs(logger, [dylib]),
+            "helper injection skipped; target=messages result=dylib_integrity_rejected"
+        );
+    } finally {
+        await injector.stop();
+        fs.unlinkSync(dylib);
+    }
 });
 
 test("a planted FIFO cannot block helper baseline, start, or reinject", { timeout: 2_000 }, async () => {
@@ -674,7 +910,16 @@ test("a planted FIFO cannot block helper baseline, start, or reinject", { timeou
             logger,
             backoffMs: 0,
             hideDelayMs: 0,
-            targets: [{ appName: "Messages", dylibPath: fifo, isEnabled: () => true }]
+            targets: [
+                {
+                    appName: "Messages",
+                    dylibPath: fifo,
+                    expectedSha256: unavailableDylibSha256,
+                    secret: helperSecret,
+                    socketPath: helperSocketPath,
+                    isEnabled: () => true
+                }
+            ]
         });
         assert.equal(injector.isAvailable("Messages"), false);
 
@@ -708,7 +953,16 @@ test("an oversized sparse regular file is rejected before helper hashing", async
         logger,
         backoffMs: 0,
         hideDelayMs: 0,
-        targets: [{ appName: "FaceTime", dylibPath: oversized, isEnabled: () => true }]
+        targets: [
+            {
+                appName: "FaceTime",
+                dylibPath: oversized,
+                expectedSha256: unavailableDylibSha256,
+                secret: helperSecret,
+                socketPath: helperSocketPath,
+                isEnabled: () => true
+            }
+        ]
     });
 
     try {
@@ -782,7 +1036,16 @@ test("rejects changed, replaced, linked, and deleted helpers before runner side 
             logger,
             backoffMs: 0,
             hideDelayMs: 0,
-            targets: [{ appName: "Messages", dylibPath: dylib, isEnabled: () => true }]
+            targets: [
+                {
+                    appName: "Messages",
+                    dylibPath: dylib,
+                    expectedSha256: dylibSha256(dylib),
+                    secret: helperSecret,
+                    socketPath: helperSocketPath,
+                    isEnabled: () => true
+                }
+            ]
         });
 
         try {
@@ -822,7 +1085,16 @@ test("revalidates before automatic relaunch and manual reinject", async () => {
         logger,
         backoffMs: 0,
         hideDelayMs: 0,
-        targets: [{ appName: "Messages", dylibPath: dylib, isEnabled: () => true }]
+        targets: [
+            {
+                appName: "Messages",
+                dylibPath: dylib,
+                expectedSha256: dylibSha256(dylib),
+                secret: helperSecret,
+                socketPath: helperSocketPath,
+                isEnabled: () => true
+            }
+        ]
     });
 
     try {
@@ -872,7 +1144,16 @@ test("refresh() kills a running app whose target was disabled and stops relaunch
         logger,
         backoffMs: 0,
         hideDelayMs: 0,
-        targets: [{ appName: "Messages", dylibPath: dylib, isEnabled: () => enabled }]
+        targets: [
+            {
+                appName: "Messages",
+                dylibPath: dylib,
+                expectedSha256: dylibSha256(dylib),
+                secret: helperSecret,
+                socketPath: helperSocketPath,
+                isEnabled: () => enabled
+            }
+        ]
     });
 
     await injector.start();
@@ -905,7 +1186,16 @@ test("stop is exact single-flight and a clean restart owns a fresh non-aborted g
         backoffMs: 0,
         hideDelayMs: 60_000,
         stopDrainTimeoutMs: 20,
-        targets: [{ appName: "Messages", dylibPath: dylib, isEnabled: () => enabled }]
+        targets: [
+            {
+                appName: "Messages",
+                dylibPath: dylib,
+                expectedSha256: dylibSha256(dylib),
+                secret: helperSecret,
+                socketPath: helperSocketPath,
+                isEnabled: () => enabled
+            }
+        ]
     });
 
     try {
@@ -973,7 +1263,16 @@ test(
             backoffMs: 0,
             hideDelayMs: 25,
             stopDrainTimeoutMs: 5,
-            targets: [{ appName: "Messages", dylibPath: dylib, isEnabled: () => enabled }]
+            targets: [
+                {
+                    appName: "Messages",
+                    dylibPath: dylib,
+                    expectedSha256: dylibSha256(dylib),
+                    secret: helperSecret,
+                    socketPath: helperSocketPath,
+                    isEnabled: () => enabled
+                }
+            ]
         });
 
         try {
@@ -1046,7 +1345,16 @@ test("stop aborts the exact child without issuing a name-wide kill before restar
         backoffMs: 0,
         hideDelayMs: 60_000,
         stopDrainTimeoutMs: 5,
-        targets: [{ appName: "Messages", dylibPath: dylib, isEnabled: () => enabled }]
+        targets: [
+            {
+                appName: "Messages",
+                dylibPath: dylib,
+                expectedSha256: dylibSha256(dylib),
+                secret: helperSecret,
+                socketPath: helperSocketPath,
+                isEnabled: () => enabled
+            }
+        ]
     });
 
     try {
@@ -1085,7 +1393,16 @@ test("an admitted hide remains owned so an old generation cannot hide its replac
         backoffMs: 0,
         hideDelayMs: 0,
         stopDrainTimeoutMs: 5,
-        targets: [{ appName: "Messages", dylibPath: dylib, isEnabled: () => enabled }]
+        targets: [
+            {
+                appName: "Messages",
+                dylibPath: dylib,
+                expectedSha256: dylibSha256(dylib),
+                secret: helperSecret,
+                socketPath: helperSocketPath,
+                isEnabled: () => enabled
+            }
+        ]
     });
 
     try {

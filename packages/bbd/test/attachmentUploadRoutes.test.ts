@@ -41,6 +41,11 @@ import {
     type StoredIdempotencyEntry
 } from "../src/messaging/IdempotencyCache";
 import { MessageSender, type SendResult } from "../src/messaging/MessageSender";
+import {
+    HelperIMessageAttachmentUploader,
+    IMESSAGE_ATTACHMENT_UPLOAD_MAX_BYTES
+} from "../src/private-api/IMessageAttachmentUploader";
+import { HelperIMessageVoiceUploader } from "../src/private-api/IMessageVoiceUploader";
 import { AppleScriptFallback, type AppleScriptRunner } from "../src/messaging/appleScriptFallback";
 import { RcsSender } from "../src/rcs/RcsSender";
 import { parseRcsAttemptCorrelation } from "../src/rcs/rcsAttemptCorrelation";
@@ -454,6 +459,12 @@ interface BuildOpts {
     readStagedUploadFile?: AttachmentUploadDeps["readStagedUploadFile"];
     captureRcsSender?: (sender: RcsSender) => void;
     multipartFileSize?: number;
+    narrowAttachmentUploader?: HelperIMessageAttachmentUploader;
+    narrowVoiceUploader?: HelperIMessageVoiceUploader;
+    isExistingOneToOneIMessageChat?: AttachmentUploadDeps["isExistingOneToOneIMessageChat"];
+    narrowIMessageFixture?: boolean;
+    allowNarrowIMessagePdf?: AttachmentUploadDeps["allowNarrowIMessagePdf"];
+    allowNarrowIMessageCaption?: AttachmentUploadDeps["allowNarrowIMessageCaption"];
 }
 
 async function buildApp(opts: BuildOpts = {}): Promise<FastifyInstance> {
@@ -464,10 +475,21 @@ async function buildApp(opts: BuildOpts = {}): Promise<FastifyInstance> {
         limits: { fileSize: opts.multipartFileSize ?? 1024, files: 1, fields: 20 }
     });
     const transport = opts.transport ?? new FakeTransport();
+    // Existing route tests exercise parser/staging behavior with a fake helper. Keep that test
+    // fixture admitted by default; the explicit gate-off test below proves production's default.
+    const narrowIMessageFixture = opts.narrowIMessageFixture ?? opts.narrowAttachmentUploader === undefined;
+    const narrowAttachmentUploader = narrowIMessageFixture
+        ? new HelperIMessageAttachmentUploader(transport, opts.stagingDir ?? os.tmpdir())
+        : opts.narrowAttachmentUploader;
     const sender = new MessageSender(
         transport,
         new AppleScriptFallback(opts.runner ?? new FakeRunner(), logger),
-        logger
+        logger,
+        undefined,
+        undefined,
+        narrowAttachmentUploader,
+        undefined,
+        opts.narrowVoiceUploader
     );
     const rcsSender = opts.rcs
         ? new RcsSender({
@@ -488,12 +510,16 @@ async function buildApp(opts: BuildOpts = {}): Promise<FastifyInstance> {
     }
     mountAttachmentUploadRoute(app, {
         sender,
+        isExistingOneToOneIMessageChat:
+            opts.isExistingOneToOneIMessageChat ?? (narrowIMessageFixture ? () => true : undefined),
+        allowNarrowIMessagePdf: opts.allowNarrowIMessagePdf,
+        allowNarrowIMessageCaption: opts.allowNarrowIMessageCaption,
         rcsSender,
         rcsActive: opts.rcsActive ?? (() => rcsSender != null),
         rcsReady: opts.rcsReady,
         rcsMediaMaxBytes: opts.rcsMediaMaxBytes,
         onRcsSendError: opts.onRcsSendError,
-        idempotency: opts.idempotency,
+        idempotency: opts.idempotency ?? (narrowIMessageFixture ? new IdempotencyCache<SendResult>() : undefined),
         auth,
         logger: opts.routeLogger ?? logger,
         uploadGate: opts.uploadGate,
@@ -818,6 +844,30 @@ function startPartialUpload(
 const MULTIPART_HEADERS = { "content-type": `multipart/form-data; boundary=${BOUNDARY}` };
 const URL_ = "/api/v1/message/attachment/upload";
 const PRIVATE_UPLOAD_URL = URL_;
+
+function imageUploadBody(
+    fields: Record<string, string>,
+    bytes: Buffer,
+    name = "photo.png",
+    mime = "image/png"
+): Buffer {
+    const fieldChunks = Object.entries(fields).map(([key, value]) =>
+        Buffer.from(`--${BOUNDARY}\r\nContent-Disposition: form-data; name="${key}"\r\n\r\n${value}\r\n`)
+    );
+    return Buffer.concat([
+        ...fieldChunks,
+        Buffer.from(
+            `--${BOUNDARY}\r\nContent-Disposition: form-data; name="attachment"; filename="${name}"\r\n` +
+                `Content-Type: ${mime}\r\n\r\n`
+        ),
+        bytes,
+        Buffer.from(`\r\n--${BOUNDARY}--\r\n`)
+    ]);
+}
+
+const SMALL_PNG = Buffer.from("89504e470d0a1a0a00000000", "hex");
+const SMALL_PDF = Buffer.from("%PDF-1.7\n1 0 obj\n<<>>\nendobj\n%%EOF\n");
+const SMALL_M4A = Buffer.from("00000018667479704d344120000000004d34412069736f6d", "hex");
 
 function uploadHeaders(password = "pw"): Record<string, string> {
     return { ...MULTIPART_HEADERS, authorization: `Bearer ${password}` };
@@ -2300,16 +2350,13 @@ test("iMessage upload: streams to the staging dir, sends BY PATH, and defers cle
     const stagingDir = tmpDir();
     const transport = new FakeTransport();
     const uploadGate = new UploadConcurrencyGate();
-    const app = await buildApp({ transport, stagingDir, uploadGate });
+    const app = await buildApp({ transport, stagingDir, uploadGate, narrowIMessageFixture: true });
     try {
         const res = await app.inject({
             method: "POST",
             url: URL_,
             headers: uploadHeaders(),
-            payload: multipartBody(
-                { chatGuid: "iMessage;-;+1555", tempGuid: "tmp-1" },
-                { name: "vid.mov", mime: "video/quicktime", data: "MOVBYTES" }
-            )
+            payload: imageUploadBody({ chatGuid: "iMessage;-;+1555", tempGuid: "tmp-1" }, SMALL_PNG)
         });
         assert.equal(res.statusCode, 200);
         assert.equal(res.json().data.guid, "GUID-1");
@@ -2317,8 +2364,7 @@ test("iMessage upload: streams to the staging dir, sends BY PATH, and defers cle
         const data = transport.lastRequest?.data as Record<string, unknown>;
         assert.equal(transport.lastRequest?.action, "send-attachment");
         assert.equal(data.chatGuid, "iMessage;-;+1555");
-        assert.equal(data.attachmentName, "vid.mov");
-        assert.equal(data.tempGuid, "tmp-1");
+        assert.deepEqual(Object.keys(data).sort(), ["chatGuid", "filePath"]);
         // Sent by path, and the path lives inside the sandbox-readable staging dir.
         const sentPath = String(data.filePath);
         assert.ok(
@@ -2326,8 +2372,8 @@ test("iMessage upload: streams to the staging dir, sends BY PATH, and defers cle
             `helper path ${sentPath} is inside the staging dir`
         );
         // Deferred cleanup: imagent uploads the file to MMCS AFTER we respond, so it must still exist.
-        assert.equal(fs.readFileSync(sentPath, "utf8"), "MOVBYTES");
-        assert.equal(uploadGate.reservedBytes, Buffer.byteLength("MOVBYTES"));
+        assert.deepEqual(fs.readFileSync(sentPath), SMALL_PNG);
+        assert.equal(uploadGate.reservedBytes, SMALL_PNG.byteLength);
 
         // The shared gate holds those bytes until the same callback used by the age-based sweeper
         // confirms that cleanup really happened.
@@ -2340,6 +2386,321 @@ test("iMessage upload: streams to the staging dir, sends BY PATH, and defers cle
     }
 });
 
+test("narrow iMessage image upload gates dispatch and replays one acknowledged send", async () => {
+    const stagingDir = tmpDir();
+    const transport = new FakeTransport();
+    const chatGuid = "any;-;+15551234567";
+    const body = imageUploadBody({ chatGuid, tempGuid: "image-attempt" }, SMALL_PNG);
+    const off = await buildApp({ stagingDir, transport, narrowIMessageFixture: false });
+    try {
+        const unavailable = await off.inject({ method: "POST", url: URL_, headers: uploadHeaders(), payload: body });
+        assert.equal(unavailable.statusCode, 503);
+        assert.equal(unavailable.json().error.type, "imessage_attachment_unavailable");
+        assert.equal(transport.sends, 0);
+    } finally {
+        await off.close();
+    }
+
+    let stageMaxBytes: number | undefined;
+    const app = await buildApp({
+        stagingDir,
+        transport,
+        narrowAttachmentUploader: new HelperIMessageAttachmentUploader(transport, stagingDir),
+        isExistingOneToOneIMessageChat: guid => guid === chatGuid,
+        idempotency: new IdempotencyCache<SendResult>(),
+        stageFile: async (source, filePath, reservation, signal, maxFileBytes, parserFailure) => {
+            stageMaxBytes = maxFileBytes;
+            return stageUploadFile(source, filePath, reservation, signal, maxFileBytes, parserFailure);
+        }
+    });
+    const send = (payload: Buffer) => app.inject({ method: "POST", url: URL_, headers: uploadHeaders(), payload });
+    try {
+        const first = await send(body);
+        assert.equal(first.statusCode, 200);
+        assert.deepEqual(first.json().data, { guid: "GUID-1", viaPrivateApi: true });
+        assert.equal(stageMaxBytes, IMESSAGE_ATTACHMENT_UPLOAD_MAX_BYTES);
+        assert.equal(transport.sends, 1);
+        assert.equal(transport.lastRequest?.action, "send-attachment");
+        assert.equal(transport.lastRequest?.data?.["chatGuid"], chatGuid);
+        assert.deepEqual(Object.keys(transport.lastRequest?.data ?? {}).sort(), ["chatGuid", "filePath"]);
+        assert.equal((await send(body)).statusCode, 200);
+        assert.equal(transport.sends, 1, "same-key replay must not send another image");
+
+        transport.response = { error: "attachment dispatch outcome unknown" };
+        const uncertain = imageUploadBody({ chatGuid, tempGuid: "image-uncertain" }, SMALL_PNG);
+        assert.equal((await send(uncertain)).statusCode, 500);
+        assert.equal(transport.sends, 2);
+        assert.equal((await send(uncertain)).statusCode, 500);
+        assert.equal(transport.sends, 2, "an uncertain send retains its same-key tombstone");
+
+        const unsupportedForms: Array<Record<string, string>> = [
+            { chatGuid, tempGuid: "unsupported-text", text: "" },
+            { chatGuid, tempGuid: "unsupported-subject", subject: "" },
+            { chatGuid, tempGuid: "unsupported-reply", selectedMessageGuid: "" },
+            { chatGuid, tempGuid: "unsupported-generation", clientAttemptGeneration: "1" },
+            { chatGuid }
+        ];
+        for (const fields of unsupportedForms) {
+            assert.equal((await send(imageUploadBody(fields, SMALL_PNG))).statusCode, 400);
+        }
+        assert.equal(
+            (await send(imageUploadBody({ chatGuid, tempGuid: "audio" }, SMALL_PNG, "audio.m4a", "audio/mp4")))
+                .statusCode,
+            400
+        );
+        assert.equal(
+            (await send(imageUploadBody({ chatGuid, tempGuid: "fake-image" }, Buffer.from("not an image")))).statusCode,
+            400
+        );
+        assert.equal(
+            (await send(imageUploadBody({ chatGuid, tempGuid: "mismatched-name", name: "other.png" }, SMALL_PNG)))
+                .statusCode,
+            400,
+            "the helper cannot honor a display-name override that differs from the uploaded filename"
+        );
+        assert.equal(
+            (await send(imageUploadBody({ chatGuid: "any;-;+15550000000", tempGuid: "missing-chat" }, SMALL_PNG)))
+                .statusCode,
+            404
+        );
+        assert.equal(transport.sends, 2, "rejected forms never reach the helper");
+    } finally {
+        await app.close();
+        fs.rmSync(stagingDir, { recursive: true, force: true });
+    }
+});
+
+test("iMessage PDF upload stays off until explicitly enabled and rejects mismatched types before dispatch", async () => {
+    const stagingDir = tmpDir();
+    const transport = new FakeTransport();
+    const chatGuid = "iMessage;-;+1555";
+    let allowPdf = false;
+    const app = await buildApp({ stagingDir, transport, allowNarrowIMessagePdf: () => allowPdf });
+    const send = (key: string, bytes: Buffer, name = "document.pdf", mime = "application/pdf", fieldName?: string) =>
+        app.inject({
+            method: "POST",
+            url: URL_,
+            headers: uploadHeaders(),
+            payload: imageUploadBody(
+                { chatGuid, tempGuid: key, ...(fieldName === undefined ? {} : { name: fieldName }) },
+                bytes,
+                name,
+                mime
+            )
+        });
+    try {
+        const disabled = await send("pdf-disabled", SMALL_PDF);
+        assert.equal(disabled.statusCode, 400);
+        assert.equal(disabled.json().error.type, "imessage_attachment_type_unsupported");
+        assert.equal(transport.sends, 0);
+
+        allowPdf = true;
+        for (const [key, bytes, name, mime, fieldName] of [
+            ["pdf-wrong-extension", SMALL_PDF, "document.txt", "application/pdf"],
+            ["pdf-wrong-mime", SMALL_PDF, "document.pdf", "application/octet-stream"],
+            ["pdf-image-spoof", SMALL_PNG, "document.pdf", "application/pdf"],
+            ["pdf-truncated-header", Buffer.from("%PDF-1"), "document.pdf", "application/pdf"],
+            ["pdf-name-mismatch", SMALL_PDF, "document.pdf", "application/pdf", "different.pdf"]
+        ] as const) {
+            const rejected = await send(key, bytes, name, mime, fieldName);
+            assert.equal(rejected.statusCode, 400, key);
+            assert.equal(rejected.json().error.type, "imessage_attachment_type_unsupported", key);
+        }
+        assert.equal(transport.sends, 0, "invalid PDFs never reach the helper");
+
+        const accepted = await send("pdf-accepted", SMALL_PDF);
+        assert.equal(accepted.statusCode, 200);
+        assert.equal(transport.sends, 1);
+        const sentPath = String(transport.lastRequest?.data?.["filePath"]);
+        assert.equal(path.basename(sentPath), "document.pdf");
+        assert.deepEqual(fs.readFileSync(sentPath), SMALL_PDF);
+        assert.equal((await send("pdf-accepted", SMALL_PDF)).statusCode, 200);
+        assert.equal(transport.sends, 1, "same-key replay must not dispatch PDF twice");
+    } finally {
+        await app.close();
+        fs.rmSync(stagingDir, { recursive: true, force: true });
+    }
+});
+
+test("iMessage voice upload has an independent gate, fixed audio flag, and uncertain-outcome tombstone", async () => {
+    const stagingDir = tmpDir();
+    const transport = new FakeTransport();
+    const chatGuid = "iMessage;-;+1555";
+    let stagedMaxBytes: number | undefined;
+    const options: BuildOpts = {
+        stagingDir,
+        transport,
+        isExistingOneToOneIMessageChat: guid => guid === chatGuid,
+        idempotency: new IdempotencyCache<SendResult>(),
+        stageFile: async (source, filePath, reservation, signal, maxFileBytes, parserFailure) => {
+            stagedMaxBytes = maxFileBytes;
+            return stageUploadFile(source, filePath, reservation, signal, maxFileBytes, parserFailure);
+        }
+    };
+    const body = (fields: Record<string, string>, bytes = SMALL_M4A, name = "note.m4a", mime = "audio/mp4") =>
+        imageUploadBody({ chatGuid, uploadKind: "imessage_voice", ...fields }, bytes, name, mime);
+    const send = (app: FastifyInstance, payload: Buffer) =>
+        app.inject({ method: "POST", url: URL_, headers: uploadHeaders(), payload });
+    const off = await buildApp(options);
+    try {
+        const disabled = await send(off, body({ tempGuid: "voice-disabled" }));
+        assert.equal(disabled.statusCode, 503);
+        assert.equal(disabled.json().error.type, "imessage_voice_unavailable");
+        assert.equal(transport.sends, 0);
+    } finally {
+        await off.close();
+    }
+    const app = await buildApp({
+        ...options,
+        narrowVoiceUploader: new HelperIMessageVoiceUploader(transport, stagingDir)
+    });
+    try {
+        const first = await send(app, body({ tempGuid: "voice-first" }));
+        assert.equal(first.statusCode, 200);
+        assert.deepEqual(first.json().data, { guid: "GUID-1", viaPrivateApi: true });
+        assert.equal(stagedMaxBytes, IMESSAGE_ATTACHMENT_UPLOAD_MAX_BYTES);
+        assert.deepEqual(transport.lastRequest, {
+            action: "send-attachment",
+            data: {
+                chatGuid,
+                filePath: transport.lastRequest?.data?.["filePath"],
+                isAudioMessage: true
+            }
+        });
+        assert.equal(path.basename(String(transport.lastRequest?.data?.["filePath"])), "note.m4a");
+        assert.equal((await send(app, body({ tempGuid: "voice-first" }))).statusCode, 200);
+        assert.equal(transport.sends, 1, "voice replay must not dispatch twice");
+        const changedKind = await send(
+            app,
+            imageUploadBody({ chatGuid, tempGuid: "voice-first" }, SMALL_PNG)
+        );
+        assert.equal(changedKind.statusCode, 409, "a voice retry key cannot be reused for an image");
+
+        for (const [key, fields, bytes, name, mime] of [
+            ["caption", { text: "hello" }, SMALL_M4A, "note.m4a", "audio/mp4"],
+            ["reply", { selectedMessageGuid: "reply" }, SMALL_M4A, "note.m4a", "audio/mp4"],
+            ["subject", { subject: "hello" }, SMALL_M4A, "note.m4a", "audio/mp4"],
+            ["wrong-extension", {}, SMALL_M4A, "note.mp4", "audio/mp4"],
+            ["wrong-mime", {}, SMALL_M4A, "note.m4a", "audio/aac"],
+            ["wrong-bytes", {}, SMALL_PNG, "note.m4a", "audio/mp4"],
+            ["wrong-name", { name: "different.m4a" }, SMALL_M4A, "note.m4a", "audio/mp4"]
+        ] as const) {
+            const rejected = await send(app, body({ tempGuid: `voice-${key}`, ...fields }, bytes, name, mime));
+            assert.equal(rejected.statusCode, 400, key);
+        }
+        for (const invalidChat of ["any;+;group", "RCS;-;+1555", "iMessage;-;+1666"]) {
+            const rejected = await send(
+                app,
+                imageUploadBody(
+                    { chatGuid: invalidChat, uploadKind: "imessage_voice", tempGuid: invalidChat },
+                    SMALL_M4A,
+                    "note.m4a",
+                    "audio/mp4"
+                )
+            );
+            assert.ok([400, 404].includes(rejected.statusCode), invalidChat);
+        }
+        const ordinaryBody = imageUploadBody({ chatGuid, tempGuid: "late-voice-mode" }, SMALL_M4A, "note.m4a", "audio/mp4");
+        const closing = Buffer.from(`--${BOUNDARY}--\r\n`);
+        const lateMode = Buffer.concat([
+            ordinaryBody.subarray(0, -closing.length),
+            Buffer.from(
+                `--${BOUNDARY}\r\nContent-Disposition: form-data; name="uploadKind"\r\n\r\nimessage_voice\r\n--${BOUNDARY}--\r\n`
+            )
+        ]);
+        const lateModeResponse = await send(app, lateMode);
+        assert.equal(lateModeResponse.statusCode, 400, "voice mode must precede the file");
+        assert.equal(lateModeResponse.json().error.type, "imessage_attachment_fields_unsupported");
+        assert.equal(transport.sends, 1, "invalid voice requests never reach the helper");
+
+        transport.response = { error: "voice handoff outcome unknown" };
+        const uncertain = body({ tempGuid: "voice-uncertain" });
+        assert.equal((await send(app, uncertain)).statusCode, 500);
+        assert.equal(transport.sends, 2);
+        const uncertainPath = String(transport.lastRequest?.data?.["filePath"]);
+        assert.equal(fs.existsSync(uncertainPath), true, "an uncertain helper handoff retains its staged file");
+        assert.equal((await send(app, uncertain)).statusCode, 500);
+        assert.equal(transport.sends, 2, "uncertain voice handoff retains its same-key tombstone");
+    } finally {
+        await app.close();
+        fs.rmSync(stagingDir, { recursive: true, force: true });
+    }
+});
+
+test("iMessage attachment caption is separately gated, bounded, and part of the one-send replay identity", async () => {
+    const stagingDir = tmpDir();
+    const transport = new FakeTransport();
+    const chatGuid = "iMessage;-;+1555";
+    let allowCaption = false;
+    const app = await buildApp({
+        stagingDir,
+        transport,
+        narrowAttachmentUploader: new HelperIMessageAttachmentUploader(transport, stagingDir, true),
+        isExistingOneToOneIMessageChat: guid => guid === chatGuid,
+        idempotency: new IdempotencyCache<SendResult>(),
+        allowNarrowIMessageCaption: () => allowCaption,
+        allowNarrowIMessagePdf: () => true
+    });
+    const send = (key: string, text: string, bytes = SMALL_PNG, name = "photo.png", mime = "image/png") =>
+        app.inject({
+            method: "POST",
+            url: URL_,
+            headers: uploadHeaders(),
+            payload: imageUploadBody({ chatGuid, tempGuid: key, text }, bytes, name, mime)
+        });
+    try {
+        const disabled = await send("caption-disabled", "hello");
+        assert.equal(disabled.statusCode, 400);
+        assert.equal(disabled.json().error.type, "imessage_attachment_caption_unavailable");
+        assert.equal(transport.sends, 0);
+
+        allowCaption = true;
+        const caption = "  Look at this ✓  ";
+        const first = await send("caption-image", caption);
+        assert.equal(first.statusCode, 200);
+        assert.deepEqual(first.json().data, { guid: "GUID-1", viaPrivateApi: true });
+        assert.deepEqual(transport.lastRequest?.data?.["message"], caption, "the helper receives the exact caption");
+        assert.deepEqual(Object.keys(transport.lastRequest?.data ?? {}).sort(), ["chatGuid", "filePath", "message"]);
+        assert.equal(transport.sends, 1, "text and image use one helper command");
+
+        const replay = await send("caption-image", caption);
+        assert.equal(replay.statusCode, 200);
+        assert.deepEqual(replay.json().data, first.json().data);
+        assert.equal(transport.sends, 1, "same-key, same-caption replay does not send twice");
+
+        const changed = await send("caption-image", "a different caption");
+        assert.equal(changed.statusCode, 409);
+        assert.equal(changed.json().error.type, "idempotency_key_reused");
+        assert.equal(transport.sends, 1, "changed caption cannot reuse the first send identity");
+
+        const pdf = await send("caption-pdf", "PDF caption", SMALL_PDF, "document.pdf", "application/pdf");
+        assert.equal(pdf.statusCode, 200);
+        assert.equal(transport.lastRequest?.data?.["message"], "PDF caption");
+        assert.equal(transport.sends, 2);
+
+        const blank = await send("caption-blank", "  \t  ");
+        assert.equal(blank.statusCode, 400);
+        assert.equal(transport.sends, 2);
+        const overLimit = await send("caption-too-large", "é".repeat(ATTACHMENT_TEXT_MAX_UTF8_BYTES / 2 + 1));
+        assert.equal(overLimit.statusCode, 400);
+        assert.equal(transport.sends, 2, "invalid caption bytes never reach the helper");
+        const withSubject = await app.inject({
+            method: "POST",
+            url: URL_,
+            headers: uploadHeaders(),
+            payload: imageUploadBody(
+                { chatGuid, tempGuid: "caption-subject", text: "caption", subject: "legacy" },
+                SMALL_PNG
+            )
+        });
+        assert.equal(withSubject.statusCode, 400);
+        assert.equal(transport.sends, 2, "caption cannot reopen the legacy subject command");
+    } finally {
+        await app.close();
+        fs.rmSync(stagingDir, { recursive: true, force: true });
+    }
+});
+
 test("iMessage deferred cleanup age starts at successful helper handoff", async () => {
     const stagingDir = tmpDir();
     const transport = new BlockingTransport();
@@ -2349,6 +2710,7 @@ test("iMessage deferred cleanup age starts at successful helper handoff", async 
         transport,
         stagingDir,
         uploadGate,
+        narrowIMessageFixture: true,
         stageFile: async (source, filePath, reservation, signal, maxFileBytes, parserFailure) => {
             const staged = await stageUploadFile(source, filePath, reservation, signal, maxFileBytes, parserFailure);
             fs.utimesSync(path.dirname(filePath), beforeDispatch, beforeDispatch);
@@ -2360,10 +2722,7 @@ test("iMessage deferred cleanup age starts at successful helper handoff", async 
             method: "POST",
             url: URL_,
             headers: uploadHeaders(),
-            payload: multipartBody(
-                { chatGuid: "iMessage;-;+1555", tempGuid: "tmp-handoff-age" },
-                { name: "slow.mov", mime: "video/quicktime", data: "MOVBYTES" }
-            )
+            payload: imageUploadBody({ chatGuid: "iMessage;-;+1555", tempGuid: "tmp-handoff-age" }, SMALL_PNG)
         });
         await within("helper dispatch to begin", transport.started);
 
@@ -2387,7 +2746,7 @@ test("iMessage deferred cleanup age starts at successful helper handoff", async 
             await uploadGate.noteStagingPathCleaned(removedPath);
         await sweepOldStagingDirs(stagingDir, "gator-upload-", 30_000, onRemoved);
         assert.ok(fs.existsSync(stagedDir), "a newly handed-off attachment survives the age sweep");
-        assert.equal(uploadGate.reservedBytes, Buffer.byteLength("MOVBYTES"));
+        assert.equal(uploadGate.reservedBytes, SMALL_PNG.byteLength);
 
         fs.utimesSync(stagedDir, beforeHandoff, beforeHandoff);
         await sweepOldStagingDirs(stagingDir, "gator-upload-", 30_000, onRemoved);
@@ -2409,9 +2768,10 @@ test("a path-traversal filename is flattened to its basename before staging", as
             method: "POST",
             url: URL_,
             headers: uploadHeaders(),
-            payload: multipartBody(
-                { chatGuid: "c" },
-                { name: "../../evil.bin", mime: "application/octet-stream", data: "X" }
+            payload: imageUploadBody(
+                { chatGuid: "iMessage;-;+1555", tempGuid: "traversal" },
+                SMALL_PNG,
+                "../../evil.png"
             )
         });
         assert.equal(res.statusCode, 200);
@@ -2420,7 +2780,7 @@ test("a path-traversal filename is flattened to its basename before staging", as
             sentPath.startsWith(`${fs.realpathSync(stagingDir)}${path.sep}`),
             "file did not escape the staging dir"
         );
-        assert.equal(path.basename(sentPath), "evil.bin");
+        assert.equal(path.basename(sentPath), "evil.png");
     } finally {
         await app.close();
     }
@@ -2578,15 +2938,13 @@ test("upload concurrency is bounded and the shared slot is released after succes
     const stagingDir = tmpDir();
     const transport = new BlockingTransport();
     const app = await buildApp({ transport, stagingDir, uploadGate: new UploadConcurrencyGate(1) });
+    let attempt = 0;
     const send = () =>
         app.inject({
             method: "POST",
             url: URL_,
             headers: uploadHeaders(),
-            payload: multipartBody(
-                { chatGuid: "iMessage;-;+1555" },
-                { name: "a.bin", mime: "application/octet-stream", data: "A" }
-            )
+            payload: imageUploadBody({ chatGuid: "iMessage;-;+1555", tempGuid: `slot-${++attempt}` }, SMALL_PNG)
         });
     try {
         const firstPromise = send();
@@ -2613,15 +2971,13 @@ test("a failed dispatch removes its staged file and does not leak the upload slo
     const transport = new FailOnceTransport();
     const uploadGate = new UploadConcurrencyGate(1);
     const app = await buildApp({ transport, stagingDir, uploadGate });
+    let attempt = 0;
     const send = () =>
         app.inject({
             method: "POST",
             url: URL_,
             headers: uploadHeaders(),
-            payload: multipartBody(
-                { chatGuid: "iMessage;-;+1555" },
-                { name: "a.bin", mime: "application/octet-stream", data: "A" }
-            )
+            payload: imageUploadBody({ chatGuid: "iMessage;-;+1555", tempGuid: `pre-dispatch-${++attempt}` }, SMALL_PNG)
         });
     try {
         const failed = await send();
@@ -2649,6 +3005,7 @@ test("a streamed iMessage upload retains an unknown outcome and its helper-visib
         transport,
         stagingDir,
         uploadGate,
+        narrowIMessageFixture: true,
         idempotency: new IdempotencyCache<SendResult>()
     });
     const send = () =>
@@ -2656,21 +3013,22 @@ test("a streamed iMessage upload retains an unknown outcome and its helper-visib
             method: "POST",
             url: URL_,
             headers: uploadHeaders(),
-            payload: multipartBody(
-                { chatGuid: "iMessage;-;+1555", tempGuid: "unknown-upload" },
-                { name: "a.bin", mime: "application/octet-stream", data: "A" }
-            )
+            payload: imageUploadBody({ chatGuid: "iMessage;-;+1555", tempGuid: "unknown-upload" }, SMALL_PNG)
         });
     try {
         assert.equal((await send()).statusCode, 500);
         assert.equal(transport.sends, 1);
         assert.equal(stagedUploadDirs(stagingDir).length, 1, "the helper may still need the original path");
-        assert.equal(uploadGate.reservedBytes, 1, "the preserved path remains charged to the staging quota");
+        assert.equal(
+            uploadGate.reservedBytes,
+            SMALL_PNG.byteLength,
+            "the preserved path remains charged to the staging quota"
+        );
 
         assert.equal((await send()).statusCode, 500);
         assert.equal(transport.sends, 1, "the same tempGuid replays the retained failure without dispatch");
         assert.equal(stagedUploadDirs(stagingDir).length, 1, "the retry cleans only its unused fresh staging path");
-        assert.equal(uploadGate.reservedBytes, 1);
+        assert.equal(uploadGate.reservedBytes, SMALL_PNG.byteLength);
     } finally {
         await app.close();
         fs.rmSync(stagingDir, { recursive: true, force: true });
@@ -2731,7 +3089,10 @@ test("idempotency outcome-unknown subclasses cannot mutate the public 500 contra
             method: "POST",
             url: PRIVATE_UPLOAD_URL,
             headers: uploadHeaders(UPLOAD_PRIVATE_CANARIES.password),
-            payload: privateUploadBody()
+            payload: imageUploadBody(
+                { chatGuid: UPLOAD_PRIVATE_CANARIES.chatGuid, tempGuid: UPLOAD_PRIVATE_CANARIES.tempGuid },
+                SMALL_PNG
+            )
         });
         assert.equal(response.statusCode, 500);
         assert.deepEqual(response.json(), {
@@ -2884,10 +3245,7 @@ test("a client-aborted upload removes its partial file and does not leak the upl
             method: "POST",
             url: URL_,
             headers: uploadHeaders(),
-            payload: multipartBody(
-                { chatGuid: "iMessage;-;+1555" },
-                { name: "ok.bin", mime: "application/octet-stream", data: "OK" }
-            )
+            payload: imageUploadBody({ chatGuid: "iMessage;-;+1555", tempGuid: "after-client-abort" }, SMALL_PNG)
         });
         assert.equal(next.statusCode, 200, "the client-abort path returns its gate slot");
     } finally {
@@ -2927,6 +3285,41 @@ test("RCS upload (no tempGuid) relays base64 and returns BBD's logical correlati
         assert.equal(uploadGate.reservedBytes, 0, "RCS success cleans its staged file before releasing bytes");
     } finally {
         await app.close();
+    }
+});
+
+test("RCS multipart upload crosses the legacy JSON 1 MiB boundary", async () => {
+    const { impl, calls } = stubSidecarFetch({
+        ok: true,
+        body: { status: "SUCCESS", tmpID: "sidecar-tmp", type: "RCS" }
+    });
+    const stagingDir = tmpDir();
+    const app = await buildApp({
+        rcs: { fetchImpl: impl },
+        stagingDir,
+        multipartFileSize: 2 * 1024 * 1024
+    });
+    const boundarySizes = [1024 * 1024 - 1, 1024 * 1024, 1024 * 1024 + 1];
+    try {
+        for (const [index, size] of boundarySizes.entries()) {
+            const response = await app.inject({
+                method: "POST",
+                url: URL_,
+                headers: uploadHeaders(),
+                payload: multipartBody(
+                    { chatGuid: "RCS;-;conv-1" },
+                    { name: `boundary-${size}.bin`, mime: "application/octet-stream", data: "X".repeat(size) }
+                )
+            });
+
+            assert.equal(response.statusCode, 200, `${size}-byte multipart file is accepted: ${response.body}`);
+            assert.equal(calls.length, index + 1);
+            assert.equal(Buffer.from(String(calls[index]!.body.dataBase64), "base64").byteLength, size);
+            assert.deepEqual(stagedUploadDirs(stagingDir), []);
+        }
+    } finally {
+        await app.close();
+        fs.rmSync(stagingDir, { recursive: true, force: true });
     }
 });
 
@@ -3025,9 +3418,13 @@ test("streamed attachment text and reply metadata fail closed on unsupported tra
         assert.equal(nonCanonicalPart.statusCode, 400);
         assert.equal(nonCanonicalPart.json().error.type, "invalid_part_index");
 
-        const imessageText = await send({ chatGuid: "iMessage;-;+1555", text: "not negotiated" });
+        const imessageText = await send({
+            chatGuid: "iMessage;-;+1555",
+            tempGuid: "caption-not-negotiated",
+            text: "not negotiated"
+        });
         assert.equal(imessageText.statusCode, 400);
-        assert.equal(imessageText.json().error.type, "attachment_text_unsupported");
+        assert.equal(imessageText.json().error.type, "imessage_attachment_caption_unavailable");
         assert.equal(calls.length, 0, "no rejected RCS request reaches the sidecar");
         assert.deepEqual(stagedUploadDirs(stagingDir), [], "rejected requests release their staging paths");
 
@@ -3036,10 +3433,9 @@ test("streamed attachment text and reply metadata fail closed on unsupported tra
             selectedMessageGuid: "reply-target",
             partIndex: "2"
         });
-        assert.equal(imessageReply.statusCode, 200);
-        assert.equal(transport.sends, 1);
-        assert.equal(transport.lastRequest?.data?.selectedMessageGuid, "reply-target");
-        assert.equal(transport.lastRequest?.data?.partIndex, 2);
+        assert.equal(imessageReply.statusCode, 400);
+        assert.equal(imessageReply.json().error.type, "imessage_attachment_fields_unsupported");
+        assert.equal(transport.sends, 0);
 
         const duplicateText = await app.inject({
             method: "POST",
@@ -3056,11 +3452,7 @@ test("streamed attachment text and reply metadata fail closed on unsupported tra
         assert.equal(duplicateText.json().error.type, "duplicate_attachment_field");
 
         assert.equal(calls.length, 0, "no rejected RCS request reaches the sidecar");
-        assert.equal(
-            stagedUploadDirs(stagingDir).length,
-            1,
-            "the successful fake iMessage handoff retains only its compatibility staging path"
-        );
+        assert.deepEqual(stagedUploadDirs(stagingDir), [], "rejected sends release their staging paths");
     } finally {
         await app.close();
         fs.rmSync(stagingDir, { recursive: true, force: true });
@@ -3694,6 +4086,7 @@ test("RCS immediate-ack capacity stays reserved until settlement without blockin
         rcs: { fetchImpl: sidecar.impl },
         stagingDir,
         rcsMediaDispatchGate,
+        narrowIMessageFixture: true,
         idempotency: new IdempotencyCache<SendResult>(),
         onRcsSendError: () => {}
     });
@@ -3702,7 +4095,9 @@ test("RCS immediate-ack capacity stays reserved until settlement without blockin
             method: "POST",
             url: URL_,
             headers: uploadHeaders(),
-            payload: multipartBody({ chatGuid, tempGuid }, { name: "pic.jpg", mime: "image/jpeg", data })
+            payload: chatGuid.startsWith("RCS;")
+                ? multipartBody({ chatGuid, tempGuid }, { name: "pic.jpg", mime: "image/jpeg", data })
+                : imageUploadBody({ chatGuid, tempGuid }, SMALL_PNG)
         });
 
     try {
@@ -4032,6 +4427,7 @@ test("attachment routing rejects malformed routing fields without dispatch", asy
             headers: uploadHeaders(),
             payload: orderedMultipartBody([
                 { type: "field", name: "chatGuid", value: "iMessage;-;+1555" },
+                { type: "field", name: "tempGuid", value: "bad-display-name" },
                 { type: "file", name: "data.bin", mime: "application/octet-stream", data: "DATA" },
                 { type: "field", name: "name", value: "bad\0display-name.bin" }
             ])
@@ -4061,7 +4457,7 @@ test("attachment routing rejects malformed routing fields without dispatch", asy
             )
         });
         assert.equal(unboundGeneration.statusCode, 400);
-        assert.equal(unboundGeneration.json().error.type, "invalid_client_attempt_generation");
+        assert.equal(unboundGeneration.json().error.type, "imessage_attachment_fields_unsupported");
         assert.equal(transport.sends, 0);
         assert.deepEqual(stagedUploadDirs(stagingDir), []);
     } finally {
@@ -4081,10 +4477,7 @@ test("a same-tempGuid retry replays the first ack — the file is dispatched exa
                 method: "POST",
                 url: URL_,
                 headers: uploadHeaders(),
-                payload: multipartBody(
-                    { chatGuid: "iMessage;-;+1555", tempGuid: "tmp-idem" },
-                    { name: "pic.jpg", mime: "image/jpeg", data: "JPG" }
-                )
+                payload: imageUploadBody({ chatGuid: "iMessage;-;+1555", tempGuid: "tmp-idem" }, SMALL_PNG)
             });
         const first = await send();
         const second = await send();
@@ -4108,10 +4501,7 @@ test("multipart upload fails closed when idempotency capacity is exhausted", asy
             method: "POST",
             url: URL_,
             headers: uploadHeaders(),
-            payload: multipartBody(
-                { chatGuid: "iMessage;-;+1555", tempGuid: "new-upload" },
-                { name: "pic.jpg", mime: "image/jpeg", data: "JPG" }
-            )
+            payload: imageUploadBody({ chatGuid: "iMessage;-;+1555", tempGuid: "new-upload" }, SMALL_PNG)
         });
         assert.equal(response.statusCode, 503);
         assert.equal(response.json().error.type, "idempotency_capacity_exhausted");
@@ -4184,7 +4574,7 @@ test("400s: not multipart, no file part, file before chatGuid, over-limit file",
             method: "POST",
             url: URL_,
             headers: uploadHeaders(),
-            payload: multipartBody({ chatGuid: "c" })
+            payload: multipartBody({ chatGuid: "iMessage;-;+1555" })
         });
         assert.equal(noFile.statusCode, 400);
         assert.match(noFile.json().error.message, /no file part/);
@@ -4204,7 +4594,7 @@ test("400s: not multipart, no file part, file before chatGuid, over-limit file",
             url: URL_,
             headers: uploadHeaders(),
             payload: multipartBody(
-                { chatGuid: "c" },
+                { chatGuid: "iMessage;-;+1555" },
                 { name: "big.bin", mime: "application/octet-stream", data: "x".repeat(2048) }
             )
         });
@@ -4224,7 +4614,7 @@ test("a malformed multipart body returns a stable 400 client error", async () =>
             url: URL_,
             headers: uploadHeaders(),
             payload: partialMultipartBody(
-                { chatGuid: "c" },
+                { chatGuid: "iMessage;-;+1555" },
                 { name: "partial.bin", mime: "application/octet-stream", data: "PARTIAL" }
             )
         });
@@ -4291,10 +4681,7 @@ test("a truncated next-part header cannot turn a completed file into a successfu
             method: "POST",
             url: URL_,
             headers: uploadHeaders(),
-            payload: multipartBody(
-                { chatGuid: "iMessage;-;+1555" },
-                { name: "retry.bin", mime: "application/octet-stream", data: "OK" }
-            )
+            payload: imageUploadBody({ chatGuid: "iMessage;-;+1555", tempGuid: "retry-after-parser" }, SMALL_PNG)
         });
         assert.equal(retry.statusCode, 200);
         assert.equal(transport.sends, 1);
@@ -4348,10 +4735,7 @@ test("an invalid filename returns a closed stable 400 without exposing its stagi
             method: "POST",
             url: URL_,
             headers: uploadHeaders(),
-            payload: multipartBody(
-                { chatGuid: "iMessage;-;+1555" },
-                { name: "retry.bin", mime: "application/octet-stream", data: "OK" }
-            )
+            payload: imageUploadBody({ chatGuid: "iMessage;-;+1555", tempGuid: "retry-after-filename" }, SMALL_PNG)
         });
         assert.equal(retry.statusCode, 200);
     } finally {
@@ -4368,10 +4752,7 @@ test("quoted multipart boundaries and closing delimiters split across chunks rem
     let upload: ReturnType<typeof startPartialUpload> | undefined;
     try {
         await app.listen({ port: 0, host: "127.0.0.1" });
-        const body = multipartBody(
-            { chatGuid: "iMessage;-;+1555" },
-            { name: "split.bin", mime: "application/octet-stream", data: "OK" }
-        );
+        const body = imageUploadBody({ chatGuid: "iMessage;-;+1555", tempGuid: "split-boundary" }, SMALL_PNG);
         const markerOffset = body.indexOf(Buffer.from(`\r\n--${BOUNDARY}--`));
         assert.ok(markerOffset >= 0);
         const splitAt = markerOffset + 7;
@@ -4399,7 +4780,7 @@ test("too many multipart files returns a stable 413 client error", async () => {
             method: "POST",
             url: URL_,
             headers: uploadHeaders(),
-            payload: multipartBodyWithFiles({ chatGuid: "c" }, [
+            payload: multipartBodyWithFiles({ chatGuid: "iMessage;-;+1555" }, [
                 { name: "one.bin", mime: "application/octet-stream", data: "ONE" },
                 { name: "two.bin", mime: "application/octet-stream", data: "TWO" }
             ])
@@ -4682,22 +5063,29 @@ test("unknown helper outcome and deferral-manifest failure logs omit helper and 
             method: "POST",
             url: PRIVATE_UPLOAD_URL,
             headers: uploadHeaders(UPLOAD_PRIVATE_CANARIES.password),
-            payload: privateUploadBody()
+            payload: imageUploadBody(
+                { chatGuid: UPLOAD_PRIVATE_CANARIES.chatGuid, tempGuid: UPLOAD_PRIVATE_CANARIES.tempGuid },
+                SMALL_PNG,
+                "private-photo.png"
+            )
         });
         assert.equal(response.statusCode, 500);
-        const requestId = assertGenericUploadFailure(response.json(), [stagingDir, ...uploadGate.stagingPaths]);
+        assert.equal(response.json().error.type, "idempotency_outcome_unknown");
+        assert.equal(response.json().error.retryable, false);
+        for (const canary of Object.values(UPLOAD_PRIVATE_CANARIES)) {
+            assert.equal(response.body.includes(canary), false, `uncertain result exposed private data: ${canary}`);
+        }
         assert.equal(transport.sends, 1);
         assert.equal(
             (transport.lastRequest?.data?.filePath as string | undefined)?.startsWith(fs.realpathSync(stagingDir)),
             true,
             "the helper still receives the verified private staging path"
         );
-        assert.equal(transport.lastRequest?.data?.attachmentName, UPLOAD_PRIVATE_CANARIES.filename);
+        assert.deepEqual(Object.keys(transport.lastRequest?.data ?? {}).sort(), ["chatGuid", "filePath"]);
         assert.equal(stagedUploadDirs(stagingDir).length, 1, "an outcome-unknown helper path remains retained");
         assert.equal(
             assertUploadLogsSafe(routeLogger, [stagingDir, ...uploadGate.stagingPaths]),
-            `error:http request failed; requestId=${requestId}; code=EACCES\n` +
-                "warn:attachment staging deferral manifest update failed; code=EIO"
+            "warn:attachment staging deferral manifest update failed; code=EIO"
         );
     } finally {
         await app.close();
@@ -4838,8 +5226,7 @@ test("production-composed upload reuses one password/local-trust auth decision",
         composePreBodyAuth: true,
         allowLocalAdmin: true
     });
-    const payload = () =>
-        multipartBody({ chatGuid: "iMessage;-;+1555" }, { name: "a.bin", mime: "application/octet-stream", data: "X" });
+    const payload = () => imageUploadBody({ chatGuid: "iMessage;-;+1555", tempGuid: "auth-proof" }, SMALL_PNG);
     try {
         const password = await app.inject({
             method: "POST",

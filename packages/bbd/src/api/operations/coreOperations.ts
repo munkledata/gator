@@ -59,6 +59,18 @@ const ServerInfoResultSchema = z
         supports_url_preview_proxy: z.boolean(),
         supports_rcs_text_with_attachment: z.boolean(),
         supports_imessage_text_with_attachment: z.boolean(),
+        supports_imessage_availability: z.boolean(),
+        supports_imessage_account_status: z.boolean(),
+        supports_imessage_alias_change: z.boolean(),
+        supports_imessage_read_state: z.boolean(),
+        supports_imessage_typing: z.boolean(),
+        supports_imessage_new_chat: z.boolean(),
+        supports_imessage_attachment_upload: z.boolean(),
+        supports_imessage_voice_upload: z.boolean(),
+        supports_imessage_pdf_attachment_upload: z.boolean(),
+        supports_imessage_attachment_caption_upload: z.boolean(),
+        supports_imessage_reactions: z.boolean(),
+        supports_imessage_scheduled_attachment: z.boolean(),
         supports_message_part_topology: z.boolean(),
         supports_repair_snapshot: z.boolean(),
         supports_rcs_send_attempt_ownership: z.boolean(),
@@ -419,6 +431,30 @@ export interface CoreOperationDeps {
     supportsMessageDeleted?: boolean;
     /** Whether the live chat.db schema can return routable bounded message text hits. */
     supportsMessageSearch?: boolean;
+    /** True only while the exact read-only Messages helper is authenticated. */
+    supportsIMessageAvailability?: () => boolean;
+    /** True only while the separately admitted read-only account helper command is live. */
+    supportsIMessageAccountStatus?: () => boolean;
+    /** True only while the independently gated, vetted alias mutation is live. */
+    supportsIMessageAliasChange?: () => boolean;
+    /** True only while the separately gated one-to-one iMessage read-state helper is live. */
+    supportsIMessageReadState?: () => boolean;
+    /** True only while the separately gated one-to-one iMessage typing helper is live. */
+    supportsIMessageTyping?: () => boolean;
+    /** True only for the separately admitted, authenticated one-to-one new-chat command. */
+    supportsIMessageNewChat?: () => boolean;
+    /** True only for the separately admitted one-to-one attachment-only helper command. */
+    supportsIMessageAttachmentUpload?: () => boolean;
+    /** True only while the independently gated, fixed-command M4A voice path is live. */
+    supportsIMessageVoiceUpload?: () => boolean;
+    /** True only while the separately gated PDF-capable attachment helper is live. */
+    supportsIMessagePdfAttachmentUpload?: () => boolean;
+    /** True only while the separately gated caption-capable attachment helper is live. */
+    supportsIMessageAttachmentCaptionUpload?: () => boolean;
+    /** True only for the separately gated, authenticated classic iMessage tapback command. */
+    supportsIMessageReactions?: () => boolean;
+    /** True only while the separately enabled scheduler can use the live narrow file command. */
+    supportsIMessageScheduledAttachment?: () => boolean;
 }
 
 /**
@@ -501,6 +537,18 @@ export function buildCoreOperations(deps: CoreOperationDeps): Operation[] {
                         supports_url_preview_proxy: true,
                         supports_rcs_text_with_attachment: true,
                         supports_imessage_text_with_attachment: false,
+                        supports_imessage_availability: false,
+                        supports_imessage_account_status: false,
+                        supports_imessage_alias_change: false,
+                        supports_imessage_read_state: false,
+                        supports_imessage_typing: false,
+                        supports_imessage_new_chat: false,
+                        supports_imessage_attachment_upload: false,
+                        supports_imessage_voice_upload: false,
+                        supports_imessage_pdf_attachment_upload: false,
+                        supports_imessage_attachment_caption_upload: false,
+                        supports_imessage_reactions: false,
+                        supports_imessage_scheduled_attachment: false,
                         supports_message_part_topology: true,
                         supports_repair_snapshot: true,
                         supports_rcs_send_attempt_ownership: true,
@@ -541,9 +589,106 @@ export function buildCoreOperations(deps: CoreOperationDeps): Operation[] {
                     // The reviewed RCS sidecar's single /send-media mutation carries one media part
                     // plus optional text. Clients must also require the live `rcs` capability.
                     supports_rcs_text_with_attachment: true,
-                    // The retired helper cannot carry this contract. A future reviewed restoration
-                    // must promote `private_api` and this flag from one authenticated live transport.
+                    // Broad text-with-attachment fidelity remains retired. The separately gated
+                    // plain-caption upload does not promote this broad capability or `private_api`.
                     supports_imessage_text_with_attachment: false,
+                    // This narrow live flag grants only POST /handle/availability/imessage. It must
+                    // never promote the broad `private_api` mutation authority above.
+                    supports_imessage_availability: (() => {
+                        try {
+                            return deps.supportsIMessageAvailability?.() === true;
+                        } catch {
+                            return false;
+                        }
+                    })(),
+                    // This grants only GET /imessage/account/status, never the retired iCloud
+                    // alias mutation or broad Private API authority.
+                    supports_imessage_account_status: (() => {
+                        try {
+                            return deps.supportsIMessageAccountStatus?.() === true;
+                        } catch {
+                            return false;
+                        }
+                    })(),
+                    supports_imessage_alias_change: (() => {
+                        try {
+                            return deps.supportsIMessageAliasChange?.() === true;
+                        } catch {
+                            return false;
+                        }
+                    })(),
+                    supports_imessage_read_state: (() => {
+                        try {
+                            return deps.supportsIMessageReadState?.() === true;
+                        } catch {
+                            return false;
+                        }
+                    })(),
+                    supports_imessage_typing: (() => {
+                        try {
+                            return deps.supportsIMessageTyping?.() === true;
+                        } catch {
+                            return false;
+                        }
+                    })(),
+                    supports_imessage_new_chat: (() => {
+                        try {
+                            return deps.supportsIMessageNewChat?.() === true;
+                        } catch {
+                            return false;
+                        }
+                    })(),
+                    supports_imessage_attachment_upload: (() => {
+                        try {
+                            return deps.supportsIMessageAttachmentUpload?.() === true;
+                        } catch {
+                            return false;
+                        }
+                    })(),
+                    supports_imessage_voice_upload: (() => {
+                        try {
+                            return deps.supportsIMessageVoiceUpload?.() === true;
+                        } catch {
+                            return false;
+                        }
+                    })(),
+                    supports_imessage_pdf_attachment_upload: (() => {
+                        try {
+                            return (
+                                deps.supportsIMessageAttachmentUpload?.() === true &&
+                                deps.supportsIMessagePdfAttachmentUpload?.() === true
+                            );
+                        } catch {
+                            return false;
+                        }
+                    })(),
+                    supports_imessage_attachment_caption_upload: (() => {
+                        try {
+                            return (
+                                deps.supportsIMessageAttachmentUpload?.() === true &&
+                                deps.supportsIMessageAttachmentCaptionUpload?.() === true
+                            );
+                        } catch {
+                            return false;
+                        }
+                    })(),
+                    supports_imessage_reactions: (() => {
+                        try {
+                            return deps.supportsIMessageReactions?.() === true;
+                        } catch {
+                            return false;
+                        }
+                    })(),
+                    supports_imessage_scheduled_attachment: (() => {
+                        try {
+                            return (
+                                deps.supportsIMessageAttachmentUpload?.() === true &&
+                                deps.supportsIMessageScheduledAttachment?.() === true
+                            );
+                        } catch {
+                            return false;
+                        }
+                    })(),
                     // Current serializers emit bounded Apple part identity and explicit
                     // `complete:false` when a lean/malformed row cannot prove it.
                     supports_message_part_topology: true,

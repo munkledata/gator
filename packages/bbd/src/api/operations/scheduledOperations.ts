@@ -35,6 +35,7 @@ import {
     type ScheduledMessageStore,
     type UpdateScheduledMessage
 } from "../../scheduled/ScheduledMessage";
+import { validateNarrowScheduledAttachment } from "../../scheduled/NarrowScheduledAttachment";
 
 export interface ScheduledOperationDeps {
     store: ScheduledMessageStore;
@@ -42,6 +43,11 @@ export interface ScheduledOperationDeps {
     now?: () => number;
     /** Notify live clients after (and only after) a scheduled-message mutation is durable. */
     onChange?: () => void | Promise<void>;
+    /** Narrow helper admission; absent in tests/older hosts means scheduled files stay closed. */
+    canSendNarrowAttachment?: () => boolean;
+    isExistingOneToOneIMessageChat?: (chatGuid: string) => boolean;
+    supportsNarrowPdf?: () => boolean;
+    supportsNarrowCaption?: () => boolean;
 }
 
 export {
@@ -123,14 +129,13 @@ function assertAppleScriptCompatible(fields: FidelityFields<string | null>): voi
     }
 }
 
-function assertScheduledMessageFinalState(
-    message: Readonly<ScheduledMessage>,
-    removingAttachment: boolean
-): void {
+function assertScheduledMessageFinalState(message: Readonly<ScheduledMessage>, removingAttachment: boolean): void {
     if (!message.text && !message.attachmentName) {
-        throw badRequest(removingAttachment
-            ? "text is required when removing the existing attachment"
-            : "text or an attachment is required");
+        throw badRequest(
+            removingAttachment
+                ? "text is required when removing the existing attachment"
+                : "text or an attachment is required"
+        );
     }
     assertAppleScriptCompatible(message);
 }
@@ -152,9 +157,9 @@ function normalizeCreate(d: CreateScheduledMessageContractInput, nowMs: number):
     const p = d.payload ?? {};
     const fidelity = effectiveFidelity(d);
     const chatGuid = p.chatGuid ?? d.chatGuid;
-    // The retired Private API path cannot carry attachment-only schedules; new rows are plain text.
     const text = p.message ?? p.text ?? d.text ?? d.message ?? "";
-    if (!chatGuid || !text) {
+    const narrowAttachment = fidelity.method === "narrow-attachment";
+    if (!chatGuid || (!text && !narrowAttachment)) {
         throw badRequest("chatGuid and text are required");
     }
     if (d.scheduledFor <= nowMs) {
@@ -166,8 +171,8 @@ function normalizeCreate(d: CreateScheduledMessageContractInput, nowMs: number):
         scheduledFor: d.scheduledFor,
         schedule: d.schedule,
         ...fidelity,
-        // Omitted legacy method fields no longer retain the sender's Private-API-first default.
-        method: "apple-script"
+        // The new mode is a fixed narrow command, never the retired generic Private API.
+        method: narrowAttachment ? "narrow-attachment" : "apple-script"
     };
 }
 
@@ -182,7 +187,7 @@ export function parseScheduledMessageCreate(input: unknown, nowMs: number): Crea
 
 const INVALID_SCHEDULED_MESSAGE_ERROR = {
     status: 400,
-    description: "The schedule is not in the future or requests retired Private API send fidelity.",
+    description: "The schedule is invalid or requests unsupported send fidelity.",
     type: "invalid_scheduled_message",
     retryable: false,
     exampleMessage: "scheduledFor must be strictly in the future",
@@ -194,8 +199,25 @@ const INVALID_SCHEDULED_MESSAGE_ERROR = {
         "subject, effect, and reply fidelity cannot be added because Private API is retired",
         "chatGuid and text are required",
         "text is required when removing the existing attachment",
-        "text or an attachment is required"
+        "text or an attachment is required",
+        "scheduled attachment requires an existing one-to-one iMessage chat",
+        "scheduled attachments cannot be edited",
+        "scheduled attachments support one-time plain sends only",
+        "scheduled attachment caption is invalid",
+        "scheduled attachment filename is invalid",
+        "scheduled attachment must be a JPEG, PNG, or PDF",
+        "scheduled attachment data must be canonical base64 no larger than 512 KiB",
+        "scheduled attachment exceeds the 512 KiB limit",
+        "scheduled attachment type does not match its file contents"
     ]
+} as const satisfies OperationErrorContract;
+
+const SCHEDULED_ATTACHMENT_UNAVAILABLE_ERROR = {
+    status: 503,
+    description: "The narrow iMessage attachment helper is unavailable.",
+    type: "scheduled_attachment_unavailable",
+    retryable: false,
+    exampleMessage: "scheduled iMessage attachment capability is unavailable"
 } as const satisfies OperationErrorContract;
 
 const SCHEDULED_MESSAGE_NOT_FOUND_ERROR = {
@@ -256,7 +278,7 @@ export function buildScheduledOperations(deps: ScheduledOperationDeps): Operatio
             auth: true,
             input: createScheduledMessageContract.inputSchema,
             outputSchema: createScheduledMessageContract.outputSchema,
-            errors: [INVALID_SCHEDULED_MESSAGE_ERROR],
+            errors: [INVALID_SCHEDULED_MESSAGE_ERROR, SCHEDULED_ATTACHMENT_UNAVAILABLE_ERROR],
             examples: [
                 {
                     name: "one-time-message",
@@ -267,7 +289,40 @@ export function buildScheduledOperations(deps: ScheduledOperationDeps): Operatio
             ],
             summary: "Schedule a message for a future time (one-time or recurring)",
             handler: async (ctx, input) => {
-                const created = await deps.store.create(parseScheduledMessageCreate(input, now()));
+                const normalized = parseScheduledMessageCreate(input, now());
+                if (normalized.method === "narrow-attachment") {
+                    try {
+                        validateNarrowScheduledAttachment({
+                            ...normalized,
+                            attachmentName: normalized.attachmentName!,
+                            attachmentData: normalized.attachmentData!
+                        });
+                    } catch (error) {
+                        throw badRequest(error instanceof Error ? error.message : "scheduled attachment is invalid");
+                    }
+                    let existingChat = false;
+                    let allowed = false;
+                    try {
+                        existingChat = deps.isExistingOneToOneIMessageChat?.(normalized.chatGuid) === true;
+                        allowed =
+                            deps.canSendNarrowAttachment?.() === true &&
+                            (normalized.attachmentName?.toLowerCase().endsWith(".pdf") !== true ||
+                                deps.supportsNarrowPdf?.() === true) &&
+                            (normalized.text.length === 0 || deps.supportsNarrowCaption?.() === true);
+                    } catch {
+                        // Runtime admission callbacks are observational; never reflect their errors.
+                    }
+                    if (!existingChat) {
+                        throw badRequest("scheduled attachment requires an existing one-to-one iMessage chat");
+                    }
+                    if (!allowed) {
+                        throw Object.assign(new Error("scheduled iMessage attachment capability is unavailable"), {
+                            status: 503,
+                            type: "scheduled_attachment_unavailable"
+                        });
+                    }
+                }
+                const created = await deps.store.create(normalized);
                 await notifyChange(deps, ctx.logger);
                 return serializeScheduledMessage(created);
             }
@@ -296,6 +351,7 @@ export function buildScheduledOperations(deps: ScheduledOperationDeps): Operatio
                 const fidelity = effectiveFidelity(input);
                 const existing = await deps.store.get(input.id);
                 if (!existing) throw scheduledMessageNotFound();
+                if (existing.method === "narrow-attachment") throw badRequest("scheduled attachments cannot be edited");
                 if (existing.status !== "pending") throw new ScheduledMessageNotEditableError();
                 if (input.scheduledFor !== undefined && input.scheduledFor <= now()) {
                     throw badRequest("scheduledFor must be strictly in the future");

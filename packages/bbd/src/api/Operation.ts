@@ -98,6 +98,8 @@ export interface Operation<I = unknown, O = unknown> {
     readonly socketEvent?: string;
     /** This protocol depends on HTTP request metadata and must not be mounted on Socket.IO. */
     readonly restOnly?: boolean;
+    /** Reject every HTTP query parameter so sensitive input can be accepted only in the JSON body. */
+    readonly rejectHttpQuery?: boolean;
     /** Whether the password/token is required. */
     readonly auth: boolean;
     /**

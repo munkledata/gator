@@ -1,18 +1,17 @@
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import type { HelperTarget } from "@bluebubbles/admin-contract";
 import { minimalChildProcessEnv, type ChildProcessEnvSource } from "../core/childProcessEnv";
 import type { Logger } from "../core/logger";
 import { formatSafeErrorMetadata } from "../core/safeError";
 
 /**
- * Dormant compatibility implementation for the retired Private API helper.
- *
- * Production composition does not import or instantiate this class, supplies no helper paths, and
- * exposes no working reinjection control. The source remains only as an isolated compatibility
- * reference; it must not be wired back to Messages or FaceTime without the new security review
- * described in the operator runbook.
+ * Supervises only helper artifacts admitted by a caller-owned trust gate. Production currently
+ * supplies one reviewed Messages helper for isolated availability and separately gated one-to-one
+ * plain iMessage new-chat; broad Messages mutations and the FaceTime helper remain disconnected.
  */
 
 /** A target app to keep injected, re-evaluated against config each cycle. */
@@ -21,8 +20,25 @@ export interface InjectableTarget {
     appName: HelperTarget;
     /** Absolute path to the bundled dylib to inject. */
     dylibPath: string;
+    /** Exact digest returned by the Electron shell's strict manifest verification generation. */
+    expectedSha256: string;
+    /** Per-boot credential delivered with the launcher's PID through inherited fd 4. */
+    secret: string;
+    /** Exact non-secret UDS path delivered directly by the launcher, never read from rendezvous. */
+    socketPath: string;
     /** Re-read each cycle so a runtime config toggle takes effect. */
     isEnabled: () => boolean;
+}
+
+export interface HelperLaunchMaterial {
+    /** Absolute path admitted by the Electron shell and revalidated by the injector. */
+    dylibPath: string;
+    /** Exact digest the anonymous child snapshot must match. */
+    expectedSha256: string;
+    /** Per-boot credential paired with the launcher's internally derived PID on fd 4. */
+    secret: string;
+    /** Exact UDS path passed through a launcher-owned environment entry. */
+    socketPath: string;
 }
 
 export interface HelperReinjectTargetsResult {
@@ -39,12 +55,11 @@ export interface HelperProcessRunner {
     /** Best-effort hide of the app's windows (AppleScript; needs Automation). */
     hideApp(appName: string): Promise<void>;
     /**
-     * Launch `binaryPath` with `DYLD_INSERT_LIBRARIES=dylibPath`. The returned promise
-     * resolves when the launched process EXITS (so the caller can relaunch), and rejects
-     * if it fails to spawn. If `signal` aborts, the spawned process is force-killed so the
-     * caller never blocks on a wedged GUI app (e.g. one ignoring SIGTERM at shutdown).
+     * Launch `binaryPath` with an anonymous verified dylib on fd 3 and its credential/PID on fd 4.
+     * The returned promise resolves when the launched process EXITS (so the caller can relaunch),
+     * and rejects if launch fails. Aborting force-kills only that exact child.
      */
-    spawnInjected(binaryPath: string, dylibPath: string, signal?: AbortSignal): Promise<void>;
+    spawnInjected(binaryPath: string, launch: HelperLaunchMaterial, signal?: AbortSignal): Promise<void>;
 }
 
 const delay = (ms: number, signal?: AbortSignal): Promise<void> =>
@@ -74,6 +89,13 @@ const HELPER_HASH_CHUNK_BYTES = 64 * 1024;
 // Current reviewed helpers are below 1 MiB. Leave ample headroom without synchronously hashing an
 // attacker-planted sparse/huge regular file during the Electron-to-daemon trust handoff.
 const MAX_HELPER_BYTES = 16 * 1024 * 1024;
+const HELPER_SHARED_SECRET_PATTERN = /^[0-9a-f]{48}$/;
+const MAX_SIGNED_PROCESS_ID = 2_147_483_647;
+const CANONICAL_DECIMAL_PROCESS_ID_PATTERN = /^[1-9][0-9]{0,9}$/;
+const ANONYMOUS_HELPER_LOADER_PATH = "/dev/fd/3";
+const HELPER_SOCKET_PATH_ENV = "GATOR_HELPER_SOCKET_PATH";
+const DARWIN_UNIX_SOCKET_PATH_BYTES = 104;
+const HELPER_LAUNCH_REJECTED_MESSAGE = "helper launch material was rejected";
 
 interface HelperFileFingerprint {
     device: bigint;
@@ -119,13 +141,15 @@ function waitWithHelperAbort<T>(work: Promise<T>, signal?: AbortSignal): Promise
 }
 
 function sameHelperSnapshot(before: fs.BigIntStats, after: fs.BigIntStats): boolean {
-    return after.isFile() &&
+    return (
+        after.isFile() &&
         after.nlink === 1n &&
         before.dev === after.dev &&
         before.ino === after.ino &&
         before.size === after.size &&
         before.mtimeNs === after.mtimeNs &&
-        before.ctimeNs === after.ctimeNs;
+        before.ctimeNs === after.ctimeNs
+    );
 }
 
 function hashExactHelperBytes(fd: number, size: number): string {
@@ -133,13 +157,7 @@ function hashExactHelperBytes(fd: number, size: number): string {
     const chunk = Buffer.allocUnsafe(HELPER_HASH_CHUNK_BYTES);
     let offset = 0;
     while (offset < size) {
-        const bytesRead = fs.readSync(
-            fd,
-            chunk,
-            0,
-            Math.min(chunk.length, size - offset),
-            offset
-        );
+        const bytesRead = fs.readSync(fd, chunk, 0, Math.min(chunk.length, size - offset), offset);
         if (bytesRead <= 0) throw new Error("helper ended before its captured size");
         hash.update(chunk.subarray(0, bytesRead));
         offset += bytesRead;
@@ -224,6 +242,168 @@ function fingerprintsMatch(expected: HelperFileFingerprint, actual: HelperFileFi
     );
 }
 
+function isExactHelperSocketPath(value: string): boolean {
+    return (
+        path.isAbsolute(value) &&
+        path.resolve(value) === value &&
+        !value.includes("\0") &&
+        Buffer.byteLength(value, "utf8") < DARWIN_UNIX_SOCKET_PATH_BYTES
+    );
+}
+
+class HelperLaunchMaterialError extends Error {
+    constructor(cause?: unknown) {
+        super(HELPER_LAUNCH_REJECTED_MESSAGE, cause === undefined ? undefined : { cause });
+        this.name = "HelperLaunchMaterialError";
+    }
+}
+
+function closeQuietly(fd: number | undefined): void {
+    if (fd === undefined) return;
+    try {
+        fs.closeSync(fd);
+    } catch {
+        // The fixed launch failure is more useful than a second close error.
+    }
+}
+
+/**
+ * Create an unnamed regular file without ever publishing useful bytes through a pathname.
+ * Mode 000 closes the tiny create-to-unlink window even to another process running as this user.
+ */
+function openAnonymousLaunchFile(): number {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), "gator-helper-launch-"));
+    const filePath = path.join(directory, "material");
+    let fd: number | undefined;
+    try {
+        const noFollow = fs.constants.O_NOFOLLOW;
+        if (typeof noFollow !== "number") throw new HelperLaunchMaterialError();
+        fd = fs.openSync(filePath, fs.constants.O_RDWR | fs.constants.O_CREAT | fs.constants.O_EXCL | noFollow, 0o000);
+        fs.unlinkSync(filePath);
+        fs.rmdirSync(directory);
+        // Only the already-open anonymous vnode becomes readable. There is no pathname left for
+        // another same-user process to open during the later copy/hash/spawn sequence.
+        fs.fchmodSync(fd, 0o600);
+        const anonymous = fs.fstatSync(fd, { bigint: true });
+        if (!anonymous.isFile() || anonymous.nlink !== 0n || anonymous.size !== 0n) {
+            throw new HelperLaunchMaterialError();
+        }
+        const result = fd;
+        fd = undefined;
+        return result;
+    } catch (error) {
+        closeQuietly(fd);
+        try {
+            fs.unlinkSync(filePath);
+        } catch {
+            // Best effort: the path normally disappeared before any private bytes were written.
+        }
+        try {
+            fs.rmdirSync(directory);
+        } catch {
+            // Best effort: the directory contains no intentionally written launch material.
+        }
+        if (error instanceof HelperLaunchMaterialError) throw error;
+        throw new HelperLaunchMaterialError(error);
+    }
+}
+
+function writeAllAt(fd: number, bytes: Buffer, position: number): void {
+    let written = 0;
+    while (written < bytes.length) {
+        const count = fs.writeSync(fd, bytes, written, bytes.length - written, position + written);
+        if (count <= 0) throw new HelperLaunchMaterialError();
+        written += count;
+    }
+}
+
+/** Copy and hash the exact bytes dyld will receive, never trusting the source pathname afterward. */
+function createAnonymousHelperSnapshot(launch: HelperLaunchMaterial): number {
+    if (!/^[0-9a-f]{64}$/.test(launch.expectedSha256)) throw new HelperLaunchMaterialError();
+
+    let sourceFd: number | undefined;
+    let snapshotFd: number | undefined;
+    try {
+        const noFollow = fs.constants.O_NOFOLLOW;
+        const nonBlock = fs.constants.O_NONBLOCK;
+        if (typeof noFollow !== "number" || typeof nonBlock !== "number") {
+            throw new HelperLaunchMaterialError();
+        }
+        sourceFd = fs.openSync(launch.dylibPath, fs.constants.O_RDONLY | noFollow | nonBlock);
+        const source = fs.fstatSync(sourceFd, { bigint: true });
+        if (!source.isFile() || source.nlink !== 1n || source.size > BigInt(MAX_HELPER_BYTES)) {
+            throw new HelperLaunchMaterialError();
+        }
+
+        snapshotFd = openAnonymousLaunchFile();
+        const hash = createHash("sha256");
+        const chunk = Buffer.allocUnsafe(HELPER_HASH_CHUNK_BYTES);
+        const size = Number(source.size);
+        let offset = 0;
+        while (offset < size) {
+            const bytesRead = fs.readSync(sourceFd, chunk, 0, Math.min(chunk.length, size - offset), offset);
+            if (bytesRead <= 0) throw new HelperLaunchMaterialError();
+            const bytes = chunk.subarray(0, bytesRead);
+            writeAllAt(snapshotFd, bytes, offset);
+            hash.update(bytes);
+            offset += bytesRead;
+        }
+        if (fs.readSync(sourceFd, Buffer.alloc(1), 0, 1, size) !== 0) {
+            throw new HelperLaunchMaterialError();
+        }
+
+        const snapshot = fs.fstatSync(snapshotFd, { bigint: true });
+        if (
+            !snapshot.isFile() ||
+            snapshot.nlink !== 0n ||
+            snapshot.size !== source.size ||
+            hash.digest("hex") !== launch.expectedSha256
+        ) {
+            throw new HelperLaunchMaterialError();
+        }
+        const result = snapshotFd;
+        snapshotFd = undefined;
+        return result;
+    } catch (error) {
+        if (error instanceof HelperLaunchMaterialError) throw error;
+        throw new HelperLaunchMaterialError(error);
+    } finally {
+        closeQuietly(sourceFd);
+        closeQuietly(snapshotFd);
+    }
+}
+
+/** Create the EOF-terminated, child-only `secret:launcher-pid` source inherited as fd 4. */
+function createAnonymousCredential(secret: string, launcherPid: number): number {
+    if (!HELPER_SHARED_SECRET_PATTERN.test(secret)) throw new HelperLaunchMaterialError();
+    if (!Number.isInteger(launcherPid) || launcherPid <= 1 || launcherPid > MAX_SIGNED_PROCESS_ID) {
+        throw new HelperLaunchMaterialError();
+    }
+    const launcherPidText = String(launcherPid);
+    if (!CANONICAL_DECIMAL_PROCESS_ID_PATTERN.test(launcherPidText)) {
+        throw new HelperLaunchMaterialError();
+    }
+    let fd: number | undefined;
+    const bytes = Buffer.from(`${secret}:${launcherPidText}`, "ascii");
+    try {
+        fd = openAnonymousLaunchFile();
+        writeAllAt(fd, bytes, 0);
+        const snapshot = fs.fstatSync(fd, { bigint: true });
+        if (!snapshot.isFile() || snapshot.nlink !== 0n || snapshot.size !== BigInt(bytes.length)) {
+            throw new HelperLaunchMaterialError();
+        }
+        const result = fd;
+        fd = undefined;
+        return result;
+    } catch (error) {
+        if (error instanceof HelperLaunchMaterialError) throw error;
+        throw new HelperLaunchMaterialError(error);
+    } finally {
+        bytes.fill(0);
+        closeQuietly(fd);
+    }
+}
+
 /**
  * Build the narrowly scoped environment used by helper-related child processes.
  *
@@ -233,18 +413,22 @@ function fingerprintsMatch(expected: HelperFileFingerprint, actual: HelperFileFi
  */
 export function helperChildProcessEnv(
     source: ChildProcessEnvSource = process.env,
-    dylibPath?: string
+    dylibPath?: string,
+    socketPath?: string
 ): NodeJS.ProcessEnv {
-    return minimalChildProcessEnv(source, dylibPath ? { DYLD_INSERT_LIBRARIES: dylibPath } : {});
+    return minimalChildProcessEnv(source, {
+        ...(dylibPath ? { DYLD_INSERT_LIBRARIES: dylibPath } : {}),
+        ...(socketPath ? { [HELPER_SOCKET_PATH_ENV]: socketPath } : {})
+    });
 }
 
 /** The real macOS runner used in production. */
 const HELPER_PROCESS_EXIT_MESSAGE = "injected helper process exited unsuccessfully";
 
 class HelperProcessExitError extends Error {
-    readonly exitCode: number;
+    readonly exitCode: number | null;
 
-    constructor(exitCode: number) {
+    constructor(exitCode: number | null) {
         super(HELPER_PROCESS_EXIT_MESSAGE);
         this.name = "HelperProcessExitError";
         this.exitCode = exitCode;
@@ -276,15 +460,43 @@ export class MacHelperProcessRunner implements HelperProcessRunner {
         await this.#run("/usr/bin/osascript", ["-e", script]).catch(() => undefined);
     }
 
-    spawnInjected(binaryPath: string, dylibPath: string, signal?: AbortSignal): Promise<void> {
+    spawnInjected(binaryPath: string, launch: HelperLaunchMaterial, signal?: AbortSignal): Promise<void> {
         return new Promise<void>((resolve, reject) => {
-            // The dylib discovers the socket + secret via the 0600 rendezvous file. The app
-            // therefore needs only ordinary user/session values plus this explicit loader path.
-            const child = spawn(binaryPath, [], {
-                env: helperChildProcessEnv(process.env, dylibPath),
-                stdio: "ignore",
-                detached: false
-            });
+            if (signal?.aborted) {
+                reject(new HelperOperationAbortedError());
+                return;
+            }
+
+            let helperFd: number | undefined;
+            let credentialFd: number | undefined;
+            let child: ReturnType<typeof spawn>;
+            try {
+                if (!isExactHelperSocketPath(launch.socketPath)) {
+                    throw new HelperLaunchMaterialError();
+                }
+                // fd 3 is the only copy dyld can open, and fd 4 is the only place the helper can
+                // learn the credential and launcher's identity claim. Both pathnames are already
+                // gone before useful bytes exist.
+                helperFd = createAnonymousHelperSnapshot(launch);
+                // Derive this inside the runner, immediately before spawn. No caller can supply a
+                // different PID, and an invalid platform value fails before a child is created.
+                const launcherPid = process.pid;
+                credentialFd = createAnonymousCredential(launch.secret, launcherPid);
+                child = spawn(binaryPath, [], {
+                    env: helperChildProcessEnv(process.env, ANONYMOUS_HELPER_LOADER_PATH, launch.socketPath),
+                    stdio: ["ignore", "ignore", "ignore", helperFd, credentialFd],
+                    detached: false
+                });
+            } catch (error) {
+                closeQuietly(helperFd);
+                closeQuietly(credentialFd);
+                reject(error instanceof HelperLaunchMaterialError ? error : new HelperLaunchMaterialError(error));
+                return;
+            }
+            // spawn() has synchronously duplicated the descriptors into the child. Retaining a
+            // parent copy would unnecessarily extend access to the helper bytes and credential.
+            closeQuietly(helperFd);
+            closeQuietly(credentialFd);
             const onAbort = (): void => {
                 try {
                     child.kill("SIGKILL");
@@ -306,7 +518,9 @@ export class MacHelperProcessRunner implements HelperProcessRunner {
             }
             child.once("error", error => finish(error));
             child.once("exit", code => {
-                finish(code !== null && code !== 0 ? new HelperProcessExitError(code) : null);
+                // A signal-terminated child reports code=null. It is a launch/runtime failure,
+                // never a successful exit, and must participate in the bounded retry cap.
+                finish(code === 0 ? null : new HelperProcessExitError(code));
             });
         });
     }
@@ -421,7 +635,16 @@ export class HelperInjector {
         // Every later generation is created only by an explicit start().
         this.#owner = this.#createGeneration();
         for (const target of this.#targets) {
-            this.#helperBaselines.set(target, fingerprintHelperFile(target.dylibPath));
+            const baseline = fingerprintHelperFile(target.dylibPath);
+            this.#helperBaselines.set(
+                target,
+                /^[0-9a-f]{64}$/.test(target.expectedSha256) &&
+                    HELPER_SHARED_SECRET_PATTERN.test(target.secret) &&
+                    isExactHelperSocketPath(target.socketPath) &&
+                    baseline?.sha256 === target.expectedSha256
+                    ? baseline
+                    : null
+            );
         }
     }
 
@@ -437,11 +660,7 @@ export class HelperInjector {
     status(): HelperInjectorStatus {
         const owner = this.#owner;
         return {
-            lifecycle: owner === null
-                ? "stopped"
-                : this.#ownsOpenGeneration(owner)
-                  ? "open"
-                  : "stopping",
+            lifecycle: owner === null ? "stopped" : this.#ownsOpenGeneration(owner) ? "open" : "stopping",
             stopTimedOut: owner?.stopTimedOut ?? false,
             messagesLoopOwned: owner?.loops.has("Messages") ?? false,
             faceTimeLoopOwned: owner?.loops.has("FaceTime") ?? false
@@ -594,11 +813,7 @@ export class HelperInjector {
         return operation;
     }
 
-    #queueControlKill(
-        owner: HelperGeneration,
-        appName: string,
-        signal?: AbortSignal
-    ): Promise<void> {
+    #queueControlKill(owner: HelperGeneration, appName: string, signal?: AbortSignal): Promise<void> {
         const work = owner.killTail.then(async () => {
             throwIfHelperOperationAborted(signal);
             if (!this.#ownsOpenGeneration(owner)) return;
@@ -679,9 +894,7 @@ export class HelperInjector {
         if (!this.#ownsLoop(owner, t, loop) || !this.#hasExpectedHelper(t)) return;
         const binary = this.#runner.resolveAppBinary(t.appName);
         if (!binary) {
-            this.#logger.warn(
-                `helper injection skipped; target=${safeTargetLabel(t.appName)} result=binary_missing`
-            );
+            this.#logger.warn(`helper injection skipped; target=${safeTargetLabel(t.appName)} result=binary_missing`);
             return;
         }
 
@@ -702,7 +915,16 @@ export class HelperInjector {
                         failures + 1
                     } result=spawn_requested`
                 );
-                const exited = this.#runner.spawnInjected(binary, t.dylibPath, owner.controller.signal);
+                const exited = this.#runner.spawnInjected(
+                    binary,
+                    {
+                        dylibPath: t.dylibPath,
+                        expectedSha256: t.expectedSha256,
+                        secret: t.secret,
+                        socketPath: t.socketPath
+                    },
+                    owner.controller.signal
+                );
                 // Hide the window once it's up so the server box stays uncluttered.
                 const hideTimer = setTimeout(() => {
                     if (!this.#ownsLoop(owner, t, loop) || !t.isEnabled()) return;

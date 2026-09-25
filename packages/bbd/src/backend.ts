@@ -153,6 +153,8 @@ export interface BackendOptions {
      * Production omits this and uses `os.homedir()`; isolated hosts may supply an owned temp root.
      */
     privateApiHomeDir?: string;
+    /** Exact Messages helper path/hash admitted by the Electron parent's native manifest gate. */
+    verifiedMessagesHelper?: import("./private-api/composePrivateApiRuntime").VerifiedMessagesHelper;
     /** Path to the bundled zrok v2 binary (the shell passes the stable packaged location). */
     zrokBinPath?: string;
     /** Resolve the LAN address used by the explicit LAN transition; injectable for tests/E2E. */
@@ -292,11 +294,11 @@ export async function startBbdBackend(options: BackendOptions = {}): Promise<Run
             chatBackgrounds
         } = readModel;
 
-        // Write path (Phase 5): attachment staging, the AppleScript fallback, and dormant Private API
-        // compatibility objects. SEC-13 retires the opaque helpers, so production service start does
-        // not bind their container sockets or publish rendezvous files. The container paths and strict
-        // ownership objects remain only so old saved state can be reported/cleaned conservatively and a
-        // future source-reviewed helper cannot be reintroduced without restoring an explicit trust gate.
+        // Write path (Phase 5): attachment staging, the AppleScript fallback, disconnected broad
+        // mutation transports, and one narrowly admitted Messages helper for read-only availability
+        // plus one-to-one plain iMessage new-chat. Only Electron can hand off the exact manifest-
+        // verified artifact; rich sends, broad helper events, Find My, iCloud, FaceTime, and broad
+        // reinjection remain disconnected. A separate default-off filter owns typing events.
         // One gate remains shared by legacy JSON attachments, multipart uploads, and every listener;
         // both byte paths use the same cross-process disk/object/concurrency limits.
         const writePath = composeBackendWritePath({
@@ -306,6 +308,7 @@ export async function startBbdBackend(options: BackendOptions = {}): Promise<Run
             messagesContainer,
             faceTimeContainer: facetimeContainer,
             privateApiOwnershipReceiptRoot: path.join(userDataPath, "private-api-ownership"),
+            verifiedMessagesHelper: options.verifiedMessagesHelper,
             configStore,
             appleScriptRunner: options.appleScriptRunner,
             logger
@@ -409,6 +412,13 @@ export async function startBbdBackend(options: BackendOptions = {}): Promise<Run
             sender,
             logger,
             scheduledSendIdempotency,
+            scheduledAttachmentStager: attachmentWrites.stager,
+            isExistingOneToOneIMessageChat: guid => {
+                const row = chatReader.getChatByGuid(guid);
+                return row?.["service_name"] === "iMessage" && Number(row["style"]) === 45;
+            },
+            supportsNarrowPdf: privateApi.supportsIMessagePdfAttachmentUpload,
+            supportsNarrowCaption: privateApi.supportsIMessageAttachmentCaptionUpload,
             emitToAuthed,
             emitToDeviceScopes,
             scheduledMessageNow: options.scheduledMessageNow,
@@ -425,7 +435,7 @@ export async function startBbdBackend(options: BackendOptions = {}): Promise<Run
             messagesDirectory: messagesDir,
             userDataDirectory: userDataPath,
             appleScriptRunner: options.appleScriptRunner,
-            readHelperTransports: () => [transport, transportFt]
+            readHelperTransports: () => [privateApi.imessageTypingEvents, transport, transportFt]
         });
         const { scheduledMessages, messageFanout, domainBus, backups, helperEvents } = domainWorkflows;
 
@@ -528,6 +538,12 @@ export async function startBbdBackend(options: BackendOptions = {}): Promise<Run
             attachmentWrites,
             attachmentWriteOptions: {
                 sender,
+                isExistingOneToOneIMessageChat: guid => {
+                    const row = chatReader.getChatByGuid(guid);
+                    return row?.["service_name"] === "iMessage" && Number(row["style"]) === 45;
+                },
+                allowNarrowIMessagePdf: privateApi.supportsIMessagePdfAttachmentUpload,
+                allowNarrowIMessageCaption: privateApi.supportsIMessageAttachmentCaptionUpload,
                 rcsSender,
                 rcsActive: rcsOutbound.isActive,
                 rcsReady: rcsOutbound.isReady,

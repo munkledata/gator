@@ -5,6 +5,7 @@ import type { Logger } from "../core/logger";
 import type { ApplicationDatabaseConnection } from "../data/config-db/ApplicationDatabase";
 import type { IdempotencyCache } from "../messaging/IdempotencyCache";
 import type { MessageSender } from "../messaging/MessageSender";
+import type { AttachmentStager } from "../messaging/MessageSender";
 import { DrizzleScheduledMessageStore } from "./DrizzleScheduledMessageStore";
 import { Scheduler } from "./Scheduler";
 
@@ -16,6 +17,10 @@ export interface ScheduledMessagesCompositionDeps {
     readonly onChange: () => void | Promise<void>;
     readonly intervalMs?: number;
     readonly now?: () => number;
+    readonly attachmentStager?: AttachmentStager;
+    readonly isExistingOneToOneIMessageChat?: (chatGuid: string) => boolean;
+    readonly supportsNarrowPdf?: () => boolean;
+    readonly supportsNarrowCaption?: () => boolean;
 }
 
 export interface ScheduledMessagesComposition {
@@ -27,18 +32,28 @@ export interface ScheduledMessagesComposition {
     revokeManualTick(): void;
 }
 
-export function composeScheduledMessages(
-    deps: ScheduledMessagesCompositionDeps
-): ScheduledMessagesComposition {
+export function composeScheduledMessages(deps: ScheduledMessagesCompositionDeps): ScheduledMessagesComposition {
     const now = deps.now ?? Date.now;
     const onChange = deps.onChange;
     const store = new DrizzleScheduledMessageStore(deps.connection, { now });
-    const operations = buildScheduledOperations({ store, now, onChange });
+    const operations = buildScheduledOperations({
+        store,
+        now,
+        onChange,
+        canSendNarrowAttachment: () => deps.sender.canSendNarrowAttachment(),
+        isExistingOneToOneIMessageChat: deps.isExistingOneToOneIMessageChat,
+        supportsNarrowPdf: deps.supportsNarrowPdf,
+        supportsNarrowCaption: deps.supportsNarrowCaption
+    });
     const scheduler = new Scheduler(store, deps.sender, deps.logger, {
         intervalMs: deps.intervalMs,
         now,
         idempotency: deps.idempotency,
-        onChange
+        onChange,
+        attachmentStager: deps.attachmentStager,
+        isExistingOneToOneIMessageChat: deps.isExistingOneToOneIMessageChat,
+        supportsNarrowPdf: deps.supportsNarrowPdf,
+        supportsNarrowCaption: deps.supportsNarrowCaption
     });
     let manualTickActive = false;
     const manualTick = (): Promise<number> => {

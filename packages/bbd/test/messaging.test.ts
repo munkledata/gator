@@ -12,6 +12,8 @@ import { normalizeThreadOriginatorPart, serializeMessage } from "../src/serializ
 import { unixMsToAppleNanos } from "../src/data/imessage/appleConstants";
 import { createConsoleLogger, type Logger, type LogLevel } from "../src/core/logger";
 import { FakeAttachmentStager } from "./fixtures/fakeAttachmentStager";
+import { HelperIMessageNewChatCreator } from "../src/private-api/IMessageNewChatCreator";
+import { HelperIMessageReactionSender } from "../src/private-api/IMessageReactionSender";
 
 const silent = createConsoleLogger("t", { level: "fatal" });
 const MESSAGE_SENDER_PRIVATE_CANARIES = [
@@ -199,8 +201,52 @@ test("createChat throws when the helper returns no chat guid, and requires the P
     t.connected = false;
     await assert.rejects(
         () => sender.createChat({ addresses: ["x@y.com"], message: "hi" }),
-        /requires the Private API/
+        /temporarily unavailable/
     );
+});
+
+test("narrow new-chat creator preserves iMessage acknowledgements and accepts only matching any acknowledgements", async () => {
+    const closedMutations = new FakeTransport();
+    closedMutations.connected = false;
+    const creatorTransport = new FakeTransport();
+    const runner = new FakeRunner();
+    const sender = new MessageSender(
+        closedMutations,
+        new AppleScriptFallback(runner, silent),
+        silent,
+        undefined,
+        new HelperIMessageNewChatCreator(creatorTransport)
+    );
+    const input = {
+        addresses: ["+15551234567"],
+        service: "iMessage",
+        message: "hello",
+        tempGuid: "narrow-create"
+    };
+
+    for (const guid of ["iMessage;-;+15551234567", "iMessage;-;+15557654321", "any;-;+15551234567"]) {
+        creatorTransport.response = { data: { chatGuid: guid } };
+        assert.deepEqual(await sender.createChat(input), { guid });
+    }
+    for (const guid of [
+        "any;-;+15557654321",
+        "iMessage;-;",
+        "SMS;-;+15551234567",
+        "RCS;-;+15551234567",
+        "iMessage;+;group-id",
+        "any;+;group-id",
+        `iMessage;-;${"x".repeat(4096)}`
+    ]) {
+        creatorTransport.response = { data: { chatGuid: guid } };
+        await assert.rejects(sender.createChat(input), /no chat guid/, guid);
+    }
+    assert.equal(creatorTransport.lastRequest?.action, "create-chat");
+    assert.equal(closedMutations.lastRequest, undefined);
+
+    const plain = await sender.sendText({ chatGuid: "iMessage;-;+15551234567", text: "existing chat" });
+    assert.deepEqual(plain, { viaPrivateApi: false });
+    assert.equal(runner.calls.length, 1);
+    assert.equal(creatorTransport.lastRequest?.action, "create-chat", "existing-chat send never used the helper");
 });
 
 test("sendText forwards fidelity fields (effect, reply, ddScan) and omits undefined", async () => {
@@ -431,42 +477,51 @@ test("unknown-outcome cleanup failure logs safe metadata without masking the dis
     ]);
 });
 
-test("sendReaction requires the Private API", async () => {
+test("sendReaction requires its own narrow helper gate", async () => {
     const t = new FakeTransport();
     t.connected = false;
     const sender = new MessageSender(t, new AppleScriptFallback(new FakeRunner(), silent), silent);
     await assert.rejects(
-        () => sender.sendReaction({ chatGuid: "c", messageGuid: "m", reactionType: "love" }),
-        /requires the Private API/
+        () => sender.sendReaction({ chatGuid: "iMessage;-;+15551234567", messageGuid: "m", reactionType: "love" }),
+        /reaction helper is unavailable/
     );
 });
 
-test("sendReaction keys the helper off selectedMessageGuid and omits reactionEmoji for classic tapbacks", async () => {
+test("sendReaction uses only the narrow classic-tapback command and validates its ack", async () => {
     const t = new FakeTransport();
-    const sender = new MessageSender(t, new AppleScriptFallback(new FakeRunner(), silent), silent);
-    await sender.sendReaction({ chatGuid: "c", messageGuid: "m", reactionType: "love", partIndex: 1 });
-    assert.equal(t.lastRequest?.action, "send-reaction");
+    const sender = new MessageSender(t, new AppleScriptFallback(new FakeRunner(), silent), silent,
+        undefined, undefined, undefined, new HelperIMessageReactionSender(t));
+    assert.deepEqual(await sender.sendReaction({
+        chatGuid: "iMessage;-;+15551234567", messageGuid: "m", reactionType: "love", partIndex: 0
+    }), { guid: "GUID-1", viaPrivateApi: true });
+    assert.equal(t.lastRequest?.action, "send-narrow-reaction");
     assert.deepEqual(t.lastRequest?.data, {
-        chatGuid: "c",
-        selectedMessageGuid: "m",
-        partIndex: 1,
-        reactionType: "love"
-    });
-    // The emoji key must be absent (not null/undefined) so the helper takes the classic path.
-    assert.equal("reactionEmoji" in (t.lastRequest?.data ?? {}), false);
-});
-
-test("sendReaction forwards the glyph as reactionEmoji for an emoji tapback (macOS 15+)", async () => {
-    const t = new FakeTransport();
-    const sender = new MessageSender(t, new AppleScriptFallback(new FakeRunner(), silent), silent);
-    await sender.sendReaction({ chatGuid: "c", messageGuid: "m", reactionType: "emoji", emoji: "🎉" });
-    assert.deepEqual(t.lastRequest?.data, {
-        chatGuid: "c",
+        chatGuid: "iMessage;-;+15551234567",
         selectedMessageGuid: "m",
         partIndex: 0,
-        reactionType: "emoji",
-        reactionEmoji: "🎉"
+        reactionType: "love"
     });
+    assert.equal("reactionEmoji" in (t.lastRequest?.data ?? {}), false);
+    t.response = {};
+    await assert.rejects(() => sender.sendReaction({
+        chatGuid: "iMessage;-;+15551234567", messageGuid: "m", reactionType: "love", partIndex: 0
+    }), /returned no new reaction guid/);
+});
+
+test("sendReaction never sends emoji or multipart targets through the narrow command", async () => {
+    const t = new FakeTransport();
+    const sender = new MessageSender(t, new AppleScriptFallback(new FakeRunner(), silent), silent,
+        undefined, undefined, undefined, new HelperIMessageReactionSender(t));
+    await assert.rejects(() => sender.sendReaction({
+        chatGuid: "iMessage;-;+15551234567", messageGuid: "m", reactionType: "emoji", emoji: "🎉"
+    }), /reaction input is invalid/);
+    await assert.rejects(() => sender.sendReaction({
+        chatGuid: "iMessage;-;+15551234567", messageGuid: "m", reactionType: "love", partIndex: 1
+    }), /reaction input is invalid/);
+    await assert.rejects(() => sender.sendReaction({
+        chatGuid: "iMessage;-;+15551234567", messageGuid: "m", reactionType: "love"
+    }), /reaction input is invalid/);
+    assert.equal(t.lastRequest, undefined);
 });
 
 test("setGroupPhoto sends update-group-photo with the file path; an empty path removes", async () => {

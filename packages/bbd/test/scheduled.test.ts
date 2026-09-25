@@ -9,7 +9,7 @@ import { InMemoryScheduledMessageStore, type ScheduledMessageStore } from "../sr
 import { Scheduler } from "../src/scheduled/Scheduler";
 import { buildScheduledOperations } from "../src/api/operations/scheduledOperations";
 import { executeOperation } from "../src/api/execute";
-import { MessageSender } from "../src/messaging/MessageSender";
+import { MessageDispatchError, MessageSender } from "../src/messaging/MessageSender";
 import { AppleScriptFallback, type AppleScriptRunner } from "../src/messaging/appleScriptFallback";
 import type { PrivateApiTransport, TransportRequest, TransportResponse } from "../src/private-api/PrivateApiTransport";
 import { createConsoleLogger, type Logger, type LogLevel } from "../src/core/logger";
@@ -518,7 +518,7 @@ test("a committed recurring re-arm whose response is lost is reconciled exactly 
     }
 });
 
-test("a committed failed write whose response is lost confirms only the attachment part already delivered", async () => {
+test("a committed failed write whose response is lost cannot reactivate a legacy scheduled attachment", async () => {
     const capture = makeSchedulerLogCapture();
     const store = new InMemoryScheduledMessageStore({ genId: () => SCHEDULER_PRIVATE_CANARIES[4] });
     const message = await store.create({
@@ -573,22 +573,15 @@ test("a committed failed write whose response is lost confirms only the attachme
         assert.equal(current.error, SCHEDULED_DELIVERY_UNCONFIRMED_MESSAGE);
         assert.equal(terminalWrites, 1);
         assert.equal(reconciliationReads, 1);
-        assert.deepEqual(
-            transport.requests.map(request => request.action),
-            ["send-attachment", "send-message"]
-        );
-        assert.deepEqual(
-            confirmations,
-            [`scheduled:${message.id}:1000:attachment`],
-            "only the acknowledged attachment provisional is finalized"
-        );
+        assert.deepEqual(transport.requests, [], "retired generic helper attachment is never dispatched");
+        assert.deepEqual(confirmations, [], "no unsent attachment may be finalized");
         assert.equal(notifications, 1);
         assertReviewedSchedulerLogs(
             capture,
             [
                 {
                     level: "error",
-                    message: "scheduler: send failed; terminalIntent=failed; completedParts=1; details=omitted"
+                    message: "scheduler: send failed; terminalIntent=failed; completedParts=0; details=omitted"
                 },
                 {
                     level: "error",
@@ -2524,47 +2517,112 @@ test("update-scheduled-message edits in place (keeps id) and 404s an unknown id"
 });
 
 // ── Scheduled attachments (#557) ─────────────────────────────────────────────────────
-test("scheduler sends a scheduled attachment (file) with text as a follow-up caption (#557)", async () => {
+test("scheduler sends a narrow scheduled JPEG with its caption in the same message", async () => {
     const store = new InMemoryScheduledMessageStore();
+    const chatGuid = "iMessage;-;+15551234567";
+    const jpeg = Buffer.from([0xff, 0xd8, 0xff, 0x00]);
     await store.create({
-        chatGuid: "c",
+        chatGuid,
         text: "here's the pic",
         scheduledFor: 1000,
+        method: "narrow-attachment",
         attachmentName: "photo.jpg",
-        attachmentData: Buffer.from("fake-image-bytes").toString("base64")
+        attachmentData: jpeg.toString("base64")
     });
-    const transport = new FakeTransport();
+    const sends: Array<{ chatGuid: string; filePath: string; message?: string }> = [];
+    const sender = {
+        canSendNarrowAttachment: () => true,
+        sendNarrowAttachmentFile: async (input: { chatGuid: string; filePath: string; message?: string }) => {
+            sends.push(input);
+            return { guid: "GUID", viaPrivateApi: true };
+        }
+    } as unknown as MessageSender;
     const attachmentStager = new FakeAttachmentStager();
-    const scheduler = new Scheduler(store, senderWith(transport, attachmentStager), silent, { now: () => 5000 });
+    const scheduler = new Scheduler(store, sender, silent, {
+        now: () => 5000,
+        attachmentStager,
+        isExistingOneToOneIMessageChat: guid => guid === chatGuid,
+        supportsNarrowCaption: () => true
+    });
 
     assert.equal(await scheduler.tick(), 1);
-    // The file first, then the caption text.
-    assert.deepEqual(
-        transport.requests.map(r => r.action),
-        ["send-attachment", "send-message"]
-    );
-    assert.equal((transport.requests[0]!.data as { attachmentName: string }).attachmentName, "photo.jpg");
+    assert.deepEqual(sends, [{ chatGuid, filePath: "/test-secure-staging/photo.jpg", message: "here's the pic" }]);
+    assert.deepEqual(attachmentStager.staged[0]!.data, jpeg);
     assert.equal(attachmentStager.staged[0]!.prepared, true);
     assert.equal(attachmentStager.staged[0]!.preserved, true);
     assert.equal(attachmentStager.staged[0]!.discarded, false);
     assert.equal((await store.list())[0]!.status, "sent");
 });
 
-test("an attachment-only scheduled message (empty text) sends just the file", async () => {
+test("an attachment-only narrow scheduled PDF sends one message", async () => {
     const store = new InMemoryScheduledMessageStore();
+    const chatGuid = "iMessage;-;+15551234567";
     await store.create({
-        chatGuid: "c",
+        chatGuid,
         text: "",
         scheduledFor: 1000,
-        attachmentName: "clip.mp4",
-        attachmentData: Buffer.from("bytes").toString("base64")
+        method: "narrow-attachment",
+        attachmentName: "note.pdf",
+        attachmentData: Buffer.from("%PDF-1.7\nsmall").toString("base64")
     });
-    const transport = new FakeTransport();
-    await new Scheduler(store, senderWith(transport), silent, { now: () => 5000 }).tick();
-    assert.deepEqual(
-        transport.requests.map(r => r.action),
-        ["send-attachment"]
+    const sends: Array<{ chatGuid: string; filePath: string; message?: string }> = [];
+    const sender = {
+        canSendNarrowAttachment: () => true,
+        sendNarrowAttachmentFile: async (input: { chatGuid: string; filePath: string; message?: string }) => {
+            sends.push(input);
+            return { guid: "GUID", viaPrivateApi: true };
+        }
+    } as unknown as MessageSender;
+    const staged = new FakeAttachmentStager();
+    assert.equal(
+        await new Scheduler(store, sender, silent, {
+            now: () => 5000,
+            attachmentStager: staged,
+            isExistingOneToOneIMessageChat: guid => guid === chatGuid,
+            supportsNarrowPdf: () => true
+        }).tick(),
+        1
     );
+    assert.deepEqual(sends, [{ chatGuid, filePath: "/test-secure-staging/note.pdf" }]);
+    assert.equal(staged.staged[0]!.preserved, true);
+});
+
+test("an uncertain narrow scheduled attachment handoff retains its staged file and never resends", async () => {
+    const chatGuid = "iMessage;-;+15551234567";
+    const store = new InMemoryScheduledMessageStore();
+    const created = await store.create({
+        chatGuid,
+        text: "",
+        scheduledFor: 1000,
+        method: "narrow-attachment",
+        attachmentName: "note.pdf",
+        attachmentData: Buffer.from("%PDF-1.7\nsmall").toString("base64")
+    });
+    let attempts = 0;
+    const sender = {
+        canSendNarrowAttachment: () => true,
+        sendNarrowAttachmentFile: async () => {
+            attempts++;
+            throw new MessageDispatchError("helper acknowledgement was lost");
+        }
+    } as unknown as MessageSender;
+    const staged = new FakeAttachmentStager();
+    const idempotency = new IdempotencyCache<unknown>({ now: () => 5000 });
+    const scheduler = new Scheduler(store, sender, silent, {
+        now: () => 5000,
+        attachmentStager: staged,
+        isExistingOneToOneIMessageChat: guid => guid === chatGuid,
+        supportsNarrowPdf: () => true,
+        idempotency
+    });
+    assert.equal(await scheduler.tick(), 0);
+    assert.equal(attempts, 1);
+    assert.equal(staged.staged[0]!.prepared, true);
+    assert.equal(staged.staged[0]!.preserved, true);
+    assert.equal(staged.staged[0]!.discarded, false);
+    assert.equal((await store.get(created.id))!.status, "failed");
+    assert.equal(await scheduler.tick(), 0);
+    assert.equal(attempts, 1);
 });
 
 test("a scheduled attachment with missing or empty bytes fails closed before its caption", async () => {
@@ -2596,6 +2654,7 @@ test("attachment bytes stay off the domain object + wire, but are fetchable for 
         chatGuid: "c",
         text: "",
         scheduledFor: 1000,
+        method: "narrow-attachment",
         attachmentName: "a.png",
         attachmentData: b64
     });

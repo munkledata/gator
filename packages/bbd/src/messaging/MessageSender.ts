@@ -9,8 +9,10 @@ import {
     type TransportResponse
 } from "../private-api/PrivateApiTransport";
 import type { AppleScriptFallback } from "./appleScriptFallback";
-
-const INVALID_IMESSAGE_AVAILABILITY_RESPONSE_MESSAGE = "iMessage availability response was invalid";
+import { IMessageNewChatUnavailableError, type IMessageNewChatCreator } from "../private-api/IMessageNewChatCreator";
+import type { IMessageAttachmentUploader } from "../private-api/IMessageAttachmentUploader";
+import type { IMessageVoiceUploader } from "../private-api/IMessageVoiceUploader";
+import type { IMessageReactionSender } from "../private-api/IMessageReactionSender";
 
 /** A non-Private-API send command ran, but its acknowledgement did not prove the outcome. */
 export class MessageDispatchError extends Error {
@@ -59,12 +61,14 @@ export interface SendTextInput {
 }
 
 function requiresPrivateApiTextFidelity(input: Readonly<SendTextInput>): boolean {
-    return input.subject !== undefined ||
+    return (
+        input.subject !== undefined ||
         input.effectId !== undefined ||
         input.selectedMessageGuid !== undefined ||
         input.partIndex !== undefined ||
         input.ddScan === true ||
-        input.attributedBody !== undefined;
+        input.attributedBody !== undefined
+    );
 }
 
 export interface SendAttachmentInput {
@@ -179,17 +183,29 @@ export class MessageSender {
     readonly #fallback: AppleScriptFallback;
     readonly #logger: Logger;
     readonly #attachmentStager?: AttachmentStager;
+    readonly #newChatCreator?: IMessageNewChatCreator;
+    readonly #narrowAttachmentUploader?: IMessageAttachmentUploader;
+    readonly #narrowVoiceUploader?: IMessageVoiceUploader;
+    readonly #narrowReactionSender?: IMessageReactionSender;
 
     constructor(
         transport: PrivateApiTransport,
         fallback: AppleScriptFallback,
         logger: Logger,
-        attachmentStager?: AttachmentStager
+        attachmentStager?: AttachmentStager,
+        newChatCreator?: IMessageNewChatCreator,
+        narrowAttachmentUploader?: IMessageAttachmentUploader,
+        narrowReactionSender?: IMessageReactionSender,
+        narrowVoiceUploader?: IMessageVoiceUploader
     ) {
         this.#transport = transport;
         this.#fallback = fallback;
         this.#logger = logger.child({ component: "MessageSender" });
         this.#attachmentStager = attachmentStager;
+        this.#newChatCreator = newChatCreator;
+        this.#narrowAttachmentUploader = narrowAttachmentUploader;
+        this.#narrowReactionSender = narrowReactionSender;
+        this.#narrowVoiceUploader = narrowVoiceUploader;
     }
 
     async sendText(input: SendTextInput): Promise<SendResult> {
@@ -270,10 +286,7 @@ export class MessageSender {
             throw new Error("secure attachment staging is unavailable");
         }
         const safeName = path.basename(input.name || "attachment");
-        const staged = await this.#attachmentStager.stage(
-            safeName,
-            Buffer.from(input.dataBase64, "base64")
-        );
+        const staged = await this.#attachmentStager.stage(safeName, Buffer.from(input.dataBase64, "base64"));
         let preserve = false;
         try {
             // The durable deferred marker must exist before the helper sees the path. A crash from
@@ -293,20 +306,24 @@ export class MessageSender {
                     tempGuid: input.tempGuid
                 });
                 preserve = true;
-                await staged.preserve().catch(error =>
-                    this.#logger.warn(
-                        `message-sender: attachment cleanup registration failed; dispatch=acknowledged; ${formatSafeErrorMetadata(error)}`
-                    )
-                );
+                await staged
+                    .preserve()
+                    .catch(error =>
+                        this.#logger.warn(
+                            `message-sender: attachment cleanup registration failed; dispatch=acknowledged; ${formatSafeErrorMetadata(error)}`
+                        )
+                    );
                 return result;
             } catch (error) {
                 if (messageDispatchMayHaveOccurred(error)) {
                     preserve = true;
-                    await staged.preserve().catch(cleanupError =>
-                        this.#logger.warn(
-                            `message-sender: attachment cleanup registration failed; dispatch=outcome-unknown; ${formatSafeErrorMetadata(cleanupError)}`
-                        )
-                    );
+                    await staged
+                        .preserve()
+                        .catch(cleanupError =>
+                            this.#logger.warn(
+                                `message-sender: attachment cleanup registration failed; dispatch=outcome-unknown; ${formatSafeErrorMetadata(cleanupError)}`
+                            )
+                        );
                 }
                 throw error;
             }
@@ -315,11 +332,13 @@ export class MessageSender {
                 // Cleanup is best-effort and may never replace the dispatch classification. The
                 // persisted receiving/deferred record lets the lifecycle sweeper retry after an
                 // I/O failure or crash.
-                await staged.discard().catch(error =>
-                    this.#logger.warn(
-                        `message-sender: staged attachment discard failed; dispatch=not-dispatched; ${formatSafeErrorMetadata(error)}`
-                    )
-                );
+                await staged
+                    .discard()
+                    .catch(error =>
+                        this.#logger.warn(
+                            `message-sender: staged attachment discard failed; dispatch=not-dispatched; ${formatSafeErrorMetadata(error)}`
+                        )
+                    );
             }
         }
     }
@@ -355,17 +374,81 @@ export class MessageSender {
         return { guid: res.identifier, viaPrivateApi: true };
     }
 
+    /** The streamed route's narrowly gated attachment helper command. Never used by legacy JSON sends. */
+    canSendNarrowAttachment(): boolean {
+        return this.#narrowAttachmentUploader?.isConnected() === true;
+    }
+
+    async sendNarrowAttachmentFile(input: {
+        chatGuid: string;
+        filePath: string;
+        message?: string;
+    }): Promise<SendResult> {
+        if (!this.#narrowAttachmentUploader?.isConnected()) {
+            throw new PrivateApiTransportError("not_dispatched", "iMessage attachment helper is unavailable");
+        }
+        const res = await this.#narrowAttachmentUploader.sendAttachment(input);
+        if (res.error) throw new MessageDispatchError("send-attachment: helper did not acknowledge the message");
+        const guid = res.identifier;
+        if (
+            typeof guid !== "string" ||
+            guid.trim().length === 0 ||
+            Buffer.byteLength(guid, "utf8") > 1024 ||
+            Buffer.from(guid, "utf8").toString("utf8") !== guid
+        ) {
+            throw new MessageDispatchError("send-attachment: helper returned no message guid");
+        }
+        return { guid, viaPrivateApi: true };
+    }
+
+    canSendNarrowVoice(): boolean {
+        return this.#narrowVoiceUploader?.isConnected() === true;
+    }
+
+    async sendNarrowVoiceFile(input: { chatGuid: string; filePath: string }): Promise<SendResult> {
+        if (!this.#narrowVoiceUploader?.isConnected()) {
+            throw new PrivateApiTransportError("not_dispatched", "iMessage voice helper is unavailable");
+        }
+        const res = await this.#narrowVoiceUploader.sendVoice(input);
+        if (res.error) throw new MessageDispatchError("send-attachment: helper did not acknowledge the voice message");
+        const guid = res.identifier;
+        if (
+            typeof guid !== "string" ||
+            guid.trim().length === 0 ||
+            Buffer.byteLength(guid, "utf8") > 1024 ||
+            Buffer.from(guid, "utf8").toString("utf8") !== guid
+        ) {
+            throw new MessageDispatchError("send-attachment: helper returned no voice message guid");
+        }
+        return { guid, viaPrivateApi: true };
+    }
+
     async sendReaction(input: SendReactionInput): Promise<SendResult> {
-        return this.#privateApi("send-reaction", compact({
+        if (!this.#narrowReactionSender?.isConnected()) {
+            throw new PrivateApiTransportError("not_dispatched", "iMessage reaction helper is unavailable");
+        }
+        const res = await this.#narrowReactionSender.sendReaction({
             chatGuid: input.chatGuid,
-            // The dylib's reaction handler keys off `selectedMessageGuid` + `partIndex`
-            // (not `messageGuid`) — sending `messageGuid` here silently no-op'd tapbacks.
-            selectedMessageGuid: input.messageGuid,
-            partIndex: input.partIndex ?? 0,
+            messageGuid: input.messageGuid,
             reactionType: input.reactionType,
-            // Only present for emoji tapbacks; the helper routes on this to the emoji factory.
-            reactionEmoji: input.emoji
-        }));
+            partIndex: input.partIndex ?? -1,
+            emoji: input.emoji
+        });
+        if (res.error) throw new MessageDispatchError("send-narrow-reaction: helper did not acknowledge the reaction");
+        const guid = res.identifier;
+        if (
+            typeof guid !== "string" ||
+            guid.trim().length === 0 ||
+            guid.trim() !== guid ||
+            guid === input.messageGuid ||
+            Buffer.byteLength(guid, "utf8") > 1024 ||
+            Buffer.from(guid, "utf8").toString("utf8") !== guid
+        ) {
+            // The helper may already have dispatched: an empty/stale acknowledgement must not be
+            // retried or presented as a proven non-send.
+            throw new MessageDispatchError("send-narrow-reaction: helper returned no new reaction guid");
+        }
+        return { guid, viaPrivateApi: true };
     }
 
     /**
@@ -380,22 +463,29 @@ export class MessageSender {
         message: string;
         tempGuid?: string;
     }): Promise<{ guid: string }> {
-        if (!this.#transport.isConnected()) {
-            throw new Error('"new-chat" requires the Private API (helper not connected)');
+        if (!(this.#newChatCreator?.isConnected() ?? this.#transport.isConnected())) {
+            throw new IMessageNewChatUnavailableError();
         }
-        const res = await this.#dispatchPrivateApi({
-            action: "create-chat",
-            data: compact({
-                addresses: input.addresses,
-                service: input.service ?? "iMessage",
-                // The helper reads the initial message text under `message` (same key send uses).
-                message: input.message,
-                tempGuid: input.tempGuid
-            })
-        });
+        const res = this.#newChatCreator
+            ? await this.#dispatchNewChat(input)
+            : await this.#dispatchPrivateApi({
+                  action: "create-chat",
+                  data: compact({
+                      addresses: input.addresses,
+                      service: input.service ?? "iMessage",
+                      // The helper reads the initial message text under `message` (same key send uses).
+                      message: input.message,
+                      tempGuid: input.tempGuid
+                  })
+              });
         if (res.error) throw new MessageDispatchError(res.error);
         const guid = res.data?.["chatGuid"];
-        if (typeof guid !== "string" || guid.length === 0) {
+        const narrowGuidValid =
+            typeof guid === "string" &&
+            guid.length <= 4096 &&
+            ((guid.startsWith("iMessage;-;") && guid.length > "iMessage;-;".length) ||
+                (input.addresses.length === 1 && guid === `any;-;${input.addresses[0]}`));
+        if (typeof guid !== "string" || guid.length === 0 || (this.#newChatCreator !== undefined && !narrowGuidValid)) {
             // The helper processed create-chat but its acknowledgement is incomplete; creating or
             // sending may already have happened, so a same-key retry must fail closed.
             throw new MessageDispatchError("create-chat: helper returned no chat guid");
@@ -498,34 +588,6 @@ export class MessageSender {
         });
     }
 
-    /**
-     * Ask the injected helper whether `address` is reachable over iMessage (an IDS
-     * availability query — the same check Messages runs while composing). The helper
-     * expects `{ address, aliasType }` where `aliasType: "phone"` routes through
-     * IDSCopyIDForPhoneNumber and anything else through IDSCopyIDForEmailAddress, so
-     * we derive it from the address shape. It replies `{ transactionId, available }`
-     * with `available` as a TOP-LEVEL sibling (not nested under `data`), which the
-     * transport surfaces via `TransportResponse.extra`.
-     */
-    async checkIMessageAvailability(address: string): Promise<boolean> {
-        const action = "check-imessage-availability";
-        if (!this.#transport.isConnected()) {
-            throw new Error(`"${action}" requires the Private API (helper not connected)`);
-        }
-        const aliasType = address.includes("@") ? "email" : "phone";
-        const res = await this.#transport.send({ action, data: { address, aliasType } });
-        if (res.error) throw new Error(res.error);
-        const raw = res.extra && Object.hasOwn(res.extra, "available")
-            ? res.extra["available"]
-            : res.data && Object.hasOwn(res.data, "available")
-              ? res.data["available"]
-              : undefined;
-        // NSNumber bools serialize as true/false, but some helper versions emit numeric 1/0.
-        if (raw === true || raw === 1) return true;
-        if (raw === false || raw === 0) return false;
-        throw new Error(INVALID_IMESSAGE_AVAILABILITY_RESPONSE_MESSAGE);
-    }
-
     /** Shared Private-API call: requires the helper, surfaces errors, returns the GUID ack. */
     async #privateApi(action: string, data: Record<string, unknown>): Promise<SendResult> {
         if (!this.#transport.isConnected()) {
@@ -542,6 +604,20 @@ export class MessageSender {
         } catch (error) {
             // The real transport identifies its pre-dispatch race explicitly. An untyped injected
             // transport error happened after this method attempted dispatch, so treat it as unknown.
+            if (error instanceof PrivateApiTransportError) throw error;
+            throw unknownDispatchError(error);
+        }
+    }
+
+    async #dispatchNewChat(input: {
+        addresses: string[];
+        service?: string;
+        message: string;
+        tempGuid?: string;
+    }): Promise<TransportResponse> {
+        try {
+            return await this.#newChatCreator!.createChat(input);
+        } catch (error) {
             if (error instanceof PrivateApiTransportError) throw error;
             throw unknownDispatchError(error);
         }

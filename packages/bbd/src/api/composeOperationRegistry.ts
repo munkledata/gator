@@ -3,6 +3,8 @@ import { buildActionOperations, type ActionOperationDeps } from "./operations/ac
 import { buildCoreOperations, type CoreOperationDeps } from "./operations/coreOperations";
 import { buildHandleOperations, type HandleOperationDeps } from "./operations/handleOperations";
 import { buildIcloudOperations, type IcloudOperationDeps } from "./operations/icloudOperations";
+import { buildIMessageAccountOperations, type IMessageAccountOperationDeps } from "./operations/imessageAccountOperations";
+import { buildIMessageAliasOperations, type IMessageAliasOperationDeps } from "./operations/imessageAliasOperations";
 import { buildReadOperations, type ReadOperationDeps } from "./operations/readOperations";
 import { buildRecoveryOperations, withRepairSnapshotPageFence } from "./operations/recoveryOperations";
 import { OperationRegistry } from "./registry";
@@ -22,6 +24,8 @@ export interface OperationRegistryCompositionOptions {
     action: ActionOperationDeps;
     handle: HandleOperationDeps;
     icloud: IcloudOperationDeps;
+    imessageAccount: IMessageAccountOperationDeps;
+    imessageAlias: IMessageAliasOperationDeps;
     contactOperations: readonly Operation[];
     faceTimeOperations: readonly Operation[];
     findMyOperations: readonly Operation[];
@@ -52,8 +56,10 @@ export function composeOperationRegistry(options: OperationRegistryCompositionOp
             .registerAll(withDeviceScopes(buildRecoveryOperations(options.repairSnapshotFence), ["messages:read"]))
             .registerAll(withDeviceScopes(options.statsOperations, ["messages:read"]))
             .registerAll(withDeviceScopes(buildActionOperations(options.action), ["messages:write"]))
-            .registerAll(withDeviceScopes(buildHandleOperations(options.handle), ["messages:write"]))
+            .registerAll(withDeviceScopes(buildHandleOperations(options.handle), ["messages:read"]))
             .registerAll(withDeviceScopes(buildIcloudOperations(options.icloud), ["messages:write"]))
+            .registerAll(buildIMessageAccountOperations(options.imessageAccount))
+            .registerAll(buildIMessageAliasOperations(options.imessageAlias))
             .registerAll(withDeviceScopes(options.contactOperations, ["personal-data:read"]))
             .registerAll(withDeviceScopes(options.faceTimeOperations, ["messages:write"]))
             .registerAll(withDeviceScopes(options.findMyOperations, ["personal-data:read"]))

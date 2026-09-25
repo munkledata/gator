@@ -35,6 +35,10 @@ export interface BackendDomainWorkflowsOptions {
     sender: ScheduledMessagesCompositionDeps["sender"];
     logger: Logger;
     scheduledSendIdempotency: ScheduledMessagesCompositionDeps["idempotency"];
+    scheduledAttachmentStager: ScheduledMessagesCompositionDeps["attachmentStager"];
+    isExistingOneToOneIMessageChat: NonNullable<ScheduledMessagesCompositionDeps["isExistingOneToOneIMessageChat"]>;
+    supportsNarrowPdf: NonNullable<ScheduledMessagesCompositionDeps["supportsNarrowPdf"]>;
+    supportsNarrowCaption: NonNullable<ScheduledMessagesCompositionDeps["supportsNarrowCaption"]>;
     emitToAuthed: MessageFanoutCompositionOptions["emit"];
     emitToDeviceScopes: AuthenticatedSocketHub["emitToDeviceScopes"];
     schedulerIntervalMs?: number;
@@ -87,6 +91,10 @@ export function composeBackendDomainWorkflows(
         sender: options.sender,
         logger,
         idempotency: options.scheduledSendIdempotency,
+        attachmentStager: options.scheduledAttachmentStager,
+        isExistingOneToOneIMessageChat: options.isExistingOneToOneIMessageChat,
+        supportsNarrowPdf: options.supportsNarrowPdf,
+        supportsNarrowCaption: options.supportsNarrowCaption,
         onChange: emitScheduledMessageUpdate,
         intervalMs: options.schedulerIntervalMs,
         now: scheduledMessageNow

@@ -61,16 +61,15 @@ const ADMITTED_ATTACHMENT_DATA_STORAGE_SQL = sql<boolean>`
         AND ${PERSISTED_ATTACHMENT_DATA_MAX_ASCII_BYTES}
 `;
 
-// A successful claim reads one row once. SQLite CASE evaluation is lazy, so text-only, explicitly
-// AppleScript, and malformed-method rows never evaluate or return the private attachment body.
+// A successful claim reads one row once. SQLite CASE evaluation is lazy: only an explicit
+// narrow-attachment row can return private bytes. Legacy or malformed methods remain inert.
 const SCHEDULED_MESSAGE_CLAIM_PROJECTION = {
     ...SCHEDULED_MESSAGE_READ_PROJECTION,
     claimedAttachmentData: sql<string | null>`
         CASE
             WHEN ${scheduledMessagesTable.attachmentName} IS NULL THEN NULL
-            WHEN ${scheduledMessagesTable.method} = 'apple-script' THEN NULL
-            WHEN ${scheduledMessagesTable.method} IS NOT NULL
-                AND ${scheduledMessagesTable.method} <> 'private-api' THEN NULL
+            WHEN ${scheduledMessagesTable.method} IS NULL
+                OR ${scheduledMessagesTable.method} <> 'narrow-attachment' THEN NULL
             WHEN ${ADMITTED_ATTACHMENT_DATA_STORAGE_SQL}
                 THEN ${scheduledMessagesTable.attachmentData}
             ELSE NULL
@@ -79,9 +78,11 @@ const SCHEDULED_MESSAGE_CLAIM_PROJECTION = {
 };
 
 function isAdmittedAttachmentData(value: unknown): value is string {
-    return typeof value === "string" &&
+    return (
+        typeof value === "string" &&
         value.length <= PERSISTED_ATTACHMENT_DATA_MAX_ASCII_BYTES &&
-        isCanonicalBase64(value);
+        isCanonicalBase64(value)
+    );
 }
 
 function requireAdmittedAttachmentData(value: unknown): string {
@@ -120,10 +121,7 @@ function requireScheduledAttachmentPair(hasName: boolean, hasData: boolean): voi
 
 type ScheduledStringFidelityField = "subject" | "effectId" | "selectedMessageGuid";
 
-function requireScheduledStringFidelity(
-    field: ScheduledStringFidelityField,
-    value: unknown
-): string {
+function requireScheduledStringFidelity(field: ScheduledStringFidelityField, value: unknown): string {
     if (typeof value !== "string") {
         throw new TypeError(`scheduled message ${field} must be a string`);
     }
@@ -173,7 +171,7 @@ function requireScheduledError(value: unknown): string {
 function requireScheduledMethod(value: unknown): NonNullable<ScheduledMessage["method"]> {
     const parsed = ScheduledMessageMethodSchema.safeParse(value);
     if (!parsed.success) {
-        throw new TypeError("scheduled message method must be private-api or apple-script");
+        throw new TypeError("scheduled message method must be private-api, apple-script, or narrow-attachment");
     }
     return parsed.data;
 }
@@ -201,29 +199,22 @@ export class DrizzleScheduledMessageStore implements ScheduledMessageStore {
     async create(input: CreateScheduledMessage): Promise<ScheduledMessage> {
         const chatGuid = requireScheduledDestination(input.chatGuid);
         const messageText = requireScheduledText(input.text);
-        const attachmentName = input.attachmentName === undefined
-            ? undefined
-            : requireScheduledAttachmentName(input.attachmentName);
-        const attachmentData = input.attachmentData === undefined
-            ? null
-            : requireAdmittedAttachmentData(input.attachmentData);
+        const attachmentName =
+            input.attachmentName === undefined ? undefined : requireScheduledAttachmentName(input.attachmentName);
+        const attachmentData =
+            input.attachmentData === undefined ? null : requireAdmittedAttachmentData(input.attachmentData);
         requireScheduledAttachmentPair(attachmentName !== undefined, attachmentData !== null);
         requireScheduledContent(messageText, attachmentName);
-        const subject = input.subject === undefined
-            ? undefined
-            : requireScheduledStringFidelity("subject", input.subject);
-        const effectId = input.effectId === undefined
-            ? undefined
-            : requireScheduledStringFidelity("effectId", input.effectId);
-        const selectedMessageGuid = input.selectedMessageGuid === undefined
-            ? undefined
-            : requireScheduledStringFidelity("selectedMessageGuid", input.selectedMessageGuid);
-        const partIndex = input.partIndex === undefined
-            ? undefined
-            : requireScheduledPartIndex(input.partIndex);
-        const method = input.method === undefined
-            ? undefined
-            : requireScheduledMethod(input.method);
+        const subject =
+            input.subject === undefined ? undefined : requireScheduledStringFidelity("subject", input.subject);
+        const effectId =
+            input.effectId === undefined ? undefined : requireScheduledStringFidelity("effectId", input.effectId);
+        const selectedMessageGuid =
+            input.selectedMessageGuid === undefined
+                ? undefined
+                : requireScheduledStringFidelity("selectedMessageGuid", input.selectedMessageGuid);
+        const partIndex = input.partIndex === undefined ? undefined : requireScheduledPartIndex(input.partIndex);
+        const method = input.method === undefined ? undefined : requireScheduledMethod(input.method);
         const createdAt = requireScheduledCreatedAt(this.#now());
         const msg: ScheduledMessage = {
             id: randomUUID(),
@@ -242,7 +233,10 @@ export class DrizzleScheduledMessageStore implements ScheduledMessageStore {
         };
         // attachmentData is intentionally not part of the domain object (never returned/wired); write
         // it straight to its column alongside the serialized row.
-        this.#db.insert(scheduledMessagesTable).values({ ...toRow(msg), attachmentData }).run();
+        this.#db
+            .insert(scheduledMessagesTable)
+            .values({ ...toRow(msg), attachmentData })
+            .run();
         return msg;
     }
 
@@ -252,31 +246,22 @@ export class DrizzleScheduledMessageStore implements ScheduledMessageStore {
         assertFinalState?: ScheduledMessageFinalStateAssertion
     ): Promise<ScheduledMessage | null> {
         const attachment = scheduledAttachmentUpdate(patch);
-        const chatGuid = patch.chatGuid != null
-            ? requireScheduledDestination(patch.chatGuid)
-            : undefined;
+        const chatGuid = patch.chatGuid != null ? requireScheduledDestination(patch.chatGuid) : undefined;
         const messageText = patch.text != null ? requireScheduledText(patch.text) : undefined;
-        const replacementAttachmentData = attachment.kind === "replace"
-            ? requireAdmittedAttachmentData(attachment.data)
-            : undefined;
-        const replacementAttachmentName = attachment.kind === "replace"
-            ? requireScheduledAttachmentName(attachment.name)
-            : undefined;
-        const subject = patch.subject === undefined
-            ? undefined
-            : requireScheduledStringFidelity("subject", patch.subject);
-        const effectId = patch.effectId === undefined
-            ? undefined
-            : requireScheduledStringFidelity("effectId", patch.effectId);
-        const selectedMessageGuid = patch.selectedMessageGuid === undefined
-            ? undefined
-            : requireScheduledStringFidelity("selectedMessageGuid", patch.selectedMessageGuid);
-        const partIndex = patch.partIndex === undefined
-            ? undefined
-            : requireScheduledPartIndex(patch.partIndex);
-        const method = patch.method === undefined
-            ? undefined
-            : requireScheduledMethod(patch.method);
+        const replacementAttachmentData =
+            attachment.kind === "replace" ? requireAdmittedAttachmentData(attachment.data) : undefined;
+        const replacementAttachmentName =
+            attachment.kind === "replace" ? requireScheduledAttachmentName(attachment.name) : undefined;
+        const subject =
+            patch.subject === undefined ? undefined : requireScheduledStringFidelity("subject", patch.subject);
+        const effectId =
+            patch.effectId === undefined ? undefined : requireScheduledStringFidelity("effectId", patch.effectId);
+        const selectedMessageGuid =
+            patch.selectedMessageGuid === undefined
+                ? undefined
+                : requireScheduledStringFidelity("selectedMessageGuid", patch.selectedMessageGuid);
+        const partIndex = patch.partIndex === undefined ? undefined : requireScheduledPartIndex(patch.partIndex);
+        const method = patch.method === undefined ? undefined : requireScheduledMethod(patch.method);
         const values: Partial<typeof scheduledMessagesTable.$inferInsert> = {
             ...(chatGuid !== undefined ? { chatGuid } : {}),
             ...(messageText !== undefined ? { text: messageText } : {}),
@@ -460,10 +445,7 @@ export class DrizzleScheduledMessageStore implements ScheduledMessageStore {
                 .get();
             if (!row) return null;
             const message = admittedRowToMessage(row);
-            if (
-                !message.attachmentName ||
-                (message.method === "apple-script" && appleScriptCannotHonor(message))
-            ) {
+            if (!message.attachmentName || (message.method === "apple-script" && appleScriptCannotHonor(message))) {
                 return { message };
             }
             const attachmentData: unknown = row.claimedAttachmentData;
@@ -485,11 +467,7 @@ export class DrizzleScheduledMessageStore implements ScheduledMessageStore {
         return res.changes;
     }
 
-    async markSent(
-        id: string,
-        claimedScheduledFor: number,
-        sentAt: number
-    ): Promise<ScheduledMessage | null> {
+    async markSent(id: string, claimedScheduledFor: number, sentAt: number): Promise<ScheduledMessage | null> {
         return this.#db.transaction(tx => {
             const result = tx
                 .update(scheduledMessagesTable)
@@ -512,11 +490,7 @@ export class DrizzleScheduledMessageStore implements ScheduledMessageStore {
         });
     }
 
-    async markFailed(
-        id: string,
-        claimedScheduledFor: number,
-        error: string
-    ): Promise<ScheduledMessage | null> {
+    async markFailed(id: string, claimedScheduledFor: number, error: string): Promise<ScheduledMessage | null> {
         return this.#db.transaction(tx => {
             const result = tx
                 .update(scheduledMessagesTable)
@@ -538,7 +512,6 @@ export class DrizzleScheduledMessageStore implements ScheduledMessageStore {
             return row ? admittedRowToMessage(row) : null;
         });
     }
-
 }
 
 /** Serialize a message to its DB row (schedule → JSON; undefined optional fields → null). */
@@ -576,34 +549,19 @@ function rowToMessage(row: typeof scheduledMessagesTable.$inferSelect): Schedule
     const messageText = requireScheduledText(row.text);
     const persistedAttachmentName: unknown = row.attachmentName;
     const persistedAttachmentData: unknown = row.attachmentData;
-    requireScheduledAttachmentPair(
-        persistedAttachmentName !== null,
-        persistedAttachmentData !== null
-    );
-    const attachmentName = persistedAttachmentName === null
-        ? undefined
-        : requireScheduledAttachmentName(persistedAttachmentName);
-    const subject = row.subject === null
-        ? undefined
-        : requireScheduledStringFidelity("subject", row.subject);
-    const effectId = row.effectId === null
-        ? undefined
-        : requireScheduledStringFidelity("effectId", row.effectId);
-    const selectedMessageGuid = row.selectedMessageGuid === null
-        ? undefined
-        : requireScheduledStringFidelity("selectedMessageGuid", row.selectedMessageGuid);
-    const partIndex = row.partIndex === null
-        ? undefined
-        : requireScheduledPartIndex(row.partIndex);
-    const sentAt = row.sentAt === null
-        ? undefined
-        : requireScheduledSentAt(row.sentAt);
-    const error = row.error === null
-        ? undefined
-        : requireScheduledError(row.error);
-    const method = row.method === null
-        ? undefined
-        : requireScheduledMethod(row.method);
+    requireScheduledAttachmentPair(persistedAttachmentName !== null, persistedAttachmentData !== null);
+    const attachmentName =
+        persistedAttachmentName === null ? undefined : requireScheduledAttachmentName(persistedAttachmentName);
+    const subject = row.subject === null ? undefined : requireScheduledStringFidelity("subject", row.subject);
+    const effectId = row.effectId === null ? undefined : requireScheduledStringFidelity("effectId", row.effectId);
+    const selectedMessageGuid =
+        row.selectedMessageGuid === null
+            ? undefined
+            : requireScheduledStringFidelity("selectedMessageGuid", row.selectedMessageGuid);
+    const partIndex = row.partIndex === null ? undefined : requireScheduledPartIndex(row.partIndex);
+    const sentAt = row.sentAt === null ? undefined : requireScheduledSentAt(row.sentAt);
+    const error = row.error === null ? undefined : requireScheduledError(row.error);
+    const method = row.method === null ? undefined : requireScheduledMethod(row.method);
     const persistedScheduledFor: unknown = row.scheduledFor;
     const scheduledFor = ScheduledUnixMillisecondsSchema.safeParse(persistedScheduledFor);
     if (!scheduledFor.success) {

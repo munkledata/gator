@@ -158,6 +158,8 @@ test("Electron launch sites use the allowlist and keep private bootstrap values 
         "BBD_DEPLOYMENT_MODE",
         "BBD_LOGS_DIR",
         "BBD_MESSAGES_DIR",
+        "BBD_MESSAGES_HELPER_PATH",
+        "BBD_MESSAGES_HELPER_SHA256",
         "BBD_RCS_BIN",
         "BBD_UI_DIR",
         "BBD_USER_DATA",

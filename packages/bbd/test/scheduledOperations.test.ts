@@ -215,6 +215,63 @@ test("shared create/update validation preserves nested precedence, flat compatib
     );
 });
 
+test("one-time narrow scheduled PDF creates, lists without bytes, blocks edit, and cancels", async () => {
+    const chatGuid = "iMessage;-;+15551234567";
+    const attachmentData = Buffer.from("%PDF-1.7\nsmall scheduled PDF").toString("base64");
+    const store = new InMemoryScheduledMessageStore({ now: () => 1000 });
+    const operations = buildScheduledOperations({
+        store,
+        now: () => 1000,
+        canSendNarrowAttachment: () => true,
+        isExistingOneToOneIMessageChat: guid => guid === chatGuid,
+        supportsNarrowPdf: () => true,
+        supportsNarrowCaption: () => true
+    });
+    const execute = (name: string, input: unknown) =>
+        executeOperation(
+            operations.find(operation => operation.name === name)!,
+            { input, credential: "pw" },
+            ctx,
+            auth
+        );
+    const created = await execute("create-scheduled-message", {
+        chatGuid,
+        text: "Caption",
+        scheduledFor: 5000,
+        method: "narrow-attachment",
+        attachmentName: "note.pdf",
+        attachmentData
+    });
+    assert.equal(created.status, 200);
+    const id = (created.data as { id: string }).id;
+    assert.equal((created.data as { method: string }).method, "narrow-attachment");
+    assert.equal((created.data as { attachmentName: string }).attachmentName, "note.pdf");
+    assert.equal(JSON.stringify(created.data).includes(attachmentData), false);
+    assert.equal(await claimAttachmentDataForTest(store, id), attachmentData);
+
+    const listed = await execute("list-scheduled-messages", {});
+    assert.equal(listed.status, 200);
+    assert.equal(JSON.stringify(listed.data).includes(attachmentData), false);
+    assert.equal(
+        (listed.data as { scheduledMessages: Array<{ method: string }> }).scheduledMessages[0]?.method,
+        "narrow-attachment"
+    );
+    assert.equal((await execute("update-scheduled-message", { id, text: "changed" })).status, 400);
+    assert.equal((await execute("delete-scheduled-message", { id })).status, 200);
+    assert.equal(await store.get(id), undefined);
+
+    const badType = await execute("create-scheduled-message", {
+        chatGuid,
+        text: "",
+        scheduledFor: 5000,
+        method: "narrow-attachment",
+        attachmentName: "wrong.pdf",
+        attachmentData: Buffer.from([0xff, 0xd8, 0xff]).toString("base64")
+    });
+    assert.equal(badType.status, 400, "extension and magic bytes must agree before storage");
+    assert.equal((await store.list()).length, 0);
+});
+
 test("create rejects malformed schedules, methods, attachments, base64, and unsupported AppleScript fidelity", async () => {
     const base = { chatGuid: "c", text: "later", scheduledFor: 1001 };
     const invalidInputs: unknown[] = [
@@ -352,7 +409,11 @@ test("attachment update omits to preserve, rejects replacement, and uses two nul
     });
     assert.equal(preserved.status, 200);
     assert.equal((preserved.data as { attachmentName?: string }).attachmentName, "original.png");
-    assert.equal(await claimAttachmentDataForTest(store, created.id), "b3JpZ2luYWw=");
+    assert.equal(
+        await claimAttachmentDataForTest(store, created.id),
+        undefined,
+        "retired private-api rows do not expose attachment bytes to dispatch"
+    );
     assert.equal(
         Object.hasOwn(preserved.data as object, "attachmentData"),
         false,
@@ -370,7 +431,7 @@ test("attachment update omits to preserve, rejects replacement, and uses two nul
         rejectedReplacement.error?.message ?? "",
         /scheduled attachments cannot be added or replaced because Private API is retired/
     );
-    assert.equal(await claimAttachmentDataForTest(store, created.id), "b3JpZ2luYWw=");
+    assert.equal(await claimAttachmentDataForTest(store, created.id), undefined);
 
     const removed = await executeNamed(store, "update-scheduled-message", {
         id: created.id,
@@ -402,7 +463,7 @@ test("attachment removal cannot leave an empty scheduled send and can make Apple
     assert.equal(rejected.status, 400);
     assert.match(rejected.error?.message ?? "", /text is required when removing/);
     assert.equal((await emptyStore.get(attachmentOnly.id))!.attachmentName, "only.png");
-    assert.equal(await claimAttachmentDataForTest(emptyStore, attachmentOnly.id), "b25seQ==");
+    assert.equal(await claimAttachmentDataForTest(emptyStore, attachmentOnly.id), undefined);
 
     const compatibleStore = new InMemoryScheduledMessageStore();
     const rich = await compatibleStore.create({
@@ -532,8 +593,8 @@ test("concurrent text clearing and attachment removal cannot leave an empty sche
     assert.equal(final.attachmentName, "original.png");
     assert.equal(
         await claimAttachmentDataForTest(store, created.id),
-        "b3JpZ2luYWw=",
-        "the original bytes remain private and intact"
+        undefined,
+        "retired private-api bytes remain unavailable to dispatch"
     );
     assert.equal(notifications, 1, "only the committed update notifies observers");
 });

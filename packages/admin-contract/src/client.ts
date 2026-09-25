@@ -1705,7 +1705,8 @@ const isSchedulingChatsResult: RuntimeGuard<SchedulingChatsResult> = (value): va
     isRecord(value) && hasExactOwnKeys(value, ["chats"]) && isDenseArray(value.chats, isSchedulingChat);
 
 const SCHEDULED_MESSAGE_UUID = /^[0-9a-f]{8}\b-[0-9a-f]{4}\b-[0-9a-f]{4}\b-[0-9a-f]{4}\b-[0-9a-f]{12}$/i;
-const isScheduledMessageMethod = (value: unknown): boolean => value === "private-api" || value === "apple-script";
+const isScheduledMessageMethod = (value: unknown): boolean =>
+    value === "private-api" || value === "apple-script" || value === "narrow-attachment";
 const isScheduledMessageIntervalType = (value: unknown): boolean =>
     value === "hourly" || value === "daily" || value === "weekly" || value === "monthly" || value === "yearly";
 

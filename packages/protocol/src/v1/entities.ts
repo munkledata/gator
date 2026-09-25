@@ -375,6 +375,37 @@ export interface ServerInfoV1 {
      * The current retired-helper build emits false. Old servers omit it and clients must fail closed.
      */
     supports_imessage_text_with_attachment?: boolean;
+    /**
+     * Additive: the server currently has an authenticated, read-only Messages helper that can
+     * answer the bounded iMessage reachability lookup. This does not authorize any mutation.
+     */
+    supports_imessage_availability?: boolean;
+    /** Additive: the authenticated Messages helper can answer bounded, read-only account status. */
+    supports_imessage_account_status?: boolean;
+    /** Additive: an independently gated helper can set and verify a vetted iMessage send-from alias. */
+    supports_imessage_alias_change?: boolean;
+    /** Additive: a separately gated helper can mark an existing one-to-one iMessage chat read or unread. */
+    supports_imessage_read_state?: boolean;
+    /** Additive: a separately gated, authenticated helper can start/stop typing in an existing one-to-one iMessage chat. */
+    supports_imessage_typing?: boolean;
+    /**
+     * Additive: the authenticated Messages helper can create a one-to-one iMessage chat with a
+     * plain-text initial message. This does not enable other Private API mutations. Old servers
+     * omit this field and clients must treat it as false.
+     */
+    supports_imessage_new_chat?: boolean;
+    /** Additive: one file up to 10 MiB to an existing one-to-one iMessage chat. */
+    supports_imessage_attachment_upload?: boolean;
+    /** Additive: independently gated M4A voice upload to an existing one-to-one iMessage chat. */
+    supports_imessage_voice_upload?: boolean;
+    /** Additive: the narrow attachment upload also accepts PDF on a verified PDF-capable helper. */
+    supports_imessage_pdf_attachment_upload?: boolean;
+    /** Additive: the narrow attachment upload accepts bounded plain text in the same iMessage. */
+    supports_imessage_attachment_caption_upload?: boolean;
+    /** Separately gated classic tapbacks on a proven one-to-one iMessage target. */
+    supports_imessage_reactions?: boolean;
+    /** Separately gated scheduled one-file sends through the narrow iMessage attachment command. */
+    supports_imessage_scheduled_attachment?: boolean;
     /** Additive: message payloads use the bounded {@link MessagePartTopologyV1} contract. */
     supports_message_part_topology?: boolean;
     /**

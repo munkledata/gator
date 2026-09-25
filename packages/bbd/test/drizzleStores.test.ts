@@ -406,6 +406,7 @@ test(
             chatGuid: "c",
             text: "",
             scheduledFor: 5,
+            method: "narrow-attachment",
             attachmentName: "photo.png",
             attachmentData: b64
         });
@@ -465,6 +466,18 @@ test(
             await claimAttachmentDataForTest(afterRemoval, created.id),
             undefined,
             "removal survives a new store instance"
+        );
+        const legacy = await store.create({
+            chatGuid: "c",
+            text: "old attachment",
+            scheduledFor: 5,
+            attachmentName: "old.png",
+            attachmentData: b64
+        });
+        assert.equal(
+            await claimAttachmentDataForTest(store, legacy.id),
+            undefined,
+            "a row without the explicit narrow method cannot expose legacy attachment bytes"
         );
     })
 );
@@ -858,7 +871,7 @@ test(
             scheduledFor: 1000,
             schedule: { type: "once" },
             subject: "before subject",
-            method: "private-api",
+            method: "narrow-attachment",
             effectId: "before effect",
             selectedMessageGuid: "before reply",
             partIndex: 1,
@@ -871,7 +884,7 @@ test(
             scheduledFor: 2000,
             schedule: { type: "recurring" as const, interval: 2, intervalType: "daily" as const },
             subject: "after subject",
-            method: "private-api" as const,
+            method: "narrow-attachment" as const,
             effectId: "after effect",
             selectedMessageGuid: "after reply",
             partIndex: 2,
@@ -909,7 +922,7 @@ test(
             scheduledFor: 2000,
             schedule: { type: "recurring", interval: 2, intervalType: "daily" },
             subject: "after subject",
-            method: "private-api",
+            method: "narrow-attachment",
             effectId: "after effect",
             selectedMessageGuid: "after reply",
             partIndex: 2,
