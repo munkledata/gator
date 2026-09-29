@@ -93,15 +93,15 @@
       "path": "packages/server/appResources/private-api/macos11/BlueBubblesHelper.dylib",
       "product": "BlueBubblesHelper",
       "version": "0.0.20",
-      "size": 580064,
-      "sha256": "a879c7eda40d28131f9b2d397fd8b4019a346f7772c741aa032d2bf83ed7492c",
+      "size": 599808,
+      "sha256": "0bc83bca0fc4e151d75ebe8e8f900762d013b7a5f4e45ea70232f7c252ad2c12",
       "architectures": ["arm64e"],
       "helperRole": "messages",
       "helperProtocolVersion": 3,
       "minimumMacOS": "26.0",
       "sdk": "27.0",
       "installName": "@rpath/BlueBubblesHelper.dylib",
-      "machOUuid": "1CD12AA7-8E69-334E-ACFC-55082A97BDA1",
+      "machOUuid": "C54106B6-11E2-30AC-9816-DC0FB009779E",
       "packagingPolicy": {
         "allowedTransforms": ["developer-id-resign-v1"]
       },
@@ -131,13 +131,13 @@
       "provenance": {
         "status": "pinned-repository-bundle",
         "sourceRepository": "https://github.com/BlueBubblesApp/bluebubbles-helper.git",
-        "sourceRevision": "6ac7253597044d556feed0872971e98ff000be43",
+        "sourceRevision": "859636d6c9c6a1da42946e837705c5dbd2147f8d",
         "sourceDirectory": "Messages/MacOS-11+",
-        "sourceBundlePath": "provenance/bluebubbles-helper/bluebubbles-helper-6ac7253597044d556feed0872971e98ff000be43.bundle",
-        "sourceBundleSha256": "694c25944d930890083188d6fe7fc132d998f027cf178bdc1a8481cc707d1bab",
-        "sourceBinarySize": 580064,
-        "sourceBinarySha256": "a879c7eda40d28131f9b2d397fd8b4019a346f7772c741aa032d2bf83ed7492c",
-        "unsignedBuildSha256": "198294c75a14457695e0c102b65ce472c317f50ef5f9c9dce0ee00fa73389343",
+        "sourceBundlePath": "provenance/bluebubbles-helper/bluebubbles-helper-859636d6c9c6a1da42946e837705c5dbd2147f8d.bundle",
+        "sourceBundleSha256": "bd715aa663982fe0692a0983103e2454a58f856f23d059734f641481de45dd1e",
+        "sourceBinarySize": 599808,
+        "sourceBinarySha256": "0bc83bca0fc4e151d75ebe8e8f900762d013b7a5f4e45ea70232f7c252ad2c12",
+        "unsignedBuildSha256": "df29c44fa276c7802a06d9971d3ccb066fbd33b2b136fd7172e1dc6f102dafb9",
         "buildCommand": "pod install --deployment && xcodebuild -workspace BlueBubblesHelper.xcworkspace -scheme 'BlueBubblesHelper DyLib' -configuration Release -destination 'generic/platform=macOS' -derivedDataPath <derived-data> ARCHS=arm64e ONLY_ACTIVE_ARCH=NO EXCLUDED_ARCHS= MACOSX_DEPLOYMENT_TARGET=26.0 CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO ENABLE_USER_SCRIPT_SANDBOXING=NO SKIP_INSTALL=YES build",
         "buildEnvironment": {
           "xcode": "27.0 (27A266a)",
@@ -147,7 +147,7 @@
       },
       "securityReview": {
         "status": "source-reviewed",
-        "note": "Protocol-v3 Messages helper built from the pinned local source checkpoint. Existing narrowly admitted Messages commands remain independently gated. This replacement adds dedicated commands for recent owner-sent part-zero edit and unsend, allowlisted one-to-one effects, bounded style-43 group mentions, exact-group rename and JPEG/PNG photo set/removal, exact-roster participant add/removal, and one-shot group leave. The helper validates exact chat shape, membership or roster state, bounded input, and required selectors before dispatch; post-dispatch uncertainty is non-retryable. Live Mac and Samsung acceptance remains pending for these newly admitted commands. The legacy generic mutation surface and every FaceTime transport remain disabled and unadvertised."
+        "note": "Protocol-v3 Messages helper built from the pinned local source checkpoint. Existing narrowly admitted Messages commands remain independently gated. This replacement adds dedicated commands for formatted messages and exact-chat whole-message deletion, alongside recent owner-sent part-zero edit and unsend, allowlisted one-to-one effects, bounded style-43 group mentions, exact-group rename and JPEG/PNG photo set/removal, exact-roster participant add/removal, and one-shot group leave. The helper validates exact chat shape, message membership, roster state, bounded input, and required selectors before dispatch; post-dispatch uncertainty is non-retryable. Live Mac and Samsung acceptance remains pending for formatted messages and whole-message deletion. The legacy generic mutation surface and every FaceTime transport remain disabled and unadvertised."
       }
     }
   ]

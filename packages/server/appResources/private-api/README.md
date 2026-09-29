@@ -1,28 +1,34 @@
 # Reviewed Private API helper boundary
 
-Gator packages one exact, source-reviewed Messages artifact:
+Gator's package rules admit one exact, source-reviewed Messages artifact:
 `private-api/macos11/BlueBubblesHelper.dylib`. It is built from BlueBubbles helper revision
-`6ac7253597044d556feed0872971e98ff000be43`, speaks the role-bound helper protocol v3, contains only
+`859636d6c9c6a1da42946e837705c5dbd2147f8d`, speaks the role-bound helper protocol v3, contains only
 `arm64e` code, and requires macOS 26 or newer. The native manifest pins its bytes, build metadata,
 `@rpath/BlueBubblesHelper.dylib` install name, helper and CocoaAsyncSocket licenses, and Apple
 Development Team ID `L7FS2LN3TW` with the hardened-runtime flag and no entitlements.
 
 Earlier admitted artifacts passed the live protocol-v3 handshake, one-to-one new-chat, and
 existing-chat JPEG/PNG and PDF acceptance. The current artifact, SHA-256
-`a879c7eda40d28131f9b2d397fd8b4019a346f7772c741aa032d2bf83ed7492c`, is source-reviewed,
-built, signed, and admitted at its exact 580064-byte size. Its verified unsigned build has SHA-256
-`198294c75a14457695e0c102b65ce472c317f50ef5f9c9dce0ee00fa73389343`.
+`0bc83bca0fc4e151d75ebe8e8f900762d013b7a5f4e45ea70232f7c252ad2c12`, is source-reviewed,
+built, signed, manifest-pinned, and repository-admitted at its exact 599808-byte size. Its verified
+unsigned build has SHA-256 `df29c44fa276c7802a06d9971d3ccb066fbd33b2b136fd7172e1dc6f102dafb9`.
 
-This replacement adds independently gated edit, unsend, effects, mentions, group rename, group
+This replacement preserves independently gated edit, unsend, effects, mentions, group rename, group
 photo set/removal, participant add/removal, and group-leave commands without admitting the helper's
-legacy generic mutation paths. Edit and unsend are restricted to exact part zero of recent eligible
-owner-sent plain text in an exact one-to-one iMessage chat. Effects use a fixed Apple effect
+legacy generic mutation paths. It adds a bounded `send-narrow-formatted-message` command for one
+existing one-to-one iMessage chat and only the `bold`, `italic`, `underline`, and `strikethrough`
+styles. It also adds `delete-narrow-whole-message` for one exact stored message in an existing
+one-to-one or group iMessage chat; that command accepts no part index or whole-chat deletion and never
+retries an uncertain post-dispatch result. Edit and unsend are restricted to exact part zero of recent
+eligible owner-sent plain text in an exact one-to-one iMessage chat. Effects use a fixed Apple effect
 allowlist. Mentions require a loaded style-43 iMessage group and an existing roster member. Group
 rename, photo, and membership changes require an exact group; photo bytes must be a privately staged
 JPEG or PNG, and participant mutations require exact before/after roster agreement. Group leave is
 one-shot. Every path requires its private selector before dispatch and reports post-invocation
-uncertainty as non-retryable. Build, signature, source, and admission checks pass; live Mac and
-Samsung acceptance remains pending for these commands.
+uncertainty as non-retryable. Build, signature, source, and admission checks pass. The formatted-message
+and whole-message remote-delete production source gates are enabled. Packaging must verify these exact
+bytes separately, and neither repository admission nor package verification establishes installation,
+helper loading, or live behavior; live Mac and Samsung acceptance remains pending.
 
 The preceding artifact's dedicated current-location command accepts only one canonical
 server-generated vCard in an existing one-to-one iMessage chat; live delivery acceptance remains
@@ -82,6 +88,6 @@ Any replacement binary or source revision requires a new source, build, protocol
 entitlement, and process-boundary review. A checksum alone proves byte identity, not safe behavior.
 
 The exact reviewed source and its complete history are stored in the repository at
-`provenance/bluebubbles-helper/bluebubbles-helper-6ac7253597044d556feed0872971e98ff000be43.bundle`.
+`provenance/bluebubbles-helper/bluebubbles-helper-859636d6c9c6a1da42946e837705c5dbd2147f8d.bundle`.
 Its historical upstream is `https://github.com/BlueBubblesApp/bluebubbles-helper.git`; the admitted
 revision is a local continuation and is not claimed to be published by that remote.

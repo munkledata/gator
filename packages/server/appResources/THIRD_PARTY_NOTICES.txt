@@ -32,20 +32,23 @@ BlueBubblesHelper 0.0.20 (Messages helper)
 License: Apache-2.0
 Packaged license: licenses/bluebubbles-helper-Apache-2.0.txt
 Historical upstream: https://github.com/BlueBubblesApp/bluebubbles-helper.git
-Exact source checkpoint: provenance/bluebubbles-helper/bluebubbles-helper-6ac7253597044d556feed0872971e98ff000be43.bundle
-Signed binary SHA-256: a879c7eda40d28131f9b2d397fd8b4019a346f7772c741aa032d2bf83ed7492c
+Exact source checkpoint: provenance/bluebubbles-helper/bluebubbles-helper-859636d6c9c6a1da42946e837705c5dbd2147f8d.bundle
+Signed binary SHA-256: 0bc83bca0fc4e151d75ebe8e8f900762d013b7a5f4e45ea70232f7c252ad2c12
 
-Only the reviewed macOS Messages helper built from this exact source revision is included. The
-FaceTime helper and all historical helper binaries are excluded from the application package.
+Application package policy includes only the reviewed macOS Messages helper built from this exact
+source revision. The FaceTime helper and all historical helper binaries are excluded.
 The prior admitted artifacts passed protocol-v3, one-to-one new-chat, and narrow JPEG/PNG/PDF
 upload checks. A separately gated plain-text caption passed one local Mac/Samsung development-client
 delivery check on 2026-09-20: one outgoing message contained the caption and one linked PDF
 attachment. The prior replacement added a separately gated, exact-target classic tapback command.
 That reaction path and read-only account status have since passed separate local acceptance gates.
-This source-reviewed and signed replacement includes vetted send-from-alias changes, bounded typing
-start/stop and incoming typing events, narrow voice attachment upload, fail-closed read-state
-acknowledgement, and a bounded macOS 27 STOP confirmation. Alias mutation is enabled only behind
-its separate vetted live gate. Read-state is
+This source-reviewed, signed, manifest-pinned, and repository-admitted replacement includes vetted
+send-from-alias changes, bounded typing start/stop and incoming typing events, narrow voice attachment
+upload, fail-closed read-state acknowledgement, and a bounded macOS 27 STOP confirmation. It also
+contains independently gated narrow formatted-message and exact-chat whole-message deletion commands.
+Their production source gates are enabled. Package verification is a separate byte-identity gate and
+does not establish installation, helper loading, or live behavior. Their Mac/Samsung acceptance
+remains pending. Alias mutation is enabled only behind its separate vetted live gate. Read-state is
 enabled only behind its separate exact-target live gate and has passed local packaged-Mac/Samsung
 state acceptance; typing retains its separate peer-visible exchange gate. The replacement also
 contains the independently gated contact-card and exact-part-zero plain-text reply commands. The

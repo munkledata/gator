@@ -30,8 +30,8 @@ const {
 const REVIEWED_MESSAGES_HELPER = fileURLToPath(
     new URL("../packages/server/appResources/private-api/macos11/BlueBubblesHelper.dylib", import.meta.url)
 );
-const MESSAGES_HELPER_SOURCE_SIZE = 580064;
-const MESSAGES_HELPER_SOURCE_SHA256 = "a879c7eda40d28131f9b2d397fd8b4019a346f7772c741aa032d2bf83ed7492c";
+const MESSAGES_HELPER_SOURCE_SIZE = 599808;
+const MESSAGES_HELPER_SOURCE_SHA256 = "0bc83bca0fc4e151d75ebe8e8f900762d013b7a5f4e45ea70232f7c252ad2c12";
 const MESSAGES_HELPER_MANIFEST_PATH = "packages/server/appResources/private-api/macos11/BlueBubblesHelper.dylib";
 const temporaryRoots = [];
 
@@ -338,16 +338,16 @@ test("afterSign records a complete Developer-ID Messages helper transform before
     const entry = manifest.files[0];
     assert.deepEqual(entry.packagingTransform, {
         kind: "developer-id-resign-v1",
-        sourceBinarySize: 580064,
-        sourceBinarySha256: "a879c7eda40d28131f9b2d397fd8b4019a346f7772c741aa032d2bf83ed7492c",
+        sourceBinarySize: 599808,
+        sourceBinarySha256: "0bc83bca0fc4e151d75ebe8e8f900762d013b7a5f4e45ea70232f7c252ad2c12",
         finalBinarySize: fs.statSync(helper).size,
         finalBinarySha256: createHash("sha256").update(fs.readFileSync(helper)).digest("hex"),
         contentProof: {
             algorithm: "codesign-adhoc-resign-v1",
-            sourceCanonicalSize: 580064,
-            sourceCanonicalSha256: "a879c7eda40d28131f9b2d397fd8b4019a346f7772c741aa032d2bf83ed7492c",
-            finalCanonicalSize: 580064,
-            finalCanonicalSha256: "a879c7eda40d28131f9b2d397fd8b4019a346f7772c741aa032d2bf83ed7492c"
+            sourceCanonicalSize: 599808,
+            sourceCanonicalSha256: "0bc83bca0fc4e151d75ebe8e8f900762d013b7a5f4e45ea70232f7c252ad2c12",
+            finalCanonicalSize: 599808,
+            finalCanonicalSha256: "0bc83bca0fc4e151d75ebe8e8f900762d013b7a5f4e45ea70232f7c252ad2c12"
         },
         signature: {
             kind: "developer-id",
@@ -502,12 +502,12 @@ test("Developer-ID signing refuses source drift before re-signing the Messages h
             files: [
                 {
                     path: "packages/server/appResources/private-api/macos11/BlueBubblesHelper.dylib",
-                    size: 580064,
-                    sha256: "a879c7eda40d28131f9b2d397fd8b4019a346f7772c741aa032d2bf83ed7492c",
+                    size: 599808,
+                    sha256: "0bc83bca0fc4e151d75ebe8e8f900762d013b7a5f4e45ea70232f7c252ad2c12",
                     packagingPolicy: { allowedTransforms: ["developer-id-resign-v1"] },
                     provenance: {
-                        sourceBinarySize: 580064,
-                        sourceBinarySha256: "a879c7eda40d28131f9b2d397fd8b4019a346f7772c741aa032d2bf83ed7492c"
+                        sourceBinarySize: 599808,
+                        sourceBinarySha256: "0bc83bca0fc4e151d75ebe8e8f900762d013b7a5f4e45ea70232f7c252ad2c12"
                     }
                 }
             ]

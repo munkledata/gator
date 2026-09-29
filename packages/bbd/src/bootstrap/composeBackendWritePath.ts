@@ -75,15 +75,14 @@ export function composeBackendWritePath(options: BackendWritePathOptions): Backe
         enableIMessageEdit: true,
         // Remote unsend is a separate, shorter-window part-zero command.
         enableIMessageUnsend: true,
-        // Source is complete, but no packaged helper containing this dedicated destructive action
-        // is admitted yet. Keep production closed until that exact artifact is reviewed and pinned.
-        enableIMessageRemoteDelete: false,
+        // Whole-message deletion requires an exact chat/message membership proof before dispatch.
+        enableIMessageRemoteDelete: true,
         // Effects are limited to the reviewed allowlist in an exact one-to-one iMessage chat.
         enableIMessageEffects: true,
         // Mentions require an exact loaded style-43 group and a current roster member.
         enableIMessageMentions: true,
-        // Keep formatted messages inert until an artifact containing the dedicated action is pinned.
-        enableIMessageFormattedMessages: false,
+        // Formatted messages use the admitted bounded style-run command.
+        enableIMessageFormattedMessages: true,
         // Group rename uses only the dedicated exact-group helper command.
         enableIMessageGroupRename: true,
         // Group photos accept only privately staged JPEG/PNG bytes through fixed set/remove commands.

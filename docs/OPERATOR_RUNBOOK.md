@@ -33,20 +33,27 @@ fully disabled, Electron may hand the exact verified path and digest to one daem
 socket for separately gated availability, read-only account status, vetted send-from-alias change,
 one-to-one new-chat, existing-chat JPEG/PNG/PDF and M4A upload, optional captions, classic part-zero
 reactions, exact-part-zero plain-text replies, one-time bounded scheduled attachments, generated
-contact cards, typing, and read/unread state. Every slice has its own live gate. On macOS 27 or later,
-the runtime additionally fails
+contact cards, typing, read/unread state, recent part-zero edit/unsend, allowlisted effects, bounded
+formatted messages and group mentions, exact-group rename/photo/participant/leave actions, and exact
+whole-message deletion from Mac history. Every slice has its own live gate. On macOS 27 or later, the
+runtime additionally fails
 closed unless `kern.bootargs` exactly matches the complete owner-approved string recorded below. The
-current source and the 2026-09-28 locally verified package contain the signed helper with
-SHA-256 `a879c7eda40d28131f9b2d397fd8b4019a346f7772c741aa032d2bf83ed7492c` from source revision
-`6ac7253597044d556feed0872971e98ff000be43`. Its source, validator, build, signature, repository
-admission, exact-toolchain local package, and strict verifier checks passed. It is installed in
-`/Applications/Gator.app`, whose signature, launch, and loopback liveness check passed; the prior app
-and stopped state are retained under
+current repository artifact is signed helper SHA-256
+`0bc83bca0fc4e151d75ebe8e8f900762d013b7a5f4e45ea70232f7c252ad2c12` from source revision
+`859636d6c9c6a1da42946e837705c5dbd2147f8d`. Its source, validator, build, signature, manifest, and
+repository-admission checks passed, and the formatted-message and whole-message remote-delete
+production source gates are enabled. Package verification is a separate byte-identity check; the
+replacement is not installed, loaded, or live-tested. The preceding 2026-09-28 locally verified package contains revision `6ac7253...` with
+signed SHA-256 `a879c7eda40d28131f9b2d397fd8b4019a346f7772c741aa032d2bf83ed7492c`. That earlier package is
+installed in `/Applications/Gator.app`; its signature, launch, and loopback liveness check passed, and
+the prior app and stopped state are retained under
 `~/Library/Application Support/gator-state-backups/post01-messages-20260928.C6Q5ar/`. The helper's
-runtime load and live feature checks remain pending because current `kern.bootargs` omits the required
-AMFI activation argument. Package success must not be cited as live mutation evidence. The FaceTime
-helper and all historical helper binaries remain excluded. The generic Messages mutation transport, unlisted helper mutations
-and event consumers, and the public reinjection operation stay disconnected.
+runtime load and live feature checks for that installed artifact remain pending because current
+`kern.bootargs` omits the required
+AMFI activation argument. That earlier package success must not be cited as evidence for the new
+artifact or any live mutation. The FaceTime helper and all historical helper binaries remain excluded.
+The generic Messages mutation transport, unlisted helper mutations and event consumers, and the public
+reinjection operation stay disconnected.
 
 Earlier source activation followed a live protocol-v3 handshake. That activated local package passed
 full verification, both helper health reporters, exact capability reporting, and one authenticated
@@ -104,10 +111,12 @@ For an Internet-facing Gator server, use a dedicated Mac or at least a dedicated
 Keeping the server separate limits how much personal data and system access could be exposed if it is
 compromised.
 
-These gates do not restore general attachment types or richer-message controls such as subjects,
-effects, mentions, attributed bodies, or reply targets beyond the exact admitted part-zero shape.
-Group changes, broader events, and FaceTime remain separately scoped POST-01 work and require their
-own acceptance.
+These gates do not restore general attachment types or the legacy generic richer-message controls.
+Dedicated paths admit only the fixed effect allowlist, bounded group mentions, four-style formatted
+messages, and the exact part-zero reply shape; arbitrary subjects, attributed bodies, target shapes,
+and formatting remain unavailable. Exact-group changes and exact whole-message deletion likewise use
+their own narrow gates and do not admit part deletion or whole-chat deletion. Broader events and
+FaceTime remain separately scoped POST-01 work and require their own acceptance.
 
 ### macOS code-signing entitlement boundaries
 
@@ -160,7 +169,7 @@ or entitlement.
 | Gator message archive           | The optional archive described in [MESSAGE_BACKUP.md](MESSAGE_BACKUP.md) contains snapshots, JSON exports, and copied attachments. It is not an application-state backup and has no in-app restore.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
 | Logs                            | In a packaged app, use **Debug & Logs → Manage → Open Log Location** to locate the rolling `bbd.log` files. They are separate from the application-state directory and receive their own best-effort exclusion.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
 | Imported Find My keys           | New imports live under `~/Library/Application Support/gator-server/FindMyKeys`, inside Gator's owner-only state root. The former `bluebubbles-server/FindMyKeys` location is a shared BlueBubbles compatibility path: Gator neither imports from nor deletes it automatically.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
-| Narrow Private API state        | Gator may inject one exact reviewed Messages helper only for separately gated availability, account status, vetted send-from-alias change, one-to-one new-chat, existing-chat JPEG/PNG/PDF and M4A voice upload, optional captions, classic reactions, exact-part-zero plain-text replies, one-time scheduled attachments, generated contact cards, typing, and read/unread state. Format-specific behavior and each mutation require their matching live capabilities. The reply path passed local packaged-Mac and physical-Samsung development-client acceptance on 2026-09-25 with one send and no retry; the phone showed the quoted original and Delivered. Broad Messages mutations, unlisted helper events, FaceTime, historical helpers, and public reinjection remain disabled. Role receipts live under Gator's private state, and attachment staging remains isolated under the exact `bluebubbles-helper/uploads/gator-server` child. |
+| Narrow Private API state        | Gator may inject one exact reviewed Messages helper only for separately gated availability, account status, vetted send-from-alias change, one-to-one new-chat, existing-chat JPEG/PNG/PDF and M4A voice upload, optional captions, classic reactions, exact-part-zero plain-text replies, one-time scheduled attachments, generated contact cards, typing, read/unread state, recent part-zero edit/unsend, allowlisted effects, bounded formatted messages and group mentions, exact-group rename/photo/participant/leave actions, and exact whole-message deletion from Mac history. Format-specific behavior and each mutation require their matching live capabilities. The reply path passed local packaged-Mac and physical-Samsung development-client acceptance on 2026-09-25 with one send and no retry; the phone showed the quoted original and Delivered. The current `859636d...` artifact and its formatted-message and remote-delete gates are repository-admitted; it is not installed, loaded, or live-tested. Broad or unlisted Messages mutations, helper events, FaceTime, historical helpers, and public reinjection remain disabled. Role receipts live under Gator's private state, and attachment staging remains isolated under the exact `bluebubbles-helper/uploads/gator-server` child. |
 
 Attachment staging remains isolated under the exact `bluebubbles-helper/uploads/gator-server` child.
 

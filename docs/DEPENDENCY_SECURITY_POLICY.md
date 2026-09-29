@@ -82,32 +82,35 @@ current packaged payload match the native manifest.
 One Private API artifact is now admitted: the macOS 26+ Messages helper at the exact
 `private-api/macos11/BlueBubblesHelper.dylib` path. Its complete source history is preserved in the
 hash-pinned repository bundle
-`provenance/bluebubbles-helper/bluebubbles-helper-6ac7253597044d556feed0872971e98ff000be43.bundle`
+`provenance/bluebubbles-helper/bluebubbles-helper-859636d6c9c6a1da42946e837705c5dbd2147f8d.bundle`
 because the reviewed revision is not published by the historical upstream remote. The build command,
 unsigned and signed hashes, ARM64e architecture, protocol-v3 Messages role, install name, Apple
 Development Team ID, hardened-runtime flag, empty entitlement set, Apache-2.0 helper license, and
 CocoaAsyncSocket 7.6.5 dual-license notice are pinned in the native manifest. The daemon-to-helper
 credential on file descriptor 4 binds the per-boot secret to the canonical launcher PID; the helper
 retains the socket peer-PID and effective-user checks without using the macOS-27-sandboxed `getppid()`
-call. Earlier artifacts passed the live protocol-v3 handshake, one-to-one new-chat, and
-existing-chat JPEG/PNG and PDF acceptance. The current artifact, source revision
-`6ac7253597044d556feed0872971e98ff000be43` and signed SHA-256
-`a879c7eda40d28131f9b2d397fd8b4019a346f7772c741aa032d2bf83ed7492c`, passed source,
-build, signature, and repository-admission checks. Its exact current-location command accepts only a
-canonical server-generated card in an existing one-to-one iMessage chat and still awaits live
-delivery acceptance. Its exact-target plain-text reply command independently rejects
-whitespace-only or NUL-containing text and Boolean values masquerading as numeric part zero, and
-still awaits the one-send Samsung acceptance gate. On 2026-09-20, the physical Samsung development
-client sent one captioned,
-1,667-byte PDF
+call. Earlier artifacts passed the live protocol-v3 handshake, one-to-one new-chat, and existing-chat
+JPEG/PNG and PDF acceptance. The current repository artifact, source revision
+`859636d6c9c6a1da42946e837705c5dbd2147f8d` and signed SHA-256
+`0bc83bca0fc4e151d75ebe8e8f900762d013b7a5f4e45ea70232f7c252ad2c12`, passed source, build,
+signature, manifest, and repository-admission checks. It adds only independently gated narrow
+formatted messages and exact-chat whole-message deletion to the previously admitted command set.
+Both production source gates are enabled, but each live capability still requires this exact verified
+artifact and an authenticated helper connection. Repository admission and package verification do not
+establish installation, loading, or live behavior; its Mac/Samsung formatted-message and
+one-disposable-message deletion checks remain pending. The preserved current-location command accepts only a canonical server-generated card
+in an existing one-to-one iMessage chat and still awaits live delivery acceptance. The exact-target
+plain-text reply command independently rejects whitespace-only or NUL-containing text and Boolean
+values masquerading as numeric part zero; its one-send local Mac/Samsung acceptance passed on
+2026-09-25. On 2026-09-20, the physical Samsung development client sent one captioned, 1,667-byte PDF
 to an existing one-to-one iMessage chat; Mac Messages recorded exactly one sent/delivered message
 (ROWID 76267) with the exact caption and one linked `application/pdf` attachment of 1,667 bytes.
 Availability, one-to-one plain new-chat, and JPEG/PNG upload retain their own accepted gates; PDF,
 optional captions, and exact part-zero replies require independent additional live capabilities.
 Broad `private_api` and
 `supports_imessage_text_with_attachment` remain false. Helper events, other attachment types, other
-Messages mutations, FaceTime, and public reinjection remain disconnected. A Play-installed release
-has not been accepted.
+generic or unlisted Messages mutations, FaceTime, and public reinjection remain disconnected. A
+Play-installed release has not been accepted.
 
 This narrow admission does not rehabilitate the historical helper collection. FaceTime helpers,
 older Messages builds, and every other Private API dylib remain excluded from packaging, LFS, and the

@@ -27,9 +27,11 @@ findings need especially careful treatment:
    read-only account status, vetted send-from-alias changes, one-to-one plain new-chat,
    existing-chat JPEG/PNG/PDF and M4A upload, optional captions, classic part-zero reactions,
    exact-part-zero plain-text replies, one-time bounded scheduled attachments, generated contact
-   cards, typing, and read/unread state. The accepted local slices are recorded in POST-01; the reply
-   slice's one-send physical-Samsung check passed on 2026-09-25, while typing's peer-visible exchange
-   remains pending. Broader Messages fidelity and FaceTime remain open in
+   cards, typing, read/unread state, recent edit/unsend, allowlisted effects, bounded formatted text
+   and group mentions, exact-chat whole-message deletion, and exact-group controls. The accepted
+   local slices are recorded in POST-01; the reply slice's one-send physical-Samsung check passed on
+   2026-09-25, while the newest mutation slices still require live acceptance. Generic/unlisted
+   Messages fidelity and FaceTime remain open in
    [`POST_REMEDIATION_PLAN_2026-09-18.md`](POST_REMEDIATION_PLAN_2026-09-18.md).
 
 **Historical artifact-admission checkpoint (2026-09-19):** At that checkpoint, the package contained
@@ -294,7 +296,7 @@ acceptance. Image-plus-caption uses the same narrow command and format checks bu
 sent on the phone. The prior attachment-only checkpoints remain historical; other helper mutations,
 FaceTime, and Play-installed release acceptance remain open.
 
-**Current reply-hardened artifact update (2026-09-25):** The installed helper is source revision
+**Historical reply-hardened artifact update (2026-09-25):** The helper installed at that checkpoint was source revision
 `51635f69e86d859ed144cc9bc91884b595336b50` with signed SHA-256
 `b52f2d65c75ce3a3927acdedcd080e24a01bd652f58e469ad07362ebe6f811df`. It preserves the separately
 gated exact-part-zero reply command while independently rejecting whitespace-only or NUL-containing
@@ -302,6 +304,15 @@ reply text and Boolean values masquerading as numeric part zero. Package, instal
 state-database integrity, and exact-size Messages-process load checks passed. One exact-part-zero
 reply then passed local packaged-Mac and physical-Samsung development-client acceptance on
 2026-09-25 with one send, no retry, a quoted original, and `Delivered`.
+
+**Current repository-admission update (2026-09-28):** Revision
+`859636d6c9c6a1da42946e837705c5dbd2147f8d` is source-reviewed, built, Apple
+Development-signed, manifest-pinned, and repository-admitted. Its independent formatted-message and
+whole-message remote-delete source gates are enabled. Each live capability still requires that exact
+artifact to authenticate; replacement installation and Mac/Samsung acceptance are not claimed here.
+Broad `private_api`, generic mutation/event consumers, whole-chat or individual-part deletion, and
+every FaceTime artifact and gate remain disabled. The preceding 2026-09-25 installed-artifact record
+remains historical evidence rather than the identity of this newer repository candidate.
 
 **Historical finding (before POST-01):** The earlier audit described a conditional three-helper
 provenance gate and an all-or-nothing x86 helper requirement. That description is historical and no
@@ -347,22 +358,24 @@ immutable reviewed source release, reproducible signed artifact, protocol-level 
 attestation, and an SIP-on privileged-boundary feasibility proof.
 
 The owner decision resolves the old restore-or-retire branch. The admitted POST-01 slices above are
-exceptions to the earlier all-helper-mutations-off boundary; remaining helper-dependent Messages
-fidelity and FaceTime behavior are unavailable. Plain-text AppleScript remains the existing-chat text
-path, not feature parity. Unsupported retained helper-only route shapes still fail closed.
+exceptions to the earlier all-helper-mutations-off boundary; unlisted helper-dependent Messages
+fidelity and FaceTime behavior are unavailable. Plain-text AppleScript remains the untargeted
+existing-chat text path, not feature parity. Unsupported retained helper-only route shapes still
+fail closed.
 
 #### Exact route/action disposition
 
 | Public route(s) | Server action(s) | Current disposition |
 | --- | --- | --- |
-| `POST /api/v1/message/text` | `send-message`, `send-multipart` (helper: `send-narrow-reply`) | Existing-chat, untargeted plain iMessage text uses AppleScript. A separately gated `supports_imessage_replies` path may send one nonblank plain-text reply of at most 65,536 UTF-8 bytes to exact part zero of a stored message in a proven existing one-to-one iMessage chat. It dispatches once, requires a fresh helper acknowledgement, and never replays an uncertain result. Subject, effect, mention, attributed-body, richer target shapes, groups, or forced Private API fidelity fail closed. RCS text remains supported when live RCS is advertised. One exact-part-zero reply passed local packaged-Mac and physical-Samsung development-client acceptance on 2026-09-25 with one send and no retry; this is not Play-installed release proof. |
+| `POST /api/v1/message/text` | `send-message`, `send-multipart` (helper: `send-narrow-reply`) | Existing-chat, untargeted plain iMessage text uses AppleScript. A separately gated `supports_imessage_replies` path may send one nonblank plain-text reply of at most 65,536 UTF-8 bytes to exact part zero of a stored message in a proven existing one-to-one iMessage chat. It dispatches once, requires a fresh helper acknowledgement, and never replays an uncertain result. Subject, richer target shapes, groups, or forced Private API fidelity fail closed on this route; effects, mentions, and formatted text use separate narrow endpoints and gates. RCS text remains supported when live RCS is advertised. One exact-part-zero reply passed local packaged-Mac and physical-Samsung development-client acceptance on 2026-09-25 with one send and no retry; this is not Play-installed release proof. |
 | `POST /api/v1/scheduled-message`, `PUT /api/v1/scheduled-message/:id` | scheduled `send-message`, `send-attachment` | Plain scheduled text uses AppleScript. A separately gated `narrow-attachment` create may store one future, one-time JPEG/PNG/PDF of at most 512 KiB for an existing one-to-one iMessage, optionally with one same-message caption; a captioned PNG passed local Mac/Samsung send acceptance on 2026-09-20. Scheduled attachment edits, repeats, other file types, and legacy helper fidelity remain unavailable. Legacy upgrade handling may remove an old attachment pair and convert compatible rows to plain text. |
 | `POST /api/v1/chat/new` | `create-chat` | RCS one-recipient new chat remains supported. A separately gated one-to-one plain iMessage new-chat path passed local Mac and Samsung development-client acceptance; group, rich-text, and other iMessage new-chat forms remain unavailable. |
 | `POST /api/v1/message/attachment`, `POST /api/v1/message/attachment/upload`, `POST /api/v1/message/contact` | `send-attachment`, `send-contact` (helper: `send-narrow-contact`) | RCS media/contact dispatch remains supported. The separately gated multipart route may send one JPEG/PNG image or PDF of at most 10 MiB to an existing one-to-one iMessage chat, optionally with one plain-text caption of at most 65,536 UTF-8 bytes in that same message. PDF and captions each require their own live gate. One captioned PDF passed local Mac and Samsung development-client acceptance on 2026-09-20. A separate `supports_send_contact` gate admits one server-generated vCard 3.0 up to 64 KiB for a proven existing one-to-one iMessage chat; one card passed local packaged-Mac and physical-Samsung development-client delivery/render/open acceptance on 2026-09-25. The legacy JSON attachment route, other files, arbitrary contact fields, and attachment/contact reply metadata remain unavailable. Plain-text replies and scheduled iMessage files use only their smaller, separate routes. This is not Play-installed release proof. |
 | `POST /api/v1/message/react` | `send-reaction` | Supported RCS reactions remain available. A separately gated helper command now supports only six classic tapbacks and their removals on an exact part-zero message in an existing one-to-one iMessage; one Like/add-and-remove passed local Mac/Samsung acceptance on 2026-09-20. Emoji, groups, and ambiguous multipart targets remain unavailable. |
 | `POST`/`DELETE /api/v1/chat/:guid/typing`, `POST /api/v1/chat/:guid/read`, `POST /api/v1/chat/:guid/unread` | `start-typing`, `stop-typing`, `mark-chat-read`, `mark-chat-unread` | RCS start-typing and mark-read remain supported; RCS stop-typing and mark-unread remain unavailable. Separately gated iMessage typing and read/unread require an exact existing one-to-one iMessage chat. Local Mac/Samsung read-state acceptance passed; typing passed local dispatch acceptance but peer-visible outgoing and incoming-Samsung display remain unproved. |
-| `POST /api/v1/message/:guid/edit`, `POST /api/v1/message/:guid/unsend`, `DELETE /api/v1/chat/:guid`, `DELETE /api/v1/message/:guid` | `edit-message`, `unsend-message`, `delete-chat`, `delete-message` | Remote iMessage edits, unsends, and deletions are unavailable. Client-local removal of a chat/message remains a separate local-only action and must not call these routes. |
-| `PUT /api/v1/chat/:guid`, `POST /api/v1/chat/:guid/participant/:action`, `POST /api/v1/chat/:guid/leave`, `POST`/`DELETE /api/v1/chat/:guid/icon` | `set-display-name`, `add-participant`, `remove-participant`, `leave-chat`, `update-group-photo` | All iMessage group mutations are unavailable; RCS does not substitute for them. |
+| `POST /api/v1/message/formatted` | `send-narrow-formatted-message` | Only while `supports_imessage_formatted_messages` is live, an exact existing one-to-one iMessage may receive bounded text with 1–64 sorted, non-overlapping bold, italic, underline, or strikethrough ranges. Subjects, attachments, mentions, replies, effects, and arbitrary attributed bodies remain unavailable on this route. |
+| `POST /api/v1/message/:guid/edit`, `POST /api/v1/message/:guid/unsend`, `POST /api/v1/message/:guid/remote-delete`, `DELETE /api/v1/chat/:guid`, `DELETE /api/v1/message/:guid` | narrow edit, unsend, and whole-message delete; local delete compatibility | Recent exact-part-zero edit and unsend use separate live gates. Remote delete is a distinct, non-retrying whole-message-only path for an exact stored message in a proven one-to-one or group iMessage chat; it is not recipient-facing Unsend. Whole-chat and individual-part remote deletion remain unavailable. Client-local removal remains separate. |
+| `PUT /api/v1/chat/:guid`, `POST /api/v1/chat/:guid/participant/:action`, `POST /api/v1/chat/:guid/leave`, `POST`/`DELETE /api/v1/chat/:guid/icon` | narrow rename, participant add/remove, leave, and group-photo commands | Exact style-43 iMessage group controls are available only behind their matching live capabilities and strict roster/image boundaries. The retired broad group-mutation gateway remains unavailable; RCS does not substitute for it. |
 | `POST /api/v1/handle/availability/imessage` | `check-imessage-availability` | One bounded read-only iMessage reachability lookup accepts its address in a JSON body only while its separate live capability is advertised. |
 | `GET /api/v1/icloud/account`, `POST /api/v1/icloud/account/alias` | legacy account compatibility | These legacy iCloud account routes remain retired and unavailable. |
 | `GET /api/v1/imessage/account/status`, `POST /api/v1/imessage/account/alias` | `get-account-info`, `modify-active-alias` | The read-only status route and separately gated vetted-alias route are accepted behind `supports_imessage_account_status` and `supports_imessage_alias_change`. Alias change requires current vetted-list membership, one fixed dispatch, and a fresh active-alias readback; one local Mac/Samsung switch and restoration passed on 2026-09-25 without retry or a message send. |
@@ -371,7 +384,8 @@ path, not feature parity. Unsupported retained helper-only route shapes still fa
 The release/migration rule is therefore: `private_api: false` forbids generic helper mutations,
 while the admitted narrow POST-01 paths require their own live availability, new-chat,
 attachment-upload, contact-card, reaction, reply, scheduled-attachment, account-status, alias-change,
-typing/read-state, or voice-upload capability flags; PDF additionally requires
+typing/read-state, voice-upload, edit/unsend, effect/mention, formatted-message, remote-delete, or
+exact-group capability flags; PDF additionally requires
 its PDF-specific flag. Clients must hide other helper-only
 controls, preserve AppleScript, supported RCS,
 and clearly local-only actions above, and never retry an uncertain send through an old server/client.
@@ -1285,8 +1299,10 @@ The checked FP-006 result from the original remediation was historical: that pac
 started no helper. POST-01 now admits one exact Messages helper for separately gated availability,
 account status, vetted alias change, one-to-one plain new-chat, existing-chat JPEG/PNG/PDF and M4A
 upload, optional captions, classic part-zero reactions, exact-part-zero plain-text replies, one-time
-bounded scheduled attachments, generated contact cards, typing, and read/unread state, while broad
-`private_api` and FaceTime remain off. The reply's one-send phone acceptance passed on 2026-09-25. The
+bounded scheduled attachments, generated contact cards, typing, read/unread state, recent edit/unsend,
+allowlisted effects, bounded formatted text and mentions, exact-chat whole-message deletion, and
+exact-group controls, while broad `private_api` and FaceTime remain off. The reply's one-send phone
+acceptance passed on 2026-09-25; newer mutation slices remain pending live acceptance. The
 current matrix must verify this new boundary rather than reuse the old no-helper assertion.
 Focused development-client proof for those slices does not close all of FP-031.
 
@@ -1299,7 +1315,8 @@ After the plan, test at least:
       old Flutter, BlueBubbles Server, or earlier RN compatibility.
 - [ ] packaged desktop/browser dashboard with current server;
 - [ ] authentication and initial pairing;
-- [ ] text, attachments, contacts, reactions, replies, edits, unsend, typing, and read state as supported;
+- [ ] text, formatted text, attachments, contacts, reactions, replies, edits, unsend, whole-message
+      remote deletion, exact-group controls, typing, and read state as supported;
 - [ ] locally built Android client with the native bounded-download module linked: open a delivered
       JPEG/PNG/PDF attachment on the phone, including one scheduled attachment. The locally rebuilt
       arm64 development client displayed and opened the already-delivered scheduled PNG on the
@@ -1314,9 +1331,10 @@ After the plan, test at least:
       stale settings cannot enable broad mutation or FaceTime, and only the reviewed availability,
       account-status, vetted-alias, one-to-one new-chat, existing-chat attachment/voice upload,
       optional-caption, classic-reaction, exact-part-zero reply, one-time scheduled-attachment,
-      contact-card, typing, and read-state gates may advertise live support. PDF and captions require
-      their additional live flags; untargeted existing-chat plain text still uses AppleScript, while
-      the exact admitted reply shape uses only its separate helper gate. The
+      contact-card, typing, read-state, edit/unsend, effect/mention, formatted-message,
+      whole-message remote-delete, and exact-group gates may advertise live support. PDF and captions
+      require their additional live flags; untargeted existing-chat plain text still uses AppleScript,
+      while each admitted narrow mutation uses only its separate helper gate. The
       former no-helper FP-006 pass remains historical remediation evidence only;
 - [ ] RCS pairing, send, media, reactions, cache, and unsupported-action presentation;
 - [ ] upgrade from the prior released configuration/database;

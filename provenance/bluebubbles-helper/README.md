@@ -1,8 +1,8 @@
 # BlueBubbles helper source checkpoint
 
 This directory preserves the complete Git history used to build each admitted Messages helper. The
-current checkpoint is revision `6ac7253597044d556feed0872971e98ff000be43`, with tree
-`2c0356620e33b0476749fa6d1fa012a2caa7113d`, a reviewed local
+current checkpoint is revision `859636d6c9c6a1da42946e837705c5dbd2147f8d`, with tree
+`66d11eda9a5c30cc71fdf2477b6c5b89c9e42bfa`, a reviewed local
 continuation of the historical upstream repository that is not published on its remote. The earlier
 `872669801fc4e4acf6b5ef4ffbd50f5c25164e68`, `a0b83cc051b91e2a9b5e749c564868f3ab2b4dd0`,
 `7da713b76339577ffbdb1971fe288375a9cae5c8`,
@@ -16,16 +16,18 @@ continuation of the historical upstream repository that is not published on its 
 `28a25aa2e470e56753f7a2935e2057f1255dc845`,
 `51635f69e86d859ed144cc9bc91884b595336b50`,
 `89786f33baa44fb0dd15e842da4e3744917b3943`,
-`e170955671645837ea6da13ead3e41d7fa485845`, and
-`b34360eb625d6aa5aca67154e2e2bd21d85885e4`
+`e170955671645837ea6da13ead3e41d7fa485845`,
+`b34360eb625d6aa5aca67154e2e2bd21d85885e4`,
+`6ac7253597044d556feed0872971e98ff000be43`, and
+`6476f6877f6be1af4e1c752ad9630a95f7fc56ea`
 checkpoints remain here as recoverable history. Their revision-named bundles remain covered by the
 repository's Git LFS policy.
 
 The current Messages continuation is
-`6ac7253597044d556feed0872971e98ff000be43`. Its complete bundle is
-`bluebubbles-helper-6ac7253597044d556feed0872971e98ff000be43.bundle`, SHA-256
-`694c25944d930890083188d6fe7fc132d998f027cf178bdc1a8481cc707d1bab`. `git bundle verify`
-confirms that it contains the complete `post01/narrow-edit-20260928` history. In addition to the
+`859636d6c9c6a1da42946e837705c5dbd2147f8d` on helper `master`. Its complete bundle is
+`bluebubbles-helper-859636d6c9c6a1da42946e837705c5dbd2147f8d.bundle`, SHA-256
+`bd715aa663982fe0692a0983103e2454a58f856f23d059734f641481de45dd1e`. `git bundle verify`
+confirms that it contains the complete `master` history. In addition to the
 allowlisted effect, exact group rename, and bounded mention commands preserved by the preceding
 `cfbc986d40af8919f1743ab0e2a73a493343e01d` checkpoint, this tip adds separately gated exact-group
 photo set/removal (`4dea94b393e3fb2454b1604aa34279a4f0552503`), participant addition
@@ -35,9 +37,20 @@ photo set/removal (`4dea94b393e3fb2454b1604aa34279a4f0552503`), participant addi
 handshake acknowledgement, bounds connection/authentication/write waits, and prevents rejected or
 intentional socket closes from entering an uncontrolled reconnect loop. The leave
 command intentionally reports every post-invocation result as outcome-unknown because Apple's void
-private method provides no reliable immediate success proof. These commands are present in the
-exact signed, manifest-pinned artifact. Local package verification and installation passed; runtime
-helper authentication plus live Mac and phone acceptance remain required.
+private method provides no reliable immediate success proof. It also preserves the dedicated narrow
+formatted-message and exact-chat whole-message deletion commands described below. These commands are
+present in the exact built, Apple Development-signed, manifest-pinned, repository-admitted artifact.
+Their production source gates are enabled. Package verification is a separate check and does not by
+itself establish installation, helper loading, or live acceptance for this replacement.
+
+The preceding admitted Messages checkpoint was `6ac7253597044d556feed0872971e98ff000be43`.
+Its complete bundle, `bluebubbles-helper-6ac7253597044d556feed0872971e98ff000be43.bundle`, has
+SHA-256 `694c25944d930890083188d6fe7fc132d998f027cf178bdc1a8481cc707d1bab`. Its unsigned helper had
+SHA-256 `198294c75a14457695e0c102b65ce472c317f50ef5f9c9dce0ee00fa73389343`; the 580064-byte signed
+artifact had SHA-256 `a879c7eda40d28131f9b2d397fd8b4019a346f7772c741aa032d2bf83ed7492c` and Mach-O UUID
+`1CD12AA7-8E69-334E-ACFC-55082A97BDA1`. Its local package verification and installation passed.
+Those are historical facts about the earlier artifact, not packaging, installation, or live evidence
+for the current replacement.
 
 The separate FaceTime **link-only, source-only, unadmitted** checkpoint is
 `edab5e84b99d7dbacbd5f9dad1672a04019263bb` on branch
@@ -79,7 +92,7 @@ enumeration, or event controls, and neither claims success after crossing the pr
 boundary. Runtime selector proof, an exact build and artifact admission, server/client gates,
 package verification, and real-call checks remain required.
 
-Local helper `master` now preserves both active source lines at merge checkpoint
+The earlier merge checkpoint on helper `master` preserves both active source lines at
 `a680aeb01155cc377d9ae505f7a23e8244f343ab`: Messages tip
 `6ac7253597044d556feed0872971e98ff000be43` and FaceTime tip
 `693647153e9f8c70d8d8ba105bc4ada3377ac789`. The branches changed separate Messages and FaceTime
@@ -90,7 +103,7 @@ all three FaceTime call, link, and transport checks. The complete merge bundle i
 confirms complete history. This merge prevents either source line from being stranded on an
 unmerged local branch. It does not admit, build, sign, package, or enable any additional helper.
 
-The later **whole-message remote-delete, source-only, unadmitted** checkpoint is
+The earlier **whole-message remote-delete, source-only and unadmitted at that checkpoint** revision is
 `6476f6877f6be1af4e1c752ad9630a95f7fc56ea` on helper `master`. Its complete bundle is
 `bluebubbles-helper-6476f6877f6be1af4e1c752ad9630a95f7fc56ea.bundle`, SHA-256
 `3f46a9876d954f427e3e118a4431f036eed0f06c3245106d278d9efbb6fb9861`; `git bundle verify`
@@ -100,24 +113,25 @@ message in an existing style-45 one-to-one or style-43 group iMessage chat. It a
 and exposes no whole-chat deletion. The helper proves the complete bounded chat-item set belongs to
 the exact target, invokes deletion once, and reports success only after the exact message GUID is no
 longer stored; any unconfirmed post-invocation result is outcome-unknown and must not be replayed
-automatically. The focused helper validation harness passed 182/182. No binary from this checkpoint
-has been built, signed, pinned, packaged, installed, or live-tested, so the production capability
-must remain false.
+automatically. The focused helper validation harness passed 182/182. At that checkpoint no binary had
+been built, signed, pinned, packaged, installed, or live-tested, so its production capability remained
+false. The current `859636d...` descendant is the separately reviewed and admitted artifact; packaging,
+installation, and live deletion acceptance for that replacement remain pending.
 
 The native binary manifest pins the bundle path and signed binary SHA-256
-`a879c7eda40d28131f9b2d397fd8b4019a346f7772c741aa032d2bf83ed7492c`. The complete
-source bundle has SHA-256 `694c25944d930890083188d6fe7fc132d998f027cf178bdc1a8481cc707d1bab`.
+`0bc83bca0fc4e151d75ebe8e8f900762d013b7a5f4e45ea70232f7c252ad2c12`. The complete
+source bundle has SHA-256 `bd715aa663982fe0692a0983103e2454a58f856f23d059734f641481de45dd1e`.
 To inspect the exact source without network access:
 
 ```sh
-git clone --branch post01/narrow-edit-20260928 --single-branch \
-  bluebubbles-helper-6ac7253597044d556feed0872971e98ff000be43.bundle helper-source
+git clone --branch master --single-branch \
+  bluebubbles-helper-859636d6c9c6a1da42946e837705c5dbd2147f8d.bundle helper-source
 git -C helper-source rev-parse HEAD
 ```
 
-The final command must print `6ac7253597044d556feed0872971e98ff000be43`. The unsigned helper has
-SHA-256 `198294c75a14457695e0c102b65ce472c317f50ef5f9c9dce0ee00fa73389343`; the signed
-artifact is 580064 bytes with Mach-O UUID `1CD12AA7-8E69-334E-ACFC-55082A97BDA1`. The daemon supplies
+The final command must print `859636d6c9c6a1da42946e837705c5dbd2147f8d`. The unsigned helper has
+SHA-256 `df29c44fa276c7802a06d9971d3ccb066fbd33b2b136fd7172e1dc6f102dafb9`; the signed
+artifact is 599808 bytes with Mach-O UUID `C54106B6-11E2-30AC-9816-DC0FB009779E`. The daemon supplies
 file descriptor 4 as exact ASCII `48-lowercase-hex-secret:canonical-decimal-launcherPID`. The helper still
 checks the Unix-socket peer PID and effective user ID, but compares that peer PID with the inherited
 launcher PID rather than calling `getppid()`, which the Messages sandbox denies on macOS 27. The
@@ -166,7 +180,7 @@ message object rather than the chat-wide last message, avoiding a concurrent-sen
 validator, build, signature, and repository-admission checks pass; live Mac/Samsung delivery remains
 pending.
 
-The current checkpoint adds only the dedicated `edit-narrow-message` and
+Earlier checkpoints added the dedicated `edit-narrow-message` and
 `unsend-narrow-message` commands. Both require exact part zero of an eligible, owner-sent,
 non-retracted, ordinary plain-text message in an exact existing one-to-one iMessage chat. Edit text
 and its compatibility text must be nonblank, NUL-free, and no larger than 64 KiB within a
@@ -174,9 +188,13 @@ conservative fifteen-minute window; unsend uses a conservative two-minute age li
 require their selector before dispatch and return the exact target GUID only after the selector
 returns. A failure after invocation is reported as a distinct non-retryable outcome-unknown result.
 The legacy generic edit and unsend paths remain
-unadmitted and disconnected from Gator. Source, focused validator, full workspace build, signature,
-and repository-admission checks pass; live Mac/Samsung edit and unsend acceptance remains pending.
-Broad Messages mutations, general helper events, and FaceTime remain disabled.
+unadmitted and disconnected from Gator. Their source, focused validator, full workspace build,
+signature, and repository-admission checks passed; live Mac/Samsung edit and unsend acceptance remains
+pending. The current checkpoint also carries the independently gated
+`send-narrow-formatted-message` and `delete-narrow-whole-message` commands. Their source gates are
+enabled; installation and live Mac/Samsung acceptance remain pending, and package verification alone
+cannot satisfy those gates. Broad generic Messages mutations, general helper events, and FaceTime
+remain disabled.
 
 The earlier source-only checkpoint, `e170955671645837ea6da13ead3e41d7fa485845`, hardened read/unread
 acknowledgements and remains retained in the complete

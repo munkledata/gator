@@ -6,8 +6,8 @@
 > same-message plain caption, classic part-zero reactions, and one-time bounded scheduled attachments.
 > The locally rebuilt Samsung development client now opens the accepted scheduled PNG inline and
 > full-screen. A separate read-only iMessage account-status slice passed local packaged-Mac and
-> physical-Samsung development-client acceptance. The newer pinned helper is installed in a
-> verified local package; typing and voice capabilities are live. One voice-note delivery and
+> physical-Samsung development-client acceptance. The preceding `6ac7253...` helper is installed in a
+> verified local package; typing and voice capabilities are live on that installed checkpoint. One voice-note delivery and
 > playback passed on the physical Samsung in the owner-approved one-to-one chat. The local
 > Samsung-to-IMCore typing start/stop path is proved, including Apple's start/cancel dispatch and
 > no sent message; peer-visible outgoing and incoming-Samsung display remain unproved.
@@ -34,9 +34,11 @@
 > acceptance is still pending because this Mac's current boot arguments omit the previously accepted
 > AMFI activation argument, so the runtime correctly remains fail-closed until an owner-controlled
 > setting restoration and reboot.
-> Whole-message remote deletion now has matching helper, server, and current-Gator source, but its
-> independently gated production capability remains false until that newer helper is built, signed,
-> admitted, packaged, installed, and exercised with one owner-approved disposable message.
+> Whole-message remote deletion and narrow formatted text now have matching helper, server, and
+> current-Gator source. Helper revision `859636d...` is built, Apple Development-signed,
+> provenance-pinned, and repository-admitted, and both independent production source gates are
+> enabled. Runtime capability advertisement still requires that exact helper to authenticate; live
+> Mac/Samsung acceptance remains pending, including one owner-approved disposable deletion target.
 > Plain FaceTime-link helper, current-Gator, route, and dedicated runtime-boundary source now exist.
 > The legacy broad FaceTime transport remains disabled, the production Electron resource supplies no
 > FaceTime artifact, the source gate remains false, and `supports_facetime_link_creation` therefore
@@ -137,9 +139,9 @@ Audit blockers and their current disposition:
   attachment paths, transfer objects, FaceTime URLs/call identifiers, or error descriptions.
 - The retired generic attributed-text request still uses different field names across the legacy
   helper/server contract and stays disabled. The dedicated narrow formatted-message slice below
-  instead shares one exact `message`/`textFormatting` envelope, but it remains unavailable until a
-  matching helper artifact is built and admitted. Captioned and scheduled attachments are separate
-  bounded slices whose later acceptance does not revive generic attributed sending.
+  instead shares one exact `message`/`textFormatting` envelope and is independently admitted behind
+  its own source and runtime gates. Captioned and scheduled attachments are separate bounded slices
+  whose later acceptance does not revive generic attributed sending.
 - The macOS-11+ Xcode projects now target macOS 26 and have no application-copy or process-kill build
   phases. The admitted Messages binary was built from a clean source checkpoint in a temporary tree;
   no build step wrote into `/Applications`.
@@ -603,7 +605,7 @@ not Developer-ID or Play-installed proof.
 
 ### Generated iMessage contact card — local packaged-Mac and physical-Samsung acceptance passed
 
-The current helper adds only `send-narrow-contact`, separate from the generic attachment command.
+The helper revision at that checkpoint added only `send-narrow-contact`, separate from the generic attachment command.
 It accepts exactly `chatGuid` and one canonical owner-only staged `.vcf`, limits the complete UTF-8
 vCard to 64 KiB, permits only the server builder's `N`, `FN`, `ORG`, `TEL;TYPE`, and `EMAIL;TYPE`
 lines, and repeats exact existing one-to-one iMessage-chat validation immediately before IMCore.
@@ -745,7 +747,7 @@ exact helper hash, launch, and HTTP liveness checks. Rollback app and state are 
 `kern.bootargs` is missing `amfi_get_out_of_my_way=1`, so helper load and live edit/unsend acceptance
 remain pending rather than being inferred from package success.
 
-### Whole-message remote deletion — source complete; artifact admission and live acceptance deferred
+### Whole-message remote deletion — artifact admitted; live acceptance pending
 
 The owner selected whole-message-only deletion on 2026-09-28. The action deletes one selected
 message from Messages history on the Mac, may propagate to other Apple devices through Messages in
@@ -766,9 +768,10 @@ confirms complete history.
 The server exposes authenticated `POST /api/v1/message/:guid/remote-delete` with body exactly
 `{chatGuid}` and success exactly `{deleted:true,guid}`. It independently proves the exact visible
 message belongs to the iMessage chat, uses no legacy delete or unsend route, dispatches once, and
-publishes `supports_imessage_remote_delete` only through its dedicated runtime. The production source
-gate is deliberately `false` because the installed/admitted `6ac7253...` helper does not contain the
-new action.
+publishes `supports_imessage_remote_delete` only through its dedicated runtime. Revision
+`859636d6c9c6a1da42946e837705c5dbd2147f8d` contains this action, is built, signed, provenance-pinned,
+and repository-admitted, and the production source gate is enabled. Capability advertisement still
+fails closed unless that exact helper authenticates at runtime.
 
 Current Gator shows a distinct **Delete from Mac** control only under that live capability for a
 stable, non-retracted message in a proven iMessage one-to-one or group chat. Its confirmation names
@@ -776,9 +779,9 @@ whole-message deletion, possible iCloud propagation, and the fact that it does n
 one non-retrying request; a definite or ambiguous failure leaves the phone row visible, while an
 exact acknowledgement tombstones the phone mirror. Focused verification passed 182/182 helper
 checks, 50 server/protocol checks plus both TypeScript checks, and 71/71 current-Gator service/UI
-checks plus TypeScript. No new helper binary was built or admitted, and no package, install, phone,
-or live deletion test ran. Those artifact and one-disposable-message checks remain before this slice
-can be enabled or marked live-complete.
+checks plus TypeScript. The exact replacement helper is now built and repository-admitted, but this
+record does not claim a replacement install, phone check, or live deletion. One owner-approved
+disposable-message check remains before this slice can be marked live-complete.
 
 ### Effects, exact group rename, and mentions — artifact installed; live acceptance pending
 
@@ -789,7 +792,7 @@ effects at `2f40fc5e790b310fb6ec1e6c808a7155da08fcab`, exact existing-group rena
 `provenance/bluebubbles-helper/bluebubbles-helper-cfbc986d40af8919f1743ab0e2a73a493343e01d.bundle`,
 SHA-256 `d991be76fabc62afe078af0cb70fbdae6040c24ecd979b1550b277e9970bc628`; `git bundle verify`
 passes and the exact path is covered by Git LFS. These revisions are preserved ancestors of the
-current admitted `6ac7253...` artifact, which contains all three commands.
+current admitted `859636d...` artifact, which contains all three commands.
 
 Each server path is authenticated, REST-only, query-free, protected by the crash-safe send ledger,
 and independently gated in production. Effects accept only twelve fixed Apple identifiers and a proven
@@ -817,7 +820,7 @@ installation are recorded above. The production source gates are now enabled, bu
 advertisement and live acceptance remain fail-closed until the accepted boot arguments are restored,
 the Mac is rebooted, and the exact helper authenticates.
 
-### Narrow formatted text — source complete; artifact admission and live acceptance deferred
+### Narrow formatted text — artifact admitted; live acceptance pending
 
 The helper now has a dedicated `send-narrow-formatted-message` action instead of exposing the legacy
 generic attributed-message sender. Its exact `chatGuid` / `message` / `textFormatting` envelope is
@@ -838,34 +841,37 @@ selected-text controls for the same four styles, exact one-to-one admission, a d
 optimistic row, and no automatic or manual replay after an uncertain handoff. The broad helper
 mutation sender and legacy attributed-body request remain disconnected.
 
-This is source completion only. Production `enableIMessageFormattedMessages` remains `false`, and
-the installed/admitted helper is still `6ac7253597044d556feed0872971e98ff000be43`, which does not
-contain the new action. No replacement helper artifact has been signed, provenance-pinned, admitted,
-packaged, installed, or loaded, and no Mac or physical-phone formatted-message acceptance has run.
-Those activation and live-evidence steps are deliberately deferred; they are not implied by the
-source commits or host coverage.
+Revision `859636d6c9c6a1da42946e837705c5dbd2147f8d` contains this action, is built, Apple
+Development-signed, provenance-pinned, and repository-admitted. Production
+`enableIMessageFormattedMessages` is enabled for that exact artifact, while capability advertisement
+still fails closed unless the helper authenticates. No replacement install or Mac/physical-phone
+formatted-message acceptance is claimed here; those live-evidence steps remain pending.
 
 Focused source verification passed on 2026-09-28: the canonical helper validation harness passed
 169/169; the server's formatted slice passed 21/21 with the BBD TypeScript check; and the current
 client's ten relevant suites passed 216/216 with its TypeScript check. An Android production export
 also emitted the Hermes bundle with the Unicode grapheme fallback included, and the regenerated
-dependency/legal inventory passed its 12/12 checks. These are source and bundle checks only, not
-artifact admission or live Mac/Samsung acceptance.
+dependency/legal inventory passed its 12/12 checks. Those focused checks alone are not the separate
+artifact-admission evidence recorded above and do not establish live Mac/Samsung acceptance.
 
-### Messages helper transport hardening — artifact installed; runtime acceptance pending
+### Messages helper transport hardening — replacement admitted; runtime acceptance pending
 
 The current admitted Messages source tip is
-`6ac7253597044d556feed0872971e98ff000be43`. Its complete recovery bundle is
-`provenance/bluebubbles-helper/bluebubbles-helper-6ac7253597044d556feed0872971e98ff000be43.bundle`,
-SHA-256 `694c25944d930890083188d6fe7fc132d998f027cf178bdc1a8481cc707d1bab`; the provenance
+`859636d6c9c6a1da42946e837705c5dbd2147f8d`. Its complete recovery bundle is
+`provenance/bluebubbles-helper/bluebubbles-helper-859636d6c9c6a1da42946e837705c5dbd2147f8d.bundle`,
+SHA-256 `bd715aa663982fe0692a0983103e2454a58f856f23d059734f641481de45dd1e`; the provenance
 README records successful `git bundle verify`. The tip requires an exact one-field handshake
 acknowledgement, bounds connection, authentication, and write waits, and prevents rejected or
 intentional socket closes from entering an uncontrolled reconnect loop.
 
-The exact build from `6ac7253...` is now signed, manifest-pinned, packaged, strictly verified, and
-installed as recorded above. The runtime still fails closed because the host boot arguments do not
-currently match the accepted activation string; authenticated helper load and Mac/phone acceptance
-remain pending.
+The exact build from `859636d...` has unsigned SHA-256
+`df29c44fa276c7802a06d9971d3ccb066fbd33b2b136fd7172e1dc6f102dafb9`. Its 599808-byte Apple
+Development-signed artifact has SHA-256
+`0bc83bca0fc4e151d75ebe8e8f900762d013b7a5f4e45ea70232f7c252ad2c12`, UUID
+`C54106B6-11E2-30AC-9816-DC0FB009779E`, and is manifest-pinned. Repository admission does not replace
+the separately recorded package/install proof: `/Applications/Gator.app` remains the preceding
+`6ac7253...` checkpoint until deliberately replaced. Authenticated helper load and Mac/phone
+acceptance for the new slices remain pending.
 
 ### Exact group photo set/remove — artifact installed; live acceptance pending
 
