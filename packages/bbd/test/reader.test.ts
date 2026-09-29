@@ -7,6 +7,7 @@ import { HandleReader } from "../src/data/imessage/HandleReader";
 import { AttachmentReader } from "../src/data/imessage/AttachmentReader";
 import { ChatReader } from "../src/data/imessage/ChatReader";
 import { INITIAL_CURSOR } from "../src/data/imessage/cursor";
+import { unixMsToAppleNanos } from "../src/data/imessage/appleConstants";
 
 function seed(): Database.Database {
     const db = new Database(":memory:");
@@ -156,6 +157,9 @@ test("ordinary message and chat reads exclude Recently Deleted rows", () => {
     });
     assert.deepEqual(guids(chats.getChatMessages({ chatGuid: "chat-guid" })), ["active"]);
     assert.equal(chats.getLastMessages([1]).get(1)?.["guid"], "active");
+    assert.equal(chats.hasMessageInChat("chat-guid", "active"), true);
+    assert.equal(chats.hasMessageInChat("chat-guid", "deleted"), false);
+    assert.equal(chats.hasMessageInChat("different-chat", "active"), false);
 
     const attachments = new AttachmentReader(db, introspectTable(db, "attachment"));
     assert.deepEqual(guids(attachments.getMessageAttachments("active")), ["active-attachment"]);
@@ -163,6 +167,106 @@ test("ordinary message and chat reads exclude Recently Deleted rows", () => {
     const attachmentBatch = attachments.getMessageAttachmentsBatch(["active", "deleted"]);
     assert.deepEqual(guids(attachmentBatch.get("active") ?? []), ["active-attachment"]);
     assert.equal(attachmentBatch.has("deleted"), false);
+});
+
+test("narrow edit eligibility requires one recent sent plain-text part with no retraction or attachment", () => {
+    const now = 1_800_000_000_000;
+    const db = new Database(":memory:");
+    db.exec(
+        `CREATE TABLE chat(
+            ROWID INTEGER PRIMARY KEY, guid TEXT, service_name TEXT, style INTEGER
+        );
+        CREATE TABLE message(
+            ROWID INTEGER PRIMARY KEY, guid TEXT, text TEXT, date INTEGER,
+            date_retracted INTEGER DEFAULT 0, is_from_me INTEGER DEFAULT 1,
+            is_sent INTEGER DEFAULT 1, is_audio_message INTEGER DEFAULT 0,
+            item_type INTEGER DEFAULT 0, associated_message_type INTEGER DEFAULT 0,
+            balloon_bundle_id TEXT, part_count INTEGER DEFAULT 1
+        );
+        CREATE TABLE chat_message_join(chat_id INTEGER, message_id INTEGER);
+        CREATE TABLE message_attachment_join(message_id INTEGER, attachment_id INTEGER);
+        INSERT INTO chat VALUES (1, 'iMessage;-;+15551234567', 'iMessage', 45);
+        INSERT INTO message(ROWID, guid, text, date)
+            VALUES (1, 'message-guid', 'original text', ${unixMsToAppleNanos(now - 60_000)});
+        INSERT INTO chat_message_join VALUES (1, 1);`
+    );
+    const reader = new ChatReader(db, {
+        chat: introspectTable(db, "chat"),
+        message: introspectTable(db, "message")
+    });
+
+    assert.equal(reader.isMessageEligibleForEdit("iMessage;-;+15551234567", "message-guid", now), true);
+    db.prepare("UPDATE message SET date = ? WHERE ROWID = 1").run(unixMsToAppleNanos(now - 15 * 60_000 - 1));
+    assert.equal(reader.isMessageEligibleForEdit("iMessage;-;+15551234567", "message-guid", now), false);
+    db.prepare("UPDATE message SET date = ?, date_retracted = 1 WHERE ROWID = 1").run(
+        unixMsToAppleNanos(now - 60_000)
+    );
+    assert.equal(reader.isMessageEligibleForEdit("iMessage;-;+15551234567", "message-guid", now), false);
+    db.prepare("UPDATE message SET date_retracted = 0 WHERE ROWID = 1").run();
+    db.prepare("INSERT INTO message_attachment_join VALUES (1, 99)").run();
+    assert.equal(reader.isMessageEligibleForEdit("iMessage;-;+15551234567", "message-guid", now), false);
+});
+
+test("narrow unsend eligibility enforces the two-minute ordinary part-zero envelope", () => {
+    const now = 1_800_000_000_000;
+    const db = new Database(":memory:");
+    db.exec(
+        `CREATE TABLE chat(
+            ROWID INTEGER PRIMARY KEY, guid TEXT, service_name TEXT, style INTEGER
+        );
+        CREATE TABLE message(
+            ROWID INTEGER PRIMARY KEY, guid TEXT, text TEXT, attributedBody BLOB, subject TEXT,
+            date INTEGER, date_retracted INTEGER DEFAULT 0, message_summary_info BLOB,
+            is_from_me INTEGER DEFAULT 1, is_sent INTEGER DEFAULT 1,
+            error INTEGER DEFAULT 0,
+            is_audio_message INTEGER DEFAULT 0, item_type INTEGER DEFAULT 0,
+            associated_message_guid TEXT, associated_message_type INTEGER DEFAULT 0,
+            balloon_bundle_id TEXT, expressive_send_style_id TEXT,
+            thread_originator_guid TEXT, reply_to_guid TEXT, part_count INTEGER DEFAULT 1,
+            schedule_type INTEGER DEFAULT 0, schedule_state INTEGER DEFAULT 0
+        );
+        CREATE TABLE chat_message_join(chat_id INTEGER, message_id INTEGER);
+        CREATE TABLE message_attachment_join(message_id INTEGER, attachment_id INTEGER);
+        INSERT INTO chat VALUES (1, 'iMessage;-;+15551234567', 'iMessage', 45);
+        INSERT INTO message(ROWID, guid, text, date)
+            VALUES (1, 'message-guid', 'original text', ${unixMsToAppleNanos(now - 30_000)});
+        INSERT INTO chat_message_join VALUES (1, 1);`
+    );
+    const reader = new ChatReader(db, {
+        chat: introspectTable(db, "chat"),
+        message: introspectTable(db, "message")
+    });
+    const eligible = () => reader.isMessageEligibleForUnsend("iMessage;-;+15551234567", "message-guid", now);
+
+    assert.equal(eligible(), true);
+    db.prepare("UPDATE message SET date = ? WHERE ROWID = 1").run(unixMsToAppleNanos(now - 2 * 60_000 - 1));
+    assert.equal(eligible(), false);
+    db.prepare("UPDATE message SET date = ?, expressive_send_style_id = 'effect' WHERE ROWID = 1").run(
+        unixMsToAppleNanos(now - 30_000)
+    );
+    assert.equal(eligible(), false);
+    db.prepare(
+        "UPDATE message SET expressive_send_style_id = NULL, schedule_type = 2, schedule_state = 1 WHERE ROWID = 1"
+    ).run();
+    assert.equal(eligible(), false);
+    db.prepare("UPDATE message SET schedule_type = 0, schedule_state = 0 WHERE ROWID = 1").run();
+    db.prepare("INSERT INTO message_attachment_join VALUES (1, 99)").run();
+    assert.equal(eligible(), false);
+    db.prepare("DELETE FROM message_attachment_join").run();
+    db.prepare("UPDATE message SET error = 1 WHERE ROWID = 1").run();
+    assert.equal(eligible(), false);
+    const editedPartZeroSummary = Buffer.from(
+        "YnBsaXN0MDDRAQJSZWPRAwRRMKEF0gYHCAlRZFF0I0HGTHu7/68WTxAdc3RyZWFtdHlwZWROU1N0cmluZysIb3JpZ2luYWwICw4RExUaHB4nAAAAAAAAAQEAAAAAAAAACgAAAAAAAAAAAAAAAAAAAEc=",
+        "base64"
+    );
+    db.prepare("UPDATE message SET error = 0, message_summary_info = ? WHERE ROWID = 1").run(editedPartZeroSummary);
+    assert.equal(eligible(), false);
+    const emptyEditedPartsSummary = Buffer.from(
+        "YnBsaXN0MDDRAQJSZWPQCAsOAAAAAAAAAQEAAAAAAAAAAwAAAAAAAAAAAAAAAAAAAA8=",
+        "base64"
+    );
+    db.prepare("UPDATE message SET message_summary_info = ? WHERE ROWID = 1").run(emptyEditedPartsSummary);
+    assert.equal(eligible(), true);
 });
 
 function chatIdentityReader(accountLogins: string[]): ChatReader {

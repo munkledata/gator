@@ -10,6 +10,7 @@ import { createConsoleLogger } from "../src/core/logger";
 import type { Logger } from "../src/core/logger";
 
 const logger = createConsoleLogger("t", { level: "fatal" });
+const PROVIDER_EPOCH = `gpe1_${"A".repeat(43)}`;
 const fakeSidecar: RcsMediaSource = {
     baseUrl: () => "http://127.0.0.1:9999",
     secret: "s3cr3t"
@@ -127,8 +128,31 @@ test("media cache migrates its directory/files and writes fresh entries owner-on
 
         const result = await cache.ensureCached(ATT);
         assert.equal(result?.source, "memory");
-        assert.equal(fs.statSync(cache.fileFor(ATT.mediaID)).mode & 0o777, 0o600);
+        assert.equal(fs.statSync(cache.fileFor(ATT.messageId, ATT.mediaID)).mode & 0o777, 0o600);
     } finally {
+        fs.rmSync(cacheDir, { recursive: true, force: true });
+    }
+});
+
+test("media cache sends the admitted provider epoch on the sidecar media request", async () => {
+    const cacheDir = tmpDir();
+    const providerHeaders: Array<string | null> = [];
+    const cache = new RcsMediaCache({
+        cacheDir,
+        sidecar: fakeSidecar,
+        lookup: () => ATT,
+        fetchImpl: (async (_input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
+            providerHeaders.push(new Headers(init?.headers).get("X-Gator-Provider-Epoch"));
+            return new Response(Buffer.from("MEDIA"), { status: 200 });
+        }) as typeof fetch,
+        logger
+    });
+    try {
+        const result = await cache.ensureCached(ATT, PROVIDER_EPOCH);
+        assert.equal(result?.source, "memory");
+        assert.deepEqual(providerHeaders, [PROVIDER_EPOCH]);
+    } finally {
+        cache.clear();
         fs.rmSync(cacheDir, { recursive: true, force: true });
     }
 });
@@ -174,21 +198,21 @@ test("unsafe cached symlinks and hardlinks are misses and never affect their can
     try {
         const symlinkCanary = path.join(targetDir, "symlink-canary");
         fs.writeFileSync(symlinkCanary, "SYMLINK-CANARY", { mode: 0o644 });
-        fs.symlinkSync(symlinkCanary, cache.fileFor(ATT.mediaID));
+        fs.symlinkSync(symlinkCanary, cache.fileFor(ATT.messageId, ATT.mediaID));
 
         const result = await cache.ensureCached(ATT);
         assert.equal(result?.source, "memory", "an unsafe cache entry falls back to the fetched bytes");
         assert.equal(calls.length, 1);
-        assert.equal(cache.isCached(ATT.mediaID), false);
+        assert.equal(cache.isCached(ATT.messageId, ATT.mediaID), false);
         assert.equal(fs.readFileSync(symlinkCanary, "utf8"), "SYMLINK-CANARY");
         assert.equal(fs.statSync(symlinkCanary).mode & 0o777, 0o644);
 
-        fs.unlinkSync(cache.fileFor(ATT.mediaID));
+        fs.unlinkSync(cache.fileFor(ATT.messageId, ATT.mediaID));
         const hardlinkCanary = path.join(targetDir, "hardlink-canary");
         fs.writeFileSync(hardlinkCanary, "HARDLINK-CANARY", { mode: 0o644 });
-        fs.linkSync(hardlinkCanary, cache.fileFor(ATT.mediaID));
+        fs.linkSync(hardlinkCanary, cache.fileFor(ATT.messageId, ATT.mediaID));
 
-        assert.equal(cache.isCached(ATT.mediaID), false);
+        assert.equal(cache.isCached(ATT.messageId, ATT.mediaID), false);
         const hardlinkResult = await cache.ensureCached(ATT);
         assert.equal(hardlinkResult?.source, "memory");
         assert.equal(fs.readFileSync(hardlinkCanary, "utf8"), "HARDLINK-CANARY");
@@ -205,17 +229,17 @@ test("prefetch eagerly fills the cache for a keyed attachment, and a 2nd prefetc
     const cache = new RcsMediaCache({
         cacheDir,
         sidecar: fakeSidecar,
-        lookup: id => (id === ATT.mediaID ? ATT : undefined),
+        lookup: (messageId, mediaID) => (messageId === ATT.messageId && mediaID === ATT.mediaID ? ATT : undefined),
         fetchImpl: impl,
         logger
     });
     try {
-        cache.prefetch(ATT.mediaID);
+        cache.prefetch(ATT.messageId, ATT.mediaID);
         await waitFor(() => fs.readdirSync(cacheDir).filter(f => !f.endsWith(".tmp")).length === 1);
         assert.equal(calls.length, 1, "fetched exactly once");
-        assert.ok(cache.isCached(ATT.mediaID), "reported cached");
+        assert.ok(cache.isCached(ATT.messageId, ATT.mediaID), "reported cached");
 
-        cache.prefetch(ATT.mediaID);
+        cache.prefetch(ATT.messageId, ATT.mediaID);
         await new Promise(r => setTimeout(r, 20));
         assert.equal(calls.length, 1, "already cached → no re-fetch");
     } finally {
@@ -235,11 +259,32 @@ test("prefetch skips a KEYLESS attachment (can't fetch until the key arrives)", 
         logger
     });
     try {
-        cache.prefetch(ATT.mediaID);
+        cache.prefetch(ATT.messageId, ATT.mediaID);
         await new Promise(r => setTimeout(r, 20));
         assert.equal(calls.length, 0, "no sidecar fetch without a decryption key");
         assert.equal(fs.readdirSync(cacheDir).length, 0, "nothing cached");
     } finally {
+        fs.rmSync(cacheDir, { recursive: true, force: true });
+    }
+});
+
+test("prefetch rejects a lookup result owned by another message before any sidecar fetch", async () => {
+    const cacheDir = tmpDir();
+    const { impl, calls } = stubFetch("WRONG-OWNER");
+    const cache = new RcsMediaCache({
+        cacheDir,
+        sidecar: fakeSidecar,
+        lookup: () => ({ ...ATT, messageId: "different-message" }),
+        fetchImpl: impl,
+        logger
+    });
+    try {
+        cache.prefetch(ATT.messageId, ATT.mediaID, PROVIDER_EPOCH);
+        await new Promise(resolve => setTimeout(resolve, 20));
+        assert.equal(calls.length, 0, "an ambiguous/mismatched owner never reaches the sidecar");
+        assert.deepEqual(cache.info(), { count: 0, size: 0 });
+    } finally {
+        await cache.stop();
         fs.rmSync(cacheDir, { recursive: true, force: true });
     }
 });
@@ -260,7 +305,11 @@ test("ensureCached serves a hit without re-fetching (lazy path shares the cache)
         if (first?.source === "memory") assert.equal(first.bytes.toString(), "BYTES");
         assert.equal(calls.length, 1);
         cache.revoke();
-        assert.equal(cache.isCached(ATT.mediaID), true, "revocation preserves same-phone reusable disk bytes");
+        assert.equal(
+            cache.isCached(ATT.messageId, ATT.mediaID),
+            true,
+            "revocation preserves same-phone reusable disk bytes"
+        );
         const second = await cache.ensureCached(ATT);
         assert.equal(second?.source, "disk", "hit returns an already-open disk stream");
         if (second?.source === "disk") {
@@ -270,6 +319,70 @@ test("ensureCached serves a hit without re-fetching (lazy path shares the cache)
         }
         assert.equal(calls.length, 1, "hit did not re-fetch");
     } finally {
+        fs.rmSync(cacheDir, { recursive: true, force: true });
+    }
+});
+
+test("same provider media ID under two messages keeps distinct fetches, keys, and cached bytes", async () => {
+    const cacheDir = tmpDir();
+    const first: StoredRcsAttachment = {
+        ...ATT,
+        messageId: "message-A",
+        mediaID: "reused-media",
+        decryptionKey: "key-A"
+    };
+    const second: StoredRcsAttachment = {
+        ...ATT,
+        messageId: "message-B",
+        mediaID: "reused-media",
+        decryptionKey: "key-B"
+    };
+    const attachments = new Map([
+        [`${first.messageId}:${first.mediaID}`, first],
+        [`${second.messageId}:${second.mediaID}`, second]
+    ]);
+    const requestedKeys: string[] = [];
+    const cache = new RcsMediaCache({
+        cacheDir,
+        sidecar: fakeSidecar,
+        lookup: (messageId, mediaID) => attachments.get(`${messageId}:${mediaID}`),
+        fetchImpl: (async (_input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
+            const body = JSON.parse(String(init?.body)) as { key: string };
+            requestedKeys.push(body.key);
+            return new Response(Buffer.from(body.key === "key-A" ? "BYTES-A" : "BYTES-B"), { status: 200 });
+        }) as typeof fetch,
+        logger,
+        maxConcurrentPrefetch: 2
+    });
+
+    try {
+        cache.prefetch(first.messageId, first.mediaID, PROVIDER_EPOCH);
+        cache.prefetch(second.messageId, second.mediaID, PROVIDER_EPOCH);
+        await waitFor(() => cache.info().count === 2);
+
+        assert.notEqual(
+            cache.fileFor(first.messageId, first.mediaID),
+            cache.fileFor(second.messageId, second.mediaID),
+            "the message owner participates in the disk key"
+        );
+        assert.deepEqual(requestedKeys.sort(), ["key-A", "key-B"], "each exact pair performs its own fetch");
+
+        const firstHit = await cache.ensureCached(first, PROVIDER_EPOCH);
+        const secondHit = await cache.ensureCached(second, PROVIDER_EPOCH);
+        assert.equal(firstHit?.source, "disk");
+        assert.equal(secondHit?.source, "disk");
+        if (firstHit?.source !== "disk" || secondHit?.source !== "disk") {
+            assert.fail("both exact attachment pairs should read their independently cached files");
+        }
+        const firstChunks: Buffer[] = [];
+        for await (const chunk of firstHit.stream) firstChunks.push(chunk);
+        const secondChunks: Buffer[] = [];
+        for await (const chunk of secondHit.stream) secondChunks.push(chunk);
+        assert.equal(Buffer.concat(firstChunks).toString(), "BYTES-A");
+        assert.equal(Buffer.concat(secondChunks).toString(), "BYTES-B");
+        assert.equal(requestedKeys.length, 2, "disk hits do not cross-serve or refetch either owner");
+    } finally {
+        await cache.stop();
         fs.rmSync(cacheDir, { recursive: true, force: true });
     }
 });
@@ -304,7 +417,7 @@ test("revoke is a write barrier for a lazy fetch that started before it", async 
         const result = await pendingRead;
         assert.equal(result, null, "revoke retires the request that initiated the old-generation fetch");
         assert.deepEqual(cache.info(), { count: 0, size: 0 }, "the retired fetch must not populate the cache");
-        assert.equal(cache.isCached(ATT.mediaID), false);
+        assert.equal(cache.isCached(ATT.messageId, ATT.mediaID), false);
     } finally {
         releaseFetch();
         fs.rmSync(cacheDir, { recursive: true, force: true });
@@ -335,15 +448,20 @@ test("revoke cancels queued prefetches and blocks an active prefetch from writin
     const cache = new RcsMediaCache({
         cacheDir,
         sidecar: fakeSidecar,
-        lookup: id => (id === active.mediaID ? active : id === queued.mediaID ? queued : undefined),
+        lookup: (messageId, mediaID) =>
+            messageId === active.messageId && mediaID === active.mediaID
+                ? active
+                : messageId === queued.messageId && mediaID === queued.mediaID
+                  ? queued
+                  : undefined,
         fetchImpl: impl,
         logger,
         maxConcurrentPrefetch: 1
     });
 
     try {
-        cache.prefetch(active.mediaID);
-        cache.prefetch(queued.mediaID);
+        cache.prefetch(active.messageId, active.mediaID);
+        cache.prefetch(queued.messageId, queued.mediaID);
         await waitFor(() => calls.length === 1);
 
         cache.revoke();
@@ -353,8 +471,8 @@ test("revoke cancels queued prefetches and blocks an active prefetch from writin
         assert.equal(calls.length, 1, "the queued pre-clear job never starts");
         assert.equal(bodyRead, false, "revocation avoids reading the retired response body");
         assert.deepEqual(cache.info(), { count: 0, size: 0 }, "the active retired job cannot write after revoke");
-        assert.equal(cache.isCached(active.mediaID), false);
-        assert.equal(cache.isCached(queued.mediaID), false);
+        assert.equal(cache.isCached(active.messageId, active.mediaID), false);
+        assert.equal(cache.isCached(queued.messageId, queued.mediaID), false);
     } finally {
         releaseFetch();
         fs.rmSync(cacheDir, { recursive: true, force: true });
@@ -380,7 +498,7 @@ test("ensureCached returns null and writes nothing when the sidecar responds non
         assert.equal(res, null, "non-2xx → unavailable → null");
         assert.equal(calls.length, 1, "attempted the fetch once");
         assert.equal(fs.readdirSync(cacheDir).length, 0, "nothing persisted for unavailable media");
-        assert.equal(cache.isCached(ATT.mediaID), false, "not reported cached");
+        assert.equal(cache.isCached(ATT.messageId, ATT.mediaID), false, "not reported cached");
     } finally {
         fs.rmSync(cacheDir, { recursive: true, force: true });
     }
@@ -450,19 +568,22 @@ test("prefetch swallows a fetch failure (logged, cache stays empty) and the lazy
         logger
     });
     try {
-        assert.doesNotThrow(() => cache.prefetch(ATT.mediaID), "fire-and-forget prefetch never throws synchronously");
+        assert.doesNotThrow(
+            () => cache.prefetch(ATT.messageId, ATT.mediaID),
+            "fire-and-forget prefetch never throws synchronously"
+        );
         await waitFor(() => calls.length === 1);
         // Give the rejected fetch's .finally a tick to settle the inflight/queue bookkeeping.
         await new Promise(r => setTimeout(r, 20));
         assert.equal(fs.readdirSync(cacheDir).length, 0, "failed prefetch persists nothing");
-        assert.equal(cache.isCached(ATT.mediaID), false, "not cached after a failed prefetch");
+        assert.equal(cache.isCached(ATT.messageId, ATT.mediaID), false, "not cached after a failed prefetch");
 
         // Lazy path with a now-working fetch still populates the cache.
         mode = "ok";
         const res = await cache.ensureCached(ATT);
         assert.equal(res?.source, "memory", "lazy fetch recovers and returns bytes");
         assert.equal(fs.readdirSync(cacheDir).filter(f => !f.endsWith(".tmp")).length, 1, "lazy path filled the cache");
-        assert.equal(cache.isCached(ATT.mediaID), true);
+        assert.equal(cache.isCached(ATT.messageId, ATT.mediaID), true);
     } finally {
         fs.rmSync(cacheDir, { recursive: true, force: true });
     }
@@ -496,7 +617,7 @@ test("media prefetch logs only safe metadata when fetch errors contain private a
     });
 
     try {
-        cache.prefetch(privateAttachment.mediaID);
+        cache.prefetch(privateAttachment.messageId, privateAttachment.mediaID);
         await waitFor(() => fetchCalls === 1);
         await new Promise<void>(resolve => setImmediate(resolve));
 
@@ -887,7 +1008,12 @@ test("a wedged media download times out and frees its prefetch slot", async () =
     const cache = new RcsMediaCache({
         cacheDir,
         sidecar: fakeSidecar,
-        lookup: id => (id === HANG.mediaID ? HANG : id === OK.mediaID ? OK : undefined),
+        lookup: (messageId, mediaID) =>
+            messageId === HANG.messageId && mediaID === HANG.mediaID
+                ? HANG
+                : messageId === OK.messageId && mediaID === OK.mediaID
+                  ? OK
+                  : undefined,
         fetchImpl: impl,
         logger,
         maxConcurrentPrefetch: 1,
@@ -895,13 +1021,16 @@ test("a wedged media download times out and frees its prefetch slot", async () =
     });
 
     try {
-        cache.prefetch(HANG.mediaID);
-        cache.prefetch(OK.mediaID);
+        cache.prefetch(HANG.messageId, HANG.mediaID);
+        cache.prefetch(OK.messageId, OK.mediaID);
 
         // THE ASSERTION: the queued-behind download still completes.
-        await waitFor(() => cache.isCached(OK.mediaID), 5000);
-        assert.ok(cache.isCached(OK.mediaID), "the queued download must run after the wedged one is abandoned");
-        assert.ok(!cache.isCached(HANG.mediaID), "a timed-out download must not write a partial file");
+        await waitFor(() => cache.isCached(OK.messageId, OK.mediaID), 5000);
+        assert.ok(
+            cache.isCached(OK.messageId, OK.mediaID),
+            "the queued download must run after the wedged one is abandoned"
+        );
+        assert.ok(!cache.isCached(HANG.messageId, HANG.mediaID), "a timed-out download must not write a partial file");
         assert.ok(
             signalsSeen.length > 0 && signalsSeen.every(s => s instanceof AbortSignal),
             "every media download must carry an AbortSignal — an unsignalled fetch waits forever"

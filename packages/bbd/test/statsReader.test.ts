@@ -19,6 +19,7 @@ function seed(): Database.Database {
          );
          CREATE TABLE chat(ROWID INTEGER PRIMARY KEY AUTOINCREMENT, display_name TEXT);
          CREATE TABLE chat_message_join(chat_id INTEGER, message_id INTEGER);
+         CREATE TABLE chat_handle_join(chat_id INTEGER, handle_id INTEGER);
          CREATE TABLE message_attachment_join(message_id INTEGER, attachment_id INTEGER);
          CREATE TABLE attachment(
             ROWID INTEGER PRIMARY KEY AUTOINCREMENT, mime_type TEXT, uti TEXT
@@ -49,6 +50,10 @@ function seed(): Database.Database {
     j.run(2, 4); // Work: 1 message
     j.run(3, 1); // empty-named chat DOES have a joined message — only the display_name filter excludes it
     j.run(4, 2); // NULL-named chat DOES have a joined message — only the display_name filter excludes it
+    db.exec(
+        `INSERT INTO chat_handle_join(chat_id, handle_id) VALUES
+         (1, 1), (2, 2), (3, 1), (4, 1)`
+    );
 
     const a = db.prepare("INSERT INTO attachment(mime_type, uti) VALUES (?, ?)");
     a.run("image/png", "public.png");
@@ -72,14 +77,15 @@ const RANGE_CUTOFFS = {
     day: RANGE_NOW - DAY_MS,
     week: RANGE_NOW - 7 * DAY_MS,
     month: RANGE_NOW - 30 * DAY_MS,
+    halfYear: RANGE_NOW - 180 * DAY_MS,
     year: RANGE_NOW - 365 * DAY_MS
 } as const;
 
 /**
- * Fifteen incoming messages split into successively smaller time bands. Every boundary has one
+ * Eighteen incoming messages split into successively smaller time bands. Every boundary has one
  * message exactly on it and another one millisecond before it. Each band has its own handle/group,
  * so filtering changes both winners as well as totals. Every message owns one image; the first in
- * each band also owns one video through the real message_attachment_join table.
+ * each band also owns one video and one location through the real message_attachment_join table.
  */
 function seedRanges(): Database.Database {
     const db = new Database(":memory:");
@@ -91,6 +97,7 @@ function seedRanges(): Database.Database {
          );
          CREATE TABLE chat(ROWID INTEGER PRIMARY KEY AUTOINCREMENT, display_name TEXT);
          CREATE TABLE chat_message_join(chat_id INTEGER, message_id INTEGER);
+         CREATE TABLE chat_handle_join(chat_id INTEGER, handle_id INTEGER);
          CREATE TABLE attachment(
             ROWID INTEGER PRIMARY KEY AUTOINCREMENT, mime_type TEXT, uti TEXT
          );
@@ -108,8 +115,12 @@ function seedRanges(): Database.Database {
                 RANGE_CUTOFFS.year,
                 RANGE_CUTOFFS.year + DAY_MS,
                 RANGE_CUTOFFS.year + 2 * DAY_MS,
-                RANGE_CUTOFFS.month - 1
+                RANGE_CUTOFFS.halfYear - 1
             ]
+        },
+        {
+            name: "Half Year",
+            dates: [RANGE_CUTOFFS.halfYear, RANGE_CUTOFFS.halfYear + DAY_MS, RANGE_CUTOFFS.month - 1]
         },
         {
             name: "Month",
@@ -127,6 +138,7 @@ function seedRanges(): Database.Database {
 
     const insertHandle = db.prepare("INSERT INTO handle(id) VALUES (?)");
     const insertChat = db.prepare("INSERT INTO chat(display_name) VALUES (?)");
+    const insertChatHandle = db.prepare("INSERT INTO chat_handle_join(chat_id, handle_id) VALUES (?, ?)");
     const insertMessage = db.prepare("INSERT INTO message(guid, handle_id, is_from_me, date) VALUES (?, ?, 0, ?)");
     const insertChatJoin = db.prepare("INSERT INTO chat_message_join(chat_id, message_id) VALUES (?, ?)");
     const insertAttachment = db.prepare("INSERT INTO attachment(mime_type, uti) VALUES (?, ?)");
@@ -137,6 +149,8 @@ function seedRanges(): Database.Database {
     for (const band of bands) {
         const handleId = Number(insertHandle.run(`${band.name} Friend`).lastInsertRowid);
         const chatId = Number(insertChat.run(`${band.name} Group`).lastInsertRowid);
+        insertChatHandle.run(chatId, handleId);
+        insertChatHandle.run(chatId, handleId); // duplicate joins must not inflate distinct participant counts
         band.dates.forEach((date, index) => {
             const messageId = Number(
                 insertMessage.run(`${band.name.toLowerCase()}-${index + 1}`, handleId, unixMsToAppleNanos(date))
@@ -149,6 +163,11 @@ function seedRanges(): Database.Database {
             if (index === 0) {
                 const videoId = Number(insertAttachment.run("video/mp4", "public.mpeg-4").lastInsertRowid);
                 insertAttachmentJoin.run(messageId, videoId);
+                const locationId = Number(
+                    insertAttachment.run("text/x-vlocation", "public.vlocation").lastInsertRowid
+                );
+                insertAttachmentJoin.run(messageId, locationId);
+                insertAttachmentJoin.run(messageId, locationId); // one attachment remains one result
             }
         });
     }
@@ -196,46 +215,88 @@ test("bestFriend falls back to N/A when there are handles but no incoming messag
     assert.equal(stats.bestFriend(), "N/A");
 });
 
-test("snapshot applies one inclusive cutoff to messages, linked media, top group, and best friend", () => {
+test("snapshot counts chat participants even when qualifying messages were sent by me", () => {
+    const db = seed();
+    db.exec("UPDATE message SET handle_id = 0, is_from_me = 1");
+
+    const snapshot = new StatsReader(db).snapshot();
+    assert.equal(snapshot.chatCount, 4);
+    assert.equal(snapshot.handleCount, 2);
+    assert.equal(snapshot.bestFriend, "N/A");
+});
+
+test("snapshot applies one inclusive cutoff to every range-scoped statistic", () => {
     const stats = new StatsReader(seedRanges());
     const cases = [
         {
             after: null,
-            messageCount: 15,
-            imageCount: 15,
-            videoCount: 5,
+            messageCount: 18,
+            chatCount: 6,
+            handleCount: 6,
+            attachmentCount: 30,
+            imageCount: 18,
+            videoCount: 6,
+            locationCount: 6,
             topGroup: "Legacy Group",
             bestFriend: "Legacy Friend"
         },
         {
             after: RANGE_CUTOFFS.year,
-            messageCount: 10,
-            imageCount: 10,
-            videoCount: 4,
+            messageCount: 13,
+            chatCount: 5,
+            handleCount: 5,
+            attachmentCount: 23,
+            imageCount: 13,
+            videoCount: 5,
+            locationCount: 5,
             topGroup: "Year Group",
             bestFriend: "Year Friend"
         },
         {
+            after: RANGE_CUTOFFS.halfYear,
+            messageCount: 9,
+            chatCount: 4,
+            handleCount: 4,
+            attachmentCount: 17,
+            imageCount: 9,
+            videoCount: 4,
+            locationCount: 4,
+            topGroup: "Half Year Group",
+            bestFriend: "Half Year Friend"
+        },
+        {
             after: RANGE_CUTOFFS.month,
             messageCount: 6,
+            chatCount: 3,
+            handleCount: 3,
+            attachmentCount: 12,
             imageCount: 6,
             videoCount: 3,
+            locationCount: 3,
             topGroup: "Month Group",
             bestFriend: "Month Friend"
         },
         {
             after: RANGE_CUTOFFS.week,
             messageCount: 3,
+            chatCount: 2,
+            handleCount: 2,
+            attachmentCount: 7,
             imageCount: 3,
             videoCount: 2,
+            locationCount: 2,
             topGroup: "Week Group",
             bestFriend: "Week Friend"
         },
         {
             after: RANGE_CUTOFFS.day,
             messageCount: 1,
+            chatCount: 1,
+            handleCount: 1,
+            attachmentCount: 3,
             imageCount: 1,
             videoCount: 1,
+            locationCount: 1,
             topGroup: "Today Group",
             bestFriend: "Today Friend"
         }
@@ -257,8 +318,12 @@ test("snapshot excludes Recently Deleted messages from every message-derived sta
     assert.deepEqual(new StatsReader(db).snapshot(), {
         after: null,
         messageCount: 2,
+        chatCount: 1,
+        handleCount: 1,
+        attachmentCount: 3,
         imageCount: 0,
         videoCount: 0,
+        locationCount: 2,
         topGroup: "Work",
         bestFriend: "+15552222"
     });
@@ -269,8 +334,12 @@ test("snapshot degrades every field safely when chat.db schema is unavailable", 
     assert.deepEqual(stats.snapshot(RANGE_CUTOFFS.day), {
         after: RANGE_CUTOFFS.day,
         messageCount: 0,
+        chatCount: 0,
+        handleCount: 0,
+        attachmentCount: 0,
         imageCount: 0,
         videoCount: 0,
+        locationCount: 0,
         topGroup: "N/A",
         bestFriend: "N/A"
     });

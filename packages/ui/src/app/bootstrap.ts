@@ -7,21 +7,11 @@ import {
     type UnknownAction
 } from '@reduxjs/toolkit';
 import type { AdminAlert, ConfigAuthority, ConfigSnapshotResult } from '@bluebubbles/admin-contract';
-import { ApiError } from 'lib/apiClient';
+import { ApiError, isAdminRouteBridgeAvailable } from 'lib/apiClient';
 import { adminContractClient } from 'lib/adminContractClient';
 
-import {
-    checkPermissions,
-    getAlerts,
-    getConfig,
-    getDevices,
-    getPrivateApiRequirements
-} from './utils/IpcUtils';
-import {
-    configItems,
-    parseLegacyConfigSnapshot,
-    summarizeQuarantinedConfigKeys
-} from './configContract';
+import { checkPermissions, getAlerts, getConfig, getDevices, getPrivateApiRequirements } from './utils/IpcUtils';
+import { configItems, parseLegacyConfigSnapshot, summarizeQuarantinedConfigKeys } from './configContract';
 import {
     configAuthorityRereadFailed,
     configAuthorityRereadRequested,
@@ -30,10 +20,7 @@ import {
     type ConfigAuthorityMode
 } from './configPersistence';
 import { replaceAll as replaceAllDevices } from './slices/DevicesSlice';
-import {
-    replacePermissions,
-    replacePrivateApiRequirements
-} from './slices/RuntimeStatusSlice';
+import { replacePermissions, replacePrivateApiRequirements } from './slices/RuntimeStatusSlice';
 import { replaceAll as replaceAllWebhooks } from './slices/WebhooksSlice';
 import { listWebhooks } from './utils/WebhooksApi';
 import {
@@ -54,13 +41,8 @@ export const BOOTSTRAP_RESOURCES = [
 
 export const BOOTSTRAP_RESOURCE_TIMEOUT_MS = 15_000;
 
-export type BootstrapResource = typeof BOOTSTRAP_RESOURCES[number];
-export type BootstrapResourceStatus =
-    | 'idle'
-    | 'loading'
-    | 'ready'
-    | 'degraded'
-    | 'retryable-error';
+export type BootstrapResource = (typeof BOOTSTRAP_RESOURCES)[number];
+export type BootstrapResourceStatus = 'idle' | 'loading' | 'ready' | 'degraded' | 'retryable-error';
 export type BootstrapPhase = 'idle' | 'loading' | 'ready' | 'degraded' | 'error';
 
 export interface BootstrapResourceState {
@@ -161,10 +143,7 @@ const BootstrapSlice = createSlice({
         alertsRevisionAdvanced: state => {
             state.alertsRevision = (state.alertsRevision ?? 0) + 1;
         },
-        alertsRefreshTrackingStarted: (
-            state,
-            action: PayloadAction<Array<Omit<LiveAlertMarker, 'revision'>>>
-        ) => {
+        alertsRefreshTrackingStarted: (state, action: PayloadAction<Array<Omit<LiveAlertMarker, 'revision'>>>) => {
             state.alertsRefreshRequestRevision = (state.alertsRefreshRequestRevision ?? 0) + 1;
             state.liveAlertTracking = true;
             state.liveAlertMarkers = action.payload.slice(0, MAX_TRACKED_LIVE_ALERTS);
@@ -185,10 +164,7 @@ const BootstrapSlice = createSlice({
                 }
             }
         },
-        resourceSucceeded: (
-            state,
-            action: PayloadAction<{ resource: BootstrapResource; diagnostics?: string[] }>
-        ) => {
+        resourceSucceeded: (state, action: PayloadAction<{ resource: BootstrapResource; diagnostics?: string[] }>) => {
             const diagnostics = action.payload.diagnostics ?? [];
             state.resources[action.payload.resource] = {
                 status: diagnostics.length > 0 ? 'degraded' : 'ready',
@@ -206,9 +182,8 @@ const BootstrapSlice = createSlice({
             }>
         ) => {
             const previous = state.resources[action.payload.resource];
-            const retainedUsableConfig = action.payload.resource === 'config' &&
-                previous.status === 'degraded' &&
-                previous.retrying;
+            const retainedUsableConfig =
+                action.payload.resource === 'config' && previous.status === 'degraded' && previous.retrying;
             state.resources[action.payload.resource] = {
                 // A failed first config load is blocking. A failed retry after a validated config
                 // snapshot must not throw an established user out of the usable dashboard.
@@ -259,8 +234,7 @@ const BootstrapSlice = createSlice({
 
                 if (payload.advanceRevision) {
                     state.configRevision = (state.configRevision ?? 0) + 1;
-                    state.configAuthorityFenceRevision =
-                        (state.configAuthorityFenceRevision ?? 0) + 1;
+                    state.configAuthorityFenceRevision = (state.configAuthorityFenceRevision ?? 0) + 1;
                 }
                 if (payload.diagnostics !== undefined) {
                     const diagnostics = payload.diagnostics;
@@ -278,48 +252,43 @@ const BootstrapSlice = createSlice({
                     state.configAuthorityRereadInFlight &&
                     state.configAuthorityRereadTargetGeneration != null &&
                     state.configAuthorityRereadTargetRevision != null;
-                const targetGeneration = action.payload.reason === 'generation'
-                    ? action.payload.targetGeneration
-                    : preserveExistingTarget
-                        ? state.configAuthorityRereadTargetGeneration ?? null
-                        : null;
-                const targetRevision = action.payload.reason === 'generation'
-                    ? action.payload.targetRevision
-                    : preserveExistingTarget
-                        ? state.configAuthorityRereadTargetRevision ?? null
-                        : null;
+                const targetGeneration =
+                    action.payload.reason === 'generation'
+                        ? action.payload.targetGeneration
+                        : preserveExistingTarget
+                          ? (state.configAuthorityRereadTargetGeneration ?? null)
+                          : null;
+                const targetRevision =
+                    action.payload.reason === 'generation'
+                        ? action.payload.targetRevision
+                        : preserveExistingTarget
+                          ? (state.configAuthorityRereadTargetRevision ?? null)
+                          : null;
                 if (
                     state.configAuthorityRereadInFlight &&
                     action.payload.reason === 'generation' &&
                     state.configAuthorityRereadTargetGeneration === targetGeneration &&
                     targetRevision !== null &&
                     targetRevision <= (state.configAuthorityRereadTargetRevision ?? -1)
-                ) return;
+                )
+                    return;
 
-                state.configAuthorityRereadRevision =
-                    (state.configAuthorityRereadRevision ?? 0) + 1;
+                state.configAuthorityRereadRevision = (state.configAuthorityRereadRevision ?? 0) + 1;
                 state.configAuthorityRereadInFlight = true;
                 state.configAuthorityRereadTargetGeneration = targetGeneration;
                 state.configAuthorityRereadTargetRevision = targetRevision;
                 // Fence startup/retry reads without changing the accepted-event revision retained
                 // only for the exact-404 legacy setup-confirmation compatibility path.
-                state.configAuthorityFenceRevision =
-                    (state.configAuthorityFenceRevision ?? 0) + 1;
+                state.configAuthorityFenceRevision = (state.configAuthorityFenceRevision ?? 0) + 1;
             })
             .addCase(configAuthorityRereadSettled, (state, action) => {
-                if (
-                    (state.configAuthorityRereadRevision ?? 0) !==
-                    action.payload.requestRevision
-                ) return;
+                if ((state.configAuthorityRereadRevision ?? 0) !== action.payload.requestRevision) return;
                 state.configAuthorityRereadInFlight = false;
                 state.configAuthorityRereadTargetGeneration = null;
                 state.configAuthorityRereadTargetRevision = null;
             })
             .addCase(configAuthorityRereadFailed, (state, action) => {
-                if (
-                    (state.configAuthorityRereadRevision ?? 0) !==
-                    action.payload.requestRevision
-                ) return;
+                if ((state.configAuthorityRereadRevision ?? 0) !== action.payload.requestRevision) return;
                 const diagnostic = [
                     'startup.config.authority_reread_timed_out',
                     'startup.config.authority_reread_failed',
@@ -339,10 +308,7 @@ const BootstrapSlice = createSlice({
             .addCase(addAlert, (state, action) => {
                 if (!state.liveAlertTracking) return;
                 const { id, timestamp } = action.payload;
-                if (
-                    (typeof id !== 'string' && typeof id !== 'number') ||
-                    !(timestamp instanceof Date)
-                ) return;
+                if ((typeof id !== 'string' && typeof id !== 'number') || !(timestamp instanceof Date)) return;
 
                 const markers = state.liveAlertMarkers ?? [];
                 const existing = markers.find(marker => marker.id === id);
@@ -352,7 +318,7 @@ const BootstrapSlice = createSlice({
                 const revision = (state.liveAlertRevision ?? 0) + 1;
                 state.liveAlertRevision = revision;
                 markers.push({ id, revision, timestamp: timestamp.getTime() });
-                markers.sort((a, b) => a.timestamp > b.timestamp ? -1 : 1);
+                markers.sort((a, b) => (a.timestamp > b.timestamp ? -1 : 1));
                 state.liveAlertMarkers = markers.slice(0, MAX_TRACKED_LIVE_ALERTS);
             })
             .addCase(addAllAlerts, (state, action) => {
@@ -364,13 +330,14 @@ const BootstrapSlice = createSlice({
                         (typeof id !== 'string' && typeof id !== 'number') ||
                         !(timestamp instanceof Date) ||
                         markers.some(marker => marker.id === id)
-                    ) continue;
+                    )
+                        continue;
                     // Full-list/startup additions affect visibility but are not live arrivals.
                     markers.push({ id, timestamp: timestamp.getTime() });
                     added += 1;
                 }
                 if (added > 0) {
-                    markers.sort((a, b) => a.timestamp > b.timestamp ? -1 : 1);
+                    markers.sort((a, b) => (a.timestamp > b.timestamp ? -1 : 1));
                     state.liveAlertMarkers = markers.slice(0, MAX_TRACKED_LIVE_ALERTS);
                 }
             })
@@ -386,12 +353,8 @@ const {
     alertsRefreshTrackingStopped,
     alertsRevisionAdvanced
 } = BootstrapSlice.actions;
-export const {
-    resourcesStarted,
-    resourceSucceeded,
-    resourceFailed,
-    resourceDiagnosticReported
-} = BootstrapSlice.actions;
+export const { resourcesStarted, resourceSucceeded, resourceFailed, resourceDiagnosticReported } =
+    BootstrapSlice.actions;
 
 interface BootstrapRootState {
     bootstrap: BootstrapState;
@@ -405,91 +368,102 @@ interface BootstrapRootState {
  * flight. Invalid snapshots are diagnosed without advancing the revision, so they cannot fence a
  * valid startup response.
  */
-export const acceptLiveConfigSnapshot = (
-    snapshot: unknown
-): ThunkAction<void, BootstrapRootState, unknown, UnknownAction> => (dispatch, getState) => {
-    // A v2 daemon deliberately emits the legacy event too during the compatibility window. Once
-    // versioned authority exists, do not parse or apply that unversioned duplicate.
-    if (getState().bootstrap.configAuthorityMode === 'versioned') return;
-    try {
-        const parsed = parseLegacyConfigSnapshot(snapshot);
-        const diagnostics = parsed.quarantinedKeys.length > 0
-            ? [summarizeQuarantinedConfigKeys(parsed.quarantinedKeys, 'config-update')]
-            : [];
+export const acceptLiveConfigSnapshot =
+    (snapshot: unknown): ThunkAction<void, BootstrapRootState, unknown, UnknownAction> =>
+    (dispatch, getState) => {
+        // A v2 daemon deliberately emits the legacy event too during the compatibility window. Once
+        // versioned authority exists, do not parse or apply that unversioned duplicate.
+        if (getState().bootstrap.configAuthorityMode === 'versioned') return;
+        try {
+            const parsed = parseLegacyConfigSnapshot(snapshot);
+            const diagnostics =
+                parsed.quarantinedKeys.length > 0
+                    ? [summarizeQuarantinedConfigKeys(parsed.quarantinedKeys, 'config-update')]
+                    : [];
 
-        dispatch(serverConfigSnapshotReceived({
-            mode: 'legacy',
-            items: configItems(parsed.values),
-            advanceRevision: true,
-            diagnostics
-        }));
-        if (getState().bootstrap.configAuthorityRereadInFlight) {
-            // During the one-way legacy-to-v2 recovery window, an already captured v2 GET must not
-            // overwrite this newer compatibility event. Supersede it and require a fresh strict read.
-            dispatch(configAuthorityRereadRequested({ reason: 'commit' }));
+            dispatch(
+                serverConfigSnapshotReceived({
+                    mode: 'legacy',
+                    items: configItems(parsed.values),
+                    advanceRevision: true,
+                    diagnostics
+                })
+            );
+            if (getState().bootstrap.configAuthorityRereadInFlight) {
+                // During the one-way legacy-to-v2 recovery window, an already captured v2 GET must not
+                // overwrite this newer compatibility event. Supersede it and require a fresh strict read.
+                dispatch(configAuthorityRereadRequested({ reason: 'commit' }));
+            }
+        } catch {
+            dispatch(
+                resourceDiagnosticReported({
+                    resource: 'config',
+                    diagnostic: 'startup.config.invalid_update_ignored'
+                })
+            );
         }
-    } catch {
-        dispatch(resourceDiagnosticReported({
-            resource: 'config',
-            diagnostic: 'startup.config.invalid_update_ignored'
-        }));
-    }
-};
+    };
 
 /** Admit one strictly parsed v2 event without comparing revisions across daemon generations. */
-export const acceptLiveVersionedConfigSnapshot = (
-    snapshot: ConfigSnapshotResult
-): ThunkAction<void, BootstrapRootState, unknown, UnknownAction> => (dispatch, getState) => {
-    const current = getState().bootstrap.configAuthority;
-    if (
-        getState().bootstrap.configAuthorityMode === 'versioned' &&
-        current
-    ) {
-        if (current.generation !== snapshot.authority.generation) {
-            dispatch(configAuthorityRereadRequested({
-                reason: 'generation',
-                targetGeneration: snapshot.authority.generation,
-                targetRevision: snapshot.authority.revision
-            }));
-            return;
+export const acceptLiveVersionedConfigSnapshot =
+    (snapshot: ConfigSnapshotResult): ThunkAction<void, BootstrapRootState, unknown, UnknownAction> =>
+    (dispatch, getState) => {
+        const current = getState().bootstrap.configAuthority;
+        if (getState().bootstrap.configAuthorityMode === 'versioned' && current) {
+            if (current.generation !== snapshot.authority.generation) {
+                dispatch(
+                    configAuthorityRereadRequested({
+                        reason: 'generation',
+                        targetGeneration: snapshot.authority.generation,
+                        targetRevision: snapshot.authority.revision
+                    })
+                );
+                return;
+            }
+            if (snapshot.authority.revision <= current.revision) return;
         }
-        if (snapshot.authority.revision <= current.revision) return;
-    }
 
-    try {
-        const parsed = parseLegacyConfigSnapshot(snapshot.config);
-        const diagnostics = parsed.quarantinedKeys.length > 0
-            ? [summarizeQuarantinedConfigKeys(parsed.quarantinedKeys, 'config-snapshot')]
-            : [];
-        dispatch(serverConfigSnapshotReceived({
-            mode: 'versioned',
-            authority: snapshot.authority,
-            items: configItems(parsed.values),
-            advanceRevision: true,
-            allowGenerationChange: false,
-            diagnostics
-        }));
-        const accepted = getState().bootstrap;
-        if (
-            accepted.configAuthorityRereadInFlight &&
-            accepted.configAuthority?.generation === snapshot.authority.generation &&
-            accepted.configAuthority.revision === snapshot.authority.revision
-        ) {
-            // Supersede any older commit or cross-generation GET. Otherwise its delayed response
-            // could replace this newer same-generation event after the event was already accepted.
-            dispatch(configAuthorityRereadRequested({
-                reason: 'generation',
-                targetGeneration: snapshot.authority.generation,
-                targetRevision: snapshot.authority.revision
-            }));
+        try {
+            const parsed = parseLegacyConfigSnapshot(snapshot.config);
+            const diagnostics =
+                parsed.quarantinedKeys.length > 0
+                    ? [summarizeQuarantinedConfigKeys(parsed.quarantinedKeys, 'config-snapshot')]
+                    : [];
+            dispatch(
+                serverConfigSnapshotReceived({
+                    mode: 'versioned',
+                    authority: snapshot.authority,
+                    items: configItems(parsed.values),
+                    advanceRevision: true,
+                    allowGenerationChange: false,
+                    diagnostics
+                })
+            );
+            const accepted = getState().bootstrap;
+            if (
+                accepted.configAuthorityRereadInFlight &&
+                accepted.configAuthority?.generation === snapshot.authority.generation &&
+                accepted.configAuthority.revision === snapshot.authority.revision
+            ) {
+                // Supersede any older commit or cross-generation GET. Otherwise its delayed response
+                // could replace this newer same-generation event after the event was already accepted.
+                dispatch(
+                    configAuthorityRereadRequested({
+                        reason: 'generation',
+                        targetGeneration: snapshot.authority.generation,
+                        targetRevision: snapshot.authority.revision
+                    })
+                );
+            }
+        } catch {
+            dispatch(
+                resourceDiagnosticReported({
+                    resource: 'config',
+                    diagnostic: 'startup.config.invalid_versioned_update_ignored'
+                })
+            );
         }
-    } catch {
-        dispatch(resourceDiagnosticReported({
-            resource: 'config',
-            diagnostic: 'startup.config.invalid_versioned_update_ignored'
-        }));
-    }
-};
+    };
 
 export const selectBootstrapPhase = (state: BootstrapRootState): BootstrapPhase => {
     const resources = state.bootstrap.resources;
@@ -504,17 +478,15 @@ export const selectBootstrapPhase = (state: BootstrapRootState): BootstrapPhase 
 
 export const selectFailedBootstrapResources = createSelector(
     [(state: BootstrapRootState) => state.bootstrap.resources],
-    resources => BOOTSTRAP_RESOURCES.filter(
-        resource => resources[resource].status === 'retryable-error'
-    )
+    resources => BOOTSTRAP_RESOURCES.filter(resource => resources[resource].status === 'retryable-error')
 );
 
 export const selectProblemBootstrapResources = createSelector(
     [(state: BootstrapRootState) => state.bootstrap.resources],
-    resources => BOOTSTRAP_RESOURCES.filter(resource =>
-        resources[resource].status === 'retryable-error' ||
-        resources[resource].status === 'degraded'
-    )
+    resources =>
+        BOOTSTRAP_RESOURCES.filter(
+            resource => resources[resource].status === 'retryable-error' || resources[resource].status === 'degraded'
+        )
 );
 
 const projectAlerts = (alerts: readonly AdminAlert[]): NotificationItem[] =>
@@ -538,10 +510,7 @@ const throwIfSuperseded = (isCurrent?: () => boolean): void => {
     if (isCurrent && !isCurrent()) throw new BootstrapResourceSupersededError();
 };
 
-const readAlerts = async (
-    signal?: AbortSignal,
-    isCurrent?: () => boolean
-): Promise<NotificationItem[]> => {
+const readAlerts = async (signal?: AbortSignal, isCurrent?: () => boolean): Promise<NotificationItem[]> => {
     const alerts = await getAlerts();
     throwIfCancelled(signal);
     throwIfSuperseded(isCurrent);
@@ -564,39 +533,42 @@ const applyAlerts = (
  * Refresh from the live event without letting an older startup read later replace its data or
  * status. The event itself carries no snapshot, so authority advances only after the GET validates.
  */
-export const refreshAlertsFromEvent = (
-): ThunkAction<Promise<void>, BootstrapRootState, unknown, UnknownAction> => async (dispatch, getState) => {
-    dispatch(alertsRefreshTrackingStarted(
-        (getState().notificationStore?.notifications ?? []).map(({ id, timestamp }) => ({
-            id,
-            timestamp: timestamp.getTime()
-        }))
-    ));
-    const requestRevision = getState().bootstrap.alertsRefreshRequestRevision ?? 0;
-    const startingLiveAlertRevision = getState().bootstrap.liveAlertRevision ?? 0;
-    const isCurrentRequest = (): boolean =>
-        (getState().bootstrap.alertsRefreshRequestRevision ?? 0) === requestRevision;
-
-    try {
-        const items = await readAlerts();
-        if (!isCurrentRequest()) return;
-        const liveAlertIds = new Set(
-            (getState().bootstrap.liveAlertMarkers ?? [])
-                .filter(marker => (marker.revision ?? 0) > startingLiveAlertRevision)
-                .map(marker => marker.id)
+export const refreshAlertsFromEvent =
+    (): ThunkAction<Promise<void>, BootstrapRootState, unknown, UnknownAction> => async (dispatch, getState) => {
+        dispatch(
+            alertsRefreshTrackingStarted(
+                (getState().notificationStore?.notifications ?? []).map(({ id, timestamp }) => ({
+                    id,
+                    timestamp: timestamp.getTime()
+                }))
+            )
         );
-        const preservedItems = (getState().notificationStore?.notifications ?? [])
-            .filter(item => liveAlertIds.has(item.id));
-        dispatch(alertsRevisionAdvanced());
-        dispatch(alertsRefreshTrackingStopped());
-        applyAlerts(dispatch, items, true, preservedItems);
-        dispatch(resourceSucceeded({ resource: 'alerts' }));
-    } catch {
-        if (!isCurrentRequest()) return;
-        dispatch(alertsRefreshTrackingStopped());
-        dispatch(resourceFailed({ resource: 'alerts', error: RESOURCE_ERRORS.alerts }));
-    }
-};
+        const requestRevision = getState().bootstrap.alertsRefreshRequestRevision ?? 0;
+        const startingLiveAlertRevision = getState().bootstrap.liveAlertRevision ?? 0;
+        const isCurrentRequest = (): boolean =>
+            (getState().bootstrap.alertsRefreshRequestRevision ?? 0) === requestRevision;
+
+        try {
+            const items = await readAlerts();
+            if (!isCurrentRequest()) return;
+            const liveAlertIds = new Set(
+                (getState().bootstrap.liveAlertMarkers ?? [])
+                    .filter(marker => (marker.revision ?? 0) > startingLiveAlertRevision)
+                    .map(marker => marker.id)
+            );
+            const preservedItems = (getState().notificationStore?.notifications ?? []).filter(item =>
+                liveAlertIds.has(item.id)
+            );
+            dispatch(alertsRevisionAdvanced());
+            dispatch(alertsRefreshTrackingStopped());
+            applyAlerts(dispatch, items, true, preservedItems);
+            dispatch(resourceSucceeded({ resource: 'alerts' }));
+        } catch {
+            if (!isCurrentRequest()) return;
+            dispatch(alertsRefreshTrackingStopped());
+            dispatch(resourceFailed({ resource: 'alerts', error: RESOURCE_ERRORS.alerts }));
+        }
+    };
 
 type BootstrapLoader = (
     dispatch: Dispatch<UnknownAction>,
@@ -624,17 +596,17 @@ const LOADERS: Record<BootstrapResource, BootstrapLoader> = {
             throwIfSuperseded(isCurrent);
             if (getState().bootstrap.configAuthorityMode === 'versioned') {
                 // eslint-disable-next-line preserve-caught-error -- Do not retain old-daemon response text across this fixed privacy boundary.
-                throw new Error(
-                    'versioned configuration authority is already established'
-                );
+                throw new Error('versioned configuration authority is already established');
             }
             const parsedLegacy = parseLegacyConfigSnapshot(legacySnapshot);
             throwIfSuperseded(isCurrent);
-            dispatch(serverConfigSnapshotReceived({
-                mode: 'legacy',
-                items: configItems(parsedLegacy.values),
-                advanceRevision: false
-            }));
+            dispatch(
+                serverConfigSnapshotReceived({
+                    mode: 'legacy',
+                    items: configItems(parsedLegacy.values),
+                    advanceRevision: false
+                })
+            );
             return parsedLegacy.quarantinedKeys.length > 0
                 ? [summarizeQuarantinedConfigKeys(parsedLegacy.quarantinedKeys)]
                 : [];
@@ -655,25 +627,27 @@ const LOADERS: Record<BootstrapResource, BootstrapLoader> = {
         const current = getState().bootstrap.configAuthority;
         if (getState().bootstrap.configAuthorityMode === 'versioned' && current) {
             if (current.generation !== snapshot.authority.generation) {
-                dispatch(configAuthorityRereadRequested({
-                    reason: 'generation',
-                    targetGeneration: snapshot.authority.generation,
-                    targetRevision: snapshot.authority.revision
-                }));
+                dispatch(
+                    configAuthorityRereadRequested({
+                        reason: 'generation',
+                        targetGeneration: snapshot.authority.generation,
+                        targetRevision: snapshot.authority.revision
+                    })
+                );
                 throw new BootstrapResourceSupersededError();
             }
             if (snapshot.authority.revision <= current.revision) return [];
         }
-        dispatch(serverConfigSnapshotReceived({
-            mode: 'versioned',
-            authority: snapshot.authority,
-            items: configItems(parsed.values),
-            advanceRevision: false,
-            allowGenerationChange: false
-        }));
-        return parsed.quarantinedKeys.length > 0
-            ? [summarizeQuarantinedConfigKeys(parsed.quarantinedKeys)]
-            : [];
+        dispatch(
+            serverConfigSnapshotReceived({
+                mode: 'versioned',
+                authority: snapshot.authority,
+                items: configItems(parsed.values),
+                advanceRevision: false,
+                allowGenerationChange: false
+            })
+        );
+        return parsed.quarantinedKeys.length > 0 ? [summarizeQuarantinedConfigKeys(parsed.quarantinedKeys)] : [];
     },
     devices: async (dispatch, signal) => {
         const devices = await getDevices();
@@ -688,6 +662,9 @@ const LOADERS: Record<BootstrapResource, BootstrapLoader> = {
         return [];
     },
     webhooks: async (dispatch, signal) => {
+        // Webhook administration is intentionally desktop-only. A remote browser has no preload
+        // bridge, so treat this resource as inapplicable instead of showing a false startup failure.
+        if (!isAdminRouteBridgeAvailable()) return [];
         const webhooks = await listWebhooks();
         throwIfCancelled(signal);
         dispatch(replaceAllWebhooks(webhooks));
@@ -726,10 +703,7 @@ const loadWithDeadline = async (
     });
 
     try {
-        return await Promise.race([
-            LOADERS[resource](dispatch, controller.signal, isCurrent, getState),
-            timeout
-        ]);
+        return await Promise.race([LOADERS[resource](dispatch, controller.signal, isCurrent, getState), timeout]);
     } finally {
         if (timeoutId !== undefined) clearTimeout(timeoutId);
     }
@@ -740,73 +714,82 @@ const loadWithDeadline = async (
  * Calling the default bootstrap twice is a no-op after the first synchronous `resourcesStarted`
  * action, which makes React Strict Mode safe without a module-global promise.
  */
-export const bootstrapApplication = (
-    requestedResources?: readonly BootstrapResource[],
-    timeoutMs = BOOTSTRAP_RESOURCE_TIMEOUT_MS
-): ThunkAction<Promise<void>, BootstrapRootState, unknown, UnknownAction> => async (dispatch, getState) => {
-    // An event can fail one resource before React mounts. In that case the aggregate phase is no
-    // longer `idle`, but the untouched resources still need their first load. Checking the
-    // individual states also keeps Strict Mode safe: the first dispatch marks every idle resource
-    // synchronously, so the replay has nothing left to start.
-    if (
-        !requestedResources &&
-        !BOOTSTRAP_RESOURCES.some(resource => getState().bootstrap.resources[resource].status === 'idle')
-    ) return;
+export const bootstrapApplication =
+    (
+        requestedResources?: readonly BootstrapResource[],
+        timeoutMs = BOOTSTRAP_RESOURCE_TIMEOUT_MS
+    ): ThunkAction<Promise<void>, BootstrapRootState, unknown, UnknownAction> =>
+    async (dispatch, getState) => {
+        // An event can fail one resource before React mounts. In that case the aggregate phase is no
+        // longer `idle`, but the untouched resources still need their first load. Checking the
+        // individual states also keeps Strict Mode safe: the first dispatch marks every idle resource
+        // synchronously, so the replay has nothing left to start.
+        if (
+            !requestedResources &&
+            !BOOTSTRAP_RESOURCES.some(resource => getState().bootstrap.resources[resource].status === 'idle')
+        )
+            return;
 
-    const requested = [...new Set(requestedResources ?? BOOTSTRAP_RESOURCES.filter(resource => {
-        const status = getState().bootstrap.resources[resource].status;
-        return status === 'idle' || status === 'retryable-error';
-    }))];
-    const eligible = requested.filter(resource => {
-        const current = getState().bootstrap.resources[resource];
-        return current.status !== 'loading' && !current.retrying;
-    });
-    if (eligible.length === 0) return;
+        const requested = [
+            ...new Set(
+                requestedResources ??
+                    BOOTSTRAP_RESOURCES.filter(resource => {
+                        const status = getState().bootstrap.resources[resource].status;
+                        return status === 'idle' || status === 'retryable-error';
+                    })
+            )
+        ];
+        const eligible = requested.filter(resource => {
+            const current = getState().bootstrap.resources[resource];
+            return current.status !== 'loading' && !current.retrying;
+        });
+        if (eligible.length === 0) return;
 
-    const startingConfigFenceRevision = eligible.includes('config')
-        ? getState().bootstrap.configAuthorityFenceRevision ?? 0
-        : undefined;
-    const startingAlertsRevision = eligible.includes('alerts')
-        ? getState().bootstrap.alertsRevision ?? 0
-        : undefined;
-    dispatch(resourcesStarted(eligible));
-    await Promise.all(eligible.map(async resource => {
-        const startingRevision = resource === 'config'
-            ? startingConfigFenceRevision
-            : resource === 'alerts' ? startingAlertsRevision : undefined;
-        const isCurrent = startingRevision === undefined
-            ? undefined
-            : () => {
-                const currentRevision = resource === 'config'
-                    ? getState().bootstrap.configAuthorityFenceRevision ?? 0
-                    : getState().bootstrap.alertsRevision ?? 0;
-                return currentRevision === startingRevision;
-            };
+        const startingConfigFenceRevision = eligible.includes('config')
+            ? (getState().bootstrap.configAuthorityFenceRevision ?? 0)
+            : undefined;
+        const startingAlertsRevision = eligible.includes('alerts')
+            ? (getState().bootstrap.alertsRevision ?? 0)
+            : undefined;
+        dispatch(resourcesStarted(eligible));
+        await Promise.all(
+            eligible.map(async resource => {
+                const startingRevision =
+                    resource === 'config'
+                        ? startingConfigFenceRevision
+                        : resource === 'alerts'
+                          ? startingAlertsRevision
+                          : undefined;
+                const isCurrent =
+                    startingRevision === undefined
+                        ? undefined
+                        : () => {
+                              const currentRevision =
+                                  resource === 'config'
+                                      ? (getState().bootstrap.configAuthorityFenceRevision ?? 0)
+                                      : (getState().bootstrap.alertsRevision ?? 0);
+                              return currentRevision === startingRevision;
+                          };
 
-        try {
-            const diagnostics = await loadWithDeadline(
-                resource,
-                dispatch,
-                timeoutMs,
-                getState,
-                isCurrent
-            );
-            if (isCurrent && !isCurrent()) return;
-            dispatch(resourceSucceeded({ resource, diagnostics }));
-        } catch (error) {
-            if (
-                error instanceof BootstrapResourceSupersededError ||
-                (isCurrent && !isCurrent())
-            ) return;
-            dispatch(resourceFailed({
-                resource,
-                error: RESOURCE_ERRORS[resource],
-                diagnostic: error instanceof BootstrapResourceTimeoutError
-                    ? `startup.${resource}.timed_out`
-                    : undefined
-            }));
-        }
-    }));
-};
+                try {
+                    const diagnostics = await loadWithDeadline(resource, dispatch, timeoutMs, getState, isCurrent);
+                    if (isCurrent && !isCurrent()) return;
+                    dispatch(resourceSucceeded({ resource, diagnostics }));
+                } catch (error) {
+                    if (error instanceof BootstrapResourceSupersededError || (isCurrent && !isCurrent())) return;
+                    dispatch(
+                        resourceFailed({
+                            resource,
+                            error: RESOURCE_ERRORS[resource],
+                            diagnostic:
+                                error instanceof BootstrapResourceTimeoutError
+                                    ? `startup.${resource}.timed_out`
+                                    : undefined
+                        })
+                    );
+                }
+            })
+        );
+    };
 
 export default BootstrapSlice.reducer;

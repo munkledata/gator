@@ -204,7 +204,9 @@ const SendResultEnvelopeSchema = successEnvelope(
     ])
 );
 
-const GroupIconResultEnvelopeSchema = successEnvelope(z.object({ updated: z.literal(true) }).strict());
+const GroupIconResultEnvelopeSchema = successEnvelope(
+    z.object({ updated: z.literal(true), guid: z.string().min(1), operation: z.literal("set") }).strict()
+);
 
 export const HealthResponseSchema = z
     .object({
@@ -326,7 +328,7 @@ export const MANUAL_ROUTE_CONTRACTS: readonly ManualRouteContract[] = [
         path: "/api/v1/message/attachment/upload",
         summary: "Send a streamed attachment",
         description:
-            "Stages one multipart file to disk. RCS supports one nonempty text field alongside media but rejects reply metadata. The retained iMessage path accepts reply metadata but rejects attachment text and returns unavailable while the trusted helper transport is retired. Routing fields must precede the file.",
+            "Stages one multipart file to disk. RCS supports one nonempty text field alongside media but rejects reply metadata. Separately gated iMessage slices accept one JPEG/PNG image or PDF up to 10 MiB in an existing one-to-one chat, with a required tempGuid. Bounded plain caption text requires its own live helper capability; subject, reply, and audio fields remain unavailable. PDF also requires its separate capability. Routing fields must precede the file.",
         security: "authenticated",
         networkScope: "all-api-listeners",
         requestBody: {
@@ -352,7 +354,7 @@ export const MANUAL_ROUTE_CONTRACTS: readonly ManualRouteContract[] = [
                         `Legacy attachment subject; when RCS-routed it is media text and shares the ${ATTACHMENT_TEXT_MAX_UTF8_BYTES}-byte limit.`
                     ).optional(),
                     text: AttachmentTextSchema.describe(
-                        `RCS media text, limited to ${ATTACHMENT_TEXT_MAX_UTF8_BYTES} UTF-8 bytes.`
+                        `RCS media text or separately gated narrow iMessage JPEG/PNG/PDF caption, limited to ${ATTACHMENT_TEXT_MAX_UTF8_BYTES} UTF-8 bytes.`
                     ).optional(),
                     selectedMessageGuid: AttachmentReplyGuidSchema.describe(
                         "iMessage reply target; unsupported for RCS media."
@@ -412,6 +414,7 @@ export const MANUAL_ROUTE_CONTRACTS: readonly ManualRouteContract[] = [
             },
             standardJsonError(400, "The multipart request, routing fields, filename, or idempotency key is invalid."),
             ...authenticatedErrors,
+            standardJsonError(404, "The one-to-one iMessage chat does not exist."),
             standardJsonError(409, "The idempotency key was already used for different content."),
             standardJsonError(413, "The file or configured staging budget is too large."),
             standardJsonError(500, "Attachment dispatch failed or has an unknown outcome."),
@@ -422,9 +425,9 @@ export const MANUAL_ROUTE_CONTRACTS: readonly ManualRouteContract[] = [
         operationId: "set-chat-group-icon",
         method: "POST",
         path: "/api/v1/chat/:guid/icon",
-        summary: "Retired/unavailable: setting an iMessage group icon requires the Private API helper",
+        summary: "Set the photo for one proven existing iMessage group",
         description:
-            "Retains the authenticated multipart compatibility route, but the current product packages and starts no Private API helper and cannot apply the staged icon.",
+            "Accepts exactly one JPEG/PNG `icon` and one durable `tempGuid` only while the dedicated live helper capability is available.",
         security: "authenticated",
         networkScope: "all-api-listeners",
         parameters: [
@@ -432,14 +435,14 @@ export const MANUAL_ROUTE_CONTRACTS: readonly ManualRouteContract[] = [
         ],
         requestBody: {
             mediaType: "multipart/form-data",
-            schema: z.object({ name: z.string().min(1).optional(), file: z.string() }).strict(),
-            binaryProperties: ["file"],
-            example: { name: "group.png", file: "(binary)" }
+            schema: z.object({ tempGuid: z.string().min(1), icon: z.string() }).strict(),
+            binaryProperties: ["icon"],
+            example: { tempGuid: "group-photo-attempt-1", icon: "(binary)" }
         },
         responses: [
             {
                 status: 200,
-                description: "Legacy success schema retained for wire compatibility; unavailable in this build.",
+                description: "The exact group-photo update was acknowledged.",
                 content: [
                     {
                         mediaType: "application/json",
@@ -447,11 +450,34 @@ export const MANUAL_ROUTE_CONTRACTS: readonly ManualRouteContract[] = [
                     }
                 ]
             },
-            standardJsonError(400, "The multipart request or decoded image is invalid."),
+            {
+                status: 400,
+                description:
+                    "The multipart request, decoded image, retry key, or exact iMessage group proof is invalid, or the target is an unsupported RCS chat.",
+                content: [
+                    {
+                        mediaType: "application/json",
+                        zodSchema: failureEnvelope(400, ResponseMessage.BAD_REQUEST),
+                        example: {
+                            status: 400,
+                            message: ResponseMessage.BAD_REQUEST,
+                            error: {
+                                type: "unsupported_rcs_action",
+                                retryable: false,
+                                message: "This action is not supported for RCS."
+                            }
+                        }
+                    }
+                ]
+            },
             ...authenticatedErrors,
+            standardJsonError(
+                409,
+                "The retry key conflicts, the helper rejected the command, or the outcome is unknown."
+            ),
             standardJsonError(413, "The image exceeds the configured size limit."),
-            standardJsonError(500, "The retired Private API helper is unavailable."),
-            standardJsonError(503, "Upload staging or capacity is temporarily unavailable.")
+            standardJsonError(500, "An unexpected upload failure occurred."),
+            standardJsonError(503, "Durable retry protection, the helper, upload staging, or capacity is unavailable.")
         ]
     },
     {

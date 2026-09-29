@@ -34,6 +34,10 @@ const snapshot = (overrides: Partial<StatsSnapshotV1> = {}): StatsSnapshotV1 => 
     messageCount: 1200,
     imageCount: 23,
     videoCount: 7,
+    chatCount: 14,
+    handleCount: 28,
+    attachmentCount: 36,
+    locationCount: 4,
     topGroup: "Family Chat",
     bestFriend: "Ada",
     ...overrides
@@ -75,9 +79,18 @@ describe("StatsSnapshotCards", () => {
         expect(await screen.findByText("1.2k")).toBeInTheDocument();
         expect(screen.getByText("23")).toBeInTheDocument();
         expect(screen.getByText("7")).toBeInTheDocument();
+        expect(screen.getByText("14")).toBeInTheDocument();
+        expect(screen.getByText("28")).toBeInTheDocument();
+        expect(screen.getByText("36")).toBeInTheDocument();
+        expect(screen.getByText("4")).toBeInTheDocument();
         expect(screen.getByText("Family Chat")).toBeInTheDocument();
         expect(screen.getByText("Ada")).toBeInTheDocument();
-        expect(screen.getAllByText(/Total Messages|Top Group|Best Friend|Total Pictures|Total Videos/)).toHaveLength(5);
+        expect(
+            screen.getAllByText(
+                /Total Messages|Top Group|Best Friend|Total Pictures|Total Videos|Chats|iMessage Numbers|Attachments|Locations/
+            )
+        ).toHaveLength(9);
+        expect(screen.queryByText("Daily Messages")).not.toBeInTheDocument();
         expect(getStatisticsSnapshotMock).toHaveBeenCalledOnce();
         expect(getStatisticsSnapshotMock).toHaveBeenCalledWith("30-days");
         expect(rawRequestMock).not.toHaveBeenCalled();
@@ -124,6 +137,10 @@ describe("StatsSnapshotCards", () => {
                     messageCount: 1,
                     imageCount: 2,
                     videoCount: 3,
+                    chatCount: 4,
+                    handleCount: 5,
+                    attachmentCount: 6,
+                    locationCount: 7,
                     topGroup: "Today Group",
                     bestFriend: "Today Friend"
                 })

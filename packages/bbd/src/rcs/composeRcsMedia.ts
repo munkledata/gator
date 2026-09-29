@@ -16,6 +16,8 @@ export interface RcsMediaCompositionOptions {
     sidecar: RcsMediaSource;
     /** Live bridge gate shared with the rest of the RCS runtime. */
     enabled: () => boolean;
+    /** Exact pairing epoch currently admitted by the process-local identity gate. */
+    currentProviderEpoch: () => string | undefined;
     /** Owner-only directory containing decrypted, bounded media bytes. */
     cacheDir: string;
     logger: Logger;
@@ -34,7 +36,7 @@ export function composeRcsMedia(options: RcsMediaCompositionOptions): RcsMediaCo
     const mediaCache = new RcsMediaCache({
         cacheDir: options.cacheDir,
         sidecar: options.sidecar,
-        lookup: mediaID => options.cache.getAttachmentByMediaId(mediaID),
+        lookup: (messageId, mediaID) => options.cache.getAttachment(messageId, mediaID),
         logger: options.logger
     });
     const retentionService = new RcsRetentionService({
@@ -57,6 +59,7 @@ export function composeRcsMedia(options: RcsMediaCompositionOptions): RcsMediaCo
                 cache: options.cache,
                 mediaCache,
                 enabled: options.enabled,
+                currentProviderEpoch: options.currentProviderEpoch,
                 auth,
                 logger: options.logger
             })

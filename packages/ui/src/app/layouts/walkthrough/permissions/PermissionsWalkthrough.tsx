@@ -19,6 +19,12 @@ export const PermissionsWalkthrough = (): React.JSX.Element => {
                     The permission check below reports this Mac&apos;s current status. Full Disk Access must pass before
                     Gator can read or serve iMessage data.
                 </Text>
+                <Text fz='md' mt={20}>
+                    Contacts access is optional and requested separately. After setup, open Contacts in this desktop
+                    app, choose Permissions &gt; Request Permission, and approve the macOS prompt. If access was denied,
+                    enable Gator in System Settings &gt; Privacy &amp; Security &gt; Contacts, then refresh the status.
+                    Phones and remote browsers cannot open this Mac privacy prompt.
+                </Text>
                 <Box my={12} />
                 <PermissionRequirements />
                 <SectionTitle my={20}>Quick Guide</SectionTitle>

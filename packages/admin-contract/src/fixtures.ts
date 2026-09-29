@@ -253,8 +253,12 @@ export const STATISTICS_SNAPSHOT_FIXTURE = canonicalFixture(StatisticsSnapshotRe
     range: "30-days",
     after: 1_786_000_000_000,
     messageCount: 1_200,
+    chatCount: 42,
+    handleCount: 86,
+    attachmentCount: 35,
     imageCount: 23,
     videoCount: 7,
+    locationCount: 5,
     topGroup: "Family Chat",
     bestFriend: "Ada"
 });
@@ -381,21 +385,22 @@ export const PERMISSIONS_SUCCESS_FIXTURE = canonicalFixture(PermissionsResultSch
 
 export const PRIVATE_API_REQUIREMENTS_SUCCESS_FIXTURE = canonicalFixture(PrivateApiRequirementsResultSchema, [
     {
-        name: "Trusted helper available",
+        name: "Broad iMessage mutation helper available",
         pass: false,
         solution:
-            "Private API helpers are retired in this build because no source-complete payload is approved. Use the supported fallbacks."
+            "Only isolated availability, one-to-one plain new-chat, and existing-chat JPEG/PNG/PDF attachment upload have separate admission gates; all other helper mutation commands remain disconnected."
     },
     {
-        name: "Private API enabled with trusted helper",
+        name: "Broad Private API mutation mode enabled",
         pass: false,
         solution:
-            "The retired helper cannot be enabled; an older saved toggle has no injection target and may be turned off."
+            "The retired mutation mode cannot be enabled; an older saved toggle has no mutation target and may be turned off."
     },
     {
-        name: "Helper connected to Messages",
+        name: "Mutation helper connected to Messages",
         pass: false,
-        solution: "This build cannot connect because Private API helper injection is retired."
+        solution:
+            "Broad helper injection remains retired even when the separate Messages helper is connected for availability, one-to-one new-chat, or existing-chat attachment upload."
     }
 ]);
 

@@ -4,15 +4,9 @@ import type { ConfigEvents } from "../config/ConfigService";
 import type { EventBus } from "../core/bus";
 import type { Logger } from "../core/logger";
 import type { ConfigStore } from "../data/config-db/ConfigStore";
-import {
-    composeRcsMedia,
-    type RcsMediaComposition
-} from "../rcs/composeRcsMedia";
+import { composeRcsMedia, type RcsMediaComposition } from "../rcs/composeRcsMedia";
 import type { RcsOutboundComposition } from "../rcs/composeRcsOutbound";
-import {
-    composeRcsSidecar,
-    type RcsSidecarCompositionOptions
-} from "../rcs/composeRcsSidecar";
+import { composeRcsSidecar, type RcsSidecarCompositionOptions } from "../rcs/composeRcsSidecar";
 import type { RcsCacheStore } from "../rcs/RcsCacheStore";
 import type { RcsSidecarService } from "../rcs/RcsSidecarService";
 
@@ -28,6 +22,8 @@ export interface BackendRcsRuntimeOptions {
     cache: RcsCacheStore;
     /** RCS data gate: config enabled and the current process has verified the phone epoch. */
     dataEnabled: () => boolean;
+    /** Exact pairing epoch admitted by the process-local RCS identity gate. */
+    currentProviderEpoch: () => string | undefined;
     registry: Pick<OperationRegistry, "registerAll">;
 }
 
@@ -37,9 +33,7 @@ export interface BackendRcsRuntimeComposition {
 }
 
 /** Compose the RCS sidecar, bind outbound routing, then compose and register shared media. */
-export function composeBackendRcsRuntime(
-    options: BackendRcsRuntimeOptions
-): BackendRcsRuntimeComposition {
+export function composeBackendRcsRuntime(options: BackendRcsRuntimeOptions): BackendRcsRuntimeComposition {
     const sidecar = composeRcsSidecar({
         binPath: options.readBinPath(),
         port: options.readPort(),
@@ -55,6 +49,7 @@ export function composeBackendRcsRuntime(
         cache: options.cache,
         sidecar,
         enabled: options.dataEnabled,
+        currentProviderEpoch: options.currentProviderEpoch,
         cacheDir: path.join(options.userDataDirectory, "cache", "rcs-media"),
         logger: options.logger
     });

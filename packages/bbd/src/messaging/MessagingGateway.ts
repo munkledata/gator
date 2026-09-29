@@ -7,6 +7,7 @@ import {
     type SendTextInput
 } from "./MessageSender";
 import { isRcsChatGuid, rcsChatGuid, rcsConversationIdFromGuid } from "../rcs/rcsMapping";
+import { isRcsProviderEpoch, parseRcsMessageGuid, RCS_MESSAGE_GUID_PREFIX } from "../rcs/rcsProviderIdentity";
 import { resolveOutboundReaction } from "../rcs/rcsReactions";
 import {
     isRetryableRcsSendError,
@@ -18,9 +19,6 @@ import {
 } from "../rcs/RcsSender";
 import type { RcsSidecarConversation } from "../rcs/rcsTypes";
 import { createRcsAttemptCorrelation, RCS_SEND_ATTEMPT_REPLAY_TTL_MS } from "../rcs/rcsAttemptCorrelation";
-
-/** The `rcs-` message-guid prefix minted by `rcsMessageGuid`. */
-const RCS_MESSAGE_GUID_PREFIX = "rcs-";
 
 /** Minimal extension → MIME map for RCS media send (the sidecar requires a non-empty mimeType). */
 const MIME_BY_EXT: Readonly<Record<string, string>> = {
@@ -68,6 +66,8 @@ export interface MessagingNewChatInput {
     addresses: string[];
     message: string;
     service?: string;
+    /** Exact Google pairing epoch captured by the client before requesting an RCS conversation. */
+    providerEpoch?: string;
     tempGuid?: string;
     clientAttemptGeneration?: number;
 }
@@ -115,31 +115,38 @@ export interface IMessageMutationTransport {
         partIndex?: number;
     }): Promise<MessagingSendResult>;
     unsendMessage(input: { chatGuid: string; messageGuid: string; partIndex?: number }): Promise<void>;
-    renameChat(chatGuid: string, newName: string): Promise<void>;
-    addParticipant(chatGuid: string, address: string): Promise<void>;
-    removeParticipant(chatGuid: string, address: string): Promise<void>;
-    leaveChat(chatGuid: string): Promise<void>;
-    setGroupPhoto(chatGuid: string, filePath?: string): Promise<MessagingSendResult>;
     deleteChat(chatGuid: string): Promise<void>;
     deleteMessage(input: { chatGuid: string; messageGuid: string; partIndex?: number }): Promise<void>;
 }
 
 export interface RcsMutationTransport {
     captureAdmission(): RcsDispatchAdmission | undefined;
-    sendText(conversationId: string, text: string, tempGuid?: string): Promise<{ tmpID: string }>;
+    sendText(
+        conversationId: string,
+        text: string,
+        tempGuid: string | undefined,
+        providerEpoch: string
+    ): Promise<{ tmpID: string }>;
     sendMedia(
         conversationId: string,
         text: string,
         fileName: string,
         mimeType: string,
         dataBase64: string,
-        tempGuid?: string
+        tempGuid: string | undefined,
+        providerEpoch: string
     ): Promise<{ tmpID: string }>;
     sendPreparedMedia(input: RcsPreparedMediaSendInput): RcsPreparedMediaSendAttempt;
-    getOrCreateConversation(address: string): Promise<RcsSidecarConversation>;
-    setTyping(conversationId: string, active: boolean): Promise<void>;
-    markRead(conversationId: string): Promise<void>;
-    sendReaction(conversationId: string, messageId: string, emoji: string, action: "add" | "remove"): Promise<unknown>;
+    getOrCreateConversation(address: string, providerEpoch: string): Promise<RcsSidecarConversation>;
+    setTyping(conversationId: string, active: boolean, providerEpoch: string): Promise<void>;
+    markRead(conversationId: string, messageId: string | undefined, providerEpoch: string): Promise<void>;
+    sendReaction(
+        conversationId: string,
+        messageId: string,
+        emoji: string,
+        action: "add" | "remove",
+        providerEpoch: string
+    ): Promise<unknown>;
 }
 
 export interface MessagingGatewayDependencies {
@@ -149,6 +156,8 @@ export interface MessagingGatewayDependencies {
     rcsEnabled: () => boolean;
     /** Live child-process readiness gate. */
     rcsReady: () => boolean;
+    /** Exact pairing epoch admitted by the process-local identity gate. */
+    rcsProviderEpoch: () => string | undefined;
     /** Publish a newly resolved RCS conversation to the shared read cache. */
     cacheRcsConversation?: (conversation: RcsSidecarConversation) => void;
     /** Shared capacity for every in-memory RCS media relay. */
@@ -169,14 +178,15 @@ export type UnsupportedRcsActionName =
     | "mark-chat-unread"
     | "edit-message"
     | "unsend-message"
-    | "rename-chat"
-    | "update-participant"
     | "leave-chat"
     | "remove-group-icon"
     | "delete-chat"
     | "delete-message";
 
-type IMessageOnlyActionName = Exclude<UnsupportedRcsActionName, "stop-typing" | "mark-chat-unread">;
+type IMessageOnlyActionName = Exclude<
+    UnsupportedRcsActionName,
+    "stop-typing" | "mark-chat-unread" | "remove-group-icon"
+>;
 
 export type MessagingMutationResult =
     | { kind: "performed"; transport: "imessage" | "rcs" }
@@ -272,14 +282,6 @@ export type MessagingStagedAttachmentAdmission =
       }
     | Extract<MessagingMutationResult, { kind: "unavailable" }>;
 
-export type MessagingGroupIconUpdateAdmission =
-    | {
-          kind: "ready";
-          transport: "imessage";
-          dispatch(filePath: string): Promise<void>;
-      }
-    | { kind: "unsupported"; action: "set-group-icon" };
-
 export type MessagingIMessageOnlyResult =
     { kind: "performed"; transport: "imessage" } | { kind: "unsupported"; action: IMessageOnlyActionName };
 
@@ -292,7 +294,6 @@ export interface MessagingGateway {
     admitNewChat(input: MessagingNewChatInput): MessagingNewChatAdmission;
     admitAttachmentSend(chatGuid: string): MessagingAttachmentAdmission;
     admitStagedAttachmentSend(chatGuid: string): MessagingStagedAttachmentAdmission;
-    admitGroupIconUpdate(chatGuid: string): MessagingGroupIconUpdateAdmission;
     setTyping(chatGuid: string, active: boolean): Promise<MessagingMutationResult>;
     setReadState(chatGuid: string, read: boolean): Promise<MessagingMutationResult>;
     sendReaction(input: MessagingReactionInput): Promise<MessagingReactionResult>;
@@ -308,14 +309,6 @@ export interface MessagingGateway {
         messageGuid: string;
         partIndex?: number;
     }): Promise<MessagingIMessageOnlyResult>;
-    renameChat(chatGuid: string, displayName: string): Promise<MessagingIMessageOnlyResult>;
-    updateParticipant(
-        chatGuid: string,
-        action: "add" | "remove",
-        address: string
-    ): Promise<MessagingIMessageOnlyResult>;
-    leaveChat(chatGuid: string): Promise<MessagingIMessageOnlyResult>;
-    removeGroupIcon(chatGuid: string): Promise<MessagingIMessageOnlyResult>;
     deleteChat(chatGuid: string): Promise<MessagingIMessageOnlyResult>;
     deleteMessage(input: {
         chatGuid: string;
@@ -325,7 +318,12 @@ export interface MessagingGateway {
 }
 
 type RcsAdmission =
-    | { kind: "ready"; transport: RcsMutationTransport; dispatchAdmission: RcsDispatchAdmission }
+    | {
+          kind: "ready";
+          transport: RcsMutationTransport;
+          dispatchAdmission: RcsDispatchAdmission;
+          providerEpoch: string;
+      }
     | Extract<MessagingMutationResult, { kind: "unavailable" }>;
 
 interface PreparedRcsMediaDispatchInput {
@@ -362,14 +360,23 @@ export function createMessagingGateway(deps: MessagingGatewayDependencies): Mess
         if (!deps.rcsReady()) {
             return { kind: "unavailable", reason: "rcs-bridge-unavailable" };
         }
+        const providerEpoch = deps.rcsProviderEpoch();
+        if (!isRcsProviderEpoch(providerEpoch)) {
+            return { kind: "unavailable", reason: "rcs-bridge-unavailable" };
+        }
         const dispatchAdmission = transport.captureAdmission();
         if (!dispatchAdmission) {
             return { kind: "unavailable", reason: "rcs-bridge-unavailable" };
         }
-        return { kind: "ready", transport, dispatchAdmission };
+        if (deps.rcsProviderEpoch() !== providerEpoch) {
+            return { kind: "unavailable", reason: "rcs-bridge-unavailable" };
+        }
+        return { kind: "ready", transport, dispatchAdmission, providerEpoch };
     };
     const assertRcsDispatchReady = (admission: Extract<RcsAdmission, { kind: "ready" }>): void => {
-        admission.dispatchAdmission.assertReady(deps.rcsEnabled() && deps.rcsReady());
+        admission.dispatchAdmission.assertReady(
+            deps.rcsEnabled() && deps.rcsReady() && deps.rcsProviderEpoch() === admission.providerEpoch
+        );
     };
     const unsupportedIMessageOnly = <Action extends IMessageOnlyActionName>(
         chatGuid: string,
@@ -388,7 +395,8 @@ export function createMessagingGateway(deps: MessagingGatewayDependencies): Mess
         settlementOwner: MessagingAttachmentSettlementOwner | undefined
     ): PreparedRcsMediaDispatchAttempt => {
         settlementOwner?.retainSuccessFor(RCS_SEND_ATTEMPT_REPLAY_TTL_MS);
-        const conversationId = rcsConversationIdFromGuid(chatGuid);
+        const conversationId = rcsConversationIdFromGuid(chatGuid, admission.providerEpoch);
+        if (!conversationId) throw new Error("RCS chat belongs to an inactive provider epoch");
         const correlation = createRcsAttemptCorrelation(
             input.tempGuid,
             settlementOwner?.attemptGuid,
@@ -431,6 +439,7 @@ export function createMessagingGateway(deps: MessagingGatewayDependencies): Mess
             fileName: input.name,
             mimeType: input.mimeType,
             tmpID: correlation.wireTmpId,
+            providerEpoch: admission.providerEpoch,
             prepareDataBase64: async (assertCurrent, signal) => {
                 const dispatchGate = deps.mediaDispatchGate;
                 if (!dispatchGate) throw new Error("RCS media dispatch capacity is unavailable");
@@ -547,6 +556,8 @@ export function createMessagingGateway(deps: MessagingGatewayDependencies): Mess
             if (isRcsChatGuid(input.chatGuid)) {
                 const admission = admitRcs();
                 if (admission.kind !== "ready") return admission;
+                const conversationId = rcsConversationIdFromGuid(input.chatGuid, admission.providerEpoch);
+                if (!conversationId) return { kind: "unavailable", reason: "rcs-bridge-unavailable" };
                 return {
                     kind: "ready",
                     transport: "rcs",
@@ -560,9 +571,10 @@ export function createMessagingGateway(deps: MessagingGatewayDependencies): Mess
                         try {
                             assertRcsDispatchReady(admission);
                             await admission.transport.sendText(
-                                rcsConversationIdFromGuid(input.chatGuid),
+                                conversationId,
                                 input.text ?? "",
-                                correlation.wireTmpId
+                                correlation.wireTmpId,
+                                admission.providerEpoch
                             );
                             return {
                                 guid: correlation.tempGuid,
@@ -608,6 +620,9 @@ export function createMessagingGateway(deps: MessagingGatewayDependencies): Mess
             if ((input.service ?? "").toUpperCase() === "RCS") {
                 const admission = admitRcs();
                 if (admission.kind !== "ready") return admission;
+                if (input.providerEpoch !== admission.providerEpoch) {
+                    return { kind: "unavailable", reason: "rcs-bridge-unavailable" };
+                }
                 return {
                     kind: "ready",
                     transport: "rcs",
@@ -620,8 +635,14 @@ export function createMessagingGateway(deps: MessagingGatewayDependencies): Mess
                         let initialSendAttempted = false;
                         try {
                             assertRcsDispatchReady(admission);
-                            const conversation = await admission.transport.getOrCreateConversation(address);
+                            const conversation = await admission.transport.getOrCreateConversation(
+                                address,
+                                admission.providerEpoch
+                            );
                             assertRcsDispatchReady(admission);
+                            if (conversation.providerEpoch !== admission.providerEpoch) {
+                                throw new Error("RCS conversation belongs to an inactive provider epoch");
+                            }
                             deps.cacheRcsConversation?.(conversation);
                             let tempGuid: string | undefined;
                             let attemptGuid: string | undefined;
@@ -640,11 +661,12 @@ export function createMessagingGateway(deps: MessagingGatewayDependencies): Mess
                                 await admission.transport.sendText(
                                     conversation.conversationID,
                                     input.message,
-                                    correlation.wireTmpId
+                                    correlation.wireTmpId,
+                                    admission.providerEpoch
                                 );
                             }
                             return {
-                                guid: rcsChatGuid(conversation.conversationID),
+                                guid: rcsChatGuid(conversation.conversationID, admission.providerEpoch),
                                 ...(tempGuid ? { tempGuid } : {}),
                                 ...(attemptGuid ? { attemptGuid } : {}),
                                 ...(clientAttemptGeneration !== undefined ? { clientAttemptGeneration } : {})
@@ -687,6 +709,9 @@ export function createMessagingGateway(deps: MessagingGatewayDependencies): Mess
             if (isRcsChatGuid(chatGuid)) {
                 const admission = admitRcs();
                 if (admission.kind !== "ready") return admission;
+                if (!rcsConversationIdFromGuid(chatGuid, admission.providerEpoch)) {
+                    return { kind: "unavailable", reason: "rcs-bridge-unavailable" };
+                }
                 return {
                     kind: "ready",
                     transport: "rcs",
@@ -730,6 +755,9 @@ export function createMessagingGateway(deps: MessagingGatewayDependencies): Mess
             if (isRcsChatGuid(chatGuid)) {
                 const admission = admitRcs();
                 if (admission.kind !== "ready") return admission;
+                if (!rcsConversationIdFromGuid(chatGuid, admission.providerEpoch)) {
+                    return { kind: "unavailable", reason: "rcs-bridge-unavailable" };
+                }
                 return {
                     kind: "ready",
                     transport: "rcs",
@@ -771,19 +799,6 @@ export function createMessagingGateway(deps: MessagingGatewayDependencies): Mess
             };
         },
 
-        admitGroupIconUpdate(chatGuid) {
-            if (isRcsChatGuid(chatGuid)) {
-                return { kind: "unsupported", action: "set-group-icon" };
-            }
-            return {
-                kind: "ready",
-                transport: "imessage",
-                async dispatch(filePath) {
-                    await deps.imessageTransport().setGroupPhoto(chatGuid, filePath);
-                }
-            };
-        },
-
         async setTyping(chatGuid, active) {
             if (!isRcsChatGuid(chatGuid)) {
                 await deps.imessageTransport().setTyping(chatGuid, active);
@@ -795,8 +810,10 @@ export function createMessagingGateway(deps: MessagingGatewayDependencies): Mess
             if (!active) return { kind: "unsupported", action: "stop-typing" };
             const admission = admitRcs();
             if (admission.kind !== "ready") return admission;
+            const conversationId = rcsConversationIdFromGuid(chatGuid, admission.providerEpoch);
+            if (!conversationId) return { kind: "unavailable", reason: "rcs-bridge-unavailable" };
             assertRcsDispatchReady(admission);
-            await admission.transport.setTyping(rcsConversationIdFromGuid(chatGuid), true);
+            await admission.transport.setTyping(conversationId, true, admission.providerEpoch);
             return { kind: "performed", transport: "rcs" };
         },
 
@@ -813,8 +830,10 @@ export function createMessagingGateway(deps: MessagingGatewayDependencies): Mess
             if (!read) return { kind: "unsupported", action: "mark-chat-unread" };
             const admission = admitRcs();
             if (admission.kind !== "ready") return admission;
+            const conversationId = rcsConversationIdFromGuid(chatGuid, admission.providerEpoch);
+            if (!conversationId) return { kind: "unavailable", reason: "rcs-bridge-unavailable" };
             assertRcsDispatchReady(admission);
-            await admission.transport.markRead(rcsConversationIdFromGuid(chatGuid));
+            await admission.transport.markRead(conversationId, undefined, admission.providerEpoch);
             return { kind: "performed", transport: "rcs" };
         },
 
@@ -834,17 +853,20 @@ export function createMessagingGateway(deps: MessagingGatewayDependencies): Mess
             // precedence of disabled/restarting bridge errors over an unsupported tapback.
             const admission = admitRcs();
             if (admission.kind !== "ready") return admission;
+            const conversationId = rcsConversationIdFromGuid(input.chatGuid, admission.providerEpoch);
+            const messageIdentity = parseRcsMessageGuid(input.messageGuid);
+            if (!conversationId || !messageIdentity || messageIdentity.providerEpoch !== admission.providerEpoch) {
+                return { kind: "unavailable", reason: "rcs-bridge-unavailable" };
+            }
             const resolved = resolveOutboundReaction(input.reactionType, input.reactionEmoji);
             if (!resolved) return { kind: "unsupported", action: "send-reaction" };
-            const messageId = isRcsMessageTargetGuid(input.messageGuid)
-                ? input.messageGuid.slice(RCS_MESSAGE_GUID_PREFIX.length)
-                : input.messageGuid;
             assertRcsDispatchReady(admission);
             await admission.transport.sendReaction(
-                rcsConversationIdFromGuid(input.chatGuid),
-                messageId,
+                conversationId,
+                messageIdentity.sourceId,
                 resolved.emoji,
-                resolved.action
+                resolved.action,
+                admission.providerEpoch
             );
             return {
                 kind: "performed",
@@ -864,36 +886,6 @@ export function createMessagingGateway(deps: MessagingGatewayDependencies): Mess
             const unsupported = unsupportedIMessageOnly(input.chatGuid, "unsend-message", input.messageGuid);
             if (unsupported) return unsupported;
             await deps.imessageTransport().unsendMessage(input);
-            return { kind: "performed", transport: "imessage" };
-        },
-
-        async renameChat(chatGuid, displayName) {
-            const unsupported = unsupportedIMessageOnly(chatGuid, "rename-chat");
-            if (unsupported) return unsupported;
-            await deps.imessageTransport().renameChat(chatGuid, displayName);
-            return { kind: "performed", transport: "imessage" };
-        },
-
-        async updateParticipant(chatGuid, action, address) {
-            const unsupported = unsupportedIMessageOnly(chatGuid, "update-participant");
-            if (unsupported) return unsupported;
-            const transport = deps.imessageTransport();
-            if (action === "add") await transport.addParticipant(chatGuid, address);
-            else await transport.removeParticipant(chatGuid, address);
-            return { kind: "performed", transport: "imessage" };
-        },
-
-        async leaveChat(chatGuid) {
-            const unsupported = unsupportedIMessageOnly(chatGuid, "leave-chat");
-            if (unsupported) return unsupported;
-            await deps.imessageTransport().leaveChat(chatGuid);
-            return { kind: "performed", transport: "imessage" };
-        },
-
-        async removeGroupIcon(chatGuid) {
-            const unsupported = unsupportedIMessageOnly(chatGuid, "remove-group-icon");
-            if (unsupported) return unsupported;
-            await deps.imessageTransport().setGroupPhoto(chatGuid);
             return { kind: "performed", transport: "imessage" };
         },
 

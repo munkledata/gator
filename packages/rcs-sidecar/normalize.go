@@ -15,6 +15,7 @@ import (
 // NormConversation is one row of GET /conversations.
 type NormConversation struct {
 	ConversationID         string   `json:"conversationID"`
+	ProviderEpoch          string   `json:"providerEpoch"`
 	Type                   string   `json:"type"` // "SMS" | "RCS" | "UNKNOWN"
 	Name                   string   `json:"name"`
 	Participants           []string `json:"participants"`
@@ -84,12 +85,16 @@ type NormMessage struct {
 	// delivery outcome (esp. a `failed` frame) back to the app's optimistic bubble by tempGuid.
 	// Empty on inbound frames, and may be empty on later status-only updates of a message.
 	TmpID string `json:"tmpID,omitempty"`
-	// PhoneID scopes message ids and outbound correlation to one paired-phone identity. It is
-	// stamped only on live event frames while Bridge holds the matching session-generation lock.
-	PhoneID     string           `json:"phoneID,omitempty"`
-	IsOld       bool             `json:"isOld"`
-	Attachments []NormAttachment `json:"attachments"`
-	Reactions   []NormReaction   `json:"reactions"`
+	// PhoneID identifies the physical phone on live events. It is diagnostic/correlation evidence,
+	// not an id namespace: the same phone may be re-paired under a new ProviderEpoch.
+	PhoneID string `json:"phoneID,omitempty"`
+	// ProviderEpoch scopes every Google-owned conversation/message/media id to one durable
+	// pairing. REST paths capture it before awaiting libgm; live paths stamp it while holding the
+	// matching session-generation lock. Empty means the persisted session lacks safe evidence.
+	ProviderEpoch string           `json:"providerEpoch"`
+	IsOld         bool             `json:"isOld"`
+	Attachments   []NormAttachment `json:"attachments"`
+	Reactions     []NormReaction   `json:"reactions"`
 }
 
 // microToMillis converts libgm's microsecond epoch timestamps to milliseconds.

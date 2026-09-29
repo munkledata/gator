@@ -18,11 +18,12 @@ const ctx = { logger: silent };
 const auth = { password: "pw" };
 const NOW = new Date(2026, 7, 4, 18, 30, 0, 0);
 
-test("local-calendar ranges resolve to five distinct inclusive boundaries", () => {
+test("local-calendar ranges resolve to six distinct inclusive boundaries", () => {
     assert.equal(statsRangeStartUnixMs("all-time", NOW), null);
     assert.equal(statsRangeStartUnixMs("today", NOW), new Date(2026, 7, 4).getTime());
     assert.equal(statsRangeStartUnixMs("7-days", NOW), new Date(2026, 6, 29).getTime());
     assert.equal(statsRangeStartUnixMs("30-days", NOW), new Date(2026, 6, 6).getTime());
+    assert.equal(statsRangeStartUnixMs("180-days", NOW), new Date(2026, 1, 6).getTime());
     assert.equal(statsRangeStartUnixMs("365-days", NOW), new Date(2025, 7, 5).getTime());
 });
 
@@ -37,8 +38,12 @@ test("snapshot operation passes one exact range cutoff to the reader and returns
                 return {
                     after: normalizedAfter,
                     messageCount: 12,
+                    chatCount: 4,
+                    handleCount: 6,
+                    attachmentCount: 11,
                     imageCount: 5,
                     videoCount: 2,
+                    locationCount: 1,
                     topGroup: "Family",
                     bestFriend: "Ada"
                 };
@@ -68,8 +73,12 @@ test("snapshot operation passes one exact range cutoff to the reader and returns
         range: "7-days",
         after: new Date(2026, 6, 29).getTime(),
         messageCount: 12,
+        chatCount: 4,
+        handleCount: 6,
+        attachmentCount: 11,
         imageCount: 5,
         videoCount: 2,
+        locationCount: 1,
         topGroup: "Family",
         bestFriend: "Ada"
     });
@@ -116,7 +125,7 @@ test("snapshot route accepts ordinary password and local-admin authentication", 
     }
 });
 
-test("snapshot operation explicitly projects seven public fields and owns the cutoff", async () => {
+test("snapshot operation explicitly projects eleven public fields and owns the cutoff", async () => {
     const [operation] = buildStatsOperations({
         now: () => NOW,
         stats: {
@@ -124,8 +133,12 @@ test("snapshot operation explicitly projects seven public fields and owns the cu
                 range: "PRIVATE_STATS_RANGE_CANARY",
                 after: null,
                 messageCount: 12,
+                chatCount: 4,
+                handleCount: 6,
+                attachmentCount: 11,
                 imageCount: 5,
                 videoCount: 2,
+                locationCount: 1,
                 topGroup: "Family",
                 bestFriend: "Ada",
                 databasePath: "/Users/alice/Library/Messages/chat.db"
@@ -144,13 +157,18 @@ test("snapshot operation explicitly projects seven public fields and owns the cu
         range: "7-days",
         after: new Date(2026, 6, 29).getTime(),
         messageCount: 12,
+        chatCount: 4,
+        handleCount: 6,
+        attachmentCount: 11,
         imageCount: 5,
         videoCount: 2,
+        locationCount: 1,
         topGroup: "Family",
         bestFriend: "Ada"
     });
     assert.deepEqual(Reflect.ownKeys(response.data as object), [
-        "range", "after", "messageCount", "imageCount", "videoCount", "topGroup", "bestFriend"
+        "range", "after", "messageCount", "chatCount", "handleCount", "attachmentCount", "imageCount",
+        "videoCount", "locationCount", "topGroup", "bestFriend"
     ]);
 });
 
@@ -163,8 +181,12 @@ test("snapshot operation rejects unknown, missing, numeric, and extra input befo
                 return {
                     after: after ?? null,
                     messageCount: 0,
+                    chatCount: 0,
+                    handleCount: 0,
+                    attachmentCount: 0,
                     imageCount: 0,
                     videoCount: 0,
+                    locationCount: 0,
                     topGroup: "N/A",
                     bestFriend: "N/A"
                 };
@@ -192,8 +214,12 @@ test("snapshot operation contains malformed reader output as a contract error", 
                 return {
                     after: after ?? null,
                     messageCount: -1,
+                    chatCount: 0,
+                    handleCount: 0,
+                    attachmentCount: 0,
                     imageCount: 0,
                     videoCount: 0,
+                    locationCount: 0,
                     topGroup: "private malformed group",
                     bestFriend: "N/A"
                 };
@@ -229,8 +255,12 @@ test("snapshot operation requires authentication", async () => {
                 return {
                     after: after ?? null,
                     messageCount: 0,
+                    chatCount: 0,
+                    handleCount: 0,
+                    attachmentCount: 0,
                     imageCount: 0,
                     videoCount: 0,
+                    locationCount: 0,
                     topGroup: "N/A",
                     bestFriend: "N/A"
                 };
@@ -255,12 +285,18 @@ test("statistics OpenAPI publishes an exact bounded password-or-local contract",
     assert.deepEqual(operation.security, [{ bearerAuth: [] }, { localAdmin: [] }]);
     assert.equal(input.additionalProperties, false);
     assert.deepEqual(input.required, ["range"]);
-    assert.deepEqual(input.properties.range.enum, ["all-time", "today", "7-days", "30-days", "365-days"]);
+    assert.deepEqual(input.properties.range.enum, [
+        "all-time", "today", "7-days", "30-days", "180-days", "365-days"
+    ]);
     assert.equal(output.additionalProperties, false);
     assert.deepEqual(output.required, [
-        "range", "after", "messageCount", "imageCount", "videoCount", "topGroup", "bestFriend"
+        "range", "after", "messageCount", "chatCount", "handleCount", "attachmentCount", "imageCount",
+        "videoCount", "locationCount", "topGroup", "bestFriend"
     ]);
-    for (const count of ["messageCount", "imageCount", "videoCount"]) {
+    for (const count of [
+        "messageCount", "chatCount", "handleCount", "attachmentCount", "imageCount", "videoCount",
+        "locationCount"
+    ]) {
         assert.equal(output.properties[count].minimum, 0);
         assert.equal(output.properties[count].maximum, Number.MAX_SAFE_INTEGER);
     }

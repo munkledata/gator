@@ -83,11 +83,7 @@ function makeSchedulerLogCapture(): SchedulerLogCapture {
     return { logger, entries, childBindings };
 }
 
-function makeSchedulerLogSinkThrow(
-    capture: SchedulerLogCapture,
-    level: "info" | "error",
-    error: Error
-): void {
+function makeSchedulerLogSinkThrow(capture: SchedulerLogCapture, level: "info" | "error", error: Error): void {
     const original = level === "info" ? capture.logger.info : capture.logger.error;
     const throwingSink = (message: string, ...args: unknown[]): void => {
         original(message, ...args);
@@ -183,9 +179,8 @@ test("a send failure remains failed when its diagnostic logger throws (and is no
     const listOperation = operations.find(operation => operation.name === "list-scheduled-messages")!;
     const listed = await executeOperation(listOperation, { input: {}, credential: "pw" }, ctx, auth);
     assert.equal(listed.status, 200);
-    const listedMessage = (
-        listed.data as { scheduledMessages: Array<{ status: string; error?: string }> }
-    ).scheduledMessages[0]!;
+    const listedMessage = (listed.data as { scheduledMessages: Array<{ status: string; error?: string }> })
+        .scheduledMessages[0]!;
     assert.equal(listedMessage.status, "failed");
     assert.equal(listedMessage.error, SCHEDULED_DELIVERY_UNCONFIRMED_MESSAGE);
     for (const canary of SCHEDULER_PRIVATE_CANARIES) {
@@ -790,11 +785,7 @@ test("a pre-commit terminal rejection stays unconfirmed when reconciliation is m
 
 test("a ledger finalization failure and throwing logger cannot undo a sent row", async () => {
     const capture = makeSchedulerLogCapture();
-    makeSchedulerLogSinkThrow(
-        capture,
-        "error",
-        schedulerPrivateError("ledger diagnostic logger failure", "ENOSPC")
-    );
+    makeSchedulerLogSinkThrow(capture, "error", schedulerPrivateError("ledger diagnostic logger failure", "ENOSPC"));
     const ledgerError = schedulerPrivateError("ledger finalization private failure");
     const store = new InMemoryScheduledMessageStore({ genId: () => SCHEDULER_PRIVATE_CANARIES[4] });
     const message = await store.create({
@@ -1381,10 +1372,7 @@ test("in-memory terminal transitions are exact-occurrence compare-and-set writes
     const sentResult = (await store.markSent(sent.id, 1000, 2000))!;
     const rearmedResult = (await store.reschedule(recurring.id, 1000, 5000, 2000))!;
     const failedResult = (await store.markFailed(failed.id, 1000, "delivery failed"))!;
-    assert.deepEqual(
-        [sentResult.status, rearmedResult.status, failedResult.status],
-        ["sent", "pending", "failed"]
-    );
+    assert.deepEqual([sentResult.status, rearmedResult.status, failedResult.status], ["sent", "pending", "failed"]);
     assert.equal(rearmedResult.error, undefined);
 
     sentResult.sentAt = 9999;
@@ -1798,93 +1786,97 @@ test("a failed timer tick logs safely before shutdown drain resolves", { concurr
     }
 });
 
-test("a throwing timer-failure logger stays contained and later cadence remains usable", { concurrency: false }, async () => {
-    const capture = makeSchedulerLogCapture();
-    const originalError = capture.logger.error;
-    const privateTickError = schedulerPrivateError("timer tick private failure", "EIO");
-    const privateLoggerError = schedulerPrivateError("timer logger private failure", "ENOSPC");
-    const attemptedMessages: string[] = [];
-    let markLogAttempted: () => void = () => {};
-    const logAttempted = new Promise<void>(resolve => {
-        markLogAttempted = resolve;
-    });
-    capture.logger.error = (message, ...args) => {
-        assert.deepEqual(args, []);
-        attemptedMessages.push(message);
-        markLogAttempted();
-        throw privateLoggerError;
-    };
-
-    const store = new InMemoryScheduledMessageStore();
-    let dueCalls = 0;
-    let markHealthyTick: () => void = () => {};
-    const healthyTick = new Promise<void>(resolve => {
-        markHealthyTick = resolve;
-    });
-    store.due = async () => {
-        dueCalls += 1;
-        if (dueCalls === 1) throw privateTickError;
-        markHealthyTick();
-        return [];
-    };
-
-    const setIntervalDescriptor = Object.getOwnPropertyDescriptor(globalThis, "setInterval");
-    const clearIntervalDescriptor = Object.getOwnPropertyDescriptor(globalThis, "clearInterval");
-    assert.ok(setIntervalDescriptor);
-    assert.ok(clearIntervalDescriptor);
-    let timerCallback: (() => void) | undefined;
-    const timer = { unref: () => {} } as unknown as NodeJS.Timeout;
-    const unhandled: unknown[] = [];
-    const onUnhandled = (reason: unknown): void => void unhandled.push(reason);
-    const scheduler = new Scheduler(store, senderWith(new FakeTransport()), capture.logger);
-
-    process.on("unhandledRejection", onUnhandled);
-    try {
-        Object.defineProperty(globalThis, "setInterval", {
-            ...setIntervalDescriptor,
-            value: ((callback: () => void) => {
-                timerCallback = callback;
-                return timer;
-            }) as typeof setInterval
+test(
+    "a throwing timer-failure logger stays contained and later cadence remains usable",
+    { concurrency: false },
+    async () => {
+        const capture = makeSchedulerLogCapture();
+        const originalError = capture.logger.error;
+        const privateTickError = schedulerPrivateError("timer tick private failure", "EIO");
+        const privateLoggerError = schedulerPrivateError("timer logger private failure", "ENOSPC");
+        const attemptedMessages: string[] = [];
+        let markLogAttempted: () => void = () => {};
+        const logAttempted = new Promise<void>(resolve => {
+            markLogAttempted = resolve;
         });
-        Object.defineProperty(globalThis, "clearInterval", {
-            ...clearIntervalDescriptor,
-            value: (() => {}) as typeof clearInterval
+        capture.logger.error = (message, ...args) => {
+            assert.deepEqual(args, []);
+            attemptedMessages.push(message);
+            markLogAttempted();
+            throw privateLoggerError;
+        };
+
+        const store = new InMemoryScheduledMessageStore();
+        let dueCalls = 0;
+        let markHealthyTick: () => void = () => {};
+        const healthyTick = new Promise<void>(resolve => {
+            markHealthyTick = resolve;
         });
+        store.due = async () => {
+            dueCalls += 1;
+            if (dueCalls === 1) throw privateTickError;
+            markHealthyTick();
+            return [];
+        };
 
-        await scheduler.start();
-        assert.ok(timerCallback);
-        timerCallback();
-        await logAttempted;
-        await new Promise<void>(resolve => setImmediate(resolve));
-        await new Promise<void>(resolve => setImmediate(resolve));
-        assert.deepEqual(attemptedMessages, ["scheduler: timer tick failed; code=EIO errno=5"]);
-        assert.deepEqual(unhandled, [], "the diagnostic failure remains rejection-contained");
+        const setIntervalDescriptor = Object.getOwnPropertyDescriptor(globalThis, "setInterval");
+        const clearIntervalDescriptor = Object.getOwnPropertyDescriptor(globalThis, "clearInterval");
+        assert.ok(setIntervalDescriptor);
+        assert.ok(clearIntervalDescriptor);
+        let timerCallback: (() => void) | undefined;
+        const timer = { unref: () => {} } as unknown as NodeJS.Timeout;
+        const unhandled: unknown[] = [];
+        const onUnhandled = (reason: unknown): void => void unhandled.push(reason);
+        const scheduler = new Scheduler(store, senderWith(new FakeTransport()), capture.logger);
 
-        timerCallback();
-        await healthyTick;
-        await new Promise<void>(resolve => setImmediate(resolve));
-        assert.equal(dueCalls, 2, "the next ordinary cadence remains eligible after failure");
-        assert.equal(attemptedMessages.length, 1);
-        assert.deepEqual(unhandled, []);
-        await scheduler.stop();
-    } finally {
-        capture.logger.error = originalError;
+        process.on("unhandledRejection", onUnhandled);
         try {
+            Object.defineProperty(globalThis, "setInterval", {
+                ...setIntervalDescriptor,
+                value: ((callback: () => void) => {
+                    timerCallback = callback;
+                    return timer;
+                }) as typeof setInterval
+            });
+            Object.defineProperty(globalThis, "clearInterval", {
+                ...clearIntervalDescriptor,
+                value: (() => {}) as typeof clearInterval
+            });
+
+            await scheduler.start();
+            assert.ok(timerCallback);
+            timerCallback();
+            await logAttempted;
+            await new Promise<void>(resolve => setImmediate(resolve));
+            await new Promise<void>(resolve => setImmediate(resolve));
+            assert.deepEqual(attemptedMessages, ["scheduler: timer tick failed; code=EIO errno=5"]);
+            assert.deepEqual(unhandled, [], "the diagnostic failure remains rejection-contained");
+
+            timerCallback();
+            await healthyTick;
+            await new Promise<void>(resolve => setImmediate(resolve));
+            assert.equal(dueCalls, 2, "the next ordinary cadence remains eligible after failure");
+            assert.equal(attemptedMessages.length, 1);
+            assert.deepEqual(unhandled, []);
             await scheduler.stop();
         } finally {
+            capture.logger.error = originalError;
             try {
-                try {
-                    Object.defineProperty(globalThis, "clearInterval", clearIntervalDescriptor);
-                } finally {
-                    Object.defineProperty(globalThis, "setInterval", setIntervalDescriptor);
-                }
+                await scheduler.stop();
             } finally {
-                process.off("unhandledRejection", onUnhandled);
+                try {
+                    try {
+                        Object.defineProperty(globalThis, "clearInterval", clearIntervalDescriptor);
+                    } finally {
+                        Object.defineProperty(globalThis, "setInterval", setIntervalDescriptor);
+                    }
+                } finally {
+                    process.off("unhandledRejection", onUnhandled);
+                }
             }
         }
     }
-});
+);
 
 test("startup recovery failure keeps its fixed rejection when its diagnostic logger throws", async () => {
     const capture = makeSchedulerLogCapture();
@@ -1923,12 +1915,16 @@ test("startup recovery failure keeps its fixed rejection when its diagnostic log
         const stopping = scheduler.stop();
         assert.equal(scheduler.stop(), stopping, "stop remains safe and single-flight after failed startup");
         await stopping;
-        assertReviewedSchedulerLogs(capture, [
-            {
-                level: "error",
-                message: "scheduler: startup recovery failed; errno=5"
-            }
-        ], [timerCanary]);
+        assertReviewedSchedulerLogs(
+            capture,
+            [
+                {
+                    level: "error",
+                    message: "scheduler: startup recovery failed; errno=5"
+                }
+            ],
+            [timerCanary]
+        );
     } finally {
         Object.defineProperty(globalThis, "setInterval", setIntervalDescriptor);
     }

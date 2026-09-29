@@ -1,8 +1,9 @@
-import { test } from "node:test";
+import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import Fastify from "fastify";
 import {
     ACTION_OPERATION_ERROR_CAPABILITIES,
     buildActionOperations,
@@ -12,6 +13,7 @@ import {
 import { executeOperation } from "../src/api/execute";
 import { generateOpenApi } from "../src/api/openapi";
 import { OperationRegistry } from "../src/api/registry";
+import { mountFastify } from "../src/api/fastifyAdapter";
 import { MessageSender } from "../src/messaging/MessageSender";
 import { RcsSendError } from "../src/rcs/RcsSender";
 import { parseRcsAttemptCorrelation } from "../src/rcs/rcsAttemptCorrelation";
@@ -25,6 +27,7 @@ import {
 import { createConsoleLogger } from "../src/core/logger";
 import { IdempotencyCache } from "../src/messaging/IdempotencyCache";
 import { SqliteIdempotencyStore } from "../src/messaging/SqliteIdempotencyStore";
+import { composeSendIdempotency } from "../src/messaging/composeSendIdempotency";
 import type { SendResult } from "../src/messaging/MessageSender";
 import {
     RcsMediaDispatchGate,
@@ -35,7 +38,16 @@ import { FakeAttachmentStager } from "./fixtures/fakeAttachmentStager";
 import { HelperIMessageReactionSender } from "../src/private-api/IMessageReactionSender";
 import { HelperIMessageReadStateSender } from "../src/private-api/IMessageReadStateSender";
 import { HelperIMessageTypingSender } from "../src/private-api/IMessageTypingSender";
+import { HelperIMessageReplySender } from "../src/private-api/IMessageReplySender";
+import { HelperIMessageGroupPhotoSender } from "../src/private-api/IMessageGroupPhotoSender";
+import { HelperIMessageGroupParticipantAdder } from "../src/private-api/IMessageGroupParticipantAdder";
+import { HelperIMessageGroupParticipantRemover } from "../src/private-api/IMessageGroupParticipantRemover";
+import { HelperIMessageGroupLeaver } from "../src/private-api/IMessageGroupLeaver";
+import type { IMessageContactRequest, IMessageContactSender } from "../src/private-api/IMessageContactSender";
+import type { IMessageLocationRequest, IMessageLocationSender } from "../src/private-api/IMessageLocationSender";
+import { buildVLocation, VLOCATION_FILE_NAME } from "../src/messaging/vlocation";
 import { assertGenericInternalError } from "./fixtures/assertInternalError";
+import { rcsChatGuid } from "../src/rcs/rcsProviderIdentity";
 
 const silent = createConsoleLogger("t", { level: "fatal" });
 const ctx = { logger: silent };
@@ -63,6 +75,32 @@ class UnknownOutcomeTransport extends FakeTransport {
     }
 }
 
+/** Unit-test adapter for the fixed helper action; filesystem validation has its own focused test. */
+class TransportBackedContactSender implements IMessageContactSender {
+    constructor(private readonly transport: FakeTransport) {}
+
+    isConnected(): boolean {
+        return this.transport.isConnected();
+    }
+
+    sendContact(input: IMessageContactRequest): Promise<TransportResponse> {
+        return this.transport.send({ action: "send-narrow-contact", data: { ...input } });
+    }
+}
+
+/** Unit-test adapter for the fixed helper action; filesystem validation has its own focused test. */
+class TransportBackedLocationSender implements IMessageLocationSender {
+    constructor(private readonly transport: FakeTransport) {}
+
+    isConnected(): boolean {
+        return this.transport.isConnected();
+    }
+
+    sendLocation(input: IMessageLocationRequest): Promise<TransportResponse> {
+        return this.transport.send({ action: "send-narrow-location", data: { ...input } });
+    }
+}
+
 class FakeRunner implements AppleScriptRunner {
     calls: { args: readonly string[] }[] = [];
     async run(_script: string, args: readonly string[]): Promise<string> {
@@ -74,18 +112,30 @@ class FakeRunner implements AppleScriptRunner {
 // Minimal chat reader: one known chat with a single participant, for the group-mutation
 // read-back. Unknown guids return undefined (→ NotFoundError → 404).
 const fakeOneToOneGuid = "iMessage;-;+15551234567";
+const fakeGroupGuid = "iMessage;+;group-chat";
 const fakeChatReader = {
     getChatByGuid(guid: string) {
         if (guid === "c") return { ROWID: 1, guid: "c", display_name: "Group" };
         if (guid === fakeOneToOneGuid) {
             return { ROWID: 2, guid, service_name: "iMessage", style: 45 };
         }
+        if (guid === fakeGroupGuid) return { ROWID: 3, guid, service_name: "iMessage", style: 43 };
         return undefined;
     },
     getParticipants(rowIds: number[]) {
         const m = new Map<number, Record<string, unknown>[]>();
         if (rowIds.includes(1)) m.set(1, [{ ROWID: 10, id: "+15551234567" }]);
+        if (rowIds.includes(3)) {
+            m.set(3, [
+                { ROWID: 11, id: "+15550000001", service: "iMessage" },
+                { ROWID: 12, id: "+15550000002", service: "iMessage" },
+                { ROWID: 13, id: "member@example.com", service: "iMessage" }
+            ]);
+        }
         return m;
+    },
+    hasMessageInChat(chatGuid: string, messageGuid: string) {
+        return chatGuid === fakeOneToOneGuid && messageGuid === "reply-target";
     }
 };
 
@@ -95,8 +145,13 @@ function setup(connected = true) {
     const runner = new FakeRunner();
     const attachmentStager = new FakeAttachmentStager();
     const sender = new MessageSender(
-        transport, new AppleScriptFallback(runner, silent), silent, attachmentStager,
-        undefined, undefined, new HelperIMessageReactionSender(transport)
+        transport,
+        new AppleScriptFallback(runner, silent),
+        silent,
+        attachmentStager,
+        undefined,
+        undefined,
+        new HelperIMessageReactionSender(transport)
     );
     const list = buildActionOperations({
         sender,
@@ -106,11 +161,107 @@ function setup(connected = true) {
     return { transport, runner, attachmentStager, by: (n: string) => list.find(o => o.name === n)! };
 }
 
+function setupContact(options?: {
+    connected?: boolean;
+    transport?: FakeTransport;
+    idempotency?: IdempotencyCache<SendResult>;
+}) {
+    const transport = options?.transport ?? new FakeTransport();
+    transport.connected = options?.connected ?? true;
+    const attachmentStager = new FakeAttachmentStager();
+    const sender = new MessageSender(
+        transport,
+        new AppleScriptFallback(new FakeRunner(), silent),
+        silent,
+        attachmentStager,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        new TransportBackedContactSender(transport)
+    );
+    const list = buildActionOperations({
+        sender,
+        chatReader: fakeChatReader,
+        idempotency: options?.idempotency ?? new IdempotencyCache<SendResult>()
+    });
+    return { transport, attachmentStager, by: (name: string) => list.find(operation => operation.name === name)! };
+}
+
+function setupReply(options?: {
+    connected?: boolean;
+    transport?: FakeTransport;
+    idempotency?: IdempotencyCache<SendResult> | null;
+}) {
+    const broadTransport = new FakeTransport();
+    broadTransport.connected = false;
+    const transport = options?.transport ?? new FakeTransport();
+    transport.connected = options?.connected ?? true;
+    const sender = new MessageSender(
+        broadTransport,
+        new AppleScriptFallback(new FakeRunner(), silent),
+        silent,
+        new FakeAttachmentStager(),
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        new HelperIMessageReplySender(transport)
+    );
+    const list = buildActionOperations({
+        sender,
+        chatReader: fakeChatReader,
+        ...(options?.idempotency === null
+            ? {}
+            : { idempotency: options?.idempotency ?? new IdempotencyCache<SendResult>() })
+    });
+    return { broadTransport, transport, by: (name: string) => list.find(operation => operation.name === name)! };
+}
+
+function setupLocation(options?: {
+    connected?: boolean;
+    transport?: FakeTransport;
+    idempotency?: IdempotencyCache<SendResult> | null;
+}) {
+    const broadTransport = new FakeTransport();
+    broadTransport.connected = false;
+    const transport = options?.transport ?? new FakeTransport();
+    transport.connected = options?.connected ?? true;
+    const attachmentStager = new FakeAttachmentStager();
+    const sender = new MessageSender(
+        broadTransport,
+        new AppleScriptFallback(new FakeRunner(), silent),
+        silent,
+        attachmentStager,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        new TransportBackedLocationSender(transport)
+    );
+    const list = buildActionOperations({
+        sender,
+        chatReader: fakeChatReader,
+        ...(options?.idempotency === null
+            ? {}
+            : { idempotency: options?.idempotency ?? new IdempotencyCache<SendResult>() })
+    });
+    return {
+        transport,
+        attachmentStager,
+        by: (name: string) => list.find(operation => operation.name === name)!
+    };
+}
+
 const EXAMPLED_ACTION_NAMES = [
     "send-message",
     "new-chat",
     "send-attachment",
     "send-contact",
+    "send-location",
     "send-reaction",
     "start-typing",
     "mark-chat-read"
@@ -125,9 +276,9 @@ test("supported action results have runtime response contracts and examples", ()
         new FakeAttachmentStager()
     );
     const operations = buildActionOperations({ sender, chatReader: fakeChatReader });
-    const exampled = operations.filter(operation => EXAMPLED_ACTION_NAMES.includes(
-        operation.name as (typeof EXAMPLED_ACTION_NAMES)[number]
-    ));
+    const exampled = operations.filter(operation =>
+        EXAMPLED_ACTION_NAMES.includes(operation.name as (typeof EXAMPLED_ACTION_NAMES)[number])
+    );
 
     assert.equal(exampled.length, EXAMPLED_ACTION_NAMES.length);
     assert.ok(exampled.every(operation => operation.outputSchema));
@@ -159,9 +310,7 @@ test("supported action results have runtime response contracts and examples", ()
         false
     );
 
-    const retired = operations.filter(operation =>
-        Object.hasOwn(UNSUPPORTED_RCS_ACTION_ERRORS, operation.name)
-    );
+    const retired = operations.filter(operation => Object.hasOwn(UNSUPPORTED_RCS_ACTION_ERRORS, operation.name));
     assert.ok(retired.every(operation => operation.outputSchema));
     assert.ok(retired.every(operation => operation.examples === undefined));
 });
@@ -214,6 +363,150 @@ test("unsupported RCS actions publish exact runtime and OpenAPI contracts", () =
     }
 });
 
+test("narrow group participant addition publishes its strict JSON and typed error contract", () => {
+    const sender = new MessageSender(
+        new FakeTransport(),
+        new AppleScriptFallback(new FakeRunner(), silent),
+        silent,
+        new FakeAttachmentStager()
+    );
+    const operations = buildActionOperations({ sender, chatReader: fakeChatReader });
+    const operation = operations.find(candidate => candidate.name === "add-imessage-group-participant")!;
+    assert.equal(operation.method, "POST");
+    assert.equal(operation.path, "/api/v1/chat/:guid/participants/add");
+    assert.equal(operation.restOnly, true);
+    assert.equal(operation.rejectHttpQuery, true);
+    assert.equal(operation.rejectHttpBodyPathParams, true);
+
+    const document = generateOpenApi(new OperationRegistry().registerAll(operations), {
+        title: "Narrow participant-add contract",
+        version: "1.0.0"
+    }) as Record<string, any>;
+    const documented = document.paths["/api/v1/chat/{guid}/participants/add"].post;
+    const request = documented.requestBody.content["application/json"].schema;
+    assert.deepEqual(request.required.sort(), ["address", "tempGuid"]);
+    assert.equal(request.additionalProperties, false);
+    assert.deepEqual(documented.responses["200"].content["application/json"].schema.properties.data.required, [
+        "added",
+        "guid",
+        "address"
+    ]);
+    assert.deepEqual(
+        ["400", "409", "503"].flatMap(status =>
+            Object.keys(documented.responses[status].content["application/json"].examples ?? {}).filter(type =>
+                type.startsWith("imessage_group_participant_add_")
+            )
+        ),
+        [
+            "imessage_group_participant_add_invalid_target",
+            "imessage_group_participant_add_rejected",
+            "imessage_group_participant_add_outcome_unknown",
+            "imessage_group_participant_add_unavailable"
+        ]
+    );
+});
+
+test("narrow group participant removal publishes its strict JSON and typed error contract", () => {
+    const sender = new MessageSender(
+        new FakeTransport(),
+        new AppleScriptFallback(new FakeRunner(), silent),
+        silent,
+        new FakeAttachmentStager()
+    );
+    const operations = buildActionOperations({ sender, chatReader: fakeChatReader });
+    const operation = operations.find(candidate => candidate.name === "remove-imessage-group-participant")!;
+    assert.equal(operation.method, "POST");
+    assert.equal(operation.path, "/api/v1/chat/:guid/participants/remove");
+    assert.equal(operation.restOnly, true);
+    assert.equal(operation.rejectHttpQuery, true);
+    assert.equal(operation.rejectHttpBodyPathParams, true);
+
+    const document = generateOpenApi(new OperationRegistry().registerAll(operations), {
+        title: "Narrow participant-remove contract",
+        version: "1.0.0"
+    }) as Record<string, any>;
+    const documented = document.paths["/api/v1/chat/{guid}/participants/remove"].post;
+    assert.equal(document.paths["/api/v1/chat/{guid}/participant/{action}"], undefined);
+    const request = documented.requestBody.content["application/json"].schema;
+    assert.deepEqual(request.required.sort(), ["address", "tempGuid"]);
+    assert.equal(request.additionalProperties, false);
+    assert.deepEqual(documented.responses["200"].content["application/json"].schema.properties.data.required, [
+        "removed",
+        "guid",
+        "address"
+    ]);
+    assert.deepEqual(
+        ["400", "409", "503"].flatMap(status =>
+            Object.keys(documented.responses[status].content["application/json"].examples ?? {}).filter(type =>
+                type.startsWith("imessage_group_participant_remove_")
+            )
+        ),
+        [
+            "imessage_group_participant_remove_invalid_target",
+            "imessage_group_participant_remove_rejected",
+            "imessage_group_participant_remove_outcome_unknown",
+            "imessage_group_participant_remove_unavailable"
+        ]
+    );
+});
+
+test("narrow group leave replaces the legacy route with a strict durable REST contract", async () => {
+    const sender = new MessageSender(
+        new FakeTransport(),
+        new AppleScriptFallback(new FakeRunner(), silent),
+        silent,
+        new FakeAttachmentStager()
+    );
+    const operations = buildActionOperations({ sender, chatReader: fakeChatReader });
+    const operation = operations.find(candidate => candidate.name === "leave-chat")!;
+    assert.equal(operation.method, "POST");
+    assert.equal(operation.path, "/api/v1/chat/:guid/leave");
+    assert.equal(operation.restOnly, true);
+    assert.equal(operation.rejectHttpQuery, true);
+    assert.equal(operation.rejectHttpBodyPathParams, true);
+
+    const document = generateOpenApi(new OperationRegistry().registerAll(operations), {
+        title: "Narrow group-leave contract",
+        version: "1.0.0"
+    }) as Record<string, any>;
+    const documented = document.paths["/api/v1/chat/{guid}/leave"].post;
+    const request = documented.requestBody.content["application/json"].schema;
+    assert.deepEqual(request.required, ["tempGuid"]);
+    assert.equal(request.additionalProperties, false);
+    assert.deepEqual(documented.responses["200"].content["application/json"].schema.properties.data.required, [
+        "left",
+        "guid"
+    ]);
+    assert.deepEqual(
+        ["400", "409", "503"].flatMap(status =>
+            Object.keys(documented.responses[status].content["application/json"].examples ?? {}).filter(type =>
+                type.startsWith("imessage_group_leave_")
+            )
+        ),
+        [
+            "imessage_group_leave_invalid_target",
+            "imessage_group_leave_rejected",
+            "imessage_group_leave_outcome_unknown",
+            "imessage_group_leave_unavailable"
+        ]
+    );
+
+    const app = Fastify();
+    mountFastify(app, new OperationRegistry().register(operation), { logger: silent, auth });
+    try {
+        const collision = await app.inject({
+            method: "POST",
+            url: `/api/v1/chat/${encodeURIComponent(fakeGroupGuid)}/leave`,
+            headers: { authorization: "Bearer pw" },
+            payload: { tempGuid: "group-leave-collision", guid: "iMessage;+;body-must-not-override-path" }
+        });
+        assert.equal(collision.statusCode, 400);
+        assert.equal(collision.json().error?.type, "validation");
+    } finally {
+        await app.close();
+    }
+});
+
 test("unsupported RCS mutations fail before iMessage dispatch when the bridge is disabled or unwired", async () => {
     type UnsupportedMutationName = Exclude<
         keyof typeof UNSUPPORTED_RCS_ACTION_ERRORS,
@@ -242,14 +535,12 @@ test("unsupported RCS mutations fail before iMessage dispatch when the bridge is
             name: "unsend-message",
             input: { guid: "rcs-message", chatGuid: ordinaryChatGuid }
         },
-        { label: "rename", name: "rename-chat", input: { guid: rcsGuid, displayName: "Changed" } },
+        { label: "leave", name: "leave-chat", input: { guid: rcsGuid, tempGuid: "rcs-group-leave" } },
         {
-            label: "participant update",
-            name: "update-participant",
-            input: { guid: rcsGuid, action: "add", address: "+15551234567" }
+            label: "remove group icon",
+            name: "remove-group-icon",
+            input: { guid: rcsGuid, tempGuid: "rcs-group-photo-remove" }
         },
-        { label: "leave", name: "leave-chat", input: { guid: rcsGuid } },
-        { label: "remove group icon", name: "remove-group-icon", input: { guid: rcsGuid } },
         { label: "delete chat", name: "delete-chat", input: { guid: rcsGuid } },
         {
             label: "delete message by chat guid",
@@ -473,8 +764,9 @@ test("a malformed action acknowledgement is contained without logging its payloa
     const sender = {
         sendText: async () => ({ guid: "", viaPrivateApi: true, privateText: canary })
     } as unknown as MessageSender;
-    const operation = buildActionOperations({ sender, chatReader: fakeChatReader })
-        .find(item => item.name === "send-message")!;
+    const operation = buildActionOperations({ sender, chatReader: fakeChatReader }).find(
+        item => item.name === "send-message"
+    )!;
     const logs: string[] = [];
 
     const response = await executeOperation(
@@ -499,32 +791,259 @@ test("a malformed action acknowledgement is contained without logging its payloa
 
 test("send-message routes to the Private API and returns the GUID", async () => {
     const { transport, by } = setup();
-    const r = await executeOperation(by("send-message"), { input: { chatGuid: "c", text: "hi" }, credential: "pw" }, ctx, auth);
+    const r = await executeOperation(
+        by("send-message"),
+        { input: { chatGuid: "c", text: "hi" }, credential: "pw" },
+        ctx,
+        auth
+    );
     assert.equal(r.status, 200);
     assert.equal((r.data as { guid: string }).guid, "GUID-1");
     assert.equal(transport.requests[0]!.action, "send-message");
 });
 
-test("classic reaction and retained edit / unsend / read map to the right actions; typing stays gated", async () => {
+test("send-message admits an exact existing-chat reply through only the narrow helper and deduplicates it", async () => {
+    const { broadTransport, transport, by } = setupReply();
+    const input = {
+        chatGuid: fakeOneToOneGuid,
+        text: "plain reply",
+        selectedMessageGuid: "reply-target",
+        partIndex: 0,
+        tempGuid: "reply-once"
+    };
+
+    const first = await executeOperation(by("send-message"), { input, credential: "pw" }, ctx, auth);
+    const replay = await executeOperation(by("send-message"), { input, credential: "pw" }, ctx, auth);
+
+    assert.equal(first.status, 200);
+    assert.deepEqual(first.data, { guid: "GUID-1", viaPrivateApi: true });
+    assert.deepEqual(replay.data, first.data);
+    assert.deepEqual(transport.requests, [
+        {
+            action: "send-narrow-reply",
+            data: {
+                chatGuid: fakeOneToOneGuid,
+                selectedMessageGuid: "reply-target",
+                partIndex: 0,
+                message: "plain reply"
+            }
+        }
+    ]);
+    assert.deepEqual(broadTransport.requests, []);
+});
+
+test("send-message rejects widened or incomplete reply shapes before dispatch", async t => {
+    const base = {
+        chatGuid: fakeOneToOneGuid,
+        text: "plain reply",
+        selectedMessageGuid: "reply-target",
+        partIndex: 0,
+        tempGuid: "reply-validation"
+    };
+    const cases: Array<{ name: string; input: Record<string, unknown> }> = [
+        { name: "missing part", input: { ...base, partIndex: undefined } },
+        { name: "missing target", input: { ...base, selectedMessageGuid: undefined } },
+        { name: "nonzero part", input: { ...base, partIndex: 1 } },
+        { name: "string part zero", input: { ...base, partIndex: "0" } },
+        { name: "missing tempGuid", input: { ...base, tempGuid: undefined } },
+        { name: "blank text", input: { ...base, text: " " } },
+        { name: "method selector", input: { ...base, method: "private-api" } },
+        { name: "subject", input: { ...base, subject: "not admitted" } },
+        { name: "effect", input: { ...base, effectId: "not admitted" } },
+        { name: "data detection", input: { ...base, ddScan: false } },
+        { name: "attributed body", input: { ...base, attributedBody: {} } },
+        { name: "mentions", input: { ...base, mentions: [] } },
+        { name: "RCS generation", input: { ...base, clientAttemptGeneration: 1 } }
+    ];
+
+    for (const fixture of cases) {
+        await t.test(fixture.name, async () => {
+            const { broadTransport, transport, by } = setupReply();
+            const response = await executeOperation(
+                by("send-message"),
+                { input: fixture.input, credential: "pw" },
+                ctx,
+                auth
+            );
+            assert.equal(response.status, 400);
+            assert.equal(transport.requests.length, 0);
+            assert.equal(broadTransport.requests.length, 0);
+        });
+    }
+});
+
+test("send-message reply preflight requires the exact one-to-one chat and message membership", async t => {
+    for (const fixture of [
+        { name: "group chat", chatGuid: "iMessage;+;group", messageGuid: "reply-target" },
+        { name: "SMS chat", chatGuid: "SMS;-;+15551234567", messageGuid: "reply-target" },
+        { name: "message outside chat", chatGuid: fakeOneToOneGuid, messageGuid: "different-message" }
+    ]) {
+        await t.test(fixture.name, async () => {
+            const { transport, by } = setupReply();
+            const response = await executeOperation(
+                by("send-message"),
+                {
+                    input: {
+                        chatGuid: fixture.chatGuid,
+                        text: "plain reply",
+                        selectedMessageGuid: fixture.messageGuid,
+                        partIndex: 0,
+                        tempGuid: `invalid-${fixture.name}`
+                    },
+                    credential: "pw"
+                },
+                ctx,
+                auth
+            );
+            assert.equal(response.status, 400);
+            assert.equal(response.error?.type, "imessage_reply_invalid_target");
+            assert.equal(response.error?.retryable, false);
+            assert.equal(transport.requests.length, 0);
+        });
+    }
+});
+
+test("send-message reply is unavailable without both a live narrow sender and an idempotency ledger", async () => {
+    const input = {
+        chatGuid: fakeOneToOneGuid,
+        text: "plain reply",
+        selectedMessageGuid: "reply-target",
+        partIndex: 0,
+        tempGuid: "reply-unavailable"
+    };
+    for (const harness of [setupReply({ connected: false }), setupReply({ idempotency: null })]) {
+        const response = await executeOperation(harness.by("send-message"), { input, credential: "pw" }, ctx, auth);
+        assert.equal(response.status, 503);
+        assert.equal(response.error?.type, "imessage_reply_unavailable");
+        assert.equal(response.error?.retryable, true);
+        assert.equal(harness.transport.requests.length, 0);
+    }
+});
+
+test("send-message reply retains an uncertain helper outcome and never redispatches the tempGuid", async () => {
+    const transport = new UnknownOutcomeTransport();
+    const { by } = setupReply({ transport });
+    const input = {
+        chatGuid: fakeOneToOneGuid,
+        text: "plain reply",
+        selectedMessageGuid: "reply-target",
+        partIndex: 0,
+        tempGuid: "reply-outcome-unknown"
+    };
+
+    const first = await executeOperation(by("send-message"), { input, credential: "pw" }, ctx, auth);
+    const replay = await executeOperation(by("send-message"), { input, credential: "pw" }, ctx, auth);
+
+    for (const response of [first, replay]) {
+        assert.equal(response.status, 500);
+        assert.equal(response.error?.type, "idempotency_outcome_unknown");
+        assert.equal(response.error?.retryable, false);
+    }
+    assert.equal(transport.requests.length, 1);
+    assert.equal(transport.requests[0]!.action, "send-narrow-reply");
+});
+
+test("send-message reply treats a stale helper acknowledgement as uncertain and does not redispatch", async () => {
+    const transport = new FakeTransport();
+    transport.response = { identifier: "reply-target" };
+    const { by } = setupReply({ transport });
+    const input = {
+        chatGuid: fakeOneToOneGuid,
+        text: "plain reply",
+        selectedMessageGuid: "reply-target",
+        partIndex: 0,
+        tempGuid: "reply-stale-ack"
+    };
+
+    const first = await executeOperation(by("send-message"), { input, credential: "pw" }, ctx, auth);
+    const replay = await executeOperation(by("send-message"), { input, credential: "pw" }, ctx, auth);
+
+    assert.equal(first.error?.type, "idempotency_outcome_unknown");
+    assert.equal(replay.error?.type, "idempotency_outcome_unknown");
+    assert.equal(transport.requests.length, 1);
+});
+
+test("send-message reply keeps its uncertain-outcome tombstone across a cache reopen", async () => {
+    const directory = await fs.mkdtemp(path.join(os.tmpdir(), "bbd-reply-idempotency-"));
+    const databasePath = path.join(directory, "send-idempotency.db");
+    const transport = new UnknownOutcomeTransport();
+    const input = {
+        chatGuid: fakeOneToOneGuid,
+        text: "plain reply",
+        selectedMessageGuid: "reply-target",
+        partIndex: 0,
+        tempGuid: "reply-restart-unknown"
+    };
+    try {
+        const firstCache = new IdempotencyCache<SendResult>({
+            persistence: new SqliteIdempotencyStore<SendResult>(databasePath)
+        });
+        const first = setupReply({ transport, idempotency: firstCache });
+        const firstResponse = await executeOperation(first.by("send-message"), { input, credential: "pw" }, ctx, auth);
+        assert.equal(firstResponse.error?.type, "idempotency_outcome_unknown");
+        assert.equal(transport.requests.length, 1);
+        firstCache.close();
+        transport.connected = false;
+
+        const reopenedCache = new IdempotencyCache<SendResult>({
+            persistence: new SqliteIdempotencyStore<SendResult>(databasePath)
+        });
+        const reopened = setupReply({ transport, idempotency: reopenedCache });
+        const replay = await executeOperation(reopened.by("send-message"), { input, credential: "pw" }, ctx, auth);
+        assert.equal(replay.status, 500);
+        assert.equal(replay.error?.type, "idempotency_outcome_unknown");
+        assert.equal(replay.error?.retryable, false);
+        assert.equal(
+            transport.requests.length,
+            1,
+            "the durable tombstone wins over current availability and prevents redispatch after reopen"
+        );
+        reopenedCache.close();
+    } finally {
+        await fs.rm(directory, { recursive: true, force: true });
+    }
+});
+
+test("classic reaction/read and retired generic edit/unsend remain independently gated", async () => {
     const { transport, by } = setup();
-    await executeOperation(by("send-reaction"), { input: {
-        chatGuid: "iMessage;-;+15551234567", messageGuid: "m", reactionType: "love", partIndex: 0
-    }, credential: "pw" }, ctx, auth);
+    await executeOperation(
+        by("send-reaction"),
+        {
+            input: {
+                chatGuid: "iMessage;-;+15551234567",
+                messageGuid: "m",
+                reactionType: "love",
+                partIndex: 0
+            },
+            credential: "pw"
+        },
+        ctx,
+        auth
+    );
     const start = await executeOperation(by("start-typing"), { input: { guid: "c" }, credential: "pw" }, ctx, auth);
     const stop = await executeOperation(by("stop-typing"), { input: { guid: "c" }, credential: "pw" }, ctx, auth);
     assert.equal(start.status, 400);
     assert.equal(stop.status, 400);
-    await executeOperation(
-        by("mark-chat-read"),
-        { input: { guid: fakeOneToOneGuid }, credential: "pw" },
+    await executeOperation(by("mark-chat-read"), { input: { guid: fakeOneToOneGuid }, credential: "pw" }, ctx, auth);
+    const edit = await executeOperation(
+        by("edit-message"),
+        { input: { guid: "m", chatGuid: "c", editedText: "new" }, credential: "pw" },
         ctx,
         auth
     );
-    await executeOperation(by("edit-message"), { input: { guid: "m", chatGuid: "c", editedText: "new" }, credential: "pw" }, ctx, auth);
-    await executeOperation(by("unsend-message"), { input: { guid: "m", chatGuid: "c" }, credential: "pw" }, ctx, auth);
+    assert.equal(edit.status, 503);
+    assert.equal(edit.error?.type, "imessage_edit_unavailable");
+    const unsend = await executeOperation(
+        by("unsend-message"),
+        { input: { guid: "m", chatGuid: "c" }, credential: "pw" },
+        ctx,
+        auth
+    );
+    assert.equal(unsend.status, 503);
+    assert.equal(unsend.error?.type, "imessage_unsend_unavailable");
     assert.deepEqual(
         transport.requests.map(r => r.action),
-        ["send-narrow-reaction", "mark-chat-read", "edit-message", "unsend-message"]
+        ["send-narrow-reaction", "mark-chat-read"]
     );
 });
 
@@ -543,9 +1062,8 @@ test("typing routes use only the narrow helper for an exact existing one-to-one 
         sender,
         imessageTyping: new HelperIMessageTypingSender(typingTransport, true),
         chatReader: {
-            getChatByGuid: guid => guid === knownGuid
-                ? { ROWID: 1, guid, service_name: "iMessage", style: 45 }
-                : undefined,
+            getChatByGuid: guid =>
+                guid === knownGuid ? { ROWID: 1, guid, service_name: "iMessage", style: 45 } : undefined,
             getParticipants: () => new Map()
         }
     });
@@ -553,16 +1071,20 @@ test("typing routes use only the narrow helper for an exact existing one-to-one 
     const disabled = buildActionOperations({
         sender,
         chatReader: {
-            getChatByGuid: guid => guid === knownGuid
-                ? { ROWID: 1, guid, service_name: "iMessage", style: 45 }
-                : undefined,
+            getChatByGuid: guid =>
+                guid === knownGuid ? { ROWID: 1, guid, service_name: "iMessage", style: 45 } : undefined,
             getParticipants: () => new Map()
         }
     }).find(operation => operation.name === "start-typing")!;
     const unavailable = await executeOperation(disabled, { input: { guid: knownGuid }, credential: "pw" }, ctx, auth);
     assert.equal(unavailable.status, 503);
     assert.equal(unavailable.error?.type, "imessage_typing_unavailable");
-    const start = await executeOperation(by("start-typing"), { input: { guid: knownGuid }, credential: "pw" }, ctx, auth);
+    const start = await executeOperation(
+        by("start-typing"),
+        { input: { guid: knownGuid }, credential: "pw" },
+        ctx,
+        auth
+    );
     const stop = await executeOperation(by("stop-typing"), { input: { guid: knownGuid }, credential: "pw" }, ctx, auth);
     assert.equal(start.status, 200);
     assert.deepEqual(start.data, { typing: true });
@@ -613,12 +1135,7 @@ test("read-state routes use only the narrow helper for an exact existing one-to-
         operation => operation.name === "mark-chat-read"
     )!;
 
-    const unavailable = await executeOperation(
-        disabled,
-        { input: { guid: knownGuid }, credential: "pw" },
-        ctx,
-        auth
-    );
+    const unavailable = await executeOperation(disabled, { input: { guid: knownGuid }, credential: "pw" }, ctx, auth);
     assert.equal(unavailable.status, 503);
     assert.equal(unavailable.error?.type, "imessage_read_state_unavailable");
 
@@ -651,12 +1168,7 @@ test("read-state routes use only the narrow helper for an exact existing one-to-
         wrongServiceGuid,
         groupStyleGuid
     ]) {
-        const rejected = await executeOperation(
-            by("mark-chat-read"),
-            { input: { guid }, credential: "pw" },
-            ctx,
-            auth
-        );
+        const rejected = await executeOperation(by("mark-chat-read"), { input: { guid }, credential: "pw" }, ctx, auth);
         assert.equal(rejected.status, 400);
         assert.equal(rejected.error?.type, "imessage_read_state_invalid_target");
     }
@@ -687,7 +1199,16 @@ test("send-reaction rejects iMessage emoji tapbacks before helper dispatch", asy
     const { transport, by } = setup();
     const r = await executeOperation(
         by("send-reaction"),
-        { input: { chatGuid: "iMessage;-;+15551234567", messageGuid: "m", reactionType: "emoji", reactionEmoji: "🎉", partIndex: 0 }, credential: "pw" },
+        {
+            input: {
+                chatGuid: "iMessage;-;+15551234567",
+                messageGuid: "m",
+                reactionType: "emoji",
+                reactionEmoji: "🎉",
+                partIndex: 0
+            },
+            credential: "pw"
+        },
         ctx,
         auth
     );
@@ -717,101 +1238,41 @@ test("send-reaction rejects a glyph on a classic tapback (400) — no silent ove
     assert.equal(r.status, 400);
 });
 
-test("group management maps to the right helper actions and returns the updated chat", async () => {
+test("retired broad group-mutation routes are no longer registered", () => {
     const { transport, by } = setup();
-    const rn = await executeOperation(by("rename-chat"), { input: { guid: "c", displayName: "New" }, credential: "pw" }, ctx, auth);
-    assert.equal(rn.status, 200);
-    const renamedChat = rn.data as { chat: { guid: string; participants: { address: string }[] } };
-    assert.equal(renamedChat.chat.guid, "c");
-    assert.deepEqual(renamedChat.chat.participants.map(participant => participant.address), ["+15551234567"]);
-
-    const add = await executeOperation(by("update-participant"), { input: { guid: "c", action: "add", address: "+15550001111" }, credential: "pw" }, ctx, auth);
-    assert.equal(add.status, 200);
-    const rm = await executeOperation(by("update-participant"), { input: { guid: "c", action: "remove", address: "+15550001111" }, credential: "pw" }, ctx, auth);
-    assert.equal(rm.status, 200);
-
-    const lv = await executeOperation(by("leave-chat"), { input: { guid: "c" }, credential: "pw" }, ctx, auth);
-    assert.equal(lv.status, 200);
-    assert.equal((lv.data as { left: boolean }).left, true);
-
-    assert.deepEqual(
-        transport.requests.map(r => r.action),
-        ["set-display-name", "add-participant", "remove-participant", "leave-chat"]
-    );
-});
-
-test("group mutations contain malformed chat read-back without logging chat data", async () => {
-    const canary = "MALFORMED_GROUP_CHAT_CANARY";
-    const malformedChatReader = {
-        getChatByGuid: () => ({ ROWID: 1, guid: "c", display_name: canary, style: Number.NaN }),
-        getParticipants: () => new Map([[1, [{ id: "+15551234567" }]]])
-    };
-    const transport = new FakeTransport();
-    const sender = new MessageSender(
-        transport,
-        new AppleScriptFallback(new FakeRunner(), silent),
-        silent,
-        new FakeAttachmentStager()
-    );
-    const operations = buildActionOperations({ sender, chatReader: malformedChatReader });
-    const logs: string[] = [];
-    const logger = createConsoleLogger("group-chat-contract-test", {
-        level: "debug",
-        sink: (_level, line) => logs.push(line)
-    });
-    const cases = [
-        { name: "rename-chat", input: { guid: "c", displayName: "New" } },
-        { name: "update-participant", input: { guid: "c", action: "add", address: "+15550001111" } }
-    ] as const;
-
-    for (const item of cases) {
-        const operation = operations.find(candidate => candidate.name === item.name)!;
-        assert.ok(operation.outputSchema, `${item.name} has a runtime response contract`);
-        assert.equal(operation.examples, undefined, `${item.name} does not publish an impossible success example`);
-
-        const response = await executeOperation(
-            operation,
-            { input: item.input, credential: "pw" },
-            { logger },
-            auth
-        );
-
-        assert.equal(response.status, 500);
-        assert.equal(response.data, undefined);
-        assert.equal(response.error?.type, "contract_violation");
-        assert.equal(response.error?.message, "operation returned an invalid response");
-    }
-
-    assert.deepEqual(transport.requests.map(request => request.action), ["set-display-name", "add-participant"]);
-    assert.equal(logs.length, 2);
-    assert.match(logs[0]!, /rename-chat.*output schema/);
-    assert.match(logs[1]!, /update-participant.*output schema/);
-    assert.ok(logs.every(line => !line.includes(canary)));
-});
-
-test("group mutation on an unknown chat is a 404", async () => {
-    const { by } = setup();
-    const r = await executeOperation(by("rename-chat"), { input: { guid: "nope", displayName: "x" }, credential: "pw" }, ctx, auth);
-    assert.equal(r.status, 404);
-});
-
-test("update-participant rejects a bad action", async () => {
-    const { by } = setup();
-    const r = await executeOperation(by("update-participant"), { input: { guid: "c", action: "banana", address: "a" }, credential: "pw" }, ctx, auth);
-    assert.equal(r.status, 400);
+    assert.equal(by("update-participant"), undefined);
+    assert.equal(by("rename-chat"), undefined);
+    assert.ok(by("rename-imessage-group"));
+    assert.equal(transport.requests.length, 0);
 });
 
 test("fidelity actions fail cleanly when the helper isn't connected", async () => {
     const { by } = setup(false);
-    const r = await executeOperation(by("send-reaction"), { input: {
-        chatGuid: "iMessage;-;+15551234567", messageGuid: "m", reactionType: "love", partIndex: 0
-    }, credential: "pw" }, ctx, auth);
+    const r = await executeOperation(
+        by("send-reaction"),
+        {
+            input: {
+                chatGuid: "iMessage;-;+15551234567",
+                messageGuid: "m",
+                reactionType: "love",
+                partIndex: 0
+            },
+            credential: "pw"
+        },
+        ctx,
+        auth
+    );
     assertGenericInternalError(r, ["reaction helper is unavailable"]);
 });
 
 test("send-message falls back to AppleScript for plain text when not connected", async () => {
     const { runner, by } = setup(false);
-    const r = await executeOperation(by("send-message"), { input: { chatGuid: "c", text: "hi" }, credential: "pw" }, ctx, auth);
+    const r = await executeOperation(
+        by("send-message"),
+        { input: { chatGuid: "c", text: "hi" }, credential: "pw" },
+        ctx,
+        auth
+    );
     assert.equal(r.status, 200);
     assert.equal((r.data as { viaPrivateApi: boolean }).viaPrivateApi, false);
     assert.deepEqual(runner.calls[0]!.args, ["c", "hi"]);
@@ -820,7 +1281,10 @@ test("send-message falls back to AppleScript for plain text when not connected",
 test("action operations require auth and validate input", async () => {
     const { by, transport } = setup();
     assert.equal((await executeOperation(by("send-message"), { input: { chatGuid: "c" } }, ctx, auth)).status, 401);
-    assert.equal((await executeOperation(by("send-reaction"), { input: { chatGuid: "c" }, credential: "pw" }, ctx, auth)).status, 400);
+    assert.equal(
+        (await executeOperation(by("send-reaction"), { input: { chatGuid: "c" }, credential: "pw" }, ctx, auth)).status,
+        400
+    );
     const oversizedTempGuid = await executeOperation(
         by("send-message"),
         { input: { chatGuid: "c", text: "hello", tempGuid: "é".repeat(129) }, credential: "pw" },
@@ -914,7 +1378,7 @@ test("send-message WITH mentions routes to send-multipart with the built parts",
     ]);
 });
 
-test("send-message WITH mentions preserves the threaded reply message and part", async () => {
+test("send-message rejects rich threaded replies instead of widening the narrow reply command", async () => {
     const { transport, by } = setup();
     const r = await executeOperation(
         by("send-message"),
@@ -932,43 +1396,40 @@ test("send-message WITH mentions preserves the threaded reply message and part",
         ctx,
         auth
     );
-    assert.equal(r.status, 200);
-    assert.equal(transport.requests[0]!.action, "send-multipart");
-    const data = transport.requests[0]!.data as Record<string, unknown>;
-    assert.equal(data.selectedMessageGuid, "reply-target");
-    assert.equal(data.partIndex, 3);
+    assert.equal(r.status, 400);
+    assert.equal(transport.requests.length, 0);
 });
 
 test("send-message WITHOUT mentions (or an empty array) stays on the plain send-message path", async () => {
     const { transport, by } = setup();
     await executeOperation(by("send-message"), { input: { chatGuid: "c", text: "hi" }, credential: "pw" }, ctx, auth);
-    await executeOperation(by("send-message"), { input: { chatGuid: "c", text: "hi", mentions: [] }, credential: "pw" }, ctx, auth);
+    await executeOperation(
+        by("send-message"),
+        { input: { chatGuid: "c", text: "hi", mentions: [] }, credential: "pw" },
+        ctx,
+        auth
+    );
     assert.deepEqual(
         transport.requests.map(r => r.action),
         ["send-message", "send-message"]
     );
 });
 
-// --- send-contact: server-built vCard shipped through the send-attachment pipeline ---
+// --- send-contact: generated vCard through the fixed, existing-chat-only helper command ---
 
-/** The attachment name the transport received for a `send-attachment` request. */
-function sentAttachmentName(transport: FakeTransport): string {
-    const req = transport.requests.find(r => r.action === "send-attachment")!;
-    return (req.data as { attachmentName: string }).attachmentName;
-}
-
-test("send-contact builds a vCard and routes it through send-attachment", async () => {
-    const { transport, attachmentStager, by } = setup();
+test("send-contact builds a vCard and routes it through only send-narrow-contact", async () => {
+    const { transport, attachmentStager, by } = setupContact();
     const r = await executeOperation(
         by("send-contact"),
         {
             input: {
-                chatGuid: "c",
+                chatGuid: fakeOneToOneGuid,
                 firstName: "Ada",
                 lastName: "Lovelace",
                 organization: "Analytical Engine",
                 phones: [{ number: "+15551234567", label: "cell" }],
-                emails: [{ address: "ada@example.com", label: "work" }]
+                emails: [{ address: "ada@example.com", label: "work" }],
+                tempGuid: "contact-ada"
             },
             credential: "pw"
         },
@@ -977,10 +1438,11 @@ test("send-contact builds a vCard and routes it through send-attachment", async 
     );
     assert.equal(r.status, 200);
     assert.equal((r.data as { guid: string }).guid, "GUID-1");
-    // It reached the SAME helper action the raw attachment send uses.
-    assert.equal(transport.requests[0]!.action, "send-attachment");
-    // Filename derived + sanitized from the contact name.
-    assert.equal(sentAttachmentName(transport), "Ada_Lovelace.vcf");
+    assert.equal(transport.requests[0]!.action, "send-narrow-contact");
+    assert.deepEqual(transport.requests[0]!.data, {
+        chatGuid: fakeOneToOneGuid,
+        filePath: "/test-secure-staging/Ada_Lovelace.vcf"
+    });
     // The securely staged bytes contain a real vCard 3.0 and remain available for handoff.
     const vcf = attachmentStager.staged[0]!.data.toString("utf8");
     assert.ok(vcf.startsWith("BEGIN:VCARD\r\nVERSION:3.0\r\n"));
@@ -994,16 +1456,17 @@ test("send-contact builds a vCard and routes it through send-attachment", async 
     assert.equal(attachmentStager.staged[0]!.discarded, false);
 });
 
-test("send-contact preserves an exact nonzero iMessage reply target", async () => {
+test("send-contact rejects iMessage reply fields before dispatch", async () => {
     const { transport, by } = setup();
     const response = await executeOperation(
         by("send-contact"),
         {
             input: {
-                chatGuid: "c",
+                chatGuid: fakeOneToOneGuid,
                 firstName: "Ada",
                 selectedMessageGuid: "reply-target",
-                partIndex: 10_000
+                partIndex: 10_000,
+                tempGuid: "contact-reply"
             },
             credential: "pw"
         },
@@ -1011,10 +1474,9 @@ test("send-contact preserves an exact nonzero iMessage reply target", async () =
         auth
     );
 
-    assert.equal(response.status, 200);
-    const data = transport.requests[0]!.data as Record<string, unknown>;
-    assert.equal(data.selectedMessageGuid, "reply-target");
-    assert.equal(data.partIndex, 10_000);
+    assert.equal(response.status, 400);
+    assert.equal(response.error?.type, "validation");
+    assert.equal(transport.requests.length, 0);
 });
 
 test("send-contact rejects an over-bound reply part before dispatch", async () => {
@@ -1044,32 +1506,37 @@ test("send-contact rejects half-specified reply targets before dispatch", async 
         { chatGuid: "c", firstName: "Ada", selectedMessageGuid: "reply-target" },
         { chatGuid: "c", firstName: "Ada", partIndex: 3 }
     ]) {
-        await t.test(Object.hasOwn(input, "selectedMessageGuid") ? "missing partIndex" : "missing message guid", async () => {
-            const { transport, by } = setup();
-            const response = await executeOperation(
-                by("send-contact"),
-                { input, credential: "pw" },
-                ctx,
-                auth
-            );
+        await t.test(
+            Object.hasOwn(input, "selectedMessageGuid") ? "missing partIndex" : "missing message guid",
+            async () => {
+                const { transport, by } = setup();
+                const response = await executeOperation(by("send-contact"), { input, credential: "pw" }, ctx, auth);
 
-            assert.equal(response.status, 400);
-            assert.equal(response.error?.type, "validation");
-            assert.equal(transport.requests.length, 0);
-        });
+                assert.equal(response.status, 400);
+                assert.equal(response.error?.type, "validation");
+                assert.equal(transport.requests.length, 0);
+            }
+        );
     }
 });
 
 test("send-contact accepts a phone-only contact (name derived from the number)", async () => {
-    const { transport, by } = setup();
+    const { attachmentStager, by } = setupContact();
     const r = await executeOperation(
         by("send-contact"),
-        { input: { chatGuid: "c", phones: [{ number: "+15551234567" }] }, credential: "pw" },
+        {
+            input: {
+                chatGuid: fakeOneToOneGuid,
+                phones: [{ number: "+15551234567" }],
+                tempGuid: "contact-phone-only"
+            },
+            credential: "pw"
+        },
         ctx,
         auth
     );
     assert.equal(r.status, 200);
-    assert.equal(sentAttachmentName(transport), "15551234567.vcf");
+    assert.equal(attachmentStager.staged[0]!.name, "15551234567.vcf");
 });
 
 test("send-contact rejects an empty contact (400) — no name, org, phone, or email", async () => {
@@ -1084,15 +1551,77 @@ test("send-contact requires auth (401)", async () => {
     assert.equal(r.status, 401);
 });
 
-test("send-contact fails cleanly (500, requires-PA) when the helper isn't connected", async () => {
-    const { by } = setup(false);
+test("send-contact reports a typed retryable 503 when its dedicated helper is unavailable", async () => {
+    const { by } = setupContact({ connected: false });
     const r = await executeOperation(
         by("send-contact"),
-        { input: { chatGuid: "c", firstName: "Ada" }, credential: "pw" },
+        {
+            input: { chatGuid: fakeOneToOneGuid, firstName: "Ada", tempGuid: "contact-unavailable" },
+            credential: "pw"
+        },
         ctx,
         auth
     );
-    assertGenericInternalError(r, ["requires the Private API"]);
+    assert.equal(r.status, 503);
+    assert.equal(r.error?.type, "imessage_contact_unavailable");
+    assert.equal(r.error?.retryable, true);
+});
+
+test("send-contact rejects non-one-to-one targets and missing retry ownership before dispatch", async t => {
+    for (const fixture of [
+        {
+            name: "group target",
+            input: { chatGuid: "c", firstName: "Ada", tempGuid: "contact-group" },
+            type: "imessage_contact_invalid_target"
+        },
+        {
+            name: "non-iMessage target",
+            input: { chatGuid: "SMS;-;+15551234567", firstName: "Ada", tempGuid: "contact-sms" },
+            type: "imessage_contact_invalid_target"
+        },
+        {
+            name: "missing tempGuid",
+            input: { chatGuid: fakeOneToOneGuid, firstName: "Ada" },
+            type: "idempotency_key_invalid"
+        }
+    ]) {
+        await t.test(fixture.name, async () => {
+            const { transport, by } = setupContact();
+            const response = await executeOperation(
+                by("send-contact"),
+                { input: fixture.input, credential: "pw" },
+                ctx,
+                auth
+            );
+            assert.equal(response.status, 400);
+            assert.equal(response.error?.type, fixture.type);
+            assert.equal(transport.requests.length, 0);
+        });
+    }
+});
+
+test("send-contact rejects a generated card over 64 KiB before staging or dispatch", async () => {
+    const { transport, attachmentStager, by } = setupContact();
+    const repeated = "1".repeat(1024);
+    const response = await executeOperation(
+        by("send-contact"),
+        {
+            input: {
+                chatGuid: fakeOneToOneGuid,
+                firstName: "Ada",
+                phones: Array.from({ length: 32 }, () => ({ number: repeated })),
+                emails: Array.from({ length: 32 }, () => ({ address: `${repeated}@example.com`.slice(0, 1024) })),
+                tempGuid: "contact-too-large"
+            },
+            credential: "pw"
+        },
+        ctx,
+        auth
+    );
+    assert.equal(response.status, 413);
+    assert.equal(response.error?.type, "imessage_contact_too_large");
+    assert.equal(attachmentStager.staged.length, 0);
+    assert.equal(transport.requests.length, 0);
 });
 
 test("legacy JSON attachment staging reports stable capacity and disk-space errors", async t => {
@@ -1103,8 +1632,9 @@ test("legacy JSON attachment staging reports stable capacity and disk-space erro
             silent,
             stager
         );
-        const operation = buildActionOperations({ sender, chatReader: fakeChatReader })
-            .find(candidate => candidate.name === "send-attachment")!;
+        const operation = buildActionOperations({ sender, chatReader: fakeChatReader }).find(
+            candidate => candidate.name === "send-attachment"
+        )!;
         return await executeOperation(
             operation,
             { input: { chatGuid: "c", name: "a.bin", data: "QUJD" }, credential: "pw" },
@@ -1164,13 +1694,9 @@ test("legacy JSON attachment staging reports stable capacity and disk-space erro
             statDiskAvailableBytes: async () => 1024 * 1024
         });
         const noSpace = Object.assign(new Error("injected disk full"), { code: "ENOSPC" });
-        const stager = new SecureBufferedAttachmentStager(
-            dir,
-            gate,
-            async () => {
-                throw noSpace;
-            }
-        );
+        const stager = new SecureBufferedAttachmentStager(dir, gate, async () => {
+            throw noSpace;
+        });
         try {
             const response = await run(stager);
             assert.equal(response.status, 503);
@@ -1203,8 +1729,8 @@ test("legacy JSON attachment staging reports stable capacity and disk-space erro
 });
 
 test("send-contact dedups a retried tempGuid — the card is sent once", async () => {
-    const { transport, by } = setupIdempotent();
-    const input = { chatGuid: "c", firstName: "Ada", tempGuid: "ct-1" };
+    const { transport, by } = setupContact();
+    const input = { chatGuid: fakeOneToOneGuid, firstName: "Ada", tempGuid: "ct-1" };
     const r1 = await executeOperation(by("send-contact"), { input, credential: "pw" }, ctx, auth);
     const r2 = await executeOperation(by("send-contact"), { input, credential: "pw" }, ctx, auth);
     assert.equal((r1.data as { guid: string }).guid, "GUID-1");
@@ -1212,20 +1738,713 @@ test("send-contact dedups a retried tempGuid — the card is sent once", async (
     assert.equal(transport.requests.length, 1, "the same tempGuid must not send twice");
 });
 
-// --- Feature A: group-icon REMOVE operation (SET is the multipart route in groupIconRoutes.ts) ---
+test("send-contact keeps a successful acknowledgement replayable beyond the default cache TTL", async () => {
+    let now = 1_000;
+    const idempotency = new IdempotencyCache<SendResult>({ ttlMs: 10, now: () => now });
+    const { transport, by } = setupContact({ idempotency });
+    const input = { chatGuid: fakeOneToOneGuid, firstName: "Ada", tempGuid: "ct-long-replay" };
 
-test("remove-group-icon maps to update-group-photo with an EMPTY filePath (removes)", async () => {
-    const { transport, by } = setup();
-    const r = await executeOperation(by("remove-group-icon"), { input: { guid: "c" }, credential: "pw" }, ctx, auth);
-    assert.equal(r.status, 200);
-    assert.equal((r.data as { removed: boolean }).removed, true);
-    assert.equal(transport.requests[0]!.action, "update-group-photo");
-    assert.deepEqual(transport.requests[0]!.data, { chatGuid: "c", filePath: "" });
+    const first = await executeOperation(by("send-contact"), { input, credential: "pw" }, ctx, auth);
+    now += 30 * 24 * 60 * 60 * 1000;
+    const replay = await executeOperation(by("send-contact"), { input, credential: "pw" }, ctx, auth);
+
+    assert.equal(first.status, 200);
+    assert.equal(replay.status, 200);
+    assert.equal(transport.requests.length, 1, "the 90-day replay guard prevents a duplicate helper send");
+});
+
+// --- send-location: structured coordinates through the fixed, existing-chat-only helper command ---
+
+test("send-location builds one canonical card and routes it through only send-narrow-location", async () => {
+    const { transport, attachmentStager, by } = setupLocation();
+    const operation = by("send-location");
+    const input = {
+        chatGuid: fakeOneToOneGuid,
+        latitude: 37.7749,
+        longitude: -122.4194,
+        tempGuid: "location-sf"
+    };
+
+    const first = await executeOperation(operation, { input, credential: "pw" }, ctx, auth);
+    const replay = await executeOperation(operation, { input, credential: "pw" }, ctx, auth);
+
+    assert.equal(operation.rejectHttpQuery, true);
+    const errorTypes = new Set(operation.errors?.map(error => error.type));
+    assert.equal(errorTypes.has("rcs_dispatch_too_large"), false);
+    assert.equal(errorTypes.has("rcs_dispatch_busy"), false);
+    assert.equal(first.status, 200);
+    assert.equal(replay.status, 200);
+    assert.equal((first.data as { guid: string }).guid, "GUID-1");
+    assert.equal(transport.requests.length, 1, "the same tempGuid must not dispatch twice");
+    assert.equal(transport.requests[0]!.action, "send-narrow-location");
+    assert.deepEqual(transport.requests[0]!.data, {
+        chatGuid: fakeOneToOneGuid,
+        filePath: `/test-secure-staging/${VLOCATION_FILE_NAME}`
+    });
+    assert.equal(attachmentStager.staged[0]!.name, VLOCATION_FILE_NAME);
+    assert.equal(attachmentStager.staged[0]!.data.toString("utf8"), buildVLocation(37.7749, -122.4194));
+    assert.equal(attachmentStager.staged[0]!.prepared, true);
+    assert.equal(attachmentStager.staged[0]!.preserved, true);
+    assert.equal(attachmentStager.staged[0]!.discarded, false);
+});
+
+test("send-location rejects invalid coordinates, targets, widened input, and missing auth before dispatch", async t => {
+    const fixtures = [
+        {
+            name: "latitude out of range",
+            input: { chatGuid: fakeOneToOneGuid, latitude: 91, longitude: 0, tempGuid: "loc-lat" },
+            status: 400,
+            type: "validation"
+        },
+        {
+            name: "longitude out of range",
+            input: { chatGuid: fakeOneToOneGuid, latitude: 0, longitude: -181, tempGuid: "loc-lon" },
+            status: 400,
+            type: "validation"
+        },
+        {
+            name: "group target",
+            input: { chatGuid: "c", latitude: 1, longitude: 2, tempGuid: "loc-group" },
+            status: 400,
+            type: "imessage_location_invalid_target"
+        },
+        {
+            name: "extra field",
+            input: {
+                chatGuid: fakeOneToOneGuid,
+                latitude: 1,
+                longitude: 2,
+                tempGuid: "loc-extra",
+                label: "Home"
+            },
+            status: 400,
+            type: "validation"
+        }
+    ] as const;
+
+    for (const fixture of fixtures) {
+        await t.test(fixture.name, async () => {
+            const { transport, by } = setupLocation();
+            const response = await executeOperation(
+                by("send-location"),
+                { input: fixture.input, credential: "pw" },
+                ctx,
+                auth
+            );
+            assert.equal(response.status, fixture.status);
+            assert.equal(response.error?.type, fixture.type);
+            assert.equal(transport.requests.length, 0);
+        });
+    }
+
+    const { transport, by } = setupLocation();
+    const unauthenticated = await executeOperation(
+        by("send-location"),
+        { input: { chatGuid: fakeOneToOneGuid, latitude: 1, longitude: 2, tempGuid: "loc-auth" } },
+        ctx,
+        auth
+    );
+    assert.equal(unauthenticated.status, 401);
+    assert.equal(transport.requests.length, 0);
+});
+
+test("send-location fails retryably when its helper or durable ledger is unavailable", async t => {
+    await t.test("helper disconnected", async () => {
+        const { by } = setupLocation({ connected: false });
+        const response = await executeOperation(
+            by("send-location"),
+            {
+                input: {
+                    chatGuid: fakeOneToOneGuid,
+                    latitude: 37.7749,
+                    longitude: -122.4194,
+                    tempGuid: "loc-unavailable"
+                },
+                credential: "pw"
+            },
+            ctx,
+            auth
+        );
+        assert.equal(response.status, 503);
+        assert.equal(response.error?.type, "imessage_location_unavailable");
+        assert.equal(response.error?.retryable, true);
+    });
+
+    await t.test("durable ledger absent", async () => {
+        const { by } = setupLocation({ idempotency: null });
+        const response = await executeOperation(
+            by("send-location"),
+            {
+                input: {
+                    chatGuid: fakeOneToOneGuid,
+                    latitude: 37.7749,
+                    longitude: -122.4194,
+                    tempGuid: "loc-no-ledger"
+                },
+                credential: "pw"
+            },
+            ctx,
+            auth
+        );
+        assert.equal(response.status, 503);
+        assert.equal(response.error?.type, "idempotency_persistence_unavailable");
+    });
+});
+
+test("send-location retries an explicit helper pre-dispatch refusal with the same idempotency key", async () => {
+    const transport = new FakeTransport();
+    transport.response = {
+        error: "existing iMessage chat is unavailable",
+        extra: { dispatchState: "not_dispatched" }
+    };
+    const { by } = setupLocation({ transport });
+    const input = {
+        chatGuid: fakeOneToOneGuid,
+        latitude: 37.7749,
+        longitude: -122.4194,
+        tempGuid: "loc-pre-dispatch"
+    };
+
+    const first = await executeOperation(by("send-location"), { input, credential: "pw" }, ctx, auth);
+    const retry = await executeOperation(by("send-location"), { input, credential: "pw" }, ctx, auth);
+
+    for (const response of [first, retry]) {
+        assert.equal(response.status, 503);
+        assert.equal(response.error?.type, "imessage_location_unavailable");
+        assert.equal(response.error?.retryable, true);
+    }
+    assert.equal(transport.requests.length, 2, "a proven pre-dispatch failure must not consume the retry key");
+});
+
+test("send-location retains an unknown dispatch and never sends it again", async () => {
+    const transport = new UnknownOutcomeTransport();
+    const { by } = setupLocation({ transport });
+    const input = {
+        chatGuid: fakeOneToOneGuid,
+        latitude: -33.8688,
+        longitude: 151.2093,
+        tempGuid: "loc-unknown"
+    };
+
+    const first = await executeOperation(by("send-location"), { input, credential: "pw" }, ctx, auth);
+    const replay = await executeOperation(by("send-location"), { input, credential: "pw" }, ctx, auth);
+
+    assert.equal(first.status, 500);
+    assert.equal(first.error?.type, "idempotency_outcome_unknown");
+    assert.equal(replay.status, 500);
+    assert.equal(replay.error?.type, "idempotency_outcome_unknown");
+    assert.equal(transport.requests.length, 1);
+});
+
+test("send-location keeps its uncertain-outcome tombstone across a cache reopen", async () => {
+    const directory = await fs.mkdtemp(path.join(os.tmpdir(), "bbd-location-idempotency-"));
+    const databasePath = path.join(directory, "send-idempotency.db");
+    const transport = new UnknownOutcomeTransport();
+    const input = {
+        chatGuid: fakeOneToOneGuid,
+        latitude: 37.7749,
+        longitude: -122.4194,
+        tempGuid: "location-restart-unknown"
+    };
+    try {
+        const firstCache = new IdempotencyCache<SendResult>({
+            persistence: new SqliteIdempotencyStore<SendResult>(databasePath)
+        });
+        const first = setupLocation({ transport, idempotency: firstCache });
+        const firstResponse = await executeOperation(first.by("send-location"), { input, credential: "pw" }, ctx, auth);
+        assert.equal(firstResponse.error?.type, "idempotency_outcome_unknown");
+        assert.equal(transport.requests.length, 1);
+        firstCache.close();
+        transport.connected = false;
+
+        const reopenedCache = new IdempotencyCache<SendResult>({
+            persistence: new SqliteIdempotencyStore<SendResult>(databasePath)
+        });
+        const reopened = setupLocation({ transport, idempotency: reopenedCache });
+        const replay = await executeOperation(reopened.by("send-location"), { input, credential: "pw" }, ctx, auth);
+        assert.equal(replay.status, 500);
+        assert.equal(replay.error?.type, "idempotency_outcome_unknown");
+        assert.equal(replay.error?.retryable, false);
+        assert.equal(
+            transport.requests.length,
+            1,
+            "the durable tombstone wins over current availability and prevents redispatch after reopen"
+        );
+        reopenedCache.close();
+    } finally {
+        await fs.rm(directory, { recursive: true, force: true });
+    }
+});
+
+// --- Narrow group-photo REMOVE operation (SET is the multipart route in groupIconRoutes.ts) ---
+
+test("remove-group-icon uses the dedicated exact-group command behind durable idempotency", async () => {
+    const directory = await fs.mkdtemp(path.join(os.tmpdir(), "bbd-group-photo-remove-"));
+    const transport = new FakeTransport();
+    transport.response = { identifier: fakeGroupGuid, extra: { operation: "remove" } };
+    const idempotency = new IdempotencyCache<unknown>({
+        persistence: new SqliteIdempotencyStore(path.join(directory, "send-idempotency.db"), () => true)
+    });
+    const sender = new MessageSender(transport, new AppleScriptFallback(new FakeRunner(), silent), silent);
+    const operation = buildActionOperations({
+        sender,
+        imessageGroupPhoto: new HelperIMessageGroupPhotoSender(transport, true),
+        chatReader: fakeChatReader,
+        idempotency
+    }).find(candidate => candidate.name === "remove-group-icon")!;
+    try {
+        const input = { guid: fakeGroupGuid, tempGuid: "remove-group-photo-attempt" };
+        const first = await executeOperation(operation, { input, credential: "pw" }, ctx, auth);
+        const replay = await executeOperation(operation, { input, credential: "pw" }, ctx, auth);
+        assert.equal(first.status, 200);
+        assert.deepEqual(first.data, { removed: true, guid: fakeGroupGuid, operation: "remove" });
+        assert.deepEqual(replay.data, first.data);
+        assert.equal(transport.requests.length, 1, "the same durable key never removes twice");
+        assert.deepEqual(transport.requests[0], {
+            action: "remove-narrow-group-photo",
+            data: { chatGuid: fakeGroupGuid }
+        });
+    } finally {
+        idempotency.close();
+        await fs.rm(directory, { recursive: true, force: true });
+    }
 });
 
 test("remove-group-icon requires auth", async () => {
     const { by } = setup();
-    assert.equal((await executeOperation(by("remove-group-icon"), { input: { guid: "c" } }, ctx, auth)).status, 401);
+    assert.equal(
+        (
+            await executeOperation(
+                by("remove-group-icon"),
+                { input: { guid: fakeGroupGuid, tempGuid: "unauthenticated-remove" } },
+                ctx,
+                auth
+            )
+        ).status,
+        401
+    );
+});
+
+// --- Narrow exact-roster iMessage group participant addition ---
+
+test("add-imessage-group-participant proves reachability and survives a durable ledger reopen", async () => {
+    const directory = await fs.mkdtemp(path.join(os.tmpdir(), "bbd-group-participant-add-"));
+    const broadTransport = new FakeTransport();
+    const helperTransport = new FakeTransport();
+    const address = "new.person@example.com";
+    helperTransport.response = { identifier: fakeGroupGuid, extra: { operation: "add", address } };
+    const broadSender = new MessageSender(broadTransport, new AppleScriptFallback(new FakeRunner(), silent), silent);
+    let availabilityChecks = 0;
+    let accountReads = 0;
+    let now = 1_000;
+    let runtime: ReturnType<typeof composeSendIdempotency> | undefined = composeSendIdempotency({
+        directory,
+        ttlMs: 5 * 60_000,
+        now: () => now
+    });
+    const operationFor = (idempotency: IdempotencyCache<unknown>) =>
+        buildActionOperations({
+            sender: broadSender,
+            chatReader: fakeChatReader,
+            idempotency,
+            imessageGroupParticipantAdd: new HelperIMessageGroupParticipantAdder(helperTransport, true),
+            imessageAvailability: {
+                isConnected: () => true,
+                check: async candidate => {
+                    availabilityChecks += 1;
+                    assert.equal(candidate, address);
+                    return true;
+                }
+            },
+            imessageAccountStatus: {
+                isConnected: () => true,
+                read: async () => {
+                    accountReads += 1;
+                    return {
+                        appleId: null,
+                        displayName: null,
+                        activeAlias: null,
+                        aliases: [],
+                        vettedAliases: ["owner@example.com"],
+                        loginStatusMessage: null
+                    };
+                }
+            }
+        }).find(candidate => candidate.name === "add-imessage-group-participant")!;
+    const input = { guid: fakeGroupGuid, address, tempGuid: "group-participant-add-durable" };
+
+    try {
+        const first = await executeOperation(operationFor(runtime.send), { input, credential: "pw" }, ctx, auth);
+        assert.equal(first.status, 200);
+        assert.deepEqual(first.data, { added: true, guid: fakeGroupGuid, address });
+        assert.deepEqual(helperTransport.requests, [
+            {
+                action: "add-narrow-group-participant",
+                data: {
+                    chatGuid: fakeGroupGuid,
+                    address,
+                    expectedParticipants: ["+15550000001", "+15550000002", "member@example.com"]
+                }
+            }
+        ]);
+        assert.equal(availabilityChecks, 1);
+        assert.equal(accountReads, 1);
+        assert.equal(broadTransport.requests.length, 0, "the retired broad helper path is never used");
+
+        runtime.close();
+        runtime = undefined;
+        now += 6 * 60_000;
+        helperTransport.connected = false;
+        const reopened = composeSendIdempotency({ directory, ttlMs: 5 * 60_000, now: () => now });
+        try {
+            const replay = await executeOperation(operationFor(reopened.send), { input, credential: "pw" }, ctx, auth);
+            assert.deepEqual(replay.data, first.data);
+            assert.equal(helperTransport.requests.length, 1, "the 90-day success marker prevents redispatch");
+            assert.equal(availabilityChecks, 1, "a durable replay performs no new reachability lookup");
+            assert.equal(accountReads, 1, "a durable replay performs no new account lookup");
+            assert.equal(
+                (await fs.readFile(path.join(directory, "send-idempotency.db"))).includes(address),
+                false,
+                "the participant address is represented only by the request fingerprint"
+            );
+        } finally {
+            reopened.close();
+        }
+    } finally {
+        runtime?.close();
+        await fs.rm(directory, { recursive: true, force: true });
+    }
+});
+
+test("add-imessage-group-participant retains an uncertain helper outcome across restart", async () => {
+    const directory = await fs.mkdtemp(path.join(os.tmpdir(), "bbd-group-participant-unknown-"));
+    const helperTransport = new FakeTransport();
+    const address = "+15550000003";
+    helperTransport.response = { error: "confirmation timed out", extra: { dispatchState: "outcome_unknown" } };
+    const sender = new MessageSender(helperTransport, new AppleScriptFallback(new FakeRunner(), silent), silent);
+    let runtime: ReturnType<typeof composeSendIdempotency> | undefined = composeSendIdempotency({
+        directory,
+        ttlMs: 5 * 60_000
+    });
+    const operationFor = (idempotency: IdempotencyCache<unknown>) =>
+        buildActionOperations({
+            sender,
+            chatReader: fakeChatReader,
+            idempotency,
+            imessageGroupParticipantAdd: new HelperIMessageGroupParticipantAdder(helperTransport, true),
+            imessageAvailability: { isConnected: () => true, check: async () => true },
+            imessageAccountStatus: {
+                isConnected: () => true,
+                read: async () => ({
+                    appleId: null,
+                    displayName: null,
+                    activeAlias: null,
+                    aliases: [],
+                    vettedAliases: ["+15550000999"],
+                    loginStatusMessage: null
+                })
+            }
+        }).find(candidate => candidate.name === "add-imessage-group-participant")!;
+    const input = { guid: fakeGroupGuid, address, tempGuid: "group-participant-add-unknown" };
+
+    try {
+        const first = await executeOperation(operationFor(runtime.send), { input, credential: "pw" }, ctx, auth);
+        assert.equal(first.status, 409);
+        assert.equal(first.error?.type, "imessage_group_participant_add_outcome_unknown");
+        assert.equal(helperTransport.requests.length, 1);
+        runtime.close();
+        runtime = undefined;
+
+        const reopened = composeSendIdempotency({ directory, ttlMs: 5 * 60_000 });
+        try {
+            const replay = await executeOperation(operationFor(reopened.send), { input, credential: "pw" }, ctx, auth);
+            assert.equal(replay.status, 409);
+            assert.equal(replay.error?.type, "imessage_group_participant_add_outcome_unknown");
+            assert.equal(helperTransport.requests.length, 1, "an unknown outcome is never dispatched again");
+        } finally {
+            reopened.close();
+        }
+    } finally {
+        runtime?.close();
+        await fs.rm(directory, { recursive: true, force: true });
+    }
+});
+
+test("remove-imessage-group-participant proves the roster and survives a durable ledger reopen", async () => {
+    const directory = await fs.mkdtemp(path.join(os.tmpdir(), "bbd-group-participant-remove-"));
+    const broadTransport = new FakeTransport();
+    const helperTransport = new FakeTransport();
+    const address = "member@example.com";
+    helperTransport.response = { identifier: fakeGroupGuid, extra: { operation: "remove", address } };
+    const broadSender = new MessageSender(broadTransport, new AppleScriptFallback(new FakeRunner(), silent), silent);
+    let accountReads = 0;
+    let now = 1_000;
+    let runtime: ReturnType<typeof composeSendIdempotency> | undefined = composeSendIdempotency({
+        directory,
+        ttlMs: 5 * 60_000,
+        now: () => now
+    });
+    const operationFor = (idempotency: IdempotencyCache<unknown>) =>
+        buildActionOperations({
+            sender: broadSender,
+            chatReader: fakeChatReader,
+            idempotency,
+            imessageGroupParticipantRemove: new HelperIMessageGroupParticipantRemover(helperTransport, true),
+            imessageAccountStatus: {
+                isConnected: () => true,
+                read: async () => {
+                    accountReads += 1;
+                    return {
+                        appleId: null,
+                        displayName: null,
+                        activeAlias: null,
+                        aliases: [],
+                        vettedAliases: ["owner@example.com"],
+                        loginStatusMessage: null
+                    };
+                }
+            }
+        }).find(candidate => candidate.name === "remove-imessage-group-participant")!;
+    const input = { guid: fakeGroupGuid, address, tempGuid: "group-participant-remove-durable" };
+
+    try {
+        const first = await executeOperation(operationFor(runtime.send), { input, credential: "pw" }, ctx, auth);
+        assert.equal(first.status, 200);
+        assert.deepEqual(first.data, { removed: true, guid: fakeGroupGuid, address });
+        assert.deepEqual(helperTransport.requests, [
+            {
+                action: "remove-narrow-group-participant",
+                data: {
+                    chatGuid: fakeGroupGuid,
+                    address,
+                    expectedParticipants: ["+15550000001", "+15550000002", "member@example.com"]
+                }
+            }
+        ]);
+        assert.equal(accountReads, 1);
+        assert.equal(broadTransport.requests.length, 0, "the retired broad helper path is never used");
+
+        runtime.close();
+        runtime = undefined;
+        now += 6 * 60_000;
+        helperTransport.connected = false;
+        const reopened = composeSendIdempotency({ directory, ttlMs: 5 * 60_000, now: () => now });
+        try {
+            const replay = await executeOperation(operationFor(reopened.send), { input, credential: "pw" }, ctx, auth);
+            assert.deepEqual(replay.data, first.data);
+            assert.equal(helperTransport.requests.length, 1, "the 90-day success marker prevents redispatch");
+            assert.equal(accountReads, 1, "a durable replay performs no new account lookup");
+            assert.equal(
+                (await fs.readFile(path.join(directory, "send-idempotency.db"))).includes(address),
+                false,
+                "the participant address is represented only by the request fingerprint"
+            );
+        } finally {
+            reopened.close();
+        }
+    } finally {
+        runtime?.close();
+        await fs.rm(directory, { recursive: true, force: true });
+    }
+});
+
+test("remove-imessage-group-participant retains an uncertain helper outcome across restart", async () => {
+    const directory = await fs.mkdtemp(path.join(os.tmpdir(), "bbd-group-participant-remove-unknown-"));
+    const helperTransport = new FakeTransport();
+    const address = "member@example.com";
+    helperTransport.response = { error: "confirmation timed out", extra: { dispatchState: "outcome_unknown" } };
+    const sender = new MessageSender(helperTransport, new AppleScriptFallback(new FakeRunner(), silent), silent);
+    let runtime: ReturnType<typeof composeSendIdempotency> | undefined = composeSendIdempotency({
+        directory,
+        ttlMs: 5 * 60_000
+    });
+    const operationFor = (idempotency: IdempotencyCache<unknown>) =>
+        buildActionOperations({
+            sender,
+            chatReader: fakeChatReader,
+            idempotency,
+            imessageGroupParticipantRemove: new HelperIMessageGroupParticipantRemover(helperTransport, true),
+            imessageAccountStatus: {
+                isConnected: () => true,
+                read: async () => ({
+                    appleId: null,
+                    displayName: null,
+                    activeAlias: null,
+                    aliases: [],
+                    vettedAliases: ["+15550000999"],
+                    loginStatusMessage: null
+                })
+            }
+        }).find(candidate => candidate.name === "remove-imessage-group-participant")!;
+    const input = { guid: fakeGroupGuid, address, tempGuid: "group-participant-remove-unknown" };
+
+    try {
+        const first = await executeOperation(operationFor(runtime.send), { input, credential: "pw" }, ctx, auth);
+        assert.equal(first.status, 409);
+        assert.equal(first.error?.type, "imessage_group_participant_remove_outcome_unknown");
+        assert.equal(helperTransport.requests.length, 1);
+        runtime.close();
+        runtime = undefined;
+
+        const reopened = composeSendIdempotency({ directory, ttlMs: 5 * 60_000 });
+        try {
+            const replay = await executeOperation(operationFor(reopened.send), { input, credential: "pw" }, ctx, auth);
+            assert.equal(replay.status, 409);
+            assert.equal(replay.error?.type, "imessage_group_participant_remove_outcome_unknown");
+            assert.equal(helperTransport.requests.length, 1, "an unknown outcome is never dispatched again");
+        } finally {
+            reopened.close();
+        }
+    } finally {
+        runtime?.close();
+        await fs.rm(directory, { recursive: true, force: true });
+    }
+});
+
+test("remove-imessage-group-participant rejects an RCS identity before helper dispatch", async () => {
+    const directory = await fs.mkdtemp(path.join(os.tmpdir(), "bbd-group-participant-remove-rcs-"));
+    const helperTransport = new FakeTransport();
+    const sender = new MessageSender(helperTransport, new AppleScriptFallback(new FakeRunner(), silent), silent);
+    const runtime = composeSendIdempotency({ directory, ttlMs: 5 * 60_000 });
+    try {
+        const operation = buildActionOperations({
+            sender,
+            chatReader: fakeChatReader,
+            idempotency: runtime.send,
+            imessageGroupParticipantRemove: new HelperIMessageGroupParticipantRemover(helperTransport, true),
+            imessageAccountStatus: {
+                isConnected: () => true,
+                read: async () => {
+                    throw new Error("account lookup must not run for an RCS target");
+                }
+            }
+        }).find(candidate => candidate.name === "remove-imessage-group-participant")!;
+        const response = await executeOperation(
+            operation,
+            {
+                input: {
+                    guid: "rcs;-;not-an-imessage-group",
+                    address: "+15550000001",
+                    tempGuid: "group-participant-remove-rcs"
+                },
+                credential: "pw"
+            },
+            ctx,
+            auth
+        );
+        assert.equal(response.status, 400);
+        assert.equal(response.error?.type, "imessage_group_participant_remove_invalid_target");
+        assert.equal(helperTransport.requests.length, 0);
+    } finally {
+        runtime.close();
+        await fs.rm(directory, { recursive: true, force: true });
+    }
+});
+
+// --- Narrow exact-roster iMessage group leave ---
+
+test("leave-chat uses the dedicated exact-roster command and survives a durable ledger reopen", async () => {
+    const directory = await fs.mkdtemp(path.join(os.tmpdir(), "bbd-group-leave-"));
+    const broadTransport = new FakeTransport();
+    const helperTransport = new FakeTransport();
+    helperTransport.response = { identifier: fakeGroupGuid, extra: { operation: "leave" } };
+    const broadSender = new MessageSender(broadTransport, new AppleScriptFallback(new FakeRunner(), silent), silent);
+    let now = 1_000;
+    let runtime: ReturnType<typeof composeSendIdempotency> | undefined = composeSendIdempotency({
+        directory,
+        ttlMs: 5 * 60_000,
+        now: () => now
+    });
+    const operationFor = (idempotency: IdempotencyCache<unknown>) =>
+        buildActionOperations({
+            sender: broadSender,
+            chatReader: fakeChatReader,
+            idempotency,
+            imessageGroupLeave: new HelperIMessageGroupLeaver(helperTransport, true)
+        }).find(candidate => candidate.name === "leave-chat")!;
+    const input = { guid: fakeGroupGuid, tempGuid: "group-leave-durable" };
+
+    try {
+        const first = await executeOperation(operationFor(runtime.send), { input, credential: "pw" }, ctx, auth);
+        assert.equal(first.status, 200);
+        assert.deepEqual(first.data, { left: true, guid: fakeGroupGuid });
+        assert.deepEqual(helperTransport.requests, [
+            {
+                action: "leave-narrow-group",
+                data: {
+                    chatGuid: fakeGroupGuid,
+                    expectedParticipants: ["+15550000001", "+15550000002", "member@example.com"]
+                }
+            }
+        ]);
+        assert.equal(broadTransport.requests.length, 0, "the removed broad helper path is never used");
+
+        runtime.close();
+        runtime = undefined;
+        now += 6 * 60_000;
+        helperTransport.connected = false;
+        const reopened = composeSendIdempotency({ directory, ttlMs: 5 * 60_000, now: () => now });
+        try {
+            const replay = await executeOperation(operationFor(reopened.send), { input, credential: "pw" }, ctx, auth);
+            assert.deepEqual(replay.data, first.data);
+            assert.equal(helperTransport.requests.length, 1, "the 90-day success marker prevents redispatch");
+            assert.equal(
+                (await fs.readFile(path.join(directory, "send-idempotency.db"))).includes(fakeGroupGuid),
+                false,
+                "the group guid is represented only by the request fingerprint"
+            );
+        } finally {
+            reopened.close();
+        }
+    } finally {
+        runtime?.close();
+        await fs.rm(directory, { recursive: true, force: true });
+    }
+});
+
+test("leave-chat retains the current helper's outcome-unknown result across restart", async () => {
+    const directory = await fs.mkdtemp(path.join(os.tmpdir(), "bbd-group-leave-unknown-"));
+    const helperTransport = new FakeTransport();
+    helperTransport.response = {
+        error: "group leave dispatch outcome unknown",
+        extra: { dispatchState: "outcome_unknown" }
+    };
+    const sender = new MessageSender(helperTransport, new AppleScriptFallback(new FakeRunner(), silent), silent);
+    let runtime: ReturnType<typeof composeSendIdempotency> | undefined = composeSendIdempotency({
+        directory,
+        ttlMs: 5 * 60_000
+    });
+    const operationFor = (idempotency: IdempotencyCache<unknown>) =>
+        buildActionOperations({
+            sender,
+            chatReader: fakeChatReader,
+            idempotency,
+            imessageGroupLeave: new HelperIMessageGroupLeaver(helperTransport, true)
+        }).find(candidate => candidate.name === "leave-chat")!;
+    const input = { guid: fakeGroupGuid, tempGuid: "group-leave-unknown" };
+
+    try {
+        const first = await executeOperation(operationFor(runtime.send), { input, credential: "pw" }, ctx, auth);
+        assert.equal(first.status, 409);
+        assert.equal(first.error?.type, "imessage_group_leave_outcome_unknown");
+        assert.equal(first.error?.retryable, false);
+        assert.equal(helperTransport.requests.length, 1);
+        runtime.close();
+        runtime = undefined;
+
+        const reopened = composeSendIdempotency({ directory, ttlMs: 5 * 60_000 });
+        try {
+            const replay = await executeOperation(operationFor(reopened.send), { input, credential: "pw" }, ctx, auth);
+            assert.equal(replay.status, 409);
+            assert.equal(replay.error?.type, "imessage_group_leave_outcome_unknown");
+            assert.equal(helperTransport.requests.length, 1, "an unknown leave outcome is never dispatched again");
+        } finally {
+            reopened.close();
+        }
+    } finally {
+        runtime?.close();
+        await fs.rm(directory, { recursive: true, force: true });
+    }
 });
 
 // --- Batch 4: mark-unread + delete-chat + delete-message (destructive, Private-API-only) ---
@@ -1245,7 +2464,12 @@ test("mark-chat-unread / delete-chat / delete-message map to the right helper ac
     assert.equal(dc.status, 200);
     assert.equal((dc.data as { deleted: boolean }).deleted, true);
 
-    const dm = await executeOperation(by("delete-message"), { input: { guid: "m", chatGuid: "c", partIndex: 1 }, credential: "pw" }, ctx, auth);
+    const dm = await executeOperation(
+        by("delete-message"),
+        { input: { guid: "m", chatGuid: "c", partIndex: 1 }, credential: "pw" },
+        ctx,
+        auth
+    );
     assert.equal(dm.status, 200);
     assert.equal((dm.data as { deleted: boolean }).deleted, true);
 
@@ -1259,10 +2483,16 @@ test("mark-chat-unread / delete-chat / delete-message map to the right helper ac
 
 test("delete-message requires chatGuid (400); the destructive ops require auth (401)", async () => {
     const { by } = setup();
-    assert.equal((await executeOperation(by("delete-message"), { input: { guid: "m" }, credential: "pw" }, ctx, auth)).status, 400);
+    assert.equal(
+        (await executeOperation(by("delete-message"), { input: { guid: "m" }, credential: "pw" }, ctx, auth)).status,
+        400
+    );
     assert.equal((await executeOperation(by("delete-chat"), { input: { guid: "c" } }, ctx, auth)).status, 401);
     assert.equal((await executeOperation(by("mark-chat-unread"), { input: { guid: "c" } }, ctx, auth)).status, 401);
-    assert.equal((await executeOperation(by("delete-message"), { input: { guid: "m", chatGuid: "c" } }, ctx, auth)).status, 401);
+    assert.equal(
+        (await executeOperation(by("delete-message"), { input: { guid: "m", chatGuid: "c" } }, ctx, auth)).status,
+        401
+    );
 });
 
 test("delete ops fail cleanly (500, requires-PA) when the helper isn't connected", async () => {
@@ -1273,7 +2503,9 @@ test("delete ops fail cleanly (500, requires-PA) when the helper isn't connected
 
 // --- RCS send-attachment: immediate-ack + async failure reporting (the photo phantom-failure fix) ---
 
-const RCS_GUID = "RCS;-;+15557654321";
+const RCS_PROVIDER_EPOCH = `gpe1_${"A".repeat(43)}`;
+const STALE_RCS_PROVIDER_EPOCH = `gpe1_${"B".repeat(42)}A`;
+const RCS_GUID = rcsChatGuid("+15557654321", RCS_PROVIDER_EPOCH);
 
 /** Build the ops with a controllable fake RcsSender + a captured onRcsSendError. */
 function setupRcs(
@@ -1305,7 +2537,8 @@ function setupRcs(
     const rcsSender = {
         captureAdmission: () => ({
             assertReady: (liveReady: boolean) => {
-                if (!liveReady) throw new RcsSendError("sender_stopped_not_dispatched", "RCS sender stopped before dispatch");
+                if (!liveReady)
+                    throw new RcsSendError("sender_stopped_not_dispatched", "RCS sender stopped before dispatch");
             }
         }),
         sendMedia: (...args: unknown[]) => dispatch(...args),
@@ -1341,6 +2574,7 @@ function setupRcs(
         chatReader: fakeChatReader,
         rcsSender,
         rcsEnabled: () => true,
+        rcsProviderEpoch: () => RCS_PROVIDER_EPOCH,
         rcsMediaDispatchGate,
         idempotency,
         onRcsSendError: (tempGuid, chatGuid, code, retryable, attemptGuid) =>
@@ -1384,13 +2618,34 @@ test("send-contact rejects a targeted RCS contact before media dispatch", async 
     assert.equal(h.gate.active, 0);
 });
 
+test("send-attachment rejects legacy and stale-epoch RCS targets before media dispatch", async () => {
+    const h = setupRcs(() => Promise.resolve({ status: "SUCCESS", tmpID: "unexpected", type: "RCS" }));
+    for (const chatGuid of ["RCS;-;+15557654321", rcsChatGuid("+15557654321", STALE_RCS_PROVIDER_EPOCH)]) {
+        const response = await executeOperation(
+            h.by("send-attachment"),
+            { input: { chatGuid, name: "pic.jpg", data: "Zm9v", tempGuid: "blocked" }, credential: "pw" },
+            ctx,
+            auth
+        );
+        assert.equal(response.status, 503);
+        assert.equal(response.error?.type, "bridge_unavailable");
+    }
+    assert.equal(h.calls(), 0);
+    assert.equal(h.gate.active, 0);
+});
+
 /** Let queued microtasks/timers flush so a background .catch can run. */
 const flush = () => new Promise(r => setTimeout(r, 10));
 
 test("send-attachment (RCS, with tempGuid) acks IMMEDIATELY without awaiting the send", async () => {
     // sendMedia never settles during the request — a real slow photo relay. The op must still return.
     let settle: () => void = () => {};
-    const h = setupRcs(() => new Promise<unknown>(res => { settle = () => res({ status: "SUCCESS", tmpID: "temp-1", type: "RCS" }); }));
+    const h = setupRcs(
+        () =>
+            new Promise<unknown>(res => {
+                settle = () => res({ status: "SUCCESS", tmpID: "temp-1", type: "RCS" });
+            })
+    );
     const res = await executeOperation(
         h.by("send-attachment"),
         { input: { chatGuid: RCS_GUID, name: "pic.jpg", data: "Zm9v", tempGuid: "temp-1" }, credential: "pw" },
@@ -1570,6 +2825,28 @@ function setupIdempotent() {
     return { transport, by: (n: string) => list.find(o => o.name === n)! };
 }
 
+async function setupDurablyIdempotent(t: TestContext) {
+    const directory = await fs.mkdtemp(path.join(os.tmpdir(), "bbd-action-new-chat-idempotency-"));
+    const runtime = composeSendIdempotency({ directory, ttlMs: 5 * 60_000 });
+    t.after(async () => {
+        runtime.close();
+        await fs.rm(directory, { recursive: true, force: true });
+    });
+    const transport = new FakeTransport();
+    const sender = new MessageSender(
+        transport,
+        new AppleScriptFallback(new FakeRunner(), silent),
+        silent,
+        new FakeAttachmentStager()
+    );
+    const list = buildActionOperations({
+        sender,
+        chatReader: fakeChatReader,
+        idempotency: runtime.send as IdempotencyCache<SendResult>
+    });
+    return { transport, by: (name: string) => list.find(operation => operation.name === name)! };
+}
+
 test("send-message dedups a retried tempGuid — the transport sends once, same ack both times", async () => {
     const { transport, by } = setupIdempotent();
     const input = { chatGuid: "c", text: "hi", tempGuid: "t-1" };
@@ -1580,8 +2857,8 @@ test("send-message dedups a retried tempGuid — the transport sends once, same 
     assert.equal(transport.requests.length, 1, "the same tempGuid must not send twice");
 });
 
-test("new-chat dedups a retried tempGuid — chat creation and its initial message run once", async () => {
-    const { transport, by } = setupIdempotent();
+test("new-chat dedups a retried tempGuid — chat creation and its initial message run once", async t => {
+    const { transport, by } = await setupDurablyIdempotent(t);
     transport.response = { data: { chatGuid: "iMessage;-;+15551234567" } };
     const input = {
         addresses: ["+15551234567"],
@@ -1617,11 +2894,18 @@ test("one-to-one iMessage new-chat requires explicit service, bounded input, and
     assert.equal(transport.requests.length, 0, "invalid inputs never dispatch");
 });
 
-test("default-off iMessage new-chat returns retryable 503 without dispatch", async () => {
+test("default-off iMessage new-chat returns retryable 503 without dispatch", async t => {
     const transport = new FakeTransport();
     transport.connected = false;
     const sender = new MessageSender(transport, new AppleScriptFallback(new FakeRunner(), silent), silent);
-    const idempotency = new IdempotencyCache<SendResult>();
+    const directory = await fs.mkdtemp(path.join(os.tmpdir(), "bbd-action-new-chat-offline-"));
+    const idempotency = new IdempotencyCache<SendResult>({
+        persistence: new SqliteIdempotencyStore<SendResult>(path.join(directory, "send-idempotency.db"))
+    });
+    t.after(async () => {
+        idempotency.close();
+        await fs.rm(directory, { recursive: true, force: true });
+    });
     const operations = buildActionOperations({ sender, chatReader: fakeChatReader, idempotency });
     const newChat = operations.find(operation => operation.name === "new-chat")!;
     const input = { addresses: ["+15551234567"], service: "iMessage", message: "hello", tempGuid: "offline" };
@@ -1632,19 +2916,46 @@ test("default-off iMessage new-chat returns retryable 503 without dispatch", asy
     assert.equal(transport.requests.length, 0);
 });
 
-test("iMessage new-chat refuses a missing durable retry ledger before dispatch", async () => {
-    const { transport, by } = setup();
-    const response = await executeOperation(by("new-chat"), {
-        input: { addresses: ["+15551234567"], service: "iMessage", message: "hello", tempGuid: "no-ledger" },
-        credential: "pw"
-    }, ctx, auth);
-    assert.equal(response.status, 503);
-    assert.equal(response.error?.type, "idempotency_persistence_unavailable");
-    assert.equal(transport.requests.length, 0);
+test("iMessage new-chat refuses absent and volatile retry ledgers before dispatch", async () => {
+    for (const [label, idempotency] of [
+        ["absent", undefined],
+        ["volatile", new IdempotencyCache<SendResult>()]
+    ] as const) {
+        const transport = new FakeTransport();
+        const sender = new MessageSender(
+            transport,
+            new AppleScriptFallback(new FakeRunner(), silent),
+            silent,
+            new FakeAttachmentStager()
+        );
+        const operations = buildActionOperations({
+            sender,
+            chatReader: fakeChatReader,
+            ...(idempotency ? { idempotency } : {})
+        });
+        const response = await executeOperation(
+            operations.find(operation => operation.name === "new-chat")!,
+            {
+                input: {
+                    addresses: ["+15551234567"],
+                    service: "iMessage",
+                    message: "hello",
+                    tempGuid: `no-durable-ledger-${label}`
+                },
+                credential: "pw"
+            },
+            ctx,
+            auth
+        );
+        assert.equal(response.status, 503, label);
+        assert.equal(response.error?.type, "idempotency_persistence_unavailable", label);
+        assert.equal(transport.requests.length, 0, label);
+        idempotency?.close();
+    }
 });
 
-test("new-chat rejects reuse of a tempGuid for a different request fingerprint", async () => {
-    const { transport, by } = setupIdempotent();
+test("new-chat rejects reuse of a tempGuid for a different request fingerprint", async t => {
+    const { transport, by } = await setupDurablyIdempotent(t);
     transport.response = { data: { chatGuid: "iMessage;-;+15551234567" } };
     const first = await executeOperation(
         by("new-chat"),
@@ -1721,24 +3032,42 @@ test("ambiguous helper outcomes are retained for every idempotent iMessage opera
         {
             name: "contact",
             operation: "send-contact",
-            input: { chatGuid: "c", firstName: "Ada", tempGuid: "unknown-contact" },
-            action: "send-attachment"
+            input: { chatGuid: fakeOneToOneGuid, firstName: "Ada", tempGuid: "unknown-contact" },
+            action: "send-narrow-contact"
         }
     ];
 
     for (const fixture of cases) {
-        await t.test(fixture.name, async () => {
+        await t.test(fixture.name, async subtest => {
             const transport = new UnknownOutcomeTransport();
             const sender = new MessageSender(
                 transport,
                 new AppleScriptFallback(new FakeRunner(), silent),
                 silent,
-                new FakeAttachmentStager()
+                new FakeAttachmentStager(),
+                undefined,
+                undefined,
+                undefined,
+                undefined,
+                new TransportBackedContactSender(transport)
             );
+            const directory =
+                fixture.operation === "new-chat"
+                    ? await fs.mkdtemp(path.join(os.tmpdir(), "bbd-action-unknown-new-chat-"))
+                    : undefined;
+            const idempotency = directory
+                ? new IdempotencyCache<SendResult>({
+                      persistence: new SqliteIdempotencyStore<SendResult>(path.join(directory, "send-idempotency.db"))
+                  })
+                : new IdempotencyCache<SendResult>();
+            subtest.after(async () => {
+                idempotency.close();
+                if (directory) await fs.rm(directory, { recursive: true, force: true });
+            });
             const operations = buildActionOperations({
                 sender,
                 chatReader: fakeChatReader,
-                idempotency: new IdempotencyCache<SendResult>()
+                idempotency
             });
             const operation = operations.find(candidate => candidate.name === fixture.operation)!;
 
@@ -1833,11 +3162,10 @@ test("send operations map idempotency key and capacity limits before dispatch", 
         new FakeAttachmentStager()
     );
     const idempotency = new IdempotencyCache<SendResult>({ maxEntries: 1, maxKeyBytes: 8 });
-    await idempotency.run(
-        "occupied",
-        "occupied-request-fingerprint",
-        async () => ({ guid: "existing", viaPrivateApi: true })
-    );
+    await idempotency.run("occupied", "occupied-request-fingerprint", async () => ({
+        guid: "existing",
+        viaPrivateApi: true
+    }));
     const operations = buildActionOperations({ sender, chatReader: fakeChatReader, idempotency });
     const operation = operations.find(o => o.name === "send-message")!;
 
@@ -1878,7 +3206,11 @@ test("two CONCURRENT retries of the same tempGuid collapse to a single send", as
         silent,
         new FakeAttachmentStager()
     );
-    const list = buildActionOperations({ sender, chatReader: fakeChatReader, idempotency: new IdempotencyCache<SendResult>() });
+    const list = buildActionOperations({
+        sender,
+        chatReader: fakeChatReader,
+        idempotency: new IdempotencyCache<SendResult>()
+    });
     const op = list.find(o => o.name === "send-message")!;
     const input = { chatGuid: "c", text: "hi", tempGuid: "t-9" };
     const p1 = executeOperation(op, { input, credential: "pw" }, ctx, auth);

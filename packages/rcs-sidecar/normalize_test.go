@@ -2,6 +2,8 @@
 package main
 
 import (
+	"encoding/json"
+	"strings"
 	"testing"
 
 	"go.mau.fi/mautrix-gmessages/pkg/libgm/gmproto"
@@ -31,6 +33,18 @@ func TestNormalizeMessageTmpIDAndFailed(t *testing.T) {
 	}
 	if got.Status != "failed" {
 		t.Errorf("Status: got %q, want %q (OUTGOING_FAILED_GENERIC must collapse to failed)", got.Status, "failed")
+	}
+}
+
+func TestProviderEpochEvidenceIsExplicitWhenMissing(t *testing.T) {
+	for _, value := range []any{NormConversation{}, NormMessage{}} {
+		encoded, err := json.Marshal(value)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(string(encoded), `"providerEpoch":""`) {
+			t.Fatalf("missing provider epoch was omitted instead of remaining explicit: %s", encoded)
+		}
 	}
 }
 

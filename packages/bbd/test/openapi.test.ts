@@ -344,7 +344,7 @@ test("update-config OpenAPI publishes exactly the finite top-level patch-key con
     const doc = generateOpenApi(new OperationRegistry().register(operation), info) as Record<string, any>;
     const schema = doc.paths["/api/v1/config"].post.requestBody.content["application/json"].schema;
 
-    assert.equal(ACCEPTED_CONFIG_PATCH_KEYS.length, 102);
+    assert.equal(ACCEPTED_CONFIG_PATCH_KEYS.length, 100);
     assert.ok(Array.isArray(schema.allOf), "the raw guard and finite object remain conjunctive");
     const strictConjuncts = schema.allOf.filter(
         (candidate: Record<string, unknown>) =>
@@ -471,6 +471,18 @@ test("the complete document covers every registry operation and every honest man
     assert.equal(manualInternalError.properties.requestId.format, "uuid");
     assert.equal(manualInternalError.required.includes("requestId"), false, "the additive field stays optional");
 
+    const groupIcon = doc.paths["/api/v1/chat/{guid}/icon"].post;
+    assert.match(groupIcon.responses["400"].description, /RCS chat/);
+    assert.deepEqual(groupIcon.responses["400"].content["application/json"].example, {
+        status: 400,
+        message: "Bad Request",
+        error: {
+            type: "unsupported_rcs_action",
+            retryable: false,
+            message: "This action is not supported for RCS."
+        }
+    });
+
     const oauth = doc.paths["/oauth/callback"].get;
     assert.deepEqual(oauth.security, []);
     assert.equal(oauth["x-gator-network-scope"], "loopback-oauth-callback");
@@ -489,7 +501,7 @@ test("manual OpenAPI schemas have a reviewed deterministic snapshot", () => {
         version: "1.0.0"
     });
     const digest = createHash("sha256").update(JSON.stringify(document)).digest("hex");
-    assert.equal(digest, "dd5b3828385180884ece89fcdd7eda85a37e494d62203911b8f69a41fc505bb8");
+    assert.equal(digest, "1b3c2e2f628a3d3ba016bdae0eaa33e14b97571791e28db45123c17130b36df0");
 });
 
 test("manual route inventory recognizes generic receivers, object routes, and every registration method", () => {

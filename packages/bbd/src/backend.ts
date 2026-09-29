@@ -155,6 +155,8 @@ export interface BackendOptions {
     privateApiHomeDir?: string;
     /** Exact Messages helper path/hash admitted by the Electron parent's native manifest gate. */
     verifiedMessagesHelper?: import("./private-api/composePrivateApiRuntime").VerifiedMessagesHelper;
+    /** Exact narrow FaceTime helper path/hash admitted by a distinct future Electron manifest gate. */
+    verifiedFaceTimeNarrowHelper?: import("./private-api/composePrivateApiRuntime").VerifiedFaceTimeNarrowHelper;
     /** Path to the bundled zrok v2 binary (the shell passes the stable packaged location). */
     zrokBinPath?: string;
     /** Resolve the LAN address used by the explicit LAN transition; injectable for tests/E2E. */
@@ -309,6 +311,7 @@ export async function startBbdBackend(options: BackendOptions = {}): Promise<Run
             faceTimeContainer: facetimeContainer,
             privateApiOwnershipReceiptRoot: path.join(userDataPath, "private-api-ownership"),
             verifiedMessagesHelper: options.verifiedMessagesHelper,
+            verifiedFaceTimeNarrowHelper: options.verifiedFaceTimeNarrowHelper,
             configStore,
             appleScriptRunner: options.appleScriptRunner,
             logger
@@ -488,6 +491,7 @@ export async function startBbdBackend(options: BackendOptions = {}): Promise<Run
             outbound: rcsOutbound,
             cache: rcsCache,
             dataEnabled: rcsDataEnabled,
+            currentProviderEpoch: () => rcsPhoneEpochGate.currentProviderEpoch(),
             registry
         });
         const { sidecar: rcsSidecar, media: rcsMedia } = rcsRuntime;
@@ -538,6 +542,8 @@ export async function startBbdBackend(options: BackendOptions = {}): Promise<Run
             attachmentWrites,
             attachmentWriteOptions: {
                 sender,
+                groupPhoto: privateApi.imessageGroupPhotoSender,
+                chatReader,
                 isExistingOneToOneIMessageChat: guid => {
                     const row = chatReader.getChatByGuid(guid);
                     return row?.["service_name"] === "iMessage" && Number(row["style"]) === 45;
@@ -547,6 +553,7 @@ export async function startBbdBackend(options: BackendOptions = {}): Promise<Run
                 rcsSender,
                 rcsActive: rcsOutbound.isActive,
                 rcsReady: rcsOutbound.isReady,
+                rcsProviderEpoch: () => rcsPhoneEpochGate.currentProviderEpoch(),
                 onRcsSendError: emitRcsSendError,
                 // Share the send ops' dedup cache: the app retries uploads under the same tempGuid,
                 // and an ack-lost retry must replay the first dispatch, not re-send the picture.
@@ -601,7 +608,7 @@ export async function startBbdBackend(options: BackendOptions = {}): Promise<Run
                 webhooks.service,
                 notifications.services.webPushTransport,
                 privateApi.services.messagesTransport,
-                privateApi.services.faceTimeTransport,
+                privateApi.services.faceTimeNarrowTransport,
                 privateApi.services.injector,
                 // Reverse shutdown closes HTTP/socket callback admission first, then aborts and drains
                 // accepted Firebase provisioning while config.db is still available for an entered save.

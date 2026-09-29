@@ -77,9 +77,6 @@ const LegacyTunnelProviderAliasSchema = z.enum(["cloudflare", "zrok", "lan", "no
 /** Public Zrok admission shared by the two historical runtime spellings. */
 const ZrokEnabledSchema = z.boolean();
 
-/** Zrok account token shared by the two historical vaulted runtime spellings. */
-const ZrokTokenSchema = z.string();
-
 /** Built-in HTTPS admission shared by canonical runtime config and its dashboard alias. */
 const TlsEnabledSchema = z.boolean();
 
@@ -203,6 +200,9 @@ export const RETIRED_ZROK_CONFIG_KEYS = [
     "zrok_reserved_name"
 ] as const;
 
+/** Retired enrollment credentials; externally enrolled public shares need no daemon token. */
+export const RETIRED_ZROK_TOKEN_CONFIG_KEYS = ["zrokToken", "zrok_token"] as const;
+
 /** Authoritative first-run state. Legacy tutorial booleans are migrated into this field. */
 export const SetupStateSchema = z.enum(["required", "complete"]);
 export type SetupState = z.infer<typeof SetupStateSchema>;
@@ -210,7 +210,7 @@ export type SetupState = z.infer<typeof SetupStateSchema>;
 /**
  * The final reviewed spellings that previously depended on the root passthrough surface.
  *
- * Keep every leaf optional: none receives an alias default, and the four Zrok leaves retain their
+ * Keep every leaf optional: none receives an alias default, and the two Zrok leaves retain their
  * historical absence semantics. Generic unknown-field handling remains a separate migration batch.
  */
 const RemainingAcceptedConfigSchemas = {
@@ -221,9 +221,7 @@ const RemainingAcceptedConfigSchemas = {
     cloudflare_ddns_api_token: CloudflareDdnsApiTokenSchema,
     message_backup_smb_password: MessageBackupSmbPasswordSchema,
     enableZrok: ZrokEnabledSchema,
-    enable_zrok: ZrokEnabledSchema,
-    zrokToken: ZrokTokenSchema,
-    zrok_token: ZrokTokenSchema
+    enable_zrok: ZrokEnabledSchema
 } as const;
 
 /** Whether a payload came from an absent row or an already-persisted installation. */
@@ -339,12 +337,10 @@ const ConfigSchemaCore = z
         // Preserve the four dashboard compatibility values for projection only. The alias is never
         // promoted into canonical tunnel authority or normalized from "cloudflare" to "none".
         tunnel_provider: LegacyTunnelProviderAliasSchema.optional(),
-        // Both historical enable/token spellings still have live runtime authority. Type them
+        // Both historical enablement spellings still have live runtime authority. Type them
         // independently without adding defaults or changing canonical/alias collision behavior.
         enableZrok: RemainingAcceptedConfigSchemas.enableZrok.optional(),
         enable_zrok: RemainingAcceptedConfigSchemas.enable_zrok.optional(),
-        zrokToken: RemainingAcceptedConfigSchemas.zrokToken.optional(),
-        zrok_token: RemainingAcceptedConfigSchemas.zrok_token.optional(),
         // Both spellings remain typed while the legacy dashboard compatibility boundary exists.
         // Do not narrow this to an enum: older builds persisted several provider display labels.
         proxyService: ProxyServiceSchema.optional(),
@@ -579,7 +575,8 @@ const ConfigSchemaCore = z
 const UNKNOWN_CONFIG_FIELDS_MESSAGE = "Unknown configuration fields are not allowed";
 const RETIRED_CONFIG_KEY_SET: ReadonlySet<string> = new Set([
     ...RETIRED_RUNTIME_IDENTITY_CONFIG_KEYS,
-    ...RETIRED_ZROK_CONFIG_KEYS
+    ...RETIRED_ZROK_CONFIG_KEYS,
+    ...RETIRED_ZROK_TOKEN_CONFIG_KEYS
 ]);
 
 function isRetiredConfigKey(key: PropertyKey): key is string {
@@ -702,8 +699,27 @@ function retiredZrokConfigIssues(record: Readonly<Record<string, unknown>>): z.Z
     return issues;
 }
 
+/** Reject retired Zrok enrollment credentials without reflecting their submitted values. */
+function retiredZrokTokenConfigIssues(record: Readonly<Record<string, unknown>>): z.ZodIssue[] {
+    const issues: z.ZodIssue[] = [];
+    for (const key of RETIRED_ZROK_TOKEN_CONFIG_KEYS) {
+        if (Object.prototype.hasOwnProperty.call(record, key)) {
+            issues.push({
+                code: z.ZodIssueCode.custom,
+                path: [key],
+                message: "Zrok enrollment credentials are retired and cannot be stored"
+            });
+        }
+    }
+    return issues;
+}
+
 function retiredConfigIssues(record: Readonly<Record<string, unknown>>): z.ZodIssue[] {
-    return [...retiredRuntimeIdentityConfigIssues(record), ...retiredZrokConfigIssues(record)];
+    return [
+        ...retiredRuntimeIdentityConfigIssues(record),
+        ...retiredZrokConfigIssues(record),
+        ...retiredZrokTokenConfigIssues(record)
+    ];
 }
 
 /** Reject retired identity leaves without reflecting their submitted values. */
@@ -741,7 +757,7 @@ function unknownConfigFieldsError(): z.ZodError {
 
 /**
  * Split a raw payload before any compatibility repair. Persisted JSON may contain historical
- * top-level fields that this build does not understand; direct/fresh callers may not. The eight
+ * top-level fields that this build does not understand; direct/fresh callers may not. The ten
  * retired identity/Zrok inputs remain in the migration half so their established safety cleanup
  * still runs instead of quietly archiving them.
  */
@@ -872,10 +888,12 @@ function isZrokLabel(value: unknown): boolean {
 /**
  * Retire the four historical reserved-share fields from an established row.
  *
- * Only an exact false value, selected with canonical-presence precedence, proves that the stored
- * reservation intent was public. True and malformed values fail closed: Zrok admission and its
- * dashboard selection are disabled before the retired values are erased. This is local config
- * cleanup only; it never inspects, changes, or releases a remote Zrok reservation.
+ * Only an exact false value, selected with canonical-presence precedence, together with no stored
+ * non-empty reserved name proves that the stored reservation intent was public. The historical
+ * runtime selected a reserved share from the name itself, even when the separate flag was false.
+ * True, malformed, or non-empty name state therefore fails closed: Zrok admission and its dashboard
+ * selection are disabled before the retired values are erased. This is local config cleanup only;
+ * it never inspects, changes, or releases a remote Zrok reservation.
  */
 function withoutRetiredZrokConfigFields(payload: Record<string, unknown>): Record<string, unknown> {
     const migrated = { ...payload };
@@ -886,7 +904,12 @@ function withoutRetiredZrokConfigFields(payload: Record<string, unknown>): Recor
         : hasAliasReserveIntent
           ? migrated.zrok_reserve_tunnel
           : undefined;
-    const mustDisableZrok = (hasCanonicalReserveIntent || hasAliasReserveIntent) && reserveIntent !== false;
+    const hasUnsafeReservedName =
+        (hasOwn(migrated, "zrokReservedName") && migrated.zrokReservedName !== "") ||
+        (hasOwn(migrated, "zrok_reserved_name") && migrated.zrok_reserved_name !== "");
+    const mustDisableZrok =
+        hasUnsafeReservedName ||
+        ((hasCanonicalReserveIntent || hasAliasReserveIntent) && reserveIntent !== false);
 
     if (mustDisableZrok) {
         const hasCanonicalTunnelProvider = hasOwn(migrated, "tunnelProvider");
@@ -920,6 +943,13 @@ function withoutRetiredZrokConfigFields(payload: Record<string, unknown>): Recor
     }
 
     for (const key of RETIRED_ZROK_CONFIG_KEYS) delete migrated[key];
+    return migrated;
+}
+
+/** Remove inert historical Zrok enrollment credentials from an established row. */
+function withoutRetiredZrokTokenConfigFields(payload: Record<string, unknown>): Record<string, unknown> {
+    const migrated = { ...payload };
+    for (const key of RETIRED_ZROK_TOKEN_CONFIG_KEYS) delete migrated[key];
     return migrated;
 }
 
@@ -1633,8 +1663,10 @@ function migrateConfigPayloadInternal(
                                                                                                                                                                           withBoundedPersistedRcsPingMinutes(
                                                                                                                                                                               withoutRetiredRuntimeIdentityConfigFields(
                                                                                                                                                                                   withoutRetiredZrokConfigFields(
-                                                                                                                                                                                      withoutPersistedNonAuthorityCompatibilityFields(
-                                                                                                                                                                                          payload
+                                                                                                                                                                                      withoutRetiredZrokTokenConfigFields(
+                                                                                                                                                                                          withoutPersistedNonAuthorityCompatibilityFields(
+                                                                                                                                                                                              payload
+                                                                                                                                                                                          )
                                                                                                                                                                                       )
                                                                                                                                                                                   )
                                                                                                                                                                               )

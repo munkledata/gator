@@ -105,6 +105,53 @@ test("decodeAttributedBodyTopology marks a noncontiguous repeated part id incomp
     );
 });
 
+test("benign parsed summary derives original parts from exact attributed body but edit/retraction evidence does not", () => {
+    const base = {
+        guid: "message-guid",
+        text: "hello world",
+        attributedBody: ATTRIBUTED_BODY,
+        part_count: 4,
+        date_retracted: 0
+    };
+    const benign = serializeMessage(
+        {
+            ...base,
+            message_summary_info: binaryPlist(`<key>eogcd</key><true/><key>ust</key><integer>1</integer>`)
+        },
+        { attachments }
+    );
+    assert.equal(benign.messagePartTopology?.complete, true);
+    assert.deepEqual(benign.messagePartTopology?.originalPartIndexes, [0, 2, 5, 7]);
+
+    const mismatchedOriginalRanges = originalRanges.replace(
+        `<key>0</key><dict><key>lo</key><integer>0</integer><key>le</key><integer>5</integer></dict>`,
+        `<key>0</key><dict><key>lo</key><integer>0</integer><key>le</key><integer>4</integer></dict>`
+    );
+    const mismatched = serializeMessage(
+        { ...base, message_summary_info: binaryPlist(mismatchedOriginalRanges) },
+        { attachments }
+    );
+    assert.equal(mismatched.messagePartTopology?.complete, false);
+    const malformedOriginalRanges = serializeMessage(
+        { ...base, message_summary_info: binaryPlist(`<key>otr</key><string>bad</string>`) },
+        { attachments }
+    );
+    assert.equal(malformedOriginalRanges.messagePartTopology?.complete, false);
+
+    for (const summary of [
+        `<key>eogcd</key><true/><key>ec</key><dict/>`,
+        `<key>ust</key><integer>1</integer><key>rp</key><array/>`
+    ]) {
+        const changed = serializeMessage({ ...base, message_summary_info: binaryPlist(summary) }, { attachments });
+        assert.equal(changed.messagePartTopology?.complete, false);
+    }
+    const retracted = serializeMessage(
+        { ...base, date_retracted: 1, message_summary_info: binaryPlist(`<key>ust</key><integer>1</integer>`) },
+        { attachments }
+    );
+    assert.equal(retracted.messagePartTopology?.complete, false);
+});
+
 test("partial retraction emits only surviving text and retains ownership for the removed attachment part", () => {
     const summary = binaryPlist(originalRanges + `<key>rp</key><array><integer>2</integer></array>`);
     const message = serializeMessage(

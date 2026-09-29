@@ -20,6 +20,42 @@ interface NativeBinaryEntry {
     sdk?: string;
     installName?: string;
     machOUuid?: string;
+    packagingPolicy?: {
+        allowedTransforms?: string[];
+    };
+    packagingTransform?: {
+        kind?: string;
+        sourceBinarySize?: number;
+        sourceBinarySha256?: string;
+        finalBinarySize?: number;
+        finalBinarySha256?: string;
+        contentProof?: {
+            algorithm?: string;
+            sourceCanonicalSize?: number;
+            sourceCanonicalSha256?: string;
+            finalCanonicalSize?: number;
+            finalCanonicalSha256?: string;
+        };
+        signature?: {
+            kind?: string;
+            identifier?: string;
+            teamIdentifier?: string;
+            certificateSha1?: string;
+            hardenedRuntime?: boolean;
+            entitlements?: unknown[];
+            verification?: string;
+            secureTimestamp?: boolean;
+        };
+        outerSignature?: {
+            kind?: string;
+            identifier?: string;
+            teamIdentifier?: string;
+            certificateSha1?: string;
+            hardenedRuntime?: boolean;
+            verification?: string;
+            secureTimestamp?: boolean;
+        };
+    };
     sourceSignature?: {
         kind?: string;
         identifier?: string;
@@ -35,6 +71,7 @@ interface NativeBinaryEntry {
         sourceRevision?: string;
         sourceBundlePath?: string;
         sourceBundleSha256?: string;
+        sourceBinarySize?: number;
         sourceBinarySha256?: string;
     };
     securityReview?: { status?: string };
@@ -72,14 +109,18 @@ const PRIVATE_API_HELPER_ARCHITECTURES = ["arm64e"] as const;
 const PRIVATE_API_HELPER_MINIMUM_MACOS = "26.0";
 const PRIVATE_API_HELPER_SDK = "27.0";
 const PRIVATE_API_HELPER_INSTALL_NAME = "@rpath/BlueBubblesHelper.dylib";
-const PRIVATE_API_HELPER_MACH_O_UUID = "1CB7B0C1-258F-3D8C-BFBF-B8B2DC495E1E";
+const PRIVATE_API_HELPER_MACH_O_UUID = "1CD12AA7-8E69-334E-ACFC-55082A97BDA1";
 const PRIVATE_API_HELPER_SOURCE_REPOSITORY = "https://github.com/BlueBubblesApp/bluebubbles-helper.git";
-const PRIVATE_API_HELPER_SOURCE_REVISION = "4a18c827e56027428ac5371c76369b6bbca3e939";
+const PRIVATE_API_HELPER_SOURCE_REVISION = "6ac7253597044d556feed0872971e98ff000be43";
 const PRIVATE_API_HELPER_SOURCE_BUNDLE_PATH =
-    "provenance/bluebubbles-helper/bluebubbles-helper-4a18c827e56027428ac5371c76369b6bbca3e939.bundle";
-const PRIVATE_API_HELPER_SOURCE_BUNDLE_SHA256 = "c93f4038eadfc37c6a1f412b11484a65b8cf479aec018bf663b67195bf53f317";
-const PRIVATE_API_HELPER_SOURCE_BINARY_SHA256 = "75fee2fe775ca4966450e92d1a0fd54846d9bf360e4db7f2af2312a6e24e9521";
-const PRIVATE_API_HELPER_SOURCE_BINARY_SIZE = 502_192;
+    "provenance/bluebubbles-helper/bluebubbles-helper-6ac7253597044d556feed0872971e98ff000be43.bundle";
+const PRIVATE_API_HELPER_SOURCE_BUNDLE_SHA256 = "694c25944d930890083188d6fe7fc132d998f027cf178bdc1a8481cc707d1bab";
+const PRIVATE_API_HELPER_SOURCE_BINARY_SHA256 = "a879c7eda40d28131f9b2d397fd8b4019a346f7772c741aa032d2bf83ed7492c";
+const PRIVATE_API_HELPER_SOURCE_BINARY_SIZE = 580_064;
+const PRIVATE_API_HELPER_PACKAGING_TRANSFORM = "developer-id-resign-v1";
+const PRIVATE_API_HELPER_CONTENT_PROOF_ALGORITHM = "codesign-adhoc-resign-v1";
+const PRIVATE_API_HELPER_PACKAGED_SIGNATURE = "developer-id";
+const PRIVATE_API_HELPER_OUTER_IDENTIFIER = "com.gator.server";
 const PRIVATE_API_HELPER_PROVENANCE = "pinned-repository-bundle";
 const PRIVATE_API_HELPER_SOURCE_SIGNATURE = "apple-development";
 const PRIVATE_API_HELPER_SOURCE_IDENTIFIER = "BlueBubblesHelper";
@@ -337,6 +378,39 @@ function copyNativeBinaryEntry(entry: Readonly<NativeBinaryEntry>): NativeBinary
                   }
               }
             : {}),
+        ...(entry.packagingPolicy
+            ? {
+                  packagingPolicy: {
+                      ...entry.packagingPolicy,
+                      ...(Array.isArray(entry.packagingPolicy.allowedTransforms)
+                          ? { allowedTransforms: [...entry.packagingPolicy.allowedTransforms] }
+                          : {})
+                  }
+              }
+            : {}),
+        ...(entry.packagingTransform
+            ? {
+                  packagingTransform: {
+                      ...entry.packagingTransform,
+                      ...(entry.packagingTransform.signature
+                          ? {
+                                signature: {
+                                    ...entry.packagingTransform.signature,
+                                    ...(Array.isArray(entry.packagingTransform.signature.entitlements)
+                                        ? { entitlements: [...entry.packagingTransform.signature.entitlements] }
+                                        : {})
+                                }
+                            }
+                          : {}),
+                      ...(entry.packagingTransform.contentProof
+                          ? { contentProof: { ...entry.packagingTransform.contentProof } }
+                          : {}),
+                      ...(entry.packagingTransform.outerSignature
+                          ? { outerSignature: { ...entry.packagingTransform.outerSignature } }
+                          : {})
+                  }
+              }
+            : {}),
         ...(entry.provenance ? { provenance: { ...entry.provenance } } : {}),
         ...(entry.securityReview ? { securityReview: { ...entry.securityReview } } : {})
     };
@@ -409,6 +483,10 @@ function applyPrivateApiHelperPolicy(entry: NativeBinaryEntry): NativeBinaryEntr
         entry.architectures.every((architecture, index) => architecture === PRIVATE_API_HELPER_ARCHITECTURES[index]);
     const emptySourceEntitlements =
         Array.isArray(entry.sourceSignature?.entitlements) && entry.sourceSignature.entitlements.length === 0;
+    const exactPackagingPolicy =
+        Array.isArray(entry.packagingPolicy?.allowedTransforms) &&
+        entry.packagingPolicy.allowedTransforms.length === 1 &&
+        entry.packagingPolicy.allowedTransforms[0] === PRIVATE_API_HELPER_PACKAGING_TRANSFORM;
     if (
         entry.path !== PRIVATE_API_HELPER_PATH ||
         entry.product !== PRIVATE_API_HELPER_PRODUCT ||
@@ -424,9 +502,9 @@ function applyPrivateApiHelperPolicy(entry: NativeBinaryEntry): NativeBinaryEntr
         entry.provenance.sourceRevision !== PRIVATE_API_HELPER_SOURCE_REVISION ||
         entry.provenance.sourceBundlePath !== PRIVATE_API_HELPER_SOURCE_BUNDLE_PATH ||
         entry.provenance.sourceBundleSha256 !== PRIVATE_API_HELPER_SOURCE_BUNDLE_SHA256 ||
+        entry.provenance.sourceBinarySize !== PRIVATE_API_HELPER_SOURCE_BINARY_SIZE ||
         entry.provenance.sourceBinarySha256 !== PRIVATE_API_HELPER_SOURCE_BINARY_SHA256 ||
-        entry.size !== PRIVATE_API_HELPER_SOURCE_BINARY_SIZE ||
-        entry.sha256 !== PRIVATE_API_HELPER_SOURCE_BINARY_SHA256 ||
+        !exactPackagingPolicy ||
         entry.sourceSignature?.kind !== PRIVATE_API_HELPER_SOURCE_SIGNATURE ||
         entry.sourceSignature.identifier !== PRIVATE_API_HELPER_SOURCE_IDENTIFIER ||
         entry.sourceSignature.teamIdentifier !== PRIVATE_API_HELPER_SOURCE_TEAM_IDENTIFIER ||
@@ -439,6 +517,63 @@ function applyPrivateApiHelperPolicy(entry: NativeBinaryEntry): NativeBinaryEntr
         throw new NativeBinaryIntegrityError(
             "PROVENANCE_UNTRUSTED",
             "Private API helper does not match the reviewed Messages helper admission profile"
+        );
+    }
+    const transform = entry.packagingTransform;
+    const sourcePreserved =
+        transform === undefined &&
+        entry.size === PRIVATE_API_HELPER_SOURCE_BINARY_SIZE &&
+        entry.sha256 === PRIVATE_API_HELPER_SOURCE_BINARY_SHA256;
+    const emptyPackagedEntitlements =
+        Array.isArray(transform?.signature?.entitlements) && transform.signature.entitlements.length === 0;
+    const packagedTeamIdentifier = transform?.signature?.teamIdentifier;
+    const packagedCertificateSha1 = transform?.signature?.certificateSha1;
+    const contentProof = transform?.contentProof;
+    // Startup cannot safely invoke codesign on application bytes. The release verifier recomputes
+    // this pairwise proof; runtime requires its complete, equal result inside the outer app seal.
+    const exactContentProofShape =
+        typeof contentProof === "object" &&
+        contentProof !== null &&
+        Object.keys(contentProof).sort().join(",") ===
+            "algorithm,finalCanonicalSha256,finalCanonicalSize,sourceCanonicalSha256,sourceCanonicalSize";
+    const completeMatchingContentProof =
+        exactContentProofShape &&
+        contentProof?.algorithm === PRIVATE_API_HELPER_CONTENT_PROOF_ALGORITHM &&
+        Number.isSafeInteger(contentProof.sourceCanonicalSize) &&
+        Number.isSafeInteger(contentProof.finalCanonicalSize) &&
+        (contentProof.sourceCanonicalSize ?? 0) > 0 &&
+        contentProof.sourceCanonicalSize === contentProof.finalCanonicalSize &&
+        typeof contentProof.sourceCanonicalSha256 === "string" &&
+        SHA256_PATTERN.test(contentProof.sourceCanonicalSha256) &&
+        contentProof.sourceCanonicalSha256 === contentProof.finalCanonicalSha256;
+    const developerIdResigned =
+        transform?.kind === PRIVATE_API_HELPER_PACKAGING_TRANSFORM &&
+        transform.sourceBinarySize === PRIVATE_API_HELPER_SOURCE_BINARY_SIZE &&
+        transform.sourceBinarySha256 === PRIVATE_API_HELPER_SOURCE_BINARY_SHA256 &&
+        transform.finalBinarySize === entry.size &&
+        transform.finalBinarySha256 === entry.sha256 &&
+        completeMatchingContentProof &&
+        transform.signature?.kind === PRIVATE_API_HELPER_PACKAGED_SIGNATURE &&
+        transform.signature.identifier === PRIVATE_API_HELPER_SOURCE_IDENTIFIER &&
+        typeof packagedTeamIdentifier === "string" &&
+        /^[A-Z0-9]{10}$/u.test(packagedTeamIdentifier) &&
+        typeof packagedCertificateSha1 === "string" &&
+        /^[0-9A-F]{40}$/u.test(packagedCertificateSha1) &&
+        transform.signature.hardenedRuntime === true &&
+        emptyPackagedEntitlements &&
+        transform.signature.verification === "valid" &&
+        transform.signature.secureTimestamp === true &&
+        transform.outerSignature?.kind === PRIVATE_API_HELPER_PACKAGED_SIGNATURE &&
+        transform.outerSignature.identifier === PRIVATE_API_HELPER_OUTER_IDENTIFIER &&
+        transform.outerSignature.teamIdentifier === packagedTeamIdentifier &&
+        transform.outerSignature.certificateSha1 === packagedCertificateSha1 &&
+        transform.outerSignature.hardenedRuntime === true &&
+        transform.outerSignature.verification === "valid" &&
+        transform.outerSignature.secureTimestamp === true;
+    if (!sourcePreserved && !developerIdResigned) {
+        throw new NativeBinaryIntegrityError(
+            "PROVENANCE_UNTRUSTED",
+            "Private API helper packaging does not preserve or prove the reviewed source payload"
         );
     }
     if (entry.helperProtocolVersion !== PRIVATE_API_HELPER_PROTOCOL_VERSION) {

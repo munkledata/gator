@@ -67,7 +67,7 @@ export function detectMacOSVersion(darwinRelease: string = os.release()): MacOSV
     return { major, minor: major === 10 ? resolvedMinor : minor, patch, name };
 }
 
-/** Historical path selector retained for compatibility; production packages no helper directory. */
+/** Historical path selector retained for compatibility; only the exact macos11 Messages helper is packaged. */
 export function helperDylibDir(major: number = detectMacOSVersion().major): "macos11" | "macos10" {
     return major >= 11 ? "macos11" : "macos10";
 }

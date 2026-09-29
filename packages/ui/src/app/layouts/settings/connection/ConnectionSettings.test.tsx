@@ -84,6 +84,8 @@ describe("ConnectionSettings", () => {
 
         expect(screen.getByText(/Zrok uses the v2 profile already enrolled on this Mac/)).toBeInTheDocument();
         expect(screen.getByText(/Gator creates open public shares only/)).toBeInTheDocument();
+        expect(screen.getByText(/provider-assigned URL is.*not reserved.*may change/s)).toBeInTheDocument();
+        expect(screen.getByText(/never requests or stores an enrollment token/)).toBeInTheDocument();
         expect(screen.getByText(/does not alter names in your profile/)).toBeInTheDocument();
         expect(screen.queryByRole("checkbox", { name: /reserved/i })).not.toBeInTheDocument();
         expect(screen.queryByRole("textbox", { name: /reserved/i })).not.toBeInTheDocument();

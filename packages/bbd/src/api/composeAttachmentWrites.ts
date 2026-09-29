@@ -1,7 +1,6 @@
 import type { FastifyInstance } from "fastify";
 import type { Service } from "../core/lifecycle";
 import type { Logger } from "../core/logger";
-import { createMessagingGateway } from "../messaging/MessagingGateway";
 import {
     mountAttachmentUploadRoute,
     RcsMediaDispatchGate,
@@ -11,7 +10,7 @@ import {
     UploadConcurrencyGate,
     UploadStagingSweeper
 } from "./attachmentUploadRoutes";
-import { mountGroupIconRoute } from "./groupIconRoutes";
+import { mountGroupIconRoute, type GroupIconRoutesDeps } from "./groupIconRoutes";
 
 export interface AttachmentWriteCompositionOptions {
     /** Messages-container directory readable by the sandboxed helper. */
@@ -30,10 +29,12 @@ export type AttachmentWriteRouteOptions = Pick<
     | "rcsSender"
     | "rcsActive"
     | "rcsReady"
+    | "rcsProviderEpoch"
     | "onRcsSendError"
     | "idempotency"
     | "auth"
->;
+> &
+    Pick<GroupIconRoutesDeps, "groupPhoto" | "chatReader">;
 
 export interface AttachmentWriteComposition {
     stager: SecureBufferedAttachmentStager;
@@ -84,16 +85,10 @@ export function composeAttachmentWrites(options: AttachmentWriteCompositionOptio
                 uploadTimeoutMs: options.uploadTimeoutMs,
                 imessageStagingDir: options.stagingDirectory
             });
-            const messagingGateway = createMessagingGateway({
-                imessageTransport: () => routeOptions.sender,
-                rcsTransport: () => routeOptions.rcsSender ?? undefined,
-                rcsEnabled: () => routeOptions.rcsActive(),
-                rcsReady: () => (routeOptions.rcsReady ? routeOptions.rcsReady() : true),
-                mediaDispatchGate: rcsMediaDispatchGate,
-                onRcsSendError: routeOptions.onRcsSendError
-            });
             mountGroupIconRoute(app, {
-                messagingGateway,
+                groupPhoto: routeOptions.groupPhoto,
+                chatReader: routeOptions.chatReader,
+                idempotency: routeOptions.idempotency,
                 auth: routeOptions.auth,
                 logger: options.logger,
                 uploadGate,

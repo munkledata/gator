@@ -28,8 +28,7 @@ describe("WebhooksTable", () => {
     test("renders strict event arrays and safe signing-secret status", () => {
         renderWithProviders(<WebhooksTable webhooks={webhooks} />);
 
-        expect(screen.getByRole("region", { name: "Webhooks table" }))
-            .toHaveAttribute("tabindex", "0");
+        expect(screen.getByRole("region", { name: "Webhooks table" })).toHaveAttribute("tabindex", "0");
         expect(screen.getByText("https://example.com/hook")).toBeInTheDocument();
         expect(screen.getByText("https://other.test/cb")).toBeInTheDocument();
         expect(screen.getByText("New Messages")).toBeInTheDocument();
@@ -38,10 +37,24 @@ describe("WebhooksTable", () => {
         expect(screen.getByText("Not configured")).toBeInTheDocument();
     });
 
-    test("uses stable named native buttons with decorative icons", () => {
-        renderWithProviders(
-            <WebhooksTable webhooks={webhooks} onEdit={vi.fn()} onDelete={vi.fn()} />
+    test("marks an unsafe legacy destination as blocked until it is edited or deleted", () => {
+        const legacyWebhook: WebhookItem = {
+            ...webhooks[0],
+            id: "legacy-private-webhook",
+            url: "http://192.168.1.20:8000/hook"
+        };
+
+        renderWithProviders(<WebhooksTable webhooks={[legacyWebhook]} onEdit={vi.fn()} onDelete={vi.fn()} />);
+
+        const row = screen.getByText(legacyWebhook.url).closest("tr");
+        expect(row).not.toBeNull();
+        expect(within(row as HTMLElement).getByText(/Delivery blocked by current policy/)).toHaveTextContent(
+            "Edit to a public HTTPS URL or delete this legacy webhook."
         );
+    });
+
+    test("uses stable named native buttons with decorative icons", () => {
+        renderWithProviders(<WebhooksTable webhooks={webhooks} onEdit={vi.fn()} onDelete={vi.fn()} />);
 
         for (const webhook of webhooks) {
             for (const action of ["Edit", "Delete"]) {
@@ -58,9 +71,7 @@ describe("WebhooksTable", () => {
     test("passes complete string-id records from Enter and Space activation", async () => {
         const onEdit = vi.fn();
         const onDelete = vi.fn();
-        renderWithProviders(
-            <WebhooksTable webhooks={webhooks} onEdit={onEdit} onDelete={onDelete} />
-        );
+        renderWithProviders(<WebhooksTable webhooks={webhooks} onEdit={onEdit} onDelete={onDelete} />);
 
         const row = screen.getByText(webhooks[0].url).closest("tr");
         const editButton = within(row as HTMLElement).getByRole("button", {

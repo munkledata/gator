@@ -3,56 +3,29 @@
  * RCS/SMS/MMS) and the frozen v1 wire DTOs (`MessageV1`/`ChatV1`/`HandleV1`/
  * `AttachmentV1`). No I/O, no `react`/DB — unit-tested in isolation.
  *
- * Minting rules (mirrors the plan): chat guid `RCS;-;<conversationID>`, message guid
- * `rcs-<messageID>`, `HandleV1.service = "RCS"`. Dates are already Unix ms (the sidecar
- * emits ms — NO Cocoa-epoch conversion, unlike the chat.db serializers). Sidecar status
+ * Minting rules: chat, message, and attachment guids carry the current provider epoch plus
+ * canonical base64url source ids. `HandleV1.service = "RCS"`. Dates are already Unix ms (the
+ * sidecar emits ms — NO Cocoa-epoch conversion, unlike the chat.db serializers). Sidecar status
  * strings map onto the boolean/date `MessageV1` fields the app reads.
  */
 import type { AttachmentV1, ChatV1, HandleV1, MessageV1 } from "@bluebubbles/protocol";
-import type {
-    CachedRcsSidecarMessage,
-    RcsSidecarAttachment,
-    RcsSidecarConversation
-} from "./rcsTypes";
+import type { CachedRcsSidecarMessage, RcsSidecarAttachment, RcsSidecarConversation } from "./rcsTypes";
+import { isRcsChatGuid, parseRcsChatGuid, rcsAttachmentGuid, rcsChatGuid, rcsMessageGuid } from "./rcsProviderIdentity";
+
+export { isRcsChatGuid, parseRcsChatGuid, rcsChatGuid, rcsMessageGuid } from "./rcsProviderIdentity";
 
 /** The service label RCS chats/handles carry on the wire (the app switches on it). */
 export const RCS_SERVICE = "RCS";
 
-/** The minted-guid prefix every RCS chat carries (`RCS;-;<conversationID>`). */
-export const RCS_CHAT_GUID_PREFIX = "RCS;-;";
-
-/** True when a chat guid targets the RCS bridge; ASCII casing cannot change the selected transport. */
-export function isRcsChatGuid(guid: string): boolean {
-    if (guid.length < RCS_CHAT_GUID_PREFIX.length) return false;
-    for (let index = 0; index < RCS_CHAT_GUID_PREFIX.length; index += 1) {
-        const actual = guid.charCodeAt(index);
-        const expected = RCS_CHAT_GUID_PREFIX.charCodeAt(index);
-        if (actual === expected) continue;
-        // Only fold ASCII A-Z. Unicode lookalikes must never become transport selectors.
-        if (expected >= 0x41 && expected <= 0x5a && actual === expected + 0x20) continue;
-        return false;
-    }
-    return true;
-}
-
-/** Recover the sidecar conversationID from a minted `RCS;-;<conversationID>` chat guid. */
-export function rcsConversationIdFromGuid(guid: string): string {
-    return guid.slice(RCS_CHAT_GUID_PREFIX.length);
+/** Recover only a current, epoch-qualified sidecar conversation id. */
+export function rcsConversationIdFromGuid(guid: string, providerEpoch: string): string | undefined {
+    const identity = parseRcsChatGuid(guid);
+    return identity?.providerEpoch === providerEpoch ? identity.sourceId : undefined;
 }
 
 /** iMessage chat-style convention reused for RCS: 43 = group, 45 = single/DM. */
 const CHAT_STYLE_GROUP = 43;
 const CHAT_STYLE_SINGLE = 45;
-
-/** `RCS;-;<conversationID>` — the minted chat guid (BlueBubbles `service;-;identifier` form). */
-export function rcsChatGuid(conversationID: string): string {
-    return `${RCS_CHAT_GUID_PREFIX}${conversationID}`;
-}
-
-/** `rcs-<messageID>` — the minted message guid. */
-export function rcsMessageGuid(messageID: string): string {
-    return `rcs-${messageID}`;
-}
 
 /** A `HandleV1` for an RCS address (a formatted number or resolved display name). */
 export function rcsHandle(address: string): HandleV1 {
@@ -68,12 +41,14 @@ export function rcsHandle(address: string): HandleV1 {
  */
 export function mapRcsConversationToChat(
     conv: RcsSidecarConversation,
+    providerEpoch: string,
     opts?: { withParticipants?: boolean }
 ): ChatV1 {
     const isGroup = conv.isGroup;
     const out: ChatV1 = {
-        guid: rcsChatGuid(conv.conversationID),
-        chatIdentifier: isGroup ? conv.conversationID : conv.participants[0] ?? conv.conversationID,
+        guid: rcsChatGuid(conv.conversationID, providerEpoch),
+        providerEpoch,
+        chatIdentifier: isGroup ? conv.conversationID : (conv.participants[0] ?? conv.conversationID),
         displayName: conv.name ? conv.name : null,
         style: isGroup ? CHAT_STYLE_GROUP : CHAT_STYLE_SINGLE,
         isArchived: false,
@@ -84,9 +59,10 @@ export function mapRcsConversationToChat(
 }
 
 /** Map one normalized attachment → `AttachmentV1` (metadata only; bytes are served in Prompt 6). */
-export function mapRcsAttachment(att: RcsSidecarAttachment): AttachmentV1 {
+export function mapRcsAttachment(att: RcsSidecarAttachment, messageId: string, providerEpoch: string): AttachmentV1 {
     return {
-        guid: att.mediaID,
+        guid: rcsAttachmentGuid(messageId, att.mediaID, providerEpoch),
+        providerEpoch,
         uti: null,
         mimeType: att.mimeType ? att.mimeType : null,
         transferName: att.fileName ? att.fileName : null,
@@ -144,11 +120,16 @@ export function rcsStatusFields(status: string, timestampMs: number, senderIsMe:
  * are always carried (possibly `[]`) so the app can render media. `chats` is attached only
  * when the caller supplies the resolved chat DTO; `handle` is the sender (null for from-me).
  */
-export function mapRcsMessageToMessageV1(msg: CachedRcsSidecarMessage, chat?: ChatV1): MessageV1 {
+export function mapRcsMessageToMessageV1(
+    msg: CachedRcsSidecarMessage,
+    providerEpoch: string,
+    chat?: ChatV1
+): MessageV1 {
     const sf = rcsStatusFields(msg.status, msg.timestampMs, msg.senderIsMe);
     const outboundAttempt = msg.senderIsMe ? msg.outboundAttempt : undefined;
     const out: MessageV1 = {
-        guid: rcsMessageGuid(msg.messageID),
+        guid: rcsMessageGuid(msg.messageID, providerEpoch),
+        providerEpoch,
         ...(outboundAttempt
             ? {
                   isFromMe: true as const,
@@ -184,7 +165,7 @@ export function mapRcsMessageToMessageV1(msg: CachedRcsSidecarMessage, chat?: Ch
         threadOriginatorGuid: null,
         threadOriginatorPart: null,
         partCount: null,
-        attachments: msg.attachments.map(mapRcsAttachment),
+        attachments: msg.attachments.map(att => mapRcsAttachment(att, msg.messageID, providerEpoch)),
         handle: msg.senderIsMe ? null : rcsHandle(msg.sender)
     };
     if (chat) out.chats = [chat];

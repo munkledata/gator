@@ -1,11 +1,8 @@
 import type DatabaseType from "better-sqlite3";
 import { hasRecoverableMessageIdentity, introspectTable, tableExists, type ColumnSet } from "./schema";
-import {
-    type Cursor,
-    MAX_PENDING_SCHEDULED_ROW_IDS,
-    buildDeltaQuery,
-    advanceCursor
-} from "./cursor";
+import { attributedBodyText, MESSAGE_METADATA_BLOB_MAX_BYTES } from "./attributedBody";
+import { parseMessageSummaryMetadata } from "./messageSummaryInfo";
+import { type Cursor, MAX_PENDING_SCHEDULED_ROW_IDS, buildDeltaQuery, advanceCursor } from "./cursor";
 import {
     isPendingScheduled,
     SCHEDULE_STATE,
@@ -78,6 +75,8 @@ export interface ReadResult {
 
 const TRACKED_SCHEDULED_QUERY_CHUNK = 400;
 const BOUNDED_SEARCH_MAX_RESULTS = 50;
+const ATTRIBUTED_BODY_TEXT_SQL_FUNCTION = "gator_attributed_body_text";
+const MESSAGE_HAS_RETRACTION_SQL_FUNCTION = "gator_message_has_retraction";
 const OVERLAY_ASSOCIATED_MESSAGE_TYPES = [
     1000, 2000, 2001, 2002, 2003, 2004, 2005, 2006, 2007, 3000, 3001, 3002, 3003, 3004, 3005, 3006, 3007
 ] as const;
@@ -115,6 +114,8 @@ export class MessageReader {
     readonly #columns: string[];
     readonly #message: ColumnSet;
     readonly #supportsTextSearch: boolean;
+    readonly #searchesAttributedBody: boolean;
+    readonly #filtersSummaryRetractions: boolean;
     readonly #hasRecoverableMessageJoin: boolean;
 
     constructor(db: DatabaseType.Database, message: ColumnSet) {
@@ -143,6 +144,55 @@ export class MessageReader {
             // the feature off rather than make server-info or a stale request throw.
         }
         this.#hasRecoverableMessageJoin = hasRecoverableMessageJoin;
+        let searchesAttributedBody = false;
+        if (message.has("attributedBody")) {
+            try {
+                db.function(
+                    ATTRIBUTED_BODY_TEXT_SQL_FUNCTION,
+                    { deterministic: true, directOnly: true },
+                    (value: unknown) => {
+                        if (!Buffer.isBuffer(value) || value.length > MESSAGE_METADATA_BLOB_MAX_BYTES) return null;
+                        try {
+                            return attributedBodyText(value);
+                        } catch {
+                            return null;
+                        }
+                    }
+                );
+                searchesAttributedBody = true;
+            } catch {
+                // A modern schema can keep current text only in attributedBody. If the read-only
+                // connection cannot register the bounded decoder, do not advertise incomplete search.
+            }
+        }
+        this.#searchesAttributedBody = searchesAttributedBody;
+        let filtersSummaryRetractions = false;
+        if (message.has("message_summary_info")) {
+            try {
+                db.function(
+                    MESSAGE_HAS_RETRACTION_SQL_FUNCTION,
+                    { deterministic: true, directOnly: true },
+                    (value: unknown) => {
+                        if (value === null) return 0;
+                        if (!Buffer.isBuffer(value) || value.length > MESSAGE_METADATA_BLOB_MAX_BYTES) return 1;
+                        try {
+                            const summary = parseMessageSummaryMetadata(value);
+                            if (summary === null) return 1;
+                            return summary.hasRetractedPartField &&
+                                (!summary.retractedPartIndexesComplete || summary.retractedPartIndexes.length > 0)
+                                ? 1
+                                : 0;
+                        } catch {
+                            return 1;
+                        }
+                    }
+                );
+                filtersSummaryRetractions = true;
+            } catch {
+                // Without this bounded decoder, partial retractions can retain stale raw text.
+            }
+        }
+        this.#filtersSummaryRetractions = filtersSummaryRetractions;
         this.#supportsTextSearch =
             message.has("ROWID") &&
             message.has("guid") &&
@@ -150,6 +200,9 @@ export class MessageReader {
             message.has("date") &&
             message.has("associated_message_type") &&
             message.has("date_retracted") &&
+            (!message.has("attributedBody") || searchesAttributedBody) &&
+            message.has("message_summary_info") &&
+            filtersSummaryRetractions &&
             supportsRouting;
     }
 
@@ -187,10 +240,7 @@ export class MessageReader {
             // suppress unrelated rows when the current schema cannot read schedule_state.
             const pending = cursor.pendingScheduledRowIds;
             return {
-                cursor:
-                    pending === null || pending.length > 0
-                        ? { ...cursor, pendingScheduledRowIds: [] }
-                        : cursor,
+                cursor: pending === null || pending.length > 0 ? { ...cursor, pendingScheduledRowIds: [] } : cursor,
                 sentRowsToReplay: []
             };
         }
@@ -211,9 +261,7 @@ export class MessageReader {
         };
         for (const [key, state] of stateParams) params[key] = state;
         const pendingRows = this.#db.prepare(pendingSql).all(params) as Record<string, unknown>[];
-        const pendingScheduledRowIds = pendingRows
-            .map(rowIdOf)
-            .filter((rowId): rowId is number => rowId !== null);
+        const pendingScheduledRowIds = pendingRows.map(rowIdOf).filter((rowId): rowId is number => rowId !== null);
         if (pendingScheduledRowIds.length > MAX_PENDING_SCHEDULED_ROW_IDS) {
             throw new Error("pending scheduled message tracking limit exceeded");
         }
@@ -303,9 +351,7 @@ export class MessageReader {
         }
 
         const trackedRowIds = workingCursor.pendingScheduledRowIds ?? [];
-        const trackedRows = this.#tracksScheduledMessages()
-            ? this.#readTrackedScheduledRows(trackedRowIds)
-            : [];
+        const trackedRows = this.#tracksScheduledMessages() ? this.#readTrackedScheduledRows(trackedRowIds) : [];
         const trackedSet = new Set(trackedRowIds);
         const trackedFound = new Set(trackedRows.map(rowIdOf).filter((rowId): rowId is number => rowId !== null));
 
@@ -490,11 +536,16 @@ export class MessageReader {
         const boundedLimit = Math.min(BOUNDED_SEARCH_MAX_RESULTS, limit);
         const escaped = text.replace(/[\\%_]/g, ch => `\\${ch}`);
         const params = { text: `%${escaped}%`, limit: boundedLimit };
+        const textPredicate = this.#searchesAttributedBody
+            ? `(CASE
+                WHEN typeof(message.text) = 'text' AND message.text <> '' THEN message.text
+                ELSE ${ATTRIBUTED_BODY_TEXT_SQL_FUNCTION}(message.attributedBody)
+              END) LIKE @text ESCAPE '\\'`
+            : "typeof(message.text) = 'text' AND message.text LIKE @text ESCAPE '\\'";
         const where = [
             "typeof(message.guid) = 'text'",
             "message.guid <> ''",
-            "typeof(message.text) = 'text'",
-            "message.text LIKE @text ESCAPE '\\'",
+            textPredicate,
             `EXISTS (
                 SELECT 1 FROM chat_message_join cmj
                 JOIN chat ON chat.ROWID = cmj.chat_id
@@ -509,6 +560,9 @@ export class MessageReader {
         }
         if (this.#message.has("date_retracted")) {
             where.push("COALESCE(message.date_retracted, 0) = 0");
+        }
+        if (this.#filtersSummaryRetractions) {
+            where.push(`${MESSAGE_HAS_RETRACTION_SQL_FUNCTION}(message.message_summary_info) = 0`);
         }
         where.push(this.#visibleMessagePredicate());
         const sql =

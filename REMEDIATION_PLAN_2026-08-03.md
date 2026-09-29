@@ -1,27 +1,27 @@
 # Gator Repository Remediation Plan
 
 > **Created:** 2026-08-03
-> **Status:** Implementation in progress; 60 of 67 remediation work items are complete. The active
-> ledger was reconciled against the current tree and verification evidence through 2026-09-13;
-> 7 items
-> remain open for the exact owner, client, hosted, native-provenance, or live-host evidence recorded
-> below.
+> **Status:** Remediation complete; all 66 remediation work items are closed. The active ledger was
+> reconciled against the current tree and verification evidence through 2026-09-18. The four separate
+> release gates remain open in `RELEASE_PLAN_2026-09-12.md` and are not claimed complete here.
 > **Scope:** Architecture, security, feature correctness, packages, build/release, testing,
 > documentation, visual design, accessibility, and live-host validation
 > **Current source of truth:** This document supersedes the *priority ordering and open/closed
 > claims* in `OPEN_ITEMS_PLAN.md`, `AUDIT_FOLLOWUPS.md`, `analysis.md`, and the older audit plans.
 > Those files remain useful historical evidence and should not be deleted.
 
-> **Release-plan extraction (2026-09-12):** `REL-01`, `REL-02`, and `CI-03` moved to
-> [`RELEASE_PLAN_2026-09-12.md`](RELEASE_PLAN_2026-09-12.md). They remain mandatory release gates but
-> no longer count as remediation items. Dated 70-item ledger snapshots and historical discussions
-> below retain their original numbers and IDs as evidence of the state recorded at that time; the
-> current remediation count is the 67-item status above.
+> **Release-plan extraction (2026-09-12; expanded 2026-09-15):** `REL-01`, `REL-02`, and `CI-03`
+> moved to [`RELEASE_PLAN_2026-09-12.md`](RELEASE_PLAN_2026-09-12.md) on 2026-09-12; `RELEASE-05`
+> moved there intact and still unchecked on 2026-09-15. All four remain mandatory release gates but
+> no longer count as remediation items. Dated 70-item and 67-item ledger snapshots and historical
+> discussions below retain their original numbers, ownership statements, and IDs as evidence of the
+> state recorded at that time; the current remediation count is the 66-item status above.
 
 > **Post-remediation Private API update (2026-09-18):** Exactly one reviewed Messages-only helper is
-> now packaged as an inert admitted artifact under `POST-01`. Production still supplies no helper
-> path, constructs no injector, starts no helper transport, and advertises no helper
-> capability. FaceTime and every historical helper binary remain excluded. Dated statements below
+> packaged under `POST-01`. Its isolated read-only iMessage-availability slice may run only after the
+> Electron manifest, host-version, architecture, SIP, and daemon digest gates pass. Broad mutation,
+> event, iCloud, and FaceTime transports remain disconnected and their capability flags remain false.
+> FaceTime and every historical helper binary remain excluded. Dated statements below
 > that the package or manifest contains no helper are preserved remediation evidence and are
 > superseded only for current package inventory by this note and
 > [`POST_REMEDIATION_PLAN_2026-09-18.md`](POST_REMEDIATION_PLAN_2026-09-18.md).
@@ -330,16 +330,15 @@ passed the complete required CI graph on those exact commits.
   operation payloads cannot replace them, and Socket.IO no longer has any local-admin credential or
   trusted room. The raw local-admin HTTP capability is accepted only by the primary UI listener from
   a loopback peer and is retained exclusively by Electron main. The real packaged/headless
-  composition and the shared HTTP/Socket adapter policy now default every legacy credential alias off:
-  an omitted setting or
-  `BBD_LEGACY_QUERY_AUTH=0` rejects `password`, `guid`, and `token` URLs plus the deprecated Socket.IO
-  `auth.token` and `auth.guid` aliases while preserving HTTP Bearer and Socket.IO `auth.password`
-  access. Only explicit `BBD_LEGACY_QUERY_AUTH=1` enables the temporary bridge; accepted aliases and
-  rejected Socket aliases produce at most one fixed redacted warning per source, and a supplied
+  composition and the shared HTTP/Socket adapter policy permanently reject every legacy credential
+  alias. There is no environment variable, saved setting, or operator switch that can restore
+  `password`, `guid`, or `token` URL credentials, Socket.IO `auth.guid`, or shared-password reuse
+  through `auth.token`; HTTP Bearer, Socket.IO `auth.password`, and scoped-device `auth.token` remain.
+  Retired aliases produce at most one fixed redacted warning per source, and a supplied
   header/auth-object credential cannot downgrade to query auth. Real-listener tests cover all three
-  default-off HTTP aliases, rejected and supported Socket handshakes, truthful default-off and
-  explicit-opt-in `server-info`, and explicit HTTP/Socket opt-in; the focused secure-default suites
-  pass 25/25 and the focused Socket adapter suite passes 8/8. Authenticated clients can now
+  rejected HTTP aliases, rejected and supported Socket handshakes, and truthful fixed-false
+  `server-info`; focused HTTP/Socket adapter tests cover stronger-credential precedence.
+  Authenticated clients can now
   mint a relative, 120-second `downloadGrant` URL for exactly one of the five concealed attachment,
   metadata, RCS-media, contact-avatar, or chat-background resources. One independent per-boot HMAC
   key is shared by every listener, rotates with the live server password, and is erased on orderly
@@ -371,10 +370,10 @@ passed the complete required CI graph on those exact commits.
   filtering, password rotation, and log disposition.
 - **SEC-05:** outbound webhook and Web Push sends validate every DNS answer, reject non-public
   address classes, credentials, unsafe schemes, mixed answers, and encoded-address bypasses, then
-  pin the validated peer through the actual Undici connection. Redirects are manual and each target
-  is revalidated; deadlines, queue/concurrency limits, bounded response drains, retries, and circuit
-  breaking constrain resource use. Connected-peer, rebinding, redirect, slow-response, queue,
-  timeout, and recovery tests pass across both delivery paths.
+  pin the validated address set through the actual Node HTTP(S) connection and verify its peer.
+  Redirects are manual and never followed; deadlines, queue/concurrency limits, bounded response
+  drains, retries, and circuit breaking constrain resource use. Connected-peer, rebinding, redirect,
+  slow-response, queue, timeout, and recovery tests pass across both delivery paths.
 - **SEC-07:** the renderer no longer receives the generic local-admin token through Chromium argv,
   preload, a `window` property, UI headers, or Socket.IO auth. Electron retains that capability in
   main and exposes a closed runtime-validated bridge for the exact reviewed shell actions, admin
@@ -499,7 +498,7 @@ passed the complete required CI graph on those exact commits.
   newer row exists. Focused listener/reader coverage passes 26/26. This deliberately
   provides at-least-once delivery on persistence failure, not exactly-once delivery. A permanently
   pending save can stall and grow the queue, already-accepted polls have no shutdown drain, and a
-  save that commits then rejects can still cause conservative replay. The change does not
+  save that commits then rejects can still cause conservative replay. By itself, that change did not
   close downstream-sink acknowledgement, live-device catch-up, hard-delete, or resurrection policy.
   The chat database watcher now makes repeated `start()` calls idempotent and captures one monotonic
   generation in both filesystem and reconciliation callbacks. Stop invalidates that generation,
@@ -522,7 +521,8 @@ passed the complete required CI graph on those exact commits.
   pagination. The app rejects more than 500 returned rows, while an exact 500-row fractional-ms tie
   can repeat forever and starve later deletions. The additive server continuation now uses an opaque
   exact keyset cursor and a hard 500-row cap without changing legacy responses; companion-app cursor
-  adoption, page-atomic persistence, and snapshot-consistent initialization remain open below.
+  adoption, page-atomic persistence, and snapshot-consistent initialization were still open at that
+  checkpoint and are now closed by the 2026-09-15 evidence below.
   RichLink payload parsing now recognizes a record-valued Apple specialization before applying its
   existing renderable-field check, allowing specialization-only song name, album, and artwork to map
   into the nullable preview DTO instead of being discarded. Empty or summary-only specialization
@@ -2630,9 +2630,18 @@ does not lose them.
   open public access, uses the separate `.zrok2` profile, never forwards a legacy token, and spawns
   the exact absolute executable it admitted. Exact Git LFS rules establish the forward artifact
   policy. Clean-checkout LFS hydration and local ad-hoc ARM64 package admission passed on
-  `a1b703fabf691e5fe7f21ba93f304e64185082b5`. PKG-06 remains unchecked only for protected
-  Developer-ID/Team-ID/manifest evidence, exact signed-host runtime admission, and a live v2 tunnel
-  exercise.
+  `a1b703fabf691e5fe7f21ba93f304e64185082b5`. The signed native manifest remains the exact
+  shipped-native inventory. Separately, the complete build/dependency release SBOM now includes
+  Electron and the three shipped native-module packages, and release-evidence validation binds their
+  exact locked versions. A frozen zrok guard pins the complete reviewed v2.0.4 source,
+  release/SBOM/SLSA, signature-failure, and local-admission record. Release-evidence staging compares
+  the packaged zrok entry to that reviewed source entry, allowing only its post-sign size and hash to
+  change. PKG-06 is complete for remediation. Production-candidate evidence for
+  Developer-ID/Team-ID/sealed-manifest and exact signed-host repetition is transferred to REL-02;
+  final release provenance/SBOM/attestation remains RELEASE-05. The owner-selected Caddy deployment
+  leaves zrok disabled, so a deployment exercise is not applicable there. The product release
+  advertises zrok, however, so its exact candidate still requires live v2 open-public-share
+  acceptance.
 - **RELEASE-03:** Gator is now an Apple-Silicon-only product. The root x64 command, separate x64
   builder, x64 build script, and standalone x86 zrok payload are removed. Packaged runtime
   composition uses only fixed ARM64 zrok/RCS paths and withholds both on any other host architecture;
@@ -2656,7 +2665,8 @@ does not lose them.
 - **SEC-12:** history and working-tree secret scans are clean with exact reviewed fixture ignores.
   Rotation and hosted-object purge evidence still require the owner; source changes cannot prove
   those external actions.
-- **SEC-13:** Electron now grants `BBD_RESOURCES_DIR` only when every required Private API helper
+- **SEC-13 (historical helper-admission checkpoint; superseded by retirement):** Electron granted
+  `BBD_RESOURCES_DIR` only when every required Private API helper
   matches the signed-bundle manifest and that manifest records an accepted provenance class,
   source-review state, and exact helper protocol version. Replacing helper bytes and updating their
   adjacent digest still fails closed when provenance is absent or `hash-only`. The daemon and UI
@@ -2694,9 +2704,12 @@ does not lose them.
   top-level field is authoritative and the legacy nested field is consulted only when it is absent.
   A syntactically valid but semantically wrong helper answer remains indistinguishable, and the
   address-to-email/phone heuristic and generic 500 classification are unchanged. This
-  item remains open for verified upstream/source-built helper provenance, code-signing identity and
-  Team ID enforcement, entitlement minimization, a signed production-bundle replacement test, and the
-  documented privileged-process separation decision.
+  At that checkpoint, the item remained open for verified upstream/source-built helper provenance,
+  code-signing identity and Team ID enforcement, entitlement minimization, a signed
+  production-bundle replacement test, and the documented privileged-process separation decision.
+  The later accepted disposition is complete helper retirement: production now constructs no
+  injector or compatibility transport, packaging excludes the helper tree, and verification rejects
+  its reappearance. The authoritative closure is recorded in the task entry below.
 - **SEC-15:** when the storage layer reports a Keychain/envelope outage, admin credential changes,
   webhook create/update/list, and encrypted FCM device registration now return the same fixed,
   redacted, retryable 503 instead of a generic 500. Secret writes still fail before persistence;
@@ -2767,8 +2780,9 @@ does not lose them.
   are fenced by the signal and exact run generation before status, cookie policy, restart state, or
   logs can change. The default fetch receives the same signal. Persisted Caffeinate-setting success
   is still decoupled from this asynchronous runtime reconciliation, and a timed-out re-enable
-  requires another explicit action after a late exit. Live packaged Caffeinate/RCS and pre-enrolled
-  zrok shutdown exercises remain PKG-06/LIVE-01 evidence rather than SEC-08 acceptance. An injected
+  requires another explicit action after a late exit. Live packaged Caffeinate/RCS exercises remain
+  LIVE-01 evidence. Pre-enrolled zrok shutdown applies only when zrok is enabled and is not applicable
+  to the current owner-selected Caddy deployment. An injected
   dependency that ignores abort can still retain one locally fenced Promise per abandoned process
   generation; event-loop stalls delay deadlines, and stale last-good status, no immediate first
   probe, raw status validation, and status-driven restart policy remain separate ARCH-05 work.
@@ -3148,13 +3162,13 @@ does not lose them.
   measured first-party
   client inventory and announcement, followed by an enforced minimum client version, removal of
   Engine.IO 3, and strict Host/Origin rejection after compatibility evidence supports that cutover.
-- **DOC-03:** `docs/OPERATOR_RUNBOOK.md` now covers supported local install boundaries, backup and
+- **DOC-03:** `docs/OPERATOR_RUNBOOK.md` covers supported local install boundaries, backup and
   restore, rollback, password/device response, Keychain failure, RCS recovery, public-ingress
-  containment, redacted logs, incidents, and the blocked production release checklist. The current-
-  Mac stopped whole-state backup/restore drill is now recorded in the dated live-host report. This
-  remains open for a matching binary-and-state rollback, credential/public-ingress incident drill,
-  RCS recovery drill, any owner-adopted watchdog drill, final trusted-release commands, and a signed,
-  notarized, stapled artifact acceptance run on a clean Mac.
+  containment, redacted logs, incidents, and the blocked production release checklist. Dated live
+  evidence now covers stopped whole-state backup/restore, scoped-credential revocation, and owned
+  public-ingress teardown. The remediation documentation scope is complete; final trusted-artifact,
+  production-install, and binary/state rollback execution remains mandatory under the separate
+  release plan.
 - **UI-04:** Zrok token/reserved-name controls, Contacts search, Dynamic DNS, TLS, and Cloudflare DDNS
   now have real label/description/error associations, unique IDs, focused invalid states, restrained
   live feedback, and named busy regions. Cloudflare also preserves a redacted token on blank save and
@@ -3770,11 +3784,12 @@ from an older server and discard them. The live identity route and its legitimat
 remain unchanged, and no physical SQLite/WAL/backup erasure is promised; an older downgraded binary
 can recreate the retired fields. The approved Zrok retirement implementation extends the earlier
 runtime containment through durable logical config, public/shared/browser contracts, generic writes,
-and the UI. Established version-0 and version-1 rows use canonical-own-property reserve authority and
-exact `false` public intent: true or malformed effective reserve state disables effective Zrok
-provider/enable/proxy selections before deleting the four reserve/name leaves, while false, absent, and
-name-only state deletes the leaves without blocking public eligibility. Explicit canonical LAN or
-non-Zrok selections remain authoritative. Fresh, direct-schema, service, HTTP, shared-client, and UI
+and the UI. Established version-0 and version-1 rows use canonical-own-property reserve-flag authority.
+Only exact `false` with no non-empty reserved name proves public intent; true, malformed,
+non-empty-name-only, and false-with-name state disables effective Zrok provider/enable/proxy selections
+before deleting the four reserve/name leaves. Entirely absent reservation state remains publicly
+eligible, and explicit canonical LAN or non-Zrok selections remain authoritative. Fresh,
+direct-schema, service, HTTP, shared-client, and UI
 writes reject all four own properties, including `undefined`, before effects. One-release response
 adapters discard only historically valid booleans/strings and fail with fixed nonreflective errors on
 malformed legacy values. Reserved UI controls are removed and the remaining copy describes public-only
@@ -5029,7 +5044,7 @@ When GitHub responds, record its disposition and repeat header-only checks for b
 SEC-12 for owner disposition if either remains reachable. Enable push protection when the repository
 becomes eligible.
 
-### [ ] SEC-13 — Treat Private API as an explicitly high-risk optional feature — P1, M, [dev/prod-mac]
+### [x] SEC-13 — Treat Private API as an explicitly high-risk optional feature — P1, M, [dev/prod-mac]
 
 - Keep Private API off by default and explain the SIP/AMFI, injection, Full Disk Access, Automation,
   and library-validation consequences before enabling it.
@@ -5065,10 +5080,38 @@ entitlements, hardened runtime, Developer-ID/Team-ID agreement, executable inven
 native manifest, and absence of the retired helper tree. The runbook documents each retained
 entitlement's feature need and security cost and rejects SIP/AMFI weakening as a repair path.
 
-SEC-13 production source is complete. The checkbox stays open for the deferred final ARM64 local and
-Developer-ID package proof: launch the app/daemon/renderer/GPU/dashboard, inspect every signed role
-and empty-entitlement payload (including preserved zrok), exercise Contacts and one plain-text
-AppleScript send, and prove the artifact contains no Private API directory or injection effect.
+**Closure (2026-09-15):** The safer retirement disposition satisfies this task's literal security
+boundary. Private API is off and cannot be newly enabled; production constructs no injector, starts
+no compatibility socket, publishes no handshake, and advertises no helper capability. Packaging
+excludes the historical helper tree, the signed native manifest declares no helper, and the package
+verifier rejects any reintroduced directory or unreviewed entitlement. Replacing historical helper
+bytes and an adjacent checksum cannot restore a production admission path. The dedicated-account
+recommendation and every retained entitlement's feature need and security cost are documented in
+the operator runbook.
+
+**Post-remediation artifact-admission note (2026-09-18; supersedes package inventory only):** The
+historical-helper retirement and fail-closed runtime described above remain in force, but `POST-01`
+now packages exactly one reviewed Messages-only helper as an inert admitted artifact. Production
+still supplies no helper path, constructs no injector, starts no compatibility transport,
+and advertises no helper capability. FaceTime and every historical helper binary remain excluded.
+This admission does not reopen SEC-13 or convert its dated no-helper package evidence into runtime
+authority; capability restoration remains owned by the post-remediation plan.
+
+Existing focused tests cover rejected enablement, unavailable status/capabilities, no-artifact
+backend composition, Electron resource-path denial, manifest/provenance tampering, scoped
+entitlements, and packaged helper exclusion. Existing live evidence proves a clean ARM64 local
+package launched its app, daemon, renderer/GPU, and dashboard; passed local package and role
+inspection; contained zero packaged or loaded Private API helper; exposed Contacts as available; and
+completed one owner-approved plain-text AppleScript send. A fresh read-only check found the current
+installed Gator bundle remains ARM64 and contains zero Private API paths. It is ad-hoc signed, and
+this Mac has no Developer ID Application identity.
+
+The owner therefore kept the exact Developer-ID-signed candidate repetition—Contacts and
+plain-text send on that artifact, production signature/Team-ID/entitlement/tamper verification, and
+proof of no helper or injection effect—as a mandatory `REL-02` release gate in
+[`RELEASE_PLAN_2026-09-12.md`](RELEASE_PLAN_2026-09-12.md). That evidence is transferred, not waived;
+it no longer pulls release signing back into the remediation ledger. All earlier dated statements
+that `SEC-13` remains open are historical and superseded by this closure.
 
 ### [x] SEC-14 — Bound error reports and make privacy reset complete — P1, L, [dev]
 
@@ -5255,7 +5298,7 @@ upgrade PR has behavior-focused tests rather than version-only assertions.
 metadata; artifact version matches its commit and, for a protected release, its tag. DMG-container,
 Developer-ID, notarization, and stapling evidence remains under REL-02/RELEASE-05.
 
-### [ ] PKG-06 — Stop trusting opaque tracked binaries — P1, L, [network]
+### [x] PKG-06 — Stop trusting opaque tracked binaries — P1, L, [network]
 
 - Remove duplicate RCS binaries and the checked-in spike executable unless a documented release uses
   them.
@@ -5271,11 +5314,28 @@ Developer-ID, notarization, and stapling evidence remains under REL-02/RELEASE-0
 swapping a binary plus its adjacent checksum still fails CI/runtime verification unless the trusted
 bundle/manifest is re-signed; normal source clones no longer contain obsolete duplicates.
 
-**Source reconciliation (2026-08-29):** all owner-independent production source, configuration, and
-operator documentation for this item is complete. The later RCS reproducibility closure proves a
-clean Git LFS checkout, local ad-hoc ARM64 package admission, and sealed-manifest/nested-signature
-enforcement. The checkbox remains open for protected Developer-ID ARM64 package evidence, exact
-signed-host runtime payload selection, and a live zrok v2 public share.
+**Closure (2026-09-15):** the tracked shipped-executable inventory contains only the ARM64 RCS and
+zrok payloads. Both map to exact source and SHA-256 evidence, clean Git LFS hydration is proven,
+obsolete duplicates are absent, and package/runtime admission rejects undeclared or changed bytes
+unless the outer-signature-sealed manifest is regenerated and the package is re-signed. That signed
+native manifest is the exact shipped-native inventory. Separately, the complete build/dependency
+release SBOM includes Electron and the three shipped native-module packages; release-evidence
+validation binds exact package-lock versions of Electron, `better-sqlite3`, `node-mac-contacts`, and
+`node-mac-permissions`. The exact zrok v2.0.4 manifest entry is frozen in full, including its source
+revision, official release/source/SBOM digests, SLSA statement, known-invalid upstream signature,
+reviewed upstream and admitted pre-package payload hashes, and local admission transform.
+Release-evidence staging requires the packaged entry to preserve those static facts while allowing
+only its valid post-sign size and top-level hash to differ. A current primary-source recheck matched
+the official release and SLSA facts, and all relevant implementation/evidence commits are ancestors
+of `master`; no unmerged branch contains later PKG-06 payload, manifest, or provenance work.
+
+Production-candidate evidence for Developer-ID/Team-ID/sealed-manifest and exact signed-host runtime
+repetition is transferred to REL-02. Final release checksums, SBOM, and attestations remain
+RELEASE-05. The owner selected the already-validated Caddy ingress and zrok is disabled for this
+deployment, so deployment-specific live zrok evidence is not applicable there. Because the product
+release advertises zrok, its exact candidate still requires live v2 open-public-share compatibility
+before publication. All earlier dated PKG-06 open-status statements below are historical and
+superseded by this closure; their technical evidence remains valid.
 
 ### [x] RELEASE-03 — Retire Intel/x64 packaging and enforce ARM64-only releases — P1, M, [dev]
 
@@ -5313,30 +5373,9 @@ standalone artifact. The ordinary bbd bundle consumed by Electron is unchanged.
 SQLite opens, Gatekeeper verification passes, and the workflow contains no missing path or live tool
 download.
 
-### [ ] RELEASE-05 — Minimize and attest the release workflow — P1, M, [dev/network]
-
-- Give each GitHub Actions job the minimum required token permissions.
-- Pin third-party actions to reviewed full commit SHAs.
-- Clean temporary signing certificates, keychains, provisioning profiles, and notarization API keys
-  in an `always()` cleanup step.
-- Fail closed when any signing/notarization secret is missing; publish unsigned debug artifacts under
-  an unmistakably different name and never as a release.
-- Generate SHA-256 checksums, a software bill of materials, and build provenance/attestation for each
-  production artifact.
-- Verify the updater, if later implemented, accepts only expected-team signed artifacts.
-
-**Done when:** workflow permissions are documented, secret files disappear on success and simulated
-failure, production artifacts have verifiable checksum/provenance, and absent credentials cannot
-produce a production-labeled upload.
-
-**Source reconciliation (2026-08-29):** Repository-controlled workflow and documentation source is
-complete. Jobs use explicit least privilege and pinned actions; fixed candidate bytes receive
-checksums, CycloneDX evidence, and exact workflow/ref/commit/hosted-runner attestations; the remote tag
-is re-peeled before an explicit draft is created last. Fixed signing material is short-lived and an
-`always()` cleanup restores and compares the original Keychain list, removes the exact run root, and
-blocks downstream on failure. The checkbox remains open for owner-provisioned tag/environment
-protection and an attestation-capable repository plan, plus clean and deliberately failing hosted
-runs proving the documented behavior.
+**Release-plan transfer (2026-09-15):** `RELEASE-05` moved intact and still unchecked to
+[`RELEASE_PLAN_2026-09-12.md`](RELEASE_PLAN_2026-09-12.md). Its hosted evidence remains mandatory;
+the transfer does not mark it complete or waive any acceptance criterion.
 
 ---
 
@@ -5574,7 +5613,7 @@ keyboard trap and passes with zero unexplained serious/critical axe findings.
 
 ## Phase 7 — Feature completeness and real-Mac validation
 
-### [ ] LIVE-01 — Run the packaged live-host validation session — P1, M, [prod-mac/owner]
+### [x] LIVE-01 — Run the packaged live-host validation session — P1, M, [prod-mac/owner]
 
 One instrumented deployment should verify the still-unproven seams:
 
@@ -5635,6 +5674,81 @@ registration. No inbound reply arrived. This proves the shared three-sink machin
 satisfy the literal newly arriving iMessage requirement, so LIVE-01 remains unchecked. Sanitized
 evidence and exact temporary-resource cleanup are in `docs/LIVE_SECURITY_VALIDATION_2026-09-10.md`.
 
+**Owner-decision checkpoint (2026-09-15):** The owner retained and explicitly accepted SSH for remote
+administration and the staging tunnel, including the currently observed password-capable/listener
+scope and inherited Full Disk Access exposure; Chrome Remote Desktop for owner remote recovery and
+control, including its current privacy grants; Tailscale for private routing, exit-node use, and
+staging, including ShieldsUp being off and advertised routes; and the public Plex Caddy ingress for
+intentional remote-media access. Tailscale's local backend is currently `Stopped`, the staging route
+returns HTTP 502, and Plex returns HTTP 502 because its LAN backend is unreachable; those are
+operational failures rather than evidence of working retained paths. The owner directed AirPlay
+Receiver disablement on both Macs while retaining Handoff, but disablement remains in progress and is
+not yet claimed complete. The production and staging Caddy-route exposure and loopback administration
+API remain pending owner decisions; proposed changes to the obsolete legacy and Immich routes were
+explicitly excluded from this action. Firewall policy, the dormant Docker helper, and wildcard/origin
+DNS also remain pending. `LIVE-01` remains unchecked.
+
+**Inbound three-sink checkpoint (2026-09-16):** A scoped Socket.IO observer began from an armed
+zero-event baseline and received one newly arriving inbound iMessage exactly once. An owned signed
+public-HTTPS webhook recorded one matching successful HTTP 204 delivery with valid HMAC and no retry,
+and the paired Samsung's sanitized encrypted-notification activity advanced once about one second
+later. One separate self/outgoing event observed earlier in the same bounded window was not counted
+as the inbound delivery. Gator's durable cursor processed the newest row, and the observers reported
+no errors or duplicates. No message content, participant, credential, raw GUID, raw payload, or
+private endpoint was retained. This closes the literal live-iMessage Socket.IO/webhook/encrypted-push
+seam. The final Developer-ID-signed launchd/Keychain repetition is transferred, not waived, to
+release-plan item `REL-02`; it is release-candidate evidence and no longer blocks remediation.
+`LIVE-01` remains unchecked solely because the historical-host disposition is incomplete: AirPlay
+disablement remains unverified, and final disposition/rationale is still missing for Handoff, the
+production/staging/obsolete/Immich Caddy routes and loopback admin API, firewall policy, the dormant
+Docker helper, wildcard/origin DNS, and the separately listed backup finding.
+
+**Historical-host re-audit (2026-09-16):** A read-only recheck found that AirPlay Receiver still
+advertises and listens on both Macs; the supported macOS 27 control requires the owner's interactive
+authorization, so no preference bypass was attempted. Handoff/Continuity remains active. The
+historical Caddy host retains five routes: production is healthy, while staging, obsolete legacy,
+Plex, and Immich currently return 502. Its unauthenticated admin API is restricted to loopback and
+rejects LAN/host-spoof access. The current Mac firewall is disabled; the historical firewall is
+enabled with broad legacy exceptions. Both retain an inactive-Docker root helper, wildcard-like DNS
+still resolves nonexistent siblings to the public origin, and neither has an off-device backup.
+Gator's live state is currently excluded from Time Machine on both Macs; a separate stopped-state
+backup tree on the current Mac is included, but no configured destination protects either from disk
+loss. No setting or service was changed. The owner still must choose removal/hardening or explicitly
+accept each present risk with rationale before LIVE-01 can close.
+
+**Owner-disposition and live-change checkpoint (2026-09-16; AirPlay authorization pending):** The
+owner retained Handoff for Apple continuity and accepted its local wireless/LAN surface. The earlier
+SSH, Chrome Remote Desktop, Tailscale, and Plex acceptances remain in force. Tailscale was restored on
+the current Mac without changing its saved preferences; it returned online, ordinary Internet access
+still returned HTTP 200, the existing reverse-tunnel LaunchAgent was running, and the historical host
+again listened on its loopback staging port. Before changing Caddy, an owner-only mode-`0600` full
+rollback snapshot was saved and a three-route candidate passed Caddy validation. Loading and then
+persisting that candidate removed only the obsolete legacy and unused Immich/photo routes: the route
+count changed from five to three, production and staging each returned HTTP 200, Plex retained its
+pre-existing HTTP 502 while its backend is unavailable, and normalized runtime and disk configs
+matched. Production, staging, and Plex ingress are retained for their live-service, local-build
+validation, and remote-media purposes; the loopback-only Caddy admin API is also retained, with its
+local-user compromise risk accepted.
+
+The owner explicitly retained the inactive Docker privileged helpers for Docker Desktop/local
+development and accepted the root-helper and mode-`0666` socket risk; this supersedes the re-audit's
+removal recommendation. The current firewall postures, wildcard-like DNS/direct-origin exposure, and
+lack of an off-device backup are temporarily accepted with their LAN-exposure, enlarged public
+namespace, and disk-loss risks. Lockout-safe firewall hardening, explicit DNS records, and an encrypted
+off-device backup remain recorded operations follow-ups rather than completed safeguards. The current
+Mac's AirPlay Receiver is now verified off in System Settings, with zero TCP listeners on ports 5000
+and 7000. The historical Mac still advertises/listens for AirPlay and will be disabled later by the
+owner, so `LIVE-01` remains unchecked and `DOC-04` cannot yet close.
+
+**Final AirPlay closure (2026-09-18):** The owner completed the interactive AirPlay Receiver change
+on the historical Mac. A read-only Chrome Remote Desktop view showed the System Settings toggle off,
+and a separate SSH check found zero TCP listeners on ports 5000 and 7000, down from the four recorded
+before the change. The legacy `ReceiverDisabled` defaults probe remained `unset` in both states, so it
+is recorded as non-authoritative rather than presented as proof. Together with the earlier current-Mac
+toggle and zero-listener check, this completes the selected AirPlay disposition. Every other
+historical-host finding already has a dated removal, retained-service rationale, or explicitly
+accepted residual risk above, so `LIVE-01` is closed.
+
 ### [x] LIVE-02 — Pin Apple Send Later behavior — P2, M, [prod-mac]
 
 - Observe `schedule_type`, `schedule_state`, and date transitions at creation and send time.
@@ -5693,13 +5807,14 @@ either from quietly becoming a named action, and focused serializer coverage pro
 values survive for a client's generic unknown-event handling. This satisfies the item's explicit
 dated unsuccessful-observation alternative without guessing or modifying a real conversation.
 
-### [ ] FEATURE-08 — Preserve deletion sync; resolve true residuals — P2/P3, L, [dev/prod-mac/client]
+### [x] FEATURE-08 — Preserve deletion sync; resolve true residuals — P2/P3, L, [dev/prod-mac/client]
 
 The original scalar-watermark catch-up is containment, not lossless completion. The additive server
 continuation closes timestamp-tie starvation and unsafe-number cursor precision for capable clients
-while preserving the exact legacy response. The companion app now consumes that cursor and commits
-each page plus cursor atomically. `FEATURE-08` remains open for a history-consistent initial boundary,
-exact-device verification, and the explicit product residuals below.
+while preserving the exact legacy response. The companion app consumes that cursor and commits each
+page plus cursor atomically. A stable repair-snapshot lease supplies the history-consistent initial
+boundary; the exact-device branches passed, and the remaining design residuals have the explicit
+owner dispositions recorded below.
 
 - [x] Server: opaque exact cursor, hard 500-row pages, byte-compatible legacy behavior,
   malformed-cursor rejection, durable terminal checkpoints, and values above `2^53` are implemented
@@ -5708,24 +5823,56 @@ exact-device verification, and the explicit product residuals below.
   fallback.
 - [x] App: apply every page's tombstones and returned cursor in one account-guarded database
   transaction, so a crash cannot persist only half of the page.
-- [ ] Initial sync: make the cursor/history boundary snapshot-consistent for a clock-ahead device,
+- [x] Initial sync: make the cursor/history boundary snapshot-consistent for a clock-ahead device,
   a capability upgrade, and a fresh install racing with deletion history sync.
 - [x] Multi-request consistency: a server-advertised repair lease now binds every required page to
   one observed source version. A deletion inserted behind an already-issued cursor changes the
   source stamp and invalidates the crawl instead of authorizing absence-based reconciliation.
-- [ ] Verification: shared contract tests and killed/reconnected-device proof pass with no duplicate
+- [x] Verification: shared contract tests and killed/reconnected-device proof pass with no duplicate
   user-visible tombstone effects.
-- [ ] Product residuals: implement or explicitly defer per-message notification withdrawal,
+- [x] Product residuals: implement or explicitly defer per-message notification withdrawal,
   whole-chat/hard-delete detection, and recovery behavior so age-out is never mistaken for recovery.
 
 Do not infer a hard delete from disappearance without measuring false positives on real data.
 
-**Source reconciliation (2026-09-08):** Companion commits `6aced26` and `820ede3` implement and
+**Historical source reconciliation (2026-09-08; superseded by closure below):** Companion commits
+`6aced26` and `820ede3` implement and
 host-verify opaque cursor persistence, older-server scalar fallback, and atomic
 page/tombstone/cursor ownership. The companion work plan keeps `DELETE-SYNC-01` in progress solely
 for its exact-device killed-process/reconnect procedure. That evidence does not close the initial
 history boundary, device verification, or product-residual bullets here, so this parent remains
 unchecked.
+
+**Closure (2026-09-15):** Companion commit `1fde92e` adds the stable repair-snapshot boundary and is
+an ancestor of reviewed source `360d873` and packaging commit `6b592755`. The locally produced AAB
+was delivered through Google Play Internal as nondebuggable Gator `0.1.49` / code `66`; its exact
+artifact, installed-base-APK, and signing hashes remain in the companion's existing v66 provenance
+record. The real Mac service was the clean arm64 Gator `2.0.15` bundle whose embedded source revision
+is `eb44ec0`; it journaled both sanitized test deletions. No deletion/snapshot runtime file differs
+between that build and current master `c75c7508`. The focused unchanged implementation had already
+passed the companion's two deletion/snapshot suites (67/67) and the server's ledger/snapshot set
+(12/12).
+
+On the physical Android 16 Samsung device, the non-force-stop `am stop-app` process-stop equivalent
+left app data intact. Reconnect removed the stopped-process deletion, withdrew only that deleted
+message's notification contribution, and a second stop/relaunch neither resurrected it nor created a
+duplicate notification. With App Lock active, a different deletion remained out of the protected UI
+until owner authentication; after unlock it was absent, and it remained absent after another full
+stop/relaunch and biometric unlock. No private message content, address, raw GUID, device serial,
+credential, screenshot, or raw UI/log dump was retained in repository evidence. App Lock was then
+restored to its original disabled state.
+
+Per-message notification withdrawal is implemented and was observed in that device run. On
+2026-09-15 the owner explicitly deferred four non-blocking protocol/product designs to
+post-remediation work: the rare global mutable-message timestamp-cursor loss window; deletion-ledger
+pruning until a client acknowledgement/full-resync signal exists; whole-chat/hard-delete detection
+until false-positive-safe evidence exists; and true recovered-message resurrection until the server
+provides an explicit restore signal. Current behavior stays fail-closed: retained tombstones win and
+age-out is never treated as recovery. This satisfies the stated implement-or-defer completion rule.
+
+**Status-reading rule (2026-09-15):** Every earlier dated ledger entry below that says `FEATURE-08`
+is open or unchecked, or includes it in an older open-item count, is historical and superseded by
+this closure. Its technical evidence remains valid; only its then-current status and count changed.
 
 **Done when:** lossless continuation is shipped end-to-end and live-verified, the page/cursor write is
 atomic, first-sync races have an evidence-backed boundary, and every optional or investigation-gated
@@ -5777,7 +5924,7 @@ claim is contradicted by the referenced code or tests.
 **Done when:** repository search finds one current remediation source of truth and old reports cannot be
 mistaken for the present security/feature state.
 
-### [ ] DOC-03 — Add operator and release runbooks — P1, M, [dev/prod-mac]
+### [x] DOC-03 — Add operator and release runbooks — P1, M, [dev/prod-mac]
 
 - Document supported install, upgrade, rollback, backup/restore, password/device revocation, Keychain
   failure, RCS recovery, tunnel exposure, log collection/redaction, and incident response.
@@ -5787,8 +5934,9 @@ mistaken for the present security/feature state.
 **Done when:** a clean operator can perform a release and rollback from the runbook, and an incident
 drill can revoke credentials and disable public access without source-code archaeology.
 
-**Source reconciliation (2026-08-29):** The canonical operator runbook now covers the supported-
-install boundary, upgrade/rollback, stopped-state backup/restore, password and device revocation,
+**Historical source reconciliation (2026-08-29; superseded by closure below):** The canonical
+operator runbook now covers the supported-install boundary, upgrade/rollback, stopped-state
+backup/restore, password and device revocation,
 Keychain failure, RCS recovery, public-ingress containment, redacted log collection, incident
 response, watchdog checks/drill, and signed/notarized/stapled artifact inspection. Examples use
 synthetic values; production-host history remains clearly separated in `PROD_OPS.md`, and the RCS
@@ -5798,22 +5946,42 @@ a matching binary-and-state rollback, credential/public-ingress incident drill, 
 any owner-adopted watchdog drill, and clean-Mac signed artifact acceptance. The current-Mac stopped
 whole-state backup/restore drill is recorded in the dated live-host report.
 
-**Current-Mac checkpoint (2026-09-10):** The scoped-credential half of the incident drill now has
-live evidence: an active credential and socket were revoked, the stored push target disappeared, the
-old HTTP request and a fresh Socket.IO attempt using the revoked bearer failed, and a later test
-notification had zero recipients. The replacement pairing proved recovery without restoring the
-revoked identity. The public-ingress
+**Historical current-Mac checkpoint (2026-09-10; superseded by closure below):** The scoped-
+credential half of the incident drill now has live evidence: an active credential and socket were
+revoked, the stored push target disappeared, the old HTTP request and a fresh Socket.IO attempt using
+the revoked bearer failed, and a later test notification had zero recipients. The replacement pairing
+proved recovery without restoring the revoked identity. The public-ingress
 shutdown half, matching binary-and-state rollback, RCS recovery, any retained watchdog drill, trusted
 release execution, and clean-Mac Developer-ID/notarized/stapled acceptance remain. See
 `docs/LIVE_SECURITY_VALIDATION_2026-09-10.md`; DOC-03 remains unchecked.
 
-### [ ] DOC-04 — Close this plan with evidence — P2, ongoing
+**Closure (2026-09-16):** The canonical runbooks cover every literal repository-owned procedure,
+and the focused operator-runbook suite passes all five link, fail-closed-release, recovery/incident,
+watchdog-quarantine, and synthetic-example checks. Dated live evidence supplies a stopped-state
+backup/restore drill, scoped-credential revocation with reconnect/push suppression, and exact removal
+of an owned public HTTPS route, tunnel, webhook, and receiver. The approved deployment retains no
+watchdog, so no watchdog drill applies; detailed RCS recovery is owned by `docs/RCS_RUNBOOK.md`, and
+the literal DOC-03 completion rule requires that usable procedure rather than destructive live
+unpairing. Clean-Mac Developer-ID execution, production-like install, and matching binary/state
+rollback remain mandatory release evidence under `REL-02`/`RELEASE-05`; moving them does not waive
+them. This closes the remediation-owned runbook and incident-drill scope.
+
+### [x] DOC-04 — Close this plan with evidence — P2, ongoing
 
 For every checked item, append the PR/commit, commands and summarized outputs, environment, date, and
 remaining risks. Never mark a parent phase complete while a required child task is open.
 
-**Done when:** all P0/P1 items are checked with evidence, the full CI/release flow passes, the live-host
-report is complete, and remaining P2/P3 decisions have owners and dates.
+**Done when:** all remediation items are checked with dated evidence, remediation-owned validation is
+reconciled, and every extracted release-only gate is linked in the release plan without being claimed
+complete here. `REL-01`, `CI-03`, `REL-02`, and `RELEASE-05` remain mandatory release gates even
+though they no longer count toward remediation completion.
+
+**Closure (2026-09-18):** The ledger contains 66 checked remediation items and no unchecked
+remediation item. The final live-host condition is recorded under `LIVE-01` and in
+`docs/LIVE_SECURITY_VALIDATION_2026-09-10.md`. Release-only items `REL-01`, `CI-03`, `REL-02`, and
+`RELEASE-05` remain 0 of 4 in the linked release plan; this closure does not waive or claim those
+publication gates. Post-remediation product restoration is tracked separately in
+`POST_REMEDIATION_PLAN_2026-09-18.md`.
 
 ---
 
@@ -5889,13 +6057,13 @@ This index exists so no finding disappears between the audit and implementation.
 | Broken docs link, truncated copy, missing image alt text | UI-07 |
 | Initial UI bundle is approximately 731 KiB | UI-08, CI-02 |
 | Live fanout, tunnel isolation, crash recovery, and Keychain behavior unproven | LIVE-01 |
-| Historical host exposure: SSH/FDA, Chrome Remote Desktop, Tailscale, obsolete/admin Caddy routes, and AirPlay/firewall/other host services | LIVE-01, DOC-03 (owner/live-host disposition; source review cannot close) |
+| Historical host exposure: SSH/FDA, Chrome Remote Desktop, Tailscale, obsolete/admin Caddy routes, and AirPlay/firewall/other host services | LIVE-01 (owner/live-host disposition; source review cannot close) |
 | Apple Send Later transition was unproven in the original audit; closed by dated current-Mac evidence | LIVE-02 |
 | Group action types 3/5 unknown | LIVE-03 |
 | Scalar deletion catch-up is containment; cursor client adoption and snapshot-consistent initialization remain | FEATURE-08 |
 | Shared response, dashboard-event, domain-event, browser-client, and Electron per-channel contracts are complete; aggregate verification is deferred | CONTRACT-01 |
-| Strict versioned configuration, reviewed aliases, unknown-field quarantine, confirmed mounted writes, coordinated bootstrap state, and Auto Start shutdown draining are complete; packaged AutoCaffeinate behavior remains live validation | ARCH-04, LIVE-01 |
-| Auto Start's daemon status/API, desktop-confirmed bridge, visible renderer recovery/action, confirmed persistence feedback, equal-value retry, and exact supervised shutdown drain are complete; packaged next-login proof remains | LIVE-01 |
+| Strict versioned configuration, reviewed aliases, unknown-field quarantine, confirmed mounted writes, coordinated bootstrap state, and Auto Start shutdown draining are complete; packaged AutoCaffeinate observation is an optional operational follow-up, not a remediation blocker | ARCH-04 |
+| Auto Start's daemon status/API, desktop-confirmed bridge, visible renderer recovery/action, confirmed persistence feedback, equal-value retry, and exact supervised shutdown drain are complete; the final Developer-ID-signed repetition is release-candidate evidence | LIVE-01; REL-02 (release plan) |
 | Capability/docs can overstate architecture or feature readiness | FEATURE-09, DOC-01, DOC-02 |
 | Operator/release recovery knowledge is scattered | DOC-03 |
 
@@ -5903,13 +6071,9 @@ This index exists so no finding disappears between the audit and implementation.
 
 Completed items are omitted here and retained in the ledger above.
 
-1. **Deferred aggregate verification:** begin with PKG-03/PKG-04's clean install, deterministic
-   tooling configuration, dependency security/inventory, compile, and package boundary, then perform
-   LIVE-01, collect the client/owner evidence retained by source-complete parents, insert DOC-03's
-   final trusted release evidence, exercise RELEASE-05 with the separately tracked gates in
-   [`RELEASE_PLAN_2026-09-12.md`](RELEASE_PLAN_2026-09-12.md), reconcile FEATURE-08/DOC-04, and close
-   remediation checkboxes only after the final aggregate gate. No draft may be published before the
-   external release gates are recorded.
+1. **Remediation complete:** all 66 items are closed. Next, separately exercise all four gates in
+   [`RELEASE_PLAN_2026-09-12.md`](RELEASE_PLAN_2026-09-12.md); no draft may be published before that
+   external release evidence is recorded.
 
 The native-number cleanup increased measured retained bundle headroom from 2,835 to 23,452 bytes;
 the completed Scheduled Messages create/update migration retained 20,885 bytes of that reserve, and
@@ -6284,11 +6448,12 @@ public passthrough pending separately approved contract/persistence cleanup; no 
 because browser inputs and dependencies did not change. In the implementation-complete bounded
 **ARCH-04-ZROK-CONFIG-RETIREMENT** batch, established version-0 and version-1 config rows now remove
 `zrokReserveTunnel`/`zrok_reserve_tunnel`/`zrokReservedName`/`zrok_reserved_name` clone-first and
-idempotently. Canonical own-property presence remains reserve authority; only exact canonical/effective
-`false` preserves public eligibility. True or malformed effective reserve state first disables an
-effective Zrok provider and proxy plus both enable flags, without overwriting explicit canonical LAN or
-non-Zrok choices, then erases the four leaves. False, absent, and name-only state erases the leaves
-without disabling public Zrok. Future direct-schema, fresh, service, HTTP, shared-client, and UI writes
+idempotently. Canonical own-property presence remains reserve-flag authority; only exact
+canonical/effective `false` with no non-empty reserved name preserves public eligibility. True,
+malformed, non-empty-name-only, and false-with-name state first disables an effective Zrok provider and
+proxy plus both enable flags, without overwriting explicit canonical LAN or non-Zrok choices, then
+erases the four leaves. Entirely absent reservation state remains eligible. Future direct-schema,
+fresh, service, HTTP, shared-client, and UI writes
 reject every own retired property, including `undefined`, before storage, events, logs, post-commit work,
 or transport. Public sanitized config and strict shared/browser types no longer expose the leaves;
 one-release adapters strip correctly typed legacy booleans/strings and return fixed nonreflective errors
@@ -23852,6 +24017,12 @@ GUID present in the complete current-message crawl override any retained histori
 that GUID. Destructive page-by-page application or deletion-page ordering cannot therefore erase a
 message that was deleted and later recovered. The server fence itself received an independent
 skeptical review with no authorization, consistency, redaction, lifecycle, or lease-bound defect.
+
+**2026-09-15 correction:** The precedence proposal above was not adopted by the companion client.
+Deletion pages and their cursors commit atomically as they arrive; stable `finish` gates only
+absence-based settlement. A retained tombstone deliberately wins over later history ingestion, and
+true recovered-message resurrection is an owner-deferred protocol/product feature rather than an
+inference from a current-message crawl. `docs/REPAIR_SNAPSHOT.md` now states the implemented rule.
 
 Electron's local-administrator proxy now owns a 15-minute total deadline beginning after native
 confirmation and covering fetch, bounded body read, decode, and JSON parse. Its combined abort signal

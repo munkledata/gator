@@ -19,6 +19,7 @@ import {
     RcsSendError
 } from "../src/rcs/RcsSender";
 import { parseRcsAttemptCorrelation } from "../src/rcs/rcsAttemptCorrelation";
+import { rcsChatGuid, rcsMessageGuid } from "../src/rcs/rcsProviderIdentity";
 import type { PrivateApiTransport, TransportRequest, TransportResponse } from "../src/private-api/PrivateApiTransport";
 import type { RcsSidecarConversation } from "../src/rcs/rcsTypes";
 import { createConsoleLogger } from "../src/core/logger";
@@ -30,6 +31,10 @@ import { assertGenericInternalError } from "./fixtures/assertInternalError";
 const silent = createConsoleLogger("t", { level: "fatal" });
 const ctx = { logger: silent };
 const auth = { password: "pw" };
+const PROVIDER_EPOCH = `gpe1_${"A".repeat(43)}`;
+const STALE_PROVIDER_EPOCH = `gpe1_${"B".repeat(42)}A`;
+const RCS_CHAT_GUID = rcsChatGuid("conv1", PROVIDER_EPOCH);
+const RCS_MESSAGE_GUID = rcsMessageGuid("m42", PROVIDER_EPOCH);
 
 class FakeTransport implements PrivateApiTransport {
     connected = true;
@@ -154,6 +159,7 @@ function setup(
         fetchImpl?: typeof fetch;
         cache?: RcsChatCache;
         rcsReady?: () => boolean;
+        rcsProviderEpoch?: () => string | undefined;
         wireRcsSender?: boolean;
         idempotency?: IdempotencyCache<SendResult>;
         onRcsSendError?: (
@@ -183,6 +189,7 @@ function setup(
         rcsEnabled: () => opts.rcsEnabled ?? true,
         rcsMediaDispatchGate: new RcsMediaDispatchGate(),
         rcsReady: opts.rcsReady,
+        rcsProviderEpoch: opts.rcsProviderEpoch ?? (() => PROVIDER_EPOCH),
         idempotency: opts.idempotency,
         onRcsSendError: opts.onRcsSendError
     });
@@ -270,6 +277,56 @@ test("RcsSender caps and drains every sidecar response body", { timeout: 1_000 }
         assert.equal(record.cancelCount, 1, "each oversized stream is canceled exactly once");
     }
     assertSafeLogCalls(logger, [privateCanary]);
+});
+
+test("RcsSender sends the admitted provider epoch on every sidecar mutation request", async () => {
+    const calls: Array<{ path: string; providerEpoch: string | null }> = [];
+    const fetchImpl = (async (input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
+        const url = new URL(String(input));
+        const headers = new Headers(init?.headers);
+        calls.push({ path: url.pathname, providerEpoch: headers.get("X-Gator-Provider-Epoch") });
+
+        let body: unknown;
+        if (url.pathname === "/conversations") {
+            body = {
+                conversationID: "conv",
+                providerEpoch: PROVIDER_EPOCH,
+                type: "RCS",
+                name: "",
+                participants: ["+15550001111"],
+                isGroup: false,
+                lastMessageSnippet: "",
+                lastMessageTimestampMs: 0,
+                unread: false
+            };
+        } else if (url.pathname === "/send-reaction") {
+            body = { ok: true, success: true };
+        } else if (url.pathname === "/mark-read" || url.pathname === "/typing") {
+            body = { ok: true };
+        } else {
+            body = { status: "SUCCESS", tmpID: "tmp", type: "RCS" };
+        }
+        return new Response(JSON.stringify(body), {
+            status: 200,
+            headers: { "content-type": "application/json" }
+        });
+    }) as typeof fetch;
+    const sender = new RcsSender({ source, logger: silent, fetchImpl });
+
+    await sender.sendText("conv", "hello", "tmp", PROVIDER_EPOCH);
+    await sender.sendMedia("conv", "", "photo.jpg", "image/jpeg", "QQ==", "tmp", PROVIDER_EPOCH);
+    await sender.getOrCreateConversation("+15550001111", PROVIDER_EPOCH);
+    await sender.sendReaction("conv", "message", "👍", "add", PROVIDER_EPOCH);
+    await sender.markRead("conv", undefined, PROVIDER_EPOCH);
+    await sender.setTyping("conv", true, PROVIDER_EPOCH);
+
+    assert.deepEqual(
+        calls,
+        ["/send", "/send-media", "/conversations", "/send-reaction", "/mark-read", "/typing"].map(path => ({
+            path,
+            providerEpoch: PROVIDER_EPOCH
+        }))
+    );
 });
 
 test("RcsSender admits only semantically valid sidecar success bodies", async () => {
@@ -362,14 +419,24 @@ test("RcsSender admits only semantically valid sidecar success bodies", async ()
     );
     assertSafeLogCalls(logger, [privateCanary]);
 
-    const malformedConversation = { ...compatibleConversation, conversationID: "", participants: [privateCanary] };
+    const malformedConversation = {
+        ...compatibleConversation,
+        conversationID: "",
+        providerEpoch: PROVIDER_EPOCH,
+        participants: [privateCanary]
+    };
     const { calls, fetchImpl } = makeFetch(() => ({ json: malformedConversation }));
     const cached: RcsSidecarConversation[] = [];
     const { by } = setup({ fetchImpl, cache: { upsertConversation: conversation => cached.push(conversation) } });
     const result = await executeOperation(
         by("new-chat"),
         {
-            input: { addresses: [privateCanary], message: privateCanary, service: "RCS" },
+            input: {
+                addresses: [privateCanary],
+                message: privateCanary,
+                service: "RCS",
+                providerEpoch: PROVIDER_EPOCH
+            },
             credential: "pw"
         },
         ctx,
@@ -561,7 +628,7 @@ test("send-message on an RCS guid sends one attempt envelope and keeps the app t
     const { by } = setup({ fetchImpl, idempotency });
     const request = {
         input: {
-            chatGuid: "RCS;-;conv1",
+            chatGuid: RCS_CHAT_GUID,
             text: "hi there",
             tempGuid: "temp-abc",
             clientAttemptGeneration: 3
@@ -620,7 +687,7 @@ const IDEMPOTENT_RCS_TARGET_CASES = [
     {
         name: "send-message",
         input: {
-            chatGuid: "RCS;-;conv1",
+            chatGuid: RCS_CHAT_GUID,
             text: "hi",
             tempGuid: "unavailable-text",
             clientAttemptGeneration: 1
@@ -632,6 +699,7 @@ const IDEMPOTENT_RCS_TARGET_CASES = [
             addresses: ["+15551234567"],
             message: "hi",
             service: "rCs",
+            providerEpoch: PROVIDER_EPOCH,
             tempGuid: "unavailable-new-chat",
             clientAttemptGeneration: 1
         }
@@ -639,7 +707,7 @@ const IDEMPOTENT_RCS_TARGET_CASES = [
     {
         name: "send-attachment",
         input: {
-            chatGuid: "RCS;-;conv1",
+            chatGuid: RCS_CHAT_GUID,
             name: "note.txt",
             data: "QQ==",
             tempGuid: "unavailable-attachment",
@@ -649,7 +717,7 @@ const IDEMPOTENT_RCS_TARGET_CASES = [
     {
         name: "send-contact",
         input: {
-            chatGuid: "RCS;-;conv1",
+            chatGuid: RCS_CHAT_GUID,
             firstName: "Ada",
             tempGuid: "unavailable-contact",
             clientAttemptGeneration: 1
@@ -661,15 +729,15 @@ const RCS_TARGET_CASES = [
     ...IDEMPOTENT_RCS_TARGET_CASES,
     {
         name: "send-reaction",
-        input: { chatGuid: "RCS;-;conv1", messageGuid: "rcs-message-1", reactionType: "love" }
+        input: { chatGuid: RCS_CHAT_GUID, messageGuid: RCS_MESSAGE_GUID, reactionType: "love" }
     },
     {
         name: "start-typing",
-        input: { guid: "RCS;-;conv1" }
+        input: { guid: RCS_CHAT_GUID }
     },
     {
         name: "mark-chat-read",
-        input: { guid: "RCS;-;conv1" }
+        input: { guid: RCS_CHAT_GUID }
     }
 ] as const;
 
@@ -721,9 +789,68 @@ test("unwired RCS targets fail closed instead of falling through to iMessage", a
     );
 });
 
+test("legacy and stale RCS identities fail before sidecar or iMessage effects", async () => {
+    const { calls, fetchImpl } = makeFetch(() => ({ json: {} }));
+    const idempotency = new FailOnIdempotencyConsult();
+    const harness = setup({ fetchImpl, idempotency });
+    const cases = [
+        {
+            name: "legacy chat",
+            operation: "send-message",
+            input: { chatGuid: "RCS;-;conv1", text: "hi", tempGuid: "legacy-chat-send" }
+        },
+        {
+            name: "stale chat",
+            operation: "send-message",
+            input: {
+                chatGuid: rcsChatGuid("conv1", STALE_PROVIDER_EPOCH),
+                text: "hi",
+                tempGuid: "stale-chat-send"
+            }
+        },
+        {
+            name: "legacy message",
+            operation: "send-reaction",
+            input: { chatGuid: RCS_CHAT_GUID, messageGuid: "rcs-m42", reactionType: "love" }
+        },
+        {
+            name: "stale message",
+            operation: "send-reaction",
+            input: {
+                chatGuid: RCS_CHAT_GUID,
+                messageGuid: rcsMessageGuid("m42", STALE_PROVIDER_EPOCH),
+                reactionType: "love"
+            }
+        }
+    ] as const;
+
+    try {
+        for (const fixture of cases) {
+            const response = await executeOperation(
+                harness.by(fixture.operation),
+                { input: fixture.input, credential: "pw" },
+                ctx,
+                auth
+            );
+            assert.equal(response.status, 503, fixture.name);
+            assert.equal(response.error?.type, "bridge_unavailable", fixture.name);
+            assert.equal(response.error?.retryable, true, fixture.name);
+        }
+    } finally {
+        idempotency.close();
+    }
+
+    assert.equal(calls.length, 0, "rejected provider identities never dial the RCS sidecar");
+    assert.equal(harness.transport.requests.length, 0, "rejected RCS identities never reach iMessage");
+    assert.equal(harness.runner.calls.length, 0, "rejected RCS identities never reach AppleScript");
+    assert.equal(harness.attachmentStager.staged.length, 0, "rejected RCS identities never stage media");
+    assert.equal(idempotency.runCalls, 0, "rejected provider identities do not reserve idempotency keys");
+});
+
 test("active idempotent RCS targets keep the single pre-idempotency route decision", async () => {
     const conversation: RcsSidecarConversation = {
         conversationID: "conv-active",
+        providerEpoch: PROVIDER_EPOCH,
         type: "RCS",
         name: "",
         participants: ["+15551234567"],
@@ -738,10 +865,11 @@ test("active idempotent RCS targets keep the single pre-idempotency route decisi
             : { json: { status: "SUCCESS", tmpID: call.body?.["tmpID"] ?? "active-route", type: "RCS" } }
     );
     let readinessChecks = 0;
-    const idempotency = new IdempotencyCache<SendResult>();
+    const directory = await fs.mkdtemp(path.join(os.tmpdir(), "bbd-rcs-active-idempotency-"));
+    const idempotency = composeSendIdempotency({ directory, ttlMs: 5 * 60_000 });
     const harness = setup({
         fetchImpl,
-        idempotency,
+        idempotency: idempotency.send as IdempotencyCache<SendResult>,
         rcsReady: () => {
             readinessChecks += 1;
             return true;
@@ -783,6 +911,7 @@ test("active idempotent RCS targets keep the single pre-idempotency route decisi
         }
     } finally {
         idempotency.close();
+        await fs.rm(directory, { recursive: true, force: true });
     }
 });
 
@@ -802,7 +931,7 @@ test("durable RCS replay values remain bound to their database key and attempt t
         );
         await assert.rejects(
             composition.send.run("logical-one", "request-one", async lease => ({
-                guid: "RCS;-;conversation",
+                guid: rcsChatGuid("conversation", PROVIDER_EPOCH),
                 tempGuid: "different-logical-send",
                 attemptGuid: lease.attemptGuid,
                 clientAttemptGeneration: 1
@@ -810,7 +939,7 @@ test("durable RCS replay values remain bound to their database key and attempt t
             IdempotencyOutcomeUnknownError
         );
         await composition.send.run("logical-two", "request-two", async lease => ({
-            guid: "RCS;-;conversation",
+            guid: rcsChatGuid("conversation", PROVIDER_EPOCH),
             tempGuid: "logical-two",
             attemptGuid: lease.attemptGuid,
             clientAttemptGeneration: 1
@@ -842,7 +971,7 @@ test("send-message RCS: a non-SUCCESS sidecar status maps to the standard error 
     const { by } = setup({ fetchImpl });
     const r = await executeOperation(
         by("send-message"),
-        { input: { chatGuid: "RCS;-;conv1", text: "hi" }, credential: "pw" },
+        { input: { chatGuid: RCS_CHAT_GUID, text: "hi" }, credential: "pw" },
         ctx,
         auth
     );
@@ -857,16 +986,60 @@ test("send-message RCS: an HTTP error from the sidecar maps to the standard erro
     const { by } = setup({ fetchImpl });
     const r = await executeOperation(
         by("send-message"),
-        { input: { chatGuid: "RCS;-;conv1", text: "hi" }, credential: "pw" },
+        { input: { chatGuid: RCS_CHAT_GUID, text: "hi" }, credential: "pw" },
         ctx,
         auth
     );
     assertGenericInternalError(r, ["phone offline"]);
 });
 
+test("attempt-aware RCS new-chat refuses absent and volatile retry ledgers before any effect", async () => {
+    const { calls, fetchImpl } = makeFetch(() => ({ json: {} }));
+    const cached: RcsSidecarConversation[] = [];
+    const volatile = new IdempotencyCache<SendResult>();
+
+    try {
+        for (const [label, idempotency] of [
+            ["absent", undefined],
+            ["volatile", volatile]
+        ] as const) {
+            const harness = setup({
+                fetchImpl,
+                cache: { upsertConversation: conversation => cached.push(conversation) },
+                ...(idempotency ? { idempotency } : {})
+            });
+            const response = await executeOperation(
+                harness.by("new-chat"),
+                {
+                    input: {
+                        addresses: ["+15559998888"],
+                        message: "hello",
+                        service: "RCS",
+                        providerEpoch: PROVIDER_EPOCH,
+                        tempGuid: `share-new-chat-${label}`,
+                        clientAttemptGeneration: 1
+                    },
+                    credential: "pw"
+                },
+                ctx,
+                auth
+            );
+            assert.equal(response.status, 503, label);
+            assert.equal(response.error?.type, "idempotency_persistence_unavailable", label);
+            assert.equal(harness.transport.requests.length, 0, label);
+        }
+    } finally {
+        volatile.close();
+    }
+
+    assert.equal(calls.length, 0, "the sidecar cannot create a conversation or send the initial message");
+    assert.equal(cached.length, 0, "the rejected conversation cannot reach the shared RCS cache");
+});
+
 test("new-chat with service RCS creates via the sidecar, caches it, and returns an RCS;-; chat", async () => {
     const conv: RcsSidecarConversation = {
         conversationID: "conv-new",
+        providerEpoch: PROVIDER_EPOCH,
         type: "RCS",
         name: "",
         participants: ["+15559998888"],
@@ -889,37 +1062,94 @@ test("new-chat with service RCS creates via the sidecar, caches it, and returns 
     );
     const cached: RcsSidecarConversation[] = [];
     const cache: RcsChatCache = { upsertConversation: c => cached.push(c) };
-    const { by } = setup({ fetchImpl, cache });
-    const r = await executeOperation(
-        by("new-chat"),
-        {
-            input: {
-                addresses: ["+15559998888"],
-                message: "hello",
-                service: "RCS",
-                tempGuid: "new-chat-direct",
-                clientAttemptGeneration: 2
+    const directory = await fs.mkdtemp(path.join(os.tmpdir(), "bbd-rcs-new-chat-direct-"));
+    const idempotency = composeSendIdempotency({ directory, ttlMs: 5 * 60_000 });
+    try {
+        const { by } = setup({
+            fetchImpl,
+            cache,
+            idempotency: idempotency.send as IdempotencyCache<SendResult>
+        });
+        const r = await executeOperation(
+            by("new-chat"),
+            {
+                input: {
+                    addresses: ["+15559998888"],
+                    message: "hello",
+                    service: "RCS",
+                    providerEpoch: PROVIDER_EPOCH,
+                    tempGuid: "new-chat-direct",
+                    clientAttemptGeneration: 2
+                },
+                credential: "pw"
             },
-            credential: "pw"
-        },
-        ctx,
-        auth
-    );
-    assert.equal(r.status, 200);
-    assert.equal((r.data as { guid: string }).guid, "RCS;-;conv-new");
-    // Created via the sidecar, cached, and the initial message was sent.
-    assert.equal(calls[0]!.url, "http://127.0.0.1:8099/conversations");
-    assert.deepEqual(calls[0]!.body, { address: "+15559998888" });
-    assert.equal(cached.length, 1);
-    assert.equal(cached[0]!.conversationID, "conv-new");
-    const sendCall = calls.find(c => c.url.endsWith("/send"));
-    assert.ok(sendCall);
-    const correlation = parseRcsAttemptCorrelation(sendCall.body?.["tmpID"]);
-    assert.equal((r.data as { tempGuid?: string }).tempGuid, correlation?.tempGuid);
-    assert.equal((r.data as { attemptGuid?: string }).attemptGuid, correlation?.attemptGuid);
-    assert.equal(correlation?.clientAttemptGeneration, 2);
-    assert.equal((r.data as { clientAttemptGeneration?: number }).clientAttemptGeneration, 2);
-    assert.equal(Object.hasOwn(r.data as object, "tmpID"), false);
+            ctx,
+            auth
+        );
+        assert.equal(r.status, 200);
+        assert.equal((r.data as { guid: string }).guid, rcsChatGuid("conv-new", PROVIDER_EPOCH));
+        // Created via the sidecar, cached, and the initial message was sent.
+        assert.equal(calls[0]!.url, "http://127.0.0.1:8099/conversations");
+        assert.deepEqual(calls[0]!.body, { address: "+15559998888" });
+        assert.equal(cached.length, 1);
+        assert.equal(cached[0]!.conversationID, "conv-new");
+        const sendCall = calls.find(c => c.url.endsWith("/send"));
+        assert.ok(sendCall);
+        const correlation = parseRcsAttemptCorrelation(sendCall.body?.["tmpID"]);
+        assert.equal((r.data as { tempGuid?: string }).tempGuid, correlation?.tempGuid);
+        assert.equal((r.data as { attemptGuid?: string }).attemptGuid, correlation?.attemptGuid);
+        assert.equal(correlation?.clientAttemptGeneration, 2);
+        assert.equal((r.data as { clientAttemptGeneration?: number }).clientAttemptGeneration, 2);
+        assert.equal(Object.hasOwn(r.data as object, "tmpID"), false);
+    } finally {
+        idempotency.close();
+        await fs.rm(directory, { recursive: true, force: true });
+    }
+});
+
+test("new-chat rejects missing or stale provider epochs before any effect", async () => {
+    const { calls, fetchImpl } = makeFetch(() => ({ json: {} }));
+    const cached: RcsSidecarConversation[] = [];
+    const idempotency = new FailOnIdempotencyConsult();
+    const harness = setup({
+        fetchImpl,
+        cache: { upsertConversation: conversation => cached.push(conversation) },
+        idempotency
+    });
+    const baseInput = {
+        addresses: ["+15559998888"],
+        message: "hello",
+        service: "RCS",
+        tempGuid: "new-chat-provider-epoch",
+        clientAttemptGeneration: 1
+    };
+
+    try {
+        const missing = await executeOperation(
+            harness.by("new-chat"),
+            { input: baseInput, credential: "pw" },
+            ctx,
+            auth
+        );
+        assert.equal(missing.status, 400);
+
+        const stale = await executeOperation(
+            harness.by("new-chat"),
+            { input: { ...baseInput, providerEpoch: STALE_PROVIDER_EPOCH }, credential: "pw" },
+            ctx,
+            auth
+        );
+        assert.equal(stale.status, 503);
+        assert.equal(stale.error?.type, "bridge_unavailable");
+        assert.equal(stale.error?.retryable, true);
+    } finally {
+        idempotency.close();
+    }
+
+    assert.equal(calls.length, 0, "invalid new-chat epochs never dial the RCS sidecar");
+    assert.equal(cached.length, 0, "invalid new-chat epochs never populate the RCS cache");
+    assert.equal(harness.transport.requests.length, 0, "invalid new-chat epochs never reach iMessage");
+    assert.equal(idempotency.runCalls, 0, "invalid new-chat epochs do not reserve idempotency keys");
 });
 
 test("new-chat with service RCS rejects multiple addresses instead of silently dropping recipients", async () => {
@@ -931,7 +1161,8 @@ test("new-chat with service RCS rejects multiple addresses instead of silently d
             input: {
                 addresses: ["+15550001111", "+15550002222"],
                 message: "hello",
-                service: "RCS"
+                service: "RCS",
+                providerEpoch: PROVIDER_EPOCH
             },
             credential: "pw"
         },
@@ -951,6 +1182,7 @@ test("RCS success survives restart and >15m, replaying the original attempt for 
     let now = 10_000;
     const conv: RcsSidecarConversation = {
         conversationID: "conv-private",
+        providerEpoch: PROVIDER_EPOCH,
         type: "RCS",
         name: "Private Group Name",
         participants: ["+15559998888"],
@@ -982,6 +1214,7 @@ test("RCS success survives restart and >15m, replaying the original attempt for 
             addresses: ["+15559998888"],
             message: "private initial message",
             service: "RCS",
+            providerEpoch: PROVIDER_EPOCH,
             tempGuid: "new-chat-private",
             clientAttemptGeneration: 1
         },
@@ -1085,25 +1318,25 @@ test("RCS read/start-typing use real routes while unsupported stop-typing and un
     const { transport, by } = setup({ fetchImpl });
     const read = await executeOperation(
         by("mark-chat-read"),
-        { input: { guid: "RCS;-;conv1" }, credential: "pw" },
+        { input: { guid: RCS_CHAT_GUID }, credential: "pw" },
         ctx,
         auth
     );
     const startT = await executeOperation(
         by("start-typing"),
-        { input: { guid: "RCS;-;conv1" }, credential: "pw" },
+        { input: { guid: RCS_CHAT_GUID }, credential: "pw" },
         ctx,
         auth
     );
     const stopT = await executeOperation(
         by("stop-typing"),
-        { input: { guid: "RCS;-;conv1" }, credential: "pw" },
+        { input: { guid: RCS_CHAT_GUID }, credential: "pw" },
         ctx,
         auth
     );
     const unread = await executeOperation(
         by("mark-chat-unread"),
-        { input: { guid: "RCS;-;conv1" }, credential: "pw" },
+        { input: { guid: RCS_CHAT_GUID }, credential: "pw" },
         ctx,
         auth
     );
@@ -1151,9 +1384,9 @@ test("send-reaction on an RCS guid maps the tapback → emoji + add/remove and t
         by("send-reaction"),
         {
             input: {
-                chatGuid: "RCS;-;conv1",
+                chatGuid: RCS_CHAT_GUID,
                 reactionType: "love",
-                messageGuid: "rcs-m42"
+                messageGuid: RCS_MESSAGE_GUID
             },
             credential: "pw"
         },
@@ -1164,9 +1397,9 @@ test("send-reaction on an RCS guid maps the tapback → emoji + add/remove and t
         by("send-reaction"),
         {
             input: {
-                chatGuid: "RCS;-;conv1",
+                chatGuid: RCS_CHAT_GUID,
                 reactionType: "-laugh",
-                messageGuid: "rcs-m42"
+                messageGuid: RCS_MESSAGE_GUID
             },
             credential: "pw"
         },
@@ -1174,7 +1407,7 @@ test("send-reaction on an RCS guid maps the tapback → emoji + add/remove and t
         auth
     );
     assert.equal(add.status, 200);
-    assert.equal((add.data as { guid: string }).guid, "rcs-m42");
+    assert.equal((add.data as { guid: string }).guid, RCS_MESSAGE_GUID);
     assert.equal(remove.status, 200);
     assert.equal(calls.length, 2);
     assert.equal(calls[0]!.url, "http://127.0.0.1:8099/send-reaction");
@@ -1205,9 +1438,9 @@ test("send-reaction RCS: an unrepresentable tapback (no RCS emoji) is rejected b
         by("send-reaction"),
         {
             input: {
-                chatGuid: "RCS;-;conv1",
+                chatGuid: RCS_CHAT_GUID,
                 reactionType: "sticker",
-                messageGuid: "rcs-m42"
+                messageGuid: RCS_MESSAGE_GUID
             },
             credential: "pw"
         },
@@ -1234,9 +1467,9 @@ test("send-reaction RCS: a sidecar success:false rejection maps to the standard 
         by("send-reaction"),
         {
             input: {
-                chatGuid: "RCS;-;conv1",
+                chatGuid: RCS_CHAT_GUID,
                 reactionType: "love",
-                messageGuid: "rcs-m42"
+                messageGuid: RCS_MESSAGE_GUID
             },
             credential: "pw"
         },
@@ -1280,7 +1513,7 @@ test("send-attachment on an RCS guid routes to /send-media with an inferred MIME
         by("send-attachment"),
         {
             input: {
-                chatGuid: "RCS;-;conv1",
+                chatGuid: RCS_CHAT_GUID,
                 name: "photo.jpg",
                 data: "AAAA",
                 subject: "look!",
@@ -1695,7 +1928,7 @@ test("send-attachment (JSON op) retains an outcome-unknown tombstone after an am
             void reported.push({ tempGuid, errorCode, retryable })
     });
     const input = {
-        chatGuid: "RCS;-;conv-1",
+        chatGuid: rcsChatGuid("conv-1", PROVIDER_EPOCH),
         name: "pic.jpg",
         data: "QUFB",
         tempGuid: "tmp-json-1"
@@ -1730,7 +1963,7 @@ test("synchronous RCS attachment retains an ambiguous failure instead of redispa
         idempotency: new IdempotencyCache<SendResult>()
     });
     const input = {
-        chatGuid: "RCS;-;conv-1",
+        chatGuid: rcsChatGuid("conv-1", PROVIDER_EPOCH),
         name: "pic.jpg",
         data: "QUFB",
         tempGuid: "tmp-json-sync-unknown"
@@ -1757,7 +1990,7 @@ test("send-message retains an ambiguous HTTP 504 rejection so a same-tempGuid re
         idempotency: new IdempotencyCache<SendResult>()
     });
     const input = {
-        chatGuid: "RCS;-;conv-1",
+        chatGuid: rcsChatGuid("conv-1", PROVIDER_EPOCH),
         text: "hello",
         tempGuid: "tmp-text-ambiguous"
     };

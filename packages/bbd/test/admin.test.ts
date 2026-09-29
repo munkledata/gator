@@ -147,7 +147,6 @@ test("admin-update-config keeps its canonical response and emits validated legac
                 password: "topsecret-value",
                 cloudflareDdnsApiToken: "cf-token",
                 messageBackupSmbPassword: "smb-pw",
-                zrok_token: "zrok-secret",
                 notifications: {
                     fcm: { serviceAccount: { private_key: "fcm-key" }, oauthClientSecret: "oauth-secret" },
                     webpush: { vapidPrivateKey: "vapid-secret" }
@@ -169,7 +168,6 @@ test("admin-update-config keeps its canonical response and emits validated legac
     assert.equal(data["password"], undefined);
     assert.equal(data["cloudflareDdnsApiToken"], undefined);
     assert.equal(data["messageBackupSmbPassword"], undefined);
-    assert.equal(data["zrok_token"], undefined);
     const fcm = (data["notifications"] as { fcm?: Record<string, unknown> })?.fcm ?? {};
     const webpush = (data["notifications"] as { webpush?: Record<string, unknown> })?.webpush ?? {};
     assert.equal(fcm["serviceAccount"], undefined);
@@ -1267,16 +1265,22 @@ test("admin-update-config publishes one strict, checked sanitized-config example
         false,
         "the shared update input rejects arbitrary future keys"
     );
-    assert.equal(ACCEPTED_CONFIG_PATCH_KEYS.length, 102);
+    assert.equal(ACCEPTED_CONFIG_PATCH_KEYS.length, 100);
     for (const [name, input] of [
         ["current canonical", { socketPort: 4321 }],
         ["reviewed legacy alias", { socket_port: 4321 }],
         ["runtime-only canonical enable", { enableZrok: true }],
-        ["runtime-only legacy enable", { enable_zrok: false }],
-        ["runtime-only canonical token", { zrokToken: "PRIVATE_RUNTIME_TOKEN_CANARY" }],
-        ["runtime-only legacy token", { zrok_token: "PRIVATE_RUNTIME_TOKEN_ALIAS_CANARY" }]
+        ["runtime-only legacy enable", { enable_zrok: false }]
     ] as const) {
         assert.equal(operation.input.safeParse(input).success, true, name);
+    }
+    for (const [name, input] of [
+        ["retired canonical token", { zrokToken: "PRIVATE_RUNTIME_TOKEN_CANARY" }],
+        ["retired legacy token", { zrok_token: "PRIVATE_RUNTIME_TOKEN_ALIAS_CANARY" }],
+        ["retired canonical token tombstone", { zrokToken: undefined }],
+        ["retired legacy token tombstone", { zrok_token: undefined }]
+    ] as const) {
+        assert.equal(operation.input.safeParse(input).success, false, name);
     }
     assert.ok(operation.outputSchema, "config updates have a runtime response contract");
     assert.equal(operation.examples?.length, 1, "config updates publish one checked example");

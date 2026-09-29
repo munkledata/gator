@@ -14,6 +14,7 @@ export interface BackendWritePathOptions {
     faceTimeContainer: string;
     privateApiOwnershipReceiptRoot: string;
     verifiedMessagesHelper?: PrivateApiRuntimeCompositionOptions["verifiedMessagesHelper"];
+    verifiedFaceTimeNarrowHelper?: PrivateApiRuntimeCompositionOptions["verifiedFaceTimeNarrowHelper"];
     configStore: PrivateApiRuntimeCompositionOptions["configStore"];
     appleScriptRunner?: PrivateApiRuntimeCompositionOptions["appleScriptRunner"];
     logger: Logger;
@@ -38,6 +39,7 @@ export function composeBackendWritePath(options: BackendWritePathOptions): Backe
         faceTimeContainer: options.faceTimeContainer,
         privateApiOwnershipReceiptRoot: options.privateApiOwnershipReceiptRoot,
         verifiedMessagesHelper: options.verifiedMessagesHelper,
+        verifiedFaceTimeNarrowHelper: options.verifiedFaceTimeNarrowHelper,
         // POST-01 local acceptance: this admits only one-to-one plain new-chat, not the broad
         // Messages mutation transport. Runtime reporting still requires a live authenticated helper.
         enableIMessageNewChat: true,
@@ -55,13 +57,53 @@ export function composeBackendWritePath(options: BackendWritePathOptions): Backe
         // The scheduler borrows the same already-admitted one-file helper command. Its runtime
         // capability still requires the manifest-pinned artifact and authenticated socket.
         enableIMessageScheduledAttachment: true,
-        // Account status is a separate read-only command; alias mutation stays on the closed transport.
+        // A generated VCF uses its own fixed helper action and never widens generic attachments.
+        enableIMessageContact: true,
+        // Existing-chat replies use only the fixed plain-text part-zero helper command.
+        enableIMessageReplies: true,
+        // Location sharing accepts only coordinates and dispatches one server-generated canonical card.
+        enableIMessageLocation: true,
+        // Account status and vetted alias change are separate fixed commands. Neither reopens the
+        // retired iCloud mutation transport or broad Private API authority.
         enableIMessageAccountStatus: true,
+        enableIMessageAliasChange: true,
         // Typing and voice each require the exact manifest-pinned helper and authenticated socket.
-        // Alias mutation remains off until the owner chooses a target.
         enableIMessageTyping: true,
         // Read/unread is a separate fixed-command path; it does not reopen generic mutations.
         enableIMessageReadState: true,
+        // Editing admits only the reviewed recent, sent, plain-text part-zero command.
+        enableIMessageEdit: true,
+        // Remote unsend is a separate, shorter-window part-zero command.
+        enableIMessageUnsend: true,
+        // Source is complete, but no packaged helper containing this dedicated destructive action
+        // is admitted yet. Keep production closed until that exact artifact is reviewed and pinned.
+        enableIMessageRemoteDelete: false,
+        // Effects are limited to the reviewed allowlist in an exact one-to-one iMessage chat.
+        enableIMessageEffects: true,
+        // Mentions require an exact loaded style-43 group and a current roster member.
+        enableIMessageMentions: true,
+        // Keep formatted messages inert until an artifact containing the dedicated action is pinned.
+        enableIMessageFormattedMessages: false,
+        // Group rename uses only the dedicated exact-group helper command.
+        enableIMessageGroupRename: true,
+        // Group photos accept only privately staged JPEG/PNG bytes through fixed set/remove commands.
+        enableIMessageGroupPhoto: true,
+        // Participant addition requires exact before/after roster agreement.
+        enableIMessageGroupParticipantAdd: true,
+        // Participant removal requires exact old-roster-minus-target confirmation.
+        enableIMessageGroupParticipantRemove: true,
+        // Group leave is one-shot and reports post-dispatch uncertainty as non-retryable.
+        enableIMessageGroupLeave: true,
+        // FaceTime has no admitted artifact or authenticated role transport. Keep the new plain-link
+        // source slice inert until its separate native review and packaging work is complete.
+        enableFaceTimeLinkCreation: false,
+        // Call start shares only the authenticated narrow FaceTime transport, with an independent
+        // source gate. No FaceTime helper artifact is admitted in production yet.
+        enableFaceTimeCallStart: false,
+        // Answer and leave use separate fixed commands but helper lineage 693647 can report only
+        // outcome-unknown after dispatch. Keep both source gates false in production.
+        enableFaceTimeCallAnswer: false,
+        enableFaceTimeCallLeave: false,
         enableIMessageVoiceUpload: true,
         attachmentStagingDirectory: options.attachmentStagingDirectory,
         configStore: options.configStore,

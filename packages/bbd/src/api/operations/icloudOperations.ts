@@ -79,12 +79,12 @@ function normalizeAccount(raw: Record<string, unknown>): AccountInfoV1 {
 }
 
 /**
- * Retained iCloud/iMessage account compatibility operations. Both depended on the retired
- * Private API helper (the same stopped transport `handleOperations` uses):
+ * Retained iCloud/iMessage account compatibility operations. Both depend on broad helper authority
+ * that remains disconnected; the separate availability reader cannot be borrowed here:
  *  - GET  /api/v1/icloud/account         → the signed-in account + its aliases
  *  - POST /api/v1/icloud/account/alias   → set which vetted alias new chats send FROM
- * Both require auth, but the current product packages and starts no helper, so neither route can
- * succeed. The normalization and validation remain only to preserve the older wire boundary.
+ * Both require auth, but their sender always receives the disabled mutation transport, so neither
+ * route can succeed. The normalization and validation remain only to preserve the older wire boundary.
  */
 export function buildIcloudOperations(deps: IcloudOperationDeps): Operation[] {
     return [

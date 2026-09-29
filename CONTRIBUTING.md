@@ -13,7 +13,8 @@ npm workspace (`packages/{protocol,bbd,server,ui,rcs-sidecar}`). Please follow t
 - **Git** and **Git LFS** (`brew install git-lfs` on macOS)
 - **Node.js 24.19.0** with **npm 11.19.0** (see `.nvmrc` and `packageManager`). Use npm, not
   Yarn — Yarn can hit native-build errors on this project.
-- **macOS** — the daemon reads the local Messages database and uses macOS-only native modules.
+- **Apple Silicon Mac running macOS 15 or later** — Intel development and runtime are unsupported;
+  the daemon reads the local Messages database and uses ARM64 macOS-only native modules.
 - A code editor with TypeScript, ESLint, and Prettier support (e.g. VS Code).
 
 ## Cloning & remotes

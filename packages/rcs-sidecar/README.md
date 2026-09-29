@@ -17,12 +17,12 @@ talks only over HTTP (arm's-length IPC). Never import this package into the TS c
 
 ## Environment contract (supplied by the parent supervisor)
 
-| Var | Required | Meaning |
-|---|---|---|
-| `BBD_RCS_PORT` | yes | TCP port to bind on `127.0.0.1` |
-| `BBD_RCS_SECRET` | yes | Bearer token required on **every** request (constant-time compared) |
-| `BBD_RCS_SESSION_FILE` | yes | Absolute, clean path to the `AuthData` JSON session. Its real, current-user-owned parent must be `0700`; no path component may be an untrusted symlink. The file may not exist yet (boots unpaired) and is durably replaced at `0600`. |
-| `BBD_RCS_LOG_LEVEL` | no | `trace\|debug\|info\|warn\|error` (default `info`) |
+| Var                    | Required | Meaning                                                                                                                                                                                                                                |
+| ---------------------- | -------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `BBD_RCS_PORT`         | yes      | TCP port to bind on `127.0.0.1`                                                                                                                                                                                                        |
+| `BBD_RCS_SECRET`       | yes      | Bearer token required on **every** request (constant-time compared)                                                                                                                                                                    |
+| `BBD_RCS_SESSION_FILE` | yes      | Absolute, clean path to the `AuthData` JSON session. Its real, current-user-owned parent must be `0700`; no path component may be an untrusted symlink. The file may not exist yet (boots unpaired) and is durably replaced at `0600`. |
+| `BBD_RCS_LOG_LEVEL`    | no       | `trace\|debug\|info\|warn\|error` (default `info`)                                                                                                                                                                                     |
 
 Binds **loopback only** (127.0.0.1) by listen address, not just a check. Graceful
 shutdown on SIGINT/SIGTERM: stop accepting → disconnect libgm → flush session →
@@ -35,53 +35,78 @@ for the raw-byte media response and the NDJSON event stream; errors are `{"error
 proper status code (400 validation, 401 auth, 404 not found, 409 conflict, 500 panic, 502 upstream
 libgm/phone error).
 
-| Method + path | Purpose |
-|---|---|
-| `POST /pair/start` | body `{"cookies":"<raw header OR copy-as-cURL>"}` → starts Gaia pairing in the background; emoji surfaces on `/pair/status`. Returns 202. |
-| `GET /pair/status` | `{"state":"idle\|awaiting_cookies\|pairing\|awaiting_emoji\|paired\|failed","emoji":"...","lastError":"..."}` |
-| `POST /unpair` | disconnect, delete session file, reset to unpaired |
-| `POST /reauth-cookies` | body `{"cookies":"<raw header OR copy-as-cURL>"}` → refresh an **already-paired** session's Google cookies WITHOUT re-pairing (no emoji). `{"ok":true,"connected":bool}`. **409** if unpaired (use `/pair/start`), **400** on empty/blank cookies, **502** if the reconnect fails. See "Cookie re-auth" below. |
-| `GET /status` | `{"paired","connected","state","phoneID","lastPhoneResponse","phoneResponding","browserActive"}` — bbd health-polls this. `connected` is gated on the session being fully settled (paired + `phoneID` populated), not just libgm's raw long-poll state — see "Status consistency" below. |
-| `GET /session` | raw `AuthData` blob so bbd can vault it (loopback+bearer only; secret) |
-| `GET /conversations?count=25` | array of normalized conversations |
-| `GET /conversations/{id}/messages?count=50&cursor=` | `{"messages":[...], "cursor":"<opaque, for older history>"}`, oldest→newest |
-| `POST /send` | body `{"conversationID","text","tmpID"?}` → `{"status","tmpID","messageID":"","type"}` |
-| `POST /conversations` | body `{"address":"+1801..."}` → normalized conversation (start a chat with a new number) |
-| `POST /send-media` | body `{"conversationID","text"?,"fileName","mimeType","dataBase64","tmpID"?}` → like `/send` |
-| `POST /send-reaction` | body `{"conversationID","messageID","emoji","action":"add\|remove\|switch"}` → `{"ok","success"}`. Maps `emoji` through libgm `MakeReactionData` (unicode→GM `EmojiType`, else `CUSTOM`). SIM attached for add/switch, omitted for remove (matches connector). |
-| `POST /mark-read` | body `{"conversationID","messageID"?}` → `{"ok":true}`. `messageID` optional — defaults to the conversation's latest message (libgm `MarkRead(convID, msgID)` needs a concrete id). |
-| `POST /typing` | body `{"conversationID","typing":bool}` → `{"ok":true}`. **`typing:false` is a no-op** — libgm has no stop-typing wire message (`SetTyping` hard-codes started); GM auto-expires the indicator recipient-side. |
-| `POST /media/{mediaID}` | body `{"key":"<padded standard-or-URL-safe base64>","mimeType":"<optional type>"}` → streams decrypted attachment bytes without putting the key in a URL; MIME defaults to `application/octet-stream` |
-| `GET /events` | long-lived **NDJSON** stream; one normalized event per line + a heartbeat every ~20s |
+Provider-id effects additionally require exactly one `X-Gator-Provider-Epoch` header matching the
+current `providerEpoch` from `/status`. This applies to `POST /conversations`, `/send`, `/send-media`,
+`/send-reaction`, `/mark-read`, `/typing`, and `/media/{mediaID}`. A missing, malformed, duplicate,
+or stale header returns fixed `409 provider epoch mismatch` before mutation admission, body parsing,
+or provider work.
+
+| Method + path                                       | Purpose                                                                                                                                                                                                                                                                                                        |
+| --------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `POST /pair/start`                                  | body `{"cookies":"<raw header OR copy-as-cURL>"}` → starts Gaia pairing in the background; emoji surfaces on `/pair/status`. Returns 202.                                                                                                                                                                      |
+| `GET /pair/status`                                  | `{"state":"idle\|awaiting_cookies\|pairing\|awaiting_emoji\|paired\|failed","emoji":"...","lastError":"..."}`                                                                                                                                                                                                  |
+| `POST /unpair`                                      | disconnect, delete session file, reset to unpaired                                                                                                                                                                                                                                                             |
+| `POST /reauth-cookies`                              | body `{"cookies":"<raw header OR copy-as-cURL>"}` → refresh an **already-paired** session's Google cookies WITHOUT re-pairing (no emoji). `{"ok":true,"connected":bool}`. **409** if unpaired (use `/pair/start`), **400** on empty/blank cookies, **502** if the reconnect fails. See "Cookie re-auth" below. |
+| `GET /status`                                       | `{"paired","connected","state","phoneID","providerEpoch","lastPhoneResponse","phoneResponding","browserActive"}` — bbd health-polls this. `connected` is gated on the session being fully settled with durable pairing identity, not just libgm's raw long-poll state — see "Status consistency" below.        |
+| `GET /session`                                      | raw `AuthData` blob so bbd can vault it (loopback+bearer only; secret)                                                                                                                                                                                                                                         |
+| `GET /conversations?count=25`                       | array of normalized conversations                                                                                                                                                                                                                                                                              |
+| `GET /conversations/{id}/messages?count=50&cursor=` | `{"providerEpoch":"gpe1_...", "messages":[...], "cursor":"<opaque, for older history>"}`, oldest→newest. The top-level epoch also binds an empty page/cursor to the pairing that produced it.                                                                                                                  |
+| `POST /send`                                        | body `{"conversationID","text","tmpID"?}` → `{"status","tmpID","messageID":"","type"}`                                                                                                                                                                                                                         |
+| `POST /conversations`                               | body `{"address":"+1801..."}` → normalized conversation (start a chat with a new number)                                                                                                                                                                                                                       |
+| `POST /send-media`                                  | body `{"conversationID","text"?,"fileName","mimeType","dataBase64","tmpID"?}` → like `/send`                                                                                                                                                                                                                   |
+| `POST /send-reaction`                               | body `{"conversationID","messageID","emoji","action":"add\|remove\|switch"}` → `{"ok","success"}`. Maps `emoji` through libgm `MakeReactionData` (unicode→GM `EmojiType`, else `CUSTOM`). SIM attached for add/switch, omitted for remove (matches connector).                                                 |
+| `POST /mark-read`                                   | body `{"conversationID","messageID"?}` → `{"ok":true}`. `messageID` optional — defaults to the conversation's latest message (libgm `MarkRead(convID, msgID)` needs a concrete id).                                                                                                                            |
+| `POST /typing`                                      | body `{"conversationID","typing":bool}` → `{"ok":true}`. **`typing:false` is a no-op** — libgm has no stop-typing wire message (`SetTyping` hard-codes started); GM auto-expires the indicator recipient-side.                                                                                                 |
+| `POST /media/{mediaID}`                             | body `{"key":"<padded standard-or-URL-safe base64>","mimeType":"<optional type>"}` → streams decrypted attachment bytes without putting the key in a URL; MIME defaults to `application/octet-stream`                                                                                                          |
+| `GET /events`                                       | long-lived **NDJSON** stream; one normalized event per line + a heartbeat every ~20s                                                                                                                                                                                                                           |
 
 ### Normalized shapes (the stable contract — see `normalize.go`)
 
 Conversation:
+
 ```json
-{"conversationID","type":"SMS|RCS|UNKNOWN","name","participants":["..."],
+{"conversationID","providerEpoch":"gpe1_...","type":"SMS|RCS|UNKNOWN","name","participants":["..."],
  "isGroup":false,"lastMessageSnippet","lastMessageTimestampMs":0,"unread":false}
 ```
+
 Message:
+
 ```json
 {"messageID","conversationID","sender","senderIsMe":false,"text","timestampMs":0,
  "type":"SMS|MMS|RCS","status":"sending|sent|delivered|read|failed|received",
  "statusRaw":"OUTGOING_COMPLETE","isOld":false,"tmpID":"<opaque send correlation>",
- "phoneID":"<paired phone identity on live events>",
+ "phoneID":"<paired phone identity on live events>","providerEpoch":"gpe1_...",
  "attachments":[{"mediaID","mimeType","fileName","sizeBytes":0,"decryptionKey":"<b64>"}],
  "reactions":[{"emoji":"👍","sender":"<participantID>"}]}
 ```
+
 Event line (`GET /events`): `{"kind":"message|conversation|typing|alert|ready|heartbeat", ...payload}`
-where a `message` line carries the message shape above, `alert` carries `{"alertType":"..."}`,
-`ready` carries `{"sessionID","conversations":[...]}`, and `heartbeat` carries `{"timestampMs"}`.
+where a `message` line carries the message shape above, `alert` carries
+`{"alertType":"...","providerEpoch":"gpe1_..."}`, `ready` carries
+`{"sessionID","providerEpoch","conversations":[...]}`, and `heartbeat` carries `{"timestampMs"}`.
 
 `tmpID` is an optional opaque correlation value. `/send` and `/send-media` pass the caller's value
 to libgm unchanged, and normalized outbound message/status frames return it when Google/libgm does.
 The sidecar must not parse, truncate, or regenerate this value; BBD owns its contents and limits.
 Live message events also carry the current `phoneID`, using the persisted destination-registration
 UUID for Gaia sessions (with the established source-id fallback for older/QR sessions) and stamped
-while the bridge holds the matching session-generation lock. Backfill responses omit it. This lets
-BBD scope a message id and its send correlation to the physical phone that produced them without
-racing a separate `/status` request during re-pair or changing identity after restart.
+while the bridge holds the matching session-generation lock. Backfill responses omit it. This is
+physical-phone and correlation evidence only: it must not scope provider ids because the same phone
+can be re-paired. `providerEpoch` is the authoritative namespace described below.
+
+`providerEpoch` is the durable namespace for Google-owned conversation, message, and media ids. It
+is `gpe1_` plus raw-base64url SHA-256 of the fixed domain
+`gator-google-provider-epoch-v1\0` and libgm's persisted raw `PairingID` UUID bytes. It survives a
+restart and cookie re-auth, but changes on every successful re-pair even when `phoneID` identifies
+the same physical phone. The raw pairing UUID is never exposed. A legacy/incomplete session with no
+`PairingID` emits an explicit empty epoch and remains `connected:false`; it must be re-paired rather
+than receiving a startup-generated identity. REST reads capture the epoch before awaiting libgm and
+reject with 409 if that exact client/generation/epoch stops being current. Live identity events are
+stamped while the matching session-generation lock is held.
+
+An admitted provider-id effect holds a namespace lease through completion. Successful re-pair waits
+for admitted prior-epoch effects to drain before replacing the epoch; a cancelled drain leaves the
+current epoch authoritative.
 
 **Reactions are message-embedded (a full snapshot, not deltas).** libgm delivers
 reactions inside the message (`Message.reactions`), so they ride the normalized
@@ -92,7 +117,7 @@ add/remove events must diff against their own prior state. Emoji resolution mirr
 the connector: standard GM types map to unicode (👍😍😂😮😥😠👎🤔😢😡❤️), `CUSTOM`
 keeps its unicode string, `EMOTIFY` surfaces as `":custom:"`.
 
-**Typing** line: `{"kind":"typing","conversationID","typingType":"STARTED_TYPING|STOPPED_TYPING","isTyping":bool,"sender":"<number>"}`.
+**Typing** line: `{"kind":"typing","conversationID","providerEpoch","typingType":"STARTED_TYPING|STOPPED_TYPING","isTyping":bool,"sender":"<number>"}`.
 
 **Read receipts / delivery status** are NOT a separate event — they flow as the
 `status` field of a re-delivered `message` line advancing `sent→delivered→read`
@@ -140,10 +165,10 @@ path, so no cookie re-paste is needed:
   session and failed — "works on the next send." It now retries up to
   `maxPostRefreshAttempts` (3) times, re-awaiting the connection to settle before
   each attempt, and stops early on success, on a non-auth error, or once it has
-  retried against a *live* session and still hit an auth error (cookies/token
+  retried against a _live_ session and still hit an auth error (cookies/token
   genuinely dead — retrying can't help).
 - **Reconnect churn from the scheduled cookie scrape.** `POST /reauth-cookies`
-  used to `Client.Reconnect()` on *every* call, opening a brief `connected:false`
+  used to `Client.Reconnect()` on _every_ call, opening a brief `connected:false`
   window each time — during which sends fail. It now **skips the reconnect when
   the incoming cookies are unchanged AND the session is already connected** (the
   common case: a frequent scrape re-POSTs identical cookies, since Google rotates
@@ -153,16 +178,17 @@ path, so no cookie re-paste is needed:
 ## Status consistency (connected vs paired)
 
 `GET /status` derives `connected` from the session being **fully settled**, not
-from libgm's raw long-poll flag. Root cause: libgm opens the long-poll *during*
+from libgm's raw long-poll flag. Root cause: libgm opens the long-poll _during_
 the Gaia handshake (`StartGaiaPairing` spawns `doLongPoll` to receive the
 UKEY2/emoji events), so `client.IsConnected()` flips `true` several seconds
 before pairing actually completes — while `Browser` is still nil and `phoneID`
 is still `""`. A naive `connected` therefore briefly reported `connected:true`
 with an EMPTY `phoneID` during the emoji-tap window, before `/pair/status`
-flipped to `paired`. `connected` is now gated on `paired` (Browser populated =>
-handshake finished) **AND** a non-empty `phoneID`, so it is `true` only once the
-session is genuinely usable. Steady-state reporting for a resumed/paired session
-is unchanged (both conditions already hold), so the bbd health-poll is unaffected.
+flipped to `paired`. `connected` is now gated on `paired` (Browser populated), a non-empty
+`phoneID`, and a non-empty `providerEpoch` published only after the new session is durably saved.
+This prevents the long-poll/PairSuccessful callbacks from exposing a usable-looking session before
+its id namespace is committed. Modern resumed sessions are unchanged; a legacy saved session that
+lacks `PairingID` deliberately stays disconnected until it is re-paired.
 
 ## Smoke test (no re-pair needed — reuse a paired session)
 

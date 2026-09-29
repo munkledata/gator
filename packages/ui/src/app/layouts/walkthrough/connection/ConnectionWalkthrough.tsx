@@ -49,8 +49,9 @@ export const ConnectionWalkthrough = (): React.JSX.Element => {
                             >
                                 <Text>
                                     Zrok uses the v2 profile already enrolled on this Mac. A v1 profile is not
-                                    reused. Gator creates open public shares only. This activation flow does
-                                    not request, use, or forward saved legacy enrollment tokens, and it does not
+                                    reused. Gator creates open public shares only. The provider-assigned URL is
+                                    not reserved and may change whenever the share stops or Gator restarts. This
+                                    activation flow never requests or stores an enrollment token, and it does not
                                     alter names in your profile.
                                 </Text>
                             </Box>

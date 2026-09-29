@@ -187,7 +187,9 @@ const RETIRED_CONFIG_KEYS = [
     "zrokReserveTunnel",
     "zrok_reserve_tunnel",
     "zrokReservedName",
-    "zrok_reserved_name"
+    "zrok_reserved_name",
+    "zrokToken",
+    "zrok_token"
 ] as const;
 type RetiredConfigKey = (typeof RETIRED_CONFIG_KEYS)[number];
 
@@ -199,7 +201,9 @@ const RETIRED_CONFIG_RESULT_TYPES: Readonly<Record<RetiredConfigKey, "boolean" |
     zrokReserveTunnel: "boolean",
     zrok_reserve_tunnel: "boolean",
     zrokReservedName: "string",
-    zrok_reserved_name: "string"
+    zrok_reserved_name: "string",
+    zrokToken: "string",
+    zrok_token: "string"
 };
 
 const isConfigString: UnknownGuard = value => typeof value === "string";
@@ -797,20 +801,41 @@ const isAttachmentCacheClearResult: RuntimeGuard<AttachmentCacheClearResult> = (
     (value.removed !== 0 || value.bytesFreed === 0);
 
 const isStatisticsRange = (value: unknown): value is StatisticsSnapshotInput["range"] =>
-    value === "all-time" || value === "today" || value === "7-days" || value === "30-days" || value === "365-days";
+    value === "all-time" ||
+    value === "today" ||
+    value === "7-days" ||
+    value === "30-days" ||
+    value === "180-days" ||
+    value === "365-days";
 
 const isStatisticsSnapshotResult = (
     value: unknown,
     expectedRange: StatisticsSnapshotInput["range"]
 ): value is StatisticsSnapshotResult =>
     isRecord(value) &&
-    hasExactOwnKeys(value, ["range", "after", "messageCount", "imageCount", "videoCount", "topGroup", "bestFriend"]) &&
+    hasExactOwnKeys(value, [
+        "range",
+        "after",
+        "messageCount",
+        "chatCount",
+        "handleCount",
+        "attachmentCount",
+        "imageCount",
+        "videoCount",
+        "locationCount",
+        "topGroup",
+        "bestFriend"
+    ]) &&
     value.range === expectedRange &&
     isStatisticsRange(value.range) &&
     (value.range === "all-time" ? value.after === null : isNonNegativeSafeInteger(value.after)) &&
     isNonNegativeSafeInteger(value.messageCount) &&
+    isNonNegativeSafeInteger(value.chatCount) &&
+    isNonNegativeSafeInteger(value.handleCount) &&
+    isNonNegativeSafeInteger(value.attachmentCount) &&
     isNonNegativeSafeInteger(value.imageCount) &&
     isNonNegativeSafeInteger(value.videoCount) &&
+    isNonNegativeSafeInteger(value.locationCount) &&
     typeof value.topGroup === "string" &&
     value.topGroup.length <= 2_048 &&
     typeof value.bestFriend === "string" &&

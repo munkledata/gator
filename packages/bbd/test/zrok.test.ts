@@ -160,7 +160,7 @@ test("zrok tunnel spawns a public share from an existing enrollment and parses t
     const publicUrl = `https://abc123.share.zrok.io/${publicPath}?token=${publicQueryToken}`;
     const privateOutput = "ZROK_PROCESS_OUTPUT_PROSE_CANARY_d177";
     const logger = new CapturingLogger();
-    const t = makeTunnel({ enabled: true, token, backendTarget }, logger);
+    const t = makeTunnel({ enabled: true, backendTarget }, logger);
     await t.tunnel.start();
     const readiness = t.tunnel.waitForReadiness();
     assert.equal(t.tunnel.readinessStatus(), "pending");
@@ -206,7 +206,7 @@ test("zrok accepts one split headless endpoint signal and ignores HTTPS noise", 
     const urls: string[] = [];
     const tunnel = new ZrokTunnel({
         binPath: TEST_ZROK_EXECUTABLE,
-        settings: () => ({ enabled: true, token: "", backendTarget: "127.0.0.1:1234" }),
+        settings: () => ({ enabled: true, backendTarget: "127.0.0.1:1234" }),
         onUrl: url => void urls.push(url),
         logger: silent,
         spawn: () => fc.child,
@@ -256,7 +256,7 @@ test("zrok contains synchronous and async public-URL callback failures", async (
     let calls = 0;
     const tunnel = new ZrokTunnel({
         binPath: TEST_ZROK_EXECUTABLE,
-        settings: () => ({ enabled: true, token, backendTarget }),
+        settings: () => ({ enabled: true, backendTarget }),
         onUrl: url => {
             receivedUrls.push(url);
             calls++;
@@ -314,7 +314,7 @@ test("URL callbacks remain serialized across restart generations", async () => {
     let persisted: string | null = null;
     const tunnel = new ZrokTunnel({
         binPath: TEST_ZROK_EXECUTABLE,
-        settings: () => ({ enabled: true, token: "", backendTarget: "127.0.0.1:1234" }),
+        settings: () => ({ enabled: true, backendTarget: "127.0.0.1:1234" }),
         onUrl: url => {
             started.push(url);
             return new Promise<void>(resolve => {
@@ -361,7 +361,7 @@ test("stop aborts and drains an active URL callback before returning", async () 
     let completed = false;
     const tunnel = new ZrokTunnel({
         binPath: TEST_ZROK_EXECUTABLE,
-        settings: () => ({ enabled: true, token: "", backendTarget: "127.0.0.1:1234" }),
+        settings: () => ({ enabled: true, backendTarget: "127.0.0.1:1234" }),
         onUrl: (url, { signal }) => {
             started.push(url);
             return new Promise<void>(resolve => {
@@ -403,7 +403,7 @@ test("a hostile URL callback cannot make stop exceed its drain deadline", async 
     const logger = new CapturingLogger();
     const tunnel = new ZrokTunnel({
         binPath: TEST_ZROK_EXECUTABLE,
-        settings: () => ({ enabled: true, token: "", backendTarget: "127.0.0.1:1234" }),
+        settings: () => ({ enabled: true, backendTarget: "127.0.0.1:1234" }),
         onUrl: () => new Promise<void>(() => undefined),
         logger,
         spawn: () => fc.child,
@@ -432,7 +432,7 @@ test("zrok reserved intent fails closed before binary or process admission", asy
     let spawns = 0;
     const tunnel = new ZrokTunnel({
         binPath: "/missing/ZROK_RESERVED_BINARY_CANARY_0bb4",
-        settings: () => ({ enabled: true, token, reservedShareRequested: true, backendTarget }),
+        settings: () => ({ enabled: true, reservedShareRequested: true, backendTarget }),
         onUrl: () => undefined,
         logger,
         spawn: () => {
@@ -458,7 +458,7 @@ test("zrok fails closed when the dedicated API-only backend is unavailable", asy
     let spawns = 0;
     const tunnel = new ZrokTunnel({
         binPath: TEST_ZROK_EXECUTABLE,
-        settings: () => ({ enabled: true, token: "hidden", backendTarget: null }),
+        settings: () => ({ enabled: true, backendTarget: null }),
         onUrl: () => undefined,
         logger,
         spawn: () => {
@@ -479,11 +479,11 @@ test("zrok fails closed when the dedicated API-only backend is unavailable", asy
 });
 
 test("zrok does nothing when disabled but permits a tokenless pre-enrolled profile", async () => {
-    const off = makeTunnel({ enabled: false, token: "tok", backendTarget: "127.0.0.1:1234" });
+    const off = makeTunnel({ enabled: false, backendTarget: "127.0.0.1:1234" });
     await off.tunnel.start();
     assert.equal(off.tunnel.isRunning(), false);
 
-    const noTok = makeTunnel({ enabled: true, token: "", backendTarget: "127.0.0.1:1234" });
+    const noTok = makeTunnel({ enabled: true, backendTarget: "127.0.0.1:1234" });
     await noTok.tunnel.start();
     assert.equal(noTok.tunnel.isRunning(), true, "an existing local enrollment does not need a saved token");
     assert.deepEqual(noTok.fc.state.args, [
@@ -498,7 +498,7 @@ test("zrok does nothing when disabled but permits a tokenless pre-enrolled profi
 });
 
 test("stop kills the child and clears state; exit clears running state", async () => {
-    const t = makeTunnel({ enabled: true, token: "tok", backendTarget: "127.0.0.1:1234" });
+    const t = makeTunnel({ enabled: true, backendTarget: "127.0.0.1:1234" });
     await t.tunnel.start();
     const readiness = t.tunnel.waitForReadiness();
     t.fc.emitStdout(publicEndpointSignal("https://x.share.zrok.io"));
@@ -526,7 +526,7 @@ test("an unexpected exit auto-restarts the tunnel (with backoff)", async () => {
     });
     const tunnel = new ZrokTunnel({
         binPath: TEST_ZROK_EXECUTABLE,
-        settings: () => ({ enabled: true, token, backendTarget }),
+        settings: () => ({ enabled: true, backendTarget }),
         onUrl: () => undefined,
         logger,
         spawn: (_cmd, args) => {
@@ -573,7 +573,7 @@ test("spawn ENOENT error followed by close is terminal without an exit event", a
     const processError = Object.assign(new Error(privateProse), { code: "ENOENT", path: privatePath });
     const tunnel = new ZrokTunnel({
         binPath: TEST_ZROK_EXECUTABLE,
-        settings: () => ({ enabled: true, token: "hidden", backendTarget: "127.0.0.1:1234" }),
+        settings: () => ({ enabled: true, backendTarget: "127.0.0.1:1234" }),
         onUrl: () => undefined,
         logger,
         spawn: () => fc.child,
@@ -603,7 +603,7 @@ test("start() does nothing when the zrok binary is missing", async () => {
     const backendTarget = "ZROK_MISSING_BINARY_BACKEND_CANARY_d9a2";
     const tunnel = new ZrokTunnel({
         binPath: missingBinary, // real path check → fs.existsSync false → unavailable
-        settings: () => ({ enabled: true, token, backendTarget }),
+        settings: () => ({ enabled: true, backendTarget }),
         onUrl: () => undefined,
         logger,
         spawn: (_cmd, args) => {
@@ -641,7 +641,7 @@ test("start() propagates a spawn failure without logging private process details
     let receivedArgs: string[] | undefined;
     const tunnel = new ZrokTunnel({
         binPath: TEST_ZROK_EXECUTABLE,
-        settings: () => ({ enabled: true, token, backendTarget }),
+        settings: () => ({ enabled: true, backendTarget }),
         onUrl: () => undefined,
         logger,
         spawn: (command, args) => {
@@ -704,7 +704,7 @@ test("a restart start failure is contained and omits unsafe delay and error data
     });
     const tunnel = new ZrokTunnel({
         binPath: TEST_ZROK_EXECUTABLE,
-        settings: () => ({ enabled: true, token, backendTarget }),
+        settings: () => ({ enabled: true, backendTarget }),
         onUrl: () => undefined,
         logger,
         spawn: (_command, args) => {
@@ -755,7 +755,7 @@ test("automatic spawn failures continue retrying but remain capped", async () =>
     let spawns = 0;
     const tunnel = new ZrokTunnel({
         binPath: TEST_ZROK_EXECUTABLE,
-        settings: () => ({ enabled: true, token: "hidden", backendTarget: "127.0.0.1:1234" }),
+        settings: () => ({ enabled: true, backendTarget: "127.0.0.1:1234" }),
         onUrl: () => undefined,
         logger,
         spawn: () => {
@@ -786,7 +786,7 @@ test("zrok readiness has a finite timeout and can later become ready", async () 
     const urls: string[] = [];
     const tunnel = new ZrokTunnel({
         binPath: TEST_ZROK_EXECUTABLE,
-        settings: () => ({ enabled: true, token, backendTarget }),
+        settings: () => ({ enabled: true, backendTarget }),
         onUrl: url => void urls.push(url),
         logger,
         spawn: () => fc.child,
@@ -816,7 +816,7 @@ test("an exit before the first URL settles readiness and stop suppresses the que
     let spawns = 0;
     const tunnel = new ZrokTunnel({
         binPath: TEST_ZROK_EXECUTABLE,
-        settings: () => ({ enabled: true, token: "token", backendTarget: "127.0.0.1:1234" }),
+        settings: () => ({ enabled: true, backendTarget: "127.0.0.1:1234" }),
         onUrl: () => undefined,
         logger,
         spawn: () => {
@@ -843,7 +843,7 @@ test("stop waits for terminal evidence after SIGTERM and an error event is metad
     let spawns = 0;
     const tunnel = new ZrokTunnel({
         binPath: TEST_ZROK_EXECUTABLE,
-        settings: () => ({ enabled: true, token: "", backendTarget: "127.0.0.1:1234" }),
+        settings: () => ({ enabled: true, backendTarget: "127.0.0.1:1234" }),
         onUrl: () => undefined,
         logger: silent,
         spawn: () => {
@@ -886,7 +886,7 @@ test("stop escalates to SIGKILL and observes the forced exit", async () => {
     const logger = new CapturingLogger();
     const tunnel = new ZrokTunnel({
         binPath: TEST_ZROK_EXECUTABLE,
-        settings: () => ({ enabled: true, token: "", backendTarget: "127.0.0.1:1234" }),
+        settings: () => ({ enabled: true, backendTarget: "127.0.0.1:1234" }),
         onUrl: () => undefined,
         logger,
         spawn: () => fc.child,
@@ -920,7 +920,7 @@ test("an unconfirmed stop stays fail-closed until late terminal evidence release
     let spawns = 0;
     const tunnel = new ZrokTunnel({
         binPath: TEST_ZROK_EXECUTABLE,
-        settings: () => ({ enabled: true, token, backendTarget }),
+        settings: () => ({ enabled: true, backendTarget }),
         onUrl: url => void urls.push(url),
         logger,
         spawn: () => (++spawns === 1 ? oldChild.child : newChild.child),
@@ -994,7 +994,7 @@ test("listener, false signal, and throwing signal failures stay owned and expose
     listenerChild.state.listenerError = listenerError;
     const listenerTunnel = new ZrokTunnel({
         binPath: TEST_ZROK_EXECUTABLE,
-        settings: () => ({ enabled: true, token: "hidden", backendTarget: "127.0.0.1:1234" }),
+        settings: () => ({ enabled: true, backendTarget: "127.0.0.1:1234" }),
         onUrl: () => undefined,
         logger,
         spawn: () => listenerChild.child,
@@ -1008,7 +1008,7 @@ test("listener, false signal, and throwing signal failures stay owned and expose
     falseChild.state.killResult = false;
     const falseTunnel = new ZrokTunnel({
         binPath: TEST_ZROK_EXECUTABLE,
-        settings: () => ({ enabled: true, token: "hidden", backendTarget: "127.0.0.1:1234" }),
+        settings: () => ({ enabled: true, backendTarget: "127.0.0.1:1234" }),
         onUrl: () => undefined,
         logger,
         spawn: () => falseChild.child,
@@ -1029,7 +1029,7 @@ test("listener, false signal, and throwing signal failures stay owned and expose
     killChild.state.killError = Object.assign(new Error(killProse), { code: "EPERM", path: killPath });
     const killTunnel = new ZrokTunnel({
         binPath: TEST_ZROK_EXECUTABLE,
-        settings: () => ({ enabled: true, token: "hidden", backendTarget: "127.0.0.1:1234" }),
+        settings: () => ({ enabled: true, backendTarget: "127.0.0.1:1234" }),
         onUrl: () => undefined,
         logger,
         spawn: () => killChild.child,
@@ -1074,7 +1074,7 @@ test("zrok token and daemon credentials are absent from the real child argv and 
     let spawnOptions: SpawnOptions | undefined;
     const tunnel = new ZrokTunnel({
         binPath: TEST_ZROK_EXECUTABLE,
-        settings: () => ({ enabled: true, token, backendTarget: "127.0.0.1:1234" }),
+        settings: () => ({ enabled: true, backendTarget: "127.0.0.1:1234" }),
         onUrl: () => undefined,
         logger: silent,
         environment,
@@ -1127,7 +1127,7 @@ test("auto-restart caps unexpected exits and a later explicit start resets the b
     };
     const tunnel = new ZrokTunnel({
         binPath: TEST_ZROK_EXECUTABLE,
-        settings: () => ({ enabled: true, token, backendTarget }),
+        settings: () => ({ enabled: true, backendTarget }),
         onUrl: () => undefined,
         logger,
         spawn: () => {
@@ -1170,7 +1170,7 @@ test("stop() prevents an auto-restart", async () => {
     const backendTarget = "/private/ZROK_STOP_BACKEND_PATH_CANARY_c014?token=hidden";
     const tunnel = new ZrokTunnel({
         binPath: TEST_ZROK_EXECUTABLE,
-        settings: () => ({ enabled: true, token, backendTarget }),
+        settings: () => ({ enabled: true, backendTarget }),
         onUrl: () => undefined,
         logger,
         spawn: () => {

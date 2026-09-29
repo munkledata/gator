@@ -305,6 +305,9 @@ function detachSidecarStatusRecord(value: unknown): Record<string, unknown> | nu
             const descriptor = Reflect.getOwnPropertyDescriptor(value, key);
             if (!descriptor || !descriptor.enumerable) continue;
             if (typeof key !== "string" || !Object.hasOwn(descriptor, "value")) return null;
+            // Internal pairing identity is exposed through authenticated server-info, not the
+            // frozen admin-status contract consumed by older dashboards.
+            if (key === "providerEpoch") continue;
             Object.defineProperty(detached, key, {
                 value: descriptor.value,
                 enumerable: true,

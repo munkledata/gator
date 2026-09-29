@@ -33,6 +33,9 @@ import {
 /** Durable marker committed with redaction and removed only after SQLite byte purging succeeds. */
 const PLAINTEXT_PURGE_PENDING_KEY = "__bbd_plaintext_purge_pending_v1__";
 const PLAINTEXT_PURGE_PENDING_VALUE = "1";
+const RETIRED_ZROK_TOKEN_KEYCHAIN_ACCOUNTS = ["zrokToken", "zrok_token"] as const satisfies readonly (
+    typeof GATOR_KEYCHAIN_LEGACY_SECRET_ACCOUNT_VALUES
+)[number][];
 const DEVICE_PUSH_KEY_ENVELOPE_MAX_BYTES = maximumSecretEnvelopeStorageBytes(
     FCM_PUSH_ENCRYPTION_KEY_STORAGE_PLAINTEXT_BYTES
 );
@@ -46,7 +49,7 @@ const DEVICE_PUSH_KEY_ENVELOPE_MAX_BYTES = maximumSecretEnvelopeStorageBytes(
  * which silently truncated anything over 96 bytes (`security` reads via getpass(3)); the ~1.7 KB
  * FCM service-account key therefore never vaulted and stayed in plaintext. Each secret is still
  * redacted from the on-disk config blob and re-hydrated into the in-memory config, so every
- * consumer (remote authentication, FCM, Cloudflare DDNS, zrok, Web Push) reads it transparently.
+ * consumer (remote authentication, FCM, Cloudflare DDNS, Web Push) reads it transparently.
  */
 interface SecretSpec {
     /** Stable id for per-path bookkeeping and mapping onto a reviewed log label. */
@@ -204,36 +207,6 @@ const SECRET_SPECS: readonly SecretSpec[] = [
             config.messageBackupSmbPassword = undefined;
         },
         serialize: asString
-    },
-    {
-        // The config boundary camelCases UI `zrok_token` writes. This is the canonical
-        // in-memory/write-path spelling; both spellings remain explicitly typed for compatibility.
-        key: "zrokToken",
-        account: "zrokToken",
-        read: config => config.zrokToken,
-        hasOwnPatch: patch => hasOwnDataPath(patch, ["zrokToken"]),
-        hydrateSerialized: (config, serialized) => {
-            config.zrokToken = serialized;
-        },
-        redact: config => {
-            config.zrokToken = undefined;
-        },
-        serialize: asString
-    },
-    {
-        // Older config DBs/envelopes used snake_case. Keep vaulting and hydrating that alias until
-        // a canonical token write safely replaces it; #doSetConfig clears both aliases together.
-        key: "zrok_token",
-        account: "zrok_token",
-        read: config => config.zrok_token,
-        hasOwnPatch: patch => hasOwnDataPath(patch, ["zrok_token"]),
-        hydrateSerialized: (config, serialized) => {
-            config.zrok_token = serialized;
-        },
-        redact: config => {
-            config.zrok_token = undefined;
-        },
-        serialize: asString
     }
 ];
 
@@ -246,8 +219,7 @@ const LEGACY_SECRET_SPECS: readonly SecretSpec[] = [LEGACY_PASSWORD_SECRET_SPEC,
  */
 const SECRET_PATCH_KEY_FAMILIES = [
     { canonical: "cloudflareDdnsApiToken", alias: "cloudflare_ddns_api_token" },
-    { canonical: "messageBackupSmbPassword", alias: "message_backup_smb_password" },
-    { canonical: "zrokToken", alias: "zrok_token" }
+    { canonical: "messageBackupSmbPassword", alias: "message_backup_smb_password" }
 ] as const;
 
 /** Map internal account identifiers onto a closed set before they reach any log sink. */
@@ -265,10 +237,6 @@ function reviewedSecretLabel(spec: SecretSpec): string {
             return "cloudflare_ddns_api_token";
         case "messageBackupSmbPassword":
             return "message_backup_smb_password";
-        case "zrokToken":
-            return "zrok_current_credential";
-        case "zrok_token":
-            return "zrok_legacy_credential";
         default:
             return "unknown";
     }
@@ -422,6 +390,43 @@ export class VaultedConfigStore implements ConfigStore {
     }
 
     async #init(): Promise<void> {
+        const retiredCleanupCapabilities = [
+            this.#inner.isRetiredZrokTokenCleanupComplete,
+            this.#inner.stripRetiredZrokTokenStorage,
+            this.#inner.markRetiredZrokTokenCleanupComplete
+        ];
+        const supportsRetiredZrokTokenCleanup = retiredCleanupCapabilities.every(
+            capability => capability !== undefined
+        );
+        if (!supportsRetiredZrokTokenCleanup && retiredCleanupCapabilities.some(capability => capability !== undefined)) {
+            throw new SecretStorageUnavailableError(
+                "The configuration store cannot safely finish obsolete Zrok credential cleanup. Existing stored data was preserved."
+            );
+        }
+
+        let retiredZrokTokenCleanupPending = false;
+        if (supportsRetiredZrokTokenCleanup) {
+            try {
+                // Run even after a prior completion marker: a restored/downgraded database may
+                // reintroduce a retired representation. The store atomically resets completion in
+                // that case before ordinary config parsing or envelope verification can erase it.
+                await this.#inner.stripRetiredZrokTokenStorage!.call(this.#inner);
+                retiredZrokTokenCleanupPending = !this.#inner.isRetiredZrokTokenCleanupComplete!.call(
+                    this.#inner
+                );
+            } catch (error) {
+                this.#logger.error(
+                    `retired Zrok credential storage cleanup failed; result=startup-aborted; ${formatSafeErrorMetadata(
+                        error
+                    )}`
+                );
+                throw new SecretStorageUnavailableError(
+                    "Obsolete Zrok credential storage could not be retired safely. Existing stored data was preserved; restart to retry or restore a trusted configuration backup.",
+                    error
+                );
+            }
+        }
+
         let disk = this.#inner.getConfig();
         this.#config = clone(disk);
         // Ciphertext is safe to inventory without the data key. Loading it before the Keychain
@@ -532,7 +537,9 @@ export class VaultedConfigStore implements ConfigStore {
 
         // Physical purge does not require the data key. Retry before any Keychain early-return so
         // a locked Keychain cannot strand plaintext bytes left by an interrupted prior migration.
-        if (this.#hasPendingPlaintextPurge()) await this.#retryPendingPlaintextPurge();
+        const retiredStoragePurgeComplete = this.#hasPendingPlaintextPurge()
+            ? await this.#retryPendingPlaintextPurge()
+            : true;
 
         const namespaceState = this.#inner.getKeychainNamespaceMigrationState?.() ?? {
             // A store without the durable capability is never allowed to consult cross-application
@@ -563,6 +570,9 @@ export class VaultedConfigStore implements ConfigStore {
         if (!available) {
             this.#vaulting = false;
             this.#markEnvelopedSecretsUnavailable();
+            if (retiredZrokTokenCleanupPending) {
+                this.#logger.warn("retired Zrok credential Keychain cleanup deferred; Keychain unavailable");
+            }
             if (this.#sharedPasswordVerifier !== null) {
                 this.#logger.warn("shared password legacy Keychain cleanup deferred; Keychain unavailable");
             }
@@ -576,6 +586,23 @@ export class VaultedConfigStore implements ConfigStore {
                     : "config vault unavailable; plaintext credential migration deferred"
             );
             return;
+        }
+
+        if (retiredZrokTokenCleanupPending && retiredStoragePurgeComplete) {
+            const keychainCleanupComplete = await this.#discardRetiredZrokTokenLegacyItems();
+            if (keychainCleanupComplete) {
+                try {
+                    await this.#inner.markRetiredZrokTokenCleanupComplete!.call(this.#inner);
+                    retiredZrokTokenCleanupPending = false;
+                    this.#logger.info("retired Zrok credential storage cleanup completed");
+                } catch (error) {
+                    this.#logger.warn(
+                        `retired Zrok credential cleanup completion deferred; ${formatSafeErrorMetadata(error)}`
+                    );
+                }
+            }
+        } else if (retiredZrokTokenCleanupPending) {
+            this.#logger.warn("retired Zrok credential cleanup deferred; plaintext purge remains pending");
         }
 
         if (this.#sharedPasswordVerifier !== null) {
@@ -936,13 +963,6 @@ export class VaultedConfigStore implements ConfigStore {
         const entries = await Promise.all(
             specs.map(async spec => {
                 if (isNonEmpty(spec.read(disk))) return null;
-                if (
-                    (spec.key === "zrokToken" || spec.key === "zrok_token") &&
-                    (isNonEmpty(disk.zrokToken) || isNonEmpty(disk.zrok_token))
-                ) {
-                    // Either persisted spelling is authoritative over BOTH compatibility items.
-                    return null;
-                }
                 const stored = await reader.get(spec.account);
                 if (stored == null || stored.length === 0) return null;
                 const plausible = spec.isPlausible ? spec.isPlausible(stored) : true;
@@ -953,11 +973,7 @@ export class VaultedConfigStore implements ConfigStore {
                 return [spec.key, stored] as const;
             })
         );
-        const candidates = new Map(entries.filter((entry): entry is readonly [string, string] => entry !== null));
-        // The canonical Zrok spelling wins when the old service contains both generations. This
-        // avoids preserving two conflicting credentials from a shared compatibility namespace.
-        if (candidates.has("zrokToken")) candidates.delete("zrok_token");
-        return candidates;
+        return new Map(entries.filter((entry): entry is readonly [string, string] => entry !== null));
     }
 
     /** Encrypt + record an envelope in memory. Caller persists the blob. */
@@ -1053,6 +1069,30 @@ export class VaultedConfigStore implements ConfigStore {
             this.#logger.warn(`shared password legacy Keychain cleanup deferred; ${formatSafeErrorMetadata(error)}`);
             return false;
         }
+    }
+
+    /**
+     * Delete only the two obsolete copies in Gator's own Keychain service. The separately injected
+     * shared-service reader remains read-only because a coexisting BlueBubbles app may own it.
+     */
+    async #discardRetiredZrokTokenLegacyItems(): Promise<boolean> {
+        let complete = true;
+        for (const account of RETIRED_ZROK_TOKEN_KEYCHAIN_ACCOUNTS) {
+            try {
+                const existing = await this.#secrets.get(account);
+                if (existing !== null) await this.#secrets.delete(account);
+                const readback = await this.#secrets.get(account);
+                if (readback !== null) {
+                    throw new Error("retired item remained after deletion");
+                }
+            } catch (error) {
+                complete = false;
+                this.#logger.warn(
+                    `retired Zrok credential Keychain cleanup deferred; ${formatSafeErrorMetadata(error)}`
+                );
+            }
+        }
+        return complete;
     }
 
     /**
@@ -1185,7 +1225,7 @@ export class VaultedConfigStore implements ConfigStore {
             if (!hasCanonical && !hasAlias) continue;
             normalizedPatch[canonical] = hasCanonical ? normalizedPatch[canonical] : normalizedPatch[alias];
             // Carry a deletion marker through the full-snapshot write so an inner shallow merge
-            // cannot resurrect a stale plaintext alias or, for Zrok, its legacy envelope.
+            // cannot resurrect a stale plaintext alias.
             normalizedPatch[alias] = undefined;
         }
         const merged = parseConfig({ ...this.#config, ...normalizedPatch });
@@ -1205,8 +1245,6 @@ export class VaultedConfigStore implements ConfigStore {
             "message_backup_smb_password",
             "enableZrok",
             "enable_zrok",
-            "zrokToken",
-            "zrok_token",
             "proxyService",
             "proxy_service",
             "autoLockMac",

@@ -91,8 +91,9 @@ export const ADMIN_CAPABILITY_DEFINITIONS = Object.freeze([
     },
     {
         id: "messaging.imessage.private_api",
-        label: "iMessage Private API actions",
-        description: "Historical helper injection is retired until a source-reviewed replacement exists.",
+        label: "iMessage Private API mutations",
+        description:
+            "Helper-backed mutations remain disabled; read-only reachability is advertised separately in server info.",
         status: "unsupported",
         transports: Object.freeze(["rest", "socket", "daemon_process"] as const),
         listeners: LOCAL_AND_PUBLIC,

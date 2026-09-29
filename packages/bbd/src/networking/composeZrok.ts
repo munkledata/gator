@@ -40,7 +40,6 @@ export function composeZrok(options: ZrokCompositionOptions): ZrokComposition {
             const config = options.configStore.getConfig();
             return {
                 enabled: config.tunnelProvider === "zrok" || Boolean(config.enableZrok ?? config.enable_zrok),
-                token: String(config.zrokToken || config.zrok_token || ""),
                 backendTarget: options.getBackendTarget()
             };
         },

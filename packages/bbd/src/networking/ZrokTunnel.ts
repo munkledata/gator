@@ -11,11 +11,6 @@ export interface ZrokSettings {
     /** True when the user has selected zrok as the tunnel provider. */
     enabled: boolean;
     /**
-     * Legacy saved account token. It is never passed to a child and is not required when the
-     * local zrok profile was enrolled outside Gator.
-     */
-    token: string;
-    /**
      * True when legacy configuration requests a reserved share. Reserved mode is temporarily
      * unsupported because an existing reservation can target the primary listener; callers must
      * fail closed instead of starting any child process.

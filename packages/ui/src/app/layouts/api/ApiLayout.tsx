@@ -1,17 +1,5 @@
 import React, { useCallback, useEffect, useId, useRef, useState } from 'react';
-import {
-    ActionIcon,
-    Box,
-    Button,
-    Divider,
-    Flex,
-    Loader,
-    Menu,
-    Paper,
-    Popover,
-    Stack,
-    Text
-} from '@mantine/core';
+import { ActionIcon, Box, Button, Divider, Flex, Loader, Menu, Paper, Popover, Stack, Text } from '@mantine/core';
 import { useDisclosure } from '@mantine/hooks';
 import { AiOutlineInfoCircle, AiOutlinePlus, BsChevronDown } from 'app/components/UiIcon';
 import { ConfirmationDialog } from '../../components/modals/ConfirmationDialog';
@@ -22,7 +10,7 @@ import { useAppDispatch, useAppSelector } from '../../hooks';
 import { useFocusReturn } from '../../hooks/UseFocusReturn';
 import { remove, replaceAll, upsert } from '../../slices/WebhooksSlice';
 import { showSuccessToast } from '../../utils/ToastUtils';
-import { apiClient } from '../../../lib/apiClient';
+import { apiClient, isAdminRouteBridgeAvailable } from '../../../lib/apiClient';
 import { DARK_SEMANTIC_COLORS } from '../../../theme';
 import {
     createWebhook,
@@ -74,7 +62,8 @@ const ownDataRecord = (value: unknown): OwnDataRecord | null => {
         if (
             typeof descriptors.toJSON?.value === 'function' ||
             (prototype === Object.prototype && Object.getOwnPropertyDescriptor(Object.prototype, 'toJSON'))
-        ) return null;
+        )
+            return null;
         return { value, descriptors };
     } catch {
         return null;
@@ -95,11 +84,13 @@ const admittedOpenApiDocument = (value: unknown): object | null => {
         !paths?.enumerable ||
         !ownDataRecord(info.value) ||
         !ownDataRecord(paths.value)
-    ) return null;
+    )
+        return null;
     return root.value;
 };
 
 export const ApiLayout = (): React.JSX.Element => {
+    const desktopBridgeAvailable = isAdminRouteBridgeAvailable();
     const dispatch = useAppDispatch();
     const webhooks = useAppSelector(state => state.webhookStore.webhooks);
     const dialogRef = useRef<HTMLElement | null>(null);
@@ -140,39 +131,39 @@ export const ApiLayout = (): React.JSX.Element => {
         setPendingDelete(webhook);
     };
 
-    const load = useCallback(async (manual = false): Promise<void> => {
-        const generation = ++loadGenerationRef.current;
-        manualFailureFocusGenerationRef.current = manual ? generation : null;
-        if (manual) webhooksRegionRef.current?.focus({ preventScroll: true });
-        setIsLoading(true);
-        setLoadError(null);
-        try {
-            const result = await withApiReadVisibleTimeout(listWebhooks());
-            if (loadGenerationRef.current !== generation) return;
-            dispatch(replaceAll(result));
-            manualFailureFocusGenerationRef.current = null;
-        } catch {
-            if (loadGenerationRef.current !== generation) return;
-            setLoadError('Webhooks could not be loaded. Please try again.');
-        } finally {
-            if (loadGenerationRef.current === generation) setIsLoading(false);
-        }
-    }, [dispatch]);
+    const load = useCallback(
+        async (manual = false): Promise<void> => {
+            const generation = ++loadGenerationRef.current;
+            manualFailureFocusGenerationRef.current = manual ? generation : null;
+            if (manual) webhooksRegionRef.current?.focus({ preventScroll: true });
+            setIsLoading(true);
+            setLoadError(null);
+            try {
+                const result = await withApiReadVisibleTimeout(listWebhooks());
+                if (loadGenerationRef.current !== generation) return;
+                dispatch(replaceAll(result));
+                manualFailureFocusGenerationRef.current = null;
+            } catch {
+                if (loadGenerationRef.current !== generation) return;
+                setLoadError('Webhooks could not be loaded. Please try again.');
+            } finally {
+                if (loadGenerationRef.current === generation) setIsLoading(false);
+            }
+        },
+        [dispatch]
+    );
 
     useEffect(() => {
+        if (!desktopBridgeAvailable) return;
         void load();
         return () => {
             loadGenerationRef.current += 1;
             manualFailureFocusGenerationRef.current = null;
         };
-    }, [load]);
+    }, [desktopBridgeAvailable, load]);
 
     useEffect(() => {
-        if (
-            isLoading ||
-            !loadError ||
-            manualFailureFocusGenerationRef.current !== loadGenerationRef.current
-        ) {
+        if (isLoading || !loadError || manualFailureFocusGenerationRef.current !== loadGenerationRef.current) {
             return;
         }
         manualFailureFocusGenerationRef.current = null;
@@ -183,6 +174,23 @@ export const ApiLayout = (): React.JSX.Element => {
         if (docsLoading || !docsError) return;
         docsErrorRef.current?.focus({ preventScroll: true });
     }, [docsLoading, docsError]);
+
+    if (!desktopBridgeAvailable) {
+        return (
+            <Box p={12} style={{ borderRadius: 10 }}>
+                <Stack p={20}>
+                    <PageTitle>API &amp; Webhooks</PageTitle>
+                    <Divider orientation="horizontal" />
+                    <Text>
+                        API documentation and webhook administration are available only in the Gator desktop app on the
+                        server Mac. Remote browsers and clients cannot list, create, update, or delete webhooks. Stored
+                        signing secrets are never retrievable; the desktop app shows only whether one is configured.
+                        Open Gator on the Mac to manage these integrations.
+                    </Text>
+                </Stack>
+            </Box>
+        );
+    }
 
     const onCreate = async (input: CreateWebhookInput): Promise<void> => {
         try {
@@ -226,10 +234,7 @@ export const ApiLayout = (): React.JSX.Element => {
             if (!contract) throw new Error('invalid OpenAPI document');
             const serialized = JSON.stringify(contract, null, 2);
             if (typeof serialized !== 'string') throw new Error('invalid OpenAPI document');
-            objectUrl = URL.createObjectURL(new Blob(
-                [`${serialized}\n`],
-                { type: 'application/json' }
-            ));
+            objectUrl = URL.createObjectURL(new Blob([`${serialized}\n`], { type: 'application/json' }));
             const link = document.createElement('a');
             link.href = objectUrl;
             link.download = 'gator-openapi.json';
@@ -279,13 +284,15 @@ export const ApiLayout = (): React.JSX.Element => {
                                 </ActionIcon>
                             </Popover.Target>
                             <Popover.Dropdown>
-                                <Text fw={600} mb="xs">Information</Text>
+                                <Text fw={600} mb="xs">
+                                    Information
+                                </Text>
                                 <Box>
                                     <Text>
-                                        Learn how you can interact with the API to automate and orchestrate iMessage-related
-                                        actions. Our REST API gives you access to the underlying iMessage API in a
-                                        more succinct and easy to digest way. We also offer webhooks so you can receive
-                                        callbacks from the server.
+                                        Learn how you can interact with the API to automate and orchestrate
+                                        iMessage-related actions. Our REST API gives you access to the underlying
+                                        iMessage API in a more succinct and easy to digest way. We also offer webhooks
+                                        so you can receive callbacks from the server.
                                     </Text>
                                 </Box>
                             </Popover.Dropdown>
@@ -293,8 +300,8 @@ export const ApiLayout = (): React.JSX.Element => {
                     </Flex>
                     <Divider orientation="horizontal" />
                     <Text>
-                        Gator offers a high-level REST API to interact with the server, as well as iMessage itself.
-                        With the API, you'll be able to send messages, fetch messages, filter chats, and more! To see what
+                        Gator offers a high-level REST API to interact with the server, as well as iMessage itself. With
+                        the API, you'll be able to send messages, fetch messages, filter chats, and more! To see what
                         else you can do in the API, please see the documentation below:
                     </Text>
                     <Box style={{ flex: 1 }} />
@@ -310,11 +317,13 @@ export const ApiLayout = (): React.JSX.Element => {
                         aria-busy={docsLoading}
                         tabIndex={-1}
                     >
-                        <Text fw={600} fz="lg">Current local API contract</Text>
+                        <Text fw={600} fz="lg">
+                            Current local API contract
+                        </Text>
                         <Text fz="sm" c="dimmed" my="xs">
-                            Download the OpenAPI 3.0 document generated by this running server. It includes the
-                            registry operations and reviewed binary, multipart, health, and OAuth routes, and is
-                            available only inside this packaged local admin UI.
+                            Download the OpenAPI 3.0 document generated by this running server. It includes the registry
+                            operations and reviewed binary, multipart, health, and OAuth routes, and is available only
+                            inside this packaged local admin UI.
                         </Text>
                         <Button
                             type="button"
@@ -325,13 +334,7 @@ export const ApiLayout = (): React.JSX.Element => {
                             Download OpenAPI JSON
                         </Button>
                         {docsError ? (
-                            <Text
-                                ref={docsErrorRef}
-                                role="alert"
-                                tabIndex={-1}
-                                c={DARK_SEMANTIC_COLORS.error}
-                                mt="xs"
-                            >
+                            <Text ref={docsErrorRef} role="alert" tabIndex={-1} c={DARK_SEMANTIC_COLORS.error} mt="xs">
                                 {docsError}
                             </Text>
                         ) : null}
@@ -363,12 +366,14 @@ export const ApiLayout = (): React.JSX.Element => {
                                 </ActionIcon>
                             </Popover.Target>
                             <Popover.Dropdown>
-                                <Text fw={600} mb="xs">Information</Text>
+                                <Text fw={600} mb="xs">
+                                    Information
+                                </Text>
                                 <Box>
                                     <Text>
-                                        Any webhooks registered here will receive a POST request whenever an iMessage event
-                                        occurs. The body of the POST request will be a JSON payload containing the type of
-                                        event and the event data.
+                                        Any webhooks registered here will receive a POST request whenever an iMessage
+                                        event occurs. The body of the POST request will be a JSON payload containing the
+                                        type of event and the event data.
                                     </Text>
                                 </Box>
                             </Popover.Dropdown>
@@ -403,14 +408,22 @@ export const ApiLayout = (): React.JSX.Element => {
                     </Box>
                     <Box style={{ flex: 1 }} />
 
-                    {emptyContent ? <Flex justify="center" mt={20}>{emptyContent}</Flex> : null}
+                    {emptyContent ? (
+                        <Flex justify="center" mt={20}>
+                            {emptyContent}
+                        </Flex>
+                    ) : null}
                     {deletingId ? <Text role="status">Deleting webhook…</Text> : null}
                     {!isLoading && !loadError && webhooks.length > 0 ? (
                         <WebhooksTable
                             webhooks={webhooks}
-                            onEdit={deletingId ? undefined : webhook => {
-                                openWebhookDialog(webhook);
-                            }}
+                            onEdit={
+                                deletingId
+                                    ? undefined
+                                    : webhook => {
+                                          openWebhookDialog(webhook);
+                                      }
+                            }
                             onDelete={deletingId ? undefined : openDeleteConfirmation}
                         />
                     ) : null}
@@ -420,9 +433,11 @@ export const ApiLayout = (): React.JSX.Element => {
             <ConfirmationDialog
                 modalRef={confirmationRef}
                 title="Delete webhook?"
-                body={pendingDelete
-                    ? `Delete the webhook for ${pendingDelete.url}? It will stop receiving events immediately.`
-                    : ''}
+                body={
+                    pendingDelete
+                        ? `Delete the webhook for ${pendingDelete.url}? It will stop receiving events immediately.`
+                        : ''
+                }
                 acceptText="Delete"
                 acceptError="The webhook could not be deleted. Please try again."
                 isOpen={pendingDelete !== null}

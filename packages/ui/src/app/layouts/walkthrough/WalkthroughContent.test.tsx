@@ -386,9 +386,8 @@ describe("walkthrough content", () => {
 
         expect(screen.getByText(/Zrok uses the v2 profile already enrolled on this Mac/)).toBeInTheDocument();
         expect(screen.getByText(/Gator creates open public shares only/)).toBeInTheDocument();
-        expect(
-            screen.getByText(/does not request, use, or forward saved legacy enrollment tokens/)
-        ).toBeInTheDocument();
+        expect(screen.getByText(/provider-assigned URL is.*not reserved.*may change/s)).toBeInTheDocument();
+        expect(screen.getByText(/never requests or stores an enrollment token/)).toBeInTheDocument();
         expect(screen.getByText(/does not alter names in your profile/)).toBeInTheDocument();
         expect(screen.queryByRole("checkbox", { name: /reserved/i })).not.toBeInTheDocument();
         expect(screen.queryByRole("textbox", { name: /reserved/i })).not.toBeInTheDocument();
@@ -405,6 +404,15 @@ describe("walkthrough content", () => {
             screen.getByText(
                 "The permission check below reports this Mac's current status. Full Disk Access must pass before " +
                     "Gator can read or serve iMessage data.",
+                { exact: true }
+            )
+        ).toBeInTheDocument();
+        expect(
+            screen.getByText(
+                "Contacts access is optional and requested separately. After setup, open Contacts in this desktop " +
+                    "app, choose Permissions > Request Permission, and approve the macOS prompt. If access was denied, " +
+                    "enable Gator in System Settings > Privacy & Security > Contacts, then refresh the status. Phones " +
+                    "and remote browsers cannot open this Mac privacy prompt.",
                 { exact: true }
             )
         ).toBeInTheDocument();

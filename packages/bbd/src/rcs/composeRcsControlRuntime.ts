@@ -55,7 +55,7 @@ export function composeRcsControlRuntime(options: RcsControlRuntimeOptions): Rcs
         options.phoneEpochGate.close();
         options.media.revoke();
     };
-    const clearPhoneEpochData = (phoneId: string): void => {
+    const clearPhoneEpochData = (phoneId: string, providerEpoch: string): void => {
         const mediaResult = options.media.clear();
         if (mediaResult.remaining.count !== 0 || mediaResult.remaining.size !== 0) {
             throw new Error("RCS decrypted-media cache is not empty after phone-epoch cleanup");
@@ -63,19 +63,20 @@ export function composeRcsControlRuntime(options: RcsControlRuntimeOptions): Rcs
         // A readable replacement marker is not enough to prove the pathname swap survived a
         // crash: directory fsync happens after rename. Any cleanup error keeps writers paused and
         // makes the reconciler repeat the complete scrub before opening this phone epoch.
-        options.cache.clearForPhoneEpoch(phoneId);
+        options.cache.clearForProviderEpoch(phoneId, providerEpoch);
     };
 
     const listener = new RcsListener({
         source: options.sidecar,
         enabled: options.enabled,
         identityReady: () => options.phoneEpochGate.isReady(),
-        acceptsPhone: phoneId => options.phoneEpochGate.acceptsPhone(phoneId),
+        acceptsIdentity: (phoneId, providerEpoch) => options.phoneEpochGate.acceptsIdentity(phoneId, providerEpoch),
         currentPhoneId: () => options.phoneEpochGate.currentPhoneId(),
+        currentProviderEpoch: () => options.phoneEpochGate.currentProviderEpoch(),
         cache: options.cache,
         fanout: options.fanout,
         notifyBridgeDown: options.notifyBridgeDown,
-        prefetchMedia: mediaId => options.media.prefetch(mediaId),
+        prefetchMedia: (messageId, mediaId, providerEpoch) => options.media.prefetch(messageId, mediaId, providerEpoch),
         logger: options.logger
     });
 
@@ -91,7 +92,7 @@ export function composeRcsControlRuntime(options: RcsControlRuntimeOptions): Rcs
         discoveryMinutes: options.discoveryMinutes,
         phoneEpochGate: {
             close: closePhoneEpoch,
-            open: phoneId => options.phoneEpochGate.open(phoneId)
+            open: (phoneId, providerEpoch) => options.phoneEpochGate.open(phoneId, providerEpoch)
         },
         onPhoneEpochReady: () => {
             listener.phoneEpochReady();
@@ -103,7 +104,7 @@ export function composeRcsControlRuntime(options: RcsControlRuntimeOptions): Rcs
                     )
                 );
         },
-        resetPhoneEpoch: phoneId =>
+        resetPhoneEpoch: (phoneId, providerEpoch) =>
             controlPlane.tryRunMaintenance(async () => {
                 const [senderResult, listenerResult] = await Promise.allSettled([
                     options.sender.pauseAndDrain(),
@@ -127,7 +128,7 @@ export function composeRcsControlRuntime(options: RcsControlRuntimeOptions): Rcs
                 options.cache.pauseConversationWrites();
                 // Media goes first because clear() retires its fetch generation. If either erase
                 // fails, keep every writer paused so old and new phone namespaces cannot mix.
-                clearPhoneEpochData(phoneId);
+                clearPhoneEpochData(phoneId, providerEpoch);
 
                 let cacheResumed = true;
                 try {
@@ -149,7 +150,7 @@ export function composeRcsControlRuntime(options: RcsControlRuntimeOptions): Rcs
                 }
             }),
         onRecovered: (message, isNew) => listener.fanoutRecovered(message, isNew),
-        prefetchMedia: mediaId => options.media.prefetch(mediaId),
+        prefetchMedia: (messageId, mediaId, providerEpoch) => options.media.prefetch(messageId, mediaId, providerEpoch),
         logger: options.logger
     });
 
@@ -177,10 +178,10 @@ export function composeRcsControlRuntime(options: RcsControlRuntimeOptions): Rcs
         name: "rcs-phone-identity-bootstrap",
         async start() {
             closePhoneEpoch();
-            await reconciler.establishInitialPhoneEpoch(async phoneId => {
+            await reconciler.establishInitialPhoneEpoch(async (phoneId, providerEpoch) => {
                 // No listener, reconciler timer, sender admission, or control admission has
                 // started yet, so startup can scrub both stores without entering the live gate.
-                clearPhoneEpochData(phoneId);
+                clearPhoneEpochData(phoneId, providerEpoch);
                 return true;
             });
         },

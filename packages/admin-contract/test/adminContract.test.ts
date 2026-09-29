@@ -207,7 +207,9 @@ const retiredConfigValues = {
     zrokReserveTunnel: true,
     zrok_reserve_tunnel: false,
     zrokReservedName: "PRIVATE_LEGACY_ZROK_NAME_CANARY",
-    zrok_reserved_name: "PRIVATE_LEGACY_ZROK_NAME_ALIAS_CANARY"
+    zrok_reserved_name: "PRIVATE_LEGACY_ZROK_NAME_ALIAS_CANARY",
+    zrokToken: "PRIVATE_LEGACY_ZROK_TOKEN_CANARY",
+    zrok_token: "PRIVATE_LEGACY_ZROK_TOKEN_ALIAS_CANARY"
 } as const;
 type RetiredConfigKey = keyof typeof retiredConfigValues;
 const retiredConfigKeys = Object.keys(retiredConfigValues) as RetiredConfigKey[];
@@ -223,7 +225,7 @@ const nonResultConfigPatchKeys = [
     "message_backup_smb_password"
 ] as const satisfies readonly (keyof ConfigPatch)[];
 
-const runtimeOnlyConfigPatchKeys = ["enableZrok", "enable_zrok", "zrokToken", "zrok_token"] as const;
+const runtimeOnlyConfigPatchKeys = ["enableZrok", "enable_zrok"] as const;
 const unadvertisedRuntimeOnlyConfigPatchKeys: readonly Exclude<
     (typeof runtimeOnlyConfigPatchKeys)[number],
     keyof ConfigPatch
@@ -1170,11 +1172,11 @@ test("admin single-device removal is strict and the client binds the result to t
 });
 
 test("config patch key families explicitly and uniquely cover the frozen update surface", () => {
-    assert.equal(CONFIG_PATCH_KEY_FAMILIES.length, 52);
+    assert.equal(CONFIG_PATCH_KEY_FAMILIES.length, 51);
 
     const pairedFamilies = CONFIG_PATCH_KEY_FAMILIES.filter(family => family.alias !== null);
     const spellingIndependentFamilies = CONFIG_PATCH_KEY_FAMILIES.filter(family => family.alias === null);
-    assert.equal(pairedFamilies.length, 50);
+    assert.equal(pairedFamilies.length, 49);
     assert.deepEqual(spellingIndependentFamilies, [
         { canonical: "notifications", alias: null },
         { canonical: "password", alias: null }
@@ -1195,7 +1197,7 @@ test("config patch key families explicitly and uniquely cover the frozen update 
     const physicalKeys = CONFIG_PATCH_KEY_FAMILIES.flatMap(family =>
         family.alias === null ? [family.canonical] : [family.canonical, family.alias]
     );
-    assert.equal(physicalKeys.length, 102);
+    assert.equal(physicalKeys.length, 100);
     assert.equal(new Set(physicalKeys).size, physicalKeys.length, "every physical key appears once");
     assert.deepEqual([...physicalKeys].sort(), [...ACCEPTED_CONFIG_PATCH_KEYS].sort());
 
@@ -1207,8 +1209,7 @@ test("config patch key families explicitly and uniquely cover the frozen update 
                 "setupState",
                 "cloudflareDdnsApiToken",
                 "messageBackupSmbPassword",
-                "enableZrok",
-                "zrokToken"
+                "enableZrok"
             ] as const
         ).map(key => familyByCanonical.get(key)),
         [
@@ -1216,17 +1217,16 @@ test("config patch key families explicitly and uniquely cover the frozen update 
             { canonical: "setupState", alias: "setup_state" },
             { canonical: "cloudflareDdnsApiToken", alias: "cloudflare_ddns_api_token" },
             { canonical: "messageBackupSmbPassword", alias: "message_backup_smb_password" },
-            { canonical: "enableZrok", alias: "enable_zrok" },
-            { canonical: "zrokToken", alias: "zrok_token" }
+            { canonical: "enableZrok", alias: "enable_zrok" }
         ],
-        "metadata, secret, and runtime Zrok families remain explicit"
+        "metadata, active secrets, and runtime Zrok enablement families remain explicit"
     );
 });
 
 test("config schemas expose the exact finite update surface while keeping legacy reads open", async () => {
     assert.deepEqual(GetConfigInputSchema.parse({ legacy_query: true }), { legacy_query: true });
     assert.equal(Object.keys(SanitizedConfigResultSchema.shape).length, 92);
-    assert.equal(ACCEPTED_CONFIG_PATCH_KEYS.length, 102);
+    assert.equal(ACCEPTED_CONFIG_PATCH_KEYS.length, 100);
     assert.equal(new Set(ACCEPTED_CONFIG_PATCH_KEYS).size, ACCEPTED_CONFIG_PATCH_KEYS.length);
     assert.equal(configPatchTypeIsCoveredByTable, true);
     assert.deepEqual(unadvertisedRuntimeOnlyConfigPatchKeys, runtimeOnlyConfigPatchKeys);
@@ -1279,8 +1279,6 @@ test("config schemas expose the exact finite update surface while keeping legacy
         message_backup_smb_password: "PRIVATE_SMB_ALIAS_CANARY",
         enableZrok: true,
         enable_zrok: false,
-        zrokToken: "PRIVATE_ZROK_CANONICAL_CANARY",
-        zrok_token: "PRIVATE_ZROK_ALIAS_CANARY",
         notifications: {
             defaultProvider: "fcm",
             fcm: {
@@ -1322,6 +1320,12 @@ test("config schemas expose the exact finite update surface while keeping legacy
 
     assert.deepEqual(retiredConfigPatchKeysAreAbsent, retiredConfigKeys);
     for (const retiredKey of retiredConfigKeys) {
+        assert.equal(isAcceptedConfigPatchKey(retiredKey), false, `${retiredKey}: absent from accepted keys`);
+        assert.equal(
+            hasOnlyAcceptedConfigPatchKeys({ [retiredKey]: undefined }),
+            false,
+            `${retiredKey}: a retired tombstone is not accepted`
+        );
         assert.equal(
             SanitizedConfigResultSchema.safeParse({
                 ...SANITIZED_CONFIG_FIXTURE,
@@ -1330,22 +1334,26 @@ test("config schemas expose the exact finite update surface while keeping legacy
             false,
             retiredKey
         );
-        assert.equal(
-            UpdateConfigInputSchema.safeParse({
+        for (const value of [retiredConfigValues[retiredKey], undefined]) {
+            const rejected = UpdateConfigInputSchema.safeParse({
                 setup_state: "complete",
-                [retiredKey]: retiredConfigValues[retiredKey]
-            }).success,
-            false,
-            retiredKey
-        );
-        assert.equal(
-            UpdateConfigInputSchema.safeParse({
-                setup_state: "complete",
-                [retiredKey]: undefined
-            }).success,
-            false,
-            `${retiredKey}: explicit undefined remains a rejected own property`
-        );
+                [retiredKey]: value
+            });
+            assert.equal(rejected.success, false, `${retiredKey}: every own retired value rejects`);
+            if (!rejected.success) {
+                assert.deepEqual(
+                    rejected.error.issues,
+                    [
+                        {
+                            code: "custom",
+                            path: [retiredKey],
+                            message: "Retired fields cannot be updated through configuration"
+                        }
+                    ],
+                    `${retiredKey}: retirement is explicit rather than an unknown-key fallback`
+                );
+            }
+        }
     }
 
     for (const secretField of [
@@ -1353,9 +1361,7 @@ test("config schemas expose the exact finite update surface while keeping legacy
         "cloudflareDdnsApiToken",
         "cloudflare_ddns_api_token",
         "messageBackupSmbPassword",
-        "message_backup_smb_password",
-        "zrokToken",
-        "zrok_token"
+        "message_backup_smb_password"
     ]) {
         assert.equal(
             SanitizedConfigResultSchema.safeParse({
@@ -1882,8 +1888,6 @@ test("config client preserves reviewed private keys while detaching input and fu
         setup_state: "complete" as const,
         enableZrok: true,
         enable_zrok: false,
-        zrokToken: "PRIVATE_ZROK_CANONICAL_TOKEN_BEFORE_CALL",
-        zrok_token: "PRIVATE_ZROK_TOKEN_BEFORE_CALL",
         notifications: {
             defaultProvider: "fcm",
             fcm: {
@@ -1906,8 +1910,6 @@ test("config client preserves reviewed private keys while detaching input and fu
         setup_state: "complete",
         enableZrok: true,
         enable_zrok: false,
-        zrokToken: "PRIVATE_ZROK_CANONICAL_TOKEN_BEFORE_CALL",
-        zrok_token: "PRIVATE_ZROK_TOKEN_BEFORE_CALL",
         notifications: {
             defaultProvider: "fcm",
             fcm: {
@@ -2771,8 +2773,12 @@ test("statistics snapshots are exact, relational, detached, and non-reflective",
         { ...STATISTICS_SNAPSHOT_FIXTURE, after: Number.MAX_SAFE_INTEGER + 1 },
         { ...STATISTICS_SNAPSHOT_FIXTURE, after: 1.5 },
         { ...STATISTICS_SNAPSHOT_FIXTURE, messageCount: -1 },
+        { ...STATISTICS_SNAPSHOT_FIXTURE, chatCount: 1.5 },
+        { ...STATISTICS_SNAPSHOT_FIXTURE, handleCount: -1 },
+        { ...STATISTICS_SNAPSHOT_FIXTURE, attachmentCount: Number.MAX_SAFE_INTEGER + 1 },
         { ...STATISTICS_SNAPSHOT_FIXTURE, imageCount: Number.MAX_SAFE_INTEGER + 1 },
         { ...STATISTICS_SNAPSHOT_FIXTURE, videoCount: 1.5 },
+        { ...STATISTICS_SNAPSHOT_FIXTURE, locationCount: -1 },
         { ...STATISTICS_SNAPSHOT_FIXTURE, topGroup: "g".repeat(2_049) },
         { ...STATISTICS_SNAPSHOT_FIXTURE, bestFriend: "f".repeat(2_049) },
         { ...STATISTICS_SNAPSHOT_FIXTURE, privateCanary: "PRIVATE_STATS_OUTPUT_CANARY" }
@@ -3580,6 +3586,50 @@ test("chat query schemas preserve legacy parsing and narrow the scheduling hydra
         ]
     };
     assert.deepEqual(QueryChatsResultSchema.parse(fullHydration), fullHydration);
+    const rcsProviderEpoch = `gpe1_${"A".repeat(43)}`;
+    const rcsAttachment = {
+        guid: `rcs-media-g1.${rcsProviderEpoch}.bWVzc2FnZQ.bWVkaWE`,
+        providerEpoch: rcsProviderEpoch,
+        uti: null,
+        mimeType: "image/png",
+        transferName: "image.png",
+        totalBytes: 4,
+        isSticker: false,
+        hideAttachment: false,
+        height: null,
+        width: null
+    };
+    const rcsHydration = {
+        chats: [
+            {
+                guid: `RCS;-;g1.${rcsProviderEpoch}.Y29udmVyc2F0aW9u`,
+                providerEpoch: rcsProviderEpoch,
+                chatIdentifier: "+15550002222",
+                displayName: null,
+                style: 45,
+                isArchived: false,
+                groupId: null,
+                lastMessage: {
+                    ...fullLastMessage,
+                    guid: `rcs-g1.${rcsProviderEpoch}.bWVzc2FnZQ`,
+                    providerEpoch: rcsProviderEpoch,
+                    messagePartTopology: undefined,
+                    messageSummaryInfo: undefined,
+                    isScheduled: undefined,
+                    attachments: [rcsAttachment]
+                }
+            }
+        ]
+    };
+    assert.deepEqual(QueryChatsResultSchema.parse(rcsHydration), rcsHydration);
+    for (const malformedEpoch of [`gpe1_${"A".repeat(42)}`, `gpe1_${"A".repeat(42)}B`]) {
+        assert.equal(
+            QueryChatsResultSchema.safeParse({
+                chats: [{ ...rcsHydration.chats[0]!, providerEpoch: malformedEpoch }]
+            }).success,
+            false
+        );
+    }
     const retractedAttachment = {
         guid: "attachment-guid",
         uti: "public.data",

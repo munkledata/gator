@@ -8,6 +8,7 @@ import type { Logger } from "../core/logger";
 import { formatSafeErrorMetadata } from "../core/safeError";
 import type { HealthStatus, Service } from "../core/lifecycle";
 import { discardOutboundResponse, readBoundedResponseText } from "../networking/outboundRequest";
+import { isRcsProviderEpoch } from "./rcsProviderIdentity";
 
 /** The default loopback port the sidecar binds when none is configured. */
 const DEFAULT_PORT = 8099;
@@ -66,6 +67,7 @@ export interface RcsSidecarStatus {
     connected: boolean;
     state: string;
     phoneID?: string;
+    providerEpoch?: string;
     lastPhoneResponse?: string;
     phoneResponding?: boolean;
     browserActive?: boolean;
@@ -297,14 +299,7 @@ function finiteCookieApplyDeadline(value: number | undefined): number {
     return Math.min(value!, MAX_COOKIE_APPLY_TIMEOUT_MS);
 }
 
-const RCS_SIDECAR_STATES = new Set([
-    "idle",
-    "awaiting_cookies",
-    "pairing",
-    "awaiting_emoji",
-    "paired",
-    "failed"
-]);
+const RCS_SIDECAR_STATES = new Set(["idle", "awaiting_cookies", "pairing", "awaiting_emoji", "paired", "failed"]);
 
 interface OwnDataValue {
     present: boolean;
@@ -349,6 +344,7 @@ function validatedSidecarStatus(value: unknown): RcsSidecarStatus | null {
         };
         for (const [key, type] of [
             ["phoneID", "string"],
+            ["providerEpoch", "string"],
             ["lastPhoneResponse", "string"],
             ["phoneResponding", "boolean"],
             ["browserActive", "boolean"]
@@ -359,6 +355,7 @@ function validatedSidecarStatus(value: unknown): RcsSidecarStatus | null {
             if (typeof field.value !== type) return null;
             Object.assign(status, { [key]: field.value });
         }
+        if (status.providerEpoch !== undefined && !isRcsProviderEpoch(status.providerEpoch)) return null;
         return status;
     } catch {
         return null;
@@ -431,7 +428,7 @@ export class RcsSidecarService implements Service {
      * credentials and must never touch disk here (the child owns the durable session file);
      * the refresh LaunchAgent re-delivers them every 15 min anyway, so losing them on a
      * daemon restart costs at most one scheduled read.
-    */
+     */
     #pendingCookies: string | null = null;
     /** Invalidates an in-flight replay so unpair cannot be followed by a late re-stage. */
     #pendingCookiesGeneration = 0;
@@ -649,7 +646,7 @@ export class RcsSidecarService implements Service {
 
         const onOut = (source: "stdout" | "stderr", chunk: unknown): void => {
             const output = typeof chunk === "string" ? chunk : Buffer.isBuffer(chunk) ? chunk.toString("utf8") : "";
-            const lines = output.split(/\r\n|\r|\n/).filter((line) => /\S/.test(line)).length;
+            const lines = output.split(/\r\n|\r|\n/).filter(line => /\S/.test(line)).length;
             if (lines === 0) return;
 
             // Child output is untrusted and may contain credentials or message bodies. Retain only
@@ -657,12 +654,12 @@ export class RcsSidecarService implements Service {
             const severity = /\bFTL\b|\bfatal\b/i.test(output)
                 ? "fatal"
                 : /\bERR\b|\berror\b/i.test(output)
-                ? "error"
-                : /\bWRN\b|\bwarn(?:ing)?\b/i.test(output)
-                ? "warn"
-                : source === "stderr"
-                ? "warn"
-                : "info";
+                  ? "error"
+                  : /\bWRN\b|\bwarn(?:ing)?\b/i.test(output)
+                    ? "warn"
+                    : source === "stderr"
+                      ? "warn"
+                      : "info";
             this.#logSafely(
                 severity === "info" ? "info" : "warn",
                 () =>
@@ -671,15 +668,15 @@ export class RcsSidecarService implements Service {
                     )} lines=${lines}`
             );
         };
-        child.stdout?.on("data", (chunk) => onOut("stdout", chunk));
-        child.stderr?.on("data", (chunk) => onOut("stderr", chunk));
+        child.stdout?.on("data", chunk => onOut("stdout", chunk));
+        child.stderr?.on("data", chunk => onOut("stderr", chunk));
 
         // `error` alone is not proof that an already-running OS process exited. Node follows a
         // spawn failure with `close`, while a kill/send error can leave the process alive. Only
         // `exit`/`close` release ownership; the first one wins and its duplicate is harmless.
-        child.on("error", (error) => this.#handleRunError(run, error));
-        child.on("exit", (code) => this.#settleRun(run, "exited", formatSafeErrorMetadata({ exitCode: code })));
-        child.on("close", (code) => this.#settleRun(run, "closed", formatSafeErrorMetadata({ exitCode: code })));
+        child.on("error", error => this.#handleRunError(run, error));
+        child.on("exit", code => this.#settleRun(run, "exited", formatSafeErrorMetadata({ exitCode: code })));
+        child.on("close", code => this.#settleRun(run, "closed", formatSafeErrorMetadata({ exitCode: code })));
 
         this.#startHealthPoll();
     }
@@ -788,7 +785,8 @@ export class RcsSidecarService implements Service {
             run.settled ||
             run.intentionalStop ||
             this.#stopped
-        ) return;
+        )
+            return;
         const generation = this.#pendingCookiesGeneration;
         this.#pendingCookies = null;
         this.#cancelCookieReplay(undefined, false);
@@ -800,7 +798,8 @@ export class RcsSidecarService implements Service {
             run.settled ||
             run.intentionalStop ||
             this.#stopped
-        ) return;
+        )
+            return;
         const replay: ActiveCookieReplay = {
             run,
             generation,
@@ -820,14 +819,9 @@ export class RcsSidecarService implements Service {
             .then(() => {
                 const replayCookies = replay.cookies;
                 if (!this.#ownsCookieReplay(replay) || replayCookies === null) return false;
-                return apply(
-                    this.baseUrl(),
-                    this.#secret,
-                    replayCookies,
-                    replay.controller.signal
-                ).then(() => true);
+                return apply(this.baseUrl(), this.#secret, replayCookies, replay.controller.signal).then(() => true);
             })
-            .then((applied) => {
+            .then(applied => {
                 if (!applied || !this.#ownsCookieReplay(replay)) return;
                 this.#releaseCookieReplay(replay, false, false);
                 this.#logSafely("info", () => "rcs sidecar revived — applied the staged cookies");
@@ -844,10 +838,7 @@ export class RcsSidecarService implements Service {
         try {
             this.#deps.onFault?.(fault);
         } catch (error) {
-            this.#logSafely(
-                "debug",
-                () => `rcs sidecar onFault sink failed; ${formatSafeErrorMetadata(error)}`
-            );
+            this.#logSafely("debug", () => `rcs sidecar onFault sink failed; ${formatSafeErrorMetadata(error)}`);
         }
     }
 
@@ -858,10 +849,7 @@ export class RcsSidecarService implements Service {
      */
     #startHealthPoll(): void {
         if (!this.#healthTimer) {
-            this.#healthTimer = setInterval(
-                () => this.#admitStatusProbe(),
-                this.#deps.healthPollMs ?? HEALTH_POLL_MS
-            );
+            this.#healthTimer = setInterval(() => this.#admitStatusProbe(), this.#deps.healthPollMs ?? HEALTH_POLL_MS);
             this.#healthTimer.unref?.();
         }
         // Every child generation gets a prompt probe, including crash replacements that reuse the
@@ -940,19 +928,11 @@ export class RcsSidecarService implements Service {
                 this.clearStagedCookies();
             }
         } catch (error) {
-            if (
-                lease.controller.signal.aborted ||
-                !this.#ownsRun(run) ||
-                run.intentionalStop ||
-                this.#stopped
-            ) {
+            if (lease.controller.signal.aborted || !this.#ownsRun(run) || run.intentionalStop || this.#stopped) {
                 return;
             }
             this.#lastStatusResponsive = false;
-            this.#logSafely(
-                "debug",
-                () => `rcs sidecar /status poll failed; ${formatSafeErrorMetadata(error)}`
-            );
+            this.#logSafely("debug", () => `rcs sidecar /status poll failed; ${formatSafeErrorMetadata(error)}`);
         } finally {
             if (lease.deadline) clearTimeout(lease.deadline);
             lease.deadline = null;
@@ -985,7 +965,7 @@ export class RcsSidecarService implements Service {
         if (this.#stopped || this.#restartTimer) return;
 
         const now = this.#now();
-        this.#restartTimes = this.#restartTimes.filter((t) => now - t < RESTART_WINDOW_MS);
+        this.#restartTimes = this.#restartTimes.filter(t => now - t < RESTART_WINDOW_MS);
 
         // ONCE ON THE SLOW LADDER, STAY THERE until a live /status proves the child is healthy.
         // Without the `#onSlowLadder ||` term this oscillates instead of escalating: the first
@@ -1018,8 +998,7 @@ export class RcsSidecarService implements Service {
         } else {
             const idx = Math.min(this.#restartTimes.length, BURST_BACKOFF_MS.length - 1);
             delay = (
-                this.#deps.restartDelayMs ??
-                ((n) => BURST_BACKOFF_MS[Math.min(n, BURST_BACKOFF_MS.length - 1)] ?? 10_000)
+                this.#deps.restartDelayMs ?? (n => BURST_BACKOFF_MS[Math.min(n, BURST_BACKOFF_MS.length - 1)] ?? 10_000)
             )(this.#restartTimes.length);
             this.#restartTimes.push(now);
             this.#logSafely(
@@ -1034,11 +1013,8 @@ export class RcsSidecarService implements Service {
         this.#restartTimer = setTimeout(() => {
             this.#restartTimer = null;
             if (this.#stopped) return;
-            void this.start().catch((error) =>
-                this.#logSafely(
-                    "warn",
-                    () => `rcs sidecar restart failed; ${formatSafeErrorMetadata(error)}`
-                )
+            void this.start().catch(error =>
+                this.#logSafely("warn", () => `rcs sidecar restart failed; ${formatSafeErrorMetadata(error)}`)
             );
         }, delay);
         this.#restartTimer.unref?.();
@@ -1096,16 +1072,10 @@ export class RcsSidecarService implements Service {
     async #stopRun(run: ActiveRun): Promise<void> {
         const termSent = this.#signal(run.child, "SIGTERM");
         let exited = termSent
-            ? await this.#waitForExit(
-                  run,
-                  finiteProcessDeadline(this.#deps.stopGraceMs, DEFAULT_STOP_GRACE_MS)
-              )
+            ? await this.#waitForExit(run, finiteProcessDeadline(this.#deps.stopGraceMs, DEFAULT_STOP_GRACE_MS))
             : run.settled;
         if (!exited) {
-            this.#logSafely(
-                "warn",
-                () => "rcs sidecar stop escalating; signal=SIGKILL result=grace_expired"
-            );
+            this.#logSafely("warn", () => "rcs sidecar stop escalating; signal=SIGKILL result=grace_expired");
             this.#signal(run.child, "SIGKILL");
             exited = await this.#waitForExit(
                 run,

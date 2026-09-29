@@ -380,9 +380,11 @@ test("test notification is local-admin-only with a strict secret-free result", a
 });
 
 test("server-info advertises RCS only when it is enabled and the sidecar command is available", async () => {
+    const providerEpoch = `gpe1_${"A".repeat(43)}`;
     const serverInfo = (enabled: boolean, available: boolean) =>
         contractOperations(new InMemoryConfigStore({ rcsEnabled: enabled }), {
-            rcsAvailable: () => available
+            rcsAvailable: () => available,
+            rcsProviderEpoch: () => (enabled && available ? providerEpoch : undefined)
         }).find(operation => operation.name === "server-info")!;
 
     const unavailable = await executeOperation(
@@ -403,10 +405,68 @@ test("server-info advertises RCS only when it is enabled and the sidecar command
         { logger: quietLogger },
         auth
     );
+    const malformedEpoch = await executeOperation(
+        contractOperations(new InMemoryConfigStore({ rcsEnabled: true }), {
+            rcsAvailable: () => true,
+            rcsProviderEpoch: () => `gpe1_${"A".repeat(42)}B`
+        }).find(operation => operation.name === "server-info")!,
+        { input: {}, credential: "shared-password" },
+        { logger: quietLogger },
+        auth
+    );
+    const throwingEpoch = await executeOperation(
+        contractOperations(new InMemoryConfigStore({ rcsEnabled: true }), {
+            rcsAvailable: () => true,
+            rcsProviderEpoch: () => {
+                throw new Error("PRIVATE_PROVIDER_EPOCH_CANARY");
+            }
+        }).find(operation => operation.name === "server-info")!,
+        { input: {}, credential: "shared-password" },
+        { logger: quietLogger },
+        auth
+    );
 
     assert.equal((unavailable.data as { rcs?: boolean }).rcs, false);
     assert.equal((available.data as { rcs?: boolean }).rcs, true);
     assert.equal((disabled.data as { rcs?: boolean }).rcs, false);
+    for (const result of [unavailable, available, disabled, malformedEpoch, throwingEpoch]) {
+        assert.equal(
+            (result.data as { supports_rcs_epoch_qualified_ids?: boolean }).supports_rcs_epoch_qualified_ids,
+            true
+        );
+    }
+    assert.equal((unavailable.data as { rcs_provider_epoch?: string | null }).rcs_provider_epoch, null);
+    assert.equal((available.data as { rcs_provider_epoch?: string | null }).rcs_provider_epoch, providerEpoch);
+    assert.equal((disabled.data as { rcs_provider_epoch?: string | null }).rcs_provider_epoch, null);
+    assert.equal((malformedEpoch.data as { rcs_provider_epoch?: string | null }).rcs_provider_epoch, null);
+    assert.equal((throwingEpoch.data as { rcs_provider_epoch?: string | null }).rcs_provider_epoch, null);
+});
+
+test("server-info advertises RCS send-attempt ownership only from a live durable-ledger probe", async () => {
+    const readCapability = async (supportsRcsSendAttemptOwnership?: () => boolean): Promise<boolean | undefined> => {
+        const operation = contractOperations(new InMemoryConfigStore(), {
+            supportsRcsSendAttemptOwnership
+        }).find(candidate => candidate.name === "server-info")!;
+        const response = await executeOperation(
+            operation,
+            { input: {}, credential: "shared-password" },
+            { logger: quietLogger },
+            auth
+        );
+        assert.equal(response.status, 200);
+        return (response.data as { supports_rcs_send_attempt_ownership?: boolean }).supports_rcs_send_attempt_ownership;
+    };
+
+    assert.equal(await readCapability(), false, "missing durability ownership fails closed");
+    assert.equal(await readCapability(() => false), false);
+    assert.equal(await readCapability(() => true), true);
+    assert.equal(
+        await readCapability(() => {
+            throw new Error("PRIVATE_DURABILITY_PROBE_CANARY");
+        }),
+        false,
+        "a failed live probe cannot advertise retry ownership"
+    );
 });
 
 test("server-info keeps broad iMessage mutations closed while reporting narrow live capabilities", async () => {
@@ -418,7 +478,21 @@ test("server-info keeps broad iMessage mutations closed while reporting narrow l
         supportsIMessageAttachmentCaptionUpload?: () => boolean,
         supportsIMessageReactions?: () => boolean,
         supportsIMessageScheduledAttachment?: () => boolean,
-        supportsIMessageVoiceUpload?: () => boolean
+        supportsIMessageVoiceUpload?: () => boolean,
+        supportsIMessageContact?: () => boolean,
+        supportsIMessageReplies?: () => boolean,
+        supportsIMessageLocation?: () => boolean,
+        supportsIMessageEdit?: () => boolean,
+        supportsIMessageUnsend?: () => boolean,
+        supportsIMessageEffects?: () => boolean,
+        supportsIMessageGroupRename?: () => boolean,
+        supportsIMessageMentions?: () => boolean,
+        supportsIMessageGroupPhoto?: () => boolean,
+        supportsIMessageGroupParticipantAdd?: () => boolean,
+        supportsIMessageGroupParticipantRemove?: () => boolean,
+        supportsIMessageGroupLeave?: () => boolean,
+        supportsIMessageFormattedMessages?: () => boolean,
+        supportsIMessageRemoteDelete?: () => boolean
     ) =>
         executeOperation(
             contractOperations(new InMemoryConfigStore(), {
@@ -429,7 +503,21 @@ test("server-info keeps broad iMessage mutations closed while reporting narrow l
                 supportsIMessageAttachmentCaptionUpload,
                 supportsIMessageReactions,
                 supportsIMessageScheduledAttachment,
-                supportsIMessageVoiceUpload
+                supportsIMessageVoiceUpload,
+                supportsIMessageContact,
+                supportsIMessageReplies,
+                supportsIMessageLocation,
+                supportsIMessageEdit,
+                supportsIMessageUnsend,
+                supportsIMessageEffects,
+                supportsIMessageGroupRename,
+                supportsIMessageMentions,
+                supportsIMessageGroupPhoto,
+                supportsIMessageGroupParticipantAdd,
+                supportsIMessageGroupParticipantRemove,
+                supportsIMessageGroupLeave,
+                supportsIMessageFormattedMessages,
+                supportsIMessageRemoteDelete
             }).find(candidate => candidate.name === "server-info")!,
             { input: {}, credential: "shared-password" },
             { logger: quietLogger },
@@ -438,6 +526,20 @@ test("server-info keeps broad iMessage mutations closed while reporting narrow l
 
     const defaultsResponse = await executeServerInfo();
     const liveResponse = await executeServerInfo(
+        () => true,
+        () => true,
+        () => true,
+        () => true,
+        () => true,
+        () => true,
+        () => true,
+        () => true,
+        () => true,
+        () => true,
+        () => true,
+        () => true,
+        () => true,
+        () => true,
         () => true,
         () => true,
         () => true,
@@ -482,9 +584,23 @@ test("server-info keeps broad iMessage mutations closed while reporting narrow l
         supports_imessage_pdf_attachment_upload: boolean;
         supports_imessage_attachment_caption_upload: boolean;
         supports_imessage_reactions: boolean;
+        supports_imessage_effects: boolean;
+        supports_imessage_mentions: boolean;
+        supports_imessage_formatted_messages: boolean;
+        supports_imessage_group_rename: boolean;
+        supports_imessage_group_photo: boolean;
+        supports_imessage_group_participant_add: boolean;
+        supports_imessage_group_participant_remove: boolean;
+        supports_imessage_group_leave: boolean;
+        supports_imessage_replies: boolean;
+        supports_imessage_edit: boolean;
+        supports_imessage_unsend: boolean;
+        supports_imessage_remote_delete: boolean;
+        supports_imessage_location: boolean;
         supports_imessage_read_state: boolean;
         supports_imessage_typing: boolean;
         supports_imessage_scheduled_attachment: boolean;
+        supports_send_contact: boolean;
         supports_message_part_topology: boolean;
         supports_url_preview_proxy: boolean;
     };
@@ -497,9 +613,23 @@ test("server-info keeps broad iMessage mutations closed while reporting narrow l
     assert.equal(defaults.supports_imessage_pdf_attachment_upload, false);
     assert.equal(defaults.supports_imessage_attachment_caption_upload, false);
     assert.equal(defaults.supports_imessage_reactions, false);
+    assert.equal(defaults.supports_imessage_effects, false);
+    assert.equal(defaults.supports_imessage_mentions, false);
+    assert.equal(defaults.supports_imessage_formatted_messages, false);
+    assert.equal(defaults.supports_imessage_group_rename, false);
+    assert.equal(defaults.supports_imessage_group_photo, false);
+    assert.equal(defaults.supports_imessage_group_participant_add, false);
+    assert.equal(defaults.supports_imessage_group_participant_remove, false);
+    assert.equal(defaults.supports_imessage_group_leave, false);
+    assert.equal(defaults.supports_imessage_replies, false);
+    assert.equal(defaults.supports_imessage_edit, false);
+    assert.equal(defaults.supports_imessage_unsend, false);
+    assert.equal(defaults.supports_imessage_remote_delete, false);
+    assert.equal(defaults.supports_imessage_location, false);
     assert.equal(defaults.supports_imessage_read_state, false);
     assert.equal(defaults.supports_imessage_typing, false);
     assert.equal(defaults.supports_imessage_scheduled_attachment, false);
+    assert.equal(defaults.supports_send_contact, false);
     assert.equal(defaults.supports_message_part_topology, true);
     assert.equal(defaults.supports_url_preview_proxy, true);
 
@@ -511,8 +641,22 @@ test("server-info keeps broad iMessage mutations closed while reporting narrow l
     assert.equal(live.supports_imessage_pdf_attachment_upload, true);
     assert.equal(live.supports_imessage_attachment_caption_upload, true);
     assert.equal(live.supports_imessage_reactions, true);
+    assert.equal(live.supports_imessage_effects, true);
+    assert.equal(live.supports_imessage_mentions, true);
+    assert.equal(live.supports_imessage_formatted_messages, true);
+    assert.equal(live.supports_imessage_group_rename, true);
+    assert.equal(live.supports_imessage_group_photo, true);
+    assert.equal(live.supports_imessage_group_participant_add, true);
+    assert.equal(live.supports_imessage_group_participant_remove, true);
+    assert.equal(live.supports_imessage_group_leave, true);
+    assert.equal(live.supports_imessage_replies, true);
+    assert.equal(live.supports_imessage_edit, true);
+    assert.equal(live.supports_imessage_unsend, true);
+    assert.equal(live.supports_imessage_remote_delete, true);
+    assert.equal(live.supports_imessage_location, true);
     assert.equal(live.supports_imessage_typing, false);
     assert.equal(live.supports_imessage_scheduled_attachment, true);
+    assert.equal(live.supports_send_contact, true);
     assert.equal((imageOnlyResponse.data as typeof defaults).supports_imessage_pdf_attachment_upload, false);
     assert.equal((imageOnlyResponse.data as typeof defaults).supports_imessage_attachment_caption_upload, false);
     assert.equal((pdfWithoutImageResponse.data as typeof defaults).supports_imessage_pdf_attachment_upload, false);
@@ -530,14 +674,96 @@ test("server-info keeps broad iMessage mutations closed while reporting narrow l
     assert.equal((failedResponse.data as typeof defaults).supports_imessage_new_chat, false);
 });
 
-test("server-info reports read-only account status separately from retired iCloud alias access", async () => {
-    const serverInfo = (supportsIMessageAccountStatus?: () => boolean) =>
-        contractOperations(new InMemoryConfigStore(), { supportsIMessageAccountStatus })
-            .find(operation => operation.name === "server-info")!;
+test("server-info exposes FaceTime link creation only through its independent live capability", async () => {
     for (const [callback, expected] of [
         [undefined, false],
         [() => true, true],
-        [() => { throw new Error("status check failed"); }, false]
+        [
+            () => {
+                throw new Error("FaceTime link status failed");
+            },
+            false
+        ]
+    ] as const) {
+        const operation = contractOperations(new InMemoryConfigStore(), {
+            supportsFaceTimeLinkCreation: callback
+        }).find(candidate => candidate.name === "server-info")!;
+        const response = await executeOperation(
+            operation,
+            { input: {}, credential: "shared-password" },
+            { logger: quietLogger },
+            auth
+        );
+        assert.equal(response.status, 200);
+        assert.equal(
+            (response.data as { supports_facetime_link_creation: boolean }).supports_facetime_link_creation,
+            expected
+        );
+        assert.equal((response.data as { private_api: boolean }).private_api, false);
+    }
+});
+
+test("server-info exposes FaceTime call start only through its independent live capability", async () => {
+    for (const [callback, expected] of [
+        [undefined, false],
+        [() => true, true],
+        [
+            () => {
+                throw new Error("FaceTime call-start status failed");
+            },
+            false
+        ]
+    ] as const) {
+        const operation = contractOperations(new InMemoryConfigStore(), {
+            supportsFaceTimeCallStart: callback
+        }).find(candidate => candidate.name === "server-info")!;
+        const response = await executeOperation(
+            operation,
+            { input: {}, credential: "shared-password" },
+            { logger: quietLogger },
+            auth
+        );
+        assert.equal(response.status, 200);
+        assert.equal(
+            (response.data as { supports_facetime_call_start: boolean }).supports_facetime_call_start,
+            expected
+        );
+        assert.equal((response.data as { private_api: boolean }).private_api, false);
+    }
+});
+
+test("server-info exposes FaceTime answer and leave only through their independent live capabilities", async () => {
+    const operation = contractOperations(new InMemoryConfigStore(), {
+        supportsFaceTimeCallAnswer: () => true,
+        supportsFaceTimeCallLeave: () => {
+            throw new Error("FaceTime leave status failed");
+        }
+    }).find(candidate => candidate.name === "server-info")!;
+    const response = await executeOperation(
+        operation,
+        { input: {}, credential: "shared-password" },
+        { logger: quietLogger },
+        auth
+    );
+    assert.equal(response.status, 200);
+    assert.equal((response.data as { supports_facetime_call_answer: boolean }).supports_facetime_call_answer, true);
+    assert.equal((response.data as { supports_facetime_call_leave: boolean }).supports_facetime_call_leave, false);
+});
+
+test("server-info reports read-only account status separately from retired iCloud alias access", async () => {
+    const serverInfo = (supportsIMessageAccountStatus?: () => boolean) =>
+        contractOperations(new InMemoryConfigStore(), { supportsIMessageAccountStatus }).find(
+            operation => operation.name === "server-info"
+        )!;
+    for (const [callback, expected] of [
+        [undefined, false],
+        [() => true, true],
+        [
+            () => {
+                throw new Error("status check failed");
+            },
+            false
+        ]
     ] as const) {
         const result = await executeOperation(
             serverInfo(callback),
@@ -561,10 +787,16 @@ test("server-info reports vetted alias mutation only through its independent liv
     for (const [callback, expected] of [
         [undefined, false],
         [() => true, true],
-        [() => { throw new Error("alias status failed"); }, false]
+        [
+            () => {
+                throw new Error("alias status failed");
+            },
+            false
+        ]
     ] as const) {
-        const operation = contractOperations(new InMemoryConfigStore(), { supportsIMessageAliasChange: callback })
-            .find(candidate => candidate.name === "server-info")!;
+        const operation = contractOperations(new InMemoryConfigStore(), { supportsIMessageAliasChange: callback }).find(
+            candidate => candidate.name === "server-info"
+        )!;
         const result = await executeOperation(
             operation,
             { input: {}, credential: "shared-password" },
@@ -587,10 +819,16 @@ test("server-info reports one-to-one iMessage typing only through its independen
     for (const [callback, expected] of [
         [undefined, false],
         [() => true, true],
-        [() => { throw new Error("typing status failed"); }, false]
+        [
+            () => {
+                throw new Error("typing status failed");
+            },
+            false
+        ]
     ] as const) {
-        const operation = contractOperations(new InMemoryConfigStore(), { supportsIMessageTyping: callback })
-            .find(candidate => candidate.name === "server-info")!;
+        const operation = contractOperations(new InMemoryConfigStore(), { supportsIMessageTyping: callback }).find(
+            candidate => candidate.name === "server-info"
+        )!;
         const result = await executeOperation(
             operation,
             { input: {}, credential: "shared-password" },
@@ -608,10 +846,16 @@ test("server-info reports iMessage read state only through its independent live 
     for (const [callback, expected] of [
         [undefined, false],
         [() => true, true],
-        [() => { throw new Error("read-state status failed"); }, false]
+        [
+            () => {
+                throw new Error("read-state status failed");
+            },
+            false
+        ]
     ] as const) {
-        const operation = contractOperations(new InMemoryConfigStore(), { supportsIMessageReadState: callback })
-            .find(candidate => candidate.name === "server-info")!;
+        const operation = contractOperations(new InMemoryConfigStore(), { supportsIMessageReadState: callback }).find(
+            candidate => candidate.name === "server-info"
+        )!;
         const result = await executeOperation(
             operation,
             { input: {}, credential: "shared-password" },
@@ -639,7 +883,6 @@ test("get-config keeps password auth and returns only its strict reviewed public
         password: privateValues[0],
         cloudflareDdnsApiToken: privateValues[1],
         messageBackupSmbPassword: privateValues[2],
-        zrok_token: privateValues[3],
         configSchemaVersion: 1,
         setupState: "complete",
         tutorial_is_done: false,
@@ -655,6 +898,8 @@ test("get-config keeps password auth and returns only its strict reviewed public
             }
         }
     });
+    const currentConfig = store.getConfig();
+    store.getConfig = () => ({ ...currentConfig, zrok_token: privateValues[3] }) as typeof currentConfig;
     const operation = contractOperations(store).find(item => item.name === "get-config")!;
 
     assert.equal(operation.name, AdminDashboardOperations.getConfig.name);

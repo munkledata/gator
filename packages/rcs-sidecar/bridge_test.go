@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"testing"
@@ -26,6 +27,7 @@ func TestLiveMessageEventCarriesCurrentPhoneIdentityAndDropsStaleGeneration(t *t
 	b.mu.Lock()
 	b.sessionGeneration = 7
 	b.phoneID = "phone-current"
+	b.providerEpoch = "gpe1_current"
 	b.mu.Unlock()
 	subID, eventCh := b.Subscribe()
 	defer b.Unsubscribe(subID)
@@ -42,14 +44,16 @@ func TestLiveMessageEventCarriesCurrentPhoneIdentityAndDropsStaleGeneration(t *t
 	select {
 	case line := <-eventCh:
 		var event struct {
-			Kind    string `json:"kind"`
-			PhoneID string `json:"phoneID"`
-			TmpID   string `json:"tmpID"`
+			Kind          string `json:"kind"`
+			PhoneID       string `json:"phoneID"`
+			ProviderEpoch string `json:"providerEpoch"`
+			TmpID         string `json:"tmpID"`
 		}
 		if err := json.Unmarshal(line, &event); err != nil {
 			t.Fatalf("decode message event: %v", err)
 		}
-		if event.Kind != "message" || event.PhoneID != "phone-current" || event.TmpID != "attempt-correlation" {
+		if event.Kind != "message" || event.PhoneID != "phone-current" ||
+			event.ProviderEpoch != "gpe1_current" || event.TmpID != "attempt-correlation" {
 			t.Fatalf("message event lost its generation-bound correlation scope: %+v", event)
 		}
 	case <-time.After(time.Second):
@@ -64,12 +68,88 @@ func TestLiveMessageEventCarriesCurrentPhoneIdentityAndDropsStaleGeneration(t *t
 	}
 }
 
+func TestLiveIdentityEventsCarryCurrentProviderEpoch(t *testing.T) {
+	b := NewBridge(zerolog.Nop(), "")
+	b.mu.Lock()
+	b.sessionGeneration = 11
+	b.providerEpoch = "gpe1_live"
+	b.mu.Unlock()
+	subID, eventCh := b.Subscribe()
+	defer b.Unsubscribe(subID)
+
+	eventsToPublish := []any{
+		&gmproto.Conversation{ConversationID: "conversation-live"},
+		&gmproto.TypingData{ConversationID: "conversation-live", Type: gmproto.TypingTypes_STARTED_TYPING},
+		&events.ClientReady{
+			SessionID:     "session-live",
+			Conversations: []*gmproto.Conversation{{ConversationID: "conversation-ready"}},
+		},
+		&gmproto.UserAlertEvent{AlertType: gmproto.AlertType_BROWSER_ACTIVE},
+		&events.PhoneNotResponding{},
+		&events.PhoneRespondingAgain{},
+		&events.GaiaLoggedOut{},
+		&events.ListenFatalError{Error: errors.New("expected test failure")},
+	}
+	for _, event := range eventsToPublish {
+		b.handleEvent(11, event)
+		select {
+		case line := <-eventCh:
+			var decoded struct {
+				Kind          string `json:"kind"`
+				ProviderEpoch string `json:"providerEpoch"`
+				Conversations []struct {
+					ProviderEpoch string `json:"providerEpoch"`
+				} `json:"conversations"`
+			}
+			if err := json.Unmarshal(line, &decoded); err != nil {
+				t.Fatalf("decode live identity event: %v", err)
+			}
+			if decoded.ProviderEpoch != "gpe1_live" {
+				t.Fatalf("%s event providerEpoch = %q, want captured live epoch", decoded.Kind, decoded.ProviderEpoch)
+			}
+			if decoded.Kind == "ready" &&
+				(len(decoded.Conversations) != 1 || decoded.Conversations[0].ProviderEpoch != "gpe1_live") {
+				t.Fatalf("ready conversations lost provider epoch: %+v", decoded.Conversations)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("current-generation identity event was not broadcast")
+		}
+	}
+}
+
+func TestProviderEpochDerivesFromPersistedPairingID(t *testing.T) {
+	pairingID := uuid.MustParse("11111111-1111-4111-8111-111111111111")
+	phoneID := uuid.MustParse("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa")
+	sess := &libgm.AuthData{DestRegID: phoneID, PairingID: pairingID}
+	const want = "gpe1_oq4Zrrbl60VkrmcObJKGOtMbuSqgKNbjr7K1M-sdcs4"
+
+	if got := providerEpochFromSession(sess); got != want {
+		t.Fatalf("provider epoch = %q, want %q", got, want)
+	}
+	if got := providerEpochFromSession(nil); got != "" {
+		t.Fatalf("nil session provider epoch = %q, want empty", got)
+	}
+	if got := providerEpochFromSession(&libgm.AuthData{}); got != "" {
+		t.Fatalf("legacy session provider epoch = %q, want empty", got)
+	}
+
+	samePhoneNewPair := &libgm.AuthData{
+		DestRegID: phoneID,
+		PairingID: uuid.MustParse("22222222-2222-4222-8222-222222222222"),
+	}
+	if got := providerEpochFromSession(samePhoneNewPair); got == want || got == "" {
+		t.Fatalf("same-phone re-pair provider epoch = %q, want a different non-empty epoch", got)
+	}
+}
+
 func TestPairSuccessfulUsesOnePersistedPhoneIdentityAcrossSaveAndReload(t *testing.T) {
 	sessionFile := filepath.Join(privateBridgeTestDir(t), "rcs-session.json")
 	destinationID := uuid.MustParse("11111111-1111-4111-8111-111111111111")
+	pairingID := uuid.MustParse("22222222-2222-4222-8222-222222222222")
 	sess := &libgm.AuthData{
 		Mobile:    &gmproto.Device{SourceID: "shared-account-source"},
 		DestRegID: destinationID,
+		PairingID: pairingID,
 	}
 	b := NewBridge(zerolog.Nop(), sessionFile)
 	b.mu.Lock()
@@ -93,6 +173,9 @@ func TestPairSuccessfulUsesOnePersistedPhoneIdentityAcrossSaveAndReload(t *testi
 	}
 	if got := phoneIDFromSession(restored); got != destinationID.String() {
 		t.Fatalf("reloaded phoneID = %q, want fresh-pair identity", got)
+	}
+	if got := providerEpochFromSession(restored); got != providerEpochFromSession(sess) {
+		t.Fatalf("reloaded provider epoch = %q, want %q", got, providerEpochFromSession(sess))
 	}
 
 	legacy := &libgm.AuthData{Mobile: &gmproto.Device{SourceID: "legacy-phone-source"}}
@@ -867,6 +950,7 @@ func TestUnpairIsIdempotentWithoutSessionFile(t *testing.T) {
 	b.emoji = "stale-emoji"
 	b.lastError = "stale error"
 	b.phoneID = "stale-phone"
+	b.providerEpoch = "gpe1_stale"
 	b.browserActive = true
 	b.phoneResponding = true
 	b.lastPhoneResponse = time.Now()
@@ -889,12 +973,147 @@ func TestUnpairIsIdempotentWithoutSessionFile(t *testing.T) {
 	}
 	status := b.Status()
 	if status.Paired || status.State != string(StateAwaitingCookies) || status.PhoneID != "" ||
+		status.ProviderEpoch != "" ||
 		status.BrowserActive || status.PhoneResponding || status.LastPhoneResponse != "" {
 		t.Fatalf("Unpair did not fully reset status: %+v", status)
 	}
 	pairStatus := b.PairStatus()
 	if pairStatus.Emoji != "" || pairStatus.LastError != "" {
 		t.Fatalf("Unpair retained pairing metadata: %+v", pairStatus)
+	}
+}
+
+func TestRESTIdentityResultsRejectEpochChangeDuringAwait(t *testing.T) {
+	t.Run("conversations", func(t *testing.T) {
+		b := NewBridge(zerolog.Nop(), "")
+		b.mu.Lock()
+		b.providerEpoch = "gpe1_before"
+		b.mu.Unlock()
+
+		started := make(chan struct{})
+		release := make(chan struct{})
+		b.listConvsFn = func(int, gmproto.ListConversationsRequest_Folder) (*gmproto.ListConversationsResponse, error) {
+			close(started)
+			<-release
+			return &gmproto.ListConversationsResponse{
+				Conversations: []*gmproto.Conversation{{ConversationID: "conversation-1"}},
+			}, nil
+		}
+		type result struct {
+			conversations []NormConversation
+			err           error
+		}
+		resultCh := make(chan result, 1)
+		go func() {
+			conversations, err := b.ListConversations(1, gmproto.ListConversationsRequest_INBOX)
+			resultCh <- result{conversations: conversations, err: err}
+		}()
+		<-started
+		b.mu.Lock()
+		b.providerEpoch = "gpe1_after"
+		b.mu.Unlock()
+		close(release)
+		got := <-resultCh
+		if !errors.Is(got.err, errSessionIdentityChanged) || got.conversations != nil {
+			t.Fatalf("conversation result = (%+v, %v), want nil stale-identity error", got.conversations, got.err)
+		}
+	})
+
+	t.Run("messages", func(t *testing.T) {
+		b := NewBridge(zerolog.Nop(), "")
+		b.mu.Lock()
+		b.providerEpoch = "gpe1_before"
+		b.mu.Unlock()
+
+		started := make(chan struct{})
+		release := make(chan struct{})
+		b.fetchMsgsFn = func(string, int64, *gmproto.Cursor) (*gmproto.ListMessagesResponse, error) {
+			close(started)
+			<-release
+			return &gmproto.ListMessagesResponse{
+				Messages: []*gmproto.Message{{MessageID: "message-1", ConversationID: "conversation-1"}},
+			}, nil
+		}
+		type result struct {
+			messages []NormMessage
+			err      error
+		}
+		resultCh := make(chan result, 1)
+		go func() {
+			messages, _, _, _, err := b.FetchMessages("conversation-1", 1, "", 0)
+			resultCh <- result{messages: messages, err: err}
+		}()
+		<-started
+		b.mu.Lock()
+		b.providerEpoch = "gpe1_after"
+		b.mu.Unlock()
+		close(release)
+		got := <-resultCh
+		if !errors.Is(got.err, errSessionIdentityChanged) || got.messages != nil {
+			t.Fatalf("message result = (%+v, %v), want nil stale-identity error", got.messages, got.err)
+		}
+	})
+}
+
+func TestRESTIdentityResultsCarryStableCapturedProviderEpoch(t *testing.T) {
+	b := NewBridge(zerolog.Nop(), "")
+	b.mu.Lock()
+	b.providerEpoch = "gpe1_stable"
+	b.mu.Unlock()
+	b.listConvsFn = func(int, gmproto.ListConversationsRequest_Folder) (*gmproto.ListConversationsResponse, error) {
+		return &gmproto.ListConversationsResponse{
+			Conversations: []*gmproto.Conversation{{ConversationID: "conversation-1"}},
+		}, nil
+	}
+	b.fetchMsgsFn = func(string, int64, *gmproto.Cursor) (*gmproto.ListMessagesResponse, error) {
+		return &gmproto.ListMessagesResponse{
+			Messages: []*gmproto.Message{{MessageID: "message-1", ConversationID: "conversation-1"}},
+		}, nil
+	}
+
+	conversations, err := b.ListConversations(1, gmproto.ListConversationsRequest_INBOX)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(conversations) != 1 || conversations[0].ProviderEpoch != "gpe1_stable" {
+		t.Fatalf("conversation epoch = %+v, want stable captured epoch", conversations)
+	}
+	messages, _, _, pageEpoch, err := b.FetchMessages("conversation-1", 1, "", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pageEpoch != "gpe1_stable" || len(messages) != 1 || messages[0].ProviderEpoch != pageEpoch {
+		t.Fatalf("message page epoch = %q, messages = %+v", pageEpoch, messages)
+	}
+}
+
+func TestMessagePageIncludesProviderEpochWhenEmpty(t *testing.T) {
+	b := NewBridge(zerolog.Nop(), "")
+	b.mu.Lock()
+	b.providerEpoch = "gpe1_empty_page"
+	b.mu.Unlock()
+	b.fetchMsgsFn = func(string, int64, *gmproto.Cursor) (*gmproto.ListMessagesResponse, error) {
+		return &gmproto.ListMessagesResponse{TotalMessages: 7}, nil
+	}
+	server := NewServer(b, "", zerolog.Nop())
+	req := httptest.NewRequest(http.MethodGet, "/conversations/conversation-1/messages", nil)
+	req.SetPathValue("id", "conversation-1")
+	recorder := httptest.NewRecorder()
+
+	server.handleMessages(recorder, req)
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("status = %d, body = %s", recorder.Code, recorder.Body.String())
+	}
+	var body struct {
+		ProviderEpoch string        `json:"providerEpoch"`
+		Messages      []NormMessage `json:"messages"`
+		TotalMessages int64         `json:"totalMessages"`
+	}
+	if err := json.Unmarshal(recorder.Body.Bytes(), &body); err != nil {
+		t.Fatal(err)
+	}
+	if body.ProviderEpoch != "gpe1_empty_page" || len(body.Messages) != 0 || body.TotalMessages != 7 {
+		t.Fatalf("empty message page lost identity evidence: %+v", body)
 	}
 }
 
@@ -942,7 +1161,7 @@ func TestPagingRPCsAreTimeoutBounded(t *testing.T) {
 			return nil, nil
 		}
 		start := time.Now()
-		_, _, _, err := b.FetchMessages("conv-1", 50, "", 0)
+		_, _, _, _, err := b.FetchMessages("conv-1", 50, "", 0)
 		if !errors.Is(err, errRPCTimeout) {
 			t.Fatalf("got %v, want errRPCTimeout", err)
 		}
@@ -986,7 +1205,7 @@ func TestPagingRPCsAreTimeoutBounded(t *testing.T) {
 				return err
 			}},
 			{"FetchMessages", func(b *Bridge) error {
-				_, _, _, err := b.FetchMessages("conv-1", 50, "", 0)
+				_, _, _, _, err := b.FetchMessages("conv-1", 50, "", 0)
 				return err
 			}},
 		} {

@@ -1,10 +1,28 @@
+import { createHash } from "node:crypto";
 import os from "node:os";
 import path from "node:path";
 import type { FastifyInstance } from "fastify";
 import { success, failure, ResponseMessage } from "@bluebubbles/protocol";
 import type { Logger } from "../core/logger";
 import { formatSafeErrorMetadata } from "../core/safeError";
-import type { MessagingGateway, MessagingGroupIconUpdateAdmission } from "../messaging/MessagingGateway";
+import {
+    IdempotencyCacheError,
+    IdempotencyOutcomeUnknownError,
+    type IdempotencyCache,
+    type IdempotencyLease
+} from "../messaging/IdempotencyCache";
+import { idempotencyFingerprint } from "../messaging/idempotencyFingerprint";
+import { RCS_TEMP_GUID_MAX_BYTES } from "../rcs/rcsAttemptCorrelation";
+import {
+    assertExistingIMessageGroupPhotoTarget,
+    IMESSAGE_GROUP_PHOTO_REPLAY_TTL_MS,
+    IMessageGroupPhotoInvalidTargetError,
+    IMessageGroupPhotoOutcomeUnknownError,
+    IMessageGroupPhotoRejectedError,
+    IMessageGroupPhotoUnavailableError,
+    type IMessageGroupPhotoSender,
+    type IMessageGroupPhotoTargetReader
+} from "../private-api/IMessageGroupPhotoSender";
 import {
     assertSecureStagingDirectory,
     createSecureStagingDirectory,
@@ -19,6 +37,7 @@ import {
     stageUploadFile,
     stagingUploadClientError,
     sweepOldStagingDirs,
+    touchSecureStagingDirectory,
     trackMultipartClosingBoundary,
     UploadConcurrencyGate,
     UploadFilenameError,
@@ -62,6 +81,16 @@ class GroupIconMultipartLimitError extends Error {
     constructor(kind: "files" | "fields") {
         super(`multipart upload exceeds the ${kind} limit`);
         this.name = "GroupIconMultipartLimitError";
+    }
+}
+
+class GroupIconRoutingFieldError extends Error {
+    constructor(
+        readonly type: string,
+        message: string
+    ) {
+        super(message);
+        this.name = "GroupIconRoutingFieldError";
     }
 }
 
@@ -163,8 +192,36 @@ function imageValidationClientError(error: unknown): GroupIconHttpResponse | und
     };
 }
 
+function groupPhotoClientError(error: unknown): GroupIconHttpResponse | undefined {
+    if (!(
+        error instanceof IMessageGroupPhotoInvalidTargetError ||
+        error instanceof IMessageGroupPhotoUnavailableError ||
+        error instanceof IMessageGroupPhotoRejectedError ||
+        error instanceof IMessageGroupPhotoOutcomeUnknownError
+    )) {
+        return undefined;
+    }
+    const statusCode = error.status;
+    const message =
+        statusCode === 503
+            ? ResponseMessage.SERVICE_UNAVAILABLE
+            : statusCode === 409
+              ? ResponseMessage.CONFLICT
+              : ResponseMessage.BAD_REQUEST;
+    return {
+        statusCode,
+        body: failure(statusCode, message, {
+            type: error.type,
+            retryable: error.retryable,
+            message: error.message
+        })
+    };
+}
+
 export interface GroupIconRoutesDeps {
-    messagingGateway: Pick<MessagingGateway, "admitGroupIconUpdate">;
+    groupPhoto: IMessageGroupPhotoSender;
+    chatReader: IMessageGroupPhotoTargetReader;
+    idempotency?: IdempotencyCache<unknown>;
     auth: AuthConfig;
     logger: Logger;
     /** Shared with attachment uploads across every public listener. */
@@ -178,22 +235,17 @@ export interface GroupIconRoutesDeps {
     /** Injectable writer seam for deterministic filesystem-swap tests. */
     stageFile?: typeof stageUploadFile;
     /**
-     * Retained compatibility staging directory. The historical helper required this path inside the
-     * Messages sandbox container; the current product does not inject that helper or hand it a path.
+     * Staging directory for the independently gated group-photo helper command. When the live
+     * capability is available, its file path must remain inside this trusted root.
      * Falls back to the OS temp dir when unset (non-macOS / no container).
      */
     imessageStagingDir?: string;
 }
 
 /**
- * Retained multipart counterpart to the `remove-group-icon` DELETE operation. Authentication,
- * parsing, staging, and cleanup stay bounded, but production has no Private API helper to consume
- * the staged path, so the compatibility route fails unavailable before any Messages-side effect.
- *
- * Contract (matched by the RN client's `uploadGroupIcon`):
- *   POST /api/v1/chat/:guid/icon, multipart/form-data, single file field `icon`
- *   (optional text field `name` for the on-disk filename). The legacy `{ updated: true }` success
- *   envelope remains typed, but this build returns unavailable before a Messages-side mutation.
+ * Narrow group-photo upload. The route accepts exactly one decoded JPEG/PNG plus a durable retry
+ * key, reproves the exact iMessage group immediately before dispatch, and never calls the retired
+ * generic group-mutation gateway. Runtime still fails closed unless the exact helper is verified.
  */
 export function mountGroupIconRoute(app: FastifyInstance, deps: GroupIconRoutesDeps): void {
     const uploadGate = deps.uploadGate ?? new UploadConcurrencyGate();
@@ -219,9 +271,6 @@ export function mountGroupIconRoute(app: FastifyInstance, deps: GroupIconRoutesD
             // Diagnostics must never own the response or resource-release path.
         }
     };
-    type ReadyGroupIconUpdate = Extract<MessagingGroupIconUpdateAdmission, { kind: "ready" }>;
-    const admittedGroupIconUpdates = new WeakMap<object, ReadyGroupIconUpdate>();
-
     app.post(
         "/api/v1/chat/:guid/icon",
         {
@@ -231,8 +280,7 @@ export function mountGroupIconRoute(app: FastifyInstance, deps: GroupIconRoutesD
                 if (rejectFastifyAuth(reply, requestAuth)) return reply;
 
                 const guid = (request.params as { guid: string }).guid;
-                const admission = deps.messagingGateway.admitGroupIconUpdate(guid);
-                if (admission.kind === "unsupported") {
+                if (/^rcs;/iu.test(guid)) {
                     return reply
                         .header("Connection", "close")
                         .status(400)
@@ -244,20 +292,40 @@ export function mountGroupIconRoute(app: FastifyInstance, deps: GroupIconRoutesD
                             })
                         );
                 }
-                admittedGroupIconUpdates.set(request, admission);
+                if (request.query && Object.keys(request.query as object).length > 0) {
+                    return reply
+                        .header("Connection", "close")
+                        .status(400)
+                        .send(
+                            failure(400, ResponseMessage.BAD_REQUEST, {
+                                type: "unexpected_query",
+                                retryable: false,
+                                message: "group photo uploads do not accept query parameters"
+                            })
+                        );
+                }
+                if (!deps.idempotency?.hasDurablePersistence() || !deps.groupPhoto.isConnected()) {
+                    return reply
+                        .header("Connection", "close")
+                        .status(503)
+                        .send(
+                            failure(503, ResponseMessage.SERVICE_UNAVAILABLE, {
+                                type: "imessage_group_photo_unavailable",
+                                retryable: true,
+                                message: "iMessage group photos are temporarily unavailable"
+                            })
+                        );
+                }
+                try {
+                    assertExistingIMessageGroupPhotoTarget(deps.chatReader, guid);
+                } catch (error) {
+                    const response = groupPhotoClientError(error);
+                    if (!response) throw error;
+                    return reply.header("Connection", "close").status(response.statusCode).send(response.body);
+                }
             }
         },
         async (request, reply) => {
-            const admission = admittedGroupIconUpdates.get(request);
-            admittedGroupIconUpdates.delete(request);
-            if (!admission) {
-                const envelope = createInternalErrorEnvelope(
-                    deps.logger,
-                    new Error("group icon transport admission is unavailable"),
-                    { kind: "http-request" }
-                );
-                return reply.header("Connection", "close").status(500).send(envelope);
-            }
             if (!request.isMultipart()) {
                 return reply
                     .header("Connection", "close")
@@ -316,6 +384,7 @@ export function mountGroupIconRoute(app: FastifyInstance, deps: GroupIconRoutesD
             let truncated = false;
             let fileParts = 0;
             let fieldParts = 0;
+            let deferCleanup = false;
             let stagingReservation: UploadStagingReservation | undefined;
             const uploadAbort = new AbortController();
             const onClientAbort = (): void => uploadAbort.abort(new GroupIconUploadAbortedError());
@@ -353,7 +422,7 @@ export function mountGroupIconRoute(app: FastifyInstance, deps: GroupIconRoutesD
                     // close the connection instead of relying on the parser's unpipe behavior.
                     request.raw.pause();
                     const closingBoundary = trackMultipartClosingBoundary(request.raw, request.headers["content-type"]);
-                    const parts = request.parts({ limits: { files: 2, fields: 21 } });
+                    const parts = request.parts({ limits: { files: 2, fields: 2 } });
                     const stopParts = (): void => {
                         request.raw.pause();
                         try {
@@ -378,8 +447,15 @@ export function mountGroupIconRoute(app: FastifyInstance, deps: GroupIconRoutesD
                                     part.file.resume();
                                     throw new GroupIconMultipartLimitError("files");
                                 }
+                                if (part.fieldname !== "icon") {
+                                    part.file.resume();
+                                    throw new GroupIconRoutingFieldError(
+                                        "invalid_group_photo_field",
+                                        "the uploaded file field must be named icon"
+                                    );
+                                }
                                 // basename() flattens a path-traversal filename before it hits the staging dir.
-                                fileName = safeUploadFilename(part.filename || fields.name, "icon");
+                                fileName = safeUploadFilename(part.filename, "icon");
                                 if (uploadAbort.signal.aborted) throw abortReason(uploadAbort.signal);
                                 stagedDirectory = await createSecureStagingDirectory(stagingRoot, "gator-icon-");
                                 tmpDir = stagedDirectory.path;
@@ -426,7 +502,25 @@ export function mountGroupIconRoute(app: FastifyInstance, deps: GroupIconRoutesD
                                 if (part.file.truncated) truncated = true;
                             } else {
                                 fieldParts += 1;
-                                if (fieldParts > 20) throw new GroupIconMultipartLimitError("fields");
+                                if (fieldParts > 1) throw new GroupIconMultipartLimitError("fields");
+                                if (part.valueTruncated) {
+                                    throw new GroupIconRoutingFieldError(
+                                        "multipart_field_too_large",
+                                        "multipart field exceeds the maximum size"
+                                    );
+                                }
+                                if (part.fieldname !== "tempGuid") {
+                                    throw new GroupIconRoutingFieldError(
+                                        "invalid_group_photo_field",
+                                        "group photo uploads accept only icon and tempGuid"
+                                    );
+                                }
+                                if (fields.tempGuid !== undefined) {
+                                    throw new GroupIconRoutingFieldError(
+                                        "duplicate_group_photo_field",
+                                        "tempGuid may only be provided once"
+                                    );
+                                }
                                 fields[part.fieldname] = String(part.value);
                             }
                         }
@@ -460,17 +554,36 @@ export function mountGroupIconRoute(app: FastifyInstance, deps: GroupIconRoutesD
                         };
                         break upload;
                     }
+                    if (Object.keys(fields).join(",") !== "tempGuid") {
+                        throw new GroupIconRoutingFieldError(
+                            "imessage_retry_key_required",
+                            "iMessage group photo upload requires a stable tempGuid"
+                        );
+                    }
+                    const tempGuid = fields.tempGuid;
+                    if (
+                        tempGuid === undefined ||
+                        tempGuid.length === 0 ||
+                        tempGuid.trim() !== tempGuid ||
+                        /\p{Cc}/u.test(tempGuid) ||
+                        Buffer.byteLength(tempGuid, "utf8") > RCS_TEMP_GUID_MAX_BYTES ||
+                        Buffer.from(tempGuid, "utf8").toString("utf8") !== tempGuid
+                    ) {
+                        throw new IdempotencyCacheError(
+                            "idempotency_key_invalid",
+                            `tempGuid must be well-formed UTF-8 up to ${RCS_TEMP_GUID_MAX_BYTES} bytes`
+                        );
+                    }
 
                     if (!stagedDirectory || !stagedFile) throw new Error("staged group icon identity is unavailable");
-                    const validated = await imageValidator.validate(
-                        await readStagedUploadFile(
-                            stagingRoot,
-                            stagedDirectory,
-                            filePath,
-                            stagedFile,
-                            groupIconMaxBytes
-                        )
+                    const imageBytes = await readStagedUploadFile(
+                        stagingRoot,
+                        stagedDirectory,
+                        filePath,
+                        stagedFile,
+                        groupIconMaxBytes
                     );
+                    const validated = await imageValidator.validate(imageBytes);
                     // Keep the compatibility path canonical: its extension agrees with the decoded
                     // bytes, not the untrusted multipart filename (e.g. JPEG bytes named `icon.svg`).
                     const canonicalPath = path.join(tmpDir!, `group-icon.${validated.extension}`);
@@ -486,8 +599,47 @@ export function mountGroupIconRoute(app: FastifyInstance, deps: GroupIconRoutesD
                     }
                     await assertSecureStagingDirectory(stagingRoot, stagedDirectory);
                     await identifyStagedUploadFile(filePath, stagedFile);
-                    await admission.dispatch(filePath);
-                    response = { statusCode: 200, body: success({ updated: true }) };
+
+                    const chatGuid = (request.params as { guid: string }).guid;
+                    const fingerprint = idempotencyFingerprint("set-imessage-group-photo", {
+                        operation: "set",
+                        chatGuid,
+                        type: validated.type,
+                        size: stagedFile.size,
+                        sha256: stagedFile.sha256 ?? createHash("sha256").update(imageBytes).digest("hex")
+                    });
+                    const dispatch = async (lease: IdempotencyLease): Promise<{ viaPrivateApi: true }> => {
+                        assertExistingIMessageGroupPhotoTarget(deps.chatReader, chatGuid);
+                        if (!deps.groupPhoto.isConnected()) throw new IMessageGroupPhotoUnavailableError();
+                        if (!stagedDirectory || !stagedFile || !filePath) {
+                            throw new Error("staged group icon identity is unavailable");
+                        }
+                        await assertSecureStagingDirectory(stagingRoot, stagedDirectory);
+                        await identifyStagedUploadFile(filePath, stagedFile);
+                        await touchSecureStagingDirectory(stagingRoot, stagedDirectory, new Date());
+                        await activeReservation.markDeferred();
+                        lease.retainSuccessFor(IMESSAGE_GROUP_PHOTO_REPLAY_TTL_MS);
+                        try {
+                            const result = await deps.groupPhoto.setGroupPhoto({ chatGuid, filePath });
+                            if (result.guid !== chatGuid || result.operation !== "set") {
+                                throw new IMessageGroupPhotoOutcomeUnknownError();
+                            }
+                            deferCleanup = true;
+                            await touchSecureStagingDirectory(stagingRoot, stagedDirectory, new Date()).catch(() => {});
+                            return { viaPrivateApi: true as const };
+                        } catch (error) {
+                            if (error instanceof IMessageGroupPhotoOutcomeUnknownError) {
+                                deferCleanup = true;
+                                lease.retainRejection();
+                            }
+                            throw error;
+                        }
+                    };
+                    await deps.idempotency!.run(tempGuid, fingerprint, dispatch);
+                    response = {
+                        statusCode: 200,
+                        body: success({ updated: true, guid: chatGuid, operation: "set" as const })
+                    };
                 }
             } catch (e) {
                 const reason = uploadAbort.signal.aborted ? abortReason(uploadAbort.signal) : e;
@@ -525,8 +677,34 @@ export function mountGroupIconRoute(app: FastifyInstance, deps: GroupIconRoutesD
                             message: reason.message
                         })
                     };
+                } else if (reason instanceof GroupIconRoutingFieldError) {
+                    response = {
+                        statusCode: 400,
+                        closeConnection: true,
+                        body: failure(400, ResponseMessage.BAD_REQUEST, {
+                            type: reason.type,
+                            retryable: false,
+                            message: reason.message
+                        })
+                    };
+                } else if (reason instanceof IdempotencyCacheError) {
+                    response = {
+                        statusCode: reason.status,
+                        body: failure(
+                            reason.status,
+                            reason.status === 503
+                                ? ResponseMessage.SERVICE_UNAVAILABLE
+                                : reason.status === 409
+                                  ? ResponseMessage.CONFLICT
+                                  : ResponseMessage.BAD_REQUEST,
+                            { type: reason.type, retryable: reason.status === 503, message: reason.message }
+                        )
+                    };
+                } else if (reason instanceof IdempotencyOutcomeUnknownError) {
+                    response = groupPhotoClientError(new IMessageGroupPhotoOutcomeUnknownError());
                 } else {
                     response =
+                        groupPhotoClientError(reason) ??
                         imageValidationClientError(reason) ??
                         stagingUploadClientError(reason) ??
                         multipartClientError(reason);
@@ -545,11 +723,11 @@ export function mountGroupIconRoute(app: FastifyInstance, deps: GroupIconRoutesD
                 clearTimeout(uploadTimer);
                 request.raw.off("aborted", onClientAbort);
                 request.raw.off("close", onClientClose);
-                // The legacy dispatch consumed the image synchronously on success. The current retired
-                // path fails before dispatch, so either outcome leaves this route responsible for cleanup.
-                if (tmpDir && stagedDirectory) {
+                let stagingCleaned = !tmpDir;
+                if (tmpDir && stagedDirectory && !deferCleanup) {
                     try {
                         await removeSecureStagingDirectory(stagingRoot, stagedDirectory);
+                        stagingCleaned = true;
                     } catch (error) {
                         try {
                             await assertSecureStagingDirectory(stagingRoot, stagedDirectory);
@@ -566,6 +744,7 @@ export function mountGroupIconRoute(app: FastifyInstance, deps: GroupIconRoutesD
                                 checkError.code === "ENOENT"
                             ) {
                                 // Another cleanup path already removed the staging directory.
+                                stagingCleaned = true;
                             } else {
                                 logSafely(
                                     "warn",
@@ -577,17 +756,27 @@ export function mountGroupIconRoute(app: FastifyInstance, deps: GroupIconRoutesD
                     }
                 }
                 if (stagingReservation) {
-                    // A legacy success meant the file was consumed; the current retired failure means it
-                    // was not. In either case, failed removal leaves a visible untracked directory.
-                    await stagingReservation
-                        .release()
-                        .catch(error =>
-                            logSafely(
-                                "warn",
-                                () =>
-                                    `group-icon: cleanup failed; operation=release-manifest; outcome=reconcile-later; ${formatSafeErrorMetadata(error)}`
-                            )
-                        );
+                    if (stagingCleaned || !deferCleanup) {
+                        await stagingReservation
+                            .release()
+                            .catch(error =>
+                                logSafely(
+                                    "warn",
+                                    () =>
+                                        `group-icon: cleanup failed; operation=release-manifest; outcome=reconcile-later; ${formatSafeErrorMetadata(error)}`
+                                )
+                            );
+                    } else if (tmpDir) {
+                        await uploadGate
+                            .deferReservationUntilCleanup(tmpDir, stagingReservation)
+                            .catch(error =>
+                                logSafely(
+                                    "warn",
+                                    () =>
+                                        `group-icon: cleanup failed; operation=defer-manifest; outcome=reconcile-later; ${formatSafeErrorMetadata(error)}`
+                                )
+                            );
+                    }
                 }
                 await releaseUploadSlot().catch(error =>
                     logSafely(

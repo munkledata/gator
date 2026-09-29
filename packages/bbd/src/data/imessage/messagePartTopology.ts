@@ -104,7 +104,16 @@ export function buildMessagePartProjection(input: MessagePartProjectionInput): M
 
     let complete = decoded?.complete === true;
     const decodedParts = decoded?.parts ?? [];
-    const summaryRequired = input.messageSummaryInfoPresent || input.dateRetractedPresent;
+    // Ordinary Messages summaries can contain unrelated keys (for example eogcd/ust) without
+    // any edit or retraction. In that case the exact attributed body remains the original-part
+    // proof. A malformed summary or any edit/retraction evidence still requires summary proof.
+    const summaryRequired =
+        input.dateRetractedPresent ||
+        (input.messageSummaryInfoPresent &&
+            (summary === null ||
+                summary.hasEditedPartField ||
+                summary.hasRetractedPartField ||
+                (summary.hasOriginalPartField && !summary.originalPartIndexesComplete)));
 
     let originalPartIndexes: number[];
     if (summary?.originalPartIndexesComplete && summary.originalPartIndexes !== null) {
@@ -119,7 +128,10 @@ export function buildMessagePartProjection(input: MessagePartProjectionInput): M
     const retractedPartIndexes = summary?.retractedPartIndexes ?? [];
     if (summaryRequired && (!summary || !summary.retractedPartIndexesComplete)) complete = false;
     if (summaryRequired && (!summary || !summary.originalPartIndexesComplete)) complete = false;
-    if (summaryRequired && !exactOriginalRangesMatch(decodedParts, summary)) complete = false;
+    // Even a non-edit summary that supplies original ranges must agree with the archive.
+    if ((summaryRequired || summary?.originalPartIndexesComplete) && !exactOriginalRangesMatch(decodedParts, summary)) {
+        complete = false;
+    }
     if (summary?.hasEditedPartField && !summary.editedPartsComplete) complete = false;
     if (input.dateRetractedPresent && (!summary?.hasRetractedPartField || summary.retractedPartIndexes.length === 0)) {
         // A row-level retraction timestamp without exact affected part ids proves a retraction but

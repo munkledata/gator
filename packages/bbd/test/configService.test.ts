@@ -1108,7 +1108,7 @@ test("updateFromCurrent rejects unknown builder keys and recovers the shared que
     assert.deepEqual(captured.calls, [{ message: "config changed; changed_count=1", args: [] }]);
 });
 
-test("the closed key table retains known tombstones and runtime-only active Zrok fields", async () => {
+test("the closed key table retains known tombstones and Zrok enablement while rejecting retired tokens", async () => {
     const tokenCanary = "ACTIVE_ZROK_TOKEN_CANARY";
     const aliasTokenCanary = "ACTIVE_ZROK_ALIAS_TOKEN_CANARY";
     const bus = new EventBus<ConfigEvents>();
@@ -1124,26 +1124,32 @@ test("the closed key table retains known tombstones and runtime-only active Zrok
     const committed = await svc.update({
         cloudflare_ddns_zone: undefined,
         enableZrok: true,
-        enable_zrok: false,
-        zrokToken: tokenCanary,
-        zrok_token: aliasTokenCanary
-    } as unknown as Partial<Config>);
+        enable_zrok: false
+    });
 
     assert.equal(Object.hasOwn(committed, "cloudflare_ddns_zone"), false);
     assert.equal((committed as Record<string, unknown>).enableZrok, true);
     assert.equal((committed as Record<string, unknown>).enable_zrok, false);
-    assert.equal((committed as Record<string, unknown>).zrokToken, tokenCanary);
-    assert.equal((committed as Record<string, unknown>).zrok_token, aliasTokenCanary);
     assert.deepEqual(events, [[
         "cloudflare_ddns_zone",
         "enableZrok",
-        "enable_zrok",
-        "zrokToken",
-        "zrok_token"
+        "enable_zrok"
     ].sort()]);
-    const renderedEffects = JSON.stringify({ events, logs: captured.calls });
-    assert.equal(renderedEffects.includes(tokenCanary), false);
-    assert.equal(renderedEffects.includes(aliasTokenCanary), false);
+
+    for (const [key, value] of [
+        ["zrokToken", tokenCanary],
+        ["zrok_token", aliasTokenCanary],
+        ["zrokToken", undefined],
+        ["zrok_token", undefined]
+    ] as const) {
+        const before = structuredClone(svc.get());
+        await assert.rejects(
+            () => svc.update({ [key]: value } as unknown as Partial<Config>),
+            error => isFixedUnsupportedConfigPatchError(error, [tokenCanary, aliasTokenCanary])
+        );
+        assert.deepEqual(svc.get(), before, `${key}: rejection is atomic`);
+    }
+    assert.equal(events.length, 1, "retired-token writes publish no events");
 });
 
 test("config logs report only an aggregate count before sanitizer processing", async () => {

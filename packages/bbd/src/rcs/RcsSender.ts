@@ -2,6 +2,7 @@ import type { Logger } from "../core/logger";
 import { formatSafeErrorMetadata } from "../core/safeError";
 import { readBoundedResponseText } from "../networking/outboundRequest";
 import type { RcsSidecarConversation } from "./rcsTypes";
+import { isRcsProviderEpoch, RCS_PROVIDER_EPOCH_HEADER } from "./rcsProviderIdentity";
 
 /**
  * The narrow slice of {@link RcsSidecarService} the sender needs — just the loopback base URL
@@ -33,6 +34,8 @@ export interface RcsPreparedMediaSendInput {
     fileName: string;
     mimeType: string;
     tmpID?: string;
+    /** Pairing epoch captured by the outer mutation admission. */
+    providerEpoch?: string;
     prepareDataBase64(assertCurrent: () => void, signal?: AbortSignal): Promise<string>;
     /** Runs after preparation and the lifecycle fence, immediately before transport starts. */
     beforeDispatch?(): void;
@@ -161,10 +164,7 @@ function classifySendResponse(value: unknown, requestedTmpID?: string): Classifi
     if (status !== SEND_STATUS_SUCCESS) {
         if (status.length === 0) return undefined;
         const knownStatus =
-            status === "UNKNOWN" ||
-            status === "FAILURE_2" ||
-            status === "FAILURE_3" ||
-            status === "FAILURE_4"
+            status === "UNKNOWN" || status === "FAILURE_2" || status === "FAILURE_3" || status === "FAILURE_4"
                 ? status
                 : "send_failed";
         return { kind: "rejected", status: knownStatus, diagnostic: safeSendStatus(status) };
@@ -209,6 +209,7 @@ function classifyConversationResponse(value: unknown): RcsSidecarConversation | 
     }
     if (Object.hasOwn(value, "latestMessageID") && typeof value.latestMessageID !== "string") return undefined;
     if (Object.hasOwn(value, "status") && typeof value.status !== "string") return undefined;
+    if (Object.hasOwn(value, "providerEpoch") && !isRcsProviderEpoch(value.providerEpoch)) return undefined;
 
     const conversation: RcsSidecarConversation = {
         conversationID,
@@ -222,6 +223,7 @@ function classifyConversationResponse(value: unknown): RcsSidecarConversation | 
     };
     if (typeof value.latestMessageID === "string") conversation.latestMessageID = value.latestMessageID;
     if (typeof value.status === "string") conversation.status = value.status;
+    if (isRcsProviderEpoch(value.providerEpoch)) conversation.providerEpoch = value.providerEpoch;
     return conversation;
 }
 
@@ -378,10 +380,10 @@ interface TimedRcsResponse {
 
 /**
  * The outbound RCS action router's sidecar client — the counterpart to {@link MessageSender}
- * for `RCS;-;` chats. `actionOperations` branches on the chat-guid prefix and calls this
- * instead of the iMessage `MessageSender` (whose behavior is untouched). Every call is a thin,
- * bearer-authenticated POST onto the loopback sidecar, bounded by a per-class timeout and with
- * transport failures wrapped into typed {@link RcsSendError}s (see `#post`).
+ * for epoch-qualified `RCS;-;` chats. `actionOperations` branches on the chat-guid prefix and
+ * calls this instead of the iMessage `MessageSender` (whose behavior is untouched). Every call
+ * is a thin, bearer-authenticated POST onto the loopback sidecar, bounded by a per-class timeout,
+ * scoped to the admitted provider epoch, and wrapped into typed {@link RcsSendError}s (see `#post`).
  *
  * Send correlation: libgm's `SendMessageResponse` carries ONLY a status enum — the real
  * server-assigned messageID is NOT returned synchronously; it arrives later on the sidecar's
@@ -445,10 +447,7 @@ export class RcsSender {
         } catch {
             return undefined;
         }
-        if (
-            sourceGeneration !== undefined &&
-            (!Number.isSafeInteger(sourceGeneration) || sourceGeneration < 0)
-        ) {
+        if (sourceGeneration !== undefined && (!Number.isSafeInteger(sourceGeneration) || sourceGeneration < 0)) {
             return undefined;
         }
         return {
@@ -598,10 +597,7 @@ export class RcsSender {
     }
 
     #owns(generation: RcsSenderGeneration): boolean {
-        return (
-            this.#generation === generation &&
-            !generation.controller.signal.aborted
-        );
+        return this.#generation === generation && !generation.controller.signal.aborted;
     }
 
     #assertBeforeDispatch(generation: RcsSenderGeneration): void {
@@ -620,9 +616,7 @@ export class RcsSender {
             : stoppedAfterDispatch();
     }
 
-    #runOwned<T>(
-        work: (generation: RcsSenderGeneration, dispatch: RcsDispatchState) => Promise<T>
-    ): Promise<T> {
+    #runOwned<T>(work: (generation: RcsSenderGeneration, dispatch: RcsDispatchState) => Promise<T>): Promise<T> {
         return this.#runOwnedAttempt(work).outcome;
     }
 
@@ -710,14 +704,15 @@ export class RcsSender {
         const logical = [...generation.pending];
         if (physical.length === 0 && logical.length === 0) return;
         let timer: ReturnType<typeof setTimeout> | undefined;
-        const drained = physical.length === 0
-            ? true
-            : await Promise.race([
-                  Promise.allSettled(physical).then(() => true),
-                  new Promise<false>(resolve => {
-                      timer = setTimeout(() => resolve(false), this.#stopDrainMs);
-                  })
-              ]);
+        const drained =
+            physical.length === 0
+                ? true
+                : await Promise.race([
+                      Promise.allSettled(physical).then(() => true),
+                      new Promise<false>(resolve => {
+                          timer = setTimeout(() => resolve(false), this.#stopDrainMs);
+                      })
+                  ]);
         if (timer) clearTimeout(timer);
         if (!drained) {
             for (const settle of [...generation.forceLifecycleSettlement]) settle();
@@ -748,7 +743,8 @@ export class RcsSender {
         path: string,
         body: unknown,
         timeoutMs: number,
-        operation: RcsPostOperation
+        operation: RcsPostOperation,
+        providerEpoch?: string
     ): Promise<TimedRcsResponse> {
         this.#assertBeforeDispatch(generation);
         let url: string;
@@ -801,7 +797,8 @@ export class RcsSender {
                 method: "POST",
                 headers: {
                     Authorization: authorization,
-                    "Content-Type": "application/json"
+                    "Content-Type": "application/json",
+                    ...(isRcsProviderEpoch(providerEpoch) ? { [RCS_PROVIDER_EPOCH_HEADER]: providerEpoch } : {})
                 },
                 body: serializedBody,
                 signal,
@@ -855,10 +852,7 @@ export class RcsSender {
                         // Diagnostics cannot replace the reviewed transport classification.
                     }
                 }
-                throw new RcsSendError(
-                    "sidecar_connection_refused",
-                    "RCS bridge refused the connection (restarting?)"
-                );
+                throw new RcsSendError("sidecar_connection_refused", "RCS bridge refused the connection (restarting?)");
             }
             if (!this.#owns(generation)) throw this.#lifecycleError(dispatch);
             const name = safeRejectionField(e, "name");
@@ -905,7 +899,7 @@ export class RcsSender {
      * auto-handles the RCS→SMS fallback transparently and still reports `SUCCESS`, so we do NOT
      * force-fail on the send-mode — only a non-SUCCESS status (or an HTTP/transport error) throws.
      */
-    sendText(conversationID: string, text: string, tmpID?: string): Promise<RcsSendOutcome> {
+    sendText(conversationID: string, text: string, tmpID?: string, providerEpoch?: string): Promise<RcsSendOutcome> {
         return this.#runOwned(async (generation, dispatch) => {
             this.#assertBeforeDispatch(generation);
             this.#logger.debug(`rcs sender request started; operation=send-text text_chars=${text.length}`);
@@ -915,7 +909,8 @@ export class RcsSender {
                 "/send",
                 { conversationID, text, tmpID },
                 SEND_TIMEOUT_MS,
-                "send"
+                "send",
+                providerEpoch
             );
             const res = pending.response;
             try {
@@ -955,7 +950,7 @@ export class RcsSender {
      * `POST /conversations`. Used by `new-chat` so the app can START an RCS conversation, not
      * just reply. Returns the normalized conversation (the caller caches it + mints the guid).
      */
-    getOrCreateConversation(address: string): Promise<RcsSidecarConversation> {
+    getOrCreateConversation(address: string, providerEpoch?: string): Promise<RcsSidecarConversation> {
         return this.#runOwned(async (generation, dispatch) => {
             this.#assertBeforeDispatch(generation);
             this.#logger.debug(
@@ -967,7 +962,8 @@ export class RcsSender {
                 "/conversations",
                 { address },
                 SEND_TIMEOUT_MS,
-                "create-conversation"
+                "create-conversation",
+                providerEpoch
             );
             const res = pending.response;
             try {
@@ -1003,7 +999,8 @@ export class RcsSender {
         fileName: string,
         mimeType: string,
         dataBase64: string,
-        tmpID?: string
+        tmpID?: string,
+        providerEpoch?: string
     ): Promise<RcsSendOutcome> {
         return this.#runOwned((generation, dispatch) =>
             this.#sendMediaOwned(
@@ -1014,7 +1011,8 @@ export class RcsSender {
                 fileName,
                 mimeType,
                 dataBase64,
-                tmpID
+                tmpID,
+                providerEpoch
             )
         );
     }
@@ -1136,7 +1134,8 @@ export class RcsSender {
                 input.fileName,
                 input.mimeType,
                 dataBase64,
-                input.tmpID
+                input.tmpID,
+                input.providerEpoch
             );
         }, rejectPreparation);
         const physical = Promise.allSettled([preparation, attempt.physical]).then(([, mutation]) => {
@@ -1156,7 +1155,8 @@ export class RcsSender {
         fileName: string,
         mimeType: string,
         dataBase64: string,
-        tmpID?: string
+        tmpID?: string,
+        providerEpoch?: string
     ): Promise<RcsSendOutcome> {
         this.#assertBeforeDispatch(generation);
         this.#logger.debug(
@@ -1168,7 +1168,8 @@ export class RcsSender {
             "/send-media",
             { conversationID, text, fileName, mimeType, dataBase64, tmpID },
             RCS_MEDIA_SEND_TIMEOUT_MS,
-            "send-media"
+            "send-media",
+            providerEpoch
         );
         const res = pending.response;
         try {
@@ -1204,7 +1205,7 @@ export class RcsSender {
 
     /**
      * Add/remove/switch an emoji reaction on a message via the sidecar's `POST /send-reaction`.
-     * `messageID` is the sidecar message id (the caller strips the `rcs-` guid prefix); `emoji`
+     * `messageID` is the decoded sidecar message id from the qualified public guid; `emoji`
      * is the already-mapped glyph (see {@link resolveOutboundReaction}). A non-`success` result or
      * an HTTP/transport error throws so the op maps it to the standard failure envelope.
      */
@@ -1212,7 +1213,8 @@ export class RcsSender {
         conversationID: string,
         messageID: string,
         emoji: string,
-        action: RcsReactionAction
+        action: RcsReactionAction,
+        providerEpoch?: string
     ): Promise<RcsReactionOutcome> {
         return this.#runOwned(async (generation, dispatch) => {
             this.#assertBeforeDispatch(generation);
@@ -1227,7 +1229,8 @@ export class RcsSender {
                 "/send-reaction",
                 { conversationID, messageID, emoji, action },
                 SEND_TIMEOUT_MS,
-                "send-reaction"
+                "send-reaction",
+                providerEpoch
             );
             const res = pending.response;
             try {
@@ -1263,7 +1266,7 @@ export class RcsSender {
      * sidecar defaults to the conversation's latest message when omitted (which is what the app's
      * `mark-chat-read` op wants). A non-2xx response throws (mapped to the failure envelope).
      */
-    markRead(conversationID: string, messageID?: string): Promise<void> {
+    markRead(conversationID: string, messageID?: string, providerEpoch?: string): Promise<void> {
         return this.#runOwned(async (generation, dispatch) => {
             this.#assertBeforeDispatch(generation);
             this.#logger.debug(
@@ -1275,7 +1278,8 @@ export class RcsSender {
                 "/mark-read",
                 messageID ? { conversationID, messageID } : { conversationID },
                 AUX_TIMEOUT_MS,
-                "mark-read"
+                "mark-read",
+                providerEpoch
             );
             const res = pending.response;
             try {
@@ -1306,7 +1310,7 @@ export class RcsSender {
      * message; the recipient's indicator simply times out). We still POST `false` so the op stays
      * a single uniform path; the sidecar drops it. A non-2xx response throws.
      */
-    setTyping(conversationID: string, on: boolean): Promise<void> {
+    setTyping(conversationID: string, on: boolean, providerEpoch?: string): Promise<void> {
         return this.#runOwned(async (generation, dispatch) => {
             this.#assertBeforeDispatch(generation);
             this.#logger.debug(`rcs sender request started; operation=typing state=${on ? "start" : "stop"}`);
@@ -1316,7 +1320,8 @@ export class RcsSender {
                 "/typing",
                 { conversationID, typing: on },
                 AUX_TIMEOUT_MS,
-                "typing"
+                "typing",
+                providerEpoch
             );
             const res = pending.response;
             try {

@@ -20,21 +20,21 @@ HTTP operations through its [admin API client](../ui/src/lib/apiClient.ts).
 
 ### The daemon (feature areas)
 
-| Area                                                            | What it does                                                                                                                                                                                                                                                                                         |
-| --------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `api/` + `api/operations/`                                      | The unified API: 23 operation modules on one `OperationRegistry`. Fastify mounts all descriptors; Socket.IO mounts the compatible subset and omits REST-only descriptors and `/api/v1/admin/*`. Manual binary/multipart routes, the local UI, and OAuth are mounted separately.                      |
-| `data/imessage/`                                                | Read-only access to the Mac's `chat.db` — column-projected readers (messages, chats, handles, attachments, stats) plus the change-detection cursor/listener. A missing database degrades read operations to empty/zero results.                                                                      |
-| `private-api/`                                                  | Fail-closed compatibility source for the versioned helper protocol. The package contains exactly one reviewed Messages-only helper dylib as an inert admitted artifact; production constructs no injector and starts no helper transport. FaceTime and historical helpers remain excluded. Supported writes use AppleScript or the RCS sidecar.                    |
-| `serialize/`                                                    | Turns rows into the frozen v1 wire DTOs and fans a message out **once** to three sinks (Socket.IO / push registry / webhook) via `messageFanout.ts`; the push registry routes to FCM or Web Push.                                                                                                    |
-| `notifications/`                                                | Push: hand-rolled **FCM HTTP v1** (RS256 JWT on `node:crypto`) and **Web Push** (VAPID), with dead-target pruning.                                                                                                                                                                                   |
-| `networking/`                                                   | Remote access: Cloudflare **Dynamic DNS**, a **zrok** tunnel, and built-in **TLS** including auto-renewing Let's Encrypt via the Cloudflare dns-01 challenge (`networking/acme/`).                                                                                                                   |
-| `scheduled/`                                                    | The server's own scheduled-message store + scheduler (recurring and editable). Plain scheduled text uses AppleScript. Upgrade handling preserves/removes existing attachment state, but creating/replacing or delivering scheduled attachments is unavailable because the admitted Messages helper remains inert and its runtime is disabled.                      |
-| `rcs/`                                                          | The RCS bridge: supervises the Go sidecar, consumes its event stream, caches, and maps RCS ↔ v1/iMessage shapes.                                                                                                                                                                                     |
-| `findmy/`                                                       | Find My friends/devices, including the cache-decryption pipeline (`findmy/decrypt/`).                                                                                                                                                                                                                |
-| `webhooks/`, `backups/`, `contacts/`, `facetime/`, `messaging/` | Webhook delivery (with SSRF guard), theme/settings backup store, contacts + avatars, messaging/send-idempotency, and fail-closed historical FaceTime endpoints. FaceTime control is unavailable because no FaceTime helper is admitted and the Private API runtime remains disabled.                  |
-| `message-backup/`                                               | Automatic message/attachment backup: dated `chat.db` snapshots (SQLite online-backup API), per-conversation JSON exports, and incremental attachment copies to a local folder or a self-mounted SMB share. See `docs/MESSAGE_BACKUP.md`. **Distinct from `backups/`** (client theme/settings blobs). |
-| `data/config-db/`                                               | The SQLite config store (Drizzle + better-sqlite3), with cloud credentials vaulted into the macOS Keychain. If Keychain access is unavailable, existing plaintext state is preserved rather than destructively redacted, and the daemon reports the degraded vault.                                  |
-| `recovery/`                                                     | Process-local stability leases for destructive app repair. See the [repair snapshot protocol](../../docs/REPAIR_SNAPSHOT.md).                                                                                                                                                                        |
+| Area                                                            | What it does                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
+| --------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `api/` + `api/operations/`                                      | The unified API: 26 operation modules on one `OperationRegistry`. Fastify mounts all descriptors; Socket.IO mounts the compatible subset and omits REST-only descriptors and `/api/v1/admin/*`. Manual binary/multipart routes, the local UI, and OAuth are mounted separately.                                                                                                                                                                                                                                    |
+| `data/imessage/`                                                | Read-only access to the Mac's `chat.db` — column-projected readers (messages, chats, handles, attachments, stats) plus the change-detection cursor/listener. A missing database degrades read operations to empty/zero results.                                                                                                                                                                                                                                                                                    |
+| `private-api/`                                                  | One manifest-verified Messages helper serves separately gated availability, one-to-one plain new-chat, existing-chat JPEG/PNG or PDF upload, classic part-zero reaction, and bounded one-time scheduled-attachment slices. PDF and optional plain-text captions have additional, independent live gates. Its raw transport is not shared: FaceTime, historical helpers, events, account controls, and other helper mutations remain disconnected. Existing-chat plain text uses AppleScript; RCS uses its sidecar. |
+| `serialize/`                                                    | Turns rows into the frozen v1 wire DTOs and fans a message out **once** to three sinks (Socket.IO / push registry / webhook) via `messageFanout.ts`; the push registry routes to FCM or Web Push.                                                                                                                                                                                                                                                                                                                  |
+| `notifications/`                                                | Push: hand-rolled **FCM HTTP v1** (RS256 JWT on `node:crypto`) and **Web Push** (VAPID), with dead-target pruning.                                                                                                                                                                                                                                                                                                                                                                                                 |
+| `networking/`                                                   | Remote access: Cloudflare **Dynamic DNS**, a **zrok** tunnel, and built-in **TLS** including auto-renewing Let's Encrypt via the Cloudflare dns-01 challenge (`networking/acme/`).                                                                                                                                                                                                                                                                                                                                 |
+| `scheduled/`                                                    | The server's own scheduled-message store + scheduler. Plain scheduled text uses AppleScript. A separate live gate admits one-time JPEG/PNG/PDF attachments of at most 512 KiB to existing one-to-one iMessage chats, optionally with a same-message caption. Scheduled file edits/repeats and legacy helper fidelity remain unavailable.                                                                                                                                                                           |
+| `rcs/`                                                          | The RCS bridge supervises the Go sidecar, consumes epoch-stamped events, binds its cache to exact phone-plus-pairing authority, emits epoch-qualified v1 chat/message/media identifiers, and rejects stale reads or effects when pairing authority changes.                                                                                                                                                                                                                                                        |
+| `findmy/`                                                       | Find My friends/devices, including the cache-decryption pipeline (`findmy/decrypt/`).                                                                                                                                                                                                                                                                                                                                                                                                                              |
+| `webhooks/`, `backups/`, `contacts/`, `facetime/`, `messaging/` | Webhook delivery (with SSRF guard), theme/settings backup store, contacts + avatars, messaging/send-idempotency, and fail-closed historical FaceTime endpoints. FaceTime control is unavailable because no FaceTime helper is admitted and broad Private API mutations remain disabled.                                                                                                                                                                                                                            |
+| `message-backup/`                                               | Automatic message/attachment backup: dated `chat.db` snapshots (SQLite online-backup API), per-conversation JSON exports, and incremental attachment copies to a local folder or a self-mounted SMB share. See `docs/MESSAGE_BACKUP.md`. **Distinct from `backups/`** (client theme/settings blobs).                                                                                                                                                                                                               |
+| `data/config-db/`                                               | The SQLite config store (Drizzle + better-sqlite3), with cloud credentials vaulted into the macOS Keychain. If Keychain access is unavailable, existing plaintext state is preserved rather than destructively redacted, and the daemon reports the degraded vault.                                                                                                                                                                                                                                                |
+| `recovery/`                                                     | Process-local stability leases for destructive app repair. See the [repair snapshot protocol](../../docs/REPAIR_SNAPSHOT.md).                                                                                                                                                                                                                                                                                                                                                                                      |
 
 Bundled to CommonJS with esbuild (`npm run build` → `dist/daemon-entry.cjs`, which the shell forks).
 
@@ -96,25 +96,31 @@ skips `/api/v1/admin/*`; local-admin checks still apply independently at executi
 
 ### Resource ownership
 
-| Resource                                                                                         | Current owner                                                                                                                                                                               | Startup and teardown boundary                                                                                                                                                                    |
-| ------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| App window, tray, native navigation policy, and daemon child process                             | Electron [entrypoint](../server/src/main.ts)                                                                                                                                                | Electron creates these after app readiness and terminates the child while quitting.                                                                                                              |
-| Fatal process handlers and the top-level backend handle                                          | [daemon entrypoint](src/daemon-entry.ts) plus `HeadlessHostPlatform`                                                                                                                        | The entrypoint owns fatal-error reporting; the host is the single SIGTERM/SIGINT owner and invokes the daemon's idempotent stop operation before exiting.                                        |
-| HTTP, TLS, tunnel, and Socket.IO listeners                                                       | Service wrappers in [backend composition](src/backend.ts)                                                                                                                                   | The [supervisor](src/core/lifecycle.ts) starts them in dependency order, rolls back partial startup, and stops them in reverse order.                                                            |
-| Schedulers, backup jobs, upload sweeper, Find My refresh, DDNS, zrok, and RCS children/listeners | Their feature service, registered by [backend composition](src/backend.ts)                                                                                                                  | Each service owns its timer/process/socket and exposes `start()`/`stop()` to the supervisor. The historical Private API transport is not registered.                                             |
-| Accepted domain-event work and configuration listeners                                           | [event bus](src/core/bus.ts) plus drain barriers in [backend composition](src/backend.ts)                                                                                                   | Config listeners quiesce before dependencies stop; accepted domain fan-out drains before HTTP/socket and persistence dependencies close.                                                         |
-| Application `config.db` and its configuration, schedule, webhook, and backup stores              | [`composeApplicationConfig`](src/config/composeApplicationConfig.ts) and its `ApplicationDatabase`                                                                                          | One eagerly opened connection is borrowed by the stores. Its supervised service stops after every borrower, and the composer exposes immediate cleanup for failures before Supervisor ownership. |
-| Read-only `chat.db`, writable `rcs.db`, and the two send-idempotency databases                   | [`composeChatDatabase`](src/data/imessage/composeChatDatabase.ts), [`composeRcsCache`](src/rcs/composeRcsCache.ts), and [`composeSendIdempotency`](src/messaging/composeSendIdempotency.ts) | Each feature owns its exact database handle or handle pair, supplies the supervised close at the dependency-safe slot, and exposes idempotent emergency cleanup for composition failure.         |
+| Resource                                                                                              | Current owner                                                                                                                                                                               | Startup and teardown boundary                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
+| ----------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| App window, tray, native navigation policy, and daemon child process                                  | Electron [entrypoint](../server/src/main.ts)                                                                                                                                                | Electron creates these after app readiness and terminates the child while quitting.                                                                                                                                                                                                                                                                                                                                                                                                             |
+| Fatal process handlers and the top-level backend handle                                               | [daemon entrypoint](src/daemon-entry.ts) plus `HeadlessHostPlatform`                                                                                                                        | The entrypoint owns fatal-error reporting; the host is the single SIGTERM/SIGINT owner and invokes the daemon's idempotent stop operation before exiting.                                                                                                                                                                                                                                                                                                                                       |
+| HTTP, TLS, tunnel, and Socket.IO listeners                                                            | Service wrappers in [backend composition](src/backend.ts)                                                                                                                                   | The [supervisor](src/core/lifecycle.ts) starts them in dependency order, rolls back partial startup, and stops them in reverse order.                                                                                                                                                                                                                                                                                                                                                           |
+| Schedulers, backup jobs, upload sweeper, Find My refresh, DDNS, zrok, RCS, and narrow Messages helper | Their feature service, registered by [backend composition](src/backend.ts)                                                                                                                  | Each service owns its timer/process/socket and exposes `start()`/`stop()` to the supervisor. The helper socket admits only independently gated availability, account-status, vetted-alias, one-to-one new-chat, existing-chat JPEG/PNG/PDF and M4A upload, optional-caption, classic-reaction, exact-part-zero reply, bounded scheduled-attachment, contact-card, typing, and read-state commands; format-specific gates remain separate and every other mutation transport stays disconnected. |
+| Accepted domain-event work and configuration listeners                                                | [event bus](src/core/bus.ts) plus drain barriers in [backend composition](src/backend.ts)                                                                                                   | Config listeners quiesce before dependencies stop; accepted domain fan-out drains before HTTP/socket and persistence dependencies close.                                                                                                                                                                                                                                                                                                                                                        |
+| Application `config.db` and its configuration, schedule, webhook, and backup stores                   | [`composeApplicationConfig`](src/config/composeApplicationConfig.ts) and its `ApplicationDatabase`                                                                                          | One eagerly opened connection is borrowed by the stores. Its supervised service stops after every borrower, and the composer exposes immediate cleanup for failures before Supervisor ownership.                                                                                                                                                                                                                                                                                                |
+| Read-only `chat.db`, writable `rcs.db`, and the two send-idempotency databases                        | [`composeChatDatabase`](src/data/imessage/composeChatDatabase.ts), [`composeRcsCache`](src/rcs/composeRcsCache.ts), and [`composeSendIdempotency`](src/messaging/composeSendIdempotency.ts) | Each feature owns its exact database handle or handle pair, supplies the supervised close at the dependency-safe slot, and exposes idempotent emergency cleanup for composition failure.                                                                                                                                                                                                                                                                                                        |
 
 ### Contract boundaries
 
 The mobile-facing v1 DTOs and envelope bytes in
-[`@bluebubbles/protocol`](../protocol/src/v1/index.ts) are compatibility-frozen.
+[`@bluebubbles/protocol`](../protocol/src/v1/index.ts) are frozen at the current Gator
+server/client boundary; retaining them does not promise old-client product compatibility.
 The same package retains the versioned internal
 [helper framing contract](../protocol/src/helper/index.ts) for admission checks and focused
-compatibility coverage. The packaged Messages-only helper remains inert: production composition
-does not receive its path, inject a dylib, or start that transport. FaceTime and historical helper
-artifacts are not admitted.
+compatibility coverage. Production may start only the reviewed Messages helper after Electron and
+daemon identity gates pass. Its availability, account-status, vetted-alias, one-to-one new-chat,
+existing-chat JPEG/PNG/PDF and M4A upload, optional-caption, classic-reaction, exact-part-zero reply,
+bounded scheduled-attachment, contact-card, typing, and read-state consumers are separately gated;
+generic mutation consumers never receive its live transport. The reply consumer passed local
+packaged-Mac and physical-Samsung development-client acceptance on 2026-09-25 with one send and no
+retry.
+FaceTime and historical helper artifacts are not admitted.
 New dashboard operations instead define evolving Zod input/output/error schemas next
 to their handlers under [`api/operations/`](src/api/operations). The HTTP and socket
 adapters validate those schemas at runtime. Dashboard routes additionally share their
@@ -122,8 +128,8 @@ browser-safe request and response contracts with the UI through `@bluebubbles/ad
 
 ### Local API document
 
-The dashboard's **API & Webhooks** page can download the current OpenAPI 3.0 JSON generated by
-the running daemon. Registry operations come from their Zod request, response, error, auth, and
+The packaged desktop dashboard's **API & Webhooks** page can download the current OpenAPI 3.0 JSON
+generated by the running daemon. Registry operations come from their Zod request, response, error, auth, and
 example contracts. Binary streams, multipart uploads, health JSON, and the OAuth callback are
 listed separately as reviewed manual Fastify routes, so the document does not falsely describe
 them as ordinary v1 JSON-envelope operations.
@@ -135,36 +141,103 @@ header authentication for compatible remote API calls. It does not advertise the
 server-password query aliases; its only query credential is the short-lived `downloadGrant` on the
 five concealed read routes described below.
 
+Integrations that previously called the removed generic admin dispatcher must use the
+[complete command migration and compatibility table](../../docs/ADMIN_COMMAND_MIGRATION.md). The
+table records all 65 implemented command strings, the dashboard's eight historical false-success
+strings, current typed replacements, local-only authorization changes, explicit retirements, and
+the separately owned follow-up decisions. A 404 from `/api/v1/admin/command` is final and must not
+trigger a compatibility fallback.
+
 ### Private API artifact admission and current behavior
 
-The package contains exactly one reviewed Messages-only helper dylib for artifact admission, but it
-is inert. Production passes no helper path, constructs no injector, and starts no
-helper transport or socket. FaceTime helpers and every historical helper binary remain excluded.
-Saved `enablePrivateApi` and `enableFtPrivateApi` values cannot start the admitted artifact and remain
-readable only so an upgrade can clear them.
-`GET /api/v1/server/info` therefore always reports `private_api: false`,
-`supports_imessage_text_with_attachment: false`, `supports_send_contact: false`, and
-`supports_icloud_account: false`. Enabling the reviewed artifact remains separately scoped
-post-remediation product work; its presence in the package is not runtime authority and is not a
-reason to weaken this fail-closed boundary.
+The package contains exactly one reviewed Messages-only helper dylib. On Apple Silicon macOS 26 or
+later with SIP fully disabled, Electron may pass its manifest-verified path and digest to the daemon,
+which starts one role-bound socket and injector for separately gated availability, one-to-one
+plain new-chat, existing-chat JPEG/PNG or PDF upload, classic part-zero reaction, exact part-zero
+plain-text reply, and one-time
+bounded scheduled-attachment commands, plus read-only account status, vetted send-from-alias change,
+narrow M4A voice upload, typing/read state, and one generated contact card; PDF, optional captions,
+alias change, and contact cards also require their own gates.
+FaceTime helpers and every historical helper binary remain excluded. Saved `enablePrivateApi` and
+`enableFtPrivateApi` values do not control these narrow gates and cannot enable other mutations.
+`GET /api/v1/server/info` always reports `private_api: false`,
+`supports_imessage_text_with_attachment: false`, and `supports_icloud_account: false`. Its separate
+`supports_imessage_availability`,
+`supports_imessage_account_status`, `supports_imessage_alias_change`,
+`supports_imessage_new_chat`, `supports_imessage_attachment_upload`,
+`supports_imessage_reactions`, `supports_imessage_replies`, `supports_imessage_scheduled_attachment`,
+`supports_imessage_read_state`, `supports_imessage_typing`, `supports_imessage_voice_upload`, and
+`supports_send_contact`
+flags require their respective source gates, the verified artifact, and a live authenticated helper. The separate
+`supports_imessage_pdf_attachment_upload` flag additionally requires the base attachment gate and
+the PDF-specific gate. The distinct `supports_imessage_attachment_caption_upload` flag requires the
+base attachment gate and caption-specific gate. It permits one plain-text caption with the file in
+the same message; it does not enable the broad `supports_imessage_text_with_attachment` mode. Broad
+helper transport, unlisted event streams, and broad mutation selectors remain unavailable.
 
 The supported behavior matrix is:
 
-| Boundary | Exact current behavior |
-| --- | --- |
-| Existing-chat iMessage text | `POST /api/v1/message/text` sends plain text through AppleScript. Subject, effect, reply, mention, attributed-body, or an explicit `method: "private-api"` requires the disabled helper runtime and fails closed; it is never silently downgraded. |
-| Scheduled sends | `POST /api/v1/scheduled-message` creates plain AppleScript text schedules. `PUT /api/v1/scheduled-message/:id` can remove a legacy attachment pair and convert a compatible row to AppleScript, but cannot add or replace attachment/subject/effect/reply fidelity or select the Private API method. Other saved helper-dependent rows fail closed and may be deleted/re-created as plain text. |
-| RCS sidecar | When live `rcs` is advertised, the server supports RCS text, one-recipient new chat, attachments/streamed media with optional text, contact cards, supported reactions, start-typing, and mark-read through `/api/v1/message/text`, `/api/v1/chat/new`, `/api/v1/message/attachment`, `/api/v1/message/attachment/upload`, `/api/v1/message/contact`, `/api/v1/message/react`, `/api/v1/chat/:guid/typing`, and `/api/v1/chat/:guid/read`. Combined media-plus-text additionally requires `supports_rcs_text_with_attachment`. RCS stop-typing, mark-unread, edit, unsend, group mutation, and remote deletion remain unsupported. |
-| Local client state | The supported boundary keeps local read/unread state and local chat/message removal. These changes are not proof of a Messages-on-Mac mutation. Current-client remediation must prevent an iMessage helper call; supported RCS mark-read remains a separate remote action. |
-| Helper-only iMessage messaging | New chat, attachment/upload/contact send, reactions, remote typing/read/unread, edit, unsend, remote chat/message deletion, and non-plain text fidelity are unavailable. The retained route shapes are `/api/v1/chat/new`, `/api/v1/message/attachment`, `/api/v1/message/attachment/upload`, `/api/v1/message/contact`, `/api/v1/message/react`, `/api/v1/chat/:guid/typing`, `/api/v1/chat/:guid/read`, `/api/v1/chat/:guid/unread`, `/api/v1/message/:guid/edit`, `/api/v1/message/:guid/unsend`, `DELETE /api/v1/chat/:guid`, and `DELETE /api/v1/message/:guid`; an iMessage target fails closed. |
-| Helper-only iMessage group control | `PUT /api/v1/chat/:guid`, `POST /api/v1/chat/:guid/participant/:action`, `POST /api/v1/chat/:guid/leave`, and `POST`/`DELETE /api/v1/chat/:guid/icon` are retained compatibility shapes but cannot rename a group, add/remove a participant, leave, or set/remove a group photo. |
-| Helper-only lookup/account | `GET /api/v1/handle/availability/imessage`, `GET /api/v1/icloud/account`, and `POST /api/v1/icloud/account/alias` cannot perform iMessage reachability, account lookup, or send-from-alias changes. |
-| FaceTime | `POST /api/v1/facetime/:uuid/answer`, `/api/v1/facetime/:uuid/leave`, `/api/v1/facetime/link`, and `/api/v1/facetime/call` are retained compatibility shapes and fail closed. Incoming helper events are also absent. |
+| Boundary                              | Exact current behavior                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
+| ------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Existing-chat iMessage text           | `POST /api/v1/message/text` sends untargeted plain text through AppleScript. Only while `supports_imessage_replies` is live, the same route may instead send one nonblank plain-text reply of at most 65,536 UTF-8 bytes to exact part zero of a stored message in a proven existing one-to-one iMessage chat. That reply is dispatched once, requires a fresh helper acknowledgement, and an uncertain result is never replayed automatically or manually. Subject, effect, mention, attributed-body, other target/part shapes, groups, or an explicit `method: "private-api"` fail closed; they are never silently downgraded. One live reply passed local packaged-Mac and physical-Samsung development-client acceptance on 2026-09-25 with one send and no retry; the phone showed the quoted original and Delivered. |
+| Scheduled sends                       | `POST /api/v1/scheduled-message` creates plain AppleScript text schedules or, only under `supports_imessage_scheduled_attachment`, one-time `narrow-attachment` schedules for one JPEG/PNG/PDF of at most 512 KiB to an existing one-to-one iMessage, optionally with a same-message caption. A captioned PNG passed local Mac/Samsung send acceptance on 2026-09-20. Scheduled attachment edits/repeats and legacy helper fidelity remain unavailable. `PUT` may still remove a legacy attachment pair and convert a compatible row to plain text.                                                                                                                                                                                                                                                                        |
+| RCS sidecar                           | When live `rcs`, `supports_rcs_epoch_qualified_ids: true`, and a valid non-null `rcs_provider_epoch` are advertised together, the server supports RCS text, one-recipient new chat, attachments/streamed media with optional text, contact cards, supported reactions, start-typing, and mark-read through the listed routes. Current RCS reads and effects use epoch-qualified chat, message, and media identifiers; every sidecar provider-id effect carries exactly one matching `X-Gator-Provider-Epoch`. Legacy, malformed, or stale identifiers fail before cache lookup, sidecar work, or iMessage fallback. Combined media-plus-text additionally requires `supports_rcs_text_with_attachment`. RCS stop-typing, mark-unread, edit, unsend, group mutation, and remote deletion remain unsupported.                |
+| Local client state                    | The supported boundary keeps local read/unread state and local chat/message removal. These changes are not proof of a Messages-on-Mac mutation. The current client must not turn a local-only action into an unsupported helper call; supported RCS mark-read remains a separate remote action.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
+| Narrow iMessage new chat              | `POST /api/v1/chat/new` may create one-to-one plain iMessage chats only when `supports_imessage_new_chat` is live. Group and rich-text new-chat requests remain unavailable.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
+| Narrow iMessage attachment upload     | `POST /api/v1/message/attachment/upload` may send one JPEG/PNG image or PDF of at most 10 MiB to an existing one-to-one iMessage chat only when `supports_imessage_attachment_upload` is live. PDF additionally requires `supports_imessage_pdf_attachment_upload`. One nonblank plain-text caption of at most 65,536 UTF-8 bytes may accompany the file only when `supports_imessage_attachment_caption_upload` is live. One captioned PDF was verified delivered from the Samsung development client on 2026-09-20; this is not Play-installed release proof. The legacy JSON route, other file types, and attachment-reply metadata remain unavailable for iMessage. Scheduled files, plain-text replies, and contact cards use their smaller separate routes.                                                          |
+| Narrow iMessage contact card          | `POST /api/v1/message/contact` may generate one vCard 3.0 of at most 64 KiB for a proven existing one-to-one iMessage chat only while `supports_send_contact` is live. It requires durable retry ownership, retains a confirmed acknowledgement for 90 days, and never automatically or manually replays an uncertain handoff. Captions, effects, replies, arbitrary vCard fields, groups, and SMS targets fail closed. One card passed local packaged-Mac and physical-Samsung development-client delivery/render/open acceptance on 2026-09-25; this is not Play-installed release proof.                                                                                                                                                                                                                                |
+| Narrow iMessage reactions             | `POST /api/v1/message/react` may add or remove one of six classic tapbacks on an exact part-zero message in an existing one-to-one iMessage only when `supports_imessage_reactions` is live. One Like/add-and-remove passed local Mac/Samsung acceptance on 2026-09-20. Emoji, groups, and ambiguous multipart targets fail closed.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
+| Narrow iMessage typing and read state | `POST`/`DELETE /api/v1/chat/:guid/typing` and `POST /api/v1/chat/:guid/read` or `/unread` require their separate live flags and an exact existing one-to-one iMessage chat. Local Mac/Samsung read/unread state acceptance passed; typing start/stop passed local dispatch acceptance, while peer-visible outgoing and incoming-Samsung display remain unproved.                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
+| Other helper-only iMessage messaging  | Exact-part-zero recent edit/unsend, allowlisted one-to-one effects, and bounded style-43 group mentions are available only under their separate live capability flags. `POST /api/v1/message/:guid/remote-delete` is a separately gated, whole-message-only source path for an exact existing one-to-one or group iMessage chat; it is distinct from Unsend, accepts no part index, never retries automatically, and its production gate remains false until a matching helper artifact is admitted. Whole-chat remote deletion, subjects, arbitrary attributed bodies, and richer reply shapes remain unavailable. |
 
-Clients must treat `private_api: false` as authoritative: do not show or call helper-only controls,
-do not infer availability from a saved local preference, and do not retry by selecting an old server
-or old client. The current supported client is Gator RN; the old Flutter app and old BlueBubbles
-Server are outside this release's compatibility boundary.
+A live `rcs` bit alone is not RCS identity authority. Current clients must also require
+`supports_rcs_epoch_qualified_ids` and a valid non-null `rcs_provider_epoch`, and must revalidate the
+captured epoch before publishing a delayed result.
+| Helper-only iMessage group control | Exact style-43 iMessage group rename, JPEG/PNG photo set/removal, exact-roster participant add/removal, and one-shot leave use dedicated routes only while their matching live capability is advertised. The retired broad group-mutation gateway remains unavailable. |
+| Read-only iMessage availability | Authenticated `POST /api/v1/handle/availability/imessage` accepts one bounded E.164 phone number or email address in its JSON body only when `supports_imessage_availability` is live. It cannot select another helper action. |
+| Narrow iMessage account controls | Authenticated `GET /api/v1/imessage/account/status` provides bounded read-only account status only when `supports_imessage_account_status` is live. `POST /api/v1/imessage/account/alias` requires `messages:write`, `supports_imessage_alias_change`, current vetted-list membership, one fixed dispatch, and a fresh active-alias readback. The legacy `GET /api/v1/icloud/account` and `POST /api/v1/icloud/account/alias` routes remain retired. |
+| FaceTime | Plain-link, one-target call-start, exact-call answer, and exact-call leave source paths use fixed commands on a separate authenticated narrow transport. Their independent production gates remain false until an exact helper artifact is reviewed and packaged; current answer/leave dispatches can report only outcome-unknown. Incoming helper events remain absent. |
+
+Clients must treat `private_api: false` as authoritative for broad helper mutations, while checking
+each narrow capability flag for its exact availability, new-chat, attachment-upload, reaction, reply,
+scheduled-attachment, account-status, alias-change, typing/read-state, voice-upload, or contact-card
+operation;
+PDF additionally requires its PDF flag. Do not infer any capability from a saved local preference or
+retry through an old server/client. The current
+supported client is Gator RN;
+the old Flutter app and old BlueBubbles Server are outside this release's compatibility boundary.
+
+### Remote restart compatibility
+
+Remote restart is permanently retired. Current Gator RN is the only supported client; the old
+Flutter app, old BlueBubbles Server, and older clients that exposed restart controls are outside the
+supported boundary. Gator provides no network replacement for restarting Messages, Private API or
+services, or the server process. In particular, do not restore or call:
+
+- `restart-imessage`, `soft-restart`, or `hard-restart` through
+  `POST /api/v1/admin/command`;
+- the legacy typed `/mac/imessage/restart`, `/server/restart/soft`, or
+  `/server/restart/hard` routes; or
+- the Firebase/Firestore `nextRestart` compatibility mechanism.
+
+The removed HTTP routes return 404. Treat that result as permanent and non-retryable: do not fall
+back to the generic dispatcher, an old server, URL-query password authentication, or a Firebase
+write. A write accepted by an old Firebase project is not a Gator restart acknowledgement because
+current Gator has no matching listener.
+
+Remove those calls, controls, background actions, and retry paths from integrations. For an
+operator-initiated restart, open the Electron desktop application on the server Mac and use its
+local **Debug & Logs → Manage** actions, such as **Restart Services** or **Full Restart**; **Restart
+via Terminal** is also available under the local debug actions. These controls cross the closed
+Electron shell bridge and require local confirmation. They are not remote APIs and must not be
+re-created through a browser, mobile client, proxy exception, or reusable credential.
+
+Release notes that include this compatibility change should state:
+
+> Remote restart from clients is removed. Restart iMessage, Restart Private API/Services, Restart
+> Server, the legacy typed restart routes, and Firebase `nextRestart` are unsupported. Use the Gator
+> desktop application on the server Mac. Requests to removed restart routes return a permanent 404
+> and should not be retried.
 
 Reusable `?password=`, `?guid=`, and `?token=` credentials are permanently rejected. Socket.IO also
 rejects all query credentials, `auth.guid`, and attempts to reuse the shared password through
@@ -195,10 +268,15 @@ nonempty and limited to 65,536 UTF-8 bytes. The legacy `subject` alias shares th
 RCS treats it as media text. A reply GUID is nonempty and limited to 1,024 UTF-8 bytes; its part is a
 canonical decimal integer from 0 through 10,000 and defaults to 0 when omitted. RCS supports media
 plus `text` but not reply metadata. The retained iMessage request schema accepts reply metadata, but
-the runtime cannot dispatch any iMessage attachment because the admitted helper remains inert and
-its runtime is disabled. Clients must require both the matching service capability
-(`rcs` or `private_api`) and `supports_rcs_text_with_attachment` or
-`supports_imessage_text_with_attachment`; a lone combined-send flag is never transport authority.
+the narrow iMessage path rejects reply, subject, and audio fields. It accepts only one JPEG/PNG image
+or PDF of at most 10 MiB for an existing one-to-one chat when `supports_imessage_attachment_upload`
+is live; PDF additionally requires `supports_imessage_pdf_attachment_upload`. One nonblank `text`
+caption of at most 65,536 UTF-8 bytes travels with that file in a single iMessage only when
+`supports_imessage_attachment_caption_upload` is live. Other file types and the legacy JSON iMessage
+route remain unavailable. RCS media-plus-text requires live `rcs`,
+`supports_rcs_text_with_attachment`, and a current epoch-qualified chat/media owner. A combined-send
+flag alone is never transport or provider-epoch authority. The broad
+`supports_imessage_text_with_attachment` flag remains false.
 
 Current iMessage reads also advertise `supports_message_part_topology`. `messagePartTopology`
 preserves actual Apple part ids, surviving part order, and attachment GUID ownership. An owner may
@@ -246,10 +324,20 @@ revoked records can fall outside that view, but their database tombstones remain
 restored stale push row cannot silently revive. A download grant minted immediately before
 revocation remains usable only for its existing maximum 120-second lifetime.
 
-The **API & Webhooks** table also shows approximate webhook last use. That time means a matched
-delivery attempt settled and is written at most once per minute; it is not proof that the endpoint
-received or accepted the event. Deleting a webhook stops new matching admissions, while an attempt
-already admitted before deletion may finish.
+Webhook administration is intentionally limited to that packaged desktop dashboard on the server
+Mac. Shared-password clients, scoped device credentials, and remote browsers cannot list, create,
+update, or delete webhooks. Signing secrets are write-only: responses expose only whether a secret is
+configured. New or changed destinations must be public HTTPS URLs without credentials; localhost,
+`.local`, private/LAN/link-local addresses, mixed public/private DNS answers, mismatched connected
+peers, and redirects fail closed. There is no LAN opt-in. Legacy unsafe rows remain visible for
+repair or deletion but are not dispatched. The dashboard labels rows that visibly fail the
+registration-time URL guard; DNS and connected-peer checks remain authoritative at send time. The
+original BlueBubbles localhost/plain-HTTP webhook guide is not a supported Gator workflow.
+
+The **API & Webhooks** table also shows approximate webhook last use. That time means a
+matched delivery attempt settled and is written at most once per minute; it is not proof that the
+endpoint received or accepted the event. Deleting a webhook stops new matching admissions, while an
+attempt already admitted before deletion may finish.
 
 ### Per-device FCM payload encryption
 
@@ -311,11 +399,13 @@ authoritative implementation and signature rules are in
 
 The core depends on the `Logger` _interface_, not on any concrete logger. In production the
 daemon registers a **console logger** (`createConsoleLogger`) whose sink feeds an in-memory
-`LogBuffer`; `LogBuffer.onPush` emits authenticated `new-log` updates. A rotating file sink always
-persists warnings/errors/fatal lines and includes lower levels when `persistLogs` is enabled.
-Keeping the logger interface independent from those sinks breaks the former Logger/Server cycle and
-lets tests capture output. `logger.ts` also recursively redacts secret-keyed structured values before
-they reach a sink.
+`LogBuffer`. Its one owned subscriber writes the rotating file and forwards safe live entries only
+through the daemon-parent/Electron-preload bridge to the packaged dashboard. It is not an HTTP or
+Socket.IO log channel, and remote clients cannot fetch the memory buffer or retained files. The file
+sink always persists warnings/errors/fatal lines and includes lower levels when `persistLogs` is
+enabled. Keeping the logger interface independent from those sinks breaks the former Logger/Server
+cycle and lets tests capture output. `logger.ts` also recursively redacts secret-keyed structured
+values before they reach a sink.
 
 ## Develop
 

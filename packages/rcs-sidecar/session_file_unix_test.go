@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/rs/zerolog"
 	"golang.org/x/sys/unix"
 
@@ -362,7 +363,10 @@ func TestBridgePairingSurfacesSessionSaveFailure(t *testing.T) {
 
 	b := NewBridge(zerolog.Nop(), path)
 	finished := make(chan struct{})
-	b.pairFn = func(context.Context, *libgm.Client, func(string)) error { return nil }
+	b.pairFn = func(_ context.Context, cli *libgm.Client, _ func(string)) error {
+		cli.AuthData.PairingID = uuid.MustParse("33333333-3333-4333-8333-333333333333")
+		return nil
+	}
 	b.pairingFinishedFn = func() { close(finished) }
 	if err := b.StartPairing(map[string]string{"SID": "private-cookie-canary"}); err != nil {
 		t.Fatal(err)
@@ -375,6 +379,9 @@ func TestBridgePairingSurfacesSessionSaveFailure(t *testing.T) {
 	status := b.PairStatus()
 	if status.State != string(StateFailed) || status.LastError == "" {
 		t.Fatalf("save failure was not surfaced in pair status: %+v", status)
+	}
+	if got := b.Status().ProviderEpoch; got != "" {
+		t.Fatalf("failed durable pair published provider epoch %q", got)
 	}
 	if _, err := b.SessionBytes(); !errors.Is(err, errPairingSessionUncommitted) {
 		t.Fatalf("uncommitted pair export error = %v, want %v", err, errPairingSessionUncommitted)
@@ -527,6 +534,7 @@ func TestBridgeUnpairPreservesPairedMemoryWhenDeletionFails(t *testing.T) {
 	b.emoji = "memory-emoji"
 	b.lastError = "memory-error"
 	b.phoneID = "memory-phone"
+	b.providerEpoch = "gpe1_memory"
 	b.browserActive = true
 	b.phoneResponding = true
 	b.lastPhoneResponse = lastReauth
@@ -543,6 +551,7 @@ func TestBridgeUnpairPreservesPairedMemoryWhenDeletionFails(t *testing.T) {
 	b.mu.RLock()
 	if b.sess != sess || b.cli != cli || b.sessionGeneration != 41 || b.state != StatePaired ||
 		b.emoji != "memory-emoji" || b.lastError != "memory-error" || b.phoneID != "memory-phone" ||
+		b.providerEpoch != "gpe1_memory" ||
 		!b.browserActive || !b.phoneResponding || !b.lastPhoneResponse.Equal(lastReauth) {
 		t.Fatalf("failed Unpair mutated paired memory: state=%s generation=%d", b.state, b.sessionGeneration)
 	}

@@ -543,12 +543,14 @@ test("composition root boots; ping/health open, password + local-token trusted, 
             false,
             "the authenticated diagnostic exposes classifications, not reporter detail prose"
         );
+        const autoStartReadBaseline = autoStartStatusReads;
+        assert.equal(autoStartReadBaseline, 1, "the local-admin health snapshot reads Auto Start once");
 
         // Auth-gated op: anonymous -> 401.
         assert.equal((await fetch(`${base}/api/v1/config`)).status, 401);
         assert.equal((await fetch(`${base}/api/v1/system/identity`)).status, 401);
         assert.equal((await fetch(autoStartStatusUrl)).status, 401);
-        assert.equal(autoStartStatusReads, 0, "anonymous callers cannot read the Auto Start snapshot");
+        assert.equal(autoStartStatusReads, autoStartReadBaseline, "anonymous callers cannot read the Auto Start snapshot");
         assert.equal(
             (
                 await fetch(autoStartReconcileUrl, {
@@ -560,7 +562,7 @@ test("composition root boots; ping/health open, password + local-token trusted, 
             401
         );
         assert.equal(autoStartApplyCalls, 1, "anonymous callers cannot reconcile Auto Start");
-        assert.equal(autoStartStatusReads, 0, "anonymous reconciliation cannot read the result snapshot");
+        assert.equal(autoStartStatusReads, autoStartReadBaseline, "anonymous reconciliation cannot read the result snapshot");
         assert.equal((await fetch(keepAwakeStatusUrl)).status, 401);
         assert.equal(
             (
@@ -807,7 +809,7 @@ test("composition root boots; ping/health open, password + local-token trusted, 
             configuredMethod: "unset",
             state: "disabled_next_login"
         });
-        assert.equal(autoStartStatusReads, 1, "the GET reads one detached in-process snapshot");
+        assert.equal(autoStartStatusReads, autoStartReadBaseline + 1, "the GET reads one detached in-process snapshot");
         assert.equal(
             autoStartApplyCalls,
             appliesBeforeAutoStartRead,
@@ -833,7 +835,7 @@ test("composition root boots; ping/health open, password + local-token trusted, 
         });
         assert.equal(passwordAutoStartReconcile.status, 403, "a reusable password cannot reconcile Auto Start");
         assert.equal(autoStartApplyCalls, 1);
-        assert.equal(autoStartStatusReads, 1);
+        assert.equal(autoStartStatusReads, autoStartReadBaseline + 1);
         const passwordReconcile = await fetch(keepAwakeReconcileUrl, {
             method: "POST",
             headers: {
@@ -1100,7 +1102,7 @@ test("composition root boots; ping/health open, password + local-token trusted, 
             configuredMethod: "unset",
             state: "disabled_next_login"
         });
-        assert.equal(autoStartStatusReads, 2);
+        assert.equal(autoStartStatusReads, autoStartReadBaseline + 2);
         assert.equal(autoStartApplyCalls, 1, "renderer status reads cannot reapply Auto Start");
         const uiAutoStartReconcile = await fetch(autoStartReconcileUrl, {
             method: "POST",
@@ -1112,7 +1114,7 @@ test("composition root boots; ping/health open, password + local-token trusted, 
         });
         assert.equal(uiAutoStartReconcile.status, 403, "an ordinary renderer session cannot reconcile Auto Start");
         assert.equal(autoStartApplyCalls, 1);
-        assert.equal(autoStartStatusReads, 2);
+        assert.equal(autoStartStatusReads, autoStartReadBaseline + 2);
         const malformedAutoStartReconcile = await fetch(autoStartReconcileUrl, {
             method: "POST",
             headers: {
@@ -1124,7 +1126,7 @@ test("composition root boots; ping/health open, password + local-token trusted, 
         assert.equal(malformedAutoStartReconcile.status, 400);
         assert.doesNotMatch(await malformedAutoStartReconcile.text(), /PRIVATE_AUTO_START_INPUT_CANARY/);
         assert.equal(autoStartApplyCalls, 1, "strict input validation runs before Auto Start admission");
-        assert.equal(autoStartStatusReads, 2);
+        assert.equal(autoStartStatusReads, autoStartReadBaseline + 2);
         const nullAutoStartReconcile = await fetch(autoStartReconcileUrl, {
             method: "POST",
             headers: {
@@ -1135,7 +1137,7 @@ test("composition root boots; ping/health open, password + local-token trusted, 
         });
         assert.equal(nullAutoStartReconcile.status, 400, "JSON null cannot masquerade as an empty request");
         assert.equal(autoStartApplyCalls, 1);
-        assert.equal(autoStartStatusReads, 2);
+        assert.equal(autoStartStatusReads, autoStartReadBaseline + 2);
         const rawBeforeAutoStartReconcile = structuredClone(readRawConfigPayload(dir));
         const tlsBeforeAutoStartReconcile = structuredClone(running.tlsStatus);
         const reconciledAutoStart = await fetch(autoStartReconcileUrl, {
@@ -1157,7 +1159,7 @@ test("composition root boots; ping/health open, password + local-token trusted, 
             ["unset", "unset"],
             "manual reconciliation uses the canonical saved method rather than request data"
         );
-        assert.equal(autoStartStatusReads, 3, "the response reads one post-apply status snapshot");
+        assert.equal(autoStartStatusReads, autoStartReadBaseline + 3, "the response reads one post-apply status snapshot");
         assert.deepEqual(
             readRawConfigPayload(dir),
             rawBeforeAutoStartReconcile,
@@ -1264,7 +1266,7 @@ test("composition root boots; ping/health open, password + local-token trusted, 
             },
             "the non-admin Auto Start status path retains authenticated Socket.IO parity"
         );
-        assert.equal(autoStartStatusReads, 4);
+        assert.equal(autoStartStatusReads, autoStartReadBaseline + 4);
         assert.equal(autoStartApplyCalls, 2, "Socket status reads cannot reapply Auto Start");
         const socketKeepAwakeStatus = await new Promise<{ status: number; data?: unknown }>(resolve => {
             rendererSocket!.emit("admin-get-keep-awake-status", {}, resolve);
@@ -1689,8 +1691,6 @@ test("canonical public Zrok intent erases stale reserved fields and still target
     const invocationPath = path.join(dir, "zrok-invocations.txt");
     const freshAddress = "https://fresh-zrok.example.test";
     const staleAlias = "https://stale-zrok.example.test";
-    const canonicalName = "ZROK_CANONICAL_NAME_CANARY_94d1";
-    const aliasName = "ZROK_ALIAS_NAME_CANARY_a83f";
     const secrets = new InMemorySecretStore();
     const capture = makeBackendLogCapture();
     let running: Awaited<ReturnType<typeof startBbdBackend>> | undefined;
@@ -1718,8 +1718,8 @@ test("canonical public Zrok intent erases stale reserved fields and still target
             server_address: staleAlias,
             zrokReserveTunnel: false,
             zrok_reserve_tunnel: true,
-            zrokReservedName: canonicalName,
-            zrok_reserved_name: aliasName
+            zrokReservedName: "",
+            zrok_reserved_name: ""
         });
 
         running = await startBbdBackend({
@@ -1764,12 +1764,6 @@ test("canonical public Zrok intent erases stale reserved fields and still target
         assert.ok(target, "the public child receives one exact loopback target");
         assert.notEqual(Number(target[1]), running.port, "Zrok targets the dedicated API-only listener");
         assert.deepEqual(fs.readFileSync(invocationPath, "utf8").trim().split("\n"), ["invoked"]);
-        const childSurface = `${childArgs.join("\n")}\n${fs.readFileSync(environmentPath, "utf8")}`;
-        const retainedLogs = capture.entries.map(entry => entry.message).join("\n");
-        for (const name of [canonicalName, aliasName]) {
-            assert.equal(childSurface.includes(name), false, "legacy names never enter child argv or environment");
-            assert.equal(retainedLogs.includes(name), false, "legacy names never enter retained logs");
-        }
         assert.equal(
             Object.hasOwn(projected ?? {}, "server_address"),
             false,
@@ -1840,7 +1834,7 @@ test("canonical public Zrok intent erases stale reserved fields and still target
     }
 });
 
-test("alias-only retired Zrok intent migrates disabled before any child or remote action", async () => {
+test("alias-only retired Zrok name migrates disabled before any child or remote action", async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-zrok-reserved-block-"));
     const zrokBinPath = path.join(dir, "fake-zrok");
     const invocationMarker = path.join(dir, "zrok-was-invoked");
@@ -1860,7 +1854,6 @@ test("alias-only retired Zrok intent migrates disabled before any child or remot
         enable_zrok: true,
         proxyService: "Zrok",
         proxy_service: "Zrok",
-        zrok_reserve_tunnel: true,
         zrok_reserved_name: aliasName
     });
 
@@ -4550,7 +4543,8 @@ test("test-push responses retain counts but never expose device or provider fail
         });
 
         assert.deepEqual(dispatchedDeviceIds, [registered.data.id, registered.data.id]);
-        assert.deepEqual(dispatchedPayloads, [
+        const typedPayloads = dispatchedPayloads as NotificationPayload[];
+        assert.deepEqual(typedPayloads.map(({ fcmV3Identity: _identity, ...payload }) => payload), [
             {
                 type: "test-notification",
                 data: { title: "Gator", body: "Test notification from your Gator server 🐊" },
@@ -4562,6 +4556,14 @@ test("test-push responses retain counts but never expose device or provider fail
                 priority: "high"
             }
         ]);
+        const identities = typedPayloads.map(payload => payload.fcmV3Identity);
+        for (const identity of identities) {
+            assert.ok(identity, "each physical test push has a bounded V3 event identity");
+            assert.ok(Number.isSafeInteger(identity.issuedAt));
+            assert.equal(identity.expiresAt - identity.issuedAt, 5 * 60_000);
+            assert.match(identity.occurrenceId, /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+        }
+        assert.notEqual(identities[0]?.occurrenceId, identities[1]?.occurrenceId);
     } finally {
         await running?.stop();
         fs.rmSync(dir, { recursive: true, force: true });

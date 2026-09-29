@@ -11,6 +11,10 @@ const weekSnapshot = {
     messageCount: 70,
     imageCount: 7,
     videoCount: 2,
+    chatCount: 8,
+    handleCount: 9,
+    attachmentCount: 10,
+    locationCount: 11,
     topGroup: "Family",
     bestFriend: "Ada"
 };

@@ -26,6 +26,7 @@ import {
     rcsHandle
 } from "./rcsMapping";
 import { diffReactions, emojiToAssociatedType, emojiToTapback } from "./rcsReactions";
+import { isRcsProviderEpoch } from "./rcsProviderIdentity";
 
 /** The subset of {@link RcsSidecarService} the listener needs (narrow, so it's fakeable in tests). */
 export interface RcsEventSource {
@@ -123,6 +124,7 @@ interface OwnDataValue {
 
 interface UnclassifiedRcsMessagesPage {
     messages: unknown[];
+    providerEpoch: string;
     cursor?: string;
 }
 
@@ -143,12 +145,14 @@ function classifyBackfillPage(value: unknown): UnclassifiedRcsMessagesPage | und
         const record = value as Record<string, unknown>;
         const messages = ownDataValue(record, "messages");
         const cursor = ownDataValue(record, "cursor");
+        const providerEpoch = ownDataValue(record, "providerEpoch");
         if (!messages?.present || !Array.isArray(messages.value) || utilTypes.isProxy(messages.value)) {
             return undefined;
         }
         if (!cursor || (cursor.present && (typeof cursor.value !== "string" || cursor.value.length === 0))) {
             return undefined;
         }
+        if (!providerEpoch?.present || !isRcsProviderEpoch(providerEpoch.value)) return undefined;
 
         const copiedMessages: unknown[] = [];
         for (let index = 0; index < messages.value.length; index += 1) {
@@ -158,6 +162,7 @@ function classifyBackfillPage(value: unknown): UnclassifiedRcsMessagesPage | und
         }
         return {
             messages: copiedMessages,
+            providerEpoch: providerEpoch.value,
             ...(cursor.present ? { cursor: cursor.value as string } : {})
         };
     } catch {
@@ -241,17 +246,20 @@ async function readBoundedBackfillText(response: Response, maxBytes: number): Pr
 interface RcsAlertFrame {
     kind: "alert";
     alertType: string;
+    providerEpoch: string;
 }
 
 function classifyAlertFrame(record: Record<string, unknown>): RcsAlertFrame | undefined {
     try {
         const kind = ownDataValue(record, "kind");
         const alertType = ownDataValue(record, "alertType");
+        const providerEpoch = ownDataValue(record, "providerEpoch");
         if (!kind?.present || kind.value !== "alert") return undefined;
         if (!alertType?.present || typeof alertType.value !== "string" || alertType.value.length === 0) {
             return undefined;
         }
-        return { kind: "alert", alertType: alertType.value };
+        if (!providerEpoch?.present || !isRcsProviderEpoch(providerEpoch.value)) return undefined;
+        return { kind: "alert", alertType: alertType.value, providerEpoch: providerEpoch.value };
     } catch {
         return undefined;
     }
@@ -260,6 +268,7 @@ function classifyAlertFrame(record: Record<string, unknown>): RcsAlertFrame | un
 interface RcsTypingFrame {
     conversationID: string;
     isTyping: boolean;
+    providerEpoch: string;
 }
 
 function classifyTypingFrame(record: Record<string, unknown>): RcsTypingFrame | undefined {
@@ -267,12 +276,18 @@ function classifyTypingFrame(record: Record<string, unknown>): RcsTypingFrame | 
         const kind = ownDataValue(record, "kind");
         const conversationID = ownDataValue(record, "conversationID");
         const isTyping = ownDataValue(record, "isTyping");
+        const providerEpoch = ownDataValue(record, "providerEpoch");
         if (!kind?.present || kind.value !== "typing") return undefined;
         if (!conversationID?.present || typeof conversationID.value !== "string" || conversationID.value.length === 0) {
             return undefined;
         }
         if (!isTyping?.present || typeof isTyping.value !== "boolean") return undefined;
-        return { conversationID: conversationID.value, isTyping: isTyping.value };
+        if (!providerEpoch?.present || !isRcsProviderEpoch(providerEpoch.value)) return undefined;
+        return {
+            conversationID: conversationID.value,
+            isTyping: isTyping.value,
+            providerEpoch: providerEpoch.value
+        };
     } catch {
         return undefined;
     }
@@ -309,7 +324,7 @@ export interface RcsFanoutSinks {
     /**
      * Report a FAILED outbound (from-me) send to the app as `message-send-error`, keyed by the guid
      * its optimistic bubble is stored under — the app's `tempGuid` when libgm echoed it, else the
-     * real `rcs-<id>` guid. Lets a Google delivery failure flip the bubble to failed/retry instead
+     * real epoch-qualified RCS message guid. Lets a Google delivery failure flip the bubble to failed/retry instead
      * of leaving it looking un-sent. Optional: when absent, a `failed` frame falls through to the
      * ordinary message fanout (legacy behavior, no regression).
      */
@@ -328,10 +343,12 @@ export interface RcsListenerDeps {
     enabled: () => boolean;
     /** Process-local proof that the cache is bound to a phone verified during this boot. */
     identityReady: () => boolean;
-    /** Reject phone-stamped frames from any namespace other than the verified phone. */
-    acceptsPhone: (phoneId: unknown) => boolean;
+    /** Reject frames from any namespace other than the exact verified phone + pairing. */
+    acceptsIdentity: (phoneId: unknown, providerEpoch: unknown) => boolean;
     /** The exact phone identity accepted by the current process, when verified. */
     currentPhoneId: () => string | undefined;
+    /** The exact Google-provider pairing epoch accepted by this process, when verified. */
+    currentProviderEpoch: () => string | undefined;
     cache: RcsCacheStore;
     fanout: RcsFanoutSinks;
     logger: Logger;
@@ -356,14 +373,19 @@ export interface RcsListenerDeps {
      * message content (a fixed status string), so there is nothing to redact for hide-preview.
      * Optional: when absent, down-alerts still relay to the socket via {@link RcsFanoutSinks.emit}.
      */
-    notifyBridgeDown?: (info: { alertType: string; title: string; body: string }) => void | Promise<void>;
+    notifyBridgeDown?: (info: {
+        alertType: string;
+        title: string;
+        body: string;
+        providerEpoch: string;
+    }) => void | Promise<void>;
     /**
-     * Eager media prefetch: called with each arriving attachment's mediaID so the server captures
-     * the DECRYPTED bytes into its on-disk cache the moment the media (and its key) arrive — while
-     * they're still fetchable from Google — rather than only when the chat is opened. Optional;
-     * when absent, media is fetched lazily on first view (no regression). Fire-and-forget.
+     * Eager media prefetch: called with each arriving attachment's exact message/media pair so the
+     * server captures the DECRYPTED bytes into its on-disk cache the moment the media (and its key)
+     * arrive — while they're still fetchable from Google — rather than only when the chat is
+     * opened. Optional; when absent, media is fetched lazily on first view. Fire-and-forget.
      */
-    prefetchMedia?: (mediaID: string) => void;
+    prefetchMedia?: (messageID: string, mediaID: string, providerEpoch: string) => void;
 }
 
 /**
@@ -389,7 +411,7 @@ export interface RcsReconcilerHooks {
  *                     + push, reusing the same sinks as the iMessage fanout.
  *  - `ready`        → upsert the conversation snapshot + kick a bounded backfill of recent history.
  *  - `conversation` → upsert the conversation.
- *  - `alert`        → forward the reviewed `{ kind, alertType }` shape as `rcs-alert`.
+ *  - `alert`        → forward reviewed `{ kind, alertType, providerEpoch }` as `rcs-alert`.
  *  - `typing`       → relay as the SAME `typing-indicator` event iMessage emits (Prompt 9).
  *  - `heartbeat`/unknown → ignored.
  *
@@ -442,7 +464,7 @@ export class RcsListener implements Service {
      * OUTBOUND frames so a later status-only `failed` update (which libgm may send without the tmpID)
      * can still be matched to the right optimistic bubble. Entries are dropped when the message
      * reaches a terminal status; capped so a never-terminal send can't leak (a dropped entry just
-     * falls back to the real `rcs-<id>` guid).
+     * falls back to the real epoch-qualified RCS message guid).
      */
     readonly #attemptByMessageKey = new Map<string, RcsAttemptCorrelation>();
     static readonly #MAX_ATTEMPTS_TRACKED = 2000;
@@ -711,7 +733,7 @@ export class RcsListener implements Service {
      * push. A recovery alert clears the latch so a later drop re-notifies.
      */
     #handleAlert(evt: RcsAlertFrame): void {
-        const { alertType } = evt;
+        const { alertType, providerEpoch } = evt;
         // Preserve the established event name and fields the pairing page consumes.
         this.#deps.fanout.emit(RCS_ALERT_EVENT, evt);
         this.#lastAlert = alertType;
@@ -735,7 +757,7 @@ export class RcsListener implements Service {
         if (!this.#deps.notifyBridgeDown) return;
         const { title, body } = describeBridgeDown(alertType);
         this.#queueOwnedTask(
-            () => this.#deps.notifyBridgeDown?.({ alertType, title, body }),
+            () => this.#deps.notifyBridgeDown?.({ alertType, title, body, providerEpoch }),
             "bridge-push",
             "bridge-down"
         );
@@ -859,8 +881,8 @@ export class RcsListener implements Service {
                     this.#deps.logger.debug("rcs-listener: stream frame skipped; classification=invalid-message");
                     return;
                 }
-                if (!this.#deps.acceptsPhone(core.phoneID)) {
-                    this.#deps.logger.debug("rcs-listener: stream frame skipped; classification=wrong-phone-epoch");
+                if (!this.#deps.acceptsIdentity(core.phoneID, core.providerEpoch)) {
+                    this.#deps.logger.debug("rcs-listener: stream frame skipped; classification=wrong-provider-epoch");
                     return;
                 }
                 this.#ingestMessage({ ...core, reactions: reactionSnapshot.reactions }, generation);
@@ -872,6 +894,10 @@ export class RcsListener implements Service {
                     this.#deps.logger.debug("rcs-listener: stream frame skipped; classification=invalid-conversation");
                     return;
                 }
+                if (conversation.providerEpoch !== this.#deps.currentProviderEpoch()) {
+                    this.#deps.logger.debug("rcs-listener: stream frame skipped; classification=wrong-provider-epoch");
+                    return;
+                }
                 this.#deps.cache.upsertConversation(conversation);
                 return;
             }
@@ -879,6 +905,11 @@ export class RcsListener implements Service {
                 const convs = classifyReadyConversations(evt);
                 if (!convs) {
                     this.#deps.logger.debug("rcs-listener: stream frame skipped; classification=invalid-ready");
+                    return;
+                }
+                const providerEpoch = this.#deps.currentProviderEpoch();
+                if (!providerEpoch || convs.some(conversation => conversation.providerEpoch !== providerEpoch)) {
+                    this.#deps.logger.debug("rcs-listener: stream frame skipped; classification=wrong-provider-epoch");
                     return;
                 }
                 this.#deps.cache.upsertConversations(convs);
@@ -892,6 +923,10 @@ export class RcsListener implements Service {
                     this.#deps.logger.debug("rcs-listener: stream frame skipped; classification=invalid-alert");
                     return;
                 }
+                if (alert.providerEpoch !== this.#deps.currentProviderEpoch()) {
+                    this.#deps.logger.debug("rcs-listener: stream frame skipped; classification=wrong-provider-epoch");
+                    return;
+                }
                 this.#handleAlert(alert);
                 return;
             }
@@ -899,6 +934,10 @@ export class RcsListener implements Service {
                 const typing = classifyTypingFrame(evt);
                 if (!typing) {
                     this.#deps.logger.debug("rcs-listener: stream frame skipped; classification=invalid-typing");
+                    return;
+                }
+                if (typing.providerEpoch !== this.#deps.currentProviderEpoch()) {
+                    this.#deps.logger.debug("rcs-listener: stream frame skipped; classification=wrong-provider-epoch");
                     return;
                 }
                 this.#relayTyping(typing);
@@ -911,14 +950,20 @@ export class RcsListener implements Service {
     }
 
     /** Collision-free key for one message id inside one paired-phone namespace. */
-    #attemptKey(messageID: string, phoneID: string | undefined): string {
+    #attemptKey(messageID: string, phoneID: string | undefined, providerEpoch: string | undefined): string {
         const phone = phoneID ?? "";
-        return `${phone.length}:${phone}${messageID}`;
+        const epoch = providerEpoch ?? "";
+        return `${phone.length}:${phone}${epoch.length}:${epoch}${messageID}`;
     }
 
     /** Remember one decoded outbound attempt, evicting the oldest in-memory entry past the cap. */
-    #rememberAttempt(messageID: string, phoneID: string | undefined, attempt: RcsAttemptCorrelation): void {
-        const key = this.#attemptKey(messageID, phoneID);
+    #rememberAttempt(
+        messageID: string,
+        phoneID: string | undefined,
+        providerEpoch: string | undefined,
+        attempt: RcsAttemptCorrelation
+    ): void {
+        const key = this.#attemptKey(messageID, phoneID, providerEpoch);
         // A message id belongs to one physical attempt. A later inconsistent frame must not relabel it.
         if (this.#attemptByMessageKey.has(key)) return;
         if (this.#attemptByMessageKey.size >= RcsListener.#MAX_ATTEMPTS_TRACKED) {
@@ -930,7 +975,16 @@ export class RcsListener implements Service {
 
     /** Upsert a live message into the cache, then fan it out (new vs updated by first-sight). */
     #ingestMessage(msg: RcsSidecarMessage, generation: number): void {
-        if (!this.#canIngest(generation) || !msg.messageID || !msg.conversationID) return;
+        if (
+            !this.#canIngest(generation) ||
+            !msg.messageID ||
+            !msg.conversationID ||
+            !this.#deps.acceptsIdentity(msg.phoneID, msg.providerEpoch) ||
+            !isRcsProviderEpoch(msg.providerEpoch)
+        ) {
+            return;
+        }
+        const providerEpoch = msg.providerEpoch;
         const incomingAttempt = msg.senderIsMe ? parseRcsAttemptCorrelation(msg.tmpID) : undefined;
         let isNew: boolean;
         let changed: boolean;
@@ -943,7 +997,7 @@ export class RcsListener implements Service {
             // idempotency reservation can be released. Legacy/unscoped ownership stays untrusted.
             this.#emitOutboundFailure(
                 msg,
-                rcsChatGuid(msg.conversationID),
+                rcsChatGuid(msg.conversationID, providerEpoch),
                 exactRcsAttemptCorrelation(incomingAttempt)
             );
             return;
@@ -984,7 +1038,7 @@ export class RcsListener implements Service {
 
         // Track the app + attempt identities for this OUTBOUND message so a later status-only
         // `failed` update (which libgm may send without tmpID) retains the exact attempt.
-        const attemptKey = this.#attemptKey(msg.messageID, msg.phoneID);
+        const attemptKey = this.#attemptKey(msg.messageID, msg.phoneID, providerEpoch);
         let retainedAttempt: RcsAttemptCorrelation | undefined;
         if (msg.senderIsMe) {
             try {
@@ -997,7 +1051,7 @@ export class RcsListener implements Service {
             // A legacy/unscoped event may use its correlation for this one frame, but it cannot
             // safely seed a bare-message-id fallback that could survive a phone re-pair.
             if (retainedAttempt && msg.phoneID) {
-                this.#rememberAttempt(msg.messageID, msg.phoneID, retainedAttempt);
+                this.#rememberAttempt(msg.messageID, msg.phoneID, providerEpoch, retainedAttempt);
             }
         }
 
@@ -1014,7 +1068,7 @@ export class RcsListener implements Service {
                     // The real RCS message id below remains a safe, non-exact fallback.
                 }
             }
-            if (this.#emitOutboundFailure(msg, rcsChatGuid(msg.conversationID), attempt)) {
+            if (this.#emitOutboundFailure(msg, rcsChatGuid(msg.conversationID, providerEpoch), attempt)) {
                 return; // failure surfaced; do NOT also fan it out as a normal (looks-sent) message
             }
         }
@@ -1025,9 +1079,9 @@ export class RcsListener implements Service {
 
         const type = isNew ? "new-message" : "updated-message";
         const conv = this.#deps.cache.getConversation(msg.conversationID) ?? this.#syntheticConv(msg);
-        const chat = mapRcsConversationToChat(conv);
+        const chat = mapRcsConversationToChat(conv, providerEpoch);
         const dto = {
-            ...mapRcsMessageToMessageV1(this.#cachedMessageForFanout(msg), chat),
+            ...mapRcsMessageToMessageV1(this.#cachedMessageForFanout(msg), providerEpoch, chat),
             chatGuid: chat.guid
         };
 
@@ -1048,7 +1102,7 @@ export class RcsListener implements Service {
         // later or never (a keyless attachment is skipped and re-tried on the frame that carries its key).
         if (this.#deps.prefetchMedia) {
             for (const att of msg.attachments ?? []) {
-                if (att.mediaID) this.#deps.prefetchMedia(att.mediaID);
+                if (att.mediaID) this.#deps.prefetchMedia(msg.messageID, att.mediaID, providerEpoch);
             }
         }
     }
@@ -1066,21 +1120,30 @@ export class RcsListener implements Service {
      * backward backfill does today, which fans out nothing at all.
      */
     fanoutRecovered(msg: RcsSidecarMessage, isNew: boolean): void {
-        if (!this.#deps.identityReady() || !this.#deps.acceptsPhone(msg.phoneID)) return;
+        if (
+            !this.#deps.identityReady() ||
+            !this.#deps.acceptsIdentity(msg.phoneID, msg.providerEpoch) ||
+            !isRcsProviderEpoch(msg.providerEpoch)
+        ) {
+            return;
+        }
+        const providerEpoch = msg.providerEpoch;
         try {
             const cachedMessage = this.#cachedMessageForFanout(msg);
             const recoveredAttempt =
                 cachedMessage.outboundAttempt ??
                 (msg.senderIsMe ? exactRcsAttemptCorrelation(parseRcsAttemptCorrelation(msg.tmpID)) : undefined);
-            if (this.#emitOutboundFailure(msg, rcsChatGuid(msg.conversationID), recoveredAttempt)) return;
+            if (this.#emitOutboundFailure(msg, rcsChatGuid(msg.conversationID, providerEpoch), recoveredAttempt)) {
+                return;
+            }
             const conv = this.#deps.cache.getConversation(msg.conversationID) ?? this.#syntheticConv(msg);
-            const chat = mapRcsConversationToChat(conv);
+            const chat = mapRcsConversationToChat(conv, providerEpoch);
             const mappedMessage =
                 recoveredAttempt && !cachedMessage.outboundAttempt
                     ? { ...cachedMessage, outboundAttempt: recoveredAttempt }
                     : cachedMessage;
             const dto = {
-                ...mapRcsMessageToMessageV1(mappedMessage, chat),
+                ...mapRcsMessageToMessageV1(mappedMessage, providerEpoch, chat),
                 chatGuid: chat.guid
             };
             this.#fanoutMessage(isNew ? "new-message" : "updated-message", dto, { push: false });
@@ -1096,9 +1159,10 @@ export class RcsListener implements Service {
         attempt: RcsAttemptCorrelation | undefined
     ): boolean {
         if (!msg.senderIsMe || msg.status !== "failed" || !this.#deps.fanout.sendError) return false;
-        this.#attemptByMessageKey.delete(this.#attemptKey(msg.messageID, msg.phoneID));
+        if (!isRcsProviderEpoch(msg.providerEpoch)) return false;
+        this.#attemptByMessageKey.delete(this.#attemptKey(msg.messageID, msg.phoneID, msg.providerEpoch));
         this.#deps.fanout.sendError(
-            attempt?.tempGuid ?? rcsMessageGuid(msg.messageID),
+            attempt?.tempGuid ?? rcsMessageGuid(msg.messageID, msg.providerEpoch),
             chatGuid,
             RCS_DELIVERY_FAILED_CODE,
             attempt?.attemptGuid,
@@ -1179,6 +1243,7 @@ export class RcsListener implements Service {
      * when it resolves to "me" — reactions I make on OTHER Google surfaces relay as from the peer.
      */
     #emitReaction(msg: RcsSidecarMessage, chat: ChatV1, reaction: RcsSidecarReaction, isRemoval: boolean): void {
+        if (!isRcsProviderEpoch(msg.providerEpoch)) return;
         const isFromMe = reaction.sender === "me";
         const baseType = emojiToTapback(reaction.emoji);
         const senderKey = isFromMe ? "me" : reaction.sender.replace(/[^A-Za-z0-9]/g, "") || "peer";
@@ -1195,13 +1260,15 @@ export class RcsListener implements Service {
                 status: isFromMe ? "sent" : "received",
                 statusRaw: "",
                 isOld: false,
-                attachments: []
+                attachments: [],
+                providerEpoch: msg.providerEpoch
             },
+            msg.providerEpoch,
             chat
         );
         const dto: Record<string, unknown> = {
             ...base,
-            associatedMessageGuid: rcsMessageGuid(msg.messageID),
+            associatedMessageGuid: rcsMessageGuid(msg.messageID, msg.providerEpoch),
             associatedMessageType: emojiToAssociatedType(reaction.emoji, isRemoval),
             handle: isFromMe ? null : rcsHandle(reaction.sender),
             chatGuid: chat.guid
@@ -1216,7 +1283,7 @@ export class RcsListener implements Service {
         const display = evt.isTyping;
         // The app reads `{ guid, display }` (src/core/realtime/events.ts TypingIndicatorPayload);
         // guid is the minted RCS chat guid so it routes to the right conversation.
-        const data: Record<string, unknown> = { guid: rcsChatGuid(convId), display };
+        const data: Record<string, unknown> = { guid: rcsChatGuid(convId, evt.providerEpoch), display };
         if (this.#deps.fanout.relayEvent) {
             // The backend adapter emits to Socket.IO before returning its webhook promise, so
             // delivery remains synchronous while the asynchronous remainder becomes stop-owned.
@@ -1253,7 +1320,8 @@ export class RcsListener implements Service {
             // Seed the snippet so the thread has a usable inbox preview immediately.
             lastMessageSnippet: msg.text ?? "",
             lastMessageTimestampMs: msg.timestampMs,
-            unread: false
+            unread: false,
+            providerEpoch: msg.providerEpoch
         };
         try {
             this.#deps.cache.upsertConversation(conv);
@@ -1352,8 +1420,20 @@ export class RcsListener implements Service {
         try {
             while (stored < this.#backfillPerConv) {
                 if (!this.#canIngest(generation) || signal.aborted) return "stale";
+                const phoneId = this.#deps.currentPhoneId();
+                const providerEpoch = this.#deps.currentProviderEpoch();
+                if (!phoneId || !providerEpoch || !this.#deps.acceptsIdentity(phoneId, providerEpoch)) {
+                    return "stale";
+                }
                 const page = await this.#fetchPage(convId, cursor, signal);
-                if (!this.#canIngest(generation) || signal.aborted) return "stale";
+                if (
+                    !this.#canIngest(generation) ||
+                    signal.aborted ||
+                    !this.#deps.acceptsIdentity(phoneId, providerEpoch)
+                ) {
+                    return "stale";
+                }
+                if (page.providerEpoch !== providerEpoch) throw new Error(INVALID_BACKFILL_PAGE_MESSAGE);
                 for (const value of page.messages) {
                     if (!this.#canIngest(generation) || signal.aborted) return "stale";
                     const reactionSnapshot = classifyRcsSidecarReactionSnapshot(value);
@@ -1362,8 +1442,10 @@ export class RcsListener implements Service {
                     if (!reactionSnapshot) throw new Error(INVALID_BACKFILL_REACTIONS_MESSAGE);
                     const core = classifyRcsSidecarMessageCore(value);
                     if (!core) throw new Error(INVALID_BACKFILL_PAGE_MESSAGE);
-                    const phoneId = this.#deps.currentPhoneId();
-                    if (!phoneId || (core.phoneID !== undefined && !this.#deps.acceptsPhone(core.phoneID))) {
+                    if (
+                        core.providerEpoch !== providerEpoch ||
+                        (core.phoneID !== undefined && !this.#deps.acceptsIdentity(core.phoneID, providerEpoch))
+                    ) {
                         throw new Error(INVALID_BACKFILL_PAGE_MESSAGE);
                     }
                     const m: RcsSidecarMessage = {

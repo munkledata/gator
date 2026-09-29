@@ -3,6 +3,7 @@ import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { types as utilTypes } from "node:util";
 import { isBoundedRcsPhoneId } from "@bluebubbles/admin-contract";
+import { isRcsProviderEpoch } from "./rcsProviderIdentity";
 import { drizzle, type BetterSQLite3Database } from "drizzle-orm/better-sqlite3";
 import { eq, and, desc, getTableColumns, sql } from "drizzle-orm";
 import type { HealthStatus } from "../core/lifecycle";
@@ -620,28 +621,20 @@ function classifyOptionalRcsSweepBoolean(field: OwnDataValue): boolean | undefin
     return typeof field.value === "boolean" ? field.value : undefined;
 }
 
-function classifyOptionalRcsSweepText(
-    field: OwnDataValue,
-    requireNonempty: boolean
-): string | null | undefined {
+function classifyOptionalRcsSweepText(field: OwnDataValue, requireNonempty: boolean): string | null | undefined {
     if (!field.present || field.value === undefined || field.value === null) return null;
     if (typeof field.value !== "string" || (requireNonempty && field.value.length === 0)) return undefined;
     return field.value;
 }
 
-function classifyRcsSweepOutcome(
-    value: unknown
-): AdmittedRcsSweepWriteRow["outcome"] | undefined {
+function classifyRcsSweepOutcome(value: unknown): AdmittedRcsSweepWriteRow["outcome"] | undefined {
     if (value === "clean" || value === "capped" || value === "error" || value === "cooldown") {
         return value;
     }
     return undefined;
 }
 
-function classifyRcsSweepWrite(
-    convId: unknown,
-    value: unknown
-): AdmittedRcsSweepWriteRow | undefined {
+function classifyRcsSweepWrite(convId: unknown, value: unknown): AdmittedRcsSweepWriteRow | undefined {
     try {
         const admittedConvId = classifyRcsConversationIdentity(convId);
         if (!admittedConvId) return undefined;
@@ -661,9 +654,17 @@ function classifyRcsSweepWrite(
         const error = ownDataValue(record, "error");
         const gapCursor = ownDataValue(record, "gapCursor");
         if (
-            !outcome || !newMax || !newMaxTsMs || !deep || !now ||
-            !nextAttemptAt || !attempts || !error || !gapCursor ||
-            !outcome.present || !now.present
+            !outcome ||
+            !newMax ||
+            !newMaxTsMs ||
+            !deep ||
+            !now ||
+            !nextAttemptAt ||
+            !attempts ||
+            !error ||
+            !gapCursor ||
+            !outcome.present ||
+            !now.present
         ) {
             return undefined;
         }
@@ -870,10 +871,7 @@ interface SqliteIndexColumnRow {
     key: unknown;
 }
 
-function rcsIndexSchemaRows(
-    sqlite: Database.Database,
-    definition: RcsIndexDefinition
-): SqliteSchemaObjectRow[] {
+function rcsIndexSchemaRows(sqlite: Database.Database, definition: RcsIndexDefinition): SqliteSchemaObjectRow[] {
     return sqlite
         .prepare(
             `SELECT type, name, tbl_name AS tableName
@@ -892,9 +890,7 @@ function hasExactRcsIndex(sqlite: Database.Database, definition: RcsIndexDefinit
     }
 
     const listed = sqlite.pragma(`main.index_list(${definition.table})`) as SqliteIndexListRow[];
-    const matching = listed.filter(row =>
-        typeof row.name === "string" && row.name.toLowerCase() === definition.name
-    );
+    const matching = listed.filter(row => typeof row.name === "string" && row.name.toLowerCase() === definition.name);
     if (matching.length !== 1) return false;
     const index = matching[0]!;
     if (
@@ -926,12 +922,14 @@ function hasExactRcsIndex(sqlite: Database.Database, definition: RcsIndexDefinit
 
     // These are ordinary rowid tables, so the only non-key xinfo row must be the implicit rowid.
     const auxiliary = columns[definition.columns.length]!;
-    return auxiliary.seqno === definition.columns.length &&
+    return (
+        auxiliary.seqno === definition.columns.length &&
         auxiliary.cid === -1 &&
         auxiliary.name === null &&
         auxiliary.desc === 0 &&
         auxiliary.coll === "BINARY" &&
-        auxiliary.key === 0;
+        auxiliary.key === 0
+    );
 }
 
 function ensureExactRcsIndexes(sqlite: Database.Database): void {
@@ -996,20 +994,15 @@ export type RcsSyncState = typeof rcsSyncStateTable.$inferSelect;
 
 const RCS_SYNC_STATE_READ_PROJECTION = {
     ...getTableColumns(rcsSyncStateTable),
-    nextAttemptAtStorageClass: sql<string>`typeof(${rcsSyncStateTable.nextAttemptAt})`
-        .as("next_attempt_at_storage_class"),
-    deepSweptAtStorageClass: sql<string>`typeof(${rcsSyncStateTable.deepSweptAt})`
-        .as("deep_swept_at_storage_class"),
-    attemptsStorageClass: sql<string>`typeof(${rcsSyncStateTable.attempts})`
-        .as("attempts_storage_class"),
-    hwMsgIdStorageClass: sql<string>`typeof(${rcsSyncStateTable.hwMsgId})`
-        .as("hw_msg_id_storage_class"),
-    hwTsMsStorageClass: sql<string>`typeof(${rcsSyncStateTable.hwTsMs})`
-        .as("hw_ts_ms_storage_class"),
-    convTsMsStorageClass: sql<string>`typeof(${rcsSyncStateTable.convTsMs})`
-        .as("conv_ts_ms_storage_class"),
-    sweptAtStorageClass: sql<string>`typeof(${rcsSyncStateTable.sweptAt})`
-        .as("swept_at_storage_class")
+    nextAttemptAtStorageClass: sql<string>`typeof(${rcsSyncStateTable.nextAttemptAt})`.as(
+        "next_attempt_at_storage_class"
+    ),
+    deepSweptAtStorageClass: sql<string>`typeof(${rcsSyncStateTable.deepSweptAt})`.as("deep_swept_at_storage_class"),
+    attemptsStorageClass: sql<string>`typeof(${rcsSyncStateTable.attempts})`.as("attempts_storage_class"),
+    hwMsgIdStorageClass: sql<string>`typeof(${rcsSyncStateTable.hwMsgId})`.as("hw_msg_id_storage_class"),
+    hwTsMsStorageClass: sql<string>`typeof(${rcsSyncStateTable.hwTsMs})`.as("hw_ts_ms_storage_class"),
+    convTsMsStorageClass: sql<string>`typeof(${rcsSyncStateTable.convTsMs})`.as("conv_ts_ms_storage_class"),
+    sweptAtStorageClass: sql<string>`typeof(${rcsSyncStateTable.sweptAt})`.as("swept_at_storage_class")
 };
 
 type PersistedRcsSyncStateReadRow = RcsSyncState & {
@@ -1059,36 +1052,21 @@ function projectRcsSyncState(row: PersistedRcsSyncStateReadRow): RcsSyncState | 
     const persistedConvId: unknown = persistedRow.convId;
     if (typeof persistedConvId !== "string" || persistedConvId.length === 0) return undefined;
     const persistedPhoneId: unknown = persistedRow.phoneId;
-    const phoneId = isBoundedRcsPhoneId(persistedPhoneId)
-        ? persistedPhoneId
-        : INVALID_PERSISTED_RCS_PHONE_ID;
+    const phoneId = isBoundedRcsPhoneId(persistedPhoneId) ? persistedPhoneId : INVALID_PERSISTED_RCS_PHONE_ID;
     const persistedConvLatestId: unknown = persistedRow.convLatestId;
     const convLatestId = typeof persistedConvLatestId === "string" ? persistedConvLatestId : "";
     const persistedGapCursor: unknown = persistedRow.gapCursor;
-    const gapCursor = typeof persistedGapCursor === "string" && persistedGapCursor.length > 0
-        ? persistedGapCursor
-        : null;
-    const nextAttemptAt = nextAttemptAtStorageClass === "integer"
-        ? nonnegativeSafeIntegerOrZero(persistedRow.nextAttemptAt)
-        : 0;
-    const deepSweptAt = deepSweptAtStorageClass === "integer"
-        ? nonnegativeSafeIntegerOrZero(persistedRow.deepSweptAt)
-        : 0;
-    const sweptAt = sweptAtStorageClass === "integer"
-        ? nonnegativeSafeIntegerOrZero(persistedRow.sweptAt)
-        : 0;
-    const attempts = attemptsStorageClass === "integer"
-        ? nonnegativeSafeIntegerOrZero(persistedRow.attempts)
-        : 0;
-    const hwMsgId = hwMsgIdStorageClass === "integer"
-        ? nonnegativeSafeIntegerOrZero(persistedRow.hwMsgId)
-        : 0;
-    const hwTsMs = hwTsMsStorageClass === "integer"
-        ? nonnegativeSafeIntegerOrZero(persistedRow.hwTsMs)
-        : 0;
-    const convTsMs = convTsMsStorageClass === "integer"
-        ? nonnegativeSafeIntegerOrZero(persistedRow.convTsMs)
-        : 0;
+    const gapCursor =
+        typeof persistedGapCursor === "string" && persistedGapCursor.length > 0 ? persistedGapCursor : null;
+    const nextAttemptAt =
+        nextAttemptAtStorageClass === "integer" ? nonnegativeSafeIntegerOrZero(persistedRow.nextAttemptAt) : 0;
+    const deepSweptAt =
+        deepSweptAtStorageClass === "integer" ? nonnegativeSafeIntegerOrZero(persistedRow.deepSweptAt) : 0;
+    const sweptAt = sweptAtStorageClass === "integer" ? nonnegativeSafeIntegerOrZero(persistedRow.sweptAt) : 0;
+    const attempts = attemptsStorageClass === "integer" ? nonnegativeSafeIntegerOrZero(persistedRow.attempts) : 0;
+    const hwMsgId = hwMsgIdStorageClass === "integer" ? nonnegativeSafeIntegerOrZero(persistedRow.hwMsgId) : 0;
+    const hwTsMs = hwTsMsStorageClass === "integer" ? nonnegativeSafeIntegerOrZero(persistedRow.hwTsMs) : 0;
+    const convTsMs = convTsMsStorageClass === "integer" ? nonnegativeSafeIntegerOrZero(persistedRow.convTsMs) : 0;
     const outcome = projectPersistedRcsSweepOutcome(persistedRow.outcome);
     const persistedLastError: unknown = persistedRow.lastError;
     const lastError = typeof persistedLastError === "string" ? persistedLastError : null;
@@ -1148,9 +1126,10 @@ export class RcsCacheStore {
     }
 
     #openInitialized(location: string | PreparedSqlitePath): OpenedRcsDatabase {
-        const storage = typeof location === "string"
-            ? prepareSqlitePath(location)
-            : prepareSqliteChild(location.directory, location.fileName);
+        const storage =
+            typeof location === "string"
+                ? prepareSqlitePath(location)
+                : prepareSqliteChild(location.directory, location.fileName);
         const owner = openOwnerOnlySqlite(storage.path);
         const sqlite = owner.sqlite;
         try {
@@ -1158,9 +1137,10 @@ export class RcsCacheStore {
             // Deleted message text and attachment decryption keys are overwritten in SQLite pages;
             // retention also checkpoints/truncates the WAL after a successful deletion pass.
             sqlite.pragma("secure_delete = ON");
-            sqlite.transaction(() => {
-                sqlite.exec(
-                    `CREATE TABLE IF NOT EXISTS rcs_conversations (
+            sqlite
+                .transaction(() => {
+                    sqlite.exec(
+                        `CREATE TABLE IF NOT EXISTS rcs_conversations (
                  id TEXT PRIMARY KEY, type TEXT NOT NULL, name TEXT, participants_json TEXT NOT NULL,
                  is_group INTEGER NOT NULL, snippet TEXT, last_ts_ms INTEGER NOT NULL, unread INTEGER NOT NULL,
                  cached_at_ms INTEGER NOT NULL DEFAULT 0
@@ -1203,14 +1183,15 @@ export class RcsCacheStore {
                  seq    INTEGER NOT NULL
              );
              CREATE TABLE IF NOT EXISTS rcs_meta (k TEXT PRIMARY KEY, v TEXT NOT NULL);`
-                );
-                ensureExactRcsIndexes(sqlite);
-                const migratedAt = this.#retentionNow();
-                ensureRetentionColumn(sqlite, "rcs_conversations", migratedAt);
-                ensureRetentionColumn(sqlite, "rcs_messages", migratedAt);
-                ensureOutboundCorrelationColumns(sqlite);
-                this.#seedForwardState(sqlite);
-            }).immediate();
+                    );
+                    ensureExactRcsIndexes(sqlite);
+                    const migratedAt = this.#retentionNow();
+                    ensureRetentionColumn(sqlite, "rcs_conversations", migratedAt);
+                    ensureRetentionColumn(sqlite, "rcs_messages", migratedAt);
+                    ensureOutboundCorrelationColumns(sqlite);
+                    this.#seedForwardState(sqlite);
+                })
+                .immediate();
             // Startup writes materialize WAL/SHM. Live verification must remain metadata-only:
             // closing any independently opened family fd would release SQLite's process locks.
             owner.verify();
@@ -1254,18 +1235,13 @@ export class RcsCacheStore {
      */
     #seedForwardState(sqlite: Database.Database): void {
         const generationRow = sqlite.prepare("SELECT v FROM rcs_meta WHERE k = 'generation'").get() as
-            | { v: unknown }
-            | undefined;
+            { v: unknown } | undefined;
         if (!projectRcsGeneration(generationRow?.v)) {
             // A missing or malformed file identity cannot safely anchor a resumable client cursor.
-            sqlite
-                .prepare("INSERT OR REPLACE INTO rcs_meta (k, v) VALUES ('generation', ?)")
-                .run(randomUUID());
+            sqlite.prepare("INSERT OR REPLACE INTO rcs_meta (k, v) VALUES ('generation', ?)").run(randomUUID());
         }
 
-        const already = sqlite.prepare("SELECT v FROM rcs_meta WHERE k = 'seeded'").get() as
-            | { v: unknown }
-            | undefined;
+        const already = sqlite.prepare("SELECT v FROM rcs_meta WHERE k = 'seeded'").get() as { v: unknown } | undefined;
         if (already) {
             if (typeof already.v !== "string" || already.v.length === 0) {
                 throw new Error(INVALID_RCS_SEED_MARKER_MESSAGE);
@@ -1368,15 +1344,17 @@ export class RcsCacheStore {
         const row = this.#db
             .select()
             .from(rcsConversationsTable)
-            .where(and(
-                eq(rcsConversationsTable.id, conversationID),
-                ADMITTED_RCS_CONVERSATION_IDENTITY_SQL,
-                ADMITTED_RCS_CONVERSATION_TIMESTAMP_SQL,
-                ADMITTED_RCS_CONVERSATION_TYPE_SQL,
-                ADMITTED_RCS_CONVERSATION_FLAG_PAIR_SQL,
-                ADMITTED_RCS_CONVERSATION_DISPLAY_TEXT_SQL,
-                ADMITTED_RCS_CONVERSATION_PARTICIPANT_STORAGE_SQL
-            ))
+            .where(
+                and(
+                    eq(rcsConversationsTable.id, conversationID),
+                    ADMITTED_RCS_CONVERSATION_IDENTITY_SQL,
+                    ADMITTED_RCS_CONVERSATION_TIMESTAMP_SQL,
+                    ADMITTED_RCS_CONVERSATION_TYPE_SQL,
+                    ADMITTED_RCS_CONVERSATION_FLAG_PAIR_SQL,
+                    ADMITTED_RCS_CONVERSATION_DISPLAY_TEXT_SQL,
+                    ADMITTED_RCS_CONVERSATION_PARTICIPANT_STORAGE_SQL
+                )
+            )
             .get();
         return row ? rowToConversation(row) : undefined;
     }
@@ -1471,15 +1449,17 @@ export class RcsCacheStore {
             const sender = this.#db
                 .select()
                 .from(rcsMessagesTable)
-                .where(and(
-                    eq(rcsMessagesTable.convId, newestIdentity.conversationID),
-                    eq(rcsMessagesTable.senderIsMe, 0),
-                    ADMITTED_RCS_MESSAGE_IDENTITY_SQL,
-                    ADMITTED_RCS_MESSAGE_TYPE_SQL,
-                    ADMITTED_RCS_MESSAGE_SENDER_SQL,
-                    ADMITTED_RCS_MESSAGE_TIMESTAMP_SQL,
-                    ADMITTED_RCS_MESSAGE_DIRECTION_SQL
-                ))
+                .where(
+                    and(
+                        eq(rcsMessagesTable.convId, newestIdentity.conversationID),
+                        eq(rcsMessagesTable.senderIsMe, 0),
+                        ADMITTED_RCS_MESSAGE_IDENTITY_SQL,
+                        ADMITTED_RCS_MESSAGE_TYPE_SQL,
+                        ADMITTED_RCS_MESSAGE_SENDER_SQL,
+                        ADMITTED_RCS_MESSAGE_TIMESTAMP_SQL,
+                        ADMITTED_RCS_MESSAGE_DIRECTION_SQL
+                    )
+                )
                 .orderBy(desc(rcsMessagesTable.tsMs))
                 .get();
             const participant = sender ? classifyRcsMessageSender(sender.sender) : undefined;
@@ -1504,14 +1484,16 @@ export class RcsCacheStore {
         const rows = this.#db
             .select()
             .from(rcsConversationsTable)
-            .where(and(
-                ADMITTED_RCS_CONVERSATION_IDENTITY_SQL,
-                ADMITTED_RCS_CONVERSATION_TIMESTAMP_SQL,
-                ADMITTED_RCS_CONVERSATION_TYPE_SQL,
-                ADMITTED_RCS_CONVERSATION_FLAG_PAIR_SQL,
-                ADMITTED_RCS_CONVERSATION_DISPLAY_TEXT_SQL,
-                ADMITTED_RCS_CONVERSATION_PARTICIPANT_STORAGE_SQL
-            ))
+            .where(
+                and(
+                    ADMITTED_RCS_CONVERSATION_IDENTITY_SQL,
+                    ADMITTED_RCS_CONVERSATION_TIMESTAMP_SQL,
+                    ADMITTED_RCS_CONVERSATION_TYPE_SQL,
+                    ADMITTED_RCS_CONVERSATION_FLAG_PAIR_SQL,
+                    ADMITTED_RCS_CONVERSATION_DISPLAY_TEXT_SQL,
+                    ADMITTED_RCS_CONVERSATION_PARTICIPANT_STORAGE_SQL
+                )
+            )
             .orderBy(desc(rcsConversationsTable.lastTsMs))
             .all();
         const conversations: RcsSidecarConversation[] = [];
@@ -1552,21 +1534,16 @@ export class RcsCacheStore {
                 .from(rcsMessagesTable)
                 .where(eq(rcsMessagesTable.id, msg.messageID))
                 .get();
-            const incomingCorrelation =
-                msg.senderIsMe && parseRcsAttemptCorrelation(msg.tmpID) ? msg.tmpID : undefined;
+            const incomingCorrelation = msg.senderIsMe && parseRcsAttemptCorrelation(msg.tmpID) ? msg.tmpID : undefined;
             const incomingPhoneId =
-                msg.senderIsMe &&
-                isBoundedRcsPhoneId(msg.phoneID) &&
-                msg.phoneID.length > 0
-                    ? msg.phoneID
-                    : undefined;
+                msg.senderIsMe && isBoundedRcsPhoneId(msg.phoneID) && msg.phoneID.length > 0 ? msg.phoneID : undefined;
             const storedCorrelation = existing?.outboundCorrelation ?? undefined;
             const storedPhoneId = existing?.outboundCorrelationPhoneId ?? undefined;
             const storedPairIsValid = Boolean(
                 storedCorrelation &&
-                    parseRcsAttemptCorrelation(storedCorrelation) &&
-                    isBoundedRcsPhoneId(storedPhoneId) &&
-                    storedPhoneId.length > 0
+                parseRcsAttemptCorrelation(storedCorrelation) &&
+                isBoundedRcsPhoneId(storedPhoneId) &&
+                storedPhoneId.length > 0
             );
             let retainedCorrelation = storedPairIsValid ? storedCorrelation! : null;
             let retainedCorrelationPhoneId = storedPairIsValid ? storedPhoneId! : null;
@@ -1676,11 +1653,7 @@ export class RcsCacheStore {
     /** Exact outbound correlation retained only inside the matching paired-phone namespace. */
     getOutboundAttempt(id: string, phoneId: string | undefined): RcsAttemptCorrelation | undefined {
         const admittedMessageId = classifyRcsMessageId(id);
-        if (
-            !admittedMessageId ||
-            !isBoundedRcsPhoneId(phoneId) ||
-            phoneId.length === 0
-        ) {
+        if (!admittedMessageId || !isBoundedRcsPhoneId(phoneId) || phoneId.length === 0) {
             return undefined;
         }
         const row = this.#db
@@ -1730,9 +1703,7 @@ export class RcsCacheStore {
     }
 
     countMessages(convId?: string): number {
-        const admittedConvId = convId === undefined
-            ? undefined
-            : classifyRcsConversationIdentity(convId);
+        const admittedConvId = convId === undefined ? undefined : classifyRcsConversationIdentity(convId);
         if (convId !== undefined && !admittedConvId) return 0;
         const admittedMessageRow = and(
             ADMITTED_RCS_MESSAGE_IDENTITY_SQL,
@@ -1744,11 +1715,8 @@ export class RcsCacheStore {
             ADMITTED_RCS_MESSAGE_DIRECTION_SQL
         );
         if (admittedConvId === undefined) {
-            return this.#db
-                .select({ id: rcsMessagesTable.id })
-                .from(rcsMessagesTable)
-                .where(admittedMessageRow)
-                .all().length;
+            return this.#db.select({ id: rcsMessagesTable.id }).from(rcsMessagesTable).where(admittedMessageRow).all()
+                .length;
         }
         const rows = this.#db
             .select({ id: rcsMessagesTable.id })
@@ -1789,46 +1757,47 @@ export class RcsCacheStore {
         try {
             const now = this.#retentionNow();
             const cutoff = now - this.#retentionMs;
-            const result = this.#sqlite.transaction((): RcsCacheRetentionResult => {
-                // A host-clock rollback must not let a future receipt timestamp retain private
-                // content indefinitely. Preserve one fresh window for genuine integer receipts;
-                // malformed SQLite storage classes enter the ordinary age-prune path below.
-                this.#sqlite
-                    .prepare(
-                        `UPDATE rcs_messages
+            const result = this.#sqlite
+                .transaction((): RcsCacheRetentionResult => {
+                    // A host-clock rollback must not let a future receipt timestamp retain private
+                    // content indefinitely. Preserve one fresh window for genuine integer receipts;
+                    // malformed SQLite storage classes enter the ordinary age-prune path below.
+                    this.#sqlite
+                        .prepare(
+                            `UPDATE rcs_messages
                          SET cached_at_ms = ?
                          WHERE typeof(cached_at_ms) = 'integer'
                            AND cached_at_ms > ?`
-                    )
-                    .run(now, now);
-                this.#sqlite
-                    .prepare(
-                        `UPDATE rcs_conversations
+                        )
+                        .run(now, now);
+                    this.#sqlite
+                        .prepare(
+                            `UPDATE rcs_conversations
                          SET cached_at_ms = ?
                          WHERE typeof(cached_at_ms) = 'integer'
                            AND cached_at_ms > ?`
-                    )
-                    .run(now, now);
-                this.#sqlite.exec(
-                    `CREATE TEMP TABLE IF NOT EXISTS rcs_retention_pruned (
+                        )
+                        .run(now, now);
+                    this.#sqlite.exec(
+                        `CREATE TEMP TABLE IF NOT EXISTS rcs_retention_pruned (
                          msg_id TEXT PRIMARY KEY,
                          reason TEXT NOT NULL
                      );
                      DELETE FROM rcs_retention_pruned;`
-                );
-                // SQLite permits NULL in a non-INTEGER PRIMARY KEY. Remove malformed identities
-                // before populating the TEXT scratch table: one NULL scratch value would make the
-                // later `id NOT IN (...)` predicate unknown for every row and disable the cap.
-                let ageRemoved = this.#sqlite
-                    .prepare(
-                        `DELETE FROM rcs_messages
+                    );
+                    // SQLite permits NULL in a non-INTEGER PRIMARY KEY. Remove malformed identities
+                    // before populating the TEXT scratch table: one NULL scratch value would make the
+                    // later `id NOT IN (...)` predicate unknown for every row and disable the cap.
+                    let ageRemoved = this.#sqlite
+                        .prepare(
+                            `DELETE FROM rcs_messages
                          WHERE typeof(id) <> 'text'
                             OR id = ''`
-                    )
-                    .run().changes;
-                ageRemoved += this.#sqlite
-                    .prepare(
-                        `INSERT OR IGNORE INTO rcs_retention_pruned (msg_id, reason)
+                        )
+                        .run().changes;
+                    ageRemoved += this.#sqlite
+                        .prepare(
+                            `INSERT OR IGNORE INTO rcs_retention_pruned (msg_id, reason)
                          SELECT id, 'age' FROM rcs_messages
                          WHERE typeof(cached_at_ms) <> 'integer'
                             OR cached_at_ms < 0
@@ -1836,11 +1805,11 @@ export class RcsCacheStore {
                             OR typeof(ts_ms) <> 'integer'
                             OR ts_ms < 0
                             OR ts_ms > ?`
-                    )
-                    .run(cutoff, Number.MAX_SAFE_INTEGER).changes;
-                const countRemoved = this.#sqlite
-                    .prepare(
-                        `INSERT OR IGNORE INTO rcs_retention_pruned (msg_id, reason)
+                        )
+                        .run(cutoff, Number.MAX_SAFE_INTEGER).changes;
+                    const countRemoved = this.#sqlite
+                        .prepare(
+                            `INSERT OR IGNORE INTO rcs_retention_pruned (msg_id, reason)
                          SELECT id, 'count' FROM rcs_messages
                          WHERE NOT EXISTS (
                              SELECT 1 FROM rcs_retention_pruned
@@ -1848,34 +1817,34 @@ export class RcsCacheStore {
                          )
                          ORDER BY cached_at_ms DESC, ts_ms DESC, id DESC
                          LIMIT -1 OFFSET ?`
-                    )
-                    .run(this.#maxMessages).changes;
-                const messagesRemoved = ageRemoved + countRemoved;
+                        )
+                        .run(this.#maxMessages).changes;
+                    const messagesRemoved = ageRemoved + countRemoved;
 
-                let dependentRowsRemoved = 0;
-                for (const sql of [
-                    "DELETE FROM rcs_attachments WHERE message_id IN (SELECT msg_id FROM rcs_retention_pruned)",
-                    "DELETE FROM rcs_reactions WHERE message_id IN (SELECT msg_id FROM rcs_retention_pruned)",
-                    "DELETE FROM rcs_ingest_log WHERE msg_id IN (SELECT msg_id FROM rcs_retention_pruned)"
-                ]) {
-                    dependentRowsRemoved += this.#sqlite.prepare(sql).run().changes;
-                }
-                this.#sqlite
-                    .prepare("DELETE FROM rcs_messages WHERE id IN (SELECT msg_id FROM rcs_retention_pruned)")
-                    .run();
+                    let dependentRowsRemoved = 0;
+                    for (const sql of [
+                        "DELETE FROM rcs_attachments WHERE message_id IN (SELECT msg_id FROM rcs_retention_pruned)",
+                        "DELETE FROM rcs_reactions WHERE message_id IN (SELECT msg_id FROM rcs_retention_pruned)",
+                        "DELETE FROM rcs_ingest_log WHERE msg_id IN (SELECT msg_id FROM rcs_retention_pruned)"
+                    ]) {
+                        dependentRowsRemoved += this.#sqlite.prepare(sql).run().changes;
+                    }
+                    this.#sqlite
+                        .prepare("DELETE FROM rcs_messages WHERE id IN (SELECT msg_id FROM rcs_retention_pruned)")
+                        .run();
 
-                // Clean historical orphans left by older builds, even when this pass selected no
-                // message. If an unreadable journal row disappears, rotate the internal generation
-                // so any journal consumer can detect that its sequence cursor spans a retention gap.
-                for (const sql of [
-                    "DELETE FROM rcs_attachments WHERE NOT EXISTS (SELECT 1 FROM rcs_messages WHERE id = rcs_attachments.message_id)",
-                    "DELETE FROM rcs_reactions WHERE NOT EXISTS (SELECT 1 FROM rcs_messages WHERE id = rcs_reactions.message_id)"
-                ]) {
-                    dependentRowsRemoved += this.#sqlite.prepare(sql).run().changes;
-                }
-                const invalidJournalRemoved = this.#sqlite
-                    .prepare(
-                        `DELETE FROM rcs_ingest_log
+                    // Clean historical orphans left by older builds, even when this pass selected no
+                    // message. If an unreadable journal row disappears, rotate the internal generation
+                    // so any journal consumer can detect that its sequence cursor spans a retention gap.
+                    for (const sql of [
+                        "DELETE FROM rcs_attachments WHERE NOT EXISTS (SELECT 1 FROM rcs_messages WHERE id = rcs_attachments.message_id)",
+                        "DELETE FROM rcs_reactions WHERE NOT EXISTS (SELECT 1 FROM rcs_messages WHERE id = rcs_reactions.message_id)"
+                    ]) {
+                        dependentRowsRemoved += this.#sqlite.prepare(sql).run().changes;
+                    }
+                    const invalidJournalRemoved = this.#sqlite
+                        .prepare(
+                            `DELETE FROM rcs_ingest_log
                          WHERE typeof(msg_id) <> 'text'
                             OR msg_id = ''
                             OR typeof(seq) <> 'integer'
@@ -1889,13 +1858,13 @@ export class RcsCacheStore {
                                   AND message.conv_id <> ''
                                   AND message.id = rcs_ingest_log.msg_id
                             )`
-                    )
-                    .run(Number.MAX_SAFE_INTEGER).changes;
-                dependentRowsRemoved += invalidJournalRemoved;
+                        )
+                        .run(Number.MAX_SAFE_INTEGER).changes;
+                    dependentRowsRemoved += invalidJournalRemoved;
 
-                const conversationsRemoved = this.#sqlite
-                    .prepare(
-                        `DELETE FROM rcs_conversations
+                    const conversationsRemoved = this.#sqlite
+                        .prepare(
+                            `DELETE FROM rcs_conversations
                          WHERE (
                              typeof(cached_at_ms) <> 'integer'
                              OR cached_at_ms < 0
@@ -1907,32 +1876,29 @@ export class RcsCacheStore {
                                  AND rcs_conversations.id <> ''
                                  AND conv_id = rcs_conversations.id
                            )`
-                    )
-                    .run(cutoff).changes;
-                const generationRotated = messagesRemoved > 0 || invalidJournalRemoved > 0;
-                if (generationRotated) {
-                    this.#sqlite
-                        .prepare("INSERT OR REPLACE INTO rcs_meta (k, v) VALUES ('generation', ?)")
-                        .run(randomUUID());
-                }
-                const remainingMessages = this.#safeMessageCount();
-                return {
-                    ageRemoved,
-                    countRemoved,
-                    messagesRemoved,
-                    dependentRowsRemoved,
-                    conversationsRemoved,
-                    remainingMessages,
-                    generationRotated,
-                    failed: false
-                };
-            }).immediate();
+                        )
+                        .run(cutoff).changes;
+                    const generationRotated = messagesRemoved > 0 || invalidJournalRemoved > 0;
+                    if (generationRotated) {
+                        this.#sqlite
+                            .prepare("INSERT OR REPLACE INTO rcs_meta (k, v) VALUES ('generation', ?)")
+                            .run(randomUUID());
+                    }
+                    const remainingMessages = this.#safeMessageCount();
+                    return {
+                        ageRemoved,
+                        countRemoved,
+                        messagesRemoved,
+                        dependentRowsRemoved,
+                        conversationsRemoved,
+                        remainingMessages,
+                        generationRotated,
+                        failed: false
+                    };
+                })
+                .immediate();
 
-            if (
-                result.messagesRemoved > 0 ||
-                result.dependentRowsRemoved > 0 ||
-                result.conversationsRemoved > 0
-            ) {
+            if (result.messagesRemoved > 0 || result.dependentRowsRemoved > 0 || result.conversationsRemoved > 0) {
                 try {
                     this.#sqlite.pragma("wal_checkpoint(TRUNCATE)");
                 } catch {
@@ -1971,7 +1937,15 @@ export class RcsCacheStore {
      */
     clearForPhoneEpoch(phoneId: string): RcsCacheClearResult {
         const admittedPhoneId = this.#admitPhoneEpoch(phoneId);
-        return this.#clearSessionData(admittedPhoneId);
+        return this.#clearSessionData({ phoneId: admittedPhoneId });
+    }
+
+    /** Erase all pairing-scoped data and atomically bind the replacement DB to the exact pairing. */
+    clearForProviderEpoch(phoneId: string, providerEpoch: string): RcsCacheClearResult {
+        return this.#clearSessionData({
+            phoneId: this.#admitPhoneEpoch(phoneId),
+            providerEpoch: this.#admitProviderEpoch(providerEpoch)
+        });
     }
 
     /**
@@ -1995,12 +1969,35 @@ export class RcsCacheStore {
     }
 
     /**
+     * Compare both physical-phone and pairing-generation ownership. A pre-upgrade DB that has only
+     * `phone_epoch` is deliberately untrusted and receives one conservative media-first reset.
+     */
+    providerEpochDisposition(phoneId: string, providerEpoch: string): RcsPhoneEpochDisposition {
+        const admittedPhoneId = this.#admitPhoneEpoch(phoneId);
+        const admittedProviderEpoch = this.#admitProviderEpoch(providerEpoch);
+        const cleanupRequired = this.#sqlite
+            .prepare("SELECT 1 FROM rcs_meta WHERE k = 'phone_epoch_cleanup_required' LIMIT 1")
+            .get();
+        if (cleanupRequired !== undefined) return "reset-required";
+        const phoneRow = this.#sqlite.prepare("SELECT v FROM rcs_meta WHERE k = 'phone_epoch'").get() as
+            { v: unknown } | undefined;
+        const providerRow = this.#sqlite.prepare("SELECT v FROM rcs_meta WHERE k = 'provider_epoch'").get() as
+            { v: unknown } | undefined;
+        if (isBoundedRcsPhoneId(phoneRow?.v) && phoneRow.v.length > 0 && isRcsProviderEpoch(providerRow?.v)) {
+            return phoneRow.v === admittedPhoneId && providerRow.v === admittedProviderEpoch
+                ? "current"
+                : "reset-required";
+        }
+        return "reset-required";
+    }
+
+    /**
      * Shared all-or-nothing logical erase and physical scrub for unpair and observed phone changes.
      * The journal generation changes and its sequence returns to zero, so no previous epoch cursor
      * can be mistaken for current history. The replacement database optionally carries the new
      * phone marker in the same atomic pathname swap.
      */
-    #clearSessionData(phoneEpoch?: string): RcsCacheClearResult {
+    #clearSessionData(identity?: { phoneId: string; providerEpoch?: string }): RcsCacheClearResult {
         this.start();
         const result = this.#sqlite.transaction((): RcsCacheClearResult => {
             // The idle-retention scratch table is connection-local, but drop it as part of this
@@ -2035,7 +2032,7 @@ export class RcsCacheStore {
         this.#checkpointWalTruncate();
         this.#sqlite.exec("VACUUM");
         this.#checkpointWalTruncate();
-        this.#rotateDatabaseFiles(phoneEpoch);
+        this.#rotateDatabaseFiles(identity);
         return result;
     }
 
@@ -2046,7 +2043,7 @@ export class RcsCacheStore {
      * unpair lifecycle must drain every other SQLite user first: WAL companions cannot safely be
      * rotated while another process or connection owns the old database.
      */
-    #rotateDatabaseFiles(phoneEpoch?: string): void {
+    #rotateDatabaseFiles(identity?: { phoneId: string; providerEpoch?: string }): void {
         const temporaryName = `.${this.#storage.fileName}-reset-${randomUUID()}`;
         const temporaryStorage: PreparedSqlitePath = {
             directory: this.#storage.directory,
@@ -2058,10 +2055,15 @@ export class RcsCacheStore {
 
         try {
             temporary = this.#openInitialized(temporaryStorage);
-            if (phoneEpoch !== undefined) {
+            if (identity !== undefined) {
                 temporary.sqlite
                     .prepare("INSERT OR REPLACE INTO rcs_meta (k, v) VALUES ('phone_epoch', ?)")
-                    .run(phoneEpoch);
+                    .run(identity.phoneId);
+                if (identity.providerEpoch !== undefined) {
+                    temporary.sqlite
+                        .prepare("INSERT OR REPLACE INTO rcs_meta (k, v) VALUES ('provider_epoch', ?)")
+                        .run(identity.providerEpoch);
+                }
             }
             this.#checkpointWalTruncate(temporary.sqlite);
             temporary.owner.close();
@@ -2149,6 +2151,13 @@ export class RcsCacheStore {
         return admittedPhoneId;
     }
 
+    #admitProviderEpoch(providerEpoch: string): string {
+        if (!isRcsProviderEpoch(providerEpoch)) {
+            throw new Error("invalid RCS provider epoch");
+        }
+        return providerEpoch;
+    }
+
     #hasLogicalSessionData(): boolean {
         const row = this.#sqlite
             .prepare(
@@ -2188,12 +2197,7 @@ export class RcsCacheStore {
             .select(RCS_ATTACHMENT_SELECTION)
             .from(rcsAttachmentsTable)
             .innerJoin(rcsMessagesTable, ADMITTED_RCS_ATTACHMENT_PARENT_MESSAGE_SQL)
-            .where(
-                and(
-                    eq(rcsAttachmentsTable.messageId, admittedMessageId),
-                    ADMITTED_RCS_ATTACHMENT_SQL
-                )
-            )
+            .where(and(eq(rcsAttachmentsTable.messageId, admittedMessageId), ADMITTED_RCS_ATTACHMENT_SQL))
             .all();
         const attachments: RcsSidecarAttachment[] = [];
         for (const row of rows) {
@@ -2211,15 +2215,34 @@ export class RcsCacheStore {
             .select(RCS_ATTACHMENT_SELECTION)
             .from(rcsAttachmentsTable)
             .innerJoin(rcsMessagesTable, ADMITTED_RCS_ATTACHMENT_PARENT_MESSAGE_SQL)
+            .where(and(eq(rcsAttachmentsTable.mediaId, admittedMediaId), ADMITTED_RCS_ATTACHMENT_SQL))
+            .limit(2)
+            .all();
+        if (rows.length !== 1) return undefined;
+        const row = rows[0];
+        if (!row) return undefined;
+        const admitted = classifyPersistedRcsAttachmentRow(row);
+        return admitted ? { messageId: admitted.messageId, ...rowToAttachment(admitted) } : undefined;
+    }
+
+    /** Exact owner-qualified lookup used by epoch-scoped public attachment identifiers. */
+    getAttachment(messageId: string, mediaId: string): StoredRcsAttachment | undefined {
+        const admittedMessageId = classifyRcsAttachmentIdentifier(messageId);
+        const admittedMediaId = classifyRcsAttachmentIdentifier(mediaId);
+        if (!admittedMessageId || !admittedMediaId) return undefined;
+        const rows = this.#db
+            .select(RCS_ATTACHMENT_SELECTION)
+            .from(rcsAttachmentsTable)
+            .innerJoin(rcsMessagesTable, ADMITTED_RCS_ATTACHMENT_PARENT_MESSAGE_SQL)
             .where(
                 and(
+                    eq(rcsAttachmentsTable.messageId, admittedMessageId),
                     eq(rcsAttachmentsTable.mediaId, admittedMediaId),
                     ADMITTED_RCS_ATTACHMENT_SQL
                 )
             )
-            .limit(2)
+            .limit(1)
             .all();
-        if (rows.length !== 1) return undefined;
         const row = rows[0];
         if (!row) return undefined;
         const admitted = classifyPersistedRcsAttachmentRow(row);
@@ -2275,10 +2298,7 @@ export class RcsCacheStore {
         if (!classified) throw new Error(INVALID_REACTION_SNAPSHOT_MESSAGE);
 
         this.#sqlite.transaction(() => {
-            this.#db
-                .delete(rcsReactionsTable)
-                .where(eq(rcsReactionsTable.messageId, classified.messageId))
-                .run();
+            this.#db.delete(rcsReactionsTable).where(eq(rcsReactionsTable.messageId, classified.messageId)).run();
             for (const reaction of classified.reactions) {
                 this.#db
                     .insert(rcsReactionsTable)
@@ -2301,19 +2321,10 @@ export class RcsCacheStore {
                 backfilledComplete: rcsCursorTable.backfilledComplete
             })
             .from(rcsCursorTable)
-            .where(
-                and(
-                    eq(rcsCursorTable.convId, admittedConvId),
-                    ADMITTED_RCS_BACKFILL_CURSOR_SQL
-                )
-            )
+            .where(and(eq(rcsCursorTable.convId, admittedConvId), ADMITTED_RCS_BACKFILL_CURSOR_SQL))
             .get();
         if (!row) return undefined;
-        const admitted = classifyPersistedRcsBackfillCursorRow(
-            row.convId,
-            row.cursor,
-            row.backfilledComplete
-        );
+        const admitted = classifyPersistedRcsBackfillCursorRow(row.convId, row.cursor, row.backfilledComplete);
         if (!admitted || admitted.convId !== admittedConvId) return undefined;
         return { cursor: admitted.cursor, backfilledComplete: admitted.backfilledComplete === 1 };
     }
@@ -2333,16 +2344,14 @@ export class RcsCacheStore {
     /** The uuid minted for THIS `rcs.db` file. A client whose stored value differs must reset. */
     generation(): string {
         const row = this.#sqlite.prepare("SELECT v FROM rcs_meta WHERE k = 'generation'").get() as
-            | { v: unknown }
-            | undefined;
+            { v: unknown } | undefined;
         return projectRcsGeneration(row?.v);
     }
 
     /** Current journal head. A client that has seen this seq is fully caught up. */
     currentSeq(): number {
         const metadataRow = this.#sqlite.prepare("SELECT v FROM rcs_meta WHERE k = 'seq'").get() as
-            | { v: unknown }
-            | undefined;
+            { v: unknown } | undefined;
         const metadataHead = projectRcsIngestMetadataHead(metadataRow?.v);
         if (metadataHead === undefined) {
             throw new Error(INVALID_INGEST_SEQUENCE_METADATA_MESSAGE);
@@ -2443,10 +2452,7 @@ export class RcsCacheStore {
     }
 
     listSyncStates(): RcsSyncState[] {
-        const rows = this.#db
-            .select(RCS_SYNC_STATE_READ_PROJECTION)
-            .from(rcsSyncStateTable)
-            .all();
+        const rows = this.#db.select(RCS_SYNC_STATE_READ_PROJECTION).from(rcsSyncStateTable).all();
         const states: RcsSyncState[] = [];
         for (const row of rows) {
             const state = projectRcsSyncState(row);
@@ -2656,11 +2662,8 @@ export class RcsCacheStore {
         // re-read of history, and a partial row (missing timestamp, blank sender) would otherwise
         // overwrite good data — a timestamp of 0 in particular re-sorts the message to 1970 and
         // silently moves it in the conversation, which reads as data loss to the user.
-        if (
-            !msg.timestampMs &&
-            isAdmittedRcsMessageTimestamp(existing.tsMs) &&
-            existing.tsMs > 0
-        ) guarded.timestampMs = existing.tsMs;
+        if (!msg.timestampMs && isAdmittedRcsMessageTimestamp(existing.tsMs) && existing.tsMs > 0)
+            guarded.timestampMs = existing.tsMs;
         if (!msg.sender && existingSender) guarded.sender = existingSender;
         // senderIsMe false is indistinguishable from "absent" on the wire, so only ever let it
         // move false -> true; a from-me message misattributed as incoming changes who a bubble
@@ -2769,9 +2772,7 @@ function nonnegativeSafeInteger(value: number, name: string): number {
     return value;
 }
 
-function rowToConversation(
-    row: typeof rcsConversationsTable.$inferSelect
-): RcsSidecarConversation | undefined {
+function rowToConversation(row: typeof rcsConversationsTable.$inferSelect): RcsSidecarConversation | undefined {
     const conversationID = classifyRcsConversationIdentity(row.id);
     if (!conversationID) return undefined;
     if (!isAdmittedRcsConversationTimestamp(row.lastTsMs)) return undefined;
@@ -2813,17 +2814,12 @@ function rowToMessage(
     if (text === undefined) return undefined;
     const sender = classifyRcsMessageSender(row.sender);
     if (sender === undefined) return undefined;
-    const statusPair = classifyRcsMessageStatusPair(
-        row.status,
-        row.statusRaw === null ? "" : row.statusRaw
-    );
+    const statusPair = classifyRcsMessageStatusPair(row.status, row.statusRaw === null ? "" : row.statusRaw);
     if (!statusPair) return undefined;
     const senderIsMe = projectRcsMessageDirection(row.senderIsMe);
     if (senderIsMe === undefined) return undefined;
     const outboundAttempt =
-        senderIsMe &&
-        isBoundedRcsPhoneId(row.outboundCorrelationPhoneId) &&
-        row.outboundCorrelationPhoneId.length > 0
+        senderIsMe && isBoundedRcsPhoneId(row.outboundCorrelationPhoneId) && row.outboundCorrelationPhoneId.length > 0
             ? exactRcsAttemptCorrelation(parseRcsAttemptCorrelation(row.outboundCorrelation))
             : undefined;
     return {

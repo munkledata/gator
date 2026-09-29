@@ -105,6 +105,10 @@ export const StatsSnapshotCards = ({ range }: { range: StatsRangeV1 }): React.JS
             <BestFriendStatBox value={snapshot?.bestFriend ?? null} />
             <TotalPicturesStatBox value={snapshot?.imageCount ?? null} />
             <TotalVideosStatBox value={snapshot?.videoCount ?? null} />
+            <StatBox title="Chats" text={snapshot?.chatCount ?? null} color="blue" />
+            <StatBox title="iMessage Numbers" text={snapshot?.handleCount ?? null} color="cyan" />
+            <StatBox title="Attachments" text={snapshot?.attachmentCount ?? null} color="indigo" />
+            <StatBox title="Locations" text={snapshot?.locationCount ?? null} color="violet" />
         </>
     );
 };

@@ -12,10 +12,11 @@ import {
     applyAttachmentContentPolicy,
     readAttachmentSignature
 } from "./attachmentContentPolicy";
+import { isRcsProviderEpoch, parseRcsAttachmentGuid } from "../rcs/rcsProviderIdentity";
 
 /** The narrow read surface the route needs from {@link RcsCacheStore} (fakeable in tests). */
 export interface RcsAttachmentLookup {
-    getAttachmentByMediaId(mediaId: string): StoredRcsAttachment | undefined;
+    getAttachment(messageId: string, mediaId: string): StoredRcsAttachment | undefined;
 }
 
 export interface RcsAttachmentRoutesDeps {
@@ -24,6 +25,8 @@ export interface RcsAttachmentRoutesDeps {
     mediaCache: RcsMediaCache;
     /** Live `rcsEnabled` gate. When false the route 404s (indistinguishable from a missing media). */
     enabled: () => boolean;
+    /** Exact pairing epoch admitted by the process-local identity gate. */
+    currentProviderEpoch: () => string | undefined;
     auth: AuthConfig;
     logger: Logger;
 }
@@ -31,12 +34,12 @@ export interface RcsAttachmentRoutesDeps {
 /**
  * RCS attachment-byte streaming — a sibling of {@link mountAttachmentRoutes} for Google Messages
  * media, on its OWN path (`/api/v1/rcs/attachment/:mediaID/download`) so the frozen iMessage
- * attachment route is left completely untouched. Flow: look up the attachment metadata by mediaID →
- * hand off to {@link RcsMediaCache}, which serves from the on-disk cache if present else fetches the
- * DECRYPTED bytes from the loopback sidecar, persists them, and returns them to stream. (The same
- * cache is filled EAGERLY by the listener the moment media arrives, so the common case is already a
- * hit.) Auth routes through the SAME shared password+lockout helper the operations use, and the
- * unauthorized case collapses to 404 so this route isn't a password/media oracle (audit F8).
+ * attachment route is left completely untouched. Flow: decode the epoch-qualified public ID, look
+ * up the attachment by its exact message/media owner pair, then hand off to {@link RcsMediaCache},
+ * which uses that same pair for disk and in-flight identity. A miss fetches DECRYPTED bytes from the
+ * loopback sidecar, persists them, and returns them to stream. (The listener eagerly fills the same
+ * cache when media arrives.) Auth routes through the SAME shared password+lockout helper the
+ * operations use, and unauthorized collapses to 404 so this route is not a password/media oracle.
  */
 export function mountRcsAttachmentRoutes(app: FastifyInstance, deps: RcsAttachmentRoutesDeps): void {
     app.get(
@@ -60,20 +63,29 @@ export function mountRcsAttachmentRoutes(app: FastifyInstance, deps: RcsAttachme
                 return reply.status(404).send(failure(404, ResponseMessage.NOT_FOUND));
             }
 
-            const mediaID = (request.params as { mediaID: string }).mediaID;
-            const att = deps.cache.getAttachmentByMediaId(mediaID);
+            const publicAttachmentId = (request.params as { mediaID: string }).mediaID;
+            const currentProviderEpoch = deps.currentProviderEpoch();
+            const attachmentIdentity = parseRcsAttachmentGuid(publicAttachmentId);
+            if (
+                !isRcsProviderEpoch(currentProviderEpoch) ||
+                !attachmentIdentity ||
+                attachmentIdentity.providerEpoch !== currentProviderEpoch
+            ) {
+                return reply.status(404).send(failure(404, ResponseMessage.NOT_FOUND));
+            }
+            const att = deps.cache.getAttachment(attachmentIdentity.messageId, attachmentIdentity.mediaId);
             if (!att) {
                 return reply.status(404).send(failure(404, ResponseMessage.NOT_FOUND));
             }
 
             let result: Awaited<ReturnType<RcsMediaCache["ensureCached"]>>;
             try {
-                result = await deps.mediaCache.ensureCached(att);
+                result = await deps.mediaCache.ensureCached(att, attachmentIdentity.providerEpoch);
             } catch (e) {
                 const envelope = createInternalErrorEnvelope(deps.logger, e, { kind: "http-request" });
                 return reply.status(500).send(envelope);
             }
-            if (!result || result.signal.aborted) {
+            if (!result || result.signal.aborted || deps.currentProviderEpoch() !== attachmentIdentity.providerEpoch) {
                 return reply.status(404).send(failure(404, ResponseMessage.NOT_FOUND));
             }
 

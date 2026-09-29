@@ -76,6 +76,22 @@ const getPermissionLabel = (status: PermissionViewStatus): string => {
     return status.charAt(0).toUpperCase() + status.slice(1);
 };
 
+const getPermissionGuidance = (status: PermissionViewStatus, canRequestPermission: boolean): string | null => {
+    if (status === null || status === 'authorized') return null;
+    if (status === 'not determined') {
+        return canRequestPermission
+            ? 'Choose Permissions > Request Permission to ask macOS for Contacts access.'
+            : 'Open this dashboard in the Gator desktop app on the server Mac, then choose Permissions > Request Permission.';
+    }
+    if (status === 'denied') {
+        return 'Enable Gator in System Settings > Privacy & Security > Contacts, then choose Permissions > Refresh Permission Status.';
+    }
+    if (status === 'restricted') {
+        return 'Contacts access is restricted by macOS policy. Ask the Mac administrator to allow it, then refresh the permission status.';
+    }
+    return 'Gator could not read the Mac Contacts permission status. Choose Permissions > Refresh Permission Status. If this continues, review local diagnostics in the desktop app.';
+};
+
 export const ContactsLayout = (): React.JSX.Element => {
     const canRequestPermission = isAdminRouteBridgeAvailable();
     const [search, setSearch] = useState('' as string);
@@ -97,6 +113,7 @@ export const ContactsLayout = (): React.JSX.Element => {
     const [permission, setPermission] = useState((): PermissionViewStatus => {
         return null;
     });
+    const permissionGuidance = getPermissionGuidance(permission, canRequestPermission);
 
     let filteredContacts = contacts;
     if (search && search.length > 0) {
@@ -317,8 +334,7 @@ export const ContactsLayout = (): React.JSX.Element => {
                             {(
                                 canRequestPermission &&
                                 !permissionPromptInFlight &&
-                                permission !== null &&
-                                permission !== 'authorized'
+                                permission === 'not determined'
                             ) ? (
                                 <Menu.Item
                                     type='button'
@@ -340,10 +356,9 @@ export const ContactsLayout = (): React.JSX.Element => {
                             {getPermissionLabel(permission)}
                         </Text>
                     </Text>
-                    {!canRequestPermission && permission !== null && permission !== 'authorized' ? (
+                    {permissionGuidance ? (
                         <Text role='note' size='sm' c='dimmed' mt='xs'>
-                            Open this dashboard in the Gator desktop app on the server Mac to request Contacts
-                            permission.
+                            {permissionGuidance}
                         </Text>
                     ) : null}
                 </Box>

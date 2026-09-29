@@ -177,7 +177,7 @@ jobs:
                   npm run build-bbd
                   npm run -w @bluebubbles/server rebuild
                   npm run -w @bluebubbles/server build
-                  npm sbom --omit=dev --sbom-format cyclonedx > "$RELEASE_SBOM"
+                  npm sbom --sbom-format cyclonedx > "$RELEASE_SBOM"
 
             - name: Prepare and verify RCS Corresponding Source
               id: rcs-source
@@ -509,6 +509,7 @@ jobs:
                     --verify-tag \
                     --draft \
                     --generate-notes \
+                    --notes "Requires Apple Silicon (M1 or newer) and macOS 15 or later. Intel Macs are unsupported; no Intel or universal download is provided. Zrok supports only open public, non-reserved shares from a v2 profile enrolled outside Gator; URLs may change whenever the share stops or Gator restarts. Upgrade migration disables reserved or ambiguous legacy Zrok state locally and leaves remote reservations untouched; follow docs/OPERATOR_RUNBOOK.md before cleanup or re-enabling Zrok." \
                     --title "Gator $RELEASE_TAG" \
                     "Gator-$RELEASE_TAG-arm64.dmg" \
                     "Gator-$RELEASE_TAG-arm64.sbom.cdx.json" \

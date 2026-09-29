@@ -108,7 +108,12 @@ export interface NotificationsComposition {
     fcmFirebaseMutations: FcmFirebaseMutationCoordinator;
     testPush: () => Promise<TestPushResult>;
     pushMessage: (type: PushMessageEvent, dto: unknown) => Promise<void>;
-    pushBridgeAlert: (info: { alertType: string; title: string; body: string }) => Promise<void>;
+    pushBridgeAlert: (info: {
+        alertType: string;
+        title: string;
+        body: string;
+        providerEpoch: string | null;
+    }) => Promise<void>;
     pushNewServer: (url: string) => Promise<void>;
     beginStop: () => Promise<void>;
     services: {
@@ -674,10 +679,20 @@ export function composeNotifications(options: NotificationsCompositionOptions): 
         }
     };
 
-    const pushBridgeAlert = async (info: { alertType: string; title: string; body: string }): Promise<void> => {
+    const pushBridgeAlert = async (info: {
+        alertType: string;
+        title: string;
+        body: string;
+        providerEpoch: string | null;
+    }): Promise<void> => {
         const devices = await listAuthorizedDevices(["server:read"]);
         if (devices.length === 0) return;
-        const data = { title: info.title, body: info.body, reason: info.alertType };
+        const data = {
+            title: info.title,
+            body: info.body,
+            reason: info.alertType,
+            providerEpoch: info.providerEpoch
+        };
         await registry.dispatch(devices, {
             type: "rcs-bridge-down",
             data,

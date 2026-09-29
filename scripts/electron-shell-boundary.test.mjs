@@ -182,6 +182,34 @@ function assertPairedMessagesHelperEnv(sourceFile) {
     assert.ok(absent && ts.isObjectLiteralExpression(absent) && absent.properties.length === 0);
 }
 
+function assertPairedFaceTimeHelperEnv(sourceFile) {
+    const pathProperties = collect(
+        sourceFile,
+        node => ts.isPropertyAssignment(node) && node.name.getText(sourceFile) === "BBD_FACETIME_NARROW_HELPER_PATH"
+    );
+    const digestProperties = collect(
+        sourceFile,
+        node => ts.isPropertyAssignment(node) && node.name.getText(sourceFile) === "BBD_FACETIME_NARROW_HELPER_SHA256"
+    );
+    assert.equal(pathProperties.length, 1, "the FaceTime helper path must be exported exactly once");
+    assert.equal(digestProperties.length, 1, "the FaceTime helper digest must be exported exactly once");
+    assert.equal(pathProperties[0].initializer.getText(sourceFile), "faceTimeNarrowHelper.path");
+    assert.equal(digestProperties[0].initializer.getText(sourceFile), "faceTimeNarrowHelper.sha256");
+    assert.equal(pathProperties[0].parent, digestProperties[0].parent, "the verified FaceTime pair must stay atomic");
+
+    const pair = pathProperties[0].parent;
+    const conditional = pair.parent;
+    assert.ok(ts.isObjectLiteralExpression(pair) && pair.properties.length === 2);
+    assert.ok(ts.isConditionalExpression(conditional) && conditional.whenTrue === pair);
+    assertIdentifier(
+        conditional.condition,
+        "faceTimeNarrowHelper",
+        "the FaceTime helper pair must be absent unless independently verified"
+    );
+    const absent = unwrapExpression(conditional.whenFalse);
+    assert.ok(absent && ts.isObjectLiteralExpression(absent) && absent.properties.length === 0);
+}
+
 function assertMessagesHelperRuntimeSelection(source) {
     const sourceFile = ts.createSourceFile("main.ts", source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
     const resolver = variableInitializer(sourceFile, "messagesHelperResource");
@@ -280,7 +308,10 @@ function assertMessagesHelperRuntimeSelection(source) {
         "amfi_get_out_of_my_way=1 amfi_allow_any_signature=1 -arm64e_preview_abi ipc_control_port_options=0"
     );
     const bootArgsResolver = variableInitializer(sourceFile, "hasRequiredMessagesHelperBootArgs");
-    assert.match(bootArgsResolver.getText(sourceFile), /execFileSync\("\/usr\/sbin\/sysctl", \["-n", "kern\.bootargs"\]/);
+    assert.match(
+        bootArgsResolver.getText(sourceFile),
+        /execFileSync\("\/usr\/sbin\/sysctl", \["-n", "kern\.bootargs"\]/
+    );
     assert.match(
         bootArgsResolver.getText(sourceFile),
         /bootArgs\.trim\(\) === REQUIRED_MESSAGES_HELPER_BOOT_ARGS/,
@@ -526,7 +557,7 @@ test("Dock visibility uses the macOS activation policy that survives window crea
     );
 });
 
-test("Electron enables only the verified admitted Messages helper handoff", () => {
+test("Electron admits only the verified Messages helper and keeps narrow FaceTime source-only", () => {
     const verifier = variableInitializer(mainFile, "verifiedBundledBinary");
     assert.ok(verifier && ts.isArrowFunction(verifier) && ts.isBlock(verifier.body));
     const verificationCalls = collect(
@@ -598,15 +629,38 @@ test("Electron enables only the verified admitted Messages helper handoff", () =
     assertIdentifier(helperResolverCalls[0].arguments[0], "verification", "the helper must use the pinned generation");
     assertIdentifier(helperResolverCalls[0].arguments[1], "resourcesRoot", "the helper must use the pinned root");
 
+    const generationReturns = collect(generation.body, node => ts.isReturnStatement(node));
+    assert.equal(
+        generationReturns.length,
+        2,
+        "native resource resolution has one manifest-failure and one result return"
+    );
+    const resourceResult = generationReturns
+        .map(statement => unwrapExpression(statement.expression))
+        .find(expression => expression && ts.isObjectLiteralExpression(expression) && expression.properties.length > 0);
+    assert.ok(resourceResult && ts.isObjectLiteralExpression(resourceResult));
+    const faceTimeResource = assignedProperty(resourceResult, "faceTimeNarrowHelper");
+    const unavailableFaceTime = unwrapExpression(faceTimeResource.initializer);
+    assert.ok(
+        unavailableFaceTime && ts.isIdentifier(unavailableFaceTime) && unavailableFaceTime.text === "undefined",
+        "FaceTime helper admission must stay absent until its own exact native profile exists"
+    );
+    assert.doesNotMatch(
+        generation.body.getText(mainFile),
+        /BlueBubblesFaceTimeHelper|verifyNativeBinary\([^)]*FaceTime/i,
+        "the source-only FaceTime handoff must not borrow generic binary admission"
+    );
+
     assertArm64BundledRuntimeSelection(mainSource);
     assertMessagesHelperRuntimeSelection(mainSource);
     assertConditionalNativeEnv("BBD_ZROK_BIN", "zrokBinary");
     assertConditionalNativeEnv("BBD_RCS_BIN", "rcsBinary");
     assertPairedMessagesHelperEnv(mainFile);
+    assertPairedFaceTimeHelperEnv(mainFile);
     assert.doesNotMatch(mainSource, /BBD_RESOURCES_DIR|privateApiResources/);
     assert.doesNotMatch(
         mainSource,
-        /BBD_(?:ZROK|RCS)_BIN:\s*[^,}]*!|BBD_MESSAGES_HELPER_(?:PATH|SHA256):\s*[^,}]*!/,
+        /BBD_(?:ZROK|RCS)_BIN:\s*[^,}]*!|BBD_MESSAGES_HELPER_(?:PATH|SHA256):\s*[^,}]*!|BBD_FACETIME_NARROW_HELPER_(?:PATH|SHA256):\s*[^,}]*!/,
         "unverified non-null assertions must not bypass the gate"
     );
 });

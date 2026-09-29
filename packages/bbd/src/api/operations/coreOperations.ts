@@ -41,6 +41,7 @@ import {
 import { isMinSonoma14_4 } from "../../findmy/macosVersion";
 import { buildAdminCapabilityMatrix } from "../capabilityMatrix";
 import { LEGACY_QUERY_AUTH_REMOVAL_DATE } from "../authCompatibility";
+import { isRcsProviderEpoch } from "../../rcs/rcsProviderIdentity";
 
 /** Permissive "no meaningful input" schema. */
 const NoInput = z.object({}).passthrough();
@@ -70,10 +71,29 @@ const ServerInfoResultSchema = z
         supports_imessage_pdf_attachment_upload: z.boolean(),
         supports_imessage_attachment_caption_upload: z.boolean(),
         supports_imessage_reactions: z.boolean(),
+        supports_imessage_effects: z.boolean(),
+        supports_imessage_mentions: z.boolean(),
+        supports_imessage_formatted_messages: z.boolean(),
+        supports_imessage_group_rename: z.boolean(),
+        supports_imessage_group_photo: z.boolean(),
+        supports_imessage_group_participant_add: z.boolean(),
+        supports_imessage_group_participant_remove: z.boolean(),
+        supports_imessage_group_leave: z.boolean(),
+        supports_facetime_link_creation: z.boolean(),
+        supports_facetime_call_start: z.boolean(),
+        supports_facetime_call_answer: z.boolean(),
+        supports_facetime_call_leave: z.boolean(),
+        supports_imessage_replies: z.boolean(),
+        supports_imessage_edit: z.boolean(),
+        supports_imessage_unsend: z.boolean(),
+        supports_imessage_remote_delete: z.boolean(),
+        supports_imessage_location: z.boolean(),
         supports_imessage_scheduled_attachment: z.boolean(),
         supports_message_part_topology: z.boolean(),
         supports_repair_snapshot: z.boolean(),
         supports_rcs_send_attempt_ownership: z.boolean(),
+        supports_rcs_epoch_qualified_ids: z.boolean(),
+        rcs_provider_epoch: z.string().refine(isRcsProviderEpoch).nullable(),
         supports_fcm_device_encryption: z.boolean(),
         supports_fcm_push_encryption_v3: z.boolean(),
         supports_fcm_push_key_rotation: z.boolean(),
@@ -410,6 +430,10 @@ export interface CoreOperationDeps {
      * builds that do not wire the sidecar never advertise a capability they cannot provide.
      */
     rcsAvailable?: () => boolean;
+    /** Exact pairing epoch admitted by the process-local RCS identity gate, when ready. */
+    rcsProviderEpoch?: () => string | undefined;
+    /** True only while send-attempt reservations are backed by the crash-safe persistence owner. */
+    supportsRcsSendAttemptOwnership?: () => boolean;
     /** Injectable only so the environment contract can be tested without depending on the host OS. */
     environmentSnapshot?: () => EnvironmentSnapshot;
     /** Current product capability snapshot, derived by the composition root from runtime/build facts. */
@@ -453,8 +477,44 @@ export interface CoreOperationDeps {
     supportsIMessageAttachmentCaptionUpload?: () => boolean;
     /** True only for the separately gated, authenticated classic iMessage tapback command. */
     supportsIMessageReactions?: () => boolean;
+    /** True only for the fixed plain-text expressive iMessage send command. */
+    supportsIMessageEffects?: () => boolean;
+    /** True only for the fixed bounded mention command targeting a proven iMessage group. */
+    supportsIMessageMentions?: () => boolean;
+    /** True only for bounded formatting in a proven existing one-to-one iMessage chat. */
+    supportsIMessageFormattedMessages?: () => boolean;
+    /** True only for the fixed exact-existing-group rename command. */
+    supportsIMessageGroupRename?: () => boolean;
+    /** True only for the fixed exact-existing-group photo set/remove commands. */
+    supportsIMessageGroupPhoto?: () => boolean;
+    /** True only for exact-roster addition of one reachable non-local group participant. */
+    supportsIMessageGroupParticipantAdd?: () => boolean;
+    /** True only for exact-roster removal of one existing non-local group participant. */
+    supportsIMessageGroupParticipantRemove?: () => boolean;
+    /** True only for leaving one exact existing iMessage group through the narrow helper command. */
+    supportsIMessageGroupLeave?: () => boolean;
+    /** True only for the separately gated plain FaceTime-link command. */
+    supportsFaceTimeLinkCreation?: () => boolean;
+    /** True only for the separately gated one-target FaceTime call-start command. */
+    supportsFaceTimeCallStart?: () => boolean;
+    /** True only for the separately gated exact-call FaceTime answer command. */
+    supportsFaceTimeCallAnswer?: () => boolean;
+    /** True only for the separately gated exact-call FaceTime leave command. */
+    supportsFaceTimeCallLeave?: () => boolean;
+    /** True only for the fixed existing-chat plain-text part-zero reply command. */
+    supportsIMessageReplies?: () => boolean;
+    /** True only for the fixed recent, sent, plain-text part-zero edit command. */
+    supportsIMessageEdit?: () => boolean;
+    /** True only for the fixed short-window, sent, plain-text part-zero unsend command. */
+    supportsIMessageUnsend?: () => boolean;
+    /** True only for the dedicated exact whole-message deletion command. */
+    supportsIMessageRemoteDelete?: () => boolean;
+    /** True only for the dedicated server-generated location-card command. */
+    supportsIMessageLocation?: () => boolean;
     /** True only while the separately enabled scheduler can use the live narrow file command. */
     supportsIMessageScheduledAttachment?: () => boolean;
+    /** True only while the dedicated generated-vCard command is live. */
+    supportsIMessageContact?: () => boolean;
 }
 
 /**
@@ -548,10 +608,29 @@ export function buildCoreOperations(deps: CoreOperationDeps): Operation[] {
                         supports_imessage_pdf_attachment_upload: false,
                         supports_imessage_attachment_caption_upload: false,
                         supports_imessage_reactions: false,
+                        supports_imessage_effects: false,
+                        supports_imessage_mentions: false,
+                        supports_imessage_formatted_messages: false,
+                        supports_imessage_group_rename: false,
+                        supports_imessage_group_photo: false,
+                        supports_imessage_group_participant_add: false,
+                        supports_imessage_group_participant_remove: false,
+                        supports_imessage_group_leave: false,
+                        supports_facetime_link_creation: false,
+                        supports_facetime_call_start: false,
+                        supports_facetime_call_answer: false,
+                        supports_facetime_call_leave: false,
+                        supports_imessage_replies: false,
+                        supports_imessage_edit: false,
+                        supports_imessage_unsend: false,
+                        supports_imessage_remote_delete: false,
+                        supports_imessage_location: false,
                         supports_imessage_scheduled_attachment: false,
                         supports_message_part_topology: true,
                         supports_repair_snapshot: true,
-                        supports_rcs_send_attempt_ownership: true,
+                        supports_rcs_send_attempt_ownership: false,
+                        supports_rcs_epoch_qualified_ids: true,
+                        rcs_provider_epoch: null,
                         supports_fcm_device_encryption: true,
                         supports_fcm_push_encryption_v3: true,
                         supports_fcm_push_key_rotation: true,
@@ -679,6 +758,125 @@ export function buildCoreOperations(deps: CoreOperationDeps): Operation[] {
                             return false;
                         }
                     })(),
+                    supports_imessage_effects: (() => {
+                        try {
+                            return deps.supportsIMessageEffects?.() === true;
+                        } catch {
+                            return false;
+                        }
+                    })(),
+                    supports_imessage_mentions: (() => {
+                        try {
+                            return deps.supportsIMessageMentions?.() === true;
+                        } catch {
+                            return false;
+                        }
+                    })(),
+                    supports_imessage_formatted_messages: (() => {
+                        try {
+                            return deps.supportsIMessageFormattedMessages?.() === true;
+                        } catch {
+                            return false;
+                        }
+                    })(),
+                    supports_imessage_group_rename: (() => {
+                        try {
+                            return deps.supportsIMessageGroupRename?.() === true;
+                        } catch {
+                            return false;
+                        }
+                    })(),
+                    supports_imessage_group_photo: (() => {
+                        try {
+                            return deps.supportsIMessageGroupPhoto?.() === true;
+                        } catch {
+                            return false;
+                        }
+                    })(),
+                    supports_imessage_group_participant_add: (() => {
+                        try {
+                            return deps.supportsIMessageGroupParticipantAdd?.() === true;
+                        } catch {
+                            return false;
+                        }
+                    })(),
+                    supports_imessage_group_participant_remove: (() => {
+                        try {
+                            return deps.supportsIMessageGroupParticipantRemove?.() === true;
+                        } catch {
+                            return false;
+                        }
+                    })(),
+                    supports_imessage_group_leave: (() => {
+                        try {
+                            return deps.supportsIMessageGroupLeave?.() === true;
+                        } catch {
+                            return false;
+                        }
+                    })(),
+                    supports_facetime_link_creation: (() => {
+                        try {
+                            return deps.supportsFaceTimeLinkCreation?.() === true;
+                        } catch {
+                            return false;
+                        }
+                    })(),
+                    supports_facetime_call_start: (() => {
+                        try {
+                            return deps.supportsFaceTimeCallStart?.() === true;
+                        } catch {
+                            return false;
+                        }
+                    })(),
+                    supports_facetime_call_answer: (() => {
+                        try {
+                            return deps.supportsFaceTimeCallAnswer?.() === true;
+                        } catch {
+                            return false;
+                        }
+                    })(),
+                    supports_facetime_call_leave: (() => {
+                        try {
+                            return deps.supportsFaceTimeCallLeave?.() === true;
+                        } catch {
+                            return false;
+                        }
+                    })(),
+                    supports_imessage_replies: (() => {
+                        try {
+                            return deps.supportsIMessageReplies?.() === true;
+                        } catch {
+                            return false;
+                        }
+                    })(),
+                    supports_imessage_edit: (() => {
+                        try {
+                            return deps.supportsIMessageEdit?.() === true;
+                        } catch {
+                            return false;
+                        }
+                    })(),
+                    supports_imessage_unsend: (() => {
+                        try {
+                            return deps.supportsIMessageUnsend?.() === true;
+                        } catch {
+                            return false;
+                        }
+                    })(),
+                    supports_imessage_remote_delete: (() => {
+                        try {
+                            return deps.supportsIMessageRemoteDelete?.() === true;
+                        } catch {
+                            return false;
+                        }
+                    })(),
+                    supports_imessage_location: (() => {
+                        try {
+                            return deps.supportsIMessageLocation?.() === true;
+                        } catch {
+                            return false;
+                        }
+                    })(),
                     supports_imessage_scheduled_attachment: (() => {
                         try {
                             return (
@@ -695,9 +893,25 @@ export function buildCoreOperations(deps: CoreOperationDeps): Operation[] {
                     // This advertises protocol availability. A begin request can still return a
                     // typed 409/503 when RCS is active or Apple chat.db is temporarily unavailable.
                     supports_repair_snapshot: true,
-                    // Every RCS send path can preserve the app generation and server attempt id
-                    // through durable cache reads and live success/failure fanout.
-                    supports_rcs_send_attempt_ownership: true,
+                    // Exact attempt correlation is safe to advertise only while the reservation
+                    // ledger survives process restart. Missing or failed discovery stays closed.
+                    supports_rcs_send_attempt_ownership: (() => {
+                        try {
+                            return deps.supportsRcsSendAttemptOwnership?.() === true;
+                        } catch {
+                            return false;
+                        }
+                    })(),
+                    // Every app-facing RCS identity emitted by this build is pairing-qualified.
+                    supports_rcs_epoch_qualified_ids: true,
+                    rcs_provider_epoch: (() => {
+                        try {
+                            const providerEpoch = deps.rcsProviderEpoch?.();
+                            return isRcsProviderEpoch(providerEpoch) ? providerEpoch : null;
+                        } catch {
+                            return null;
+                        }
+                    })(),
                     // A key-aware client must see this capability and the matching registration
                     // acknowledgement. Stripping the optional registration extension can therefore
                     // produce only a detectable metadata-only result, never a legacy ciphertext.
@@ -715,9 +929,15 @@ export function buildCoreOperations(deps: CoreOperationDeps): Operation[] {
                     // Search is advertised only when the live schema supports message identity,
                     // portable ordering, visibility filtering, and mandatory chat routing.
                     supports_message_search: deps.supportsMessageSearch ?? false,
-                    // The iMessage `send-contact` path dispatches a generated vCard through the
-                    // retired helper, so the legacy cross-service capability must stay unavailable.
-                    supports_send_contact: false,
+                    // RCS contact cards remain gated by `rcs`; this live flag grants only the
+                    // dedicated generated-vCard command for an existing one-to-one iMessage chat.
+                    supports_send_contact: (() => {
+                        try {
+                            return deps.supportsIMessageContact?.() === true;
+                        } catch {
+                            return false;
+                        }
+                    })(),
                     // The `icloud/account` endpoints require the retired Private API helper, so this
                     // build cannot advertise account info or send-from alias discovery.
                     supports_icloud_account: false,

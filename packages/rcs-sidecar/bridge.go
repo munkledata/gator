@@ -3,6 +3,7 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -11,6 +12,7 @@ import (
 	"os"
 	"regexp"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -105,6 +107,12 @@ var errMutationAdmissionClosed = errors.New("RCS session mutations are temporari
 // errPairingSessionUncommitted prevents a replacement AuthData from escaping or overwriting the
 // prior durable session before the exact pairing generation has completed and been verified.
 var errPairingSessionUncommitted = errors.New("RCS pairing session is not yet committed")
+
+// errSessionIdentityChanged rejects a result whose exact pairing stopped being current while the
+// sidecar was awaiting libgm. The caller may retry against the replacement pairing.
+var errSessionIdentityChanged = errors.New("RCS pairing identity changed during the operation")
+
+const providerEpochPrefix = "gpe1_"
 
 type mutationGatePhase uint8
 
@@ -364,6 +372,7 @@ type Bridge struct {
 	lastError string
 
 	phoneID           string
+	providerEpoch     string
 	browserActive     bool
 	phoneResponding   bool
 	lastPhoneResponse time.Time
@@ -447,6 +456,91 @@ func phoneIDFromSession(sess *libgm.AuthData) string {
 		return ""
 	}
 	return sess.Mobile.GetSourceID()
+}
+
+// providerEpochFromSession derives the non-secret namespace for Google-owned ids from the
+// pairing UUID that libgm persists in AuthData. It is deliberately distinct from phoneID: the
+// same physical phone can be paired again and reuse provider ids under a new PairingID.
+//
+// uuid.Nil is a legacy/incomplete session. It must remain empty so the parent can fail closed;
+// minting a replacement at startup would make one durable pairing look different after a restart.
+func providerEpochFromSession(sess *libgm.AuthData) string {
+	if sess == nil || sess.PairingID == uuid.Nil {
+		return ""
+	}
+	const domain = "gator-google-provider-epoch-v1\x00"
+	input := make([]byte, len(domain)+len(sess.PairingID))
+	copy(input, domain)
+	copy(input[len(domain):], sess.PairingID[:])
+	digest := sha256.Sum256(input)
+	return providerEpochPrefix + base64.RawURLEncoding.EncodeToString(digest[:])
+}
+
+// validProviderEpoch accepts only the canonical public namespace emitted above. Keeping this
+// strict lets the HTTP boundary reject missing, folded, padded, or otherwise malformed values
+// with the same conflict response as a stale epoch.
+func validProviderEpoch(epoch string) bool {
+	if !strings.HasPrefix(epoch, providerEpochPrefix) {
+		return false
+	}
+	encoded := strings.TrimPrefix(epoch, providerEpochPrefix)
+	if len(encoded) != base64.RawURLEncoding.EncodedLen(sha256.Size) {
+		return false
+	}
+	decoded, err := base64.RawURLEncoding.DecodeString(encoded)
+	return err == nil &&
+		len(decoded) == sha256.Size &&
+		base64.RawURLEncoding.EncodeToString(decoded) == encoded
+}
+
+func (b *Bridge) providerEpochIsCurrent(epoch string) bool {
+	if !validProviderEpoch(epoch) {
+		return false
+	}
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	return b.providerEpoch == epoch
+}
+
+type providerIdentitySnapshot struct {
+	generation uint64
+	client     *libgm.Client
+	epoch      string
+}
+
+// captureProviderIdentity snapshots the exact client generation and identity namespace before an
+// operation can await. Callers stamp results with this epoch rather than reading current state
+// after the await, and reject the result if the captured pairing stopped being current.
+func (b *Bridge) captureProviderIdentity() providerIdentitySnapshot {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	return providerIdentitySnapshot{
+		generation: b.sessionGeneration,
+		client:     b.cli,
+		epoch:      b.providerEpoch,
+	}
+}
+
+func (b *Bridge) providerIdentityIsCurrent(identity providerIdentitySnapshot) bool {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	return b.sessionGeneration == identity.generation &&
+		b.cli == identity.client &&
+		b.providerEpoch == identity.epoch
+}
+
+func (b *Bridge) clientForProviderIdentity(identity providerIdentitySnapshot) (*libgm.Client, error) {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	if b.sessionGeneration != identity.generation ||
+		b.cli != identity.client ||
+		b.providerEpoch != identity.epoch {
+		return nil, errSessionIdentityChanged
+	}
+	if identity.client == nil {
+		return nil, errors.New("not paired")
+	}
+	return identity.client, nil
 }
 
 func NewBridge(log zerolog.Logger, sessionFile string) *Bridge {
@@ -584,6 +678,7 @@ func (b *Bridge) Start() error {
 	b.emoji = ""
 	b.lastError = ""
 	b.phoneID = phoneIDFromSession(sess)
+	b.providerEpoch = providerEpochFromSession(sess)
 	b.browserActive = false
 	b.phoneResponding = true
 	b.lastPhoneResponse = time.Time{}
@@ -607,7 +702,11 @@ func (b *Bridge) Start() error {
 			Str("operation", "session_connect").
 			Msg("Could not connect with the saved session — staying up so fresh cookies can repair it")
 		// Announce it the same way a runtime logout is announced, so bbd's alert path fires.
-		b.broadcast("alert", map[string]any{"alertType": "GAIA_LOGGED_OUT"})
+		identity := b.captureProviderIdentity()
+		b.broadcast("alert", map[string]any{
+			"alertType":     "GAIA_LOGGED_OUT",
+			"providerEpoch": identity.epoch,
+		})
 		return nil
 	}
 	b.log.Info().Msg("Resumed saved session — connecting without re-pairing")
@@ -739,14 +838,28 @@ func (b *Bridge) joinPairingLocked(done chan struct{}) {
 	}
 }
 
-// StartPairing kicks off Gaia pairing in the background from the given cookies.
-// The emoji is surfaced via GET /pair/status while the human taps it.
+// StartPairing is the compatibility facade for callers without a request context.
 func (b *Bridge) StartPairing(cookies map[string]string) error {
+	return b.StartPairingContext(context.Background(), cookies)
+}
+
+// StartPairingContext kicks off Gaia pairing in the background from the given cookies.
+// The emoji is surfaced via GET /pair/status while the human taps it. Re-pairing first closes
+// mutation admission and drains every request accepted under the prior provider epoch; only then
+// may it replace the libgm client and clear that epoch. This keeps an in-flight ID-bearing request
+// from migrating to the newly paired provider identity.
+func (b *Bridge) StartPairingContext(ctx context.Context, cookies map[string]string) error {
 	b.lifecycleMu.RLock()
 	defer b.lifecycleMu.RUnlock()
 	if b.shutdownRequested {
 		return errMutationAdmissionClosed
 	}
+
+	mutationEpoch, err := b.mutations.closeAndCommit(ctx)
+	if err != nil {
+		return err
+	}
+	defer b.mutations.reopen(mutationEpoch)
 
 	sess := libgm.NewAuthData()
 	sess.SetCookies(cookies)
@@ -779,6 +892,7 @@ func (b *Bridge) StartPairing(cookies map[string]string) error {
 	b.emoji = ""
 	b.lastError = ""
 	b.phoneID = ""
+	b.providerEpoch = ""
 	b.browserActive = false
 	b.phoneResponding = false
 	b.lastPhoneResponse = time.Time{}
@@ -922,6 +1036,7 @@ func (b *Bridge) runPairing(
 	b.emoji = ""
 	b.lastError = ""
 	b.phoneID = phoneIDFromSession(sess)
+	b.providerEpoch = providerEpochFromSession(sess)
 	b.mu.Unlock()
 
 	b.log.Info().Msg("Pairing complete — session saved")
@@ -970,6 +1085,7 @@ func (b *Bridge) UnpairContext(ctx context.Context) error {
 	b.state = StateAwaitingCookies
 	b.emoji = ""
 	b.phoneID = ""
+	b.providerEpoch = ""
 	b.lastError = ""
 	b.browserActive = false
 	b.phoneResponding = false
@@ -1422,9 +1538,13 @@ func (b *Bridge) markCookiesExpired(reason string) {
 	b.mu.Lock()
 	b.state = StateFailed
 	b.lastError = reason + " — re-authenticate on the server dashboard"
+	providerEpoch := b.providerEpoch
 	b.mu.Unlock()
 	b.log.Error().Msg("RCS cookies expired — dashboard re-auth required")
-	b.broadcast("alert", map[string]any{"alertType": "GAIA_LOGGED_OUT"})
+	b.broadcast("alert", map[string]any{
+		"alertType":     "GAIA_LOGGED_OUT",
+		"providerEpoch": providerEpoch,
+	})
 }
 
 // Shutdown disconnects and flushes the session; called on SIGINT/SIGTERM.
@@ -1484,6 +1604,7 @@ type StatusSnapshot struct {
 	Connected         bool   `json:"connected"`
 	State             string `json:"state"`
 	PhoneID           string `json:"phoneID"`
+	ProviderEpoch     string `json:"providerEpoch"`
 	LastPhoneResponse string `json:"lastPhoneResponse"`
 	PhoneResponding   bool   `json:"phoneResponding"`
 	BrowserActive     bool   `json:"browserActive"`
@@ -1501,6 +1622,7 @@ func (b *Bridge) Status() StatusSnapshot {
 		Connected:         b.connectedLocked(),
 		State:             string(b.state),
 		PhoneID:           b.phoneID,
+		ProviderEpoch:     b.providerEpoch,
 		LastPhoneResponse: lastResp,
 		PhoneResponding:   b.phoneResponding,
 		BrowserActive:     b.browserActive,
@@ -1537,13 +1659,12 @@ func (b *Bridge) isPairedLocked() bool {
 // actually completes — while Browser is still nil and phoneID is still "". A
 // bare `cli.IsConnected()` therefore reported connected:true with an empty
 // phoneID during the emoji-tap window, before /pair/status flipped to paired.
-// Gating on isPairedLocked() (Browser populated => handshake finished) AND a
-// non-empty phoneID makes /status internally consistent: connected:true only
-// once the session is genuinely usable. This does NOT change steady-state
-// reporting for a resumed/paired session (both conditions already hold there),
-// so the bbd health-poll and live tests are unaffected.
+// Gating on isPairedLocked() (Browser populated => handshake finished), a non-empty phoneID, AND
+// the epoch derived only after the pairing session is durably saved makes /status internally
+// consistent: connected:true only once the session is genuinely usable and its provider-owned ids
+// can be scoped safely. A legacy session without PairingID remains disconnected until re-paired.
 func (b *Bridge) connectedLocked() bool {
-	return b.isPairedLocked() && b.phoneID != "" && b.cli.IsConnected()
+	return b.isPairedLocked() && b.phoneID != "" && b.providerEpoch != "" && b.cli.IsConnected()
 }
 
 func (b *Bridge) client() (*libgm.Client, error) {
@@ -1595,11 +1716,15 @@ func (b *Bridge) SessionBytes() ([]byte, error) {
 // the life of the process, silently. Paging reads are idempotent (unlike a send, where a
 // timeout may mean "delivered anyway"), so an auth retry here is free.
 func (b *Bridge) ListConversations(count int, folder gmproto.ListConversationsRequest_Folder) ([]NormConversation, error) {
+	identity := b.captureProviderIdentity()
 	var out []NormConversation
 	err := b.withReadReauthRetry("list-conversations", func() error {
+		if !b.providerIdentityIsCurrent(identity) {
+			return errSessionIdentityChanged
+		}
 		call := b.listConvsFn
 		if call == nil {
-			cli, cerr := b.client()
+			cli, cerr := b.clientForProviderIdentity(identity)
 			if cerr != nil {
 				return cerr
 			}
@@ -1609,12 +1734,20 @@ func (b *Bridge) ListConversations(count int, folder gmproto.ListConversationsRe
 			return call(count, folder)
 		})
 		if rerr != nil {
+			if !b.providerIdentityIsCurrent(identity) {
+				return errSessionIdentityChanged
+			}
 			return rerr
+		}
+		if !b.providerIdentityIsCurrent(identity) {
+			return errSessionIdentityChanged
 		}
 		convs := resp.GetConversations()
 		out = make([]NormConversation, 0, len(convs))
 		for _, c := range convs {
-			out = append(out, normalizeConversation(c))
+			conversation := normalizeConversation(c)
+			conversation.ProviderEpoch = identity.epoch
+			out = append(out, conversation)
 		}
 		return nil
 	})
@@ -1624,8 +1757,9 @@ func (b *Bridge) ListConversations(count int, folder gmproto.ListConversationsRe
 	return out, nil
 }
 
-// FetchMessages returns messages OLDEST->NEWEST plus the next cursor (for
-// paging further back in history). `cursorID`/`cursorTS` come from a prior page.
+// FetchMessages returns messages OLDEST->NEWEST, the next cursor (for paging further back in
+// history), the phone's diagnostic total, and the exact provider epoch captured for this page.
+// `cursorID`/`cursorTS` come from a prior page.
 // Timeout-bounded and auth-retried for the reason documented on ListConversations.
 // The int64 return is the phone's OWN count of messages in this conversation
 // (ListMessagesResponse.totalMessages, previously discarded here). It is a DIAGNOSTIC ONLY and
@@ -1633,7 +1767,8 @@ func (b *Bridge) ListConversations(count int, folder gmproto.ListConversationsRe
 // deliberately drop, so `stored < total` is expected and healthy. It is, however, the only
 // instrument that can ever answer "how much does the phone still hold?", which is the question
 // nobody has been able to answer during this whole investigation.
-func (b *Bridge) FetchMessages(convID string, count int64, cursorID string, cursorTS int64) ([]NormMessage, *gmproto.Cursor, int64, error) {
+func (b *Bridge) FetchMessages(convID string, count int64, cursorID string, cursorTS int64) ([]NormMessage, *gmproto.Cursor, int64, string, error) {
+	identity := b.captureProviderIdentity()
 	var cursor *gmproto.Cursor
 	if cursorID != "" || cursorTS != 0 {
 		cursor = &gmproto.Cursor{LastItemID: cursorID, LastItemTimestamp: cursorTS}
@@ -1642,9 +1777,12 @@ func (b *Bridge) FetchMessages(convID string, count int64, cursorID string, curs
 	var next *gmproto.Cursor
 	var total int64
 	err := b.withReadReauthRetry("fetch-messages", func() error {
+		if !b.providerIdentityIsCurrent(identity) {
+			return errSessionIdentityChanged
+		}
 		call := b.fetchMsgsFn
 		if call == nil {
-			cli, cerr := b.client()
+			cli, cerr := b.clientForProviderIdentity(identity)
 			if cerr != nil {
 				return cerr
 			}
@@ -1654,22 +1792,30 @@ func (b *Bridge) FetchMessages(convID string, count int64, cursorID string, curs
 			return call(convID, count, cursor)
 		})
 		if rerr != nil {
+			if !b.providerIdentityIsCurrent(identity) {
+				return errSessionIdentityChanged
+			}
 			return rerr
+		}
+		if !b.providerIdentityIsCurrent(identity) {
+			return errSessionIdentityChanged
 		}
 		msgs := resp.GetMessages()
 		out = make([]NormMessage, 0, len(msgs))
 		// libgm returns newest-first; reverse to oldest->newest.
 		for i := len(msgs) - 1; i >= 0; i-- {
-			out = append(out, normalizeMessage(msgs[i]))
+			message := normalizeMessage(msgs[i])
+			message.ProviderEpoch = identity.epoch
+			out = append(out, message)
 		}
 		next = resp.GetCursor()
 		total = resp.GetTotalMessages()
 		return nil
 	})
 	if err != nil {
-		return nil, nil, 0, err
+		return nil, nil, 0, identity.epoch, err
 	}
-	return out, next, total, nil
+	return out, next, total, identity.epoch, nil
 }
 
 // SendResult is the JSON body of POST /send and POST /send-media.
@@ -1858,6 +2004,7 @@ func (b *Bridge) sendWithInfo(
 // number and returns it normalized. Mirrors the connector's ResolveIdentifier
 // (connector/startchat.go): ContactNumber{MysteriousInt:2, Number, Number2}.
 func (b *Bridge) GetOrCreateConversation(address string) (*NormConversation, error) {
+	identity := b.captureProviderIdentity()
 	lease, err := b.beginMutation()
 	if err != nil {
 		return nil, err
@@ -1867,9 +2014,12 @@ func (b *Bridge) GetOrCreateConversation(address string) (*NormConversation, err
 	b.ensureConnectedForSend("create-conversation")
 	var out *NormConversation
 	err = b.withReauthRetry("create-conversation", func() error {
-		cli, e := b.client()
+		cli, e := b.clientForProviderIdentity(identity)
 		if e != nil {
 			return e
+		}
+		if !b.providerIdentityIsCurrent(identity) {
+			return errSessionIdentityChanged
 		}
 		resp, e := callRPCForMutation(rpcTimeout, lease, func() (*gmproto.GetOrCreateConversationResponse, error) {
 			return cli.GetOrCreateConversation(&gmproto.GetOrCreateConversationRequest{
@@ -1883,11 +2033,15 @@ func (b *Bridge) GetOrCreateConversation(address string) (*NormConversation, err
 		if e != nil {
 			return e
 		}
+		if !b.providerIdentityIsCurrent(identity) {
+			return errSessionIdentityChanged
+		}
 		conv := resp.GetConversation()
 		if conv == nil || conv.GetConversationID() == "" {
 			return fmt.Errorf("no conversation returned (status: %s)", resp.GetStatus())
 		}
 		nc := normalizeConversation(conv)
+		nc.ProviderEpoch = identity.epoch
 		out = &nc
 		return nil
 	})
@@ -2077,20 +2231,24 @@ func (b *Bridge) handleEvent(generation uint64, rawEvt any) {
 		b.lastPhoneResponse = time.Now()
 		b.phoneResponding = true
 		message := normalizeWrapped(evt)
-		// Message ids are scoped to the paired phone. Stamp the identity while this callback's
-		// session generation and phone state are protected by the same lock, so BBD never has to
-		// race a separate /status probe against a re-pair.
+		// Retain physical-phone evidence separately from the authoritative provider epoch. Stamp
+		// both while this callback's session generation and identity are protected by the same lock,
+		// so BBD never has to race a separate /status probe against a re-pair.
 		message.PhoneID = b.phoneID
+		message.ProviderEpoch = b.providerEpoch
 		b.broadcast("message", message)
 	case *gmproto.Conversation:
 		b.lastPhoneResponse = time.Now()
 		b.phoneResponding = true
-		b.broadcast("conversation", normalizeConversation(evt))
+		conversation := normalizeConversation(evt)
+		conversation.ProviderEpoch = b.providerEpoch
+		b.broadcast("conversation", conversation)
 	case *gmproto.TypingData:
 		b.lastPhoneResponse = time.Now()
 		b.phoneResponding = true
 		b.broadcast("typing", map[string]any{
 			"conversationID": evt.GetConversationID(),
+			"providerEpoch":  b.providerEpoch,
 			"typingType":     evt.GetType().String(),
 			"isTyping":       evt.GetType() == gmproto.TypingTypes_STARTED_TYPING,
 			"sender":         evt.GetUser().GetNumber(),
@@ -2107,7 +2265,8 @@ func (b *Bridge) handleEvent(generation uint64, rawEvt any) {
 			b.browserActive = false
 		}
 		b.broadcast("alert", map[string]any{
-			"alertType": evt.GetAlertType().String(),
+			"alertType":     evt.GetAlertType().String(),
+			"providerEpoch": b.providerEpoch,
 		})
 	case *events.PairSuccessful:
 		// Ignore libgm's transient source/registration-integer composite. The exact destination
@@ -2120,20 +2279,29 @@ func (b *Bridge) handleEvent(generation uint64, rawEvt any) {
 	case *events.ClientReady:
 		out := make([]NormConversation, 0, len(evt.Conversations))
 		for _, c := range evt.Conversations {
-			out = append(out, normalizeConversation(c))
+			conversation := normalizeConversation(c)
+			conversation.ProviderEpoch = b.providerEpoch
+			out = append(out, conversation)
 		}
 		b.broadcast("ready", map[string]any{
 			"sessionID":     evt.SessionID,
+			"providerEpoch": b.providerEpoch,
 			"conversations": out,
 		})
 	case *events.PhoneNotResponding:
 		b.phoneResponding = false
-		b.broadcast("alert", map[string]any{"alertType": "PHONE_NOT_RESPONDING"})
+		b.broadcast("alert", map[string]any{
+			"alertType":     "PHONE_NOT_RESPONDING",
+			"providerEpoch": b.providerEpoch,
+		})
 		b.log.Warn().Msg("Phone not responding")
 	case *events.PhoneRespondingAgain:
 		b.lastPhoneResponse = time.Now()
 		b.phoneResponding = true
-		b.broadcast("alert", map[string]any{"alertType": "PHONE_RESPONDING_AGAIN"})
+		b.broadcast("alert", map[string]any{
+			"alertType":     "PHONE_RESPONDING_AGAIN",
+			"providerEpoch": b.providerEpoch,
+		})
 		b.log.Info().Msg("Phone responding again")
 	case *events.AuthTokenRefreshed:
 		// Reconnect may emit this callback while its caller already holds sessionMu.
@@ -2164,10 +2332,16 @@ func (b *Bridge) handleEvent(generation uint64, rawEvt any) {
 	case *events.GaiaLoggedOut:
 		b.state = StateFailed
 		b.lastError = "gaia logged out — cookies/session expired, re-pair or refresh cookies"
-		b.broadcast("alert", map[string]any{"alertType": "GAIA_LOGGED_OUT"})
+		b.broadcast("alert", map[string]any{
+			"alertType":     "GAIA_LOGGED_OUT",
+			"providerEpoch": b.providerEpoch,
+		})
 		b.log.Error().Msg("Gaia logged out")
 	case *events.ListenFatalError:
-		b.broadcast("alert", map[string]any{"alertType": "LISTEN_FATAL_ERROR"})
+		b.broadcast("alert", map[string]any{
+			"alertType":     "LISTEN_FATAL_ERROR",
+			"providerEpoch": b.providerEpoch,
+		})
 		withSafeError(b.log.Error(), evt.Error).Msg("Fatal listen error")
 	case *events.ListenTemporaryError:
 		withSafeError(b.log.Warn(), evt.Error).Msg("Temporary listen error")
@@ -2184,7 +2358,8 @@ func (b *Bridge) generationIsCurrent(generation uint64) bool {
 
 func (b *Bridge) snapshotConversationsAfter(d time.Duration, generation uint64) {
 	time.Sleep(d)
-	if !b.generationIsCurrent(generation) {
+	identity := b.captureProviderIdentity()
+	if identity.generation != generation {
 		return
 	}
 	convs, err := b.ListConversations(25, gmproto.ListConversationsRequest_INBOX)
@@ -2196,11 +2371,14 @@ func (b *Bridge) snapshotConversationsAfter(d time.Duration, generation uint64) 
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if b.sessionGeneration != generation {
+	if b.sessionGeneration != identity.generation ||
+		b.cli != identity.client ||
+		b.providerEpoch != identity.epoch {
 		return
 	}
 	b.broadcast("ready", map[string]any{
 		"sessionID":     "",
+		"providerEpoch": identity.epoch,
 		"conversations": convs,
 		"synthetic":     true,
 	})

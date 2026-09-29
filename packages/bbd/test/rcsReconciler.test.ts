@@ -13,6 +13,8 @@ import { createConsoleLogger, type Logger } from "../src/core/logger";
 import type { RcsSidecarMessage } from "../src/rcs/rcsTypes";
 
 const silent = createConsoleLogger("t", { level: "fatal" });
+const PROVIDER_EPOCH = `gpe1_${"A".repeat(43)}`;
+const REPLACEMENT_PROVIDER_EPOCH = `gpe1_${"B".repeat(42)}A`;
 const PRIVATE_LOG_CANARY =
     "the violet otter left at midnight /Users/alice/Library/private.txt " +
     "https://private.example/messages?token=url-token-canary Bearer bearer-token-canary";
@@ -38,6 +40,7 @@ function captureLogger(): { logger: Logger; calls: { level: string; args: unknow
 
 const conv = (id: string, latestMessageID?: string, ts = 1000) => ({
     conversationID: id,
+    providerEpoch: PROVIDER_EPOCH,
     type: "RCS",
     name: id,
     participants: ["+1555"],
@@ -51,6 +54,7 @@ const conv = (id: string, latestMessageID?: string, ts = 1000) => ({
 const message = (id: string, convId: string, over: Partial<RcsSidecarMessage> = {}): RcsSidecarMessage => ({
     messageID: id,
     conversationID: convId,
+    providerEpoch: PROVIDER_EPOCH,
     sender: "+1555",
     senderIsMe: false,
     text: `body ${id}`,
@@ -68,7 +72,7 @@ interface Harness {
     store: RcsCacheStore;
     rec: RcsReconciler;
     calls: string[];
-    recovered: { id: string; isNew: boolean; phoneID: string | undefined }[];
+    recovered: { id: string; isNew: boolean; phoneID: string | undefined; providerEpoch: string | undefined }[];
     prefetched: string[];
     phoneEpochGate: RcsPhoneEpochGate;
     cleanup: () => void;
@@ -88,18 +92,23 @@ function harness(opts: {
     logger?: Logger;
     /** Most tests model one already-known phone; null exercises first-observation migration. */
     initialPhoneId?: string | null;
-    resetPhoneEpoch?: (phoneId: string, store: RcsCacheStore) => Promise<boolean>;
+    resetPhoneEpoch?: (phoneId: string, providerEpoch: string, store: RcsCacheStore) => Promise<boolean>;
 }): Harness {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-rcs-rec-"));
     const store = new RcsCacheStore(path.join(dir, "rcs.db"));
     const phoneEpochGate = new RcsPhoneEpochGate();
     if (opts.initialPhoneId !== null) {
         const initialPhoneId = opts.initialPhoneId ?? "p1";
-        store.clearForPhoneEpoch(initialPhoneId);
-        assert.equal(store.phoneEpochDisposition(initialPhoneId), "current");
+        store.clearForProviderEpoch(initialPhoneId, PROVIDER_EPOCH);
+        assert.equal(store.providerEpochDisposition(initialPhoneId, PROVIDER_EPOCH), "current");
     }
     const calls: string[] = [];
-    const recovered: { id: string; isNew: boolean; phoneID: string | undefined }[] = [];
+    const recovered: {
+        id: string;
+        isNew: boolean;
+        phoneID: string | undefined;
+        providerEpoch: string | undefined;
+    }[] = [];
     const prefetched: string[] = [];
     let now = opts.now ?? 1_000_000;
 
@@ -126,7 +135,31 @@ function harness(opts: {
                     });
                 });
             }
-            return { ok: true, status: 200, json: async () => value } as unknown as Response;
+            return {
+                ok: true,
+                status: 200,
+                json: async () => {
+                    const resolved = await value;
+                    if (
+                        resolved &&
+                        typeof resolved === "object" &&
+                        !Array.isArray(resolved) &&
+                        Object.getPrototypeOf(resolved) === Object.prototype &&
+                        !Object.hasOwn(resolved, "providerEpoch")
+                    ) {
+                        const record = resolved as Record<string, unknown>;
+                        if (u.endsWith("/status") || Object.hasOwn(record, "messages")) {
+                            Object.defineProperty(record, "providerEpoch", {
+                                configurable: true,
+                                enumerable: true,
+                                writable: true,
+                                value: PROVIDER_EPOCH
+                            });
+                        }
+                    }
+                    return resolved;
+                }
+            } as unknown as Response;
         }
         return { ok: false, status: 404, json: async () => ({}) } as unknown as Response;
     }) as unknown as typeof fetch;
@@ -137,17 +170,23 @@ function harness(opts: {
         logger: opts.logger ?? silent,
         enabled: () => (typeof opts.enabled === "function" ? opts.enabled() : (opts.enabled ?? true)),
         reconcileEnabled: () => opts.reconcileEnabled ?? true,
-        resetPhoneEpoch: async phoneId => {
-            if (opts.resetPhoneEpoch) return await opts.resetPhoneEpoch(phoneId, store);
-            store.clearForPhoneEpoch(phoneId);
+        resetPhoneEpoch: async (phoneId, providerEpoch) => {
+            if (opts.resetPhoneEpoch) return await opts.resetPhoneEpoch(phoneId, providerEpoch, store);
+            store.clearForProviderEpoch(phoneId, providerEpoch);
             return true;
         },
         phoneEpochGate,
         fetchImpl,
         now: () => now,
         requestTimeoutMs: 50,
-        onRecovered: (m, isNew) => recovered.push({ id: m.messageID, isNew, phoneID: m.phoneID }),
-        prefetchMedia: mediaID => prefetched.push(mediaID)
+        onRecovered: (m, isNew) =>
+            recovered.push({
+                id: m.messageID,
+                isNew,
+                phoneID: m.phoneID,
+                providerEpoch: m.providerEpoch
+            }),
+        prefetchMedia: (messageID, mediaID) => prefetched.push(`${messageID}:${mediaID}`)
     };
     return {
         store,
@@ -181,7 +220,7 @@ test("RCS discovery saves update the next tick without resetting the active time
         const url = String(input);
         requests.push(url.replace("http://sidecar", ""));
         assert.ok(init?.signal instanceof AbortSignal, "every runtime request remains bounded");
-        const body = url.endsWith("/status") ? { paired: true, phoneID: "p1" } : [];
+        const body = url.endsWith("/status") ? { paired: true, phoneID: "p1", providerEpoch: PROVIDER_EPOCH } : [];
         return { ok: true, status: 200, json: async () => body } as unknown as Response;
     }) as typeof fetch;
     const reconciler = new RcsReconciler({
@@ -190,8 +229,8 @@ test("RCS discovery saves update the next tick without resetting the active time
         logger: silent,
         enabled: () => configService.get().rcsEnabled,
         reconcileEnabled: () => configService.get().rcsReconcileEnabled,
-        resetPhoneEpoch: async phoneId => {
-            cache.clearForPhoneEpoch(phoneId);
+        resetPhoneEpoch: async (phoneId, providerEpoch) => {
+            cache.clearForProviderEpoch(phoneId, providerEpoch);
             return true;
         },
         phoneEpochGate: new RcsPhoneEpochGate(),
@@ -295,13 +334,13 @@ test("RCS reconcile gate saves control the next tick without resetting the activ
 
         let body: unknown;
         if (request === "/status") {
-            body = { paired: true, phoneID: "p1" };
+            body = { paired: true, phoneID: "p1", providerEpoch: PROVIDER_EPOCH };
         } else if (request.includes("folder=inbox")) {
             body = [conv("gate", "1", now)];
         } else if (request.includes("folder=archive")) {
             body = [];
         } else if (request.startsWith("/conversations/gate/messages?")) {
-            body = { messages: [message("1", "gate")] };
+            body = { messages: [message("1", "gate")], providerEpoch: PROVIDER_EPOCH };
         } else {
             assert.fail(`unexpected fake sidecar request: ${request}`);
         }
@@ -313,8 +352,8 @@ test("RCS reconcile gate saves control the next tick without resetting the activ
         logger: silent,
         enabled: () => configService.get().rcsEnabled,
         reconcileEnabled: () => configService.get().rcsReconcileEnabled,
-        resetPhoneEpoch: async phoneId => {
-            cache.clearForPhoneEpoch(phoneId);
+        resetPhoneEpoch: async (phoneId, providerEpoch) => {
+            cache.clearForProviderEpoch(phoneId, providerEpoch);
             return true;
         },
         phoneEpochGate: new RcsPhoneEpochGate(),
@@ -439,16 +478,17 @@ test("startup phone verification explicitly binds an unbound cache and fails clo
     });
     try {
         const order: string[] = [];
-        const established = await ready.rec.establishInitialPhoneEpoch(async phoneId => {
+        const established = await ready.rec.establishInitialPhoneEpoch(async (phoneId, providerEpoch) => {
             order.push("reset");
             assert.equal(ready.phoneEpochGate.isReady(), false);
-            assert.equal(ready.store.phoneEpochDisposition(phoneId), "unbound");
-            ready.store.clearForPhoneEpoch(phoneId);
+            assert.equal(ready.store.providerEpochDisposition(phoneId, providerEpoch), "reset-required");
+            ready.store.clearForProviderEpoch(phoneId, providerEpoch);
             return true;
         });
         assert.equal(established, true);
         assert.deepEqual(order, ["reset"]);
         assert.equal(ready.phoneEpochGate.currentPhoneId(), "startup-phone");
+        assert.equal(ready.phoneEpochGate.currentProviderEpoch(), PROVIDER_EPOCH);
     } finally {
         ready.cleanup();
     }
@@ -458,7 +498,7 @@ test("startup phone verification explicitly binds an unbound cache and fails clo
         reconcileEnabled: false
     });
     try {
-        unavailable.phoneEpochGate.open("stale-phone");
+        unavailable.phoneEpochGate.open("stale-phone", PROVIDER_EPOCH);
         const established = await unavailable.rec.establishInitialPhoneEpoch(async () => {
             assert.fail("an unavailable identity probe cannot authorize cleanup");
         });
@@ -570,8 +610,8 @@ test("RcsReconciler rejects malformed reactions before recovery persistence", as
             h.store.listIngestedSince(0).map(row => row.msgId),
             ["500"]
         );
-        assert.deepEqual(h.recovered, [{ id: "500", isNew: true }]);
-        assert.deepEqual(h.prefetched, ["media-500"]);
+        assert.deepEqual(h.recovered, [{ id: "500", isNew: true, phoneID: "p1", providerEpoch: PROVIDER_EPOCH }]);
+        assert.deepEqual(h.prefetched, ["500:media-500"]);
         assert.equal(pageCalls, 2);
     } finally {
         h.cleanup();
@@ -633,7 +673,7 @@ test("RcsReconciler rejects malformed recovery page envelopes before cursor and 
         assert.equal(h.store.getMessage("500")?.text, "body 500");
         assert.equal(h.store.getSyncState("c1")?.outcome, "clean");
         assert.equal(h.store.getSyncState("c1")?.hwMsgId, 500);
-        assert.deepEqual(h.recovered, [{ id: "500", isNew: true }]);
+        assert.deepEqual(h.recovered, [{ id: "500", isNew: true, phoneID: "p1", providerEpoch: PROVIDER_EPOCH }]);
         assert.doesNotMatch(JSON.stringify(capture.calls), new RegExp(privateCanary));
     } finally {
         h.cleanup();
@@ -900,14 +940,14 @@ test("a changed phone identity clears the entire prior local epoch", async () =>
     const h = harness({
         logger: captured.logger,
         initialPhoneId: phone,
-        resetPhoneEpoch: async (phoneId, store) => {
+        resetPhoneEpoch: async (phoneId, providerEpoch, store) => {
             resetAttempts += 1;
             if (resetAttempts === 1) return false;
             if (resetAttempts === 2) {
-                store.clearForPhoneEpoch(phoneId);
+                store.clearForProviderEpoch(phoneId, providerEpoch);
                 throw new Error("post-commit cleanup failure");
             }
-            store.clearForPhoneEpoch(phoneId);
+            store.clearForProviderEpoch(phoneId, providerEpoch);
             return true;
         },
         routes: {
@@ -935,14 +975,22 @@ test("a changed phone identity clears the entire prior local epoch", async () =>
         await h.rec.tick();
         assert.equal(h.phoneEpochGate.isReady(), false, "a failed maintenance callback keeps the gate closed");
         assert.deepEqual(h.calls, ["/status", "/status"], "a post-commit error still permits no discovery");
-        assert.equal(h.store.phoneEpochDisposition(phone), "current", "the database swap itself committed");
+        assert.equal(
+            h.store.providerEpochDisposition(phone, PROVIDER_EPOCH),
+            "current",
+            "the database swap itself committed"
+        );
 
         await h.rec.tick();
         assert.equal(h.phoneEpochGate.currentPhoneId(), phone, "only completed maintenance opens the new epoch");
         assert.equal(h.store.getSyncState("c1"), undefined, "old forward state is erased");
         assert.equal(h.store.getMessage("800"), undefined, "old message content is erased");
         assert.equal(h.store.getCursor("c1"), undefined, "old backward cursor is erased");
-        assert.equal(h.store.phoneEpochDisposition(phone), "current", "the replacement epoch is durable");
+        assert.equal(
+            h.store.providerEpochDisposition(phone, PROVIDER_EPOCH),
+            "current",
+            "the replacement epoch is durable"
+        );
         assert.deepEqual(
             h.calls,
             [
@@ -963,6 +1011,41 @@ test("a changed phone identity clears the entire prior local epoch", async () =>
     }
 });
 
+test("a new provider epoch clears cached data even when the physical phone id is unchanged", async () => {
+    const phoneId = "same-physical-phone";
+    let providerEpoch = PROVIDER_EPOCH;
+    const h = harness({
+        initialPhoneId: phoneId,
+        routes: {
+            "/status": () => ({ paired: true, phoneID: phoneId, providerEpoch }),
+            "folder=inbox": [],
+            "folder=archive": []
+        }
+    });
+    try {
+        h.store.upsertMessage(message("700", "old-pairing", { phoneID: phoneId }));
+        await h.rec.tick();
+        assert.equal(h.phoneEpochGate.currentPhoneId(), phoneId);
+        assert.equal(h.phoneEpochGate.currentProviderEpoch(), PROVIDER_EPOCH);
+        assert.ok(h.store.getMessage("700"));
+
+        providerEpoch = REPLACEMENT_PROVIDER_EPOCH;
+        await h.rec.tick();
+
+        assert.equal(h.phoneEpochGate.currentPhoneId(), phoneId);
+        assert.equal(h.phoneEpochGate.currentProviderEpoch(), REPLACEMENT_PROVIDER_EPOCH);
+        assert.equal(h.store.getMessage("700"), undefined, "the prior Google pairing cannot retain cache authority");
+        assert.equal(
+            h.store.providerEpochDisposition(phoneId, REPLACEMENT_PROVIDER_EPOCH),
+            "current",
+            "the replacement pairing marker is committed with the reset"
+        );
+        assert.equal(h.store.providerEpochDisposition(phoneId, PROVIDER_EPOCH), "reset-required");
+    } finally {
+        h.cleanup();
+    }
+});
+
 test("a phone change during epoch cleanup cannot open the stale sampled identity", async () => {
     let phone = "phone-A";
     let releaseFirstReset!: () => void;
@@ -976,13 +1059,13 @@ test("a phone change during epoch cleanup cannot open the stale sampled identity
     const resetPhones: string[] = [];
     const h = harness({
         initialPhoneId: phone,
-        resetPhoneEpoch: async (phoneId, store) => {
+        resetPhoneEpoch: async (phoneId, providerEpoch, store) => {
             resetPhones.push(phoneId);
             if (phoneId === "phone-B") {
                 firstResetStarted();
                 await firstResetHold;
             }
-            store.clearForPhoneEpoch(phoneId);
+            store.clearForProviderEpoch(phoneId, providerEpoch);
             return true;
         },
         routes: {
@@ -1000,13 +1083,13 @@ test("a phone change during epoch cleanup cannot open the stale sampled identity
         await firstTick;
 
         assert.equal(h.phoneEpochGate.isReady(), false, "the stale phone-B sample never gains authority");
-        assert.equal(h.store.phoneEpochDisposition("phone-B"), "current");
-        assert.equal(h.store.phoneEpochDisposition("phone-C"), "reset-required");
+        assert.equal(h.store.providerEpochDisposition("phone-B", PROVIDER_EPOCH), "current");
+        assert.equal(h.store.providerEpochDisposition("phone-C", PROVIDER_EPOCH), "reset-required");
         assert.deepEqual(h.calls, ["/status", "/status"], "no discovery runs under the stale identity");
 
         await h.rec.tick();
         assert.equal(h.phoneEpochGate.currentPhoneId(), "phone-C");
-        assert.equal(h.store.phoneEpochDisposition("phone-C"), "current");
+        assert.equal(h.store.providerEpochDisposition("phone-C", PROVIDER_EPOCH), "current");
         assert.deepEqual(resetPhones, ["phone-B", "phone-C"]);
     } finally {
         releaseFirstReset();
@@ -1305,7 +1388,7 @@ test("config disable invalidates an accepted page before it can write or prefetc
         enabled = true;
         await h.rec.tick();
         assert.equal(h.store.getMessage("2")?.text, "body 2", "a fresh enabled generation can recover the row");
-        assert.deepEqual(h.prefetched, ["late-media"]);
+        assert.deepEqual(h.prefetched, ["2:late-media"]);
     } finally {
         releasePage({ messages: [late] });
         h.cleanup();
@@ -1854,13 +1937,19 @@ test("RcsReconciler bounds native sidecar response bodies and later recovers", a
     const privateCanary = "PRIVATE_RECONCILER_BODY_CANARY_82f1";
     let now = 2 * 24 * 60 * 60_000;
 
-    cache.clearForPhoneEpoch("p1");
-    assert.equal(cache.phoneEpochDisposition("p1"), "current");
+    cache.clearForProviderEpoch("p1", PROVIDER_EPOCH);
+    assert.equal(cache.providerEpochDisposition("p1", PROVIDER_EPOCH), "current");
     cache.advanceWatermark("bounded", "100", 1_000, "p1");
     cache.recordProbe("bounded", "500", 5_000, "p1");
 
     const paddingMarker = "RECONCILER_PADDING_MARKER";
-    const exactTemplate = "\uFEFF" + JSON.stringify({ messages: [message("500", "bounded")], padding: paddingMarker });
+    const exactTemplate =
+        "\uFEFF" +
+        JSON.stringify({
+            messages: [message("500", "bounded")],
+            providerEpoch: PROVIDER_EPOCH,
+            padding: paddingMarker
+        });
     const paddingLength = responseMaxBytes - encoder.encode(exactTemplate).length + paddingMarker.length;
     assert.ok(paddingLength >= 0, "the exact-limit fixture has room for additive padding");
     const exactPage = exactTemplate.replace(paddingMarker, "x".repeat(paddingLength));
@@ -1881,7 +1970,9 @@ test("RcsReconciler bounds native sidecar response bodies and later recovers", a
     const fetchImpl = (async (input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
         const url = String(input);
         assert.ok(init?.signal instanceof AbortSignal, `every reconciler request remains bounded: ${url}`);
-        if (url.endsWith("/status")) return new Response(JSON.stringify({ paired: true, phoneID: "p1" }));
+        if (url.endsWith("/status")) {
+            return new Response(JSON.stringify({ paired: true, phoneID: "p1", providerEpoch: PROVIDER_EPOCH }));
+        }
         if (url.includes("folder=inbox")) {
             const body = {
                 getReader() {
@@ -1951,8 +2042,8 @@ test("RcsReconciler bounds native sidecar response bodies and later recovers", a
         logger: capture.logger,
         enabled: () => true,
         reconcileEnabled: () => true,
-        resetPhoneEpoch: async phoneId => {
-            cache.clearForPhoneEpoch(phoneId);
+        resetPhoneEpoch: async (phoneId, providerEpoch) => {
+            cache.clearForProviderEpoch(phoneId, providerEpoch);
             return true;
         },
         phoneEpochGate: new RcsPhoneEpochGate(),

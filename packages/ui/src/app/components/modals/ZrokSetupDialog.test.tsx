@@ -33,8 +33,9 @@ describe("ZrokSetupDialog", () => {
 
         const dialog = screen.getByRole("dialog", { name: "Use an existing zrok enrollment" });
         expect(dialog).toHaveAccessibleDescription(/Zrok enrollment must be completed outside Gator/);
-        expect(screen.getByText(/does not request, use, forward, or register an enrollment token/)).toBeInTheDocument();
-        expect(screen.getByText(/legacy credential already stored.*will be left unchanged/)).toBeInTheDocument();
+        expect(screen.getByText(/never requests or stores an enrollment token/)).toBeInTheDocument();
+        expect(screen.getByText(/provider assigns a non-reserved URL.*may change/s)).toBeInTheDocument();
+        expect(screen.queryByText(/legacy credential|legacy token/i)).toBeNull();
         expect(screen.queryByRole("textbox")).toBeNull();
         expect(screen.queryByLabelText(/token/i)).toBeNull();
         expect(screen.getByText("Use an existing zrok enrollment").tagName).toBe("SPAN");

@@ -4,6 +4,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { createRequire } from "node:module";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { isDeepStrictEqual } from "node:util";
 import {
     RCS_CORRESPONDING_SOURCE_ASSET,
     verifyRcsCorrespondingSourceArchive
@@ -27,6 +28,12 @@ const OPTIONS = new Set([
     "--commit"
 ]);
 const MAX_RCS_SOURCE_ARCHIVE_BYTES = 256 * 1024 * 1024;
+const SHIPPED_NPM_COMPONENTS = Object.freeze([
+    "electron",
+    "better-sqlite3",
+    "node-mac-contacts",
+    "node-mac-permissions"
+]);
 
 function parseArguments(argv) {
     if (argv.length !== OPTIONS.size * 2) {
@@ -84,7 +91,21 @@ function requireInside(candidate, root, label) {
     }
 }
 
-function validateSbom(sbom, version) {
+function expectedLockedComponent(packageLock, name) {
+    const locked = packageLock?.packages?.[`node_modules/${name}`];
+    if (!locked || typeof locked !== "object" || typeof locked.version !== "string" || locked.version.length === 0) {
+        throw new Error(`package lock does not bind shipped component ${name}`);
+    }
+    return {
+        name,
+        version: locked.version,
+        bomRef: `${name}@${locked.version}`,
+        purl: `pkg:npm/${name}@${locked.version}`
+    };
+}
+
+export function validateSbom(sbom, version, packageLock) {
+    const lockedRoot = packageLock?.packages?.[""];
     if (
         !sbom ||
         typeof sbom !== "object" ||
@@ -93,10 +114,30 @@ function validateSbom(sbom, version) {
         typeof sbom.specVersion !== "string" ||
         !Array.isArray(sbom.components) ||
         sbom.components.length === 0 ||
-        sbom.metadata?.component?.name !== "gator" ||
-        sbom.metadata.component.version !== version
+        !lockedRoot ||
+        typeof lockedRoot.name !== "string" ||
+        lockedRoot.name.length === 0 ||
+        lockedRoot.version !== version ||
+        sbom.metadata?.component?.version !== version ||
+        sbom.metadata.component["bom-ref"] !== `${lockedRoot.name}@${version}` ||
+        sbom.metadata.component.purl !== `pkg:npm/${lockedRoot.name}@${version}`
     ) {
         throw new Error("release SBOM is not the expected nonempty CycloneDX document for Gator");
+    }
+
+    for (const expected of SHIPPED_NPM_COMPONENTS.map(name => expectedLockedComponent(packageLock, name))) {
+        const candidates = sbom.components.filter(component => component?.name === expected.name);
+        if (
+            candidates.length !== 1 ||
+            candidates[0].type !== "library" ||
+            candidates[0].version !== expected.version ||
+            candidates[0]["bom-ref"] !== expected.bomRef ||
+            candidates[0].purl !== expected.purl
+        ) {
+            throw new Error(
+                `release SBOM does not contain exact locked shipped component ${expected.name}@${expected.version}`
+            );
+        }
     }
 }
 
@@ -133,6 +174,48 @@ export function rcsSourceBindingFromNativeManifest(nativeManifest) {
     };
 }
 
+export function zrokSourceBindingFromNativeManifest(packagedManifest, reviewedSourceManifest) {
+    validateNativeManifest(packagedManifest);
+    validateNativeManifest(reviewedSourceManifest);
+    const packagedEntries = packagedManifest.files.filter(entry => entry?.product === "zrok");
+    const reviewedEntries = reviewedSourceManifest.files.filter(entry => entry?.product === "zrok");
+    if (packagedEntries.length !== 1 || reviewedEntries.length !== 1) {
+        throw new Error("native-binary manifest does not bind exactly one reviewed zrok payload");
+    }
+
+    const packagedEntry = packagedEntries[0];
+    const reviewedEntry = reviewedEntries[0];
+    const { size: packagedSize, sha256: packagedSha256, ...packagedStatic } = packagedEntry;
+    const { size: reviewedSize, sha256: reviewedSha256, ...reviewedStatic } = reviewedEntry;
+    const provenance = reviewedEntry.provenance;
+    const provenanceHashes = [
+        provenance?.archiveSha256,
+        provenance?.upstreamPayloadSha256,
+        provenance?.sourceBinarySha256,
+        provenance?.sourceArchiveSha256,
+        provenance?.sbomSha256
+    ];
+    if (
+        !Number.isSafeInteger(packagedSize) ||
+        packagedSize <= 0 ||
+        !/^[0-9a-f]{64}$/.test(packagedSha256 ?? "") ||
+        !Number.isSafeInteger(reviewedSize) ||
+        reviewedSize <= 0 ||
+        !/^[0-9a-f]{64}$/.test(reviewedSha256 ?? "") ||
+        provenance?.status !== "verified-upstream-release" ||
+        provenance?.sourceBinarySha256 !== reviewedSha256 ||
+        provenance?.attestation?.predicateType !== "https://slsa.dev/provenance/v1" ||
+        provenanceHashes.some(value => !/^[0-9a-f]{64}$/.test(value ?? "")) ||
+        !isDeepStrictEqual(packagedStatic, reviewedStatic)
+    ) {
+        throw new Error("packaged native-binary manifest does not preserve the reviewed zrok source binding");
+    }
+    return {
+        sourceRevision: provenance.sourceRevision,
+        binarySha256: provenance.sourceBinarySha256
+    };
+}
+
 async function sha256(file) {
     const digest = createHash("sha256");
     for await (const chunk of createReadStream(file)) digest.update(chunk);
@@ -166,6 +249,11 @@ async function main() {
     const version = args.tag.slice(1);
     const rootManifest = readJson(path.join(REPO_ROOT, "package.json"), "root package manifest");
     if (rootManifest.version !== version) throw new Error("release tag and package version differ");
+    const packageLock = readJson(path.join(REPO_ROOT, "package-lock.json"), "package lock");
+    const reviewedNativeManifest = readJson(
+        path.join(REPO_ROOT, "packages", "server", "appResources", "native-binary-manifest.json"),
+        "reviewed native-binary manifest"
+    );
 
     const releaseRoot = fs.realpathSync(RELEASE_ROOT);
     const dmg = requireRegularFile(args.dmg, "DMG");
@@ -206,8 +294,9 @@ async function main() {
     }
     const nativeManifest = readJson(nativeManifestFile, "native-binary manifest");
     const sourceBinding = rcsSourceBindingFromNativeManifest(nativeManifest);
+    zrokSourceBindingFromNativeManifest(nativeManifest, reviewedNativeManifest);
     const sbom = readJson(sbomFile, "release SBOM");
-    validateSbom(sbom, version);
+    validateSbom(sbom, version, packageLock);
 
     const outputParent = path.dirname(args.output);
     fs.mkdirSync(outputParent, { recursive: true, mode: 0o700 });

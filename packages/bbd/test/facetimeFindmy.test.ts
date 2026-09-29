@@ -4,13 +4,11 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { FIND_MY_KEYS_IMPORT_FIXTURE, FIND_MY_KEYS_STATUS_FIXTURE } from "@bluebubbles/admin-contract";
-import { FaceTimeService } from "../src/facetime/FaceTimeService";
 import { FindMyService as ProductionFindMyService } from "../src/findmy/FindMyService";
 import { FindMyDevicesReader } from "../src/findmy/FindMyDevicesReader";
 import { FindMyItemsReader } from "../src/findmy/FindMyItemsReader";
 import { FindMyItemGroupsReader } from "../src/findmy/FindMyItemGroupsReader";
 import { FindMyLauncher } from "../src/findmy/FindMyLauncher";
-import { buildFaceTimeOperations } from "../src/api/operations/facetimeOperations";
 import { buildFindMyOperations, createFindMyKeyImportCoordinator } from "../src/api/operations/findmyOperations";
 import { executeOperation } from "../src/api/execute";
 import type { PrivateApiTransport, TransportRequest, TransportResponse } from "../src/private-api/PrivateApiTransport";
@@ -135,82 +133,6 @@ class CountingItemsReader extends FindMyItemsReader {
         return await super.read();
     }
 }
-
-test("FaceTime answer/leave/createLink route to the right actions", async () => {
-    const t = new FakeTransport();
-    t.response = { data: { link: "https://facetime.apple.com/abc" } };
-    const ft = buildFaceTimeOperations({ facetime: new FaceTimeService(t, silent) });
-    assert.ok(
-        ft.every(op => op.outputSchema),
-        "every FaceTime response is runtime validated"
-    );
-    const by = (n: string) => ft.find(o => o.name === n)!;
-
-    await executeOperation(by("answer-facetime"), { input: { uuid: "u1" }, credential: "pw" }, ctx, auth);
-    await executeOperation(by("leave-facetime"), { input: { uuid: "u1" }, credential: "pw" }, ctx, auth);
-    const link = await executeOperation(by("create-facetime-link"), { input: {}, credential: "pw" }, ctx, auth);
-
-    assert.deepEqual(
-        t.requests.map(r => r.action),
-        ["answer-facetime", "leave-facetime", "create-facetime-link"]
-    );
-    assert.equal((link.data as { link: string }).link, "https://facetime.apple.com/abc");
-});
-
-test("start-facetime passes call_uuid/link through and keeps snake_case wire keys", async () => {
-    const t = new FakeTransport();
-    t.response = { data: { call_uuid: "call-123", link: "https://facetime.apple.com/xyz" } };
-    const ft = buildFaceTimeOperations({ facetime: new FaceTimeService(t, silent) });
-    const r = await executeOperation(
-        ft.find(o => o.name === "start-facetime")!,
-        { input: { addresses: ["+15551234567"], video: true }, credential: "pw" },
-        ctx,
-        auth
-    );
-    assert.equal(t.requests[0]!.action, "start-facetime");
-    assert.deepEqual(r.data, { call_uuid: "call-123", link: "https://facetime.apple.com/xyz" });
-});
-
-test("start-facetime coerces a helper response that omits call_uuid/link to nulls (snake_case)", async () => {
-    const t = new FakeTransport();
-    t.response = { data: {} }; // dial succeeded but the helper minted neither field
-    const ft = buildFaceTimeOperations({ facetime: new FaceTimeService(t, silent) });
-    const r = await executeOperation(
-        ft.find(o => o.name === "start-facetime")!,
-        { input: { addresses: ["+15551234567"], video: false }, credential: "pw" },
-        ctx,
-        auth
-    );
-    // Both fields present on the wire as explicit nulls (never dropped, never undefined).
-    assert.deepEqual(r.data, { call_uuid: null, link: null });
-    assert.ok(r.data && "call_uuid" in (r.data as object) && "link" in (r.data as object));
-});
-
-test("create-facetime-link returns { link: null } when the helper omits a link", async () => {
-    const t = new FakeTransport();
-    t.response = { data: {} }; // no `link` field in the helper response
-    const ft = buildFaceTimeOperations({ facetime: new FaceTimeService(t, silent) });
-    const r = await executeOperation(
-        ft.find(o => o.name === "create-facetime-link")!,
-        { input: {}, credential: "pw" },
-        ctx,
-        auth
-    );
-    assert.deepEqual(r.data, { link: null });
-});
-
-test("FaceTime errors cleanly when the helper isn't connected", async () => {
-    const t = new FakeTransport();
-    t.connected = false;
-    const ft = buildFaceTimeOperations({ facetime: new FaceTimeService(t, silent) });
-    const r = await executeOperation(
-        ft.find(o => o.name === "answer-facetime")!,
-        { input: { uuid: "u" }, credential: "pw" },
-        ctx,
-        auth
-    );
-    assertGenericInternalError(r, ["requires the Private API"]);
-});
 
 test("FindMy refresh caches friends; get returns the cache", async () => {
     const t = new FakeTransport();

@@ -4,13 +4,11 @@ import { sanitizeConfig } from "../src/config/sanitize";
 import { type Config, DEFAULT_CONFIG, parseConfig } from "../src/config/configSchema";
 
 test("sanitizeConfig strips every plaintext credential (audit S3/S7)", () => {
-    const config = parseConfig({
+    const current = parseConfig({
         password: "super-secret",
         cloudflareDdnsApiToken: "cf-token",
         cloudflare_ddns_api_token: "cf-token-snake",
         messageBackupSmbPassword: "smb-secret",
-        zrokToken: "zrok-secret-camel",
-        zrok_token: "zrok-secret",
         serverAddress: "https://example.com",
         notifications: {
             defaultProvider: "fcm",
@@ -23,6 +21,13 @@ test("sanitizeConfig strips every plaintext credential (audit S3/S7)", () => {
             webpush: { enabled: true, vapidPublicKey: "PUB", vapidPrivateKey: "PRIV" }
         }
     });
+    // Forge an old/corrupt source object so the public projection remains defense in depth even
+    // though current parsing and writes reject these retired credential names.
+    const config = {
+        ...current,
+        zrokToken: "zrok-secret-camel",
+        zrok_token: "zrok-secret"
+    } as Config;
 
     const safe = sanitizeConfig(config) as Record<string, any>;
 
