@@ -12,20 +12,20 @@ export const PrivateApiWalkthrough = (): React.JSX.Element => {
     return (
         <Box>
             <Box px={20}>
-                <PageTitle>Private API (Retired)</PageTitle>
+                <PageTitle>Legacy Private API Mode</PageTitle>
                 <Text fz='md' mt={20}>
-                    Gator does not package or inject the historical Messages and FaceTime helper libraries because their
-                    exact source and reproducible build inputs are unavailable. A checksum alone cannot establish what
-                    opaque native code does, so the controls remain unavailable and the supported fallbacks stay active.
+                    Gator no longer provides the legacy all-purpose Messages and FaceTime interfaces. This build does
+                    include one reviewed Messages helper, limited to separately approved features. Each supported feature
+                    is enabled independently. No reviewed FaceTime helper is included.
                 </Text>
                 <Text fz='md' mt={20}>
-                    Do not disable System Integrity Protection (SIP) or reduce AMFI/library-validation protections for
-                    Gator. Those changes weaken macOS and cannot make a retired helper available.
+                    The reviewed Messages helper has separate documented Mac requirements. This legacy switch neither
+                    controls that helper nor changes its System Integrity Protection (SIP) or AMFI requirements.
                 </Text>
                 <SectionTitle mt={20}>Saved configuration</SectionTitle>
                 <Alert color='blue' variant='light' mt={8}>
-                    A setting saved by an older installation has no helper target and no injection effect. You may turn an
-                    old enabled setting off; this build will not let you enable it.
+                    An older saved setting controls only the retired all-purpose mode. You may turn it off; doing so does
+                    not disable the reviewed Messages features in this build.
                 </Alert>
                 <Box mt={16} />
                 <PrivateApiField />

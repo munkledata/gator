@@ -12,7 +12,7 @@ import { CardValue, RuntimeCardFrame } from './RequirementsCard';
 import './PrivateApiStatus.css';
 
 const STATUS_REQUEST_TIMEOUT_MS = 4000;
-const STATUS_REFRESH_ERROR = 'Unable to refresh Private API status. Try again.';
+const STATUS_REFRESH_ERROR = 'Unable to refresh legacy Private API status. Try again.';
 
 type PrivateApiStatusResult = Awaited<ReturnType<typeof getPrivateApiStatus>>;
 
@@ -64,7 +64,7 @@ export const PrivateApiStatus = ({ onConfirmedStatus }: PrivateApiStatusProps): 
         confirmedStatusCallback.current = onConfirmedStatus;
     }, [onConfirmedStatus]);
 
-    // The retired capability cannot become available in the background. Load once and let an
+    // The legacy all-purpose mode cannot become available in the background. Load once and let an
     // explicit refresh retry server reachability or pick up an older saved-toggle change.
     const refreshStatus = useCallback(async (focusCard = false): Promise<void> => {
         if (activeRequest.current) return;
@@ -122,7 +122,7 @@ export const PrivateApiStatus = ({ onConfirmedStatus }: PrivateApiStatusProps): 
             : (status.ft_connected ?? false) ? 'Yes' : 'No';
     return (
         <RuntimeCardFrame
-            title='Private API Status'
+            title='Legacy Private API Status'
             headingLevel={3}
             maxWidth='325px'
             busy={isRefreshing}
@@ -134,7 +134,7 @@ export const PrivateApiStatus = ({ onConfirmedStatus }: PrivateApiStatusProps): 
                     <ActionIcon
                         type='button'
                         variant='subtle'
-                        aria-label='Refresh Private API status'
+                        aria-label='Refresh legacy Private API status'
                         disabled={isRefreshing}
                         onClick={() => void refreshStatus(true)}
                     >
@@ -149,12 +149,13 @@ export const PrivateApiStatus = ({ onConfirmedStatus }: PrivateApiStatusProps): 
             )}
             notice={status?.available === false ? (
                 <Text role='status' c='orange' fz='sm' mt={8}>
-                    Private API helper injection is retired in this build.
+                    The legacy all-purpose Private API mode is retired. This build includes a reviewed
+                    Messages helper for separately approved features.
                 </Text>
             ) : null}
         >
-            <List.Item><CardValue label='Messages' value={connected} /></List.Item>
-            <List.Item><CardValue label='FaceTime' value={ftConnected} /></List.Item>
+            <List.Item><CardValue label='Legacy all-purpose Messages mode' value={connected} /></List.Item>
+            <List.Item><CardValue label='Legacy all-purpose FaceTime mode' value={ftConnected} /></List.Item>
         </RuntimeCardFrame>
     );
 };

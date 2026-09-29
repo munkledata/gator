@@ -108,11 +108,11 @@ const ROUTE_KEYBOARD_TARGETS = {
         "input:Local Port",
         "button:Save port",
         "button:TLS / HTTPS +",
-        "button:Refresh Private API requirements",
-        "button:How to fix Trusted helper available",
-        "button:How to fix Private API enabled with trusted helper",
-        "button:How to fix Helper connected to Messages",
-        "button:Refresh Private API status",
+        "button:Refresh legacy Private API requirements",
+        "button:How to fix Legacy all-purpose Messages mode available",
+        "button:How to fix Legacy all-purpose Private API mode enabled",
+        "button:How to fix Legacy all-purpose Messages transport connected",
+        "button:Refresh legacy Private API status",
         "input:Open Find My on Startup",
         "a:findmy-key-extractor",
         "input:Keep macOS Awake",
@@ -424,8 +424,8 @@ for (const route of UI_ROUTES) {
             await page.keyboard.press("Escape");
         }
         if (route.id === "settings") {
-            await expect(page.getByRole("checkbox", { name: "Messages Private API" })).toBeDisabled();
-            await expect(page.getByRole("checkbox", { name: "FaceTime Private API" })).toBeDisabled();
+            await expect(page.getByRole("checkbox", { name: "Legacy all-purpose Messages API" })).toBeDisabled();
+            await expect(page.getByRole("checkbox", { name: "Legacy all-purpose FaceTime API" })).toBeDisabled();
         }
 
         const expected = [...COMMON_DASHBOARD_TARGETS, ...ROUTE_KEYBOARD_TARGETS[route.id]];
@@ -462,7 +462,7 @@ test("Settings runtime, host, and destructive actions produce observable keyboar
     await expect(permissionHelpText).toBeHidden();
     await expect(permissionHelp).toBeFocused();
 
-    const privateRequirementsRegion = page.getByRole("region", { name: "Private API Requirements" });
+    const privateRequirementsRegion = page.getByRole("region", { name: "Legacy Private API Requirements" });
     const requirementsRefresh = page.waitForResponse(
         response =>
             response.request().method() === "GET" &&
@@ -470,18 +470,18 @@ test("Settings runtime, host, and destructive actions produce observable keyboar
     );
     await activateWithKeyboard(
         page,
-        privateRequirementsRegion.getByRole("button", { name: "Refresh Private API requirements" }),
+        privateRequirementsRegion.getByRole("button", { name: "Refresh legacy Private API requirements" }),
         "Space"
     );
     expect((await requirementsRefresh).ok()).toBe(true);
     await expect(privateRequirementsRegion).toHaveAttribute("aria-busy", "false");
 
     const privateHelp = privateRequirementsRegion.getByRole("button", {
-        name: "How to fix Trusted helper available"
+        name: "How to fix Legacy all-purpose Messages mode available"
     });
     await activateWithKeyboard(page, privateHelp, "Enter");
     const privateHelpText = page.getByText(
-        /Private API helpers are retired in this build because no source-complete payload is approved/
+        /legacy all-purpose mode stays retired.*reviewed Messages helper exposes only separately approved features/i
     );
     await expect(privateHelpText).toBeVisible();
     await page.keyboard.press("Escape");
@@ -492,9 +492,10 @@ test("Settings runtime, host, and destructive actions produce observable keyboar
         response =>
             response.request().method() === "GET" && new URL(response.url()).pathname === "/api/v1/private-api/status"
     );
-    await activateWithKeyboard(page, page.getByRole("button", { name: "Refresh Private API status" }));
+    await activateWithKeyboard(page, page.getByRole("button", { name: "Refresh legacy Private API status" }));
     expect((await privateStatusRefresh).ok()).toBe(true);
-    await expect(page.getByRole("region", { name: "Private API status" })).toHaveAttribute("aria-busy", "false");
+    await expect(page.getByRole("region", { name: "Legacy Private API Status", exact: true }))
+        .toHaveAttribute("aria-busy", "false");
 
     const cacheRegion = page.getByRole("region", { name: "RCS Attachment Cache" });
     const cacheRefresh = page.waitForResponse(

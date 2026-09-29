@@ -291,9 +291,9 @@ test("walkthrough retired Private API guidance is naturally keyboard reachable",
     await expect(connectionNext).toBeEnabled();
     await tabToVisibleFocus(page, connectionNext);
     await connectionNext.press("Enter");
-    await expect(page.getByRole("heading", { level: 1, name: "Private API (Retired)" })).toBeFocused();
+    await expect(page.getByRole("heading", { level: 1, name: "Legacy Private API Mode" })).toBeFocused();
     await expect(
-        page.getByText(/does not package or inject the historical Messages and FaceTime helper/)
+        page.getByText(/does include one reviewed Messages helper, limited to separately approved features/)
     ).toBeVisible();
     await expect(page.getByRole("link", { name: /Private API Documentation/i })).toHaveCount(0);
 

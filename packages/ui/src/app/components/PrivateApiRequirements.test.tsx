@@ -43,8 +43,8 @@ describe("PrivateApiRequirements", () => {
         expect(screen.getByText("Pass")).toBeInTheDocument();
         expect(screen.getByText("SIP Disabled")).toBeInTheDocument();
         expect(screen.getByText("Fail")).toBeInTheDocument();
-        const heading = screen.getByRole("heading", { level: 3, name: "Private API Requirements" });
-        const region = screen.getByRole("region", { name: "Private API Requirements" });
+        const heading = screen.getByRole("heading", { level: 3, name: "Legacy Private API Requirements" });
+        const region = screen.getByRole("region", { name: "Legacy Private API Requirements" });
         expect(region).toHaveAttribute("aria-labelledby", heading.id);
         expect(region).toHaveAttribute("aria-busy", "false");
         const styles = window.getComputedStyle(region);
@@ -55,7 +55,7 @@ describe("PrivateApiRequirements", () => {
     test("renders no list items when there are no requirements", () => {
         renderWithProviders(<PrivateApiRequirements />);
 
-        expect(screen.getByText("Private API Requirements")).toBeInTheDocument();
+        expect(screen.getByText("Legacy Private API Requirements")).toBeInTheDocument();
         expect(screen.queryByText("Pass")).not.toBeInTheDocument();
         expect(screen.queryByText("Fail")).not.toBeInTheDocument();
     });
@@ -66,7 +66,7 @@ describe("PrivateApiRequirements", () => {
             withRequirements([{ name: "Helper Installed", pass: true, solution: "" }])
         );
 
-        const refreshButton = screen.getByRole("button", { name: "Refresh Private API requirements" });
+        const refreshButton = screen.getByRole("button", { name: "Refresh legacy Private API requirements" });
         expect(refreshButton.tagName).toBe("BUTTON");
         expect(refreshButton).toHaveAttribute("type", "button");
         expect(refreshButton.querySelector("svg")).toHaveAttribute("aria-hidden", "true");
@@ -124,8 +124,8 @@ describe("PrivateApiRequirements", () => {
             <PrivateApiRequirements />
         </>);
 
-        const region = screen.getByRole("region", { name: "Private API Requirements" });
-        const refreshButton = screen.getByRole("button", { name: "Refresh Private API requirements" });
+        const region = screen.getByRole("region", { name: "Legacy Private API Requirements" });
+        const refreshButton = screen.getByRole("button", { name: "Refresh legacy Private API requirements" });
         await userEvent.click(refreshButton);
         expect(region).toHaveFocus();
         expect(region).toHaveAttribute("aria-busy", "true");
@@ -137,7 +137,7 @@ describe("PrivateApiRequirements", () => {
         });
 
         expect(await screen.findByRole("alert"))
-            .toHaveTextContent("Unable to check Private API requirements.");
+            .toHaveTextContent("Unable to check legacy Private API requirements.");
         expect(screen.getAllByRole("alert")).toHaveLength(1);
         expect(screen.queryByText(/sensitive IPC detail/i)).not.toBeInTheDocument();
         expect(region).toHaveFocus();
@@ -172,8 +172,8 @@ describe("PrivateApiRequirements", () => {
         );
         renderWithProviders(<PrivateApiRequirements />);
 
-        const region = screen.getByRole("region", { name: "Private API Requirements" });
-        const refreshButton = screen.getByRole("button", { name: "Refresh Private API requirements" });
+        const region = screen.getByRole("region", { name: "Legacy Private API Requirements" });
+        const refreshButton = screen.getByRole("button", { name: "Refresh legacy Private API requirements" });
         expect(region).toHaveAttribute("aria-busy", "false");
 
         await userEvent.click(refreshButton);
@@ -205,8 +205,8 @@ describe("PrivateApiRequirements", () => {
         const refreshedRequirements = [{ name: "Current requirement", pass: true, solution: "" }];
         const rendered = renderWithProviders(<PrivateApiRequirements />, withRequirements(initialRequirements));
 
-        const region = screen.getByRole("region", { name: "Private API Requirements" });
-        const refreshButton = screen.getByRole("button", { name: "Refresh Private API requirements" });
+        const region = screen.getByRole("region", { name: "Legacy Private API Requirements" });
+        const refreshButton = screen.getByRole("button", { name: "Refresh legacy Private API requirements" });
         await act(async () => {
             refreshButton.click();
             await Promise.resolve();
@@ -219,7 +219,7 @@ describe("PrivateApiRequirements", () => {
 
         expect(region).toHaveAttribute("aria-busy", "false");
         expect(refreshButton).toBeEnabled();
-        expect(screen.getByRole("alert")).toHaveTextContent("Unable to check Private API requirements.");
+        expect(screen.getByRole("alert")).toHaveTextContent("Unable to check legacy Private API requirements.");
         expect(rendered.store.getState().runtimeStatus.privateApiRequirements).toEqual(initialRequirements);
 
         await act(async () => {

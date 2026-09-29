@@ -115,7 +115,7 @@ export const RESOURCE_ERRORS: Record<BootstrapResource, string> = {
     devices: 'Could not load registered devices.',
     alerts: 'Could not load server alerts.',
     webhooks: 'Could not load registered webhooks.',
-    privateApiRequirements: 'Could not check Private API requirements.',
+    privateApiRequirements: 'Could not check legacy Private API requirements.',
     permissions: 'Could not check macOS permissions.'
 };
 
@@ -124,7 +124,7 @@ export const RESOURCE_LABELS: Record<BootstrapResource, string> = {
     devices: 'Devices',
     alerts: 'Alerts',
     webhooks: 'Webhooks',
-    privateApiRequirements: 'Private API requirements',
+    privateApiRequirements: 'Legacy Private API requirements',
     permissions: 'macOS permissions'
 };
 

@@ -803,16 +803,16 @@ test("all Settings help popovers and retired Private API state work by keyboard"
 
     const privateHelp = [
         {
-            name: "How to fix Trusted helper available",
-            solution: /Private API helpers are retired in this build because no source-complete payload is approved/
+            name: "How to fix Legacy all-purpose Messages mode available",
+            solution: /legacy all-purpose mode stays retired.*reviewed Messages helper exposes only separately approved features/i
         },
         {
-            name: "How to fix Private API enabled with trusted helper",
-            solution: /The retired helper cannot be enabled; an older saved toggle has no injection target/
+            name: "How to fix Legacy all-purpose Private API mode enabled",
+            solution: /legacy mode cannot be enabled.*does not control the reviewed Messages helper/i
         },
         {
-            name: "How to fix Helper connected to Messages",
-            solution: /This build cannot connect because Private API helper injection is retired/
+            name: "How to fix Legacy all-purpose Messages transport connected",
+            solution: /status covers only the retired all-purpose transport.*does not report the reviewed Messages helper/i
         }
     ] as const;
     for (const [index, item] of privateHelp.entries()) {
@@ -836,12 +836,15 @@ test("all Settings help popovers and retired Private API state work by keyboard"
         await expect(opener).toBeFocused();
     }
 
-    const messages = page.getByRole("checkbox", { name: "Messages Private API" });
-    const faceTime = page.getByRole("checkbox", { name: "FaceTime Private API" });
+    const messages = page.getByRole("checkbox", { name: "Legacy all-purpose Messages API" });
+    const faceTime = page.getByRole("checkbox", { name: "Legacy all-purpose FaceTime API" });
     await expect(messages).toBeDisabled();
     await expect(faceTime).toBeDisabled();
     await expect(
-        page.getByText("Private API helper injection is retired in this build.", { exact: true })
+        page.getByText(
+            "The legacy all-purpose Private API mode is retired. This build includes a reviewed Messages helper for separately approved features.",
+            { exact: true }
+        )
     ).toBeVisible();
     await expect(page.getByRole("button", { name: "Re-inject Helper" })).toHaveCount(0);
 });

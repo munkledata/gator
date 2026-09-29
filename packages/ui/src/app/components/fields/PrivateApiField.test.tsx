@@ -49,19 +49,19 @@ import { PrivateApiField } from "./PrivateApiField";
 const privateApiToggleCases = [
     {
         label: "Messages",
-        accessibleName: "Messages Private API",
-        otherAccessibleName: "FaceTime Private API",
+        accessibleName: "Legacy all-purpose Messages API",
+        otherAccessibleName: "Legacy all-purpose FaceTime API",
         configKey: "enable_private_api"
     },
     {
         label: "FaceTime",
-        accessibleName: "FaceTime Private API",
-        otherAccessibleName: "Messages Private API",
+        accessibleName: "Legacy all-purpose FaceTime API",
+        otherAccessibleName: "Legacy all-purpose Messages API",
         configKey: "enable_ft_private_api"
     }
 ] as const;
 
-const PREFERENCES_GROUP = "Private API preferences";
+const PREFERENCES_GROUP = "Legacy Private API preferences";
 
 const retiredStatus = (
     enabled = false,
@@ -127,22 +127,23 @@ describe("PrivateApiField", () => {
             }
         });
 
-        const messages = screen.getByRole("checkbox", { name: "Messages Private API" });
-        const faceTime = screen.getByRole("checkbox", { name: "FaceTime Private API" });
+        const messages = screen.getByRole("checkbox", { name: "Legacy all-purpose Messages API" });
+        const faceTime = screen.getByRole("checkbox", { name: "Legacy all-purpose FaceTime API" });
         expect(messages).toBeChecked();
         expect(messages).toBeEnabled();
         expect(faceTime).not.toBeChecked();
         expect(faceTime).toBeDisabled();
         expect(messages).toHaveAccessibleDescription(
-            /helper injection is retired.*supported AppleScript send and read-only fallbacks/i
+            /legacy all-purpose Messages Private API switch is retired.*reviewed Messages helper/i
         );
         expect(faceTime).toHaveAccessibleDescription(
-            /does not package or inject the historical helper/i
+            /legacy all-purpose FaceTime Private API switch is retired.*no reviewed FaceTime helper/i
         );
 
         expect(await screen.findAllByText("Unavailable")).toHaveLength(2);
         expect(screen.getByRole("status")).toHaveTextContent(
-            "Private API helper injection is retired in this build."
+            "The legacy all-purpose Private API mode is retired. This build includes a reviewed " +
+                "Messages helper for separately approved features."
         );
         expect(screen.queryByRole("link", { name: /Private API Setup Docs/i }))
             .not.toBeInTheDocument();
@@ -159,9 +160,9 @@ describe("PrivateApiField", () => {
 
         const messagesHelp = screen.getByText("msg help");
         const faceTimeHelp = screen.getByText("ft help");
-        expect(screen.getByRole("checkbox", { name: "Messages Private API" }))
+        expect(screen.getByRole("checkbox", { name: "Legacy all-purpose Messages API" }))
             .toHaveAttribute("aria-describedby", messagesHelp.id);
-        expect(screen.getByRole("checkbox", { name: "FaceTime Private API" }))
+        expect(screen.getByRole("checkbox", { name: "Legacy all-purpose FaceTime API" }))
             .toHaveAttribute("aria-describedby", faceTimeHelp.id);
     });
 
@@ -176,12 +177,12 @@ describe("PrivateApiField", () => {
             }
         });
 
-        const region = screen.getByRole("region", { name: "Private API Requirements" });
+        const region = screen.getByRole("region", { name: "Legacy Private API Requirements" });
         expect(region).toBeInTheDocument();
-        expect(screen.getByText("Trusted helper available")).toBeInTheDocument();
+        expect(screen.getByText("Legacy all-purpose Messages mode available")).toBeInTheDocument();
         expect(screen.getAllByText("Fail").length).toBeGreaterThan(0);
         const refresh = screen.getByRole("button", {
-            name: "Refresh Private API requirements"
+            name: "Refresh legacy Private API requirements"
         });
         refresh.focus();
         await userEvent.keyboard("{Enter}");
@@ -194,8 +195,8 @@ describe("PrivateApiField", () => {
         renderWithProviders(<PrivateApiField />);
 
         expect(await screen.findAllByText("Unavailable")).toHaveLength(2);
-        const messages = screen.getByRole("checkbox", { name: "Messages Private API" });
-        const faceTime = screen.getByRole("checkbox", { name: "FaceTime Private API" });
+        const messages = screen.getByRole("checkbox", { name: "Legacy all-purpose Messages API" });
+        const faceTime = screen.getByRole("checkbox", { name: "Legacy all-purpose FaceTime API" });
         expect(messages).not.toBeChecked();
         expect(faceTime).not.toBeChecked();
         expect(messages).toBeDisabled();
@@ -211,9 +212,9 @@ describe("PrivateApiField", () => {
         getPrivateApiStatusMock.mockReturnValueOnce(request.promise);
         renderWithProviders(<PrivateApiField />);
 
-        const messages = screen.getByRole("checkbox", { name: "Messages Private API" });
-        const faceTime = screen.getByRole("checkbox", { name: "FaceTime Private API" });
-        expect(screen.getByRole("region", { name: "Private API Status" }))
+        const messages = screen.getByRole("checkbox", { name: "Legacy all-purpose Messages API" });
+        const faceTime = screen.getByRole("checkbox", { name: "Legacy all-purpose FaceTime API" });
+        expect(screen.getByRole("region", { name: "Legacy Private API Status" }))
             .toHaveAttribute("aria-busy", "true");
         expect(messages).toBeDisabled();
         expect(faceTime).toBeDisabled();
@@ -264,10 +265,10 @@ describe("PrivateApiField", () => {
         getPrivateApiStatusMock.mockResolvedValueOnce(retiredStatus(true));
         const { store } = renderWithProviders(<PrivateApiField />);
 
-        const messages = screen.getByRole("checkbox", { name: "Messages Private API" });
+        const messages = screen.getByRole("checkbox", { name: "Legacy all-purpose Messages API" });
         await waitFor(() => expect(messages).toBeChecked());
         expect(messages).toBeEnabled();
-        expect(screen.getByRole("checkbox", { name: "FaceTime Private API" })).toBeDisabled();
+        expect(screen.getByRole("checkbox", { name: "Legacy all-purpose FaceTime API" })).toBeDisabled();
 
         await userEvent.click(messages);
 
@@ -282,7 +283,7 @@ describe("PrivateApiField", () => {
         expect(messages).toBeDisabled();
         expect(within(screen.getByRole("group", { name: PREFERENCES_GROUP })).getByRole("status"))
             .toHaveTextContent(
-                "Private API preference saved. Helper injection remains retired and unavailable."
+                "Legacy Private API preference saved. Separately approved Messages features are unchanged."
             );
     });
 
@@ -294,15 +295,15 @@ describe("PrivateApiField", () => {
         renderWithProviders(<PrivateApiField />);
 
         const alert = await screen.findByRole("alert");
-        const messages = screen.getByRole("checkbox", { name: "Messages Private API" });
-        const faceTime = screen.getByRole("checkbox", { name: "FaceTime Private API" });
-        expect(alert).toHaveTextContent("Unable to refresh Private API status. Try again.");
+        const messages = screen.getByRole("checkbox", { name: "Legacy all-purpose Messages API" });
+        const faceTime = screen.getByRole("checkbox", { name: "Legacy all-purpose FaceTime API" });
+        expect(alert).toHaveTextContent("Unable to refresh legacy Private API status. Try again.");
         expect(document.body).not.toHaveTextContent(rawFailure);
         expect(messages).toBeDisabled();
         expect(faceTime).toBeDisabled();
 
         await userEvent.click(screen.getByRole("button", {
-            name: "Refresh Private API status"
+            name: "Refresh legacy Private API status"
         }));
 
         await waitFor(() => expect(screen.queryByRole("alert")).not.toBeInTheDocument());
@@ -321,14 +322,14 @@ describe("PrivateApiField", () => {
         });
 
         const group = screen.getByRole("group", { name: PREFERENCES_GROUP });
-        const messages = screen.getByRole("checkbox", { name: "Messages Private API" });
+        const messages = screen.getByRole("checkbox", { name: "Legacy all-purpose Messages API" });
         expect(await screen.findAllByText("Unavailable")).toHaveLength(2);
         expect(messages).toBeEnabled();
 
         await userEvent.click(messages);
         expect(group).toHaveAttribute("aria-busy", "true");
         expect(within(group).getByRole("status"))
-            .toHaveTextContent("Saving Private API preference…");
+            .toHaveTextContent("Saving legacy Private API preference…");
         document.body.tabIndex = -1;
         document.body.focus();
 
@@ -351,14 +352,14 @@ describe("PrivateApiField", () => {
             { preloadedState: { config: { enable_private_api: true } } }
         );
 
-        const messages = screen.getByRole("checkbox", { name: "Messages Private API" });
+        const messages = screen.getByRole("checkbox", { name: "Legacy all-purpose Messages API" });
         await waitFor(() => expect(messages).toBeEnabled());
         await userEvent.click(messages);
         const nextSetting = screen.getByRole("button", { name: "Next setting" });
         nextSetting.focus();
 
         write.resolve(confirmedPrivateApiPreferences(false, false));
-        await waitFor(() => expect(screen.getByText(/Private API preference saved\./i))
+        await waitFor(() => expect(screen.getByText(/Legacy Private API preference saved\./i))
             .toBeInTheDocument());
         expect(nextSetting).toHaveFocus();
         expect(messages).toBeDisabled();
@@ -371,16 +372,16 @@ describe("PrivateApiField", () => {
         const { store } = renderWithProviders(<PrivateApiField />, {
             preloadedState: { config: { enable_private_api: true } }
         });
-        const messages = screen.getByRole("checkbox", { name: "Messages Private API" });
+        const messages = screen.getByRole("checkbox", { name: "Legacy all-purpose Messages API" });
         await waitFor(() => expect(messages).toBeEnabled());
 
         await userEvent.click(messages);
 
         const alert = await screen.findByRole("alert");
         expect(alert).toHaveTextContent(
-            "The Messages Private API preference remains unconfirmed. This page restored the previous confirmed " +
+            "The legacy Messages Private API preference remains unconfirmed. This page restored the previous confirmed " +
             "value for each failed preference, but the server may already have saved or applied the change. Reload " +
-            "the dashboard and refresh Private API status before trying again."
+            "the dashboard and refresh legacy Private API status before trying again."
         );
         expect(alert).not.toHaveTextContent(privateCanary);
         expect(store.getState().config.enable_private_api).toBe(true);
@@ -415,7 +416,7 @@ describe("PrivateApiField", () => {
         const { store } = renderWithProviders(<PrivateApiField />, {
             preloadedState: { config: { enable_private_api: true } }
         });
-        const messages = screen.getByRole("checkbox", { name: "Messages Private API" });
+        const messages = screen.getByRole("checkbox", { name: "Legacy all-purpose Messages API" });
         await waitFor(() => expect(messages).toBeEnabled());
 
         await userEvent.click(messages);
@@ -444,10 +445,10 @@ describe("PrivateApiField", () => {
 
         const group = screen.getByRole("group", { name: PREFERENCES_GROUP });
         expect(within(group).getByRole("alert")).toHaveTextContent(
-            "The Messages Private API preference remains unconfirmed."
+            "The legacy Messages Private API preference remains unconfirmed."
         );
         expect(within(group).getByRole("alert")).not.toHaveTextContent(
-            "The FaceTime Private API preference remains unconfirmed."
+            "The legacy FaceTime Private API preference remains unconfirmed."
         );
         expect(within(group).queryByText(/preference saved/i)).not.toBeInTheDocument();
     });

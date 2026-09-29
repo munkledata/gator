@@ -12,7 +12,7 @@ export const PrivateApiSettings = (): React.JSX.Element => {
     return (
         <section>
             <Stack p={20}>
-                <SectionTitle>Private API</SectionTitle>
+                <SectionTitle>Legacy Private API</SectionTitle>
                 <Divider orientation='horizontal' />
                 <Box style={{ flex: 1 }} />
                 <PrivateApiField />

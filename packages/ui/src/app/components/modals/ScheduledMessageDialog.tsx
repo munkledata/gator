@@ -159,8 +159,8 @@ export const ScheduledMessageDialog = ({
     const attachmentUnavailableReason = isEditing
         ? editingMessage.method === 'apple-script'
             ? 'Attachments cannot be replaced for an AppleScript scheduled message.'
-            : 'Attachments cannot be replaced because the Private API helper is retired.'
-        : 'Attachments are unavailable because the Private API helper is retired.';
+            : 'Attachments cannot be replaced in this scheduling screen.'
+        : 'Attachments are not available in this scheduling screen.';
 
     const editTargetId = editingMessage?.id ?? null;
 

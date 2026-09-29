@@ -63,22 +63,22 @@ export function createRuntimeStatusSnapshotService(
         },
         privateApiRequirements: (): PrivateApiRequirementsResult => [
             {
-                name: "Broad iMessage mutation helper available",
+                name: "Legacy all-purpose Messages mode available",
                 pass: false,
                 solution:
-                    "Only isolated availability, one-to-one plain new-chat, and existing-chat JPEG/PNG/PDF attachment upload have separate admission gates; all other helper mutation commands remain disconnected."
+                    "The legacy all-purpose mode stays retired. The reviewed Messages helper exposes only separately approved features, each reported by its own capability check."
             },
             {
-                name: "Broad Private API mutation mode enabled",
+                name: "Legacy all-purpose Private API mode enabled",
                 pass: false,
                 solution:
-                    "The retired mutation mode cannot be enabled; an older saved toggle has no mutation target and may be turned off."
+                    "This legacy mode cannot be enabled. An older saved switch does not control the reviewed Messages helper and may be turned off."
             },
             {
-                name: "Mutation helper connected to Messages",
+                name: "Legacy all-purpose Messages transport connected",
                 pass: false,
                 solution:
-                    "Broad helper injection remains retired even when the separate Messages helper is connected for availability, one-to-one new-chat, or existing-chat attachment upload."
+                    "This status covers only the retired all-purpose transport. It does not report the reviewed Messages helper or its separately approved features."
             }
         ]
     };

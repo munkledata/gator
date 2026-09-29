@@ -170,26 +170,29 @@ describe("walkthrough content", () => {
         expect(document.body).not.toHaveTextContent("devices; allowing");
     });
 
-    test("renders the retired Private API boundary without an obsolete setup link", () => {
+    test("renders the legacy Private API boundary without an obsolete setup link", () => {
         renderWithProviders(<PrivateApiWalkthrough />);
 
-        expect(screen.getByRole("heading", { level: 1, name: "Private API (Retired)" })).toBeInTheDocument();
+        expect(screen.getByRole("heading", { level: 1, name: "Legacy Private API Mode" })).toBeInTheDocument();
         expect(screen.queryByRole("link", { name: /Private API Documentation/i })).not.toBeInTheDocument();
         expect(
-            screen.getByText(/does not package or inject the historical Messages and FaceTime helper libraries/)
+            screen.getByText(/does include one reviewed Messages helper, limited to separately approved features/)
         ).toBeInTheDocument();
+        expect(screen.getByText(/No reviewed FaceTime helper is included/)).toBeInTheDocument();
     });
 
-    test("explains why retired helpers cannot be restored by weakening macOS", () => {
+    test("explains that the legacy switch does not control reviewed helper requirements", () => {
         renderWithProviders(<PrivateApiWalkthrough />);
 
-        expect(screen.getByText(/Do not disable System Integrity Protection \(SIP\)/)).toHaveTextContent(
-            "Those changes weaken macOS and cannot make a retired helper available."
+        expect(screen.getByText(/reviewed Messages helper has separate documented Mac requirements/)).toHaveTextContent(
+            "This legacy switch neither controls that helper nor changes its System Integrity Protection (SIP) or AMFI requirements."
         );
         expect(screen.getByRole("alert")).toHaveTextContent(
-            "A setting saved by an older installation has no helper target and no injection effect."
+            "An older saved setting controls only the retired all-purpose mode."
         );
-        expect(document.body).not.toHaveTextContent("compatible, trusted helper");
+        expect(screen.getByRole("alert")).toHaveTextContent(
+            "doing so does not disable the reviewed Messages features in this build."
+        );
     });
 
     test("keeps missing connection requirements visible and associated with disabled Next", async () => {

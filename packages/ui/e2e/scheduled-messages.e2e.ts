@@ -137,7 +137,7 @@ test("scheduled message can be created, refreshed, reloaded, edited, and deleted
     const attachment = page.getByLabel("Attachment (optional)");
     await expect(attachment).toBeDisabled();
     await expect(attachment).toHaveAccessibleDescription(
-        "Attachments are unavailable because the Private API helper is retired."
+        "Attachments are not available in this scheduling screen."
     );
 
     await page.getByLabel("Phone Number / Chat GUID").fill("+15555550123");

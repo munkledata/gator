@@ -242,7 +242,7 @@ describe("ScheduledMessageDialog", () => {
 
         expect(screen.getByLabelText("Attachment (optional)")).toBeDisabled();
         expect(
-            screen.getByText("Attachments cannot be replaced because the Private API helper is retired.")
+            screen.getByText("Attachments cannot be replaced in this scheduling screen.")
         ).toBeVisible();
         expect(screen.queryByTestId("Choose a file to attach")).not.toBeInTheDocument();
         await userEvent.click(screen.getByRole("button", { name: "Save" }));
@@ -282,7 +282,7 @@ describe("ScheduledMessageDialog", () => {
 
         expect(screen.getByLabelText("Attachment (optional)")).toBeDisabled();
         expect(
-            screen.getByText("Attachments are unavailable because the Private API helper is retired.")
+            screen.getByText("Attachments are not available in this scheduling screen.")
         ).toBeVisible();
         expect(screen.queryByRole("button", { name: "Choose file" })).not.toBeInTheDocument();
     });

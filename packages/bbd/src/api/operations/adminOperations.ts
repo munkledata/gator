@@ -1463,7 +1463,7 @@ export function buildAdminOperations(deps: AdminOperationDeps): Operation[] {
                     }
                 }
             ],
-            summary: "Report the retired Private API helper as unavailable",
+            summary: "Report legacy all-purpose Private API reinjection as unavailable",
             handler: () => helperReinjection.reinject()
         }),
         defineContractOperation({

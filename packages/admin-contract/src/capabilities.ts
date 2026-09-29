@@ -91,9 +91,9 @@ export const ADMIN_CAPABILITY_DEFINITIONS = Object.freeze([
     },
     {
         id: "messaging.imessage.private_api",
-        label: "iMessage Private API mutations",
+        label: "Legacy all-purpose iMessage Private API",
         description:
-            "Helper-backed mutations remain disabled; read-only reachability is advertised separately in server info.",
+            "The legacy all-purpose mutation mode is retired. Reviewed Messages features are advertised separately in server info.",
         status: "unsupported",
         transports: Object.freeze(["rest", "socket", "daemon_process"] as const),
         listeners: LOCAL_AND_PUBLIC,

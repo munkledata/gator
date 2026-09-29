@@ -72,9 +72,9 @@ describe("PrivateApiStatus", () => {
 
             renderWithProviders(<PrivateApiStatus />);
 
-            const region = screen.getByRole("region", { name: "Private API Status" });
+            const region = screen.getByRole("region", { name: "Legacy Private API Status" });
             const refreshButton = screen.getByRole("button", {
-                name: "Refresh Private API status"
+                name: "Refresh legacy Private API status"
             });
             const refreshIcon = refreshButton.querySelector("svg");
             expect(refreshIcon).not.toBeNull();
@@ -97,15 +97,16 @@ describe("PrivateApiStatus", () => {
 
         renderWithProviders(<PrivateApiStatus onConfirmedStatus={onConfirmedStatus} />);
 
-        const heading = screen.getByRole("heading", { level: 3, name: "Private API Status" });
-        const region = screen.getByRole("region", { name: "Private API Status" });
+        const heading = screen.getByRole("heading", { level: 3, name: "Legacy Private API Status" });
+        const region = screen.getByRole("region", { name: "Legacy Private API Status" });
         expect(region).toHaveAttribute("aria-labelledby", heading.id);
         const styles = window.getComputedStyle(region);
         expect(styles.width).toBe("100%");
         expect(styles.maxWidth).toContain("20.3125rem");
         expect(await screen.findAllByText("Unavailable")).toHaveLength(2);
         expect(screen.getByRole("status")).toHaveTextContent(
-            "Private API helper injection is retired in this build."
+            "The legacy all-purpose Private API mode is retired. This build includes a reviewed " +
+                "Messages helper for separately approved features."
         );
         expect(screen.queryByText("Yes")).not.toBeInTheDocument();
         expect(screen.queryByText("No")).not.toBeInTheDocument();
@@ -126,12 +127,12 @@ describe("PrivateApiStatus", () => {
         renderWithProviders(<PrivateApiStatus />);
 
         expect(await screen.findByRole("alert")).toHaveTextContent(
-            "Unable to refresh Private API status. Try again."
+            "Unable to refresh legacy Private API status. Try again."
         );
         expect(document.body).not.toHaveTextContent(rawFailure);
         expect(screen.getAllByText("...")).toHaveLength(2);
         expect(screen.queryByText("Unavailable")).not.toBeInTheDocument();
-        expect(screen.getByRole("button", { name: "Refresh Private API status" })).toBeEnabled();
+        expect(screen.getByRole("button", { name: "Refresh legacy Private API status" })).toBeEnabled();
     });
 
     test("preserves a confirmed retired snapshot when a manual refresh rejects", async () => {
@@ -141,17 +142,17 @@ describe("PrivateApiStatus", () => {
         const rawFailure = "PRIVATE_REFRESH_CANARY /tmp/private-helper";
         vi.mocked(getPrivateApiStatus).mockRejectedValueOnce(new Error(rawFailure));
         const refreshButton = screen.getByRole("button", {
-            name: "Refresh Private API status"
+            name: "Refresh legacy Private API status"
         });
         await userEvent.click(refreshButton);
 
         expect(await screen.findByRole("alert")).toHaveTextContent(
-            "Unable to refresh Private API status. Try again."
+            "Unable to refresh legacy Private API status. Try again."
         );
         expect(document.body).not.toHaveTextContent(rawFailure);
         expect(screen.getAllByText("Unavailable")).toHaveLength(2);
         expect(screen.queryByText("...")).not.toBeInTheDocument();
-        expect(screen.getByRole("region", { name: "Private API Status" })).toHaveFocus();
+        expect(screen.getByRole("region", { name: "Legacy Private API Status" })).toHaveFocus();
         expect(refreshButton).toBeEnabled();
     });
 
@@ -159,7 +160,7 @@ describe("PrivateApiStatus", () => {
         renderWithProviders(<PrivateApiStatus />);
         await waitFor(() => expect(getPrivateApiStatus).toHaveBeenCalledTimes(1));
         const refreshButton = screen.getByRole("button", {
-            name: "Refresh Private API status"
+            name: "Refresh legacy Private API status"
         });
         await waitFor(() => expect(refreshButton).toBeEnabled());
 
@@ -175,9 +176,9 @@ describe("PrivateApiStatus", () => {
         vi.mocked(getPrivateApiStatus).mockReturnValueOnce(request.promise);
         renderWithProviders(<PrivateApiStatus />);
 
-        const region = screen.getByRole("region", { name: "Private API Status" });
+        const region = screen.getByRole("region", { name: "Legacy Private API Status" });
         const refreshButton = screen.getByRole("button", {
-            name: "Refresh Private API status"
+            name: "Refresh legacy Private API status"
         });
         await waitFor(() => expect(region).toHaveAttribute("aria-busy", "true"));
         expect(refreshButton).toBeDisabled();
@@ -201,10 +202,10 @@ describe("PrivateApiStatus", () => {
         );
         expect(await screen.findAllByText("Unavailable")).toHaveLength(2);
 
-        const region = screen.getByRole("region", { name: "Private API Status" });
+        const region = screen.getByRole("region", { name: "Legacy Private API Status" });
         const outside = screen.getByRole("button", { name: "Outside focus target" });
         const refreshButton = screen.getByRole("button", {
-            name: "Refresh Private API status"
+            name: "Refresh legacy Private API status"
         });
         vi.mocked(getPrivateApiStatus)
             .mockReturnValueOnce(failedRequest.promise)
@@ -228,7 +229,7 @@ describe("PrivateApiStatus", () => {
         });
 
         expect(screen.getByRole("alert")).toHaveTextContent(
-            "Unable to refresh Private API status. Try again."
+            "Unable to refresh legacy Private API status. Try again."
         );
         expect(document.body).not.toHaveTextContent(rawFailure);
         expect(region).toHaveFocus();
@@ -254,9 +255,9 @@ describe("PrivateApiStatus", () => {
             .mockResolvedValueOnce(retiredStatus());
         renderWithProviders(<PrivateApiStatus />);
 
-        const region = screen.getByRole("region", { name: "Private API Status" });
+        const region = screen.getByRole("region", { name: "Legacy Private API Status" });
         const refreshButton = screen.getByRole("button", {
-            name: "Refresh Private API status"
+            name: "Refresh legacy Private API status"
         });
         expect(region).toHaveAttribute("aria-busy", "true");
         expect(refreshButton).toBeDisabled();
@@ -266,7 +267,7 @@ describe("PrivateApiStatus", () => {
         expect(region).toHaveAttribute("aria-busy", "false");
         expect(refreshButton).toBeEnabled();
         expect(screen.getByRole("alert")).toHaveTextContent(
-            "Unable to refresh Private API status. Try again."
+            "Unable to refresh legacy Private API status. Try again."
         );
         expect(screen.getAllByText("...")).toHaveLength(2);
 
@@ -291,7 +292,7 @@ describe("PrivateApiStatus", () => {
         await act(async () => vi.advanceTimersByTimeAsync(30_000));
         expect(getPrivateApiStatus).toHaveBeenCalledTimes(1);
 
-        fireEvent.click(screen.getByRole("button", { name: "Refresh Private API status" }));
+        fireEvent.click(screen.getByRole("button", { name: "Refresh legacy Private API status" }));
         await act(async () => Promise.resolve());
         expect(getPrivateApiStatus).toHaveBeenCalledTimes(2);
     });

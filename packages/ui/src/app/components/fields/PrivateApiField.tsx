@@ -17,15 +17,13 @@ export interface PrivateApiFieldProps {
 }
 
 const DEFAULT_MESSAGES_HELP = (
-    'Private API helper injection is retired because no source-complete helper payload is approved. ' +
-    'Gator keeps this setting unavailable and uses its supported AppleScript send and read-only fallbacks. ' +
-    'If an older installation saved this setting as enabled, you can turn it off.'
+    'The legacy all-purpose Messages Private API switch is retired. This build uses a reviewed Messages helper only ' +
+    'for separately approved features. Turning off an older saved switch does not disable those reviewed features.'
 );
 
 const DEFAULT_FACETIME_HELP = (
-    'Private API helper injection is retired because no source-complete FaceTime helper is approved. ' +
-    'Gator does not package or inject the historical helper. If an older installation saved this setting as enabled, ' +
-    'you can turn it off.'
+    'The legacy all-purpose FaceTime Private API switch is retired, and no reviewed FaceTime helper is included. ' +
+    'You can turn off an older saved switch.'
 );
 
 export const PrivateApiField = ({ helpTextMessages, helpTextFaceTime }: PrivateApiFieldProps): React.JSX.Element => {
@@ -43,9 +41,9 @@ export const PrivateApiField = ({ helpTextMessages, helpTextFaceTime }: PrivateA
     );
     const failedPreference = privateApiMutationStatus === 'failed'
         ? ftPrivateApiMutationStatus === 'failed'
-            ? 'Messages and FaceTime Private API preferences remain'
-            : 'The Messages Private API preference remains'
-        : 'The FaceTime Private API preference remains';
+            ? 'Legacy Messages and FaceTime Private API preferences remain'
+            : 'The legacy Messages Private API preference remains'
+        : 'The legacy FaceTime Private API preference remains';
     const [availability, setAvailability] = useState({
         messages: false,
         facetime: false,
@@ -124,7 +122,7 @@ export const PrivateApiField = ({ helpTextMessages, helpTextFaceTime }: PrivateA
                 mt={20}
                 role='group'
                 tabIndex={-1}
-                aria-label='Private API preferences'
+                aria-label='Legacy Private API preferences'
                 aria-busy={savePending}
             >
                 <Stack>
@@ -135,7 +133,7 @@ export const PrivateApiField = ({ helpTextMessages, helpTextFaceTime }: PrivateA
                         disabled={!effectivePrivateApi && (
                             savePending || !availability.confirmed || !availability.messages
                         )}
-                        label='Messages Private API'
+                        label='Legacy all-purpose Messages API'
                         aria-describedby={messagesHelpId}
                     />
                     <Text id={messagesHelpId} fz="xs" c="dimmed">
@@ -148,7 +146,7 @@ export const PrivateApiField = ({ helpTextMessages, helpTextFaceTime }: PrivateA
                         disabled={!effectiveFtPrivateApi && (
                             savePending || !availability.confirmed || !availability.facetime
                         )}
-                        label='FaceTime Private API'
+                        label='Legacy all-purpose FaceTime API'
                         aria-describedby={faceTimeHelpId}
                     />
                     <Text id={faceTimeHelpId} fz="xs" c="dimmed">
@@ -156,19 +154,19 @@ export const PrivateApiField = ({ helpTextMessages, helpTextFaceTime }: PrivateA
                     </Text>
                     {savePending && (
                         <Text role='status' fz='xs'>
-                            Saving Private API preference…
+                            Saving legacy Private API preference…
                         </Text>
                     )}
                     {saveConfirmed && (
                         <Text role='status' fz='xs'>
-                            Private API preference saved. Helper injection remains retired and unavailable.
+                            Legacy Private API preference saved. Separately approved Messages features are unchanged.
                         </Text>
                     )}
                     {saveFailed && (
                         <Text role='alert' fz='xs' c='red'>
                             {failedPreference} unconfirmed. This page restored the previous confirmed value for each
                             failed preference, but the server may already have saved or applied the change. Reload
-                            the dashboard and refresh Private API status before trying again.
+                            the dashboard and refresh legacy Private API status before trying again.
                         </Text>
                     )}
                 </Stack>

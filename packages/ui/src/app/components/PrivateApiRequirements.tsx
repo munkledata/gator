@@ -53,7 +53,7 @@ export const PrivateApiRequirements = (): React.JSX.Element => {
             dispatch(replacePrivateApiRequirements(refreshedRequirements));
         } catch {
             if (generation !== requestGenerationRef.current) return;
-            setRefreshError('Unable to check Private API requirements.');
+            setRefreshError('Unable to check legacy Private API requirements.');
         } finally {
             if (activeRequestRef.current?.generation === generation && generation === requestGenerationRef.current) {
                 activeRequestRef.current = null;
@@ -72,14 +72,14 @@ export const PrivateApiRequirements = (): React.JSX.Element => {
 
     return (
         <RequirementsCard
-            title='Private API Requirements'
+            title='Legacy Private API Requirements'
             headingLevel={3}
             maxWidth='325px'
             items={requirements}
             busy={showProgress}
             refreshing={showProgress}
             error={refreshError}
-            refreshLabel='Refresh Private API requirements'
+            refreshLabel='Refresh legacy Private API requirements'
             onRefresh={() => void refreshRequirements()}
             iconFocusable='false'
         />
