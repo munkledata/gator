@@ -53,11 +53,20 @@ test("production release candidate retains the enforced reusable-CI and draft-la
     assert.ok(dependencyInstallIndex >= 0 && dependencyInstallIndex < packageIndex);
     assert.ok(buildSteps.indexOf(npmActivation) < dependencyInstallIndex);
     assert.match(buildSteps[dependencyInstallIndex].run, /npm run -w @bluebubbles\/server rebuild/);
+    assert.match(
+        buildSteps[dependencyInstallIndex].run,
+        /^npm sbom --sbom-format cyclonedx > "\$RELEASE_SBOM"$/m
+    );
+    assert.doesNotMatch(buildSteps[dependencyInstallIndex].run, /npm sbom[^\n]*--omit(?:=|\s)/);
     assert.match(buildSteps[packageIndex].run, /electron-builder build --mac --arm64 --publish never/);
 
     assert.match(releaseWorkflowSource, /gh release create "\$RELEASE_TAG"/);
     assert.match(releaseWorkflowSource, /^\s+--verify-tag \\\s*$/m);
     assert.match(releaseWorkflowSource, /^\s+--draft \\\s*$/m);
+    assert.match(
+        releaseWorkflowSource,
+        /^\s+--notes "Requires Apple Silicon \(M1 or newer\) and macOS 15 or later\. Intel Macs are unsupported; no Intel or universal download is provided\. Zrok supports only open public, non-reserved shares from a v2 profile enrolled outside Gator; URLs may change whenever the share stops or Gator restarts\. Upgrade migration disables reserved or ambiguous legacy Zrok state locally and leaves remote reservations untouched; follow docs\/OPERATOR_RUNBOOK\.md before cleanup or re-enabling Zrok\." \\\s*$/m
+    );
     assert.doesNotMatch(releaseWorkflowSource, /\bgh release (?:edit|publish)\b/);
 
     const actionRefs = [...releaseWorkflowSource.matchAll(/uses:\s+([^\s#]+)@([^\s#]+)/g)];

@@ -9,6 +9,8 @@
 /** One row of `GET /conversations` and one `kind:"conversation"`/`ready` payload. */
 export interface RcsSidecarConversation {
     conversationID: string;
+    /** Opaque pairing generation captured with this result. */
+    providerEpoch?: string;
     /** "SMS" | "RCS" | "UNKNOWN" — carried as-is; ingestion does NOT filter on it. */
     type: string;
     name: string;
@@ -57,6 +59,8 @@ export interface RcsSidecarAttachment {
 export interface RcsSidecarMessage {
     messageID: string;
     conversationID: string;
+    /** Opaque pairing generation captured with this result/event. */
+    providerEpoch?: string;
     /** Display name, formatted number, or "me" — the sidecar's `senderOf`. */
     sender: string;
     senderIsMe: boolean;
@@ -103,6 +107,8 @@ export interface CachedRcsSidecarMessage extends RcsSidecarMessage {
 /** `GET /conversations/{id}/messages` response: messages oldest→newest + an opaque next cursor. */
 export interface RcsMessagesPage {
     messages: RcsSidecarMessage[];
+    /** Opaque pairing generation captured before this page read began. */
+    providerEpoch: string;
     /** Opaque; absent when there are no older pages. */
     cursor?: string;
     /**

@@ -10,7 +10,10 @@ import { eq } from "drizzle-orm";
 import { ApplicationDatabase } from "../src/data/config-db/ApplicationDatabase";
 import {
     APPLICATION_DATABASE_MIGRATION_TABLE,
+    CONFIG_PLAINTEXT_PURGE_PENDING_KEY,
     LEGACY_BACKUP_PURGE_PENDING_KEY,
+    RETIRED_ZROK_TOKEN_CLEANUP_PENDING_VALUE,
+    RETIRED_ZROK_TOKEN_CLEANUP_STATE_KEY,
     migrateApplicationDatabase
 } from "../src/data/config-db/applicationDatabaseMigrations";
 import { configTable } from "../src/data/config-db/tables";
@@ -33,6 +36,7 @@ const WAL_SETUP_BUSY_TIMEOUT_MS = 100;
 const WEBHOOK_IDENTIFIER_MIGRATION_FAILURE = "application database webhook identifier migration failed";
 const CANONICAL_RANDOM_UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 const CANONICAL_BACKUP_REVISION = /^[0-9a-f]{32}$/;
+const SYNTHETIC_SIBLING_SECRET_ENVELOPE = ["v1", "SIBLING_IV", "SIBLING_CIPHERTEXT", "SIBLING_TAG"].join(".");
 const EXPECTED_APPLICATION_MIGRATIONS = [
     { version: 1, name: "config-and-devices" },
     { version: 2, name: "scheduled-messages" },
@@ -46,7 +50,8 @@ const EXPECTED_APPLICATION_MIGRATIONS = [
     { version: 10, name: "webhook-last-used" },
     { version: 11, name: "deletion-observation-ledger" },
     { version: 12, name: "client-backup-revisions" },
-    { version: 13, name: "legacy-backup-purge" }
+    { version: 13, name: "legacy-backup-purge" },
+    { version: 14, name: "retired-zrok-token-cleanup" }
 ] as const;
 
 interface NativeDatabasePrototype {
@@ -410,6 +415,75 @@ test("ApplicationDatabase upgrades current tables once and retires legacy recove
             );
         } finally {
             reopened.close();
+        }
+    });
+});
+
+test("v14 retires every database Zrok-token representation and leaves completion pending", () => {
+    withTempDirectory(directory => {
+        const dbPath = path.join(directory, "config.db");
+        const initialized = new ApplicationDatabase(dbPath);
+        initialized.close();
+
+        const seed = new Database(dbPath);
+        try {
+            seed.prepare("DELETE FROM " + APPLICATION_DATABASE_MIGRATION_TABLE + " WHERE version = 14").run();
+            seed.prepare("DELETE FROM config WHERE key = ?").run(RETIRED_ZROK_TOKEN_CLEANUP_STATE_KEY);
+            const upsert = seed.prepare(
+                "INSERT INTO config (key, value) VALUES (?, ?) " +
+                    "ON CONFLICT(key) DO UPDATE SET value = excluded.value"
+            );
+            upsert.run(
+                "config",
+                JSON.stringify({ socketPort: 4321, zrokToken: "canonical-plaintext", zrok_token: "alias-plaintext" })
+            );
+            upsert.run(
+                "secrets",
+                JSON.stringify({
+                    password: SYNTHETIC_SIBLING_SECRET_ENVELOPE,
+                    zrokToken: "v1.CANONICAL_IV.CANONICAL_CIPHERTEXT.CANONICAL_TAG",
+                    zrok_token: "v1.ALIAS_IV.ALIAS_CIPHERTEXT.ALIAS_TAG"
+                })
+            );
+            upsert.run(
+                "config_unknown_quarantine_v1",
+                JSON.stringify({
+                    formatVersion: 1,
+                    fields: {
+                        retainedFutureField: { exact: ["sibling", null] },
+                        zrokToken: "quarantined-canonical",
+                        zrok_token: "quarantined-alias"
+                    }
+                })
+            );
+        } finally {
+            seed.close();
+        }
+
+        const migrated = new ApplicationDatabase(dbPath);
+        try {
+            const read = (key: string): string =>
+                (migrated.sqlite.prepare("SELECT value FROM config WHERE key = ?").get(key) as { value: string }).value;
+            assert.deepEqual(JSON.parse(read("config")), { socketPort: 4321 });
+            assert.deepEqual(JSON.parse(read("secrets")), {
+                password: SYNTHETIC_SIBLING_SECRET_ENVELOPE,
+                [CONFIG_PLAINTEXT_PURGE_PENDING_KEY]: "1"
+            });
+            assert.deepEqual(JSON.parse(read("config_unknown_quarantine_v1")), {
+                formatVersion: 1,
+                fields: { retainedFutureField: { exact: ["sibling", null] } }
+            });
+            assert.equal(read(RETIRED_ZROK_TOKEN_CLEANUP_STATE_KEY), RETIRED_ZROK_TOKEN_CLEANUP_PENDING_VALUE);
+            assert.deepEqual(
+                migrated.sqlite
+                    .prepare(
+                        "SELECT version, name FROM " + APPLICATION_DATABASE_MIGRATION_TABLE + " WHERE version = 14"
+                    )
+                    .get(),
+                { version: 14, name: "retired-zrok-token-cleanup" }
+            );
+        } finally {
+            migrated.close();
         }
     });
 });

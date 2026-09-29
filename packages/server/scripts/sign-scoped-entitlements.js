@@ -1,5 +1,10 @@
 const path = require("path");
 const { signAsync } = require("@electron/osx-sign");
+const {
+    MAX_MESSAGES_HELPER_BYTES,
+    proveMessagesHelperContentEquivalent,
+    readStableRegularFileSnapshot
+} = require("./messages-helper-signing-proof");
 
 const SIGNING_PROFILE_ENV = "GATOR_SIGNING_PROFILE";
 const SIGNING_PROFILES = Object.freeze({
@@ -26,8 +31,13 @@ const JIT_HELPER_PATHS = new Set([
     "Contents/Frameworks/Gator Helper (GPU).app",
     "Contents/Frameworks/Gator Helper (GPU).app/Contents/MacOS/Gator Helper (GPU)"
 ]);
-const LOCAL_COMPATIBLE_PRESERVED_HELPER =
-    "Contents/Resources/appResources/private-api/macos11/BlueBubblesHelper.dylib";
+const LOCAL_COMPATIBLE_PRESERVED_HELPER = "Contents/Resources/appResources/private-api/macos11/BlueBubblesHelper.dylib";
+const MESSAGES_HELPER_MANIFEST_PATH = "packages/server/appResources/private-api/macos11/BlueBubblesHelper.dylib";
+const MESSAGES_HELPER_SOURCE_SIZE = 580_064;
+const MESSAGES_HELPER_SOURCE_SHA256 = "a879c7eda40d28131f9b2d397fd8b4019a346f7772c741aa032d2bf83ed7492c";
+const MESSAGES_HELPER_TRANSFORM_KIND = "developer-id-resign-v1";
+const NATIVE_MANIFEST_PATH = "Contents/Resources/appResources/native-binary-manifest.json";
+const MAX_NATIVE_MANIFEST_BYTES = 1024 * 1024;
 
 const normalizedRelativePath = (appPath, filePath) =>
     path.relative(path.resolve(appPath), path.resolve(filePath)).split(path.sep).join("/");
@@ -56,11 +66,7 @@ function entitlementsForFile(appPath, filePath, profile = SIGNING_PROFILES.local
 function ignoreForProfile(appPath, existingIgnore, profile = SIGNING_PROFILES.localCompatible) {
     if (profile !== SIGNING_PROFILES.localCompatible) return existingIgnore;
     const existingRules =
-        existingIgnore === undefined
-            ? []
-            : Array.isArray(existingIgnore)
-              ? [...existingIgnore]
-              : [existingIgnore];
+        existingIgnore === undefined ? [] : Array.isArray(existingIgnore) ? [...existingIgnore] : [existingIgnore];
     // @electron/osx-sign 2.0.1 normalizes a single rule but drops an array in validateOptsIgnore.
     // Collapse every rule into one predicate so both caller rules and the exact helper exclusion run.
     return filePath =>
@@ -68,17 +74,58 @@ function ignoreForProfile(appPath, existingIgnore, profile = SIGNING_PROFILES.lo
         normalizedRelativePath(appPath, filePath) === LOCAL_COMPATIBLE_PRESERVED_HELPER;
 }
 
-/** Preserve electron-builder's signing identity/options while replacing its one-size inherited plist. */
-async function sign(configuration) {
-    const profile = resolveSigningProfile();
+/** Refuse to production-sign anything except the exact reviewed Apple-Development helper input. */
+function assertReviewedMessagesHelperInput(appPath) {
+    const appRoot = path.resolve(appPath);
+    const helper = readStableRegularFileSnapshot(appRoot, LOCAL_COMPATIBLE_PRESERVED_HELPER, {
+        description: "pre-sign Messages helper",
+        maxBytes: MAX_MESSAGES_HELPER_BYTES
+    });
+    const manifestSnapshot = readStableRegularFileSnapshot(appRoot, NATIVE_MANIFEST_PATH, {
+        description: "pre-sign native binary manifest",
+        maxBytes: MAX_NATIVE_MANIFEST_BYTES
+    });
+    const manifest = JSON.parse(manifestSnapshot.bytes.toString("utf8"));
+    const entries = Array.isArray(manifest?.files)
+        ? manifest.files.filter(entry => entry?.path === MESSAGES_HELPER_MANIFEST_PATH)
+        : [];
+    const entry = entries[0];
+    const allowedTransforms = entry?.packagingPolicy?.allowedTransforms;
     if (
-        profile === SIGNING_PROFILES.developerId &&
-        (!configuration.identity || configuration.identity === "-")
+        entries.length !== 1 ||
+        helper.size !== MESSAGES_HELPER_SOURCE_SIZE ||
+        helper.sha256 !== MESSAGES_HELPER_SOURCE_SHA256 ||
+        entry.size !== MESSAGES_HELPER_SOURCE_SIZE ||
+        entry.sha256 !== MESSAGES_HELPER_SOURCE_SHA256 ||
+        entry.provenance?.sourceBinarySize !== MESSAGES_HELPER_SOURCE_SIZE ||
+        entry.provenance?.sourceBinarySha256 !== MESSAGES_HELPER_SOURCE_SHA256 ||
+        !Array.isArray(allowedTransforms) ||
+        allowedTransforms.length !== 1 ||
+        allowedTransforms[0] !== MESSAGES_HELPER_TRANSFORM_KIND ||
+        entry.packagingTransform !== undefined
     ) {
+        throw new Error("developer-id signing refused an unreviewed Messages helper input");
+    }
+    return helper;
+}
+
+/**
+ * Preserve electron-builder's signing identity/options while replacing its one-size inherited plist.
+ * Electron Builder owns argument two (MacPackager); tests may inject dependencies only in argument three.
+ */
+async function sign(
+    configuration,
+    _macPackager,
+    { env = process.env, signApp = signAsync, proveContentEquivalent = proveMessagesHelperContentEquivalent, run } = {}
+) {
+    const profile = resolveSigningProfile(env);
+    if (profile === SIGNING_PROFILES.developerId && (!configuration.identity || configuration.identity === "-")) {
         throw new Error("developer-id signing profile requires a certificate identity");
     }
+    const reviewedHelper =
+        profile === SIGNING_PROFILES.developerId ? assertReviewedMessagesHelperInput(configuration.app) : undefined;
     const builderOptionsForFile = configuration.optionsForFile;
-    await signAsync({
+    await signApp({
         ...configuration,
         ...(profile === SIGNING_PROFILES.localCompatible
             ? { ignore: ignoreForProfile(configuration.app, configuration.ignore, profile) }
@@ -90,12 +137,24 @@ async function sign(configuration) {
             };
         }
     });
+    if (reviewedHelper !== undefined) {
+        const finalHelper = readStableRegularFileSnapshot(
+            path.resolve(configuration.app),
+            LOCAL_COMPATIBLE_PRESERVED_HELPER,
+            {
+                description: "post-sign Messages helper",
+                maxBytes: MAX_MESSAGES_HELPER_BYTES
+            }
+        );
+        proveContentEquivalent(reviewedHelper.bytes, finalHelper.bytes, { run, env });
+    }
 }
 
 module.exports = sign;
 module.exports.sign = sign;
 module.exports.entitlementsForFile = entitlementsForFile;
 module.exports.ignoreForProfile = ignoreForProfile;
+module.exports.assertReviewedMessagesHelperInput = assertReviewedMessagesHelperInput;
 module.exports.resolveSigningProfile = resolveSigningProfile;
 module.exports.ENTITLEMENT_FILES = ENTITLEMENT_FILES;
 module.exports.SIGNING_PROFILES = SIGNING_PROFILES;

@@ -8,6 +8,7 @@ import type { RcsPhoneEpochGate } from "./RcsPhoneEpochGate";
 import type { RcsSidecarConversation, RcsSidecarMessage } from "./rcsTypes";
 import { classifyRcsSidecarMessageCore, classifyRcsSidecarReactionSnapshot } from "./rcsMessageClassification";
 import { classifyRcsSidecarConversation } from "./rcsConversationClassification";
+import { isRcsProviderEpoch } from "./rcsProviderIdentity";
 import {
     needsSweep,
     orderSweepQueue,
@@ -38,7 +39,7 @@ export interface RcsReconcilerDeps {
     /** THE PHASE-3 FLAG — `rcsReconcileEnabled`, default FALSE. Read fresh each tick. */
     reconcileEnabled: () => boolean;
     /** Clear every local artifact from an older paired-phone namespace before new discovery. */
-    resetPhoneEpoch: (phoneId: string) => Promise<boolean>;
+    resetPhoneEpoch: (phoneId: string, providerEpoch: string) => Promise<boolean>;
     /** Process-local proof that cached data belongs to the phone verified by this process. */
     phoneEpochGate: Pick<RcsPhoneEpochGate, "close" | "open">;
     /** Wake consumers immediately after the verified phone epoch becomes readable. */
@@ -47,8 +48,8 @@ export interface RcsReconcilerDeps {
     discoveryMinutes?: () => number;
     /** Fan a recovered message out to socket + webhook. No push — see the sweep doc. */
     onRecovered?: (msg: RcsSidecarMessage, isNew: boolean) => void;
-    /** Eager media capture for a recovered attachment, while Google still serves the bytes. */
-    prefetchMedia?: (mediaID: string) => void;
+    /** Eager media capture for an exact recovered message/media pair while Google serves it. */
+    prefetchMedia?: (messageID: string, mediaID: string, providerEpoch: string) => void;
     /** Injectable for tests; production uses native `fetch`. */
     fetchImpl?: typeof fetch;
     /** Tick cadence. Default 60s; tests drive `tick()` directly instead. */
@@ -81,6 +82,11 @@ const INVALID_SIDECAR_RESPONSE_MESSAGE = "invalid RCS sidecar response";
 const RETRY_PAUSE_MS = 750;
 
 type RcsReconcilePassOutcome = "clean" | "incomplete" | "failed";
+
+interface RcsProviderIdentity {
+    phoneId: string;
+    providerEpoch: string;
+}
 
 interface RcsReconcileHealthOutcome {
     generation: number;
@@ -218,6 +224,7 @@ function abortableDelay(ms: number, signal: AbortSignal): Promise<void> {
 
 interface UnclassifiedRcsMessagesPage {
     messages: unknown[];
+    providerEpoch: string;
     cursor?: string;
 }
 
@@ -231,12 +238,16 @@ function classifyRecoveryPage(value: unknown): UnclassifiedRcsMessagesPage | und
 
         const messages = Object.getOwnPropertyDescriptor(value, "messages");
         const cursor = Object.getOwnPropertyDescriptor(value, "cursor");
+        const providerEpoch = Object.getOwnPropertyDescriptor(value, "providerEpoch");
         if (
             !messages ||
             !Object.hasOwn(messages, "value") ||
             !Array.isArray(messages.value) ||
             utilTypes.isProxy(messages.value)
         ) {
+            return undefined;
+        }
+        if (!providerEpoch || !Object.hasOwn(providerEpoch, "value") || !isRcsProviderEpoch(providerEpoch.value)) {
             return undefined;
         }
         if (
@@ -254,6 +265,7 @@ function classifyRecoveryPage(value: unknown): UnclassifiedRcsMessagesPage | und
         }
         return {
             messages: copiedMessages,
+            providerEpoch: providerEpoch.value,
             ...(cursor ? { cursor: cursor.value as string } : {})
         };
     } catch {
@@ -278,21 +290,26 @@ function classifyDiscoverySnapshot(value: unknown): RcsSidecarConversation[] | u
     }
 }
 
-function classifyStatusPhoneId(value: unknown): string {
+function classifyStatusIdentity(value: unknown): RcsProviderIdentity | undefined {
     try {
         if (typeof value !== "object" || value === null || Array.isArray(value) || utilTypes.isProxy(value)) {
-            return "";
+            return undefined;
         }
         const prototype: unknown = Object.getPrototypeOf(value);
-        if (prototype !== Object.prototype && prototype !== null) return "";
+        if (prototype !== Object.prototype && prototype !== null) return undefined;
         const paired = Object.getOwnPropertyDescriptor(value, "paired");
-        if (!paired || !Object.hasOwn(paired, "value") || paired.value !== true) return "";
+        if (!paired || !Object.hasOwn(paired, "value") || paired.value !== true) return undefined;
         const phoneId = Object.getOwnPropertyDescriptor(value, "phoneID");
-        if (!phoneId || !Object.hasOwn(phoneId, "value")) return "";
+        const providerEpoch = Object.getOwnPropertyDescriptor(value, "providerEpoch");
+        if (!phoneId || !Object.hasOwn(phoneId, "value")) return undefined;
+        if (!providerEpoch || !Object.hasOwn(providerEpoch, "value")) return undefined;
         const phoneIdValue: unknown = phoneId.value;
-        return isBoundedRcsPhoneId(phoneIdValue) ? phoneIdValue : "";
+        const providerEpochValue: unknown = providerEpoch.value;
+        return isBoundedRcsPhoneId(phoneIdValue) && phoneIdValue.length > 0 && isRcsProviderEpoch(providerEpochValue)
+            ? { phoneId: phoneIdValue, providerEpoch: providerEpochValue }
+            : undefined;
     } catch {
-        return "";
+        return undefined;
     }
 }
 
@@ -410,7 +427,9 @@ export class RcsReconciler implements Service {
      * This deliberately returns false instead of failing the whole daemon when the optional
      * sidecar is unavailable; the process-local data gate remains closed and periodic ticks retry.
      */
-    async establishInitialPhoneEpoch(resetPhoneEpoch: (phoneId: string) => Promise<boolean>): Promise<boolean> {
+    async establishInitialPhoneEpoch(
+        resetPhoneEpoch: (phoneId: string, providerEpoch: string) => Promise<boolean>
+    ): Promise<boolean> {
         this.#deps.phoneEpochGate.close();
         try {
             if (!this.#deps.enabled() || !this.#deps.source.isRunning()) return false;
@@ -648,7 +667,7 @@ export class RcsReconciler implements Service {
                         return;
                     }
                     this.#sweeping = true;
-                    outcome = await this.#runPass(generation, requestAbort.signal, identity.phoneId);
+                    outcome = await this.#runPass(generation, requestAbort.signal, identity);
                 } catch (error) {
                     outcome = "failed";
                     if (this.#canReconcile(generation) && !requestAbort.signal.aborted) {
@@ -680,8 +699,8 @@ export class RcsReconciler implements Service {
     async #establishPhoneEpoch(
         generation: number,
         signal: AbortSignal,
-        resetPhoneEpoch: (phoneId: string) => Promise<boolean> = this.#deps.resetPhoneEpoch
-    ): Promise<{ phoneId: string; reset: boolean } | undefined> {
+        resetPhoneEpoch: (phoneId: string, providerEpoch: string) => Promise<boolean> = this.#deps.resetPhoneEpoch
+    ): Promise<(RcsProviderIdentity & { reset: boolean }) | undefined> {
         let status: unknown;
         try {
             status = await this.#json("/status", signal);
@@ -696,32 +715,36 @@ export class RcsReconciler implements Service {
         }
         if (!this.#canReconcile(generation) || signal.aborted) return undefined;
 
-        const phoneId = classifyStatusPhoneId(status);
-        if (!phoneId) {
+        const identity = classifyStatusIdentity(status);
+        if (!identity) {
             this.#deps.phoneEpochGate.close();
             this.#phaseHealth.identity = false;
             return undefined;
         }
         this.#phaseHealth.identity = true;
-        const maintenancePending = this.#phoneEpochMaintenanceTarget === phoneId;
-        if (!maintenancePending && this.#deps.cache.phoneEpochDisposition(phoneId) === "current") {
-            this.#openPhoneEpoch(phoneId);
-            return { phoneId, reset: false };
+        const maintenanceKey = `${identity.phoneId.length}:${identity.phoneId}${identity.providerEpoch}`;
+        const maintenancePending = this.#phoneEpochMaintenanceTarget === maintenanceKey;
+        if (
+            !maintenancePending &&
+            this.#deps.cache.providerEpochDisposition(identity.phoneId, identity.providerEpoch) === "current"
+        ) {
+            this.#openPhoneEpoch(identity);
+            return { ...identity, reset: false };
         }
 
         this.#deps.phoneEpochGate.close();
         // Set this before the callback. Database rotation can commit the new marker and then throw
         // while fsyncing or resuming writers; a marker-only check must not skip that recovery.
-        this.#phoneEpochMaintenanceTarget = phoneId;
+        this.#phoneEpochMaintenanceTarget = maintenanceKey;
         this.#deps.logger.warn("rcs-reconcile: phone identity changed; clearing the prior local RCS epoch");
-        const reset = await resetPhoneEpoch(phoneId);
+        const reset = await resetPhoneEpoch(identity.phoneId, identity.providerEpoch);
         if (!this.#canReconcile(generation) || signal.aborted) return undefined;
         if (!reset) {
             this.#phaseHealth.identity = false;
             this.#deps.logger.warn("rcs-reconcile: phone-epoch cleanup is busy; retrying next tick");
             return undefined;
         }
-        if (this.#deps.cache.phoneEpochDisposition(phoneId) !== "current") {
+        if (this.#deps.cache.providerEpochDisposition(identity.phoneId, identity.providerEpoch) !== "current") {
             this.#phaseHealth.identity = false;
             throw new Error("RCS phone-epoch cleanup did not establish the current identity");
         }
@@ -738,14 +761,19 @@ export class RcsReconciler implements Service {
             return undefined;
         }
         if (!this.#canReconcile(generation) || signal.aborted) return undefined;
-        if (classifyStatusPhoneId(confirmedStatus) !== phoneId) {
+        const confirmedIdentity = classifyStatusIdentity(confirmedStatus);
+        if (
+            !confirmedIdentity ||
+            confirmedIdentity.phoneId !== identity.phoneId ||
+            confirmedIdentity.providerEpoch !== identity.providerEpoch
+        ) {
             this.#phaseHealth.identity = false;
             this.#deps.logger.warn("rcs-reconcile: phone identity changed during cleanup; retrying safely");
             return undefined;
         }
         this.#resetPhoneEpochSignals();
-        this.#openPhoneEpoch(phoneId);
-        return { phoneId, reset: true };
+        this.#openPhoneEpoch(identity);
+        return { ...identity, reset: true };
     }
 
     /** Drop alert-derived state that belonged to the prior, now-erased phone namespace. */
@@ -755,8 +783,8 @@ export class RcsReconciler implements Service {
         this.#discoveryHint = false;
     }
 
-    #openPhoneEpoch(phoneId: string): void {
-        this.#deps.phoneEpochGate.open(phoneId);
+    #openPhoneEpoch(identity: RcsProviderIdentity): void {
+        this.#deps.phoneEpochGate.open(identity.phoneId, identity.providerEpoch);
         try {
             this.#deps.onPhoneEpochReady?.();
         } catch (error) {
@@ -768,7 +796,7 @@ export class RcsReconciler implements Service {
     async #runPass(
         generation: number,
         signal: AbortSignal,
-        phoneId: string
+        identity: RcsProviderIdentity
     ): Promise<Exclude<RcsReconcilePassOutcome, "failed">> {
         const now = this.#now();
         let complete = true;
@@ -783,7 +811,7 @@ export class RcsReconciler implements Service {
             // Clear before awaiting so a newer alert can independently request another pass.
             this.#discoveryHint = false;
             try {
-                convs.push(...(await this.#discover("inbox", phoneId, generation, signal)));
+                convs.push(...(await this.#discover("inbox", identity, generation, signal)));
                 if (!this.#canReconcile(generation)) return "incomplete";
                 this.#phaseHealth.inbox = true;
                 // Only consume the interval on SUCCESS. Setting it first meant a failed discovery
@@ -807,7 +835,7 @@ export class RcsReconciler implements Service {
             // an archived-then-active thread being permanently unreachable.
             if (forceEpochDiscovery || now - this.#lastArchiveAt >= ARCHIVE_SWEEP_INTERVAL_MS) {
                 try {
-                    convs.push(...(await this.#discover("archive", phoneId, generation, signal)));
+                    convs.push(...(await this.#discover("archive", identity, generation, signal)));
                     if (!this.#canReconcile(generation)) return "incomplete";
                     this.#phaseHealth.archive = true;
                     // Likewise: a 502 here used to burn the 24-hour archive backstop for a whole
@@ -839,6 +867,7 @@ export class RcsReconciler implements Service {
                     lastMessageSnippet: "",
                     lastMessageTimestampMs: st.convTsMs,
                     unread: false,
+                    providerEpoch: identity.providerEpoch,
                     latestMessageID: st.convLatestId
                 });
             }
@@ -895,7 +924,7 @@ export class RcsReconciler implements Service {
                 item.decision.reason,
                 generation,
                 signal,
-                phoneId
+                identity
             );
             recoveredTotal += result.recovered;
             if (!result.complete) complete = false;
@@ -910,7 +939,7 @@ export class RcsReconciler implements Service {
     /** Read one folder's conversation list and record what the phone claims for each. */
     async #discover(
         folder: "inbox" | "archive",
-        phoneId: string,
+        identity: RcsProviderIdentity,
         generation: number,
         signal: AbortSignal
     ): Promise<RcsSidecarConversation[]> {
@@ -918,6 +947,9 @@ export class RcsReconciler implements Service {
         if (!this.#canReconcile(generation)) return [];
         const rows = classifyDiscoverySnapshot(value);
         if (!rows) throw new Error(INVALID_DISCOVERY_SNAPSHOT_MESSAGE);
+        if (rows.some(row => row.providerEpoch !== identity.providerEpoch)) {
+            throw new Error(INVALID_DISCOVERY_SNAPSHOT_MESSAGE);
+        }
         // Publish the classified folder as one snapshot. A later-row SQLite failure must roll the
         // earlier rows back and escape to the cadence/hint retry path instead of looking successful.
         this.#deps.cache.upsertConversations(rows);
@@ -928,7 +960,7 @@ export class RcsReconciler implements Service {
                     conv.conversationID,
                     conv.latestMessageID ?? "",
                     conv.lastMessageTimestampMs ?? 0,
-                    phoneId
+                    identity.phoneId
                 );
             } catch (error) {
                 this.#deps.logger.debug(`rcs-reconcile: probe write failed; ${formatSafeErrorMetadata(error)}`);
@@ -953,7 +985,7 @@ export class RcsReconciler implements Service {
         reason: SweepReason | undefined,
         generation: number,
         signal: AbortSignal,
-        phoneId: string
+        identity: RcsProviderIdentity
     ): Promise<RcsReconcileSweepResult> {
         const convId = conv.conversationID;
         const state = this.#deps.cache.getSyncState(convId);
@@ -1017,6 +1049,7 @@ export class RcsReconciler implements Service {
                 }
                 const page = classifyRecoveryPage(pageValue);
                 if (!page) throw new Error(INVALID_RECOVERY_PAGE_MESSAGE);
+                if (page.providerEpoch !== identity.providerEpoch) throw new Error(INVALID_RECOVERY_PAGE_MESSAGE);
                 const messages = page.messages;
                 pages += 1;
                 seenMessages += messages.length;
@@ -1029,10 +1062,13 @@ export class RcsReconciler implements Service {
                     }
                     const core = classifyRcsSidecarMessageCore(value);
                     if (!core) throw new Error(INVALID_RECOVERY_PAGE_MESSAGE);
-                    if (core.phoneID !== undefined && core.phoneID !== phoneId) {
+                    if (
+                        core.providerEpoch !== identity.providerEpoch ||
+                        (core.phoneID !== undefined && core.phoneID !== identity.phoneId)
+                    ) {
                         throw new Error(INVALID_RECOVERY_PAGE_MESSAGE);
                     }
-                    let m: RcsSidecarMessage = { ...core, phoneID: phoneId };
+                    let m: RcsSidecarMessage = { ...core, phoneID: identity.phoneId };
                     // Keep tombstone handling ahead of reaction classification: a deleted row is
                     // deliberately ignored even when its optional reaction field is malformed.
                     if (core.statusRaw !== "MESSAGE_DELETED") {
@@ -1043,7 +1079,7 @@ export class RcsReconciler implements Service {
                         }
                     }
                     classifiedMessages.push(m);
-                    const stored = this.#ingest(m, generation);
+                    const stored = this.#ingest(m, generation, identity.providerEpoch);
                     if (stored.isNew) {
                         insertedThisPage += 1;
                         recovered += 1;
@@ -1172,7 +1208,7 @@ export class RcsReconciler implements Service {
     }
 
     /** Store one swept message + its reactions, fan it out, and journal it. */
-    #ingest(m: RcsSidecarMessage, generation: number): { isNew: boolean; changed: boolean } {
+    #ingest(m: RcsSidecarMessage, generation: number, providerEpoch: string): { isNew: boolean; changed: boolean } {
         if (!this.#canReconcile(generation)) return { isNew: false, changed: false };
         // NEVER RESURRECT A DELETED MESSAGE. libgm's MESSAGE_DELETED (status 300) falls into
         // shortStatus's `>= 100 -> "received"` bucket, so a tombstone reaches us looking like an
@@ -1200,7 +1236,9 @@ export class RcsReconciler implements Service {
             // contiguity may move it. The sweep's watermark moves in exactly one place — the
             // recordSweep call in #sweepOne, on a clean outcome.
             for (const att of m.attachments ?? []) {
-                if (att.mediaID && att.decryptionKey) this.#deps.prefetchMedia?.(att.mediaID);
+                if (att.mediaID && att.decryptionKey) {
+                    this.#deps.prefetchMedia?.(m.messageID, att.mediaID, providerEpoch);
+                }
             }
             return res;
         } catch (error) {

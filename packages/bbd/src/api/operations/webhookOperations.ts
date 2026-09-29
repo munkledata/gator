@@ -53,7 +53,7 @@ export function serializeWebhook(webhook: Webhook): WebhookResult {
     };
 }
 
-/** Shared by first-class routes and the still-live dashboard compatibility dispatcher. */
+/** Shared by the typed dashboard webhook operations. */
 export function webhookNotFound(): Error {
     return Object.assign(new Error("no such webhook"), {
         status: 404,

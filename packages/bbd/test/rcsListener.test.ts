@@ -6,15 +6,19 @@ import path from "node:path";
 import { RcsListener, RCS_ALERT_EVENT } from "../src/rcs/RcsListener";
 import { RcsCacheStore } from "../src/rcs/RcsCacheStore";
 import { createRcsAttemptCorrelation } from "../src/rcs/rcsAttemptCorrelation";
+import { rcsChatGuid, rcsMessageGuid } from "../src/rcs/rcsMapping";
 import { createConsoleLogger, type Logger, type LogLevel } from "../src/core/logger";
 import { Supervisor, type Service } from "../src/core/lifecycle";
 
 const silent = createConsoleLogger("t", { level: "fatal" });
 const encoder = new TextEncoder();
+const PROVIDER_EPOCH = `gpe1_${"A".repeat(43)}`;
+const REPLACEMENT_PROVIDER_EPOCH = `gpe1_${"B".repeat(42)}A`;
 const VERIFIED_PHONE_EPOCH = {
     identityReady: () => true,
-    acceptsPhone: () => true,
-    currentPhoneId: () => "test-phone"
+    acceptsIdentity: (_phoneId: unknown, providerEpoch: unknown) => providerEpoch === PROVIDER_EPOCH,
+    currentPhoneId: () => "test-phone",
+    currentProviderEpoch: () => PROVIDER_EPOCH
 } as const;
 
 interface CapturedRcsLog {
@@ -94,10 +98,44 @@ function assertReviewedRcsLogs(
 }
 
 /** A stream that emits the fixture lines then closes (simulates one `/events` connection). */
-function fixtureStream(lines: string[]): ReadableStream<Uint8Array> {
+function fixtureStream(lines: string[], qualifyProviderEpoch = true): ReadableStream<Uint8Array> {
+    const qualifiedLines = lines.map(line => {
+        try {
+            const value: unknown = JSON.parse(line);
+            if (!value || typeof value !== "object" || Array.isArray(value)) return line;
+            const record = value as Record<string, unknown>;
+            if (
+                qualifyProviderEpoch &&
+                (record.kind === "message" || record.kind === "typing" || record.kind === "alert") &&
+                !Object.hasOwn(record, "providerEpoch")
+            ) {
+                record.providerEpoch = PROVIDER_EPOCH;
+            } else if (
+                qualifyProviderEpoch &&
+                record.kind === "conversation" &&
+                !Object.hasOwn(record, "providerEpoch")
+            ) {
+                record.providerEpoch = PROVIDER_EPOCH;
+            } else if (qualifyProviderEpoch && record.kind === "ready" && Array.isArray(record.conversations)) {
+                for (const conversation of record.conversations) {
+                    if (
+                        conversation &&
+                        typeof conversation === "object" &&
+                        !Array.isArray(conversation) &&
+                        !Object.hasOwn(conversation, "providerEpoch")
+                    ) {
+                        (conversation as Record<string, unknown>).providerEpoch = PROVIDER_EPOCH;
+                    }
+                }
+            }
+            return JSON.stringify(record);
+        } catch {
+            return line;
+        }
+    });
     return new ReadableStream<Uint8Array>({
         start(controller) {
-            controller.enqueue(encoder.encode(lines.join("\n") + "\n"));
+            controller.enqueue(encoder.encode(qualifiedLines.join("\n") + "\n"));
             controller.close();
         }
     });
@@ -178,13 +216,14 @@ function runFixture(
     lines: string[],
     dir: string,
     logger: Logger = silent,
-    beforeStart?: (cache: RcsCacheStore) => void
+    beforeStart?: (cache: RcsCacheStore) => void,
+    qualifyProviderEpoch = true
 ) {
     const cache = new RcsCacheStore(path.join(dir, "rcs.db"));
     const emitted: Array<{ event: string; data: unknown }> = [];
     const relayed: Array<{ event: string; data: unknown }> = [];
     const notifyCalls: string[] = [];
-    const bridgeDown: Array<{ alertType: string; title: string; body: string }> = [];
+    const bridgeDown: Array<{ alertType: string; title: string; body: string; providerEpoch: string }> = [];
     const sendErrors: Array<{
         guid: string;
         chatGuid: string;
@@ -199,10 +238,13 @@ function runFixture(
         const u = String(url);
         if (u.includes("/events")) {
             eventsCalls += 1;
-            const body = eventsCalls === 1 ? fixtureStream(lines) : pendingStream(opts?.signal);
+            const body = eventsCalls === 1 ? fixtureStream(lines, qualifyProviderEpoch) : pendingStream(opts?.signal);
             return { ok: true, body } as unknown as Response;
         }
-        return { ok: true, json: async () => ({ messages: [] }) } as unknown as Response;
+        return {
+            ok: true,
+            json: async () => ({ messages: [], providerEpoch: PROVIDER_EPOCH })
+        } as unknown as Response;
     }) as unknown as typeof fetch;
 
     const listener = new RcsListener({
@@ -232,7 +274,7 @@ function runFixture(
         notifyBridgeDown: info => {
             bridgeDown.push(info);
         },
-        prefetchMedia: id => prefetched.push(id),
+        prefetchMedia: (messageID, mediaID) => prefetched.push(`${messageID}:${mediaID}`),
         logger,
         fetchImpl,
         reconnectDelayMs: 5
@@ -256,6 +298,7 @@ function msgLine(over: Record<string, unknown>): string {
         statusRaw: "INCOMING_COMPLETE",
         isOld: false,
         attachments: [],
+        providerEpoch: PROVIDER_EPOCH,
         ...over
     });
 }
@@ -270,8 +313,10 @@ test("RcsListener waits for verified identity and rejects live messages outside 
         source: { baseUrl: () => "http://127.0.0.1:8099", secret: "secret", isRunning: () => true },
         enabled: () => true,
         identityReady: () => phoneId !== undefined,
-        acceptsPhone: candidate => phoneId !== undefined && candidate === phoneId,
+        acceptsIdentity: (candidate, providerEpoch) =>
+            phoneId !== undefined && candidate === phoneId && providerEpoch === PROVIDER_EPOCH,
         currentPhoneId: () => phoneId,
+        currentProviderEpoch: () => (phoneId === undefined ? undefined : PROVIDER_EPOCH),
         cache,
         fanout: { emit: () => {}, webhook: () => {} },
         logger: silent,
@@ -310,6 +355,31 @@ test("RcsListener waits for verified identity and rejects live messages outside 
     }
 });
 
+test("RcsListener rejects a stale provider epoch before cache and fanout effects", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-rcs-listener-provider-epoch-"));
+    const h = runFixture(
+        [
+            msgLine({ messageID: "stale-pairing", providerEpoch: REPLACEMENT_PROVIDER_EPOCH }),
+            msgLine({ messageID: "current-pairing" })
+        ],
+        dir
+    );
+    try {
+        await waitFor(() => h.cache.getMessage("current-pairing") !== undefined);
+        assert.equal(h.cache.getMessage("stale-pairing"), undefined);
+        assert.deepEqual(
+            h.emitted
+                .filter(event => event.event === "new-message" || event.event === "updated-message")
+                .map(event => (event.data as { guid: string }).guid),
+            [rcsMessageGuid("current-pairing", PROVIDER_EPOCH)]
+        );
+    } finally {
+        await h.stop();
+        h.cache.close();
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+});
+
 test("RcsListener rejects buffered child frames after request authority is invalidated", async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-rcs-listener-child-generation-"));
     const cache = new RcsCacheStore(path.join(dir, "rcs.db"));
@@ -332,8 +402,10 @@ test("RcsListener rejects buffered child frames after request authority is inval
         source: { baseUrl: () => "http://127.0.0.1:8099", secret: "secret", isRunning: () => true },
         enabled: () => true,
         identityReady: () => phoneId !== undefined,
-        acceptsPhone: candidate => phoneId !== undefined && candidate === phoneId,
+        acceptsIdentity: (candidate, providerEpoch) =>
+            phoneId !== undefined && candidate === phoneId && providerEpoch === PROVIDER_EPOCH,
         currentPhoneId: () => phoneId,
+        currentProviderEpoch: () => (phoneId === undefined ? undefined : PROVIDER_EPOCH),
         cache,
         fanout: { emit: () => {}, webhook: () => {} },
         logger: silent,
@@ -363,7 +435,11 @@ test("RcsListener rejects buffered child frames after request authority is inval
     try {
         listener.start();
         await waitFor(() => eventCalls === 1);
-        oldStream.enqueue(encoder.encode(JSON.stringify({ kind: "alert", alertType: "GAIA_LOGGED_OUT" }) + "\n"));
+        oldStream.enqueue(
+            encoder.encode(
+                JSON.stringify({ kind: "alert", alertType: "GAIA_LOGGED_OUT", providerEpoch: PROVIDER_EPOCH }) + "\n"
+            )
+        );
         await waitFor(() => listener.lastAlert() === "GAIA_LOGGED_OUT");
         assert.equal(listener.lastAlert(), "GAIA_LOGGED_OUT", "the first child owns the initial alert");
 
@@ -531,6 +607,7 @@ test("RcsListener bounds incomplete NDJSON frames and recovers on reconnect", as
     const exactAlertJson = JSON.stringify({
         kind: "alert",
         alertType: "PHONE_NOT_RESPONDING",
+        providerEpoch: PROVIDER_EPOCH,
         additive: "💙"
     });
     const exactAlertBytes = encoder.encode(
@@ -587,7 +664,7 @@ test("RcsListener bounds incomplete NDJSON frames and recovers on reconnect", as
         notifyBridgeDown: info => {
             pushed.push(info.alertType);
         },
-        prefetchMedia: mediaID => prefetched.push(mediaID),
+        prefetchMedia: (messageID, mediaID) => prefetched.push(`${messageID}:${mediaID}`),
         logger: capture.logger,
         fetchImpl,
         reconnectDelayMs: 5,
@@ -612,7 +689,10 @@ test("RcsListener bounds incomplete NDJSON frames and recovers on reconnect", as
         releaseReconnect.resolve();
         await waitFor(() => emitted.length === 1 && pushed.length === 1);
         assert.deepEqual(emitted, [
-            { event: RCS_ALERT_EVENT, data: { kind: "alert", alertType: "PHONE_NOT_RESPONDING" } }
+            {
+                event: RCS_ALERT_EVENT,
+                data: { kind: "alert", alertType: "PHONE_NOT_RESPONDING", providerEpoch: PROVIDER_EPOCH }
+            }
         ]);
         assert.deepEqual(pushed, ["PHONE_NOT_RESPONDING"]);
         assert.equal(eventCalls, 2, "the exact-limit replacement stream stays connected");
@@ -660,7 +740,7 @@ test("RcsListener: reaction snapshots diff into add + remove reaction messages (
         assert.equal(reactions.length, 2, "one add, one remove reaction fanned out");
         // ADD: love, targeting rcs-m1, with the reactor handle.
         assert.equal(reactions[0]!.associatedMessageType, "love");
-        assert.equal(reactions[0]!.associatedMessageGuid, "rcs-m1");
+        assert.equal(reactions[0]!.associatedMessageGuid, rcsMessageGuid("m1", PROVIDER_EPOCH));
         assert.equal(reactions[0]!.handle?.address, "+15551234567");
         // REMOVE reuses the SAME guid so the app flips the row to "-love" (drops the badge).
         assert.equal(reactions[1]!.associatedMessageType, "-love");
@@ -780,7 +860,7 @@ test("RcsListener classifies reaction snapshots before live message side effects
     }
 });
 
-test("RcsListener eagerly prefetches each arriving attachment's media (by mediaID)", async () => {
+test("RcsListener eagerly prefetches each arriving attachment by exact message/media pair", async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-rcs-prefetch-"));
     const lines = [
         msgLine({
@@ -790,8 +870,12 @@ test("RcsListener eagerly prefetches each arriving attachment's media (by mediaI
     ];
     const h = runFixture(lines, dir);
     try {
-        await waitFor(() => h.prefetched.includes("vid-1"));
-        assert.deepEqual(h.prefetched, ["vid-1"], "prefetch fired once for the arriving attachment's mediaID");
+        await waitFor(() => h.prefetched.includes("pm1:vid-1"));
+        assert.deepEqual(
+            h.prefetched,
+            ["pm1:vid-1"],
+            "prefetch kept the arriving attachment's exact message/media owner pair"
+        );
     } finally {
         await h.stop();
         fs.rmSync(dir, { recursive: true, force: true });
@@ -812,9 +896,73 @@ test("RcsListener: a down-alert fires ONE bridge-down push, deduped per type unt
         await waitFor(() => h.bridgeDown.length >= 2);
         assert.equal(h.bridgeDown.length, 2, "one push per down-transition (repeat deduped, recovery re-arms)");
         assert.equal(h.bridgeDown[0]!.alertType, "GAIA_LOGGED_OUT");
+        assert.equal(h.bridgeDown[0]!.providerEpoch, PROVIDER_EPOCH);
         assert.match(h.bridgeDown[0]!.body, /re-authenticate/i);
         // Every alert (including the deduped/recovery ones) still relays to the socket unchanged.
         assert.equal(h.emitted.filter(e => e.event === RCS_ALERT_EVENT).length, 5, "all alerts relay to socket");
+    } finally {
+        await h.stop();
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+test("RcsListener rejects missing and stale alert epochs before relay or push", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-rcs-alert-provider-epoch-"));
+    const capture = makeRcsLogCapture();
+    const lines = [
+        JSON.stringify({ kind: "alert", alertType: "PHONE_NOT_RESPONDING" }),
+        JSON.stringify({
+            kind: "alert",
+            alertType: "PHONE_NOT_RESPONDING",
+            providerEpoch: REPLACEMENT_PROVIDER_EPOCH
+        }),
+        JSON.stringify({
+            kind: "alert",
+            alertType: "PHONE_NOT_RESPONDING",
+            providerEpoch: PROVIDER_EPOCH
+        })
+    ];
+    const h = runFixture(lines, dir, capture.logger, undefined, false);
+    try {
+        await waitFor(() => h.bridgeDown.length === 1);
+        assert.deepEqual(
+            h.emitted.filter(entry => entry.event === RCS_ALERT_EVENT),
+            [
+                {
+                    event: RCS_ALERT_EVENT,
+                    data: {
+                        kind: "alert",
+                        alertType: "PHONE_NOT_RESPONDING",
+                        providerEpoch: PROVIDER_EPOCH
+                    }
+                }
+            ],
+            "only the exact current provider epoch reaches authenticated clients"
+        );
+        assert.deepEqual(
+            h.bridgeDown,
+            [
+                {
+                    alertType: "PHONE_NOT_RESPONDING",
+                    title: "RCS bridge: phone offline",
+                    body: "Your phone stopped responding — check its connection and charge.",
+                    providerEpoch: PROVIDER_EPOCH
+                }
+            ],
+            "missing/stale epochs produce zero push while the current push stays stamped"
+        );
+        assert.equal(
+            capture.entries.filter(
+                entry => entry.message === "rcs-listener: stream frame skipped; classification=invalid-alert"
+            ).length,
+            1
+        );
+        assert.equal(
+            capture.entries.filter(
+                entry => entry.message === "rcs-listener: stream frame skipped; classification=wrong-provider-epoch"
+            ).length,
+            1
+        );
     } finally {
         await h.stop();
         fs.rmSync(dir, { recursive: true, force: true });
@@ -831,8 +979,8 @@ test("RcsListener: a typing line relays as the iMessage-shaped typing-indicator 
     try {
         await waitFor(() => h.relayed.length >= 2);
         assert.equal(h.relayed[0]!.event, "typing-indicator");
-        assert.deepEqual(h.relayed[0]!.data, { guid: "RCS;-;conv1", display: true });
-        assert.deepEqual(h.relayed[1]!.data, { guid: "RCS;-;conv1", display: false });
+        assert.deepEqual(h.relayed[0]!.data, { guid: rcsChatGuid("conv1", PROVIDER_EPOCH), display: true });
+        assert.deepEqual(h.relayed[1]!.data, { guid: rcsChatGuid("conv1", PROVIDER_EPOCH), display: false });
     } finally {
         await h.stop();
         fs.rmSync(dir, { recursive: true, force: true });
@@ -885,8 +1033,8 @@ test("RcsListener classifies alert and typing frames before public side effects"
         assert.deepEqual(
             h.emitted.filter(entry => entry.event === RCS_ALERT_EVENT).map(entry => entry.data),
             [
-                { kind: "alert", alertType: "FUTURE_ALERT" },
-                { kind: "alert", alertType: "GAIA_LOGGED_OUT" }
+                { kind: "alert", alertType: "FUTURE_ALERT", providerEpoch: PROVIDER_EPOCH },
+                { kind: "alert", alertType: "GAIA_LOGGED_OUT", providerEpoch: PROVIDER_EPOCH }
             ],
             "only detached valid alert fields reach authenticated clients"
         );
@@ -895,8 +1043,14 @@ test("RcsListener classifies alert and typing frames before public side effects"
             ["GAIA_LOGGED_OUT"]
         );
         assert.deepEqual(h.relayed, [
-            { event: "typing-indicator", data: { guid: "RCS;-;conv1", display: true } },
-            { event: "typing-indicator", data: { guid: "RCS;-;conv1", display: false } }
+            {
+                event: "typing-indicator",
+                data: { guid: rcsChatGuid("conv1", PROVIDER_EPOCH), display: true }
+            },
+            {
+                event: "typing-indicator",
+                data: { guid: rcsChatGuid("conv1", PROVIDER_EPOCH), display: false }
+            }
         ]);
         assert.deepEqual(h.notifyCalls, []);
         assert.equal(h.cache.countMessages(), 0);
@@ -1041,7 +1195,7 @@ test("RcsListener: an exact outbound failure survives a cache write failure", as
         assert.deepEqual(h.sendErrors, [
             {
                 guid: "temp-cache-failure",
-                chatGuid: "RCS;-;conv1",
+                chatGuid: rcsChatGuid("conv1", PROVIDER_EPOCH),
                 error: 1,
                 attemptGuid,
                 clientAttemptGeneration: 11
@@ -1082,7 +1236,7 @@ test("RcsListener: an unscoped legacy status-only failure does not reuse a bare 
     const h = runFixture(lines, dir);
     try {
         await waitFor(() => h.sendErrors.length >= 1);
-        assert.equal(h.sendErrors[0]!.guid, "rcs-out-f2");
+        assert.equal(h.sendErrors[0]!.guid, rcsMessageGuid("out-f2", PROVIDER_EPOCH));
         assert.equal(Object.hasOwn(h.sendErrors[0]!, "attemptGuid"), false);
     } finally {
         await h.stop();
@@ -1123,8 +1277,8 @@ test("RcsListener: a cache read failure cannot seed an unscoped status-only fall
         await waitFor(() => h.sendErrors.length === 1);
         assert.deepEqual(h.sendErrors, [
             {
-                guid: "rcs-out-unscoped",
-                chatGuid: "RCS;-;conv1",
+                guid: rcsMessageGuid("out-unscoped", PROVIDER_EPOCH),
+                chatGuid: rcsChatGuid("conv1", PROVIDER_EPOCH),
                 error: 1
             }
         ]);
@@ -1176,7 +1330,7 @@ test("RcsListener: a status-only failure after restart retains the exact physica
         assert.deepEqual(second.sendErrors, [
             {
                 guid: "temp-restart",
-                chatGuid: "RCS;-;conv1",
+                chatGuid: rcsChatGuid("conv1", PROVIDER_EPOCH),
                 error: 1,
                 attemptGuid,
                 clientAttemptGeneration: 9
@@ -1231,7 +1385,7 @@ test("RcsListener: a reused message id cannot carry an old phone's attempt into 
         assert.deepEqual(h.sendErrors, [
             {
                 guid: "temp-B",
-                chatGuid: "RCS;-;conv1",
+                chatGuid: rcsChatGuid("conv1", PROVIDER_EPOCH),
                 error: 1,
                 attemptGuid: attemptB
             }
@@ -1269,8 +1423,8 @@ test("RcsListener: a new-phone status frame without correlation fails closed", a
         await waitFor(() => h.sendErrors.length === 1);
         assert.deepEqual(h.sendErrors, [
             {
-                guid: "rcs-out-collision-missing",
-                chatGuid: "RCS;-;conv1",
+                guid: rcsMessageGuid("out-collision-missing", PROVIDER_EPOCH),
+                chatGuid: rcsChatGuid("conv1", PROVIDER_EPOCH),
                 error: 1
             }
         ]);
@@ -1339,7 +1493,7 @@ test("RcsListener clears in-memory attempt fallback across unpair pause and cach
         assert.equal(listener.resumeIngestion(), true);
 
         await waitFor(() => sendErrors.length === 1);
-        assert.deepEqual(sendErrors, [{ guid: "rcs-reused-after-unpair" }]);
+        assert.deepEqual(sendErrors, [{ guid: rcsMessageGuid("reused-after-unpair", PROVIDER_EPOCH) }]);
     } finally {
         await listener.stop();
         cache.close();
@@ -1381,7 +1535,7 @@ test("RcsListener: malformed lines (non-JSON, missing ids) are skipped without s
         // Exactly one fanout for the one good message; the bad lines emitted nothing.
         const newMsgs = h.emitted.filter(e => e.event === "new-message");
         assert.equal(newMsgs.length, 1, "only the well-formed frame fanned out");
-        assert.equal((newMsgs[0]!.data as { guid: string }).guid, "rcs-good-1");
+        assert.equal((newMsgs[0]!.data as { guid: string }).guid, rcsMessageGuid("good-1", PROVIDER_EPOCH));
     } finally {
         await h.stop();
         fs.rmSync(dir, { recursive: true, force: true });
@@ -1395,6 +1549,7 @@ test("RcsListener rejects malformed conversation and ready frames without droppi
     const privateCanary = "PRIVATE_INVALID_CONVERSATION_FRAME_CANARY";
     const conversation = (id: string) => ({
         conversationID: id,
+        providerEpoch: PROVIDER_EPOCH,
         type: "FUTURE_CONVERSATION_TYPE",
         name: id,
         participants: ["+15551234567"],
@@ -1429,7 +1584,10 @@ test("RcsListener rejects malformed conversation and ready frames without droppi
             } as unknown as Response;
         }
         pageCalls += 1;
-        return { ok: true, json: async () => ({ messages: [] }) } as unknown as Response;
+        return {
+            ok: true,
+            json: async () => ({ messages: [], providerEpoch: PROVIDER_EPOCH })
+        } as unknown as Response;
     }) as unknown as typeof fetch;
     const listener = new RcsListener({
         ...VERIFIED_PHONE_EPOCH,
@@ -1793,7 +1951,7 @@ test("RcsListener recovered outbound frames preserve exact ownership and route t
         assert.deepEqual(sendErrors, [
             {
                 guid: "temp-recovered",
-                chatGuid: "RCS;-;conv-recovered",
+                chatGuid: rcsChatGuid("conv-recovered", PROVIDER_EPOCH),
                 error: 1,
                 attemptGuid,
                 clientAttemptGeneration: 7
@@ -1824,7 +1982,10 @@ test("RcsListener ingests a fixture /events sequence: cache upserts + fanout + r
             return { ok: true, body } as unknown as Response;
         }
         // Backfill messages page: empty → backfill for the conversation completes immediately.
-        return { ok: true, json: async () => ({ messages: [] }) } as unknown as Response;
+        return {
+            ok: true,
+            json: async () => ({ messages: [], providerEpoch: PROVIDER_EPOCH })
+        } as unknown as Response;
     }) as unknown as typeof fetch;
 
     const listener = new RcsListener({
@@ -1864,8 +2025,8 @@ test("RcsListener ingests a fixture /events sequence: cache upserts + fanout + r
             "first sight new, re-delivery update"
         );
         const first = msgEvents[0]?.data as { guid: string; chatGuid: string };
-        assert.equal(first.guid, "rcs-m1");
-        assert.equal(first.chatGuid, "RCS;-;conv1", "top-level chatGuid so the app can route");
+        assert.equal(first.guid, rcsMessageGuid("m1", PROVIDER_EPOCH));
+        assert.equal(first.chatGuid, rcsChatGuid("conv1", PROVIDER_EPOCH), "top-level chatGuid so the app can route");
         assert.ok(
             webhookCalls.includes("new-message") && webhookCalls.includes("updated-message"),
             "webhook sink got both"
@@ -1898,6 +2059,7 @@ test("RcsListener bounds backfill response bodies before JSON parsing and retrie
     const pageMaxBytes = 8 * 1024;
     const conversation = {
         conversationID: "bounded-page-conv",
+        providerEpoch: PROVIDER_EPOCH,
         type: "RCS",
         name: "Bounded page",
         participants: ["+1555"],
@@ -1916,7 +2078,8 @@ test("RcsListener bounds backfill response bodies before JSON parsing and retrie
         })
     );
     const paddingMarker = "BACKFILL_PADDING_MARKER";
-    const exactTemplate = "\uFEFF" + JSON.stringify({ messages: [validMessage], padding: paddingMarker });
+    const exactTemplate =
+        "\uFEFF" + JSON.stringify({ messages: [validMessage], providerEpoch: PROVIDER_EPOCH, padding: paddingMarker });
     const paddingBytes = pageMaxBytes - encoder.encode(exactTemplate).length + paddingMarker.length;
     assert.ok(paddingBytes >= 0, "the exact-limit fixture has room for additive padding");
     const exactPageText = exactTemplate.replace(paddingMarker, "x".repeat(paddingBytes));
@@ -2030,7 +2193,7 @@ test("RcsListener bounds backfill response bodies before JSON parsing and retrie
             emit: event => emitted.push(event),
             webhook: () => {}
         },
-        prefetchMedia: mediaID => prefetched.push(mediaID),
+        prefetchMedia: (messageID, mediaID) => prefetched.push(`${messageID}:${mediaID}`),
         logger: capture.logger,
         fetchImpl,
         reconnectDelayMs: 10_000,
@@ -2089,6 +2252,7 @@ test("RcsListener rejects malformed backfill page envelopes without completing o
     const privateCanary = "PRIVATE_RCS_PAGE_CANARY_70be";
     const conversation = {
         conversationID: "page-conv",
+        providerEpoch: PROVIDER_EPOCH,
         type: "RCS",
         name: "Page",
         participants: ["+1555"],
@@ -2150,6 +2314,7 @@ test("RcsListener rejects malformed backfill page envelopes without completing o
     let additiveReads = 0;
     const validPage: Record<string, unknown> = {
         messages: [validMessage],
+        providerEpoch: PROVIDER_EPOCH,
         cursor: "opaque?+/="
     };
     Object.defineProperty(validPage, "unrelated", {
@@ -2191,7 +2356,10 @@ test("RcsListener rejects malformed backfill page envelopes without completing o
             return { ok: true, json: async () => validPage } as unknown as Response;
         }
         await releaseFinalPage.promise;
-        return { ok: true, json: async () => ({ messages: [] }) } as unknown as Response;
+        return {
+            ok: true,
+            json: async () => ({ messages: [], providerEpoch: PROVIDER_EPOCH })
+        } as unknown as Response;
     }) as unknown as typeof fetch;
     const listener = new RcsListener({
         ...VERIFIED_PHONE_EPOCH,
@@ -2264,6 +2432,7 @@ test("RcsListener rejects malformed backfill reactions before persistence and re
     const privateCanary = "PRIVATE_BACKFILL_REACTION_CANARY";
     const conversation = {
         conversationID: "reaction-conv",
+        providerEpoch: PROVIDER_EPOCH,
         type: "RCS",
         name: "Reaction",
         participants: ["+1555"],
@@ -2321,7 +2490,10 @@ test("RcsListener rejects malformed backfill reactions before persistence and re
         pageCalls += 1;
         return {
             ok: true,
-            json: async () => ({ messages: [pageCalls === 1 ? malformedMessage : validMessage] })
+            json: async () => ({
+                messages: [pageCalls === 1 ? malformedMessage : validMessage],
+                providerEpoch: PROVIDER_EPOCH
+            })
         } as unknown as Response;
     }) as unknown as typeof fetch;
     const listener = new RcsListener({
@@ -2377,6 +2549,7 @@ test("RcsListener leaves a failed backfill page retryable before cursor or compl
     };
     const conversation = {
         conversationID: RCS_PRIVATE_LOG_CANARIES[2],
+        providerEpoch: PROVIDER_EPOCH,
         type: RCS_PRIVATE_LOG_CANARIES[12],
         name: RCS_PRIVATE_LOG_CANARIES[4],
         participants: [RCS_PRIVATE_LOG_CANARIES[3]],
@@ -2424,7 +2597,8 @@ test("RcsListener leaves a failed backfill page retryable before cursor or compl
         return {
             ok: true,
             json: async () => ({
-                messages: [backfillMessage(failedId), backfillMessage(storedId)]
+                messages: [backfillMessage(failedId), backfillMessage(storedId)],
+                providerEpoch: PROVIDER_EPOCH
             })
         } as unknown as Response;
     }) as unknown as typeof fetch;
@@ -2487,6 +2661,7 @@ test("RcsListener conversation backfill failures omit conversation, cursor, URL,
     const capture = makeRcsLogCapture();
     const conversation = {
         conversationID: RCS_PRIVATE_LOG_CANARIES[2],
+        providerEpoch: PROVIDER_EPOCH,
         type: RCS_PRIVATE_LOG_CANARIES[12],
         name: RCS_PRIVATE_LOG_CANARIES[4],
         participants: [RCS_PRIVATE_LOG_CANARIES[3]],
@@ -2565,6 +2740,7 @@ test("RcsListener: a hung backfill page times out instead of wedging the whole s
 
     const conv = (id: string) => ({
         conversationID: id,
+        providerEpoch: PROVIDER_EPOCH,
         type: "RCS",
         name: id,
         participants: ["+15551234567"],
@@ -2600,7 +2776,10 @@ test("RcsListener: a hung backfill page times out instead of wedging the whole s
                 });
             });
         }
-        return { ok: true, json: async () => ({ messages: [] }) } as unknown as Response;
+        return {
+            ok: true,
+            json: async () => ({ messages: [], providerEpoch: PROVIDER_EPOCH })
+        } as unknown as Response;
     }) as unknown as typeof fetch;
 
     const listener = new RcsListener({
@@ -2653,6 +2832,7 @@ test("RcsListener drains a ready snapshot queued behind an active backfill", asy
     const releaseFirstPage = deferred();
     const conv = (conversationID: string) => ({
         conversationID,
+        providerEpoch: PROVIDER_EPOCH,
         type: "RCS",
         name: conversationID,
         participants: ["+15551234567"],
@@ -2696,7 +2876,10 @@ test("RcsListener drains a ready snapshot queued behind an active backfill", asy
                 firstPageStarted.resolve();
                 await releaseFirstPage.promise;
             }
-            return { ok: true, json: async () => ({ messages: [] }) } as unknown as Response;
+            return {
+                ok: true,
+                json: async () => ({ messages: [], providerEpoch: PROVIDER_EPOCH })
+            } as unknown as Response;
         } finally {
             activePages -= 1;
         }
@@ -2747,6 +2930,7 @@ test("RcsListener preserves an empty backfill page cursor for a later ready", as
         conversations: [
             {
                 conversationID,
+                providerEpoch: PROVIDER_EPOCH,
                 type: "RCS",
                 name: "Empty page cursor",
                 participants: ["+15551234567"],
@@ -2779,7 +2963,10 @@ test("RcsListener preserves an empty backfill page cursor for a later ready", as
         pageUrls.push(new URL(requestUrl));
         return {
             ok: true,
-            json: async () => (pageUrls.length === 1 ? { messages: [], cursor: "next-empty-page" } : { messages: [] })
+            json: async () =>
+                pageUrls.length === 1
+                    ? { messages: [], cursor: "next-empty-page", providerEpoch: PROVIDER_EPOCH }
+                    : { messages: [], providerEpoch: PROVIDER_EPOCH }
         } as unknown as Response;
     }) as unknown as typeof fetch;
 
@@ -2826,6 +3013,7 @@ test("RcsListener retries one coalesced active duplicate after backfill failure"
     const conversationID = "active-retry";
     const conversation = {
         conversationID,
+        providerEpoch: PROVIDER_EPOCH,
         type: "RCS",
         name: "Active retry",
         participants: ["+15551234567"],
@@ -2872,7 +3060,11 @@ test("RcsListener retries one coalesced active duplicate after backfill failure"
                 await releaseFailedPage.promise;
                 return { ok: false, status: 500, body: null } as unknown as Response;
             }
-            return { ok: true, status: 200, json: async () => ({ messages: [] }) } as unknown as Response;
+            return {
+                ok: true,
+                status: 200,
+                json: async () => ({ messages: [], providerEpoch: PROVIDER_EPOCH })
+            } as unknown as Response;
         } finally {
             activePages -= 1;
         }
@@ -2954,6 +3146,7 @@ test("RcsListener pause drains a pre-unpair backfill and rejects its stale compl
                     {
                         messageID: "late-backfill",
                         conversationID: "pause-conv",
+                        providerEpoch: PROVIDER_EPOCH,
                         sender: "+1555",
                         senderIsMe: false,
                         text: "MUST_NOT_REPOPULATE",
@@ -2964,7 +3157,8 @@ test("RcsListener pause drains a pre-unpair backfill and rejects its stale compl
                         isOld: true,
                         attachments: []
                     }
-                ]
+                ],
+                providerEpoch: PROVIDER_EPOCH
             })
         } as unknown as Response;
     }) as unknown as typeof fetch;

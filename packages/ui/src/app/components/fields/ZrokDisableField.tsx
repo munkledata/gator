@@ -15,7 +15,7 @@ export interface ZrokDisableFieldProps {
 
 const CONFIRMATION_MESSAGE =
     'Are you sure you want to stop the Zrok share and switch the connection mode to LAN URL? ' +
-    'This does not remove the local Zrok profile or any legacy credential already stored by Gator.';
+    'This does not remove the local Zrok profile or any old remote reservation. Clean those up separately.';
 const DISABLE_ERROR =
     'The switch to LAN URL mode could not be confirmed. Zrok may already be stopped. ' +
     'Review the settings before trying again.';
@@ -153,7 +153,8 @@ export const ZrokDisableField = ({ helpText }: ZrokDisableFieldProps): React.JSX
                             : 'Open this dashboard in the Gator desktop app to switch the Zrok share to LAN.'
                     : (helpText ?? (
                           <Text span>
-                              Stop Gator&apos;s share without changing the Zrok profile enrolled on this Mac.
+                              Stop Gator&apos;s current share. Clean up the local profile and any old remote
+                              reservation separately.
                           </Text>
                       ))}
             </Text>

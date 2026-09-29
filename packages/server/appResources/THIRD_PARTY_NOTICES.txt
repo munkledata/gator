@@ -32,8 +32,8 @@ BlueBubblesHelper 0.0.20 (Messages helper)
 License: Apache-2.0
 Packaged license: licenses/bluebubbles-helper-Apache-2.0.txt
 Historical upstream: https://github.com/BlueBubblesApp/bluebubbles-helper.git
-Exact source checkpoint: provenance/bluebubbles-helper/bluebubbles-helper-4a18c827e56027428ac5371c76369b6bbca3e939.bundle
-Signed binary SHA-256: 75fee2fe775ca4966450e92d1a0fd54846d9bf360e4db7f2af2312a6e24e9521
+Exact source checkpoint: provenance/bluebubbles-helper/bluebubbles-helper-6ac7253597044d556feed0872971e98ff000be43.bundle
+Signed binary SHA-256: a879c7eda40d28131f9b2d397fd8b4019a346f7772c741aa032d2bf83ed7492c
 
 Only the reviewed macOS Messages helper built from this exact source revision is included. The
 FaceTime helper and all historical helper binaries are excluded from the application package.
@@ -44,11 +44,16 @@ attachment. The prior replacement added a separately gated, exact-target classic
 That reaction path and read-only account status have since passed separate local acceptance gates.
 This source-reviewed and signed replacement includes vetted send-from-alias changes, bounded typing
 start/stop and incoming typing events, narrow voice attachment upload, fail-closed read-state
-acknowledgement, and a bounded macOS 27 STOP confirmation. Alias mutation remains off. Read-state is
+acknowledgement, and a bounded macOS 27 STOP confirmation. Alias mutation is enabled only behind
+its separate vetted live gate. Read-state is
 enabled only behind its separate exact-target live gate and has passed local packaged-Mac/Samsung
-state acceptance; typing retains its separate peer-visible exchange gate. It does not establish Developer-ID or
-Play-installed release acceptance. Broad helper mutations, general helper events, FaceTime, and
-public reinjection remain disabled.
+state acceptance; typing retains its separate peer-visible exchange gate. The replacement also
+contains the independently gated contact-card and exact-part-zero plain-text reply commands. The
+reply command rejects whitespace-only or NUL-containing text and Boolean values masquerading as
+part zero. It passed local packaged-Mac and physical-Samsung development-client acceptance on
+2026-09-25 with one send and no retry; the phone showed the quoted original and Delivered. It does
+not establish Developer-ID or Play-installed release acceptance. Broad helper mutations, general helper events,
+FaceTime, and public reinjection remain disabled.
 
 CocoaAsyncSocket 7.6.5
 ----------------------

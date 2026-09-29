@@ -1,10 +1,7 @@
 import { types as utilTypes } from "node:util";
 import { isBoundedRcsPhoneId } from "@bluebubbles/admin-contract";
-import type {
-    RcsSidecarAttachment,
-    RcsSidecarMessage,
-    RcsSidecarReaction
-} from "./rcsTypes";
+import type { RcsSidecarAttachment, RcsSidecarMessage, RcsSidecarReaction } from "./rcsTypes";
+import { isRcsProviderEpoch } from "./rcsProviderIdentity";
 
 const RCS_MESSAGE_TYPES: ReadonlySet<string> = new Set(["SMS", "MMS", "RCS"]);
 const RCS_MESSAGE_STATUSES: ReadonlySet<string> = new Set([
@@ -59,9 +56,7 @@ function classifyAttachment(value: unknown): RcsSidecarAttachment | undefined {
     if (
         !sizeBytes ||
         (sizeBytes.present &&
-            (typeof sizeBytes.value !== "number" ||
-                !Number.isSafeInteger(sizeBytes.value) ||
-                sizeBytes.value < 0))
+            (typeof sizeBytes.value !== "number" || !Number.isSafeInteger(sizeBytes.value) || sizeBytes.value < 0))
     ) {
         return undefined;
     }
@@ -79,15 +74,14 @@ function classifyAttachment(value: unknown): RcsSidecarAttachment | undefined {
 }
 
 /** Validate and detach the message fields admitted by the RCS persistence boundary. */
-export function classifyRcsSidecarMessageCore(
-    value: unknown
-): ClassifiedRcsSidecarMessageCore | undefined {
+export function classifyRcsSidecarMessageCore(value: unknown): ClassifiedRcsSidecarMessageCore | undefined {
     try {
         const record = plainRecord(value);
         if (!record) return undefined;
 
         const messageID = ownDataValue(record, "messageID");
         const conversationID = ownDataValue(record, "conversationID");
+        const providerEpoch = ownDataValue(record, "providerEpoch");
         const sender = ownDataValue(record, "sender");
         const senderIsMe = ownDataValue(record, "senderIsMe");
         const text = ownDataValue(record, "text");
@@ -103,11 +97,10 @@ export function classifyRcsSidecarMessageCore(
         if (!messageID?.present || typeof messageID.value !== "string" || messageID.value.length === 0) {
             return undefined;
         }
-        if (
-            !conversationID?.present ||
-            typeof conversationID.value !== "string" ||
-            conversationID.value.length === 0
-        ) {
+        if (!conversationID?.present || typeof conversationID.value !== "string" || conversationID.value.length === 0) {
+            return undefined;
+        }
+        if (!providerEpoch || (providerEpoch.present && !isRcsProviderEpoch(providerEpoch.value))) {
             return undefined;
         }
         if (!sender?.present || typeof sender.value !== "string") return undefined;
@@ -129,19 +122,11 @@ export function classifyRcsSidecarMessageCore(
         }
         if (!statusRaw?.present || typeof statusRaw.value !== "string") return undefined;
         if (!tmpID || (tmpID.present && typeof tmpID.value !== "string")) return undefined;
-        if (
-            !phoneID ||
-            (phoneID.present &&
-                (!isBoundedRcsPhoneId(phoneID.value) || phoneID.value.length === 0))
-        ) {
+        if (!phoneID || (phoneID.present && (!isBoundedRcsPhoneId(phoneID.value) || phoneID.value.length === 0))) {
             return undefined;
         }
         if (!isOld?.present || typeof isOld.value !== "boolean") return undefined;
-        if (
-            !attachments?.present ||
-            !Array.isArray(attachments.value) ||
-            utilTypes.isProxy(attachments.value)
-        ) {
+        if (!attachments?.present || !Array.isArray(attachments.value) || utilTypes.isProxy(attachments.value)) {
             return undefined;
         }
 
@@ -157,6 +142,7 @@ export function classifyRcsSidecarMessageCore(
         return {
             messageID: messageID.value,
             conversationID: conversationID.value,
+            ...(providerEpoch.present ? { providerEpoch: providerEpoch.value as string } : {}),
             sender: sender.value,
             senderIsMe: senderIsMe.value,
             text: text.value,
@@ -175,9 +161,7 @@ export function classifyRcsSidecarMessageCore(
 }
 
 /** Validate and detach the optional full reaction snapshot carried beside a message. */
-export function classifyRcsSidecarReactionSnapshot(
-    value: unknown
-): ClassifiedRcsSidecarReactionSnapshot | undefined {
+export function classifyRcsSidecarReactionSnapshot(value: unknown): ClassifiedRcsSidecarReactionSnapshot | undefined {
     try {
         const record = plainRecord(value);
         if (!record) return undefined;

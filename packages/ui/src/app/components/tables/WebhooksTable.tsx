@@ -1,4 +1,5 @@
 import React from 'react';
+import { isPublicHttpsUrl } from '@bluebubbles/admin-contract';
 import { ActionIcon, Group, Table, Text, Tooltip } from '@mantine/core';
 import { AiOutlineEdit, FiTrash } from 'app/components/UiIcon';
 import type { WebhookItem } from '../../utils/WebhooksApi';
@@ -14,7 +15,7 @@ export const WebhooksTable = ({
     onEdit?: (webhook: WebhookItem) => void;
     onDelete?: (webhook: WebhookItem) => void;
 }): React.JSX.Element => (
-    <TableScrollRegion label='Webhooks table'>
+    <TableScrollRegion label="Webhooks table">
         <Table>
             <Table.Caption>
                 These callbacks receive Gator events. Last Used is approximate and does not prove receipt.
@@ -31,10 +32,16 @@ export const WebhooksTable = ({
             <Table.Tbody>
                 {webhooks.map(item => (
                     <Table.Tr key={item.id}>
-                        <Table.Td>{item.url}</Table.Td>
                         <Table.Td>
-                            {item.events.map(webhookEventValueToLabel).join(', ')}
+                            <Text>{item.url}</Text>
+                            {!isPublicHttpsUrl(item.url) ? (
+                                <Text size="xs" fw={600}>
+                                    Delivery blocked by current policy. Edit to a public HTTPS URL or delete this legacy
+                                    webhook.
+                                </Text>
+                            ) : null}
                         </Table.Td>
+                        <Table.Td>{item.events.map(webhookEventValueToLabel).join(', ')}</Table.Td>
                         <Table.Td>
                             <Text>{item.secretConfigured ? 'Configured' : 'Not configured'}</Text>
                         </Table.Td>

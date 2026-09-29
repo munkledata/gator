@@ -5,7 +5,7 @@ import { TimeframeDropdownField } from "./TimeframeDropdownField";
 afterEach(cleanup);
 
 describe("TimeframeDropdownField", () => {
-    test("renders all five truthful calendar ranges", () => {
+    test("renders every truthful calendar range", () => {
         renderWithProviders(<TimeframeDropdownField selectedRange="30-days" />);
 
         for (const label of [
@@ -13,6 +13,7 @@ describe("TimeframeDropdownField", () => {
             "Today",
             "Last 7 Calendar Days",
             "Last 30 Calendar Days",
+            "Last 180 Calendar Days",
             "Last 365 Calendar Days"
         ]) {
             expect(screen.getByRole("option", { name: label })).toBeInTheDocument();
@@ -20,8 +21,8 @@ describe("TimeframeDropdownField", () => {
     });
 
     test("reflects the selected range", () => {
-        renderWithProviders(<TimeframeDropdownField selectedRange="365-days" />);
-        expect(screen.getByRole("combobox", { name: "Statistics timeframe" })).toHaveValue("365-days");
+        renderWithProviders(<TimeframeDropdownField selectedRange="180-days" />);
+        expect(screen.getByRole("combobox", { name: "Statistics timeframe" })).toHaveValue("180-days");
     });
 
     test("returns the validated wire enum value selected by the user", async () => {

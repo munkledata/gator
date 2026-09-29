@@ -719,60 +719,71 @@ test("every log/report retrieval and stream stays on the trusted local-admin bou
         node => ts.isClassDeclaration(node) && node.name?.text === "ApiClient"
     );
     assert.equal(apiClientClasses.length, 1);
-    const onMethod = apiClientClasses[0].members.find(
-        member => ts.isMethodDeclaration(member) && propertyName(member.name) === "on"
-    );
-    assert.ok(onMethod && ts.isMethodDeclaration(onMethod) && onMethod.body);
-    const packagedLogBranches = collect(
-        onMethod.body,
-        node =>
-            ts.isIfStatement(node) &&
-            collect(
-                node.expression,
-                candidate =>
-                    ts.isBinaryExpression(candidate) &&
-                    candidate.operatorToken.kind === ts.SyntaxKind.EqualsEqualsEqualsToken &&
-                    ts.isIdentifier(candidate.left) &&
-                    candidate.left.text === "event" &&
-                    candidate.right.getText(apiClient.ast) === "AdminDashboardEvents.newLog.name"
-            ).length === 1
-    );
-    assert.equal(packagedLogBranches.length, 1, "packaged live logs must have one shared-contract branch");
-    const packagedLogBranch = packagedLogBranches[0];
-    assert.equal(
-        collect(
-            packagedLogBranch.expression,
+    const assertClosedLogSubscription = (methodName, bridgeMethod) => {
+        const method = apiClientClasses[0].members.find(
+            member => ts.isMethodDeclaration(member) && propertyName(member.name) === methodName
+        );
+        assert.ok(method && ts.isMethodDeclaration(method) && method.body);
+        const logBranches = collect(
+            method.body,
             node =>
-                ts.isBinaryExpression(node) &&
-                node.operatorToken.kind === ts.SyntaxKind.ExclamationEqualsEqualsToken &&
-                ts.isTypeOfExpression(node.left) &&
-                ts.isIdentifier(node.left.expression) &&
-                node.left.expression.text === "window" &&
-                ts.isStringLiteral(node.right) &&
-                node.right.text === "undefined"
-        ).length,
-        1,
-        "the packaged branch must remain safe outside a browser"
-    );
-    assert.equal(
-        collect(packagedLogBranch.expression, node => node.getText(apiClient.ast) === "window.bbShell").length,
-        1,
-        "the dedicated branch must require the closed preload bridge"
-    );
-    assert.ok(ts.isBlock(packagedLogBranch.thenStatement));
-    assert.equal(packagedLogBranch.thenStatement.statements.length, 2);
-    const [subscribeStatement, returnStatement] = packagedLogBranch.thenStatement.statements;
-    assert.ok(
-        ts.isExpressionStatement(subscribeStatement) &&
-            ts.isCallExpression(subscribeStatement.expression) &&
-            subscribeStatement.expression.expression.getText(apiClient.ast) === "window.bbShell.onLog" &&
-            subscribeStatement.expression.arguments.length === 1 &&
-            ts.isIdentifier(subscribeStatement.expression.arguments[0]) &&
-            subscribeStatement.expression.arguments[0].text === "cb" &&
-            ts.isReturnStatement(returnStatement) &&
-            returnStatement.expression === undefined,
-        "packaged live logs must subscribe through preload and return before Socket.IO"
-    );
+                ts.isIfStatement(node) &&
+                collect(
+                    node.expression,
+                    candidate =>
+                        ts.isBinaryExpression(candidate) &&
+                        candidate.operatorToken.kind === ts.SyntaxKind.EqualsEqualsEqualsToken &&
+                        ts.isIdentifier(candidate.left) &&
+                        candidate.left.text === "event" &&
+                        candidate.right.getText(apiClient.ast) === "AdminDashboardEvents.newLog.name"
+                ).length === 1
+        );
+        assert.equal(logBranches.length, 1, `${methodName} must have one shared-contract new-log branch`);
+        const logBranch = logBranches[0];
+        assert.equal(
+            collect(logBranch.expression, node => node.getText(apiClient.ast) === "window.bbShell").length,
+            0,
+            `${methodName} must classify new-log before testing for the Electron bridge`
+        );
+        assert.ok(ts.isBlock(logBranch.thenStatement));
+        assert.equal(logBranch.thenStatement.statements.length, 2);
+        const [bridgeGuard, returnStatement] = logBranch.thenStatement.statements;
+        assert.ok(ts.isIfStatement(bridgeGuard));
+        assert.equal(
+            collect(
+                bridgeGuard.expression,
+                node =>
+                    ts.isBinaryExpression(node) &&
+                    node.operatorToken.kind === ts.SyntaxKind.ExclamationEqualsEqualsToken &&
+                    ts.isTypeOfExpression(node.left) &&
+                    ts.isIdentifier(node.left.expression) &&
+                    node.left.expression.text === "window" &&
+                    ts.isStringLiteral(node.right) &&
+                    node.right.text === "undefined"
+            ).length,
+            1,
+            `${methodName} preload access must remain safe outside a browser`
+        );
+        assert.equal(
+            collect(bridgeGuard.expression, node => node.getText(apiClient.ast) === "window.bbShell").length,
+            1,
+            `${methodName} must require the closed preload bridge`
+        );
+        const bridgeCalls = collect(
+            bridgeGuard.thenStatement,
+            node =>
+                ts.isCallExpression(node) && node.expression.getText(apiClient.ast) === `window.bbShell.${bridgeMethod}`
+        );
+        assert.equal(bridgeCalls.length, 1);
+        assert.equal(bridgeCalls[0].arguments.length, 1);
+        assert.ok(ts.isIdentifier(bridgeCalls[0].arguments[0]) && bridgeCalls[0].arguments[0].text === "cb");
+        assert.ok(
+            ts.isReturnStatement(returnStatement) && returnStatement.expression === undefined,
+            `${methodName} must return for new-log even when no preload bridge exists`
+        );
+    };
+    assertClosedLogSubscription("on", "onLog");
+    assertClosedLogSubscription("off", "offLog");
     const dashboardContracts = parse(path.join(root, "packages/admin-contract/src/routes.ts"));
     const frozenEvents = variableInitializer(dashboardContracts, "AdminDashboardEvents");
     assert.ok(
@@ -942,7 +953,7 @@ test("every log/report retrieval and stream stays on the trusted local-admin bou
     }
     assert.deepEqual(
         returnedMaintenanceStates.sort(),
-        ["scheduling-active", "scheduling-inactive", "storage-unavailable"],
+        ["maintenance-failed", "scheduling-active", "scheduling-inactive", "storage-unavailable"],
         "maintenance health may expose only fixed aggregate lifecycle states"
     );
     assert.equal(

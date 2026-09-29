@@ -1078,8 +1078,12 @@ test("the real backend composes host-owned Message Backup and Statistics through
                 range: "all-time",
                 after: null,
                 messageCount: 1,
+                chatCount: 1,
+                handleCount: 0,
+                attachmentCount: 1,
                 imageCount: 1,
                 videoCount: 0,
+                locationCount: 0,
                 topGroup: "Synthetic Backup",
                 bestFriend: "N/A"
             }
@@ -1244,6 +1248,29 @@ test("the real backend composes host-owned Message Backup and Statistics through
     }
 });
 
+test("real backend server-info advertises RCS attempt ownership from its durable send ledger", async () => {
+    let host: TestBackendHost | null = null;
+    let ownedRoot: string | undefined;
+
+    try {
+        host = await TestBackendHost.create({ messageBackupFixture: true });
+        ownedRoot = host.userDataPath;
+        const response = await host.fetch("/api/v1/server/info");
+        assert.equal(response.status, 200);
+        const envelope = (await response.json()) as {
+            data: { supports_rcs_send_attempt_ownership?: boolean };
+        };
+        assert.equal(
+            envelope.data.supports_rcs_send_attempt_ownership,
+            true,
+            "the production composition derives attempt ownership from its SQLite-backed send ledger"
+        );
+    } finally {
+        await host?.close();
+        if (ownedRoot) assert.equal(fs.existsSync(ownedRoot), false, "host cleanup removes its full root");
+    }
+});
+
 test("real backend message reads and actions preserve HTTP and Socket.IO parity without live dispatch", async () => {
     type AdapterCase = {
         operation: OperationDescriptor;
@@ -1254,6 +1281,7 @@ test("real backend message reads and actions preserve HTTP and Socket.IO parity 
 
     const rcsChatGuid = "RCS;-;test-no-dispatch";
     const encodedRcsChatGuid = encodeURIComponent(rcsChatGuid);
+    const rcsProviderEpoch = `gpe1_${"A".repeat(43)}`;
     const syntheticChatGuid = "iMessage;-;synthetic-backup";
     const encodedSyntheticChatGuid = encodeURIComponent(syntheticChatGuid);
     const syntheticMessageGuid = "synthetic-message";
@@ -1463,8 +1491,18 @@ test("real backend message reads and actions preserve HTTP and Socket.IO parity 
             {
                 operation: { name: "new-chat", method: "POST", path: "/api/v1/chat/new" },
                 url: "/api/v1/chat/new",
-                httpInput: { addresses: ["+15550000000"], message: "must not send", service: "RCS" },
-                socketInput: { addresses: ["+15550000000"], message: "must not send", service: "RCS" }
+                httpInput: {
+                    addresses: ["+15550000000"],
+                    message: "must not send",
+                    service: "RCS",
+                    providerEpoch: rcsProviderEpoch
+                },
+                socketInput: {
+                    addresses: ["+15550000000"],
+                    message: "must not send",
+                    service: "RCS",
+                    providerEpoch: rcsProviderEpoch
+                }
             },
             {
                 operation: {
@@ -1555,31 +1593,6 @@ test("real backend message reads and actions preserve HTTP and Socket.IO parity 
                 detail: "This action is not supported for RCS."
             },
             {
-                operation: { name: "rename-chat", method: "PUT", path: "/api/v1/chat/:guid" },
-                url: `/api/v1/chat/${encodedRcsChatGuid}`,
-                httpInput: { displayName: "must not rename" },
-                socketInput: { guid: rcsChatGuid, displayName: "must not rename" },
-                detail: "This action is not supported for RCS."
-            },
-            {
-                operation: {
-                    name: "update-participant",
-                    method: "POST",
-                    path: "/api/v1/chat/:guid/participant/:action"
-                },
-                url: `/api/v1/chat/${encodedRcsChatGuid}/participant/add`,
-                httpInput: { address: "+15550000000" },
-                socketInput: { guid: rcsChatGuid, action: "add", address: "+15550000000" },
-                detail: "This action is not supported for RCS."
-            },
-            {
-                operation: { name: "leave-chat", method: "POST", path: "/api/v1/chat/:guid/leave" },
-                url: `/api/v1/chat/${encodedRcsChatGuid}/leave`,
-                httpInput: {},
-                socketInput: { guid: rcsChatGuid },
-                detail: "This action is not supported for RCS."
-            },
-            {
                 operation: {
                     name: "remove-group-icon",
                     method: "DELETE",
@@ -1610,9 +1623,6 @@ test("real backend message reads and actions preserve HTTP and Socket.IO parity 
                 "mark-chat-unread",
                 "edit-message",
                 "unsend-message",
-                "rename-chat",
-                "update-participant",
-                "leave-chat",
                 "remove-group-icon",
                 "delete-chat",
                 "delete-message"

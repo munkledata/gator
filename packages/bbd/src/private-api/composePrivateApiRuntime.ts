@@ -22,14 +22,52 @@ import { HelperIMessageNewChatCreator } from "./IMessageNewChatCreator";
 import { HelperIMessageAttachmentUploader } from "./IMessageAttachmentUploader";
 import { HelperIMessageVoiceUploader } from "./IMessageVoiceUploader";
 import { HelperIMessageReactionSender } from "./IMessageReactionSender";
+import { HelperIMessageContactSender } from "./IMessageContactSender";
+import { HelperIMessageReplySender } from "./IMessageReplySender";
+import { HelperIMessageLocationSender } from "./IMessageLocationSender";
 import { HelperIMessageAccountStatusReader, type IMessageAccountStatusReader } from "./IMessageAccountStatusReader";
 import { HelperIMessageAliasChanger, type IMessageAliasChanger } from "./IMessageAliasChanger";
 import { HelperIMessageReadStateSender, type IMessageReadStateSender } from "./IMessageReadStateSender";
 import { HelperIMessageTypingSender, type IMessageTypingSender } from "./IMessageTypingSender";
 import { IMessageTypingEventSource } from "./IMessageTypingEventSource";
+import { HelperIMessageEditSender, type IMessageEditSender } from "./IMessageEditSender";
+import { HelperIMessageUnsendSender, type IMessageUnsendSender } from "./IMessageUnsendSender";
+import {
+    HelperIMessageRemoteDeleteSender,
+    type IMessageRemoteDeleteSender
+} from "./IMessageRemoteDeleteSender";
+import { HelperIMessageEffectSender, type IMessageEffectSender } from "./IMessageEffectSender";
+import { HelperIMessageMentionSender, type IMessageMentionSender } from "./IMessageMentionSender";
+import { HelperIMessageFormattedSender, type IMessageFormattedSender } from "./IMessageFormattedSender";
+import { HelperIMessageGroupRenameSender, type IMessageGroupRenameSender } from "./IMessageGroupRenameSender";
+import { HelperIMessageGroupPhotoSender, type IMessageGroupPhotoSender } from "./IMessageGroupPhotoSender";
+import {
+    HelperIMessageGroupParticipantAdder,
+    type IMessageGroupParticipantAdder
+} from "./IMessageGroupParticipantAdder";
+import {
+    HelperIMessageGroupParticipantRemover,
+    type IMessageGroupParticipantRemover
+} from "./IMessageGroupParticipantRemover";
+import { HelperIMessageGroupLeaver, type IMessageGroupLeaver } from "./IMessageGroupLeaver";
+import {
+    HelperFaceTimeCallAnswerer,
+    HelperFaceTimeCallLeaver,
+    type FaceTimeCallAnswerer,
+    type FaceTimeCallLeaver
+} from "./FaceTimeCallController";
+import { HelperFaceTimeCallStarter, type FaceTimeCallStarter } from "./FaceTimeCallStarter";
+import { HelperFaceTimeLinkCreator, type FaceTimeLinkCreator } from "./FaceTimeLinkCreator";
 
 export interface VerifiedMessagesHelper {
     /** Exact absolute path admitted by Electron's immutable native-manifest generation. */
+    path: string;
+    /** Digest returned by that same strict helper verification. */
+    sha256: string;
+}
+
+export interface VerifiedFaceTimeNarrowHelper {
+    /** Exact absolute path admitted by Electron's future immutable narrow FaceTime helper entry. */
     path: string;
     /** Digest returned by that same strict helper verification. */
     sha256: string;
@@ -51,6 +89,8 @@ export interface PrivateApiRuntimeCompositionOptions {
     attachmentStagingDirectory?: string;
     /** Omitted outside the Electron trust boundary; a path without its verified digest is unusable. */
     verifiedMessagesHelper?: VerifiedMessagesHelper;
+    /** Omitted until a distinct, strictly verified FaceTime helper artifact is packaged. */
+    verifiedFaceTimeNarrowHelper?: VerifiedFaceTimeNarrowHelper;
     /** Test-only OS process seam. Production always uses the real macOS runner. */
     helperProcessRunner?: HelperProcessRunner;
     /** Default-off admission gate. A verified helper alone never enables message creation. */
@@ -67,6 +107,12 @@ export interface PrivateApiRuntimeCompositionOptions {
     enableIMessageReactions?: boolean;
     /** Default-off scheduler gate; borrows only the already admitted narrow file command. */
     enableIMessageScheduledAttachment?: boolean;
+    /** Default-off contact gate; admits only the dedicated generated-vCard helper command. */
+    enableIMessageContact?: boolean;
+    /** Default-off reply gate; admits only one plain-text part-zero reply to a proven existing message. */
+    enableIMessageReplies?: boolean;
+    /** Default-off location gate; admits only a server-generated canonical location card. */
+    enableIMessageLocation?: boolean;
     /** Default-off admission gate for the fixed, read-only account-status helper command. */
     enableIMessageAccountStatus?: boolean;
     /** Default-off admission gate for the fixed, vetted send-from-alias mutation. */
@@ -75,6 +121,36 @@ export interface PrivateApiRuntimeCompositionOptions {
     enableIMessageTyping?: boolean;
     /** Default-off admission gate for existing one-to-one iMessage read/unread state. */
     enableIMessageReadState?: boolean;
+    /** Default-off admission gate for one recent, sent, part-zero plain-text iMessage edit. */
+    enableIMessageEdit?: boolean;
+    /** Default-off admission gate for one recent, sent, part-zero plain-text iMessage unsend. */
+    enableIMessageUnsend?: boolean;
+    /** Default-off source gate for deleting one exact whole message from Mac Messages history. */
+    enableIMessageRemoteDelete?: boolean;
+    /** Default-off admission gate for one allowlisted plain-text expressive iMessage send. */
+    enableIMessageEffects?: boolean;
+    /** Default-off admission gate for one bounded mention send to an exact existing iMessage group. */
+    enableIMessageMentions?: boolean;
+    /** Default-off admission gate for bounded formatting in one exact one-to-one iMessage chat. */
+    enableIMessageFormattedMessages?: boolean;
+    /** Default-off admission gate for one exact existing iMessage group rename. */
+    enableIMessageGroupRename?: boolean;
+    /** Default-off admission gate for exact-group photo set/remove commands. */
+    enableIMessageGroupPhoto?: boolean;
+    /** Default-off admission gate for adding one proven non-local participant to an exact group. */
+    enableIMessageGroupParticipantAdd?: boolean;
+    /** Default-off admission gate for removing one proven non-local participant from an exact group. */
+    enableIMessageGroupParticipantRemove?: boolean;
+    /** Default-off admission gate for leaving one exact existing iMessage group. */
+    enableIMessageGroupLeave?: boolean;
+    /** Default-off source gate for the dedicated plain FaceTime-link command. */
+    enableFaceTimeLinkCreation?: boolean;
+    /** Default-off source gate for the dedicated one-target FaceTime call-start command. */
+    enableFaceTimeCallStart?: boolean;
+    /** Default-off source gate for answering one exact FaceTime call. */
+    enableFaceTimeCallAnswer?: boolean;
+    /** Default-off source gate for leaving one exact FaceTime call. */
+    enableFaceTimeCallLeave?: boolean;
     appleScriptRunner?: AppleScriptRunner;
     logger: Logger;
 }
@@ -87,6 +163,21 @@ export interface PrivateApiRuntimeComposition {
     imessageAccountStatus: IMessageAccountStatusReader;
     imessageAliasChanger: IMessageAliasChanger;
     imessageReadStateSender: IMessageReadStateSender;
+    imessageEditSender: IMessageEditSender;
+    imessageUnsendSender: IMessageUnsendSender;
+    imessageRemoteDeleteSender: IMessageRemoteDeleteSender;
+    imessageEffectSender: IMessageEffectSender;
+    imessageMentionSender: IMessageMentionSender;
+    imessageFormattedSender: IMessageFormattedSender;
+    imessageGroupRenameSender: IMessageGroupRenameSender;
+    imessageGroupPhotoSender: IMessageGroupPhotoSender;
+    imessageGroupParticipantAdder: IMessageGroupParticipantAdder;
+    imessageGroupParticipantRemover: IMessageGroupParticipantRemover;
+    imessageGroupLeaver: IMessageGroupLeaver;
+    faceTimeLinkCreator: FaceTimeLinkCreator;
+    faceTimeCallStarter: FaceTimeCallStarter;
+    faceTimeCallAnswerer: FaceTimeCallAnswerer;
+    faceTimeCallLeaver: FaceTimeCallLeaver;
     imessageTypingSender: IMessageTypingSender;
     /** Only the normalized, gated typing event; not the raw availability transport. */
     imessageTypingEvents: Pick<PrivateApiTransport, "onEvent">;
@@ -94,6 +185,17 @@ export interface PrivateApiRuntimeComposition {
     supportsIMessageAccountStatus(): boolean;
     supportsIMessageAliasChange(): boolean;
     supportsIMessageReadState(): boolean;
+    supportsIMessageEdit(): boolean;
+    supportsIMessageUnsend(): boolean;
+    supportsIMessageRemoteDelete(): boolean;
+    supportsIMessageEffects(): boolean;
+    supportsIMessageMentions(): boolean;
+    supportsIMessageFormattedMessages(): boolean;
+    supportsIMessageGroupRename(): boolean;
+    supportsIMessageGroupPhoto(): boolean;
+    supportsIMessageGroupParticipantAdd(): boolean;
+    supportsIMessageGroupParticipantRemove(): boolean;
+    supportsIMessageGroupLeave(): boolean;
     supportsIMessageTyping(): boolean;
     supportsIMessageNewChat(): boolean;
     supportsIMessageAttachmentUpload(): boolean;
@@ -102,10 +204,17 @@ export interface PrivateApiRuntimeComposition {
     supportsIMessageAttachmentCaptionUpload(): boolean;
     supportsIMessageReactions(): boolean;
     supportsIMessageScheduledAttachment(): boolean;
+    supportsIMessageContact(): boolean;
+    supportsIMessageReplies(): boolean;
+    supportsIMessageLocation(): boolean;
+    supportsFaceTimeLinkCreation(): boolean;
+    supportsFaceTimeCallStart(): boolean;
+    supportsFaceTimeCallAnswer(): boolean;
+    supportsFaceTimeCallLeave(): boolean;
     helperReinjection: HelperReinjectionCoordinator;
     services: {
         messagesTransport: Service;
-        faceTimeTransport: Service;
+        faceTimeNarrowTransport: Service;
         injector: Service;
     };
 }
@@ -163,28 +272,66 @@ function classifyAvailabilityTransportHealth(status: IMessageAvailabilityRuntime
     };
 }
 
-function classifyInjectorHealth(
-    artifactAvailable: boolean,
-    messagesLoopOwned: boolean,
-    stopTimedOut: boolean
-): HealthStatus {
-    if (!artifactAvailable) {
+function classifyInjectorHealth(options: {
+    messagesArtifactAvailable: boolean;
+    faceTimeArtifactAvailable: boolean;
+    messagesLoopOwned: boolean;
+    faceTimeLoopOwned: boolean;
+    stopTimedOut: boolean;
+}): HealthStatus {
+    if (!options.messagesArtifactAvailable && !options.faceTimeArtifactAvailable) {
         return {
             ok: true,
-            detail: "Read-only Messages helper injection is unavailable",
+            detail: "Private API helper injection is unavailable",
             classification: { state: "healthy", requirement: "optional" }
         };
     }
-    if (!messagesLoopOwned || stopTimedOut) {
+    if (
+        options.stopTimedOut ||
+        (options.messagesArtifactAvailable && !options.messagesLoopOwned) ||
+        (options.faceTimeArtifactAvailable && !options.faceTimeLoopOwned)
+    ) {
         return {
             ok: false,
-            detail: "Read-only Messages helper injection is not supervised",
+            detail: "An admitted Private API helper injection is not supervised",
             classification: { state: "degraded", requirement: "optional" }
         };
     }
     return {
         ok: true,
-        detail: "Read-only Messages helper injection is supervised",
+        detail: "Every admitted Private API helper injection is supervised",
+        classification: { state: "healthy", requirement: "optional" }
+    };
+}
+
+function classifyFaceTimeNarrowTransportHealth(
+    artifactAvailable: boolean,
+    transport: { listening: boolean; connected: boolean }
+): HealthStatus {
+    if (!artifactAvailable) {
+        return {
+            ok: true,
+            detail: "Dedicated narrow FaceTime helper is unavailable in this deployment",
+            classification: { state: "healthy", requirement: "optional" }
+        };
+    }
+    if (!transport.listening) {
+        return {
+            ok: false,
+            detail: "Dedicated narrow FaceTime helper listener is not active",
+            classification: { state: "degraded", requirement: "optional" }
+        };
+    }
+    if (!transport.connected) {
+        return {
+            ok: false,
+            detail: "Dedicated narrow FaceTime helper is waiting to authenticate",
+            classification: { state: "degraded", requirement: "optional" }
+        };
+    }
+    return {
+        ok: true,
+        detail: "Dedicated narrow FaceTime helper is authenticated",
         classification: { state: "healthy", requirement: "optional" }
     };
 }
@@ -193,7 +340,13 @@ function classifyInjectorHealth(
 export function composePrivateApiRuntime(options: PrivateApiRuntimeCompositionOptions): PrivateApiRuntimeComposition {
     const messagesSocketPath = path.join(options.messagesContainer, "bb-pa.sock");
     const messagesHandshakePath = path.join(privateApiHelperDirectory(options.messagesContainer), "handshake.json");
+    const faceTimeNarrowSocketPath = path.join(options.faceTimeContainer, "bb-pa-ft.sock");
+    const faceTimeNarrowHandshakePath = path.join(
+        privateApiHelperDirectory(options.faceTimeContainer),
+        "handshake-ft.json"
+    );
     const availabilitySecret = randomBytes(24).toString("hex");
+    const faceTimeNarrowSecret = randomBytes(24).toString("hex");
     const availabilityTransport = new FramedUdsTransport({
         socketPath: messagesSocketPath,
         secret: availabilitySecret,
@@ -208,35 +361,92 @@ export function composePrivateApiRuntime(options: PrivateApiRuntimeCompositionOp
         logger: options.logger
     });
     const messagesTransport = new DisabledPrivateApiTransport();
+    // Retain a permanently disconnected broad transport view for isolation checks and legacy
+    // event consumers. No FaceTime mutation operation receives it.
     const faceTimeTransport = new DisabledPrivateApiTransport();
+    const faceTimeNarrowTransport = new FramedUdsTransport({
+        socketPath: faceTimeNarrowSocketPath,
+        secret: faceTimeNarrowSecret,
+        expectedProcess: "facetime",
+        rendezvousPublication: "socket-only",
+        artifactOwnership: new PrivateApiArtifactOwnership({
+            receiptRoot: options.privateApiOwnershipReceiptRoot,
+            role: "facetime",
+            socketPath: faceTimeNarrowSocketPath,
+            handshakeFilePath: faceTimeNarrowHandshakePath
+        }),
+        logger: options.logger
+    });
 
-    const candidate = options.verifiedMessagesHelper;
-    const verifiedCandidate =
-        candidate !== undefined &&
-        path.isAbsolute(candidate.path) &&
-        path.resolve(candidate.path) === candidate.path &&
-        /^[0-9a-f]{64}$/.test(candidate.sha256)
-            ? candidate
+    const messagesCandidate = options.verifiedMessagesHelper;
+    const verifiedMessagesCandidate =
+        messagesCandidate !== undefined &&
+        path.isAbsolute(messagesCandidate.path) &&
+        path.resolve(messagesCandidate.path) === messagesCandidate.path &&
+        /^[0-9a-f]{64}$/.test(messagesCandidate.sha256)
+            ? messagesCandidate
             : undefined;
+    const faceTimeCandidate = options.verifiedFaceTimeNarrowHelper;
+    const verifiedFaceTimeCandidate =
+        faceTimeCandidate !== undefined &&
+        path.isAbsolute(faceTimeCandidate.path) &&
+        path.resolve(faceTimeCandidate.path) === faceTimeCandidate.path &&
+        /^[0-9a-f]{64}$/.test(faceTimeCandidate.sha256)
+            ? faceTimeCandidate
+            : undefined;
+    const faceTimeLinkSourceEnabled = options.enableFaceTimeLinkCreation === true;
+    const faceTimeCallStartSourceEnabled = options.enableFaceTimeCallStart === true;
+    const faceTimeCallAnswerSourceEnabled = options.enableFaceTimeCallAnswer === true;
+    const faceTimeCallLeaveSourceEnabled = options.enableFaceTimeCallLeave === true;
+    const anyFaceTimeNarrowSourceEnabled =
+        faceTimeLinkSourceEnabled ||
+        faceTimeCallStartSourceEnabled ||
+        faceTimeCallAnswerSourceEnabled ||
+        faceTimeCallLeaveSourceEnabled;
     const injector = new HelperInjector({
-        targets: verifiedCandidate
-            ? [
-                  {
-                      appName: "Messages",
-                      dylibPath: verifiedCandidate.path,
-                      expectedSha256: verifiedCandidate.sha256,
-                      secret: availabilitySecret,
-                      socketPath: messagesSocketPath,
-                      // This narrowly admitted read-only capability is automatic. The retired broad
-                      // enablePrivateApi preference continues to authorize nothing.
-                      isEnabled: () => true
-                  }
-              ]
-            : [],
+        targets: [
+            ...(verifiedMessagesCandidate
+                ? [
+                      {
+                          appName: "Messages" as const,
+                          dylibPath: verifiedMessagesCandidate.path,
+                          expectedSha256: verifiedMessagesCandidate.sha256,
+                          secret: availabilitySecret,
+                          socketPath: messagesSocketPath,
+                          // This narrowly admitted read-only capability is automatic. The retired broad
+                          // enablePrivateApi preference continues to authorize nothing.
+                          isEnabled: () => true
+                      }
+                  ]
+                : []),
+            ...(verifiedFaceTimeCandidate && anyFaceTimeNarrowSourceEnabled
+                ? [
+                      {
+                          appName: "FaceTime" as const,
+                          dylibPath: verifiedFaceTimeCandidate.path,
+                          expectedSha256: verifiedFaceTimeCandidate.sha256,
+                          secret: faceTimeNarrowSecret,
+                          socketPath: faceTimeNarrowSocketPath,
+                          isEnabled: () => true
+                      }
+                  ]
+                : [])
+        ],
         runner: options.helperProcessRunner ?? new MacHelperProcessRunner(),
         logger: options.logger
     });
-    const artifactAvailable = verifiedCandidate !== undefined && injector.isAvailable("Messages");
+    const artifactAvailable = verifiedMessagesCandidate !== undefined && injector.isAvailable("Messages");
+    const faceTimeNarrowArtifactAvailable =
+        verifiedFaceTimeCandidate !== undefined && anyFaceTimeNarrowSourceEnabled && injector.isAvailable("FaceTime");
+    const faceTimeLinkEnabled = faceTimeNarrowArtifactAvailable && faceTimeLinkSourceEnabled;
+    const faceTimeCallStartEnabled = faceTimeNarrowArtifactAvailable && faceTimeCallStartSourceEnabled;
+    const faceTimeCallAnswerEnabled = faceTimeNarrowArtifactAvailable && faceTimeCallAnswerSourceEnabled;
+    const faceTimeCallLeaveEnabled = faceTimeNarrowArtifactAvailable && faceTimeCallLeaveSourceEnabled;
+    const anyHelperArtifactAvailable = artifactAvailable || faceTimeNarrowArtifactAvailable;
+    const faceTimeLinkCreator = new HelperFaceTimeLinkCreator(faceTimeNarrowTransport, faceTimeLinkEnabled);
+    const faceTimeCallStarter = new HelperFaceTimeCallStarter(faceTimeNarrowTransport, faceTimeCallStartEnabled);
+    const faceTimeCallAnswerer = new HelperFaceTimeCallAnswerer(faceTimeNarrowTransport, faceTimeCallAnswerEnabled);
+    const faceTimeCallLeaver = new HelperFaceTimeCallLeaver(faceTimeNarrowTransport, faceTimeCallLeaveEnabled);
     const imessageAvailability = new HelperIMessageAvailabilityReader(availabilityTransport);
     const accountStatusEnabled = options.enableIMessageAccountStatus === true && artifactAvailable;
     const imessageAccountStatus = new HelperIMessageAccountStatusReader(availabilityTransport, accountStatusEnabled);
@@ -244,6 +454,37 @@ export function composePrivateApiRuntime(options: PrivateApiRuntimeCompositionOp
     const imessageAliasChanger = new HelperIMessageAliasChanger(availabilityTransport, aliasChangeEnabled);
     const readStateEnabled = options.enableIMessageReadState === true && artifactAvailable;
     const imessageReadStateSender = new HelperIMessageReadStateSender(availabilityTransport, readStateEnabled);
+    const editEnabled = options.enableIMessageEdit === true && artifactAvailable;
+    const imessageEditSender = new HelperIMessageEditSender(availabilityTransport, editEnabled);
+    const unsendEnabled = options.enableIMessageUnsend === true && artifactAvailable;
+    const imessageUnsendSender = new HelperIMessageUnsendSender(availabilityTransport, unsendEnabled);
+    const remoteDeleteEnabled = options.enableIMessageRemoteDelete === true && artifactAvailable;
+    const imessageRemoteDeleteSender = new HelperIMessageRemoteDeleteSender(
+        availabilityTransport,
+        remoteDeleteEnabled
+    );
+    const effectEnabled = options.enableIMessageEffects === true && artifactAvailable;
+    const imessageEffectSender = new HelperIMessageEffectSender(availabilityTransport, effectEnabled);
+    const mentionEnabled = options.enableIMessageMentions === true && artifactAvailable;
+    const imessageMentionSender = new HelperIMessageMentionSender(availabilityTransport, mentionEnabled);
+    const formattedMessagesEnabled = options.enableIMessageFormattedMessages === true && artifactAvailable;
+    const imessageFormattedSender = new HelperIMessageFormattedSender(availabilityTransport, formattedMessagesEnabled);
+    const groupRenameEnabled = options.enableIMessageGroupRename === true && artifactAvailable;
+    const imessageGroupRenameSender = new HelperIMessageGroupRenameSender(availabilityTransport, groupRenameEnabled);
+    const groupPhotoEnabled = options.enableIMessageGroupPhoto === true && artifactAvailable;
+    const imessageGroupPhotoSender = new HelperIMessageGroupPhotoSender(availabilityTransport, groupPhotoEnabled);
+    const groupParticipantAddEnabled = options.enableIMessageGroupParticipantAdd === true && artifactAvailable;
+    const imessageGroupParticipantAdder = new HelperIMessageGroupParticipantAdder(
+        availabilityTransport,
+        groupParticipantAddEnabled
+    );
+    const groupParticipantRemoveEnabled = options.enableIMessageGroupParticipantRemove === true && artifactAvailable;
+    const imessageGroupParticipantRemover = new HelperIMessageGroupParticipantRemover(
+        availabilityTransport,
+        groupParticipantRemoveEnabled
+    );
+    const groupLeaveEnabled = options.enableIMessageGroupLeave === true && artifactAvailable;
+    const imessageGroupLeaver = new HelperIMessageGroupLeaver(availabilityTransport, groupLeaveEnabled);
     const typingEnabled = options.enableIMessageTyping === true && artifactAvailable;
     const imessageTypingSender = new HelperIMessageTypingSender(availabilityTransport, typingEnabled);
     const imessageTypingEvents = new IMessageTypingEventSource(availabilityTransport, typingEnabled);
@@ -265,6 +506,19 @@ export function composePrivateApiRuntime(options: PrivateApiRuntimeCompositionOp
         path.resolve(stagingDirectory) === stagingDirectory;
     const captionAttachmentEnabled = attachmentEnabled && options.enableIMessageAttachmentCaptionUpload === true;
     const reactionEnabled = options.enableIMessageReactions === true && artifactAvailable;
+    const replyEnabled = options.enableIMessageReplies === true && artifactAvailable;
+    const contactEnabled =
+        options.enableIMessageContact === true &&
+        artifactAvailable &&
+        typeof stagingDirectory === "string" &&
+        path.isAbsolute(stagingDirectory) &&
+        path.resolve(stagingDirectory) === stagingDirectory;
+    const locationEnabled =
+        options.enableIMessageLocation === true &&
+        artifactAvailable &&
+        typeof stagingDirectory === "string" &&
+        path.isAbsolute(stagingDirectory) &&
+        path.resolve(stagingDirectory) === stagingDirectory;
     const narrowAttachmentUploader =
         attachmentEnabled && stagingDirectory
             ? new HelperIMessageAttachmentUploader(availabilityTransport, stagingDirectory, captionAttachmentEnabled)
@@ -273,6 +527,15 @@ export function composePrivateApiRuntime(options: PrivateApiRuntimeCompositionOp
     const narrowVoiceUploader =
         voiceEnabled && stagingDirectory
             ? new HelperIMessageVoiceUploader(availabilityTransport, stagingDirectory)
+            : undefined;
+    const narrowContactSender =
+        contactEnabled && stagingDirectory
+            ? new HelperIMessageContactSender(availabilityTransport, stagingDirectory)
+            : undefined;
+    const narrowReplySender = replyEnabled ? new HelperIMessageReplySender(availabilityTransport) : undefined;
+    const narrowLocationSender =
+        locationEnabled && stagingDirectory
+            ? new HelperIMessageLocationSender(availabilityTransport, stagingDirectory)
             : undefined;
     const imessageAvailabilityStatus = (): IMessageAvailabilityRuntimeStatus => {
         const transport = availabilityTransport.status();
@@ -283,8 +546,8 @@ export function composePrivateApiRuntime(options: PrivateApiRuntimeCompositionOp
         };
     };
 
-    // The legacy broad reinject control remains closed. Lifecycle startup alone owns the narrowly
-    // admitted read-only Messages helper; no public/admin command can inject it or FaceTime.
+    // The legacy broad reinject control remains closed. Lifecycle startup alone owns narrowly
+    // admitted fixed-command helpers; no public/admin command can widen or inject them.
     const helperControl: HelperReinjectionCoordinator = {
         reinject: async () => ({
             success: false,
@@ -302,7 +565,10 @@ export function composePrivateApiRuntime(options: PrivateApiRuntimeCompositionOp
         newChatCreator,
         narrowAttachmentUploader,
         narrowReactionSender,
-        narrowVoiceUploader
+        narrowVoiceUploader,
+        narrowContactSender,
+        narrowReplySender,
+        narrowLocationSender
     );
 
     return {
@@ -313,12 +579,42 @@ export function composePrivateApiRuntime(options: PrivateApiRuntimeCompositionOp
         imessageAccountStatus,
         imessageAliasChanger,
         imessageReadStateSender,
+        imessageEditSender,
+        imessageUnsendSender,
+        imessageRemoteDeleteSender,
+        imessageEffectSender,
+        imessageMentionSender,
+        imessageFormattedSender,
+        imessageGroupRenameSender,
+        imessageGroupPhotoSender,
+        imessageGroupParticipantAdder,
+        imessageGroupParticipantRemover,
+        imessageGroupLeaver,
+        faceTimeLinkCreator,
+        faceTimeCallStarter,
+        faceTimeCallAnswerer,
+        faceTimeCallLeaver,
         imessageTypingSender,
         imessageTypingEvents,
         imessageAvailabilityStatus,
         supportsIMessageAccountStatus: () => imessageAccountStatus.isConnected(),
         supportsIMessageAliasChange: () => imessageAliasChanger.isConnected(),
         supportsIMessageReadState: () => imessageReadStateSender.isConnected(),
+        supportsIMessageEdit: () => imessageEditSender.isConnected(),
+        supportsIMessageUnsend: () => imessageUnsendSender.isConnected(),
+        supportsIMessageRemoteDelete: () => imessageRemoteDeleteSender.isConnected(),
+        supportsIMessageEffects: () => imessageEffectSender.isConnected(),
+        supportsIMessageMentions: () => imessageMentionSender.isConnected(),
+        supportsIMessageFormattedMessages: () => imessageFormattedSender.isConnected(),
+        supportsIMessageGroupRename: () => imessageGroupRenameSender.isConnected(),
+        supportsIMessageGroupPhoto: () => imessageGroupPhotoSender.isConnected(),
+        supportsIMessageGroupParticipantAdd: () =>
+            imessageGroupParticipantAdder.isConnected() &&
+            imessageAvailability.isConnected() &&
+            imessageAccountStatus.isConnected(),
+        supportsIMessageGroupParticipantRemove: () =>
+            imessageGroupParticipantRemover.isConnected() && imessageAccountStatus.isConnected(),
+        supportsIMessageGroupLeave: () => imessageGroupLeaver.isConnected(),
         supportsIMessageTyping: () => imessageTypingSender.isConnected(),
         supportsIMessageNewChat: () => newChatEnabled && availabilityTransport.isConnected(),
         supportsIMessageAttachmentUpload: () => attachmentEnabled && availabilityTransport.isConnected(),
@@ -330,6 +626,13 @@ export function composePrivateApiRuntime(options: PrivateApiRuntimeCompositionOp
             options.enableIMessageScheduledAttachment === true &&
             attachmentEnabled &&
             availabilityTransport.isConnected(),
+        supportsIMessageContact: () => contactEnabled && availabilityTransport.isConnected(),
+        supportsIMessageReplies: () => replyEnabled && availabilityTransport.isConnected(),
+        supportsIMessageLocation: () => locationEnabled && availabilityTransport.isConnected(),
+        supportsFaceTimeLinkCreation: () => faceTimeLinkCreator.isConnected(),
+        supportsFaceTimeCallStart: () => faceTimeCallStarter.isConnected(),
+        supportsFaceTimeCallAnswer: () => faceTimeCallAnswerer.isConnected(),
+        supportsFaceTimeCallLeave: () => faceTimeCallLeaver.isConnected(),
         helperReinjection: helperControl,
         services: {
             messagesTransport: {
@@ -338,23 +641,29 @@ export function composePrivateApiRuntime(options: PrivateApiRuntimeCompositionOp
                 stop: () => availabilityTransport.stop(),
                 health: () => classifyAvailabilityTransportHealth(imessageAvailabilityStatus())
             },
-            faceTimeTransport: {
-                name: "private-api-ft",
-                start: () => Promise.resolve(),
-                stop: () => faceTimeTransport.stop(),
-                health: () => ({
-                    ok: true,
-                    detail: "FaceTime private API helper is retired and disabled",
-                    classification: { state: "healthy", requirement: "optional" }
-                })
+            faceTimeNarrowTransport: {
+                name: "facetime-narrow-helper",
+                start: () => (faceTimeNarrowArtifactAvailable ? faceTimeNarrowTransport.start() : Promise.resolve()),
+                stop: () => faceTimeNarrowTransport.stop(),
+                health: () =>
+                    classifyFaceTimeNarrowTransportHealth(
+                        faceTimeNarrowArtifactAvailable,
+                        faceTimeNarrowTransport.status()
+                    )
             },
             injector: {
-                name: "imessage-availability-injector",
-                start: () => (artifactAvailable ? injector.start() : Promise.resolve()),
+                name: "private-api-helper-injector",
+                start: () => (anyHelperArtifactAvailable ? injector.start() : Promise.resolve()),
                 stop: () => injector.stop(),
                 health: () => {
                     const status = injector.status();
-                    return classifyInjectorHealth(artifactAvailable, status.messagesLoopOwned, status.stopTimedOut);
+                    return classifyInjectorHealth({
+                        messagesArtifactAvailable: artifactAvailable,
+                        faceTimeArtifactAvailable: faceTimeNarrowArtifactAvailable,
+                        messagesLoopOwned: status.messagesLoopOwned,
+                        faceTimeLoopOwned: status.faceTimeLoopOwned,
+                        stopTimedOut: status.stopTimedOut
+                    });
                 }
             }
         }

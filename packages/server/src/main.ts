@@ -262,14 +262,18 @@ interface VerifiedBundledNativeResources {
         path: string;
         sha256: string;
     };
+    faceTimeNarrowHelper?: {
+        path: string;
+        sha256: string;
+    };
 }
 
 const MINIMUM_MESSAGES_HELPER_MACOS_MAJOR = 26;
 const REQUIRED_MESSAGES_HELPER_BOOT_ARGS =
     "amfi_get_out_of_my_way=1 amfi_allow_any_signature=1 -arm64e_preview_abi ipc_control_port_options=0";
 // The exact hardened helper passed a live protocol-v3 handshake on the owner-approved host.
-// Admit its isolated availability handoff and the daemon's separately gated one-to-one plain
-// iMessage new-chat command; broad mutation and event consumers remain disconnected.
+// Admit only the manifest-pinned helper handoff. Each narrow Messages command is still gated in
+// the daemon; broad mutation, unlisted events, and every FaceTime transport remain disconnected.
 const MESSAGES_HELPER_RUNTIME_ENABLED = true;
 
 /** The injected helper is admitted only on the macOS generation it was built and reviewed for. */
@@ -355,7 +359,10 @@ const verifiedBundledNativeResources = (): VerifiedBundledNativeResources => {
     return {
         zrokBinary: zrokBinPath(verification, resourcesRoot),
         rcsBinary: rcsBinPath(verification, resourcesRoot),
-        messagesHelper: messagesHelperResource(verification, resourcesRoot)
+        messagesHelper: messagesHelperResource(verification, resourcesRoot),
+        // There is deliberately no generic-native fallback here. This handoff remains absent until
+        // a separate link-only FaceTime artifact profile is fully pinned and packaged.
+        faceTimeNarrowHelper: undefined
     };
 };
 
@@ -381,7 +388,7 @@ function forkBackend(): Promise<number> {
         backendAuthorityGeneration += 1;
         localAuthToken = randomBytes(32).toString("hex");
         uiSessionToken = randomBytes(32).toString("hex");
-        const { zrokBinary, rcsBinary, messagesHelper } = verifiedBundledNativeResources();
+        const { zrokBinary, rcsBinary, messagesHelper, faceTimeNarrowHelper } = verifiedBundledNativeResources();
         const requestAbortController = new AbortController();
         const child = utilityProcess.fork(entry, [], {
             stdio: "inherit",
@@ -402,6 +409,12 @@ function forkBackend(): Promise<number> {
                     ? {
                           BBD_MESSAGES_HELPER_PATH: messagesHelper.path,
                           BBD_MESSAGES_HELPER_SHA256: messagesHelper.sha256
+                      }
+                    : {}),
+                ...(faceTimeNarrowHelper
+                    ? {
+                          BBD_FACETIME_NARROW_HELPER_PATH: faceTimeNarrowHelper.path,
+                          BBD_FACETIME_NARROW_HELPER_SHA256: faceTimeNarrowHelper.sha256
                       }
                     : {})
             })

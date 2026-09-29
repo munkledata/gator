@@ -1,10 +1,19 @@
 import { configureStore } from "@reduxjs/toolkit";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-const { mockGetConfigSnapshot, mockAdminGetConfig } = vi.hoisted(() => ({
+const { mockGetConfigSnapshot, mockAdminGetConfig, mockIsAdminRouteBridgeAvailable } = vi.hoisted(() => ({
     mockGetConfigSnapshot: vi.fn(),
-    mockAdminGetConfig: vi.fn()
+    mockAdminGetConfig: vi.fn(),
+    mockIsAdminRouteBridgeAvailable: vi.fn<() => boolean>(() => true)
 }));
+
+vi.mock("lib/apiClient", async importOriginal => {
+    const actual = await importOriginal<typeof import("lib/apiClient")>();
+    return {
+        ...actual,
+        isAdminRouteBridgeAvailable: mockIsAdminRouteBridgeAvailable
+    };
+});
 
 vi.mock("lib/adminContractClient", () => ({
     adminContractClient: {
@@ -49,10 +58,7 @@ import type { ConfigValueMap } from "./configContract";
 import ConfigReducer, { setConfig } from "./slices/ConfigSlice";
 import ConfigMutationReducer from "./slices/ConfigMutationSlice";
 import DevicesReducer from "./slices/DevicesSlice";
-import NotificationsReducer, {
-    add as addAlertLocally,
-    addAll as addAlertsLocally
-} from "./slices/NotificationsSlice";
+import NotificationsReducer, { add as addAlertLocally, addAll as addAlertsLocally } from "./slices/NotificationsSlice";
 import RuntimeStatusReducer from "./slices/RuntimeStatusSlice";
 import WebhooksReducer from "./slices/WebhooksSlice";
 
@@ -64,24 +70,25 @@ const mockCheckPermissions = vi.mocked(checkPermissions);
 const mockUpdateConfig = vi.mocked(updateConfig);
 const mockListWebhooks = vi.mocked(listWebhooks);
 
-const validConfigSnapshot = () => ({
-    config_schema_version: 1,
-    setup_state: "complete",
-    socket_port: 1234,
-    server_address: "",
-    auto_caffeinate: false,
-    enable_private_api: false,
-    tunnel_provider: "none",
-    tls_enabled: false,
-    rcs_enabled: false,
-    message_backup_enabled: false,
-    tutorial_is_done: true,
-    notifications: {
-        defaultProvider: "fcm",
-        fcm: { enabled: true },
-        webpush: { enabled: false }
-    }
-} satisfies Partial<ConfigValueMap>);
+const validConfigSnapshot = () =>
+    ({
+        config_schema_version: 1,
+        setup_state: "complete",
+        socket_port: 1234,
+        server_address: "",
+        auto_caffeinate: false,
+        enable_private_api: false,
+        tunnel_provider: "none",
+        tls_enabled: false,
+        rcs_enabled: false,
+        message_backup_enabled: false,
+        tutorial_is_done: true,
+        notifications: {
+            defaultProvider: "fcm",
+            fcm: { enabled: true },
+            webpush: { enabled: false }
+        }
+    }) satisfies Partial<ConfigValueMap>;
 
 const canonicalConfigSnapshot = () => ({
     configSchemaVersion: 1,
@@ -130,13 +137,14 @@ const makeStore = () => {
             runtimeStatus: RuntimeStatusReducer,
             webhookStore: WebhooksReducer
         },
-        middleware: getDefaultMiddleware => getDefaultMiddleware({
-            serializableCheck: false
-        }).prepend(configPersistence.middleware)
+        middleware: getDefaultMiddleware =>
+            getDefaultMiddleware({
+                serializableCheck: false
+            }).prepend(configPersistence.middleware)
     });
 };
 
-const deferred = <T,>() => {
+const deferred = <T>() => {
     let resolve!: (value: T | PromiseLike<T>) => void;
     let reject!: (reason?: unknown) => void;
     const promise = new Promise<T>((onResolve, onReject) => {
@@ -148,6 +156,7 @@ const deferred = <T,>() => {
 
 beforeEach(() => {
     vi.resetAllMocks();
+    mockIsAdminRouteBridgeAvailable.mockReturnValue(true);
     mockGetConfigSnapshot.mockRejectedValue(new ApiError("legacy config route missing", 404));
     mockAdminGetConfig.mockResolvedValue(validConfigSnapshot());
     mockGetConfig.mockResolvedValue(validConfigSnapshot());
@@ -300,18 +309,18 @@ describe("application bootstrap coordinator", () => {
         expect(selectBootstrapPhase(store.getState())).toBe("degraded");
         expect(store.getState().bootstrap.resources.alerts.status).toBe("retryable-error");
 
-        mockGetAlerts.mockResolvedValueOnce([
-            alertSnapshot("live-alert", "Refreshed warning", 1_800_000_000_000)
-        ]);
+        mockGetAlerts.mockResolvedValueOnce([alertSnapshot("live-alert", "Refreshed warning", 1_800_000_000_000)]);
         await store.dispatch(refreshAlertsFromEvent());
 
-        expect(store.getState().notificationStore.notifications).toEqual([{
-            id: "live-alert",
-            type: "warn",
-            message: "Refreshed warning",
-            timestamp: new Date(1_800_000_000_000),
-            read: false
-        }]);
+        expect(store.getState().notificationStore.notifications).toEqual([
+            {
+                id: "live-alert",
+                type: "warn",
+                message: "Refreshed warning",
+                timestamp: new Date(1_800_000_000_000),
+                read: false
+            }
+        ]);
         expect(store.getState().bootstrap.resources.alerts).toEqual({
             status: "ready",
             retrying: false,
@@ -324,22 +333,22 @@ describe("application bootstrap coordinator", () => {
     });
 
     it("preserves existing alerts and reports a private-safe live refresh failure", async () => {
-        mockGetAlerts.mockResolvedValueOnce([
-            alertSnapshot("existing-alert", "Existing warning", 1_800_000_000_000)
-        ]);
+        mockGetAlerts.mockResolvedValueOnce([alertSnapshot("existing-alert", "Existing warning", 1_800_000_000_000)]);
         const store = makeStore();
         await store.dispatch(bootstrapApplication());
         mockGetAlerts.mockRejectedValueOnce(new Error("private transport detail"));
 
         await store.dispatch(refreshAlertsFromEvent());
 
-        expect(store.getState().notificationStore.notifications).toEqual([{
-            id: "existing-alert",
-            type: "warn",
-            message: "Existing warning",
-            timestamp: new Date(1_800_000_000_000),
-            read: false
-        }]);
+        expect(store.getState().notificationStore.notifications).toEqual([
+            {
+                id: "existing-alert",
+                type: "warn",
+                message: "Existing warning",
+                timestamp: new Date(1_800_000_000_000),
+                read: false
+            }
+        ]);
         expect(store.getState().bootstrap.resources.alerts).toMatchObject({
             status: "retryable-error",
             retrying: false,
@@ -355,21 +364,15 @@ describe("application bootstrap coordinator", () => {
         const startupAlerts = deferred<Awaited<ReturnType<typeof getAlerts>>>();
         mockGetAlerts
             .mockReturnValueOnce(startupAlerts.promise)
-            .mockResolvedValueOnce([
-                alertSnapshot("live-alert", "Refreshed warning", 1_800_000_000_000)
-            ]);
+            .mockResolvedValueOnce([alertSnapshot("live-alert", "Refreshed warning", 1_800_000_000_000)]);
         const store = makeStore();
 
         const bootstrap = store.dispatch(bootstrapApplication());
         await store.dispatch(refreshAlertsFromEvent());
-        startupAlerts.resolve([
-            alertSnapshot("stale-alert", "Stale startup warning", 1_700_000_000_000)
-        ]);
+        startupAlerts.resolve([alertSnapshot("stale-alert", "Stale startup warning", 1_700_000_000_000)]);
         await bootstrap;
 
-        expect(store.getState().notificationStore.notifications.map(item => item.id)).toEqual([
-            "live-alert"
-        ]);
+        expect(store.getState().notificationStore.notifications.map(item => item.id)).toEqual(["live-alert"]);
         expect(store.getState().bootstrap.resources.alerts).toEqual({
             status: "ready",
             retrying: false,
@@ -382,9 +385,7 @@ describe("application bootstrap coordinator", () => {
         const startupAlerts = deferred<Awaited<ReturnType<typeof getAlerts>>>();
         mockGetAlerts
             .mockReturnValueOnce(startupAlerts.promise)
-            .mockResolvedValueOnce([
-                alertSnapshot("live-alert", "Refreshed warning", 1_800_000_000_000)
-            ]);
+            .mockResolvedValueOnce([alertSnapshot("live-alert", "Refreshed warning", 1_800_000_000_000)]);
         const store = makeStore();
 
         const bootstrap = store.dispatch(bootstrapApplication());
@@ -392,9 +393,7 @@ describe("application bootstrap coordinator", () => {
         startupAlerts.reject(new Error("stale private startup failure"));
         await bootstrap;
 
-        expect(store.getState().notificationStore.notifications.map(item => item.id)).toEqual([
-            "live-alert"
-        ]);
+        expect(store.getState().notificationStore.notifications.map(item => item.id)).toEqual(["live-alert"]);
         expect(store.getState().bootstrap.resources.alerts).toEqual({
             status: "ready",
             retrying: false,
@@ -410,21 +409,15 @@ describe("application bootstrap coordinator", () => {
         const olderAlerts = deferred<Awaited<ReturnType<typeof getAlerts>>>();
         mockGetAlerts
             .mockReturnValueOnce(olderAlerts.promise)
-            .mockResolvedValueOnce([
-                alertSnapshot("newer-alert", "Newer refresh warning", 1_800_000_000_000)
-            ]);
+            .mockResolvedValueOnce([alertSnapshot("newer-alert", "Newer refresh warning", 1_800_000_000_000)]);
 
         const olderRefresh = store.dispatch(refreshAlertsFromEvent());
         const newerRefresh = store.dispatch(refreshAlertsFromEvent());
         await newerRefresh;
-        olderAlerts.resolve([
-            alertSnapshot("older-alert", "Older refresh warning", 1_700_000_000_000)
-        ]);
+        olderAlerts.resolve([alertSnapshot("older-alert", "Older refresh warning", 1_700_000_000_000)]);
         await olderRefresh;
 
-        expect(store.getState().notificationStore.notifications.map(item => item.id)).toEqual([
-            "newer-alert"
-        ]);
+        expect(store.getState().notificationStore.notifications.map(item => item.id)).toEqual(["newer-alert"]);
         expect(store.getState().bootstrap.alertsRevision).toBe(1);
         expect(store.getState().bootstrap.alertsRefreshRequestRevision).toBe(2);
         expect(store.getState().bootstrap.resources.alerts.status).toBe("ready");
@@ -436,9 +429,7 @@ describe("application bootstrap coordinator", () => {
         const olderAlerts = deferred<Awaited<ReturnType<typeof getAlerts>>>();
         mockGetAlerts
             .mockReturnValueOnce(olderAlerts.promise)
-            .mockResolvedValueOnce([
-                alertSnapshot("newer-alert", "Newer refresh warning", 1_800_000_000_000)
-            ]);
+            .mockResolvedValueOnce([alertSnapshot("newer-alert", "Newer refresh warning", 1_800_000_000_000)]);
 
         const olderRefresh = store.dispatch(refreshAlertsFromEvent());
         const newerRefresh = store.dispatch(refreshAlertsFromEvent());
@@ -446,9 +437,7 @@ describe("application bootstrap coordinator", () => {
         olderAlerts.reject(new Error("older private refresh failure"));
         await olderRefresh;
 
-        expect(store.getState().notificationStore.notifications.map(item => item.id)).toEqual([
-            "newer-alert"
-        ]);
+        expect(store.getState().notificationStore.notifications.map(item => item.id)).toEqual(["newer-alert"]);
         expect(store.getState().bootstrap.resources.alerts).toEqual({
             status: "ready",
             retrying: false,
@@ -462,9 +451,7 @@ describe("application bootstrap coordinator", () => {
         vi.useFakeTimers();
         mockGetAlerts
             .mockReturnValueOnce(new Promise(() => undefined))
-            .mockResolvedValueOnce([
-                alertSnapshot("live-alert", "Refreshed warning", 1_800_000_000_000)
-            ]);
+            .mockResolvedValueOnce([alertSnapshot("live-alert", "Refreshed warning", 1_800_000_000_000)]);
         const store = makeStore();
 
         const bootstrap = store.dispatch(bootstrapApplication());
@@ -472,9 +459,7 @@ describe("application bootstrap coordinator", () => {
         await vi.advanceTimersByTimeAsync(BOOTSTRAP_RESOURCE_TIMEOUT_MS);
         await bootstrap;
 
-        expect(store.getState().notificationStore.notifications.map(item => item.id)).toEqual([
-            "live-alert"
-        ]);
+        expect(store.getState().notificationStore.notifications.map(item => item.id)).toEqual(["live-alert"]);
         expect(store.getState().bootstrap.resources.alerts).toEqual({
             status: "ready",
             retrying: false,
@@ -489,26 +474,24 @@ describe("application bootstrap coordinator", () => {
             .mockReturnValueOnce(startupAlerts.promise)
             .mockRejectedValueOnce(new Error("invalid alert response"));
         const store = makeStore();
-        store.dispatch(addAlertLocally({
-            id: "existing-alert",
-            type: "warn",
-            message: "Existing warning",
-            timestamp: new Date(1_700_000_000_000),
-            read: false
-        }));
+        store.dispatch(
+            addAlertLocally({
+                id: "existing-alert",
+                type: "warn",
+                message: "Existing warning",
+                timestamp: new Date(1_700_000_000_000),
+                read: false
+            })
+        );
 
         const bootstrap = store.dispatch(bootstrapApplication());
         await store.dispatch(refreshAlertsFromEvent());
 
         expect(store.getState().bootstrap.alertsRevision).toBe(0);
         expect(store.getState().bootstrap.resources.alerts.status).toBe("retryable-error");
-        expect(store.getState().notificationStore.notifications.map(item => item.id)).toEqual([
-            "existing-alert"
-        ]);
+        expect(store.getState().notificationStore.notifications.map(item => item.id)).toEqual(["existing-alert"]);
 
-        startupAlerts.resolve([
-            alertSnapshot("startup-alert", "Valid startup warning", 1_800_000_000_000)
-        ]);
+        startupAlerts.resolve([alertSnapshot("startup-alert", "Valid startup warning", 1_800_000_000_000)]);
         await bootstrap;
 
         expect(store.getState().notificationStore.notifications.map(item => item.id)).toEqual([
@@ -526,22 +509,14 @@ describe("application bootstrap coordinator", () => {
     it("preserves only new-alert arrivals across an older full-list replacement", async () => {
         const startupAlerts = deferred<Awaited<ReturnType<typeof getAlerts>>>();
         const liveSnapshot = deferred<Awaited<ReturnType<typeof getAlerts>>>();
-        mockGetAlerts
-            .mockReturnValueOnce(startupAlerts.promise)
-            .mockReturnValueOnce(liveSnapshot.promise);
+        mockGetAlerts.mockReturnValueOnce(startupAlerts.promise).mockReturnValueOnce(liveSnapshot.promise);
         const store = makeStore();
-        store.dispatch(addAlertsLocally([
-            notificationItem("prior-alert", "Prior warning", 1_600_000_000_000)
-        ]));
+        store.dispatch(addAlertsLocally([notificationItem("prior-alert", "Prior warning", 1_600_000_000_000)]));
 
         const bootstrap = store.dispatch(bootstrapApplication());
         const refresh = store.dispatch(refreshAlertsFromEvent());
-        store.dispatch(addAlertLocally(
-            notificationItem("new-alert", "New live warning", 1_900_000_000_000)
-        ));
-        startupAlerts.resolve([
-            alertSnapshot("startup-alert", "Stale startup warning", 1_700_000_000_000)
-        ]);
+        store.dispatch(addAlertLocally(notificationItem("new-alert", "New live warning", 1_900_000_000_000)));
+        startupAlerts.resolve([alertSnapshot("startup-alert", "Stale startup warning", 1_700_000_000_000)]);
         await bootstrap;
 
         expect(store.getState().notificationStore.notifications.map(item => item.id)).toEqual([
@@ -550,9 +525,7 @@ describe("application bootstrap coordinator", () => {
             "prior-alert"
         ]);
 
-        liveSnapshot.resolve([
-            alertSnapshot("snapshot-alert", "Current snapshot warning", 1_800_000_000_000)
-        ]);
+        liveSnapshot.resolve([alertSnapshot("snapshot-alert", "Current snapshot warning", 1_800_000_000_000)]);
         await refresh;
 
         expect(store.getState().notificationStore.notifications.map(item => item.id)).toEqual([
@@ -570,22 +543,24 @@ describe("application bootstrap coordinator", () => {
         mockGetAlerts.mockReturnValueOnce(liveSnapshot.promise);
 
         const refresh = store.dispatch(refreshAlertsFromEvent());
-        store.dispatch(addAlertLocally(
-            notificationItem("shared-alert", "Event warning", 1_900_000_000_000)
-        ));
-        liveSnapshot.resolve([{
-            ...alertSnapshot("shared-alert", "Snapshot warning", 1_800_000_000_000),
-            isRead: true
-        }]);
+        store.dispatch(addAlertLocally(notificationItem("shared-alert", "Event warning", 1_900_000_000_000)));
+        liveSnapshot.resolve([
+            {
+                ...alertSnapshot("shared-alert", "Snapshot warning", 1_800_000_000_000),
+                isRead: true
+            }
+        ]);
         await refresh;
 
-        expect(store.getState().notificationStore.notifications).toEqual([{
-            id: "shared-alert",
-            type: "warn",
-            message: "Snapshot warning",
-            timestamp: new Date(1_800_000_000_000),
-            read: true
-        }]);
+        expect(store.getState().notificationStore.notifications).toEqual([
+            {
+                id: "shared-alert",
+                type: "warn",
+                message: "Snapshot warning",
+                timestamp: new Date(1_800_000_000_000),
+                read: true
+            }
+        ]);
     });
 
     it("uses the newest refresh admission boundary for live alert preservation", async () => {
@@ -593,29 +568,19 @@ describe("application bootstrap coordinator", () => {
         await store.dispatch(bootstrapApplication());
         const olderSnapshot = deferred<Awaited<ReturnType<typeof getAlerts>>>();
         const newerSnapshot = deferred<Awaited<ReturnType<typeof getAlerts>>>();
-        mockGetAlerts
-            .mockReturnValueOnce(olderSnapshot.promise)
-            .mockReturnValueOnce(newerSnapshot.promise);
+        mockGetAlerts.mockReturnValueOnce(olderSnapshot.promise).mockReturnValueOnce(newerSnapshot.promise);
 
         const olderRefresh = store.dispatch(refreshAlertsFromEvent());
-        store.dispatch(addAlertLocally(
-            notificationItem("before-newest", "Before newest request", 1_800_000_000_000)
-        ));
+        store.dispatch(addAlertLocally(notificationItem("before-newest", "Before newest request", 1_800_000_000_000)));
         const newerRefresh = store.dispatch(refreshAlertsFromEvent());
-        store.dispatch(addAlertLocally(
-            notificationItem("after-newest", "After newest request", 1_900_000_000_000)
-        ));
+        store.dispatch(addAlertLocally(notificationItem("after-newest", "After newest request", 1_900_000_000_000)));
 
         newerSnapshot.resolve([]);
         await newerRefresh;
-        olderSnapshot.resolve([
-            alertSnapshot("older-snapshot", "Older snapshot warning", 1_700_000_000_000)
-        ]);
+        olderSnapshot.resolve([alertSnapshot("older-snapshot", "Older snapshot warning", 1_700_000_000_000)]);
         await olderRefresh;
 
-        expect(store.getState().notificationStore.notifications.map(item => item.id)).toEqual([
-            "after-newest"
-        ]);
+        expect(store.getState().notificationStore.notifications.map(item => item.id)).toEqual(["after-newest"]);
         expect(store.getState().bootstrap.alertsRevision).toBe(1);
         expect(store.getState().bootstrap.alertsRefreshRequestRevision).toBe(2);
     });
@@ -627,16 +592,12 @@ describe("application bootstrap coordinator", () => {
         mockGetAlerts.mockReturnValueOnce(liveSnapshot.promise);
 
         const refresh = store.dispatch(refreshAlertsFromEvent());
-        store.dispatch(addAlertLocally(
-            notificationItem("new-alert", "Newest live warning", 2_000_000_000_000)
-        ));
-        liveSnapshot.resolve(Array.from({ length: 25 }, (_, index) =>
-            alertSnapshot(
-                `snapshot-${index}`,
-                `Snapshot warning ${index}`,
-                1_900_000_000_000 - index
+        store.dispatch(addAlertLocally(notificationItem("new-alert", "Newest live warning", 2_000_000_000_000)));
+        liveSnapshot.resolve(
+            Array.from({ length: 25 }, (_, index) =>
+                alertSnapshot(`snapshot-${index}`, `Snapshot warning ${index}`, 1_900_000_000_000 - index)
             )
-        ));
+        );
         await refresh;
 
         const ids = store.getState().notificationStore.notifications.map(item => item.id);
@@ -653,17 +614,14 @@ describe("application bootstrap coordinator", () => {
 
         const refresh = store.dispatch(refreshAlertsFromEvent());
         for (let index = 0; index < 25; index += 1) {
-            store.dispatch(addAlertLocally(notificationItem(
-                `retained-${index}`,
-                `Retained warning ${index}`,
-                1_900_000_000_000 + index
-            )));
+            store.dispatch(
+                addAlertLocally(
+                    notificationItem(`retained-${index}`, `Retained warning ${index}`, 1_900_000_000_000 + index)
+                )
+            );
         }
-        store.dispatch(addAlertLocally(
-            notificationItem("too-old", "Out-of-order old warning", 1_000_000_000_000)
-        ));
-        expect(store.getState().notificationStore.notifications.map(item => item.id))
-            .not.toContain("too-old");
+        store.dispatch(addAlertLocally(notificationItem("too-old", "Out-of-order old warning", 1_000_000_000_000)));
+        expect(store.getState().notificationStore.notifications.map(item => item.id)).not.toContain("too-old");
 
         liveSnapshot.resolve([]);
         await refresh;
@@ -677,35 +635,27 @@ describe("application bootstrap coordinator", () => {
     it("does not let a rejected duplicate marker displace a genuine live alert", async () => {
         const store = makeStore();
         await store.dispatch(bootstrapApplication());
-        store.dispatch(addAlertsLocally([
-            notificationItem("existing-old", "Existing warning", 1_000_000_000_000)
-        ]));
+        store.dispatch(addAlertsLocally([notificationItem("existing-old", "Existing warning", 1_000_000_000_000)]));
         const liveSnapshot = deferred<Awaited<ReturnType<typeof getAlerts>>>();
         mockGetAlerts.mockReturnValueOnce(liveSnapshot.promise);
 
         const refresh = store.dispatch(refreshAlertsFromEvent());
-        store.dispatch(addAlertLocally(
-            notificationItem("existing-old", "Rejected duplicate", 3_000_000_000_000)
-        ));
+        store.dispatch(addAlertLocally(notificationItem("existing-old", "Rejected duplicate", 3_000_000_000_000)));
         for (let index = 0; index < 25; index += 1) {
-            store.dispatch(addAlertLocally(notificationItem(
-                `genuine-${index}`,
-                `Genuine warning ${index}`,
-                2_000_000_000_000 + index
-            )));
+            store.dispatch(
+                addAlertLocally(
+                    notificationItem(`genuine-${index}`, `Genuine warning ${index}`, 2_000_000_000_000 + index)
+                )
+            );
         }
 
-        expect(store.getState().notificationStore.notifications.map(item => item.id))
-            .not.toContain("existing-old");
+        expect(store.getState().notificationStore.notifications.map(item => item.id)).not.toContain("existing-old");
         liveSnapshot.resolve([]);
         await refresh;
 
         const ids = store.getState().notificationStore.notifications.map(item => item.id);
         expect(ids).toHaveLength(25);
-        expect(ids).toEqual(Array.from(
-            { length: 25 },
-            (_, index) => `genuine-${24 - index}`
-        ));
+        expect(ids).toEqual(Array.from({ length: 25 }, (_, index) => `genuine-${24 - index}`));
     });
 
     it("blocks on a config failure, then retries only that resource", async () => {
@@ -733,10 +683,12 @@ describe("application bootstrap coordinator", () => {
         await store.dispatch(bootstrapApplication());
         expect(selectBootstrapPhase(store.getState())).toBe("error");
 
-        store.dispatch(acceptLiveConfigSnapshot({
-            ...validConfigSnapshot(),
-            socket_port: 4321
-        }));
+        store.dispatch(
+            acceptLiveConfigSnapshot({
+                ...validConfigSnapshot(),
+                socket_port: 4321
+            })
+        );
 
         expect(selectBootstrapPhase(store.getState())).toBe("ready");
         expect(store.getState().config.socket_port).toBe(4321);
@@ -751,10 +703,12 @@ describe("application bootstrap coordinator", () => {
 
     it("uses a valid live snapshot received before bootstrap and loads only untouched resources", async () => {
         const store = makeStore();
-        store.dispatch(acceptLiveConfigSnapshot({
-            ...validConfigSnapshot(),
-            socket_port: 4321
-        }));
+        store.dispatch(
+            acceptLiveConfigSnapshot({
+                ...validConfigSnapshot(),
+                socket_port: 4321
+            })
+        );
 
         await store.dispatch(bootstrapApplication());
 
@@ -776,11 +730,13 @@ describe("application bootstrap coordinator", () => {
         const first = store.dispatch(bootstrapApplication());
         const strictModeReplay = store.dispatch(bootstrapApplication());
         await Promise.resolve();
-        store.dispatch(acceptLiveConfigSnapshot({
-            ...validConfigSnapshot(),
-            socket_port: 4321,
-            removed_plugin_setting: "stale"
-        }));
+        store.dispatch(
+            acceptLiveConfigSnapshot({
+                ...validConfigSnapshot(),
+                socket_port: 4321,
+                removed_plugin_setting: "stale"
+            })
+        );
 
         startupConfig.resolve({ ...validConfigSnapshot(), socket_port: 9999 });
         await Promise.all([first, strictModeReplay]);
@@ -802,10 +758,12 @@ describe("application bootstrap coordinator", () => {
 
         const bootstrap = store.dispatch(bootstrapApplication());
         await Promise.resolve();
-        store.dispatch(acceptLiveConfigSnapshot({
-            ...validConfigSnapshot(),
-            socket_port: 4321
-        }));
+        store.dispatch(
+            acceptLiveConfigSnapshot({
+                ...validConfigSnapshot(),
+                socket_port: 4321
+            })
+        );
         startupConfig.reject(new Error("stale startup failure"));
         await bootstrap;
 
@@ -825,10 +783,12 @@ describe("application bootstrap coordinator", () => {
 
         const bootstrap = store.dispatch(bootstrapApplication());
         await Promise.resolve();
-        store.dispatch(acceptLiveConfigSnapshot({
-            ...validConfigSnapshot(),
-            socket_port: 4321
-        }));
+        store.dispatch(
+            acceptLiveConfigSnapshot({
+                ...validConfigSnapshot(),
+                socket_port: 4321
+            })
+        );
         await vi.advanceTimersByTimeAsync(BOOTSTRAP_RESOURCE_TIMEOUT_MS);
         await bootstrap;
 
@@ -890,6 +850,23 @@ describe("application bootstrap coordinator", () => {
 
         expect(selectBootstrapPhase(store.getState())).toBe("ready");
         expect(settled).toBe(true);
+    });
+
+    it("treats desktop-only webhook bootstrap as inapplicable without the Electron bridge", async () => {
+        mockIsAdminRouteBridgeAvailable.mockReturnValue(false);
+        mockListWebhooks.mockRejectedValueOnce(new Error("must not be requested remotely"));
+        const store = makeStore();
+
+        await store.dispatch(bootstrapApplication());
+
+        expect(mockListWebhooks).not.toHaveBeenCalled();
+        expect(store.getState().bootstrap.resources.webhooks).toMatchObject({
+            status: "ready",
+            error: null,
+            diagnostics: []
+        });
+        expect(selectProblemBootstrapResources(store.getState())).toEqual([]);
+        expect(selectBootstrapPhase(store.getState())).toBe("ready");
     });
 
     it("waits through the reviewed deadline before degrading a hung non-critical resource", async () => {
@@ -1044,9 +1021,7 @@ describe("application bootstrap coordinator", () => {
 
         await store.dispatch(bootstrapApplication());
 
-        expect(store.getState().runtimeStatus.permissions).toEqual([
-            { name: "Full Disk Access", pass: true }
-        ]);
+        expect(store.getState().runtimeStatus.permissions).toEqual([{ name: "Full Disk Access", pass: true }]);
         expect(store.getState().runtimeStatus.privateApiRequirements).toEqual([
             { name: "Helper", pass: false, solution: "Install helper" }
         ]);

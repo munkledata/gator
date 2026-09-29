@@ -7,10 +7,9 @@ import {
     RCS_TEMP_GUID_MAX_BYTES
 } from "../rcs/rcsAttemptCorrelation";
 import { IdempotencyCache } from "./IdempotencyCache";
-import {
-    SqliteIdempotencyStore,
-    type IdempotencyReplayValueContext
-} from "./SqliteIdempotencyStore";
+import { isFaceTimeLinkSuccessMarker } from "../private-api/FaceTimeLinkCreator";
+import { isFaceTimeCallStartSuccessMarker } from "../private-api/FaceTimeCallStarter";
+import { SqliteIdempotencyStore, type IdempotencyReplayValueContext } from "./SqliteIdempotencyStore";
 
 /**
  * The RCS cache supports 50,000 correlated messages over its 90-day window. Keep the shared
@@ -69,6 +68,9 @@ function isSendReplayValue(value: unknown, context: IdempotencyReplayValueContex
     const exactAttemptOwner = isRcsAttemptGuid(attemptGuid) && attemptGuid === context.token;
     const exactLogicalOwner = values.has("tempGuid") ? tempGuid === context.key : guid === context.key;
     return (
+        isFaceTimeLinkSuccessMarker(value) ||
+        isFaceTimeCallStartSuccessMarker(value) ||
+        (hasOnly(values, ["groupRenameAccepted"]) && values.get("groupRenameAccepted") === true) ||
         (hasOnly(values, ["viaPrivateApi"]) && typeof viaPrivateApi === "boolean") ||
         (hasOnly(values, ["guid", "viaPrivateApi"]) &&
             (guid === undefined || (typeof guid === "string" && guid.length > 0)) &&

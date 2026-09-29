@@ -1,5 +1,8 @@
 import type DatabaseType from "better-sqlite3";
-import { hasRecoverableMessageIdentity, type ColumnSet } from "./schema";
+import { appleDateToUnixMs, isPendingScheduled } from "./appleConstants";
+import { attributedBodyText } from "./attributedBody";
+import { parseMessageSummaryMetadata } from "./messageSummaryInfo";
+import { hasMessageAttachmentIdentity, hasRecoverableMessageIdentity, type ColumnSet } from "./schema";
 import { WANTED_MESSAGE_COLUMNS } from "./MessageReader";
 import { WANTED_HANDLE_COLUMNS } from "./HandleReader";
 
@@ -38,6 +41,11 @@ export interface GetChatMessagesParams {
 export type ImessageAccountDetection =
     { status: "detected"; address: string } | { status: "not_detected" } | { status: "unavailable" };
 
+/** Apple permits editing a sent iMessage for fifteen minutes from its original send time. */
+export const IMESSAGE_EDIT_WINDOW_MS = 15 * 60 * 1000;
+/** Conservative admission window for the narrower remote-unsend command. */
+export const IMESSAGE_UNSEND_WINDOW_MS = 2 * 60 * 1000;
+
 /**
  * Read-only chat/message queries over chat.db, the read counterpart used by the
  * migrated `get-chats` / `get-chat-messages` operations. Like {@link MessageReader}:
@@ -53,6 +61,7 @@ export class ChatReader {
     readonly #messageCols: string[];
     readonly #handleCols: string[];
     readonly #hasRecoverableMessageJoin: boolean;
+    readonly #hasMessageAttachmentJoin: boolean;
 
     constructor(db: DatabaseType.Database, schema: { chat: ColumnSet; message: ColumnSet; handle?: ColumnSet }) {
         this.#db = db;
@@ -63,6 +72,7 @@ export class ChatReader {
         this.#messageCols = this.#message.project(WANTED_MESSAGE_COLUMNS);
         this.#handleCols = this.#handle ? this.#handle.project(WANTED_HANDLE_COLUMNS) : [];
         this.#hasRecoverableMessageJoin = hasRecoverableMessageIdentity(db);
+        this.#hasMessageAttachmentJoin = hasMessageAttachmentIdentity(db);
     }
 
     #visibleMessagePredicate(alias: "message" | "m2"): string {
@@ -109,6 +119,244 @@ export class ChatReader {
         const cols = this.#chatCols.map(c => `chat.${c}`).join(", ");
         const sql = `SELECT ${cols} FROM chat WHERE chat.guid = @guid LIMIT 1`;
         return this.#db.prepare(sql).get({ guid }) as Record<string, unknown> | undefined;
+    }
+
+    /** Prove that one exact, visible message GUID belongs to one exact chat GUID. */
+    hasMessageInChat(chatGuid: string, messageGuid: string): boolean {
+        if (!this.#chat.has("guid") || !this.#message.has("guid")) return false;
+        const sql =
+            `SELECT 1 FROM message ` +
+            `JOIN chat_message_join cmj ON cmj.message_id = message.ROWID ` +
+            `JOIN chat ON chat.ROWID = cmj.chat_id ` +
+            `WHERE chat.guid = @chatGuid AND message.guid = @messageGuid ` +
+            `AND ${this.#visibleMessagePredicate("message")} LIMIT 1`;
+        return this.#db.prepare(sql).get({ chatGuid, messageGuid }) !== undefined;
+    }
+
+    /**
+     * Prove the server-side half of the narrow edit target before dispatch. The native helper
+     * repeats this check at mutation time because chat.db can change after this read.
+     */
+    isMessageEligibleForEdit(chatGuid: string, messageGuid: string, nowUnixMs: number): boolean {
+        const requiredChatColumns = ["guid", "service_name", "style"] as const;
+        const requiredMessageColumns = [
+            "ROWID",
+            "guid",
+            "text",
+            "date",
+            "date_retracted",
+            "is_from_me",
+            "is_sent",
+            "is_audio_message",
+            "item_type",
+            "associated_message_type",
+            "balloon_bundle_id",
+            "part_count"
+        ] as const;
+        if (
+            !Number.isFinite(nowUnixMs) ||
+            !requiredChatColumns.every(column => this.#chat.has(column)) ||
+            !requiredMessageColumns.every(column => this.#message.has(column)) ||
+            !this.#hasMessageAttachmentJoin
+        ) {
+            return false;
+        }
+
+        const optionalColumns = [
+            "subject",
+            "attributedBody",
+            "message_summary_info",
+            "schedule_type",
+            "schedule_state"
+        ].filter(column => this.#message.has(column));
+        const columns = [...requiredMessageColumns, ...optionalColumns]
+            .map(column => `message.${column}`)
+            .join(", ");
+        const sql =
+            `SELECT ${columns} FROM message ` +
+            `JOIN chat_message_join cmj ON cmj.message_id = message.ROWID ` +
+            `JOIN chat ON chat.ROWID = cmj.chat_id ` +
+            `WHERE chat.guid = @chatGuid AND chat.service_name = 'iMessage' ` +
+            `AND typeof(chat.style) = 'integer' AND chat.style = 45 ` +
+            `AND message.guid = @messageGuid AND ${this.#visibleMessagePredicate("message")} ` +
+            `AND NOT EXISTS (` +
+            `SELECT 1 FROM message_attachment_join maj WHERE maj.message_id = message.ROWID` +
+            `) LIMIT 2`;
+        const rows = this.#db.prepare(sql).all({ chatGuid, messageGuid }) as Record<string, unknown>[];
+        if (rows.length !== 1) return false;
+
+        const row = rows[0]!;
+        const createdAt = appleDateToUnixMs(typeof row["date"] === "number" ? row["date"] : null);
+        if (
+            createdAt === null ||
+            createdAt > nowUnixMs ||
+            nowUnixMs - createdAt > IMESSAGE_EDIT_WINDOW_MS ||
+            row["is_from_me"] !== 1 ||
+            row["is_sent"] !== 1 ||
+            (row["date_retracted"] !== null && row["date_retracted"] !== 0) ||
+            row["is_audio_message"] !== 0 ||
+            row["item_type"] !== 0 ||
+            (row["associated_message_type"] !== null && row["associated_message_type"] !== 0) ||
+            (row["balloon_bundle_id"] !== null && row["balloon_bundle_id"] !== "") ||
+            (row["subject"] !== undefined && row["subject"] !== null && row["subject"] !== "") ||
+            row["part_count"] !== 1 ||
+            isPendingScheduled(row)
+        ) {
+            return false;
+        }
+
+        const rawText = typeof row["text"] === "string" && row["text"].length > 0 ? row["text"] : null;
+        let currentText = rawText;
+        if (currentText === null && row["attributedBody"] !== undefined) {
+            try {
+                currentText = attributedBodyText(row["attributedBody"]);
+            } catch {
+                return false;
+            }
+        }
+        if (currentText === null || currentText.length === 0) return false;
+
+        const rawSummary = row["message_summary_info"];
+        if (rawSummary !== undefined && rawSummary !== null) {
+            let summary;
+            try {
+                summary = parseMessageSummaryMetadata(rawSummary);
+            } catch {
+                return false;
+            }
+            if (
+                summary === null ||
+                (summary.hasRetractedPartField &&
+                    (!summary.retractedPartIndexesComplete || summary.retractedPartIndexes.length > 0)) ||
+                (summary.hasOriginalPartField &&
+                    (!summary.originalPartIndexesComplete ||
+                        summary.originalPartIndexes === null ||
+                        summary.originalPartIndexes.length !== 1 ||
+                        summary.originalPartIndexes[0] !== 0)) ||
+                (summary.hasEditedPartField &&
+                    (!summary.editedPartsComplete ||
+                        Object.keys(summary.messageSummaryInfo?.editedParts ?? {}).some(key => key !== "0")))
+            ) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /** Prove the stricter, short-lived part-zero target admitted for remote unsend. */
+    isMessageEligibleForUnsend(chatGuid: string, messageGuid: string, nowUnixMs: number): boolean {
+        const requiredChatColumns = ["guid", "service_name", "style"] as const;
+        const requiredMessageColumns = [
+            "ROWID",
+            "guid",
+            "text",
+            "attributedBody",
+            "subject",
+            "date",
+            "date_retracted",
+            "message_summary_info",
+            "is_from_me",
+            "is_sent",
+            "error",
+            "is_audio_message",
+            "item_type",
+            "associated_message_guid",
+            "associated_message_type",
+            "balloon_bundle_id",
+            "expressive_send_style_id",
+            "thread_originator_guid",
+            "reply_to_guid",
+            "part_count",
+            "schedule_type",
+            "schedule_state"
+        ] as const;
+        if (
+            !Number.isFinite(nowUnixMs) ||
+            !requiredChatColumns.every(column => this.#chat.has(column)) ||
+            !requiredMessageColumns.every(column => this.#message.has(column)) ||
+            !this.#hasMessageAttachmentJoin
+        ) {
+            return false;
+        }
+
+        const columns = requiredMessageColumns.map(column => `message.${column}`).join(", ");
+        const sql =
+            `SELECT ${columns} FROM message ` +
+            `JOIN chat_message_join cmj ON cmj.message_id = message.ROWID ` +
+            `JOIN chat ON chat.ROWID = cmj.chat_id ` +
+            `WHERE chat.guid = @chatGuid AND chat.service_name = 'iMessage' ` +
+            `AND typeof(chat.style) = 'integer' AND chat.style = 45 ` +
+            `AND message.guid = @messageGuid AND ${this.#visibleMessagePredicate("message")} ` +
+            `AND NOT EXISTS (` +
+            `SELECT 1 FROM message_attachment_join maj WHERE maj.message_id = message.ROWID` +
+            `) LIMIT 2`;
+        const rows = this.#db.prepare(sql).all({ chatGuid, messageGuid }) as Record<string, unknown>[];
+        if (rows.length !== 1) return false;
+
+        const row = rows[0]!;
+        const createdAt = appleDateToUnixMs(typeof row["date"] === "number" ? row["date"] : null);
+        const empty = (value: unknown): boolean => value === null || value === "";
+        const zero = (value: unknown): boolean => value === null || value === 0;
+        if (
+            createdAt === null ||
+            createdAt > nowUnixMs ||
+            nowUnixMs - createdAt > IMESSAGE_UNSEND_WINDOW_MS ||
+            row["is_from_me"] !== 1 ||
+            row["is_sent"] !== 1 ||
+            !zero(row["error"]) ||
+            !zero(row["date_retracted"]) ||
+            row["is_audio_message"] !== 0 ||
+            row["item_type"] !== 0 ||
+            !zero(row["associated_message_type"]) ||
+            !empty(row["associated_message_guid"]) ||
+            !empty(row["balloon_bundle_id"]) ||
+            !empty(row["subject"]) ||
+            !empty(row["expressive_send_style_id"]) ||
+            !empty(row["thread_originator_guid"]) ||
+            !empty(row["reply_to_guid"]) ||
+            row["part_count"] !== 1 ||
+            !zero(row["schedule_type"]) ||
+            !zero(row["schedule_state"])
+        ) {
+            return false;
+        }
+
+        const rawText = typeof row["text"] === "string" && row["text"].length > 0 ? row["text"] : null;
+        let currentText = rawText;
+        if (currentText === null) {
+            try {
+                currentText = attributedBodyText(row["attributedBody"]);
+            } catch {
+                return false;
+            }
+        }
+        if (currentText === null || currentText.length === 0) return false;
+
+        const rawSummary = row["message_summary_info"];
+        if (rawSummary !== null) {
+            let summary;
+            try {
+                summary = parseMessageSummaryMetadata(rawSummary);
+            } catch {
+                return false;
+            }
+            if (
+                summary === null ||
+                (summary.hasRetractedPartField &&
+                    (!summary.retractedPartIndexesComplete || summary.retractedPartIndexes.length > 0)) ||
+                (summary.hasOriginalPartField &&
+                    (!summary.originalPartIndexesComplete ||
+                        summary.originalPartIndexes === null ||
+                        summary.originalPartIndexes.length !== 1 ||
+                        summary.originalPartIndexes[0] !== 0)) ||
+                (summary.hasEditedPartField &&
+                    (!summary.editedPartsComplete ||
+                        Object.keys(summary.messageSummaryInfo?.editedParts ?? {}).length > 0))
+            ) {
+                return false;
+            }
+        }
+        return true;
     }
 
     /**

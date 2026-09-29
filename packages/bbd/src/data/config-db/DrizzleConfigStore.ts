@@ -6,8 +6,14 @@ import {
     SHARED_PASSWORD_VERIFIER_CONFIG_KEY,
     type ConfigPersistencePatch,
     type ConfigStore,
-    type PersistedDeviceRecord
+    type PersistedDeviceRecord,
+    type RetiredZrokTokenStorageStripResult
 } from "./ConfigStore";
+import {
+    RETIRED_ZROK_TOKEN_CLEANUP_COMPLETE_VALUE,
+    RETIRED_ZROK_TOKEN_CLEANUP_STATE_KEY,
+    stripRetiredZrokTokenStorage as stripRetiredZrokTokenStorageRows
+} from "./applicationDatabaseMigrations";
 import type { Device } from "../../notifications/types";
 import type { ApplicationDatabaseConnection } from "./ApplicationDatabase";
 import { isPublicHttpsUrl } from "../../networking/webhook";
@@ -279,6 +285,10 @@ export class DrizzleConfigStore implements ConfigStore {
         // this bit, a locked-Keychain first boot could look like an eligible legacy upgrade later.
         this.#persistedConfigAtOpen =
             database.sqlite.prepare("SELECT 1 FROM config WHERE key = ?").get(CONFIG_KEY) !== undefined;
+        // Inspect raw rows before schema migration can canonicalize the public config. This also
+        // catches a restored or downgraded database whose v14 ledger and old completion marker
+        // survived while a retired token representation reappeared later.
+        stripRetiredZrokTokenStorageRows(database.sqlite, { deferUnreadableSecrets: true });
         this.#config = this.#load();
     }
 
@@ -295,6 +305,54 @@ export class DrizzleConfigStore implements ConfigStore {
             // reads against a service that may be owned by a coexisting BlueBubbles installation.
             evaluated: marker !== undefined
         };
+    }
+
+    isRetiredZrokTokenCleanupComplete(): boolean {
+        const row = this.#database.sqlite
+            .prepare("SELECT value FROM config WHERE key = ?")
+            .get(RETIRED_ZROK_TOKEN_CLEANUP_STATE_KEY) as { value: unknown } | undefined;
+        // Missing, malformed, and explicitly pending state all fail closed and rerun cleanup.
+        return row?.value === RETIRED_ZROK_TOKEN_CLEANUP_COMPLETE_VALUE;
+    }
+
+    async stripRetiredZrokTokenStorage(): Promise<RetiredZrokTokenStorageStripResult> {
+        const result = stripRetiredZrokTokenStorageRows(this.#database.sqlite, {
+            deferUnreadableSecrets: true
+        });
+        if (result.removedConfigFields > 0) {
+            const cleaned = { ...this.#config } as Record<string, unknown>;
+            delete cleaned.zrokToken;
+            delete cleaned.zrok_token;
+            this.#config = parseConfig(cleaned);
+        }
+        return result;
+    }
+
+    async markRetiredZrokTokenCleanupComplete(): Promise<void> {
+        // Recheck the rows at the last persistence boundary. If a representation appeared since
+        // startup, strip it and leave the state pending so physical purge must run first.
+        const markComplete = this.#database.sqlite.transaction(() => {
+            const storage = stripRetiredZrokTokenStorageRows(this.#database.sqlite);
+            if (!storage.plaintextPurgePending) {
+                this.#database.sqlite
+                    .prepare(
+                        "INSERT INTO config (key, value) VALUES (?, ?) " +
+                            "ON CONFLICT(key) DO UPDATE SET value = excluded.value"
+                    )
+                    .run(RETIRED_ZROK_TOKEN_CLEANUP_STATE_KEY, RETIRED_ZROK_TOKEN_CLEANUP_COMPLETE_VALUE);
+            }
+            return storage;
+        });
+        const storage = markComplete.immediate();
+        if (storage.removedConfigFields > 0) {
+            const cleaned = { ...this.#config } as Record<string, unknown>;
+            delete cleaned.zrokToken;
+            delete cleaned.zrok_token;
+            this.#config = parseConfig(cleaned);
+        }
+        if (storage.plaintextPurgePending) {
+            throw new Error("retired Zrok token cleanup cannot complete while plaintext purge is pending");
+        }
     }
 
     getExternalSecretEnvelopes(): unknown[] {

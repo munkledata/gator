@@ -28,14 +28,15 @@ RCS is enabled or Apple `chat.db` is temporarily unavailable.
    checks and `{ "stable": true }` permits absence-based local reconciliation. Use
    `{ "action": "cancel", "token": "<token>" }` to release an abandoned lease.
 
-Stage the complete current-message GUID set and the complete durable tombstone set until `finish`
-returns `{ "stable": true }`, then reconcile them in one local transaction. A GUID present in the
-complete token-bound current-message crawl wins over every retained historical tombstone for that
-same GUID. This precedence is required for a message that was deleted and later recovered: ordinary
-message reads correctly expose it again, while the append-only deletion ledger still retains its old
-tombstone. Apply a tombstone or absence-based deletion only when the GUID is absent from the complete
-current-message set. Do not destructively apply pages as they arrive or let deletion-page order decide
-the result.
+The client may apply each durable deletion page as it arrives only when that page's tombstones and
+returned cursor commit atomically and idempotently. A failed repair attempt therefore cannot advance
+past unapplied tombstones. Stage the complete current-message set and every absence candidate until
+`finish` returns `{ "stable": true }`; only that stable finish authorizes absence-based settlement.
+The current client deliberately lets an existing durable tombstone win over later history ingestion.
+It does not infer that a message was restored merely because the message appears in a current-message
+crawl while the append-only deletion ledger still contains its deletion. True recovered-message
+resurrection needs an explicit server signal and is deferred; page ordering must never silently
+resurrect deleted content.
 
 Leases belong to the authenticated principal and the process that issued them. They are one-shot,
 expire after two hours, and are capped at four active leases per principal and 64 per process. Begin, each bound page, and

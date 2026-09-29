@@ -126,7 +126,9 @@ const RETIRED_CONFIG_KEYS = [
     "zrokReserveTunnel",
     "zrok_reserve_tunnel",
     "zrokReservedName",
-    "zrok_reserved_name"
+    "zrok_reserved_name",
+    "zrokToken",
+    "zrok_token"
 ] as const;
 
 const UpdateConfigOwnPropertyGuardSchema = z.unknown().superRefine((value, context) => {
@@ -356,8 +358,9 @@ export const ConfigSnapshotResultSchema = z
 export type ConfigSnapshotResult = z.infer<typeof ConfigSnapshotResultSchema>;
 
 /**
- * Compile-time dashboard patch surface. The runtime key table additionally retains four active
- * legacy Zrok fields for older JavaScript callers without advertising them as current UI inputs.
+ * Compile-time dashboard patch surface. The runtime key table additionally retains the two active
+ * legacy Zrok enablement fields for older JavaScript callers without advertising them as current
+ * UI inputs.
  */
 export type ConfigPatch = Readonly<
     Partial<Omit<SanitizedConfigResult, "passwordConfigured">> & {
@@ -677,8 +680,12 @@ export const StatisticsSnapshotResultSchema = z
         range: z.enum(STATS_RANGES),
         after: UnixTimeMillisecondsSchema.nullable(),
         messageCount: NonNegativeSafeIntegerSchema,
+        chatCount: NonNegativeSafeIntegerSchema,
+        handleCount: NonNegativeSafeIntegerSchema,
+        attachmentCount: NonNegativeSafeIntegerSchema,
         imageCount: NonNegativeSafeIntegerSchema,
         videoCount: NonNegativeSafeIntegerSchema,
+        locationCount: NonNegativeSafeIntegerSchema,
         topGroup: z.string().max(2_048),
         bestFriend: z.string().max(2_048)
     })
@@ -1728,9 +1735,23 @@ const QueryChatsHandleSchema = z
     })
     .strict();
 
+const QUERY_CHATS_RCS_PROVIDER_EPOCH_PREFIX = "gpe1_";
+const QUERY_CHATS_BASE64URL_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+const QueryChatsRcsProviderEpochSchema = z
+    .string()
+    .regex(/^gpe1_[A-Za-z0-9_-]{43}$/u)
+    .refine(value => {
+        const finalIndex = QUERY_CHATS_BASE64URL_ALPHABET.indexOf(value.at(-1)!);
+        // A 32-byte SHA-256 digest has 43 unpadded base64url characters. Its final character
+        // carries four data bits followed by two zero padding bits, so only canonical encodings
+        // have the low two alphabet-index bits clear.
+        return value.startsWith(QUERY_CHATS_RCS_PROVIDER_EPOCH_PREFIX) && (finalIndex & 0b11) === 0;
+    }, "must be a canonical RCS provider epoch");
+
 const QueryChatsAttachmentSchema = z
     .object({
         guid: z.string(),
+        providerEpoch: QueryChatsRcsProviderEpochSchema.optional(),
         uti: z.string().nullable(),
         mimeType: z.string().nullable(),
         transferName: z.string().nullable(),
@@ -1919,6 +1940,7 @@ const QueryChatsRcsTempGuidSchema = z
 const QueryChatsLastMessageSchema = z
     .object({
         guid: z.string(),
+        providerEpoch: QueryChatsRcsProviderEpochSchema.optional(),
         tempGuid: QueryChatsRcsTempGuidSchema.optional(),
         attemptGuid: z.string().uuid().max(RCS_ATTEMPT_GUID_MAX_CHARS).optional(),
         clientAttemptGeneration: z.number().int().min(1).max(RCS_CLIENT_ATTEMPT_GENERATION_MAX).optional(),
@@ -2054,6 +2076,7 @@ const QueryChatsLastMessageSchema = z
 const QueryChatSchema = z
     .object({
         guid: z.string(),
+        providerEpoch: QueryChatsRcsProviderEpochSchema.optional(),
         chatIdentifier: z.string().nullable(),
         displayName: z.string().nullable(),
         style: QueryChatsNullableFiniteNumberSchema,

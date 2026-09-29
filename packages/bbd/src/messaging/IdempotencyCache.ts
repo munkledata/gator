@@ -220,6 +220,11 @@ export class IdempotencyCache<T> {
         return this.#pending.size;
     }
 
+    /** Whether reservations survive a process restart instead of existing only in memory. */
+    hasDurablePersistence(): boolean {
+        return this.#persistence !== undefined;
+    }
+
     close(): void {
         if (this.#closed) return;
         for (const entry of this.#pending.values()) {

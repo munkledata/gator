@@ -80,9 +80,9 @@ describe("ZrokDisableField", () => {
         expect(screen.getByRole("group", { name: "Zrok Management" })).toBeInTheDocument();
         expect(container.querySelector('label[for="zrok_disable"]')).not.toBeInTheDocument();
         expect(screen.getByRole("button", { name: "Disable Zrok" })).toHaveAccessibleDescription(
-            "Stop Gator's share without changing the Zrok profile enrolled on this Mac."
+            "Stop Gator's current share. Clean up the local profile and any old remote reservation separately."
         );
-        expect(screen.getByText(/without changing the Zrok profile enrolled on this Mac/)).toBeInTheDocument();
+        expect(screen.getByText(/Clean up the local profile and any old remote reservation separately/)).toBeInTheDocument();
     });
 
     test("renders custom help text", () => {
@@ -130,6 +130,7 @@ describe("ZrokDisableField", () => {
             "Are you sure you want to stop the Zrok share and switch the connection mode to LAN URL?"
         );
         expect(dialog).toHaveTextContent("This does not remove the local Zrok profile");
+        expect(dialog).toHaveTextContent("or any old remote reservation. Clean those up separately.");
         expect(dialog).not.toHaveTextContent("switch your proxy service to LAN URL");
         const accept = screen.getByRole("button", { name: "Yes" });
         const decline = screen.getByRole("button", { name: "No" });

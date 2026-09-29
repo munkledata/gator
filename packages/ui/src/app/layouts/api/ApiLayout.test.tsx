@@ -10,12 +10,14 @@ import {
     within
 } from "../../../test/testUtils";
 
-const { requestMock, requestJsonDocumentMock } = vi.hoisted(() => ({
+const { requestMock, requestJsonDocumentMock, isAdminRouteBridgeAvailableMock } = vi.hoisted(() => ({
     requestMock: vi.fn(),
-    requestJsonDocumentMock: vi.fn()
+    requestJsonDocumentMock: vi.fn(),
+    isAdminRouteBridgeAvailableMock: vi.fn<() => boolean>(() => true)
 }));
 vi.mock("lib/apiClient", () => ({
-    apiClient: { request: requestMock, requestJsonDocument: requestJsonDocumentMock }
+    apiClient: { request: requestMock, requestJsonDocument: requestJsonDocumentMock },
+    isAdminRouteBridgeAvailable: isAdminRouteBridgeAvailableMock
 }));
 vi.mock("app/utils/ToastUtils", () => ({
     showSuccessToast: vi.fn(),
@@ -109,6 +111,7 @@ function installFakeDaemon(): void {
 
 beforeEach(() => {
     vi.clearAllMocks();
+    isAdminRouteBridgeAvailableMock.mockReturnValue(true);
     serverWebhooks = [initialWebhook()];
     listFailure = null;
     createFailure = null;
@@ -135,6 +138,22 @@ afterEach(() => {
 });
 
 describe("ApiLayout webhook management", () => {
+    test("explains the desktop-only boundary without attempting webhook or OpenAPI requests remotely", () => {
+        isAdminRouteBridgeAvailableMock.mockReturnValue(false);
+
+        renderWithProviders(<ApiLayout />);
+
+        expect(screen.getByRole("heading", { level: 1, name: "API & Webhooks" })).toBeInTheDocument();
+        expect(screen.getByText(/available only in the Gator desktop app on the server Mac/i)).toHaveTextContent(
+            /Remote browsers and clients cannot list, create, update, or delete webhooks/i
+        );
+        expect(requestMock).not.toHaveBeenCalled();
+        expect(requestJsonDocumentMock).not.toHaveBeenCalled();
+        expect(screen.queryByRole("button", { name: "Manage" })).not.toBeInTheDocument();
+        expect(screen.queryByRole("button", { name: "Download OpenAPI JSON" })).not.toBeInTheDocument();
+        expect(screen.queryByText(initialWebhook().url)).not.toBeInTheDocument();
+    });
+
     test("marks the named webhook region busy while the initial list request is pending", async () => {
         let resolveList!: () => void;
         listGate = new Promise<void>(resolve => {

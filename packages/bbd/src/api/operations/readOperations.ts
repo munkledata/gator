@@ -47,6 +47,7 @@ import {
     rcsConversationIdFromGuid,
     rcsHandle
 } from "../../rcs/rcsMapping";
+import { isRcsProviderEpoch } from "../../rcs/rcsProviderIdentity";
 
 const Pagination = {
     limit: z.coerce.number().int().min(1).max(1000).optional(),
@@ -199,6 +200,7 @@ const GetHandlesResult = z.object({ handles: z.array(HandleSchema) }).strict();
 const AttachmentSchema = z
     .object({
         guid: z.string(),
+        providerEpoch: z.string().refine(isRcsProviderEpoch).optional(),
         uti: z.string().nullable(),
         mimeType: z.string().nullable(),
         transferName: z.string().nullable(),
@@ -427,6 +429,7 @@ function validateRcsAttemptCorrelation(message: RcsAttemptCorrelatedMessage, ctx
 const ChatMessageBaseSchema = z
     .object({
         guid: z.string(),
+        providerEpoch: z.string().refine(isRcsProviderEpoch).optional(),
         tempGuid: RcsTempGuidSchema.optional(),
         attemptGuid: z.string().uuid().max(RCS_ATTEMPT_GUID_MAX_CHARS).optional(),
         clientAttemptGeneration: z.number().int().min(1).max(RCS_CLIENT_ATTEMPT_GENERATION_MAX).optional(),
@@ -549,6 +552,7 @@ const GetChatMessagesResult = z.object({ messages: z.array(ChatMessageSchema) })
 const ChatSchema = z
     .object({
         guid: z.string(),
+        providerEpoch: z.string().refine(isRcsProviderEpoch).optional(),
         chatIdentifier: z.string().nullable(),
         displayName: z.string().nullable(),
         style: NullableFiniteNumber,
@@ -646,6 +650,8 @@ export interface ReadOperationDeps {
     rcsCacheStore?: RcsReadStore;
     /** Live `rcsEnabled` config gate. RCS rows are merged/served only when this returns true. */
     rcsEnabled?: () => boolean;
+    /** Exact pairing epoch currently admitted by the process-local RCS identity gate. */
+    rcsProviderEpoch?: () => string | undefined;
     /**
      * Fills image attachment pixel dimensions (height/width) from the file bytes. Optional: when
      * absent, attachments serialize with null dimensions — byte-identical to before (every existing
@@ -655,19 +661,24 @@ export interface ReadOperationDeps {
 }
 
 /** Capture the one cache instance used by a read when the live RCS gate is on. */
-function activeRcsStore(deps: ReadOperationDeps): RcsReadStore | undefined {
+function activeRcsStore(deps: ReadOperationDeps): { store: RcsReadStore; providerEpoch: string } | undefined {
     const store = deps.rcsCacheStore;
-    return store != null && (deps.rcsEnabled?.() ?? false) ? store : undefined;
+    const providerEpoch = deps.rcsProviderEpoch?.();
+    return store != null && (deps.rcsEnabled?.() ?? false) && isRcsProviderEpoch(providerEpoch)
+        ? { store, providerEpoch }
+        : undefined;
 }
 
 /** Resolve an RCS chat target without letting GUID casing select a different transport. */
 function activeRcsTarget(
     deps: ReadOperationDeps,
     chatGuid: string
-): { store: RcsReadStore; conversationId: string } | undefined {
+): { store: RcsReadStore; conversationId: string; providerEpoch: string } | undefined {
     if (!isRcsChatGuid(chatGuid)) return undefined;
-    const store = activeRcsStore(deps);
-    return store ? { store, conversationId: rcsConversationIdFromGuid(chatGuid) } : undefined;
+    const active = activeRcsStore(deps);
+    if (!active) return undefined;
+    const conversationId = rcsConversationIdFromGuid(chatGuid, active.providerEpoch);
+    return conversationId ? { ...active, conversationId } : undefined;
 }
 
 /**
@@ -699,14 +710,15 @@ function serializeChatPage(chats: Record<string, unknown>[], want: Set<string>, 
 function serializeRcsChat(
     conv: RcsSidecarConversation,
     store: RcsReadStore,
+    providerEpoch: string,
     wantParticipants: boolean,
     wantLastMessage: boolean
 ): ChatV1 {
-    const chat = mapRcsConversationToChat(conv, { withParticipants: wantParticipants });
+    const chat = mapRcsConversationToChat(conv, providerEpoch, { withParticipants: wantParticipants });
     if (wantLastMessage) {
         const recent = store.listMessages(conv.conversationID, 1); // oldest→newest, so the newest is last
         const last = recent.length > 0 ? recent[recent.length - 1] : undefined;
-        chat.lastMessage = last ? mapRcsMessageToMessageV1(last) : null;
+        chat.lastMessage = last ? mapRcsMessageToMessageV1(last, providerEpoch) : null;
     }
     return chat;
 }
@@ -772,10 +784,10 @@ export function buildReadOperations(deps: ReadOperationDeps): Operation[] {
             summary: "List chats",
             handler: (_ctx, input) => {
                 const want = new Set(input.with ?? []);
-                const rcsStore = activeRcsStore(deps);
+                const activeRcs = activeRcsStore(deps);
 
                 // No RCS (disabled or unwired) → the original path, byte-identical to before.
-                if (!rcsStore) {
+                if (!activeRcs) {
                     return {
                         chats: serializeChatPage(
                             deps.chatReader.getChats({ limit: input.limit, offset: input.offset }),
@@ -798,9 +810,17 @@ export function buildReadOperations(deps: ReadOperationDeps): Operation[] {
                 const imChats = serializeChatPage(deps.chatReader.getChats({ limit: window, offset: 0 }), want, deps);
                 const wantParticipants = want.has("participants");
                 const wantLastMessage = want.has("lastMessage");
-                const rcsChats = rcsStore
+                const rcsChats = activeRcs.store
                     .listConversations()
-                    .map(conv => serializeRcsChat(conv, rcsStore, wantParticipants, wantLastMessage));
+                    .map(conv =>
+                        serializeRcsChat(
+                            conv,
+                            activeRcs.store,
+                            activeRcs.providerEpoch,
+                            wantParticipants,
+                            wantLastMessage
+                        )
+                    );
                 return { chats: [...rcsChats, ...imChats].slice(reqOffset, window) };
             }
         }),
@@ -848,8 +868,8 @@ export function buildReadOperations(deps: ReadOperationDeps): Operation[] {
             ],
             summary: "Get a single chat by guid (optionally with participants / lastMessage)",
             handler: (_ctx, input) => {
-                // RCS guid (`RCS;-;<id>`) served from the cache when the bridge is active. When
-                // disabled the guid falls through to chat.db → NotFoundError (same as today).
+                // A current epoch-qualified RCS guid is served from the cache while the bridge is
+                // active. Legacy/stale guids fall through to chat.db and remain non-authoritative.
                 const rcsTarget = activeRcsTarget(deps, input.guid);
                 if (rcsTarget) {
                     const conv = rcsTarget.store.getConversation(rcsTarget.conversationId);
@@ -858,7 +878,13 @@ export function buildReadOperations(deps: ReadOperationDeps): Operation[] {
                     // Single-chat reads always carry participants (mirrors withParticipters:true
                     // in the plan); lastMessage is opt-in via the app's lowercased `lastmessage`.
                     return {
-                        chat: serializeRcsChat(conv, rcsTarget.store, true, want.has("lastmessage"))
+                        chat: serializeRcsChat(
+                            conv,
+                            rcsTarget.store,
+                            rcsTarget.providerEpoch,
+                            true,
+                            want.has("lastmessage")
+                        )
                     };
                 }
 
@@ -925,7 +951,7 @@ export function buildReadOperations(deps: ReadOperationDeps): Operation[] {
             ],
             summary: "Messages in a chat (newest first)",
             handler: async (_ctx, input) => {
-                // RCS chat (`RCS;-;<id>`) served from the cache. `listMessages` returns
+                // A current epoch-qualified RCS chat is served from the cache. `listMessages` returns
                 // oldest→newest; we reverse to honor the op's newest-first contract and apply
                 // limit/offset over that reversed window. The mapped `MessageV1` always carries
                 // its attachments + sender handle, so the `with` param is a no-op here (the app
@@ -938,7 +964,11 @@ export function buildReadOperations(deps: ReadOperationDeps): Operation[] {
                     const window = off + effectiveLimit;
                     const rows = rcsTarget.store.listMessages(rcsTarget.conversationId, window);
                     const newestFirst = rows.slice().reverse();
-                    return { messages: newestFirst.slice(off, window).map(m => mapRcsMessageToMessageV1(m)) };
+                    return {
+                        messages: newestFirst
+                            .slice(off, window)
+                            .map(m => mapRcsMessageToMessageV1(m, rcsTarget.providerEpoch))
+                    };
                 }
 
                 const messages = deps.chatReader.getChatMessages({
@@ -1408,9 +1438,9 @@ export function buildReadOperations(deps: ReadOperationDeps): Operation[] {
             ],
             summary: "List handles (addresses)",
             handler: (_ctx, input) => {
-                const rcsStore = activeRcsStore(deps);
+                const activeRcs = activeRcsStore(deps);
                 // No RCS → original path, byte-identical.
-                if (!rcsStore) {
+                if (!activeRcs) {
                     return {
                         handles: deps.handleReader
                             .getHandles({ limit: input.limit, offset: input.offset })
@@ -1430,7 +1460,7 @@ export function buildReadOperations(deps: ReadOperationDeps): Operation[] {
                 const imHandles = deps.handleReader.getHandles({ limit: window, offset: 0 }).map(serializeHandle);
                 const seen = new Set(imHandles.map(h => h.address));
                 const rcsAddrs = new Set<string>();
-                for (const conv of rcsStore.listConversations()) {
+                for (const conv of activeRcs.store.listConversations()) {
                     for (const addr of conv.participants) if (addr) rcsAddrs.add(addr);
                 }
                 const rcsHandles = [...rcsAddrs].filter(a => !seen.has(a)).map(rcsHandle);

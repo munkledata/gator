@@ -10,8 +10,10 @@ export const MAX_PENDING_SCHEDULED_ROW_IDS = 1024;
  * Replaces the legacy "poll a 1-week window on every WAL write + filter in JS +
  * volatile in-memory de-dup cache" with a high-water mark persisted to disk. New
  * inserts are caught by ROWID; updates to existing rows (edits, retractions,
- * delivery/read-receipt changes) are caught by the per-field max dates. It survives
- * restarts and can neither miss nor re-emit.
+ * delivery/read-receipt changes) are usually caught by the per-field max dates. It survives
+ * restarts and substantially narrows replay, but the maxima are global rather than per-message
+ * revisions: a lower-valued update behind another row's maximum can be missed, and uncertain
+ * persistence can conservatively re-emit. The accepted residual is documented under FEATURE-08.
  */
 export interface Cursor {
     lastRowId: number;

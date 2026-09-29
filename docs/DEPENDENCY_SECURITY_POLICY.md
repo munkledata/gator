@@ -57,22 +57,57 @@ payload with Gator's selected identity, refreshes the signed manifest copy, and 
 nested-signature, same-Team Developer ID, and no-entitlement verification. This preserves upstream
 provenance without shipping or trusting a known-invalid code signature.
 
+The Messages helper has a separate `developer-id-resign-v1` packaging transform. Before production
+signing, bounded no-follow snapshots require single-link regular helper and manifest files and the
+exact reviewed Apple Development-signed hash and size. The pre-sign helper bytes are retained across
+the asynchronous signing operation. After nested signing, private copies of those source bytes and
+the final helper are normalized with the same deterministic ad-hoc signing operation and must be
+byte-identical. The hook records that comparison, the final hash and size, and the actual
+Developer-ID identifier, leaf-certificate fingerprint, approved Team ID, hardened-runtime state,
+empty entitlements, strict-verification result, and secure timestamp. An exclusive temporary file is
+atomically installed as the manifest before the final outer seal, then the manifest, helper, and app
+seal are checked again. Package verification independently repeats the content comparison, extracts
+both real leaf certificates, and finishes with another complete app-seal check. Runtime accepts
+either the exact untransformed local source payload or the complete outer-sealed transform shape. A
+refreshed digest or self-asserted certificate without that chain is rejected.
+
 `.gitattributes` applies Git LFS prospectively to the three admitted native payload paths—ARM64
-`gator-rcs`, ARM64 `zrok`, and the ARM64e Messages helper—and to the exact helper source bundle.
-New revisions of those paths must be added with Git LFS available. This policy deliberately does not
-rewrite repository history: a history rewrite would change existing commit IDs and disrupt active
-branches and release evidence. Older commits and existing clones may therefore still contain large
-blobs directly. That accepted storage residue is separate from the requirement that every current
-packaged payload match the native manifest.
+`gator-rcs`, ARM64 `zrok`, and the ARM64e Messages helper—and to each exact retained helper source
+bundle. New revisions of those paths must be added with Git LFS available. This policy deliberately
+does not rewrite repository history: a history rewrite would change existing commit IDs and disrupt
+active branches and release evidence. Older commits and existing clones may therefore still contain
+large blobs directly. That accepted storage residue is separate from the requirement that every
+current packaged payload match the native manifest.
 
 One Private API artifact is now admitted: the macOS 26+ Messages helper at the exact
-`private-api/macos11/BlueBubblesHelper.dylib` path. Its complete source history is preserved in a
-hash-pinned repository Git bundle because the reviewed revision is not published by the historical
-upstream remote. The build command, unsigned and signed hashes, ARM64e architecture, protocol-v3
-Messages role, install name, Apple Development Team ID, empty entitlement set, Apache-2.0 helper
-license, and CocoaAsyncSocket 7.6.5 dual-license notice are pinned in the native manifest. It is
-packaged but inert: production injection and helper transport startup remain disabled until a
-separate activation review is completed.
+`private-api/macos11/BlueBubblesHelper.dylib` path. Its complete source history is preserved in the
+hash-pinned repository bundle
+`provenance/bluebubbles-helper/bluebubbles-helper-6ac7253597044d556feed0872971e98ff000be43.bundle`
+because the reviewed revision is not published by the historical upstream remote. The build command,
+unsigned and signed hashes, ARM64e architecture, protocol-v3 Messages role, install name, Apple
+Development Team ID, hardened-runtime flag, empty entitlement set, Apache-2.0 helper license, and
+CocoaAsyncSocket 7.6.5 dual-license notice are pinned in the native manifest. The daemon-to-helper
+credential on file descriptor 4 binds the per-boot secret to the canonical launcher PID; the helper
+retains the socket peer-PID and effective-user checks without using the macOS-27-sandboxed `getppid()`
+call. Earlier artifacts passed the live protocol-v3 handshake, one-to-one new-chat, and
+existing-chat JPEG/PNG and PDF acceptance. The current artifact, source revision
+`6ac7253597044d556feed0872971e98ff000be43` and signed SHA-256
+`a879c7eda40d28131f9b2d397fd8b4019a346f7772c741aa032d2bf83ed7492c`, passed source,
+build, signature, and repository-admission checks. Its exact current-location command accepts only a
+canonical server-generated card in an existing one-to-one iMessage chat and still awaits live
+delivery acceptance. Its exact-target plain-text reply command independently rejects
+whitespace-only or NUL-containing text and Boolean values masquerading as numeric part zero, and
+still awaits the one-send Samsung acceptance gate. On 2026-09-20, the physical Samsung development
+client sent one captioned,
+1,667-byte PDF
+to an existing one-to-one iMessage chat; Mac Messages recorded exactly one sent/delivered message
+(ROWID 76267) with the exact caption and one linked `application/pdf` attachment of 1,667 bytes.
+Availability, one-to-one plain new-chat, and JPEG/PNG upload retain their own accepted gates; PDF,
+optional captions, and exact part-zero replies require independent additional live capabilities.
+Broad `private_api` and
+`supports_imessage_text_with_attachment` remain false. Helper events, other attachment types, other
+Messages mutations, FaceTime, and public reinjection remain disconnected. A Play-installed release
+has not been accepted.
 
 This narrow admission does not rehabilitate the historical helper collection. FaceTime helpers,
 older Messages builds, and every other Private API dylib remain excluded from packaging, LFS, and the
@@ -91,16 +126,16 @@ statement therefore takes precedence over a lagging registry audit.
 
 ### Changes applied by this review
 
-| Dependency | Previous lock | Reviewed result | Reason |
-|---|---:|---:|---|
-| `fastify` | 5.11.2 | **5.12.1 exact** | The official advisory range includes every version below 5.12.1. The advisory prose names an older patch inconsistently, so the stricter machine-readable patched range controls. |
-| `@fastify/multipart` | 9.4.0 | **10.1.1 exact** | Two high-severity unauthenticated denial-of-service advisories affect versions below 10.1.1. The application uses bounded `request.parts()` rather than the documented `saveRequestFiles()` exploit path, but policy does not permit retaining an affected release. |
-| `@noble/ciphers` | 1.3.0 | **2.4.0 exact** | Upstream supports only 2.4.0 and later. The ESM v2 migration changes the reviewed dynamic import to the required `@noble/ciphers/chacha.js` subpath; Node 24 satisfies its engine floor. |
-| Electron | 42.8.0 | **42.10.1 exact** | 42.10.1 is the latest patch in the already-approved 42 line. The verifier and packager use the same exact version. |
-| `@electron/asar` | 3.4.1 | **4.3.0 exact** | The current ESM-only release removes the default export and requires Node 22.12 or later, both compatible with this repository's Node 24 baseline. It also carries upstream archive-header, path, symlink, offset, and extraction hardening used directly by the package verifier. |
-| UI Emotion packages | direct runtime dependencies | **removed as direct dependencies** | No first-party source imports either package. The Babel plugin was already only a transitive implementation detail of Emotion; neither belongs in the application's direct runtime contract. |
-| Go toolchain | 1.25.0 | **1.25.14 exact** | 1.25.14 is the current 1.25 patch and includes a `net/http` fix. Both RCS modules pin the patch; CI selects the main module's pin and byte-compares a rebuilt ARM64 sidecar with the retained payload. |
-| `golang.org/x/crypto` | 0.51.0 | **0.55.0 exact** | GO-2026-6303 affects `x/crypto/ssh` before 0.55.0. The sidecar does not import that package, but the admitted module graph no longer retains the affected release. |
+| Dependency            |               Previous lock |                    Reviewed result | Reason                                                                                                                                                                                                                                                                             |
+| --------------------- | --------------------------: | ---------------------------------: | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `fastify`             |                      5.11.2 |                   **5.12.1 exact** | The official advisory range includes every version below 5.12.1. The advisory prose names an older patch inconsistently, so the stricter machine-readable patched range controls.                                                                                                  |
+| `@fastify/multipart`  |                       9.4.0 |                   **10.1.1 exact** | Two high-severity unauthenticated denial-of-service advisories affect versions below 10.1.1. The application uses bounded `request.parts()` rather than the documented `saveRequestFiles()` exploit path, but policy does not permit retaining an affected release.                |
+| `@noble/ciphers`      |                       1.3.0 |                    **2.4.0 exact** | Upstream supports only 2.4.0 and later. The ESM v2 migration changes the reviewed dynamic import to the required `@noble/ciphers/chacha.js` subpath; Node 24 satisfies its engine floor.                                                                                           |
+| Electron              |                      42.8.0 |                  **42.10.1 exact** | 42.10.1 is the latest patch in the already-approved 42 line. The verifier and packager use the same exact version.                                                                                                                                                                 |
+| `@electron/asar`      |                       3.4.1 |                    **4.3.0 exact** | The current ESM-only release removes the default export and requires Node 22.12 or later, both compatible with this repository's Node 24 baseline. It also carries upstream archive-header, path, symlink, offset, and extraction hardening used directly by the package verifier. |
+| UI Emotion packages   | direct runtime dependencies | **removed as direct dependencies** | No first-party source imports either package. The Babel plugin was already only a transitive implementation detail of Emotion; neither belongs in the application's direct runtime contract.                                                                                       |
+| Go toolchain          |                      1.25.0 |                  **1.25.14 exact** | 1.25.14 is the current 1.25 patch and includes a `net/http` fix. Both RCS modules pin the patch; CI selects the main module's pin and byte-compares a rebuilt ARM64 sidecar with the retained payload.                                                                             |
+| `golang.org/x/crypto` |                      0.51.0 |                   **0.55.0 exact** | GO-2026-6303 affects `x/crypto/ssh` before 0.55.0. The sidecar does not import that package, but the admitted module graph no longer retains the affected release.                                                                                                                 |
 
 The relevant primary records are the [Fastify advisory](https://github.com/fastify/fastify/security/advisories/GHSA-w2qp-rph6-63g4),
 the two multipart advisories ([temporary-file leak](https://github.com/fastify/fastify-multipart/security/advisories/GHSA-62qx-hpj5-j6hc)
@@ -114,22 +149,22 @@ and the [GO-2026-6303 report](https://pkg.go.dev/vuln/GO-2026-6303).
 
 ### Direct npm runtime matrix
 
-| Package or coordinated group | Reviewed lock state | Decision and platform/support boundary |
-|---|---|---|
-| Internal `@bluebubbles/*` workspaces | Local 2.0.15 | Keep local workspace links; version all workspaces together. |
-| Fastify + multipart | 5.12.1 / 10.1.1 | Current patched releases; keep exact until the deferred upload/real-socket aggregate gate passes. |
-| `@noble/ciphers` | 2.4.0 | Current supported release; keep exact because it decrypts version-sensitive Find My cache material. |
-| `better-sqlite3` + Drizzle | 13.0.3 / 0.45.2 | Current stable lines. Keep SQLite exact because native rebuild, load, architecture, signing, and packaging are one reviewed set; do not adopt Drizzle 1.0 release candidates. |
-| `node-mac-contacts` + `node-mac-permissions` | 1.7.2 / 2.5.0 | Latest releases and exact-pinned. They are Darwin native wrappers; retain target-Mac load, entitlement, usage-description, signature, and packaging evidence. |
-| `bplist-parser` | 0.3.2 | Latest published package but an old, small-maintainer parser. Keep until plist 5 can prove binary-plist fixture equivalence. |
-| `jpeg-js` + `pngjs` | 0.4.4 / 7.0.0 | Latest published releases. Keep the application's hostile-input byte, dimension, decode, and timeout limits. |
-| `plist` | 5.0.0 | Current direct release. The named-export ESM migration preserves binary/XML-only Find My admission, covers XML key/cache `<data>` values, and exercises launch-agent/package metadata parse/build fixtures. Version 5 removes the prior exponential nested-dictionary parse path; Electron-builder-owned transitive 3.x copies remain isolated from these first-party parsers. |
-| Socket.IO server + client | 4.8.3 / 4.8.3 | Current and aligned. The lock also resolves patched `socket.io-parser`, Engine.IO, and `ws` versions. |
-| Zod + `zod-to-json-schema` | 3.25.76 / 3.25.2 | Coordinated hold. Move to Zod 4 native JSON Schema generation and remove the archived converter only after operation validation, OpenAPI examples, errors, and generated documents prove equivalent. |
-| React + React DOM | 19.2.8 / 19.2.8 | Current stable patch; keep aligned. |
-| Redux Toolkit + React Redux | 2.12.0 / 9.3.0 | Current supported releases; migration is complete. |
-| Mantine core/hooks/notifications | 7.17.8 | Deliberate two-major UI hold. Move 7→8→9 after the active semantic/accessibility work, with visual, keyboard, screen-reader, responsive, and packaged-browser evidence. |
-| `uqr` | 0.1.3 | Zero-dependency MIT encoder. The UI passes explicit UTF-8 bytes with level L, no border, and no error-correction boost so the connection QR keeps its reviewed byte-mode behavior. |
+| Package or coordinated group                 | Reviewed lock state | Decision and platform/support boundary                                                                                                                                                                                                                                                                                                                                         |
+| -------------------------------------------- | ------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Internal `@bluebubbles/*` workspaces         | Local 2.0.15        | Keep local workspace links; version all workspaces together.                                                                                                                                                                                                                                                                                                                   |
+| Fastify + multipart                          | 5.12.1 / 10.1.1     | Current patched releases; keep exact until the deferred upload/real-socket aggregate gate passes.                                                                                                                                                                                                                                                                              |
+| `@noble/ciphers`                             | 2.4.0               | Current supported release; keep exact because it decrypts version-sensitive Find My cache material.                                                                                                                                                                                                                                                                            |
+| `better-sqlite3` + Drizzle                   | 13.0.3 / 0.45.2     | Current stable lines. Keep SQLite exact because native rebuild, load, architecture, signing, and packaging are one reviewed set; do not adopt Drizzle 1.0 release candidates.                                                                                                                                                                                                  |
+| `node-mac-contacts` + `node-mac-permissions` | 1.7.2 / 2.5.0       | Latest releases and exact-pinned. They are Darwin native wrappers; retain target-Mac load, entitlement, usage-description, signature, and packaging evidence.                                                                                                                                                                                                                  |
+| `bplist-parser`                              | 0.3.2               | Latest published package but an old, small-maintainer parser. Keep until plist 5 can prove binary-plist fixture equivalence.                                                                                                                                                                                                                                                   |
+| `jpeg-js` + `pngjs`                          | 0.4.4 / 7.0.0       | Latest published releases. Keep the application's hostile-input byte, dimension, decode, and timeout limits.                                                                                                                                                                                                                                                                   |
+| `plist`                                      | 5.0.0               | Current direct release. The named-export ESM migration preserves binary/XML-only Find My admission, covers XML key/cache `<data>` values, and exercises launch-agent/package metadata parse/build fixtures. Version 5 removes the prior exponential nested-dictionary parse path; Electron-builder-owned transitive 3.x copies remain isolated from these first-party parsers. |
+| Socket.IO server + client                    | 4.8.3 / 4.8.3       | Current and aligned. The lock also resolves patched `socket.io-parser`, Engine.IO, and `ws` versions.                                                                                                                                                                                                                                                                          |
+| Zod + `zod-to-json-schema`                   | 3.25.76 / 3.25.2    | Coordinated hold. Move to Zod 4 native JSON Schema generation and remove the archived converter only after operation validation, OpenAPI examples, errors, and generated documents prove equivalent.                                                                                                                                                                           |
+| React + React DOM                            | 19.2.8 / 19.2.8     | Current stable patch; keep aligned.                                                                                                                                                                                                                                                                                                                                            |
+| Redux Toolkit + React Redux                  | 2.12.0 / 9.3.0      | Current supported releases; migration is complete.                                                                                                                                                                                                                                                                                                                             |
+| Mantine core/hooks/notifications             | 7.17.8              | Deliberate two-major UI hold. Move 7→8→9 after the active semantic/accessibility work, with visual, keyboard, screen-reader, responsive, and packaged-browser evidence.                                                                                                                                                                                                        |
+| `uqr`                                        | 0.1.3               | Zero-dependency MIT encoder. The UI passes explicit UTF-8 bytes with level L, no border, and no error-correction boost so the connection QR keeps its reviewed byte-mode behavior.                                                                                                                                                                                             |
 
 `react-icons` is no longer a runtime dependency. The 46 glyphs actually used by the dashboard are
 static symbols in `packages/ui/index.html`: 36 rendered through one small local component and 10 used
@@ -139,18 +174,18 @@ by navigation. Exact source families and license attribution are retained in
 
 ### Direct developer/build matrix
 
-| Tool group | Reviewed state | Decision |
-|---|---|---|
-| ESLint / TypeScript-ESLint / Prettier | ESLint 10.9.1, TypeScript-ESLint 8.68.0, Prettier 3.9.6 | Current supported flat-config stack, centrally owned by the root. ESLint 9 is registry-deprecated; the React/import/accessibility successors used here declare ESLint 10 support. Formatter execution stays separate from ESLint. |
-| TypeScript | 5.6.3 exact in every compiling workspace | Keep one compiler version until a separately reviewed language/toolchain migration. Root ownership is development-only. |
-| SQLite/DOM type-test adapters | `@types/better-sqlite3` 9.6.0, `@testing-library/jest-dom` 7.0.1 | Current direct releases. The SQLite declaration update preserves the package's current API shape; jest-dom 7's Node and DOM-library floors are satisfied by Node 24 and Testing Library DOM 10. Keep both behind workspace typecheck and focused UI behavior tests. |
-| Babel / Webpack shell compiler | Babel 7.29.7, babel-loader 10.1.1, Webpack 5.110.2, webpack-cli 7.2.3, fork checker 9.1.0 | Compatible Node 24 set. Babel 7 receives security support through June 2027, but no new fixes/features. Babel 8 is ESM-only and changes configuration/output defaults, so migrate the whole compiler group separately before that deadline; keep the explicit Electron 42 target. |
-| Electron packaging | `@electron/asar` 4.3.0, Electron Builder 26.15.3, notarize 3.1.1, rebuild 4.2.0 | Current resolved releases. The direct ASAR parser is exact-pinned because the release verifier consumes archive metadata and extracted content; keep the group coordinated with native and signing verification. |
-| Vite/Vitest/browser tools | Vite 7, Terser 5.51.2, React plugin 5.1.3, Vitest 4, Playwright 1 | Compatibility hold. Vite 8 replaces Rollup/esbuild internals with Rolldown/Oxc and deprecates the current `manualChunks` function; React plugin 6 belongs to that migration. Upgrade together only with bundle-equivalence, browser, accessibility, and packaged UI evidence. |
-| jsdom | 29.1.1 | Compatibility hold, not a supported-current claim. Version 30 changes computed-style behavior as well as its Node floor. Node 24.19.0 satisfies that floor, but the upgrade waits for a clean UI behavior baseline so DOM-semantic differences are reviewable. |
-| Repository hooks and verifier utilities | Husky 9.1.7, lint-staged 17.4.1, parse5 8.0.1, picomatch 4.0.7, YAML 2.9.0 | Current resolved releases. Keep the parsers and matcher coordinated with the bounded release/package verifiers that consume them. |
-| Local process orchestration | concurrently 7.6.0 | Development-only supported hold. Its newer majors provide no shipped-runtime benefit; move only with local dual-process startup, signal forwarding, child-exit, and shutdown evidence. |
-| Node ambient types | Node 24 | Matches the repository and CI runtime family. Move only with the supported runtime and clean-install/build matrix. |
+| Tool group                              | Reviewed state                                                                            | Decision                                                                                                                                                                                                                                                                          |
+| --------------------------------------- | ----------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| ESLint / TypeScript-ESLint / Prettier   | ESLint 10.9.1, TypeScript-ESLint 8.68.0, Prettier 3.9.6                                   | Current supported flat-config stack, centrally owned by the root. ESLint 9 is registry-deprecated; the React/import/accessibility successors used here declare ESLint 10 support. Formatter execution stays separate from ESLint.                                                 |
+| TypeScript                              | 5.6.3 exact in every compiling workspace                                                  | Keep one compiler version until a separately reviewed language/toolchain migration. Root ownership is development-only.                                                                                                                                                           |
+| SQLite/DOM type-test adapters           | `@types/better-sqlite3` 9.6.0, `@testing-library/jest-dom` 7.0.1                          | Current direct releases. The SQLite declaration update preserves the package's current API shape; jest-dom 7's Node and DOM-library floors are satisfied by Node 24 and Testing Library DOM 10. Keep both behind workspace typecheck and focused UI behavior tests.               |
+| Babel / Webpack shell compiler          | Babel 7.29.7, babel-loader 10.1.1, Webpack 5.110.2, webpack-cli 7.2.3, fork checker 9.1.0 | Compatible Node 24 set. Babel 7 receives security support through June 2027, but no new fixes/features. Babel 8 is ESM-only and changes configuration/output defaults, so migrate the whole compiler group separately before that deadline; keep the explicit Electron 42 target. |
+| Electron packaging                      | `@electron/asar` 4.3.0, Electron Builder 26.15.3, notarize 3.1.1, rebuild 4.2.0           | Current resolved releases. The direct ASAR parser is exact-pinned because the release verifier consumes archive metadata and extracted content; keep the group coordinated with native and signing verification.                                                                  |
+| Vite/Vitest/browser tools               | Vite 7, Terser 5.51.2, React plugin 5.1.3, Vitest 4, Playwright 1                         | Compatibility hold. Vite 8 replaces Rollup/esbuild internals with Rolldown/Oxc and deprecates the current `manualChunks` function; React plugin 6 belongs to that migration. Upgrade together only with bundle-equivalence, browser, accessibility, and packaged UI evidence.     |
+| jsdom                                   | 29.1.1                                                                                    | Compatibility hold, not a supported-current claim. Version 30 changes computed-style behavior as well as its Node floor. Node 24.19.0 satisfies that floor, but the upgrade waits for a clean UI behavior baseline so DOM-semantic differences are reviewable.                    |
+| Repository hooks and verifier utilities | Husky 9.1.7, lint-staged 17.4.1, parse5 8.0.1, picomatch 4.0.7, YAML 2.9.0                | Current resolved releases. Keep the parsers and matcher coordinated with the bounded release/package verifiers that consume them.                                                                                                                                                 |
+| Local process orchestration             | concurrently 7.6.0                                                                        | Development-only supported hold. Its newer majors provide no shipped-runtime benefit; move only with local dual-process startup, signal forwarding, child-exit, and shutdown evidence.                                                                                            |
+| Node ambient types                      | Node 24                                                                                   | Matches the repository and CI runtime family. Move only with the supported runtime and clean-install/build matrix.                                                                                                                                                                |
 
 Prettier's automatic gate is deliberately limited to the root/shared lint and formatting
 configuration plus the changed main-process webpack configuration. The one root policy remains the
@@ -173,13 +208,13 @@ the coordinated Zod 4 application change remains the explicit hold above.
 
 ### Direct Go module matrix
 
-| Module or group | Reviewed state | Decision |
-|---|---|---|
-| `github.com/google/uuid` | 1.6.0 in both modules | Current; keep. |
-| `github.com/rs/zerolog` | 1.35.1 in both modules | Current; its Go floor is satisfied by the declared Go 1.25 baseline. |
+| Module or group               | Reviewed state           | Decision                                                                                                                                                                               |
+| ----------------------------- | ------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `github.com/google/uuid`      | 1.6.0 in both modules    | Current; keep.                                                                                                                                                                         |
+| `github.com/rs/zerolog`       | 1.35.1 in both modules   | Current; its Go floor is satisfied by the declared Go 1.25 baseline.                                                                                                                   |
 | `go.mau.fi/mautrix-gmessages` | 0.2605.0 in both modules | Supported pre-1.0 hold. Upstream requires reaching 0.2608 before later upgrades; move both modules together with RCS send, receive, media, avatar, and session compatibility evidence. |
-| `golang.org/x/sys` | 0.47.0 | Tidy-required companion to the admitted `x/crypto` release; the direct Darwin session-file calls remain covered by sidecar tests and vet. |
-| `x/text`, `x/net`, `x/crypto` | 0.41.0 / 0.57.0 / 0.55.0 | Both module graphs use the coordinated releases required by `x/crypto` 0.55.0; GO-2026-6303 no longer applies to the retained module version. |
+| `golang.org/x/sys`            | 0.47.0                   | Tidy-required companion to the admitted `x/crypto` release; the direct Darwin session-file calls remain covered by sidecar tests and vet.                                              |
+| `x/text`, `x/net`, `x/crypto` | 0.41.0 / 0.57.0 / 0.55.0 | Both module graphs use the coordinated releases required by `x/crypto` 0.55.0; GO-2026-6303 no longer applies to the retained module version.                                          |
 
 ### Explicit support holds
 

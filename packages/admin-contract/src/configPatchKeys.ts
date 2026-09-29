@@ -103,9 +103,7 @@ export const ACCEPTED_CONFIG_PATCH_KEYS = [
     "messageBackupSmbPassword",
     "message_backup_smb_password",
     "enableZrok",
-    "enable_zrok",
-    "zrokToken",
-    "zrok_token"
+    "enable_zrok"
 ] as const;
 
 export type AcceptedConfigPatchKey = (typeof ACCEPTED_CONFIG_PATCH_KEYS)[number];
@@ -166,7 +164,6 @@ export const CONFIG_PATCH_KEY_FAMILIES = [
     { canonical: "cloudflareDdnsApiToken", alias: "cloudflare_ddns_api_token" },
     { canonical: "messageBackupSmbPassword", alias: "message_backup_smb_password" },
     { canonical: "enableZrok", alias: "enable_zrok" },
-    { canonical: "zrokToken", alias: "zrok_token" },
     { canonical: "notifications", alias: null },
     { canonical: "password", alias: null }
 ] as const satisfies readonly Readonly<{

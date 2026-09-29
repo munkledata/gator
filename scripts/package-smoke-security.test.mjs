@@ -6,22 +6,67 @@ import { createRequire } from "node:module";
 import fs, { readFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 
 const require = createRequire(import.meta.url);
 const {
+    buildDeveloperIdMessagesHelperTransform,
     inspectCodeSignature,
     refreshNativeBinaryManifest,
     resolveSignId,
     signPackagedApp
 } = require("../packages/server/scripts/adhoc-sign.js");
-const { ignoreForProfile, SIGNING_PROFILES } = require(
-    "../packages/server/scripts/sign-scoped-entitlements.js"
+const {
+    assertReviewedMessagesHelperInput,
+    ignoreForProfile,
+    sign: signScopedEntitlements,
+    SIGNING_PROFILES
+} = require("../packages/server/scripts/sign-scoped-entitlements.js");
+const {
+    MESSAGES_HELPER_CONTENT_PROOF_ALGORITHM,
+    proveMessagesHelperContentEquivalent,
+    readStableRegularFileSnapshot
+} = require("../packages/server/scripts/messages-helper-signing-proof.js");
+const REVIEWED_MESSAGES_HELPER = fileURLToPath(
+    new URL("../packages/server/appResources/private-api/macos11/BlueBubblesHelper.dylib", import.meta.url)
 );
+const MESSAGES_HELPER_SOURCE_SIZE = 580064;
+const MESSAGES_HELPER_SOURCE_SHA256 = "a879c7eda40d28131f9b2d397fd8b4019a346f7772c741aa032d2bf83ed7492c";
+const MESSAGES_HELPER_MANIFEST_PATH = "packages/server/appResources/private-api/macos11/BlueBubblesHelper.dylib";
 const temporaryRoots = [];
 
 afterEach(() => {
     for (const root of temporaryRoots.splice(0)) fs.rmSync(root, { recursive: true, force: true });
 });
+
+function createReviewedMessagesHelperApp(prefix = "gator-reviewed-helper-") {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+    temporaryRoots.push(root);
+    const app = path.join(root, "Gator.app");
+    const resources = path.join(app, "Contents/Resources/appResources");
+    const helper = path.join(resources, "private-api/macos11/BlueBubblesHelper.dylib");
+    fs.mkdirSync(path.dirname(helper), { recursive: true });
+    fs.copyFileSync(REVIEWED_MESSAGES_HELPER, helper);
+    fs.writeFileSync(
+        path.join(resources, "native-binary-manifest.json"),
+        JSON.stringify({
+            schemaVersion: 1,
+            files: [
+                {
+                    path: MESSAGES_HELPER_MANIFEST_PATH,
+                    size: MESSAGES_HELPER_SOURCE_SIZE,
+                    sha256: MESSAGES_HELPER_SOURCE_SHA256,
+                    packagingPolicy: { allowedTransforms: ["developer-id-resign-v1"] },
+                    provenance: {
+                        sourceBinarySize: MESSAGES_HELPER_SOURCE_SIZE,
+                        sourceBinarySha256: MESSAGES_HELPER_SOURCE_SHA256
+                    }
+                }
+            ]
+        })
+    );
+    return { app, helper, resources, root };
+}
 
 test("an explicit ad-hoc identity never reads or unlocks the stable-signing keychain", () => {
     const forbidden = () => {
@@ -62,13 +107,17 @@ test("packaging refreshes the copied manifest after nested native signing", () =
             ]
         })
     );
+    const fixedTemporaryCanary = path.join(root, "fixed-temporary-canary");
+    fs.writeFileSync(fixedTemporaryCanary, "must-not-be-overwritten");
+    fs.symlinkSync(fixedTemporaryCanary, path.join(root, "native-binary-manifest.json.tmp"));
 
     assert.equal(refreshNativeBinaryManifest(root), 1);
     const refreshed = JSON.parse(fs.readFileSync(path.join(root, "native-binary-manifest.json"), "utf8"));
     assert.equal(refreshed.files[0].size, fs.statSync(payload).size);
     assert.equal(refreshed.files[0].sha256, createHash("sha256").update(fs.readFileSync(payload)).digest("hex"));
     assert.equal(refreshed.files[0].provenance.sourceBinarySha256, "a".repeat(64));
-    assert.equal(fs.existsSync(path.join(root, "native-binary-manifest.json.tmp")), false);
+    assert.equal(fs.readFileSync(fixedTemporaryCanary, "utf8"), "must-not-be-overwritten");
+    assert.equal(fs.lstatSync(path.join(root, "native-binary-manifest.json.tmp")).isSymbolicLink(), true);
 });
 
 test("signature inspection selects the exact leaf certificate and captures protected metadata", () => {
@@ -109,13 +158,18 @@ test("signature inspection selects the exact leaf certificate and captures prote
     assert.deepEqual(signature, {
         identity: createHash("sha1").update(certificate).digest("hex").toUpperCase(),
         identifier: "com.gator.server",
+        signatureKind: "developer-id",
+        teamIdentifier: null,
         flags: "0x10000(runtime)",
+        hardenedRuntime: true,
         runtimeVersion: "26.0.0",
+        entitlementsEmpty: false,
         entitlementsSha256: createHash("sha256").update(entitlements).digest("hex"),
         requirementsSha256: createHash("sha256")
             .update('designated => identifier "com.gator.server" and certificate leaf = H"ABCDEF"')
             .digest("hex"),
         internalRequirementsCount: 1,
+        verification: "valid",
         secureTimestamp: true
     });
 });
@@ -224,6 +278,121 @@ test("final signing hashes already-signed sidecars and preserves the outer and n
     );
 });
 
+test("afterSign records a complete Developer-ID Messages helper transform before outer resealing", () => {
+    const { app, helper, resources } = createReviewedMessagesHelperApp("gator-developer-id-helper-");
+    const certificateSha1 = "A".repeat(40);
+    const outerSignature = {
+        identity: certificateSha1,
+        identifier: "com.gator.server",
+        signatureKind: "developer-id",
+        teamIdentifier: "ABCDE12345",
+        flags: "0x10000(runtime)",
+        hardenedRuntime: true,
+        runtimeVersion: "26.0.0",
+        entitlementsEmpty: false,
+        entitlementsSha256: "outer-entitlements",
+        requirementsSha256: "outer-requirements",
+        internalRequirementsCount: 1,
+        verification: "valid",
+        secureTimestamp: true
+    };
+    const helperSignature = {
+        ...outerSignature,
+        identifier: "BlueBubblesHelper",
+        entitlementsEmpty: true,
+        entitlementsSha256: "empty-entitlements",
+        requirementsSha256: "helper-requirements"
+    };
+    const inspectSignature = target => {
+        if (target === app) return outerSignature;
+        assert.notEqual(target, helper, "the live packaged path must not be used for signature inspection");
+        assert.deepEqual(fs.readFileSync(target), fs.readFileSync(helper));
+        return helperSignature;
+    };
+    const calls = [];
+    let transformPresentBeforeOuterReseal = false;
+
+    signPackagedApp(app, {
+        signature: outerSignature,
+        env: {
+            GATOR_SIGNING_PROFILE: "developer-id",
+            GATOR_SIGN_ID: certificateSha1,
+            APPLE_TEAM_ID: "ABCDE12345"
+        },
+        run: (command, args) => {
+            calls.push({ command, args: [...args] });
+            if (command === "codesign" && args.includes("--force") && args.at(-1) === app) {
+                const beforeReseal = JSON.parse(
+                    fs.readFileSync(path.join(resources, "native-binary-manifest.json"), "utf8")
+                );
+                transformPresentBeforeOuterReseal =
+                    beforeReseal.files[0].packagingTransform?.contentProof?.algorithm ===
+                    MESSAGES_HELPER_CONTENT_PROOF_ALGORITHM;
+            }
+            return "";
+        },
+        inspectSignature
+    });
+
+    const manifest = JSON.parse(fs.readFileSync(path.join(resources, "native-binary-manifest.json"), "utf8"));
+    const entry = manifest.files[0];
+    assert.deepEqual(entry.packagingTransform, {
+        kind: "developer-id-resign-v1",
+        sourceBinarySize: 580064,
+        sourceBinarySha256: "a879c7eda40d28131f9b2d397fd8b4019a346f7772c741aa032d2bf83ed7492c",
+        finalBinarySize: fs.statSync(helper).size,
+        finalBinarySha256: createHash("sha256").update(fs.readFileSync(helper)).digest("hex"),
+        contentProof: {
+            algorithm: "codesign-adhoc-resign-v1",
+            sourceCanonicalSize: 580064,
+            sourceCanonicalSha256: "a879c7eda40d28131f9b2d397fd8b4019a346f7772c741aa032d2bf83ed7492c",
+            finalCanonicalSize: 580064,
+            finalCanonicalSha256: "a879c7eda40d28131f9b2d397fd8b4019a346f7772c741aa032d2bf83ed7492c"
+        },
+        signature: {
+            kind: "developer-id",
+            identifier: "BlueBubblesHelper",
+            teamIdentifier: "ABCDE12345",
+            certificateSha1,
+            hardenedRuntime: true,
+            entitlements: [],
+            verification: "valid",
+            secureTimestamp: true
+        },
+        outerSignature: {
+            kind: "developer-id",
+            identifier: "com.gator.server",
+            teamIdentifier: "ABCDE12345",
+            certificateSha1,
+            hardenedRuntime: true,
+            verification: "valid",
+            secureTimestamp: true
+        }
+    });
+    assert.equal(
+        calls.some(call => call.args.includes("--timestamp")),
+        true
+    );
+    assert.equal(transformPresentBeforeOuterReseal, true);
+    assert.deepEqual(
+        calls.filter(call => call.command === "/usr/bin/codesign").map(call => call.args.slice(0, -1)),
+        [
+            ["--force", "--sign", "-", "--identifier", "BlueBubblesHelper", "--options", "runtime", "--timestamp=none"],
+            ["--force", "--sign", "-", "--identifier", "BlueBubblesHelper", "--options", "runtime", "--timestamp=none"]
+        ]
+    );
+
+    assert.throws(
+        () =>
+            buildDeveloperIdMessagesHelperTransform(app, outerSignature, {
+                env: { GATOR_SIGN_ID: certificateSha1, APPLE_TEAM_ID: "ABCDE12345" },
+                inspectSignature: () => ({ ...helperSignature, entitlementsEmpty: false }),
+                run: () => ""
+            }),
+        /does not have the approved Developer-ID signature/
+    );
+});
+
 test("final signing fails closed if hardened-runtime, entitlements, or requirements change", () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "gator-final-sign-metadata-"));
     temporaryRoots.push(root);
@@ -318,12 +487,213 @@ test("Electron Builder owns the full identity-aware signing stage", () => {
     assert.match(source, /"npmRebuild": false/);
 });
 
+test("Developer-ID signing refuses source drift before re-signing the Messages helper", () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "gator-helper-presign-"));
+    temporaryRoots.push(root);
+    const app = path.join(root, "Gator.app");
+    const resources = path.join(app, "Contents/Resources/appResources");
+    const helper = path.join(resources, "private-api/macos11/BlueBubblesHelper.dylib");
+    fs.mkdirSync(path.dirname(helper), { recursive: true });
+    fs.copyFileSync(REVIEWED_MESSAGES_HELPER, helper);
+    fs.writeFileSync(
+        path.join(resources, "native-binary-manifest.json"),
+        JSON.stringify({
+            schemaVersion: 1,
+            files: [
+                {
+                    path: "packages/server/appResources/private-api/macos11/BlueBubblesHelper.dylib",
+                    size: 580064,
+                    sha256: "a879c7eda40d28131f9b2d397fd8b4019a346f7772c741aa032d2bf83ed7492c",
+                    packagingPolicy: { allowedTransforms: ["developer-id-resign-v1"] },
+                    provenance: {
+                        sourceBinarySize: 580064,
+                        sourceBinarySha256: "a879c7eda40d28131f9b2d397fd8b4019a346f7772c741aa032d2bf83ed7492c"
+                    }
+                }
+            ]
+        })
+    );
+
+    assert.doesNotThrow(() => assertReviewedMessagesHelperInput(app));
+    const changed = fs.readFileSync(helper);
+    changed[0] ^= 0xff;
+    fs.writeFileSync(helper, changed);
+    assert.throws(
+        () => assertReviewedMessagesHelperInput(app),
+        /developer-id signing refused an unreviewed Messages helper input/
+    );
+});
+
+test("Developer-ID signing holds the exact reviewed helper bytes across the signing await", async () => {
+    const { app, helper } = createReviewedMessagesHelperApp("gator-helper-sign-race-");
+    let signCalls = 0;
+
+    await assert.rejects(
+        signScopedEntitlements({ app, identity: "Developer ID Application: Example" }, undefined, {
+            env: { GATOR_SIGNING_PROFILE: "developer-id" },
+            signApp: async () => {
+                signCalls += 1;
+                const replacement = fs.readFileSync(helper);
+                replacement[16 * 1024] ^= 0xff;
+                fs.writeFileSync(helper, replacement);
+            },
+            run: () => ""
+        }),
+        /not canonically equivalent/
+    );
+    assert.equal(signCalls, 1);
+});
+
+test("scoped-entitlement custom-sign ignores inherited MacPackager signApp", async () => {
+    let packagerSignCalls = 0;
+    let testSignCalls = 0;
+    const fakePackager = Object.create({
+        signApp() {
+            packagerSignCalls += 1;
+            throw new Error("MacPackager signApp must not be used as a test override");
+        }
+    });
+
+    await signScopedEntitlements({ app: path.join(os.tmpdir(), "Gator.app"), identity: "-" }, fakePackager, {
+        env: { GATOR_SIGNING_PROFILE: "local-compatible" },
+        signApp: async () => {
+            testSignCalls += 1;
+        }
+    });
+
+    assert.equal(packagerSignCalls, 0);
+    assert.equal(testSignCalls, 1);
+});
+
+test("stable helper snapshots reject linked paths, hardlinks, and same-size rewrites", () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "gator-helper-snapshot-"));
+    temporaryRoots.push(root);
+    const realDirectory = path.join(root, "real");
+    const original = path.join(realDirectory, "original.dylib");
+    fs.mkdirSync(realDirectory);
+    fs.writeFileSync(original, "AAAA");
+
+    fs.symlinkSync("real", path.join(root, "linked-directory"));
+    assert.throws(
+        () =>
+            readStableRegularFileSnapshot(root, "linked-directory/original.dylib", {
+                description: "ancestor-link fixture",
+                maxBytes: 16
+            }),
+        /symbolic links are not allowed/
+    );
+
+    fs.symlinkSync("original.dylib", path.join(realDirectory, "linked-leaf.dylib"));
+    assert.throws(
+        () =>
+            readStableRegularFileSnapshot(root, "real/linked-leaf.dylib", {
+                description: "leaf-link fixture",
+                maxBytes: 16
+            }),
+        /symbolic links are not allowed/
+    );
+
+    fs.linkSync(original, path.join(realDirectory, "hardlink.dylib"));
+    assert.throws(
+        () =>
+            readStableRegularFileSnapshot(root, "real/original.dylib", {
+                description: "hardlink fixture",
+                maxBytes: 16
+            }),
+        /single-link regular file/
+    );
+    fs.unlinkSync(path.join(realDirectory, "hardlink.dylib"));
+
+    assert.throws(
+        () =>
+            readStableRegularFileSnapshot(root, "real/original.dylib", {
+                description: "same-size rewrite fixture",
+                maxBytes: 16,
+                afterFirstRead: ({ absolute }) => fs.writeFileSync(absolute, "BBBB")
+            }),
+        /changed while it was being read/
+    );
+});
+
+test("manifest sealing rejects a mixed source-to-final canonical proof", () => {
+    const { helper, resources } = createReviewedMessagesHelperApp("gator-helper-mixed-proof-");
+    assert.throws(
+        () =>
+            refreshNativeBinaryManifest(resources, {
+                messagesHelperTransform: {
+                    kind: "developer-id-resign-v1",
+                    sourceBinarySize: MESSAGES_HELPER_SOURCE_SIZE,
+                    sourceBinarySha256: MESSAGES_HELPER_SOURCE_SHA256,
+                    finalBinarySize: fs.statSync(helper).size,
+                    finalBinarySha256: createHash("sha256").update(fs.readFileSync(helper)).digest("hex"),
+                    contentProof: {
+                        algorithm: MESSAGES_HELPER_CONTENT_PROOF_ALGORITHM,
+                        sourceCanonicalSize: MESSAGES_HELPER_SOURCE_SIZE,
+                        sourceCanonicalSha256: "a".repeat(64),
+                        finalCanonicalSize: MESSAGES_HELPER_SOURCE_SIZE,
+                        finalCanonicalSha256: "b".repeat(64)
+                    }
+                }
+            }),
+        /Messages helper content proof is invalid/
+    );
+});
+
+test("afterSign rejects helper substitution after the transform is written", () => {
+    const { app, helper } = createReviewedMessagesHelperApp("gator-helper-post-seal-substitution-");
+    const certificateSha1 = "A".repeat(40);
+    const outerSignature = {
+        identity: certificateSha1,
+        identifier: "com.gator.server",
+        signatureKind: "developer-id",
+        teamIdentifier: "ABCDE12345",
+        flags: "0x10000(runtime)",
+        hardenedRuntime: true,
+        runtimeVersion: "26.0.0",
+        entitlementsEmpty: false,
+        entitlementsSha256: "outer-entitlements",
+        requirementsSha256: "outer-requirements",
+        internalRequirementsCount: 1,
+        verification: "valid",
+        secureTimestamp: true
+    };
+    const helperSignature = {
+        ...outerSignature,
+        identifier: "BlueBubblesHelper",
+        entitlementsEmpty: true,
+        entitlementsSha256: "empty-entitlements",
+        requirementsSha256: "helper-requirements"
+    };
+    let substituted = false;
+
+    assert.throws(
+        () =>
+            signPackagedApp(app, {
+                signature: outerSignature,
+                env: {
+                    GATOR_SIGNING_PROFILE: "developer-id",
+                    GATOR_SIGN_ID: certificateSha1,
+                    APPLE_TEAM_ID: "ABCDE12345"
+                },
+                run: (command, args) => {
+                    if (command === "codesign" && args.includes("--force") && args.at(-1) === app) {
+                        const replacement = fs.readFileSync(helper);
+                        replacement[16 * 1024] ^= 0xff;
+                        fs.writeFileSync(helper, replacement);
+                        substituted = true;
+                    }
+                    return "";
+                },
+                inspectSignature: target => (target === app ? outerSignature : helperSignature)
+            }),
+        /Messages helper changed after its source-to-final proof/
+    );
+    assert.equal(substituted, true);
+});
+
 test("local packaging preserves only the reviewed Messages helper signature", () => {
     const app = path.join(os.tmpdir(), "Gator.app");
-    const helper = path.join(
-        app,
-        "Contents/Resources/appResources/private-api/macos11/BlueBubblesHelper.dylib"
-    );
+    const helper = path.join(app, "Contents/Resources/appResources/private-api/macos11/BlueBubblesHelper.dylib");
     const existingPattern = /existing-pattern/u;
     const existingPredicate = filePath => filePath.endsWith("existing-helper.dylib");
     const existingRules = [existingPattern, existingPredicate];
@@ -336,15 +706,11 @@ test("local packaging preserves only the reviewed Messages helper signature", ()
     assert.equal(localRule(path.join(app, "Contents", "existing-helper.dylib")), true);
     assert.equal(localRule(`${helper}.backup`), false);
     assert.equal(
-        localRule(
-            path.join(app, "Contents/Resources/appResources/private-api/macos11/UnreviewedHelper.dylib")
-        ),
+        localRule(path.join(app, "Contents/Resources/appResources/private-api/macos11/UnreviewedHelper.dylib")),
         false
     );
     assert.equal(
-        localRule(
-            path.join(app, "Contents/Resources/appResources/private-api/macos12/BlueBubblesHelper.dylib")
-        ),
+        localRule(path.join(app, "Contents/Resources/appResources/private-api/macos12/BlueBubblesHelper.dylib")),
         false
     );
     assert.equal(
@@ -359,9 +725,11 @@ test("local packaging preserves only the reviewed Messages helper signature", ()
 
     assert.equal(typeof ignoreForProfile(app, undefined, SIGNING_PROFILES.localCompatible), "function");
     assert.equal(
-        ignoreForProfile(app, existingPredicate, SIGNING_PROFILES.localCompatible)(
-            path.join(app, "Contents", "existing-helper.dylib")
-        ),
+        ignoreForProfile(
+            app,
+            existingPredicate,
+            SIGNING_PROFILES.localCompatible
+        )(path.join(app, "Contents", "existing-helper.dylib")),
         true
     );
     assert.equal(ignoreForProfile(app, existingRules, SIGNING_PROFILES.developerId), existingRules);
@@ -416,6 +784,47 @@ test("ARM64 package preparation follows better-sqlite3 13 platform prebuilds ins
     const daemonPackage = JSON.parse(readFileSync(new URL("../packages/bbd/package.json", import.meta.url), "utf8"));
     assert.equal(daemonPackage.dependencies["better-sqlite3"], "13.0.3");
 });
+
+test(
+    "real macOS canonical signing proves signature-only equality and rejects a code mutation",
+    { skip: process.platform !== "darwin" },
+    () => {
+        const root = fs.mkdtempSync(path.join(os.tmpdir(), "gator-real-helper-content-proof-"));
+        temporaryRoots.push(root);
+        const differentlySignedHelper = path.join(root, "BlueBubblesHelper.dylib");
+        fs.copyFileSync(REVIEWED_MESSAGES_HELPER, differentlySignedHelper);
+        fs.chmodSync(differentlySignedHelper, 0o700);
+        execFileSync(
+            "/usr/bin/codesign",
+            [
+                "--force",
+                "--sign",
+                "-",
+                "--identifier",
+                "BlueBubblesHelper",
+                "--options",
+                "runtime",
+                "--timestamp=none",
+                differentlySignedHelper
+            ],
+            { stdio: "pipe" }
+        );
+
+        const sourceBytes = fs.readFileSync(REVIEWED_MESSAGES_HELPER);
+        const differentlySignedBytes = fs.readFileSync(differentlySignedHelper);
+        const proof = proveMessagesHelperContentEquivalent(sourceBytes, differentlySignedBytes);
+        assert.equal(proof.algorithm, MESSAGES_HELPER_CONTENT_PROOF_ALGORITHM);
+        assert.equal(proof.sourceCanonicalSize, proof.finalCanonicalSize);
+        assert.equal(proof.sourceCanonicalSha256, proof.finalCanonicalSha256);
+
+        const codeMutation = Buffer.from(differentlySignedBytes);
+        codeMutation[16 * 1024] ^= 0xff;
+        assert.throws(
+            () => proveMessagesHelperContentEquivalent(sourceBytes, codeMutation),
+            /not canonically equivalent/
+        );
+    }
+);
 
 test(
     "macOS resealing preserves real hardened-runtime, entitlement, identity, and nested signatures",

@@ -42,7 +42,7 @@ export function canonicalizeConfigPatch(patch: ConfigRecord): Record<string, unk
 
         const family = CONFIG_PATCH_FAMILY_BY_KEY.get(key);
         if (!family) {
-            // The public 102-key contract rejects unknown writes before this helper. Preserve an
+            // The public 100-key contract rejects unknown writes before this helper. Preserve an
             // unexpected physical key for direct/internal callers without inventing authority for
             // a differently-cased spelling.
             canonical[key] = value;

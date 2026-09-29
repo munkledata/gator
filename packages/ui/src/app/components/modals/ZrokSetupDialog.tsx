@@ -84,14 +84,13 @@ export const ZrokSetupDialog = ({
                 <Text fw={600}>Enroll this Mac first</Text>
                 <Text>
                     Zrok enrollment must be completed outside Gator with zrok&apos;s own command-line
-                    tool. This activation flow does not request, use, forward, or register an
-                    enrollment token.
+                    tool. This activation flow never requests or stores an enrollment token.
                 </Text>
             </Box>
             <Text mt="md">
                 Continue only if this Mac already has a working local zrok profile. Gator will start
-                a share using that profile. Any legacy credential already stored by an older Gator
-                version will be left unchanged.
+                an open public share using that profile. The provider assigns a non-reserved URL,
+                which may change whenever the share stops or Gator restarts.
             </Text>
             {error ? <Alert color="red" mt="md" role="alert">{error}</Alert> : null}
 

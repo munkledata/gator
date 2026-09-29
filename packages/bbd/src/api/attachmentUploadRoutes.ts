@@ -1759,11 +1759,8 @@ async function assertNarrowIMessageVoice(
     try {
         const signature = Buffer.alloc(12);
         const { bytesRead } = await opened.handle.read(signature, 0, signature.length, 0);
-        if (
-            bytesRead < 12 ||
-            signature.readUInt32BE(0) < 12 ||
-            signature.toString("ascii", 4, 8) !== "ftyp"
-        ) throw invalid();
+        if (bytesRead < 12 || signature.readUInt32BE(0) < 12 || signature.toString("ascii", 4, 8) !== "ftyp")
+            throw invalid();
         if (!sameFingerprint(fingerprintOf(await opened.handle.stat({ bigint: true })), opened.file)) {
             throw new Error("upload staging file changed while checking its signature");
         }
@@ -2912,6 +2909,8 @@ export interface AttachmentUploadDeps {
      * with a 503 (retryable) instead of an ECONNREFUSED 500. Optional (tests / dev wiring).
      */
     rcsReady?: () => boolean;
+    /** Exact provider epoch accepted by the process-local RCS identity gate. */
+    rcsProviderEpoch?: () => string | undefined;
     /** Override of {@link RCS_MEDIA_MAX_BYTES} for tests; production leaves it unset. */
     rcsMediaMaxBytes?: number;
     /**
@@ -2977,6 +2976,7 @@ export function mountAttachmentUploadRoute(app: FastifyInstance, deps: Attachmen
         rcsTransport: () => deps.rcsSender ?? undefined,
         rcsEnabled: () => deps.rcsActive(),
         rcsReady: () => (deps.rcsReady ? deps.rcsReady() : true),
+        rcsProviderEpoch: () => deps.rcsProviderEpoch?.(),
         mediaDispatchGate: rcsMediaDispatchGate,
         onRcsSendError: deps.onRcsSendError
     });
@@ -3018,7 +3018,9 @@ export function mountAttachmentUploadRoute(app: FastifyInstance, deps: Attachmen
                 body: failure(503, ResponseMessage.SERVICE_UNAVAILABLE, {
                     type: voiceUpload ? "imessage_voice_unavailable" : "imessage_attachment_unavailable",
                     retryable: true,
-                    message: voiceUpload ? "iMessage voice upload is unavailable" : "iMessage attachment upload is unavailable"
+                    message: voiceUpload
+                        ? "iMessage voice upload is unavailable"
+                        : "iMessage attachment upload is unavailable"
                 })
             });
             if (

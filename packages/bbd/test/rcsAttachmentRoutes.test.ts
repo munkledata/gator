@@ -11,10 +11,13 @@ import type { StoredRcsAttachment } from "../src/rcs/RcsCacheStore";
 import { RateLimiter } from "../src/api/auth";
 import { createConsoleLogger, type Logger, type LogLevel } from "../src/core/logger";
 import { assertGenericInternalError } from "./fixtures/assertInternalError";
+import { rcsAttachmentGuid } from "../src/rcs/rcsProviderIdentity";
 
 const logger = createConsoleLogger("t", { level: "fatal" });
 const PASSWORD_HEADERS = { authorization: "Bearer pw" };
 const JPEG_SIGNATURE = Buffer.from([0xff, 0xd8, 0xff]);
+const PROVIDER_EPOCH = `gpe1_${"A".repeat(43)}`;
+const STALE_PROVIDER_EPOCH = `gpe1_${"B".repeat(42)}A`;
 const RCS_ATTACHMENT_PRIVATE_CANARIES = [
     "PRIVATE-rcs-message-id-never-log",
     "PRIVATE-rcs-media-id-never-log",
@@ -85,19 +88,33 @@ const ATT: StoredRcsAttachment = {
 };
 
 function fakeCache(att: StoredRcsAttachment | null): RcsAttachmentLookup {
-    return { getAttachmentByMediaId: id => (att && id === att.mediaID ? att : undefined) };
+    return {
+        getAttachment: (messageId, mediaId) =>
+            att && messageId === att.messageId && mediaId === att.mediaID ? att : undefined
+    };
 }
 const fakeSidecar: RcsMediaSource = { baseUrl: () => "http://127.0.0.1:9999", secret: "s3cr3t" };
 
+function attachmentUrl(att: StoredRcsAttachment, providerEpoch = PROVIDER_EPOCH): string {
+    return `/api/v1/rcs/attachment/${rcsAttachmentGuid(att.messageId, att.mediaID, providerEpoch)}/download`;
+}
+
 /** A fetch stub that records call count + the requested URL/headers, returning fixed bytes. */
 function stubFetch(bytes: string, includeJpegSignature = true) {
-    const calls: { url: string; auth: string | null; method: string | undefined; body: string | undefined }[] = [];
+    const calls: {
+        url: string;
+        auth: string | null;
+        providerEpoch: string | null;
+        method: string | undefined;
+        body: string | undefined;
+    }[] = [];
     const impl = (async (input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
         const url = String(input);
         const headers = (init?.headers ?? {}) as Record<string, string>;
         calls.push({
             url,
             auth: headers["Authorization"] ?? null,
+            providerEpoch: headers["X-Gator-Provider-Epoch"] ?? null,
             method: init?.method,
             body: typeof init?.body === "string" ? init.body : undefined
         });
@@ -112,7 +129,8 @@ function makeMediaCache(cacheDir: string, impl: typeof fetch, att: StoredRcsAtta
     return new RcsMediaCache({
         cacheDir,
         sidecar: fakeSidecar,
-        lookup: id => (att && id === att.mediaID ? att : undefined),
+        lookup: (messageId, mediaID) =>
+            att && messageId === att.messageId && mediaID === att.mediaID ? att : undefined,
         fetchImpl: impl,
         logger
     });
@@ -150,13 +168,14 @@ test("rcs attachment route fetches via the sidecar, streams bytes, then serves t
         cache: fakeCache(ATT),
         mediaCache: makeMediaCache(cacheDir, impl, ATT),
         enabled: () => true,
+        currentProviderEpoch: () => PROVIDER_EPOCH,
         auth: { password: "pw" },
         logger
     });
     try {
         const first = await app.inject({
             method: "GET",
-            url: "/api/v1/rcs/attachment/media-9/download",
+            url: attachmentUrl(ATT),
             headers: PASSWORD_HEADERS
         });
         assert.equal(first.statusCode, 200);
@@ -169,6 +188,7 @@ test("rcs attachment route fetches via the sidecar, streams bytes, then serves t
         assert.equal(calls.length, 1, "sidecar fetched once");
         // The sidecar request carries the bearer while sensitive media metadata stays out of the URL.
         assert.equal(calls[0]!.auth, "Bearer s3cr3t");
+        assert.equal(calls[0]!.providerEpoch, PROVIDER_EPOCH);
         assert.equal(calls[0]!.url, "http://127.0.0.1:9999/media/media-9");
         assert.equal(calls[0]!.method, "POST");
         assert.deepEqual(JSON.parse(calls[0]!.body!), { key: "a2V5", mimeType: "image/jpeg" });
@@ -177,7 +197,7 @@ test("rcs attachment route fetches via the sidecar, streams bytes, then serves t
 
         const second = await app.inject({
             method: "GET",
-            url: "/api/v1/rcs/attachment/media-9/download",
+            url: attachmentUrl(ATT),
             headers: PASSWORD_HEADERS
         });
         assert.equal(second.statusCode, 200);
@@ -221,13 +241,14 @@ test("rcs active and unknown MIME types are forced to opaque, sanitized download
             cache: fakeCache(att),
             mediaCache: makeMediaCache(cacheDir, impl, att),
             enabled: () => true,
+            currentProviderEpoch: () => PROVIDER_EPOCH,
             auth: { password: "pw" },
             logger
         });
         try {
             const response = await app.inject({
                 method: "GET",
-                url: `/api/v1/rcs/attachment/${att.mediaID}/download`,
+                url: attachmentUrl(att),
                 headers: PASSWORD_HEADERS
             });
             assert.equal(response.statusCode, 200, mimeType);
@@ -263,13 +284,14 @@ test("rcs image MIME confusion is downloaded when active bytes lack the claimed 
         cache: fakeCache(att),
         mediaCache: makeMediaCache(cacheDir, impl, att),
         enabled: () => true,
+        currentProviderEpoch: () => PROVIDER_EPOCH,
         auth: { password: "pw" },
         logger
     });
     try {
         const response = await app.inject({
             method: "GET",
-            url: "/api/v1/rcs/attachment/claimed-image/download",
+            url: attachmentUrl(att),
             headers: PASSWORD_HEADERS
         });
         assert.equal(response.statusCode, 200);
@@ -290,7 +312,7 @@ test("rcs attachment route revokes a disk hit when the cache is cleared after op
     const mediaCache = new ClearAfterDiskHitCache({
         cacheDir,
         sidecar: fakeSidecar,
-        lookup: id => (id === ATT.mediaID ? ATT : undefined),
+        lookup: (messageId, mediaID) => (messageId === ATT.messageId && mediaID === ATT.mediaID ? ATT : undefined),
         fetchImpl: impl,
         logger
     });
@@ -302,13 +324,14 @@ test("rcs attachment route revokes a disk hit when the cache is cleared after op
         cache: fakeCache(ATT),
         mediaCache,
         enabled: () => true,
+        currentProviderEpoch: () => PROVIDER_EPOCH,
         auth: { password: "pw" },
         logger
     });
     try {
         const response = await app.inject({
             method: "GET",
-            url: "/api/v1/rcs/attachment/media-9/download",
+            url: attachmentUrl(ATT),
             headers: PASSWORD_HEADERS
         });
 
@@ -330,7 +353,7 @@ test("rcs attachment route honors byte ranges on memory misses and descriptor-ba
     const mediaCache = new RcsMediaCache({
         cacheDir,
         sidecar: fakeSidecar,
-        lookup: id => (id === ATT.mediaID ? ATT : undefined),
+        lookup: (messageId, mediaID) => (messageId === ATT.messageId && mediaID === ATT.mediaID ? ATT : undefined),
         fetchImpl: impl,
         logger
     });
@@ -339,13 +362,14 @@ test("rcs attachment route honors byte ranges on memory misses and descriptor-ba
         cache: fakeCache(ATT),
         mediaCache,
         enabled: () => true,
+        currentProviderEpoch: () => PROVIDER_EPOCH,
         auth: { password: "pw" },
         logger
     });
     const request = (method: "GET" | "HEAD", range: string) =>
         app.inject({
             method,
-            url: "/api/v1/rcs/attachment/media-9/download",
+            url: attachmentUrl(ATT),
             headers: { ...PASSWORD_HEADERS, range }
         });
 
@@ -405,20 +429,18 @@ test("rcs attachment route: 404 unauthorized (no oracle), 404 unknown media, 404
         cache: fakeCache(ATT),
         mediaCache: makeMediaCache(cacheDir, impl, ATT),
         enabled: () => true,
+        currentProviderEpoch: () => PROVIDER_EPOCH,
         auth: { password: "pw" },
         logger
     });
     try {
         // No/ wrong password → 404 (indistinguishable from missing media).
-        assert.equal(
-            (await app.inject({ method: "GET", url: "/api/v1/rcs/attachment/media-9/download" })).statusCode,
-            404
-        );
+        assert.equal((await app.inject({ method: "GET", url: attachmentUrl(ATT) })).statusCode, 404);
         assert.equal(
             (
                 await app.inject({
                     method: "GET",
-                    url: "/api/v1/rcs/attachment/media-9/download",
+                    url: attachmentUrl(ATT),
                     headers: { authorization: "Bearer no" }
                 })
             ).statusCode,
@@ -429,13 +451,45 @@ test("rcs attachment route: 404 unauthorized (no oracle), 404 unknown media, 404
             (
                 await app.inject({
                     method: "GET",
-                    url: "/api/v1/rcs/attachment/nope/download",
+                    url: `/api/v1/rcs/attachment/${rcsAttachmentGuid("msg-1", "nope", PROVIDER_EPOCH)}/download`,
                     headers: PASSWORD_HEADERS
                 })
             ).statusCode,
             404
         );
         assert.equal(calls.length, 0, "no sidecar fetch for unauth/unknown");
+    } finally {
+        await app.close();
+        fs.rmSync(cacheDir, { recursive: true, force: true });
+    }
+});
+
+test("rcs attachment route rejects legacy and stale-epoch ids before lookup or sidecar fetch", async () => {
+    const cacheDir = tmpDir();
+    const { impl, calls } = stubFetch("MEDIA");
+    let lookupCalls = 0;
+    const app = Fastify();
+    mountRcsAttachmentRoutes(app, {
+        cache: {
+            getAttachment: () => {
+                lookupCalls += 1;
+                return ATT;
+            }
+        },
+        mediaCache: makeMediaCache(cacheDir, impl, ATT),
+        enabled: () => true,
+        currentProviderEpoch: () => PROVIDER_EPOCH,
+        auth: { password: "pw" },
+        logger
+    });
+    try {
+        for (const url of ["/api/v1/rcs/attachment/media-9/download", attachmentUrl(ATT, STALE_PROVIDER_EPOCH)]) {
+            const response = await app.inject({ method: "GET", url, headers: PASSWORD_HEADERS });
+            assert.equal(response.statusCode, 404);
+        }
+        assert.equal(lookupCalls, 0, "inactive public ids cannot reach cache lookup");
+        assert.equal(calls.length, 0, "inactive public ids cannot reach Google media bytes");
+        assert.equal(fs.readdirSync(cacheDir).length, 0);
     } finally {
         await app.close();
         fs.rmSync(cacheDir, { recursive: true, force: true });
@@ -450,6 +504,7 @@ test("rcs attachment route: disabled bridge → 404 (media not exposed)", async 
         cache: fakeCache(ATT),
         mediaCache: makeMediaCache(cacheDir, impl, ATT),
         enabled: () => false,
+        currentProviderEpoch: () => PROVIDER_EPOCH,
         auth: { password: "pw" },
         logger
     });
@@ -458,7 +513,7 @@ test("rcs attachment route: disabled bridge → 404 (media not exposed)", async 
             (
                 await app.inject({
                     method: "GET",
-                    url: "/api/v1/rcs/attachment/media-9/download",
+                    url: attachmentUrl(ATT),
                     headers: PASSWORD_HEADERS
                 })
             ).statusCode,
@@ -483,13 +538,14 @@ test("rcs attachment route: sidecar has no bytes (non-2xx) → 404, nothing pers
         cache: fakeCache(ATT),
         mediaCache: makeMediaCache(cacheDir, impl, ATT),
         enabled: () => true,
+        currentProviderEpoch: () => PROVIDER_EPOCH,
         auth: { password: "pw" },
         logger
     });
     try {
         const res = await app.inject({
             method: "GET",
-            url: "/api/v1/rcs/attachment/media-9/download",
+            url: attachmentUrl(ATT),
             headers: PASSWORD_HEADERS
         });
         assert.equal(res.statusCode, 404, "sidecar returned nothing → 404");
@@ -506,8 +562,8 @@ test("rcs attachment route: sidecar fetch throws → 500 (error not leaked)", as
     const cacheDir = tmpDir();
     const capture = makeRcsAttachmentLogCapture();
     const privateAttachment: StoredRcsAttachment = {
-        messageId: RCS_ATTACHMENT_PRIVATE_CANARIES[0],
-        mediaID: RCS_ATTACHMENT_PRIVATE_CANARIES[1],
+        messageId: "private-msg",
+        mediaID: "private-media",
         fileName: RCS_ATTACHMENT_PRIVATE_CANARIES[2],
         mimeType: `image/jpeg; label=${RCS_ATTACHMENT_PRIVATE_CANARIES[3]}`,
         sizeBytes: 42,
@@ -522,7 +578,8 @@ test("rcs attachment route: sidecar fetch throws → 500 (error not leaked)", as
                 [
                     String(input),
                     authorization,
-                    privateAttachment.messageId,
+                    RCS_ATTACHMENT_PRIVATE_CANARIES[0],
+                    RCS_ATTACHMENT_PRIVATE_CANARIES[1],
                     privateAttachment.fileName,
                     RCS_ATTACHMENT_PRIVATE_CANARIES[4],
                     RCS_ATTACHMENT_PRIVATE_CANARIES[7]
@@ -543,7 +600,10 @@ test("rcs attachment route: sidecar fetch throws → 500 (error not leaked)", as
             baseUrl: () => RCS_ATTACHMENT_PRIVATE_CANARIES[5],
             secret: RCS_ATTACHMENT_PRIVATE_CANARIES[6]
         },
-        lookup: id => (id === privateAttachment.mediaID ? privateAttachment : undefined),
+        lookup: (messageId, mediaID) =>
+            messageId === privateAttachment.messageId && mediaID === privateAttachment.mediaID
+                ? privateAttachment
+                : undefined,
         fetchImpl: impl,
         logger: capture.logger
     });
@@ -552,13 +612,14 @@ test("rcs attachment route: sidecar fetch throws → 500 (error not leaked)", as
         cache: fakeCache(privateAttachment),
         mediaCache,
         enabled: () => true,
+        currentProviderEpoch: () => PROVIDER_EPOCH,
         auth: { password: "pw" },
         logger: capture.logger
     });
     try {
         const res = await app.inject({
             method: "GET",
-            url: `/api/v1/rcs/attachment/${encodeURIComponent(privateAttachment.mediaID)}/download`,
+            url: attachmentUrl(privateAttachment),
             headers: PASSWORD_HEADERS
         });
         assert.equal(res.statusCode, 500, "fetch rejection surfaces as 500, not a hang or leak");
@@ -587,6 +648,7 @@ test("rcs attachment route locks out after repeated bad passwords (audit F8)", a
         cache: fakeCache(ATT),
         mediaCache: makeMediaCache(cacheDir, impl, ATT),
         enabled: () => true,
+        currentProviderEpoch: () => PROVIDER_EPOCH,
         auth: { password: "pw", rateLimiter: new RateLimiter(3, 60_000) },
         logger
     });
@@ -596,7 +658,7 @@ test("rcs attachment route locks out after repeated bad passwords (audit F8)", a
                 (
                     await app.inject({
                         method: "GET",
-                        url: "/api/v1/rcs/attachment/media-9/download",
+                        url: attachmentUrl(ATT),
                         headers: { authorization: "Bearer bad" }
                     })
                 ).statusCode,
@@ -605,7 +667,7 @@ test("rcs attachment route locks out after repeated bad passwords (audit F8)", a
         }
         const locked = await app.inject({
             method: "GET",
-            url: "/api/v1/rcs/attachment/media-9/download",
+            url: attachmentUrl(ATT),
             headers: PASSWORD_HEADERS
         });
         assert.equal(locked.statusCode, 403, "locked out after too many failures");

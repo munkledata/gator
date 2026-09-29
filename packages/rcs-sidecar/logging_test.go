@@ -271,6 +271,9 @@ func TestAuthRetryKeepsErrorAndOperationProseOutOfLogs(t *testing.T) {
 func TestCookieExpiryPreservesStateWithoutLoggingReason(t *testing.T) {
 	log, sink := captureLogger()
 	bridge := NewBridge(log, "")
+	bridge.mu.Lock()
+	bridge.providerEpoch = "gpe1_cookie_expiry"
+	bridge.mu.Unlock()
 	_, eventCh := bridge.Subscribe()
 	const reasonCanary = "PRIVATE_COOKIE_EXPIRY_REASON_CANARY"
 
@@ -285,8 +288,15 @@ func TestCookieExpiryPreservesStateWithoutLoggingReason(t *testing.T) {
 	}
 	select {
 	case event := <-eventCh:
-		if !bytes.Contains(event, []byte("GAIA_LOGGED_OUT")) {
-			t.Fatalf("alert event = %s, want GAIA_LOGGED_OUT", event)
+		var alert struct {
+			AlertType     string `json:"alertType"`
+			ProviderEpoch string `json:"providerEpoch"`
+		}
+		if err := json.Unmarshal(event, &alert); err != nil {
+			t.Fatalf("decode cookie-expiry alert: %v", err)
+		}
+		if alert.AlertType != "GAIA_LOGGED_OUT" || alert.ProviderEpoch != "gpe1_cookie_expiry" {
+			t.Fatalf("alert event = %s, want current provider-stamped GAIA_LOGGED_OUT", event)
 		}
 	default:
 		t.Fatal("expected GAIA_LOGGED_OUT alert event")

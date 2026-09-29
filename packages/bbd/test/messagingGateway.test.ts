@@ -6,6 +6,8 @@ import { RcsSender, RcsSendError, type RcsSidecarSource } from "../src/rcs/RcsSe
 import { rcsChatGuid } from "../src/rcs/rcsMapping";
 
 const logger = createConsoleLogger("messaging-gateway-test", { level: "fatal" });
+const PROVIDER_EPOCH = `gpe1_${"A".repeat(43)}`;
+const STALE_PROVIDER_EPOCH = `gpe1_${"B".repeat(42)}A`;
 
 function successfulFetch(calls: string[]): typeof fetch {
     return (async (url: string | URL | Request, init?: RequestInit) => {
@@ -28,10 +30,14 @@ test("an admitted RCS send cannot migrate onto a later sender generation", async
         },
         rcsTransport: () => sender,
         rcsEnabled: () => true,
-        rcsReady: () => true
+        rcsReady: () => true,
+        rcsProviderEpoch: () => PROVIDER_EPOCH
     });
 
-    const oldAdmission = gateway.admitTextSend({ chatGuid: rcsChatGuid("conversation-a"), text: "old" });
+    const oldAdmission = gateway.admitTextSend({
+        chatGuid: rcsChatGuid("conversation-a", PROVIDER_EPOCH),
+        text: "old"
+    });
     assert.equal(oldAdmission.kind, "ready");
     assert.equal(await sender.pauseAndDrain(), true);
 
@@ -50,7 +56,10 @@ test("an admitted RCS send cannot migrate onto a later sender generation", async
     );
     assert.deepEqual(calls, [], "the old closure must not POST to the replacement phone");
 
-    const currentAdmission = gateway.admitTextSend({ chatGuid: rcsChatGuid("conversation-b"), text: "new" });
+    const currentAdmission = gateway.admitTextSend({
+        chatGuid: rcsChatGuid("conversation-b", PROVIDER_EPOCH),
+        text: "new"
+    });
     assert.equal(currentAdmission.kind, "ready");
     if (currentAdmission.kind === "ready") await currentAdmission.dispatch();
     assert.deepEqual(calls, ["http://phone-b/send"]);
@@ -72,10 +81,14 @@ test("an admitted RCS send independently rechecks live enablement and readiness"
             },
             rcsTransport: () => sender,
             rcsEnabled: () => enabled,
-            rcsReady: () => ready
+            rcsReady: () => ready,
+            rcsProviderEpoch: () => PROVIDER_EPOCH
         });
 
-        const admission = gateway.admitTextSend({ chatGuid: rcsChatGuid("conversation-a"), text: "old" });
+        const admission = gateway.admitTextSend({
+            chatGuid: rcsChatGuid("conversation-a", PROVIDER_EPOCH),
+            text: "old"
+        });
         assert.equal(admission.kind, "ready");
         if (gateToClose === "enabled") enabled = false;
         else ready = false;
@@ -87,6 +100,60 @@ test("an admitted RCS send independently rechecks live enablement and readiness"
         );
         assert.deepEqual(calls, [], gateToClose);
     }
+});
+
+test("legacy and stale-epoch chat ids are unavailable before any sidecar send", () => {
+    const calls: string[] = [];
+    const sender = new RcsSender({
+        source: () => ({ baseUrl: () => "http://phone-a", secret: "secret-a" }),
+        logger,
+        fetchImpl: successfulFetch(calls)
+    });
+    const gateway = createMessagingGateway({
+        imessageTransport: () => {
+            throw new Error("unexpected iMessage transport");
+        },
+        rcsTransport: () => sender,
+        rcsEnabled: () => true,
+        rcsReady: () => true,
+        rcsProviderEpoch: () => PROVIDER_EPOCH
+    });
+
+    for (const chatGuid of ["RCS;-;legacy", rcsChatGuid("conversation-a", STALE_PROVIDER_EPOCH)]) {
+        assert.deepEqual(gateway.admitTextSend({ chatGuid, text: "blocked" }), {
+            kind: "unavailable",
+            reason: "rcs-bridge-unavailable"
+        });
+    }
+    assert.deepEqual(calls, []);
+});
+
+test("an admitted send cannot cross a provider-epoch replacement", async () => {
+    const calls: string[] = [];
+    let providerEpoch = PROVIDER_EPOCH;
+    const sender = new RcsSender({
+        source: () => ({ baseUrl: () => "http://phone-a", secret: "secret-a" }),
+        logger,
+        fetchImpl: successfulFetch(calls)
+    });
+    const gateway = createMessagingGateway({
+        imessageTransport: () => {
+            throw new Error("unexpected iMessage transport");
+        },
+        rcsTransport: () => sender,
+        rcsEnabled: () => true,
+        rcsReady: () => true,
+        rcsProviderEpoch: () => providerEpoch
+    });
+    const admission = gateway.admitTextSend({
+        chatGuid: rcsChatGuid("conversation-a", PROVIDER_EPOCH),
+        text: "blocked"
+    });
+    assert.equal(admission.kind, "ready");
+
+    providerEpoch = STALE_PROVIDER_EPOCH;
+    await assert.rejects(admission.kind === "ready" ? admission.dispatch() : Promise.resolve());
+    assert.deepEqual(calls, []);
 });
 
 test("an admitted RCS send cannot cross a replacement sidecar child", async () => {
@@ -105,9 +172,13 @@ test("an admitted RCS send cannot cross a replacement sidecar child", async () =
         },
         rcsTransport: () => sender,
         rcsEnabled: () => true,
-        rcsReady: () => true
+        rcsReady: () => true,
+        rcsProviderEpoch: () => PROVIDER_EPOCH
     });
-    const oldAdmission = gateway.admitTextSend({ chatGuid: rcsChatGuid("conversation-a"), text: "old" });
+    const oldAdmission = gateway.admitTextSend({
+        chatGuid: rcsChatGuid("conversation-a", PROVIDER_EPOCH),
+        text: "old"
+    });
     assert.equal(oldAdmission.kind, "ready");
 
     child = "b";
@@ -118,7 +189,10 @@ test("an admitted RCS send cannot cross a replacement sidecar child", async () =
     );
     assert.deepEqual(calls, []);
 
-    const freshAdmission = gateway.admitTextSend({ chatGuid: rcsChatGuid("conversation-b"), text: "new" });
+    const freshAdmission = gateway.admitTextSend({
+        chatGuid: rcsChatGuid("conversation-b", PROVIDER_EPOCH),
+        text: "new"
+    });
     assert.equal(freshAdmission.kind, "ready");
     if (freshAdmission.kind === "ready") await freshAdmission.dispatch();
     assert.deepEqual(calls, ["http://phone-b/send"]);
@@ -146,9 +220,13 @@ test("verified replacement recovery clears only the dead child's unpair-safety p
         },
         rcsTransport: () => sender,
         rcsEnabled: () => true,
-        rcsReady: () => true
+        rcsReady: () => true,
+        rcsProviderEpoch: () => PROVIDER_EPOCH
     });
-    const oldAdmission = gateway.admitTextSend({ chatGuid: rcsChatGuid("conversation-a"), text: "old" });
+    const oldAdmission = gateway.admitTextSend({
+        chatGuid: rcsChatGuid("conversation-a", PROVIDER_EPOCH),
+        text: "old"
+    });
     assert.equal(oldAdmission.kind, "ready");
     await assert.rejects(oldAdmission.kind === "ready" ? oldAdmission.dispatch() : Promise.resolve());
     assert.equal(await sender.pauseAndDrain(), false, "the ambiguous dead-child attempt blocks destructive cleanup");
@@ -160,7 +238,10 @@ test("verified replacement recovery clears only the dead child's unpair-safety p
         oldAdmission.kind === "ready" ? oldAdmission.dispatch() : Promise.resolve(),
         (error: unknown) => error instanceof RcsSendError && error.status === "sender_stopped_not_dispatched"
     );
-    const freshAdmission = gateway.admitTextSend({ chatGuid: rcsChatGuid("conversation-b"), text: "new" });
+    const freshAdmission = gateway.admitTextSend({
+        chatGuid: rcsChatGuid("conversation-b", PROVIDER_EPOCH),
+        text: "new"
+    });
     assert.equal(freshAdmission.kind, "ready");
     if (freshAdmission.kind === "ready") await freshAdmission.dispatch();
     assert.equal(await sender.pauseAndDrain(), true, "verified replacement owns a clean unpair-safety generation");
@@ -230,12 +311,14 @@ test("new-chat cannot cache or send after its conversation lookup crosses a side
         rcsTransport: () => sender,
         rcsEnabled: () => true,
         rcsReady: () => true,
+        rcsProviderEpoch: () => PROVIDER_EPOCH,
         cacheRcsConversation: conversation => cached.push(conversation.conversationID)
     });
     const admission = gateway.admitNewChat({
         addresses: ["+15550001111"],
         message: "hello",
-        service: "RCS"
+        service: "RCS",
+        providerEpoch: PROVIDER_EPOCH
     });
     assert.equal(admission.kind, "ready");
     const dispatch = admission.kind === "ready" ? admission.dispatch() : Promise.resolve({ guid: "" });
@@ -253,7 +336,8 @@ test("new-chat cannot cache or send after its conversation lookup crosses a side
                 isGroup: false,
                 lastMessageSnippet: "",
                 lastMessageTimestampMs: 0,
-                unread: false
+                unread: false,
+                providerEpoch: PROVIDER_EPOCH
             }),
             { status: 200 }
         )
@@ -292,9 +376,10 @@ test("staged RCS media rechecks live readiness after its delayed file load", asy
         rcsTransport: () => sender,
         rcsEnabled: () => enabled,
         rcsReady: () => ready,
+        rcsProviderEpoch: () => PROVIDER_EPOCH,
         mediaDispatchGate: { acquire: () => () => undefined }
     });
-    const admission = gateway.admitStagedAttachmentSend(rcsChatGuid("conversation-a"));
+    const admission = gateway.admitStagedAttachmentSend(rcsChatGuid("conversation-a", PROVIDER_EPOCH));
     assert.equal(admission.kind, "ready");
     assert.equal(admission.kind === "ready" ? admission.transport : "", "rcs");
     if (admission.kind !== "ready" || admission.transport !== "rcs") return;

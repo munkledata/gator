@@ -2230,10 +2230,36 @@ test("V3 fanout binds one logical occurrence, suppresses unmanaged rows, and rej
     assert.equal(v2.data.encryptionType, FCM_PUSH_ENCRYPTION_TYPE);
     assert.equal(Buffer.from(v2.data.data!, "base64")[0], 0x02);
 
-    const sendCountBeforeNewServer = sends.length;
+    const bridgeProviderEpoch = `gpe1_${"A".repeat(43)}`;
+    const bridgeCallOffset = transport.calls.length;
+    await notifications.pushBridgeAlert({
+        alertType: "PHONE_NOT_RESPONDING",
+        title: "RCS bridge: phone offline",
+        body: "Check the paired phone.",
+        providerEpoch: bridgeProviderEpoch
+    });
+    const bridgeSends = transport.calls
+        .slice(bridgeCallOffset)
+        .filter(call => call.url.includes(":send"))
+        .map(call => JSON.parse(call.body).message as { token: string; data: Record<string, string> });
+    const bridgeDeviceOne = bridgeSends.find(candidate => candidate.token === "v3-token-one")!;
+    assert.equal(bridgeDeviceOne.data.type, "rcs-bridge-down");
+    assert.equal(
+        decryptV3(bridgeDeviceOne.data.data!, keyOne),
+        JSON.stringify({
+            title: "RCS bridge: phone offline",
+            body: "Check the paired phone.",
+            reason: "PHONE_NOT_RESPONDING",
+            providerEpoch: bridgeProviderEpoch
+        }),
+        "the derived bridge-down push retains the alert's exact provider epoch"
+    );
+
+    const sendCountBeforeNewServer = transport.calls.filter(call => call.url.includes(":send")).length;
     await notifications.pushNewServer("https://private-server.example.test");
     assert.deepEqual(authorityScopeSets, [
         new Set(["messages:read", "push:self"]),
+        new Set(["server:read", "push:self"]),
         new Set(["server:read", "push:self"])
     ]);
     const newServerSends = transport.calls

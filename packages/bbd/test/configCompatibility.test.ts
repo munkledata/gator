@@ -27,7 +27,7 @@ test("the explicit key-family inventory exactly covers the finite config patch s
         family.alias === null ? [family.canonical] : [family.canonical, family.alias]
     );
 
-    assert.equal(CONFIG_PATCH_KEY_FAMILIES.length, 52, "50 paired families plus two singletons");
+    assert.equal(CONFIG_PATCH_KEY_FAMILIES.length, 51, "49 paired families plus two singletons");
     assert.equal(physicalKeys.length, ACCEPTED_CONFIG_PATCH_KEYS.length);
     assert.equal(new Set(physicalKeys).size, physicalKeys.length, "each physical key belongs to one family");
     assert.deepEqual([...physicalKeys].sort(), [...ACCEPTED_CONFIG_PATCH_KEYS].sort());
@@ -39,7 +39,6 @@ test("the explicit key-family inventory exactly covers the finite config patch s
                 "cloudflareDdnsApiToken",
                 "messageBackupSmbPassword",
                 "enableZrok",
-                "zrokToken",
                 "notifications",
                 "password"
             ].includes(family.canonical))
@@ -50,7 +49,6 @@ test("the explicit key-family inventory exactly covers the finite config patch s
             { canonical: "cloudflareDdnsApiToken", alias: "cloudflare_ddns_api_token" },
             { canonical: "messageBackupSmbPassword", alias: "message_backup_smb_password" },
             { canonical: "enableZrok", alias: "enable_zrok" },
-            { canonical: "zrokToken", alias: "zrok_token" },
             { canonical: "notifications", alias: null },
             { canonical: "password", alias: null }
         ],

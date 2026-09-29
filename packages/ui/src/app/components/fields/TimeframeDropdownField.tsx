@@ -12,6 +12,7 @@ const LABELS: Record<StatsRangeV1, string> = {
     today: 'Today',
     '7-days': 'Last 7 Calendar Days',
     '30-days': 'Last 30 Calendar Days',
+    '180-days': 'Last 180 Calendar Days',
     '365-days': 'Last 365 Calendar Days'
 };
 

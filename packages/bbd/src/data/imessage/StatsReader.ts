@@ -53,17 +53,57 @@ export class StatsReader {
         }, 0);
     }
 
-    /**
-     * Count media attached to at least one qualifying message. The correlated EXISTS keeps an
-     * attachment linked to multiple messages from being counted more than once.
-     */
-    #snapshotMediaCount(mimePattern: string, afterAppleNanos: number | null): number {
+    /** Count chats that own at least one ordinary, visible message in the selected range. */
+    #snapshotChatCount(afterAppleNanos: number | null): number {
         return this.#safe(() => {
             const cutoff = afterAppleNanos == null ? "" : " AND message.date >= @after";
             return this.#count(
-                `SELECT COUNT(*) c
+                `SELECT COUNT(DISTINCT chat.ROWID) c
+                 FROM chat
+                 JOIN chat_message_join cmj ON cmj.chat_id = chat.ROWID
+                 JOIN message ON message.ROWID = cmj.message_id
+                 WHERE ${this.#visibleMessagePredicate()}${cutoff}`,
+                afterAppleNanos == null ? {} : { after: afterAppleNanos }
+            );
+        }, 0);
+    }
+
+    /**
+     * Count distinct chat participants for chats active in the selected range. Using
+     * chat_handle_join, rather than message.handle_id, includes participants in conversations
+     * whose qualifying messages were all sent by the local user.
+     */
+    #snapshotHandleCount(afterAppleNanos: number | null): number {
+        return this.#safe(() => {
+            const cutoff = afterAppleNanos == null ? "" : " AND message.date >= @after";
+            return this.#count(
+                `SELECT COUNT(DISTINCT handle.ROWID) c
+                 FROM handle
+                 JOIN chat_handle_join chj ON chj.handle_id = handle.ROWID
+                 JOIN chat_message_join cmj ON cmj.chat_id = chj.chat_id
+                 JOIN message ON message.ROWID = cmj.message_id
+                 WHERE ${this.#visibleMessagePredicate()}${cutoff}`,
+                afterAppleNanos == null ? {} : { after: afterAppleNanos }
+            );
+        }, 0);
+    }
+
+    /**
+     * Count attachments matching a fixed caller-owned predicate and linked to at least one
+     * qualifying message. DISTINCT plus the correlated EXISTS prevents duplicate join rows or
+     * links to multiple messages from inflating the result.
+     */
+    #snapshotAttachmentCount(
+        afterAppleNanos: number | null,
+        attachmentPredicate = "1 = 1",
+        params: Record<string, number | string> = {}
+    ): number {
+        return this.#safe(() => {
+            const cutoff = afterAppleNanos == null ? "" : " AND message.date >= @after";
+            return this.#count(
+                `SELECT COUNT(DISTINCT attachment.ROWID) c
                  FROM attachment
-                 WHERE attachment.mime_type LIKE @mimePattern
+                 WHERE ${attachmentPredicate}
                    AND EXISTS (
                        SELECT 1
                        FROM message_attachment_join maj
@@ -72,7 +112,7 @@ export class StatsReader {
                          AND ${this.#visibleMessagePredicate()}${cutoff}
                    )`,
                 {
-                    mimePattern,
+                    ...params,
                     ...(afterAppleNanos == null ? {} : { after: afterAppleNanos })
                 }
             );
@@ -130,16 +170,31 @@ export class StatsReader {
         const fallback: StatsSnapshot = {
             after,
             messageCount: 0,
+            chatCount: 0,
+            handleCount: 0,
+            attachmentCount: 0,
             imageCount: 0,
             videoCount: 0,
+            locationCount: 0,
             topGroup: "N/A",
             bestFriend: "N/A"
         };
         const read = this.#db.transaction((): StatsSnapshot => ({
             after,
             messageCount: this.#snapshotMessageCount(afterAppleNanos),
-            imageCount: this.#snapshotMediaCount("image/%", afterAppleNanos),
-            videoCount: this.#snapshotMediaCount("video/%", afterAppleNanos),
+            chatCount: this.#snapshotChatCount(afterAppleNanos),
+            handleCount: this.#snapshotHandleCount(afterAppleNanos),
+            attachmentCount: this.#snapshotAttachmentCount(afterAppleNanos),
+            imageCount: this.#snapshotAttachmentCount(afterAppleNanos, "attachment.mime_type LIKE @mimePattern", {
+                mimePattern: "image/%"
+            }),
+            videoCount: this.#snapshotAttachmentCount(afterAppleNanos, "attachment.mime_type LIKE @mimePattern", {
+                mimePattern: "video/%"
+            }),
+            locationCount: this.#snapshotAttachmentCount(
+                afterAppleNanos,
+                "(attachment.mime_type = 'text/x-vlocation' OR attachment.uti = 'public.vlocation')"
+            ),
             topGroup: this.#snapshotTopGroup(afterAppleNanos),
             bestFriend: this.#snapshotBestFriend(afterAppleNanos)
         }));

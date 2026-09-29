@@ -6,8 +6,8 @@
       "path": "packages/server/appResources/macos/daemons/gator-rcs/arm64/gator-rcs",
       "product": "gator-rcs",
       "version": "same-commit",
-      "size": 13901730,
-      "sha256": "b86661ad590ef4ad5b51659a39db2cd742fe35a84e56c9fbb3ba3ec9213f8929",
+      "size": 13901778,
+      "sha256": "3bb96d9b847835b7988b15b13cb11a64b467dada007aa9f2c4b41f3673405802",
       "architectures": ["arm64"],
       "sourceSignature": {
         "kind": "linker-signed-adhoc"
@@ -24,7 +24,7 @@
         "status": "same-commit-source",
         "sourceDirectory": "packages/rcs-sidecar",
         "sourceRevision": "same-commit",
-        "sourceBinarySha256": "b86661ad590ef4ad5b51659a39db2cd742fe35a84e56c9fbb3ba3ec9213f8929",
+        "sourceBinarySha256": "3bb96d9b847835b7988b15b13cb11a64b467dada007aa9f2c4b41f3673405802",
         "goModSha256": "e0757c70ce8e3f4e2020280d69066b1fecc645d766febc5df7e146937f1a9575",
         "goSumSha256": "170fbdb4342cd350980623533a8a9155096b863378417d7e936333246cad9a98",
         "buildCommand": "GOTOOLCHAIN=go1.25.14 GOWORK=off GOPROXY=https://proxy.golang.org,direct GOSUMDB=sum.golang.org go mod vendor && GOTOOLCHAIN=go1.25.14 GOWORK=off GOPROXY=off GOSUMDB=off CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -mod=vendor -trimpath -buildvcs=false -o <output> ."
@@ -93,15 +93,18 @@
       "path": "packages/server/appResources/private-api/macos11/BlueBubblesHelper.dylib",
       "product": "BlueBubblesHelper",
       "version": "0.0.20",
-      "size": 502192,
-      "sha256": "75fee2fe775ca4966450e92d1a0fd54846d9bf360e4db7f2af2312a6e24e9521",
+      "size": 580064,
+      "sha256": "a879c7eda40d28131f9b2d397fd8b4019a346f7772c741aa032d2bf83ed7492c",
       "architectures": ["arm64e"],
       "helperRole": "messages",
       "helperProtocolVersion": 3,
       "minimumMacOS": "26.0",
       "sdk": "27.0",
       "installName": "@rpath/BlueBubblesHelper.dylib",
-      "machOUuid": "1CB7B0C1-258F-3D8C-BFBF-B8B2DC495E1E",
+      "machOUuid": "1CD12AA7-8E69-334E-ACFC-55082A97BDA1",
+      "packagingPolicy": {
+        "allowedTransforms": ["developer-id-resign-v1"]
+      },
       "sourceSignature": {
         "kind": "apple-development",
         "identifier": "BlueBubblesHelper",
@@ -128,13 +131,14 @@
       "provenance": {
         "status": "pinned-repository-bundle",
         "sourceRepository": "https://github.com/BlueBubblesApp/bluebubbles-helper.git",
-        "sourceRevision": "4a18c827e56027428ac5371c76369b6bbca3e939",
+        "sourceRevision": "6ac7253597044d556feed0872971e98ff000be43",
         "sourceDirectory": "Messages/MacOS-11+",
-        "sourceBundlePath": "provenance/bluebubbles-helper/bluebubbles-helper-4a18c827e56027428ac5371c76369b6bbca3e939.bundle",
-        "sourceBundleSha256": "c93f4038eadfc37c6a1f412b11484a65b8cf479aec018bf663b67195bf53f317",
-        "sourceBinarySha256": "75fee2fe775ca4966450e92d1a0fd54846d9bf360e4db7f2af2312a6e24e9521",
-        "unsignedBuildSha256": "ba9bdca9861827103612e92bd10e9975b8ffcba8330f0be7b0b938b0ddbad959",
-        "buildCommand": "pod install --deployment && xcodebuild -quiet -workspace BlueBubblesHelper.xcworkspace -scheme 'BlueBubblesHelper DyLib' -configuration Release -destination 'generic/platform=macOS' -derivedDataPath <derived-data> ARCHS=arm64e ONLY_ACTIVE_ARCH=NO EXCLUDED_ARCHS= MACOSX_DEPLOYMENT_TARGET=26.0 CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO ENABLE_USER_SCRIPT_SANDBOXING=NO SKIP_INSTALL=YES build",
+        "sourceBundlePath": "provenance/bluebubbles-helper/bluebubbles-helper-6ac7253597044d556feed0872971e98ff000be43.bundle",
+        "sourceBundleSha256": "694c25944d930890083188d6fe7fc132d998f027cf178bdc1a8481cc707d1bab",
+        "sourceBinarySize": 580064,
+        "sourceBinarySha256": "a879c7eda40d28131f9b2d397fd8b4019a346f7772c741aa032d2bf83ed7492c",
+        "unsignedBuildSha256": "198294c75a14457695e0c102b65ce472c317f50ef5f9c9dce0ee00fa73389343",
+        "buildCommand": "pod install --deployment && xcodebuild -workspace BlueBubblesHelper.xcworkspace -scheme 'BlueBubblesHelper DyLib' -configuration Release -destination 'generic/platform=macOS' -derivedDataPath <derived-data> ARCHS=arm64e ONLY_ACTIVE_ARCH=NO EXCLUDED_ARCHS= MACOSX_DEPLOYMENT_TARGET=26.0 CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO ENABLE_USER_SCRIPT_SANDBOXING=NO SKIP_INSTALL=YES build",
         "buildEnvironment": {
           "xcode": "27.0 (27A266a)",
           "cocoaPods": "1.17.0"
@@ -143,7 +147,7 @@
       },
       "securityReview": {
         "status": "source-reviewed",
-        "note": "Protocol-v3 Messages helper built from the pinned local source checkpoint. The read-only availability slice uses a hash-verified snapshot and verifies the authenticated daemon peer. Existing one-to-one new-chat, JPEG/PNG/PDF attachment, caption, classic tapback, scheduler, account-status, and narrow M4A voice paths were separately accepted on the local Mac and Samsung development client. This replacement preserves those slices and corrects macOS 27 STOP acknowledgement by waiting for IMCore's bounded three-second cancel window. Alias change remains off pending a user-selected target. Typing remains subject to its separate live exchange gate. Broad mutation and FaceTime transports remain disabled."
+        "note": "Protocol-v3 Messages helper built from the pinned local source checkpoint. Existing narrowly admitted Messages commands remain independently gated. This replacement adds dedicated commands for recent owner-sent part-zero edit and unsend, allowlisted one-to-one effects, bounded style-43 group mentions, exact-group rename and JPEG/PNG photo set/removal, exact-roster participant add/removal, and one-shot group leave. The helper validates exact chat shape, membership or roster state, bounded input, and required selectors before dispatch; post-dispatch uncertainty is non-retryable. Live Mac and Samsung acceptance remains pending for these newly admitted commands. The legacy generic mutation surface and every FaceTime transport remain disabled and unadvertised."
       }
     }
   ]

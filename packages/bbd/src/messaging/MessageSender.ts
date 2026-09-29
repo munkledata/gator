@@ -13,6 +13,17 @@ import { IMessageNewChatUnavailableError, type IMessageNewChatCreator } from "..
 import type { IMessageAttachmentUploader } from "../private-api/IMessageAttachmentUploader";
 import type { IMessageVoiceUploader } from "../private-api/IMessageVoiceUploader";
 import type { IMessageReactionSender } from "../private-api/IMessageReactionSender";
+import {
+    IMessageContactOutcomeUnknownError,
+    IMessageContactUnavailableError,
+    type IMessageContactSender
+} from "../private-api/IMessageContactSender";
+import { IMessageReplyUnavailableError, type IMessageReplySender } from "../private-api/IMessageReplySender";
+import {
+    IMessageLocationOutcomeUnknownError,
+    IMessageLocationUnavailableError,
+    type IMessageLocationSender
+} from "../private-api/IMessageLocationSender";
 
 /** A non-Private-API send command ran, but its acknowledgement did not prove the outcome. */
 export class MessageDispatchError extends Error {
@@ -24,7 +35,12 @@ export class MessageDispatchError extends Error {
 
 /** True only when a failed send may already have performed its external side effect. */
 export function messageDispatchMayHaveOccurred(error: unknown): boolean {
-    return error instanceof MessageDispatchError || privateApiDispatchMayHaveOccurred(error);
+    return (
+        error instanceof MessageDispatchError ||
+        error instanceof IMessageContactOutcomeUnknownError ||
+        error instanceof IMessageLocationOutcomeUnknownError ||
+        privateApiDispatchMayHaveOccurred(error)
+    );
 }
 
 function unknownDispatchError(error: unknown): MessageDispatchError {
@@ -187,6 +203,9 @@ export class MessageSender {
     readonly #narrowAttachmentUploader?: IMessageAttachmentUploader;
     readonly #narrowVoiceUploader?: IMessageVoiceUploader;
     readonly #narrowReactionSender?: IMessageReactionSender;
+    readonly #narrowContactSender?: IMessageContactSender;
+    readonly #narrowReplySender?: IMessageReplySender;
+    readonly #narrowLocationSender?: IMessageLocationSender;
 
     constructor(
         transport: PrivateApiTransport,
@@ -196,7 +215,10 @@ export class MessageSender {
         newChatCreator?: IMessageNewChatCreator,
         narrowAttachmentUploader?: IMessageAttachmentUploader,
         narrowReactionSender?: IMessageReactionSender,
-        narrowVoiceUploader?: IMessageVoiceUploader
+        narrowVoiceUploader?: IMessageVoiceUploader,
+        narrowContactSender?: IMessageContactSender,
+        narrowReplySender?: IMessageReplySender,
+        narrowLocationSender?: IMessageLocationSender
     ) {
         this.#transport = transport;
         this.#fallback = fallback;
@@ -206,6 +228,9 @@ export class MessageSender {
         this.#narrowAttachmentUploader = narrowAttachmentUploader;
         this.#narrowReactionSender = narrowReactionSender;
         this.#narrowVoiceUploader = narrowVoiceUploader;
+        this.#narrowContactSender = narrowContactSender;
+        this.#narrowReplySender = narrowReplySender;
+        this.#narrowLocationSender = narrowLocationSender;
     }
 
     async sendText(input: SendTextInput): Promise<SendResult> {
@@ -401,6 +426,207 @@ export class MessageSender {
         return { guid, viaPrivateApi: true };
     }
 
+    /** Stage one generated vCard and hand it only to the fixed contact-card helper command. */
+    async sendNarrowContact(input: { chatGuid: string; name: string; data: Buffer }): Promise<SendResult> {
+        if (!this.#attachmentStager) {
+            throw new PrivateApiTransportError("not_dispatched", "secure contact staging is unavailable");
+        }
+        const safeName = path.basename(input.name || "contact.vcf");
+        const staged = await this.#attachmentStager.stage(safeName, input.data);
+        let preserve = false;
+        try {
+            await staged.prepareForHandoff();
+            try {
+                const result = await this.sendNarrowContactFile({
+                    chatGuid: input.chatGuid,
+                    filePath: staged.filePath
+                });
+                preserve = true;
+                await staged
+                    .preserve()
+                    .catch(error =>
+                        this.#logger.warn(
+                            `message-sender: contact cleanup registration failed; dispatch=acknowledged; ${formatSafeErrorMetadata(error)}`
+                        )
+                    );
+                return result;
+            } catch (error) {
+                if (messageDispatchMayHaveOccurred(error)) {
+                    preserve = true;
+                    await staged
+                        .preserve()
+                        .catch(cleanupError =>
+                            this.#logger.warn(
+                                `message-sender: contact cleanup registration failed; dispatch=outcome-unknown; ${formatSafeErrorMetadata(cleanupError)}`
+                            )
+                        );
+                }
+                throw error;
+            }
+        } finally {
+            if (!preserve) {
+                await staged
+                    .discard()
+                    .catch(error =>
+                        this.#logger.warn(
+                            `message-sender: staged contact discard failed; dispatch=not-dispatched; ${formatSafeErrorMetadata(error)}`
+                        )
+                    );
+            }
+        }
+    }
+
+    canSendNarrowContact(): boolean {
+        return this.#narrowContactSender?.isConnected() === true;
+    }
+
+    async sendNarrowContactFile(input: { chatGuid: string; filePath: string }): Promise<SendResult> {
+        if (!this.#narrowContactSender?.isConnected()) {
+            throw new IMessageContactUnavailableError();
+        }
+        let res;
+        try {
+            res = await this.#narrowContactSender.sendContact(input);
+        } catch (error) {
+            if (error instanceof PrivateApiTransportError && error.dispatchState === "not_dispatched") {
+                throw new IMessageContactUnavailableError();
+            }
+            throw new IMessageContactOutcomeUnknownError(error);
+        }
+        if (res.error) throw new IMessageContactOutcomeUnknownError();
+        const guid = res.identifier;
+        if (
+            typeof guid !== "string" ||
+            guid.trim().length === 0 ||
+            Buffer.byteLength(guid, "utf8") > 1024 ||
+            Buffer.from(guid, "utf8").toString("utf8") !== guid
+        ) {
+            throw new IMessageContactOutcomeUnknownError();
+        }
+        return { guid, viaPrivateApi: true };
+    }
+
+    /** Stage one server-generated location card for only the fixed location helper command. */
+    async sendNarrowLocation(input: { chatGuid: string; name: string; data: Buffer }): Promise<SendResult> {
+        if (!this.#attachmentStager) {
+            throw new PrivateApiTransportError("not_dispatched", "secure location staging is unavailable");
+        }
+        const safeName = path.basename(input.name);
+        const staged = await this.#attachmentStager.stage(safeName, input.data);
+        let preserve = false;
+        try {
+            await staged.prepareForHandoff();
+            try {
+                const result = await this.sendNarrowLocationFile({
+                    chatGuid: input.chatGuid,
+                    filePath: staged.filePath
+                });
+                preserve = true;
+                await staged
+                    .preserve()
+                    .catch(error =>
+                        this.#logger.warn(
+                            `message-sender: location cleanup registration failed; dispatch=acknowledged; ${formatSafeErrorMetadata(error)}`
+                        )
+                    );
+                return result;
+            } catch (error) {
+                if (messageDispatchMayHaveOccurred(error)) {
+                    preserve = true;
+                    await staged
+                        .preserve()
+                        .catch(cleanupError =>
+                            this.#logger.warn(
+                                `message-sender: location cleanup registration failed; dispatch=outcome-unknown; ${formatSafeErrorMetadata(cleanupError)}`
+                            )
+                        );
+                }
+                throw error;
+            }
+        } finally {
+            if (!preserve) {
+                await staged
+                    .discard()
+                    .catch(error =>
+                        this.#logger.warn(
+                            `message-sender: staged location discard failed; dispatch=not-dispatched; ${formatSafeErrorMetadata(error)}`
+                        )
+                    );
+            }
+        }
+    }
+
+    canSendNarrowLocation(): boolean {
+        return this.#narrowLocationSender?.isConnected() === true;
+    }
+
+    async sendNarrowLocationFile(input: { chatGuid: string; filePath: string }): Promise<SendResult> {
+        if (!this.#narrowLocationSender?.isConnected()) {
+            throw new IMessageLocationUnavailableError();
+        }
+        let response;
+        try {
+            response = await this.#narrowLocationSender.sendLocation(input);
+        } catch (error) {
+            if (error instanceof PrivateApiTransportError && error.dispatchState === "not_dispatched") {
+                throw new IMessageLocationUnavailableError();
+            }
+            throw new IMessageLocationOutcomeUnknownError(error);
+        }
+        if (response.error) {
+            if (response.extra?.["dispatchState"] === "not_dispatched") {
+                throw new IMessageLocationUnavailableError();
+            }
+            throw new IMessageLocationOutcomeUnknownError();
+        }
+        const guid = response.identifier;
+        if (
+            typeof guid !== "string" ||
+            guid.trim().length === 0 ||
+            guid.trim() !== guid ||
+            Buffer.byteLength(guid, "utf8") > 1024 ||
+            Buffer.from(guid, "utf8").toString("utf8") !== guid
+        ) {
+            throw new IMessageLocationOutcomeUnknownError();
+        }
+        return { guid, viaPrivateApi: true };
+    }
+
+    canSendNarrowReply(): boolean {
+        return this.#narrowReplySender?.isConnected() === true;
+    }
+
+    async sendNarrowReply(input: {
+        chatGuid: string;
+        messageGuid: string;
+        partIndex: number;
+        text: string;
+    }): Promise<SendResult> {
+        if (!this.#narrowReplySender?.isConnected()) throw new IMessageReplyUnavailableError();
+        let res;
+        try {
+            res = await this.#narrowReplySender.sendReply(input);
+        } catch (error) {
+            if (error instanceof PrivateApiTransportError && error.dispatchState === "not_dispatched") {
+                throw new IMessageReplyUnavailableError();
+            }
+            throw unknownDispatchError(error);
+        }
+        if (res.error) throw new MessageDispatchError("send-narrow-reply: helper did not acknowledge the reply");
+        const guid = res.identifier;
+        if (
+            typeof guid !== "string" ||
+            guid.trim().length === 0 ||
+            guid.trim() !== guid ||
+            guid === input.messageGuid ||
+            Buffer.byteLength(guid, "utf8") > 1024 ||
+            Buffer.from(guid, "utf8").toString("utf8") !== guid
+        ) {
+            throw new MessageDispatchError("send-narrow-reply: helper returned no new message guid");
+        }
+        return { guid, viaPrivateApi: true };
+    }
+
     canSendNarrowVoice(): boolean {
         return this.#narrowVoiceUploader?.isConnected() === true;
     }
@@ -495,40 +721,6 @@ export class MessageSender {
 
     async setTyping(chatGuid: string, isTyping: boolean): Promise<void> {
         await this.#privateApi(isTyping ? "start-typing" : "stop-typing", { chatGuid });
-    }
-
-    // ── Group management (Private API only — the helper drives IMChat directly) ──────────
-    // The helper acks these with just the transaction id (no chat back), so callers read the
-    // updated chat from chat.db (which lags the action slightly; the app re-syncs authoritatively).
-
-    /** Rename a group chat's display name. Helper: `set-display-name` {chatGuid, newName}. */
-    async renameChat(chatGuid: string, newName: string): Promise<void> {
-        await this.#privateApi("set-display-name", { chatGuid, newName });
-    }
-
-    /** Add a participant by address. Helper: `add-participant` {chatGuid, address}. */
-    async addParticipant(chatGuid: string, address: string): Promise<void> {
-        await this.#privateApi("add-participant", { chatGuid, address });
-    }
-
-    /** Remove a participant by address. Helper: `remove-participant` {chatGuid, address}. */
-    async removeParticipant(chatGuid: string, address: string): Promise<void> {
-        await this.#privateApi("remove-participant", { chatGuid, address });
-    }
-
-    /** Leave a group chat. Helper: `leave-chat` {chatGuid}. */
-    async leaveChat(chatGuid: string): Promise<void> {
-        await this.#privateApi("leave-chat", { chatGuid });
-    }
-
-    /**
-     * Set or remove a group chat's photo. Helper: `update-group-photo` {chatGuid, filePath}. The
-     * image must already be on disk at `filePath` (an absolute path the sandboxed helper can read) —
-     * the caller owns that file's lifecycle (materialize + cleanup), mirroring `sendAttachmentFile`.
-     * An empty/absent `filePath` REMOVES the current photo.
-     */
-    async setGroupPhoto(chatGuid: string, filePath?: string): Promise<SendResult> {
-        return this.#privateApi("update-group-photo", { chatGuid, filePath: filePath ?? "" });
     }
 
     async markRead(chatGuid: string): Promise<void> {

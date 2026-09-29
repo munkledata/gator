@@ -98,20 +98,21 @@ const expectedZrokEntry = {
     }
 };
 const messagesHelperBuildCommand =
-    "pod install --deployment && xcodebuild -quiet -workspace BlueBubblesHelper.xcworkspace -scheme 'BlueBubblesHelper DyLib' -configuration Release -destination 'generic/platform=macOS' -derivedDataPath <derived-data> ARCHS=arm64e ONLY_ACTIVE_ARCH=NO EXCLUDED_ARCHS= MACOSX_DEPLOYMENT_TARGET=26.0 CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO ENABLE_USER_SCRIPT_SANDBOXING=NO SKIP_INSTALL=YES build";
+    "pod install --deployment && xcodebuild -workspace BlueBubblesHelper.xcworkspace -scheme 'BlueBubblesHelper DyLib' -configuration Release -destination 'generic/platform=macOS' -derivedDataPath <derived-data> ARCHS=arm64e ONLY_ACTIVE_ARCH=NO EXCLUDED_ARCHS= MACOSX_DEPLOYMENT_TARGET=26.0 CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO ENABLE_USER_SCRIPT_SANDBOXING=NO SKIP_INSTALL=YES build";
 const expectedMessagesHelperContract = {
     path: "packages/server/appResources/private-api/macos11/BlueBubblesHelper.dylib",
     product: "BlueBubblesHelper",
     version: "0.0.20",
-    size: 502192,
-    sha256: "75fee2fe775ca4966450e92d1a0fd54846d9bf360e4db7f2af2312a6e24e9521",
+    size: 580064,
+    sha256: "a879c7eda40d28131f9b2d397fd8b4019a346f7772c741aa032d2bf83ed7492c",
     architectures: ["arm64e"],
     helperRole: "messages",
     helperProtocolVersion: 3,
     minimumMacOS: "26.0",
     sdk: "27.0",
     installName: "@rpath/BlueBubblesHelper.dylib",
-    machOUuid: "1CB7B0C1-258F-3D8C-BFBF-B8B2DC495E1E",
+    machOUuid: "1CD12AA7-8E69-334E-ACFC-55082A97BDA1",
+    packagingPolicy: { allowedTransforms: ["developer-id-resign-v1"] },
     sourceSignature: {
         kind: "apple-development",
         identifier: "BlueBubblesHelper",
@@ -126,13 +127,14 @@ const expectedMessagesHelperContract = {
     provenance: {
         status: "pinned-repository-bundle",
         sourceRepository: "https://github.com/BlueBubblesApp/bluebubbles-helper.git",
-        sourceRevision: "4a18c827e56027428ac5371c76369b6bbca3e939",
+        sourceRevision: "6ac7253597044d556feed0872971e98ff000be43",
         sourceDirectory: "Messages/MacOS-11+",
         sourceBundlePath:
-            "provenance/bluebubbles-helper/bluebubbles-helper-4a18c827e56027428ac5371c76369b6bbca3e939.bundle",
-        sourceBundleSha256: "c93f4038eadfc37c6a1f412b11484a65b8cf479aec018bf663b67195bf53f317",
-        sourceBinarySha256: "75fee2fe775ca4966450e92d1a0fd54846d9bf360e4db7f2af2312a6e24e9521",
-        unsignedBuildSha256: "ba9bdca9861827103612e92bd10e9975b8ffcba8330f0be7b0b938b0ddbad959",
+            "provenance/bluebubbles-helper/bluebubbles-helper-6ac7253597044d556feed0872971e98ff000be43.bundle",
+        sourceBundleSha256: "694c25944d930890083188d6fe7fc132d998f027cf178bdc1a8481cc707d1bab",
+        sourceBinarySize: 580064,
+        sourceBinarySha256: "a879c7eda40d28131f9b2d397fd8b4019a346f7772c741aa032d2bf83ed7492c",
+        unsignedBuildSha256: "198294c75a14457695e0c102b65ce472c317f50ef5f9c9dce0ee00fa73389343",
         buildCommand: messagesHelperBuildCommand,
         buildEnvironment: {
             xcode: "27.0 (27A266a)",
@@ -394,11 +396,25 @@ function manifestViolations(document, { hash = sha256 } = {}) {
                     violations.push(`${label}: invalid repository-bundle ${key}`);
                 }
             }
+            if (!Number.isSafeInteger(entry.provenance.sourceBinarySize) || entry.provenance.sourceBinarySize <= 0) {
+                violations.push(`${label}: invalid repository-bundle sourceBinarySize`);
+            }
             if (
                 /^[0-9a-f]{64}$/.test(entry.provenance.sourceBinarySha256 ?? "") &&
                 hash(absolute) !== entry.provenance.sourceBinarySha256
             ) {
                 violations.push(`${label}: repository-bundle source binary SHA-256 mismatch`);
+            }
+            if (entry.provenance.sourceBinarySize !== fs.statSync(absolute).size) {
+                violations.push(`${label}: repository-bundle source binary size mismatch`);
+            }
+            if (
+                entry.product === "BlueBubblesHelper" &&
+                (JSON.stringify(entry.packagingPolicy) !==
+                    JSON.stringify({ allowedTransforms: ["developer-id-resign-v1"] }) ||
+                    entry.packagingTransform !== undefined)
+            ) {
+                violations.push(`${label}: tracked helper packaging policy is invalid`);
             }
             const sourceDirectory = entry.provenance.sourceDirectory;
             if (
@@ -430,7 +446,9 @@ function manifestViolations(document, { hash = sha256 } = {}) {
                     if (bundleCheck.status !== 0) {
                         violations.push(`${label}: repository source bundle is invalid`);
                     } else if (
-                        !bundleDetails.includes(`${entry.provenance.sourceRevision} refs/heads/h1-transport-framing`)
+                        !bundleDetails.includes(
+                            `${entry.provenance.sourceRevision} refs/heads/post01/narrow-edit-20260928`
+                        )
                     ) {
                         violations.push(`${label}: repository source bundle does not contain the reviewed revision`);
                     }
@@ -495,6 +513,7 @@ test("the admitted Messages helper stays pinned to its reviewed protocol, source
             sdk: entry.sdk,
             installName: entry.installName,
             machOUuid: entry.machOUuid,
+            packagingPolicy: entry.packagingPolicy,
             sourceSignature: entry.sourceSignature,
             license: entry.license,
             bundledLicenses: entry.bundledLicenses,
@@ -503,6 +522,13 @@ test("the admitted Messages helper stays pinned to its reviewed protocol, source
         },
         expectedMessagesHelperContract
     );
+});
+
+test("the tracked source manifest cannot contain forged final Developer-ID evidence", () => {
+    const fixture = structuredClone(manifest);
+    const entry = fixture.files.find(candidate => candidate.product === "BlueBubblesHelper");
+    entry.packagingTransform = { kind: "developer-id-resign-v1" };
+    assert.ok(manifestViolations(fixture).some(violation => violation.includes("packaging policy is invalid")));
 });
 
 test("manifest architectures and source signatures match each pre-packaging Mach-O payload", () => {

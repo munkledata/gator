@@ -66,14 +66,20 @@ const EXPECTED_JIT_ENTITLEMENTS = {
     "com.apple.security.cs.allow-jit": true
 };
 const NO_ENTITLEMENTS = {};
-const MESSAGES_HELPER_SOURCE_REVISION = "4a18c827e56027428ac5371c76369b6bbca3e939";
+const MESSAGES_HELPER_SOURCE_REVISION = "6ac7253597044d556feed0872971e98ff000be43";
 const MESSAGES_HELPER_SOURCE_BUNDLE_PATH =
-    "provenance/bluebubbles-helper/bluebubbles-helper-4a18c827e56027428ac5371c76369b6bbca3e939.bundle";
-const MESSAGES_HELPER_SOURCE_BUNDLE_SHA256 = "c93f4038eadfc37c6a1f412b11484a65b8cf479aec018bf663b67195bf53f317";
-const MESSAGES_HELPER_SOURCE_BINARY_SHA256 = "75fee2fe775ca4966450e92d1a0fd54846d9bf360e4db7f2af2312a6e24e9521";
-const MESSAGES_HELPER_UNSIGNED_SHA256 = "ba9bdca9861827103612e92bd10e9975b8ffcba8330f0be7b0b938b0ddbad959";
-const MESSAGES_HELPER_SIZE = 502192;
-const MESSAGES_HELPER_MACH_O_UUID = "1CB7B0C1-258F-3D8C-BFBF-B8B2DC495E1E";
+    "provenance/bluebubbles-helper/bluebubbles-helper-6ac7253597044d556feed0872971e98ff000be43.bundle";
+const MESSAGES_HELPER_SOURCE_BUNDLE_SHA256 = "694c25944d930890083188d6fe7fc132d998f027cf178bdc1a8481cc707d1bab";
+const MESSAGES_HELPER_SOURCE_BINARY_SHA256 = "a879c7eda40d28131f9b2d397fd8b4019a346f7772c741aa032d2bf83ed7492c";
+const MESSAGES_HELPER_UNSIGNED_SHA256 = "198294c75a14457695e0c102b65ce472c317f50ef5f9c9dce0ee00fa73389343";
+const MESSAGES_HELPER_SIZE = 580064;
+const MESSAGES_HELPER_MACH_O_UUID = "1CD12AA7-8E69-334E-ACFC-55082A97BDA1";
+const DEVELOPER_ID_SIGNATURE_FIXTURE = Buffer.from("developer-id-signature-fixture");
+const DEVELOPER_ID_CERTIFICATE_FIXTURE = Buffer.from("developer-id-leaf-certificate-fixture");
+const DEVELOPER_ID_CERTIFICATE_SHA1 = createHash("sha1")
+    .update(DEVELOPER_ID_CERTIFICATE_FIXTURE)
+    .digest("hex")
+    .toUpperCase();
 const MESSAGES_HELPER_SOURCE_PATH = path.join(
     repositoryRoot,
     "packages/server/appResources/private-api/macos11/BlueBubblesHelper.dylib"
@@ -425,6 +431,7 @@ function fakePackage(outputDirectory = "mac-arm64") {
                           sdk: "27.0",
                           installName: "@rpath/BlueBubblesHelper.dylib",
                           machOUuid: MESSAGES_HELPER_MACH_O_UUID,
+                          packagingPolicy: { allowedTransforms: ["developer-id-resign-v1"] },
                           helperRole: "messages",
                           helperProtocolVersion: 3,
                           sourceSignature: {
@@ -442,6 +449,7 @@ function fakePackage(outputDirectory = "mac-arm64") {
                               sourceRevision: MESSAGES_HELPER_SOURCE_REVISION,
                               sourceBundlePath: MESSAGES_HELPER_SOURCE_BUNDLE_PATH,
                               sourceBundleSha256: MESSAGES_HELPER_SOURCE_BUNDLE_SHA256,
+                              sourceBinarySize: MESSAGES_HELPER_SIZE,
                               sourceBinarySha256: MESSAGES_HELPER_SOURCE_BINARY_SHA256,
                               unsignedBuildSha256: MESSAGES_HELPER_UNSIGNED_SHA256
                           },
@@ -464,6 +472,154 @@ function fakePackage(outputDirectory = "mac-arm64") {
     }
     fakeApplications.set(path.resolve(root), app);
     return { root, app };
+}
+
+function addDeveloperIdMessagesHelperTransform(
+    app,
+    { teamIdentifier = "OUTERTEAM1", certificateSha1 = DEVELOPER_ID_CERTIFICATE_SHA1 } = {}
+) {
+    const helper = path.join(app, MESSAGES_HELPER_PACKAGED_PATH);
+    fs.appendFileSync(helper, DEVELOPER_ID_SIGNATURE_FIXTURE);
+    const manifestPath = path.join(app, "Contents/Resources/appResources/native-binary-manifest.json");
+    const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
+    const entry = manifest.files.find(candidate => candidate.product === "BlueBubblesHelper");
+    entry.size = fs.statSync(helper).size;
+    entry.sha256 = createHash("sha256").update(fs.readFileSync(helper)).digest("hex");
+    entry.packagingTransform = {
+        kind: "developer-id-resign-v1",
+        sourceBinarySize: MESSAGES_HELPER_SIZE,
+        sourceBinarySha256: MESSAGES_HELPER_SOURCE_BINARY_SHA256,
+        finalBinarySize: entry.size,
+        finalBinarySha256: entry.sha256,
+        contentProof: {
+            algorithm: "codesign-adhoc-resign-v1",
+            sourceCanonicalSize: MESSAGES_HELPER_SIZE,
+            sourceCanonicalSha256: MESSAGES_HELPER_SOURCE_BINARY_SHA256,
+            finalCanonicalSize: MESSAGES_HELPER_SIZE,
+            finalCanonicalSha256: MESSAGES_HELPER_SOURCE_BINARY_SHA256
+        },
+        signature: {
+            kind: "developer-id",
+            identifier: "BlueBubblesHelper",
+            teamIdentifier,
+            certificateSha1,
+            hardenedRuntime: true,
+            entitlements: [],
+            verification: "valid",
+            secureTimestamp: true
+        },
+        outerSignature: {
+            kind: "developer-id",
+            identifier: "com.gator.server",
+            teamIdentifier,
+            certificateSha1,
+            hardenedRuntime: true,
+            verification: "valid",
+            secureTimestamp: true
+        }
+    };
+    fs.writeFileSync(manifestPath, JSON.stringify(manifest));
+    return { entry, helper, manifestPath };
+}
+
+function developerIdRun(
+    app,
+    {
+        teamIdentifier = "OUTERTEAM1",
+        helperMetadata,
+        helperEntitlements,
+        outerCertificate = DEVELOPER_ID_CERTIFICATE_FIXTURE,
+        helperCertificate = outerCertificate
+    } = {}
+) {
+    const fallback = successfulRun(app);
+    return (command, args, options) => {
+        if (command === "/bin/sh") {
+            const target = String(args.at(-1) ?? "");
+            const isMessagesHelper = target.endsWith(path.join(...MESSAGES_HELPER_PACKAGED_PATH.split("/")));
+            if (isMessagesHelper && helperMetadata) return helperMetadata;
+            return [
+                isMessagesHelper ? "Identifier=BlueBubblesHelper" : "Identifier=com.gator.server",
+                "CodeDirectory v=20500 size=433 flags=0x10000(runtime) hashes=3+7 location=embedded",
+                "Authority=Developer ID Application: Example",
+                `TeamIdentifier=${teamIdentifier}`,
+                "Timestamp=Sep 26, 2026 at 1:00:00 PM"
+            ].join("\n");
+        }
+        if (command === "/usr/bin/codesign" && args.includes("--sign")) {
+            const target = String(args.at(-1) ?? "");
+            const bytes = fs.readFileSync(target);
+            const suffix = bytes.subarray(bytes.length - DEVELOPER_ID_SIGNATURE_FIXTURE.length);
+            if (suffix.equals(DEVELOPER_ID_SIGNATURE_FIXTURE)) {
+                fs.writeFileSync(target, bytes.subarray(0, bytes.length - DEVELOPER_ID_SIGNATURE_FIXTURE.length));
+            }
+            return "";
+        }
+        if (command === "/usr/bin/codesign") {
+            const certificateArgument = args.find(argument => argument.startsWith("--extract-certificates="));
+            if (certificateArgument) {
+                const certificatePrefix = certificateArgument.slice("--extract-certificates=".length);
+                const target = String(args.at(-1) ?? "");
+                const isMessagesHelper = target.endsWith(path.join(...MESSAGES_HELPER_PACKAGED_PATH.split("/")));
+                fs.writeFileSync(`${certificatePrefix}0`, isMessagesHelper ? helperCertificate : outerCertificate);
+                return "";
+            }
+        }
+        if (command === "/usr/bin/codesign" && args.includes("--entitlements")) {
+            const targetName = path.basename(String(args.at(-1) ?? ""));
+            if (targetName === "BlueBubblesHelper.dylib" && helperEntitlements) {
+                return buildPlist(helperEntitlements);
+            }
+            if (targetName === "Gator.app" || targetName === "Gator Helper.app") {
+                const developerIdEntitlements = { ...EXPECTED_ENTITLEMENTS };
+                delete developerIdEntitlements["com.apple.security.cs.disable-library-validation"];
+                return buildPlist(developerIdEntitlements);
+            }
+            if (targetName === "Gator Helper (Renderer).app" || targetName === "Gator Helper (GPU).app") {
+                return buildPlist(EXPECTED_JIT_ENTITLEMENTS);
+            }
+            return buildPlist(NO_ENTITLEMENTS);
+        }
+        if (command === "/usr/bin/hdiutil" && args[0] === "attach") {
+            const mountPoint = String(args[args.indexOf("-mountpoint") + 1]);
+            fs.cpSync(app, path.join(mountPoint, "Gator.app"), {
+                recursive: true,
+                preserveTimestamps: true,
+                verbatimSymlinks: true
+            });
+            return "";
+        }
+        if (
+            (command === "/usr/bin/hdiutil" && args[0] === "detach") ||
+            command === "/usr/bin/xcrun" ||
+            command === "/usr/sbin/spctl"
+        ) {
+            return "";
+        }
+        return fallback(command, args, options);
+    };
+}
+
+function addProductionDistributionFixture(root, app) {
+    fs.writeFileSync(path.join(root, "Gator.dmg"), "signed DMG fixture");
+    fs.writeFileSync(
+        path.join(app, "Contents/Resources/gator-build-metadata.json"),
+        `${JSON.stringify(
+            {
+                schemaVersion: 1,
+                product: "Gator",
+                version: "2.0.15",
+                commit: "a".repeat(40),
+                sourceDirty: false,
+                architecture: "arm64",
+                toolchain: { node: "24.19.0", electron: "42.10.1" },
+                buildTime: "2026-09-26T19:00:00.000Z",
+                buildTimeSource: "source-date-epoch"
+            },
+            null,
+            2
+        )}\n`
+    );
 }
 
 function setNativeBundledLicenses(app, product, bundledLicenses) {
@@ -598,9 +754,60 @@ test("packaging smoke independently verifies the signature and curated runtime a
         calls.filter(({ command }) => command === "/usr/bin/vtool").map(({ args }) => args),
         [["-show-build", path.join(app, MESSAGES_HELPER_PACKAGED_PATH)]]
     );
-    assert.equal(calls.at(-1).command, TRUSTED_ELECTRON_BINARY);
+    assert.equal(calls.filter(({ command }) => command === TRUSTED_ELECTRON_BINARY).length, 1);
+    assert.equal(
+        calls.filter(
+            ({ command, args }) =>
+                command === "/usr/bin/codesign" &&
+                args.length === 5 &&
+                args[0] === "--verify" &&
+                args[1] === "--deep" &&
+                args[2] === "--strict" &&
+                args[3] === "--verbose=2" &&
+                args[4] === app
+        ).length,
+        4,
+        "the app seal must be authenticated before, during, and after resource inspection"
+    );
     assert.ok(ELECTRON_RUNTIME_FILES.some(relative => relative.includes("Electron Framework")));
     assert.ok(ELECTRON_RUNTIME_FILES.some(relative => relative.includes("chrome_crashpad_handler")));
+});
+
+test("packaging performs its final app-seal check after native resource inspection", () => {
+    const { root, app } = fakePackage();
+    const fallback = successfulRun(app);
+    let deepVerificationCount = 0;
+    let nativeInspectionFinished = false;
+    const run = (command, args, options) => {
+        if (command === TRUSTED_ELECTRON_BINARY) {
+            const result = fallback(command, args, options);
+            nativeInspectionFinished = true;
+            return result;
+        }
+        if (
+            command === "/usr/bin/codesign" &&
+            args.length === 5 &&
+            args[0] === "--verify" &&
+            args[1] === "--deep" &&
+            args[2] === "--strict" &&
+            args[3] === "--verbose=2" &&
+            args[4] === app
+        ) {
+            deepVerificationCount += 1;
+            if (deepVerificationCount === 4) {
+                assert.equal(nativeInspectionFinished, true);
+                throw new Error("late app-seal mutation");
+            }
+        }
+        return fallback(command, args, options);
+    };
+
+    assert.throws(
+        () => verifyPackagedApp(root, { run }),
+        /final packaged app seal verification failed/,
+        "a failed final seal check must reject the package"
+    );
+    assert.equal(deepVerificationCount, 4);
 });
 
 test("packaging smoke requires the served dashboard to remain outside app.asar", () => {
@@ -743,10 +950,7 @@ test("local packaging rejects an altered Messages helper signing profile", () =>
     for (const signatureCase of cases) {
         const { root } = fakePackage();
         const run = (command, args) => {
-            if (
-                command === "/bin/sh" &&
-                path.basename(String(args.at(-1) ?? "")) === "BlueBubblesHelper.dylib"
-            ) {
+            if (command === "/bin/sh" && path.basename(String(args.at(-1) ?? "")) === "BlueBubblesHelper.dylib") {
                 return signatureCase.metadata;
             }
             const signatureResult = successfulSignatureCommand(command, args);
@@ -787,6 +991,14 @@ test("a Developer-ID Messages helper must use the outer app Team ID", () => {
                 "Timestamp=Sep 18, 2026 at 1:00:00 PM"
             ].join("\n");
         }
+        if (command === "/usr/bin/codesign") {
+            const certificateArgument = args.find(argument => argument.startsWith("--extract-certificates="));
+            if (certificateArgument) {
+                const certificatePrefix = certificateArgument.slice("--extract-certificates=".length);
+                fs.writeFileSync(`${certificatePrefix}0`, DEVELOPER_ID_CERTIFICATE_FIXTURE);
+                return "";
+            }
+        }
         if (command === "/usr/bin/codesign" && args.includes("--entitlements")) {
             const targetName = path.basename(String(args.at(-1) ?? ""));
             if (targetName === "Gator.app" || targetName === "Gator Helper.app") {
@@ -806,6 +1018,104 @@ test("a Developer-ID Messages helper must use the outer app Team ID", () => {
     assert.throws(
         () => verifyPackagedApp(root, { run }),
         /packaged component must use the outer app Team ID: .*BlueBubblesHelper\.dylib/
+    );
+});
+
+test("packaging accepts a Developer-ID helper only with matching outer-sealed transform evidence", () => {
+    const { root, app } = fakePackage();
+    addDeveloperIdMessagesHelperTransform(app);
+    assert.equal(verifyPackagedApp(root, { run: developerIdRun(app) }), app);
+});
+
+test("production packaging accepts the externally required Developer Team ID through the DMG gate", () => {
+    const { root, app } = fakePackage();
+    const expectedTeamId = "OUTERTEAM1";
+    addDeveloperIdMessagesHelperTransform(app, { teamIdentifier: expectedTeamId });
+    addProductionDistributionFixture(root, app);
+
+    assert.equal(
+        verifyPackagedApp(root, {
+            run: developerIdRun(app, { teamIdentifier: expectedTeamId }),
+            production: true,
+            expectedTeamId
+        }),
+        app
+    );
+
+    const rejected = fakePackage();
+    assert.throws(
+        () =>
+            verifyPackagedApp(rejected.root, {
+                run: developerIdRun(rejected.app, { teamIdentifier: expectedTeamId }),
+                production: true,
+                expectedTeamId: "OTHERTEAM2"
+            }),
+        /production packaged app does not use the expected Developer Team ID/
+    );
+});
+
+test("packaging rejects matching recorded fingerprints when both differ from the actual certificate", () => {
+    const { root, app } = fakePackage();
+    const { manifestPath } = addDeveloperIdMessagesHelperTransform(app);
+    const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
+    const entry = manifest.files.find(candidate => candidate.product === "BlueBubblesHelper");
+    const wrongCertificateSha1 = "0".repeat(40);
+    entry.packagingTransform.signature.certificateSha1 = wrongCertificateSha1;
+    entry.packagingTransform.outerSignature.certificateSha1 = wrongCertificateSha1;
+    fs.writeFileSync(manifestPath, JSON.stringify(manifest));
+
+    assert.throws(
+        () => verifyPackagedApp(root, { run: developerIdRun(app) }),
+        /helper transform does not match the actual Developer-ID signature/
+    );
+});
+
+test("packaging rejects an actual helper certificate that differs from the outer certificate", () => {
+    const { root, app } = fakePackage();
+    addDeveloperIdMessagesHelperTransform(app);
+
+    assert.throws(
+        () =>
+            verifyPackagedApp(root, {
+                run: developerIdRun(app, {
+                    helperCertificate: Buffer.from("different-helper-leaf-certificate-fixture")
+                })
+            }),
+        /Messages helper must use the outer app signing certificate/
+    );
+});
+
+test("packaging rejects a content mutation hidden behind a Developer-ID signature transform", () => {
+    const { root, app } = fakePackage();
+    const { helper, manifestPath } = addDeveloperIdMessagesHelperTransform(app);
+    const changed = fs.readFileSync(helper);
+    changed[0] ^= 0xff;
+    fs.writeFileSync(helper, changed);
+    const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
+    const entry = manifest.files.find(candidate => candidate.product === "BlueBubblesHelper");
+    entry.size = changed.length;
+    entry.sha256 = createHash("sha256").update(changed).digest("hex");
+    entry.packagingTransform.finalBinarySize = entry.size;
+    entry.packagingTransform.finalBinarySha256 = entry.sha256;
+    fs.writeFileSync(manifestPath, JSON.stringify(manifest));
+
+    assert.throws(
+        () => verifyPackagedApp(root, { run: developerIdRun(app) }),
+        /Messages helper source and final contents are not canonically equivalent/
+    );
+});
+
+test("packaging rejects Developer-ID helper evidence that does not match the outer signer", () => {
+    const { root, app } = fakePackage();
+    const { manifestPath } = addDeveloperIdMessagesHelperTransform(app);
+    const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
+    const entry = manifest.files.find(candidate => candidate.product === "BlueBubblesHelper");
+    entry.packagingTransform.outerSignature.certificateSha1 = "B".repeat(40);
+    fs.writeFileSync(manifestPath, JSON.stringify(manifest));
+
+    assert.throws(
+        () => verifyPackagedApp(root, { run: developerIdRun(app) }),
+        /helper transform certificate does not match the outer signer/
     );
 });
 

@@ -61,6 +61,8 @@ export interface ParsedMessageSummaryMetadata {
     /** Exact bounded `otr` ranges, sorted by part id, for attributed-body cross-checking. */
     originalPartRanges: MessagePartRangeProof[] | null;
     originalPartIndexesComplete: boolean;
+    /** Distinguishes absent `otr` from a malformed original-range field. */
+    hasOriginalPartField: boolean;
     /** Distinguishes an absent `ec` key from malformed or over-bound edit history. */
     hasEditedPartField: boolean;
     editedPartsComplete: boolean;
@@ -230,6 +232,7 @@ export function parseMessageSummaryMetadata(blob: unknown): ParsedMessageSummary
             originalPartIndexes: original.indexes,
             originalPartRanges: original.ranges,
             originalPartIndexesComplete: original.complete,
+            hasOriginalPartField: Object.prototype.hasOwnProperty.call(root, "otr"),
             hasEditedPartField: edited.present,
             editedPartsComplete: edited.complete,
             retractedPartIndexes: retracted.indexes,

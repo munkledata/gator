@@ -1,13 +1,17 @@
 import { describe, test, expect, vi, beforeEach, afterEach } from "vitest";
 import { act, cleanup, fireEvent, renderWithProviders, screen, userEvent, waitFor } from "../../../test/testUtils";
 
-const { request } = vi.hoisted(() => ({ request: vi.fn() }));
+const { request, isAdminRouteBridgeAvailable } = vi.hoisted(() => ({
+    request: vi.fn(),
+    isAdminRouteBridgeAvailable: vi.fn<() => boolean>(() => true)
+}));
 
 // The store singleton + IpcUtils pull in lib/apiClient; stub so nothing hits a socket.
 vi.mock("lib/apiClient", () => ({
     invoke: vi.fn().mockResolvedValue(undefined),
     onEvent: vi.fn(),
     offEvent: vi.fn(),
+    isAdminRouteBridgeAvailable,
     apiClient: { request }
 }));
 
@@ -18,7 +22,7 @@ vi.mock("../../utils/ToastUtils", () => ({
 }));
 
 const { copyToClipboard } = vi.hoisted(() => ({ copyToClipboard: vi.fn() }));
-vi.mock("../../utils/GenericUtils", async (importOriginal) => {
+vi.mock("../../utils/GenericUtils", async importOriginal => {
     const actual = await importOriginal<typeof import("../../utils/GenericUtils")>();
     return { ...actual, copyToClipboard };
 });
@@ -42,6 +46,7 @@ import { showErrorToast, showSuccessToast } from "../../utils/ToastUtils";
 afterEach(cleanup);
 beforeEach(() => {
     vi.clearAllMocks();
+    isAdminRouteBridgeAvailable.mockReturnValue(true);
     request.mockResolvedValue({
         memoryEntriesRemoved: 3,
         diskFilesRemoved: 2,
@@ -63,6 +68,22 @@ const preloaded = (over: Record<string, unknown> = {}) => ({
 });
 
 describe("LogsLayout", () => {
+    test("shows a desktop-only explanation without log data or actions in a remote browser", () => {
+        isAdminRouteBridgeAvailable.mockReturnValue(false);
+
+        renderWithProviders(<LogsLayout />, { preloadedState: preloaded() });
+
+        expect(screen.getByRole("heading", { level: 1, name: "Logs & Debugging" })).toBeInTheDocument();
+        expect(screen.getByText(/available only in the Gator desktop app on the server Mac/i)).toHaveTextContent(
+            /Remote browsers and clients cannot view or export server logs/i
+        );
+        expect(screen.queryByRole("region", { name: "Logs table" })).not.toBeInTheDocument();
+        expect(screen.queryByRole("button", { name: "Manage" })).not.toBeInTheDocument();
+        expect(screen.queryByRole("button", { name: "Debug Actions" })).not.toBeInTheDocument();
+        expect(screen.queryByRole("checkbox", { name: "Show Debug Logs" })).not.toBeInTheDocument();
+        expect(screen.queryByText("Server started")).not.toBeInTheDocument();
+    });
+
     test("renders info logs but hides debug and Messages-app logs by default", () => {
         renderWithProviders(<LogsLayout />, { preloadedState: preloaded() });
 
@@ -136,8 +157,8 @@ describe("LogsLayout", () => {
         const explanation = await screen.findByText(/dashboard retains and displays INFO-level/i);
         expect(explanation).toHaveTextContent(
             "Enabling this option displays DEBUG-level entries when available. " +
-            "When it is disabled, the dashboard retains and displays INFO-level and higher entries " +
-            "(INFO, WARN, ERROR, and FATAL), while omitting DEBUG entries."
+                "When it is disabled, the dashboard retains and displays INFO-level and higher entries " +
+                "(INFO, WARN, ERROR, and FATAL), while omitting DEBUG entries."
         );
         expect(document.body).not.toHaveTextContent("this disabled will only INFO");
     });
@@ -299,9 +320,11 @@ describe("LogsLayout", () => {
 
     test("keeps Restart Services pending and guarded until its test acknowledgement", async () => {
         let resolveRestart!: () => void;
-        vi.mocked(restartServices).mockReturnValueOnce(new Promise<void>(resolve => {
-            resolveRestart = resolve;
-        }));
+        vi.mocked(restartServices).mockReturnValueOnce(
+            new Promise<void>(resolve => {
+                resolveRestart = resolve;
+            })
+        );
         renderWithProviders(<LogsLayout />, { preloadedState: preloaded() });
         const manage = screen.getByRole("button", { name: "Manage" });
 
@@ -360,10 +383,10 @@ describe("LogsLayout", () => {
         expect(alert).toHaveFocus();
         expect(dialog).toContainElement(alert);
         expect(document.body).not.toHaveTextContent(privateCanary);
-        expect(screen.queryByText("Unable to complete the requested log action. Please try again."))
-            .not.toBeInTheDocument();
-        expect(screen.getByRole("group", { name: "Confirmation actions" }))
-            .toHaveAttribute("aria-busy", "false");
+        expect(
+            screen.queryByText("Unable to complete the requested log action. Please try again.")
+        ).not.toBeInTheDocument();
+        expect(screen.getByRole("group", { name: "Confirmation actions" })).toHaveAttribute("aria-busy", "false");
         expect(screen.queryByRole("button", { name: "Yes" })).not.toBeInTheDocument();
         expect(screen.queryByRole("button", { name: "No" })).not.toBeInTheDocument();
         expect(screen.getByRole("button", { name: "Close" })).toBeEnabled();

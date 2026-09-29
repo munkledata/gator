@@ -417,6 +417,10 @@ describe("HomeLayout", () => {
                     messageCount: 1200,
                     imageCount: 23,
                     videoCount: 7,
+                    chatCount: 14,
+                    handleCount: 28,
+                    attachmentCount: 36,
+                    locationCount: 4,
                     topGroup: "Family Chat",
                     bestFriend: "Ada"
                 })

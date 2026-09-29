@@ -159,6 +159,13 @@ function operationInput(request: FastifyRequest): unknown {
     };
 }
 
+function bodyContainsPathParam(request: FastifyRequest): boolean {
+    const body = request.body;
+    if (body === null || typeof body !== "object" || Array.isArray(body)) return false;
+    const params = (request.params ?? {}) as Record<string, unknown>;
+    return Object.keys(params).some(key => Object.hasOwn(body, key));
+}
+
 function isApiPath(pathname: string): boolean {
     return pathname === "/api" || pathname.startsWith("/api/");
 }
@@ -517,6 +524,15 @@ export function mountFastify(app: FastifyInstance, registry: OperationRegistry, 
                         failure(400, ResponseMessage.BAD_REQUEST, {
                             type: "validation",
                             message: "query parameters are not allowed for this operation"
+                        })
+                    );
+                    return;
+                }
+                if (op.rejectHttpBodyPathParams === true && bodyContainsPathParam(request)) {
+                    await reply.status(400).send(
+                        failure(400, ResponseMessage.BAD_REQUEST, {
+                            type: "validation",
+                            message: "path parameters are not allowed in the JSON body for this operation"
                         })
                     );
                     return;

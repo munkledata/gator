@@ -335,6 +335,229 @@ test("attachment-text capability negotiation is service-specific and old-server 
     `);
 });
 
+test("narrow iMessage reply capability is additive and old-server safe", () => {
+    const supported: Pick<ServerInfoV1, "supports_imessage_replies"> = {
+        supports_imessage_replies: true
+    };
+    const oldServer: Pick<ServerInfoV1, "supports_imessage_replies"> = {};
+
+    assert.equal(supported.supports_imessage_replies, true);
+    assert.equal(oldServer.supports_imessage_replies, undefined);
+    assertContract(`
+        import type { ServerInfoV1 } from "__ENTITIES__";
+        const oldServer: Pick<ServerInfoV1, "supports_imessage_replies"> = {};
+        void oldServer;
+        const wrong: Pick<ServerInfoV1, "supports_imessage_replies"> = {
+            // @ts-expect-error capability flag must be boolean when present
+            supports_imessage_replies: "yes"
+        };
+        void wrong;
+    `);
+});
+
+test("narrow iMessage edit capability is additive and old-server safe", () => {
+    const supported: Pick<ServerInfoV1, "supports_imessage_edit"> = {
+        supports_imessage_edit: true
+    };
+    const oldServer: Pick<ServerInfoV1, "supports_imessage_edit"> = {};
+
+    assert.equal(supported.supports_imessage_edit, true);
+    assert.equal(oldServer.supports_imessage_edit, undefined);
+});
+
+test("narrow iMessage effects capability is additive and old-server safe", () => {
+    const supported: Pick<ServerInfoV1, "supports_imessage_effects"> = {
+        supports_imessage_effects: true
+    };
+    const oldServer: Pick<ServerInfoV1, "supports_imessage_effects"> = {};
+
+    assert.equal(supported.supports_imessage_effects, true);
+    assert.equal(oldServer.supports_imessage_effects, undefined);
+});
+
+test("narrow iMessage mentions capability is additive and old-server safe", () => {
+    const supported: Pick<ServerInfoV1, "supports_imessage_mentions"> = {
+        supports_imessage_mentions: true
+    };
+    const oldServer: Pick<ServerInfoV1, "supports_imessage_mentions"> = {};
+
+    assert.equal(supported.supports_imessage_mentions, true);
+    assert.equal(oldServer.supports_imessage_mentions, undefined);
+    assertContract(`
+        import type { ServerInfoV1 } from "__ENTITIES__";
+        const oldServer: Pick<ServerInfoV1, "supports_imessage_mentions"> = {};
+        void oldServer;
+        const wrong: Pick<ServerInfoV1, "supports_imessage_mentions"> = {
+            // @ts-expect-error capability flag must be boolean when present
+            supports_imessage_mentions: "yes"
+        };
+        void wrong;
+    `);
+});
+
+test("narrow formatted iMessage capability is additive and old-server safe", () => {
+    const supported: Pick<ServerInfoV1, "supports_imessage_formatted_messages"> = {
+        supports_imessage_formatted_messages: true
+    };
+    const oldServer: Pick<ServerInfoV1, "supports_imessage_formatted_messages"> = {};
+
+    assert.equal(supported.supports_imessage_formatted_messages, true);
+    assert.equal(oldServer.supports_imessage_formatted_messages, undefined);
+    assertContract(`
+        import type { ServerInfoV1 } from "__ENTITIES__";
+        const oldServer: Pick<ServerInfoV1, "supports_imessage_formatted_messages"> = {};
+        void oldServer;
+        const wrong: Pick<ServerInfoV1, "supports_imessage_formatted_messages"> = {
+            // @ts-expect-error capability flag must be boolean when present
+            supports_imessage_formatted_messages: "yes"
+        };
+        void wrong;
+    `);
+});
+
+test("narrow iMessage group-rename capability is additive and old-server safe", () => {
+    const supported: Pick<ServerInfoV1, "supports_imessage_group_rename"> = {
+        supports_imessage_group_rename: true
+    };
+    const oldServer: Pick<ServerInfoV1, "supports_imessage_group_rename"> = {};
+
+    assert.equal(supported.supports_imessage_group_rename, true);
+    assert.equal(oldServer.supports_imessage_group_rename, undefined);
+});
+
+test("narrow iMessage group-photo capability is additive and old-server safe", () => {
+    const supported: Pick<ServerInfoV1, "supports_imessage_group_photo"> = {
+        supports_imessage_group_photo: true
+    };
+    const oldServer: Pick<ServerInfoV1, "supports_imessage_group_photo"> = {};
+
+    assert.equal(supported.supports_imessage_group_photo, true);
+    assert.equal(oldServer.supports_imessage_group_photo, undefined);
+});
+
+test("narrow iMessage group-participant-add capability is additive and old-server safe", () => {
+    const supported: Pick<ServerInfoV1, "supports_imessage_group_participant_add"> = {
+        supports_imessage_group_participant_add: true
+    };
+    const oldServer: Pick<ServerInfoV1, "supports_imessage_group_participant_add"> = {};
+
+    assert.equal(supported.supports_imessage_group_participant_add, true);
+    assert.equal(oldServer.supports_imessage_group_participant_add, undefined);
+});
+
+test("narrow iMessage group-participant-remove capability is additive and old-server safe", () => {
+    const supported: Pick<ServerInfoV1, "supports_imessage_group_participant_remove"> = {
+        supports_imessage_group_participant_remove: true
+    };
+    const oldServer: Pick<ServerInfoV1, "supports_imessage_group_participant_remove"> = {};
+
+    assert.equal(supported.supports_imessage_group_participant_remove, true);
+    assert.equal(oldServer.supports_imessage_group_participant_remove, undefined);
+});
+
+test("narrow iMessage group-leave capability is additive and old-server safe", () => {
+    const supported: Pick<ServerInfoV1, "supports_imessage_group_leave"> = {
+        supports_imessage_group_leave: true
+    };
+    const oldServer: Pick<ServerInfoV1, "supports_imessage_group_leave"> = {};
+
+    assert.equal(supported.supports_imessage_group_leave, true);
+    assert.equal(oldServer.supports_imessage_group_leave, undefined);
+});
+
+test("plain FaceTime-link capability is additive and old-server safe", () => {
+    const supported: Pick<ServerInfoV1, "supports_facetime_link_creation"> = {
+        supports_facetime_link_creation: true
+    };
+    const oldServer: Pick<ServerInfoV1, "supports_facetime_link_creation"> = {};
+
+    assert.equal(supported.supports_facetime_link_creation, true);
+    assert.equal(oldServer.supports_facetime_link_creation, undefined);
+    assertContract(`
+        import type { ServerInfoV1 } from "__ENTITIES__";
+        const oldServer: Pick<ServerInfoV1, "supports_facetime_link_creation"> = {};
+        void oldServer;
+        const wrong: Pick<ServerInfoV1, "supports_facetime_link_creation"> = {
+            // @ts-expect-error capability flag must be boolean when present
+            supports_facetime_link_creation: "yes"
+        };
+        void wrong;
+    `);
+});
+
+test("narrow FaceTime call-start capability is additive and old-server safe", () => {
+    const supported: Pick<ServerInfoV1, "supports_facetime_call_start"> = {
+        supports_facetime_call_start: true
+    };
+    const oldServer: Pick<ServerInfoV1, "supports_facetime_call_start"> = {};
+
+    assert.equal(supported.supports_facetime_call_start, true);
+    assert.equal(oldServer.supports_facetime_call_start, undefined);
+    assertContract(`
+        import type { ServerInfoV1 } from "__ENTITIES__";
+        const oldServer: Pick<ServerInfoV1, "supports_facetime_call_start"> = {};
+        void oldServer;
+        const wrong: Pick<ServerInfoV1, "supports_facetime_call_start"> = {
+            // @ts-expect-error capability flag must be boolean when present
+            supports_facetime_call_start: "yes"
+        };
+        void wrong;
+    `);
+});
+
+test("narrow FaceTime call-control capabilities are additive and old-server safe", () => {
+    const supported: Pick<ServerInfoV1, "supports_facetime_call_answer" | "supports_facetime_call_leave"> = {
+        supports_facetime_call_answer: true,
+        supports_facetime_call_leave: true
+    };
+    const oldServer: Pick<ServerInfoV1, "supports_facetime_call_answer" | "supports_facetime_call_leave"> = {};
+
+    assert.equal(supported.supports_facetime_call_answer, true);
+    assert.equal(supported.supports_facetime_call_leave, true);
+    assert.equal(oldServer.supports_facetime_call_answer, undefined);
+    assert.equal(oldServer.supports_facetime_call_leave, undefined);
+});
+
+test("narrow iMessage unsend capability is additive and old-server safe", () => {
+    const supported: Pick<ServerInfoV1, "supports_imessage_unsend"> = {
+        supports_imessage_unsend: true
+    };
+    const oldServer: Pick<ServerInfoV1, "supports_imessage_unsend"> = {};
+
+    assert.equal(supported.supports_imessage_unsend, true);
+    assert.equal(oldServer.supports_imessage_unsend, undefined);
+});
+
+test("whole-message remote-delete capability is additive and old-server safe", () => {
+    const supported: Pick<ServerInfoV1, "supports_imessage_remote_delete"> = {
+        supports_imessage_remote_delete: true
+    };
+    const oldServer: Pick<ServerInfoV1, "supports_imessage_remote_delete"> = {};
+
+    assert.equal(supported.supports_imessage_remote_delete, true);
+    assert.equal(oldServer.supports_imessage_remote_delete, undefined);
+});
+
+test("narrow iMessage location capability is additive and old-server safe", () => {
+    const supported: Pick<ServerInfoV1, "supports_imessage_location"> = {
+        supports_imessage_location: true
+    };
+    const oldServer: Pick<ServerInfoV1, "supports_imessage_location"> = {};
+
+    assert.equal(supported.supports_imessage_location, true);
+    assert.equal(oldServer.supports_imessage_location, undefined);
+    assertContract(`
+        import type { ServerInfoV1 } from "__ENTITIES__";
+        const oldServer: Pick<ServerInfoV1, "supports_imessage_location"> = {};
+        void oldServer;
+        const wrong: Pick<ServerInfoV1, "supports_imessage_location"> = {
+            // @ts-expect-error capability flag must be boolean when present
+            supports_imessage_location: "yes"
+        };
+        void wrong;
+    `);
+});
+
 test("message part topology preserves gapped Apple ids and remains old-server safe", () => {
     const topology: MessagePartTopologyV1 = {
         complete: true,

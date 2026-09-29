@@ -10,10 +10,9 @@ import {
     mapRcsConversationToChat,
     mapRcsMessageToMessageV1
 } from "../src/rcs/rcsMapping";
-import type {
-    CachedRcsSidecarMessage,
-    RcsSidecarConversation
-} from "../src/rcs/rcsTypes";
+import type { CachedRcsSidecarMessage, RcsSidecarConversation } from "../src/rcs/rcsTypes";
+
+const PROVIDER_EPOCH = `gpe1_${"A".repeat(43)}`;
 
 const conv = (over: Partial<RcsSidecarConversation> = {}): RcsSidecarConversation => ({
     conversationID: "conv1",
@@ -42,9 +41,9 @@ const msg = (over: Partial<CachedRcsSidecarMessage> = {}): CachedRcsSidecarMessa
     ...over
 });
 
-test("guid minting + handle service follow the RCS;-; / rcs- conventions", () => {
-    assert.equal(rcsChatGuid("conv1"), "RCS;-;conv1");
-    assert.equal(rcsMessageGuid("m1"), "rcs-m1");
+test("guid minting scopes opaque source ids to the active provider epoch", () => {
+    assert.equal(rcsChatGuid("conv1", PROVIDER_EPOCH), `RCS;-;g1.${PROVIDER_EPOCH}.Y29udjE`);
+    assert.equal(rcsMessageGuid("m1", PROVIDER_EPOCH), `rcs-g1.${PROVIDER_EPOCH}.bTE`);
     assert.deepEqual(rcsHandle("+15551234567"), {
         address: "+15551234567",
         country: null,
@@ -55,8 +54,9 @@ test("guid minting + handle service follow the RCS;-; / rcs- conventions", () =>
 });
 
 test("1:1 conversation → single-style chat keyed on the other participant", () => {
-    const chat = mapRcsConversationToChat(conv());
-    assert.equal(chat.guid, "RCS;-;conv1");
+    const chat = mapRcsConversationToChat(conv(), PROVIDER_EPOCH);
+    assert.equal(chat.guid, rcsChatGuid("conv1", PROVIDER_EPOCH));
+    assert.equal(chat.providerEpoch, PROVIDER_EPOCH);
     assert.equal(chat.chatIdentifier, "+15551234567");
     assert.equal(chat.displayName, "Alice");
     assert.equal(chat.style, 45);
@@ -68,12 +68,16 @@ test("1:1 conversation → single-style chat keyed on the other participant", ()
 test("group conversation → group-style chat keyed on the conversation id, with participants when requested", () => {
     const chat = mapRcsConversationToChat(
         conv({ isGroup: true, participants: ["+1555", "+1666"], name: "Squad" }),
+        PROVIDER_EPOCH,
         { withParticipants: true }
     );
     assert.equal(chat.style, 43);
     assert.equal(chat.chatIdentifier, "conv1");
     assert.equal(chat.groupId, "conv1");
-    assert.deepEqual(chat.participants?.map(p => p.address), ["+1555", "+1666"]);
+    assert.deepEqual(
+        chat.participants?.map(p => p.address),
+        ["+1555", "+1666"]
+    );
     assert.equal(chat.participants?.[0]?.service, "RCS");
 });
 
@@ -124,15 +128,20 @@ test("status → MessageV1 delivery fields (inbound + each outbound stage)", () 
 });
 
 test("attachment → AttachmentV1 carries mediaID/mime/name/size (no bytes)", () => {
-    const a = mapRcsAttachment({
-        mediaID: "media9",
-        mimeType: "image/jpeg",
-        fileName: "pic.jpg",
-        sizeBytes: 1234,
-        decryptionKey: "a2V5"
-    });
+    const a = mapRcsAttachment(
+        {
+            mediaID: "media9",
+            mimeType: "image/jpeg",
+            fileName: "pic.jpg",
+            sizeBytes: 1234,
+            decryptionKey: "a2V5"
+        },
+        "m1",
+        PROVIDER_EPOCH
+    );
     assert.deepEqual(a, {
-        guid: "media9",
+        guid: `rcs-media-g1.${PROVIDER_EPOCH}.bTE.bWVkaWE5`,
+        providerEpoch: PROVIDER_EPOCH,
         uti: null,
         mimeType: "image/jpeg",
         transferName: "pic.jpg",
@@ -145,27 +154,36 @@ test("attachment → AttachmentV1 carries mediaID/mime/name/size (no bytes)", ()
 });
 
 test("attachment → null fallbacks when mime/name/size are empty or omitted", () => {
-    const a = mapRcsAttachment({
-        mediaID: "media0",
-        mimeType: "",
-        fileName: ""
-        // sizeBytes omitted (sidecar emits 0/undefined when unknown)
-    });
-    assert.equal(a.guid, "media0");
+    const a = mapRcsAttachment(
+        {
+            mediaID: "media0",
+            mimeType: "",
+            fileName: ""
+            // sizeBytes omitted (sidecar emits 0/undefined when unknown)
+        },
+        "m1",
+        PROVIDER_EPOCH
+    );
+    assert.equal(a.guid, `rcs-media-g1.${PROVIDER_EPOCH}.bTE.bWVkaWEw`);
     assert.equal(a.mimeType, null);
     assert.equal(a.transferName, null);
     assert.equal(a.totalBytes, null);
     // A zero size is also non-positive → null.
-    assert.equal(mapRcsAttachment({ mediaID: "m", mimeType: "", fileName: "", sizeBytes: 0 }).totalBytes, null);
+    assert.equal(
+        mapRcsAttachment({ mediaID: "m", mimeType: "", fileName: "", sizeBytes: 0 }, "m1", PROVIDER_EPOCH).totalBytes,
+        null
+    );
 });
 
 test("inbound RCS message → MessageV1 with sender handle, null ROWID, attachments, chat", () => {
-    const chat = mapRcsConversationToChat(conv());
+    const chat = mapRcsConversationToChat(conv(), PROVIDER_EPOCH);
     const m = mapRcsMessageToMessageV1(
         msg({ attachments: [{ mediaID: "med1", mimeType: "image/png", fileName: "x.png" }] }),
+        PROVIDER_EPOCH,
         chat
     );
-    assert.equal(m.guid, "rcs-m1");
+    assert.equal(m.guid, rcsMessageGuid("m1", PROVIDER_EPOCH));
+    assert.equal(m.providerEpoch, PROVIDER_EPOCH);
     assert.equal(m.originalROWID, null);
     // RCS has no unsend, so a bridged message carries the frozen-contract field as null.
     assert.equal(m.dateRetracted, null);
@@ -176,12 +194,15 @@ test("inbound RCS message → MessageV1 with sender handle, null ROWID, attachme
     assert.equal(m.handle?.address, "+15551234567");
     assert.equal(m.handle?.service, "RCS");
     assert.equal(m.attachments?.length, 1);
-    assert.equal(m.attachments?.[0]?.guid, "med1");
-    assert.equal(m.chats?.[0]?.guid, "RCS;-;conv1");
+    assert.equal(m.attachments?.[0]?.guid, `rcs-media-g1.${PROVIDER_EPOCH}.bTE.bWVkMQ`);
+    assert.equal(m.chats?.[0]?.guid, rcsChatGuid("conv1", PROVIDER_EPOCH));
 });
 
 test("outbound (from-me) MMS message → isFromMe, null handle, MMS carried", () => {
-    const m = mapRcsMessageToMessageV1(msg({ senderIsMe: true, sender: "me", type: "MMS", status: "delivered" }));
+    const m = mapRcsMessageToMessageV1(
+        msg({ senderIsMe: true, sender: "me", type: "MMS", status: "delivered" }),
+        PROVIDER_EPOCH
+    );
     assert.equal(m.isFromMe, true);
     assert.equal(m.handle, null);
     assert.equal(m.isSent, true);
@@ -200,7 +221,8 @@ test("an exact cached RCS attempt maps its bounded ownership triple but never ma
                 attemptGuid: "11111111-1111-4111-8111-111111111111",
                 clientAttemptGeneration: 7
             }
-        })
+        }),
+        PROVIDER_EPOCH
     );
     assert.equal(mapped.tempGuid, "app-temp");
     assert.equal(mapped.attemptGuid, "11111111-1111-4111-8111-111111111111");
@@ -209,7 +231,10 @@ test("an exact cached RCS attempt maps its bounded ownership triple but never ma
 });
 
 test("degenerate message → null text and null dates for empty text / zero timestamp", () => {
-    const m = mapRcsMessageToMessageV1(msg({ text: "", timestampMs: 0, senderIsMe: true, status: "delivered" }));
+    const m = mapRcsMessageToMessageV1(
+        msg({ text: "", timestampMs: 0, senderIsMe: true, status: "delivered" }),
+        PROVIDER_EPOCH
+    );
     assert.equal(m.text, null);
     assert.equal(m.dateCreated, null);
     // A delivered status with a zero timestamp must not fabricate a delivered date.

@@ -77,8 +77,10 @@ export * from "./contacts/ContactsService";
 export * from "./contacts/MacContactsSource";
 export * from "./api/operations/contactsOperations";
 
-// FaceTime + FindMy (Private API + local cache)
-export * from "./facetime/FaceTimeService";
+// FaceTime + FindMy (fixed narrow Private API commands + local cache)
+export * from "./private-api/FaceTimeCallController";
+export * from "./private-api/FaceTimeCallStarter";
+export * from "./private-api/FaceTimeLinkCreator";
 export * from "./findmy/FindMyService";
 export * from "./findmy/FindMyDevicesReader";
 export * from "./api/operations/facetimeOperations";

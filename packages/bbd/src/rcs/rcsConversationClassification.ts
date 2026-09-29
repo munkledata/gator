@@ -1,5 +1,6 @@
 import { types as utilTypes } from "node:util";
 import type { RcsSidecarConversation } from "./rcsTypes";
+import { isRcsProviderEpoch } from "./rcsProviderIdentity";
 
 interface OwnDataValue {
     present: boolean;
@@ -23,6 +24,7 @@ export function classifyRcsSidecarConversation(value: unknown): RcsSidecarConver
         if (prototype !== Object.prototype && prototype !== null) return undefined;
 
         const id = ownDataValue(value, "conversationID");
+        const providerEpoch = ownDataValue(value, "providerEpoch");
         const type = ownDataValue(value, "type");
         const name = ownDataValue(value, "name");
         const participants = ownDataValue(value, "participants");
@@ -33,6 +35,9 @@ export function classifyRcsSidecarConversation(value: unknown): RcsSidecarConver
         const latestMessageID = ownDataValue(value, "latestMessageID");
         const status = ownDataValue(value, "status");
         if (!id?.present || typeof id.value !== "string" || id.value.length === 0) return undefined;
+        if (!providerEpoch || (providerEpoch.present && !isRcsProviderEpoch(providerEpoch.value))) {
+            return undefined;
+        }
         if (!type?.present || typeof type.value !== "string") return undefined;
         if (!name?.present || typeof name.value !== "string") return undefined;
         if (!participants?.present || !Array.isArray(participants.value) || utilTypes.isProxy(participants.value)) {
@@ -64,6 +69,7 @@ export function classifyRcsSidecarConversation(value: unknown): RcsSidecarConver
         const statusValue = status.present ? status.value : undefined;
         return {
             conversationID: id.value,
+            ...(providerEpoch.present ? { providerEpoch: providerEpoch.value as string } : {}),
             type: type.value,
             name: name.value,
             participants: copiedParticipants,

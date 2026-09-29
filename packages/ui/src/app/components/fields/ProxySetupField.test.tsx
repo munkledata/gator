@@ -460,7 +460,7 @@ describe("ProxySetupField", () => {
         await userEvent.selectOptions(screen.getByRole("combobox"), "zrok");
 
         expect(await screen.findByText("Use an existing zrok enrollment")).toBeInTheDocument();
-        expect(screen.getByText(/does not request, use, forward, or register an enrollment token/))
+        expect(screen.getByText(/never requests or stores an enrollment token/))
             .toBeInTheDocument();
         expect(activateZrokProfile).not.toHaveBeenCalled();
         expect(invoke).not.toHaveBeenCalledWith("set-config", expect.objectContaining({ proxy_service: expect.anything() }));

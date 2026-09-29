@@ -100,6 +100,8 @@ export interface Operation<I = unknown, O = unknown> {
     readonly restOnly?: boolean;
     /** Reject every HTTP query parameter so sensitive input can be accepted only in the JSON body. */
     readonly rejectHttpQuery?: boolean;
+    /** Reject JSON-body keys that duplicate trusted route parameters instead of silently overwriting them. */
+    readonly rejectHttpBodyPathParams?: boolean;
     /** Whether the password/token is required. */
     readonly auth: boolean;
     /**

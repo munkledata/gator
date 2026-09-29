@@ -7,16 +7,9 @@ import { startBbdBackend } from "./backend";
 import { createConsoleLogger } from "./core/logger";
 import { LogBuffer, bufferedConsoleSink } from "./core/logBuffer";
 import { createFatalProcessErrorHandlers } from "./bootstrap/processErrors";
-import {
-    reportDaemonEntryLog,
-    reportDaemonEntryReady,
-    reportDaemonEntryStartupFailure
-} from "./bootstrap/daemon";
+import { reportDaemonEntryLog, reportDaemonEntryReady, reportDaemonEntryStartupFailure } from "./bootstrap/daemon";
 import { excludeFromBackups } from "./host-platform/backupExclusion";
-import {
-    receiveDaemonPrivateBootstrap,
-    type StructuralParentPort
-} from "./bootstrap/privateBootstrap";
+import { receiveDaemonPrivateBootstrap, type StructuralParentPort } from "./bootstrap/privateBootstrap";
 
 /**
  * The entry the Electron shell forks with `utilityProcess.fork()`. It runs the bbd
@@ -28,17 +21,15 @@ import {
  * it posts a `ready` message back over the long-lived `parentPort`.
  */
 const toPort = (v: string | undefined): number | undefined => (v && /^\d+$/.test(v) ? Number(v) : undefined);
-const deploymentMode = (
-    value: string | undefined
-): "packaged" | "electron_development" | "headless" =>
+const deploymentMode = (value: string | undefined): "packaged" | "electron_development" | "headless" =>
     value === "packaged" || value === "electron_development" ? value : "headless";
 
-const verifiedMessagesHelperFromEnvironment = (
-    hasElectronParent: boolean
+const verifiedHelperFromEnvironment = (
+    hasElectronParent: boolean,
+    helperPath: string | undefined,
+    sha256: string | undefined
 ): { path: string; sha256: string } | undefined => {
     if (!hasElectronParent) return undefined;
-    const helperPath = process.env.BBD_MESSAGES_HELPER_PATH;
-    const sha256 = process.env.BBD_MESSAGES_HELPER_SHA256;
     if (
         !helperPath ||
         !sha256 ||
@@ -50,6 +41,24 @@ const verifiedMessagesHelperFromEnvironment = (
     }
     return { path: helperPath, sha256 };
 };
+
+const verifiedMessagesHelperFromEnvironment = (
+    hasElectronParent: boolean
+): { path: string; sha256: string } | undefined =>
+    verifiedHelperFromEnvironment(
+        hasElectronParent,
+        process.env.BBD_MESSAGES_HELPER_PATH,
+        process.env.BBD_MESSAGES_HELPER_SHA256
+    );
+
+const verifiedFaceTimeNarrowHelperFromEnvironment = (
+    hasElectronParent: boolean
+): { path: string; sha256: string } | undefined =>
+    verifiedHelperFromEnvironment(
+        hasElectronParent,
+        process.env.BBD_FACETIME_NARROW_HELPER_PATH,
+        process.env.BBD_FACETIME_NARROW_HELPER_SHA256
+    );
 
 // Tee log lines into the bounded buffer used by durable logging, local clearing, and the closed
 // Electron child/preload live-log bridge (this same buffer is handed to the backend below). Without
@@ -103,9 +112,7 @@ async function runDaemonEntry(): Promise<void> {
     // acknowledgement, received the parent's completion signal, and closed the
     // dedicated port. Descendants started below therefore cannot inherit that port.
     const running = await startBbdBackend({
-        deploymentMode: parentPort
-            ? deploymentMode(process.env.BBD_DEPLOYMENT_MODE)
-            : "headless",
+        deploymentMode: parentPort ? deploymentMode(process.env.BBD_DEPLOYMENT_MODE) : "headless",
         userDataPath: process.env.BBD_USER_DATA,
         messagesDir: process.env.BBD_MESSAGES_DIR,
         port: toPort(process.env.BBD_PORT),
@@ -115,6 +122,7 @@ async function runDaemonEntry(): Promise<void> {
         // Plain HTTP stays loopback-only unless the host explicitly opts in (audit S4).
         bindAll: process.env.BBD_BIND_ALL === "1",
         verifiedMessagesHelper: verifiedMessagesHelperFromEnvironment(parentPort !== undefined),
+        verifiedFaceTimeNarrowHelper: verifiedFaceTimeNarrowHelperFromEnvironment(parentPort !== undefined),
         zrokBinPath: process.env.BBD_ZROK_BIN || undefined,
         serveUiFrom: process.env.BBD_UI_DIR,
         // Where the rolling log file goes — the folder "Open Log Location" opens.
@@ -141,23 +149,17 @@ async function runDaemonEntry(): Promise<void> {
             const request = parseDaemonPrivacyEraseShutdownRequest(event.data);
             if (!request) return;
             if (privacyShutdownStarted) {
-                parentPort.postMessage(
-                    createDaemonPrivacyEraseShutdownResult(request.nonce, "failed")
-                );
+                parentPort.postMessage(createDaemonPrivacyEraseShutdownResult(request.nonce, "failed"));
                 return;
             }
             privacyShutdownStarted = true;
             parentPort.off("message", onPrivacyShutdownRequest);
             void running.stopStrict().then(
                 () => {
-                    parentPort.postMessage(
-                        createDaemonPrivacyEraseShutdownResult(request.nonce, "complete")
-                    );
+                    parentPort.postMessage(createDaemonPrivacyEraseShutdownResult(request.nonce, "complete"));
                 },
                 () => {
-                    parentPort.postMessage(
-                        createDaemonPrivacyEraseShutdownResult(request.nonce, "failed")
-                    );
+                    parentPort.postMessage(createDaemonPrivacyEraseShutdownResult(request.nonce, "failed"));
                 }
             );
         };

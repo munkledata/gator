@@ -1,16 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
-import {
-    Box,
-    Divider,
-    Flex,
-    Stack,
-    Text,
-    Menu,
-    Button,
-    ActionIcon,
-    Checkbox,
-    Popover
-} from '@mantine/core';
+import { Box, Divider, Flex, Stack, Text, Menu, Button, ActionIcon, Checkbox, Popover } from '@mantine/core';
 import {
     AiOutlineClear,
     AiOutlineInfoCircle,
@@ -26,60 +15,56 @@ import { LogsTable } from '../../components/tables/LogsTable';
 import { showErrorToast, showSuccessToast } from '../../utils/ToastUtils';
 import { ConfirmationDialog } from '../../components/modals/ConfirmationDialog';
 import { copyToClipboard } from '../../utils/GenericUtils';
-import { useAppSelector , useAppDispatch} from '../../hooks';
+import { useAppSelector, useAppDispatch } from '../../hooks';
 import { clear as clearLogs, setDebug, setMessagesAppLogs } from '../../slices/LogsSlice';
 import { clearServerLogs, type ClearLogsResult } from '../../actions/LogActions';
 import { PageTitle, SectionTitle } from '../../components/PageHeading';
 import { useFocusReturn } from '../../hooks/UseFocusReturn';
+import { isAdminRouteBridgeAvailable } from 'lib/apiClient';
 import {
     openLogLocation,
     openAppLocation,
     restartViaTerminal,
     restartServices,
     fullRestart,
-    getBinaryPath,
+    getBinaryPath
 } from '../../utils/IpcUtils';
-
 
 const copyBinaryPath = async () => {
     const path = await getBinaryPath();
     await copyToClipboard(path);
 };
 
-
 const confirmationActions = {
     restartViaTerminal: {
-        message: (
+        message:
             'Are you sure you want to restart via terminal?<br /><br />' +
             'Doing so will stop the server, close the server, then ' +
             'restart it in a terminal window. ' +
-            'This may help with debugging by allowing you to view the raw server logs.'
-        ),
+            'This may help with debugging by allowing you to view the raw server logs.',
         func: restartViaTerminal
     },
     restartServices: {
-        message: (
+        message:
             'Are you sure you want to restart services?<br /><br />' +
             'This will restart supported services such as the HTTP service, ' +
-            'proxy services, and background workers.'
-        ),
+            'proxy services, and background workers.',
         func: restartServices
     },
     fullRestart: {
-        message: (
+        message:
             'Are you sure you want to perform a full restart?<br /><br />' +
-            'This will close and re-open the Gator Server'
-        ),
+            'This will close and re-open the Gator Server',
         func: fullRestart
     }
 };
 type ConfirmationAction = keyof typeof confirmationActions;
 
-const RESTART_RESULT_ERROR =
-    'Restart was not confirmed. If Gator reported an error, review it before trying again.';
+const RESTART_RESULT_ERROR = 'Restart was not confirmed. If Gator reported an error, review it before trying again.';
 
 export const LogsLayout = (): React.JSX.Element => {
     const dispatch = useAppDispatch();
+    const desktopBridgeAvailable = isAdminRouteBridgeAvailable();
     const [requiresConfirmation, confirm] = useState((): ConfirmationAction | null => {
         return null;
     });
@@ -100,6 +85,22 @@ export const LogsLayout = (): React.JSX.Element => {
     useEffect(() => {
         if (actionError) actionErrorRef.current?.focus({ preventScroll: true });
     }, [actionError]);
+
+    if (!desktopBridgeAvailable) {
+        return (
+            <Box p={12} style={{ borderRadius: 10 }}>
+                <Stack p={20}>
+                    <PageTitle>Logs &amp; Debugging</PageTitle>
+                    <Divider orientation="horizontal" />
+                    <Text>
+                        Live logs and debugging actions are available only in the Gator desktop app on the server Mac.
+                        Remote browsers and clients cannot view or export server logs. Open Gator on the Mac to inspect,
+                        copy, or clear retained logs.
+                    </Text>
+                </Stack>
+            </Box>
+        );
+    }
 
     // If we don't want to show debug logs, filter them out
     if (!showDebug) {
@@ -177,10 +178,7 @@ export const LogsLayout = (): React.JSX.Element => {
         confirm(null);
     };
 
-    const openConfirmation = (
-        action: ConfirmationAction,
-        source: 'manage' | 'debug'
-    ): void => {
+    const openConfirmation = (action: ConfirmationAction, source: 'manage' | 'debug'): void => {
         setRestartAttemptBlocked(false);
         const triggerRef = source === 'manage' ? manageButtonRef : debugButtonRef;
         confirmationFallbackRef.current = triggerRef.current;
@@ -202,30 +200,27 @@ export const LogsLayout = (): React.JSX.Element => {
                         <PageTitle>Logs &amp; Debugging</PageTitle>
                         <Popover withArrow>
                             <Popover.Target>
-                                <ActionIcon
-                                    type='button'
-                                    variant='subtle'
-                                    ml={8}
-                                    aria-label='About log controls'
-                                >
-                                    <AiOutlineInfoCircle aria-hidden='true' focusable='false' />
+                                <ActionIcon type="button" variant="subtle" ml={8} aria-label="About log controls">
+                                    <AiOutlineInfoCircle aria-hidden="true" focusable="false" />
                                 </ActionIcon>
                             </Popover.Target>
                             <Popover.Dropdown>
-                                <Text fw={600} mb="xs">Information</Text>
+                                <Text fw={600} mb="xs">
+                                    Information
+                                </Text>
                                 <Box>
                                     <Text>
-                                        This page will allow you to perform debugging actions on your Gator server.
-                                        As many of you know, software is not perfect, and there will always be edge cases
-                                        depending on the environment. These controls allow us to get the information needed, or
-                                        take the required actions to solve an issue. It also allows you to "see" into what
-                                        the server is doing in the background.
+                                        This page will allow you to perform debugging actions on your Gator server. As
+                                        many of you know, software is not perfect, and there will always be edge cases
+                                        depending on the environment. These controls allow us to get the information
+                                        needed, or take the required actions to solve an issue. It also allows you to
+                                        "see" into what the server is doing in the background.
                                     </Text>
                                 </Box>
                             </Popover.Dropdown>
                         </Popover>
                     </Flex>
-                    <Divider orientation='horizontal' />
+                    <Divider orientation="horizontal" />
                     <Flex style={{ flexDirection: 'row', justifyContent: 'flex-start' }}>
                         <Menu
                             opened={manageMenuOpen}
@@ -235,10 +230,10 @@ export const LogsLayout = (): React.JSX.Element => {
                         >
                             <Menu.Target>
                                 <Button
-                                    type='button'
+                                    type="button"
                                     ref={manageButtonRef}
                                     variant="default"
-                                    rightSection={<BsChevronDown aria-hidden='true' focusable='false' />}
+                                    rightSection={<BsChevronDown aria-hidden="true" focusable="false" />}
                                     w="12em"
                                     mr={20}
                                 >
@@ -247,43 +242,43 @@ export const LogsLayout = (): React.JSX.Element => {
                             </Menu.Target>
                             <Menu.Dropdown>
                                 <Menu.Item
-                                    type='button'
-                                    leftSection={<VscDebugRestart aria-hidden='true' focusable='false' />}
+                                    type="button"
+                                    leftSection={<VscDebugRestart aria-hidden="true" focusable="false" />}
                                     onClick={() => openConfirmation('restartServices', 'manage')}
                                 >
                                     Restart Services
                                 </Menu.Item>
                                 <Menu.Item
-                                    type='button'
-                                    leftSection={<BsBootstrapReboot aria-hidden='true' focusable='false' />}
+                                    type="button"
+                                    leftSection={<BsBootstrapReboot aria-hidden="true" focusable="false" />}
                                     onClick={() => openConfirmation('fullRestart', 'manage')}
                                 >
                                     Full Restart
                                 </Menu.Item>
                                 <Menu.Item
-                                    type='button'
-                                    leftSection={<FiExternalLink aria-hidden='true' focusable='false' />}
+                                    type="button"
+                                    leftSection={<FiExternalLink aria-hidden="true" focusable="false" />}
                                     onClick={() => void runAction(openLogLocation)}
                                 >
                                     Open Log Location
                                 </Menu.Item>
                                 <Menu.Item
-                                    type='button'
-                                    leftSection={<GoFileSubmodule aria-hidden='true' focusable='false' />}
+                                    type="button"
+                                    leftSection={<GoFileSubmodule aria-hidden="true" focusable="false" />}
                                     onClick={() => void runAction(openAppLocation)}
                                 >
                                     Open App Location
                                 </Menu.Item>
                                 <Menu.Item
-                                    type='button'
-                                    leftSection={<FiCopy aria-hidden='true' focusable='false' />}
+                                    type="button"
+                                    leftSection={<FiCopy aria-hidden="true" focusable="false" />}
                                     onClick={() => void runAction(copyBinaryPath)}
                                 >
                                     Copy Binary Path
                                 </Menu.Item>
                                 <Menu.Item
-                                    type='button'
-                                    leftSection={<AiOutlineClear aria-hidden='true' focusable='false' />}
+                                    type="button"
+                                    leftSection={<AiOutlineClear aria-hidden="true" focusable="false" />}
                                     onClick={() => void runAction(clearRetainedLogs)}
                                 >
                                     Clear Logs
@@ -298,10 +293,10 @@ export const LogsLayout = (): React.JSX.Element => {
                         >
                             <Menu.Target>
                                 <Button
-                                    type='button'
+                                    type="button"
                                     ref={debugButtonRef}
                                     variant="default"
-                                    rightSection={<BsChevronDown aria-hidden='true' focusable='false' />}
+                                    rightSection={<BsChevronDown aria-hidden="true" focusable="false" />}
                                     w="12em"
                                     mr={20}
                                 >
@@ -310,69 +305,66 @@ export const LogsLayout = (): React.JSX.Element => {
                             </Menu.Target>
                             <Menu.Dropdown>
                                 <Menu.Item
-                                    type='button'
-                                    leftSection={<BsTerminal aria-hidden='true' focusable='false' />}
+                                    type="button"
+                                    leftSection={<BsTerminal aria-hidden="true" focusable="false" />}
                                     onClick={() => openConfirmation('restartViaTerminal', 'debug')}
                                 >
                                     Restart via Terminal
                                 </Menu.Item>
                             </Menu.Dropdown>
                         </Menu>
-
                     </Flex>
                     {actionError ? (
-                        <Text ref={actionErrorRef} role='alert' tabIndex={-1} c='red' fz='sm'>
+                        <Text ref={actionErrorRef} role="alert" tabIndex={-1} c="red" fz="sm">
                             {actionError}
                         </Text>
                     ) : null}
                 </Stack>
                 <Stack p={20}>
                     <SectionTitle>Debug Logs</SectionTitle>
-                    <Divider orientation='horizontal' />
+                    <Divider orientation="horizontal" />
                     <Box style={{ flex: 1 }} />
                     <Flex style={{ flexDirection: 'row', justifyContent: 'flex-start', alignItems: 'center' }}>
                         <Checkbox onChange={toggleDebugMode} checked={showDebug} label="Show Debug Logs" />
                         <Popover withArrow>
                             <Popover.Target>
-                                <ActionIcon
-                                    type='button'
-                                    variant='subtle'
-                                    ml={8}
-                                    aria-label='About debug logs'
-                                >
-                                    <AiOutlineInfoCircle aria-hidden='true' focusable='false' />
+                                <ActionIcon type="button" variant="subtle" ml={8} aria-label="About debug logs">
+                                    <AiOutlineInfoCircle aria-hidden="true" focusable="false" />
                                 </ActionIcon>
                             </Popover.Target>
                             <Popover.Dropdown>
-                                <Text fw={600} mb="xs">Information</Text>
+                                <Text fw={600} mb="xs">
+                                    Information
+                                </Text>
                                 <Box>
                                     <Text>
-                                        Enabling this option displays DEBUG-level entries when available.
-                                        When it is disabled, the dashboard retains and displays INFO-level
-                                        and higher entries (INFO, WARN, ERROR, and FATAL), while omitting DEBUG entries.
+                                        Enabling this option displays DEBUG-level entries when available. When it is
+                                        disabled, the dashboard retains and displays INFO-level and higher entries
+                                        (INFO, WARN, ERROR, and FATAL), while omitting DEBUG entries.
                                     </Text>
                                 </Box>
                             </Popover.Dropdown>
                         </Popover>
                         <Box ml={20} />
-                        <Checkbox onChange={toggleMessagesAppLogs} checked={showMessagesAppLogs} label="Show Messages App Logs" />
+                        <Checkbox
+                            onChange={toggleMessagesAppLogs}
+                            checked={showMessagesAppLogs}
+                            label="Show Messages App Logs"
+                        />
                         <Popover withArrow>
                             <Popover.Target>
-                                <ActionIcon
-                                    type='button'
-                                    variant='subtle'
-                                    ml={8}
-                                    aria-label='About Messages app logs'
-                                >
-                                    <AiOutlineInfoCircle aria-hidden='true' focusable='false' />
+                                <ActionIcon type="button" variant="subtle" ml={8} aria-label="About Messages app logs">
+                                    <AiOutlineInfoCircle aria-hidden="true" focusable="false" />
                                 </ActionIcon>
                             </Popover.Target>
                             <Popover.Dropdown>
-                                <Text fw={600} mb="xs">Information</Text>
+                                <Text fw={600} mb="xs">
+                                    Information
+                                </Text>
                                 <Box>
                                     <Text>
-                                        Enabling this option will show logs coming from the Messages app.
-                                        This is disabled by default, as it can be quite verbose.
+                                        Enabling this option will show logs coming from the Messages app. This is
+                                        disabled by default, as it can be quite verbose.
                                     </Text>
                                 </Box>
                             </Popover.Dropdown>
@@ -387,9 +379,7 @@ export const LogsLayout = (): React.JSX.Element => {
                 modalRef={alertRef}
                 onClose={closeConfirmation}
                 onExitTransitionEnd={confirmationFocus.restoreFocus}
-                body={requiresConfirmation === null
-                    ? undefined
-                    : confirmationActions[requiresConfirmation].message}
+                body={requiresConfirmation === null ? undefined : confirmationActions[requiresConfirmation].message}
                 declineText={restartAttemptBlocked ? null : undefined}
                 acceptText={restartAttemptBlocked ? 'Close' : 'Yes'}
                 acceptError={RESTART_RESULT_ERROR}

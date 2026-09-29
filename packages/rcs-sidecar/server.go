@@ -19,7 +19,11 @@ import (
 	"go.mau.fi/mautrix-gmessages/pkg/libgm/gmproto"
 )
 
-const heartbeatInterval = 20 * time.Second
+const (
+	heartbeatInterval             = 20 * time.Second
+	providerEpochHeader           = "X-Gator-Provider-Epoch"
+	providerEpochConflictResponse = "provider epoch mismatch"
+)
 
 // Server is the loopback-only HTTP surface over the Bridge.
 type Server struct {
@@ -43,14 +47,14 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /status", s.handleStatus)
 	mux.HandleFunc("GET /session", s.handleSession)
 	mux.HandleFunc("GET /conversations", s.handleConversations)
-	mux.HandleFunc("POST /conversations", s.mutationMW(s.handleCreateConversation))
+	mux.HandleFunc("POST /conversations", s.providerEpochMutationMW(s.handleCreateConversation))
 	mux.HandleFunc("GET /conversations/{id}/messages", s.handleMessages)
-	mux.HandleFunc("POST /send", s.mutationMW(s.handleSend))
-	mux.HandleFunc("POST /send-media", s.mutationMW(s.handleSendMedia))
-	mux.HandleFunc("POST /send-reaction", s.mutationMW(s.handleSendReaction))
-	mux.HandleFunc("POST /mark-read", s.mutationMW(s.handleMarkRead))
-	mux.HandleFunc("POST /typing", s.mutationMW(s.handleTyping))
-	mux.HandleFunc("POST /media/{mediaID}", s.handleMedia)
+	mux.HandleFunc("POST /send", s.providerEpochMutationMW(s.handleSend))
+	mux.HandleFunc("POST /send-media", s.providerEpochMutationMW(s.handleSendMedia))
+	mux.HandleFunc("POST /send-reaction", s.providerEpochMutationMW(s.handleSendReaction))
+	mux.HandleFunc("POST /mark-read", s.providerEpochMutationMW(s.handleMarkRead))
+	mux.HandleFunc("POST /typing", s.providerEpochMutationMW(s.handleTyping))
+	mux.HandleFunc("POST /media/{mediaID}", s.providerEpochMutationMW(s.handleMedia))
 	mux.HandleFunc("GET /events", s.handleEvents)
 
 	return s.recoverMW(s.authMW(mux))
@@ -98,6 +102,26 @@ func (s *Server) mutationMW(next http.HandlerFunc) http.HandlerFunc {
 	}
 }
 
+// providerEpochMutationMW is the single admission boundary for endpoints that consume a
+// provider-owned ID or create state in the current provider namespace. The outer check rejects a
+// bad header before mutation admission or body reads. The inner check closes the check/acquire race:
+// once it succeeds, the held mutation lease prevents StartPairingContext or UnpairContext from
+// replacing that namespace while the accepted operation is in flight.
+func (s *Server) providerEpochMutationMW(next http.HandlerFunc) http.HandlerFunc {
+	return s.providerEpochMW(s.mutationMW(s.providerEpochMW(next)))
+}
+
+func (s *Server) providerEpochMW(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		values := r.Header.Values(providerEpochHeader)
+		if len(values) != 1 || !validProviderEpoch(values[0]) || !s.bridge.providerEpochIsCurrent(values[0]) {
+			writeErr(w, http.StatusConflict, providerEpochConflictResponse)
+			return
+		}
+		next(w, r)
+	}
+}
+
 // ---- handlers ----
 
 func (s *Server) handlePairStart(w http.ResponseWriter, r *http.Request) {
@@ -120,7 +144,7 @@ func (s *Server) handlePairStart(w http.ResponseWriter, r *http.Request) {
 	if len(missing) > 0 {
 		s.log.Warn().Int("missing_count", boundedLogCount(len(missing))).Msg("Some required cookies missing; pairing may fail")
 	}
-	if err := s.bridge.StartPairing(cookies); err != nil {
+	if err := s.bridge.StartPairingContext(r.Context(), cookies); err != nil {
 		writeErr(w, http.StatusConflict, err.Error())
 		return
 	}
@@ -299,12 +323,12 @@ func (s *Server) handleMessages(w http.ResponseWriter, r *http.Request) {
 		}
 		cursorID, cursorTS = id, ts
 	}
-	msgs, next, total, err := s.bridge.FetchMessages(convID, count, cursorID, cursorTS)
+	msgs, next, total, providerEpoch, err := s.bridge.FetchMessages(convID, count, cursorID, cursorTS)
 	if err != nil {
 		writeBridgeErr(w, err)
 		return
 	}
-	resp := map[string]any{"messages": msgs}
+	resp := map[string]any{"messages": msgs, "providerEpoch": providerEpoch}
 	// Diagnostic only — see FetchMessages. `stored < totalMessages` is EXPECTED, because the
 	// phone counts message types this bridge deliberately drops.
 	if total > 0 {
@@ -605,14 +629,15 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 //
 //	504 — our RPC budget expired waiting on Google. Ambiguous; the caller must not auto-retry.
 //	401 — Google rejected the credentials and an automatic refresh could not fix it.
-//	409 — the bridge is not paired or its replacement pairing is not durably committed yet.
+//	409 — the bridge is not paired, its replacement pairing is not durably committed yet, or its
+//	      exact pairing identity changed while the operation was in flight.
 //	503 — destructive unpair temporarily closed mutation admission.
 //	502 — anything else upstream.
 func statusForBridgeErr(err error) int {
 	switch {
 	case errors.Is(err, errRPCTimeout):
 		return http.StatusGatewayTimeout
-	case errors.Is(err, errNotPaired), errors.Is(err, errPairingSessionUncommitted):
+	case errors.Is(err, errNotPaired), errors.Is(err, errPairingSessionUncommitted), errors.Is(err, errSessionIdentityChanged):
 		return http.StatusConflict
 	case errors.Is(err, errMutationAdmissionClosed):
 		return http.StatusServiceUnavailable

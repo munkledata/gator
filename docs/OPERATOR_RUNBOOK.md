@@ -20,32 +20,94 @@ treat a local artifact or an unaccepted draft as trusted.
 standalone Node SEA prototype and its disabled upload workflow are retired; there is no supported
 separate daemon executable or headless release artifact.
 
-DOC-03 remains open for trusted release execution and clean-Mac acceptance with a Developer-ID-
-signed, notarized, stapled artifact; a matching binary-and-state rollback; public-ingress shutdown;
-RCS recovery; and any watchdog drill the owner retains, all on a production-like Mac.
+The remediation-owned DOC-03 runbook and incident-drill scope is complete. Trusted Developer-ID
+execution, clean-Mac acceptance, production-like installation, and matching binary-and-state rollback
+remain mandatory release gates under `REL-02` and `RELEASE-05`.
 
-### Private API artifact admission (runtime disabled)
+### Private API artifact admission (narrowly gated Messages slices)
 
-Gator packages exactly one reviewed Messages-only Private API dylib as an inert admitted artifact.
+Gator packages exactly one reviewed Messages-only Private API dylib.
 The signed native manifest pins that file's reviewed source and binary identity, and package
-verification rejects every other Private API payload. Production supplies no helper path,
-constructs no injector, and starts no helper transport, socket, or handshake. The FaceTime helper and
-all historical helper binaries remain excluded; the packaged Messages file is not loaded or injected.
+verification rejects every other Private API payload. On Apple Silicon macOS 26 or later with SIP
+fully disabled, Electron may hand the exact verified path and digest to one daemon-owned injector and
+socket for separately gated availability, read-only account status, vetted send-from-alias change,
+one-to-one new-chat, existing-chat JPEG/PNG/PDF and M4A upload, optional captions, classic part-zero
+reactions, exact-part-zero plain-text replies, one-time bounded scheduled attachments, generated
+contact cards, typing, and read/unread state. Every slice has its own live gate. On macOS 27 or later,
+the runtime additionally fails
+closed unless `kern.bootargs` exactly matches the complete owner-approved string recorded below. The
+current source and the 2026-09-28 locally verified package contain the signed helper with
+SHA-256 `a879c7eda40d28131f9b2d397fd8b4019a346f7772c741aa032d2bf83ed7492c` from source revision
+`6ac7253597044d556feed0872971e98ff000be43`. Its source, validator, build, signature, repository
+admission, exact-toolchain local package, and strict verifier checks passed. It is installed in
+`/Applications/Gator.app`, whose signature, launch, and loopback liveness check passed; the prior app
+and stopped state are retained under
+`~/Library/Application Support/gator-state-backups/post01-messages-20260928.C6Q5ar/`. The helper's
+runtime load and live feature checks remain pending because current `kern.bootargs` omits the required
+AMFI activation argument. Package success must not be cited as live mutation evidence. The FaceTime
+helper and all historical helper binaries remain excluded. The generic Messages mutation transport, unlisted helper mutations
+and event consumers, and the public reinjection operation stay disconnected.
 
-Do not disable System Integrity Protection (SIP), weaken AMFI or library validation, grant extra
-permissions, or attempt manual injection merely because the reviewed file is present. Those changes
-are not an operator activation path. Gator continues to use its AppleScript send path and read-only
-fallbacks, and an older saved enable setting still cannot start a helper; use the dashboard to turn it
-off.
+Earlier source activation followed a live protocol-v3 handshake. That activated local package passed
+full verification, both helper health reporters, exact capability reporting, and one authenticated
+POST availability request whose address remained only in its JSON body on the owner-approved host.
+Local Mac/Samsung development-client acceptance previously covered one-to-one new-chat, JPEG/PNG and
+PDF uploads, an optional same-message caption, classic reactions, one-time scheduled attachments, and
+read-only account status. One fresh PNG and one fresh PDF send from the Samsung development client
+were verified delivered in the local Mac's existing one-to-one
+iMessage chat on 2026-09-19; this is not Play-installed release proof or acceptance of broader
+helper mutations. On 2026-09-20, one captioned 1,667-byte PDF sent from the Samsung development
+client was delivered as exactly one iMessage with one PDF attachment in Mac Messages. The optional
+caption is limited to 65,536 UTF-8 bytes in the same message and requires
+`supports_imessage_attachment_caption_upload` in addition to the attachment capability; PDF still
+requires `supports_imessage_pdf_attachment_upload`. Broad `private_api` and
+`supports_imessage_text_with_attachment` remain false. This is local development-client acceptance,
+not Play-installed release proof.
+
+The separate typing and narrow M4A voice-upload source gates are ON in the locally verified package.
+On 2026-09-20 the physical Samsung development client sent one voice note to the owner-approved
+existing one-to-one iMessage chat. Mac Messages recorded one outgoing M4A audio message without
+error and showed Delivered; the Samsung also showed Delivered and advanced playback to 0:03.
+There was no retry. This is local development-client acceptance of the narrow voice path, not
+Play-installed release proof. On 2026-09-24 a one-character, unsent Samsung draft proved the local
+typing path: the helper recorded START then STOP, Apple Messages logged both its start and cancel
+dispatches, the composer returned to empty, and the chat database count and latest row were unchanged.
+Typing is still not fully accepted because the remote participant has not visibly confirmed the
+outgoing indicator appears/clears, and that participant has not typed to prove the Samsung's incoming
+bubble appears/clears. The independent vetted send-from-alias gate passed one local Mac/Samsung
+switch/readback and restoration/readback on 2026-09-25. Broad Private API and FaceTime remain OFF.
+
+The Developer-ID helper transform is now implemented at the source/host-test boundary. Production
+signing holds a stable snapshot of the exact reviewed Apple Development-signed input across the
+signing operation, then requires a deterministic canonical comparison with the final helper. The
+outer-sealed manifest records that result with the final hash, size, identifier, actual leaf
+certificate, Team ID, hardened runtime, empty entitlements, strict verification, and secure
+timestamp. Package verification independently repeats the comparison, extracts both actual leaf
+certificates, and authenticates the app seal again after resource inspection. Runtime accepts
+transformed bytes only through the complete record; merely changing the helper or self-asserting
+matching certificate text still fails closed. No real Developer-ID package was built for this
+checkpoint, so signing, notarization, clean installation, helper admission/handshake, and Current
+Location remain mandatory release/device proof. Do not treat the local ad-hoc package or host mocks
+as that proof.
+
+Gator never changes SIP, AMFI, or library validation itself. This owner-approved single-user host has
+SIP disabled and uses exactly these accepted NVRAM boot arguments:
+`amfi_get_out_of_my_way=1 amfi_allow_any_signature=1 -arm64e_preview_abi ipc_control_port_options=0`.
+They weaken code-signature enforcement systemwide. This is a host-specific accepted risk, not a
+general installation instruction or release requirement; do not copy it to another Mac, add broader
+exceptions, grant extra permissions, or attempt manual injection without a separate review.
+Gator continues to use AppleScript for untargeted existing-chat plain iMessage text; only the exact
+part-zero reply shape uses its separate helper gate. An older saved enable setting still cannot
+activate broad helper mutations; use the dashboard to turn that stale setting off.
 
 For an Internet-facing Gator server, use a dedicated Mac or at least a dedicated macOS user account.
 Keeping the server separate limits how much personal data and system access could be exposed if it is
 compromised.
 
-The admitted Messages artifact satisfies the source/build/signature/package portion of its review,
-but runtime activation remains separately scoped post-remediation product work. It still requires the
-approved privileged-process design and complete capability acceptance evidence. Treat that work as a
-development and security boundary, not an operator installation procedure.
+These gates do not restore general attachment types or richer-message controls such as subjects,
+effects, mentions, attributed bodies, or reply targets beyond the exact admitted part-zero shape.
+Group changes, broader events, and FaceTime remain separately scoped POST-01 work and require their
+own acceptance.
 
 ### macOS code-signing entitlement boundaries
 
@@ -53,12 +115,12 @@ Gator does not give every Electron subprocess the outer application's permission
 signer assigns an exact policy by process role, and package verification rejects a signed artifact
 whose outer app or reviewed nested code carries a different policy:
 
-| Signed role                                                                                                  | Allowed entitlements                   | Feature reason                                                                                                                            | Security cost                                                                                                                           |
-| ------------------------------------------------------------------------------------------------------------ | -------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------- |
-| Outer Gator app and generic Gator utility helper                                                             | JIT, Apple Events automation, Contacts | The outer app hosts Electron; the generic helper runs `bbd`, which owns the reviewed Contacts and plain-text Messages automation paths.   | JIT permits generated executable code. Apple Events can command Messages. Contacts exposes the user's address book after macOS consent. |
-| Renderer and GPU helpers                                                                                     | JIT only                               | Their V8/Chromium work needs executable code generation, but they do not own Contacts or Apple Events access.                             | A compromised helper can generate executable code inside its own process.                                                               |
-| Plugin helper                                                                                                | None                                   | Gator does not launch a utility process with Electron's `allowLoadingUnsignedLibraries` option and has no reviewed Plugin-helper feature. | No entitlement exception is accepted merely because Electron ships this dormant helper.                                                 |
-| Electron/framework libraries, crash handler, updater frameworks, native Node bindings, the inert Messages helper dylib, RCS sidecar, and zrok | None                                   | They do not independently own a reviewed entitlement-dependent operation.                                                                 | No entitlement-specific weakening is accepted.                                                                                          |
+| Signed role                                                                                                                                            | Allowed entitlements                   | Feature reason                                                                                                                            | Security cost                                                                                                                           |
+| ------------------------------------------------------------------------------------------------------------------------------------------------------ | -------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------- |
+| Outer Gator app and generic Gator utility helper                                                                                                       | JIT, Apple Events automation, Contacts | The outer app hosts Electron; the generic helper runs `bbd`, which owns the reviewed Contacts and plain-text Messages automation paths.   | JIT permits generated executable code. Apple Events can command Messages. Contacts exposes the user's address book after macOS consent. |
+| Renderer and GPU helpers                                                                                                                               | JIT only                               | Their V8/Chromium work needs executable code generation, but they do not own Contacts or Apple Events access.                             | A compromised helper can generate executable code inside its own process.                                                               |
+| Plugin helper                                                                                                                                          | None                                   | Gator does not launch a utility process with Electron's `allowLoadingUnsignedLibraries` option and has no reviewed Plugin-helper feature. | No entitlement exception is accepted merely because Electron ships this dormant helper.                                                 |
+| Electron/framework libraries, crash handler, updater frameworks, native Node bindings, the narrowly gated Messages helper dylib, RCS sidecar, and zrok | None                                   | They do not independently own a reviewed entitlement-dependent operation.                                                                 | No entitlement-specific weakening is accepted.                                                                                          |
 
 Local ad-hoc packages use the `local-compatible` signing profile. It adds disabled library validation
 only to the outer app and generic utility helper because an ad-hoc identity may otherwise reject
@@ -73,8 +135,8 @@ The app is not sandboxed, so `com.apple.security.files.user-selected.read-write`
 boundary and has been removed. Full Disk Access and Accessibility are macOS Transparency, Consent,
 and Control (TCC) privacy grants, not code-signing entitlements. Full Disk Access remains necessary
 for Messages database access. Accessibility is used only for optional best-effort Find My window
-hiding; it is not needed while the Private API runtime is disabled. Grant Contacts or Automation
-only when the corresponding feature is used.
+hiding; it is not needed by the read-only helper availability slice. Grant Contacts or Automation only
+when the corresponding feature is used.
 
 Do not replace the scoped signer with one inherited entitlement plist. Any future process that
 needs another entitlement must identify the exact executable role and operation, document why an
@@ -88,17 +150,19 @@ or entitlement.
 
 ## Know which data you are handling
 
-| Data                      | Current boundary                                                                                                                                                                                                                                                                                                                                                                         |
-| ------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Gator application state   | `~/Library/Application Support/gator-server`. This includes configuration, cursors, RCS state/cache, idempotency databases, generated certificates, and caches. A production entrypoint asks macOS to apply a best-effort Time Machine exclusion, so an operator must not assume this state is backed up.                                                                                |
-| Vaulted credentials       | Ciphertext is stored in `config.db`; one data-encryption key is stored separately in the macOS login Keychain. Both are required. The shared server password is represented only by a one-way verifier, not a recoverable value. Incompatible legacy recovery tables are deleted and the database is compacted during migration so their former plaintext is not retained. Treat `config.db` and its non-vaulted settings as sensitive state. |
-| Google Messages pairing session | `rcs-session.json` contains sensitive owner-only plaintext JSON, not Keychain-vaulted ciphertext. It is a single-link `0600` file beneath the `0700` Gator state root; use FileVault for offline-disk protection, and treat every stopped whole-state backup as containing the same live Google credential. |
-| Custom certificate files  | A custom certificate or private key may live outside Gator's state directory. Back it up and protect it according to the operator's certificate policy.                                                                                                                                                                                                                                  |
-| Apple Messages data       | `~/Library/Messages` is owned by macOS. Gator reads it; this runbook never replaces Apple's live `chat.db`.                                                                                                                                                                                                                                                                              |
-| Gator message archive     | The optional archive described in [MESSAGE_BACKUP.md](MESSAGE_BACKUP.md) contains snapshots, JSON exports, and copied attachments. It is not an application-state backup and has no in-app restore.                                                                                                                                                                                      |
-| Logs                      | In a packaged app, use **Server Logs → Manage → Open Log Location** to locate the rolling `bbd.log` files. They are separate from the application-state directory and receive their own best-effort exclusion.                                                                                                                                                                           |
-| Imported Find My keys     | New imports live under `~/Library/Application Support/gator-server/FindMyKeys`, inside Gator's owner-only state root. The former `bluebubbles-server/FindMyKeys` location is a shared BlueBubbles compatibility path: Gator neither imports from nor deletes it automatically.                                                                                                           |
-| Disabled Private API state | Gator packages one reviewed, inert Messages-only helper, injects none, and does not bind compatibility sockets or publish handshakes. FaceTime and historical helpers remain excluded. Retained path-free role receipts live under Gator's private state so explicit privacy cleanup removes an older shared artifact only while its exact identity still matches. Attachment staging remains isolated under the exact `bluebubbles-helper/uploads/gator-server` child. |
+| Data                            | Current boundary                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
+| ------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Gator application state         | `~/Library/Application Support/gator-server`. This includes configuration, cursors, RCS state/cache, idempotency databases, generated certificates, and caches. A production entrypoint asks macOS to apply a best-effort Time Machine exclusion, so an operator must not assume this state is backed up.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
+| Vaulted credentials             | Ciphertext is stored in `config.db`; one data-encryption key is stored separately in the macOS login Keychain. Both are required. The shared server password is represented only by a one-way verifier, not a recoverable value. Incompatible legacy recovery tables are deleted and the database is compacted during migration so their former plaintext is not retained. Treat `config.db` and its non-vaulted settings as sensitive state.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
+| Google Messages pairing session | `rcs-session.json` contains sensitive owner-only plaintext JSON, not Keychain-vaulted ciphertext. It is a single-link `0600` file beneath the `0700` Gator state root; use FileVault for offline-disk protection, and treat every stopped whole-state backup as containing the same live Google credential.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
+| Custom certificate files        | A custom certificate or private key may live outside Gator's state directory. Back it up and protect it according to the operator's certificate policy.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
+| Apple Messages data             | `~/Library/Messages` is owned by macOS. Gator reads it; this runbook never replaces Apple's live `chat.db`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
+| Gator message archive           | The optional archive described in [MESSAGE_BACKUP.md](MESSAGE_BACKUP.md) contains snapshots, JSON exports, and copied attachments. It is not an application-state backup and has no in-app restore.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
+| Logs                            | In a packaged app, use **Debug & Logs → Manage → Open Log Location** to locate the rolling `bbd.log` files. They are separate from the application-state directory and receive their own best-effort exclusion.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
+| Imported Find My keys           | New imports live under `~/Library/Application Support/gator-server/FindMyKeys`, inside Gator's owner-only state root. The former `bluebubbles-server/FindMyKeys` location is a shared BlueBubbles compatibility path: Gator neither imports from nor deletes it automatically.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
+| Narrow Private API state        | Gator may inject one exact reviewed Messages helper only for separately gated availability, account status, vetted send-from-alias change, one-to-one new-chat, existing-chat JPEG/PNG/PDF and M4A voice upload, optional captions, classic reactions, exact-part-zero plain-text replies, one-time scheduled attachments, generated contact cards, typing, and read/unread state. Format-specific behavior and each mutation require their matching live capabilities. The reply path passed local packaged-Mac and physical-Samsung development-client acceptance on 2026-09-25 with one send and no retry; the phone showed the quoted original and Delivered. Broad Messages mutations, unlisted helper events, FaceTime, historical helpers, and public reinjection remain disabled. Role receipts live under Gator's private state, and attachment staging remains isolated under the exact `bluebubbles-helper/uploads/gator-server` child. |
+
+Attachment staging remains isolated under the exact `bluebubbles-helper/uploads/gator-server` child.
 
 These are ordinary sticky `tmutil addexclusion` exclusions, not fixed-path `-p` exclusions. Each
 production startup checks the current directory and reapplies the exclusion only when needed, because
@@ -106,6 +170,9 @@ deleting and recreating a directory creates a new inode. Tests and embedded back
 change Time Machine settings: only the two production bbd entrypoints explicitly enable the bounded
 exclusion helper. Exclusion failure remains nonfatal, so a live-Mac acceptance run must verify each
 effective path with `tmutil isexcluded` without recording a private home path in shared evidence.
+Startup exclusions apply only to the exact named live roots. An operator-created stopped-state backup
+outside those roots has its own Time Machine status and must be checked separately; inclusion is not
+encryption and is not proof of an off-device backup.
 
 ## Install, upgrade, and rollback boundary
 
@@ -113,6 +180,20 @@ There is no automatic upgrade channel or in-app updater. Development setup is do
 [root README](../README.md#development). A package produced by `npm run build` or
 `npm run package:smoke` is an ad-hoc local verification artifact and must never be passed to the
 trusted installer.
+
+### Moving from an Intel Mac
+
+Gator has no Intel/x64 or universal package, so its ARM64 package is not an in-place upgrade for an
+Intel installation. Move to an Apple Silicon Mac running macOS 15 or later, perform a fresh Gator
+install and setup, then reconfigure the server and external services and re-pair its clients. Keep the
+old Intel installation stopped and retain its complete stopped-state backup until the new host passes
+the required health checks.
+
+Do not copy `config.db` by itself: its vaulted credential ciphertext depends on a separate data key
+in the original account's login Keychain. The restore procedure below is for matching state and
+Keychain material under its stated account boundary; it is not a generic cross-Mac whole-state
+migration procedure. Without a separately reviewed migration of both boundaries, configure the new
+host from scratch.
 
 After the protected workflow succeeds, download its seven fixed draft assets and verify
 `SHA256SUMS` plus the GitHub attestations before installation. Run the installer as the logged-in
@@ -179,8 +260,8 @@ Before a future approved upgrade:
    notifications, and any enabled RCS or remote-ingress path.
 
 A rollback means restoring both the previous app artifact and its matching offline state. Preserve
-the failed post-upgrade state for diagnosis first. This rollback procedure remains unproven until the
-live Mac drill recorded under DOC-03 is complete.
+the failed post-upgrade state for diagnosis first. This production rollback procedure remains
+unproven until the production-like `REL-02` install/rollback drill passes.
 
 For a deliberate rollback, never let the older app open the newer state. With Gator and every
 watchdog stopped, preserve the post-upgrade state at a unique owner-only path and leave the canonical
@@ -999,6 +1080,22 @@ records. Older revoked entries may fall outside that view, but their database to
 force so restoring an old push row does not restore its delivery authority. Push work admitted just
 before revocation may finish; later fanout excludes the revoked device.
 
+Webhook administration is available only in the packaged Gator desktop app on the server Mac.
+Remote browsers, shared-password clients, and scoped device credentials cannot list, create, update,
+or delete webhooks. On **API & Webhooks**, a signing secret is accepted only when it is created or
+replaced; it is never displayed again. The table exposes only whether one is configured. If a secret
+is lost, replace it in the desktop app and update the receiver.
+
+New and edited webhook destinations must use a publicly resolvable HTTPS URL with no embedded
+credentials. Plain HTTP, localhost, `.local`, private/LAN/link-local addresses, mixed public/private
+DNS answers, a connection to an address outside the validated DNS set, and redirects are rejected.
+Gator does not provide a LAN-webhook opt-in. Public self-hosting remains possible behind a valid
+public hostname and HTTPS endpoint. Unsafe destinations retained from an older installation remain
+visible so they can be repaired or deleted, but delivery is blocked. The dashboard labels URLs that
+visibly fail the registration-time rule; DNS and connected-peer failures still block delivery even
+when the hostname itself looks valid. The old upstream localhost webhook-server guide is not
+compatible with Gator.
+
 On **API & Webhooks**, **Last Used** is the approximate time a matched delivery attempt settled. It
 is updated at most once per minute and is not a delivery receipt. Deleting a webhook prevents new
 matching work, but an attempt already admitted before deletion may finish.
@@ -1047,6 +1144,19 @@ If Google Messages credentials may be exposed, use the unpair/recovery guidance 
 [RCS_RUNBOOK.md](RCS_RUNBOOK.md#failure-modes). Do not paste cookie material into tickets, chat, or
 logs.
 
+## Grant macOS Contacts permission
+
+Only the packaged Gator desktop app on the server Mac may initiate the macOS Contacts privacy prompt.
+This is intentional: a remote browser, the shared server password, or a scoped device credential
+must not make native privacy prompts appear on the Mac. Authenticated clients may read permission
+status, but a remote request to open the prompt is refused.
+
+After first-run setup, open **Contacts** in the desktop app, choose **Permissions → Request
+Permission**, and approve the macOS prompt. If the status is already **Denied**, enable Gator under
+**System Settings → Privacy & Security → Contacts**, return to Gator, and choose **Permissions →
+Refresh Permission Status**. The supported Gator phone app's Contacts permission is separate: it
+controls reading the phone's address book and never grants or prompts for Contacts access on the Mac.
+
 ## macOS Keychain failure
 
 Typical signals are `secret store unavailable` in `bbd.log` or a retryable
@@ -1070,7 +1180,7 @@ Keychain-key export or cross-Mac secret restore.
 
 Gator uses zrok v2.0.4 and requires macOS 15 or newer. zrok v2 stores its profile in `~/.zrok2`; it
 does not read or migrate an existing v1 `~/.zrok` profile. Enroll v2 once before selecting Zrok in
-the dashboard. Gator never forwards a saved legacy token to the child process.
+the dashboard. Gator does not request, store, or forward the enrollment token.
 
 The upstream CLI still requires the enable token as a positional argument. The following zsh form
 keeps the secret out of shell history, but it is briefly visible in the `zrok2` process arguments;
@@ -1086,7 +1196,64 @@ unset ZROK2_TOKEN ZROK2_BIN
 ```
 
 Selecting Zrok then starts an open, public, headless share owned directly by Gator. It does not use
-a separately running zrok agent, mutate profile names, or reuse retired reserved-share settings.
+a separately running zrok agent, mutate profile names, or reuse retired reserved-share settings. The
+provider assigns a non-reserved URL, which may change whenever the share stops or Gator restarts.
+
+On upgrade, Gator removes obsolete `zrokToken`/`zrok_token` fields and encrypted envelopes from the
+active configuration database, physically compacts that database, and removes matching entries from
+Gator's own Keychain service. Interrupted cleanup retries on startup. Gator intentionally neither
+reads nor deletes matching entries in the older shared `bluebubbles-server` Keychain service because
+a coexisting BlueBubbles installation may own them. Existing external backups are not rewritten; age
+them out through the normal backup-retention process. The supported public-share workflow does not
+depend on any of these retired locations.
+
+## Migrate legacy zrok state or remove zrok
+
+Stopping Gator's current share, disabling the local zrok v2 environment, and deleting a remote share
+are separate actions. Deleting local configuration does not prove that a remote share or old
+reservation was released.
+
+1. Record the current client URL and enough non-secret account/share information to identify resources
+   you own. Do not capture enrollment/account credentials or run `zrok status --secrets` in logs or
+   screenshots. A share token identifies a remote resource and is required for exact deletion, but it
+   should still be handled as sensitive operational data.
+2. Configure and verify the replacement ingress, update clients to its URL, and confirm connectivity
+   before removing a still-needed zrok URL.
+3. In **Settings → Connection → Proxy Setup**, choose **LAN URL**, use **Disable Zrok**, and confirm
+   that Gator reports the current share stopped.
+4. Before disabling the local v2 environment, inspect it and list its shares with the trusted bundled
+   CLI. The JSON form is preferred when identifying an exact full share token:
+
+    ```zsh
+    ZROK2_BIN="/Applications/Gator.app/Contents/Resources/appResources/macos/daemons/zrok/arm64/zrok"
+    "$ZROK2_BIN" status
+    "$ZROK2_BIN" list shares --json
+    ```
+
+    If `status` reports that no v2 environment is enabled, stop this v2 procedure. Do not enroll v2
+    merely to clean up a v1 resource; use the account and trusted tooling that own the v1 reservation.
+
+5. Only after matching the owning account and exact full token, delete an unneeded v2 remote share.
+   This is destructive and cannot be inferred from a partial-token match:
+
+    ```zsh
+    read -rs "ZROK2_SHARE_TOKEN?Exact v2 share token to delete: "
+    printf '\n'
+    "$ZROK2_BIN" delete share "$ZROK2_SHARE_TOKEN"
+    unset ZROK2_SHARE_TOKEN
+    ```
+
+6. If this Mac will no longer use that v2 environment, disable it last, then remove the temporary
+   shell variable:
+
+    ```zsh
+    "$ZROK2_BIN" disable
+    unset ZROK2_BIN
+    ```
+
+The bundled v2 CLI cannot establish ownership of an old v1 reservation. Inspect or remove that
+resource through the same trusted account and zrok version that created it. Preserve evidence and
+leave any unknown or shared resource untouched until ownership and impact are clear.
 
 ## Disable public exposure
 
@@ -1094,7 +1261,8 @@ For routine containment in the local dashboard:
 
 1. Under **Settings → Connection → Proxy Setup**, choose **LAN URL**. If zrok is active, use
    **Disable Zrok** and confirm the share stopped. This leaves the separately enrolled local zrok
-   profile unchanged.
+   profile and any old remote reservation unchanged; clean them up separately with the procedure
+   above.
 2. In **TLS / HTTPS**, turn off **Serve HTTPS (TLS) for remote clients**, then restart Gator because
    listener-setting changes take effect after restart.
 3. Turn off **Keep a Cloudflare DNS record pointed at this server** if it is enabled. This stops Gator
@@ -1104,10 +1272,15 @@ For routine containment in the local dashboard:
 
 LAN URL intentionally binds the plain HTTP listener to the Mac's network interfaces, so devices on
 the LAN may still connect. For complete network isolation, disconnect or firewall the host. Verify
-containment from an external network as well as locally; that live verification remains a DOC-03
-acceptance drill.
+containment from an external network as well as locally for every deployment. The dated 2026-09-16
+owned-ingress teardown is the remediation drill, not proof for a future production deployment.
 
 ## Collect and redact logs safely
+
+Server diagnostics are local to the Mac. Gator has no remote `get-logs`, `/server/logs`, live-log
+Socket.IO stream, or server-log export API. Open **Debug & Logs** in the Gator desktop app and use
+**Open Log Location** to collect retained files through Finder. A phone's **Settings → App Logs**
+contains that phone's bounded client diagnostics; it is not a copy of the Mac server logs.
 
 Warnings, errors, and fatal events are written to rotating owner-only `bbd.log` files. The logger
 redacts values in structured objects whose keys look secret, but already-interpolated strings cannot
@@ -1185,8 +1358,9 @@ account names, paths, and credentials out of screenshots and notes.
 Any serious or critical accessibility defect blocks the release. Record a reproducible follow-up for
 every failure and rerun the affected flow on the corrected exact artifact. This checklist becomes
 acceptance evidence only after its dated results are attached to the release record; unchecked or
-partially run items remain open UI-09/LIVE-01 work. Any genuinely unavoidable exception must record
-its owner, reason, and expiry date; an unexplained or open-ended exception is a release blocker.
+partially run exact-artifact items remain `REL-02`/`RELEASE-05` release-acceptance work. Any genuinely
+unavoidable exception must record its owner, reason, and expiry date; an unexplained or open-ended
+exception is a release blocker.
 
 ## Release verification checklist
 
@@ -1284,18 +1458,42 @@ P12, restores the original keychain search list, locks/deletes the temporary key
 API key, and fails the job if cleanup or its absence check fails. Developer ID distribution uses no
 provisioning profile, so the workflow creates and deletes none.
 
+### Signed native-payload acceptance
+
+For the transferred PKG-06 signed-host check, use the exact clean, downloaded candidate throughout:
+
+1. Authenticate the outer app's Developer ID, Team ID, secure timestamp, notarization staple, and
+   Gatekeeper result before trusting its native manifest.
+2. Verify the outer-signature-sealed manifest and confirm its RCS and zrok entries select the exact
+   packaged absolute paths, SHA-256 values, thin ARM64 architecture, empty entitlements, and the same
+   Team ID as the outer app. Confirm the Messages helper record binds the exact reviewed source
+   hash/size to the final ARM64e Developer-ID hash/size, empty entitlements, secure timestamp, and
+   the same approved certificate and Team ID as the outer app.
+3. Launch through the supported installed entrypoint and confirm runtime admission selects those same
+   manifest-bound paths; changing either payload or the manifest must make verification fail.
+4. Verify the final checksum, complete build/dependency SBOM, corresponding-source, and provenance
+   subjects under RELEASE-05. The SBOM must contain the exact locked Electron, `better-sqlite3`,
+   `node-mac-contacts`, and `node-mac-permissions` versions, but it is not an artifact-exact runtime
+   inventory; the signed native manifest owns the exact shipped-native inventory.
+5. This release advertises zrok, so exercise the supported v2 path on the exact clean candidate: use
+   a profile enrolled outside Gator, start an open public non-reserved share, verify authenticated
+   client access through its assigned URL, verify the dashboard and OAuth callback are not publicly
+   exposed, then disable the share and confirm public reachability ends. The owner-selected Caddy
+   deployment is a separate deployment fact and does not waive this candidate acceptance.
+
 Before a draft can be made public, the release owner must record all of the following:
 
 - a clean, reviewed, tagged commit whose required hosted CI checks passed on that exact commit;
 - an explicit, reviewed version change created before the artifact build;
-- complete native-binary provenance and a reviewed SBOM, including final packaged-signature and live
-  public-tunnel compatibility evidence for the bundled zrok v2 release;
+- complete native-binary provenance and a reviewed SBOM, including final packaged-signature evidence
+  for the bundled zrok v2 release and live public-tunnel compatibility evidence for the advertised
+  open-public-share path;
 - Developer ID signatures for the outer app and every required nested executable, with the exact
   per-role entitlement assignments above;
 - successful Apple notarization and stapling, followed by Gatekeeper assessment on a clean Mac;
 - architecture/capability checks proving the only advertised target is a thin ARM64 build, every
   enabled native feature has its reviewed ARM64 payload, and the Private API inventory contains only
-  the reviewed inert Messages helper while FaceTime, historical, and arbitrary helpers are absent;
+  the reviewed narrowly gated Messages helper while FaceTime, historical, and arbitrary helpers are absent;
 - install, upgrade, state restore, rollback, and public-ingress tests on production-like Macs; and
 - the protected workflow's checksum and GitHub attestation verification; and
 - independent approval to publish the exact already-attested draft without rebuilding it.
@@ -1352,7 +1550,7 @@ procedure. Do not delete the login Keychain or any broader Keychains directory.
 
 Until all hosted settings and live acceptance conditions are met, keep every release in draft and
 do not install by bypassing Gatekeeper. The broader dependency and binary policy is documented in
-[DEPENDENCY_SECURITY_POLICY.md](DEPENDENCY_SECURITY_POLICY.md). `DOC-03`, `PKG-06`, and `RELEASE-05`
-remain tracked in [REMEDIATION_PLAN_2026-08-03.md](../REMEDIATION_PLAN_2026-08-03.md); `REL-01`,
-`CI-03`, and `REL-02` are tracked separately in
+[DEPENDENCY_SECURITY_POLICY.md](DEPENDENCY_SECURITY_POLICY.md). The completed `DOC-03` remediation
+scope is recorded in [REMEDIATION_PLAN_2026-08-03.md](../REMEDIATION_PLAN_2026-08-03.md). `REL-01`,
+`CI-03`, `REL-02`, and `RELEASE-05` remain open and are tracked separately in
 [RELEASE_PLAN_2026-09-12.md](../RELEASE_PLAN_2026-09-12.md).

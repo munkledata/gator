@@ -524,24 +524,6 @@ test("sendReaction never sends emoji or multipart targets through the narrow com
     assert.equal(t.lastRequest, undefined);
 });
 
-test("setGroupPhoto sends update-group-photo with the file path; an empty path removes", async () => {
-    const t = new FakeTransport();
-    const sender = new MessageSender(t, new AppleScriptFallback(new FakeRunner(), silent), silent);
-    await sender.setGroupPhoto("iMessage;-;chat123", "/tmp/pic.png");
-    assert.equal(t.lastRequest?.action, "update-group-photo");
-    assert.deepEqual(t.lastRequest?.data, { chatGuid: "iMessage;-;chat123", filePath: "/tmp/pic.png" });
-    // No filePath → empty string → the helper clears the photo.
-    await sender.setGroupPhoto("iMessage;-;chat123");
-    assert.deepEqual(t.lastRequest?.data, { chatGuid: "iMessage;-;chat123", filePath: "" });
-});
-
-test("setGroupPhoto requires the Private API", async () => {
-    const t = new FakeTransport();
-    t.connected = false;
-    const sender = new MessageSender(t, new AppleScriptFallback(new FakeRunner(), silent), silent);
-    await assert.rejects(() => sender.setGroupPhoto("c", "/tmp/x.png"), /requires the Private API/);
-});
-
 test("markUnread sends mark-chat-unread and requires the Private API", async () => {
     const t = new FakeTransport();
     const sender = new MessageSender(t, new AppleScriptFallback(new FakeRunner(), silent), silent);

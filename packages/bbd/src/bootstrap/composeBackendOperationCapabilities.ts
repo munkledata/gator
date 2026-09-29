@@ -9,10 +9,7 @@ import {
     type CloudflareDdnsComposition,
     type CloudflareDdnsCompositionOptions
 } from "../networking/composeCloudflareDdns";
-import {
-    composeRcsCache,
-    type RcsCacheComposition
-} from "../rcs/composeRcsCache";
+import { composeRcsCache, type RcsCacheComposition } from "../rcs/composeRcsCache";
 import {
     composeRcsOutbound,
     type RcsOutboundComposition,
@@ -31,14 +28,17 @@ export interface BackendOperationCapabilitiesOptions {
     registerEagerResource: (resource: BackendCompositionResource) => void;
     logBuffer: BackendDiagnosticsOptions["logBuffer"];
     fileLogSink: BackendDiagnosticsOptions["fileLogSink"];
-    configStore: BackendDiagnosticsOptions["configStore"] &
-        CloudflareDdnsCompositionOptions["configStore"];
+    configStore: BackendDiagnosticsOptions["configStore"] & CloudflareDdnsCompositionOptions["configStore"];
     emitToAuthed: RcsOutboundCompositionOptions["emitToAuthed"];
     webhook: RcsOutboundCompositionOptions["webhook"];
     notify: RcsOutboundCompositionOptions["notify"];
     logger: Logger;
     readCloudflareDdnsFetch: () => CloudflareDdnsCompositionOptions["fetch"];
-    faceTimeTransport: FaceTimeCompositionOptions["transport"];
+    faceTimeLinkCreator: FaceTimeCompositionOptions["linkCreator"];
+    faceTimeCallStarter: FaceTimeCompositionOptions["callStarter"];
+    faceTimeCallAnswerer: FaceTimeCompositionOptions["callAnswerer"];
+    faceTimeCallLeaver: FaceTimeCompositionOptions["callLeaver"];
+    faceTimeIdempotency: FaceTimeCompositionOptions["idempotency"];
 }
 
 export interface BackendOperationCapabilitiesComposition {
@@ -80,8 +80,7 @@ export function composeBackendOperationCapabilities(
     const { errorReports, alerts } = diagnostics;
 
     // Keep this as a live gate: stored opt-in is re-read for every read/send/runtime decision.
-    const rcsEnabled = (): boolean =>
-        Boolean(options.configStore.getConfig().rcsEnabled);
+    const rcsEnabled = (): boolean => Boolean(options.configStore.getConfig().rcsEnabled);
     const rcsDataEnabled = (): boolean => rcsEnabled() && rcsPhoneEpochGate.isReady();
     const rcsOutbound = composeRcsOutbound({
         enabled: rcsEnabled,
@@ -101,8 +100,11 @@ export function composeBackendOperationCapabilities(
         fetch: options.readCloudflareDdnsFetch()
     });
     const faceTime = composeFaceTime({
-        transport: options.faceTimeTransport,
-        logger: options.logger
+        linkCreator: options.faceTimeLinkCreator,
+        callStarter: options.faceTimeCallStarter,
+        callAnswerer: options.faceTimeCallAnswerer,
+        callLeaver: options.faceTimeCallLeaver,
+        idempotency: options.faceTimeIdempotency
     });
 
     return {

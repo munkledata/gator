@@ -10,6 +10,7 @@ const CALENDAR_DAY_COUNTS: Record<Exclude<StatsRangeV1, "all-time">, number> = {
     today: 1,
     "7-days": 7,
     "30-days": 30,
+    "180-days": 180,
     "365-days": 365
 };
 
@@ -53,8 +54,12 @@ export function buildStatsOperations(deps: StatsOperationDeps): Operation[] {
                     range,
                     after,
                     messageCount: snapshot.messageCount,
+                    chatCount: snapshot.chatCount,
+                    handleCount: snapshot.handleCount,
+                    attachmentCount: snapshot.attachmentCount,
                     imageCount: snapshot.imageCount,
                     videoCount: snapshot.videoCount,
+                    locationCount: snapshot.locationCount,
                     topGroup: snapshot.topGroup,
                     bestFriend: snapshot.bestFriend
                 };

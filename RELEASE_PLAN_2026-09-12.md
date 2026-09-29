@@ -1,151 +1,201 @@
-# Gator Release Plan
+# Gator Local Release Plan — Paused
 
 > **Created:** 2026-09-12
-> **Status:** 0 of 3 release gates are complete. Their repository-owned source is complete; hosted
-> enforcement, trusted Apple signing, and final release evidence remain.
-> **Scope:** Production publishing controls, enforced continuous integration, and trusted macOS
-> signing/notarization.
+> **Rewritten by owner decision:** 2026-09-18
+> **Status:** **PAUSED — 0 of 4 release gates complete. Release work is not the current task.**
+> **Scope:** A future production macOS package built, signed, and notarized on the owner's Mac, plus
+> a future Android App Bundle built locally and uploaded manually through Google Play Console.
+
+## Owner decision and boundaries
+
+- Production artifacts will be built on the owner's Mac. GitHub-hosted builds are not required.
+- Uploading is a separate, manual owner action. A build command must never publish automatically.
+- The Android bundle will be uploaded in the Google Play website. Automated EAS or GitHub
+  submission is not required.
+- GitHub Actions may remain as optional reference or verification tooling, but GitHub branch rules,
+  protected environments, hosted attestations, and hosted release runs are not release gates.
+- This plan is intentionally paused. Do not build, sign, notarize, upload, or change release
+  credentials until the owner explicitly resumes release work.
+- These four release gates do not count against the completed remediation plan.
 
 ## Purpose and ownership
 
-This plan owns `REL-01`, `REL-02`, and `CI-03`, moved from
-[`REMEDIATION_PLAN_2026-08-03.md`](REMEDIATION_PLAN_2026-08-03.md) on 2026-09-12. They remain
-mandatory before publishing a production release, but they no longer count toward remediation-plan
-completion. Their IDs are unchanged so historical evidence and cross-references remain valid.
+This plan retains the historical IDs `REL-01`, `CI-03`, `REL-02`, and `RELEASE-05` so existing links
+and evidence remain understandable. It replaces their old GitHub-centered acceptance criteria with
+local-build and manual-upload criteria.
 
-`PKG-06` and `RELEASE-05` remain in the remediation plan because they were not part of this move.
-Coordinate their artifact-provenance and final-workflow evidence with this plan rather than claiming
-either plan independently proves a releasable package.
+The server repository owns the macOS release. The React Native repository remains the authority for
+the Android app and its release history:
 
-Supporting procedures:
+- [`../../bluebubbles-rn/docs/RELEASE_PLAN.md`](../../bluebubbles-rn/docs/RELEASE_PLAN.md)
+- [`../../bluebubbles-rn/RELEASE_CHECKLIST.md`](../../bluebubbles-rn/RELEASE_CHECKLIST.md)
 
-- [`docs/OPERATOR_RUNBOOK.md`](docs/OPERATOR_RUNBOOK.md) — release execution and recovery checklist.
-- [`docs/BUILD_REPRODUCIBILITY.md`](docs/BUILD_REPRODUCIBILITY.md) — reproducible-build requirements.
-- [`docs/LIVE_SECURITY_VALIDATION_2026-09-10.md`](docs/LIVE_SECURITY_VALIDATION_2026-09-10.md) — current
-  ad-hoc-package evidence and explicit signed-package gaps.
+Supporting macOS procedures:
 
-## Release order
+- [`docs/OPERATOR_RUNBOOK.md`](docs/OPERATOR_RUNBOOK.md)
+- [`docs/BUILD_REPRODUCIBILITY.md`](docs/BUILD_REPRODUCIBILITY.md)
+- [`docs/LIVE_SECURITY_VALIDATION_2026-09-10.md`](docs/LIVE_SECURITY_VALIDATION_2026-09-10.md)
 
-1. Finish `CI-03` repository/ruleset and production-environment enforcement.
-2. Prove `REL-01` with controlled failing and clean release-path runs that publish nothing early.
-3. Complete `REL-02` with real Apple credentials and a clean downloaded production candidate.
-4. Use the verified candidate for the related `PKG-06` and `RELEASE-05` evidence still tracked by
-   the remediation plan.
+## Feature boundary
 
-No source push, ordinary `master` update, or locally ad-hoc-signed build is a production release.
+The Private API helper and its dependent features are not permanently abandoned. Their safe
+restoration is tracked in
+[`POST_REMEDIATION_PLAN_2026-09-18.md`](POST_REMEDIATION_PLAN_2026-09-18.md). The exact feature list
+for a production release must be written only after that work establishes what the candidate really
+supports. Release notes must not claim either that those features work or that they are permanently
+retired without fresh candidate evidence and an owner decision.
 
-## Active gates
+## Release order when this plan is resumed
 
-### [ ] REL-01 — Stop releases from bypassing verification — P0, S, [dev]
+1. Choose clean, reviewed commits in both repositories and record their exact commit IDs.
+2. Complete the local verification gate on those exact commits.
+3. Produce and verify the locally signed and notarized macOS candidate.
+4. Produce and verify the locally signed Android App Bundle (`.aab`).
+5. Save checksums and release evidence beside the exact artifacts.
+6. Manually distribute the macOS artifact and manually upload the Android bundle to Google Play
+   Internal Testing. Promotion beyond Internal Testing is a later owner decision.
 
-- First, disable automatic production publishing or reduce the workflow to a non-publishing debug
-  build; this containment does not wait for the replacement CI graph.
-- Change the publish workflow so a push to `master` cannot immediately publish artifacts.
-- Use a version tag or manual approval as the release trigger.
-- Make release jobs depend on the complete CI workflow introduced in CI-03.
-- Add GitHub environment protection for production credentials and prevent parallel releases of the
-  same version.
-- Until REL-02 is complete, label artifacts as development-only and do not publish an unnotarized
-  production build.
+No ordinary `master` update, development build, ad-hoc-signed package, or debug-signed Android
+bundle is a production release.
 
-**Done when:** a deliberately failing CI check prevents publishing; an ordinary `master` push creates
-no release; a protected tag/manual run is the only publishing path.
+## Release gates
 
-**Source reconciliation (updated 2026-08-31):** Production publication remains manual-only. The
-workflow requires a protected stable tag already reachable from the default branch, evaluates the
-complete reusable CI graph at that exact commit, serializes same-ref attempts without cancellation,
-uses the `production` environment for temporary signing/notarization credentials, attests the fixed
-candidate bytes, and creates an explicit-assets-only draft release last. Ordinary `master` pushes
-cannot invoke it. REL-01 is repository-source complete and remains unchecked for enforced required
-checks, protected-tag and environment settings, and controlled failing/clean hosted release-path
-proof; trusted signing and attestation evidence remain REL-02/RELEASE-05.
+### [ ] REL-01 — Keep local production release explicit and non-publishing
 
-**Hosted reconciliation (2026-08-31):** the manual-only trigger and aggregate CI are deployed on the
-default branch. Draft PR `#1` proved a root-test failure propagates through the aggregate CI gate, but
-it did not invoke the manual release workflow or its draft-publication terminal. REL-01 remains
-unchecked for enforced required checks, protected-tag and production-environment settings, and a
-controlled failing release-path proof that no draft or artifact publication occurs.
+When resumed:
 
-### [ ] CI-03 — Make CI and release one enforced graph — P1, M, [dev]
+- Keep ordinary development builds and source updates unable to publish.
+- Add one supported local production command for macOS. It must start from a clean, recorded commit,
+  use an explicit version, build with `--publish never`, and stop on any failed prerequisite.
+- Require a separate, visible owner action to distribute an artifact.
+- Keep production credentials outside the repository and out of build logs.
+- Preserve the existing fail-closed behavior until the supported local command exists.
 
-The required checks must include:
+**Done when:** an ordinary build or `master` update cannot publish anything; the explicit local
+production command creates only local candidate files; a failed check produces no
+production-labelled artifact; and distribution still requires a separate manual action.
 
-- bbd: typecheck, lint, test, build;
-- protocol: typecheck and test;
-- UI: typecheck, lint, unit test, coverage, and build;
-- server: typecheck, lint, build, and packaging smoke test;
-- RCS: format/vet where applicable, Go test, `govulncheck`, and the 9-test Python direct runner;
-- root script tests, dependency integrity, and secret scanning; and
-- Playwright admin smoke tests in a separate deterministic job.
+**Current state:** paused. `npm run release` intentionally stops, which is the safe behavior. The
+existing `npm run build` and packaging-smoke commands are development/ad-hoc paths, not production
+release commands.
 
-Update branch protection so these checks are required. Release must `need` the same verified commit,
-not rerun an unrelated subset.
+### [ ] CI-03 — Verify the exact local candidates
 
-**Done when:** intentionally failing each workspace blocks merge and publish, then the complete clean
-matrix passes on Node 24.
+When resumed:
 
-**Source reconciliation (2026-08-29):** The five substantive jobs already feed one fail-closed
-`Required CI gate`. CI is now reusable by the manual release workflow at the exact selected ref, and
-the nonpublishing package job rejects a non-ARM64 macOS host or Node runtime before installation or
-build work. CI-03 is repository-source complete and remains unchecked for owner-side branch/ruleset
-enforcement, protection of the referenced production environment, clean and intentionally failing
-hosted runs, timing/runner evidence, and final Node 24 aggregate verification.
+- Run the repository's required checks against the same clean commit used to build each candidate.
+- Use the repository-pinned Node version and locked dependencies.
+- For the server, cover the existing workspace checks, secret scan, native-artifact checks, package
+  verifier, and the small release smoke set required by the operator runbook.
+- For Android, run the React Native release preflight, type/lint checks required by its release
+  checklist, and the existing bundle artifact guard against the final `.aab`.
+- Save a short local record containing commit IDs, versions, tool versions, checks run, results, and
+  artifact hashes.
 
-**Hosted reconciliation (2026-08-31):** clean default-branch runs now pass the complete Node 24 graph,
-including the ARM64 package-equivalence and aggregate gates. Disposable draft PR `#1` proved that a
-named root-test failure reaches the hosted Node job and makes `Required CI gate` fail while every
-other substantive result is exact success. CI-03 remains unchecked for enforced branch/ruleset and
-production-environment protection, plus the literal each-workspace merge-and-publish blocking proof.
+This gate does not require GitHub branch protection or a hosted CI run. Local evidence for the exact
+candidate is the authority.
 
-### [ ] REL-02 — Add trusted production signing and contain local-development signing — P0, L, [network/owner/prod-mac]
+**Done when:** all required checks pass on the exact clean commits and the saved record identifies
+the exact artifacts they verified. A deliberately broken candidate must be rejected by the relevant
+artifact guard before release work is considered complete.
 
-- Keep `setup-signing.sh` only as an explicitly local-development helper for stable TCC/privacy
-  grants; it is not a production signer and must never be used to publish artifacts.
-- Remove/revoke the existing stable self-signed identity, unencrypted raw key, P12, and dedicated
-  keychain after the trusted replacement and rollback artifact are verified.
-- If a development helper remains, use a protected ephemeral auto-locking keychain, random secrets,
-  no exported plaintext private key, no broad codesign ACL, and no promise that TCC grants persist
-  across builds.
-- Use a protected Apple Developer ID identity in CI, a temporary locking keychain, hardened runtime,
-  timestamping, notarization, and stapling.
-- Remove the ad-hoc production fallback, enable DMG signing, and stop clearing quarantine in the
-  installer.
-- Turn `asar` on for packaging hygiene, unpacking only native modules/resources that require it; do
-  not treat ASAR itself as a security boundary.
-- Audit and minimize entitlements, especially disabled library validation and automation/privacy
-  grants.
-- Install the production app as root-owned and non-writable by the service account.
-- Document credential rotation and emergency certificate revocation.
+**Current state:** paused. Repository checks and much of the verification machinery already exist;
+the future work is to connect them to the supported local release commands and preserve the results.
 
-**Done when:** `codesign --verify --deep --strict --verbose=2`, `spctl --assess --type execute`, and
-`xcrun stapler validate` pass on a clean downloaded artifact; Gatekeeper accepts it without clearing
-quarantine; changing a byte invalidates verification; the runtime account cannot modify the installed
-bundle; the retired identity/key material is absent; the dev helper cannot produce a reusable
-unencrypted identity with broad signing authority.
+### [ ] REL-02 — Build, sign, notarize, and verify macOS locally
 
-**Source reconciliation (2026-08-29):** All owner-independent production source, configuration, and
-operator guidance above is complete. The old reusable development signer is retired from repository
-source rather than retained; local builds are explicit ad-hoc/nonpublishing artifacts. The manual
-protected-tag path has exact Developer ID signing, scoped entitlements, final app and DMG
-notarization/stapling, bounded ASAR admission, and a root-owned/user-immutable reversible installer
-that does not clear quarantine. The checkbox remains open for real protected-environment/Apple
-credentials, a clean downloaded artifact and tamper/Gatekeeper run, the production-like install and
-rollback drill, and delayed owner removal of old machine-local identity material after rollback
-retention permits it.
+When resumed:
 
-## Current blockers
+- Turn the secure signing stages already represented in the repository into a supported local
+  wrapper instead of relying on the GitHub workflow.
+- Import the Developer ID certificate and notarization key only into a temporary, auto-locking
+  Keychain. Use a random password, select the exact certificate, grant no broad signing access,
+  restore the original Keychain search list, and remove temporary credentials on success or failure.
+- Build ARM64 with the hardened runtime and minimum required entitlements; sign the app and DMG;
+  notarize and staple both as required.
+- Run the production package verifier and validate the signature, Team ID, Gatekeeper acceptance,
+  notarization ticket, sealed native manifest, exact native payload paths and hashes, and
+  corresponding RCS source.
+- Install the candidate through the trusted installer and complete only the exact-candidate checks
+  carried by `SEC-13`, `PKG-06`, and `LIVE-01`.
+- Keep the installed app root-owned and non-writable by the service account.
 
-As last verified on 2026-09-10:
+**Done when:** `codesign --verify --deep --strict --verbose=2`, Gatekeeper assessment, and stapler
+validation pass on the final local artifact; changing a byte invalidates verification; temporary
+credentials are gone; the trusted installer accepts the unchanged artifact; and the required
+exact-candidate runtime checks pass.
 
-- The repository's hosting/plan configuration did not provide the enforced branch/ruleset and
-  protected-environment proof required by `CI-03` and `REL-01`.
-- `REL-02` requires the owner's Apple Developer ID credentials and a clean downloaded candidate;
-  the current ad-hoc package cannot satisfy it.
-- Machine-local legacy signing material must not be removed until the trusted replacement and its
-  rollback artifact have been verified.
+**Current state:** paused. The repository has the signing, notarization, verification, evidence, and
+installer building blocks, but it does not yet have a supported local production wrapper. No current
+ad-hoc package satisfies this gate. A known blocker must be resolved when release work resumes: the
+Developer-ID packaging path re-signs the nested Messages helper and therefore changes its bytes and
+possibly its size, while runtime admission currently requires the original Apple Development-signed
+source artifact's exact hash and size. Those transformed production bytes would fail closed with
+`PROVENANCE_UNTRUSTED`. The future release policy must authenticate both the reviewed source artifact
+and the explicitly reviewed signing transformation/final helper identity; do not weaken the current
+byte-identity check merely to make packaging pass.
 
-## Historical evidence
+### [ ] RELEASE-05 — Produce local evidence and distribute manually
 
-Detailed implementation batches and dated hosted checks remain in the remediation plan as historical
-evidence. Counts in those dated sections describe the former 70-item combined ledger. This release
-plan is the current authority for the three gate statuses from 2026-09-12 onward.
+#### macOS evidence
+
+When resumed, keep these files together for the exact final candidate:
+
+- signed and notarized DMG;
+- SHA-256 checksums;
+- CycloneDX software bill of materials (SBOM—a dependency inventory);
+- signed-native manifest and build metadata;
+- release-evidence record; and
+- corresponding RCS source archive required by the project's licence obligations.
+
+A GitHub attestation is optional and is not required for a locally produced release.
+
+#### Android local build and manual Google Play upload
+
+When resumed:
+
+- Build from a clean, isolated React Native worktree using its pinned Node version.
+- Generate the native Android project with Expo prebuild using the real Firebase configuration,
+  Maps key, and intended CPU architecture.
+- Configure a locally controlled version name and a `versionCode` greater than the highest code
+  already accepted by Google Play.
+- Sign the release bundle with the registered Play upload key, stored outside Git. Verify the
+  signing-certificate fingerprint before upload.
+- Build the release `.aab` locally with Gradle, run the existing artifact guard, and record its
+  SHA-256 hash.
+- Upload that exact `.aab` manually in Google Play Console, beginning with Internal Testing. Review
+  Google's warnings and release notes before manually starting the rollout.
+- Do not run `eas build`, `eas submit`, or a GitHub build as part of this owner-selected path.
+
+The generated Android project currently signs a direct release build with a debug key and starts at
+an unusable low `versionCode`; therefore, running Gradle directly today does **not** produce a
+Play-ready bundle. The future local release implementation must add safe upload-key signing and
+local version control first. If the existing registered upload key cannot be recovered securely, the
+owner must request an upload-key reset in Google Play before a locally generated replacement can be
+used.
+
+**Done when:** both final artifacts have verified signatures and hashes; macOS evidence is complete;
+the Android bundle has the expected package ID, higher version code, registered upload certificate,
+and artifact-guard result; and only the owner manually distributes/uploads the exact verified files.
+
+**Current state:** paused. The Android repository has useful release checks, but its existing release
+runner depends on EAS for versioning/signing data and submission. A fully local/manual path still
+needs to be implemented and verified before use.
+
+## Inputs needed only when release work resumes
+
+- Clean, reviewed and committed source in both repositories.
+- Apple Developer ID and notarization credentials for the macOS candidate.
+- The registered Google Play upload key, or an owner-approved Play upload-key reset.
+- Final local version numbers and release notes based on the completed feature set.
+- An explicit owner decision to resume this plan and, later, a separate decision to upload or
+  distribute each artifact.
+
+None of these inputs blocks current non-release work because this plan is paused.
+
+## Historical note
+
+The previous version of this file centered the four gates on GitHub Actions, protected hosting
+settings, and hosted attestations. That history remains available in Git. Existing hosted workflows
+may remain fail-closed and may be reused as implementation references, but their execution and
+hosting configuration are no longer requirements for this local-release plan.

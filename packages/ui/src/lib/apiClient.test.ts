@@ -9,11 +9,14 @@ import {
     invoke
 } from "./apiClient";
 
-const { ioMock, fakeSocket } = vi.hoisted(() => {
+const { ioMock, fakeSocket, socketModuleLoaded } = vi.hoisted(() => {
     const fakeSocket = { on: vi.fn(), off: vi.fn(), emit: vi.fn(), connected: true };
-    return { ioMock: vi.fn(() => fakeSocket), fakeSocket };
+    return { ioMock: vi.fn(() => fakeSocket), fakeSocket, socketModuleLoaded: vi.fn() };
 });
-vi.mock("socket.io-client", () => ({ io: ioMock }));
+vi.mock("socket.io-client", () => {
+    socketModuleLoaded();
+    return { io: ioMock };
+});
 
 function envelopeResponse(body: unknown, status = 200): Response {
     return new Response(JSON.stringify(body), {
@@ -38,10 +41,7 @@ function installBridge() {
 
 // Runtime rejection tests intentionally cross the typed shell boundary with unsupported strings,
 // while the production overloads remain closed to reviewed channels and their exact inputs.
-const invokeUntrustedForTest = invoke as unknown as (
-    channel: string,
-    data?: unknown
-) => Promise<unknown>;
+const invokeUntrustedForTest = invoke as unknown as (channel: string, data?: unknown) => Promise<unknown>;
 
 const exactShellCase = (channel: (typeof SHELL_CHANNEL_VALUES)[number]) => {
     switch (channel) {
@@ -113,18 +113,20 @@ describe("closed privilege inventories", () => {
         expect(PRIVILEGED_ROUTE_PATTERNS).toContain("POST /api/v1/admin/findmy/keys/import");
         expect(PRIVILEGED_ROUTE_PATTERNS).toContain("POST /api/v1/admin/private-api/reinject");
         expect(PRIVILEGED_ROUTE_PATTERNS).toContain("POST /api/v1/admin/devices/remove");
-        expect(PRIVILEGED_ROUTE_PATTERNS)
-            .toContain("POST /api/v1/admin/system/auto-start/reconcile");
-        expect(PRIVILEGED_ROUTE_PATTERNS)
-            .toContain("POST /api/v1/admin/system/keep-awake/reconcile");
+        expect(PRIVILEGED_ROUTE_PATTERNS).toContain("POST /api/v1/admin/system/auto-start/reconcile");
+        expect(PRIVILEGED_ROUTE_PATTERNS).toContain("POST /api/v1/admin/system/keep-awake/reconcile");
         expect(PRIVILEGED_ROUTE_PATTERNS).toContain("POST /api/v1/admin/network/zrok/start");
 
-        const lookupPatterns = Object.entries(PRIVILEGED_ROUTE_SUFFIXES).flatMap(
-            ([method, [admin, other]]) => [
-                ...admin.split(" ").filter(Boolean).map(path => `${method} /api/v1/admin/${path}`),
-                ...other.split(" ").filter(Boolean).map(path => `${method} /api/v1/${path}`)
-            ]
-        );
+        const lookupPatterns = Object.entries(PRIVILEGED_ROUTE_SUFFIXES).flatMap(([method, [admin, other]]) => [
+            ...admin
+                .split(" ")
+                .filter(Boolean)
+                .map(path => `${method} /api/v1/admin/${path}`),
+            ...other
+                .split(" ")
+                .filter(Boolean)
+                .map(path => `${method} /api/v1/${path}`)
+        ]);
         lookupPatterns.push("PUT /api/v1/webhook/:id", "DELETE /api/v1/webhook/:id");
         expect(new Set(lookupPatterns)).toEqual(new Set(PRIVILEGED_ROUTE_PATTERNS));
         expect(Object.isFrozen(PRIVILEGED_ROUTE_SUFFIXES)).toBe(true);
@@ -159,9 +161,7 @@ describe("shell-only invoke compatibility", () => {
         const fetchMock = vi.fn();
         vi.stubGlobal("fetch", fetchMock);
 
-        await expect(invokeUntrustedForTest("get-env")).rejects.toThrow(
-            "renderer command is not supported"
-        );
+        await expect(invokeUntrustedForTest("get-env")).rejects.toThrow("renderer command is not supported");
         expect(Object.keys(bridge)).not.toContain("adminCommand");
         expect(fetchMock).not.toHaveBeenCalled();
     });
@@ -176,16 +176,17 @@ describe("shell-only invoke compatibility", () => {
                 error: { message: "local admin required", type: "local_admin_required" }
             }
         });
-        const error = await apiClient.request(
-            "DELETE",
-            "/api/v1/admin/notifications/fcm/service-account"
-        ).catch(reason => reason);
-        expect(error).toEqual(expect.objectContaining<ApiError>({
-            name: "ApiError",
-            message: "local admin required",
-            status: 403,
-            type: "local_admin_required"
-        }));
+        const error = await apiClient
+            .request("DELETE", "/api/v1/admin/notifications/fcm/service-account")
+            .catch(reason => reason);
+        expect(error).toEqual(
+            expect.objectContaining<ApiError>({
+                name: "ApiError",
+                message: "local admin required",
+                status: 403,
+                type: "local_admin_required"
+            })
+        );
     });
 });
 
@@ -196,14 +197,10 @@ describe("REST transport", () => {
         vi.stubGlobal("fetch", fetchMock);
         const input = { email: "owner@example.test", domain: "bb.example.test", staging: false };
 
-        await expect(
-            apiClient.request("POST", "/api/v1/admin/tls/letsencrypt/issue", input)
-        ).resolves.toEqual({ allowed: true });
-        expect(bridge.adminRoute).toHaveBeenCalledExactlyOnceWith(
-            "POST",
-            "/api/v1/admin/tls/letsencrypt/issue",
-            input
-        );
+        await expect(apiClient.request("POST", "/api/v1/admin/tls/letsencrypt/issue", input)).resolves.toEqual({
+            allowed: true
+        });
+        expect(bridge.adminRoute).toHaveBeenCalledExactlyOnceWith("POST", "/api/v1/admin/tls/letsencrypt/issue", input);
         expect(fetchMock).not.toHaveBeenCalled();
     });
 
@@ -212,21 +209,17 @@ describe("REST transport", () => {
         const fetchMock = vi.fn();
         vi.stubGlobal("fetch", fetchMock);
 
-        await expect(
-            apiClient.request("POST", "/api/v1/admin/private-api/reinject", {})
-        ).resolves.toEqual({ allowed: true });
-        expect(bridge.adminRoute).toHaveBeenCalledExactlyOnceWith(
-            "POST",
-            "/api/v1/admin/private-api/reinject",
-            {}
-        );
+        await expect(apiClient.request("POST", "/api/v1/admin/private-api/reinject", {})).resolves.toEqual({
+            allowed: true
+        });
+        expect(bridge.adminRoute).toHaveBeenCalledExactlyOnceWith("POST", "/api/v1/admin/private-api/reinject", {});
         expect(fetchMock).not.toHaveBeenCalled();
     });
 
     it("keeps an ordinary route on same-origin fetch with no body or credential for GET", async () => {
-        const fetchMock = vi.fn().mockResolvedValue(
-            envelopeResponse({ status: 200, message: "OK", data: { messages: [] } })
-        );
+        const fetchMock = vi
+            .fn()
+            .mockResolvedValue(envelopeResponse({ status: 200, message: "OK", data: { messages: [] } }));
         vi.stubGlobal("fetch", fetchMock);
 
         await apiClient.request("GET", "/api/v1/chat/query");
@@ -237,9 +230,9 @@ describe("REST transport", () => {
 
     it("keeps the public-IP admin-prefix read on ordinary authenticated fetch", async () => {
         const bridge = installBridge();
-        const fetchMock = vi.fn().mockResolvedValue(
-            envelopeResponse({ status: 200, message: "OK", data: { ip: "8.8.8.8" } })
-        );
+        const fetchMock = vi
+            .fn()
+            .mockResolvedValue(envelopeResponse({ status: 200, message: "OK", data: { ip: "8.8.8.8" } }));
         vi.stubGlobal("fetch", fetchMock);
 
         await expect(apiClient.request("GET", "/api/v1/admin/network/public-ip")).resolves.toEqual({
@@ -277,15 +270,18 @@ describe("REST transport", () => {
     it.each([
         ["Auto Start", "/api/v1/admin/system/auto-start/reconcile"],
         ["keep-awake", "/api/v1/admin/system/keep-awake/reconcile"]
-    ] as const)("routes exact empty-body %s reconciliation through the local-admin bridge", async (_name, routePath) => {
-        const bridge = installBridge();
-        const fetchMock = vi.fn();
-        vi.stubGlobal("fetch", fetchMock);
+    ] as const)(
+        "routes exact empty-body %s reconciliation through the local-admin bridge",
+        async (_name, routePath) => {
+            const bridge = installBridge();
+            const fetchMock = vi.fn();
+            vi.stubGlobal("fetch", fetchMock);
 
-        await expect(apiClient.request("POST", routePath, {})).resolves.toEqual({ allowed: true });
-        expect(bridge.adminRoute).toHaveBeenCalledExactlyOnceWith("POST", routePath, {});
-        expect(fetchMock).not.toHaveBeenCalled();
-    });
+            await expect(apiClient.request("POST", routePath, {})).resolves.toEqual({ allowed: true });
+            expect(bridge.adminRoute).toHaveBeenCalledExactlyOnceWith("POST", routePath, {});
+            expect(fetchMock).not.toHaveBeenCalled();
+        }
+    );
 
     it.each([
         ["GET", "/api/v1/admin/system/auto-start/reconcile"],
@@ -300,9 +296,11 @@ describe("REST transport", () => {
         ["POST", "/api/v1/admin/system/keep-awake/reconcile/now"]
     ] as const)("does not bridge no-input reconcile variant %s %s", async (method, routePath) => {
         const bridge = installBridge();
-        const fetchMock = vi.fn().mockResolvedValue(
-            envelopeResponse({ status: 403, message: "Forbidden", error: { message: "denied" } }, 403)
-        );
+        const fetchMock = vi
+            .fn()
+            .mockResolvedValue(
+                envelopeResponse({ status: 403, message: "Forbidden", error: { message: "denied" } }, 403)
+            );
         vi.stubGlobal("fetch", fetchMock);
 
         await expect(apiClient.request(method, routePath, {})).rejects.toThrow("denied");
@@ -317,9 +315,11 @@ describe("REST transport", () => {
         ["POST", "/api/v1/admin/devices/remove/device-id"]
     ] as const)("does not bridge an individual-device removal near miss: %s %s", async (method, routePath) => {
         const bridge = installBridge();
-        const fetchMock = vi.fn().mockResolvedValue(
-            envelopeResponse({ status: 403, message: "Forbidden", error: { message: "denied" } }, 403)
-        );
+        const fetchMock = vi
+            .fn()
+            .mockResolvedValue(
+                envelopeResponse({ status: 403, message: "Forbidden", error: { message: "denied" } }, 403)
+            );
         vi.stubGlobal("fetch", fetchMock);
 
         await expect(apiClient.request(method, routePath, {})).rejects.toThrow("denied");
@@ -328,9 +328,11 @@ describe("REST transport", () => {
 
     it("does not bridge a same-origin absolute individual-device removal URL", async () => {
         const bridge = installBridge();
-        const fetchMock = vi.fn().mockResolvedValue(
-            envelopeResponse({ status: 403, message: "Forbidden", error: { message: "denied" } }, 403)
-        );
+        const fetchMock = vi
+            .fn()
+            .mockResolvedValue(
+                envelopeResponse({ status: 403, message: "Forbidden", error: { message: "denied" } }, 403)
+            );
         vi.stubGlobal("fetch", fetchMock);
         const routePath = "/api/v1/admin/devices/remove";
 
@@ -345,22 +347,21 @@ describe("REST transport", () => {
         ["PUT", "/api/v1/"]
     ] as const)("does not bridge an empty compact-lookup bucket: %s %s", async (method, routePath) => {
         const bridge = installBridge();
-        const fetchMock = vi.fn().mockResolvedValue(
-            envelopeResponse({ status: 403, message: "Forbidden", error: { message: "denied" } }, 403)
-        );
+        const fetchMock = vi
+            .fn()
+            .mockResolvedValue(
+                envelopeResponse({ status: 403, message: "Forbidden", error: { message: "denied" } }, 403)
+            );
         vi.stubGlobal("fetch", fetchMock);
 
         await expect(apiClient.request(method, routePath)).rejects.toThrow("denied");
         const hasJsonBody = method === "PUT";
-        expect(fetchMock).toHaveBeenCalledExactlyOnceWith(
-            new URL(routePath, window.location.origin).toString(),
-            {
-                method,
-                headers: hasJsonBody ? { "Content-Type": "application/json" } : {},
-                redirect: "error",
-                ...(hasJsonBody ? { body: "{}" } : {})
-            }
-        );
+        expect(fetchMock).toHaveBeenCalledExactlyOnceWith(new URL(routePath, window.location.origin).toString(), {
+            method,
+            headers: hasJsonBody ? { "Content-Type": "application/json" } : {},
+            redirect: "error",
+            ...(hasJsonBody ? { body: "{}" } : {})
+        });
         expect(bridge.adminRoute).not.toHaveBeenCalled();
     });
 
@@ -371,35 +372,39 @@ describe("REST transport", () => {
         "/api/v1/admin/system/auto-start/%2e%2e/keep-awake/reconcile"
     ])("does not bridge a reconcile path that canonicalizes to an allowlisted route: %s", async routePath => {
         const bridge = installBridge();
-        const fetchMock = vi.fn().mockResolvedValue(
-            envelopeResponse({ status: 403, message: "Forbidden", error: { message: "denied" } }, 403)
-        );
+        const fetchMock = vi
+            .fn()
+            .mockResolvedValue(
+                envelopeResponse({ status: 403, message: "Forbidden", error: { message: "denied" } }, 403)
+            );
         vi.stubGlobal("fetch", fetchMock);
 
         await expect(apiClient.request("POST", routePath, {})).rejects.toThrow("denied");
         expect(bridge.adminRoute).not.toHaveBeenCalled();
     });
 
-    it.each([
-        "/api/v1/admin/system/auto-start/reconcile",
-        "/api/v1/admin/system/keep-awake/reconcile"
-    ])("does not bridge a same-origin absolute reconcile URL: %s", async routePath => {
-        const bridge = installBridge();
-        const fetchMock = vi.fn().mockResolvedValue(
-            envelopeResponse({ status: 403, message: "Forbidden", error: { message: "denied" } }, 403)
-        );
-        vi.stubGlobal("fetch", fetchMock);
+    it.each(["/api/v1/admin/system/auto-start/reconcile", "/api/v1/admin/system/keep-awake/reconcile"])(
+        "does not bridge a same-origin absolute reconcile URL: %s",
+        async routePath => {
+            const bridge = installBridge();
+            const fetchMock = vi
+                .fn()
+                .mockResolvedValue(
+                    envelopeResponse({ status: 403, message: "Forbidden", error: { message: "denied" } }, 403)
+                );
+            vi.stubGlobal("fetch", fetchMock);
 
-        await expect(
-            apiClient.request("POST", new URL(routePath, window.location.origin).toString(), {})
-        ).rejects.toThrow("denied");
-        expect(bridge.adminRoute).not.toHaveBeenCalled();
-    });
+            await expect(
+                apiClient.request("POST", new URL(routePath, window.location.origin).toString(), {})
+            ).rejects.toThrow("denied");
+            expect(bridge.adminRoute).not.toHaveBeenCalled();
+        }
+    );
 
     it("serializes an ordinary POST body without adding a credential", async () => {
-        const fetchMock = vi.fn().mockResolvedValue(
-            envelopeResponse({ status: 200, message: "OK", data: { scheduled: true } })
-        );
+        const fetchMock = vi
+            .fn()
+            .mockResolvedValue(envelopeResponse({ status: 200, message: "OK", data: { scheduled: true } }));
         vi.stubGlobal("fetch", fetchMock);
 
         await apiClient.request("POST", "/api/v1/scheduled-message", { text: "hello" });
@@ -408,32 +413,34 @@ describe("REST transport", () => {
         expect(JSON.parse(init.body)).toEqual({ text: "hello" });
     });
 
-    it.each(PRIVILEGED_ROUTE_PATTERNS.filter(pattern =>
-        pattern !== "GET /api/v1/openapi.json" &&
-        pattern !== "POST /api/v1/admin/system/auto-start/reconcile" &&
-        pattern !== "POST /api/v1/admin/system/keep-awake/reconcile"
-    ))(
-        "routes reviewed local-admin endpoint %s through preload",
-        async pattern => {
-            const bridge = installBridge();
-            const fetchMock = vi.fn();
-            vi.stubGlobal("fetch", fetchMock);
-            const separator = pattern.indexOf(" ");
-            const method = pattern.slice(0, separator) as "GET" | "POST" | "PUT" | "DELETE";
-            const routePath = pattern.slice(separator + 1).replace(":id", "842b9cf8-4278-4ed1-98d8-c085bdb7874e");
-            const data = method === "POST" || method === "PUT" ? { value: true } : undefined;
+    it.each(
+        PRIVILEGED_ROUTE_PATTERNS.filter(
+            pattern =>
+                pattern !== "GET /api/v1/openapi.json" &&
+                pattern !== "POST /api/v1/admin/system/auto-start/reconcile" &&
+                pattern !== "POST /api/v1/admin/system/keep-awake/reconcile"
+        )
+    )("routes reviewed local-admin endpoint %s through preload", async pattern => {
+        const bridge = installBridge();
+        const fetchMock = vi.fn();
+        vi.stubGlobal("fetch", fetchMock);
+        const separator = pattern.indexOf(" ");
+        const method = pattern.slice(0, separator) as "GET" | "POST" | "PUT" | "DELETE";
+        const routePath = pattern.slice(separator + 1).replace(":id", "842b9cf8-4278-4ed1-98d8-c085bdb7874e");
+        const data = method === "POST" || method === "PUT" ? { value: true } : undefined;
 
-            await expect(apiClient.request(method, routePath, data)).resolves.toEqual({ allowed: true });
-            expect(bridge.adminRoute).toHaveBeenCalledWith(method, routePath, data);
-            expect(fetchMock).not.toHaveBeenCalled();
-        }
-    );
+        await expect(apiClient.request(method, routePath, data)).resolves.toEqual({ allowed: true });
+        expect(bridge.adminRoute).toHaveBeenCalledWith(method, routePath, data);
+        expect(fetchMock).not.toHaveBeenCalled();
+    });
 
     it("does not send an encoded path-separator webhook ID through the privileged bridge", async () => {
         const bridge = installBridge();
-        const fetchMock = vi.fn().mockResolvedValue(
-            envelopeResponse({ status: 403, message: "Forbidden", error: { message: "denied" } }, 403)
-        );
+        const fetchMock = vi
+            .fn()
+            .mockResolvedValue(
+                envelopeResponse({ status: 403, message: "Forbidden", error: { message: "denied" } }, 403)
+            );
         vi.stubGlobal("fetch", fetchMock);
         await expect(apiClient.request("DELETE", "/api/v1/webhook/hook%2Fid")).rejects.toThrow("denied");
         expect(bridge.adminRoute).not.toHaveBeenCalled();
@@ -463,19 +470,16 @@ describe("REST transport", () => {
         "https://attacker.example/api/v1/rcs/status",
         "//attacker.example/api/v1/rcs/status",
         `http://user@${window.location.host}/api/v1/rcs/status`
-    ])(
-        "rejects an off-origin route before either transport sees it: %s",
-        async routePath => {
-            const bridge = installBridge();
-            const fetchMock = vi.fn();
-            vi.stubGlobal("fetch", fetchMock);
-            await expect(apiClient.request("GET", routePath)).rejects.toThrow(
-                "API paths must stay on the configured daemon origin"
-            );
-            expect(bridge.adminRoute).not.toHaveBeenCalled();
-            expect(fetchMock).not.toHaveBeenCalled();
-        }
-    );
+    ])("rejects an off-origin route before either transport sees it: %s", async routePath => {
+        const bridge = installBridge();
+        const fetchMock = vi.fn();
+        vi.stubGlobal("fetch", fetchMock);
+        await expect(apiClient.request("GET", routePath)).rejects.toThrow(
+            "API paths must stay on the configured daemon origin"
+        );
+        expect(bridge.adminRoute).not.toHaveBeenCalled();
+        expect(fetchMock).not.toHaveBeenCalled();
+    });
 });
 
 describe("generic envelope runtime boundary", () => {
@@ -483,151 +487,243 @@ describe("generic envelope runtime boundary", () => {
 
     it.each(ENVELOPE_TRANSPORTS)("accepts valid frozen envelopes over %s", async transport => {
         const additiveReads = { top: 0, error: 0, metadata: 0 };
-        const metadata = Object.defineProperty(
-            { offset: -1, limit: 25, total: 50, count: 2 },
-            "futureMetadata",
-            { enumerable: true, get: () => { additiveReads.metadata += 1; return privateCanary; } }
-        );
+        const metadata = Object.defineProperty({ offset: -1, limit: 25, total: 50, count: 2 }, "futureMetadata", {
+            enumerable: true,
+            get: () => {
+                additiveReads.metadata += 1;
+                return privateCanary;
+            }
+        });
         const success = Object.defineProperty(
             { status: 200, message: "Success", data: { value: "ok" }, metadata },
             "futureEnvelope",
-            { enumerable: true, get: () => { additiveReads.top += 1; return privateCanary; } }
+            {
+                enumerable: true,
+                get: () => {
+                    additiveReads.top += 1;
+                    return privateCanary;
+                }
+            }
         );
         await expect(requestEnvelope(transport, success)).resolves.toEqual({ value: "ok" });
-        await expect(requestEnvelope(transport, {
-            status: 201,
-            message: "Created",
-            data: { value: "created" }
-        }, 201)).resolves.toEqual({ value: "created" });
+        await expect(
+            requestEnvelope(
+                transport,
+                {
+                    status: 201,
+                    message: "Created",
+                    data: { value: "created" }
+                },
+                201
+            )
+        ).resolves.toEqual({ value: "created" });
 
-        const error = Object.defineProperty({
-            message: "retry later",
-            type: "temporarily_unavailable",
-            retryable: true,
-            requestId: "request-1"
-        }, "futureError", {
-            enumerable: true,
-            get: () => { additiveReads.error += 1; return privateCanary; }
-        });
-        await expect(requestEnvelope(transport, {
-            status: 503,
-            message: "Service Unavailable",
-            error
-        }, 503)).rejects.toEqual(expect.objectContaining<ApiError>({
-            name: "ApiError",
-            message: "retry later",
-            status: 503,
-            type: "temporarily_unavailable"
-        }));
-        await expect(requestEnvelope(transport, {
-            status: 403,
-            message: "Forbidden"
-        }, 403)).rejects.toEqual(expect.objectContaining<ApiError>({
-            name: "ApiError",
-            message: "Forbidden",
-            status: 403
-        }));
+        const error = Object.defineProperty(
+            {
+                message: "retry later",
+                type: "temporarily_unavailable",
+                retryable: true,
+                requestId: "request-1"
+            },
+            "futureError",
+            {
+                enumerable: true,
+                get: () => {
+                    additiveReads.error += 1;
+                    return privateCanary;
+                }
+            }
+        );
+        await expect(
+            requestEnvelope(
+                transport,
+                {
+                    status: 503,
+                    message: "Service Unavailable",
+                    error
+                },
+                503
+            )
+        ).rejects.toEqual(
+            expect.objectContaining<ApiError>({
+                name: "ApiError",
+                message: "retry later",
+                status: 503,
+                type: "temporarily_unavailable"
+            })
+        );
+        await expect(
+            requestEnvelope(
+                transport,
+                {
+                    status: 403,
+                    message: "Forbidden"
+                },
+                403
+            )
+        ).rejects.toEqual(
+            expect.objectContaining<ApiError>({
+                name: "ApiError",
+                message: "Forbidden",
+                status: 403
+            })
+        );
         expect(additiveReads).toEqual({ top: 0, error: 0, metadata: 0 });
     });
 
     it.each(ENVELOPE_TRANSPORTS)("preserves HTTP-versus-envelope error precedence over %s", async transport => {
-        await expect(requestEnvelope(transport, {
-            status: 200,
-            message: "Gateway failure",
-            data: { ignored: true }
-        }, 503)).rejects.toEqual(expect.objectContaining<ApiError>({
-            name: "ApiError",
-            message: "Gateway failure",
-            status: 503
-        }));
-        await expect(requestEnvelope(transport, {
-            status: 503,
-            message: "Service Unavailable",
-            error: { message: "daemon failure" }
-        })).rejects.toEqual(expect.objectContaining<ApiError>({
-            name: "ApiError",
-            message: "daemon failure",
-            status: 503
-        }));
+        await expect(
+            requestEnvelope(
+                transport,
+                {
+                    status: 200,
+                    message: "Gateway failure",
+                    data: { ignored: true }
+                },
+                503
+            )
+        ).rejects.toEqual(
+            expect.objectContaining<ApiError>({
+                name: "ApiError",
+                message: "Gateway failure",
+                status: 503
+            })
+        );
+        await expect(
+            requestEnvelope(transport, {
+                status: 503,
+                message: "Service Unavailable",
+                error: { message: "daemon failure" }
+            })
+        ).rejects.toEqual(
+            expect.objectContaining<ApiError>({
+                name: "ApiError",
+                message: "daemon failure",
+                status: 503
+            })
+        );
     });
 
     const invalidEnvelopes: ReadonlyArray<readonly [string, () => unknown]> = [
         ["null", () => null],
         ["array", () => []],
         ["non-plain top level", () => new Date()],
-        ["inherited required field", () => Object.assign(Object.create({ status: 200 }), {
-            message: "Success",
-            data: null
-        })],
+        [
+            "inherited required field",
+            () =>
+                Object.assign(Object.create({ status: 200 }), {
+                    message: "Success",
+                    data: null
+                })
+        ],
         ["unknown status", () => ({ status: 299, message: "Success", data: null })],
         ["string status", () => ({ status: "200", message: "Success", data: null })],
         ["missing message", () => ({ status: 200, data: null })],
         ["non-string message", () => ({ status: 200, message: 1, data: null })],
-        ["accessor data", () => Object.defineProperty(
-            { status: 200, message: "Success" },
-            "data",
-            { enumerable: true, get: () => { throw new Error(privateCanary); } }
-        )],
+        [
+            "accessor data",
+            () =>
+                Object.defineProperty({ status: 200, message: "Success" }, "data", {
+                    enumerable: true,
+                    get: () => {
+                        throw new Error(privateCanary);
+                    }
+                })
+        ],
         ["undefined error", () => ({ status: 500, message: "Server Error", error: undefined })],
         ["array error", () => ({ status: 500, message: "Server Error", error: [] })],
         ["missing error message", () => ({ status: 500, message: "Server Error", error: {} })],
-        ["non-string error message", () => ({
-            status: 500,
-            message: "Server Error",
-            error: { message: 1 }
-        })],
-        ["non-string error type", () => ({
-            status: 500,
-            message: "Server Error",
-            error: { message: "failed", type: 1 }
-        })],
-        ["non-boolean retryable", () => ({
-            status: 500,
-            message: "Server Error",
-            error: { message: "failed", retryable: "yes" }
-        })],
-        ["non-string request ID", () => ({
-            status: 500,
-            message: "Server Error",
-            error: { message: "failed", requestId: 1 }
-        })],
+        [
+            "non-string error message",
+            () => ({
+                status: 500,
+                message: "Server Error",
+                error: { message: 1 }
+            })
+        ],
+        [
+            "non-string error type",
+            () => ({
+                status: 500,
+                message: "Server Error",
+                error: { message: "failed", type: 1 }
+            })
+        ],
+        [
+            "non-boolean retryable",
+            () => ({
+                status: 500,
+                message: "Server Error",
+                error: { message: "failed", retryable: "yes" }
+            })
+        ],
+        [
+            "non-string request ID",
+            () => ({
+                status: 500,
+                message: "Server Error",
+                error: { message: "failed", requestId: 1 }
+            })
+        ],
         ["undefined metadata", () => ({ status: 200, message: "Success", data: null, metadata: undefined })],
         ["array metadata", () => ({ status: 200, message: "Success", data: null, metadata: [] })],
-        ["non-finite metadata", () => ({
-            status: 200,
-            message: "Success",
-            data: null,
-            metadata: { total: Number.POSITIVE_INFINITY }
-        })],
-        ["accessor metadata field", () => ({
-            status: 200,
-            message: "Success",
-            data: null,
-            metadata: Object.defineProperty({}, "count", {
-                enumerable: true,
-                get: () => { throw new Error(privateCanary); }
+        [
+            "non-finite metadata",
+            () => ({
+                status: 200,
+                message: "Success",
+                data: null,
+                metadata: { total: Number.POSITIVE_INFINITY }
             })
-        })],
-        ["throwing proxy", () => new Proxy({}, {
-            ownKeys: () => { throw new Error(privateCanary); }
-        })]
+        ],
+        [
+            "accessor metadata field",
+            () => ({
+                status: 200,
+                message: "Success",
+                data: null,
+                metadata: Object.defineProperty({}, "count", {
+                    enumerable: true,
+                    get: () => {
+                        throw new Error(privateCanary);
+                    }
+                })
+            })
+        ],
+        [
+            "throwing proxy",
+            () =>
+                new Proxy(
+                    {},
+                    {
+                        ownKeys: () => {
+                            throw new Error(privateCanary);
+                        }
+                    }
+                )
+        ]
     ];
 
     it.each(ENVELOPE_TRANSPORTS)("rejects malformed envelopes safely over %s", async transport => {
         for (const [scenario, create] of invalidEnvelopes) {
             const reason = await requestEnvelope(transport, create()).catch(error => error);
-            expect(reason, scenario).toEqual(expect.objectContaining<ApiError>({
-                name: "ApiError",
-                message: "The server returned an invalid response (200)",
-                status: 200
-            }));
+            expect(reason, scenario).toEqual(
+                expect.objectContaining<ApiError>({
+                    name: "ApiError",
+                    message: "The server returned an invalid response (200)",
+                    status: 200
+                })
+            );
             expect(String(reason), scenario).not.toContain(privateCanary);
         }
     });
 
     it.each(ENVELOPE_TRANSPORTS)("never invokes envelope or nested getters over %s", async transport => {
         let getterCalls = 0;
-        const accessor = () => { getterCalls += 1; throw new Error(privateCanary); };
+        const accessor = () => {
+            getterCalls += 1;
+            throw new Error(privateCanary);
+        };
         const cases = [
             Object.defineProperty({ message: "Success", data: null }, "status", {
                 enumerable: true,
@@ -653,19 +749,22 @@ describe("generic envelope runtime boundary", () => {
 
     it.each(ENVELOPE_TRANSPORTS)("uses one descriptor snapshot for changing proxies over %s", async transport => {
         let statusDescriptors = 0;
-        const body = new Proxy({ status: 200, message: "Success", data: { stable: true } }, {
-            // Promise resolution probes `then` before the ordinary-fetch fake can yield this object.
-            get: (_target, key) => {
-                if (key === "then") return undefined;
-                throw new Error(privateCanary);
-            },
-            getOwnPropertyDescriptor: (target, key) => {
-                const descriptor = Reflect.getOwnPropertyDescriptor(target, key);
-                if (key !== "status" || !descriptor) return descriptor;
-                statusDescriptors += 1;
-                return { ...descriptor, value: statusDescriptors === 1 ? 200 : 500 };
+        const body = new Proxy(
+            { status: 200, message: "Success", data: { stable: true } },
+            {
+                // Promise resolution probes `then` before the ordinary-fetch fake can yield this object.
+                get: (_target, key) => {
+                    if (key === "then") return undefined;
+                    throw new Error(privateCanary);
+                },
+                getOwnPropertyDescriptor: (target, key) => {
+                    const descriptor = Reflect.getOwnPropertyDescriptor(target, key);
+                    if (key !== "status" || !descriptor) return descriptor;
+                    statusDescriptors += 1;
+                    return { ...descriptor, value: statusDescriptors === 1 ? 200 : 500 };
+                }
             }
-        });
+        );
         await expect(requestEnvelope(transport, body)).resolves.toEqual({ stable: true });
         expect(statusDescriptors).toBe(1);
     });
@@ -684,11 +783,19 @@ describe("binary and raw JSON transport", () => {
     });
 
     it("turns a failed binary request into a typed error", async () => {
-        vi.stubGlobal("fetch", vi.fn().mockResolvedValue(envelopeResponse({
-            status: 404,
-            message: "Not Found",
-            error: { message: "avatar unavailable", type: "not_found" }
-        }, 404)));
+        vi.stubGlobal(
+            "fetch",
+            vi.fn().mockResolvedValue(
+                envelopeResponse(
+                    {
+                        status: 404,
+                        message: "Not Found",
+                        error: { message: "avatar unavailable", type: "not_found" }
+                    },
+                    404
+                )
+            )
+        );
         await expect(apiClient.requestBlob("/api/v1/contact/missing/avatar")).rejects.toEqual(
             expect.objectContaining({ status: 404, type: "not_found", message: "avatar unavailable" })
         );
@@ -808,6 +915,7 @@ describe("Socket.IO and dedicated log subscription", () => {
         ioMock.mockImplementation(() => fakeSocket);
         fakeSocket.on.mockClear();
         fakeSocket.off.mockClear();
+        socketModuleLoaded.mockClear();
     });
 
     it("creates ordinary socket traffic without a renderer credential payload", async () => {
@@ -827,16 +935,24 @@ describe("Socket.IO and dedicated log subscription", () => {
         const cb = vi.fn();
         mod.onEvent("new-log", cb);
         mod.offEvent("new-log", cb);
+        await vi.dynamicImportSettled();
         expect(bridge.onLog).toHaveBeenCalledWith(cb);
         expect(bridge.offLog).toHaveBeenCalledWith(cb);
+        expect(socketModuleLoaded).not.toHaveBeenCalled();
         expect(ioMock).not.toHaveBeenCalled();
     });
 
-    it("preserves remote-browser log subscriptions over the ordinary socket", async () => {
+    it("does not create a remote-browser socket subscription for local-only logs", async () => {
         const mod = await import("./apiClient");
         const cb = vi.fn();
         mod.onEvent("new-log", cb);
-        await vi.waitFor(() => expect(fakeSocket.on).toHaveBeenCalledWith("new-log", cb));
+        mod.offEvent("new-log", cb);
+        await vi.dynamicImportSettled();
+
+        expect(socketModuleLoaded).not.toHaveBeenCalled();
+        expect(ioMock).not.toHaveBeenCalled();
+        expect(fakeSocket.on).not.toHaveBeenCalledWith("new-log", cb);
+        expect(fakeSocket.off).not.toHaveBeenCalledWith("new-log", cb);
     });
 
     it("preserves an immediate unsubscribe while the socket module is loading", async () => {
@@ -852,7 +968,9 @@ describe("Socket.IO and dedicated log subscription", () => {
 
     it("restores retained listeners when socket initialization succeeds on retry", async () => {
         ioMock
-            .mockImplementationOnce(() => { throw new Error("socket constructor unavailable"); })
+            .mockImplementationOnce(() => {
+                throw new Error("socket constructor unavailable");
+            })
             .mockImplementation(() => fakeSocket);
         const mod = await import("./apiClient");
         const configListener = vi.fn();

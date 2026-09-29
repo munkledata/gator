@@ -3,11 +3,7 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import Database from "better-sqlite3";
-import {
-    AdminDashboardOperations,
-    QueryChatsInputSchema,
-    QueryChatsResultSchema
-} from "@bluebubbles/admin-contract";
+import { AdminDashboardOperations, QueryChatsInputSchema, QueryChatsResultSchema } from "@bluebubbles/admin-contract";
 import { ChatReader } from "../src/data/imessage/ChatReader";
 import { HandleReader } from "../src/data/imessage/HandleReader";
 import { AttachmentReader } from "../src/data/imessage/AttachmentReader";
@@ -21,16 +17,15 @@ import { migrateApplicationDatabase } from "../src/data/config-db/applicationDat
 import { buildReadOperations, type RcsReadStore } from "../src/api/operations/readOperations";
 import { executeOperation } from "../src/api/execute";
 import { createConsoleLogger } from "../src/core/logger";
-import type {
-    CachedRcsSidecarMessage,
-    RcsSidecarConversation
-} from "../src/rcs/rcsTypes";
+import { rcsAttachmentGuid, rcsChatGuid, rcsMessageGuid } from "../src/rcs/rcsProviderIdentity";
+import type { CachedRcsSidecarMessage, RcsSidecarConversation } from "../src/rcs/rcsTypes";
 
 const ctx = { logger: createConsoleLogger("t", { level: "fatal" }) };
 const auth = { password: "pw" };
 const DELETED_MESSAGES_CONTINUED_FIXTURE_SHA256 = "15fa0d3eaa7a8c9fa5394cc50878e89b1be33398b73ca2a7828ec948c0254c62";
 const DELETED_MESSAGES_LEDGER_FIXTURE_SHA256 = "571976a9840ac317cd6bd28b15b605fe62fc099c846dd582389cb7b203b01312";
 const DELETION_LEDGER_EPOCH = "00000000-0000-4000-8000-000000000001";
+const RCS_PROVIDER_EPOCH = `gpe1_${"A".repeat(43)}`;
 
 function readDeletedMessagesContinuedFixture(): unknown {
     const bytes = readFileSync(new URL("./fixtures/contract/v1/deletedMessages.continued.gator.json", import.meta.url));
@@ -79,13 +74,25 @@ function seed(): Database.Database {
         CREATE TABLE message_attachment_join(message_id INTEGER, attachment_id INTEGER);
     `);
     db.prepare("INSERT INTO handle(id, country, service) VALUES (?,?,?)").run("+15551234567", "us", "iMessage");
-    db.prepare("INSERT INTO attachment(guid, mime_type, transfer_name, total_bytes) VALUES (?,?,?,?)")
-        .run("att-1", "image/png", "pic.png", 4096);
+    db.prepare("INSERT INTO attachment(guid, mime_type, transfer_name, total_bytes) VALUES (?,?,?,?)").run(
+        "att-1",
+        "image/png",
+        "pic.png",
+        4096
+    );
     db.prepare("INSERT INTO message_attachment_join(message_id, attachment_id) VALUES (1,1)").run();
-    db.prepare("INSERT INTO chat(guid, chat_identifier, display_name, style) VALUES (?,?,?,?)")
-        .run("iMessage;-;+15551234567", "+15551234567", "Alice", 45);
-    db.prepare("INSERT INTO chat(guid, chat_identifier, display_name, style) VALUES (?,?,?,?)")
-        .run("iMessage;+;chat99", "chat99", "Group", 43);
+    db.prepare("INSERT INTO chat(guid, chat_identifier, display_name, style) VALUES (?,?,?,?)").run(
+        "iMessage;-;+15551234567",
+        "+15551234567",
+        "Alice",
+        45
+    );
+    db.prepare("INSERT INTO chat(guid, chat_identifier, display_name, style) VALUES (?,?,?,?)").run(
+        "iMessage;+;chat99",
+        "chat99",
+        "Group",
+        43
+    );
     const m = db.prepare("INSERT INTO message(guid, text, date) VALUES (?,?,?)");
     m.run("m1", "hi", 1000);
     m.run("m2", "there", 2000);
@@ -106,7 +113,7 @@ function seedTwoChats(): Database.Database {
             display_name TEXT, style INTEGER, is_archived INTEGER DEFAULT 0, group_id TEXT);
         CREATE TABLE message(ROWID INTEGER PRIMARY KEY AUTOINCREMENT, guid TEXT, text TEXT, date INTEGER,
             handle_id INTEGER DEFAULT 0, is_from_me INTEGER DEFAULT 0, associated_message_type INTEGER DEFAULT 0,
-            date_retracted INTEGER DEFAULT 0);
+            date_retracted INTEGER DEFAULT 0, message_summary_info BLOB);
         CREATE TABLE chat_message_join(chat_id INTEGER, message_id INTEGER);
         CREATE TABLE chat_handle_join(chat_id INTEGER, handle_id INTEGER);
         CREATE TABLE handle(ROWID INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT, country TEXT, service TEXT, uncanonicalized_id TEXT);
@@ -198,12 +205,7 @@ test("get-chats adopts the exact shared descriptor and preserves legacy input pa
         },
         "pagination remains coerced, unknown hydration tokens remain accepted, and unknown fields remain stripped"
     );
-    for (const invalid of [
-        { with: "participants" },
-        { limit: 0 },
-        { limit: 1001 },
-        { offset: -1 }
-    ]) {
+    for (const invalid of [{ with: "participants" }, { limit: 0 }, { limit: 1001 }, { offset: -1 }]) {
         assert.equal(operation.input.safeParse(invalid).success, false);
     }
 });
@@ -343,8 +345,12 @@ test("get-chat-messages surfaces an emoji tapback's type + glyph on a macOS 15+ 
         CREATE TABLE attachment(ROWID INTEGER PRIMARY KEY AUTOINCREMENT, guid TEXT, mime_type TEXT, transfer_name TEXT, total_bytes INTEGER, is_sticker INTEGER DEFAULT 0, hide_attachment INTEGER DEFAULT 0);
         CREATE TABLE message_attachment_join(message_id INTEGER, attachment_id INTEGER);
     `);
-    db.prepare("INSERT INTO chat(guid, chat_identifier, display_name, style) VALUES (?,?,?,?)")
-        .run("iMessage;-;+15551234567", "+15551234567", "Alice", 45);
+    db.prepare("INSERT INTO chat(guid, chat_identifier, display_name, style) VALUES (?,?,?,?)").run(
+        "iMessage;-;+15551234567",
+        "+15551234567",
+        "Alice",
+        45
+    );
     const m = db.prepare(
         "INSERT INTO message(guid, text, date, associated_message_type, associated_message_guid, associated_message_emoji) VALUES (?,?,?,?,?,?)"
     );
@@ -361,9 +367,15 @@ test("get-chat-messages surfaces an emoji tapback's type + glyph on a macOS 15+ 
     );
     assert.equal(r.status, 200);
     const byGuid = new Map(
-        (r.data as { messages: { guid: string; associatedMessageType: string | null; associatedMessageEmoji: string | null }[] }).messages.map(
-            x => [x.guid, x]
-        )
+        (
+            r.data as {
+                messages: {
+                    guid: string;
+                    associatedMessageType: string | null;
+                    associatedMessageEmoji: string | null;
+                }[];
+            }
+        ).messages.map(x => [x.guid, x])
     );
     assert.equal(byGuid.get("emoji")!.associatedMessageType, "emoji");
     assert.equal(byGuid.get("emoji")!.associatedMessageEmoji, "🎉");
@@ -529,10 +541,12 @@ test("handle and attachment reads publish strict examples and contain malformed 
     const malformedHandle = buildReadOperations({
         ...base,
         rcsEnabled: () => true,
+        rcsProviderEpoch: () => RCS_PROVIDER_EPOCH,
         rcsCacheStore: {
             listConversations: () => [
                 {
                     conversationID: "conversation-1",
+                    providerEpoch: RCS_PROVIDER_EPOCH,
                     type: "RCS",
                     name: "",
                     participants: [{ privateCanary: "MALFORMED_HANDLE_CANARY" }],
@@ -558,12 +572,7 @@ test("handle and attachment reads publish strict examples and contain malformed 
         assert.equal(operation.examples?.length, 1);
     }
 
-    const handleResponse = await executeOperation(
-        malformedHandle,
-        { input: {}, credential: "pw" },
-        { logger },
-        auth
-    );
+    const handleResponse = await executeOperation(malformedHandle, { input: {}, credential: "pw" }, { logger }, auth);
     const attachmentResponse = await executeOperation(
         malformedAttachment,
         { input: { guid: "m1" }, credential: "pw" },
@@ -594,12 +603,7 @@ test("read operations require auth and validate input", async () => {
 
 test("query-messages with afterRowId returns only higher ROWIDs, oldest-first", async () => {
     const by = ops(seedTwoChats()); // ROWIDs 1..4: a-old, a-new, b-old, b-new
-    const r = await executeOperation(
-        by("query-messages"),
-        { input: { afterRowId: 2 }, credential: "pw" },
-        ctx,
-        auth
-    );
+    const r = await executeOperation(by("query-messages"), { input: { afterRowId: 2 }, credential: "pw" }, ctx, auth);
     assert.equal(r.status, 200);
     const msgs = (r.data as { messages: { guid: string }[] }).messages;
     // Only ROWID 3 (b-old) and 4 (b-new) qualify, in ascending ROWID order.
@@ -790,6 +794,7 @@ test("query-messages contains malformed reader output without logging message da
 
 function rcsConv(over: Partial<RcsSidecarConversation> & { conversationID: string }): RcsSidecarConversation {
     return {
+        providerEpoch: RCS_PROVIDER_EPOCH,
         type: "RCS",
         name: "",
         participants: [],
@@ -804,6 +809,7 @@ function rcsMsg(
     over: Partial<CachedRcsSidecarMessage> & { messageID: string; conversationID: string }
 ): CachedRcsSidecarMessage {
     return {
+        providerEpoch: RCS_PROVIDER_EPOCH,
         sender: "+1999",
         senderIsMe: false,
         text: "",
@@ -818,10 +824,7 @@ function rcsMsg(
 }
 
 /** A fake cache mirroring RcsCacheStore's read semantics (conversations most-recent-first; listMessages oldest→newest, most-recent `limit`). */
-function fakeRcsStore(
-    convs: RcsSidecarConversation[],
-    msgs: Record<string, CachedRcsSidecarMessage[]>
-): RcsReadStore {
+function fakeRcsStore(convs: RcsSidecarConversation[], msgs: Record<string, CachedRcsSidecarMessage[]>): RcsReadStore {
     const sortedConvs = convs.slice().sort((a, b) => b.lastMessageTimestampMs - a.lastMessageTimestampMs);
     return {
         listConversations: () => sortedConvs,
@@ -848,7 +851,8 @@ function opsRcs(db: Database.Database, store: RcsReadStore, enabled = true) {
         attachmentReader,
         messageReader,
         rcsCacheStore: store,
-        rcsEnabled: () => enabled
+        rcsEnabled: () => enabled,
+        rcsProviderEpoch: () => RCS_PROVIDER_EPOCH
     });
     return (name: string) => list.find(o => o.name === name)!;
 }
@@ -868,7 +872,12 @@ test("get-chats merges RCS conversations AHEAD of chat.db chats, most-recent RCS
     // RCS (conv-a 9000 > conv-b 5000) then the 2 iMessage chats (ROWID desc).
     assert.deepEqual(
         chats.map(c => c.guid),
-        ["RCS;-;conv-a", "RCS;-;conv-b", "iMessage;+;chat99", "iMessage;-;+15551234567"]
+        [
+            rcsChatGuid("conv-a", RCS_PROVIDER_EPOCH),
+            rcsChatGuid("conv-b", RCS_PROVIDER_EPOCH),
+            "iMessage;+;chat99",
+            "iMessage;-;+15551234567"
+        ]
     );
     // The RCS single chat carries the iMessage single-chat style (45).
     assert.equal(chats[0]!.style, 45);
@@ -885,12 +894,15 @@ test("get-chats limit/offset page the COMBINED (RCS + iMessage) list", async () 
     const by = opsRcs(seed(), store);
     // limit 1 → the first combined row only.
     const p1 = await executeOperation(by("get-chats"), { input: { limit: 1 }, credential: "pw" }, ctx, auth);
-    assert.deepEqual((p1.data as { chats: { guid: string }[] }).chats.map(c => c.guid), ["RCS;-;conv-a"]);
+    assert.deepEqual(
+        (p1.data as { chats: { guid: string }[] }).chats.map(c => c.guid),
+        [rcsChatGuid("conv-a", RCS_PROVIDER_EPOCH)]
+    );
     // offset 1, limit 2 → the next two combined rows (spanning the RCS→iMessage boundary).
     const p2 = await executeOperation(by("get-chats"), { input: { offset: 1, limit: 2 }, credential: "pw" }, ctx, auth);
     assert.deepEqual(
         (p2.data as { chats: { guid: string }[] }).chats.map(c => c.guid),
-        ["RCS;-;conv-b", "iMessage;+;chat99"]
+        [rcsChatGuid("conv-b", RCS_PROVIDER_EPOCH), "iMessage;+;chat99"]
     );
 });
 
@@ -932,10 +944,13 @@ test("get-chats WITH participants/lastMessage hydrates RCS chats too", async () 
             clientAttemptGeneration?: number;
         } | null;
     };
-    const rcs = (r.data as { chats: Row[] }).chats.find(c => c.guid === "RCS;-;conv-a")!;
-    assert.deepEqual(rcs.participants!.map(p => p.address), ["+1888"]);
+    const rcs = (r.data as { chats: Row[] }).chats.find(c => c.guid === rcsChatGuid("conv-a", RCS_PROVIDER_EPOCH))!;
+    assert.deepEqual(
+        rcs.participants!.map(p => p.address),
+        ["+1888"]
+    );
     assert.equal(rcs.participants![0]!.service, "RCS");
-    assert.equal(rcs.lastMessage!.guid, "rcs-m-new");
+    assert.equal(rcs.lastMessage!.guid, rcsMessageGuid("m-new", RCS_PROVIDER_EPOCH));
     assert.equal(rcs.lastMessage!.tempGuid, "temp-query");
     assert.equal(rcs.lastMessage!.attemptGuid, "11111111-1111-4111-8111-111111111111");
     assert.equal(rcs.lastMessage!.clientAttemptGeneration, 6);
@@ -980,26 +995,36 @@ test("get-chats contains malformed hydrated output without logging chat data", a
 
 test("get-chat serves an RCS;-; guid from the cache with participants", async () => {
     const store = fakeRcsStore(
-        [rcsConv({ conversationID: "conv-a", name: "Bob", participants: ["+1888", "+1777"], lastMessageTimestampMs: 9000 })],
+        [
+            rcsConv({
+                conversationID: "conv-a",
+                name: "Bob",
+                participants: ["+1888", "+1777"],
+                lastMessageTimestampMs: 9000
+            })
+        ],
         {}
     );
     const by = opsRcs(seed(), store);
     const r = await executeOperation(
         by("get-chat"),
-        { input: { guid: "RCS;-;conv-a" }, credential: "pw" },
+        { input: { guid: rcsChatGuid("conv-a", RCS_PROVIDER_EPOCH) }, credential: "pw" },
         ctx,
         auth
     );
     assert.equal(r.status, 200);
     const chat = (r.data as { chat: { guid: string; displayName: string; participants: { address: string }[] } }).chat;
-    assert.equal(chat.guid, "RCS;-;conv-a");
+    assert.equal(chat.guid, rcsChatGuid("conv-a", RCS_PROVIDER_EPOCH));
     assert.equal(chat.displayName, "Bob");
-    assert.deepEqual(chat.participants.map(p => p.address), ["+1888", "+1777"]);
+    assert.deepEqual(
+        chat.participants.map(p => p.address),
+        ["+1888", "+1777"]
+    );
 
     // Unknown RCS conversation → 404 (like a missing iMessage chat).
     const missing = await executeOperation(
         by("get-chat"),
-        { input: { guid: "RCS;-;nope" }, credential: "pw" },
+        { input: { guid: rcsChatGuid("nope", RCS_PROVIDER_EPOCH) }, credential: "pw" },
         ctx,
         auth
     );
@@ -1029,7 +1054,7 @@ test("get-chat contains malformed dependency output without logging chat data", 
 
     const response = await executeOperation(
         operation,
-        { input: { guid: "RCS;-;conv-malformed" }, credential: "pw" },
+        { input: { guid: rcsChatGuid("conv-malformed", RCS_PROVIDER_EPOCH) }, credential: "pw" },
         { logger },
         auth
     );
@@ -1067,7 +1092,7 @@ test("get-chat-messages serves an RCS;-; guid, newest-first, with attachments + 
     const operation = by("get-chat-messages");
     const r = await executeOperation(
         operation,
-        { input: { guid: "RCS;-;conv-a" }, credential: "pw" },
+        { input: { guid: rcsChatGuid("conv-a", RCS_PROVIDER_EPOCH) }, credential: "pw" },
         ctx,
         auth
     );
@@ -1084,10 +1109,20 @@ test("get-chat-messages serves an RCS;-; guid, newest-first, with attachments + 
     };
     const page = r.data as { messages: Row[] };
     const msgs = page.messages;
-    assert.deepEqual(msgs.map(m => m.guid), ["rcs-m3", "rcs-m2", "rcs-m1"]); // newest first
+    assert.deepEqual(
+        msgs.map(m => m.guid),
+        [
+            rcsMessageGuid("m3", RCS_PROVIDER_EPOCH),
+            rcsMessageGuid("m2", RCS_PROVIDER_EPOCH),
+            rcsMessageGuid("m1", RCS_PROVIDER_EPOCH)
+        ]
+    ); // newest first
     assert.equal(msgs[0]!.handle, null); // outbound rows correctly have no sender handle
     assert.equal(msgs[1]!.handle!.address, "+1999"); // inbound sender remains hydrated
-    assert.deepEqual(msgs[0]!.attachments.map(a => a.guid), ["media-9"]); // attachment guid = mediaID
+    assert.deepEqual(
+        msgs[0]!.attachments.map(a => a.guid),
+        [rcsAttachmentGuid("m3", "media-9", RCS_PROVIDER_EPOCH)]
+    );
     assert.equal(msgs[0]!.tempGuid, "temp-page");
     assert.equal(msgs[0]!.attemptGuid, "22222222-2222-4222-8222-222222222222");
     assert.equal(msgs[0]!.clientAttemptGeneration, 8);
@@ -1106,11 +1141,17 @@ test("get-chat-messages serves an RCS;-; guid, newest-first, with attachments + 
     // limit + offset page the newest-first list.
     const paged = await executeOperation(
         by("get-chat-messages"),
-        { input: { guid: "RCS;-;conv-a", offset: 1, limit: 1 }, credential: "pw" },
+        {
+            input: { guid: rcsChatGuid("conv-a", RCS_PROVIDER_EPOCH), offset: 1, limit: 1 },
+            credential: "pw"
+        },
         ctx,
         auth
     );
-    assert.deepEqual((paged.data as { messages: Row[] }).messages.map(m => m.guid), ["rcs-m2"]);
+    assert.deepEqual(
+        (paged.data as { messages: Row[] }).messages.map(m => m.guid),
+        [rcsMessageGuid("m2", RCS_PROVIDER_EPOCH)]
+    );
 });
 
 test("get-chat-messages contains malformed dependency output without logging message data", async () => {
@@ -1136,7 +1177,7 @@ test("get-chat-messages contains malformed dependency output without logging mes
 
     const response = await executeOperation(
         operation,
-        { input: { guid: "RCS;-;conv-a" }, credential: "pw" },
+        { input: { guid: rcsChatGuid("conv-a", RCS_PROVIDER_EPOCH) }, credential: "pw" },
         { logger },
         auth
     );
@@ -1161,7 +1202,10 @@ test("get-handles appends RCS participants as service:RCS, deduped by address", 
     assert.equal(r.status, 200);
     const handles = (r.data as { handles: { address: string; service: string }[] }).handles;
     // iMessage handle stays; +1888 added as RCS; +15551234567 NOT duplicated.
-    assert.deepEqual(handles.map(h => `${h.address}/${h.service}`), ["+15551234567/iMessage", "+1888/RCS"]);
+    assert.deepEqual(
+        handles.map(h => `${h.address}/${h.service}`),
+        ["+15551234567/iMessage", "+1888/RCS"]
+    );
 });
 
 test("REGRESSION: rcsEnabled=false leaks NO RCS — chat.db-only, byte-identical", async () => {
@@ -1178,9 +1222,20 @@ test("REGRESSION: rcsEnabled=false leaks NO RCS — chat.db-only, byte-identical
         assert.deepEqual(a.data, b.data, `${name} must be identical to the chat.db-only result`);
     }
     // An RCS guid is NOT served while disabled — falls through to chat.db (404 / empty).
-    assert.equal((await executeOperation(off("get-chat"), { input: { guid: "RCS;-;conv-a" }, credential: "pw" }, ctx, auth)).status, 404);
+    assert.equal(
+        (await executeOperation(off("get-chat"), { input: { guid: "RCS;-;conv-a" }, credential: "pw" }, ctx, auth))
+            .status,
+        404
+    );
     assert.deepEqual(
-        (await executeOperation(off("get-chat-messages"), { input: { guid: "RCS;-;conv-a" }, credential: "pw" }, ctx, auth)).data,
+        (
+            await executeOperation(
+                off("get-chat-messages"),
+                { input: { guid: "RCS;-;conv-a" }, credential: "pw" },
+                ctx,
+                auth
+            )
+        ).data,
         { messages: [] }
     );
 });
@@ -1198,10 +1253,9 @@ test("REGRESSION: rcsEnabled=true but EMPTY store — chat.db-only, byte-identic
 });
 
 test("query-messages is NEVER merged with RCS (cursor-safety) even when the bridge is active", async () => {
-    const store = fakeRcsStore(
-        [rcsConv({ conversationID: "conv-a", lastMessageTimestampMs: 9000 })],
-        { "conv-a": [rcsMsg({ messageID: "m1", conversationID: "conv-a", timestampMs: 9000 })] }
-    );
+    const store = fakeRcsStore([rcsConv({ conversationID: "conv-a", lastMessageTimestampMs: 9000 })], {
+        "conv-a": [rcsMsg({ messageID: "m1", conversationID: "conv-a", timestampMs: 9000 })]
+    });
     const active = opsRcs(seedTwoChats(), store, true);
     const plain = ops(seedTwoChats());
     const a = await executeOperation(active("query-messages"), { input: {}, credential: "pw" }, ctx, auth);
@@ -1251,7 +1305,10 @@ test("search-messages: text LIKE filter returns only matching messages, newest-f
     assert.equal(r.status, 200);
     const msgs = (r.data as { messages: { guid: string; text: string }[] }).messages;
     // "a old" (date 1000) and "b old" (date 2000) match; newest-first → b-old before a-old.
-    assert.deepEqual(msgs.map(m => m.guid), ["b-old", "a-old"]);
+    assert.deepEqual(
+        msgs.map(m => m.guid),
+        ["b-old", "a-old"]
+    );
 });
 
 test("search-messages-bounded: input and output stay inside the fixed global-search budget", () => {
@@ -1288,7 +1345,10 @@ test("search-messages: chatGuid filter scopes to one chat (via chat_message_join
     );
     const msgs = (r.data as { messages: { guid: string }[] }).messages;
     // Chat 1 holds a-old + a-new only; newest-first.
-    assert.deepEqual(msgs.map(m => m.guid), ["a-new", "a-old"]);
+    assert.deepEqual(
+        msgs.map(m => m.guid),
+        ["a-new", "a-old"]
+    );
 });
 
 test("search-messages: ascending sort + limit/offset page the results", async () => {
@@ -1301,7 +1361,10 @@ test("search-messages: ascending sort + limit/offset page the results", async ()
     );
     const msgs = (r.data as { messages: { guid: string }[] }).messages;
     // All 4 ascending by date: a-old(1000), b-old(2000), a-new(3000), b-new(4000). offset 1, limit 2.
-    assert.deepEqual(msgs.map(m => m.guid), ["b-old", "a-new"]);
+    assert.deepEqual(
+        msgs.map(m => m.guid),
+        ["b-old", "a-new"]
+    );
 });
 
 test("search-messages: preserves the deployed unfiltered recent-message request", async () => {
@@ -1389,7 +1452,10 @@ test("search-messages: fromMe:true returns only is_from_me rows (newest-first)",
     assert.equal(r.status, 200);
     const msgs = (r.data as { messages: { guid: string; isFromMe: boolean }[] }).messages;
     // Only the two is_from_me rows (s2, s4), newest-first, and every row is actually from me.
-    assert.deepEqual(msgs.map(m => m.guid), ["s4", "s2"]);
+    assert.deepEqual(
+        msgs.map(m => m.guid),
+        ["s4", "s2"]
+    );
     for (const m of msgs) assert.equal(m.isFromMe, true);
 });
 
@@ -1398,7 +1464,10 @@ test("search-messages: fromMe:false returns only inbound rows (guard is not a no
     const r = await executeOperation(by("search-messages"), { input: { fromMe: false }, credential: "pw" }, ctx, auth);
     assert.equal(r.status, 200);
     const msgs = (r.data as { messages: { guid: string; isFromMe: boolean }[] }).messages;
-    assert.deepEqual(msgs.map(m => m.guid), ["s3", "s1"]);
+    assert.deepEqual(
+        msgs.map(m => m.guid),
+        ["s3", "s1"]
+    );
     for (const m of msgs) assert.equal(m.isFromMe, false);
 });
 
@@ -1413,7 +1482,10 @@ test("search-messages: after (Unix ms) scopes to date >= watermark (Cocoa-epoch 
     );
     assert.equal(r.status, 200);
     const msgs = (r.data as { messages: { guid: string }[] }).messages;
-    assert.deepEqual(msgs.map(m => m.guid), ["s4", "s3"]);
+    assert.deepEqual(
+        msgs.map(m => m.guid),
+        ["s4", "s3"]
+    );
 });
 
 test("search-messages: before (Unix ms) scopes to date <= watermark (Cocoa-epoch inverse)", async () => {
@@ -1427,7 +1499,10 @@ test("search-messages: before (Unix ms) scopes to date <= watermark (Cocoa-epoch
     );
     assert.equal(r.status, 200);
     const msgs = (r.data as { messages: { guid: string }[] }).messages;
-    assert.deepEqual(msgs.map(m => m.guid), ["s2", "s1"]);
+    assert.deepEqual(
+        msgs.map(m => m.guid),
+        ["s2", "s1"]
+    );
 });
 
 test("search-messages: before + after together bound the date window on both sides", async () => {
@@ -1441,7 +1516,10 @@ test("search-messages: before + after together bound the date window on both sid
     );
     assert.equal(r.status, 200);
     const msgs = (r.data as { messages: { guid: string }[] }).messages;
-    assert.deepEqual(msgs.map(m => m.guid), ["s3", "s2"]);
+    assert.deepEqual(
+        msgs.map(m => m.guid),
+        ["s3", "s2"]
+    );
 });
 
 test("search-messages contains malformed reader output without logging message data", async () => {
@@ -1505,7 +1583,9 @@ function deletionHarness(
     for (let messageId = 3; messageId <= highestMessageId; messageId += 1) {
         insertMessage.run(`m${messageId}`, `message ${messageId}`, 2000 + messageId);
     }
-    const ins = db.prepare("INSERT INTO chat_recoverable_message_join(chat_id, message_id, delete_date) VALUES (?, ?, ?)");
+    const ins = db.prepare(
+        "INSERT INTO chat_recoverable_message_join(chat_id, message_id, delete_date) VALUES (?, ?, ?)"
+    );
     for (const d of deletions) ins.run(d.chatId, d.messageId, d.deleteDate);
     const chatReader = new ChatReader(db, {
         chat: introspectTable(db, "chat"),
@@ -1687,7 +1767,10 @@ test("get-deleted-messages: a fresh v2 stream replays an older row already obser
 
     assert.equal(response.status, 200);
     const page = response.data as { deleted: { guid: string }[]; cursor: string; hasMore: boolean };
-    assert.deepEqual(page.deleted.map(row => row.guid), ["m1"]);
+    assert.deepEqual(
+        page.deleted.map(row => row.guid),
+        ["m1"]
+    );
     assert.equal(page.hasMore, false);
 });
 
@@ -1762,7 +1845,10 @@ test("get-deleted-messages: continuation hard-caps a 501-row timestamp tie and r
 
     const guids = [...firstPage.deleted, ...secondPage.deleted].map(row => row.guid);
     assert.equal(new Set(guids).size, 501);
-    assert.deepEqual(guids, Array.from({ length: 501 }, (_unused, index) => `m${index + 1}`));
+    assert.deepEqual(
+        guids,
+        Array.from({ length: 501 }, (_unused, index) => `m${index + 1}`)
+    );
 });
 
 test("get-deleted-messages: `after` (Unix ms) filters strictly — the watermark row itself is excluded", async () => {
@@ -1778,7 +1864,10 @@ test("get-deleted-messages: `after` (Unix ms) filters strictly — the watermark
         auth
     );
     const deleted = (r.data as { deleted: { guid: string }[] }).deleted;
-    assert.deepEqual(deleted.map(d => d.guid), ["m2"]);
+    assert.deepEqual(
+        deleted.map(d => d.guid),
+        ["m2"]
+    );
 
     const continued = await executeOperation(
         by("get-deleted-messages"),
@@ -1836,7 +1925,10 @@ test("get-deleted-messages: route auth — missing/wrong credential -> 401; miss
             .status,
         401
     );
-    assert.equal((await executeOperation(by("get-deleted-messages"), { input: {}, credential: "pw" }, ctx, auth)).status, 400);
+    assert.equal(
+        (await executeOperation(by("get-deleted-messages"), { input: {}, credential: "pw" }, ctx, auth)).status,
+        400
+    );
     assert.equal(
         (
             await executeOperation(
@@ -1865,7 +1957,10 @@ test("get-deleted-messages: a FRACTIONAL `after` (as dateDeleted can be on the w
     const r = await executeOperation(by("get-deleted-messages"), { input: { after }, credential: "pw" }, ctx, auth);
     assert.equal(r.status, 200);
     const deleted = (r.data as { deleted: { guid: string }[] }).deleted;
-    assert.deepEqual(deleted.map(d => d.guid), ["m1", "m2"]);
+    assert.deepEqual(
+        deleted.map(d => d.guid),
+        ["m1", "m2"]
+    );
 });
 
 test("get-deleted-messages publishes a strict example and contains malformed reader output", async () => {
@@ -1909,17 +2004,15 @@ test("get-deleted-messages publishes a strict example and contains malformed rea
         "the continuation contract rejects a reader page above its hard 500-row cap"
     );
 
-    const response = await executeOperation(
-        operation,
-        { input: { after: 0 }, credential: "pw" },
-        { logger },
-        auth
-    );
+    const response = await executeOperation(operation, { input: { after: 0 }, credential: "pw" }, { logger }, auth);
     assert.equal(response.status, 500);
     assert.equal(response.data, undefined);
     assert.equal(response.error?.type, "contract_violation");
     assert.equal(response.error?.message, "operation returned an invalid response");
     assert.equal(lines.length, 1);
     assert.match(lines[0]!, /get-deleted-messages.*output schema/);
-    assert.ok(lines.every(line => !line.includes(canary)), "malformed response data is never logged");
+    assert.ok(
+        lines.every(line => !line.includes(canary)),
+        "malformed response data is never logged"
+    );
 });

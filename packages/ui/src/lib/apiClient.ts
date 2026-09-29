@@ -50,8 +50,7 @@ export type ShellOpenExternalResult = AdminShellOpenExternalResult;
 const SHELL_VOID_RESULT_CHANNEL_VALUES = ADMIN_SHELL_VOID_RESULT_CHANNEL_VALUES;
 export type ShellVoidResultChannel = AdminShellVoidResultChannel;
 const SHELL_CHANNELS: ReadonlySet<ShellChannel> = new Set(SHELL_CHANNEL_VALUES);
-const SHELL_VOID_RESULT_CHANNELS: ReadonlySet<ShellVoidResultChannel> =
-    new Set(SHELL_VOID_RESULT_CHANNEL_VALUES);
+const SHELL_VOID_RESULT_CHANNELS: ReadonlySet<ShellVoidResultChannel> = new Set(SHELL_VOID_RESULT_CHANNEL_VALUES);
 const MAX_OPEN_EXTERNAL_INPUT_CODE_UNITS = 2_048;
 const MAX_OPEN_EXTERNAL_RESULT_MESSAGE_CODE_UNITS = 512;
 const INVALID_SHELL_VOID_RESPONSE_MESSAGE = 'The desktop host returned an invalid action response';
@@ -74,18 +73,10 @@ const hasExactOpenExternalResultShape = (value: unknown): value is ShellOpenExte
     if (prototype !== Object.prototype && prototype !== null) return false;
     const keys = Reflect.ownKeys(value);
     const success = Object.getOwnPropertyDescriptor(value, 'success');
-    if (
-        !success ||
-        !success.enumerable ||
-        !Object.hasOwn(success, 'value') ||
-        typeof success.value !== 'boolean'
-    ) return false;
+    if (!success || !success.enumerable || !Object.hasOwn(success, 'value') || typeof success.value !== 'boolean')
+        return false;
     if (success.value) return keys.length === 1 && keys[0] === 'success';
-    if (
-        keys.length !== 2 ||
-        !keys.includes('success') ||
-        !keys.includes('message')
-    ) return false;
+    if (keys.length !== 2 || !keys.includes('success') || !keys.includes('message')) return false;
     const message = Object.getOwnPropertyDescriptor(value, 'message');
     return Boolean(
         message &&
@@ -115,12 +106,7 @@ const hasExactResetAppResultShape = (value: unknown): value is ShellResetAppResu
     const keys = Reflect.ownKeys(value);
     if (keys.length !== 1 || keys[0] !== 'success') return false;
     const success = Object.getOwnPropertyDescriptor(value, 'success');
-    return Boolean(
-        success &&
-        success.enumerable &&
-        Object.hasOwn(success, 'value') &&
-        success.value === true
-    );
+    return Boolean(success && success.enumerable && Object.hasOwn(success, 'value') && success.value === true);
 };
 
 const parseResetAppResponse = (value: unknown): ShellResetAppResult => {
@@ -151,11 +137,7 @@ const parseOpenLogLocationResponse = (value: unknown): '' => {
 };
 
 const parseBinaryPathResponse = (value: unknown): string => {
-    if (
-        typeof value !== 'string' ||
-        value.length > 4_096 ||
-        !isBoundedAbsoluteFindMyImportPath(value)
-    ) {
+    if (typeof value !== 'string' || value.length > 4_096 || !isBoundedAbsoluteFindMyImportPath(value)) {
         throw new Error(INVALID_BINARY_PATH_RESPONSE_MESSAGE);
     }
     return value;
@@ -175,12 +157,9 @@ const parsePickedFolderResponse = (value: unknown): string | null => {
         // structuredClone from traversing hostile objects or duplicating an oversized string.
         if (
             rawPath !== null &&
-            (
-                typeof rawPath !== 'string' ||
-                rawPath.length > 4_096 ||
-                !isBoundedAbsoluteFindMyImportPath(rawPath)
-            )
-        ) throw new Error();
+            (typeof rawPath !== 'string' || rawPath.length > 4_096 || !isBoundedAbsoluteFindMyImportPath(rawPath))
+        )
+            throw new Error();
         const detached = structuredClone(value) as { path: unknown };
         if (detached.path === null) return null;
         if (isBoundedAbsoluteFindMyImportPath(detached.path)) return detached.path;
@@ -348,7 +327,8 @@ function descriptors(value: unknown, shape: Record<string, unknown>): PropertyDe
             (!Object.hasOwn(field, 'value') ||
                 (expected !== null && typeof field.value !== typeof expected) ||
                 (typeof expected === 'number' && !Number.isFinite(field.value)))
-        ) return undefined;
+        )
+            return undefined;
     }
     return fields;
 }
@@ -359,13 +339,7 @@ function bridgeHttpResponseFrom(value: unknown): BridgeHttpResponse {
         const fields = descriptors(value, BRIDGE_HTTP_RESPONSE_FIELDS);
         const status = fields?.status;
         const body = fields?.body;
-        if (
-            status &&
-            body &&
-            Number.isInteger(status.value) &&
-            status.value >= 100 &&
-            status.value <= 599
-        ) {
+        if (status && body && Number.isInteger(status.value) && status.value >= 100 && status.value <= 599) {
             // Retain the already IPC-detached body identity; never traverse its graph here.
             return { status: status.value, body: body.value };
         }
@@ -384,17 +358,21 @@ function envelopeFrom(value: unknown, httpStatus: number): ParsedEnvelope | unde
         const error = fields?.error && descriptors(fields.error.value, ERROR_FIELDS);
         const metadata = fields?.metadata && descriptors(fields.metadata.value, METADATA_FIELDS);
         if (
-            !status || !Object.hasOwn(VALID_STATUSES, status.value) || !message ||
-            (fields?.error && !error?.message) || (fields?.metadata && !metadata)
-        ) return undefined;
+            !status ||
+            !Object.hasOwn(VALID_STATUSES, status.value) ||
+            !message ||
+            (fields?.error && !error?.message) ||
+            (fields?.metadata && !metadata)
+        )
+            return undefined;
         return [
             fields.data?.value,
             httpStatus >= 400 || status.value >= 400
                 ? new ApiError(
-                    error?.message.value ?? message.value,
-                    status.value >= 400 ? status.value : httpStatus,
-                    error?.type?.value
-                )
+                      error?.message.value ?? message.value,
+                      status.value >= 400 ? status.value : httpStatus,
+                      error?.type?.value
+                  )
                 : undefined
         ];
     } catch {
@@ -513,8 +491,8 @@ class ApiClient {
     }
 
     on(event: AdminDashboardEventName, cb: (data: unknown) => void): void {
-        if (event === AdminDashboardEvents.newLog.name && typeof window !== 'undefined' && window.bbShell) {
-            window.bbShell.onLog(cb);
+        if (event === AdminDashboardEvents.newLog.name) {
+            if (typeof window !== 'undefined' && window.bbShell) window.bbShell.onLog(cb);
             return;
         }
         let listeners = this.#socketListeners.get(event);
@@ -532,8 +510,8 @@ class ApiClient {
     }
 
     off(event: AdminDashboardEventName, cb?: (data: unknown) => void): void {
-        if (event === AdminDashboardEvents.newLog.name && typeof window !== 'undefined' && window.bbShell) {
-            if (cb) window.bbShell.offLog(cb);
+        if (event === AdminDashboardEvents.newLog.name) {
+            if (cb && typeof window !== 'undefined' && window.bbShell) window.bbShell.offLog(cb);
             return;
         }
         const listeners = this.#socketListeners.get(event);
@@ -574,10 +552,7 @@ export function invoke(channel: ShellChannel, data?: unknown): Promise<unknown> 
         if (!bridge) {
             request = Promise.reject(bridgeUnavailable(`shell action ${channel}`));
         } else {
-            const physicalRequest = bridge.shell(
-                channel,
-                data as AdminShellInputByChannel[typeof channel]
-            );
+            const physicalRequest = bridge.shell(channel, data as AdminShellInputByChannel[typeof channel]);
             if (channel === 'pick-folder') {
                 request = physicalRequest.then(parsePickedFolderResponse);
             } else if (channel === 'open-external') {

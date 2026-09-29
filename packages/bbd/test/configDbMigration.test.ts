@@ -23,6 +23,7 @@ import {
 import { TestApplicationDatabase } from "./fixtures/testApplicationDatabase";
 
 const CONFIG_KEY = "config";
+const SYNTHETIC_SIBLING_SECRET_ENVELOPE = ["v1", "SIBLING_IV", "SIBLING_CIPHERTEXT", "SIBLING_TAG"].join(".");
 
 function seedConfigRow(database: TestApplicationDatabase, value: string): void {
     database.connection.sqlite
@@ -414,6 +415,130 @@ test("a failed quarantine insert rolls back the active-config cleanup", () => {
         assert.equal(readConfigRow(database), configRaw, "the original recovery source remains byte-exact");
         assert.equal(readRawConfigStoreRow(database, CONFIG_UNKNOWN_QUARANTINE_KEY), undefined);
         assert.deepEqual(reports, [], "a rolled-back move produces no success report");
+    } finally {
+        database.close();
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+test("retired Zrok token storage strips atomically, schedules purge, and completes only afterward", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-cfg-retired-zrok-token-storage-"));
+    const database = new TestApplicationDatabase(path.join(dir, "config.db"));
+    try {
+        const store = new DrizzleConfigStore(database.connection);
+        const configRaw = JSON.stringify({
+            ...DEFAULT_CONFIG,
+            setupState: "complete",
+            socketPort: 4321,
+            zrokToken: "CONFIG_CANONICAL_TOKEN_CANARY",
+            zrok_token: "CONFIG_ALIAS_TOKEN_CANARY"
+        });
+        const secretsRaw = JSON.stringify({
+            password: SYNTHETIC_SIBLING_SECRET_ENVELOPE,
+            zrokToken: "v1.CANONICAL_IV.CANONICAL_CIPHERTEXT.CANONICAL_TAG",
+            zrok_token: "v1.ALIAS_IV.ALIAS_CIPHERTEXT.ALIAS_TAG"
+        });
+        const quarantineRaw = JSON.stringify({
+            formatVersion: 1,
+            fields: {
+                retainedFutureField: { exact: ["sibling", null] },
+                zrokToken: "QUARANTINE_CANONICAL_TOKEN_CANARY",
+                zrok_token: "QUARANTINE_ALIAS_TOKEN_CANARY"
+            }
+        });
+        seedConfigRow(database, configRaw);
+        seedRawConfigStoreRow(database, "secrets", secretsRaw);
+        seedRawConfigStoreRow(database, CONFIG_UNKNOWN_QUARANTINE_KEY, quarantineRaw);
+        database.connection.sqlite.exec(`
+            CREATE TRIGGER fail_retired_zrok_quarantine_update
+            BEFORE UPDATE ON config
+            WHEN NEW.key = '${CONFIG_UNKNOWN_QUARANTINE_KEY}'
+            BEGIN
+                SELECT RAISE(ABORT, 'synthetic retired-zrok cleanup failure');
+            END
+        `);
+
+        await assert.rejects(store.stripRetiredZrokTokenStorage(), /synthetic retired-zrok cleanup failure/);
+        assert.equal(readConfigRow(database), configRaw, "the config redaction rolls back");
+        assert.equal(readRawConfigStoreRow(database, "secrets"), secretsRaw, "the envelope redaction rolls back");
+        assert.equal(
+            readRawConfigStoreRow(database, CONFIG_UNKNOWN_QUARANTINE_KEY),
+            quarantineRaw,
+            "the quarantine redaction rolls back"
+        );
+        assert.equal(store.isRetiredZrokTokenCleanupComplete(), false);
+
+        database.connection.sqlite.exec("DROP TRIGGER fail_retired_zrok_quarantine_update");
+        const stripped = await store.stripRetiredZrokTokenStorage();
+        assert.deepEqual(stripped, {
+            removedConfigFields: 2,
+            removedSecretEnvelopes: 2,
+            removedQuarantineFields: 2,
+            plaintextPurgePending: true
+        });
+        const cleanedConfig = JSON.parse(readConfigRow(database)!) as Record<string, unknown>;
+        assert.equal(cleanedConfig.socketPort, 4321);
+        assert.equal(Object.hasOwn(cleanedConfig, "zrokToken"), false);
+        assert.equal(Object.hasOwn(cleanedConfig, "zrok_token"), false);
+        assert.deepEqual(JSON.parse(readRawConfigStoreRow(database, "secrets")!), {
+            password: SYNTHETIC_SIBLING_SECRET_ENVELOPE,
+            __bbd_plaintext_purge_pending_v1__: "1"
+        });
+        assert.deepEqual(JSON.parse(readRawConfigStoreRow(database, CONFIG_UNKNOWN_QUARANTINE_KEY)!), {
+            formatVersion: 1,
+            fields: { retainedFutureField: { exact: ["sibling", null] } }
+        });
+        assert.deepEqual(await store.stripRetiredZrokTokenStorage(), {
+            removedConfigFields: 0,
+            removedSecretEnvelopes: 0,
+            removedQuarantineFields: 0,
+            plaintextPurgePending: true
+        });
+        await assert.rejects(
+            store.markRetiredZrokTokenCleanupComplete(),
+            /cannot complete while plaintext purge is pending/
+        );
+
+        seedRawConfigStoreRow(
+            database,
+            "secrets",
+            JSON.stringify({ password: SYNTHETIC_SIBLING_SECRET_ENVELOPE })
+        );
+        await store.markRetiredZrokTokenCleanupComplete();
+        assert.equal(store.isRetiredZrokTokenCleanupComplete(), true);
+
+        const restoredConfig = JSON.parse(readConfigRow(database)!) as Record<string, unknown>;
+        restoredConfig.zrokToken = "RESTORED_CONFIG_TOKEN_CANARY";
+        seedConfigRow(database, JSON.stringify(restoredConfig));
+        seedRawConfigStoreRow(
+            database,
+            "secrets",
+            JSON.stringify({
+                password: SYNTHETIC_SIBLING_SECRET_ENVELOPE,
+                zrok_token: "v1.RESTORED_IV.RESTORED_CIPHERTEXT.RESTORED_TAG"
+            })
+        );
+        seedRawConfigStoreRow(
+            database,
+            CONFIG_UNKNOWN_QUARANTINE_KEY,
+            JSON.stringify({ formatVersion: 1, fields: { zrokToken: "RESTORED_QUARANTINE_TOKEN_CANARY" } })
+        );
+
+        const reopened = new DrizzleConfigStore(database.connection);
+        assert.equal(reopened.isRetiredZrokTokenCleanupComplete(), false, "reappearing state resets completion");
+        assert.equal(readConfigRow(database)!.includes("RESTORED_CONFIG_TOKEN_CANARY"), false);
+        assert.equal(readRawConfigStoreRow(database, "secrets")!.includes("RESTORED_CIPHERTEXT"), false);
+        assert.equal(
+            readRawConfigStoreRow(database, CONFIG_UNKNOWN_QUARANTINE_KEY),
+            undefined,
+            "an emptied quarantine row is removed"
+        );
+        assert.equal(
+            (JSON.parse(readRawConfigStoreRow(database, "secrets")!) as Record<string, unknown>)
+                .__bbd_plaintext_purge_pending_v1__,
+            "1",
+            "raw inspection reschedules physical purge before schema migration"
+        );
     } finally {
         database.close();
         fs.rmSync(dir, { recursive: true, force: true });
@@ -3880,7 +4005,7 @@ test("malformed and future config rows throw without changing their raw bytes", 
     }
 });
 
-test("persisted final compatibility fields clean once without changing active Zrok authority", () => {
+test("persisted final compatibility fields retire Zrok tokens without changing enablement authority", () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-cfg-final-known-fields-"));
     const dbPath = path.join(dir, "config.db");
     const database = new TestApplicationDatabase(dbPath);
@@ -3945,15 +4070,23 @@ test("persisted final compatibility fields clean once without changing active Zr
             assert.equal(Object.hasOwn(loaded, "message_backup_smb_password"), false, fixture.name);
             assert.equal(loaded.enableZrok, fixture.source.enableZrok, `${fixture.name}: canonical Zrok enablement`);
             assert.equal(loaded.enable_zrok, fixture.source.enable_zrok, `${fixture.name}: legacy Zrok enablement`);
-            assert.equal(loaded.zrokToken, fixture.source.zrokToken, `${fixture.name}: canonical Zrok token`);
-            assert.equal(loaded.zrok_token, fixture.source.zrok_token, `${fixture.name}: legacy Zrok token`);
+            assert.equal(Object.hasOwn(loaded, "zrokToken"), false, `${fixture.name}: canonical token retired`);
+            assert.equal(Object.hasOwn(loaded, "zrok_token"), false, `${fixture.name}: alias token retired`);
             assert.equal(Object.hasOwn(loaded, "unrelated_passthrough"), false, `${fixture.name}: unknown is isolated`);
 
             const repairedRaw = readConfigRow(database)!;
             assert.notEqual(repairedRaw, raw, `${fixture.name}: first load rewrites the stale row`);
             assert.equal(repairedRaw.includes("CLOUDFLARE_ALIAS_CANARY"), false, fixture.name);
             assert.equal(repairedRaw.includes("SMB_ALIAS_CANARY"), false, fixture.name);
-            assert.equal(totalChanges(database), beforeLoad + 1, `${fixture.name}: cleanup writes exactly once`);
+            assert.equal(repairedRaw.includes(String(fixture.source.zrokToken)), false, fixture.name);
+            assert.equal(repairedRaw.includes(String(fixture.source.zrok_token)), false, fixture.name);
+            assert.equal(
+                (JSON.parse(readRawConfigStoreRow(database, "secrets")!) as Record<string, unknown>)
+                    .__bbd_plaintext_purge_pending_v1__,
+                "1",
+                `${fixture.name}: token retirement schedules physical purge`
+            );
+            assert.equal(totalChanges(database), beforeLoad + 4, `${fixture.name}: atomic retirement plus repair`);
 
             const beforeReopen = totalChanges(database);
             const reopened = new DrizzleConfigStore(database.connection).getConfig();
@@ -3967,19 +4100,17 @@ test("persisted final compatibility fields clean once without changing active Zr
     }
 });
 
-test("malformed persisted active Zrok fields preserve the exact recovery row", () => {
+test("malformed persisted Zrok enablement fails while malformed retired tokens are erased", () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-cfg-active-zrok-invalid-"));
     const dbPath = path.join(dir, "config.db");
     const database = new TestApplicationDatabase(dbPath);
     try {
-        const fixtures: ReadonlyArray<readonly [string, unknown]> = [
+        const enablementFixtures: ReadonlyArray<readonly [string, unknown]> = [
             ["enableZrok", "true"],
-            ["enable_zrok", 1],
-            ["zrokToken", { token: "canonical" }],
-            ["zrok_token", ["legacy"]]
+            ["enable_zrok", 1]
         ];
 
-        for (const [key, value] of fixtures) {
+        for (const [key, value] of enablementFixtures) {
             const raw = JSON.stringify({ ...DEFAULT_CONFIG, setupState: "complete", [key]: value });
             seedConfigRow(database, raw);
             const beforeLoad = totalChanges(database);
@@ -3991,6 +4122,23 @@ test("malformed persisted active Zrok fields preserve the exact recovery row", (
             );
             assert.equal(readConfigRow(database), raw, `${key}: the exact recovery row remains available`);
             assert.equal(totalChanges(database), beforeLoad, `${key}: rejected load performs no write`);
+        }
+
+        const tokenFixtures: ReadonlyArray<readonly [string, unknown]> = [
+            ["zrokToken", { token: "canonical" }],
+            ["zrok_token", ["legacy"]]
+        ];
+        for (const [key, value] of tokenFixtures) {
+            seedConfigRow(database, JSON.stringify({ ...DEFAULT_CONFIG, setupState: "complete", [key]: value }));
+            const loaded = new DrizzleConfigStore(database.connection).getConfig() as Record<string, unknown>;
+            assert.equal(Object.hasOwn(loaded, key), false, `${key}: retired value has no runtime authority`);
+            assert.equal(readConfigRow(database)!.includes(key), false, `${key}: retired value is durably erased`);
+            assert.equal(
+                (JSON.parse(readRawConfigStoreRow(database, "secrets")!) as Record<string, unknown>)
+                    .__bbd_plaintext_purge_pending_v1__,
+                "1",
+                `${key}: physical purge is scheduled`
+            );
         }
     } finally {
         database.close();
@@ -5462,8 +5610,6 @@ test("persisted identity and retired Zrok cleanup rewrites v0/v1 rows once and i
                     proxyService: "Zrok",
                     zrokReserveTunnel: false,
                     zrok_reserve_tunnel: true,
-                    zrokReservedName: "Canonical Reserved Name",
-                    zrok_reserved_name: "legacy-reserved-name",
                     computerId: "canonical-computer-v0",
                     computer_id: "legacy-computer-v0",
                     detectedImessage: "canonical-v0@example.test",
@@ -5491,6 +5637,28 @@ test("persisted identity and retired Zrok cleanup rewrites v0/v1 rows once and i
                     computer_id: "legacy-computer-v1",
                     detectedImessage: "canonical-v1@example.test",
                     detected_imessage: "legacy-v1@example.test"
+                },
+                expectedTunnelProvider: "none",
+                expectedEnableZrok: false,
+                expectedProxyService: null
+            },
+            {
+                name: "current name-only reserved row",
+                source: {
+                    ...DEFAULT_CONFIG,
+                    setupState: "complete" as const,
+                    socketPort: 4321,
+                    tunnelProvider: "zrok" as const,
+                    tunnel_provider: "zrok",
+                    enableZrok: true,
+                    enable_zrok: true,
+                    proxyService: "Zrok",
+                    proxy_service: "Zrok",
+                    zrok_reserved_name: "legacy-reserved-name",
+                    computerId: "canonical-computer-name-only",
+                    computer_id: "legacy-computer-name-only",
+                    detectedImessage: "canonical-name-only@example.test",
+                    detected_imessage: "legacy-name-only@example.test"
                 },
                 expectedTunnelProvider: "none",
                 expectedEnableZrok: false,

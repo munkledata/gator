@@ -262,7 +262,7 @@ test("temporary parseConfig aliases cannot override current-version setupState",
     assert.equal(complete.tutorial_is_done, false, "the alias is retained only for the old consumer");
 });
 
-test("the final ten accepted config spellings are explicit, strict, optional schemas", () => {
+test("the final eight accepted config spellings are explicit, strict, optional schemas", () => {
     const base = { ...DEFAULT_CONFIG, setupState: "complete" as const };
     const fixtures: ReadonlyArray<readonly [string, unknown, unknown]> = [
         ["config_schema_version", 1, 2],
@@ -272,9 +272,7 @@ test("the final ten accepted config spellings are explicit, strict, optional sch
         ["cloudflare_ddns_api_token", "", 123],
         ["message_backup_smb_password", "smb-secret", { secret: "smb-secret" }],
         ["enableZrok", true, "true"],
-        ["enable_zrok", false, 0],
-        ["zrokToken", "", { token: "zrok" }],
-        ["zrok_token", "legacy-zrok-token", 123]
+        ["enable_zrok", false, 0]
     ];
 
     assert.equal(CURRENT_CONFIG_SCHEMA_VERSION, 1, "typing the final keys does not bump the payload version");
@@ -315,6 +313,7 @@ test("persisted top-level unknown fields partition exactly without gaining confi
         "socketPort": 4321,
         "computerId": "retired-runtime-identity",
         "zrokReserveTunnel": false,
+        "zrokToken": "retired-zrok-token",
         "futurePrivateState": {"nested":[1,null,{"keep":true}]},
         "__proto__": {"polluted":true}
     }`) as Record<string, unknown>;
@@ -327,12 +326,14 @@ test("persisted top-level unknown fields partition exactly without gaining confi
     assert.equal(Object.hasOwn(migrated.config, "futurePrivateState"), false);
     assert.equal(Object.hasOwn(migrated.config, "computerId"), false, "retired identity follows cleanup");
     assert.equal(Object.hasOwn(migrated.config, "zrokReserveTunnel"), false, "retired Zrok follows cleanup");
+    assert.equal(Object.hasOwn(migrated.config, "zrokToken"), false, "retired Zrok token follows cleanup");
     assert.deepEqual(migrated.quarantinedUnknownFields.futurePrivateState, {
         nested: [1, null, { keep: true }]
     });
     assert.deepEqual(migrated.quarantinedUnknownFields.__proto__, { polluted: true });
     assert.equal(Object.hasOwn(migrated.quarantinedUnknownFields, "computerId"), false);
     assert.equal(Object.hasOwn(migrated.quarantinedUnknownFields, "zrokReserveTunnel"), false);
+    assert.equal(Object.hasOwn(migrated.quarantinedUnknownFields, "zrokToken"), false);
     assert.equal(Object.hasOwn(migrateConfigPayload(source, "persisted"), "futurePrivateState"), false);
 });
 
@@ -434,7 +435,7 @@ test("direct config boundaries reject accessors and proxy traps without executin
     assert.equal(getterCalls, 0, "top-level accessors are inspected but never invoked");
 });
 
-test("persisted final compatibility cleanup preserves metadata and Zrok but discards inactive secret aliases", () => {
+test("persisted final compatibility cleanup preserves metadata and Zrok enablement but discards retired credentials", () => {
     const cloudflareAliasCanary = "PERSISTED_CLOUDFLARE_ALIAS_CANARY";
     const smbAliasCanary = "PERSISTED_SMB_ALIAS_CANARY";
     const input = {
@@ -461,8 +462,8 @@ test("persisted final compatibility cleanup preserves metadata and Zrok but disc
     assert.equal(Object.hasOwn(migrated, "message_backup_smb_password"), false);
     assert.equal(migrated.enableZrok, true, "canonical Zrok enablement remains exact");
     assert.equal(migrated.enable_zrok, false, "legacy Zrok enablement remains exact");
-    assert.equal(migrated.zrokToken, "canonical-zrok-token", "canonical Zrok token remains exact");
-    assert.equal(migrated.zrok_token, "legacy-zrok-token", "legacy Zrok token remains exact");
+    assert.equal(Object.hasOwn(migrated, "zrokToken"), false, "canonical Zrok token is retired");
+    assert.equal(Object.hasOwn(migrated, "zrok_token"), false, "legacy Zrok token is retired");
     assert.equal(Object.hasOwn(migrated, "unrelated_passthrough"), false);
     assert.equal(JSON.stringify(migrated).includes(cloudflareAliasCanary), false);
     assert.equal(JSON.stringify(migrated).includes(smbAliasCanary), false);
@@ -483,12 +484,10 @@ test("persisted final compatibility cleanup preserves metadata and Zrok but disc
     assert.equal(malformedMetadata.setupState, "complete", "canonical setup remains authoritative");
 });
 
-test("malformed persisted active Zrok fields fail without mutating the recovery payload", () => {
+test("malformed persisted active Zrok enablement fails without mutating the recovery payload", () => {
     const fixtures: ReadonlyArray<readonly [string, unknown]> = [
         ["enableZrok", "true"],
-        ["enable_zrok", 1],
-        ["zrokToken", { token: "canonical" }],
-        ["zrok_token", ["legacy"]]
+        ["enable_zrok", 1]
     ];
 
     for (const [key, value] of fixtures) {
@@ -501,6 +500,22 @@ test("malformed persisted active Zrok fields fail without mutating the recovery 
         );
         assert.deepEqual(input, before, `${key}: failed migration leaves the source byte-shape unchanged`);
     }
+});
+
+test("persisted retired Zrok tokens are removed regardless of their historical value shape", () => {
+    const input = {
+        ...DEFAULT_CONFIG,
+        setupState: "complete" as const,
+        zrokToken: { token: "PRIVATE_CANONICAL_ZROK_TOKEN_CANARY" },
+        zrok_token: ["PRIVATE_ALIAS_ZROK_TOKEN_CANARY"]
+    };
+    const before = structuredClone(input);
+    const migrated = migrateConfigPayload(input, "persisted") as Record<string, unknown>;
+
+    assert.deepEqual(input, before, "cleanup does not mutate the recovery payload");
+    assert.equal(Object.hasOwn(migrated, "zrokToken"), false);
+    assert.equal(Object.hasOwn(migrated, "zrok_token"), false);
+    assert.deepEqual(migrateConfigPayload(migrated, "persisted"), migrated, "cleanup is idempotent");
 });
 
 test("persisted camelCase and snake_case tutorial booleans migrate into setupState", () => {
@@ -6989,26 +7004,24 @@ test("persisted retired Zrok fields erase safe public intent without disabling Z
     };
     const fixtures = [
         {
-            name: "name-only historical state",
-            patch: {
-                zrokReservedName: "Canonical Reserved Name",
-                zrok_reserved_name: "legacy-reserved-name"
-            }
-        },
-        {
             name: "canonical false overrides a stale true alias",
             patch: {
                 zrokReserveTunnel: false,
-                zrok_reserve_tunnel: true,
-                zrokReservedName: "Canonical Reserved Name",
-                zrok_reserved_name: "legacy-reserved-name"
+                zrok_reserve_tunnel: true
             }
         },
         {
             name: "alias-only false",
             patch: {
-                zrok_reserve_tunnel: false,
-                zrok_reserved_name: "legacy-reserved-name"
+                zrok_reserve_tunnel: false
+            }
+        },
+        {
+            name: "exact false with historically inactive empty names",
+            patch: {
+                zrokReserveTunnel: false,
+                zrokReservedName: "",
+                zrok_reserved_name: ""
             }
         }
     ];
@@ -7034,7 +7047,7 @@ test("persisted retired Zrok fields erase safe public intent without disabling Z
     }
 });
 
-test("persisted true or malformed Zrok reservation intent fails closed with canonical-presence authority", () => {
+test("persisted reserved-name, true, or malformed Zrok intent fails closed with canonical-presence authority", () => {
     const retiredKeys = [
         "zrokReserveTunnel",
         "zrok_reserve_tunnel",
@@ -7043,22 +7056,60 @@ test("persisted true or malformed Zrok reservation intent fails closed with cano
     ] as const;
     const fixtures: Array<{ name: string; patch: Record<string, unknown> }> = [
         {
+            name: "name-only historical state",
+            patch: {}
+        },
+        {
+            name: "canonical false cannot override a stored reserved name",
+            patch: { zrokReserveTunnel: false, zrok_reserve_tunnel: false }
+        },
+        {
+            name: "alias-only false cannot override a stored reserved name",
+            patch: { zrok_reserve_tunnel: false }
+        },
+        {
+            name: "malformed canonical reserved name remains ambiguous",
+            patch: { zrokReservedName: null, zrok_reserved_name: "" }
+        },
+        {
+            name: "malformed alias reserved name remains ambiguous",
+            patch: { zrokReservedName: "", zrok_reserved_name: 0 }
+        },
+        {
             name: "canonical true overrides alias false",
-            patch: { zrokReserveTunnel: true, zrok_reserve_tunnel: false }
+            patch: {
+                zrokReserveTunnel: true,
+                zrok_reserve_tunnel: false,
+                zrokReservedName: "",
+                zrok_reserved_name: ""
+            }
         },
         {
             name: "alias-only true",
-            patch: { zrok_reserve_tunnel: true }
+            patch: {
+                zrok_reserve_tunnel: true,
+                zrokReservedName: "",
+                zrok_reserved_name: ""
+            }
         },
         {
             name: "alias-only malformed intent",
-            patch: { zrok_reserve_tunnel: "false" }
+            patch: {
+                zrok_reserve_tunnel: "false",
+                zrokReservedName: "",
+                zrok_reserved_name: ""
+            }
         }
     ];
     for (const malformed of [null, "false", 0, {}, undefined]) {
         fixtures.push({
             name: `present malformed canonical ${String(malformed)}`,
-            patch: { zrokReserveTunnel: malformed, zrok_reserve_tunnel: false }
+            patch: {
+                zrokReserveTunnel: malformed,
+                zrok_reserve_tunnel: false,
+                zrokReservedName: "",
+                zrok_reserved_name: ""
+            }
         });
     }
 
@@ -7183,6 +7234,35 @@ test("fresh and direct parsing rejects every own retired Zrok key including unde
                     );
                     const serialized = JSON.stringify(error);
                     assert.equal(serialized.includes(privateCanary), false, `${key}: retired value is not reflected`);
+                    return true;
+                });
+            }
+        }
+    }
+});
+
+test("fresh and direct parsing rejects both retired Zrok token spellings including undefined", () => {
+    const privateCanary = "RETIRED_ZROK_TOKEN_VALUE_CANARY";
+
+    for (const key of ["zrokToken", "zrok_token"] as const) {
+        for (const value of [privateCanary, undefined]) {
+            for (const parse of [
+                () => ConfigSchema.parse({ ...DEFAULT_CONFIG, [key]: value }),
+                () => parseConfig({ [key]: value }),
+                () => migrateConfigPayload({ [key]: value }, "fresh")
+            ]) {
+                assert.throws(parse, error => {
+                    assert.equal(error instanceof Error, true, `${key}: direct/fresh rejection is an error`);
+                    const issues = (error as { issues?: Array<{ path: PropertyKey[]; message: string }> }).issues ?? [];
+                    assert.equal(
+                        issues.some(issue =>
+                            issue.path[0] === key &&
+                            issue.message === "Zrok enrollment credentials are retired and cannot be stored"
+                        ),
+                        true,
+                        `${key}: retirement supplies the fixed issue path and message`
+                    );
+                    assert.equal(JSON.stringify(error).includes(privateCanary), false, `${key}: value is not reflected`);
                     return true;
                 });
             }

@@ -1,9 +1,17 @@
 import { randomBytes, randomUUID } from "node:crypto";
 import { isWebhookDeletionId } from "@bluebubbles/admin-contract";
 import Database from "better-sqlite3";
+import type { RetiredZrokTokenStorageStripResult } from "./ConfigStore";
 
 export const APPLICATION_DATABASE_MIGRATION_TABLE = "bbd_schema_migrations";
 export const LEGACY_BACKUP_PURGE_PENDING_KEY = "__bbd_internal_legacy_backup_purge_pending_v1__";
+/** Storage-private state; `complete` is written only after DB purge and Keychain cleanup succeed. */
+export const RETIRED_ZROK_TOKEN_CLEANUP_STATE_KEY = "__bbd_internal_retired_zrok_token_cleanup_v1__";
+export const RETIRED_ZROK_TOKEN_CLEANUP_PENDING_VALUE = "pending";
+export const RETIRED_ZROK_TOKEN_CLEANUP_COMPLETE_VALUE = "complete";
+/** Shared with VaultedConfigStore's existing crash-safe physical-purge recovery path. */
+export const CONFIG_PLAINTEXT_PURGE_PENDING_KEY = "__bbd_plaintext_purge_pending_v1__";
+export const CONFIG_PLAINTEXT_PURGE_PENDING_VALUE = "1";
 export const DELETION_OBSERVATION_STATE_TABLE = "deletion_observation_state";
 export const DELETION_OBSERVATIONS_TABLE = "deletion_observations";
 export const DELETION_OBSERVATIONS_IDENTITY_INDEX = "deletion_observations_identity_unique";
@@ -707,6 +715,241 @@ function migrateLegacyBackupPurge(sqlite: Database.Database): void {
     );
 }
 
+const RETIRED_ZROK_TOKEN_KEYS = ["zrokToken", "zrok_token"] as const;
+const ACTIVE_CONFIG_ROW_KEY = "config";
+const ENCRYPTED_SECRETS_ROW_KEY = "secrets";
+const UNKNOWN_CONFIG_QUARANTINE_ROW_KEY = "config_unknown_quarantine_v1";
+const RETIRED_ZROK_CLEANUP_JSON_MAX_BYTES = 1 * 1024 * 1024;
+
+interface ConfigValueRow {
+    value: unknown;
+}
+
+type RetiredZrokCleanupMetadataKind = "config" | "secrets" | "quarantine";
+
+/** Fixed and value-free: malformed recovery data must never be copied into an error. */
+class RetiredZrokTokenCleanupMetadataError extends Error {
+    readonly code = "EINVAL";
+
+    constructor(kind: RetiredZrokCleanupMetadataKind) {
+        super(
+            kind === "config"
+                ? "Saved configuration metadata is invalid."
+                : kind === "secrets"
+                  ? "Encrypted credential metadata is invalid."
+                  : "Saved configuration recovery metadata is invalid."
+        );
+        this.name =
+            kind === "config"
+                ? "ConfigPayloadMetadataError"
+                : kind === "secrets"
+                  ? "EncryptedSecretsMetadataError"
+                  : "ConfigUnknownQuarantineMetadataError";
+    }
+}
+
+function isJsonRecord(value: unknown): value is Record<string, unknown> {
+    return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/** Ensure parse/stringify cannot silently rewrite a sibling recovery value. */
+function isLosslessCleanupJsonValue(value: unknown): boolean {
+    if (value === null || typeof value === "string" || typeof value === "boolean") return true;
+    if (typeof value === "number") return Number.isFinite(value) && !Object.is(value, -0);
+    if (Array.isArray(value)) return value.every(isLosslessCleanupJsonValue);
+    if (!isJsonRecord(value)) return false;
+    return Object.values(value).every(isLosslessCleanupJsonValue);
+}
+
+function parseCleanupJsonRecord(value: unknown, kind: RetiredZrokCleanupMetadataKind): Record<string, unknown> {
+    if (typeof value !== "string" || Buffer.byteLength(value, "utf8") > RETIRED_ZROK_CLEANUP_JSON_MAX_BYTES) {
+        throw new RetiredZrokTokenCleanupMetadataError(kind);
+    }
+    try {
+        const parsed: unknown = JSON.parse(value);
+        if (!isJsonRecord(parsed)) throw new RetiredZrokTokenCleanupMetadataError(kind);
+        return parsed;
+    } catch (error) {
+        if (error instanceof RetiredZrokTokenCleanupMetadataError) throw error;
+        throw new RetiredZrokTokenCleanupMetadataError(kind);
+    }
+}
+
+function withoutRetiredZrokTokenKeys(source: Readonly<Record<string, unknown>>): {
+    value: Record<string, unknown>;
+    removed: number;
+} {
+    const entries: Array<[string, unknown]> = [];
+    let removed = 0;
+    for (const [key, value] of Object.entries(source)) {
+        if ((RETIRED_ZROK_TOKEN_KEYS as readonly string[]).includes(key)) {
+            removed += 1;
+        } else {
+            entries.push([key, value]);
+        }
+    }
+    return { value: Object.fromEntries(entries), removed };
+}
+
+function serializeCleanupJson(value: Readonly<Record<string, unknown>>, kind: RetiredZrokCleanupMetadataKind): string {
+    if (!isLosslessCleanupJsonValue(value)) throw new RetiredZrokTokenCleanupMetadataError(kind);
+    try {
+        const serialized = JSON.stringify(value);
+        if (
+            typeof serialized !== "string" ||
+            Buffer.byteLength(serialized, "utf8") > RETIRED_ZROK_CLEANUP_JSON_MAX_BYTES
+        ) {
+            throw new RetiredZrokTokenCleanupMetadataError(kind);
+        }
+        return serialized;
+    } catch (error) {
+        if (error instanceof RetiredZrokTokenCleanupMetadataError) throw error;
+        throw new RetiredZrokTokenCleanupMetadataError(kind);
+    }
+}
+
+function readConfigValueRow(sqlite: Database.Database, key: string): ConfigValueRow | undefined {
+    return sqlite.prepare("SELECT value FROM config WHERE key = ?").get(key) as ConfigValueRow | undefined;
+}
+
+/**
+ * Remove every database representation of the two retired Zrok token names in one transaction.
+ * The existing vault purge marker commits with the redaction, so a crash can delay physical
+ * compaction but can never make it optional. The overall cleanup remains pending until the vault
+ * separately verifies compaction and both Gator-owned Keychain deletions.
+ */
+export function stripRetiredZrokTokenStorage(
+    sqlite: Database.Database,
+    options: { deferUnreadableSecrets?: boolean } = {}
+): RetiredZrokTokenStorageStripResult {
+    const strip = sqlite.transaction((): RetiredZrokTokenStorageStripResult => {
+        const configRow = readConfigValueRow(sqlite, ACTIVE_CONFIG_ROW_KEY);
+        const secretsRow = readConfigValueRow(sqlite, ENCRYPTED_SECRETS_ROW_KEY);
+        const quarantineRow = readConfigValueRow(sqlite, UNKNOWN_CONFIG_QUARANTINE_ROW_KEY);
+
+        const config = configRow ? parseCleanupJsonRecord(configRow.value, "config") : undefined;
+        const quarantine = quarantineRow ? parseCleanupJsonRecord(quarantineRow.value, "quarantine") : undefined;
+
+        const cleanedConfig = config ? withoutRetiredZrokTokenKeys(config) : { value: {}, removed: 0 };
+        let cleanedQuarantineFields: { value: Record<string, unknown>; removed: number } = {
+            value: {},
+            removed: 0
+        };
+        if (quarantine !== undefined) {
+            const quarantineKeys = Object.keys(quarantine);
+            if (quarantineKeys.length !== 2 || quarantine.formatVersion !== 1 || !isJsonRecord(quarantine.fields)) {
+                throw new RetiredZrokTokenCleanupMetadataError("quarantine");
+            }
+            cleanedQuarantineFields = withoutRetiredZrokTokenKeys(quarantine.fields);
+        }
+
+        let secrets: Record<string, unknown>;
+        try {
+            secrets = secretsRow ? parseCleanupJsonRecord(secretsRow.value, "secrets") : {};
+        } catch (error) {
+            // Preserve the established Vault error boundary when only the encrypted row is
+            // malformed. If another row needs redaction, fail before #load can erase it outside
+            // this all-or-nothing cleanup; startup can retry after the bad vault row is repaired.
+            if (
+                options.deferUnreadableSecrets &&
+                cleanedConfig.removed === 0 &&
+                cleanedQuarantineFields.removed === 0
+            ) {
+                return {
+                    removedConfigFields: 0,
+                    removedSecretEnvelopes: 0,
+                    removedQuarantineFields: 0,
+                    plaintextPurgePending: false
+                };
+            }
+            throw error;
+        }
+        const cleanedSecrets = withoutRetiredZrokTokenKeys(secrets);
+
+        // Every surviving envelope remains the exact same opaque string. A malformed sibling
+        // aborts before any row changes instead of being silently filtered or rewritten.
+        if (Object.values(cleanedSecrets.value).some(value => typeof value !== "string")) {
+            if (
+                options.deferUnreadableSecrets &&
+                cleanedConfig.removed === 0 &&
+                cleanedSecrets.removed === 0 &&
+                cleanedQuarantineFields.removed === 0
+            ) {
+                return {
+                    removedConfigFields: 0,
+                    removedSecretEnvelopes: 0,
+                    removedQuarantineFields: 0,
+                    plaintextPurgePending: false
+                };
+            }
+            throw new RetiredZrokTokenCleanupMetadataError("secrets");
+        }
+
+        const removedRepresentations = cleanedConfig.removed + cleanedSecrets.removed + cleanedQuarantineFields.removed;
+        if (removedRepresentations > 0) {
+            const nextSecrets = {
+                ...cleanedSecrets.value,
+                [CONFIG_PLAINTEXT_PURGE_PENDING_KEY]: CONFIG_PLAINTEXT_PURGE_PENDING_VALUE
+            };
+            const secretsValue = serializeCleanupJson(nextSecrets, "secrets");
+            sqlite
+                .prepare(
+                    "INSERT INTO config (key, value) VALUES (?, ?) " +
+                        "ON CONFLICT(key) DO UPDATE SET value = excluded.value"
+                )
+                .run(ENCRYPTED_SECRETS_ROW_KEY, secretsValue);
+
+            if (cleanedConfig.removed > 0) {
+                sqlite
+                    .prepare("UPDATE config SET value = ? WHERE key = ?")
+                    .run(serializeCleanupJson(cleanedConfig.value, "config"), ACTIVE_CONFIG_ROW_KEY);
+            }
+
+            if (cleanedQuarantineFields.removed > 0) {
+                if (Object.keys(cleanedQuarantineFields.value).length === 0) {
+                    sqlite.prepare("DELETE FROM config WHERE key = ?").run(UNKNOWN_CONFIG_QUARANTINE_ROW_KEY);
+                } else {
+                    sqlite
+                        .prepare("UPDATE config SET value = ? WHERE key = ?")
+                        .run(
+                            serializeCleanupJson(
+                                { formatVersion: 1, fields: cleanedQuarantineFields.value },
+                                "quarantine"
+                            ),
+                            UNKNOWN_CONFIG_QUARANTINE_ROW_KEY
+                        );
+                }
+            }
+
+            // A representation appearing after an earlier completion invalidates that completion.
+            sqlite
+                .prepare(
+                    "INSERT INTO config (key, value) VALUES (?, ?) " +
+                        "ON CONFLICT(key) DO UPDATE SET value = excluded.value"
+                )
+                .run(RETIRED_ZROK_TOKEN_CLEANUP_STATE_KEY, RETIRED_ZROK_TOKEN_CLEANUP_PENDING_VALUE);
+        }
+
+        const plaintextPurgePending =
+            removedRepresentations > 0 ||
+            secrets[CONFIG_PLAINTEXT_PURGE_PENDING_KEY] === CONFIG_PLAINTEXT_PURGE_PENDING_VALUE;
+        return {
+            removedConfigFields: cleanedConfig.removed,
+            removedSecretEnvelopes: cleanedSecrets.removed,
+            removedQuarantineFields: cleanedQuarantineFields.removed,
+            plaintextPurgePending
+        };
+    });
+    return strip.immediate();
+}
+
+function migrateRetiredZrokTokenCleanup(sqlite: Database.Database): void {
+    sqlite
+        .prepare("INSERT INTO config (key, value) VALUES (?, ?) ON CONFLICT(key) DO NOTHING")
+        .run(RETIRED_ZROK_TOKEN_CLEANUP_STATE_KEY, RETIRED_ZROK_TOKEN_CLEANUP_PENDING_VALUE);
+    stripRetiredZrokTokenStorage(sqlite, { deferUnreadableSecrets: true });
+}
+
 const APPLICATION_MIGRATIONS: readonly ApplicationMigration[] = [
     { version: 1, name: "config-and-devices", up: migrateConfigAndDevices },
     { version: 2, name: "scheduled-messages", up: migrateScheduledMessages },
@@ -724,7 +967,8 @@ const APPLICATION_MIGRATIONS: readonly ApplicationMigration[] = [
     { version: 10, name: "webhook-last-used", up: migrateWebhookLastUsed },
     { version: 11, name: "deletion-observation-ledger", up: migrateDeletionObservations },
     { version: 12, name: "client-backup-revisions", up: migrateBackupRevisions },
-    { version: 13, name: "legacy-backup-purge", up: migrateLegacyBackupPurge }
+    { version: 13, name: "legacy-backup-purge", up: migrateLegacyBackupPurge },
+    { version: 14, name: "retired-zrok-token-cleanup", up: migrateRetiredZrokTokenCleanup }
 ];
 
 function prepareMigrationTable(sqlite: Database.Database): void {

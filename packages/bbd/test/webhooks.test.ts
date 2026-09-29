@@ -6,7 +6,12 @@ import path from "node:path";
 import { InMemoryWebhookStore } from "../src/webhooks/Webhook";
 import { WebhookSubscriber } from "../src/webhooks/WebhookSubscriber";
 import { buildWebhookOperations } from "../src/api/operations/webhookOperations";
-import { WebhookDispatcher, isPublicHttpUrl, type TestOnlyWebhookFetch } from "../src/networking/webhook";
+import {
+    WebhookDispatcher,
+    isPublicHttpUrl,
+    isPublicHttpsUrl,
+    type TestOnlyWebhookFetch
+} from "../src/networking/webhook";
 import type { OutboundResolver } from "../src/networking/outboundRequest";
 import { wireMessageFanout } from "../src/serialize/messageFanout";
 import { FileCursorStore } from "../src/data/imessage/FileCursorStore";
@@ -132,6 +137,34 @@ test("subscriber dispatches only to webhooks subscribed to the event (or '*')", 
 
     await sub.onEvent("new-message", { guid: "g" });
     assert.deepEqual(hits.sort(), ["https://all.example.com/", "https://msg.example.com/"]);
+});
+
+test("a legacy public HTTP webhook stays visible but sends only after repair to HTTPS", async () => {
+    const store = new InMemoryWebhookStore();
+    const legacy = await store.create({
+        url: "http://hooks.example.com/legacy",
+        events: ["new-message"]
+    });
+    const hits: string[] = [];
+    const dispatcher = new WebhookDispatcher({
+        logger: silent,
+        allow: isPublicHttpsUrl,
+        resolver: resolvePublic,
+        maxRetries: 0,
+        testOnlyFetch: async url => {
+            hits.push(url);
+            return { ok: true, status: 204, peerAddress: "93.184.216.34" };
+        }
+    });
+    const subscriber = new WebhookSubscriber(store, dispatcher, silent);
+
+    assert.equal((await store.list())[0]?.url, "http://hooks.example.com/legacy");
+    await subscriber.onEvent("new-message", { guid: "blocked" });
+    assert.deepEqual(hits, [], "an unsafe retained row never reaches the network");
+
+    await store.update(legacy.id, { url: "https://hooks.example.com/repaired" });
+    await subscriber.onEvent("new-message", { guid: "repaired" });
+    assert.deepEqual(hits, ["https://hooks.example.com/repaired"]);
 });
 
 test("subscriber degrades (no throw, no fanout) when the store read fails (audit F19)", async () => {

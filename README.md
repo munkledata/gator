@@ -1,23 +1,24 @@
 # Gator Server
 
-Gator Server is the macOS backend for the BlueBubbles app ecosystem. It reads your Mac's
-iMessage database and exposes it to BlueBubbles clients (phone apps, browsers) over a local
-HTTP + Socket.IO API — with push notifications, webhooks, scheduled messages, and contacts.
+Gator Server is the macOS backend for the current Gator client. It reads your Mac's iMessage
+database and exposes it over a local HTTP + Socket.IO API—with push notifications, webhooks,
+scheduled messages, and contacts.
 For off-LAN access it provides a Dynamic DNS (Cloudflare A-record) updater, zrok, and built-in
 TLS — self-signed, an auto-renewing Let's Encrypt cert (Cloudflare dns-01), or your own cert
-(or bring your own reverse proxy). It is a fork of, and wire-compatible with, BlueBubbles Server.
+(or bring your own reverse proxy). It began as a BlueBubbles Server fork and retains selected frozen
+v1 wire shapes, but old BlueBubbles servers and clients are not a supported compatibility target.
 
 ## Architecture
 
 The repo is an npm workspace (`packages/*`). The original monolithic `Server()` god-object has
 been strangled into a **headless daemon**; the Electron app is now a thin shell around it.
 
-| Package                 | Role                                                                                                                                                                                                                                                                                                                                                                                                                  |
-| ----------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `@bluebubbles/protocol` | **Frozen v1 wire contracts** shared by every client. Byte-stable — thousands of deployed clients depend on it, so treat it as an API contract, not editable code.                                                                                                                                                                                                                                                     |
-| `@bluebubbles/bbd`      | The **headless daemon** — all backend logic. Reads the iMessage `chat.db`, uses the supported AppleScript and RCS write paths, runs the unified API (Fastify + Socket.IO), notifications (FCM / Web Push), the scheduler, webhooks, contacts, FaceTime/FindMy, Dynamic DNS + zrok for remote access, and a SQLite config store (Drizzle). Also serves the built UI as static files. Bundled to CommonJS with esbuild. |
-| `@bluebubbles/server`   | The **Electron shell** (`src/main.ts` + `src/preload.ts`). It `utilityProcess.fork()`s the bbd daemon, opens a window pointed at the local server, and provides the menu-bar tray plus a few host-only IPC actions (open Finder/System Settings, relaunch, reset). Packaged with electron-builder.                                                                                                                    |
-| `@bluebubbles/ui`       | The **renderer** — a React + Mantine SPA built with Vite. The supported runtime is the sandboxed Electron window; the shell injects a per-boot session credential only for reviewed same-origin requests. A plain browser does not receive that credential.                                                                                                                                                           |
+| Package                 | Role                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
+| ----------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `@bluebubbles/protocol` | **Frozen v1 wire contracts** retained at the current server/client boundary. Treat these byte-stable shapes as API contracts, not editable implementation details; retaining a shape does not promise old-client feature compatibility.                                                                                                                                                                                                                                                |
+| `@bluebubbles/bbd`      | The **headless daemon** — all backend logic. Reads the iMessage `chat.db`, uses AppleScript, RCS, and narrowly gated Messages-helper paths, runs the unified API (Fastify + Socket.IO), notifications (FCM / Web Push), the scheduler, webhooks, contacts, Find My, Dynamic DNS + zrok for remote access, and a SQLite config store (Drizzle). FaceTime routes remain fail-closed compatibility endpoints. Also serves the built UI as static files. Bundled to CommonJS with esbuild. |
+| `@bluebubbles/server`   | The **Electron shell** (`src/main.ts` + `src/preload.ts`). It `utilityProcess.fork()`s the bbd daemon, opens a window pointed at the local server, and provides the menu-bar tray plus a few host-only IPC actions (open Finder/System Settings, relaunch, reset). Packaged with electron-builder.                                                                                                                                                                                     |
+| `@bluebubbles/ui`       | The **renderer** — a React + Mantine SPA built with Vite. The supported runtime is the sandboxed Electron window; the shell injects a per-boot session credential only for reviewed same-origin requests. A plain browser does not receive that credential.                                                                                                                                                                                                                            |
 
 Data flow:
 
@@ -29,20 +30,45 @@ The daemon is a headless process boundary, but it is shipped only as a resource 
 Electron application. The incomplete standalone Node SEA prototype has been retired: there is no
 supported separate daemon executable, installer, LaunchAgent artifact, or release workflow.
 
-## Recent additions
+One reviewed Messages helper is admitted for independently gated iMessage availability, read-only
+account status, vetted send-from-alias changes, one-to-one plain new chats, existing-chat JPEG/PNG/PDF
+and M4A uploads, optional attachment captions, classic part-zero reactions, exact-part-zero
+plain-text replies, one-time bounded scheduled attachments, generated contact cards, typing, and
+read/unread state. The current artifact also carries separately gated recent edit/unsend,
+allowlisted one-to-one effects, bounded group mentions, and exact-group rename, photo, participant,
+and leave commands; their live acceptance is still pending. Each operation requires its matching
+live capability; PDF and captions require
+additional format-specific flags. The accepted local slices and their remaining peer-visible or
+release gates are recorded in [POST-01](POST_REMEDIATION_PLAN_2026-09-18.md). The reply slice passed
+local packaged-Mac and physical-Samsung development-client acceptance on 2026-09-25 with one send
+and no retry. Later source adds separately gated formatted text and whole-message Mac-history
+deletion, but the admitted helper does not contain those actions and both production gates remain
+false. Untargeted existing-chat plain iMessage text still uses AppleScript. Supported RCS
+actions use the reviewed sidecar only when server information advertises live `rcs`,
+`supports_rcs_epoch_qualified_ids: true`, and a valid non-null `rcs_provider_epoch`. Current public
+RCS chat, message, and media identifiers carry that epoch, and every provider-id sidecar effect
+carries exactly one matching `X-Gator-Provider-Epoch`. Legacy, malformed, or stale public
+identifiers—and missing, malformed, duplicate, or stale epoch headers—fail closed before provider
+effects. Broad `private_api` and `supports_imessage_text_with_attachment` remain false. Other
+attachment types, richer message fidelity, group mutations, FaceTime, and unlisted helper-dependent
+features remain unavailable.
 
-Parity/quality features restored from upstream BlueBubbles feature requests (details live in code —
-config keys are documented on the Zod schema in `packages/bbd/src/config/configSchema.ts`, wire
-fields on the frozen contracts in `packages/protocol/src/v1/entities.ts`):
+## Recent implementation notes
 
-| Feature                            | What it does                                                                                                                                                                                                                                                                                                      | Where                                                                  |
-| ---------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------- |
-| **Image dimensions** (#132)        | Image attachments now carry `height`/`width` (read from the file via `sips`, images-only, cached) so clients can size a bubble before downloading.                                                                                                                                                                | `AttachmentV1`, `data/imessage/attachmentDimensions.ts`                |
-| **Send idempotency** (#190)        | Text, attachment, contact, new-chat, streamed-upload, and scheduled sends use durable request fingerprints. A confirmed result replays for a bounded time; an in-flight or uncertain outcome never expires automatically or redispatches. Clients must honor `error.retryable` instead of retrying every failure. | `messaging/IdempotencyCache.ts`, `messaging/SqliteIdempotencyStore.ts` |
-| **File logging** (#86)             | A rolling file always preserves warnings/errors/fatal events in the folder opened by "Open Log Location"; `persistLogs` additionally includes lower-level entries that reach the buffer.                                                                                                                          | `core/fileLogSink.ts`, config `persistLogs`                            |
-| **Live "Hide Dock Icon"** (#105)   | Toggling Hide Dock Icon now shows/hides the Dock immediately instead of only at the next launch.                                                                                                                                                                                                                  | `host-platform/shellSettings.ts`, shell `main.ts`                      |
-| **Scheduled attachments** (#557)   | Schedule a message with a file attachment (or attachment-only). Bytes are stored server-side and sent when the message fires; only the file name rides the wire.                                                                                                                                                  | `scheduled/*`, `ScheduledMessageV1.attachmentName`                     |
-| **Contact-card send** (2026-07-17) | `send-contact` (POST `/api/v1/message/contact`) takes structured contact fields, builds a vCard 3.0 server-side, and sends it through the normal attachment pipeline (iMessage or RCS). Feature-detected via `supports_send_contact`.                                                                             | `messaging/vcard.ts`, `actionOperations.ts`, `ContactCardV1`           |
+Recent parity, quality, and retirement work is summarized below. A retained route or data model is not
+proof that every transport can perform the action; the live capability flags and narrow helper
+gates above remain authoritative. Config keys are documented on the Zod schema in
+`packages/bbd/src/config/configSchema.ts`, and wire fields in `packages/protocol/src/v1/entities.ts`.
+
+| Feature                                 | What it does                                                                                                                                                                                                                                                                                                                                                                                                                                                              | Where                                                                   |
+| --------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------- |
+| **Image dimensions** (#132)             | Image attachments now carry `height`/`width` (read from the file via `sips`, images-only, cached) so clients can size a bubble before downloading.                                                                                                                                                                                                                                                                                                                        | `AttachmentV1`, `data/imessage/attachmentDimensions.ts`                 |
+| **Send idempotency** (#190)             | Supported text, attachment, contact, new-chat, streamed-upload, and scheduled dispatches use durable request fingerprints. A confirmed result replays for a bounded time; an in-flight or uncertain outcome never expires automatically or redispatches. This does not make a retired transport available; clients must honor `error.retryable`.                                                                                                                          | `messaging/IdempotencyCache.ts`, `messaging/SqliteIdempotencyStore.ts`  |
+| **File logging** (#86)                  | A rolling file always preserves warnings/errors/fatal events in the folder opened by "Open Log Location"; `persistLogs` additionally includes lower-level entries that reach the buffer.                                                                                                                                                                                                                                                                                  | `core/fileLogSink.ts`, config `persistLogs`                             |
+| **Live "Hide Dock Icon"** (#105)        | Toggling Hide Dock Icon now shows/hides the Dock immediately instead of only at the next launch.                                                                                                                                                                                                                                                                                                                                                                          | `host-platform/shellSettings.ts`, shell `main.ts`                       |
+| **Narrow scheduled attachments** (#557) | Plain scheduled text uses AppleScript. A separate live gate admits one-time JPEG/PNG/PDF schedules up to 512 KiB for existing one-to-one iMessage chats, optionally with a same-message caption. Legacy helper fidelity, scheduled file edits, and repeating file schedules remain unavailable.                                                                                                                                                                           | `scheduled/*`, `ScheduledMessageV1.attachmentName`                      |
+| **Contact-card send**                   | `send-contact` (POST `/api/v1/message/contact`) takes structured fields and builds vCard 3.0 server-side. RCS keeps its media path. A separate live `supports_send_contact` gate admits one generated card up to 64 KiB only for a proven existing one-to-one iMessage chat. One card passed local packaged-Mac and physical-Samsung development-client delivery/render/open acceptance on 2026-09-25; this is not Play-installed release proof.                          | `messaging/vcard.ts`, `IMessageContactSender.ts`, `actionOperations.ts` |
+| **Narrow iMessage replies**             | While `supports_imessage_replies` is live, `POST /api/v1/message/text` may send one nonblank plain-text reply of at most 64 KiB to exact part zero of a stored message in a proven one-to-one iMessage chat. It sends once and never automatically or manually replays an uncertain handoff. One live reply passed local packaged-Mac and physical-Samsung development-client acceptance on 2026-09-25 with no retry; the phone showed the quoted original and Delivered. | `IMessageReplySender.ts`, `actionOperations.ts`                         |
 
 **chat.db schema-gap features (2026-07-16)** — newer-macOS data the read path used to drop is now
 on the wire (all additive; full plan + per-phase record in `SCHEMA_GAPS_PLAN.md`, implemented with
@@ -52,7 +78,8 @@ attachments, per-chat **last-read** timestamps, corrected `item_type`/`group_act
 (SharePlay, background changed/removed), Apple **Send Later** rows suppressed from live events with
 cursor-safety, and **deletion detection** — a new `message-deleted` event plus a
 `supports_message_deleted` capability flag on server-info. The companion app handles ordinary
-deletion tombstones, but its lossless full-repair path is not complete; see `FEATURE-08` in
+deletion tombstones and durable missed-deletion repair. Its live-verified boundary and explicitly
+deferred recovery/hard-delete cases are recorded under `FEATURE-08` in
 `REMEDIATION_PLAN_2026-08-03.md` and the [repair snapshot protocol](docs/REPAIR_SNAPSHOT.md).
 
 ## Prerequisites
@@ -141,9 +168,13 @@ To reach the server from outside your LAN:
     - **`custom`** — point `tlsCertPath` / `tlsKeyPath` at your own cert/key.
 3. **Bring your own reverse proxy** — alternatively terminate HTTPS yourself (Caddy, nginx,
    Traefik) and forward to the daemon's primary HTTP listener (normally loopback unless LAN mode is selected).
-4. **zrok** — a zrok share is also supported as an alternative ingress. Enroll the local zrok
-   profile outside Gator first; the daemon then runs the bundled `zrok share` command and publishes
-   the resulting public URL without placing an enrollment token in child-process arguments or environment.
+4. **zrok (open public URLs only)** — Gator can start a non-reserved public share from a zrok v2
+   profile enrolled outside Gator. It does not enroll profiles or manage reserved/static URLs. The
+   assigned URL may change whenever the share stops or Gator restarts; update each client's server
+   address when it changes. Legacy reserved or ambiguous state is disabled locally during upgrade
+   while the remote reservation is left untouched; follow the
+   [operator runbook](docs/OPERATOR_RUNBOOK.md#migrate-legacy-zrok-state-or-remove-zrok) before cleanup
+   or re-enabling zrok.
 
 On the same LAN, clients can simply connect to the Mac's LAN address.
 
@@ -190,5 +221,6 @@ notarization, and Gatekeeper verification requirements are maintained in the
 ## Wire protocol
 
 The client-facing request/response envelope and event formats live in **`packages/protocol`**
-(`v1`). This contract is frozen for backwards compatibility, so changes there must be additive
-and non-breaking.
+(`v1`). This contract remains frozen at the current Gator server/client boundary, so changes must be
+additive and non-breaking unless a deliberately versioned replacement is introduced. That wire
+stability does not make old BlueBubbles clients or servers supported products.

@@ -431,7 +431,7 @@ describe("ContactsLayout (read-only)", () => {
         expect(screen.queryByRole("alert")).not.toBeInTheDocument();
     });
 
-    test("when the permission status lookup fails, Status shows 'Unknown'", async () => {
+    test("when the permission status lookup fails, Status shows 'Unknown' with refresh guidance", async () => {
         requestMock.mockImplementation((method: string, path: string) => {
             if (method === "GET" && path === "/api/v1/contact") {
                 return Promise.resolve({ contacts: makeContacts() });
@@ -444,12 +444,18 @@ describe("ContactsLayout (read-only)", () => {
         renderWithProviders(<ContactsLayout />);
 
         expect(await screen.findByText("Unknown")).toBeInTheDocument();
+        expect(screen.getByRole("note")).toHaveTextContent(
+            "Gator could not read the Mac Contacts permission status. Choose Permissions > Refresh Permission Status."
+        );
+        await userEvent.click(screen.getByRole("button", { name: "Permissions" }));
+        expect(screen.queryByRole("menuitem", { name: "Request Permission" })).not.toBeInTheDocument();
         expect(invokeMock).not.toHaveBeenCalled();
     });
 
     test("a permission-status deadline cannot time out or duplicate an active native prompt", async () => {
         const initialStatus = deferred<{ status: string }>();
         const newerStatus = deferred<{ status: string }>();
+        const duringPromptRefresh = deferred<{ status: string }>();
         const nativePrompt = deferred<{ status: string }>();
         const deadlineCallbacks: Array<() => void> = [];
         const nativeSetTimeout = globalThis.setTimeout;
@@ -473,6 +479,7 @@ describe("ContactsLayout (read-only)", () => {
                 statusReads += 1;
                 if (statusReads === 1) return initialStatus.promise;
                 if (statusReads === 2) return newerStatus.promise;
+                if (statusReads === 3) return duringPromptRefresh.promise;
                 return Promise.resolve({ status: "authorized" });
             }
             if (method === "POST" && path === "/api/v1/contact/permission/request") {
@@ -499,18 +506,29 @@ describe("ContactsLayout (read-only)", () => {
 
             const permissionsButton = screen.getByRole("button", { name: "Permissions" });
             await userEvent.click(permissionsButton);
-            await userEvent.click(await screen.findByRole("menuitem", { name: "Request Permission" }));
-            await waitFor(() => expect(promptCalls()).toHaveLength(1));
-            expect(screen.getByRole("status")).toHaveTextContent("Status: Checking...");
-            // The native POST prompt deliberately has no UI deadline.
-            expect(deadlineCallbacks).toHaveLength(2);
-
-            await userEvent.click(permissionsButton);
+            expect(screen.queryByRole("menuitem", { name: "Request Permission" })).not.toBeInTheDocument();
             await userEvent.click(await screen.findByRole("menuitem", { name: "Refresh Permission Status" }));
             await waitFor(() => expect(statusReads).toBe(2));
             expect(deadlineCallbacks).toHaveLength(3);
             await act(async () => {
-                deadlineCallbacks[2]();
+                newerStatus.resolve({ status: "not determined" });
+                await newerStatus.promise;
+            });
+            await waitFor(() => expect(screen.getByRole("status")).toHaveTextContent("Status: Not Determined"));
+
+            await userEvent.click(permissionsButton);
+            await userEvent.click(await screen.findByRole("menuitem", { name: "Request Permission" }));
+            await waitFor(() => expect(promptCalls()).toHaveLength(1));
+            expect(screen.getByRole("status")).toHaveTextContent("Status: Checking...");
+            // The native POST prompt deliberately has no UI deadline.
+            expect(deadlineCallbacks).toHaveLength(3);
+
+            await userEvent.click(permissionsButton);
+            await userEvent.click(await screen.findByRole("menuitem", { name: "Refresh Permission Status" }));
+            await waitFor(() => expect(statusReads).toBe(3));
+            expect(deadlineCallbacks).toHaveLength(4);
+            await act(async () => {
+                deadlineCallbacks[3]();
                 await Promise.resolve();
             });
             expect(screen.getByRole("status")).toHaveTextContent("Status: Unknown");
@@ -527,15 +545,16 @@ describe("ContactsLayout (read-only)", () => {
             expect(screen.getByRole("status")).toHaveTextContent("Status: Unknown");
             expect(promptCalls()).toHaveLength(1);
 
-            expect(await screen.findByRole("menuitem", { name: "Request Permission" })).toBeInTheDocument();
-            await userEvent.click(screen.getByRole("menuitem", { name: "Refresh Permission Status" }));
+            await userEvent.click(permissionsButton);
+            expect(screen.queryByRole("menuitem", { name: "Request Permission" })).not.toBeInTheDocument();
+            await userEvent.click(await screen.findByRole("menuitem", { name: "Refresh Permission Status" }));
             await waitFor(() => expect(screen.getByRole("status")).toHaveTextContent("Status: Authorized"));
             expect(promptCalls()).toHaveLength(1);
 
             await act(async () => {
                 initialStatus.resolve({ status: "denied" });
-                newerStatus.resolve({ status: "denied" });
-                await Promise.all([initialStatus.promise, newerStatus.promise]);
+                duringPromptRefresh.resolve({ status: "denied" });
+                await Promise.all([initialStatus.promise, duringPromptRefresh.promise]);
                 await Promise.resolve();
             });
             expect(screen.getByRole("status")).toHaveTextContent("Status: Authorized");
@@ -590,17 +609,17 @@ describe("ContactsLayout (read-only)", () => {
         expect(status).toHaveTextContent("Status: Checking...");
         aboutButton.focus();
         await act(async () => {
-            newest.resolve({ status: "denied" });
+            newest.resolve({ status: "not determined" });
             await newest.promise;
         });
-        await waitFor(() => expect(status).toHaveTextContent("Status: Denied"));
+        await waitFor(() => expect(status).toHaveTextContent("Status: Not Determined"));
         expect(aboutButton).toHaveFocus();
 
         await act(async () => {
             older.resolve({ status: "authorized" });
             await older.promise;
         });
-        expect(status).toHaveTextContent("Status: Denied");
+        expect(status).toHaveTextContent("Status: Not Determined");
         expect(aboutButton).toHaveFocus();
 
         await userEvent.click(permissionsButton);
@@ -635,11 +654,11 @@ describe("ContactsLayout (read-only)", () => {
         expect(invokeMock).not.toHaveBeenCalled();
     });
 
-    test("when permission is not authorized, Request Permission uses REST and applies its result", async () => {
-        setApiResponses(makeContacts(), "denied");
+    test("when permission is not determined, Request Permission uses REST and applies its result", async () => {
+        setApiResponses(makeContacts(), "not determined");
         renderWithProviders(<ContactsLayout />);
 
-        expect(await screen.findByText("Denied")).toBeInTheDocument();
+        expect(await screen.findByText("Not Determined")).toBeInTheDocument();
 
         const permissionsButton = screen.getByRole("button", { name: "Permissions" });
         permissionsButton.focus();
@@ -659,18 +678,46 @@ describe("ContactsLayout (read-only)", () => {
         expect(invokeMock).not.toHaveBeenCalled();
     });
 
-    test("a remote browser gives desktop guidance and never offers the local permission prompt", async () => {
+    test("a denied permission gives System Settings guidance and never offers another prompt", async () => {
         bridgeAvailableMock.mockReturnValue(false);
         setApiResponses(makeContacts(), "denied");
         renderWithProviders(<ContactsLayout />);
 
         expect(await screen.findByText("Denied")).toBeInTheDocument();
         expect(screen.getByRole("note")).toHaveTextContent(
-            "Open this dashboard in the Gator desktop app on the server Mac to request Contacts permission."
+            "Enable Gator in System Settings > Privacy & Security > Contacts, then choose Permissions > Refresh Permission Status."
         );
 
         await userEvent.click(screen.getByRole("button", { name: "Permissions" }));
         expect(await screen.findByRole("menuitem", { name: "Refresh Permission Status" })).toBeInTheDocument();
+        expect(screen.queryByRole("menuitem", { name: "Request Permission" })).not.toBeInTheDocument();
+        expect(requestMock).not.toHaveBeenCalledWith("POST", "/api/v1/contact/permission/request");
+    });
+
+    test("a restricted permission gives administrator guidance and never offers a prompt", async () => {
+        setApiResponses(makeContacts(), "restricted");
+        renderWithProviders(<ContactsLayout />);
+
+        expect(await screen.findByText("Restricted")).toBeInTheDocument();
+        expect(screen.getByRole("note")).toHaveTextContent(
+            "Contacts access is restricted by macOS policy. Ask the Mac administrator to allow it, then refresh the permission status."
+        );
+
+        await userEvent.click(screen.getByRole("button", { name: "Permissions" }));
+        expect(screen.queryByRole("menuitem", { name: "Request Permission" })).not.toBeInTheDocument();
+    });
+
+    test("a remote browser directs an undecided permission prompt to the desktop app", async () => {
+        bridgeAvailableMock.mockReturnValue(false);
+        setApiResponses(makeContacts(), "not determined");
+        renderWithProviders(<ContactsLayout />);
+
+        expect(await screen.findByText("Not Determined")).toBeInTheDocument();
+        expect(screen.getByRole("note")).toHaveTextContent(
+            "Open this dashboard in the Gator desktop app on the server Mac, then choose Permissions > Request Permission."
+        );
+
+        await userEvent.click(screen.getByRole("button", { name: "Permissions" }));
         expect(screen.queryByRole("menuitem", { name: "Request Permission" })).not.toBeInTheDocument();
         expect(requestMock).not.toHaveBeenCalledWith("POST", "/api/v1/contact/permission/request");
     });

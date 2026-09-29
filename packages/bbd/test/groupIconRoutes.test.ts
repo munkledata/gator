@@ -19,9 +19,10 @@ import {
 } from "../src/api/attachmentUploadRoutes";
 import { mountFastify } from "../src/api/fastifyAdapter";
 import { OperationRegistry } from "../src/api/registry";
-import { MessageSender } from "../src/messaging/MessageSender";
-import { createMessagingGateway } from "../src/messaging/MessagingGateway";
-import { AppleScriptFallback, type AppleScriptRunner } from "../src/messaging/appleScriptFallback";
+import { IdempotencyCache } from "../src/messaging/IdempotencyCache";
+import { SqliteIdempotencyStore } from "../src/messaging/SqliteIdempotencyStore";
+import { composeSendIdempotency } from "../src/messaging/composeSendIdempotency";
+import { HelperIMessageGroupPhotoSender } from "../src/private-api/IMessageGroupPhotoSender";
 import type { PrivateApiTransport, TransportRequest, TransportResponse } from "../src/private-api/PrivateApiTransport";
 import { createConsoleLogger, type Logger, type LogLevel } from "../src/core/logger";
 import { RateLimiter } from "../src/api/auth";
@@ -55,9 +56,11 @@ interface GroupIconLogCapture {
 function makeGroupIconLogCapture(): GroupIconLogCapture {
     const entries: GroupIconLogEntry[] = [];
     const childBindings: Record<string, unknown>[] = [];
-    const write = (level: LogLevel) => (message: string, ...args: unknown[]): void => {
-        entries.push({ level, message, args });
-    };
+    const write =
+        (level: LogLevel) =>
+        (message: string, ...args: unknown[]): void => {
+            entries.push({ level, message, args });
+        };
     const captureLogger: Logger = {
         trace: write("trace"),
         debug: write("debug"),
@@ -106,11 +109,19 @@ class FakeTransport implements PrivateApiTransport {
     connected = true;
     lastRequest?: TransportRequest;
     sends = 0;
-    response: TransportResponse = { identifier: "GUID-1" };
+    response?: TransportResponse;
+    protected acknowledgement(req: TransportRequest): TransportResponse {
+        if (this.response) return this.response;
+        const chatGuid = req.data?.chatGuid;
+        const operation = req.action === "set-narrow-group-photo" ? "set" : "remove";
+        return typeof chatGuid === "string"
+            ? { identifier: chatGuid, extra: { operation } }
+            : { error: "missing chat guid" };
+    }
     async send(req: TransportRequest): Promise<TransportResponse> {
         this.lastRequest = req;
         this.sends += 1;
-        return this.response;
+        return this.acknowledgement(req);
     }
     isConnected(): boolean {
         return this.connected;
@@ -144,7 +155,7 @@ class BlockingTransport extends FakeTransport {
         this.sends += 1;
         this.#markStarted();
         await this.#blocked;
-        return this.response;
+        return this.acknowledgement(req);
     }
 }
 
@@ -202,7 +213,7 @@ class FailOnceTransport extends FakeTransport {
     override async send(req: TransportRequest): Promise<TransportResponse> {
         this.lastRequest = req;
         this.sends += 1;
-        return this.sends === 1 ? { error: this.failureMessage } : this.response;
+        return this.sends === 1 ? { error: this.failureMessage } : this.acknowledgement(req);
     }
 }
 
@@ -230,12 +241,6 @@ class CountingUploadGate extends UploadConcurrencyGate {
     }
 }
 
-class FakeRunner implements AppleScriptRunner {
-    async run(): Promise<string> {
-        return "";
-    }
-}
-
 interface BuildOpts {
     transport?: FakeTransport;
     stagingDir?: string;
@@ -248,6 +253,10 @@ interface BuildOpts {
     imageValidator?: GroupIconImageValidator;
     stageFile?: GroupIconRoutesDeps["stageFile"];
     routeLogger?: Logger;
+    idempotency?: IdempotencyCache<unknown>;
+    chatReader?: GroupIconRoutesDeps["chatReader"];
+    /** Keep accepted staging in place when a test is specifically exercising handoff retention. */
+    retainDeferred?: boolean;
 }
 
 const TEST_IMAGE_RESULT: ValidatedGroupIcon = {
@@ -266,22 +275,56 @@ async function buildApp(opts: BuildOpts = {}): Promise<{ app: FastifyInstance; t
     const app = Fastify();
     app.register(fastifyMultipart, { throwFileSizeLimit: false, limits: { fileSize: 1024, files: 1, fields: 20 } });
     const transport = opts.transport ?? new FakeTransport();
-    const sender = new MessageSender(transport, new AppleScriptFallback(new FakeRunner(), logger), logger);
-    const messagingGateway = createMessagingGateway({
-        imessageTransport: () => sender,
-        rcsTransport: () => undefined,
-        rcsEnabled: () => false,
-        rcsReady: () => false
-    });
+    const groupPhoto = new HelperIMessageGroupPhotoSender(transport, true);
+    const ledgerDirectory = opts.idempotency ? undefined : tmpDir();
+    const idempotency =
+        opts.idempotency ??
+        new IdempotencyCache<unknown>({
+            persistence: new SqliteIdempotencyStore(
+                path.join(ledgerDirectory!, "group-photo-idempotency.db"),
+                () => true
+            )
+        });
+    const uploadGate = opts.uploadGate ?? new UploadConcurrencyGate();
+    if (!opts.retainDeferred) {
+        const deferReservation = uploadGate.deferReservationUntilCleanup.bind(uploadGate);
+        uploadGate.deferReservationUntilCleanup = async (stagingPath, reservation) => {
+            await deferReservation(stagingPath, reservation);
+            fs.rmSync(stagingPath, { recursive: true, force: true });
+            await uploadGate.noteStagingPathCleaned(stagingPath);
+        };
+    }
+    if (ledgerDirectory) {
+        app.addHook("onClose", async () => {
+            idempotency.close();
+            fs.rmSync(ledgerDirectory, { recursive: true, force: true });
+        });
+    }
     const auth = opts.auth ?? { password: "pw" };
     if (opts.composePreBodyAuth) {
         mountFastify(app, new OperationRegistry(), { logger, auth, allowLocalAdmin: opts.allowLocalAdmin });
     }
     mountGroupIconRoute(app, {
-        messagingGateway,
+        groupPhoto,
+        chatReader:
+            opts.chatReader ??
+            ({
+                getChatByGuid: guid => ({ ROWID: 1, guid, service_name: "iMessage", style: 43 }),
+                getParticipants: () =>
+                    new Map([
+                        [
+                            1,
+                            [
+                                { id: "+15550000001", service: "iMessage" },
+                                { id: "+15550000002", service: "iMessage" }
+                            ]
+                        ]
+                    ])
+            } satisfies GroupIconRoutesDeps["chatReader"]),
+        idempotency,
         auth,
         logger: opts.routeLogger ?? logger,
-        uploadGate: opts.uploadGate,
+        uploadGate,
         uploadTimeoutMs: opts.uploadTimeoutMs,
         groupIconMaxBytes: opts.groupIconMaxBytes,
         imageValidator: opts.imageValidator ?? acceptTestImage,
@@ -302,26 +345,35 @@ const VALID_JPEG = Buffer.from(
     "base64"
 );
 
-/** Hand-rolled multipart body: text fields first, then the `icon` file — the order the RN client uses. */
+/** Hand-rolled multipart body: text fields first, then the `icon` file, matching the retained contract. */
 function multipartBody(
     fields: Record<string, string>,
-    file?: { name: string; mime: string; data: string | Buffer }
+    file?: { name: string; mime: string; data: string | Buffer },
+    includeDefaultTempGuid = true
 ): Buffer {
     const body: Buffer[] = [];
-    for (const [k, v] of Object.entries(fields)) {
+    const routedFields =
+        includeDefaultTempGuid && fields.tempGuid === undefined
+            ? { tempGuid: `group-photo-test-${++multipartTempGuid}`, ...fields }
+            : fields;
+    for (const [k, v] of Object.entries(routedFields)) {
         body.push(Buffer.from(`--${BOUNDARY}\r\nContent-Disposition: form-data; name="${k}"\r\n\r\n${v}\r\n`));
     }
     if (file) {
-        body.push(Buffer.from(
-            `--${BOUNDARY}\r\nContent-Disposition: form-data; name="icon"; filename="${file.name}"\r\n` +
-                `Content-Type: ${file.mime}\r\n\r\n`
-        ));
+        body.push(
+            Buffer.from(
+                `--${BOUNDARY}\r\nContent-Disposition: form-data; name="icon"; filename="${file.name}"\r\n` +
+                    `Content-Type: ${file.mime}\r\n\r\n`
+            )
+        );
         body.push(Buffer.isBuffer(file.data) ? file.data : Buffer.from(file.data));
         body.push(Buffer.from("\r\n"));
     }
     body.push(Buffer.from(`--${BOUNDARY}--\r\n`));
     return Buffer.concat(body);
 }
+
+let multipartTempGuid = 0;
 
 /** Multipart prefix with an open file part for malformed, stalled, and aborted requests. */
 function partialMultipartBody(
@@ -435,7 +487,10 @@ const MULTIPART_HEADERS = {
     "content-type": `multipart/form-data; boundary=${BOUNDARY}`,
     authorization: "Bearer pw"
 };
-const url = (guid: string) => `/api/v1/chat/${encodeURIComponent(guid)}/icon`;
+const url = (guid: string) => {
+    const routedGuid = /^(?:rcs;|iMessage;\+;)/iu.test(guid) ? guid : `iMessage;+;${guid}`;
+    return `/api/v1/chat/${encodeURIComponent(routedGuid)}/icon`;
+};
 
 test("SET group icon staging-root failure logs safe metadata without retaining its private path", async () => {
     const parent = tmpDir();
@@ -475,29 +530,121 @@ test("SET group icon staging-root failure logs safe metadata without retaining i
     }
 });
 
-test("SET group icon streams the image, sends update-group-photo BY PATH, and cleans up after the ack", async () => {
+test("SET group icon sends the dedicated command by path and retains accepted staging for the sweeper", async () => {
     const stagingDir = tmpDir();
     const uploadGate = new UploadConcurrencyGate();
-    const { app, transport } = await buildApp({ stagingDir, uploadGate });
+    const { app, transport } = await buildApp({ stagingDir, uploadGate, retainDeferred: true });
     try {
         const res = await app.inject({
             method: "POST",
-            url: url("iMessage;-;chat1"),
+            url: url("chat1"),
             headers: MULTIPART_HEADERS,
-            payload: multipartBody({ name: "pic.png" }, { name: "pic.png", mime: "image/png", data: "PNGBYTES" })
+            payload: multipartBody({}, { name: "pic.png", mime: "image/png", data: "PNGBYTES" })
         });
         assert.equal(res.statusCode, 200);
-        assert.equal(res.json().data.updated, true);
-        assert.equal(transport.lastRequest?.action, "update-group-photo");
+        assert.deepEqual(res.json().data, { updated: true, guid: "iMessage;+;chat1", operation: "set" });
+        assert.equal(transport.lastRequest?.action, "set-narrow-group-photo");
         const data = transport.lastRequest?.data as Record<string, unknown>;
-        assert.equal(data.chatGuid, "iMessage;-;chat1");
+        assert.equal(data.chatGuid, "iMessage;+;chat1");
         const sentPath = String(data.filePath);
-        assert.ok(sentPath.startsWith(`${fs.realpathSync(stagingDir)}${path.sep}`), `helper path ${sentPath} is inside the staging dir`);
-        assert.equal(fs.existsSync(sentPath), false, "the success response waits for staged-file cleanup");
-        assert.deepEqual(stagedIconDirs(stagingDir), []);
-        assert.equal(uploadGate.reservedBytes, 0, "cleanup precedes byte-reservation release and the response");
+        assert.ok(
+            sentPath.startsWith(`${fs.realpathSync(stagingDir)}${path.sep}`),
+            `helper path ${sentPath} is inside the staging dir`
+        );
+        assert.equal(fs.existsSync(sentPath), true, "the accepted handoff stays readable for imagent");
+        assert.equal(stagedIconDirs(stagingDir).length, 1);
+        assert.equal(uploadGate.reservedBytes, Buffer.byteLength("PNGBYTES"));
     } finally {
         await app.close();
+        fs.rmSync(stagingDir, { recursive: true, force: true });
+    }
+});
+
+test("SET group icon replays one durable acknowledgement after the idempotency ledger reopens", async () => {
+    const stagingDir = tmpDir();
+    const ledgerDirectory = tmpDir();
+    const tempGuid = "durable-group-photo-attempt";
+    const request = () => ({
+        method: "POST" as const,
+        url: url("durable-replay-group"),
+        headers: MULTIPART_HEADERS,
+        payload: multipartBody({ tempGuid }, { name: "same.png", mime: "image/png", data: "SAME-GROUP-PHOTO" })
+    });
+
+    const firstLedger = composeSendIdempotency({ directory: ledgerDirectory, ttlMs: 5 * 60_000 });
+    const firstTransport = new FakeTransport();
+    const first = await buildApp({
+        stagingDir,
+        transport: firstTransport,
+        idempotency: firstLedger.send
+    });
+    try {
+        const response = await first.app.inject(request());
+        assert.equal(response.statusCode, 200);
+        assert.equal(firstTransport.sends, 1);
+    } finally {
+        await first.app.close();
+        firstLedger.close();
+    }
+
+    const reopenedLedger = composeSendIdempotency({ directory: ledgerDirectory, ttlMs: 5 * 60_000 });
+    const replayTransport = new FakeTransport();
+    const replay = await buildApp({
+        stagingDir,
+        transport: replayTransport,
+        idempotency: reopenedLedger.send
+    });
+    try {
+        const response = await replay.app.inject(request());
+        assert.equal(response.statusCode, 200);
+        assert.deepEqual(response.json().data, {
+            updated: true,
+            guid: "iMessage;+;durable-replay-group",
+            operation: "set"
+        });
+        assert.equal(replayTransport.sends, 0, "the reopened durable success skips helper dispatch");
+    } finally {
+        await replay.app.close();
+        reopenedLedger.close();
+        fs.rmSync(stagingDir, { recursive: true, force: true });
+        fs.rmSync(ledgerDirectory, { recursive: true, force: true });
+    }
+});
+
+test("SET group icon proves a unique iMessage group roster before accepting upload bytes", async () => {
+    const stagingDir = tmpDir();
+    const uploadGate = new CountingUploadGate();
+    const { app, transport } = await buildApp({
+        stagingDir,
+        uploadGate,
+        chatReader: {
+            getChatByGuid: guid => ({ ROWID: 7, guid, service_name: "iMessage", style: 43 }),
+            getParticipants: () =>
+                new Map([
+                    [
+                        7,
+                        [
+                            { id: "+15550000001", service: "iMessage" },
+                            { id: "+15550000001", service: "iMessage" }
+                        ]
+                    ]
+                ])
+        }
+    });
+    try {
+        const response = await app.inject({
+            method: "POST",
+            url: url("ambiguous-roster"),
+            headers: MULTIPART_HEADERS,
+            payload: multipartBody({}, { name: "icon.png", mime: "image/png", data: "ICON" })
+        });
+        assert.equal(response.statusCode, 503);
+        assert.equal(response.json().error.type, "imessage_group_photo_unavailable");
+        assert.equal(uploadGate.tryAcquireCalls, 0, "participant proof runs before upload admission");
+        assert.equal(transport.sends, 0);
+    } finally {
+        await app.close();
+        fs.rmSync(stagingDir, { recursive: true, force: true });
     }
 });
 
@@ -631,7 +778,11 @@ test("SET group icon closes an authenticated open RCS upload before EOF or uploa
             }
         });
         for (const canary of GROUP_ICON_PRIVATE_CANARIES) {
-            assert.equal((outcome.body ?? "").includes(canary), false, `private canary leaked into response: ${canary}`);
+            assert.equal(
+                (outcome.body ?? "").includes(canary),
+                false,
+                `private canary leaked into response: ${canary}`
+            );
         }
         await waitUntil("the server to close the unread RCS icon request", () => upload?.request.destroyed === true);
         assert.equal(uploadGate.tryAcquireCalls, 0, "RCS rejection precedes upload admission");
@@ -646,7 +797,7 @@ test("SET group icon closes an authenticated open RCS upload before EOF or uploa
     }
 });
 
-test("SET group icon contains manifest and slot release failures without changing a successful response", async () => {
+test("SET group icon contains deferred-manifest and slot release failures without changing a successful response", async () => {
     const stagingDir = tmpDir();
     const capture = makeGroupIconLogCapture();
     const uploadGate = new CleanupFailureGate(privateGroupIconError("ENOSPC"), privateGroupIconError("EIO"));
@@ -661,7 +812,7 @@ test("SET group icon contains manifest and slot release failures without changin
             url: url(GROUP_ICON_PRIVATE_CANARIES[0]),
             headers: MULTIPART_HEADERS,
             payload: multipartBody(
-                { name: GROUP_ICON_PRIVATE_CANARIES[1] },
+                {},
                 {
                     name: GROUP_ICON_PRIVATE_CANARIES[1],
                     mime: "image/png",
@@ -679,12 +830,11 @@ test("SET group icon contains manifest and slot release failures without changin
             {
                 level: "warn",
                 message:
-                    "group-icon: cleanup failed; operation=release-manifest; outcome=reconcile-later; code=ENOSPC errno=5"
+                    "group-icon: cleanup failed; operation=defer-manifest; outcome=reconcile-later; code=ENOSPC errno=5"
             },
             {
                 level: "warn",
-                message:
-                    "group-icon: cleanup failed; operation=release-slot; outcome=reconcile-later; code=EIO errno=5"
+                message: "group-icon: cleanup failed; operation=release-slot; outcome=reconcile-later; code=EIO errno=5"
             }
         ]);
     } finally {
@@ -743,9 +893,20 @@ test("SET group icon rejects active, animated, and non-image formats before help
     interlacedPng[28] = 1;
     const highDepthPng = Buffer.from(VALID_PNG);
     highDepthPng[24] = 16;
+    const animationControlChunk = Buffer.alloc(20);
+    animationControlChunk.writeUInt32BE(8, 0);
+    animationControlChunk.write("acTL", 4, "ascii");
+    animationControlChunk.writeUInt32BE(2, 8);
+    const animatedPng = Buffer.concat([VALID_PNG.subarray(0, 33), animationControlChunk, VALID_PNG.subarray(33)]);
     const rejected = [
         { name: "active.svg", mime: "image/svg+xml", data: Buffer.from('<svg onload="alert(1)"/>') },
         { name: "animated.gif", mime: "image/gif", data: Buffer.from("GIF89a") },
+        { name: "animated.png", mime: "image/png", data: animatedPng },
+        {
+            name: "camera.heic",
+            mime: "image/heic",
+            data: Buffer.from("00000018667479706865696300000000686569636d696631", "hex")
+        },
         { name: "spoofed.png", mime: "image/png", data: Buffer.from("not an image") },
         { name: "interlaced.png", mime: "image/png", data: interlacedPng },
         { name: "high-depth.png", mime: "image/png", data: highDepthPng }
@@ -794,7 +955,9 @@ test("SET group icon rejects corrupt JPEG/PNG bytes that have valid image magic"
     corruptJpeg.fill(0xff, scanDataOffset, corruptJpeg.length - 2);
     const pngPolyglot = Buffer.concat([VALID_PNG, Buffer.from("<svg/>")]);
     const jpegPolyglot = Buffer.concat([VALID_JPEG, Buffer.from("<svg/>"), Buffer.from([0xff, 0xd9])]);
-    const corruptImages = [corruptPng, corruptJpeg, pngPolyglot, jpegPolyglot];
+    const truncatedPng = VALID_PNG.subarray(0, VALID_PNG.length - 12);
+    const truncatedJpeg = VALID_JPEG.subarray(0, VALID_JPEG.length - 2);
+    const corruptImages = [corruptPng, corruptJpeg, pngPolyglot, jpegPolyglot, truncatedPng, truncatedJpeg];
 
     try {
         for (const data of corruptImages) {
@@ -868,55 +1031,62 @@ test("a path-traversal filename stays inside staging and is replaced by the veri
         assert.equal(res.statusCode, 200);
         // The helper request captured the (already-cleaned-up) staged path; assert on its shape.
         const sentPath = String((transport.lastRequest?.data as Record<string, unknown>).filePath);
-        assert.ok(sentPath.startsWith(`${fs.realpathSync(stagingDir)}${path.sep}`), "file did not escape the staging dir");
+        assert.ok(
+            sentPath.startsWith(`${fs.realpathSync(stagingDir)}${path.sep}`),
+            "file did not escape the staging dir"
+        );
         assert.equal(path.basename(sentPath), "group-icon.png");
     } finally {
         await app.close();
     }
 });
 
-test("group-icon validation rejects a final-file symlink replacement without reading the canary", {
-    skip: process.platform === "darwin" ? false : "macOS staging hardening test"
-}, async () => {
-    const stagingDir = tmpDir();
-    const canaryDir = tmpDir();
-    const canary = path.join(canaryDir, "secret.txt");
-    fs.writeFileSync(canary, "never-decode-this");
-    let validateCalls = 0;
-    const { app, transport } = await buildApp({
-        stagingDir,
-        imageValidator: {
-            validate: async () => {
-                validateCalls += 1;
-                return TEST_IMAGE_RESULT;
+test(
+    "group-icon validation rejects a final-file symlink replacement without reading the canary",
+    {
+        skip: process.platform === "darwin" ? false : "macOS staging hardening test"
+    },
+    async () => {
+        const stagingDir = tmpDir();
+        const canaryDir = tmpDir();
+        const canary = path.join(canaryDir, "secret.txt");
+        fs.writeFileSync(canary, "never-decode-this");
+        let validateCalls = 0;
+        const { app, transport } = await buildApp({
+            stagingDir,
+            imageValidator: {
+                validate: async () => {
+                    validateCalls += 1;
+                    return TEST_IMAGE_RESULT;
+                }
+            },
+            stageFile: async (source, filePath, reservation, signal, maxFileBytes) => {
+                const staged = await stageUploadFile(source, filePath, reservation, signal, maxFileBytes);
+                fs.unlinkSync(filePath);
+                fs.symlinkSync(canary, filePath);
+                return staged;
             }
-        },
-        stageFile: async (source, filePath, reservation, signal, maxFileBytes) => {
-            const staged = await stageUploadFile(source, filePath, reservation, signal, maxFileBytes);
-            fs.unlinkSync(filePath);
-            fs.symlinkSync(canary, filePath);
-            return staged;
-        }
-    });
-    try {
-        const response = await app.inject({
-            method: "POST",
-            url: url("c"),
-            headers: MULTIPART_HEADERS,
-            payload: multipartBody({}, { name: "icon.png", mime: "image/png", data: VALID_PNG })
         });
-        assert.equal(response.statusCode, 500);
-        assert.equal(validateCalls, 0);
-        assert.equal(transport.sends, 0);
-        assert.equal(fs.readFileSync(canary, "utf8"), "never-decode-this");
-    } finally {
-        await app.close();
-        fs.rmSync(stagingDir, { recursive: true, force: true });
-        fs.rmSync(canaryDir, { recursive: true, force: true });
+        try {
+            const response = await app.inject({
+                method: "POST",
+                url: url("c"),
+                headers: MULTIPART_HEADERS,
+                payload: multipartBody({}, { name: "icon.png", mime: "image/png", data: VALID_PNG })
+            });
+            assert.equal(response.statusCode, 500);
+            assert.equal(validateCalls, 0);
+            assert.equal(transport.sends, 0);
+            assert.equal(fs.readFileSync(canary, "utf8"), "never-decode-this");
+        } finally {
+            await app.close();
+            fs.rmSync(stagingDir, { recursive: true, force: true });
+            fs.rmSync(canaryDir, { recursive: true, force: true });
+        }
     }
-});
+);
 
-test("group-icon cleanup failure logs a fixed retained outcome without exposing staged filenames", async () => {
+test("group-icon staging with an injected extra entry fails closed and quarantines the path", async () => {
     const stagingDir = tmpDir();
     const capture = makeGroupIconLogCapture();
     const uploadGate = new UploadConcurrencyGate();
@@ -925,14 +1095,7 @@ test("group-icon cleanup failure logs a fixed retained outcome without exposing 
         uploadGate,
         routeLogger: capture.logger,
         stageFile: async (source, filePath, reservation, signal, maxFileBytes, parserFailure) => {
-            const staged = await stageUploadFile(
-                source,
-                filePath,
-                reservation,
-                signal,
-                maxFileBytes,
-                parserFailure
-            );
+            const staged = await stageUploadFile(source, filePath, reservation, signal, maxFileBytes, parserFailure);
             fs.writeFileSync(path.join(path.dirname(filePath), GROUP_ICON_PRIVATE_CANARIES[1]), "extra");
             return staged;
         }
@@ -942,21 +1105,18 @@ test("group-icon cleanup failure logs a fixed retained outcome without exposing 
             method: "POST",
             url: url(GROUP_ICON_PRIVATE_CANARIES[0]),
             headers: MULTIPART_HEADERS,
-            payload: multipartBody(
-                {},
-                { name: "icon.png", mime: "image/png", data: GROUP_ICON_PRIVATE_CANARIES[2] }
-            )
+            payload: multipartBody({}, { name: "icon.png", mime: "image/png", data: GROUP_ICON_PRIVATE_CANARIES[2] })
         });
 
-        assert.equal(response.statusCode, 200);
-        assert.equal(transport.sends, 1);
-        assert.equal(stagedIconDirs(stagingDir).length, 1, "the unverified extra entry prevents eager removal");
+        assert.equal(response.statusCode, 503);
+        assert.equal(response.json().error.type, "staging_check_failed");
+        assert.equal(transport.sends, 0, "an unowned staging entry can never reach the helper");
+        assert.equal(stagedIconDirs(stagingDir).length, 1, "cleanup will not traverse unowned directory contents");
         assert.equal(uploadGate.reservedBytes, 0);
         assertReviewedGroupIconLogs(capture, [
             {
                 level: "warn",
-                message:
-                    "group-icon: cleanup failed; operation=remove-staging; outcome=retained; details=omitted"
+                message: "group-icon: cleanup failed; operation=remove-staging; outcome=retained; details=omitted"
             }
         ]);
     } finally {
@@ -974,14 +1134,7 @@ test("group-icon cleanup identity-check failure logs a fixed unknown outcome", a
         uploadGate,
         routeLogger: capture.logger,
         stageFile: async (source, filePath, reservation, signal, maxFileBytes, parserFailure) => {
-            const staged = await stageUploadFile(
-                source,
-                filePath,
-                reservation,
-                signal,
-                maxFileBytes,
-                parserFailure
-            );
+            const staged = await stageUploadFile(source, filePath, reservation, signal, maxFileBytes, parserFailure);
             const originalDirectory = path.dirname(filePath);
             fs.renameSync(originalDirectory, `${originalDirectory}-original`);
             fs.mkdirSync(originalDirectory);
@@ -994,10 +1147,7 @@ test("group-icon cleanup identity-check failure logs a fixed unknown outcome", a
             method: "POST",
             url: url(GROUP_ICON_PRIVATE_CANARIES[0]),
             headers: MULTIPART_HEADERS,
-            payload: multipartBody(
-                {},
-                { name: "icon.png", mime: "image/png", data: GROUP_ICON_PRIVATE_CANARIES[2] }
-            )
+            payload: multipartBody({}, { name: "icon.png", mime: "image/png", data: GROUP_ICON_PRIVATE_CANARIES[2] })
         });
 
         assert.equal(response.statusCode, 500);
@@ -1011,8 +1161,7 @@ test("group-icon cleanup identity-check failure logs a fixed unknown outcome", a
             },
             {
                 level: "warn",
-                message:
-                    "group-icon: cleanup failed; operation=verify-staging; outcome=unknown; details=omitted"
+                message: "group-icon: cleanup failed; operation=verify-staging; outcome=unknown; details=omitted"
             }
         ]);
     } finally {
@@ -1028,7 +1177,7 @@ test("SET group icon rejects a request with no file part (400)", async () => {
             method: "POST",
             url: url("c"),
             headers: MULTIPART_HEADERS,
-            payload: multipartBody({ name: "x.png" })
+            payload: multipartBody({})
         });
         assert.equal(res.statusCode, 400);
         assert.match(res.json().error.message, /no file part/);
@@ -1106,19 +1255,14 @@ test("SET group icon rejects a truncated part header after a cleanly-ended file"
     const stagingDir = tmpDir();
     const uploadGate = new UploadConcurrencyGate();
     let markFileStaged!: () => void;
-    const fileStaged = new Promise<void>(resolve => { markFileStaged = resolve; });
+    const fileStaged = new Promise<void>(resolve => {
+        markFileStaged = resolve;
+    });
     const { app, transport } = await buildApp({
         stagingDir,
         uploadGate,
         stageFile: async (source, filePath, reservation, signal, maxFileBytes, parserFailure) => {
-            const staged = await stageUploadFile(
-                source,
-                filePath,
-                reservation,
-                signal,
-                maxFileBytes,
-                parserFailure
-            );
+            const staged = await stageUploadFile(source, filePath, reservation, signal, maxFileBytes, parserFailure);
             markFileStaged();
             return staged;
         }
@@ -1246,8 +1390,7 @@ test("SET group icon: a competing byte reservation returns retryable staging_quo
     });
     const blocker = await uploadGate.reserveStaging(stagingDir, 1);
     const { app, transport } = await buildApp({ stagingDir, uploadGate });
-    const send = () =>
-        app.inject({ method: "POST", url: url("c"), headers: MULTIPART_HEADERS, payload });
+    const send = () => app.inject({ method: "POST", url: url("c"), headers: MULTIPART_HEADERS, payload });
     try {
         const busy = await send();
         assert.equal(busy.statusCode, 503);
@@ -1426,13 +1569,11 @@ test("SET group icon: a stalled body times out, cleans up, and releases its slot
         assert.equal(uploadGate.reservedBytes, 0);
         assert.equal(transport.sends, 0);
 
-        const retry = await app.inject({
-            method: "POST",
-            url: url("c"),
-            headers: MULTIPART_HEADERS,
-            payload: multipartBody({}, { name: "ok.png", mime: "image/png", data: "OK" })
-        });
-        assert.equal(retry.statusCode, 200, "the timeout path releases its upload slot before replying");
+        // Probe the shared gate directly. A second upload would inherit this test's 100 ms
+        // deadline, so its own timeout would not establish whether the first slot was released.
+        const releaseRetrySlot = await uploadGate.tryAcquire(stagingDir);
+        assert.ok(releaseRetrySlot, "the timeout path releases its upload slot before replying");
+        await releaseRetrySlot();
         assertReviewedGroupIconLogs(capture, [
             {
                 level: "warn",
@@ -1512,7 +1653,7 @@ test("SET group icon reuses the production pre-body password/local-trust decisio
     try {
         const password = await app.inject({
             method: "POST",
-            url: "/api/v1/chat/c/icon",
+            url: url("c"),
             headers: { ...MULTIPART_HEADERS, authorization: "Bearer pw" },
             payload: payload()
         });
@@ -1522,7 +1663,7 @@ test("SET group icon reuses the production pre-body password/local-trust decisio
 
         const local = await app.inject({
             method: "POST",
-            url: "/api/v1/chat/c/icon",
+            url: url("c"),
             headers: { "content-type": MULTIPART_HEADERS["content-type"], "x-bbd-local-auth": "local-token" },
             payload: payload()
         });
@@ -1573,9 +1714,7 @@ test("SET group icon: 403 when the rate limiter has locked the client", async ()
     }
 });
 
-test("SET group icon: a helper failure surfaces as 500, not a false-positive 200", async () => {
-    // The transport acks with an error, so MessageSender.setGroupPhoto throws → the route's
-    // catch/500 branch. Without it the upload would report success despite the helper failing.
+test("SET group icon: an ambiguous helper failure is terminal, retained, and never redispatched", async () => {
     const stagingDir = tmpDir();
     const transport = new FailOnceTransport(GROUP_ICON_PRIVATE_CANARIES.join(" | "));
     const uploadGate = new UploadConcurrencyGate(1);
@@ -1584,40 +1723,43 @@ test("SET group icon: a helper failure surfaces as 500, not a false-positive 200
         stagingDir,
         transport,
         uploadGate,
-        routeLogger: capture.logger
+        routeLogger: capture.logger,
+        retainDeferred: true
     });
     try {
-        const res = await app.inject({
-            method: "POST",
-            url: url(GROUP_ICON_PRIVATE_CANARIES[0]),
-            headers: MULTIPART_HEADERS,
-            payload: multipartBody(
-                { name: GROUP_ICON_PRIVATE_CANARIES[1] },
+        const payload = () =>
+            multipartBody(
+                { tempGuid: "unknown-group-photo-attempt" },
                 {
                     name: GROUP_ICON_PRIVATE_CANARIES[1],
                     mime: "image/png",
                     data: GROUP_ICON_PRIVATE_CANARIES[2]
                 }
-            )
+            );
+        const res = await app.inject({
+            method: "POST",
+            url: url(GROUP_ICON_PRIVATE_CANARIES[0]),
+            headers: MULTIPART_HEADERS,
+            payload: payload()
         });
-        assert.equal(res.statusCode, 500);
-        const requestId = assertGenericInternalError(res.json(), GROUP_ICON_PRIVATE_CANARIES);
-        assert.deepEqual(stagedIconDirs(stagingDir), [], "the 500 response waits for staged-file cleanup");
-        assert.equal(uploadGate.reservedBytes, 0);
+        assert.equal(res.statusCode, 409);
+        assert.equal(res.json().error.type, "imessage_group_photo_outcome_unknown");
+        assert.equal(res.json().error.retryable, false);
+        assert.equal(stagedIconDirs(stagingDir).length, 1, "uncertain imagent handoff remains readable");
+        assert.equal(uploadGate.reservedBytes, Buffer.byteLength(GROUP_ICON_PRIVATE_CANARIES[2]));
+        for (const canary of GROUP_ICON_PRIVATE_CANARIES) assert.equal(res.body.includes(canary), false);
 
         const retry = await app.inject({
             method: "POST",
-            url: url("iMessage;-;chat1"),
+            url: url(GROUP_ICON_PRIVATE_CANARIES[0]),
             headers: MULTIPART_HEADERS,
-            payload: multipartBody({}, { name: "retry.png", mime: "image/png", data: "RETRY" })
+            payload: payload()
         });
-        assert.equal(retry.statusCode, 200, "an immediate retry sees the released slot");
-        assertReviewedGroupIconLogs(capture, [
-            {
-                level: "error",
-                message: `http request failed; requestId=${requestId}; details=omitted`
-            }
-        ]);
+        assert.equal(retry.statusCode, 409);
+        assert.equal(retry.json().error.type, "imessage_group_photo_outcome_unknown");
+        assert.equal(transport.sends, 1, "the same key is tombstoned after an uncertain dispatch");
+        assert.equal(stagedIconDirs(stagingDir).length, 1, "the replay upload is cleaned immediately");
+        assertReviewedGroupIconLogs(capture, []);
     } finally {
         await app.close();
         fs.rmSync(stagingDir, { recursive: true, force: true });

@@ -79,6 +79,8 @@ type MessageRcsAttemptOwnershipV1 =
 
 interface MessageV1Fields {
     guid: string;
+    /** Opaque Google pairing epoch; present on epoch-qualified RCS messages only. */
+    providerEpoch?: string;
     /**
      * The chat.db ROWID under the legacy BlueBubbles field name. Always emitted (null only
      * when the source row didn't carry ROWID, e.g. a hydrated lastMessage). The app's
@@ -251,6 +253,8 @@ export type MessageDeletedPageV1 =
  */
 export interface ChatV1 {
     guid: string;
+    /** Opaque Google pairing epoch; present on epoch-qualified RCS chats only. */
+    providerEpoch?: string;
     chatIdentifier: string | null;
     displayName: string | null;
     style: number | null;
@@ -286,6 +290,8 @@ export interface HandleV1 {
 /** v1 attachment DTO (metadata) — wire-compatible subset of the legacy AttachmentResponse. */
 export interface AttachmentV1 {
     guid: string;
+    /** Opaque Google pairing epoch; present on epoch-qualified RCS attachments only. */
+    providerEpoch?: string;
     uti: string | null;
     mimeType: string | null;
     transferName: string | null;
@@ -404,6 +410,40 @@ export interface ServerInfoV1 {
     supports_imessage_attachment_caption_upload?: boolean;
     /** Separately gated classic tapbacks on a proven one-to-one iMessage target. */
     supports_imessage_reactions?: boolean;
+    /** Separately gated plain-text send with one of the twelve allowlisted iMessage effects. */
+    supports_imessage_effects?: boolean;
+    /** Separately gated bounded mention send to a proven existing iMessage group. */
+    supports_imessage_mentions?: boolean;
+    /** Separately gated bounded formatting send to a proven existing one-to-one iMessage chat. */
+    supports_imessage_formatted_messages?: boolean;
+    /** Separately gated rename of one exact existing iMessage group. */
+    supports_imessage_group_rename?: boolean;
+    /** Separately gated photo set/remove for one proven existing iMessage group. */
+    supports_imessage_group_photo?: boolean;
+    /** Separately gated add of one reachable non-local participant to a proven iMessage group. */
+    supports_imessage_group_participant_add?: boolean;
+    /** Separately gated removal of one existing non-local participant from a proven iMessage group. */
+    supports_imessage_group_participant_remove?: boolean;
+    /** Separately gated leave of one proven existing iMessage group. */
+    supports_imessage_group_leave?: boolean;
+    /** Separately gated creation of one plain Apple FaceTime link; old servers omit it. */
+    supports_facetime_link_creation?: boolean;
+    /** Separately gated one-target FaceTime call start; old servers omit it. */
+    supports_facetime_call_start?: boolean;
+    /** Separately gated exact-call answer command; old servers omit it. */
+    supports_facetime_call_answer?: boolean;
+    /** Separately gated exact-call leave command; old servers omit it. */
+    supports_facetime_call_leave?: boolean;
+    /** Separately gated plain-text part-zero replies to a proven message in a one-to-one iMessage chat. */
+    supports_imessage_replies?: boolean;
+    /** Separately gated edit of one recent, sent, non-retracted part-zero plain-text iMessage. */
+    supports_imessage_edit?: boolean;
+    /** Separately gated unsend of one recent, sent, non-retracted part-zero plain-text iMessage. */
+    supports_imessage_unsend?: boolean;
+    /** Separately gated deletion of one exact whole message from Mac Messages history. */
+    supports_imessage_remote_delete?: boolean;
+    /** Separately gated current-location card to a proven existing one-to-one iMessage chat. */
+    supports_imessage_location?: boolean;
     /** Separately gated scheduled one-file sends through the narrow iMessage attachment command. */
     supports_imessage_scheduled_attachment?: boolean;
     /** Additive: message payloads use the bounded {@link MessagePartTopologyV1} contract. */
@@ -418,6 +458,10 @@ export interface ServerInfoV1 {
      * live message events, failure events, and cached message queries. Old servers omit it.
      */
     supports_rcs_send_attempt_ownership?: boolean;
+    /** Additive: all public RCS chat/message/media ids carry the current Google pairing epoch. */
+    supports_rcs_epoch_qualified_ids?: boolean;
+    /** Current pairing epoch; null while RCS identity is unavailable or not durably paired. */
+    rcs_provider_epoch?: string | null;
     /**
      * Additive: FCM registration accepts {@link FcmPushEncryptionRegistrationV2}, stores its
      * random device key behind the server's Keychain-backed vault, and acknowledges the exact
@@ -461,11 +505,10 @@ export interface ServerInfoV1 {
      */
     supports_message_search: boolean;
     /**
-     * Additive: true when the server can build and send a contact card from structured fields —
-     * the `send-contact` action (POST /api/v1/message/contact) that assembles a vCard 3.0 on the
-     * server and ships it as an attachment. The app feature-detects on this before offering
-     * "share contact". Always emitted as a boolean (matches `supports_message_deleted`); an old
-     * server that predates it reads as `undefined` (falsy) on the client, byte-identical to before.
+     * Additive: true only while the server's dedicated, generated-vCard iMessage command is live.
+     * The `send-contact` action assembles vCard 3.0 from structured fields; RCS contact cards remain
+     * independently gated by `rcs`. Always emitted as a boolean; an old server that predates it
+     * reads as `undefined` (falsy) on the client.
      */
     supports_send_contact: boolean;
     /**
