@@ -105,6 +105,8 @@ export interface RcsSidecarHandle {
     clearStagedCookies(): void;
     /** Whether a paired durable session still permits recovery-cookie reads and staging. */
     acceptsRecoveryCookies(): boolean;
+    /** Bind a delayed startup status check to the same supervised child. */
+    admissionGeneration?(): number;
     /** True when the supervisor has abandoned fast restarts and is on the slow ladder. */
     readonly onSlowLadder?: boolean;
     /** Why the child last exited. Diagnostics stay local; the public status uses fixed prose. */
@@ -248,6 +250,8 @@ const SIDECAR_CONTROL_TIMEOUT_MS = 60_000;
  * server to everything polling it.
  */
 const SIDECAR_STATUS_TIMEOUT_MS = 10_000;
+const STARTUP_RECOVERY_DELAY_MS = 15_000;
+const STARTUP_RECOVERY_MAX_PROBES = 3;
 /** Small control/status documents only; never buffer an unbounded sidecar response in Electron. */
 const SIDECAR_RESPONSE_MAX_BYTES = 64 * 1024;
 
@@ -598,6 +602,10 @@ export interface RcsControlPlane {
 
 interface RcsControlGeneration {
     readonly pending: Set<Promise<unknown>>;
+    readonly startupMutationRevision: number;
+    startupTimer: ReturnType<typeof setTimeout> | null;
+    startupProbes: number;
+    startupRefreshAttempted: boolean;
 }
 
 /**
@@ -613,7 +621,14 @@ interface RcsControlGeneration {
  */
 export function createRcsControlPlane(deps: RcsOperationDeps): RcsControlPlane {
     const runExclusive = createExclusiveRunner();
-    const newGeneration = (): RcsControlGeneration => ({ pending: new Set() });
+    let controlMutationRevision = 0;
+    const newGeneration = (): RcsControlGeneration => ({
+        pending: new Set(),
+        startupMutationRevision: controlMutationRevision,
+        startupTimer: null,
+        startupProbes: 0,
+        startupRefreshAttempted: false
+    });
     let generation = newGeneration();
     let phase: "open" | "stopping" | "stopped" = deps.startClosed === true ? "stopped" : "open";
     let lifecycleIntent = 0;
@@ -651,15 +666,24 @@ export function createRcsControlPlane(deps: RcsOperationDeps): RcsControlPlane {
     const assertOwned = (owned: RcsControlGeneration): void => {
         if (!owns(owned)) throw unavailable();
     };
+    const clearStartupTimer = (owned: RcsControlGeneration): void => {
+        if (owned.startupTimer) clearTimeout(owned.startupTimer);
+        owned.startupTimer = null;
+    };
     const runControlOperation = <T>(work: () => Promise<T>): Promise<T> =>
-        runOwned(owned =>
-            runExclusive.run(async () => {
+        runOwned(owned => {
+            assertOwned(owned);
+            // An explicit pair, unpair, or pasted-cookie reauth supersedes automatic recovery,
+            // even if it is still waiting for the FIFO or keeps the same child process.
+            controlMutationRevision += 1;
+            clearStartupTimer(owned);
+            return runExclusive.run(async () => {
                 // Work admitted before stop but still queued has not begun a side effect. Do not
                 // let it extend teardown or run against a later generation's dependencies.
                 assertOwned(owned);
                 return await work();
-            })
-        );
+            });
+        });
     const tryRunMaintenance = (work: () => Promise<void>): Promise<boolean> => {
         const owned = admitGeneration();
         if (!owned) return Promise.resolve(false);
@@ -675,6 +699,7 @@ export function createRcsControlPlane(deps: RcsOperationDeps): RcsControlPlane {
         generation = newGeneration();
         phase = "open";
         stopPromise = null;
+        if (deps.startClosed === true) scheduleStartupRecovery(generation);
     };
     const finishStop = (stoppingGeneration: RcsControlGeneration): void => {
         if (generation === stoppingGeneration && phase === "stopping") phase = "stopped";
@@ -700,6 +725,7 @@ export function createRcsControlPlane(deps: RcsOperationDeps): RcsControlPlane {
             if (phase === "stopped") return Promise.resolve();
 
             const stoppingGeneration = generation;
+            clearStartupTimer(stoppingGeneration);
             // Close admission synchronously. Exact drain is deliberate: once pair/unpair/reauth
             // begins, force-forgetting it could let remote and local mutations escape ownership.
             phase = "stopping";
@@ -723,18 +749,20 @@ export function createRcsControlPlane(deps: RcsOperationDeps): RcsControlPlane {
         readonly generation: RcsControlGeneration;
         readonly operation: Promise<ReauthNowResult>;
     } | null = null;
-    const refreshForHttp = (): Promise<ReauthNowResult> => {
+    const refreshForHttp = (beforeRefresh?: () => void): Promise<ReauthNowResult> => {
         const owned = admitGeneration();
         if (!owned) return rejectedUnavailable();
         // Coalesce both remote and local requests while one refresh is queued/running. The FIFO
         // preserves ordering against pair/unpair; coalescing prevents an authenticated caller from
         // building an unbounded backlog of identical Firefox reads and sidecar reconnects.
         if (refreshInFlight?.generation === owned) return refreshInFlight.operation;
+        controlMutationRevision += 1;
         const refresh = trackOwned(
             owned,
             Promise.resolve().then(() =>
                 runExclusive.run(async () => {
                     assertOwned(owned);
+                    beforeRefresh?.();
                     return await refreshFromFirefox(deps);
                 })
             )
@@ -750,6 +778,97 @@ export function createRcsControlPlane(deps: RcsOperationDeps): RcsControlPlane {
             }
         );
         return refresh;
+    };
+    const logStartupRecovery = (result: "applied" | "staged" | "unavailable" | "scheduling-unavailable"): void => {
+        try {
+            deps.logger.info(`rcs startup recovery; result=${result}`);
+        } catch {
+            // Fixed diagnostics must not alter recovery, scheduling, or shutdown ownership.
+        }
+    };
+    const scheduleStartupRecovery = (owned: RcsControlGeneration): void => {
+        if (
+            !owns(owned) ||
+            owned.startupTimer ||
+            owned.startupRefreshAttempted ||
+            owned.startupProbes >= STARTUP_RECOVERY_MAX_PROBES ||
+            controlMutationRevision !== owned.startupMutationRevision ||
+            !deps.enabled() ||
+            !deps.rcs.isAvailable() ||
+            !deps.rcs.acceptsRecoveryCookies()
+        ) {
+            return;
+        }
+        try {
+            owned.startupTimer = setTimeout(() => {
+                owned.startupTimer = null;
+                const probe = trackOwned(owned, Promise.resolve().then(async () => {
+                    if (
+                        !owns(owned) ||
+                        controlMutationRevision !== owned.startupMutationRevision ||
+                        !deps.enabled() ||
+                        !deps.rcs.acceptsRecoveryCookies()
+                    ) return;
+                    owned.startupProbes += 1;
+                    if (!deps.rcs.isRunning()) {
+                        scheduleStartupRecovery(owned);
+                        return;
+                    }
+                    const childGeneration = deps.rcs.admissionGeneration?.();
+                    const raw = await sidecarFetch(
+                        deps, "GET", "/status", undefined, deps.statusTimeoutMs ?? SIDECAR_STATUS_TIMEOUT_MS
+                    );
+                    assertOwned(owned);
+                    if (
+                        controlMutationRevision !== owned.startupMutationRevision ||
+                        deps.rcs.admissionGeneration?.() !== childGeneration ||
+                        !deps.enabled() ||
+                        !deps.rcs.acceptsRecoveryCookies()
+                    ) return;
+                    const fields = detachSidecarStatusRecord(raw);
+                    const status = RcsStatusResultSchema.safeParse({
+                        ...fields,
+                        available: true,
+                        enabled: true,
+                        running: true
+                    });
+                    if (!fields || !status.success || !("phoneID" in status.data)) {
+                        throw unavailable();
+                    }
+                    if (!status.data.paired) {
+                        // HTTP can answer before the child finishes loading its saved session.
+                        scheduleStartupRecovery(owned);
+                        return;
+                    }
+                    if (status.data.connected || !["paired", "failed"].includes(status.data.state)) return;
+                    owned.startupRefreshAttempted = true;
+                    const result = await refreshForHttp(() => {
+                        // Recheck inside the mutation FIFO: status alone cannot authorize a later
+                        // cookie read after child replacement, explicit session work, or shutdown.
+                        assertOwned(owned);
+                        if (
+                            controlMutationRevision !== owned.startupMutationRevision + 1 ||
+                            deps.rcs.admissionGeneration?.() !== childGeneration ||
+                            !deps.enabled() ||
+                            !deps.rcs.isRunning() ||
+                            !deps.rcs.acceptsRecoveryCookies()
+                        ) {
+                            throw unavailable();
+                        }
+                    });
+                    if (owns(owned)) logStartupRecovery(result.staged === true ? "staged" : "applied");
+                }));
+                void probe.catch(() => {
+                    if (!owns(owned)) return;
+                    logStartupRecovery("unavailable");
+                    // Retry readiness only, never an already-attempted credential refresh.
+                    scheduleStartupRecovery(owned);
+                });
+            }, STARTUP_RECOVERY_DELAY_MS);
+            owned.startupTimer.unref?.();
+        } catch {
+            logStartupRecovery("scheduling-unavailable");
+        }
     };
     const stoppedStatus = (): RcsStatusResult => ({ ...RCS_STATUS_UNAVAILABLE_FIXTURE });
     const stoppedPairStatus = (): RcsPairStatusResult => ({ ...RCS_PAIR_STATUS_UNREACHABLE_FIXTURE });

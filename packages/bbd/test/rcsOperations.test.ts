@@ -1,5 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { setImmediate as settleTasks } from "node:timers/promises";
 import {
     AdminDashboardOperations,
     RCS_PAIRING_FAILURE_MESSAGE,
@@ -80,9 +81,11 @@ function setup(
         available?: boolean;
         enabled?: boolean;
         running?: boolean;
+        startClosed?: boolean;
+        admissionGeneration?: () => number;
         responders?: Record<
             string,
-            { status?: number; body?: unknown; bodyText?: string; bodyError?: Error; bodyStalls?: boolean }
+            { status?: number; body?: unknown; bodyText?: string; bodyError?: Error; bodyStalls?: boolean; bodyWait?: Promise<void> }
         >;
         onSlowLadder?: boolean;
         lastExitReason?: string | null;
@@ -126,6 +129,7 @@ function setup(
         isAvailable: () => available,
         isRunning: () => running,
         acceptsRecoveryCookies: () => stagedAllowed,
+        admissionGeneration: opts.admissionGeneration ?? (() => 1),
         allowStagedCookies: () => {
             stagedAllowed = true;
         },
@@ -173,6 +177,7 @@ function setup(
             ok: status >= 200 && status < 300,
             status,
             text: async () => {
+                if (r.bodyWait) await r.bodyWait;
                 if (r.bodyError) throw r.bodyError;
                 if (r.bodyStalls) {
                     return await new Promise<string>((_resolve, reject) => {
@@ -193,6 +198,7 @@ function setup(
     const deps: RcsOperationDeps = {
         rcs,
         enabled: () => enabled,
+        startClosed: opts.startClosed,
         invalidateInFlightReconciliation: () => {
             reconciliationInvalidations += 1;
         },
@@ -254,11 +260,163 @@ function setup(
         reconciliationInvalidations: () => reconciliationInvalidations,
         phoneEpochGateCloses: () => phoneEpochGateCloses,
         triggerFirefoxRefresh: plane.triggerFirefoxRefresh,
+        service: plane.service,
         tryRunMaintenance: plane.tryRunMaintenance,
         by: (n: string) => list.find(o => o.name === n)!,
         ctx: { logger }
     };
 }
+
+function restoredStatus(connected = false, paired = true) {
+    return {
+        paired, connected, state: paired ? "paired" : "awaiting_cookies", phoneID: "pixel-9",
+        lastPhoneResponse: "", phoneResponding: true, browserActive: connected
+    };
+}
+
+test("startup recovery waits for a restored pairing and refreshes only once", async t => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    let reads = 0;
+    const responders = {
+        "/status": { body: restoredStatus(false, false) },
+        "/reauth-cookies": { body: { ok: true, connected: true } }
+    };
+    const runtime = setup({ startClosed: true, responders, readCookies: () => {
+        reads += 1;
+        return completeFirefoxJar();
+    } });
+    await runtime.service.start();
+    await runtime.service.start();
+    t.mock.timers.tick(14_999);
+    await settleTasks();
+    assert.equal(runtime.calls.length, 0);
+    t.mock.timers.tick(1);
+    await settleTasks();
+    assert.equal(reads, 0, "a running but not-yet-paired child cannot authorize a cookie read");
+    responders["/status"].body = restoredStatus();
+    t.mock.timers.tick(15_000);
+    await settleTasks();
+    assert.equal(reads, 1);
+    assert.equal(runtime.calls.filter(c => c.url.endsWith("/status")).length, 2);
+    assert.equal(runtime.calls.filter(c => c.url.endsWith("/reauth-cookies")).length, 1);
+    assert.match(runtime.lines.join("\n"), /rcs startup recovery; result=applied/);
+    assert.doesNotMatch(runtime.lines.join("\n"), /sid-value|primary\.default|SEKRET/);
+    t.mock.timers.tick(60_000);
+    await settleTasks();
+    assert.equal(reads, 1);
+    await runtime.service.stop?.();
+});
+
+test("startup recovery leaves healthy, disabled, unpaired, and invalid sessions alone", async t => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    for (const scenario of [
+        { enabled: false }, { stageAccepted: false },
+        { body: restoredStatus(true) }, { body: restoredStatus(false, false) },
+        { body: { ...restoredStatus(), state: "pairing" } },
+        { body: { paired: true, connected: false, privateCanary: "PRIVATE_STARTUP_STATUS" } }
+    ]) {
+        let reads = 0;
+        const runtime = setup({ ...scenario, startClosed: true,
+            responders: { "/status": { body: "body" in scenario ? scenario.body : restoredStatus() } },
+            readCookies: () => { reads += 1; return completeFirefoxJar(); }
+        });
+        await runtime.service.start();
+        for (let probe = 0; probe < 4; probe += 1) {
+            t.mock.timers.tick(15_000);
+            await settleTasks();
+        }
+        assert.equal(reads, 0);
+        assert.ok(runtime.calls.length <= 3, "readiness probes are bounded");
+        assert.doesNotMatch(runtime.lines.join("\n"), /PRIVATE_STARTUP_STATUS/);
+        await runtime.service.stop?.();
+    }
+});
+
+test("startup recovery is superseded by a manual Firefox refresh", async t => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    let reads = 0;
+    const runtime = setup({ startClosed: true, readCookies: () => {
+        reads += 1; return completeFirefoxJar();
+    }, responders: {
+        "/status": { body: restoredStatus() },
+        "/reauth-cookies": { body: { ok: true, connected: true } }
+    } });
+    await runtime.service.start();
+    assert.deepEqual(await runtime.triggerFirefoxRefresh(), { result: "applied", stale: false });
+    t.mock.timers.tick(60_000);
+    await settleTasks();
+    assert.equal(reads, 1);
+    assert.equal(runtime.calls.length, 1, "startup cannot refresh again after newer manual work");
+    await runtime.service.stop?.();
+});
+
+test("startup recovery rechecks child authority inside a queued refresh", async t => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    let release!: () => void;
+    const hold = new Promise<void>(resolve => { release = resolve; });
+    let child = 1;
+    let reads = 0;
+    const runtime = setup({
+        startClosed: true,
+        admissionGeneration: () => child,
+        readCookies: () => { reads += 1; return completeFirefoxJar(); },
+        responders: { "/status": { body: restoredStatus() } }
+    });
+    await runtime.service.start();
+    const maintenance = runtime.tryRunMaintenance(() => hold);
+    await settleTasks();
+    t.mock.timers.tick(15_000);
+    await settleTasks();
+    assert.equal(runtime.calls.length, 1, "the valid status has queued a refresh behind maintenance");
+    assert.equal(reads, 0);
+    child += 1;
+    release();
+    assert.equal(await maintenance, true);
+    await settleTasks();
+    assert.equal(reads, 0, "a queued refresh cannot read credentials for a replacement child");
+    await runtime.service.stop?.();
+});
+
+test("startup recovery rejects stale probes after stop, child replacement, or explicit session work", async t => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    for (const change of ["stop", "child", "unpair", "pasted-cookies"]) {
+        let release!: () => void;
+        const bodyWait = new Promise<void>(resolve => { release = resolve; });
+        let child = 1;
+        let reads = 0;
+        const runtime = setup({ startClosed: true, admissionGeneration: () => child,
+            readCookies: () => { reads += 1; return completeFirefoxJar(); },
+            responders: {
+                "/status": { body: restoredStatus(), bodyWait },
+                "/unpair": { body: { ok: true } },
+                "/reauth-cookies": { body: { ok: true, connected: true } }
+            }
+        });
+        await runtime.service.start();
+        t.mock.timers.tick(15_000);
+        await settleTasks();
+        let stopped = false;
+        let stopping: Promise<void> | void = undefined;
+        if (change === "stop") {
+            stopping = runtime.service.stop?.();
+            void Promise.resolve(stopping).then(() => { stopped = true; });
+            await settleTasks();
+            assert.equal(stopped, false, "shutdown retains ownership until the admitted probe settles");
+        } else if (change === "child") child += 1;
+        else {
+            const response = await executeOperation(runtime.by(change === "unpair" ? "rcs-unpair" : "rcs-reauth-cookies"),
+                trustedReq(change === "unpair" ? {} : { cookies: "SID=manual-value" }), runtime.ctx, auth);
+            assert.equal(response.status, 200);
+        }
+        release();
+        await settleTasks();
+        if (change === "stop") await stopping;
+        t.mock.timers.tick(60_000);
+        await settleTasks();
+        assert.equal(reads, 0, change);
+        await runtime.service.stop?.();
+    }
+});
 
 // ---- the 2026-07-23 outage guards ----
 
