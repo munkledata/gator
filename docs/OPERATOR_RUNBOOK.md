@@ -1470,8 +1470,10 @@ settings on the default branch:
 4. If the GitHub plan does not permit private-repository branch/ruleset or environment protections,
    keep publishing disabled. Do not substitute an unenforced status badge or a local run.
 
-Freeze the candidate before running the merge boundary. Stop every editor, agent, watcher, and other
-process that can write source; then capture both the exact commit and the complete dirty-state record
+Freeze the candidate before running the merge boundary. Prefer a dedicated review worktree, as
+exercised for FP-002 on 2026-10-02; other sessions may keep working in their original checkout.
+Stop every editor, agent, watcher, and other process that can write the candidate's source;
+then capture both the exact commit and the complete dirty-state record
 outside the checkout. After the final command, capture them again. A changed commit or any status
 difference invalidates the entire run even when every command printed green; do not splice results
 from before and after a source change.
@@ -1488,9 +1490,12 @@ git status --porcelain=v1 --untracked-files=all > "$candidate_evidence_dir/statu
 cmp "$candidate_evidence_dir/status.before" "$candidate_evidence_dir/status.after"
 ```
 
-Preserve the candidate SHA and both status files with the verification record. Do not describe a run
-against the present uncommitted remediation tree as frozen merely because its status stayed stable;
-FP-002 still requires a reviewed, committed candidate containing every replacement file.
+Preserve the candidate SHA and both status files with the verification record. Start clean and also
+compare a content inventory before and after the run: unchanged dirty-status letters alone do not
+prove unchanged file contents. Any candidate source edit invalidates the run. FP-002 now preserves
+the reviewed source in local `review/fp-002-20261002`; resolve its exact current SHA before testing.
+Its changed-file lint used existing dependency links, not a clean dependency installation or the
+FP-003 aggregate gate. Use candidate-local dependencies for that later gate.
 
 ```bash
 nvm use

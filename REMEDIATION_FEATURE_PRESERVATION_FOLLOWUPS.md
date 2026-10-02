@@ -140,11 +140,12 @@ returned `81 0`. Local `master` is now `ff5ecdf418c05b8593cf5c8a3e66c1dbcfea43fb
 fresh-branch commit and the ten baseline commits are retained there. The stale remote
 `gator/security/audit-remediation` ref is not an ancestor of local `master` and was not reused.
 Pull request: not applicable under the [local release decision](RELEASE_PLAN_2026-09-12.md).
-This closes branch identity only; FP-002 still owns the uncommitted, unfrozen working tree.
+This closed branch identity only at that checkpoint; the later FP-002 local closure below preserves
+the implementation in reviewed commits.
 
-### FP-002 — Commit every replacement file and review a frozen tree
+### FP-002 — Closed locally: commit every replacement file and review a frozen tree
 
-**Priority:** Immediate control / Blocker
+**Priority:** Closed local source-preservation control
 
 **Finding:** At 2026-08-26 19:36:46 MDT, `git diff --name-only HEAD` reported 480 tracked changes in
 total: 446 modified and 34 deleted. `git ls-files --others --exclude-standard` reported 205 untracked
@@ -157,7 +158,7 @@ the admin-contract workspace, typed operations/tests, UI link and guide componen
 statistics operations. A normal tracked diff or incomplete push can therefore show a removed file
 without the file that replaces it.
 
-**Current-state note (2026-09-19):** The historical 480/205 inventory above is not the current
+**Previous-state note (2026-09-19):** The historical 480/205 inventory above is not the current
 candidate. Local `master` is `ff5ecdf418c05b8593cf5c8a3e66c1dbcfea43fb`, with 112 tracked
 modified files, eight untracked files, and no staged files at this checkpoint. Other sessions are
 still editing, so this is not a frozen candidate or a completed FP-002 review.
@@ -167,13 +168,61 @@ ledger describes the current uncommitted worktree.
 
 Before the plan is declared complete:
 
-- [ ] Stop all concurrent editors and Codex sessions before making the candidate snapshot.
-- [ ] Inventory tracked changes with `git diff --name-status <baseline>`.
-- [ ] Inventory untracked replacements with `git ls-files --others --exclude-standard`.
-- [ ] Confirm that every imported/generated replacement is included in the candidate.
-- [ ] Split the implementation into reviewable commits instead of one 600-plus-file
+- [x] Isolate the candidate from concurrent editors; compare source before/after capture and the
+      copied files before committing. Other sessions may continue in the original checkout.
+- [x] Inventory tracked changes with `git diff --name-status <baseline>`.
+- [x] Inventory untracked replacements with `git ls-files --others --exclude-standard`.
+- [x] Confirm that every imported/generated replacement is included in the candidate.
+- [x] Split the implementation into reviewable commits instead of one 600-plus-file
       review.
-- [ ] Repeat this feature-preservation review against the frozen commit.
+- [x] Repeat this feature-preservation review against the frozen commit.
+
+**Local closure (2026-10-02):** The owner approved an isolated local review branch so concurrent
+work need not be stopped or overwritten. Branch `review/fp-002-20261002` preserves all **78** changed
+paths from local `master` base `75537204bfe72da8740ad09544d9dc156bc77017`: **72** tracked/indexed
+differences, including the two staged helper bundles, and **6** previously untracked source/test
+files. No replacement was omitted. The exact captured implementation/documentation snapshot is
+commit **`7045057bfb59a3cc2cfbb26740c1f083f6ac02df`**, tree
+`759858a822d33fe43d1609c1cca10d41fc87fc4b`.
+
+| Local commit | Preserved scope |
+| --- | --- |
+| `96f640ab` | Reviewed Messages helper/provenance, native pins, and RCS parent-exit containment — 22 paths |
+| `6a62820e` | Bounded, supervised RCS startup session recovery — 2 paths |
+| `ca066761` | Exact ordinary-send identity, formatted reads, search/fanout, and narrow Unsend eligibility — 25 paths |
+| `358f679c` | Stable-volume ownership receipts and fail-closed cleanup — 6 paths |
+| `0c4007be` | Local Terminal restart, permission shortcuts, UI copy, and tray icon — 18 paths |
+| `7045057b` | Dated acceptance records and remaining post-remediation gates — 5 paths |
+
+Source before/after capture, the isolated copy, and the final committed Git objects matched all
+**1,092** included files, including file modes/link targets and the actual content of all **29**
+LFS objects. The sorted source-inventory SHA-256 is
+`3181b280d3f9e2ea193f4c2d2ca59e9ea6c1f3a98de0bcb8aa2f0291834ce8be`.
+Both new helper bundles passed `git bundle verify` with complete history. Existing secret hooks and
+non-mutating changed-file ESLint passed without bypass; `git diff --check` passed. Dependency links
+were confined to an ignored directory; this was not a clean dependency install or aggregate test run.
+The secret hook checks textual additions, not compressed bundle history; bundle preservation is
+bound to the already reviewed, hash-pinned native provenance.
+
+Independent reviews covered messaging/RCS/contracts, desktop/UI/native policy, and
+ownership/privacy; reviewed bytes were bound to the committed snapshot. Sections B–G were reconciled
+against that snapshot. No new unintended feature removal or missing imported replacement was found.
+The current-facing ordinary-text and group-photo descriptions below are corrected in a subsequent
+documentation-only checkpoint; older helper/attachment evidence remains dated history, superseded
+by POST-01 where explicitly recorded. This review does not claim pending device acceptance.
+
+The review worktree and private inventory/check scripts are retained at
+`/Users/munkle/github/BB/gator-fp002-20261002.Ax15PT/review` and its parent directory.
+The original `master` ref, existing staged changes, and source files were unchanged through the six
+snapshot commits. Only this ledger and the source-freeze runbook are subsequently updated in both
+checkouts to record the result. Nothing was pushed, merged into the active dirty checkout, built,
+installed, or tested on the phone. The installed app still records the older base plus dirty source;
+it has not acquired the new commit identity retroactively.
+
+FP-025 remains owner-deferred. FP-H01–03 remain historical/non-blocking. FP-003, FP-029, FP-030,
+FP-031, and FP-032 retain their separate aggregate, concurrency, supported-client, and host-recovery
+gates. Resolve the review branch's exact current SHA before that later verification; documentation
+reconciliation after `7045057b` is not a change to its captured product code.
 
 ### FP-003 — Run one frozen local post-follow-up source gate
 
@@ -305,7 +354,7 @@ state-database integrity, and exact-size Messages-process load checks passed. On
 reply then passed local packaged-Mac and physical-Samsung development-client acceptance on
 2026-09-25 with one send, no retry, a quoted original, and `Delivered`.
 
-**Current repository-admission update (2026-09-28):** Revision
+**Historical repository-admission update (2026-09-28):** Revision
 `859636d6c9c6a1da42946e837705c5dbd2147f8d` is source-reviewed, built, Apple
 Development-signed, manifest-pinned, and repository-admitted. Its independent formatted-message and
 whole-message remote-delete source gates are enabled. Each live capability still requires that exact
@@ -313,6 +362,13 @@ artifact to authenticate; replacement installation and Mac/Samsung acceptance ar
 Broad `private_api`, generic mutation/event consumers, whole-chat or individual-part deletion, and
 every FaceTime artifact and gate remain disabled. The preceding 2026-09-25 installed-artifact record
 remains historical evidence rather than the identity of this newer repository candidate.
+
+**Current-source clarification (2026-10-02):** The FP-002 snapshot instead pins Messages helper
+`49514a1c4b4b1b273c0a3eab3bb329e8ed769465`, signed SHA-256
+`4e7a8f51ca22cd3b6c8c6b9af26db0e24f4e31cf9d262a119fcad17895a490f3`.
+POST-01 is the current authority for its independently gated commands and dated acceptance.
+Its new ordinary-text path requires matching phone acceptance; historical checks are not a pass
+for that new path.
 
 **Historical finding (before POST-01):** The earlier audit described a conditional three-helper
 provenance gate and an all-or-nothing x86 helper requirement. That description is historical and no
@@ -359,14 +415,16 @@ attestation, and an SIP-on privileged-boundary feasibility proof.
 
 The owner decision resolves the old restore-or-retire branch. The admitted POST-01 slices above are
 exceptions to the earlier all-helper-mutations-off boundary; unlisted helper-dependent Messages
-fidelity and FaceTime behavior are unavailable. Plain-text AppleScript remains the untargeted
-existing-chat text path, not feature parity. Unsupported retained helper-only route shapes still
-fail closed.
+fidelity and FaceTime behavior are unavailable. The legacy `/message/text` route retains its
+untargeted AppleScript path; the separate `/message/imessage-text` route preserves the native
+message identity only behind its narrow live gate. Neither is feature parity. Unsupported retained
+helper-only route shapes still fail closed.
 
 #### Exact route/action disposition
 
 | Public route(s) | Server action(s) | Current disposition |
 | --- | --- | --- |
+| `POST /api/v1/message/imessage-text` | `send-narrow-plain-message` | Separately gated bounded unstyled text in an exact existing one-to-one iMessage chat. Requires durable deduplication, returns the actual native message UUID, and never falls back or retries an uncertain dispatch. Explicit AppleScript requests are unchanged. Matching ordinary-phone-send/reopen acceptance remains open in POST-01. |
 | `POST /api/v1/message/text` | `send-message`, `send-multipart` (helper: `send-narrow-reply`) | Existing-chat, untargeted plain iMessage text uses AppleScript. A separately gated `supports_imessage_replies` path may send one nonblank plain-text reply of at most 65,536 UTF-8 bytes to exact part zero of a stored message in a proven existing one-to-one iMessage chat. It dispatches once, requires a fresh helper acknowledgement, and never replays an uncertain result. Subject, richer target shapes, groups, or forced Private API fidelity fail closed on this route; effects, mentions, and formatted text use separate narrow endpoints and gates. RCS text remains supported when live RCS is advertised. One exact-part-zero reply passed local packaged-Mac and physical-Samsung development-client acceptance on 2026-09-25 with one send and no retry; this is not Play-installed release proof. |
 | `POST /api/v1/scheduled-message`, `PUT /api/v1/scheduled-message/:id` | scheduled `send-message`, `send-attachment` | Plain scheduled text uses AppleScript. A separately gated `narrow-attachment` create may store one future, one-time JPEG/PNG/PDF of at most 512 KiB for an existing one-to-one iMessage, optionally with one same-message caption; a captioned PNG passed local Mac/Samsung send acceptance on 2026-09-20. Scheduled attachment edits, repeats, other file types, and legacy helper fidelity remain unavailable. Legacy upgrade handling may remove an old attachment pair and convert compatible rows to plain text. |
 | `POST /api/v1/chat/new` | `create-chat` | RCS one-recipient new chat remains supported. A separately gated one-to-one plain iMessage new-chat path passed local Mac and Samsung development-client acceptance; group, rich-text, and other iMessage new-chat forms remain unavailable. |
@@ -885,7 +943,7 @@ After the plan:
 - [x] Return a stable error that points outdated clients toward an upgrade.
 - [x] Document the multipart migration for external API consumers.
 
-### FP-017 — Closed for remediation: current clients produce no group-icon uploads
+### FP-017 — Closed for remediation: historical no-group-icon boundary; restoration tracked in POST-01
 
 **Priority:** Closed compatibility / Product decision
 
@@ -907,9 +965,16 @@ safe server mutation and current-Gator picker/upload flow are queued under
 [`POST-01`](POST_REMEDIATION_PLAN_2026-09-18.md)
 and are deferred only so the two remaining remediation items can be completed first.
 
-No server-side HEIC or other image conversion will be added. The admitted Messages helper exposes no
-group-icon command, RCS group-icon mutation is explicitly unsupported, and the retained compatibility
-route cannot apply an icon. Adding another decoder/converter would enlarge the image-processing and
+**Superseding source note (2026-10-02):** The no-group-photo decision and evidence below apply to
+the 2026-09-18 remediation boundary, not the current FP-002 snapshot. POST-01 subsequently admitted
+separately gated exact-group JPEG/PNG photo set/removal commands and their current-client flow.
+Their remaining group/device acceptance is deferred, not erased or marked passed by this review.
+RCS group-photo mutation and server-side HEIC conversion remain unsupported.
+
+At that historical checkpoint, no server-side HEIC or other image conversion was added. The
+then-admitted Messages helper exposed no group-icon command, RCS group-icon mutation was explicitly
+unsupported, and the retained compatibility route could not apply an icon.
+Adding another decoder/converter would enlarge the image-processing and
 packaging attack surface without enabling a supported capability. Conversion must be reconsidered
 only if a future, separately reviewed helper feature defines supported producers and their real output
 formats.
@@ -1339,8 +1404,10 @@ After the plan, test at least:
       optional-caption, classic-reaction, exact-part-zero reply, one-time scheduled-attachment,
       contact-card, typing, read-state, edit/unsend, effect/mention, formatted-message,
       whole-message remote-delete, and exact-group gates may advertise live support. PDF and captions
-      require their additional live flags; untargeted existing-chat plain text still uses AppleScript,
-      while each admitted narrow mutation uses only its separate helper gate. The
+      require their additional live flags. Ordinary text may select the separate
+      `supports_imessage_plain_text` helper route with exact native identity and no uncertain-send
+      fallback; explicit/legacy AppleScript requests remain unchanged. Each admitted narrow mutation
+      uses only its separate helper gate. Matching phone acceptance remains required. The
       former no-helper FP-006 pass remains historical remediation evidence only;
 - [ ] RCS pairing, send, media, reactions, cache, and unsupported-action presentation;
 - [ ] upgrade from the prior released configuration/database;
