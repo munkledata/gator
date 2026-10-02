@@ -1593,16 +1593,6 @@ test("real backend message reads and actions preserve HTTP and Socket.IO parity 
                 detail: "This action is not supported for RCS."
             },
             {
-                operation: {
-                    name: "remove-group-icon",
-                    method: "DELETE",
-                    path: "/api/v1/chat/:guid/icon"
-                },
-                url: `/api/v1/chat/${encodedRcsChatGuid}/icon`,
-                socketInput: { guid: rcsChatGuid },
-                detail: "This action is not supported for RCS."
-            },
-            {
                 operation: { name: "delete-chat", method: "DELETE", path: "/api/v1/chat/:guid" },
                 url: `/api/v1/chat/${encodedRcsChatGuid}`,
                 socketInput: { guid: rcsChatGuid },
@@ -1623,11 +1613,10 @@ test("real backend message reads and actions preserve HTTP and Socket.IO parity 
                 "mark-chat-unread",
                 "edit-message",
                 "unsend-message",
-                "remove-group-icon",
                 "delete-chat",
                 "delete-message"
             ],
-            "the complete permanently unsupported RCS action group is covered"
+            "the dual-adapter unsupported RCS action group is covered"
         );
         for (const scenario of unsupportedActions) {
             assert.deepEqual(
@@ -1644,6 +1633,34 @@ test("real backend message reads and actions preserve HTTP and Socket.IO parity 
                 `${scenario.operation.name} is rejected before live dispatch`
             );
         }
+
+        // The restored narrow group-photo command is REST-only and requires its retry key.
+        // Do not silently put it back on Socket.IO to satisfy the older parity inventory.
+        assert.deepEqual(
+            await callHttpCase({
+                operation: { name: "remove-group-icon", method: "DELETE", path: "/api/v1/chat/:guid/icon" },
+                url: `/api/v1/chat/${encodedRcsChatGuid}/icon`,
+                httpInput: { tempGuid: "must-not-remove-group-icon" },
+                socketInput: { guid: rcsChatGuid, tempGuid: "must-not-remove-group-icon" }
+            }),
+            {
+                status: 400,
+                message: "Bad Request",
+                error: {
+                    message: "This action is not supported for RCS.",
+                    type: "unsupported_rcs_action",
+                    retryable: false
+                }
+            }
+        );
+        await assert.rejects(
+            socket.timeout(100).emitWithAck("remove-group-icon", {
+                guid: rcsChatGuid,
+                tempGuid: "must-not-remove-group-icon"
+            }),
+            /operation has timed out/,
+            "REST-only group-photo removal has no Socket.IO acknowledgement"
+        );
 
         const messageRead = readCases.find(item => item.operation.name === "get-chat-messages");
         assert.ok(messageRead);

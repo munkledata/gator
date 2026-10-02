@@ -146,7 +146,10 @@ function createTransportFixture(options: TransportFixtureOptions): FramedUdsTran
                 receiptRoot: ownershipRoot,
                 role: "messages",
                 socketPath: options.socketPath,
-                handshakeFilePath
+                handshakeFilePath,
+                // Transport tests exercise real sockets and ownership receipts, not macOS disk
+                // discovery. Dedicated ownership tests cover changed/missing volume identity.
+                createVolumeResolver: () => () => "7a502e5d-d39b-42e1-9717-123456789abc"
             },
             onArtifactOwnershipCall
         )

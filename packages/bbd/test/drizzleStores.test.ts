@@ -80,6 +80,23 @@ function withDb(fn: (dbPath: string, database: TestApplicationDatabase) => Promi
     };
 }
 
+async function assertSharedPasswordProtected(
+    store: VaultedConfigStore,
+    inner: DrizzleConfigStore,
+    password: string
+): Promise<void> {
+    assert.equal(store.sharedPasswordConfigured(), true);
+    assert.notEqual(store.getConfig().password, "", "live config exposes a configured change marker");
+    assert.notEqual(store.getConfig().password, password, "live config never retains password plaintext");
+    assert.equal(inner.getConfig().password, "", "durable config keeps the shared password redacted");
+    assert.equal(inner.getSecretsBlob().password, undefined, "no recoverable password envelope remains");
+    const verifier = inner.getSharedPasswordVerifier();
+    assert.notEqual(verifier, null, "the dedicated one-way verifier is persisted");
+    assert.equal(JSON.stringify(verifier).includes(password), false, "the verifier contains no password plaintext");
+    assert.equal(await store.verifySharedPassword(password), "ok", "the configured password authenticates");
+    assert.equal(await store.verifySharedPassword(`${password}-wrong`), "unauthorized", "a wrong password is rejected");
+}
+
 // ---------------------------------------------------------------------------
 // DrizzleWebhookStore
 // ---------------------------------------------------------------------------
@@ -1744,7 +1761,7 @@ test(
 );
 
 test(
-    "the real Drizzle-backed vault migrates, redacts, and rehydrates a password",
+    "the real Drizzle-backed vault migrates and durably verifies a password without recovering it",
     withDb(async (dbPath, database) => {
         const password = "PASSWORD_DRIZZLE_VAULT_CANARY_green_falcon";
         const secrets = new InMemorySecretStore();
@@ -1752,18 +1769,16 @@ test(
         await inner.setConfig({ password });
 
         const vaulted = await VaultedConfigStore.create(inner, secrets, silentLogger);
-        assert.equal(vaulted.getConfig().password, password);
-        assert.equal(inner.getConfig().password, "", "the durable config row is redacted");
-        const dataKey = await secrets.get("__bbd_secrets_data_key__");
-        assert.ok(dataKey);
-        assert.equal(unwrap(inner.getSecretsBlob().password!, dataKey), password);
+        await assertSharedPasswordProtected(vaulted, inner, password);
 
+        database.close();
+        const restartedInner = new DrizzleConfigStore(database.connection);
         const restarted = await VaultedConfigStore.create(
-            new DrizzleConfigStore(database.connection),
+            restartedInner,
             secrets,
             silentLogger
         );
-        assert.equal(restarted.getConfig().password, password, "restart hydrates from durable ciphertext");
+        await assertSharedPasswordProtected(restarted, restartedInner, password);
         void dbPath;
     })
 );
@@ -1796,6 +1811,7 @@ test(
         });
 
         const vaulted = await VaultedConfigStore.create(inner, secrets, silentLogger);
+        await assertSharedPasswordProtected(vaulted, inner, "KNOWN_VAULT_PASSWORD_CANARY");
         assert.equal(Object.hasOwn(vaulted.getConfig(), unknownKey), false);
         assert.equal(Object.hasOwn(inner.getConfig(), unknownKey), false);
         assert.equal(
@@ -1809,6 +1825,8 @@ test(
         );
 
         await vaulted.setConfig({ password: "ROTATED_VAULT_PASSWORD_CANARY", socketPort: 4321 });
+        await assertSharedPasswordProtected(vaulted, inner, "ROTATED_VAULT_PASSWORD_CANARY");
+        assert.equal(await vaulted.verifySharedPassword("KNOWN_VAULT_PASSWORD_CANARY"), "unauthorized");
         const secretsRaw = (
             database.connection.sqlite.prepare("SELECT value FROM config WHERE key = 'secrets'").get() as {
                 value: string;
@@ -1826,13 +1844,16 @@ test(
             "Vault-backed writes leave recovery bytes untouched"
         );
 
+        database.close();
+        const restartedInner = new DrizzleConfigStore(database.connection);
         const restarted = await VaultedConfigStore.create(
-            new DrizzleConfigStore(database.connection),
+            restartedInner,
             secrets,
             silentLogger
         );
         assert.equal(Object.hasOwn(restarted.getConfig(), unknownKey), false);
-        assert.equal(restarted.getConfig().password, "ROTATED_VAULT_PASSWORD_CANARY");
+        await assertSharedPasswordProtected(restarted, restartedInner, "ROTATED_VAULT_PASSWORD_CANARY");
+        assert.equal(await restarted.verifySharedPassword("KNOWN_VAULT_PASSWORD_CANARY"), "unauthorized");
         void dbPath;
     })
 );
@@ -2539,8 +2560,8 @@ test("the real Drizzle-backed vault durably retires ARCH-04 product-independent 
                 } as never)) as unknown as Record<string, unknown>;
                 assert.deepEqual(updated[fixture.canonicalKey], fixture.canonicalValue);
                 assert.equal(Object.hasOwn(updated, fixture.aliasKey), false);
-                assert.equal(vaulted.getConfig().password, password, "live password is hydrated exactly");
-                assert.equal(inner.getConfig().password, "", "password is redacted in the same inner commit");
+                assert.equal(updated.password, vaulted.getConfig().password, "the returned config carries only the change marker");
+                await assertSharedPasswordProtected(vaulted, inner, password);
                 assert.deepEqual(
                     (inner.getConfig() as unknown as Record<string, unknown>)[fixture.canonicalKey],
                     fixture.canonicalValue
@@ -2550,11 +2571,6 @@ test("the real Drizzle-backed vault durably retires ARCH-04 product-independent 
                     false,
                     "inner cache retires the alias"
                 );
-
-                const dataKey = await secrets.get("__bbd_secrets_data_key__");
-                assert.ok(dataKey);
-                assert.equal(unwrap(inner.getSecretsBlob().password!, dataKey), password);
-                assert.equal(JSON.stringify(inner.getSecretsBlob()).includes(password), false);
 
                 const durableRaw = (
                     database.connection.sqlite.prepare("SELECT value FROM config WHERE key = 'config'").get() as {
@@ -2567,8 +2583,10 @@ test("the real Drizzle-backed vault durably retires ARCH-04 product-independent 
                 assert.equal(durable.password, "", "durable config row keeps the password redacted");
                 assert.equal(durableRaw.includes(password), false, "durable config contains no password plaintext");
 
+                database.close();
+                const restartedInner = new DrizzleConfigStore(database.connection);
                 const restarted = await VaultedConfigStore.create(
-                    new DrizzleConfigStore(database.connection),
+                    restartedInner,
                     secrets,
                     silentLogger
                 );
@@ -2577,7 +2595,7 @@ test("the real Drizzle-backed vault durably retires ARCH-04 product-independent 
                     fixture.canonicalValue
                 );
                 assert.equal(Object.hasOwn(restarted.getConfig(), fixture.aliasKey), false);
-                assert.equal(restarted.getConfig().password, password, "restart hydrates the rotated password");
+                await assertSharedPasswordProtected(restarted, restartedInner, password);
                 assert.equal(
                     (
                         database.connection.sqlite.prepare("SELECT value FROM config WHERE key = 'config'").get() as {
@@ -3191,7 +3209,8 @@ test(
             persist_logs: undefined,
             error_log_ingestion_enabled: undefined
         });
-        assert.equal(updated.password, password);
+        assert.equal(updated.password, vaulted.getConfig().password, "the returned config carries only the change marker");
+        await assertSharedPasswordProtected(vaulted, inner, password);
         assert.equal(updated.socketPort, 1234);
         assert.equal(Object.hasOwn(updated, "socket_port"), false);
         assert.equal(updated.serverAddress, "");
@@ -3331,14 +3350,6 @@ test(
         assert.equal(Object.hasOwn(inner.getConfig(), "persist_logs"), false);
         assert.equal(inner.getConfig().errorLogIngestionEnabled, false);
         assert.equal(Object.hasOwn(inner.getConfig(), "error_log_ingestion_enabled"), false);
-        const dataKey = await secrets.get("__bbd_secrets_data_key__");
-        assert.ok(dataKey);
-        assert.equal(unwrap(inner.getSecretsBlob().password!, dataKey), password);
-        assert.equal(
-            JSON.stringify(inner.getSecretsBlob()).includes(password),
-            false,
-            "the encrypted envelope contains no plaintext password"
-        );
         const durableRaw = (
             database.connection.sqlite.prepare("SELECT value FROM config WHERE key = 'config'").get() as {
                 value: string;
@@ -3417,12 +3428,10 @@ test(
         assert.equal(durable.errorLogIngestionEnabled, false);
         assert.equal(Object.hasOwn(durable, "error_log_ingestion_enabled"), false);
 
-        const restarted = await VaultedConfigStore.create(
-            new DrizzleConfigStore(database.connection),
-            secrets,
-            silentLogger
-        );
-        assert.equal(restarted.getConfig().password, password, "restart hydrates the rotated password");
+        database.close();
+        const restartedInner = new DrizzleConfigStore(database.connection);
+        const restarted = await VaultedConfigStore.create(restartedInner, secrets, silentLogger);
+        await assertSharedPasswordProtected(restarted, restartedInner, password);
         assert.equal(restarted.getConfig().socketPort, 1234);
         assert.equal(Object.hasOwn(restarted.getConfig(), "socket_port"), false);
         assert.equal(restarted.getConfig().serverAddress, "");

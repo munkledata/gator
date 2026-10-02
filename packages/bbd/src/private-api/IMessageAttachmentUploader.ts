@@ -44,6 +44,7 @@ export class HelperIMessageAttachmentUploader implements IMessageAttachmentUploa
         const invalid = () => new PrivateApiTransportError("not_dispatched", "iMessage attachment input is invalid");
         if (
             typeof input.chatGuid !== "string" ||
+            // eslint-disable-next-line no-control-regex -- A NUL cannot be part of an admitted chat identity.
             !/^(?:iMessage|any);-;[^\u0000\r\n]+$/.test(input.chatGuid) ||
             Buffer.byteLength(input.chatGuid, "utf8") > 1024 ||
             typeof input.filePath !== "string" ||

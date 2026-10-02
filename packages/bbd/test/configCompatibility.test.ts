@@ -125,7 +125,7 @@ test("every ordinary explicit family preserves order, tombstones, and projection
         }
     }
 
-    assert.equal(ordinaryFamilies, 47, "the three bespoke paired families are tested separately");
+    assert.equal(ordinaryFamilies, 49 - BESPOKE_CONFIG_FAMILIES.size, "49 paired families minus three bespoke families");
 });
 
 test("password and notifications are exact singleton families in both directions", () => {

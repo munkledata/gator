@@ -194,6 +194,7 @@ const ContactVCardValueSchema = z
     .string()
     .max(1024)
     // CR/LF are escaped by the vCard builder; other control bytes are never valid contact data.
+    // eslint-disable-next-line no-control-regex -- Deliberately reject unsafe contact control bytes.
     .refine(value => !/[\u0000-\u0009\u000b\u000c\u000e-\u001f\u007f-\u009f]/u.test(value), {
         message: "contact fields cannot contain control characters"
     });
@@ -201,6 +202,7 @@ const ContactVCardRequiredValueSchema = z
     .string()
     .min(1)
     .max(1024)
+    // eslint-disable-next-line no-control-regex -- Deliberately reject unsafe contact control bytes.
     .refine(value => !/[\u0000-\u0009\u000b\u000c\u000e-\u001f\u007f-\u009f]/u.test(value), {
         message: "contact fields cannot contain control characters"
     });

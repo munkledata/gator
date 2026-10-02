@@ -49,6 +49,7 @@ import { HelperIMessageVoiceUploader } from "../src/private-api/IMessageVoiceUpl
 import { AppleScriptFallback, type AppleScriptRunner } from "../src/messaging/appleScriptFallback";
 import { RcsSender } from "../src/rcs/RcsSender";
 import { parseRcsAttemptCorrelation } from "../src/rcs/rcsAttemptCorrelation";
+import { rcsChatGuid } from "../src/rcs/rcsProviderIdentity";
 import {
     PrivateApiTransportError,
     type PrivateApiTransport,
@@ -60,6 +61,8 @@ import { createConsoleLogger, type Logger, type LogLevel } from "../src/core/log
 import { assertGenericInternalError } from "./fixtures/assertInternalError";
 
 const logger = createConsoleLogger("t", { level: "fatal" });
+const RCS_PROVIDER_EPOCH = `gpe1_${"A".repeat(43)}`;
+const RCS_CHAT_GUID = rcsChatGuid("conv-1", RCS_PROVIDER_EPOCH);
 
 interface CapturedLogCall {
     level: LogLevel;
@@ -446,6 +449,7 @@ interface BuildOpts {
     idempotency?: IdempotencyCache<SendResult>;
     rcsActive?: () => boolean;
     rcsReady?: () => boolean;
+    rcsProviderEpoch?: () => string | undefined;
     rcsMediaMaxBytes?: number;
     rateLimiter?: RateLimiter;
     localToken?: string;
@@ -517,6 +521,7 @@ async function buildApp(opts: BuildOpts = {}): Promise<FastifyInstance> {
         rcsSender,
         rcsActive: opts.rcsActive ?? (() => rcsSender != null),
         rcsReady: opts.rcsReady,
+        rcsProviderEpoch: opts.rcsProviderEpoch ?? (() => RCS_PROVIDER_EPOCH),
         rcsMediaMaxBytes: opts.rcsMediaMaxBytes,
         onRcsSendError: opts.onRcsSendError,
         idempotency: opts.idempotency ?? (narrowIMessageFixture ? new IdempotencyCache<SendResult>() : undefined),
@@ -2919,7 +2924,7 @@ test(
                 url: URL_,
                 headers: uploadHeaders(),
                 payload: multipartBody(
-                    { chatGuid: "RCS;-;conv-1" },
+                    { chatGuid: RCS_CHAT_GUID },
                     { name: "payload.bin", mime: "application/octet-stream", data: "MEDIA" }
                 )
             });
@@ -3267,7 +3272,7 @@ test("RCS upload (no tempGuid) relays base64 and returns BBD's logical correlati
             url: URL_,
             headers: uploadHeaders(),
             payload: multipartBody(
-                { chatGuid: "RCS;-;conv-1" },
+                { chatGuid: RCS_CHAT_GUID },
                 { name: "pic.jpg", mime: "image/jpeg", data: "JPGBYTES" }
             )
         });
@@ -3307,7 +3312,7 @@ test("RCS multipart upload crosses the legacy JSON 1 MiB boundary", async () => 
                 url: URL_,
                 headers: uploadHeaders(),
                 payload: multipartBody(
-                    { chatGuid: "RCS;-;conv-1" },
+                    { chatGuid: RCS_CHAT_GUID },
                     { name: `boundary-${size}.bin`, mime: "application/octet-stream", data: "X".repeat(size) }
                 )
             });
@@ -3337,7 +3342,7 @@ test("RCS streamed upload forwards attachment text exactly through the shared by
             url: URL_,
             headers: uploadHeaders(),
             payload: multipartBody(
-                { chatGuid: "RCS;-;conv-1", text: exactLimitText },
+                { chatGuid: RCS_CHAT_GUID, text: exactLimitText },
                 { name: "pic.jpg", mime: "image/jpeg", data: "JPG" }
             )
         });
@@ -3373,25 +3378,25 @@ test("streamed attachment text and reply metadata fail closed on unsupported tra
         });
     try {
         const oversized = await send({
-            chatGuid: "RCS;-;conv-1",
+            chatGuid: RCS_CHAT_GUID,
             text: "x".repeat(ATTACHMENT_TEXT_MAX_UTF8_BYTES + 1)
         });
         assert.equal(oversized.statusCode, 400);
         assert.equal(oversized.json().error.type, "attachment_text_too_large");
 
         const oversizedLegacySubject = await send({
-            chatGuid: "RCS;-;conv-1",
+            chatGuid: RCS_CHAT_GUID,
             subject: "x".repeat(ATTACHMENT_TEXT_MAX_UTF8_BYTES + 1)
         });
         assert.equal(oversizedLegacySubject.statusCode, 400);
         assert.equal(oversizedLegacySubject.json().error.type, "attachment_text_too_large");
 
-        const empty = await send({ chatGuid: "RCS;-;conv-1", text: "" });
+        const empty = await send({ chatGuid: RCS_CHAT_GUID, text: "" });
         assert.equal(empty.statusCode, 400);
         assert.equal(empty.json().error.type, "invalid_attachment_text");
 
         const ambiguousCaption = await send({
-            chatGuid: "RCS;-;conv-1",
+            chatGuid: RCS_CHAT_GUID,
             text: "new text",
             subject: "legacy caption"
         });
@@ -3399,19 +3404,19 @@ test("streamed attachment text and reply metadata fail closed on unsupported tra
         assert.equal(ambiguousCaption.json().error.type, "attachment_text_subject_conflict");
 
         const rcsReply = await send({
-            chatGuid: "RCS;-;conv-1",
+            chatGuid: RCS_CHAT_GUID,
             selectedMessageGuid: "reply-target",
             partIndex: "2"
         });
         assert.equal(rcsReply.statusCode, 400);
         assert.equal(rcsReply.json().error.type, "rcs_reply_unsupported");
 
-        const orphanPart = await send({ chatGuid: "RCS;-;conv-1", partIndex: "2" });
+        const orphanPart = await send({ chatGuid: RCS_CHAT_GUID, partIndex: "2" });
         assert.equal(orphanPart.statusCode, 400);
         assert.equal(orphanPart.json().error.type, "part_index_requires_selected_message_guid");
 
         const nonCanonicalPart = await send({
-            chatGuid: "RCS;-;conv-1",
+            chatGuid: RCS_CHAT_GUID,
             selectedMessageGuid: "reply-target",
             partIndex: "02"
         });
@@ -3442,7 +3447,7 @@ test("streamed attachment text and reply metadata fail closed on unsupported tra
             url: URL_,
             headers: uploadHeaders(),
             payload: orderedMultipartBody([
-                { type: "field", name: "chatGuid", value: "RCS;-;conv-1" },
+                { type: "field", name: "chatGuid", value: RCS_CHAT_GUID },
                 { type: "field", name: "text", value: "first" },
                 { type: "field", name: "text", value: "second" },
                 { type: "file", name: "pic.jpg", mime: "image/jpeg", data: "JPG" }
@@ -3476,7 +3481,7 @@ test("streamed attachment text participates in the idempotency fingerprint", asy
             url: URL_,
             headers: uploadHeaders(),
             payload: multipartBody(
-                { chatGuid: "RCS;-;conv-1", tempGuid: "same-logical-send", text },
+                { chatGuid: RCS_CHAT_GUID, tempGuid: "same-logical-send", text },
                 { name: "pic.jpg", mime: "image/jpeg", data: "JPG" }
             )
         });
@@ -3504,7 +3509,7 @@ test("RCS upload (no tempGuid) stays synchronous: a sidecar send failure surface
             url: URL_,
             headers: uploadHeaders(),
             payload: multipartBody(
-                { chatGuid: "RCS;-;conv-1" },
+                { chatGuid: RCS_CHAT_GUID },
                 { name: "pic.jpg", mime: "image/jpeg", data: "JPGBYTES" }
             )
         });
@@ -3571,7 +3576,7 @@ test(
                     url: URL_,
                     headers: uploadHeaders(),
                     payload: multipartBody(
-                        { chatGuid: "RCS;-;conv-1" },
+                        { chatGuid: RCS_CHAT_GUID },
                         { name: "pic.jpg", mime: "image/jpeg", data: "JPG" }
                     )
                 }),
@@ -3646,7 +3651,7 @@ test(
                 url: URL_,
                 headers: uploadHeaders(),
                 payload: multipartBody(
-                    { chatGuid: "RCS;-;conv-1", tempGuid: "tmp-preparation-timeout" },
+                    { chatGuid: RCS_CHAT_GUID, tempGuid: "tmp-preparation-timeout" },
                     { name: "pic.jpg", mime: "image/jpeg", data: "JPG" }
                 )
             });
@@ -3773,7 +3778,7 @@ test(
                 url: URL_,
                 headers: uploadHeaders(),
                 payload: multipartBody(
-                    { chatGuid: "RCS;-;conv-1", tempGuid: "tmp-preparation-remove-failure" },
+                    { chatGuid: RCS_CHAT_GUID, tempGuid: "tmp-preparation-remove-failure" },
                     { name: "pic.jpg", mime: "image/jpeg", data: "JPG" }
                 )
             });
@@ -3859,7 +3864,7 @@ test(
                 url: URL_,
                 headers: uploadHeaders(),
                 payload: multipartBody(
-                    { chatGuid: "RCS;-;conv-1" },
+                    { chatGuid: RCS_CHAT_GUID },
                     { name: "pic.jpg", mime: "image/jpeg", data: "JPG" }
                 )
             });
@@ -3937,7 +3942,7 @@ test("RCS preparation handoff rejects a replacement at the staged pathname", { t
                 url: URL_,
                 headers: uploadHeaders(),
                 payload: multipartBody(
-                    { chatGuid: "RCS;-;conv-1" },
+                    { chatGuid: RCS_CHAT_GUID },
                     { name: "pic.jpg", mime: "image/jpeg", data: "JPG" }
                 )
             })
@@ -4004,7 +4009,7 @@ test("RCS upload with tempGuid retains an outcome-unknown tombstone after backgr
             url: URL_,
             headers: uploadHeaders(),
             payload: multipartBody(
-                { chatGuid: "RCS;-;conv-1", tempGuid: "tmp-7" },
+                { chatGuid: RCS_CHAT_GUID, tempGuid: "tmp-7" },
                 { name: "pic.jpg", mime: "image/jpeg", data: "JPG" }
             )
         });
@@ -4020,7 +4025,7 @@ test("RCS upload with tempGuid retains an outcome-unknown tombstone after backgr
         assert.deepEqual(reported, [
             {
                 tempGuid: "tmp-7",
-                chatGuid: "RCS;-;conv-1",
+                chatGuid: RCS_CHAT_GUID,
                 errorCode: 502,
                 retryable: false,
                 attemptGuid: correlation.attemptGuid
@@ -4032,7 +4037,7 @@ test("RCS upload with tempGuid retains an outcome-unknown tombstone after backgr
             url: URL_,
             headers: uploadHeaders(),
             payload: multipartBody(
-                { chatGuid: "RCS;-;conv-1", tempGuid: "tmp-7" },
+                { chatGuid: RCS_CHAT_GUID, tempGuid: "tmp-7" },
                 { name: "pic.jpg", mime: "image/jpeg", data: "JPG" }
             )
         });
@@ -4059,7 +4064,7 @@ test("synchronous RCS upload retains an ambiguous failure instead of redispatchi
             url: URL_,
             headers: uploadHeaders(),
             payload: multipartBody(
-                { chatGuid: "RCS;-;conv-1", tempGuid: "tmp-sync-unknown" },
+                { chatGuid: RCS_CHAT_GUID, tempGuid: "tmp-sync-unknown" },
                 { name: "pic.jpg", mime: "image/jpeg", data: "JPG" }
             )
         });
@@ -4101,13 +4106,13 @@ test("RCS immediate-ack capacity stays reserved until settlement without blockin
         });
 
     try {
-        const first = await send("RCS;-;conv-1", "tmp-capacity-1");
+        const first = await send(RCS_CHAT_GUID, "tmp-capacity-1");
         assert.equal(first.statusCode, 200, "an admitted background send keeps immediate-ack behavior");
         assert.equal(sidecar.pending.length, 1);
         assert.equal(rcsMediaDispatchGate.active, 1);
         assert.equal(rcsMediaDispatchGate.reservedEncodedBytes, base64EncodedByteLength(3));
 
-        const busy = await send("RCS;-;conv-1", "tmp-capacity-2");
+        const busy = await send(RCS_CHAT_GUID, "tmp-capacity-2");
         assert.equal(busy.statusCode, 503);
         assert.equal(busy.json().error.type, "rcs_dispatch_busy");
         assert.equal(busy.json().error.retryable, true);
@@ -4117,7 +4122,7 @@ test("RCS immediate-ack capacity stays reserved until settlement without blockin
             method: "POST",
             url: URL_,
             headers: uploadHeaders(),
-            payload: multipartBody({ chatGuid: "RCS;-;conv-1" }, { name: "sync.jpg", mime: "image/jpeg", data: "JPG" })
+            payload: multipartBody({ chatGuid: RCS_CHAT_GUID }, { name: "sync.jpg", mime: "image/jpeg", data: "JPG" })
         });
         assert.equal(synchronousBusy.statusCode, 503, "synchronous RCS sends share the same capacity budget");
         assert.equal(synchronousBusy.json().error.type, "rcs_dispatch_busy");
@@ -4130,7 +4135,7 @@ test("RCS immediate-ack capacity stays reserved until settlement without blockin
         await waitUntil("successful RCS dispatch capacity release", () => rcsMediaDispatchGate.active === 0);
         assert.equal(rcsMediaDispatchGate.reservedEncodedBytes, 0);
 
-        const retry = await send("RCS;-;conv-1", "tmp-capacity-2");
+        const retry = await send(RCS_CHAT_GUID, "tmp-capacity-2");
         assert.equal(retry.statusCode, 200, "capacity is reusable after the prior send settles");
         assert.equal(sidecar.pending.length, 2);
         sidecar.pending[1]!.resolve(successfulRcsResponseForCall(sidecar.calls[1]));
@@ -4162,7 +4167,7 @@ test("RCS background failure reports and releases dispatch count and bytes for r
             url: URL_,
             headers: uploadHeaders(),
             payload: multipartBody(
-                { chatGuid: "RCS;-;conv-1", tempGuid },
+                { chatGuid: RCS_CHAT_GUID, tempGuid },
                 { name: "pic.jpg", mime: "image/jpeg", data: "JPG" }
             )
         });
@@ -4208,7 +4213,7 @@ test("RCS background timeout reports 504 and releases dispatch count and bytes f
             url: URL_,
             headers: uploadHeaders(),
             payload: multipartBody(
-                { chatGuid: "RCS;-;conv-1", tempGuid },
+                { chatGuid: RCS_CHAT_GUID, tempGuid },
                 { name: "pic.jpg", mime: "image/jpeg", data: "JPG" }
             )
         });
@@ -4245,6 +4250,7 @@ test("RCS uploads fail closed before staging when disabled, unwired, or not read
         wireSender: boolean;
         rcsActive: () => boolean;
         rcsReady?: () => boolean;
+        rcsProviderEpoch?: () => string | undefined;
         type: "rcs_unavailable" | "bridge_unavailable";
         message: string;
     }> = [
@@ -4269,6 +4275,15 @@ test("RCS uploads fail closed before staging when disabled, unwired, or not read
             rcsReady: () => false,
             type: "bridge_unavailable",
             message: "the RCS bridge is restarting — retry shortly"
+        },
+        {
+            name: "missing-provider-epoch",
+            wireSender: true,
+            rcsActive: () => true,
+            rcsReady: () => true,
+            rcsProviderEpoch: () => undefined,
+            type: "bridge_unavailable",
+            message: "the RCS bridge is restarting — retry shortly"
         }
     ];
 
@@ -4290,6 +4305,7 @@ test("RCS uploads fail closed before staging when disabled, unwired, or not read
             rcs: fixture.wireSender ? { fetchImpl: impl } : undefined,
             rcsActive: fixture.rcsActive,
             rcsReady: fixture.rcsReady,
+            rcsProviderEpoch: fixture.rcsProviderEpoch,
             stageFile: async () => {
                 stageCalls += 1;
                 throw new Error("RCS preflight reached attachment staging");
@@ -4301,7 +4317,7 @@ test("RCS uploads fail closed before staging when disabled, unwired, or not read
                 url: URL_,
                 headers: uploadHeaders(),
                 payload: multipartBody(
-                    { chatGuid: "RCS;-;conv-1", tempGuid: `tmp-${fixture.name}` },
+                    { chatGuid: RCS_CHAT_GUID, tempGuid: `tmp-${fixture.name}` },
                     { name: "pic.jpg", mime: "image/jpeg", data: "JPG" }
                 )
             });
@@ -4354,7 +4370,7 @@ test("RCS media cap rejects while the file stream is still open with a stable pe
             app,
             orderedMultipartBody(
                 [
-                    { type: "field", name: "chatGuid", value: "RCS;-;conv-1" },
+                    { type: "field", name: "chatGuid", value: RCS_CHAT_GUID },
                     { type: "field", name: "tempGuid", value: "tmp-big" },
                     { type: "file", name: "big.jpg", mime: "image/jpeg", data: "X".repeat(64 * 1024) }
                 ],
@@ -4402,7 +4418,7 @@ test("attachment routing rejects malformed routing fields without dispatch", asy
             headers: uploadHeaders(),
             payload: orderedMultipartBody([
                 { type: "file", name: "first.bin", mime: "application/octet-stream", data: "DATA" },
-                { type: "field", name: "chatGuid", value: "RCS;-;conv-1" }
+                { type: "field", name: "chatGuid", value: RCS_CHAT_GUID }
             ])
         });
         assert.equal(fileFirst.statusCode, 400);
@@ -4415,7 +4431,7 @@ test("attachment routing rejects malformed routing fields without dispatch", asy
             payload: orderedMultipartBody([
                 { type: "field", name: "chatGuid", value: "iMessage;-;+1555" },
                 { type: "file", name: "data.bin", mime: "application/octet-stream", data: "DATA" },
-                { type: "field", name: "chatGuid", value: "RCS;-;conv-1" }
+                { type: "field", name: "chatGuid", value: RCS_CHAT_GUID }
             ])
         });
         assert.equal(duplicate.statusCode, 400);
@@ -4538,7 +4554,7 @@ test("a proven pre-dispatch RCS refusal evicts the cached ack so a same-tempGuid
                 url: URL_,
                 headers: uploadHeaders(),
                 payload: multipartBody(
-                    { chatGuid: "RCS;-;conv-1", tempGuid: "tmp-evict" },
+                    { chatGuid: RCS_CHAT_GUID, tempGuid: "tmp-evict" },
                     { name: "pic.jpg", mime: "image/jpeg", data: "JPG" }
                 )
             });
@@ -5113,7 +5129,7 @@ test("RCS background and completion failures log no temp guid, media payload, or
     });
     const payload = multipartBody(
         {
-            chatGuid: `RCS;-;${UPLOAD_PRIVATE_CANARIES.chatGuid}`,
+            chatGuid: rcsChatGuid(UPLOAD_PRIVATE_CANARIES.chatGuid, RCS_PROVIDER_EPOCH),
             tempGuid: UPLOAD_PRIVATE_CANARIES.tempGuid,
             subject: UPLOAD_PRIVATE_CANARIES.subject,
             token: UPLOAD_PRIVATE_CANARIES.token

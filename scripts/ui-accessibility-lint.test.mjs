@@ -88,6 +88,73 @@ function activationViolations(source, fileLabel) {
     return violations;
 }
 
+function pageTitleViolations(source, fileLabel) {
+    const syntaxTree = ts.createSourceFile(fileLabel, source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
+    const componentName = path.basename(fileLabel, ".tsx");
+    const components = syntaxTree.statements
+        .filter(statement => ts.isVariableStatement(statement) &&
+            statement.modifiers?.some(modifier => modifier.kind === ts.SyntaxKind.ExportKeyword))
+        .flatMap(statement => statement.declarationList.declarations)
+        .filter(declaration => ts.isIdentifier(declaration.name) && declaration.name.text === componentName);
+    assert.equal(components.length, 1, `${fileLabel} must expose one named screen component`);
+    const component = components[0].initializer;
+    assert.ok(component && ts.isArrowFunction(component) && ts.isBlock(component.body),
+        `${fileLabel} screen must have a reviewable function body`);
+
+    // A screen can reuse a local JSX header. Only const JSX bindings are admitted, not arbitrary
+    // helper calls or mutable variables whose rendered heading cannot be established here.
+    const unwrap = node => ts.isParenthesizedExpression(node) ? unwrap(node.expression) : node;
+    const localJsx = new Map();
+    for (const statement of component.body.statements) {
+        if (!ts.isVariableStatement(statement) || !(statement.declarationList.flags & ts.NodeFlags.Const)) continue;
+        for (const declaration of statement.declarationList.declarations) {
+            if (!ts.isIdentifier(declaration.name) || !declaration.initializer) continue;
+            const initializer = unwrap(declaration.initializer);
+            if (ts.isJsxElement(initializer) || ts.isJsxSelfClosingElement(initializer) || ts.isJsxFragment(initializer)) {
+                localJsx.set(declaration.name.text, initializer);
+            }
+        }
+    }
+
+    const returns = [];
+    const collectReturns = node => {
+        if (ts.isFunctionLike(node)) return; // Effect cleanups and row/render callbacks are not screen returns.
+        if (ts.isReturnStatement(node)) returns.push(node);
+        else ts.forEachChild(node, collectReturns);
+    };
+    collectReturns(component.body);
+    assert.ok(returns.length > 0, `${fileLabel} screen must return JSX`);
+
+    return returns.flatMap(statement => {
+        let count = 0;
+        let unconditionalCount = 0;
+        const visit = (node, unconditional, bindings = new Set()) => {
+            if (!node) return;
+            if (ts.isParenthesizedExpression(node) || ts.isJsxExpression(node)) {
+                visit(node.expression, unconditional, bindings);
+            } else if (ts.isJsxElement(node) || ts.isJsxSelfClosingElement(node)) {
+                const opening = ts.isJsxElement(node) ? node.openingElement : node;
+                if (opening.tagName.getText(syntaxTree) === "PageTitle") {
+                    count += 1;
+                    if (unconditional) unconditionalCount += 1;
+                }
+                if (ts.isJsxElement(node)) node.children.forEach(child => visit(child, unconditional, bindings));
+            } else if (ts.isJsxFragment(node)) {
+                node.children.forEach(child => visit(child, unconditional, bindings));
+            } else if (ts.isIdentifier(node) && localJsx.has(node.text) && !bindings.has(node.text)) {
+                visit(localJsx.get(node.text), unconditional, new Set([...bindings, node.text]));
+            } else {
+                // A conditional expression or callback cannot provide an always-present title.
+                ts.forEachChild(node, child => visit(child, false, bindings));
+            }
+        };
+        visit(statement.expression, true);
+        if (count === 1 && unconditionalCount === 1) return [];
+        const line = syntaxTree.getLineAndCharacterOfPosition(statement.getStart(syntaxTree)).line + 1;
+        return [`${fileLabel}:${line} returns ${count} PageTitle elements (${unconditionalCount} unconditional)`];
+    });
+}
+
 test("UI lint rejects unlabeled native and Mantine-style interactive controls", async () => {
     const eslint = new ESLint({ cwd: uiRoot });
     const [invalid] = await eslint.lintText(
@@ -280,6 +347,28 @@ test("production UI does not reuse unsupported Chakra size tokens", () => {
 });
 
 test("route and walkthrough screens use the shared semantic page title", () => {
+    assert.deepEqual(pageTitleViolations(`
+        export const Screen = () => {
+            const row = () => { return <div />; };
+            const header = <PageTitle>Ready</PageTitle>;
+            if (loading) return <main><PageTitle>Loading</PageTitle></main>;
+            return <main>{header}{rows.map(row)}</main>;
+        };
+    `, "Screen.tsx"), []);
+    for (const invalidReturn of [
+        "<main />",
+        "<main><PageTitle>One</PageTitle><PageTitle>Two</PageTitle></main>",
+        "<main>{ready && <PageTitle>Conditional</PageTitle>}</main>"
+    ]) {
+        assert.equal(pageTitleViolations(`
+            export const Screen = () => {
+                const unusedHeader = <PageTitle>Not rendered</PageTitle>;
+                if (loading) return ${invalidReturn};
+                return <main><PageTitle>Ready</PageTitle></main>;
+            };
+        `, "Screen.tsx").length, 1, "each screen return must have exactly one unconditional title");
+    }
+
     const layoutsRoot = path.join(uiRoot, "src", "app", "layouts");
     const screens = productionTsxFiles(layoutsRoot).filter(file => {
         const relative = path.relative(layoutsRoot, file);
@@ -292,21 +381,7 @@ test("route and walkthrough screens use the shared semantic page title", () => {
 
     for (const file of screens) {
         const source = fs.readFileSync(file, "utf8");
-        const syntaxTree = ts.createSourceFile(file, source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
-        let pageTitleCount = 0;
-        const visit = node => {
-            if (
-                (ts.isJsxOpeningElement(node) || ts.isJsxSelfClosingElement(node)) &&
-                node.tagName.getText(syntaxTree) === "PageTitle"
-            ) {
-                pageTitleCount += 1;
-            }
-            ts.forEachChild(node, visit);
-        };
-        visit(syntaxTree);
-        if (pageTitleCount !== 1) {
-            violations.push(`${path.relative(repoRoot, file)} has ${pageTitleCount} PageTitle elements`);
-        }
+        violations.push(...pageTitleViolations(source, path.relative(repoRoot, file)));
     }
 
     const walkthroughScreenCount = 6;

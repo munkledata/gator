@@ -121,6 +121,7 @@ test("ordinary message and chat reads exclude Recently Deleted rows", () => {
             ROWID INTEGER PRIMARY KEY AUTOINCREMENT,
             guid TEXT, text TEXT, date INTEGER,
             date_edited INTEGER DEFAULT 0, date_retracted INTEGER DEFAULT 0,
+            message_summary_info BLOB,
             associated_message_type INTEGER DEFAULT 0, is_from_me INTEGER DEFAULT 0
         );
         CREATE TABLE chat(ROWID INTEGER PRIMARY KEY AUTOINCREMENT, guid TEXT);

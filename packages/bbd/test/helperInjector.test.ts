@@ -596,7 +596,7 @@ test("retries then gives up after MAX_FAILURES consecutive spawn failures", asyn
     fs.unlinkSync(dylib);
 });
 
-test("production spawnInjected feeds unsuccessful exits into the bounded failure cap", { timeout: 5_000 }, async () => {
+test("production spawnInjected feeds unsuccessful exits into the bounded failure cap", { timeout: 5_000 }, async t => {
     const directory = fs.mkdtempSync(path.join(os.tmpdir(), "bb-helper-real-exit-"));
     const privateBinaryCanary = "HELPER_REAL_BINARY_PATH_CANARY_52bc";
     const privateDylibCanary = "HELPER_REAL_DYLIB_PATH_CANARY_f18a";
@@ -606,6 +606,14 @@ test("production spawnInjected feeds unsuccessful exits into the bounded failure
     writeLoadableTestDylib(dylib);
 
     let enabled = true;
+    let complete!: () => void;
+    const completed = new Promise<void>(resolve => { complete = resolve; });
+    class CompletionLogger extends CapturingLogger {
+        override error(msg: string, ...args: unknown[]): void {
+            super.error(msg, ...args);
+            if (msg.includes("result=failure_cap")) complete();
+        }
+    }
     class BoundedProductionRunner extends MacHelperProcessRunner {
         killCalls = 0;
 
@@ -617,7 +625,10 @@ test("production spawnInjected feeds unsuccessful exits into the bounded failure
             this.killCalls += 1;
             // Safety valve for the red implementation, which misclassifies each nonzero exit
             // as success and would otherwise relaunch forever.
-            if (this.killCalls >= 8) enabled = false;
+            if (this.killCalls >= 8) {
+                enabled = false;
+                complete();
+            }
         }
 
         override async hideApp(): Promise<void> {}
@@ -628,7 +639,7 @@ test("production spawnInjected feeds unsuccessful exits into the bounded failure
     }
 
     const runner = new BoundedProductionRunner();
-    const logger = new CapturingLogger();
+    const logger = new CompletionLogger();
     const injector = new HelperInjector({
         runner,
         logger,
@@ -646,30 +657,28 @@ test("production spawnInjected feeds unsuccessful exits into the bounded failure
         ]
     });
 
-    try {
-        await injector.start();
-        await waitFor(
-            () =>
-                runner.killCalls >= 8 || logger.calls.some(call => String(call.args[0]).includes("result=failure_cap")),
-            "the production runner neither reached the cap nor hit the red-test safety valve"
-        );
-
-        assert.equal(runner.killCalls, 5, "five consecutive numeric exits stop at MAX_FAILURES");
-        const logs = assertSafeInjectorLogs(logger, [privateBinaryCanary, privateDylibCanary, binary, dylib]);
-        const failureLogs = logs.split("\n").filter(line => line.includes("helper injection failed;"));
-        assert.equal(failureLogs.length, 5);
-        assert.ok(
-            failureLogs.every(line => /(?:exitCode=\d+|details=omitted)/.test(line)),
-            "every failure keeps only reviewed exit metadata"
-        );
-        assert.equal(logs.includes("helper injection process exited"), false, "nonzero exits are never success");
-        assert.match(logs, /helper injection stopped; target=messages attempts=5 result=failure_cap/);
-        assert.equal(logger.calls.length, 11, "five attempts, five failures, and one cap log prove no runaway");
-    } finally {
+    // A context timeout does not settle the completion promise; cleanup must also run on cancellation.
+    t.after(async () => {
         enabled = false;
         await injector.stop();
         fs.rmSync(directory, { recursive: true, force: true });
-    }
+    });
+    await injector.start();
+    // Observe real subprocess completion; a fixed number of event-loop turns can elapse
+    // before five native children exit. The existing test deadline still bounds a hang.
+    await completed;
+
+    assert.equal(runner.killCalls, 5, "five consecutive numeric exits stop at MAX_FAILURES");
+    const logs = assertSafeInjectorLogs(logger, [privateBinaryCanary, privateDylibCanary, binary, dylib]);
+    const failureLogs = logs.split("\n").filter(line => line.includes("helper injection failed;"));
+    assert.equal(failureLogs.length, 5);
+    assert.ok(
+        failureLogs.every(line => /(?:exitCode=\d+|details=omitted)/.test(line)),
+        "every failure keeps only reviewed exit metadata"
+    );
+    assert.equal(logs.includes("helper injection process exited"), false, "nonzero exits are never success");
+    assert.match(logs, /helper injection stopped; target=messages attempts=5 result=failure_cap/);
+    assert.equal(logger.calls.length, 11, "five attempts, five failures, and one cap log prove no runaway");
 });
 
 test("runner kill failures retry to the same cap without leaking process or error details", async () => {

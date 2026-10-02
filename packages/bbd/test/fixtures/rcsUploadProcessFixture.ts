@@ -18,9 +18,11 @@ import { IdempotencyCache } from "../../src/messaging/IdempotencyCache";
 import { AppleScriptFallback, type AppleScriptRunner } from "../../src/messaging/appleScriptFallback";
 import type { PrivateApiTransport, TransportRequest, TransportResponse } from "../../src/private-api/PrivateApiTransport";
 import { RcsSender } from "../../src/rcs/RcsSender";
+import { rcsChatGuid } from "../../src/rcs/rcsProviderIdentity";
 
 const mode = process.env.BBD_SEC02_FIXTURE_MODE ?? "memory";
 const logger = createConsoleLogger("sec02-process-fixture", { level: "fatal" });
+const RCS_PROVIDER_EPOCH = `gpe1_${"A".repeat(43)}`;
 
 function sendIpc(message: unknown): void {
     process.send?.(message);
@@ -157,7 +159,7 @@ const BOUNDARY = "----sec02-process-boundary";
 
 function multipartPieces(tempGuid: string, fileName: string): { prefix: Buffer; suffix: Buffer } {
     const prefix = Buffer.from(
-        `--${BOUNDARY}\r\nContent-Disposition: form-data; name="chatGuid"\r\n\r\nRCS;-;memory-test\r\n` +
+        `--${BOUNDARY}\r\nContent-Disposition: form-data; name="chatGuid"\r\n\r\n${rcsChatGuid("memory-test", RCS_PROVIDER_EPOCH)}\r\n` +
         `--${BOUNDARY}\r\nContent-Disposition: form-data; name="tempGuid"\r\n\r\n${tempGuid}\r\n` +
         `--${BOUNDARY}\r\nContent-Disposition: form-data; name="attachment"; filename="${fileName}"\r\n` +
         "Content-Type: application/octet-stream\r\n\r\n"
@@ -296,6 +298,7 @@ async function runMemoryFixture(): Promise<void> {
         rcsSender,
         rcsActive: () => true,
         rcsReady: () => true,
+        rcsProviderEpoch: () => RCS_PROVIDER_EPOCH,
         rcsMediaMaxBytes: mediaCap,
         onRcsSendError: () => {},
         auth: { password: "pw" },

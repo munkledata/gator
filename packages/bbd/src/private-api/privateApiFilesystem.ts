@@ -44,7 +44,7 @@ export function createPrivateApiVolumeResolver(): PrivateApiVolumeResolver {
             killSignal: "SIGKILL",
             maxBuffer: LOOKUP_MAX_BYTES,
             input,
-            env: { ...minimalChildProcessEnv(), LC_ALL: "C", LANG: "C" }
+            env: minimalChildProcessEnv(process.env, { LC_ALL: "C", LANG: "C" })
         });
         return result.status === 0 && !result.error && !result.signal ? result.stdout : undefined;
     };

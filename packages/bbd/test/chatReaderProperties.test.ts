@@ -16,6 +16,16 @@ function readerWith(opts: {
     const getCalls: unknown[] = [];
     const db = {
         prepare(sql: string) {
+            // Constructor capability probes are separate from the properties read under test.
+            if (sql === "SELECT 1 FROM sqlite_master WHERE type='table' AND name = ?") {
+                return {
+                    get(table: string) {
+                        assert.equal(table, "chat_recoverable_message_join");
+                        return undefined;
+                    }
+                };
+            }
+            if (sql === 'PRAGMA table_info("message_attachment_join")') return { all: () => [] };
             prepareCalls.push(sql);
             assert.equal(sql, PROPERTIES_SQL);
             if (opts.prepareError !== undefined) throw opts.prepareError;

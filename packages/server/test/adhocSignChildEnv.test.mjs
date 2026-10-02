@@ -9,6 +9,7 @@ import ts from "typescript";
 const require = createRequire(import.meta.url);
 const { minimalChildProcessEnv: minimalScriptChildEnv } = require("../scripts/child-process-env.js");
 const { codesign, resolveSignId } = require("../scripts/adhoc-sign.js");
+const { proveMessagesHelperContentEquivalent } = require("../scripts/messages-helper-signing-proof.js");
 
 // Exercise the TypeScript implementation without making Node reinterpret this otherwise-CommonJS
 // package as ESM (which emits MODULE_TYPELESS_PACKAGE_JSON on every test run).
@@ -88,6 +89,26 @@ test("codesign keeps its arguments but receives only the minimal child environme
     assert.strictEqual(calls[0].childArgs, args);
     assert.equal(calls[0].options.stdio, "inherit");
     assertMinimalEnvironment(calls[0].options.env);
+});
+
+test("helper signing proof gives its injected executor only the minimal child environment", () => {
+    const calls = [];
+    const bytes = Buffer.from("identical inert helper-copy fixture");
+    proveMessagesHelperContentEquivalent(bytes, bytes, {
+        env: { ...ordinaryMacEnvironment, ...secretCanaries },
+        run: (file, args, options) => calls.push({ file, args, options })
+    });
+
+    assert.equal(calls.length, 2);
+    for (const call of calls) {
+        assert.equal(call.file, "/usr/bin/codesign");
+        assert.deepEqual(call.args.slice(0, -1), [
+            "--force", "--sign", "-", "--identifier", "BlueBubblesHelper",
+            "--options", "runtime", "--timestamp=none"
+        ]);
+        assert.equal(call.options.stdio, "pipe");
+        assertMinimalEnvironment(call.options.env);
+    }
 });
 
 const serverRoot = fileURLToPath(new URL("../", import.meta.url));
@@ -309,9 +330,12 @@ test("direct Node child-process inventory cannot grow without an explicit review
     assert.deepEqual(inventory, [
         {
             file: "src/main.ts",
-            imports: ["execFile", "spawn"],
+            imports: ["execFile", "execFileSync", "spawn"],
             calls: [
                 { method: "execFile", environment: "minimal-inline" },
+                { method: "execFile", environment: "minimal-inline" },
+                { method: "execFileSync", environment: "minimal-inline" },
+                { method: "execFileSync", environment: "minimal-inline" },
                 { method: "spawn", environment: "minimal-via-privacy-erase-builder" }
             ]
         },
@@ -321,6 +345,7 @@ test("direct Node child-process inventory cannot grow without an explicit review
             calls: [{ method: "spawn", environment: "minimal-inline" }]
         },
         { file: "scripts/adhoc-sign.js", imports: ["execFileSync", "spawnSync"], calls: [] },
-        { file: "scripts/build-metadata.js", imports: ["execFileSync"], calls: [] }
+        { file: "scripts/build-metadata.js", imports: ["execFileSync"], calls: [] },
+        { file: "scripts/messages-helper-signing-proof.js", imports: ["execFileSync"], calls: [] }
     ]);
 });

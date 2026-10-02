@@ -1624,19 +1624,48 @@ test("composition root boots; ping/health open, password + local-token trusted, 
             "admin-get-findmy-key-status"
         );
         assert.equal(openApi.paths["/api/v1/admin/findmy/keys/import"]?.post?.operationId, "admin-import-findmy-keys");
-        assert.equal(Object.keys(openApi.paths).length, 120, "the complete document has every reviewed path");
+        // Since the previous 120-path/134-operation inventory: fifteen reviewed operation IDs
+        // replace five old IDs, adding ten operations and eleven paths (the old chat PUT shared
+        // an existing GET path). Availability also moved from GET to POST without adding a path.
+        const reviewedRoutes = [
+            ["post", "/api/v1/message/location", "send-location"],
+            ["post", "/api/v1/message/effect", "send-imessage-effect"],
+            ["post", "/api/v1/message/mention", "send-imessage-mention"],
+            ["post", "/api/v1/message/formatted", "send-imessage-formatted-message"],
+            ["post", "/api/v1/message/imessage-text", "send-imessage-text"],
+            ["post", "/api/v1/message/{guid}/remote-delete", "remote-delete-message"],
+            ["post", "/api/v1/chat/{guid}/rename", "rename-imessage-group"],
+            ["post", "/api/v1/chat/{guid}/participants/add", "add-imessage-group-participant"],
+            ["post", "/api/v1/chat/{guid}/participants/remove", "remove-imessage-group-participant"],
+            ["post", "/api/v1/facetime/call/answer", "answer-facetime-call"],
+            ["post", "/api/v1/facetime/call/leave", "leave-facetime-call"],
+            ["post", "/api/v1/facetime/call", "start-facetime-call"],
+            ["get", "/api/v1/imessage/account/status", "imessage-account-status"],
+            ["post", "/api/v1/imessage/account/alias", "imessage-alias-change"],
+            ["post", "/api/v1/url-preview", "url-preview"],
+            ["post", "/api/v1/handle/availability/imessage", "check-imessage-availability"]
+        ] as const;
+        for (const [method, routePath, operationId] of reviewedRoutes) {
+            assert.equal(openApi.paths[routePath]?.[method]?.operationId, operationId);
+        }
+        assert.equal(openApi.paths["/api/v1/chat/{guid}"]?.put, undefined);
+        assert.equal(openApi.paths["/api/v1/chat/{guid}/participant/{action}"], undefined);
+        assert.equal(openApi.paths["/api/v1/facetime/{uuid}/answer"], undefined);
+        assert.equal(openApi.paths["/api/v1/facetime/{uuid}/leave"], undefined);
+        assert.equal(openApi.paths["/api/v1/handle/availability/imessage"]?.get, undefined);
+        assert.equal(Object.keys(openApi.paths).length, 131, "the complete document has every reviewed path");
         const operationIds = Object.values(openApi.paths).flatMap(pathItem =>
             Object.values(pathItem).flatMap(operation =>
                 operation.operationId === undefined ? [] : [operation.operationId]
             )
         );
-        assert.equal(operationIds.length, 134, "the complete document has every reviewed operation");
+        assert.equal(operationIds.length, 144, "the complete document has every reviewed operation");
         const manualOperationIds = new Set(MANUAL_ROUTE_CONTRACTS.map(route => route.operationId));
         assert.equal(manualOperationIds.size, 10, "the manual-route inventory remains exact");
         assert.equal(
             operationIds.filter(operationId => !manualOperationIds.has(operationId)).length,
-            124,
-            "the real OperationRegistry contributes exactly 124 operations"
+            134,
+            "the real OperationRegistry contributes exactly 134 operations"
         );
         assert.equal(openApi.components.securitySchemes["apiKey"], undefined, "query-password auth is not advertised");
         assert.doesNotMatch(JSON.stringify(openApi), /[?&](?:password|guid|token)=/i);

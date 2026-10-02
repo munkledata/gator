@@ -350,7 +350,10 @@ test("the daemon child-process inventory cannot grow without explicit environmen
         {
             file: "host-platform/backupExclusion.ts",
             imports: ["execFile"],
-            calls: [{ method: "execFile", environment: "delegated" }],
+            calls: [
+                { method: "execFile", environment: "delegated" },
+                { method: "execFile", environment: "minimal" }
+            ],
             spreadsProcessEnv: false
         },
         {
@@ -381,6 +384,12 @@ test("the daemon child-process inventory cannot grow without explicit environmen
             file: "networking/ZrokTunnel.ts",
             imports: ["spawn"],
             calls: [{ method: "spawn", environment: "delegated" }],
+            spreadsProcessEnv: false
+        },
+        {
+            file: "private-api/privateApiFilesystem.ts",
+            imports: ["spawnSync"],
+            calls: [{ method: "spawnSync", environment: "minimal" }],
             spreadsProcessEnv: false
         },
         {
