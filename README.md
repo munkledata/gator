@@ -36,8 +36,12 @@ and M4A uploads, optional attachment captions, classic part-zero reactions, exac
 plain-text replies, one-time bounded scheduled attachments, generated contact cards, typing, and
 read/unread state. The current artifact also carries separately gated recent edit/unsend,
 allowlisted one-to-one effects, bounded formatted text and group mentions, exact-chat whole-message
-Mac-history deletion, and exact-group rename, photo, participant, and leave commands; their live
-acceptance is still pending. Each operation requires its matching live capability; PDF and captions require
+Mac-history deletion, and exact-group rename, photo, participant, and leave commands. The dated
+local Mac/Samsung Play checks passed Edit, effects, formatted server sync, whole-message deletion,
+and immediate location delivery; Unsend and the deferred group checks remain open. The new reviewed
+Unsend helper repair is packaged, installed, and authenticated locally; its fresh-device check
+remains pending. Each operation
+requires its matching live capability; PDF and captions require
 additional format-specific flags. The accepted local slices and their remaining peer-visible or
 release gates are recorded in [POST-01](POST_REMEDIATION_PLAN_2026-09-18.md). The reply slice passed
 local packaged-Mac and physical-Samsung development-client acceptance on 2026-09-25 with one send

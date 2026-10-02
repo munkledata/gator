@@ -1,52 +1,48 @@
 # Gator Post-Remediation Product Plan
 
 > **Created:** 2026-09-18
-> **Status:** POST-01 local packaged-Mac and physical-Samsung development-client acceptance covers
-> read-only availability, one-to-one new-chat, existing-chat JPEG/PNG/PDF upload with an optional
-> same-message plain caption, classic part-zero reactions, and one-time bounded scheduled attachments.
-> The locally rebuilt Samsung development client now opens the accepted scheduled PNG inline and
-> full-screen. A separate read-only iMessage account-status slice passed local packaged-Mac and
-> physical-Samsung development-client acceptance. The preceding `6ac7253...` helper is installed in a
-> verified local package; typing and voice capabilities are live on that installed checkpoint. One voice-note delivery and
-> playback passed on the physical Samsung in the owner-approved one-to-one chat. The local
-> Samsung-to-IMCore typing start/stop path is proved, including Apple's start/cancel dispatch and
-> no sent message; peer-visible outgoing and incoming-Samsung display remain unproved.
-> The same physical Samsung changed the approved Mac chat's unread state from zero to one and back
-> to zero through the separately gated read/unread path without sending a message; broad
-> `private_api` remained false. This proves local Messages state, not a recipient-visible read receipt.
-> A separately gated, existing-chat iMessage contact-card slice passed its required local packaged-Mac
-> and physical-Samsung development-client send, delivery, render, and open acceptance on 2026-09-25,
-> with no retry.
-> A separately gated send-from-alias change passed local packaged-Mac and physical-Samsung
-> development-client acceptance on 2026-09-25. The owner-approved iCloud alias was selected once,
-> fresh account status confirmed it, and the original phone alias ending 3900 was restored and
-> freshly confirmed. Neither change was retried and no message was sent; broad `private_api` and the
-> legacy iCloud routes remained off. A separately gated exact-part-zero plain-text reply replacement
-> passed source, build, signature, local package, install, health, state-database integrity, and
-> helper-loading checks. On 2026-09-25 it also passed its required one-send local packaged-Mac and
-> physical-Samsung development-client acceptance: exactly one part-zero reply was sent with no retry,
-> displayed its quoted original, and reached Delivered. Other mutation groups and Play-installed
-> release acceptance remain open. Effects, exact group rename, group mentions, exact group-photo,
-> participant-add, participant-remove, and group-leave now have matching helper, server, and
-> current-Gator source. Exact helper revision `6ac7253...` was built, Apple Development-signed,
-> manifest-pinned, locally packaged, strictly verified, and installed on 2026-09-28; all matching
-> production source gates are enabled while the broad mutation transport remains off. Live mutation
-> acceptance is still pending because this Mac's current boot arguments omit the previously accepted
-> AMFI activation argument, so the runtime correctly remains fail-closed until an owner-controlled
-> setting restoration and reboot.
-> Whole-message remote deletion and narrow formatted text now have matching helper, server, and
-> current-Gator source. Helper revision `859636d...` is built, Apple Development-signed,
-> provenance-pinned, and repository-admitted, and both independent production source gates are
-> enabled. Runtime capability advertisement still requires that exact helper to authenticate; live
-> Mac/Samsung acceptance remains pending, including one owner-approved disposable deletion target.
-> Plain FaceTime-link helper, current-Gator, route, and dedicated runtime-boundary source now exist.
-> The legacy broad FaceTime transport remains disabled, the production Electron resource supplies no
-> FaceTime artifact, the source gate remains false, and `supports_facetime_link_creation` therefore
-> remains false in production. One-to-one call start now also has matching dedicated server and
-> current-Gator source. Exact-call answer/leave has dedicated default-off server and current-Gator
-> service plumbing, but deliberately no UI until a trustworthy call-event source exists. None of
-> these FaceTime paths has an admitted artifact or a production-enabled gate.
+> **Status (2026-10-02):** POST-01 remains open. The current local Mac package is Gator 2.0.15
+> at server source `75537204...` plus the uncommitted sync, startup-recovery, and helper-admission changes
+> (`sourceDirty: true`), with exact reviewed Messages helper `49514a1...` installed and
+> authenticated on macOS 27.0.1. The current local package was built at `2026-10-02T17:41:34Z`;
+> its ordinary-send identity fix still needs matching phone acceptance. The accepted boot arguments
+> are active; runtime activation is no longer the blocker described in earlier checkpoints.
+> Samsung Google Play 0.1.58 / code 79 now has
+> positive scoped connection/sync, plain-send, exact part-zero Edit, Slam effect, whole-message
+> **Delete from Mac**, and exact part-zero **Unsend** evidence. The reviewed edit-history getter and
+> server reply-field classification repairs are retained in the new replacement. With the preceding
+> `c4741a5...` helper/server build, one fresh Mac-originated plain message was unsent from Samsung
+> at about 76 seconds: the exact Mac row has
+> Apple's complete retracted-part marker `[0]`, and the cold-reopened phone retains one unsent
+> tombstone with none of the original body. The earlier failures remain dated history below.
+> A separate ordinary-phone-send identity/sync defect still strands a temporary copy and adds a
+> duplicate bubble on chat reopen. That defect remains open and is not covered by this Mac-originated
+> Unsend pass. The exact-ID helper/server/client implementation is now present, but the phone's
+> database-checker reconciliation is verified; the matching Android build and real send/reopen
+> acceptance remain open and are owner-deferred until the requested AMFI prerequisite is addressed.
+> The formatting-sync and live-attachment defects found during device acceptance are now repaired
+> in source and included in a verified replacement local Mac package. Both targeted Play-phone
+> rechecks now pass: a fresh Mac-originated message displays all four styles without an optimistic
+> phone draft, and a new location card remains visible through live delivery without reopening the
+> chat. The initial location card was also downloaded and opened in Maps. Other location
+> permission/failure/retry/privacy boundaries remain open.
+> Group mutations are deferred at the owner's request on 2026-09-29; peer-visible typing needs a
+> cooperating Apple participant. FaceTime remains deliberately unavailable in this package, with
+> no admitted artifact and all dedicated runtime gates false. Broad `private_api` remains false.
+> Earlier accepted development-client slices include availability/account status, new one-to-one
+> chat, JPEG/PNG/PDF and optional captions, reactions, scheduled attachments, voice, contact cards,
+> alias selection/restoration, local read/unread, part-zero reply, and local typing start/stop.
+> Those dated observations are retained below and have not been silently rebound to Play code 79.
+> See the current device checkpoint below for individual passes, failures, and remaining boundaries.
 > **Scope:** Product capabilities intentionally deferred from remediation, not release gates
+
+**Latest Mac installation evidence:** The 2026-10-02 local replacement passed package/signature
+verification, preserved the existing state, started normally, authenticated the reviewed Messages
+helper, and published complete verified v2 ownership records. Local/test ping returned 200 and
+protected unauthenticated requests returned 401. This is the normal-startup checkpoint recorded in
+[FP-032](REMEDIATION_FEATURE_PRESERVATION_FOLLOWUPS.md#fp-032--test-local-packaged-host-behavior-and-recovery).
+It does not add phone-feature, aggregate dashboard-readiness, hard-crash, or reboot evidence. Earlier
+device passes below remain tied to their dated artifacts; matching Android acceptance remains open.
 
 This plan records wanted product functionality that must not be mistaken for backward-compatibility
 work. The supported target is the current Gator server and current Gator React Native client. The old
@@ -88,6 +84,376 @@ Implementation sequence after remediation:
 3. Restore server operations in small capability groups with focused contract tests.
 4. Restore the matching current-Gator controls, including real group-photo selection/upload.
 5. Run only the required packaged-Mac and physical-phone acceptance checks for each restored group.
+
+### Current packaged-Mac and Samsung Play acceptance — 2026-09-29
+
+This checkpoint supersedes earlier **current-runtime** statements that boot restoration, exact helper
+installation, or authentication still block every mutation. It does not rewrite the dated historical
+build evidence or close POST-01, the complete phone matrix, or release acceptance.
+
+The initial tested Mac is macOS 27.0.1 / Apple Silicon. Its Gator 2.0.15 was bound to server source
+`75537204bfe72da8740ad09544d9dc156bc77017`; installed package comparison matched all 894 files,
+strict signature/package checks passed, local health and public ingress returned HTTP 200, and the
+reviewed Messages helper authenticated. Its exact source is
+`859636d6c9c6a1da42946e837705c5dbd2147f8d`, signed size 599808 bytes, SHA-256
+`0bc83bca0fc4e151d75ebe8e8f900762d013b7a5f4e45ea70232f7c252ad2c12`.
+The tested Samsung SM-S938U1 runs Android 16 / API 36 with Google Play package
+`com.bluegreengatorapps.messages`, version 0.1.58 / code 79, non-debuggable. It connected with an
+ordinary scoped device credential without administration privileges and completed historical sync.
+Only synthetic messages in the previously owner-approved one-to-one iMessage chat were mutated.
+No message bodies, addresses, coordinates, credentials, or raw screenshots are retained here.
+
+| Required slice | Initial device result, before the sync-repair build | Remaining boundary |
+| --- | --- | --- |
+| Exact package/helper/runtime | **PASS** — matching installed bytes, strict signature, accepted active boot arguments, authenticated helper, local/public health | This does not admit FaceTime or certify the entire release matrix. |
+| Scoped connection and historical sync | **PASS** — Play code 79 connected and synchronized | Separate account replacement and independent-device scenarios remain open. |
+| Ordinary plain-text send | **PASS** — nonblank synthetic body reached the exact approved Mac chat; `is_sent=1`, `error=0` | No duplicate retry was used. |
+| Exact part-zero Edit | **PASS** — same message row acquired the exact edited text and edit timestamp; `is_sent=1`, `error=0`; cold-reopened phone showed Edited | A cold resync was needed to expose trusted eligibility metadata; the combined Edit/Unsend item remains open. |
+| Exact part-zero Unsend | **FAIL** — UI-eligible recent synthetic message was not retracted; phone showed Unsend Not Sent and the Mac retained it | Add privacy-safe validation-stage diagnostics, then fix the proven cause and repeat one fresh under-two-minute attempt. Current evidence does not identify a failed helper guard or prove a macOS/AMFI cause. |
+| Outbound effect | **PASS** — one Slam message reached the approved Mac chat with Apple's effect identifier, `is_sent=1`, `error=0`; cold-reopened phone retained the row | Other group-dependent slices in the combined section remain open. |
+| Narrow formatted message | **PARTIAL / SYNC DEFECT** — Mac's 400-byte attributed archive contains bold, italic, underline, and strikethrough; the sending phone retains them after cold reopen | Canonical server serialization emits no formatting runs. The phone persists optimistic styles locally, so a fresh device would receive plain text. Do not close formatted sync acceptance. |
+| Whole-message Delete from Mac | **PASS** — exact deletion observation recorded; phone removed only the synthetic target and kept it absent after cold reopen | Apple's retained-history physical row alone is not a failed deletion. This is not recipient-facing Unsend. |
+| Current location | **PARTIAL / LIVE DISPLAY DEFECT** — exactly one card delivered (`is_sent=1`, `is_delivered=1`, `error=0`), one `text/x-vlocation` attachment; reopened phone downloaded/parsed the card and opened Maps | Immediate live confirmation replaced the optimistic row with a blank canonical row lacking attachments. Reopening hydrated it. The first permission grant produced no card or feedback; foreground-lifecycle cancellation is the source-based explanation, not an instrumented cause. Required location failure/retry/privacy cases remain open. |
+| Current-location confirmation Cancel | **PASS** — Cancel dismissed the confirmation; one existing card remained, zero new location-status rows appeared, and the approved Mac chat's new-location count stayed one | Source confirms Cancel invokes no acquisition/send callback. The encrypted phone queue and HTTP request absence were not directly instrumented. |
+| Current location with services disabled | **PASS** — Android's master location setting was verified false; one confirmation produced Location Services Are Off with Turn on location services, then try again.; no new card or location-status row appeared and the Mac count stayed one | Not Now dismissed the dialog; the original master setting was restored and verified true. Source confirms this outcome returns before coordinate acquisition, queue admission, and the location POST; queue/request absence is a source conclusion. |
+| Group mention/name/photo/add/remove/leave | **DEFERRED BY OWNER (2026-09-29)** — native compose with the two approved recipients reopened their existing conversation; nothing was sent or renamed, and the owner chose to skip this test for now | Resume with a separately approved test group. A third distinct approved iMessage recipient can provide a different roster and the four total people required for successful removal/leave. Account status had zero vetted aliases at preflight; prove the required identity before membership mutation. Leave is last. |
+| Peer-visible typing | **NOT RUN** — earlier local start/stop evidence remains valid | A cooperating Apple participant must confirm outgoing typing and send typing for Samsung display. |
+| FaceTime link/start/answer/leave/events | **UNAVAILABLE** — no production FaceTime artifact; dedicated gates false | Artifact admission and a real call remain separate work. |
+
+The first location-services-off attempt stopped before its send confirmation because the UI guard
+could not retain proof of the exact target chat; it was not acceptance evidence or an application
+failure. After the owner unlocked Gator, the confirmation-Cancel and services-off cases above were
+completed separately. Both left exactly one existing location card, no new visible location-status
+row, and an unchanged Mac count of one. The master location setting was restored and verified
+`true`. Foreground fine/coarse permissions are granted; no background location access was granted.
+The remaining location permission, watch cancellation/timeout, retry/expiry, encrypted-storage, and
+privacy/disclosure cases are not inferred from these two checks.
+
+Source review identified the two sync defects: the original `messageSerializer.ts` did not emit
+attributed formatting, while the original live `composeMessageFanout.ts` / `messageFanout.ts` path
+did not hydrate attachments. Unsend's generic refusal needs a constant stage/reason diagnostic;
+the unified-log `<compose failure ...>` placeholder is not an actionable helper error and must not
+be mistaken for evidence of an Apple compose failure.
+
+#### Same-day sync repair and replacement build — targeted phone rechecks passed
+
+The replacement now installed at `/Applications/Gator.app` includes these two source fixes:
+
+- Canonical message reads and live events emit only bounded bold, italic, underline, and
+  strikethrough runs in the existing client's format. Unknown Apple attributes and raw paths are
+  excluded; malformed, oversized, plain, or retraction-evidenced bodies retain the safe plain-text
+  fallback. Limits are 64 KiB decoded UTF-8 text and 512 runs.
+- Live new-message and updated-message events hydrate attachment metadata by the exact message
+  identity and use the existing serializer, including its retraction and path-disclosure guards.
+  A subsequent message update rehydrates newly available attachments. This does not independently
+  detect attachment-only database changes with no message update.
+
+Required focused verification passed: 23 decoder/existing topology checks, one formatting read-schema
+check, three live-fanout checks, affected-package typechecks and touched-file lint/format checks.
+The existing synthetic formatted Mac row passed serializer-to-RN-parser verification with all four
+styles and unchanged text; this is source integration evidence, not fresh-sync phone acceptance.
+
+One local `npm run package:smoke` passed using Node 24.19.0 / npm 11.19.0 / Electron 42.10.1. The
+new Gator 2.0.15 package truthfully records base commit
+`75537204bfe72da8740ad09544d9dc156bc77017` and `sourceDirty: true`; no release/publish was performed.
+Strict installed signature verification passed, and installed-to-artifact comparison matched all
+893 files with manifest SHA-256
+`bfea49923aab674d2df5d64f73c46996e37e8a895fa406ee36dec1e21fa6dbea`.
+The reviewed helper bytes/hash above are unchanged, and its authenticated service is healthy after
+restart. Local and public ping returned HTTP 200. RCS listener readiness remains degraded; ping and
+iMessage-helper acceptance must not be described as whole-server readiness.
+
+Before replacement, installed processes, state handles, and transient locks were verified absent.
+The previous app and private stopped-state backup are retained together under the owner-only
+`sync-fixes-20260929.ZHFWrZPC` backup directory. All nine inventoried SQLite databases, including
+`Shared Dictionary/db`, returned `ok` in the backup. The first incomplete copy was preserved when
+`ditto` rejected an unused recovery socket; that exact inactive socket was moved recoverably beside
+the backup, then the fresh whole-state copy was verified and published. No app/database was deleted.
+
+After the owner unlocked Samsung, both required targeted checks passed on this replacement build:
+
+- **Formatted server sync — PASS:** Samsung's app was force-stopped before one unique synthetic
+  message was composed and sent from native Mac Messages to the approved one-to-one chat. Mac
+  recorded exactly one message, a 479-byte attributed archive, `is_sent=1`, `is_delivered=1`, and
+  `error=0`. Native Messages showed four distinct formatting spans. After launching the existing
+  Play app and opening the exact approved chat, its screenshot visibly showed bold, italic,
+  underline, and strikethrough beside a plain-text control. This new message had no optimistic
+  phone draft, so its formatting came from the server. No claim is made that network instrumentation
+  distinguished REST from queued delivery; the canonical schema/serializer checks above cover that
+  source boundary separately.
+- **Immediate live location card — PASS:** with foreground fine/coarse permission and location
+  services already enabled, one explicit location confirmation sent exactly one additional card.
+  The chat stayed open throughout, without a reopen, refresh, or retry. The initial optimistic text
+  became an actual tappable `Location` attachment card and remained visible after Delivered; both
+  old and new cards were still present in a later UI dump. The exact new Mac message had
+  `is_sent=1`, `is_delivered=1`, `error=0`, one `text/x-vlocation` / `public.vlocation` attachment,
+  transfer state 5, and 208 bytes. The approved chat's location-attachment count went from one to
+  two and stayed two. The attachment tray's optional photo-access explanation was dismissed with
+  Not Now; no photo permission or system location setting was changed.
+
+The initial device outcomes in the table above remain historical evidence, now superseded for these
+two repaired paths only. Private screenshots remain outside the repository; no coordinates or
+message bodies are recorded here. Unsend, owner-deferred groups, peer typing, FaceTime, and the other
+matrix boundaries remain open; these two acceptance passes do not close POST-01.
+
+### Narrow Unsend runtime repair — 2026-09-29
+
+The local macOS 27.0.1 selector probe found the old `messageEditChatItems` getter missing on the
+text-part class. This is a proven source/runtime mismatch, not proof that the earlier failed phone
+attempt reached that getter: a preceding guard might also have rejected it. The current runtime
+provides signed-64-bit `numberOfPreviousEdits` and Boolean `isEditedMessagePart` at their declared
+owning classes. The repaired path requires both selectors, a zero edit count, and an unedited part.
+All other exact-chat, membership, plain-text, ownership, two-minute age, single-dispatch, and
+post-dispatch uncertainty guards remain unchanged. Release diagnostics contain only fixed stage and
+outcome labels, never message bodies, identifiers, credentials, or raw exceptions. No AMFI setting,
+phone app, or FaceTime path was changed.
+
+The six-file helper repair is committed on local helper `master` at
+`c4741a5b84db6de8b67902b47d53fab72b7f9b26`, tree
+`4ad1af5ad9a1fb04f81e774eee92e0c768bc60c1`. Its complete revision-named Git bundle has SHA-256
+`d182fa0d53de19addad6f63ea0e3c23724c1eb7c56645a6c5b2cffefe48dde9a`; earlier bundles remain
+recoverable. The existing Foundation harness passed **186 checks, zero failures**, including four
+focused edit-history cases. The two replacement runtime selectors resolved **2/2**, and skeptical
+source review plus `git diff --check` passed.
+
+The Messages-only local Release build passed with locked CocoaAsyncSocket 7.6.5. Its unsigned
+SHA-256 is `7d62acc2f71ff55c3d5b307cf25692885f6fd721eb6215b2fc2ac261c2fe751d`; the exact
+600224-byte Apple Development-signed artifact has SHA-256
+`6b76db925eba8678e21cd626625530d9d959e543d94150818030702c23ef4e16` and Mach-O UUID
+`E5B6188E-988A-3106-8699-89ADB6F3C249`. Strict signature verification, arm64e architecture,
+macOS 26 minimum, SDK 27, original install name, Team `L7FS2LN3TW`, hardened runtime, and empty
+entitlements passed. Version 0.0.20 and protocol 3 are unchanged. The source gates, signing rules,
+manifest, notices, and existing fixtures are coordinated to these exact bytes. Fourteen selected
+existing artifact/admission/signing/package checks passed with zero failures.
+
+One local `npm run package:smoke` passed using Node 24.19.0 / npm 11.19.0 / Electron 42.10.1.
+The new Gator 2.0.15 records base commit `75537204bfe72da8740ad09544d9dc156bc77017` and
+`sourceDirty: true`, with build time `2026-09-29T21:07:29Z`; no publication was performed.
+Strict package/installed signature verification passed, and installed-to-artifact comparison matched
+all **893 files**, manifest SHA-256
+`8e76138f86dfb9636f04054c9ae9110329de981a731c8fc7c13cbf9b9363c849`.
+The installed helper hash matches the exact new signed artifact above. Messages was gracefully
+restarted; refreshed `imessage-availability-helper` and `private-api-helper-injector` services report
+**HEALTHY**. Local and public ping returned HTTP 200. Overall readiness remains NOT READY with
+unrelated RCS readiness problems; these scoped checks do not claim whole-server readiness.
+
+Installed app processes, state handles, and transient locks were verified absent before replacement.
+The previous app and whole stopped state remain recoverable under the private backup directory
+`unsend-20260929.1o3wAN1Q`. All nine inventoried SQLite databases, including `Shared Dictionary/db`,
+returned `ok` in the backup. Two temporary verification-command errors stopped before any copy or
+replacement; the corrected read-only inventory/check succeeded before publication. No app/database
+was deleted and no AMFI setting was changed.
+
+The owner confirmed one fresh Samsung attempt. Exactly one synthetic message reached the approved
+chat: `is_from_me=1`, `is_sent=1`, `is_delivered=1`, and `error=0`. Unsend was offered at an age of
+about 42 seconds and confirmed before the two-minute limit. The phone returned **Unsend Not Sent**;
+the exact Mac target retained `date_retracted=0` and the original text. No second send or automatic
+retry occurred. Charging stay-awake was temporarily changed from USB-only (2) to all charging types
+(15 on this phone), then restored and verified **2** after the attempt.
+
+The new helper's actual anonymous mapping in the fresh Messages process has the exact UUID
+`E5B6188E-988A-3106-8699-89ADB6F3C249` and 600224-byte size; its socket/role receipt matches the
+current daemon. Thus the failed attempt is not evidence of an old or missing helper. The Release
+binary contains the stage-log calls, but no matching validation-stage log appeared. The phone's
+generic dialog alone cannot distinguish local rejection from server rejection.
+
+A separate deterministic server blocker was identified: `isMessageEligibleForUnsend` treated any
+nonempty `reply_to_guid` as a quoted reply. The synthetic target and several earlier accepted ordinary,
+effect, formatted, and location sends all have that field populated while both actual
+thread-originator fields are empty. Their references point to preceding conversation rows; the
+accepted formatted command independently required an empty runtime thread identifier. Apple's exact
+internal meaning of `reply_to_guid` is not claimed, but it does not prove an explicit threaded reply
+on this host. Canonical read-only evaluation rejected the target even at simulated ages 42 and 80
+seconds, before helper dispatch.
+
+The server check now requires both `thread_originator_guid` and `thread_originator_part` to be empty
+and no longer mistakes that other reference field for a threaded reply. Missing thread columns still
+fail closed. The helper's independent `!isReply` and empty thread-identifier checks, plus every other
+ownership/age/content/membership guard, remain unchanged. Only the existing focused Unsend reader
+test was extended for the observed non-threaded reference, a true thread originator, and an orphaned
+thread part; **one selected test passed**, with affected-package types, touched-file lint, and diff
+checks passing. Independent skeptical review found no issue, and read-only canonical evaluation of
+the same target now returns eligible at both simulated ages 42 and 80 seconds, where the previous
+predicate returned false.
+
+The server-only correction was then included in one verified local `package:smoke`, build time
+`2026-09-29T21:28:26Z`, Gator 2.0.15 / base `75537204...` / `sourceDirty: true`, using the same
+Node 24.19.0, npm 11.19.0, and Electron 42.10.1 toolchain. The helper itself is unchanged from
+`c4741a5...`; no phone rebuild, helper rebuild, AMFI change, or publication was performed for this
+second correction. The installed package passed strict signature verification and matched all
+**893 files**, manifest SHA-256
+`895aca3f1398c6ec7245a0eb112f86b7244f3d7115eae98e58c2eea8d4985ffb`.
+The previous app and private stopped state remain recoverable under
+`unsend-server-20260929.HkMjFtbJ`; all nine inventoried database checks returned `ok`. A UI-control
+timeout did not trigger a forced shutdown or replacement; normal shutdown completed and processes,
+state handles, and transient locks were checked absent before copying. Fresh helper services report
+HEALTHY and local/public ping return HTTP 200, without claiming overall RCS readiness. At this
+installation checkpoint, one further fresh synthetic phone check was required because the original
+attempt was outside the two-minute window; it had not yet been sent or retried automatically.
+
+During later preparation, the phone's retained offscreen chat nodes did not match its visible
+Settings route. A coordinate tap opened Mark All Read confirmation; its destructive confirmation
+was never submitted and Cancel was used. No read-status acceptance is claimed from this navigation
+mistake. The app was restarted without clearing its data to restore a fresh navigation state;
+the further test message remained unsent at that point. Cold launch then showed **Unlock Gator**,
+requiring the owner to unlock the app before a fresh check. Charging stay-awake was restored to **2**.
+
+After the owner unlocked Gator and confirmed the further check, exactly one new synthetic message
+reached the approved one-to-one chat. Its exact Mac row reports `is_from_me=1`, `is_sent=1`,
+`is_delivered=1`, `error=0`, and `date_retracted=0`. An initial Send tap left the draft untouched;
+read-only Mac checks confirmed zero matching rows before the visible Send button was used. The
+successful submission produced one canonical row, not two.
+
+This check exposed a separate phone identity/sync blocker before Unsend could be submitted. At
+about 55 seconds, the phone still showed Sent and only the basic message menu, without Edit or
+Unsend. Reopening the chat added a Delivered copy alongside the retained temporary copy; the
+reopened checkpoint was already about 118 seconds old, leaving no time for a verified Unsend
+confirmation inside the two-minute guard. The preceding synthetic test also appears twice on the
+phone although each test has exactly one Mac row. This is evidence of duplicate phone presentation,
+not duplicate delivery. No Unsend command, additional test message, or automatic send retry was
+submitted. The exact new row's bounded summary decoded successfully with no retracted parts and
+`date_retracted=0`; no helper validation-stage log appeared. These results neither validate nor
+disprove the installed helper/server corrections because this check did not reach helper dispatch.
+The current next step is read-only diagnosis of send identity and phone reconciliation, not weakening
+the two-minute limit or other Unsend guards. Charging stay-awake was restored and verified **2**.
+
+Read-only source and persisted-ack inspection found that the current ordinary-send path explicitly
+selects AppleScript, whose success response contains only `viaPrivateApi: false`, without the actual
+Mac message GUID. The phone marks its temporary row Sent and relies on a later live message to
+reconcile it; historical sync deliberately does not guess identity from matching text. The exact
+new Mac row serializes with its real GUID and a complete single text part zero, without edit or
+retraction evidence. Source review also proves that, once historical sync inserts the canonical GUID,
+the live-echo matcher returns early and cannot heal the stranded temporary copy. A properly admitted
+live echo before that insertion would satisfy the current matching predicates; why that initial echo
+was missed remains unproven. No source fix is claimed for this gap. A further required Unsend check
+can be isolated with an owner-confirmed fresh Mac-originated plain-text message, which has no phone
+temporary send row. Durable ordinary-send repair should provide an exact canonical GUID acknowledgement,
+not extend historical matching with text/time guesses. The reviewed formatted-send command currently
+requires at least one real formatting range, so it must not be used as a plain-send workaround by
+fabricating formatting or reopening the broad private helper.
+
+#### Final same-day scoped Unsend acceptance — PASS
+
+The owner confirmed one fresh Mac-originated plain-text test in the same approved one-to-one chat.
+Both devices were prepared before sending; Mac Messages' own UI submitted exactly one synthetic
+message. A transient computer-control `noWindowsAvailable` / timeout did not trigger a send or an
+API workaround: raising the existing Messages window restored selection, and the recipient and
+exact draft were verified before Return. No additional credential was created. Gator's App Lock was
+observed switched off during preparation outside agent actions; the agent did not change that
+setting or Secure Screen. Only charging stay-awake was temporarily changed and then restored to **2**.
+
+The new exact Mac row reached `is_sent=1`, `is_delivered=1`, and `error=0`. Samsung received one
+canonical bubble without a phone-created temporary copy, offered Unsend at about 30 seconds, and
+submitted its confirmation once at a measured age of **76 seconds**, inside the unchanged two-minute
+guard. The original body became null and the exact row's 115-byte summary decoded successfully:
+`retractedPartIndexesComplete=true`, `retractedPartIndexes=[0]`, and `partZeroRetracted=true`.
+`date_retracted` remains zero on this host; Apple's exact part-zero summary marker is the positive
+retraction evidence, not a fabricated timestamp or physical row deletion. Samsung immediately showed
+**You unsent a message**. One full phone-process stop/manual relaunch and chat reopen retained exactly
+one unsent tombstone and **zero original synthetic-text nodes**. The retained Mac row still has a
+null body and the same retraction summary. No second send, automatic retry, local deletion, or
+additional source/build change was used. The diagnostic stream contained no rejection-stage entry.
+
+This closes the scoped narrow Unsend repair/acceptance item for the currently installed server-only
+correction build (`2026-09-29T21:28:26Z`, helper `c4741a5...`) and Samsung Play 0.1.58 / code 79.
+It does not repair ordinary-phone-send identity reconciliation, exercise deferred group/FaceTime
+paths, prove recipient-device presentation independently, or close POST-01. Previous phone passes
+remain bound to their preceding artifact.
+
+Completed acceptance slices from the dated device checkpoints (bound to their recorded builds):
+
+- [x] Verify exact installed Mac/helper runtime and Play phone identity.
+- [x] Connect/sync and send one harmless ordinary message in the approved chat.
+- [x] Verify exact part-zero Edit on Mac and cold-reopened phone.
+- [x] Verify one outbound effect.
+- [x] Verify whole-message Delete from Mac and cold-reopened phone disappearance.
+- [x] Verify one location delivery, reopened card parsing, Maps opening, and no duplicate.
+- [x] Verify location-confirmation Cancel and the location-services-off response with settings restored.
+- [x] Fix narrow Unsend rejection and obtain positive exact-message retraction evidence, including a cold phone reopen.
+- [ ] Repair ordinary-phone-send canonical identity acknowledgement/reconciliation; prevent stranded temporary duplicates.
+- [x] Restore canonical formatting serialization and prove fresh-sync rendering.
+- [x] Restore immediate live attachment hydration, including the location card.
+- [ ] Complete remaining required location permission/failure/retry/privacy cases.
+- [ ] Complete disposable-group mutations and peer-visible typing; group mutations are owner-deferred as of 2026-09-29.
+- [ ] Admit and exercise the requested FaceTime paths.
+
+### Ordinary-phone-send identity repair — 2026-09-29 implementation checkpoint
+
+The approved repair adds one explicit narrow path rather than matching old duplicates by text or
+timing. Helper source `49514a1c4b4b1b273c0a3eab3bb329e8ed769465`, tree
+`1ab82c190972f040b561c319bbd27888ef6481a3`, adds only `send-narrow-plain-message` for bounded
+unstyled text in a proven existing one-to-one iMessage chat. It invokes once and returns the actual
+native message object's canonical UUID. The server's separate `/api/v1/message/imessage-text` route
+requires a durable receipt before invocation and returns exactly `{guid,tempGuid,viaPrivateApi:true}`.
+Explicit AppleScript requests, rich-text routes, groups, SMS/RCS, broad private API, and FaceTime are
+not redirected. Successful receipts expire after 90 days; unknown outcomes remain nonexpiring
+tombstones. Expiry must not authorize replay of old interrupted phone work.
+
+The current RN source uses this route only with a proven one-to-one chat and its separate live
+capability. Its durable JSON marker pins the route; a one-use retry proof exists only after a
+certified not-dispatched response or a proven pre-network deferral. Claiming consumes that proof
+inside the existing guarded database transaction. Unknown/interrupted admitted plain work is
+terminal, never an AppleScript fallback. Review also closed malformed rich-payload downgrade and
+stale listed-retry proof risks: marked payloads accept only the exact plain shape, and automatic
+claims require the current payload and uncapped attempt state. Arbitrary malformed kind/chat
+combinations may remain blocked in quarantine instead of being immediately retired; they cannot
+authorize sending. Old stranded duplicates are left untouched because no exact temporary-to-native
+identity mapping exists for them.
+
+Required local evidence:
+
+- [x] Helper source review, existing validator **200 passed / 0 failed**, and **23/23** relevant
+      runtime selectors resolved.
+- [x] Messages-only arm64e Release build, macOS minimum 26 / SDK 27, strict Apple Development
+      signature verification, and **12** focused existing artifact checks passed. Signed helper
+      SHA-256 is `4e7a8f51ca22cd3b6c8c6b9af26db0e24f4e31cf9d262a119fcad17895a490f3`, size 601520;
+      the verified complete source bundle has SHA-256
+      `170472340e6e59f77cba24c3e137f33da1f4e18d6ce2ada818f7b6dbe95e325c`.
+- [x] **7** focused server checks and server/protocol typechecks passed. Two unchanged contact-card
+      `no-control-regex` lint findings remain outside this slice; no global lint pass is claimed.
+- [x] Local Gator package built at `2026-09-30T00:06:23Z`, full package verification and strict
+      app seal passed. The installed copy matched **486 files/links** including bytes, file modes,
+      and link targets. Manifest SHA-256 is
+      `a445cc69e1f08b76e4e702aaec3eea1218063a10452563c2e6a04633907e0d3e`.
+- [x] Previous app and stopped whole state are preserved privately together under
+      `/Users/munkle/Library/Application Support/gator-state-backups/plain-identity-20260929.SNAbYhzN`.
+      All **9** copied SQLite stores returned `quick_check: ok` in immutable read-only mode. The
+      initial ordinary read-only `DIPS` check returned `unable to open database file (14)`;
+      inspection found the stopped copy's retained SHM but no WAL, and immutable opening passed
+      without modifying it.
+- [x] Installed helper identity/signature verified; fresh Messages authenticated the exact admitted
+      artifact. Refreshed injector and availability-helper health are **HEALTHY**; local/public ping
+      returned HTTP 200. No AMFI change, reinjection, credential creation, or test send was used.
+      `supports_imessage_plain_text:true` follows from reviewed source gates/connected transport; it
+      was not separately observed through authenticated server-info. Overall readiness remains
+      **NOT READY** for separate degraded/unhealthy RCS state.
+- [x] RN focused checks passed **92/92**; the final bounded queue correction then passed its affected
+      suite **52/52**, and the final TypeScript check passed. No broad suite or new test suite was run.
+- [x] Reconcile and verify the phone database write checker for this exact source change. The
+      initial fast run reported **79 passed / 22 failed / 14 skipped**; the HEAD comparison proved
+      task-induced certificate/inventory drift, not a pre-existing failure. Three exact checker
+      expectations, 26 existing fixture IDs, and one skipped adversary's starting snippet were
+      refreshed without changing the accepted operation set, test counts, skips, or predicates.
+      The final fast run passed **101 / 0 failed / 14 skipped**. The inventory guard approved all
+      **2,187** writes with zero unresolved or nested findings. A separate HEAD comparison verified
+      unchanged owners, transaction contexts, dispositions, and evidence for every entry; only
+      scanner identity/location fields changed in seven task source files. Formatting and
+      `git diff --check` passed. No broad allowlist or unproven disposition was added.
+- [ ] Build and deliver the matching Android update without erasing the installed Play app's data.
+      Samsung remains Play **0.1.58 / code 79**, which does not contain the new client route. Its
+      installed signing certificate differs from the local upload certificate; no sideload,
+      uninstall, data clear, remote version increment, or Play upload has been attempted for this fix.
+      **Owner deferral (2026-09-29):** Save the Android build/delivery and matching phone acceptance
+      for later, until the owner's AMFI prerequisite is addressed. This records the requested work
+      ordering, not a new diagnosis of Android build failure. No AMFI setting or boot argument was
+      changed, and no reboot was requested or performed for this deferral.
+- [ ] With the matching build, perform one approved ordinary send, verify one canonical bubble and
+      no temporary duplicate after cold reopen, then the scoped timely Unsend check if eligible.
+
+The ordinary-send acceptance checkbox above stays open. Earlier Edit/Unsend/other device passes
+remain bound to their dated artifacts; this checkpoint does not close POST-01 or release gates.
+The next independent local-Mac checkpoint is the bounded window/restart portion of
+[`FP-032`](REMEDIATION_FEATURE_PRESERVATION_FOLLOWUPS.md#fp-032--test-local-packaged-host-behavior-and-recovery).
 
 ### POST-01 source and protocol audit — 2026-09-18
 

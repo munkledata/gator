@@ -82,7 +82,7 @@ current packaged payload match the native manifest.
 One Private API artifact is now admitted: the macOS 26+ Messages helper at the exact
 `private-api/macos11/BlueBubblesHelper.dylib` path. Its complete source history is preserved in the
 hash-pinned repository bundle
-`provenance/bluebubbles-helper/bluebubbles-helper-859636d6c9c6a1da42946e837705c5dbd2147f8d.bundle`
+`provenance/bluebubbles-helper/bluebubbles-helper-49514a1c4b4b1b273c0a3eab3bb329e8ed769465.bundle`
 because the reviewed revision is not published by the historical upstream remote. The build command,
 unsigned and signed hashes, ARM64e architecture, protocol-v3 Messages role, install name, Apple
 Development Team ID, hardened-runtime flag, empty entitlement set, Apache-2.0 helper license, and
@@ -90,16 +90,55 @@ CocoaAsyncSocket 7.6.5 dual-license notice are pinned in the native manifest. Th
 credential on file descriptor 4 binds the per-boot secret to the canonical launcher PID; the helper
 retains the socket peer-PID and effective-user checks without using the macOS-27-sandboxed `getppid()`
 call. Earlier artifacts passed the live protocol-v3 handshake, one-to-one new-chat, and existing-chat
-JPEG/PNG and PDF acceptance. The current repository artifact, source revision
-`859636d6c9c6a1da42946e837705c5dbd2147f8d` and signed SHA-256
-`0bc83bca0fc4e151d75ebe8e8f900762d013b7a5f4e45ea70232f7c252ad2c12`, passed source, build,
-signature, manifest, and repository-admission checks. It adds only independently gated narrow
-formatted messages and exact-chat whole-message deletion to the previously admitted command set.
-Both production source gates are enabled, but each live capability still requires this exact verified
-artifact and an authenticated helper connection. Repository admission and package verification do not
-establish installation, loading, or live behavior; its Mac/Samsung formatted-message and
-one-disposable-message deletion checks remain pending. The preserved current-location command accepts only a canonical server-generated card
-in an existing one-to-one iMessage chat and still awaits live delivery acceptance. The exact-target
+JPEG/PNG and PDF acceptance. The current repository artifact is source revision
+`49514a1c4b4b1b273c0a3eab3bb329e8ed769465`, signed SHA-256
+`4e7a8f51ca22cd3b6c8c6b9af26db0e24f4e31cf9d262a119fcad17895a490f3`, and size 601520 bytes.
+Its complete source bundle has SHA-256
+`170472340e6e59f77cba24c3e137f33da1f4e18d6ce2ada818f7b6dbe95e325c`. It adds only the fixed
+`send-narrow-plain-message` command for bounded unstyled text in a proven existing one-to-one
+iMessage chat, dispatches once, and acknowledges the actual native object's canonical message UUID.
+The explicit server `/api/v1/message/imessage-text` route preserves that exact identity; it does not
+change requests that explicitly select AppleScript. Durable success receipts last 90 days, while
+post-dispatch uncertainty remains a nonexpiring tombstone and must never trigger fallback or replay.
+The existing helper validator passed 200 checks with zero failures; 23 relevant runtime selectors
+resolved. Source review, Messages-only build, strict Apple Development signature verification, 12
+focused existing admission checks, 7 focused server checks, and server/protocol typechecks passed.
+The local Mac package built at `2026-09-30T00:06:23Z` passed full package verification and strict
+app-signature verification; manifest SHA-256 is
+`a445cc69e1f08b76e4e702aaec3eea1218063a10452563c2e6a04633907e0d3e`. This dirty-source local
+package is not clean-release evidence. Installation in `/Applications/Gator.app`, strict installed
+app seal, 486-file/link package-copy equivalence, and authenticated fresh Messages loading passed.
+The previous app and stopped state are retained privately under the plain-identity backup recorded
+in the operator runbook; all nine copied SQLite stores passed immutable read-only `quick_check`.
+Refreshed helper/injector health is HEALTHY and local/public ping returned HTTP 200. Overall readiness
+remains NOT READY for separate RCS degradation. Matching Samsung ordinary-send acceptance remains
+open; the installed Play code 79 does not contain this new client path.
+
+The preceding artifact, source revision
+`c4741a5b84db6de8b67902b47d53fab72b7f9b26` and signed SHA-256
+`6b76db925eba8678e21cd626625530d9d959e543d94150818030702c23ef4e16`, passed source, build,
+signature, and admission review. It repairs narrow Unsend's macOS 27 edit-history guard: both
+supported getters must exist, the previous-edit count must be zero, and the part must not be edited.
+Constant-only Release diagnostics identify a rejected stage without recording message data,
+identifiers, or exceptions. The existing validator passed 186 checks with zero failures and both new
+runtime selectors resolved. No other command, guard, signing entitlement, protocol, or dispatch
+boundary changes. Local package verification, installation in `/Applications/Gator.app`, strict
+app-signature verification, 893-file package/copy equivalence, and authenticated helper loading passed
+for these exact bytes. The local Gator package truthfully records `sourceDirty: true`; it is not
+clean-release evidence. The subsequent server-only correction and positive Mac/Samsung Unsend and
+cold-reopen acceptance are recorded in the root post-remediation plan; those results remain bound to
+the preceding helper and server build, not the new plain-text artifact. Local/public ping returned
+HTTP 200, but overall readiness at the replacement checkpoint was
+NOT READY because of unrelated degraded/unhealthy RCS readiness.
+
+The preceding `859636d...` artifact was packaged, installed, and authenticated locally. Its
+Mac/Samsung Play v79 checks accepted edit, effects, formatted server sync, one-disposable-message
+deletion, and current-location delivery/rendering; Unsend was rejected before dispatch. The separate
+production source gates remain enabled, but each live capability still requires the exact verified
+artifact and an authenticated helper connection. Historical passes do not establish the new
+plain-text artifact's live behavior. The
+current-location command remains limited to one
+canonical server-generated card in an existing one-to-one iMessage chat. The exact-target
 plain-text reply command independently rejects whitespace-only or NUL-containing text and Boolean
 values masquerading as numeric part zero; its one-send local Mac/Samsung acceptance passed on
 2026-09-25. On 2026-09-20, the physical Samsung development client sent one captioned, 1,667-byte PDF
@@ -110,7 +149,8 @@ optional captions, and exact part-zero replies require independent additional li
 Broad `private_api` and
 `supports_imessage_text_with_attachment` remain false. Helper events, other attachment types, other
 generic or unlisted Messages mutations, FaceTime, and public reinjection remain disconnected. A
-Play-installed release has not been accepted.
+complete Play-installed release has not been accepted; the selected local Play v79 checks above are
+not blanket release acceptance.
 
 This narrow admission does not rehabilitate the historical helper collection. FaceTime helpers,
 older Messages builds, and every other Private API dylib remain excluded from packaging, LFS, and the
