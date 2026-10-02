@@ -50,6 +50,9 @@ const exactShellCase = (channel: (typeof SHELL_CHANNEL_VALUES)[number]) => {
         case "open-app-location":
         case "open-fulldisk-preferences":
         case "open-accessibility-preferences":
+        case "open-contacts-preferences":
+        case "open-automation-preferences":
+        case "open-notification-preferences":
         case "restart-via-terminal":
         case "hot-restart":
         case "full-restart":
@@ -104,9 +107,9 @@ afterEach(() => {
 });
 
 describe("closed privilege inventories", () => {
-    it("contains the reviewed 12 shell and 40 privileged route entries", () => {
-        expect(SHELL_CHANNEL_VALUES).toHaveLength(12);
-        expect(new Set(SHELL_CHANNEL_VALUES).size).toBe(12);
+    it("contains the reviewed 15 shell and 40 privileged route entries", () => {
+        expect(SHELL_CHANNEL_VALUES).toHaveLength(15);
+        expect(new Set(SHELL_CHANNEL_VALUES).size).toBe(15);
         expect(PRIVILEGED_ROUTE_PATTERNS).toHaveLength(40);
         expect(new Set(PRIVILEGED_ROUTE_PATTERNS).size).toBe(40);
         expect(PRIVILEGED_ROUTE_PATTERNS).toContain("POST /api/v1/admin/tls/letsencrypt/issue");

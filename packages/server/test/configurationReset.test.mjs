@@ -429,7 +429,7 @@ test("Electron reset wiring delegates to the verified helper while ordinary rest
     assert.match(handler, /dialog\.showErrorBox\("Gator configuration was not reset", failure\.message\)/);
     assert.match(handler, /throw failure;/);
 
-    assert.match(mainSource, /"restart-via-terminal": relaunch,/);
+    assert.match(mainSource, /"restart-via-terminal": restartInTerminal,/);
     assert.match(mainSource, /"hot-restart": relaunch,/);
     assert.match(mainSource, /"full-restart": relaunch,/);
 });

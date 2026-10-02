@@ -207,6 +207,9 @@ describe("LogsLayout", () => {
         restartItem.focus();
         await userEvent.keyboard("{Enter}");
         const dialog = await screen.findByRole("dialog", { name: "Are you sure?" });
+        expect(dialog).toHaveTextContent("restart the installed app in a Terminal window with live server output");
+        expect(dialog).toHaveTextContent("Your configuration and pairing are preserved");
+        expect(dialog).toHaveTextContent("Closing that Terminal session may stop Gator");
         await userEvent.click(await screen.findByRole("button", { name: "Yes" }));
 
         expect(restartViaTerminal).toHaveBeenCalledTimes(1);

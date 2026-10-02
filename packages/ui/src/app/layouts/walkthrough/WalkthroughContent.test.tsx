@@ -421,9 +421,9 @@ describe("walkthrough content", () => {
         ).toBeInTheDocument();
         expect(
             screen.getByText(
-                "Use the gear button next to Full Disk Access or Accessibility to open that permission in System " +
-                    "Settings. Turn on Gator in the app list. If Gator is not listed, use the add button and choose Gator " +
-                    "from Applications.",
+                "Use the labelled settings shortcuts to open the relevant System Settings page. Opening a shortcut " +
+                    "does not grant access. For Full Disk Access, turn on Gator in the app list. If Gator is not listed, " +
+                    "use the add button and choose Gator from Applications.",
                 { exact: true }
             )
         ).toBeInTheDocument();

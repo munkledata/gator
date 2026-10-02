@@ -7,6 +7,9 @@ export const ADMIN_SHELL_CHANNEL_VALUES = Object.freeze([
     "open-app-location",
     "open-fulldisk-preferences",
     "open-accessibility-preferences",
+    "open-contacts-preferences",
+    "open-automation-preferences",
+    "open-notification-preferences",
     "restart-via-terminal",
     "hot-restart",
     "full-restart",
@@ -70,6 +73,9 @@ export const ADMIN_SHELL_VOID_RESULT_CHANNEL_VALUES = Object.freeze([
     "open-app-location",
     "open-fulldisk-preferences",
     "open-accessibility-preferences",
+    "open-contacts-preferences",
+    "open-automation-preferences",
+    "open-notification-preferences",
     "restart-via-terminal",
     "hot-restart",
     "full-restart"
@@ -91,6 +97,9 @@ export interface AdminShellResultByChannel {
     "open-app-location": void;
     "open-fulldisk-preferences": void;
     "open-accessibility-preferences": void;
+    "open-contacts-preferences": void;
+    "open-automation-preferences": void;
+    "open-notification-preferences": void;
     "restart-via-terminal": void;
     "hot-restart": void;
     "full-restart": void;
@@ -107,6 +116,9 @@ export interface AdminShellInputByChannel {
     "open-app-location": undefined;
     "open-fulldisk-preferences": undefined;
     "open-accessibility-preferences": undefined;
+    "open-contacts-preferences": undefined;
+    "open-automation-preferences": undefined;
+    "open-notification-preferences": undefined;
     "restart-via-terminal": undefined;
     "hot-restart": undefined;
     "full-restart": undefined;

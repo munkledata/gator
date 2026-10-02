@@ -11,10 +11,20 @@ vi.mock("lib/apiClient", () => ({
 vi.mock("../utils/IpcUtils", () => ({
     checkPermissions: vi.fn().mockResolvedValue([]),
     openAccessibilityPrefs: vi.fn(),
-    openFullDiskPrefs: vi.fn()
+    openFullDiskPrefs: vi.fn(),
+    openContactsPrefs: vi.fn(),
+    openAutomationPrefs: vi.fn(),
+    openNotificationPrefs: vi.fn()
 }));
 
-import { checkPermissions, openAccessibilityPrefs, openFullDiskPrefs } from "../utils/IpcUtils";
+import {
+    checkPermissions,
+    openAccessibilityPrefs,
+    openAutomationPrefs,
+    openContactsPrefs,
+    openFullDiskPrefs,
+    openNotificationPrefs
+} from "../utils/IpcUtils";
 import { PermissionRequirements } from "./PermissionRequirements";
 import type { RequirementStatus } from "../slices/RuntimeStatusSlice";
 
@@ -116,7 +126,7 @@ describe("PermissionRequirements", () => {
             .toEqual([{ name: "Accessibility", pass: true }]);
     });
 
-    test("the named settings button on a failing Accessibility row opens accessibility prefs", async () => {
+    test("the named Accessibility shortcut opens accessibility prefs from the keyboard", async () => {
         renderWithProviders(
             <PermissionRequirements />,
             withPermissions([{ name: "Accessibility", pass: false }])
@@ -204,16 +214,33 @@ describe("PermissionRequirements", () => {
         expect(openAccessibilityPrefs).not.toHaveBeenCalled();
     });
 
-    test("the named settings button on a failing Full Disk Access row opens full disk prefs", async () => {
+    test.each([
+        ["Full Disk Access", openFullDiskPrefs],
+        ["Accessibility", openAccessibilityPrefs],
+        ["Contacts", openContactsPrefs],
+        ["Automation", openAutomationPrefs],
+        ["Notifications", openNotificationPrefs]
+    ] as const)("the %s shortcut stays reachable after permissions pass and invokes only its fixed action", async (name, open) => {
         renderWithProviders(
             <PermissionRequirements />,
-            withPermissions([{ name: "Full Disk Access", pass: false }])
+            withPermissions([
+                { name: "Full Disk Access", pass: true },
+                { name: "Accessibility", pass: true },
+                { name: "Contacts", pass: true }
+            ])
         );
 
-        await userEvent.click(screen.getByRole("button", { name: "Open Full Disk Access settings" }));
+        const shortcuts = screen.getByRole("group", { name: "Permission settings shortcuts" });
+        expect(shortcuts).toContainElement(screen.getByRole("button", { name: `Open ${name} settings` }));
+        await userEvent.click(screen.getByRole("button", { name: `Open ${name} settings` }));
 
-        await waitFor(() => expect(openFullDiskPrefs).toHaveBeenCalledTimes(1));
-        expect(openAccessibilityPrefs).not.toHaveBeenCalled();
+        await waitFor(() => expect(open).toHaveBeenCalledExactlyOnceWith());
+        for (const other of [openFullDiskPrefs, openAccessibilityPrefs, openContactsPrefs, openAutomationPrefs, openNotificationPrefs]) {
+            if (other !== open) expect(other).not.toHaveBeenCalled();
+        }
+        expect(checkPermissions).not.toHaveBeenCalled();
+        expect(screen.getAllByText("Pass")).toHaveLength(3);
+        expect(screen.queryByText("Fail")).not.toBeInTheDocument();
     });
 
     test("the help button reveals and closes the fixed local permission guidance from the keyboard", async () => {

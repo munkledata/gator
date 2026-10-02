@@ -27,6 +27,7 @@ import {
 } from "electron";
 import path from "path";
 import fs from "fs";
+import { userInfo } from "node:os";
 import { randomBytes } from "crypto";
 import { execFile, execFileSync, spawn } from "child_process";
 import {
@@ -61,6 +62,7 @@ import {
 } from "./privacyErase";
 import { openExternalUrl } from "./openExternalUrl";
 import { settleShellAction } from "./settleShellAction";
+import { performTerminalRestart, prepareTerminalRestart, TerminalRestartError } from "./terminalRestart";
 import { RENDERER_BRIDGE_CHANNELS } from "./rendererBridgeChannels";
 import type { RendererLogEntry } from "./rendererLogPolicy";
 import {
@@ -1165,6 +1167,54 @@ function invokeShellHandler<Channel extends ShellChannel>(
 
 /** Host-side actions plus the closed local-admin route proxy exposed by preload. */
 function registerRendererBridgeHandlers(): void {
+    let terminalRestartTask: Promise<void> | null = null;
+    const restartInTerminal = (): Promise<void> => {
+        if (terminalRestartTask) return terminalRestartTask;
+        if (isQuitting || process.platform !== "darwin" || !app.isPackaged) {
+            return Promise.reject(new TerminalRestartError());
+        }
+        const task = (async () => {
+            let shutdownStarted = false;
+            try {
+                const authority = captureBackendAuthority();
+                await performTerminalRestart({
+                    prepare: () => prepareTerminalRestart({
+                        programPath: app.getPath("exe"),
+                        tempPath: app.getPath("temp"),
+                        homePath: app.getPath("home"),
+                        userName: userInfo().username,
+                        parentPid: process.pid
+                    }),
+                    openTerminal: commandPath => new Promise<void>((resolve, reject) => {
+                        execFile("/usr/bin/open", ["-b", "com.apple.Terminal", commandPath], {
+                            env: minimalChildProcessEnv(), timeout: 10_000
+                        }, error => error ? reject(new TerminalRestartError()) : resolve());
+                    }),
+                    stopBackend: async () => {
+                        assertBackendAuthority(authority);
+                        shutdownStarted = true;
+                        isQuitting = true;
+                        // This existing protocol only drains services and returns a matching
+                        // receipt. None of the privacy-erase deletion/commit steps are called.
+                        await requestStrictBackendShutdownForPrivacyErase(authority, PRIVACY_ERASE_BACKEND_TIMEOUT_MS);
+                    },
+                    exit: () => app.exit(0)
+                });
+            } catch {
+                // Before shutdown the original app is untouched; after a failed strict stop,
+                // never start a competing daemon. Surface the fixed error in native UI too.
+                if (!shutdownStarted) isQuitting = false;
+                const failure = new TerminalRestartError();
+                try { dialog.showErrorBox("Gator Terminal restart did not complete", failure.message); } catch { /* IPC reports it. */ }
+                throw failure;
+            }
+        })();
+        terminalRestartTask = task;
+        void task.finally(() => {
+            if (terminalRestartTask === task) terminalRestartTask = null;
+        }).catch(() => undefined);
+        return task;
+    };
     const sysPref = (pane: string): Promise<void> =>
         shell.openExternal(`x-apple.systempreferences:com.apple.preference.security?${pane}`);
     const openLogLocation = async (): Promise<""> => {
@@ -1190,13 +1240,17 @@ function registerRendererBridgeHandlers(): void {
         "open-external": data => openExternalUrl(data, url => shell.openExternal(url)),
         "open-fulldisk-preferences": () => sysPref("Privacy_AllFiles"),
         "open-accessibility-preferences": () => sysPref("Privacy_Accessibility"),
+        "open-contacts-preferences": () => sysPref("Privacy_Contacts"),
+        "open-automation-preferences": () => sysPref("Privacy_Automation"),
+        "open-notification-preferences": () =>
+            shell.openExternal("x-apple.systempreferences:com.apple.preference.notifications"),
         // Native folder picker (used by the Find My key-import card). Returns the chosen path or null.
         "pick-folder": () => {
             const picked = dialog.showOpenDialogSync({ properties: ["openDirectory"] });
             return { path: picked && picked.length > 0 ? picked[0] : null };
         },
         "get-binary-path": () => app.getPath("exe"),
-        "restart-via-terminal": relaunch,
+        "restart-via-terminal": restartInTerminal,
         "hot-restart": relaunch,
         "full-restart": relaunch,
         "reset-app": async () => {
@@ -1261,6 +1315,11 @@ function registerRendererBridgeHandlers(): void {
             request.channel === "erase-all-local-data" ? captureBackendAuthority() : undefined;
         await confirmPrivilegedCall(event, call, privacyEraseAuthority);
         assertTrustedRenderer(event);
+        // Dialog serialization does not serialize the subsequent async lifecycle work.
+        if ((terminalRestartTask || isQuitting) && request.channel !== "restart-via-terminal" &&
+            ["hot-restart", "full-restart", "reset-app", "erase-all-local-data"].includes(request.channel)) {
+            throw new Error("Gator lifecycle action is already in progress");
+        }
         return invokeShellHandler(
             handlers,
             request.channel,
