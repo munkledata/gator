@@ -44,6 +44,23 @@ const childProcessEnvJavaScript = ts.transpileModule(childProcessEnvSource, {
 }).outputText;
 const childProcessEnvModuleUrl = `data:text/javascript;base64,${Buffer.from(childProcessEnvJavaScript).toString("base64")}`;
 
+// Only this transpiled fixture module replaces disk discovery. Production has no test switch,
+// and every fake volume result is pinned to a fixture parent plus its current device number.
+const privateApiFilesystemJavaScript = `
+const volumes = new Map();
+export function registerPrivateApiFixtureVolume(parentPath, dev, volumeUuid) {
+    volumes.set(parentPath, { dev, volumeUuid });
+}
+export function createPrivateApiVolumeResolver() {
+    return (parentPath, dev) => {
+        const volume = volumes.get(parentPath);
+        return volume?.dev === dev ? volume.volumeUuid : undefined;
+    };
+}
+`;
+const privateApiFilesystemModuleUrl = `data:text/javascript;base64,${Buffer.from(privateApiFilesystemJavaScript).toString("base64")}`;
+const { registerPrivateApiFixtureVolume } = await import(privateApiFilesystemModuleUrl);
+
 // Exercise the TypeScript helper without loading Electron. The shared-contract import is replaced
 // with the actual values read above, while the real minimal-child-environment module stays active.
 const source = readFileSync(new URL("../src/privacyErase.ts", import.meta.url), "utf8");
@@ -53,15 +70,22 @@ const transpiled = ts.transpileModule(source, {
 const javaScript = transpiled
     .replace(
         /import \{ GATOR_KEYCHAIN_OWNED_ACCOUNT_VALUES,.*?\} from "@bluebubbles\/admin-contract";/u,
-        `import { PRIVATE_API_OWNERSHIP_RECEIPT_MAX_BYTES, parsePrivateApiOwnershipReceiptJson, serializePrivateApiOwnershipReceipt } from ${JSON.stringify(privateApiOwnershipModuleUrl)};\n` +
+        `import { PRIVATE_API_OWNERSHIP_RECEIPT_MAX_BYTES, matchesPrivateApiArtifactIdentity, parsePrivateApiOwnershipReceiptJson, serializePrivateApiOwnershipReceipt } from ${JSON.stringify(privateApiOwnershipModuleUrl)};\n` +
             `const GATOR_KEYCHAIN_OWNED_ACCOUNT_VALUES = ${JSON.stringify(GATOR_KEYCHAIN_OWNED_ACCOUNT_VALUES)};\n` +
             `const GATOR_KEYCHAIN_SERVICE = ${JSON.stringify(GATOR_KEYCHAIN_SERVICE)};`
     )
     .replace(
         'import { minimalChildProcessEnv } from "./childProcessEnv";',
         `import { minimalChildProcessEnv } from ${JSON.stringify(childProcessEnvModuleUrl)};`
+    )
+    .replace(
+        'import { createPrivateApiVolumeResolver } from "../../bbd/src/private-api/privateApiFilesystem";',
+        `import { createPrivateApiVolumeResolver } from ${JSON.stringify(privateApiFilesystemModuleUrl)};`
     );
-assert.doesNotMatch(javaScript, /@bluebubbles\/admin-contract|from "\.\/childProcessEnv"/u);
+assert.doesNotMatch(
+    javaScript,
+    /@bluebubbles\/admin-contract|from "\.\/childProcessEnv"|from "\.\.\/\.\.\/bbd\/src\/private-api\/privateApiFilesystem"/u
+);
 const moduleUrl = `data:text/javascript;base64,${Buffer.from(javaScript).toString("base64")}`;
 const {
     PrivacyEraseError,
@@ -126,7 +150,16 @@ function privateApiArtifactIdentity(target) {
     };
 }
 
-async function createMessagesPrivateApiReceipt(f, { includeHandshake, mismatchSocket }) {
+async function createMessagesPrivateApiReceipt(
+    f,
+    {
+        includeHandshake,
+        mismatchSocket,
+        volumeUuid,
+        resolvedVolumeUuid = volumeUuid,
+        changedReceiptDevice = false
+    }
+) {
     const container = path.join(f.homePath, "Library", "Containers", "com.apple.MobileSMS", "Data");
     const helper = path.join(container, "Library", "Application Support", "bluebubbles-helper");
     const socketPath = path.join(container, "bb-pa.sock");
@@ -144,7 +177,18 @@ async function createMessagesPrivateApiReceipt(f, { includeHandshake, mismatchSo
     });
     chmodSync(socketPath, 0o600);
 
-    let socket = privateApiArtifactIdentity(socketPath);
+    const receiptedIdentity = target => {
+        const actual = privateApiArtifactIdentity(target);
+        if (volumeUuid !== undefined) {
+            registerPrivateApiFixtureVolume(path.dirname(target), BigInt(actual.dev), resolvedVolumeUuid);
+        }
+        return {
+            ...actual,
+            ...(changedReceiptDevice ? { dev: (BigInt(actual.dev) + 1n).toString(10) } : {}),
+            ...(volumeUuid === undefined ? {} : { volumeUuid })
+        };
+    };
+    let socket = receiptedIdentity(socketPath);
     if (mismatchSocket) {
         socket = { ...socket, ino: (BigInt(socket.ino) + 1n).toString(10) };
     }
@@ -153,7 +197,7 @@ async function createMessagesPrivateApiReceipt(f, { includeHandshake, mismatchSo
         const contents = Buffer.from('{"retiredPrivateApiFixture":true}\n', "utf8");
         writeFileSync(handshakePath, contents, { mode: 0o600 });
         handshake = {
-            ...privateApiArtifactIdentity(handshakePath),
+            ...receiptedIdentity(handshakePath),
             sha256: createHash("sha256").update(contents).digest("hex")
         };
     }
@@ -162,7 +206,12 @@ async function createMessagesPrivateApiReceipt(f, { includeHandshake, mismatchSo
     mkdirSync(receiptDirectory, { recursive: true, mode: 0o700 });
     writeFileSync(
         path.join(receiptDirectory, "messages.json"),
-        serializePrivateApiOwnershipReceipt({ version: 1, role: "messages", socket, handshake }),
+        serializePrivateApiOwnershipReceipt({
+            version: volumeUuid === undefined ? 1 : 2,
+            role: "messages",
+            socket,
+            handshake
+        }),
         { mode: 0o600 }
     );
     return { server, socketPath, handshakePath };
@@ -276,6 +325,50 @@ test("an exact Private API receipt removes only its matching shared artifacts", 
 
         assert.equal(existsSync(artifacts.socketPath), false);
         assert.equal(existsSync(artifacts.handshakePath), false);
+        assert.equal(existsSync(f.plan.markerPath), false);
+    } finally {
+        await closeServer(artifacts.server);
+    }
+});
+
+test("a v2 Private API receipt removes exact artifacts after the device number changes", async t => {
+    const f = fixture();
+    t.after(f.cleanup);
+    const artifacts = await createMessagesPrivateApiReceipt(f, {
+        includeHandshake: true,
+        mismatchSocket: false,
+        volumeUuid: "11111111-2222-3333-4444-555555555555",
+        changedReceiptDevice: true
+    });
+    try {
+        const snapshot = await preflightGatorPrivacyErase(f.plan);
+        await commitGatorPrivacyErase(f.plan, snapshot);
+        await executeCommittedGatorPrivacyErase(f.plan, successfulSecurityRunner());
+
+        assert.equal(existsSync(artifacts.socketPath), false);
+        assert.equal(existsSync(artifacts.handshakePath), false);
+        assert.equal(existsSync(f.plan.markerPath), false);
+    } finally {
+        await closeServer(artifacts.server);
+    }
+});
+
+test("a v2 Private API receipt preserves artifacts on a different volume", async t => {
+    const f = fixture();
+    t.after(f.cleanup);
+    const artifacts = await createMessagesPrivateApiReceipt(f, {
+        includeHandshake: true,
+        mismatchSocket: false,
+        volumeUuid: "11111111-2222-3333-4444-555555555555",
+        resolvedVolumeUuid: "99999999-2222-3333-4444-555555555555"
+    });
+    try {
+        const snapshot = await preflightGatorPrivacyErase(f.plan);
+        await commitGatorPrivacyErase(f.plan, snapshot);
+        await executeCommittedGatorPrivacyErase(f.plan, successfulSecurityRunner());
+
+        assert.equal(existsSync(artifacts.socketPath), true);
+        assert.equal(existsSync(artifacts.handshakePath), true);
         assert.equal(existsSync(f.plan.markerPath), false);
     } finally {
         await closeServer(artifacts.server);

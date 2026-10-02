@@ -3,7 +3,7 @@
  * artifacts for a Messages or FaceTime role. Paths and handshake secrets are deliberately absent:
  * the owning process maps each fixed role to its reviewed local paths.
  */
-export const PRIVATE_API_OWNERSHIP_RECEIPT_VERSION = 1 as const;
+export const PRIVATE_API_OWNERSHIP_RECEIPT_VERSION = 2 as const;
 export const PRIVATE_API_OWNERSHIP_RECEIPT_MAX_BYTES = 4 * 1024;
 
 export const PRIVATE_API_OWNERSHIP_ROLES = ["messages", "facetime"] as const;
@@ -12,6 +12,8 @@ export type PrivateApiOwnershipRole = (typeof PRIVATE_API_OWNERSHIP_ROLES)[numbe
 /** BigInt filesystem metadata serialized as canonical, unsigned decimal strings. */
 export interface PrivateApiArtifactIdentity {
     readonly dev: string;
+    /** Persistent volume UUID for v2; v1 identities remain strictly device-bound. */
+    readonly volumeUuid?: string;
     readonly ino: string;
     readonly uid: string;
     readonly mode: string;
@@ -26,7 +28,7 @@ export interface PrivateApiHandshakeIdentity extends PrivateApiArtifactIdentity 
 }
 
 export interface PrivateApiOwnershipReceipt {
-    readonly version: typeof PRIVATE_API_OWNERSHIP_RECEIPT_VERSION;
+    readonly version: 1 | typeof PRIVATE_API_OWNERSHIP_RECEIPT_VERSION;
     readonly role: PrivateApiOwnershipRole;
     readonly socket: PrivateApiArtifactIdentity;
     /** Null during the bounded interval after the listener is owned but before rendezvous publish. */
@@ -35,6 +37,29 @@ export interface PrivateApiOwnershipReceipt {
 
 const UNSIGNED_DECIMAL_RE = /^(?:0|[1-9][0-9]{0,39})$/u;
 const SHA256_RE = /^[a-f0-9]{64}$/u;
+const VOLUME_UUID_RE = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/u;
+
+export function isPrivateApiVolumeUuid(value: unknown): value is string {
+    return (
+        typeof value === "string" && VOLUME_UUID_RE.test(value) &&
+        value !== "00000000-0000-0000-0000-000000000000"
+    );
+}
+
+/** Device numbers may change at reboot; only a proven v2 volume UUID replaces that binding. */
+export function matchesPrivateApiArtifactIdentity(
+    expected: PrivateApiArtifactIdentity,
+    actual: PrivateApiArtifactIdentity
+): boolean {
+    return (
+        (expected.volumeUuid === undefined
+            ? expected.dev === actual.dev
+            : isPrivateApiVolumeUuid(expected.volumeUuid) && expected.volumeUuid === actual.volumeUuid) &&
+        expected.ino === actual.ino && expected.uid === actual.uid &&
+        expected.mode === actual.mode && expected.nlink === actual.nlink &&
+        expected.size === actual.size && expected.birthtimeNs === actual.birthtimeNs
+    );
+}
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
     if (value === null || typeof value !== "object" || Array.isArray(value)) return false;
@@ -55,10 +80,14 @@ function isUnsignedDecimal(value: unknown): value is string {
     return typeof value === "string" && UNSIGNED_DECIMAL_RE.test(value);
 }
 
-function parseArtifactIdentity(value: unknown): PrivateApiArtifactIdentity | undefined {
+function parseArtifactIdentity(value: unknown, version: 1 | 2): PrivateApiArtifactIdentity | undefined {
     if (
         !isPlainRecord(value) ||
-        !hasExactKeys(value, ["dev", "ino", "uid", "mode", "nlink", "size", "birthtimeNs"]) ||
+        !hasExactKeys(value, [
+            "dev", "ino", "uid", "mode", "nlink", "size", "birthtimeNs",
+            ...(version === 2 ? ["volumeUuid"] : [])
+        ]) ||
+        (version === 2 && !isPrivateApiVolumeUuid(value.volumeUuid)) ||
         !isUnsignedDecimal(value.dev) ||
         !isUnsignedDecimal(value.ino) ||
         !isUnsignedDecimal(value.uid) ||
@@ -71,6 +100,7 @@ function parseArtifactIdentity(value: unknown): PrivateApiArtifactIdentity | und
     }
     return {
         dev: value.dev,
+        ...(version === 2 ? { volumeUuid: value.volumeUuid as string } : {}),
         ino: value.ino,
         uid: value.uid,
         mode: value.mode,
@@ -80,7 +110,7 @@ function parseArtifactIdentity(value: unknown): PrivateApiArtifactIdentity | und
     };
 }
 
-function parseHandshakeIdentity(value: unknown): PrivateApiHandshakeIdentity | undefined {
+function parseHandshakeIdentity(value: unknown, version: 1 | 2): PrivateApiHandshakeIdentity | undefined {
     if (
         !isPlainRecord(value) ||
         !hasExactKeys(value, [
@@ -91,6 +121,7 @@ function parseHandshakeIdentity(value: unknown): PrivateApiHandshakeIdentity | u
             "nlink",
             "size",
             "birthtimeNs",
+            ...(version === 2 ? ["volumeUuid"] : []),
             "sha256"
         ]) ||
         typeof value.sha256 !== "string" ||
@@ -98,15 +129,19 @@ function parseHandshakeIdentity(value: unknown): PrivateApiHandshakeIdentity | u
     ) {
         return undefined;
     }
-    const identity = parseArtifactIdentity({
-        dev: value.dev,
-        ino: value.ino,
-        uid: value.uid,
-        mode: value.mode,
-        nlink: value.nlink,
-        size: value.size,
-        birthtimeNs: value.birthtimeNs
-    });
+    const identity = parseArtifactIdentity(
+        {
+            dev: value.dev,
+            ...(version === 2 ? { volumeUuid: value.volumeUuid } : {}),
+            ino: value.ino,
+            uid: value.uid,
+            mode: value.mode,
+            nlink: value.nlink,
+            size: value.size,
+            birthtimeNs: value.birthtimeNs
+        },
+        version
+    );
     return identity ? { ...identity, sha256: value.sha256 } : undefined;
 }
 
@@ -117,19 +152,19 @@ export function parsePrivateApiOwnershipReceipt(
     if (
         !isPlainRecord(value) ||
         !hasExactKeys(value, ["version", "role", "socket", "handshake"]) ||
-        value.version !== PRIVATE_API_OWNERSHIP_RECEIPT_VERSION ||
+        (value.version !== 1 && value.version !== PRIVATE_API_OWNERSHIP_RECEIPT_VERSION) ||
         !isRole(value.role) ||
         (expectedRole !== undefined && value.role !== expectedRole)
     ) {
         return undefined;
     }
-    const socket = parseArtifactIdentity(value.socket);
+    const socket = parseArtifactIdentity(value.socket, value.version);
     const handshake = value.handshake === null
         ? null
-        : parseHandshakeIdentity(value.handshake);
+        : parseHandshakeIdentity(value.handshake, value.version);
     if (!socket || handshake === undefined) return undefined;
     return {
-        version: PRIVATE_API_OWNERSHIP_RECEIPT_VERSION,
+        version: value.version,
         role: value.role,
         socket,
         handshake

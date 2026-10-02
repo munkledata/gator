@@ -6,6 +6,7 @@ import {
     GATOR_KEYCHAIN_OWNED_ACCOUNT_VALUES,
     GATOR_KEYCHAIN_SERVICE,
     PRIVATE_API_OWNERSHIP_RECEIPT_MAX_BYTES,
+    matchesPrivateApiArtifactIdentity,
     parsePrivateApiOwnershipReceiptJson,
     serializePrivateApiOwnershipReceipt,
     type PrivateApiArtifactIdentity,
@@ -13,6 +14,10 @@ import {
     type PrivateApiOwnershipReceipt,
     type PrivateApiOwnershipRole
 } from "@bluebubbles/admin-contract";
+import {
+    createPrivateApiVolumeResolver,
+    type PrivateApiVolumeResolver
+} from "../../bbd/src/private-api/privateApiFilesystem";
 import { minimalChildProcessEnv } from "./childProcessEnv";
 
 const GATOR_APP_ID = "com.gator.server";
@@ -915,16 +920,23 @@ function sameCompleteStats(left: BigIntStats, right: BigIntStats): boolean {
     );
 }
 
-function matchesPrivateApiIdentity(stats: BigIntStats, expected: PrivateApiArtifactIdentity): boolean {
-    return (
-        stats.dev.toString(10) === expected.dev &&
-        stats.ino.toString(10) === expected.ino &&
-        stats.uid.toString(10) === expected.uid &&
-        stats.mode.toString(10) === expected.mode &&
-        stats.nlink.toString(10) === expected.nlink &&
-        stats.size.toString(10) === expected.size &&
-        stats.birthtimeNs.toString(10) === expected.birthtimeNs
-    );
+function matchesPrivateApiIdentity(
+    stats: BigIntStats,
+    expected: PrivateApiArtifactIdentity,
+    parentPath: string,
+    resolveVolume: PrivateApiVolumeResolver
+): boolean {
+    const volumeUuid = expected.volumeUuid === undefined ? undefined : resolveVolume(parentPath, stats.dev);
+    return matchesPrivateApiArtifactIdentity(expected, {
+        dev: stats.dev.toString(10),
+        ino: stats.ino.toString(10),
+        uid: stats.uid.toString(10),
+        mode: stats.mode.toString(10),
+        nlink: stats.nlink.toString(10),
+        size: stats.size.toString(10),
+        birthtimeNs: stats.birthtimeNs.toString(10),
+        ...(volumeUuid === undefined ? {} : { volumeUuid })
+    });
 }
 
 async function inspectPrivateApiReceiptFile(
@@ -1019,7 +1031,8 @@ async function inspectReceiptedPrivateApiArtifact(
     plan: GatorPrivacyErasePlan,
     target: string,
     kind: PrivateApiArtifactKind,
-    expected: PrivateApiArtifactIdentity | PrivateApiHandshakeIdentity
+    expected: PrivateApiArtifactIdentity | PrivateApiHandshakeIdentity,
+    resolveVolume: PrivateApiVolumeResolver
 ): Promise<PrivateApiArtifactInspection> {
     let handle: Awaited<ReturnType<typeof fs.open>> | undefined;
     try {
@@ -1033,7 +1046,7 @@ async function inspectReceiptedPrivateApiArtifact(
             initial.nlink !== 1n ||
             (initial.mode & 0o777n) !== 0o600n ||
             (kind === "socket" ? !initial.isSocket() : !initial.isFile()) ||
-            !matchesPrivateApiIdentity(initial, expected)
+            !matchesPrivateApiIdentity(initial, expected, path.dirname(target), resolveVolume)
         )
             return { state: "mismatch" };
 
@@ -1067,36 +1080,40 @@ async function removeReceiptedPrivateApiArtifact(
     plan: GatorPrivacyErasePlan,
     target: string,
     kind: PrivateApiArtifactKind,
-    expected: PrivateApiArtifactIdentity | PrivateApiHandshakeIdentity
+    expected: PrivateApiArtifactIdentity | PrivateApiHandshakeIdentity,
+    resolveVolume: PrivateApiVolumeResolver
 ): Promise<void> {
-    const admitted = await inspectReceiptedPrivateApiArtifact(plan, target, kind, expected);
+    const admitted = await inspectReceiptedPrivateApiArtifact(plan, target, kind, expected, resolveVolume);
     if (admitted.state !== "exact") return;
-    const immediate = await inspectReceiptedPrivateApiArtifact(plan, target, kind, expected);
+    const immediate = await inspectReceiptedPrivateApiArtifact(plan, target, kind, expected, resolveVolume);
     if (immediate.state !== "exact" || !sameCompleteStats(admitted.stats, immediate.stats)) return;
     await assertSameDirectory(path.dirname(target), admitted.parent);
     try {
         await fs.unlink(target);
     } catch {
-        const afterFailure = await inspectReceiptedPrivateApiArtifact(plan, target, kind, expected);
+        const afterFailure = await inspectReceiptedPrivateApiArtifact(plan, target, kind, expected, resolveVolume);
         if (afterFailure.state === "exact") fail();
         return;
     }
     await syncDirectory(path.dirname(target), admitted.parent);
-    if ((await inspectReceiptedPrivateApiArtifact(plan, target, kind, expected)).state === "exact") {
+    if ((await inspectReceiptedPrivateApiArtifact(plan, target, kind, expected, resolveVolume)).state === "exact") {
         fail();
     }
 }
 
 /** Delete only shared Private API artifacts proven by Gator's fixed role-scoped receipts. */
 async function removeReceiptedPrivateApiArtifacts(plan: GatorPrivacyErasePlan): Promise<void> {
+    // One scoped volume snapshot serves every recheck; live inode/device and parent checks above
+    // still require the exact same files throughout this operation.
+    const resolveVolume = createPrivateApiVolumeResolver();
     for (const role of ["messages", "facetime"] as const) {
         const receipt = await readFrozenPrivateApiReceipt(plan, role);
         if (!receipt) continue;
         const paths = privateApiSharedArtifactPaths(plan, role);
         if (receipt.handshake) {
-            await removeReceiptedPrivateApiArtifact(plan, paths.handshake, "handshake", receipt.handshake);
+            await removeReceiptedPrivateApiArtifact(plan, paths.handshake, "handshake", receipt.handshake, resolveVolume);
         }
-        await removeReceiptedPrivateApiArtifact(plan, paths.socket, "socket", receipt.socket);
+        await removeReceiptedPrivateApiArtifact(plan, paths.socket, "socket", receipt.socket, resolveVolume);
     }
 }
 
