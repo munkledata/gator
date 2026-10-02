@@ -83,6 +83,8 @@ export function composeBackendWritePath(options: BackendWritePathOptions): Backe
         enableIMessageMentions: true,
         // Formatted messages use the admitted bounded style-run command.
         enableIMessageFormattedMessages: true,
+        // Only the exact newly admitted helper may return native IDs for unstyled one-to-one sends.
+        enableIMessagePlainText: true,
         // Group rename uses only the dedicated exact-group helper command.
         enableIMessageGroupRename: true,
         // Group photos accept only privately staged JPEG/PNG bytes through fixed set/remove commands.

@@ -31,6 +31,27 @@ export const MESSAGE_SUMMARY_MAX_REVISIONS_PER_PART = 64;
 export const MESSAGE_SUMMARY_MAX_TOTAL_REVISIONS = 512;
 /** Maximum decoded UTF-8 text retained for one edit-history revision. */
 export const MESSAGE_SUMMARY_REVISION_TEXT_MAX_UTF8_BYTES = 65_536;
+/** Bounds for the additive, four-style attributed-body projection. */
+export const MESSAGE_ATTRIBUTED_BODY_MAX_UTF8_BYTES = 65_536;
+export const MESSAGE_ATTRIBUTED_BODY_MAX_RUNS = 512;
+export const MESSAGE_ATTRIBUTED_BODY_STYLE_KEYS = [
+    "__kIMTextBoldAttributeName",
+    "__kIMTextItalicAttributeName",
+    "__kIMTextUnderlineAttributeName",
+    "__kIMTextStrikethroughAttributeName"
+] as const;
+
+/** Sanitized visual styles only; no raw Apple attributes or attachment metadata. */
+export type MessageAttributedBodyV1 = [
+    {
+        string: string;
+        runs: {
+            /** Contiguous UTF-16 NSRange: start, length. */
+            range: [number, number];
+            attributes: Partial<Record<(typeof MESSAGE_ATTRIBUTED_BODY_STYLE_KEYS)[number], 1>>;
+        }[];
+    }
+];
 
 export type MessagePartKindV1 = "text" | "attachment" | "unknown";
 
@@ -88,6 +109,11 @@ interface MessageV1Fields {
      */
     originalROWID: number | null;
     text: string | null;
+    /**
+     * Additive bounded bold/italic/underline/strikethrough runs in the client's `{ string, runs }`
+     * format. Omitted for plain, malformed, oversized, or retracted attributed bodies.
+     */
+    attributedBody?: MessageAttributedBodyV1;
     subject: string | null;
     dateCreated: number | null;
     dateRead: number | null;
@@ -440,6 +466,8 @@ export interface ServerInfoV1 {
     supports_imessage_edit?: boolean;
     /** Separately gated unsend of one recent, sent, non-retracted part-zero plain-text iMessage. */
     supports_imessage_unsend?: boolean;
+    /** Separately gated ordinary plain-text send with an exact native message UUID acknowledgement. */
+    supports_imessage_plain_text?: boolean;
     /** Separately gated deletion of one exact whole message from Mac Messages history. */
     supports_imessage_remote_delete?: boolean;
     /** Separately gated current-location card to a proven existing one-to-one iMessage chat. */

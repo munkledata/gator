@@ -120,6 +120,18 @@ import {
     type IMessageFormattedSender
 } from "../../private-api/IMessageFormattedSender";
 import {
+    IMESSAGE_PLAIN_TEXT_MAX_UTF8_BYTES,
+    IMESSAGE_PLAIN_TEXT_REPLAY_TTL_MS,
+    isValidIMessageTextAcknowledgement,
+    isValidIMessageTextChatGuid,
+    isValidIMessageTextMessage,
+    IMessageTextInvalidTargetError,
+    IMessageTextOutcomeUnknownError,
+    IMessageTextRejectedError,
+    IMessageTextUnavailableError,
+    type IMessageTextSender
+} from "../../private-api/IMessageTextSender";
+import {
     IMESSAGE_GROUP_NAME_MAX_UTF8_BYTES,
     IMESSAGE_GROUP_RENAME_REPLAY_TTL_MS,
     IMessageGroupRenameInvalidTargetError,
@@ -205,6 +217,15 @@ const SendResultSchema = z
     .object({
         guid: z.string().min(1).optional(),
         viaPrivateApi: z.boolean()
+    })
+    .strict();
+const IMessageTextResultSchema = z
+    .object({
+        guid: z
+            .string()
+            .refine(isValidIMessageTextAcknowledgement, { message: "guid must be a canonical native UUID" }),
+        tempGuid: TempGuidInputSchema.min(1).refine(isBoundedTempGuid),
+        viaPrivateApi: z.literal(true)
     })
     .strict();
 const IMessageEffectResultSchema = z
@@ -579,6 +600,38 @@ const IMESSAGE_FORMATTED_MESSAGE_ERRORS = [
         fallbackMessage: "The formatted iMessage send was rejected"
     }
 ] as const satisfies readonly OperationErrorContract[];
+const IMESSAGE_PLAIN_TEXT_ERRORS = [
+    {
+        status: 400,
+        type: "imessage_plain_text_invalid_target",
+        retryable: false,
+        description:
+            "The target is not an exact existing one-to-one iMessage chat or the bounded plain text is invalid.",
+        fallbackMessage: "The plain iMessage target is invalid or unavailable"
+    },
+    {
+        status: 503,
+        type: "imessage_plain_text_unavailable",
+        retryable: true,
+        description:
+            "No plain message was dispatched because the dedicated helper or durable retry protection is unavailable.",
+        fallbackMessage: "Plain iMessage sending is temporarily unavailable"
+    },
+    {
+        status: 409,
+        type: "imessage_plain_text_rejected",
+        retryable: false,
+        description: "The authenticated helper proved the plain-message command stopped before native dispatch.",
+        fallbackMessage: "The plain iMessage send was rejected"
+    },
+    {
+        status: 409,
+        type: "imessage_plain_text_outcome_unknown",
+        retryable: false,
+        description: "The plain message may have been sent, so this request must not be replayed or downgraded.",
+        fallbackMessage: "The plain iMessage send outcome is unknown"
+    }
+] as const satisfies readonly OperationErrorContract[];
 const IMESSAGE_GROUP_RENAME_ERRORS = [
     {
         status: 400,
@@ -868,6 +921,7 @@ export const ACTION_OPERATION_ERROR_CAPABILITIES = {
     "send-imessage-effect": { rcsUnavailable: false, bridgeUnavailable: false, idempotency: true },
     "send-imessage-mention": { rcsUnavailable: false, bridgeUnavailable: false, idempotency: true },
     "send-imessage-formatted-message": { rcsUnavailable: false, bridgeUnavailable: false, idempotency: true },
+    "send-imessage-text": { rcsUnavailable: false, bridgeUnavailable: false, idempotency: true },
     "rename-imessage-group": { rcsUnavailable: false, bridgeUnavailable: false, idempotency: true },
     "remove-group-icon": { rcsUnavailable: false, bridgeUnavailable: false, idempotency: true },
     "add-imessage-group-participant": { rcsUnavailable: false, bridgeUnavailable: false, idempotency: true },
@@ -1115,6 +1169,8 @@ export interface ActionOperationDeps {
     imessageMention?: IMessageMentionSender;
     /** Independently gated bounded formatting send to one exact existing one-to-one iMessage chat. */
     imessageFormatted?: IMessageFormattedSender;
+    /** Explicit canonical-GUID plain-text send; never changes the AppleScript route's semantics. */
+    imessageText?: IMessageTextSender;
     /** Independently gated fixed-action exact iMessage group rename. */
     imessageGroupRename?: IMessageGroupRenameSender;
     /** Independently gated exact-group photo set/remove commands. */
@@ -2348,6 +2404,77 @@ export function buildActionOperations(deps: ActionOperationDeps): Operation[] {
                     } catch (error) {
                         if (error instanceof IMessageFormattedOutcomeUnknownError) lease?.retainRejection();
                         throw error;
+                    }
+                });
+            }
+        }),
+        defineContractOperation({
+            name: "send-imessage-text",
+            method: "POST",
+            path: "/api/v1/message/imessage-text",
+            auth: true,
+            restOnly: true,
+            rejectHttpQuery: true,
+            input: z
+                .object({
+                    chatGuid: z.string().min(1),
+                    message: z.string().refine(isValidIMessageTextMessage, {
+                        message: `message must be nonblank plain UTF-8 up to ${IMESSAGE_PLAIN_TEXT_MAX_UTF8_BYTES} bytes`
+                    }),
+                    tempGuid: TempGuidInputSchema.min(1).refine(isBoundedTempGuid, {
+                        message: `tempGuid must be well-formed UTF-8 up to ${RCS_TEMP_GUID_MAX_BYTES} bytes`
+                    })
+                })
+                .strict(),
+            outputSchema: IMessageTextResultSchema,
+            errors: actionOperationErrors("send-imessage-text", IMESSAGE_PLAIN_TEXT_ERRORS),
+            summary: "Send plain text to one proven existing one-to-one iMessage chat and acknowledge its native UUID",
+            handler: async (_ctx, input) => {
+                validateSendAttemptInput(input.tempGuid, undefined);
+                if (!deps.idempotency?.hasDurablePersistence()) {
+                    throw new IdempotencyCacheError(
+                        "idempotency_persistence_unavailable",
+                        "durable plain iMessage retry protection is unavailable"
+                    );
+                }
+                return withIdempotency(deps, input.tempGuid, "send-imessage-text", input, async lease => {
+                    if (!isValidIMessageTextChatGuid(input.chatGuid)) throw new IMessageTextInvalidTargetError();
+                    let chat: Record<string, unknown> | undefined;
+                    try {
+                        chat = deps.chatReader.getChatByGuid(input.chatGuid);
+                    } catch {
+                        throw new IMessageTextUnavailableError();
+                    }
+                    if (
+                        chat?.["guid"] !== input.chatGuid ||
+                        chat["service_name"] !== "iMessage" ||
+                        chat["style"] !== 45
+                    ) {
+                        throw new IMessageTextInvalidTargetError();
+                    }
+                    const plainText = deps.imessageText;
+                    if (!plainText?.isConnected()) throw new IMessageTextUnavailableError();
+                    try {
+                        lease?.retainSuccessFor(IMESSAGE_PLAIN_TEXT_REPLAY_TTL_MS);
+                        const result = await plainText.sendText({ chatGuid: input.chatGuid, message: input.message });
+                        // A malformed adapter acknowledgement is still post-dispatch uncertainty.
+                        if (!isValidIMessageTextAcknowledgement(result.guid) || result.guid === input.tempGuid) {
+                            throw new IMessageTextOutcomeUnknownError();
+                        }
+                        return { guid: result.guid, tempGuid: input.tempGuid, viaPrivateApi: true as const };
+                    } catch (error) {
+                        if (
+                            error instanceof IMessageTextInvalidTargetError ||
+                            error instanceof IMessageTextUnavailableError ||
+                            error instanceof IMessageTextRejectedError
+                        )
+                            throw error;
+                        // Only the reviewed pre-dispatch classes above may release this key. A
+                        // future adapter fault or malformed result can occur after native send.
+                        lease?.retainRejection();
+                        throw error instanceof IMessageTextOutcomeUnknownError
+                            ? error
+                            : new IMessageTextOutcomeUnknownError();
                     }
                 });
             }

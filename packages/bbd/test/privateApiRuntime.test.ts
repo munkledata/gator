@@ -109,6 +109,12 @@ test("a verified read-only helper never connects mutation transports", async () 
         assert.equal(runtime.supportsIMessageEdit(), false, "editing has an independent default-off gate");
         assert.equal(runtime.supportsIMessageUnsend(), false, "unsend has an independent default-off gate");
         assert.equal(
+            runtime.supportsIMessagePlainText(),
+            false,
+            "canonical-GUID plain sends have an independent default-off gate"
+        );
+        assert.equal(runtime.imessageTextSender.isConnected(), false);
+        assert.equal(
             runtime.supportsIMessageRemoteDelete(),
             false,
             "whole-message remote deletion has an independent default-off gate"

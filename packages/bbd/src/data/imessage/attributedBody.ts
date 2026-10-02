@@ -1,10 +1,14 @@
 import { NSAttributedString, Unarchiver } from "@parseaple/typedstream";
 import {
+    MESSAGE_ATTRIBUTED_BODY_MAX_RUNS,
+    MESSAGE_ATTRIBUTED_BODY_MAX_UTF8_BYTES,
+    MESSAGE_ATTRIBUTED_BODY_STYLE_KEYS,
     MESSAGE_PART_ATTACHMENT_GUID_MAX_UTF8_BYTES,
     MESSAGE_PART_INDEX_MAX,
     MESSAGE_PART_TOPOLOGY_MAX_OWNERSHIP,
     MESSAGE_PART_TOPOLOGY_MAX_PARTS,
-    type MessagePartKindV1
+    type MessagePartKindV1,
+    type MessageAttributedBodyV1
 } from "@bluebubbles/protocol";
 
 /** Hard input bound before invoking the synchronous NSArchiver decoder. */
@@ -58,9 +62,88 @@ function attributedStrings(decoded: unknown): NSAttributedString[] {
     return strings;
 }
 
+/** A range may not bisect one Unicode character represented by a UTF-16 surrogate pair. */
+function isUtf16Boundary(text: string, index: number): boolean {
+    if (index === 0 || index === text.length) return true;
+    const before = text.charCodeAt(index - 1);
+    const after = text.charCodeAt(index);
+    return !(before >= 0xd800 && before <= 0xdbff && after >= 0xdc00 && after <= 0xdfff);
+}
+
 /**
- * Decode only the stable Apple attributes needed for aggregate part identity. Raw attributed text,
- * formatting, and unknown attributes never cross the wire. The result is bounded and total; any
+ * Project only four reviewed visual styles into the RN client's existing `{ string, runs }`
+ * format. Plain bodies take a cheap attribute-name check; nothing from an unknown Apple attribute
+ * crosses the wire. Invalid/partial ranges fall back to the ordinary plain-text serializer.
+ */
+export function decodeAttributedBodyFormatting(blob: unknown): MessageAttributedBodyV1 | null {
+    if (
+        !Buffer.isBuffer(blob) ||
+        blob.length === 0 ||
+        blob.length > MESSAGE_METADATA_BLOB_MAX_BYTES ||
+        !MESSAGE_ATTRIBUTED_BODY_STYLE_KEYS.some(key => blob.includes(key))
+    ) {
+        return null;
+    }
+    try {
+        const strings = attributedStrings(Unarchiver.open(blob, Unarchiver.BinaryDecoding.none).decodeAll());
+        if (strings.length !== 1) return null;
+        const body = strings[0]!;
+        if (
+            typeof body.string !== "string" ||
+            body.string.length === 0 ||
+            Buffer.byteLength(body.string, "utf8") > MESSAGE_ATTRIBUTED_BODY_MAX_UTF8_BYTES ||
+            Buffer.from(body.string, "utf8").toString("utf8") !== body.string ||
+            !Array.isArray(body.runs) ||
+            body.runs.length === 0 ||
+            body.runs.length > MESSAGE_ATTRIBUTED_BODY_MAX_RUNS
+        ) {
+            return null;
+        }
+        let cursor = 0;
+        let text = "";
+        let hasFormatting = false;
+        const runs: MessageAttributedBodyV1[0]["runs"] = [];
+        for (const candidate of body.runs as unknown[]) {
+            if (!isRecord(candidate) || !Array.isArray(candidate["range"]) || !isRecord(candidate["attributes"])) {
+                return null;
+            }
+            const [location, length] = candidate["range"];
+            if (
+                candidate["range"].length !== 2 ||
+                !Number.isSafeInteger(location) ||
+                !Number.isSafeInteger(length) ||
+                location !== cursor ||
+                (length as number) <= 0 ||
+                cursor + (length as number) > body.string.length ||
+                !isUtf16Boundary(body.string, cursor + (length as number))
+            ) {
+                return null;
+            }
+            const end = cursor + (length as number);
+            const rangeText = body.string.slice(cursor, end).replace(/\uFFFC/g, "");
+            cursor = end;
+            if (rangeText.length === 0) continue;
+            const attributes: MessageAttributedBodyV1[0]["runs"][number]["attributes"] = {};
+            for (const key of MESSAGE_ATTRIBUTED_BODY_STYLE_KEYS) {
+                const value = candidate["attributes"][key];
+                if (value === 1 || value === true) {
+                    attributes[key] = 1;
+                    hasFormatting = true;
+                }
+            }
+            runs.push({ range: [text.length, rangeText.length], attributes });
+            text += rangeText;
+        }
+        if (cursor !== body.string.length || !hasFormatting || text.length === 0) return null;
+        return [{ string: text, runs }];
+    } catch {
+        return null;
+    }
+}
+
+/**
+ * Decode only the stable Apple attributes needed for aggregate part identity. This topology
+ * projection exposes no raw attributed text or unknown attributes. The result is bounded and total; any
  * structural ambiguity keeps the useful subset but clears `complete` so consumers cannot classify
  * a partial retraction from guessed ownership.
  */

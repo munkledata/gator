@@ -587,6 +587,7 @@ test("server-info keeps broad iMessage mutations closed while reporting narrow l
         supports_imessage_effects: boolean;
         supports_imessage_mentions: boolean;
         supports_imessage_formatted_messages: boolean;
+        supports_imessage_plain_text: boolean;
         supports_imessage_group_rename: boolean;
         supports_imessage_group_photo: boolean;
         supports_imessage_group_participant_add: boolean;
@@ -616,6 +617,7 @@ test("server-info keeps broad iMessage mutations closed while reporting narrow l
     assert.equal(defaults.supports_imessage_effects, false);
     assert.equal(defaults.supports_imessage_mentions, false);
     assert.equal(defaults.supports_imessage_formatted_messages, false);
+    assert.equal(defaults.supports_imessage_plain_text, false);
     assert.equal(defaults.supports_imessage_group_rename, false);
     assert.equal(defaults.supports_imessage_group_photo, false);
     assert.equal(defaults.supports_imessage_group_participant_add, false);
@@ -672,6 +674,35 @@ test("server-info keeps broad iMessage mutations closed while reporting narrow l
         "an unhealthy status callback fails closed"
     );
     assert.equal((failedResponse.data as typeof defaults).supports_imessage_new_chat, false);
+});
+
+test("server-info exposes plain iMessage sends only through their independent live capability", async () => {
+    for (const [callback, expected] of [
+        [undefined, false],
+        [() => true, true],
+        [
+            () => {
+                throw new Error("plain-message status unavailable");
+            },
+            false
+        ]
+    ] as const) {
+        const operation = contractOperations(new InMemoryConfigStore(), {
+            supportsIMessagePlainText: callback
+        }).find(candidate => candidate.name === "server-info")!;
+        const response = await executeOperation(
+            operation,
+            { input: {}, credential: "shared-password" },
+            { logger: quietLogger },
+            auth
+        );
+        assert.equal(response.status, 200);
+        assert.equal(
+            (response.data as { supports_imessage_plain_text: boolean }).supports_imessage_plain_text,
+            expected
+        );
+        assert.equal((response.data as { private_api: boolean }).private_api, false);
+    }
 });
 
 test("server-info exposes FaceTime link creation only through its independent live capability", async () => {

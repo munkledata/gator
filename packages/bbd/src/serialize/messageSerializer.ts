@@ -5,7 +5,7 @@ import {
     REACTION_TYPES,
     SCHEDULE_TYPE
 } from "../data/imessage/appleConstants";
-import { attributedBodyText } from "../data/imessage/attributedBody";
+import { attributedBodyText, decodeAttributedBodyFormatting } from "../data/imessage/attributedBody";
 import { buildMessagePartProjection, type MessagePartProjection } from "../data/imessage/messagePartTopology";
 import { parseMessageSummaryMetadata, type MessageSummaryInfo } from "../data/imessage/messageSummaryInfo";
 import { parsePayloadData } from "../data/imessage/payloadData";
@@ -218,6 +218,12 @@ export function serializeMessage(row: Record<string, unknown>, extra?: MessageEx
     // load-bearing part-removal signal.
     const safeSummary = summaryForProjection(summaryMetadata?.messageSummaryInfo ?? null, partProjection);
     if (safeSummary) out.messageSummaryInfo = safeSummary;
+    // Retraction evidence can leave the old aggregate archive behind. Never resurrect its text
+    // through the rich-text field, even when a complete topology proves some plain text survives.
+    if (!partProjection.hasRetractionEvidence) {
+        const formattedBody = decodeAttributedBodyFormatting(row["attributedBody"]);
+        if (formattedBody) out.attributedBody = formattedBody;
+    }
     // Rich-link preview (URL balloons): the SENDER's device already fetched the page's
     // title/summary/image and archived it into payload_data — decode it so clients render the
     // link card without re-fetching the URL (which bot-hostile sites serve a blank shell to).

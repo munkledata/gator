@@ -1,5 +1,7 @@
 import { z } from "zod";
 import {
+    MESSAGE_ATTRIBUTED_BODY_MAX_RUNS,
+    MESSAGE_ATTRIBUTED_BODY_MAX_UTF8_BYTES,
     MESSAGE_PART_ATTACHMENT_GUID_MAX_UTF8_BYTES,
     MESSAGE_PART_INDEX_MAX,
     MESSAGE_PART_TOPOLOGY_MAX_OWNERSHIP,
@@ -1929,6 +1931,74 @@ const QueryChatsMessagePartTopologySchema = z
             }
         }
     });
+/** Strict shared validator for the four-style projection emitted by every message read path. */
+export const MessageAttributedBodySchema = z
+    .tuple([
+        z
+            .object({
+                string: z
+                    .string()
+                    .min(1)
+                    .max(MESSAGE_ATTRIBUTED_BODY_MAX_UTF8_BYTES)
+                    .refine(value => {
+                        const encoded = new TextEncoder().encode(value);
+                        return (
+                            encoded.byteLength <= MESSAGE_ATTRIBUTED_BODY_MAX_UTF8_BYTES &&
+                            new TextDecoder().decode(encoded) === value &&
+                            !value.includes("\uFFFC")
+                        );
+                    }, "formatted text must be bounded valid UTF-8 without attachment placeholders"),
+                runs: z
+                    .array(
+                        z
+                            .object({
+                                range: z.tuple([
+                                    z.number().int().min(0).max(MESSAGE_ATTRIBUTED_BODY_MAX_UTF8_BYTES),
+                                    z.number().int().min(1).max(MESSAGE_ATTRIBUTED_BODY_MAX_UTF8_BYTES)
+                                ]),
+                                attributes: z
+                                    .object({
+                                        __kIMTextBoldAttributeName: z.literal(1).optional(),
+                                        __kIMTextItalicAttributeName: z.literal(1).optional(),
+                                        __kIMTextUnderlineAttributeName: z.literal(1).optional(),
+                                        __kIMTextStrikethroughAttributeName: z.literal(1).optional()
+                                    })
+                                    .strict()
+                            })
+                            .strict()
+                    )
+                    .min(1)
+                    .max(MESSAGE_ATTRIBUTED_BODY_MAX_RUNS)
+            })
+            .strict()
+    ])
+    .superRefine(([body], ctx) => {
+        let cursor = 0;
+        let hasFormatting = false;
+        for (const [index, run] of body.runs.entries()) {
+            const [location, length] = run.range;
+            const end = location + length;
+            const before = body.string.charCodeAt(end - 1);
+            const after = body.string.charCodeAt(end);
+            if (
+                location !== cursor ||
+                end > body.string.length ||
+                (before >= 0xd800 && before <= 0xdbff && after >= 0xdc00 && after <= 0xdfff)
+            ) {
+                ctx.addIssue({ code: "custom", path: [0, "runs", index, "range"], message: "invalid UTF-16 range" });
+            }
+            cursor = end;
+            if (Object.values(run.attributes).some(value => value === 1)) hasFormatting = true;
+        }
+        if (cursor !== body.string.length || !hasFormatting) {
+            ctx.addIssue({
+                code: "custom",
+                path: [0, "runs"],
+                message: "formatted runs must cover the body and contain an allowed style"
+            });
+        }
+    });
+
 const QueryChatsRcsTempGuidSchema = z
     .string()
     .min(1)
@@ -1946,6 +2016,7 @@ const QueryChatsLastMessageSchema = z
         clientAttemptGeneration: z.number().int().min(1).max(RCS_CLIENT_ATTEMPT_GENERATION_MAX).optional(),
         originalROWID: QueryChatsNullableFiniteNumberSchema,
         text: z.string().nullable(),
+        attributedBody: MessageAttributedBodySchema.optional(),
         subject: z.string().nullable(),
         dateCreated: QueryChatsNullableFiniteNumberSchema,
         dateRead: QueryChatsNullableFiniteNumberSchema,
@@ -1996,10 +2067,17 @@ const QueryChatsLastMessageSchema = z
             });
         }
 
-        const topology = message.messagePartTopology;
-        if (!topology) return;
         const retractedParts = message.messageSummaryInfo?.retractedParts ?? [];
         const retractionEvidence = message.dateRetracted !== null || retractedParts.length > 0;
+        if (retractionEvidence && message.attributedBody !== undefined) {
+            ctx.addIssue({
+                code: "custom",
+                path: ["attributedBody"],
+                message: "retracted attributed body must be omitted"
+            });
+        }
+        const topology = message.messagePartTopology;
+        if (!topology) return;
         if (topology.complete) {
             const currentPartIndexes = new Set(topology.currentParts.map(part => part.index));
             const removedPartIndexes = topology.originalPartIndexes.filter(index => !currentPartIndexes.has(index));

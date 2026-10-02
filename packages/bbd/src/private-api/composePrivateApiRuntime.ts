@@ -32,13 +32,11 @@ import { HelperIMessageTypingSender, type IMessageTypingSender } from "./IMessag
 import { IMessageTypingEventSource } from "./IMessageTypingEventSource";
 import { HelperIMessageEditSender, type IMessageEditSender } from "./IMessageEditSender";
 import { HelperIMessageUnsendSender, type IMessageUnsendSender } from "./IMessageUnsendSender";
-import {
-    HelperIMessageRemoteDeleteSender,
-    type IMessageRemoteDeleteSender
-} from "./IMessageRemoteDeleteSender";
+import { HelperIMessageRemoteDeleteSender, type IMessageRemoteDeleteSender } from "./IMessageRemoteDeleteSender";
 import { HelperIMessageEffectSender, type IMessageEffectSender } from "./IMessageEffectSender";
 import { HelperIMessageMentionSender, type IMessageMentionSender } from "./IMessageMentionSender";
 import { HelperIMessageFormattedSender, type IMessageFormattedSender } from "./IMessageFormattedSender";
+import { HelperIMessageTextSender, type IMessageTextSender } from "./IMessageTextSender";
 import { HelperIMessageGroupRenameSender, type IMessageGroupRenameSender } from "./IMessageGroupRenameSender";
 import { HelperIMessageGroupPhotoSender, type IMessageGroupPhotoSender } from "./IMessageGroupPhotoSender";
 import {
@@ -133,6 +131,8 @@ export interface PrivateApiRuntimeCompositionOptions {
     enableIMessageMentions?: boolean;
     /** Default-off admission gate for bounded formatting in one exact one-to-one iMessage chat. */
     enableIMessageFormattedMessages?: boolean;
+    /** Default-off canonical-GUID plain-message command; requires its separately reviewed helper. */
+    enableIMessagePlainText?: boolean;
     /** Default-off admission gate for one exact existing iMessage group rename. */
     enableIMessageGroupRename?: boolean;
     /** Default-off admission gate for exact-group photo set/remove commands. */
@@ -169,6 +169,7 @@ export interface PrivateApiRuntimeComposition {
     imessageEffectSender: IMessageEffectSender;
     imessageMentionSender: IMessageMentionSender;
     imessageFormattedSender: IMessageFormattedSender;
+    imessageTextSender: IMessageTextSender;
     imessageGroupRenameSender: IMessageGroupRenameSender;
     imessageGroupPhotoSender: IMessageGroupPhotoSender;
     imessageGroupParticipantAdder: IMessageGroupParticipantAdder;
@@ -191,6 +192,7 @@ export interface PrivateApiRuntimeComposition {
     supportsIMessageEffects(): boolean;
     supportsIMessageMentions(): boolean;
     supportsIMessageFormattedMessages(): boolean;
+    supportsIMessagePlainText(): boolean;
     supportsIMessageGroupRename(): boolean;
     supportsIMessageGroupPhoto(): boolean;
     supportsIMessageGroupParticipantAdd(): boolean;
@@ -459,16 +461,15 @@ export function composePrivateApiRuntime(options: PrivateApiRuntimeCompositionOp
     const unsendEnabled = options.enableIMessageUnsend === true && artifactAvailable;
     const imessageUnsendSender = new HelperIMessageUnsendSender(availabilityTransport, unsendEnabled);
     const remoteDeleteEnabled = options.enableIMessageRemoteDelete === true && artifactAvailable;
-    const imessageRemoteDeleteSender = new HelperIMessageRemoteDeleteSender(
-        availabilityTransport,
-        remoteDeleteEnabled
-    );
+    const imessageRemoteDeleteSender = new HelperIMessageRemoteDeleteSender(availabilityTransport, remoteDeleteEnabled);
     const effectEnabled = options.enableIMessageEffects === true && artifactAvailable;
     const imessageEffectSender = new HelperIMessageEffectSender(availabilityTransport, effectEnabled);
     const mentionEnabled = options.enableIMessageMentions === true && artifactAvailable;
     const imessageMentionSender = new HelperIMessageMentionSender(availabilityTransport, mentionEnabled);
     const formattedMessagesEnabled = options.enableIMessageFormattedMessages === true && artifactAvailable;
     const imessageFormattedSender = new HelperIMessageFormattedSender(availabilityTransport, formattedMessagesEnabled);
+    const plainTextEnabled = options.enableIMessagePlainText === true && artifactAvailable;
+    const imessageTextSender = new HelperIMessageTextSender(availabilityTransport, plainTextEnabled);
     const groupRenameEnabled = options.enableIMessageGroupRename === true && artifactAvailable;
     const imessageGroupRenameSender = new HelperIMessageGroupRenameSender(availabilityTransport, groupRenameEnabled);
     const groupPhotoEnabled = options.enableIMessageGroupPhoto === true && artifactAvailable;
@@ -585,6 +586,7 @@ export function composePrivateApiRuntime(options: PrivateApiRuntimeCompositionOp
         imessageEffectSender,
         imessageMentionSender,
         imessageFormattedSender,
+        imessageTextSender,
         imessageGroupRenameSender,
         imessageGroupPhotoSender,
         imessageGroupParticipantAdder,
@@ -606,6 +608,7 @@ export function composePrivateApiRuntime(options: PrivateApiRuntimeCompositionOp
         supportsIMessageEffects: () => imessageEffectSender.isConnected(),
         supportsIMessageMentions: () => imessageMentionSender.isConnected(),
         supportsIMessageFormattedMessages: () => imessageFormattedSender.isConnected(),
+        supportsIMessagePlainText: () => imessageTextSender.isConnected(),
         supportsIMessageGroupRename: () => imessageGroupRenameSender.isConnected(),
         supportsIMessageGroupPhoto: () => imessageGroupPhotoSender.isConnected(),
         supportsIMessageGroupParticipantAdd: () =>
