@@ -5,6 +5,7 @@ import { adminContractClient } from 'lib/adminContractClient';
 import { isAdminRouteBridgeAvailable } from 'lib/apiClient';
 import { SectionTitle } from './PageHeading';
 import { TableScrollRegion } from './TableScrollRegion';
+import { TableHeader } from './TableHeader';
 import { useBoundedRead } from '../hooks/UseBoundedRead';
 
 const SERVICE_HEALTH_FAILURE_MESSAGE =
@@ -96,13 +97,7 @@ export const ServiceHealthPanel = (): React.JSX.Element => {
                     </Group>
                     <TableScrollRegion label='Service status table'>
                         <Table striped highlightOnHover withTableBorder miw={520}>
-                            <Table.Thead>
-                                <Table.Tr>
-                                    <Table.Th>Service</Table.Th>
-                                    <Table.Th>Status</Table.Th>
-                                    <Table.Th>Requirement</Table.Th>
-                                </Table.Tr>
-                            </Table.Thead>
+                            <TableHeader columns={['Service', 'Status', 'Requirement']} />
                             <Table.Tbody>
                                 {services.length === 0 ? (
                                     <Table.Tr>

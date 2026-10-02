@@ -1,16 +1,7 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import {
-    Box,
-    Divider,
-    Flex,
-    Stack,
-    Text,
-    Menu,
-    Button,
-    ActionIcon,
-    Popover,
-} from '@mantine/core';
-import { AiOutlineInfoCircle, BiRefresh, BsChevronDown, FiSend, FiTrash } from 'app/components/UiIcon';
+import { InfoPopover } from '../../components/InfoPopover';
+import { Box, Divider, Flex, Stack, Text, Menu, Button } from '@mantine/core';
+import { BiRefresh, BsChevronDown, FiSend, FiTrash } from 'app/components/UiIcon';
 import { DevicesTable } from '../../components/tables/DevicesTable';
 import { showSuccessToast, showErrorToast } from '../../utils/ToastUtils';
 import { ConfirmationDialog } from '../../components/modals/ConfirmationDialog';
@@ -345,29 +336,12 @@ export const DevicesLayout = (): React.JSX.Element => {
             <Stack p={20}>
                 <Flex direction='row' justify='flex-start' align='center'>
                     <SectionTitle>Android Devices</SectionTitle>
-                    <Popover withArrow>
-                        <Popover.Target>
-                            <ActionIcon
-                                type='button'
-                                variant='subtle'
-                                ml={8}
-                                aria-label='About Android devices'
-                            >
-                                <AiOutlineInfoCircle aria-hidden='true' focusable='false' />
-                            </ActionIcon>
-                        </Popover.Target>
-                        <Popover.Dropdown>
-                            <Text fw={600} mb="xs">Information</Text>
-                            <Box>
-                                <Text>
-                                    This list shows devices registered with your Gator server to receive notifications
-                                    and other messages. If your device is missing, choose Refresh Devices from the Manage
-                                    menu. If it is still missing, open the Gator client and verify notification permission
-                                    and device registration.
-                                </Text>
-                            </Box>
-                        </Popover.Dropdown>
-                    </Popover>
+                    <InfoPopover label='About Android devices' iconFocusable='false'>
+                        This list shows devices registered with your Gator server to receive notifications
+                        and other messages. If your device is missing, choose Refresh Devices from the Manage
+                        menu. If it is still missing, open the Gator client and verify notification permission
+                        and device registration.
+                    </InfoPopover>
                 </Flex>
                 <Divider orientation='horizontal' />
                 {(devices.length === 0) ? (

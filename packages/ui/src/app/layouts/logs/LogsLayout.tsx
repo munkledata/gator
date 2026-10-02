@@ -1,16 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Box, Divider, Flex, Stack, Text, Menu, Button, ActionIcon, Checkbox, Popover } from '@mantine/core';
-import {
-    AiOutlineClear,
-    AiOutlineInfoCircle,
-    BsBootstrapReboot,
-    BsChevronDown,
-    BsTerminal,
-    FiCopy,
-    FiExternalLink,
-    GoFileSubmodule,
-    VscDebugRestart
-} from 'app/components/UiIcon';
+import { InfoPopover } from '../../components/InfoPopover';
+import { Box, Divider, Flex, Stack, Text, Menu, Button, Checkbox } from '@mantine/core';
+import { AiOutlineClear, BsBootstrapReboot, BsChevronDown, BsTerminal, FiCopy, FiExternalLink, GoFileSubmodule, VscDebugRestart } from 'app/components/UiIcon';
 import { LogsTable } from '../../components/tables/LogsTable';
 import { showErrorToast, showSuccessToast } from '../../utils/ToastUtils';
 import { ConfirmationDialog } from '../../components/modals/ConfirmationDialog';
@@ -198,27 +189,13 @@ export const LogsLayout = (): React.JSX.Element => {
                 <Stack p={20}>
                     <Flex style={{ flexDirection: 'row', justifyContent: 'flex-start', alignItems: 'center' }}>
                         <PageTitle>Logs &amp; Debugging</PageTitle>
-                        <Popover withArrow>
-                            <Popover.Target>
-                                <ActionIcon type="button" variant="subtle" ml={8} aria-label="About log controls">
-                                    <AiOutlineInfoCircle aria-hidden="true" focusable="false" />
-                                </ActionIcon>
-                            </Popover.Target>
-                            <Popover.Dropdown>
-                                <Text fw={600} mb="xs">
-                                    Information
-                                </Text>
-                                <Box>
-                                    <Text>
-                                        This page will allow you to perform debugging actions on your Gator server. As
-                                        many of you know, software is not perfect, and there will always be edge cases
-                                        depending on the environment. These controls allow us to get the information
-                                        needed, or take the required actions to solve an issue. It also allows you to
-                                        "see" into what the server is doing in the background.
-                                    </Text>
-                                </Box>
-                            </Popover.Dropdown>
-                        </Popover>
+                        <InfoPopover label="About log controls" iconFocusable="false">
+                            This page will allow you to perform debugging actions on your Gator server. As
+                            many of you know, software is not perfect, and there will always be edge cases
+                            depending on the environment. These controls allow us to get the information
+                            needed, or take the required actions to solve an issue. It also allows you to
+                            "see" into what the server is doing in the background.
+                        </InfoPopover>
                     </Flex>
                     <Divider orientation="horizontal" />
                     <Flex style={{ flexDirection: 'row', justifyContent: 'flex-start' }}>
@@ -326,49 +303,21 @@ export const LogsLayout = (): React.JSX.Element => {
                     <Box style={{ flex: 1 }} />
                     <Flex style={{ flexDirection: 'row', justifyContent: 'flex-start', alignItems: 'center' }}>
                         <Checkbox onChange={toggleDebugMode} checked={showDebug} label="Show Debug Logs" />
-                        <Popover withArrow>
-                            <Popover.Target>
-                                <ActionIcon type="button" variant="subtle" ml={8} aria-label="About debug logs">
-                                    <AiOutlineInfoCircle aria-hidden="true" focusable="false" />
-                                </ActionIcon>
-                            </Popover.Target>
-                            <Popover.Dropdown>
-                                <Text fw={600} mb="xs">
-                                    Information
-                                </Text>
-                                <Box>
-                                    <Text>
-                                        Enabling this option displays DEBUG-level entries when available. When it is
-                                        disabled, the dashboard retains and displays INFO-level and higher entries
-                                        (INFO, WARN, ERROR, and FATAL), while omitting DEBUG entries.
-                                    </Text>
-                                </Box>
-                            </Popover.Dropdown>
-                        </Popover>
+                        <InfoPopover label="About debug logs" iconFocusable="false">
+                            Enabling this option displays DEBUG-level entries when available. When it is
+                            disabled, the dashboard retains and displays INFO-level and higher entries
+                            (INFO, WARN, ERROR, and FATAL), while omitting DEBUG entries.
+                        </InfoPopover>
                         <Box ml={20} />
                         <Checkbox
                             onChange={toggleMessagesAppLogs}
                             checked={showMessagesAppLogs}
                             label="Show Messages App Logs"
                         />
-                        <Popover withArrow>
-                            <Popover.Target>
-                                <ActionIcon type="button" variant="subtle" ml={8} aria-label="About Messages app logs">
-                                    <AiOutlineInfoCircle aria-hidden="true" focusable="false" />
-                                </ActionIcon>
-                            </Popover.Target>
-                            <Popover.Dropdown>
-                                <Text fw={600} mb="xs">
-                                    Information
-                                </Text>
-                                <Box>
-                                    <Text>
-                                        Enabling this option will show logs coming from the Messages app. This is
-                                        disabled by default, as it can be quite verbose.
-                                    </Text>
-                                </Box>
-                            </Popover.Dropdown>
-                        </Popover>
+                        <InfoPopover label="About Messages app logs" iconFocusable="false">
+                            Enabling this option will show logs coming from the Messages app. This is
+                            disabled by default, as it can be quite verbose.
+                        </InfoPopover>
                     </Flex>
                     <Box style={{ flex: 1 }} />
                     <LogsTable logs={logs} />

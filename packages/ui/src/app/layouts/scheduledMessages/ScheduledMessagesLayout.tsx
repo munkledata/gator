@@ -1,26 +1,10 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { InfoPopover } from '../../components/InfoPopover';
 import { AdminDashboardEvents } from '@bluebubbles/admin-contract';
 import { ApiError, offEvent, onEvent } from 'lib/apiClient';
-import {
-    Box,
-    ActionIcon,
-    Button,
-    Divider,
-    Flex,
-    Loader,
-    Menu,
-    Popover,
-    Stack,
-    Text
-} from '@mantine/core';
+import { Box, Button, Divider, Flex, Loader, Menu, Stack, Text } from '@mantine/core';
 import { useDisclosure } from '@mantine/hooks';
-import {
-    AiOutlineInfoCircle,
-    AiOutlinePlus,
-    BiRefresh,
-    BsChevronDown,
-    FiTrash
-} from 'app/components/UiIcon';
+import { AiOutlinePlus, BiRefresh, BsChevronDown, FiTrash } from 'app/components/UiIcon';
 import { showErrorToast, showSuccessToast } from 'app/utils/ToastUtils';
 import { ConfirmationDialog } from 'app/components/modals/ConfirmationDialog';
 import { ScheduledMessageDialog } from 'app/components/modals/ScheduledMessageDialog';
@@ -387,25 +371,10 @@ export const ScheduledMessagesLayout = (): React.JSX.Element => {
             <Stack p={20} aria-busy={deletingMessageId !== null}>
                 <Flex direction="row" justify="flex-start" align="center">
                     <SectionTitle>Scheduled Messages ({messages.length})</SectionTitle>
-                    <Popover withArrow>
-                        <Popover.Target>
-                            <ActionIcon
-                                type="button"
-                                variant="subtle"
-                                ml={8}
-                                aria-label="About scheduled messages"
-                            >
-                                <AiOutlineInfoCircle aria-hidden="true" focusable="false" />
-                            </ActionIcon>
-                        </Popover.Target>
-                        <Popover.Dropdown>
-                            <Text fw={600} mb="xs">Information</Text>
-                            <Text>
-                                These are messages scheduled to be sent later. Create one from the
-                                Manage menu; schedules created by connected devices also appear here.
-                            </Text>
-                        </Popover.Dropdown>
-                    </Popover>
+                    <InfoPopover label="About scheduled messages" iconFocusable="false" bare>
+                        These are messages scheduled to be sent later. Create one from the
+                        Manage menu; schedules created by connected devices also appear here.
+                    </InfoPopover>
                 </Flex>
                 <Divider orientation="horizontal" />
                 {deletingMessageId !== null ? (

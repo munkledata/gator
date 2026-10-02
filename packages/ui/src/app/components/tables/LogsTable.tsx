@@ -3,6 +3,7 @@ import { Table } from '@mantine/core';
 import { LogItem } from '../../slices/LogsSlice';
 import { LOG_LEVEL_COLORS } from '../../../theme';
 import { TableScrollRegion } from '../TableScrollRegion';
+import { TableHeader } from '../TableHeader';
 
 const logLevelLabel = (type: string): string => {
     if (type === 'fatal') return 'Fatal';
@@ -41,13 +42,7 @@ export const LogsTable = ({ logs, caption }: { logs: Array<LogItem>, caption?: s
         <TableScrollRegion label='Logs table'>
             <Table>
                 <Table.Caption>{caption ?? 'Logs will stream in as they come in'}</Table.Caption>
-                <Table.Thead>
-                    <Table.Tr>
-                        <Table.Th>Level</Table.Th>
-                        <Table.Th>Log</Table.Th>
-                        <Table.Th>Timestamp</Table.Th>
-                    </Table.Tr>
-                </Table.Thead>
+                <TableHeader columns={['Level', 'Log', 'Timestamp']} />
                 <Table.Tbody>
                     {logs.map(item => getLogRow(item))}
                 </Table.Tbody>

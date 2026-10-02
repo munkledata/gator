@@ -47,6 +47,11 @@ export default defineConfig({
                     ) {
                         return "react-runtime";
                     }
+                    // Keep shared Mantine primitives together so lazy screens reuse compact
+                    // exports instead of many small cross-chunk wrappers. Route imports stay lazy.
+                    if (id.includes("/node_modules/@mantine/")) {
+                        return "mantine-runtime";
+                    }
                 }
             }
         }

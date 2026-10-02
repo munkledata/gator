@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useId, useRef, useState } from 'react';
+import { InfoPopover } from '../../components/InfoPopover';
 import {
     Button,
     Box,
@@ -14,14 +15,7 @@ import {
     Tooltip
 } from '@mantine/core';
 import { encode } from 'uqr';
-import {
-    AiFillEye,
-    AiFillEyeInvisible,
-    AiOutlineInfoCircle,
-    AiOutlineQrcode,
-    BiCopy,
-    IoIosWarning
-} from 'app/components/UiIcon';
+import { AiFillEye, AiFillEyeInvisible, AiOutlineQrcode, BiCopy, IoIosWarning } from 'app/components/UiIcon';
 
 import { useAppSelector } from '../../hooks';
 import { buildQrData, copyToClipboard } from '../../utils/GenericUtils';
@@ -307,41 +301,23 @@ export const HomeLayout = (): React.JSX.Element => {
                 <Stack p={20}>
                     <Flex style={{ flexDirection: 'row', justifyContent: 'flex-start', alignItems: 'center' }}>
                         <PageTitle>Server Information</PageTitle>
-                        <Popover withArrow>
-                            <Popover.Target>
-                                <ActionIcon
-                                    type="button"
-                                    variant="subtle"
-                                    ml={8}
-                                    size="md"
-                                    aria-label="About server information"
-                                >
-                                    <AiOutlineInfoCircle size="20px" aria-hidden="true" focusable="false" />
-                                </ActionIcon>
-                            </Popover.Target>
-                            <Popover.Dropdown>
-                                <Text fw={600} mb="xs">
-                                    Information
-                                </Text>
-                                <Box>
-                                    <Text>
-                                        This page shows your current connection details, including the server address
-                                        and local port.
-                                    </Text>
-                                    <br />
-                                    <List>
-                                        <List.Item>
-                                            <strong>Server Address:</strong> The address clients use to connect.
-                                        </List.Item>
-                                        <List.Item>
-                                            <strong>Local Port:</strong> This is the port used by Gator's local HTTP
-                                            server. If you configure Dynamic DNS and port forwarding, forward this
-                                            port from your router.
-                                        </List.Item>
-                                    </List>
-                                </Box>
-                            </Popover.Dropdown>
-                        </Popover>
+                        <InfoPopover label="About server information" size="md" iconSize="20px" iconFocusable="false" richContent>
+                            <Text>
+                                This page shows your current connection details, including the server address
+                                and local port.
+                            </Text>
+                            <br />
+                            <List>
+                                <List.Item>
+                                    <strong>Server Address:</strong> The address clients use to connect.
+                                </List.Item>
+                                <List.Item>
+                                    <strong>Local Port:</strong> This is the port used by Gator's local HTTP
+                                    server. If you configure Dynamic DNS and port forwarding, forward this
+                                    port from your router.
+                                </List.Item>
+                            </List>
+                        </InfoPopover>
                     </Flex>
                     <Divider orientation="horizontal" />
                     <Box style={{ flex: 1 }} />
@@ -648,30 +624,10 @@ export const HomeLayout = (): React.JSX.Element => {
                             <SectionTitle miw="fit-content">
                                 iMessage Highlights
                             </SectionTitle>
-                            <Popover withArrow>
-                                <Popover.Target>
-                                    <ActionIcon
-                                        type="button"
-                                        variant="subtle"
-                                        ml={8}
-                                        size="md"
-                                        aria-label="About iMessage highlights"
-                                    >
-                                        <AiOutlineInfoCircle size="20px" aria-hidden="true" focusable="false" />
-                                    </ActionIcon>
-                                </Popover.Target>
-                                <Popover.Dropdown>
-                                    <Text fw={600} mb="xs">
-                                        Information
-                                    </Text>
-                                    <Box>
-                                        <Text>
-                                            These statistics provide a quick snapshot of your local iMessage history on
-                                            this Mac. They do not include messages stored only on Apple's servers.
-                                        </Text>
-                                    </Box>
-                                </Popover.Dropdown>
-                            </Popover>
+                            <InfoPopover label="About iMessage highlights" size="md" iconSize="20px" iconFocusable="false">
+                                These statistics provide a quick snapshot of your local iMessage history on
+                                this Mac. They do not include messages stored only on Apple's servers.
+                            </InfoPopover>
                         </Flex>
                         <TimeframeDropdownField onChange={setStatsRange} selectedRange={statsRange} />
                     </Flex>

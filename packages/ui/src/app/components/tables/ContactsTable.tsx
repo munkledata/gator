@@ -7,6 +7,7 @@ import {
 import { apiClient } from 'lib/apiClient';
 import type { Contact } from '@bluebubbles/admin-contract';
 import { TableScrollRegion } from '../TableScrollRegion';
+import { TableHeader } from '../TableHeader';
 
 export type ContactItem = Contact;
 
@@ -52,13 +53,7 @@ export const ContactsTable = ({
         <TableScrollRegion label='Contacts table'>
             <Table>
                 <Table.Caption>Contacts available to connected Gator clients</Table.Caption>
-                <Table.Thead>
-                    <Table.Tr>
-                        <Table.Th>Avatar</Table.Th>
-                        <Table.Th>Display Name</Table.Th>
-                        <Table.Th>Addresses</Table.Th>
-                    </Table.Tr>
-                </Table.Thead>
+                <TableHeader columns={['Avatar', 'Display Name', 'Addresses']} />
                 <Table.Tbody>
                     {contacts.map(item => {
                         const name = (item.displayName && item.displayName.length > 0)

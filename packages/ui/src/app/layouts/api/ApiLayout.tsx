@@ -1,7 +1,8 @@
 import React, { useCallback, useEffect, useId, useRef, useState } from 'react';
-import { ActionIcon, Box, Button, Divider, Flex, Loader, Menu, Paper, Popover, Stack, Text } from '@mantine/core';
+import { InfoPopover } from '../../components/InfoPopover';
+import { Box, Button, Divider, Flex, Loader, Menu, Paper, Stack, Text } from '@mantine/core';
 import { useDisclosure } from '@mantine/hooks';
-import { AiOutlineInfoCircle, AiOutlinePlus, BsChevronDown } from 'app/components/UiIcon';
+import { AiOutlinePlus, BsChevronDown } from 'app/components/UiIcon';
 import { ConfirmationDialog } from '../../components/modals/ConfirmationDialog';
 import { AddWebhookDialog } from '../../components/modals/AddWebhookDialog';
 import { WebhooksTable } from '../../components/tables/WebhooksTable';
@@ -271,32 +272,12 @@ export const ApiLayout = (): React.JSX.Element => {
                 <Stack p={20}>
                     <Flex direction="row" justify="flex-start" align="center">
                         <PageTitle>API</PageTitle>
-                        <Popover withArrow>
-                            <Popover.Target>
-                                <ActionIcon
-                                    type="button"
-                                    ml={8}
-                                    variant="subtle"
-                                    color="gray"
-                                    aria-label="API information"
-                                >
-                                    <AiOutlineInfoCircle aria-hidden={true} />
-                                </ActionIcon>
-                            </Popover.Target>
-                            <Popover.Dropdown>
-                                <Text fw={600} mb="xs">
-                                    Information
-                                </Text>
-                                <Box>
-                                    <Text>
-                                        Learn how you can interact with the API to automate and orchestrate
-                                        iMessage-related actions. Our REST API gives you access to the underlying
-                                        iMessage API in a more succinct and easy to digest way. We also offer webhooks
-                                        so you can receive callbacks from the server.
-                                    </Text>
-                                </Box>
-                            </Popover.Dropdown>
-                        </Popover>
+                        <InfoPopover label="API information" color="gray">
+                            Learn how you can interact with the API to automate and orchestrate
+                            iMessage-related actions. Our REST API gives you access to the underlying
+                            iMessage API in a more succinct and easy to digest way. We also offer webhooks
+                            so you can receive callbacks from the server.
+                        </InfoPopover>
                     </Flex>
                     <Divider orientation="horizontal" />
                     <Text>
@@ -353,31 +334,11 @@ export const ApiLayout = (): React.JSX.Element => {
                         <SectionTitle id={webhooksHeadingId}>
                             Webhooks{!isLoading && !loadError ? ` (${webhooks.length})` : ''}
                         </SectionTitle>
-                        <Popover withArrow>
-                            <Popover.Target>
-                                <ActionIcon
-                                    type="button"
-                                    ml={8}
-                                    variant="subtle"
-                                    color="gray"
-                                    aria-label="Webhook information"
-                                >
-                                    <AiOutlineInfoCircle aria-hidden={true} />
-                                </ActionIcon>
-                            </Popover.Target>
-                            <Popover.Dropdown>
-                                <Text fw={600} mb="xs">
-                                    Information
-                                </Text>
-                                <Box>
-                                    <Text>
-                                        Any webhooks registered here will receive a POST request whenever an iMessage
-                                        event occurs. The body of the POST request will be a JSON payload containing the
-                                        type of event and the event data.
-                                    </Text>
-                                </Box>
-                            </Popover.Dropdown>
-                        </Popover>
+                        <InfoPopover label="Webhook information" color="gray">
+                            Any webhooks registered here will receive a POST request whenever an iMessage
+                            event occurs. The body of the POST request will be a JSON payload containing the
+                            type of event and the event data.
+                        </InfoPopover>
                     </Flex>
                     <Divider orientation="horizontal" />
                     <Box style={{ flex: 1 }} />

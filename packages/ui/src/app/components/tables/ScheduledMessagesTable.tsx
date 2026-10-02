@@ -12,6 +12,7 @@ import {
 import { intervalTypeToLabel } from 'app/constants';
 import type { ScheduledMessage } from 'app/utils/ScheduledMessagesApi';
 import { TableScrollRegion } from '../TableScrollRegion';
+import { TableHeader } from '../TableHeader';
 
 const statusMap: Record<ScheduledMessage['status'], { icon: IconType; label: string }> = {
     pending: { icon: IoIosTimer, label: 'Pending' },
@@ -46,16 +47,7 @@ export const ScheduledMessagesTable = ({
     <TableScrollRegion label='Scheduled messages table'>
         <Table>
             <Table.Caption>Scheduled messages and their delivery status</Table.Caption>
-            <Table.Thead>
-                <Table.Tr>
-                    <Table.Th>Status</Table.Th>
-                    <Table.Th>Method</Table.Th>
-                    <Table.Th>Message</Table.Th>
-                    <Table.Th>Scheduled For</Table.Th>
-                    <Table.Th>Schedule Type</Table.Th>
-                    <Table.Th>Actions</Table.Th>
-                </Table.Tr>
-            </Table.Thead>
+            <TableHeader columns={['Status', 'Method', 'Message', 'Scheduled For', 'Schedule Type', 'Actions']} />
             <Table.Tbody>
                 {messages.map(item => {
                     const status = statusMap[item.status];

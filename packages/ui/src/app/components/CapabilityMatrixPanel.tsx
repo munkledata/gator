@@ -8,6 +8,7 @@ import type {
 import { useCapabilityMatrix } from '../capabilities';
 import { SectionTitle } from './PageHeading';
 import { TableScrollRegion } from './TableScrollRegion';
+import { TableHeader } from './TableHeader';
 
 const STATUS_LABELS: Record<AdminCapabilityStatus, string> = {
     implemented: 'Implemented',
@@ -94,17 +95,15 @@ export const CapabilityMatrixPanel = (): React.JSX.Element => {
                     </Group>
                     <TableScrollRegion label='Capability matrix table'>
                         <Table striped highlightOnHover withTableBorder miw={980}>
-                            <Table.Thead>
-                                <Table.Tr>
-                                    <Table.Th>Capability</Table.Th>
-                                    <Table.Th>Maturity</Table.Th>
-                                    <Table.Th>Snapshot availability</Table.Th>
-                                    <Table.Th>Transport</Table.Th>
-                                    <Table.Th>Listener scope</Table.Th>
-                                    <Table.Th>Architecture / mode</Table.Th>
-                                    <Table.Th>Live validation</Table.Th>
-                                </Table.Tr>
-                            </Table.Thead>
+                            <TableHeader columns={[
+                                'Capability',
+                                'Maturity',
+                                'Snapshot availability',
+                                'Transport',
+                                'Listener scope',
+                                'Architecture / mode',
+                                'Live validation'
+                            ]} />
                             <Table.Tbody>
                                 {matrix.capabilities.map(capability => (
                                     <Table.Tr key={capability.id}>

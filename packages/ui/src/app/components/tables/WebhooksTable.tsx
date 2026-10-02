@@ -5,6 +5,7 @@ import { AiOutlineEdit, FiTrash } from 'app/components/UiIcon';
 import type { WebhookItem } from '../../utils/WebhooksApi';
 import { webhookEventValueToLabel } from '../../utils/GenericUtils';
 import { TableScrollRegion } from '../TableScrollRegion';
+import { TableHeader } from '../TableHeader';
 
 export const WebhooksTable = ({
     webhooks,
@@ -20,15 +21,7 @@ export const WebhooksTable = ({
             <Table.Caption>
                 These callbacks receive Gator events. Last Used is approximate and does not prove receipt.
             </Table.Caption>
-            <Table.Thead>
-                <Table.Tr>
-                    <Table.Th>URL</Table.Th>
-                    <Table.Th>Event Subscriptions</Table.Th>
-                    <Table.Th>Signing Secret</Table.Th>
-                    <Table.Th>Last Used</Table.Th>
-                    <Table.Th>Actions</Table.Th>
-                </Table.Tr>
-            </Table.Thead>
+            <TableHeader columns={['URL', 'Event Subscriptions', 'Signing Secret', 'Last Used', 'Actions']} />
             <Table.Tbody>
                 {webhooks.map(item => (
                     <Table.Tr key={item.id}>

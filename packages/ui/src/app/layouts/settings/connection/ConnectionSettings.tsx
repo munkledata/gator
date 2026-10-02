@@ -1,15 +1,6 @@
 import React, { useId, useState } from 'react';
-import {
-    Divider,
-    Stack,
-    Text,
-    Box,
-    Flex,
-    Button,
-    ActionIcon,
-    Popover,
-} from '@mantine/core';
-import { AiOutlineInfoCircle } from 'app/components/UiIcon';
+import { InfoPopover } from '../../../components/InfoPopover';
+import { Divider, Stack, Text, Box, Flex, Button } from '@mantine/core';
 import { useAppSelector } from '../../../hooks';
 import { ProxySetupField } from '../../../components/fields/ProxySetupField';
 import { ServerPasswordField } from '../../../components/fields/ServerPasswordField';
@@ -30,26 +21,9 @@ export const ConnectionSettings = (): React.JSX.Element => {
         <Stack p={20}>
             <Flex direction='row' justify='flex-start' align='center'>
                 <SectionTitle>Connection Settings</SectionTitle>
-                <Popover withArrow>
-                    <Popover.Target>
-                        <ActionIcon
-                            type='button'
-                            variant='subtle'
-                            ml={8}
-                            aria-label='About connection settings'
-                        >
-                            <AiOutlineInfoCircle aria-hidden='true' focusable='false' />
-                        </ActionIcon>
-                    </Popover.Target>
-                    <Popover.Dropdown>
-                        <Text fw={600} mb="xs">Information</Text>
-                        <Box>
-                            <Text>
-                                These settings will determine how your clients will connect to the server
-                            </Text>
-                        </Box>
-                    </Popover.Dropdown>
-                </Popover>
+                <InfoPopover label='About connection settings' iconFocusable='false'>
+                    These settings will determine how your clients will connect to the server
+                </InfoPopover>
             </Flex>
             <Divider orientation='horizontal' />
             <Box style={{ flex: 1 }} />

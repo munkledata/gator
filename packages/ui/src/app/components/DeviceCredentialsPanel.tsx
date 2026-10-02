@@ -23,6 +23,7 @@ import {
 import { copyToClipboard } from '../utils/GenericUtils';
 import { showErrorToast, showSuccessToast } from '../utils/ToastUtils';
 import { TableScrollRegion } from './TableScrollRegion';
+import { TableHeader } from './TableHeader';
 import { SectionTitle } from './PageHeading';
 
 const LOAD_ERROR = 'Failed to load paired-client credentials.';
@@ -209,16 +210,7 @@ export const DeviceCredentialsPanel = (): React.JSX.Element => {
                 <TableScrollRegion label='Paired client credentials table'>
                     <Table>
                         <Table.Caption>Locally approved, revocable client credentials</Table.Caption>
-                        <Table.Thead>
-                            <Table.Tr>
-                                <Table.Th>Name</Table.Th>
-                                <Table.Th>Device ID</Table.Th>
-                                <Table.Th>Access</Table.Th>
-                                <Table.Th>Last used</Table.Th>
-                                <Table.Th>Status</Table.Th>
-                                <Table.Th>Action</Table.Th>
-                            </Table.Tr>
-                        </Table.Thead>
+                        <TableHeader columns={['Name', 'Device ID', 'Access', 'Last used', 'Status', 'Action']} />
                         <Table.Tbody>
                             {credentials.map(credential => (
                                 <Table.Tr key={credential.id}>

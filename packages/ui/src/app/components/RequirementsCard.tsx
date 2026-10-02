@@ -1,13 +1,7 @@
 import React from 'react';
-import {
-    ActionIcon,
-    Box,
-    Group,
-    List,
-    Popover,
-    Text
-} from '@mantine/core';
-import { AiOutlineInfoCircle, BiRefresh } from 'app/components/UiIcon';
+import { InfoPopover } from './InfoPopover';
+import { ActionIcon, Box, Group, List, Text } from '@mantine/core';
+import { BiRefresh } from 'app/components/UiIcon';
 
 interface RuntimeCardFrameProps {
     title: string;
@@ -152,24 +146,9 @@ export const RequirementsCard = ({
                     />
                     {!item.pass ? (
                         <>
-                            <Popover withArrow>
-                                <Popover.Target>
-                                    <ActionIcon
-                                        type='button'
-                                        ml={8}
-                                        variant='subtle'
-                                        aria-label={`How to fix ${item.name}`}
-                                    >
-                                        <AiOutlineInfoCircle aria-hidden={true} focusable={iconFocusable} />
-                                    </ActionIcon>
-                                </Popover.Target>
-                                <Popover.Dropdown>
-                                    <Text fw={600} mb='xs'>How to Fix</Text>
-                                    <Box>
-                                        <Text>{item.solution ?? solutionFallback}</Text>
-                                    </Box>
-                                </Popover.Dropdown>
-                            </Popover>
+                            <InfoPopover label={`How to fix ${item.name}`} title="How to Fix" iconFocusable={iconFocusable}>
+                                {item.solution ?? solutionFallback}
+                            </InfoPopover>
                             {renderAction?.(item)}
                         </>
                     ) : null}

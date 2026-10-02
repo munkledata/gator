@@ -14,6 +14,7 @@ import {
 } from 'app/components/UiIcon';
 import { NotificationItem } from '../../slices/NotificationsSlice';
 import { TableScrollRegion } from '../TableScrollRegion';
+import { TableHeader } from '../TableHeader';
 
 const AlertTypeIcon: NodeJS.Dict<IconType> = {
     warn: AiOutlineWarning,
@@ -35,13 +36,7 @@ export const NotificationsTable = ({ notifications }: { notifications: Array<Not
                     Alerts record warnings, errors, and recovery information from the server.
                     Review them when troubleshooting; recurring or unresolved errors may need attention.
                 </Table.Caption>
-                <Table.Thead>
-                    <Table.Tr>
-                        <Table.Th>Type</Table.Th>
-                        <Table.Th>Notification</Table.Th>
-                        <Table.Th>Time / Read</Table.Th>
-                    </Table.Tr>
-                </Table.Thead>
+                <TableHeader columns={['Type', 'Notification', 'Time / Read']} />
                 <Table.Tbody>
                     {notifications.map(item => {
                         const AlertIcon = AlertTypeIcon[item.type] ?? AiOutlineWarning;

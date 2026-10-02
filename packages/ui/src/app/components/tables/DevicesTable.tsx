@@ -3,6 +3,7 @@ import { ActionIcon, Table, Tooltip } from '@mantine/core';
 import { FiTrash } from 'app/components/UiIcon';
 import type { DeviceItem } from '../../slices/DevicesSlice';
 import { TableScrollRegion } from '../TableScrollRegion';
+import { TableHeader } from '../TableHeader';
 
 
 interface DevicesTableProps {
@@ -20,16 +21,7 @@ export const DevicesTable = ({
         <TableScrollRegion label='Devices table'>
             <Table>
                 <Table.Caption>Devices registered for push notifications</Table.Caption>
-                <Table.Thead>
-                    <Table.Tr>
-                        <Table.Th>Name</Table.Th>
-                        <Table.Th>ID</Table.Th>
-                        <Table.Th>Provider</Table.Th>
-                        <Table.Th>Registered</Table.Th>
-                        <Table.Th>Last Active</Table.Th>
-                        <Table.Th>Actions</Table.Th>
-                    </Table.Tr>
-                </Table.Thead>
+                <TableHeader columns={['Name', 'ID', 'Provider', 'Registered', 'Last Active', 'Actions']} />
                 <Table.Tbody>
                     {devices.map(item => (
                         <Table.Tr key={item.id}>

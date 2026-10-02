@@ -1,24 +1,7 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import {
-    Box,
-    Divider,
-    Flex,
-    Stack,
-    Text,
-    Popover,
-    Loader,
-    TextInput,
-    Menu,
-    Button,
-    ActionIcon
-} from '@mantine/core';
-import {
-    AiOutlineInfoCircle,
-    AiOutlineSearch,
-    BiRefresh,
-    BsChevronDown,
-    BsUnlockFill
-} from 'app/components/UiIcon';
+import { InfoPopover } from '../../components/InfoPopover';
+import { Box, Divider, Flex, Stack, Text, Loader, TextInput, Menu, Button } from '@mantine/core';
+import { AiOutlineSearch, BiRefresh, BsChevronDown, BsUnlockFill } from 'app/components/UiIcon';
 import { ApiError, isAdminRouteBridgeAvailable } from 'lib/apiClient';
 import { ContactItem, ContactsTable } from 'app/components/tables/ContactsTable';
 import { showErrorToast, showSuccessToast } from 'app/utils/ToastUtils';
@@ -366,28 +349,11 @@ export const ContactsLayout = (): React.JSX.Element => {
             <Stack p={20}>
                 <Flex direction='row' justify='flex-start' align='center'>
                     <SectionTitle>Contacts ({filteredContacts.length})</SectionTitle>
-                    <Popover withArrow>
-                        <Popover.Target>
-                            <ActionIcon
-                                type='button'
-                                variant='subtle'
-                                ml={8}
-                                aria-label='About contacts'
-                            >
-                                <AiOutlineInfoCircle aria-hidden='true' focusable='false' />
-                            </ActionIcon>
-                        </Popover.Target>
-                        <Popover.Dropdown>
-                            <Text fw={600} mb="xs">Information</Text>
-                            <Box>
-                                <Text>
-                                    These are the contacts on your macOS device that Gator knows about,
-                                    and will serve to any clients that want to know about them. Gator reads
-                                    your Mac's Address Book — it does not modify it.
-                                </Text>
-                            </Box>
-                        </Popover.Dropdown>
-                    </Popover>
+                    <InfoPopover label='About contacts' iconFocusable='false'>
+                        These are the contacts on your macOS device that Gator knows about,
+                        and will serve to any clients that want to know about them. Gator reads
+                        your Mac's Address Book — it does not modify it.
+                    </InfoPopover>
                 </Flex>
                 <Divider orientation='horizontal' />
                 <Flex direction='row' justify='flex-end' align='center' pt={12}>
