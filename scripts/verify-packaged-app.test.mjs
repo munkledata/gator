@@ -1505,6 +1505,77 @@ test("packaging smoke rejects broken Vite chunk relationships", () => {
     );
 });
 
+for (const scenario of [
+    { name: "accepts shared and transitive assets without lazy-only assets" },
+    {
+        name: "rejects a missing transitive stylesheet",
+        remove: '<link rel="stylesheet" href="./assets/shared.css">',
+        error: /UI stylesheets do not match the Vite index entry/
+    },
+    {
+        name: "rejects an extra lazy-only stylesheet",
+        add: '<link rel="stylesheet" href="./assets/lazy.css">',
+        error: /UI stylesheets do not match the Vite index entry/
+    },
+    {
+        name: "rejects a missing transitive preload",
+        remove: '<link rel="modulepreload" href="./assets/shared.js">',
+        error: /UI module preloads do not match the Vite index entry imports/
+    },
+    {
+        name: "rejects an extra lazy-only preload",
+        add: '<link rel="modulepreload" href="./assets/lazy.js">',
+        error: /UI module preloads do not match the Vite index entry imports/
+    }
+]) {
+    test(`packaging smoke Vite static imports ${scenario.name}`, () => {
+        const { root, app } = fakePackage();
+        const uiRoot = path.join(app, "Contents/Resources/ui");
+        const manifestPath = path.join(uiRoot, ".vite/manifest.json");
+        const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
+        manifest["index.html"].imports.push("_theme.js");
+        manifest["index.html"].dynamicImports = ["lazy.tsx"];
+        manifest["_runtime.js"].imports = ["_shared.js"];
+        manifest["_theme.js"] = {
+            file: "assets/theme.js",
+            imports: ["_shared.js"],
+            css: ["assets/theme.css"]
+        };
+        manifest["_shared.js"] = {
+            file: "assets/shared.js",
+            imports: ["_runtime.js"],
+            css: ["assets/shared.css"]
+        };
+        manifest["lazy.tsx"] = {
+            file: "assets/lazy.js",
+            isDynamicEntry: true,
+            css: ["assets/lazy.css"]
+        };
+        for (const asset of ["theme.js", "theme.css", "shared.js", "shared.css", "lazy.js", "lazy.css"]) {
+            fs.writeFileSync(path.join(uiRoot, "assets", asset), "fixture");
+        }
+        fs.writeFileSync(manifestPath, JSON.stringify(manifest));
+        const index = path.join(uiRoot, "index.html");
+        let html = fs.readFileSync(index, "utf8").replace(
+            "</head>",
+            `<link rel="modulepreload" href="./assets/theme.js">
+<link rel="modulepreload" href="./assets/shared.js">
+<link rel="stylesheet" href="./assets/theme.css">
+<link rel="stylesheet" href="./assets/shared.css">
+</head>`
+        );
+        if (scenario.remove) html = html.replace(scenario.remove, "");
+        if (scenario.add) html = html.replace("</head>", `${scenario.add}</head>`);
+        fs.writeFileSync(index, html);
+
+        if (scenario.error) {
+            assert.throws(() => verifyPackagedApp(root, { run: signatureOnlyRun }), scenario.error);
+        } else {
+            assert.equal(verifyPackagedApp(root, { run: successfulRun(app) }), app);
+        }
+    });
+}
+
 test("packaging smoke uses tag-specific HTML attributes", () => {
     const scriptFixture = fakePackage();
     const scriptIndex = path.join(scriptFixture.app, "Contents/Resources/ui/index.html");
