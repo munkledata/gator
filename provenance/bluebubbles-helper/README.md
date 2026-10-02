@@ -1,8 +1,8 @@
 # BlueBubbles helper source checkpoint
 
 This directory preserves the complete Git history used to build each admitted Messages helper. The
-current checkpoint is revision `859636d6c9c6a1da42946e837705c5dbd2147f8d`, with tree
-`66d11eda9a5c30cc71fdf2477b6c5b89c9e42bfa`, a reviewed local
+current checkpoint is revision `49514a1c4b4b1b273c0a3eab3bb329e8ed769465`, with tree
+`1ab82c190972f040b561c319bbd27888ef6481a3`, a reviewed local
 continuation of the historical upstream repository that is not published on its remote. The earlier
 `872669801fc4e4acf6b5ef4ffbd50f5c25164e68`, `a0b83cc051b91e2a9b5e749c564868f3ab2b4dd0`,
 `7da713b76339577ffbdb1971fe288375a9cae5c8`,
@@ -18,12 +18,62 @@ continuation of the historical upstream repository that is not published on its 
 `89786f33baa44fb0dd15e842da4e3744917b3943`,
 `e170955671645837ea6da13ead3e41d7fa485845`,
 `b34360eb625d6aa5aca67154e2e2bd21d85885e4`,
-`6ac7253597044d556feed0872971e98ff000be43`, and
-`6476f6877f6be1af4e1c752ad9630a95f7fc56ea`
+`6ac7253597044d556feed0872971e98ff000be43`,
+`6476f6877f6be1af4e1c752ad9630a95f7fc56ea`,
+`859636d6c9c6a1da42946e837705c5dbd2147f8d`, and
+`c4741a5b84db6de8b67902b47d53fab72b7f9b26`
 checkpoints remain here as recoverable history. Their revision-named bundles remain covered by the
 repository's Git LFS policy.
 
-The current Messages continuation is
+## Current plain-text identity checkpoint — 2026-09-29
+
+The new complete bundle is
+`bluebubbles-helper-49514a1c4b4b1b273c0a3eab3bb329e8ed769465.bundle`, SHA-256
+`170472340e6e59f77cba24c3e137f33da1f4e18d6ce2ada818f7b6dbe95e325c`.
+`git bundle verify` confirms complete `master` history. The only new native action is
+`send-narrow-plain-message`: exact `{chatGuid,message}`, bounded unstyled text, a proven existing
+one-to-one iMessage chat, one dispatch, and the actual native object's canonical UUID acknowledgement.
+Explicit not-dispatched and outcome-unknown responses prevent blind replay or fallback.
+The existing validator passed 200 checks, with zero failures; 23 relevant selectors resolved.
+Independent review, the Messages-only Release build, Apple Development signature verification,
+and 12 focused existing artifact admission checks passed. No FaceTime helper was built or admitted.
+The local Mac package built at `2026-09-30T00:06:23Z` passed full package verification and strict
+app-signature verification; its manifest SHA-256 is
+`a445cc69e1f08b76e4e702aaec3eea1218063a10452563c2e6a04633907e0d3e`.
+The package is installed in `/Applications/Gator.app`; strict app seal and 486-file/link copy
+equivalence passed. The previous app and stopped state are preserved privately under
+`plain-identity-20260929.SNAbYhzN`, as recorded in the operator runbook; all nine copied SQLite stores
+passed immutable read-only `quick_check`. Fresh Messages authenticated this exact helper and both
+refreshed helper/injector health reporters are HEALTHY. Matching Samsung acceptance remains open.
+
+## Preceding Unsend checkpoint
+
+The preceding Messages continuation is
+`c4741a5b84db6de8b67902b47d53fab72b7f9b26` on helper `master`. Its complete bundle is
+`bluebubbles-helper-c4741a5b84db6de8b67902b47d53fab72b7f9b26.bundle`, SHA-256
+`d182fa0d53de19addad6f63ea0e3c23724c1eb7c56645a6c5b2cffefe48dde9a`. This replacement
+repairs narrow Unsend's macOS 27 edit-history check: both supported getters must exist, the previous
+edit count must be zero, and the part must not be edited. It preserves all other eligibility checks,
+one-shot dispatch, and non-retryable post-dispatch uncertainty. Release diagnostics contain only
+constant stage/outcome strings, never message data, identifiers, or exceptions. The existing
+validation harness passed 186 checks with zero failures, and both new runtime selectors resolved.
+Source review, the Messages-only build, Apple Development signature, admission review, and local
+Gator package verification passed. At that checkpoint this exact helper was installed in
+`/Applications/Gator.app` and authenticated with fresh Messages; both the injector and
+availability-helper health reporters were healthy. Strict app-signature verification passed,
+and the installed copy matched all 893 package
+files with manifest SHA-256 `8e76138f86dfb9636f04054c9ae9110329de981a731c8fc7c13cbf9b9363c849`.
+The local Gator 2.0.15 package was built at `2026-09-29T21:07:29Z` from server base
+`75537204bfe72da8740ad09544d9dc156bc77017` with `sourceDirty: true`, Node 24.19.0,
+npm 11.19.0, and Electron 42.10.1. These are local dirty-source checks, not clean-release evidence.
+At this original checkpoint the fresh Mac/Samsung Unsend check had not run. The later server-only
+correction and positive narrow Unsend/cold-reopen acceptance are recorded in the root post-remediation
+plan; those later results do not claim live acceptance of the new `49514a1...` artifact. At the replacement
+checkpoint, local/public ping returned HTTP 200, but overall readiness was NOT READY because of
+unrelated degraded/unhealthy RCS readiness. No FaceTime artifact or broader mutation surface is
+admitted.
+
+The preceding Messages continuation is
 `859636d6c9c6a1da42946e837705c5dbd2147f8d` on helper `master`. Its complete bundle is
 `bluebubbles-helper-859636d6c9c6a1da42946e837705c5dbd2147f8d.bundle`, SHA-256
 `bd715aa663982fe0692a0983103e2454a58f856f23d059734f641481de45dd1e`. `git bundle verify`
@@ -39,11 +89,17 @@ intentional socket closes from entering an uncontrolled reconnect loop. The leav
 command intentionally reports every post-invocation result as outcome-unknown because Apple's void
 private method provides no reliable immediate success proof. It also preserves the dedicated narrow
 formatted-message and exact-chat whole-message deletion commands described below. These commands are
-present in the exact built, Apple Development-signed, manifest-pinned, repository-admitted artifact.
-Their production source gates are enabled. Package verification is a separate check and does not by
-itself establish installation, helper loading, or live acceptance for this replacement.
+present in that built, Apple Development-signed, manifest-pinned, repository-admitted artifact.
+Its signed SHA-256 is `0bc83bca0fc4e151d75ebe8e8f900762d013b7a5f4e45ea70232f7c252ad2c12`,
+size 599808 bytes, and Mach-O UUID `C54106B6-11E2-30AC-9816-DC0FB009779E`; its unsigned SHA-256 is
+`df29c44fa276c7802a06d9971d3ccb066fbd33b2b136fd7172e1dc6f102dafb9`. That artifact was
+packaged, installed, and authenticated on the local Mac. Local Mac/Samsung Play v79 checks accepted
+edit, effects, whole-message deletion, formatted server sync, and current-location delivery/rendering,
+as recorded in the [dated device checkpoint](../../POST_REMEDIATION_PLAN_2026-09-18.md).
+Unsend was rejected before dispatch and prompted the current repair. These historical passes do not
+establish packaging, installation, or live Unsend behavior for the new artifact.
 
-The preceding admitted Messages checkpoint was `6ac7253597044d556feed0872971e98ff000be43`.
+An earlier admitted Messages checkpoint was `6ac7253597044d556feed0872971e98ff000be43`.
 Its complete bundle, `bluebubbles-helper-6ac7253597044d556feed0872971e98ff000be43.bundle`, has
 SHA-256 `694c25944d930890083188d6fe7fc132d998f027cf178bdc1a8481cc707d1bab`. Its unsigned helper had
 SHA-256 `198294c75a14457695e0c102b65ce472c317f50ef5f9c9dce0ee00fa73389343`; the 580064-byte signed
@@ -115,23 +171,24 @@ the exact target, invokes deletion once, and reports success only after the exac
 longer stored; any unconfirmed post-invocation result is outcome-unknown and must not be replayed
 automatically. The focused helper validation harness passed 182/182. At that checkpoint no binary had
 been built, signed, pinned, packaged, installed, or live-tested, so its production capability remained
-false. The current `859636d...` descendant is the separately reviewed and admitted artifact; packaging,
-installation, and live deletion acceptance for that replacement remain pending.
+false. Its `859636d...` descendant subsequently passed local packaging, installation, and one
+disposable-message deletion check. Those are historical checks, not acceptance of the current
+replacement.
 
 The native binary manifest pins the bundle path and signed binary SHA-256
-`0bc83bca0fc4e151d75ebe8e8f900762d013b7a5f4e45ea70232f7c252ad2c12`. The complete
-source bundle has SHA-256 `bd715aa663982fe0692a0983103e2454a58f856f23d059734f641481de45dd1e`.
+`4e7a8f51ca22cd3b6c8c6b9af26db0e24f4e31cf9d262a119fcad17895a490f3`. The complete
+source bundle has SHA-256 `170472340e6e59f77cba24c3e137f33da1f4e18d6ce2ada818f7b6dbe95e325c`.
 To inspect the exact source without network access:
 
 ```sh
 git clone --branch master --single-branch \
-  bluebubbles-helper-859636d6c9c6a1da42946e837705c5dbd2147f8d.bundle helper-source
+  bluebubbles-helper-49514a1c4b4b1b273c0a3eab3bb329e8ed769465.bundle helper-source
 git -C helper-source rev-parse HEAD
 ```
 
-The final command must print `859636d6c9c6a1da42946e837705c5dbd2147f8d`. The unsigned helper has
-SHA-256 `df29c44fa276c7802a06d9971d3ccb066fbd33b2b136fd7172e1dc6f102dafb9`; the signed
-artifact is 599808 bytes with Mach-O UUID `C54106B6-11E2-30AC-9816-DC0FB009779E`. The daemon supplies
+The final command must print `49514a1c4b4b1b273c0a3eab3bb329e8ed769465`. The unsigned helper has
+SHA-256 `708c8be1dadf8b2742301cb2ec45593a199fa176bd8186b5ea2544aefa309a1d`; the signed
+artifact is 601520 bytes with Mach-O UUID `9FE4D0CE-0A7A-3343-AEC2-8A3E5EBF497C`. The daemon supplies
 file descriptor 4 as exact ASCII `48-lowercase-hex-secret:canonical-decimal-launcherPID`. The helper still
 checks the Unix-socket peer PID and effective user ID, but compares that peer PID with the inherited
 launcher PID rather than calling `getppid()`, which the Messages sandbox denies on macOS 27. The
@@ -177,8 +234,10 @@ noncanonical coordinates, renamed or linked files, and generic attachment option
 the Messages send call are explicitly retryable; a missing acknowledgement after that boundary is
 outcome-unknown and cannot be blindly replayed. The acknowledgement reads the exact submitted
 message object rather than the chat-wide last message, avoiding a concurrent-send mix-up. Source,
-validator, build, signature, and repository-admission checks pass; live Mac/Samsung delivery remains
-pending.
+validator, build, signature, and repository-admission checks passed for the preceding artifact, whose
+local Mac/Samsung Play v79 delivery and live-card rendering checks subsequently passed. The new
+replacement passed packaging, installation, and authenticated loading separately; no new phone check
+has run against it.
 
 Earlier checkpoints added the dedicated `edit-narrow-message` and
 `unsend-narrow-message` commands. Both require exact part zero of an eligible, owner-sent,
@@ -188,13 +247,15 @@ conservative fifteen-minute window; unsend uses a conservative two-minute age li
 require their selector before dispatch and return the exact target GUID only after the selector
 returns. A failure after invocation is reported as a distinct non-retryable outcome-unknown result.
 The legacy generic edit and unsend paths remain
-unadmitted and disconnected from Gator. Their source, focused validator, full workspace build,
-signature, and repository-admission checks passed; live Mac/Samsung edit and unsend acceptance remains
-pending. The current checkpoint also carries the independently gated
+unadmitted and disconnected from Gator. The preceding artifact passed live local Mac/Samsung Play v79
+edit acceptance, but Unsend was rejected before dispatch. The later `c4741a5...` history repair and
+server-only correction passed narrow Unsend and cold-reopen acceptance, as recorded in the root
+post-remediation plan. The current `49514a1...` descendant retains those guards and needs its own
+matching ordinary-send/reopen/Unsend check. It also carries the independently gated
 `send-narrow-formatted-message` and `delete-narrow-whole-message` commands. Their source gates are
-enabled; installation and live Mac/Samsung acceptance remain pending, and package verification alone
-cannot satisfy those gates. Broad generic Messages mutations, general helper events, and FaceTime
-remain disabled.
+enabled; the preceding artifact's formatted-sync and deletion checks passed, but those passes are not
+new-artifact live evidence. Package verification alone cannot satisfy live gates.
+Broad generic Messages mutations, general helper events, and FaceTime remain disabled.
 
 The earlier source-only checkpoint, `e170955671645837ea6da13ead3e41d7fa485845`, hardened read/unread
 acknowledgements and remains retained in the complete

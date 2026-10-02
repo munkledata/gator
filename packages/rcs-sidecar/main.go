@@ -18,6 +18,7 @@ package main
 import (
 	"context"
 	"errors"
+	"io"
 	"net"
 	"net/http"
 	"os"
@@ -40,13 +41,35 @@ import (
 //	BBD_RCS_PING_MINUTES libgm liveness-ping cadence in minutes (optional; libgm's own
 //	                     default of 1 applies when absent/invalid). Must be 1..239 —
 //	                     libgm silently ignores anything outside [1min, 4h).
+//	BBD_RCS_PARENT_LIFETIME stdin-eof opts into exiting when the supervisor's stdin
+//	                     pipe closes; absent/other values leave standalone use unchanged.
 const (
-	envPort        = "BBD_RCS_PORT"
-	envSecret      = "BBD_RCS_SECRET"
-	envSessionFile = "BBD_RCS_SESSION_FILE"
-	envLogLevel    = "BBD_RCS_LOG_LEVEL"
-	envPingMinutes = "BBD_RCS_PING_MINUTES"
+	envPort           = "BBD_RCS_PORT"
+	envSecret         = "BBD_RCS_SECRET"
+	envSessionFile    = "BBD_RCS_SESSION_FILE"
+	envLogLevel       = "BBD_RCS_LOG_LEVEL"
+	envPingMinutes    = "BBD_RCS_PING_MINUTES"
+	envParentLifetime = "BBD_RCS_PARENT_LIFETIME"
+	parentLossTimeout = 3 * time.Second
 )
+
+// watchParentLifetime does nothing unless the supervisor explicitly owns stdin as a lifetime
+// pipe. EOF and read failure both mean that ownership is gone. The independent timer starts
+// before cleanup, so a stuck startup, handler join, or bridge shutdown cannot leave an orphan.
+func watchParentLifetime(mode string, parent io.Reader, timeout time.Duration, cleanup func(), exit func(int)) {
+	if mode != "stdin-eof" {
+		return
+	}
+	go func() {
+		_, _ = io.Copy(io.Discard, parent)
+		var exitOnce sync.Once
+		finish := func(code int) { exitOnce.Do(func() { exit(code) }) }
+		timer := time.AfterFunc(timeout, func() { finish(1) })
+		cleanup()
+		timer.Stop()
+		finish(0)
+	}()
+}
 
 // shutdownAdmissionHandler closes application admission before http.Server shutdown and exposes
 // an exact join for every handler that crossed that boundary. The server's own connection drain is
@@ -170,6 +193,20 @@ func main() {
 		// No global write timeout: GET /events is a long-lived stream.
 	}
 	httpSrv.RegisterOnShutdown(cancelRequests)
+
+	// Arm before bridge.Start(), which can wait on Google or session work. Retain the listener
+	// as a cross-process fence until bridge teardown finishes: a replacement must not bind and
+	// open the same session while this child is still saving it. The independent exit deadline
+	// bounds that fence if any drain hangs. No parent-loss logging into the dead parent pipes.
+	watchParentLifetime(os.Getenv(envParentLifetime), os.Stdin, parentLossTimeout, func() {
+		zerolog.SetGlobalLevel(zerolog.Disabled)
+		handlersDrained := handler.closeAdmission()
+		cancelRequests()
+		<-handlersDrained
+		bridge.Shutdown()
+		_ = httpSrv.Close()
+		_ = ln.Close()
+	}, os.Exit)
 
 	serveErr := make(chan error, 1)
 	go func() {
