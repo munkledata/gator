@@ -1826,6 +1826,17 @@ function verifyUiAssets(app) {
     const entry = manifest["index.html"];
     assert.equal(entry.src, "index.html", "packaged Vite index entry must identify index.html as its source");
 
+    // Vite links CSS and preloads from the entire static import graph, not only the entry.
+    // Lazy imports remain validated above but must not widen the index's allowed asset set.
+    const importedKeys = new Set();
+    const pendingImports = [...(entry.imports ?? [])];
+    while (pendingImports.length > 0) {
+        const key = pendingImports.pop();
+        if (importedKeys.has(key)) continue;
+        importedKeys.add(key);
+        pendingImports.push(...(manifest[key].imports ?? []));
+    }
+    const entryCss = [...(entry.css ?? []), ...[...importedKeys].flatMap(key => manifest[key].css ?? [])];
     const resolveManifestReference = reference => resolveUiAssetReference(reference, "packaged Vite index entry");
     const resolveHtmlReferences = values =>
         [...new Set(values.map(value => resolveUiAssetReference(value, "packaged UI index")))].sort();
@@ -1836,12 +1847,12 @@ function verifyUiAssets(app) {
     );
     assert.deepEqual(
         resolveHtmlReferences(stylesheets),
-        [...new Set((entry.css ?? []).map(resolveManifestReference))].sort(),
+        [...new Set(entryCss.map(resolveManifestReference))].sort(),
         "packaged UI stylesheets do not match the Vite index entry"
     );
     assert.deepEqual(
         resolveHtmlReferences(modulePreloads),
-        [...new Set((entry.imports ?? []).map(key => resolveManifestReference(manifest[key].file)))].sort(),
+        [...new Set([...importedKeys].map(key => resolveManifestReference(manifest[key].file)))].sort(),
         "packaged UI module preloads do not match the Vite index entry imports"
     );
 }
