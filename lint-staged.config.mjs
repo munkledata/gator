@@ -26,12 +26,10 @@ export const WORKSPACE_LINT_SPECS = Object.freeze([
     }
 ]);
 
-function shellQuote(value) {
-    return `'${value.replaceAll("'", `'"'"'`)}'`;
-}
-
-/** Build one non-mutating ESLint command containing only lint-staged's matched files. */
-export function workspaceLintCommand({ repositoryRoot, workspace, files }) {
+export function resolveWorkspaceLintFiles({ repositoryRoot, workspace, files }) {
+    if (!WORKSPACE_LINT_SPECS.some(spec => spec.workspace === workspace)) {
+        throw new Error(`unknown lint workspace: ${workspace}`);
+    }
     const workspaceRoot = path.resolve(repositoryRoot, workspace);
     const relativeFiles = files.map(file => {
         const absoluteFile = path.resolve(repositoryRoot, file);
@@ -49,10 +47,14 @@ export function workspaceLintCommand({ repositoryRoot, workspace, files }) {
 
     if (relativeFiles.length === 0) throw new Error(`lint-staged selected no files for ${workspace}`);
 
-    return [
-        `cd ${shellQuote(workspace)}`,
-        `../../node_modules/.bin/eslint -- ${relativeFiles.map(shellQuote).join(" ")}`
-    ].join(" && ");
+    return relativeFiles;
+}
+
+/** lint-staged does not run a shell. Pass filenames losslessly to an argv-only Node launcher. */
+export function workspaceLintCommand({ repositoryRoot, workspace, files }) {
+    const relativeFiles = resolveWorkspaceLintFiles({ repositoryRoot, workspace, files });
+    const payload = Buffer.from(JSON.stringify({ workspace, files: relativeFiles })).toString("base64url");
+    return `node scripts/lint-staged-workspace.mjs ${payload}`;
 }
 
 export function createLintStagedConfig(repositoryRoot = DEFAULT_REPOSITORY_ROOT) {

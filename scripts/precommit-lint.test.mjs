@@ -40,13 +40,11 @@ test("the root hook selects only staged code files and only runs non-mutating wo
     for (const { pattern, workspace } of WORKSPACE_LINT_SPECS) {
         const files = examples.get(workspace).map(file => path.join(repositoryRoot, workspace, file));
         const command = config[pattern](files);
-        assert.equal(
-            command,
-            `cd '${workspace}' && ../../node_modules/.bin/eslint -- ${examples
-                .get(workspace)
-                .map(file => `'${file}'`)
-                .join(" ")}`
-        );
+        assert.match(command, /^node scripts\/lint-staged-workspace\.mjs [A-Za-z0-9_-]+$/);
+        assert.deepEqual(JSON.parse(Buffer.from(command.split(" ").at(-1), "base64url").toString("utf8")), {
+            workspace,
+            files: examples.get(workspace)
+        });
         assert.doesNotMatch(command, /\bprettier\b|--fix\b|\bnpm\s+(?:test|run\s+build)\b/);
     }
 
@@ -85,6 +83,10 @@ test("lint-staged leaves an unstaged sentinel and the user's real index untouche
     temporaryRoots.push(temporaryRoot);
 
     fs.symlinkSync(path.join(repositoryRoot, "node_modules"), path.join(temporaryRoot, "node_modules"), "dir");
+    fs.mkdirSync(path.join(temporaryRoot, "scripts"));
+    for (const file of ["lint-staged.config.mjs", "scripts/lint-staged-workspace.mjs"]) {
+        fs.copyFileSync(path.join(repositoryRoot, file), path.join(temporaryRoot, file));
+    }
     fs.writeFileSync(path.join(temporaryRoot, ".gitignore"), "node_modules/\n");
     fs.copyFileSync(path.join(repositoryRoot, "tsconfig.base.json"), path.join(temporaryRoot, "tsconfig.base.json"));
     fs.mkdirSync(path.join(temporaryRoot, "config/eslint"), { recursive: true });
@@ -113,7 +115,7 @@ test("lint-staged leaves an unstaged sentinel and the user's real index untouche
             path.join(repositoryRoot, "packages", fixture.name, "tsconfig.json"),
             path.join(fixtureRoot, "tsconfig.json")
         );
-        const stagedFile = path.join(sourceRoot, "staged.ts");
+        const stagedFile = path.join(sourceRoot, fixture.name === "protocol" ? "staged 'quoted' file.ts" : "staged.ts");
         fs.writeFileSync(stagedFile, "export const staged = 1;\n");
         stagedFiles.push(stagedFile);
     }
@@ -162,4 +164,25 @@ test("lint-staged leaves an unstaged sentinel and the user's real index untouche
         stagedFiles.map(file => path.relative(temporaryRoot, file)).sort()
     );
     assert.equal(runGit(temporaryRoot, ["diff", "--name-only"]).trim(), "packages/protocol/src/unstaged-sentinel.ts");
+
+    // Success alone cannot prove ESLint actually ran: a shell-less `cd ... && eslint` silently
+    // skipped it on macOS. An invalid staged file must fail, without changing either index.
+    const invalidFile = stagedFiles[0];
+    const invalidSource = "export const staged = 2;\ndebugger;\n";
+    fs.writeFileSync(invalidFile, invalidSource);
+    runGit(temporaryRoot, ["add", path.relative(temporaryRoot, invalidFile)]);
+    const stagedBeforeFailure = runGit(temporaryRoot, ["diff", "--cached", "--binary"]);
+    const rejected = await lintStaged({
+        config: createLintStagedConfig(temporaryRoot),
+        cwd: temporaryRoot,
+        quiet: true,
+        relative: false
+    });
+    assert.equal(rejected, false, "invalid staged code must really reach ESLint");
+    assert.equal(runGit(temporaryRoot, ["diff", "--cached", "--binary"]), stagedBeforeFailure);
+    assert.equal(fs.readFileSync(invalidFile, "utf8"), invalidSource);
+    // On rejection lint-staged restores its safety backup, which may refresh mtimes. The
+    // required invariant is that staged and unstaged content is restored byte-for-byte.
+    assert.equal(fs.readFileSync(sentinelFile, "utf8"), sentinelSource);
+    assert.equal(runGit(repositoryRoot, ["diff", "--cached", "--binary", "--no-ext-diff"]), realIndexBefore);
 });
