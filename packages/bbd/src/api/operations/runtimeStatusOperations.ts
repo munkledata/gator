@@ -22,6 +22,7 @@ import type { ConfigStore } from "../../data/config-db/ConfigStore";
 import type { MacPermissions } from "../../host-platform/MacPermissions";
 import type { AutoStartMethod } from "../../host-platform/autoStart";
 import type { ChatReader } from "../../data/imessage/ChatReader";
+import type { IMessageAvailabilityRuntimeStatus } from "../../private-api/composePrivateApiRuntime";
 
 const EmptyInputSchema = z.object({}).strict();
 
@@ -36,12 +37,11 @@ export interface RuntimeStatusSnapshotDeps {
     chatReader: Pick<ChatReader, "detectImessageAccount">;
     configStore: Pick<ConfigStore, "getConfig">;
     permissions: Pick<MacPermissions, "list">;
+    messagesHelperStatus: () => IMessageAvailabilityRuntimeStatus;
 }
 
 /** Build one source of live host truth for first-class routes and retained compatibility reads. */
-export function createRuntimeStatusSnapshotService(
-    deps: RuntimeStatusSnapshotDeps
-): RuntimeStatusSnapshotReader {
+export function createRuntimeStatusSnapshotService(deps: RuntimeStatusSnapshotDeps): RuntimeStatusSnapshotReader {
     return {
         runtimeIdentity: () => ({
             computerId: deps.hostname(),
@@ -50,6 +50,7 @@ export function createRuntimeStatusSnapshotService(
         permissions: () => deps.permissions.list(),
         privateApiStatus: () => {
             const config = deps.configStore.getConfig();
+            const helper = deps.messagesHelperStatus();
             return {
                 available: false,
                 connected: false,
@@ -58,7 +59,16 @@ export function createRuntimeStatusSnapshotService(
                 ft_available: false,
                 ft_connected: false,
                 ft_enabled: config.enableFtPrivateApi,
-                ft_unavailable_reason: "trusted_helper_unavailable"
+                ft_unavailable_reason: "trusted_helper_unavailable",
+                messages_helper: {
+                    state: !helper.artifactAvailable
+                        ? "unavailable"
+                        : !helper.listening
+                          ? "not_listening"
+                          : !helper.connected
+                            ? "waiting_for_authentication"
+                            : "authenticated"
+                }
             };
         },
         privateApiRequirements: (): PrivateApiRequirementsResult => [
@@ -152,11 +162,13 @@ export function buildRuntimeStatusOperations(deps: RuntimeStatusOperationDeps): 
             input: EmptyInputSchema,
             outputSchema: privateApiRequirements.outputSchema,
             summary: "Current Private API requirements",
-            examples: [{
-                name: "helper-unavailable",
-                input: {},
-                output: PRIVATE_API_REQUIREMENTS_SUCCESS_FIXTURE
-            }],
+            examples: [
+                {
+                    name: "helper-unavailable",
+                    input: {},
+                    output: PRIVATE_API_REQUIREMENTS_SUCCESS_FIXTURE
+                }
+            ],
             handler: () => deps.snapshots.privateApiRequirements()
         }),
         defineContractOperation({
@@ -167,7 +179,7 @@ export function buildRuntimeStatusOperations(deps: RuntimeStatusOperationDeps): 
             deviceScopes: ["server:read"],
             input: EmptyInputSchema,
             outputSchema: privateApiStatus.outputSchema,
-            summary: "Current Messages and FaceTime Private API status",
+            summary: "Current reviewed Messages helper and retired all-purpose Private API status",
             examples: [{ name: "helper-unavailable", input: {}, output: PRIVATE_API_STATUS_UNAVAILABLE_FIXTURE }],
             handler: () => deps.snapshots.privateApiStatus()
         })

@@ -53,6 +53,7 @@ const COMMON_DASHBOARD_TARGETS = [
 const ROUTE_KEYBOARD_TARGETS = {
     home: [
         "button:About server information",
+        "button:Refresh Messages helper status",
         "button:Refresh status",
         "region:Service status table",
         "button:Refresh matrix",
@@ -109,6 +110,7 @@ const ROUTE_KEYBOARD_TARGETS = {
         "input:Local Port",
         "button:Save port",
         "button:TLS / HTTPS +",
+        "button:Refresh Messages helper status",
         "button:Refresh legacy Private API requirements",
         "button:How to fix Legacy all-purpose Messages mode available",
         "button:How to fix Legacy all-purpose Private API mode enabled",

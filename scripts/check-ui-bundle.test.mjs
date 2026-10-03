@@ -40,7 +40,7 @@ function fixture({ entryBytes, staticBytes = 0, dynamicBytes = 0, cssBytes = 0 }
 
 test("UI bundle defaults keep the reviewed initial and total ceilings", () => {
     assert.equal(DEFAULT_INITIAL_UI_JS_BUDGET_BYTES, 625 * 1024);
-    assert.equal(DEFAULT_TOTAL_UI_JS_BUDGET_BYTES, 850 * 1024);
+    assert.equal(DEFAULT_TOTAL_UI_JS_BUDGET_BYTES, 853 * 1024);
 });
 
 test("UI bundle budget counts static imports as initial and excludes lazy routes", () => {

@@ -32,6 +32,7 @@ import { adminContractClient } from 'lib/adminContractClient';
 import { PageTitle, SectionTitle } from '../../components/PageHeading';
 import { CapabilityMatrixPanel } from '../../components/CapabilityMatrixPanel';
 import { ServiceHealthPanel } from '../../components/ServiceHealthPanel';
+import { MessagesHelperStatus } from '../../components/MessagesHelperStatus';
 import { useBoundedRead } from '../../hooks/UseBoundedRead';
 
 const insecureConnectionWarning =
@@ -539,6 +540,9 @@ export const HomeLayout = (): React.JSX.Element => {
                         </Box>
                     </Stack>
                 </Stack>
+                <Box px={20} pb={20} pt={8}>
+                    <MessagesHelperStatus />
+                </Box>
                 <ServiceHealthPanel />
                 <CapabilityMatrixPanel />
                 <Stack pl={20} pr={20} pb={20} pt={8}>

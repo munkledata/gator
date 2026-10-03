@@ -243,11 +243,6 @@ function assertMessagesHelperRuntimeSelection(source) {
         /!isSystemIntegrityProtectionDisabled\(\)/,
         "the helper must stay unavailable unless SIP is fully disabled"
     );
-    assert.match(
-        resolverSource,
-        /macOSMajor >= 27 && !hasRequiredMessagesHelperBootArgs\(\)/,
-        "macOS 27+ must fail closed unless the exact reviewed host exception is present"
-    );
 
     const helperPaths = collect(
         resolver.body,
@@ -300,22 +295,6 @@ function assertMessagesHelperRuntimeSelection(source) {
         sipResolver.getText(sourceFile),
         /status\.trim\(\) === "System Integrity Protection status: disabled\."/,
         "partial or custom SIP states must not be accepted"
-    );
-    const requiredBootArgs = variableInitializer(sourceFile, "REQUIRED_MESSAGES_HELPER_BOOT_ARGS");
-    assert.ok(requiredBootArgs && ts.isStringLiteral(requiredBootArgs));
-    assert.equal(
-        requiredBootArgs.text,
-        "amfi_get_out_of_my_way=1 amfi_allow_any_signature=1 -arm64e_preview_abi ipc_control_port_options=0"
-    );
-    const bootArgsResolver = variableInitializer(sourceFile, "hasRequiredMessagesHelperBootArgs");
-    assert.match(
-        bootArgsResolver.getText(sourceFile),
-        /execFileSync\("\/usr\/sbin\/sysctl", \["-n", "kern\.bootargs"\]/
-    );
-    assert.match(
-        bootArgsResolver.getText(sourceFile),
-        /bootArgs\.trim\(\) === REQUIRED_MESSAGES_HELPER_BOOT_ARGS/,
-        "extra, missing, or reordered boot arguments must fail closed"
     );
 }
 

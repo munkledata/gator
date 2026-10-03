@@ -14,7 +14,7 @@ import type { PrivateApiRuntimeComposition } from "../private-api/composePrivate
 import type { BackendReadModelComposition } from "./composeBackendReadModel";
 
 export interface BackendLocalCapabilitiesOptions {
-    privateApi: Pick<PrivateApiRuntimeComposition, "messagesTransport">;
+    privateApi: Pick<PrivateApiRuntimeComposition, "messagesTransport" | "imessageAvailabilityStatus">;
     chatReader: BackendReadModelComposition["chatReader"];
     configStore: Pick<ConfigStore, "getConfig">;
     logger: Logger;
@@ -48,7 +48,8 @@ export function composeBackendLocalCapabilities(
         hostname: () => os.hostname(),
         chatReader: options.chatReader,
         configStore: options.configStore,
-        permissions: contacts.permissions
+        permissions: contacts.permissions,
+        messagesHelperStatus: options.privateApi.imessageAvailabilityStatus
     });
 
     const findMy = composeFindMy({

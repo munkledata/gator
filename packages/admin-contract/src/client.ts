@@ -1032,16 +1032,20 @@ const isPrivateApiRequirementsResult: RuntimeGuard<PrivateApiRequirementsResult>
 const isPrivateApiStatus: RuntimeGuard<PrivateApiStatus> = (value): value is PrivateApiStatus => {
     if (
         !isRecord(value) ||
-        !hasExactOwnKeys(value, [
-            "available",
-            "connected",
-            "enabled",
-            "unavailable_reason",
-            "ft_available",
-            "ft_connected",
-            "ft_enabled",
-            "ft_unavailable_reason"
-        ])
+        !hasExactOwnKeys(
+            value,
+            [
+                "available",
+                "connected",
+                "enabled",
+                "unavailable_reason",
+                "ft_available",
+                "ft_connected",
+                "ft_enabled",
+                "ft_unavailable_reason"
+            ],
+            ["messages_helper"]
+        )
     )
         return false;
     if (
@@ -1051,6 +1055,16 @@ const isPrivateApiStatus: RuntimeGuard<PrivateApiStatus> = (value): value is Pri
         !isBoolean(value.ft_available) ||
         !isBoolean(value.ft_connected) ||
         !isBoolean(value.ft_enabled)
+    )
+        return false;
+    if (
+        value.messages_helper !== undefined &&
+        (!isRecord(value.messages_helper) ||
+            !hasExactOwnKeys(value.messages_helper, ["state"]) ||
+            !isString(value.messages_helper.state) ||
+            !["unavailable", "not_listening", "waiting_for_authentication", "authenticated"].includes(
+                value.messages_helper.state
+            ))
     )
         return false;
     const messagesReasonValid = value.available

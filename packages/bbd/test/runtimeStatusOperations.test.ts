@@ -23,14 +23,21 @@ import {
 import { OperationRegistry } from "../src/api/registry";
 import { createConsoleLogger } from "../src/core/logger";
 import { InMemoryConfigStore } from "../src/data/config-db/ConfigStore";
+import type { IMessageAvailabilityRuntimeStatus } from "../src/private-api/composePrivateApiRuntime";
 
 const logger = createConsoleLogger("runtime-status-operations-test", { level: "fatal" });
+const unavailableMessagesHelper = (): IMessageAvailabilityRuntimeStatus => ({
+    artifactAvailable: false,
+    listening: false,
+    connected: false
+});
 
 test("runtime snapshots sample only live authorities and preserve truthful unavailable states", () => {
     let configReads = 0;
     let permissionReads = 0;
     const store = new InMemoryConfigStore({ enablePrivateApi: true, enableFtPrivateApi: true });
     const snapshots = createRuntimeStatusSnapshotService({
+        messagesHelperStatus: unavailableMessagesHelper,
         hostname: () => "bluebubbles-mac.local",
         chatReader: { detectImessageAccount: () => ({ status: "unavailable" }) },
         configStore: {
@@ -53,7 +60,8 @@ test("runtime snapshots sample only live authorities and preserve truthful unava
     assert.deepEqual(snapshots.privateApiStatus(), {
         ...PRIVATE_API_STATUS_UNAVAILABLE_FIXTURE,
         enabled: true,
-        ft_enabled: true
+        ft_enabled: true,
+        messages_helper: { state: "unavailable" }
     });
     assert.equal(configReads, 1);
 
@@ -65,6 +73,7 @@ test("runtime snapshots keep retired Messages and FaceTime helpers unavailable",
     let configReads = 0;
     const store = new InMemoryConfigStore({ enablePrivateApi: true, enableFtPrivateApi: false });
     const snapshots = createRuntimeStatusSnapshotService({
+        messagesHelperStatus: unavailableMessagesHelper,
         hostname: () => "bluebubbles-mac.local",
         chatReader: { detectImessageAccount: () => ({ status: "unavailable" }) },
         configStore: {
@@ -84,24 +93,77 @@ test("runtime snapshots keep retired Messages and FaceTime helpers unavailable",
         ft_available: false,
         ft_connected: false,
         ft_enabled: false,
-        ft_unavailable_reason: "trusted_helper_unavailable"
+        ft_unavailable_reason: "trusted_helper_unavailable",
+        messages_helper: { state: "unavailable" }
     });
     assert.equal(configReads, 1);
 
-    assert.deepEqual(snapshots.privateApiRequirements().map(item => item.pass), [false, false, false]);
+    assert.deepEqual(
+        snapshots.privateApiRequirements().map(item => item.pass),
+        [false, false, false]
+    );
     assert.equal(configReads, 1, "static retirement requirements do not reread config");
+});
+
+test("current helper snapshots track authentication separately from legacy settings", async () => {
+    let helper = unavailableMessagesHelper();
+    let reads = 0;
+    const store = new InMemoryConfigStore({ enablePrivateApi: false, enableFtPrivateApi: false });
+    const snapshots = createRuntimeStatusSnapshotService({
+        hostname: () => "synthetic-mac.local",
+        chatReader: { detectImessageAccount: () => ({ status: "unavailable" }) },
+        configStore: store,
+        permissions: { list: () => [] },
+        messagesHelperStatus: () => {
+            reads += 1;
+            return helper;
+        }
+    });
+
+    for (const [nextHelper, expectedState] of [
+        [{ artifactAvailable: false, listening: false, connected: false }, "unavailable"],
+        [{ artifactAvailable: true, listening: false, connected: false }, "not_listening"],
+        [{ artifactAvailable: true, listening: true, connected: false }, "waiting_for_authentication"],
+        [{ artifactAvailable: true, listening: true, connected: true }, "authenticated"],
+        [{ artifactAvailable: true, listening: true, connected: false }, "waiting_for_authentication"]
+    ] as const) {
+        helper = nextHelper;
+        const before = reads;
+        const snapshot = snapshots.privateApiStatus();
+        assert.equal(reads, before + 1, "each response reads exactly one current transport snapshot");
+        assert.deepEqual(snapshot, {
+            ...PRIVATE_API_STATUS_UNAVAILABLE_FIXTURE,
+            messages_helper: { state: expectedState }
+        });
+    }
+
+    helper = { artifactAvailable: true, listening: true, connected: true };
+    for (const enabled of [true, false]) {
+        await store.setConfig({ enablePrivateApi: enabled, enableFtPrivateApi: enabled });
+        const snapshot = snapshots.privateApiStatus();
+        assert.equal(snapshot.messages_helper?.state, "authenticated");
+        assert.equal(snapshot.enabled, enabled);
+        assert.equal(snapshot.ft_enabled, enabled);
+        assert.equal(snapshot.available, false);
+        assert.equal(snapshot.connected, false);
+    }
 });
 
 test("runtime identity rereads the hostname and preserves all three live account states", () => {
     let computerId = "first-mac.local";
     let imessageAccount:
-        | { status: "detected"; address: string }
-        | { status: "not_detected" }
-        | { status: "unavailable" } = { status: "detected", address: "first@example.test" };
+        { status: "detected"; address: string } | { status: "not_detected" } | { status: "unavailable" } = {
+        status: "detected",
+        address: "first@example.test"
+    };
     let hostnameReads = 0;
     let accountReads = 0;
     let unrelatedReads = 0;
     const snapshots = createRuntimeStatusSnapshotService({
+        messagesHelperStatus: () => {
+            unrelatedReads += 1;
+            return unavailableMessagesHelper();
+        },
         hostname: () => {
             hostnameReads += 1;
             return computerId;
@@ -152,7 +214,12 @@ test("runtime identity rereads the hostname and preserves all three live account
 test("runtime-status routes use the shared descriptors, password auth, and strict results", async () => {
     let identityReads = 0;
     let identityAccountReads = 0;
+    let helperReads = 0;
     const snapshots = createRuntimeStatusSnapshotService({
+        messagesHelperStatus: () => {
+            helperReads += 1;
+            return { artifactAvailable: true, listening: true, connected: true };
+        },
         hostname: () => {
             identityReads += 1;
             return "bluebubbles-mac.local";
@@ -207,9 +274,27 @@ test("runtime-status routes use the shared descriptors, password auth, and stric
     );
 
     const app = Fastify();
+    const serverReadToken = `bbd_device_v1_${"S".repeat(43)}`;
+    const messagesReadToken = `bbd_device_v1_${"M".repeat(43)}`;
     mountFastify(app, new OperationRegistry().registerAll(operations), {
         logger,
-        auth: { password: "pw" }
+        auth: {
+            password: "pw",
+            deviceCredentials: {
+                authenticate: token =>
+                    token === serverReadToken || token === messagesReadToken
+                        ? {
+                              credentialId: token === serverReadToken ? "server-reader" : "messages-reader",
+                              deviceId: "synthetic-device",
+                              scopes: token === serverReadToken ? ["server:read"] : ["messages:read"]
+                          }
+                        : null,
+                authorize: (identity, scopes) => {
+                    assert.deepEqual(scopes, ["server:read"]);
+                    return { result: identity.credentialId === "server-reader" ? "ok" : "insufficient_scope" };
+                }
+            }
+        }
     });
 
     try {
@@ -224,6 +309,23 @@ test("runtime-status routes use the shared descriptors, password auth, and stric
         }
         assert.equal(identityReads, 0, "authentication runs before the live identity is read");
         assert.equal(identityAccountReads, 0, "authentication runs before chat.db is read");
+        assert.equal(helperReads, 0, "authentication runs before helper status is read");
+
+        const insufficientScope = await app.inject({
+            method: "GET",
+            url: AdminDashboardOperations.getPrivateApiStatus.path,
+            headers: { authorization: `Bearer ${messagesReadToken}` }
+        });
+        assert.equal(insufficientScope.statusCode, 403);
+        assert.equal(helperReads, 0, "insufficient device scope cannot sample the helper");
+
+        const malformedStatus = await app.inject({
+            method: "GET",
+            url: `${AdminDashboardOperations.getPrivateApiStatus.path}?token=PRIVATE_INPUT_CANARY`,
+            headers: { authorization: "Bearer pw" }
+        });
+        assert.equal(malformedStatus.statusCode, 400);
+        assert.equal(helperReads, 0, "strict inputs are checked before sampling helper status");
 
         const malformedIdentity = await app.inject({
             method: "GET",
@@ -270,7 +372,20 @@ test("runtime-status routes use the shared descriptors, password auth, and stric
             headers: { authorization: "Bearer pw" }
         });
         assert.equal(status.statusCode, 200);
-        assert.deepEqual(status.json().data, PRIVATE_API_STATUS_UNAVAILABLE_FIXTURE);
+        assert.deepEqual(status.json().data, {
+            ...PRIVATE_API_STATUS_UNAVAILABLE_FIXTURE,
+            messages_helper: { state: "authenticated" }
+        });
+        assert.equal(helperReads, 1);
+
+        const scopedStatus = await app.inject({
+            method: "GET",
+            url: AdminDashboardOperations.getPrivateApiStatus.path,
+            headers: { authorization: `Bearer ${serverReadToken}` }
+        });
+        assert.equal(scopedStatus.statusCode, 200);
+        assert.deepEqual(scopedStatus.json().data, status.json().data);
+        assert.equal(helperReads, 2, "a server:read device receives the same live status");
     } finally {
         await app.close();
     }
@@ -297,14 +412,16 @@ test("TLS status is one separately registered password-authenticated runtime sna
             adminOnly: operation.adminOnly,
             deviceScopes: operation.deviceScopes
         })),
-        [{
-            name: "admin-get-tls-status",
-            method: "GET",
-            path: "/api/v1/tls/status",
-            auth: true,
-            adminOnly: undefined,
-            deviceScopes: ["server:read"]
-        }]
+        [
+            {
+                name: "admin-get-tls-status",
+                method: "GET",
+                path: "/api/v1/tls/status",
+                auth: true,
+                adminOnly: undefined,
+                deviceScopes: ["server:read"]
+            }
+        ]
     );
 
     const app = Fastify();
@@ -481,11 +598,7 @@ test("auto-start status is readable while explicit reconcile remains local-admin
         assert.doesNotMatch(failedRead.body, /PRIVATE_AUTO_START_STATUS_FAILURE/);
         assert.equal(statusReads, 5);
 
-        for (const headers of [
-            undefined,
-            { authorization: "Bearer pw" },
-            { "x-bbd-ui-session": "ui-token" }
-        ]) {
+        for (const headers of [undefined, { authorization: "Bearer pw" }, { "x-bbd-ui-session": "ui-token" }]) {
             const denied = await app.inject({
                 method: "POST",
                 url: AdminDashboardOperations.reconcileAutoStart.path,
@@ -535,15 +648,17 @@ test("auto-start status is readable while explicit reconcile remains local-admin
             releaseApply = resolve;
         });
         let reconcileSettled = false;
-        const reconcileRequest = app.inject({
-            method: "POST",
-            url: AdminDashboardOperations.reconcileAutoStart.path,
-            headers: { "x-bbd-local-auth": "local-token" },
-            payload: {}
-        }).then(response => {
-            reconcileSettled = true;
-            return response;
-        });
+        const reconcileRequest = app
+            .inject({
+                method: "POST",
+                url: AdminDashboardOperations.reconcileAutoStart.path,
+                headers: { "x-bbd-local-auth": "local-token" },
+                payload: {}
+            })
+            .then(response => {
+                reconcileSettled = true;
+                return response;
+            });
         await applyStarted;
         assert.equal(reconcileSettled, false, "the response waits for the admitted reconciliation");
         assert.deepEqual(applyCalls, ["login-item"], "one request admits the canonical saved method once");
@@ -681,11 +796,7 @@ test("keep-awake status is password-readable while reconcile remains local-admin
         assert.equal(malformedOutput.statusCode, 500);
         assert.doesNotMatch(malformedOutput.body, /PRIVATE_KEEP_AWAKE_OUTPUT/);
 
-        for (const headers of [
-            undefined,
-            { authorization: "Bearer pw" },
-            { "x-bbd-ui-session": "ui-token" }
-        ]) {
+        for (const headers of [undefined, { authorization: "Bearer pw" }, { "x-bbd-ui-session": "ui-token" }]) {
             const denied = await app.inject({
                 method: "POST",
                 url: AdminDashboardOperations.reconcileKeepAwake.path,

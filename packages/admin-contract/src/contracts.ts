@@ -1076,6 +1076,13 @@ export const PrivateApiRequirementsResultSchema = z.array(PrivateApiRequirementS
 export type PrivateApiRequirementsResult = z.infer<typeof PrivateApiRequirementsResultSchema>;
 
 const TrustedHelperUnavailableReasonSchema = z.literal("trusted_helper_unavailable").nullable();
+export const MessagesHelperStatusSchema = z
+    .object({
+        state: z.enum(["unavailable", "not_listening", "waiting_for_authentication", "authenticated"])
+    })
+    .strict();
+export type MessagesHelperStatus = z.infer<typeof MessagesHelperStatusSchema>;
+
 export const PrivateApiStatusSchema = z
     .object({
         available: z.boolean(),
@@ -1085,7 +1092,10 @@ export const PrivateApiStatusSchema = z
         ft_available: z.boolean(),
         ft_connected: z.boolean(),
         ft_enabled: z.boolean(),
-        ft_unavailable_reason: TrustedHelperUnavailableReasonSchema
+        ft_unavailable_reason: TrustedHelperUnavailableReasonSchema,
+        // Older daemons omit this independently admitted Messages transport status. Omission
+        // means unknown, not unavailable; the legacy booleans above never describe this helper.
+        messages_helper: MessagesHelperStatusSchema.optional()
     })
     .strict()
     .superRefine((status, context) => {

@@ -271,8 +271,6 @@ interface VerifiedBundledNativeResources {
 }
 
 const MINIMUM_MESSAGES_HELPER_MACOS_MAJOR = 26;
-const REQUIRED_MESSAGES_HELPER_BOOT_ARGS =
-    "amfi_get_out_of_my_way=1 amfi_allow_any_signature=1 -arm64e_preview_abi ipc_control_port_options=0";
 // The exact hardened helper passed a live protocol-v3 handshake on the owner-approved host.
 // Admit only the manifest-pinned helper handoff. Each narrow Messages command is still gated in
 // the daemon; broad mutation, unlisted events, and every FaceTime transport remain disconnected.
@@ -306,21 +304,6 @@ const isSystemIntegrityProtectionDisabled = (): boolean => {
     }
 };
 
-/** macOS 27+ mapped the reviewed arm64e helper only under this exact owner-approved host exception. */
-const hasRequiredMessagesHelperBootArgs = (): boolean => {
-    try {
-        const bootArgs = execFileSync("/usr/sbin/sysctl", ["-n", "kern.bootargs"], {
-            encoding: "utf8",
-            env: minimalChildProcessEnv(),
-            maxBuffer: 16 * 1024,
-            timeout: 2_000
-        });
-        return bootArgs.trim() === REQUIRED_MESSAGES_HELPER_BOOT_ARGS;
-    } catch {
-        return false;
-    }
-};
-
 /** Resolve only the reviewed Messages helper and bind its verified path to its manifest digest. */
 const messagesHelperResource = (
     verification: NativeBinaryVerificationGeneration,
@@ -331,8 +314,9 @@ const messagesHelperResource = (
     const macOSMajor = currentMacOSMajorVersion();
     if (macOSMajor === undefined || macOSMajor < MINIMUM_MESSAGES_HELPER_MACOS_MAJOR) return undefined;
     if (!isSystemIntegrityProtectionDisabled()) return undefined;
-    if (macOSMajor >= 27 && !hasRequiredMessagesHelperBootArgs()) return undefined;
 
+    // Admission permits a load attempt; only the daemon's authenticated connection proves that
+    // this host loaded the helper. Boot arguments are not an application-level prerequisite.
     const helperPath = path.join(resourcesRoot, "private-api", "macos11", "BlueBubblesHelper.dylib");
     try {
         const entry = verification.verifyPrivateApiHelper(helperPath);

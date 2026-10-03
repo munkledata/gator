@@ -1,11 +1,13 @@
 import { describe, test, expect, vi, beforeEach, afterEach } from "vitest";
+import { PRIVATE_API_STATUS_UNAVAILABLE_FIXTURE } from "@bluebubbles/admin-contract";
 import jsQR from "jsqr";
 import React from "react";
 import { act, renderWithProviders, screen, userEvent, cleanup, waitFor, within } from "../../../test/testUtils";
 
-const { getEnvironment, getRuntimeIdentity, getConfig, updateConfig, startZrok, invoke, apiRequest } = vi.hoisted(() => ({
+const { getEnvironment, getRuntimeIdentity, getPrivateApiStatus, getConfig, updateConfig, startZrok, invoke, apiRequest } = vi.hoisted(() => ({
     getEnvironment: vi.fn(),
     getRuntimeIdentity: vi.fn(),
+    getPrivateApiStatus: vi.fn(),
     getConfig: vi.fn(),
     updateConfig: vi.fn(),
     startZrok: vi.fn(),
@@ -13,7 +15,7 @@ const { getEnvironment, getRuntimeIdentity, getConfig, updateConfig, startZrok, 
     apiRequest: vi.fn()
 }));
 vi.mock("lib/adminContractClient", () => ({
-    adminContractClient: { getEnvironment, getRuntimeIdentity, getConfig, updateConfig, startZrok }
+    adminContractClient: { getEnvironment, getRuntimeIdentity, getPrivateApiStatus, getConfig, updateConfig, startZrok }
 }));
 vi.mock("lib/apiClient", () => ({
     invoke,
@@ -46,6 +48,11 @@ beforeEach(() => {
     getEnvironment.mockResolvedValue(environmentInfo);
     getRuntimeIdentity.mockReset();
     getRuntimeIdentity.mockResolvedValue(detectedIdentity);
+    getPrivateApiStatus.mockReset();
+    getPrivateApiStatus.mockResolvedValue({
+        ...PRIVATE_API_STATUS_UNAVAILABLE_FIXTURE,
+        messages_helper: { state: 'unavailable' }
+    });
     getConfig.mockReset();
     updateConfig.mockReset();
     startZrok.mockReset();
@@ -237,7 +244,8 @@ describe("HomeLayout", () => {
 
         expect(await screen.findByText("not-detected-mac.local")).toBeInTheDocument();
         expect(screen.getByText("Not detected")).toBeInTheDocument();
-        expect(screen.queryByText("Unavailable")).not.toBeInTheDocument();
+        expect(within(screen.getByRole('region', { name: 'Current server identity' })).queryByText("Unavailable"))
+            .not.toBeInTheDocument();
     });
 
     test("shows an unavailable account distinctly while retaining the live computer ID", async () => {
@@ -248,7 +256,8 @@ describe("HomeLayout", () => {
         renderHome();
 
         expect(await screen.findByText("unavailable-account-mac.local")).toBeInTheDocument();
-        expect(screen.getByText("Unavailable")).toBeInTheDocument();
+        expect(within(screen.getByRole('region', { name: 'Current server identity' })).getByText("Unavailable"))
+            .toBeInTheDocument();
         expect(screen.queryByText("Not detected")).not.toBeInTheDocument();
     });
 

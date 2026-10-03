@@ -64,10 +64,11 @@ JPEG/PNG/PDF and M4A upload, optional captions, classic part-zero
 reactions, exact-part-zero plain-text replies, one-time bounded scheduled attachments, generated
 contact cards, typing, read/unread state, recent part-zero edit/unsend, allowlisted effects, bounded
 formatted messages and group mentions, exact-group rename/photo/participant/leave actions, and exact
-whole-message deletion from Mac history. Every slice has its own live gate. On macOS 27 or later, the
-runtime additionally fails
-closed unless `kern.bootargs` exactly matches the complete owner-approved string recorded below. The
-current repository artifact is signed helper SHA-256
+whole-message deletion from Mac history. Every slice has its own live gate. Helper admission does not
+require AMFI bypass flags or inspect `kern.bootargs`. Passing the platform, macOS, SIP, and integrity
+checks permits a load attempt; it does not establish that macOS will load the helper. Verify the
+authenticated helper connection before treating any dependent capability as available. The current
+repository artifact is signed helper SHA-256
 `4e7a8f51ca22cd3b6c8c6b9af26db0e24f4e31cf9d262a119fcad17895a490f3` from source revision
 `49514a1c4b4b1b273c0a3eab3bb329e8ed769465`. It adds only the fixed narrow unstyled-text command
 for a proven existing one-to-one iMessage chat. It returns the actual native object's canonical UUID
@@ -176,15 +177,24 @@ Location on that release candidate remain mandatory release proof. Do not treat 
 Play v79 checks, local ad-hoc package, or host mocks
 as that proof.
 
-Gator never changes SIP, AMFI, or library validation itself. This owner-approved single-user host has
-SIP disabled and uses exactly these accepted NVRAM boot arguments:
+Gator never changes SIP, AMFI, or library validation itself. Earlier acceptance on this single-user
+host used fully disabled SIP and these NVRAM boot arguments:
 `amfi_get_out_of_my_way=1 amfi_allow_any_signature=1 -arm64e_preview_abi ipc_control_port_options=0`.
-They weaken code-signature enforcement systemwide. This is a host-specific accepted risk, not a
-general installation instruction or release requirement; do not copy it to another Mac, add broader
-exceptions, grant extra permissions, or attempt manual injection without a separate review.
+They weaken code-signature enforcement systemwide. This records the historical host configuration,
+not a current application prerequisite or evidence that AMFI must be disabled. Gator no longer blocks
+admission when those flags are absent. A successful authenticated connection on the actual host is
+still required; removing the policy check alone does not prove AMFI-enabled compatibility. Do not
+change host protections or attempt manual injection without a separate review.
 Gator continues to use AppleScript for untargeted existing-chat plain iMessage text; only the exact
 part-zero reply shape uses its separate helper gate. An older saved enable setting still cannot
 activate broad helper mutations; use the dashboard to turn that stale setting off.
+
+To check the current helper, open **Home** or **Settings** and find **Messages Helper**. Its
+**Connected** badge means the helper has authenticated with Gator. **Waiting for connection**,
+**Not listening**, and **Unavailable** do not indicate a connected helper; **Unknown** means the
+status could not be read or the server predates this status field. Use **Refresh Messages helper
+status** to take a new snapshot. The separate **Legacy Private API** section describes the retired
+mode, and a **Healthy / Optional** service row alone does not prove a helper connection.
 
 For an Internet-facing Gator server, use a dedicated Mac or at least a dedicated macOS user account.
 Keeping the server separate limits how much personal data and system access could be exposed if it is
