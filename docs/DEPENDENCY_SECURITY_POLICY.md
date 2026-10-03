@@ -19,7 +19,8 @@ of **low severity or higher fails CI**.
 
 Do not lower either threshold merely to make CI pass. A proposed exception must identify the exact
 package and version, explain why the vulnerable code is unreachable here, name an owner, and include
-an expiry date and follow-up issue. There are currently no vulnerability exceptions.
+an expiry date and follow-up issue. The only current npm exception is **NPM-DEV-01**, recorded below;
+the collector preserves its raw failing audit and reports the dated policy acceptance separately.
 
 ## Integrity, inventory, and licenses
 
@@ -159,9 +160,95 @@ native manifest. Local historical copies may be retained only as ignored audit m
 helper or revision requires a new source, build, protocol, signing, entitlement, and process-boundary
 review.
 
+## Security remediation decision — 2026-10-02
+
+This dated record supersedes the affected version decisions in the August record below. Installation
+keeps lifecycle scripts disabled; the lockfile changes only the reviewed compatible dependency
+branches and the explicit Electron patch. No forced audit fix or major framework migration is used.
+
+| Dependency | Reviewed locked version | Reason |
+| --- | --- | --- |
+| Fastify | **5.12.5 exact** | Applies September request parsing, authentication-hook and denial-of-service fixes. |
+| Engine.IO | **6.6.11** under Socket.IO 4.8.3 | Fixes protocol switching on an existing session before application authentication; the real transport regression checks malformed upgrades and normal polling-to-WebSocket upgrades. |
+| fast-uri | **3.1.8 / 4.2.1** | Updates both compatible parser branches beyond the September malformed-URI fixes. |
+| undici | **6.29.0 / 7.30.0** | Updates both build/test HTTP-client branches beyond the September security fixes. |
+| brace-expansion | **1.1.21 / 2.1.7 / 5.0.12** | Patches every retained build-tool branch. |
+| Electron | **42.11.10 exact** | September 30 patch in the existing supported major; package metadata and packaged-runtime verifier must agree. |
+| jsqr | **1.4.0 exact, UI dev-only** | Independent decoder for the QR interoperability regression; it is not shipped in the UI bundle. |
+| lean-qr | **2.7.4 exact, replaces uqr** | Zero-dependency MIT encoder keeps the existing UTF-8 byte payload, fixed level L, standard automatic mask and four-module quiet zone while meeting the unchanged UI size budget. The full encoder is used; the reduced-capability nano entry is excluded. |
+
+Primary records: [Engine.IO protocol confusion advisory](https://github.com/socketio/socket.io/security/advisories/GHSA-2gc4-cqfq-p2gv),
+[Fastify authentication-hook advisory](https://github.com/fastify/fastify/security/advisories/GHSA-p68q-wchp-6fh7),
+[fast-uri malformed IPv6 advisory](https://github.com/fastify/fast-uri/security/advisories/GHSA-hrr3-gc8f-f4qj),
+[fast-uri validation advisory](https://github.com/fastify/fast-uri/security/advisories/GHSA-jvvf-x445-j334),
+and [Electron 42.11.10](https://releases.electronjs.org/release/v42.11.10).
+
+The QR replacement uses the [maintainer's documented byte-mode API](https://qr.davidje13.com/docs/)
+and pins the reviewed npm tarball integrity in the lockfile. It has no lifecycle scripts or runtime
+dependencies. The application imports only the full matrix generator, constructs SVG paths from
+numeric cells, and never invokes its CLI, optional browser components, or image-export helpers.
+Independent decoder checks cover ASCII, UTF-8, the 2,953-byte limit and rejection beyond it.
+
+Electron 42 support ends **2026-10-20** on the [official schedule](https://releases.electronjs.org/schedule).
+The patch does not replace the required supported-major migration before that deadline. Native
+module rebuild, packaged runtime checks and the existing release pause remain separate gates.
+The Zod, Mantine and build-tool major migrations below remain explicit compatibility holds;
+no dated historical clean scan is evidence that a present dependency is unaffected.
+
+### Dormant build-tool HTTP cache exception — NPM-DEV-01
+
+The October 2 registry refresh reports eight high package findings from one advisory,
+[GHSA-ch52-4w7c-c8xp / CVE-2026-93748](https://github.com/advisories/GHSA-ch52-4w7c-c8xp).
+`http-cache-semantics` 4.2.0 can return another user's security-sensitive response from a shared HTTP
+cache when a requester supplies `max-stale`. The upstream advisory lists no patched release. The
+affected graph is development-only: `electron-builder` / `app-builder-lib` / `dmg-builder` /
+`electron-builder-squirrel-windows` 26.15.3 → `@electron/get` 3.1.0 → `got` 11.8.6 →
+`cacheable-request` 7.0.4 → `http-cache-semantics` 4.2.0. The current stable builder still requires
+`@electron/get` ^3; forcing a different major is not a reviewed compatible patch.
+
+The vulnerable HTTP cache is not enabled by this packaging configuration. Got defaults its `cache`
+option to `undefined` and creates/uses `cacheable-request` only for a truthy `options.cache`.
+Builder supplies timeouts, proxy agents and progress callbacks, and this repository supplies no
+HTTP cache store. Electron's separate filesystem artifact cache (`cacheRoot` / `cacheMode`) does
+not enable that HTTP response cache. The application does not ship this dependency chain; the
+runtime audit remains strict and separate.
+
+**Owner:** Gator repository maintainer. **Follow-up:** NPM-DEV-01, adopt the first compatible upstream
+fix or independently review a downloader migration. **Review window:** 2026-10-02T00:00:00Z through
+2026-10-16T00:00:00Z, exclusive of the expiry. `config/dependency-audit-exception.json` pins the exact
+full-audit vulnerability graph and counts, every affected lock node (including version, integrity,
+dependencies and development-only status), and the packaging configuration. The collector accepts
+only this valid full-audit exit 1 during that window, records `policyException` alongside the raw
+exit 1 in `status.json`, and retains the complete unchanged audit. Runtime findings, new advisories,
+changed affected nodes, altered packaging configuration, expiry, malformed output, command errors,
+or evidence-write failures still fail CI. Review is required before enabling any HTTP caching or
+changing the pinned inputs; a policy pass must never be described as a finding-free full audit.
+
+### Go module reachability decision and maintenance ownership
+
+On 2026-10-02, the pinned Go 1.25.14 sidecar scan reports **zero affected symbols and zero
+affected imported packages**, with three findings only in unused parts of `golang.org/x/crypto`
+0.55.0: [GO-2026-6354](https://pkg.go.dev/vuln/GO-2026-6354),
+[GO-2026-6355](https://pkg.go.dev/vuln/GO-2026-6355), and
+[GO-2026-5932](https://pkg.go.dev/vuln/GO-2026-5932). The application does not import the affected
+SSH or OpenPGP packages. The SSH fixes start at 0.56.0; that module and 0.57.0 require Go 1.26,
+as verified from their published `go.mod` files. OpenPGP has no fixed version.
+
+Retain the current pin for this repair rather than silently changing the admitted native build
+toolchain. This is a time-bounded module-level exception, not a finding-free module inventory.
+**Owner:** Gator repository maintainer. **Follow-up:** GO-MAINT-01, migrate the supported Go toolchain
+and coordinated module graph, then rebuild and re-admit the sidecar through source equivalence and
+native-manifest checks. **Review/expiry:** 2026-10-16. Any new import or reachable vulnerable symbol
+invalidates this decision immediately. Repeat reachability checks for both retained Go modules.
+
+The repository maintainer reviews npm/Go registry versions, primary maintainer advisories and runtime
+support dates weekly and before selecting any candidate. Record the date and result here, assign
+follow-up deadlines, and keep Electron's 2026-10-20 support deadline visible. This responsibility does
+not create a scheduled task or authorize production updates.
+
 ## Direct dependency review — 2026-08-30
 
-This is the current direct-dependency decision record, not an `npm outdated` transcript. Registry
+This is the historical August direct-dependency decision record, not an `npm outdated` transcript. Registry
 metadata alone is insufficient: on this review date npm reported zero findings while official
 maintainer advisories already placed the installed Fastify and multipart versions inside affected
 ranges. A maintainer advisory, security policy, deprecation, archive notice, or supported-version

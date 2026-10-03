@@ -371,7 +371,8 @@ export class TestBackendHost {
                     handle_id INTEGER DEFAULT 0,
                     is_from_me INTEGER DEFAULT 0,
                     associated_message_type INTEGER DEFAULT 0,
-                    date_retracted INTEGER
+                    date_retracted INTEGER,
+                    message_summary_info BLOB
                 );
                 CREATE TABLE chat_message_join(chat_id INTEGER, message_id INTEGER);
                 CREATE TABLE chat_handle_join(chat_id INTEGER, handle_id INTEGER);

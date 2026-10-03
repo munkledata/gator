@@ -7,6 +7,7 @@
         "start": "vite",
         "build": "vite build",
         "typecheck": "tsc --noEmit",
+        "typecheck:e2e": "tsc --noEmit -p tsconfig.e2e.json",
         "lint": "eslint src",
         "test": "vitest run",
         "test:watch": "vitest",
@@ -27,6 +28,7 @@
         "axe-core": "^4.13.0",
         "esbuild": "^0.28.1",
         "jsdom": "^29.1.1",
+        "jsqr": "1.4.0",
         "terser": "5.51.2",
         "tsx": "^4.22.4",
         "typescript": "5.6.3",
@@ -40,10 +42,10 @@
         "@mantine/hooks": "^7.17.0",
         "@mantine/notifications": "^7.17.0",
         "@reduxjs/toolkit": "^2.12.0",
+        "lean-qr": "2.7.4",
         "react": "^19.2.7",
         "react-dom": "^19.2.7",
         "react-redux": "^9.3.0",
-        "socket.io-client": "^4.7.0",
-        "uqr": "^0.1.3"
+        "socket.io-client": "^4.7.0"
     }
 }

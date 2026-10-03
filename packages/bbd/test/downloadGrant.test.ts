@@ -11,6 +11,8 @@ import {
     type IssuedDownloadGrant
 } from "../src/api/downloadGrant";
 
+import { rcsAttachmentGuid, rcsChatGuid } from "../src/rcs/rcsProviderIdentity";
+
 const NOW = 1_800_000_000_000;
 const ORIGIN = "https://server.example";
 const RESOURCE_ID = "resource-123";
@@ -85,10 +87,7 @@ test("resource identifiers are encoded into one route segment without changing t
     const resourceId = "folder/item ?#🔥";
     const { issued, request } = requestFor(grants, "attachment-download", resourceId);
 
-    assert.equal(
-        new URL(issued.url, ORIGIN).pathname,
-        `/api/v1/attachment/${encodeURIComponent(resourceId)}/download`
-    );
+    assert.equal(new URL(issued.url, ORIGIN).pathname, `/api/v1/attachment/${encodeURIComponent(resourceId)}/download`);
     assert.equal(grants.verifyRequest(request), "valid");
 });
 
@@ -313,11 +312,19 @@ test("malformed, oversized, control-bearing, and invalid-Unicode resource identi
 
     for (const [label, resourceId] of invalid) {
         assert.equal(isValidDownloadGrantResourceId(resourceId), false, label);
-        assert.throws(() => grants.issue("attachment-download", resourceId), error => error instanceof Error, label);
+        assert.throws(
+            () => grants.issue("attachment-download", resourceId),
+            error => error instanceof Error,
+            label
+        );
     }
 
     assert.equal(isValidDownloadGrantResourceId("a".repeat(1_024)), true, "the documented byte limit is inclusive");
-    assert.equal(isValidDownloadGrantResourceId("🔥".repeat(256)), true, "the limit counts UTF-8 bytes, not code units");
+    assert.equal(
+        isValidDownloadGrantResourceId("🔥".repeat(256)),
+        true,
+        "the limit counts UTF-8 bytes, not code units"
+    );
 });
 
 test("malformed tokens and requests fail closed while a request with no grant remains distinguishable", () => {
@@ -356,5 +363,20 @@ test("constructor and rotation only accept exact 256-bit keys and bounded intege
     assert.throws(() => service().rotate(new Uint8Array(31)), /exactly 32 bytes/);
     for (const ttlSeconds of [0, 301, 1.5, Number.NaN]) {
         assert.throws(() => service({ ttlSeconds }), /integer between 1 and 300 seconds/);
+    }
+});
+
+test("maximum canonical RCS owner IDs survive signed grant issuance and verification", () => {
+    const epoch = `gpe1_${"A".repeat(43)}`;
+    const sourceId = "📱".repeat(256);
+    const grants = service();
+    for (const [target, resourceId] of [
+        ["rcs-attachment-download", rcsAttachmentGuid(sourceId, sourceId, epoch)],
+        ["chat-background", rcsChatGuid(sourceId, epoch)]
+    ] as const) {
+        const { issued, request } = requestFor(grants, target, resourceId);
+        assert.equal(grants.verifyRequest(request), "valid");
+        assert.ok(issued.url.length < 8_192);
+        assert.equal(isValidDownloadGrantResourceId(resourceId + "A"), false);
     }
 });

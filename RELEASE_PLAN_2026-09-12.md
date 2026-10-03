@@ -127,13 +127,15 @@ exact-candidate runtime checks pass.
 
 **Current state:** paused. The repository has the signing, notarization, verification, evidence, and
 installer building blocks, but it does not yet have a supported local production wrapper. No current
-ad-hoc package satisfies this gate. A known blocker must be resolved when release work resumes: the
-Developer-ID packaging path re-signs the nested Messages helper and therefore changes its bytes and
-possibly its size, while runtime admission currently requires the original Apple Development-signed
-source artifact's exact hash and size. Those transformed production bytes would fail closed with
-`PROVENANCE_UNTRUSTED`. The future release policy must authenticate both the reviewed source artifact
-and the explicitly reviewed signing transformation/final helper identity; do not weaken the current
-byte-identity check merely to make packaging pass.
+ad-hoc package satisfies this gate.
+
+**October 2 correction:** the previously listed deterministic helper re-signing/hash-mismatch blocker
+is already resolved in committed code. Native admission authenticates the reviewed source artifact,
+canonical source-to-final content proof, Developer-ID signer and final artifact identity; the shell
+passes the verified final digest to the daemon injector. The independent package verifier recomputes
+the transformation proof. Keep these checks, and verify them against the actual production candidate
+when release work resumes. Unit/development-package verification does not establish Developer-ID
+signing, notarization or physical acceptance of a production release.
 
 ### [ ] RELEASE-05 — Produce local evidence and distribute manually
 

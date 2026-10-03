@@ -309,9 +309,12 @@ test("direct Node child-process inventory cannot grow without an explicit review
     assert.deepEqual(inventory, [
         {
             file: "src/main.ts",
-            imports: ["execFile", "spawn"],
+            imports: ["execFile", "execFileSync", "spawn"],
             calls: [
                 { method: "execFile", environment: "minimal-inline" },
+                { method: "execFile", environment: "minimal-inline" },
+                { method: "execFileSync", environment: "minimal-inline" },
+                { method: "execFileSync", environment: "minimal-inline" },
                 { method: "spawn", environment: "minimal-via-privacy-erase-builder" }
             ]
         },
@@ -321,6 +324,7 @@ test("direct Node child-process inventory cannot grow without an explicit review
             calls: [{ method: "spawn", environment: "minimal-inline" }]
         },
         { file: "scripts/adhoc-sign.js", imports: ["execFileSync", "spawnSync"], calls: [] },
-        { file: "scripts/build-metadata.js", imports: ["execFileSync"], calls: [] }
+        { file: "scripts/build-metadata.js", imports: ["execFileSync"], calls: [] },
+        { file: "scripts/messages-helper-signing-proof.js", imports: ["execFileSync"], calls: [] }
     ]);
 });

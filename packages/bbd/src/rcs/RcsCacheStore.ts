@@ -3,7 +3,7 @@ import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { types as utilTypes } from "node:util";
 import { isBoundedRcsPhoneId } from "@bluebubbles/admin-contract";
-import { isRcsProviderEpoch } from "./rcsProviderIdentity";
+import { isRcsProviderEpoch, isRcsSourceId } from "./rcsProviderIdentity";
 import { drizzle, type BetterSQLite3Database } from "drizzle-orm/better-sqlite3";
 import { eq, and, desc, getTableColumns, sql } from "drizzle-orm";
 import type { HealthStatus } from "../core/lifecycle";
@@ -347,12 +347,12 @@ function ownDataValue(record: Record<string, unknown>, key: string): OwnDataValu
 }
 
 function classifyRcsConversationIdentity(value: unknown): string | undefined {
-    if (typeof value !== "string" || value.length === 0) return undefined;
+    if (!isRcsSourceId(value)) return undefined;
     return value;
 }
 
 function classifyRcsMessageId(value: unknown): string | undefined {
-    if (typeof value !== "string" || value.length === 0) return undefined;
+    if (!isRcsSourceId(value)) return undefined;
     return value;
 }
 
@@ -414,8 +414,8 @@ function classifyRcsMessageIdentity(
     messageID: unknown,
     conversationID: unknown
 ): Pick<RcsSidecarMessage, "messageID" | "conversationID"> | undefined {
-    if (typeof messageID !== "string" || messageID.length === 0) return undefined;
-    if (typeof conversationID !== "string" || conversationID.length === 0) return undefined;
+    if (!isRcsSourceId(messageID)) return undefined;
+    if (!isRcsSourceId(conversationID)) return undefined;
     return { messageID, conversationID };
 }
 
@@ -569,7 +569,7 @@ function classifyConversationBatchForPersistence(value: unknown): ConversationPe
 }
 
 function classifyRcsAttachmentIdentifier(value: unknown): string | undefined {
-    if (typeof value !== "string" || value.length === 0) return undefined;
+    if (!isRcsSourceId(value)) return undefined;
     return value;
 }
 
@@ -591,7 +591,7 @@ function classifyRcsBackfillCursorRow(
 }
 
 function classifyRcsBackfillConversationId(value: unknown): string | undefined {
-    if (typeof value !== "string" || value.length === 0) return undefined;
+    if (!isRcsSourceId(value)) return undefined;
     return value;
 }
 
@@ -746,7 +746,7 @@ function classifyPersistedRcsAttachmentRow(
 }
 
 function classifyRcsReactionMessageId(value: unknown): string | undefined {
-    if (typeof value !== "string" || value.length === 0) return undefined;
+    if (!isRcsSourceId(value)) return undefined;
     return value;
 }
 

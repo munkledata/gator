@@ -71,3 +71,29 @@ test("minting rejects an invalid epoch and an empty source id", () => {
     assert.throws(() => rcsMessageGuid("", EPOCH_A), /must not be empty/);
     assert.throws(() => rcsAttachmentGuid("message", "", EPOCH_A), /must not be empty/);
 });
+
+test("source identities have an inclusive UTF-8 byte bound and canonical wire lengths", () => {
+    for (const sourceId of ["a".repeat(1_024), "📱".repeat(256)]) {
+        assert.deepEqual(parseRcsChatGuid(rcsChatGuid(sourceId, EPOCH_A)), { providerEpoch: EPOCH_A, sourceId });
+        assert.deepEqual(parseRcsMessageGuid(rcsMessageGuid(sourceId, EPOCH_A)), { providerEpoch: EPOCH_A, sourceId });
+        const attachment = rcsAttachmentGuid(sourceId, sourceId, EPOCH_A);
+        assert.equal(attachment.length, 2_795);
+        assert.deepEqual(parseRcsAttachmentGuid(attachment), {
+            providerEpoch: EPOCH_A,
+            messageId: sourceId,
+            mediaId: sourceId
+        });
+    }
+    for (const sourceId of ["a".repeat(1_025), "📱".repeat(257), "\ud800", "a\n", "a\0", "a\u007f"]) {
+        assert.throws(() => rcsChatGuid(sourceId, EPOCH_A), /invalid RCS source identity/);
+        assert.throws(() => rcsMessageGuid(sourceId, EPOCH_A), /invalid RCS source identity/);
+        assert.throws(() => rcsAttachmentGuid("message", sourceId, EPOCH_A), /invalid RCS source identity/);
+        const encoded = Buffer.from(sourceId).toString("base64url");
+        // Lone surrogates are not valid UTF-8 inputs; their replacement character is a distinct ID.
+        if (sourceId !== "\ud800") {
+            assert.equal(parseRcsChatGuid(`RCS;-;g1.${EPOCH_A}.${encoded}`), undefined);
+            assert.equal(parseRcsMessageGuid(`rcs-g1.${EPOCH_A}.${encoded}`), undefined);
+            assert.equal(parseRcsAttachmentGuid(`rcs-media-g1.${EPOCH_A}.YQ.${encoded}`), undefined);
+        }
+    }
+});

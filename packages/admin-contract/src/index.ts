@@ -9,3 +9,4 @@ export * from "./privateApiOwnership";
 export * from "./passwordPolicy";
 export * from "./shell";
 export { AdminDashboardEvents, type AdminDashboardEventName } from "./routes";
+export * from "./configFields";

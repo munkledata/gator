@@ -1,17 +1,16 @@
+import { API_ROUTER_OPTIONS } from "./routerPolicy";
 import Fastify, { type FastifyServerOptions } from "fastify";
 import type { Server as SocketServer } from "socket.io";
 import type { Logger } from "../core/logger";
 import type { TlsMaterial } from "../networking/CertificateService";
-import {
-    closeTlsListenerResources,
-    type TlsListenerHandle
-} from "../networking/TlsListenerService";
+import { closeTlsListenerResources, type TlsListenerHandle } from "../networking/TlsListenerService";
 import type { ApiRoutesComposition } from "./composeApiRoutes";
 import type { AuthenticatedSocketHub } from "./composeAuthenticatedSocketHub";
 import type { AuthConfig } from "./execute";
 import type { OperationRegistry } from "./registry";
 import { mountSocket, type SocketOperationOwner } from "./socketAdapter";
 import { createPolicySocketServer } from "./socketPolicy";
+import { closeSocketServer } from "./closeSocketServer";
 
 export interface TlsApiListenerOptions {
     bodyLimit: number;
@@ -32,13 +31,12 @@ export interface TlsApiListenerComposition {
 }
 
 /** Compose the API-only HTTPS listener factory borrowed by the TLS lifecycle owner. */
-export function composeTlsApiListener(
-    options: TlsApiListenerOptions
-): TlsApiListenerComposition {
+export function composeTlsApiListener(options: TlsApiListenerOptions): TlsApiListenerComposition {
     const createListener = (material: TlsMaterial): TlsListenerHandle => {
         // Keep construction synchronous: Fastify/Node is the final key/certificate validation
         // boundary, and TlsListenerService must be able to fall back before attempting a bind.
         const app = Fastify({
+            routerOptions: API_ROUTER_OPTIONS,
             https: { key: material.key, cert: material.cert },
             bodyLimit: options.bodyLimit,
             frameworkErrors: options.frameworkErrors,
@@ -100,7 +98,10 @@ export function composeTlsApiListener(
                 // The helper begins and observes both independent cleanup boundaries before
                 // reducing either failure to its fixed TLS listener error.
                 const outcomes = await Promise.allSettled([
-                    closeTlsListenerResources(ownedSocketIo, app),
+                    closeTlsListenerResources(
+                        ownedSocketIo ? { close: () => closeSocketServer(ownedSocketIo) } : null,
+                        app
+                    ),
                     admittedSocketOperations?.drain() ?? Promise.resolve()
                 ]);
                 if (outcomes.some(outcome => outcome.status === "rejected")) {

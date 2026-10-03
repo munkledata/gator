@@ -179,7 +179,7 @@ describe("LocalPortField", () => {
         await userEvent.click(saveButton);
 
         const alert = await screen.findByRole("alert");
-        expect(alert).toHaveTextContent("The setting was not saved. The previous confirmed value was restored.");
+        expect(alert).toHaveTextContent("The setting could not be confirmed. The previous confirmed value is shown.");
         expect(alert).not.toHaveTextContent("must-never-be-rendered");
         await waitFor(() => expect(input).toHaveValue(1234));
         expect(input).toHaveFocus();
@@ -216,7 +216,7 @@ describe("LocalPortField", () => {
         await userEvent.click(screen.getByRole("button", { name: "Save port" }));
 
         expect(await screen.findByRole("alert")).toHaveTextContent(
-            "The setting was not saved. The previous confirmed value was restored."
+            "The setting could not be confirmed. The previous confirmed value is shown."
         );
         await waitFor(() => expect(input).toHaveValue(1234));
         expect(showSuccessToast).not.toHaveBeenCalled();

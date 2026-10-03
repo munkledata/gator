@@ -1,3 +1,4 @@
+import { API_ROUTER_OPTIONS } from "./routerPolicy";
 import Fastify, { type FastifyInstance, type FastifyServerOptions } from "fastify";
 import type { Service } from "../core/lifecycle";
 import type { Logger } from "../core/logger";
@@ -7,6 +8,7 @@ import type { AuthConfig } from "./execute";
 import type { OperationRegistry } from "./registry";
 import { mountSocket, type SocketOperationOwner } from "./socketAdapter";
 import { createPolicySocketServer } from "./socketPolicy";
+import { closeSocketServer } from "./closeSocketServer";
 
 type TunnelApiPhase = "new" | "starting" | "running" | "stopping" | "stopped" | "failed";
 
@@ -32,9 +34,7 @@ export interface TunnelApiListenerComposition {
 }
 
 /** Own the loopback-only API listener that is exposed through the Zrok process. */
-export function composeTunnelApiListener(
-    options: TunnelApiListenerOptions
-): TunnelApiListenerComposition {
+export function composeTunnelApiListener(options: TunnelApiListenerOptions): TunnelApiListenerComposition {
     let routes: Pick<ApiRoutesComposition, "mount"> | null = null;
     let routesAttachmentConsumed = false;
     let app: FastifyInstance | null = null;
@@ -52,6 +52,7 @@ export function composeTunnelApiListener(
                 if (attachedRoutes === null) throw new Error("tunnel API routes are unavailable");
 
                 app = Fastify({
+                    routerOptions: API_ROUTER_OPTIONS,
                     bodyLimit: options.bodyLimit,
                     frameworkErrors: options.frameworkErrors,
                     connectionTimeout: options.connectionTimeout,
@@ -89,17 +90,7 @@ export function composeTunnelApiListener(
                 try {
                     const socketIo = options.sockets.current("tunnel");
                     if (socketIo !== null) options.sockets.detach("tunnel", socketIo);
-                    const socketClose = new Promise<void>((resolve, reject) => {
-                        if (socketIo === null) {
-                            resolve();
-                            return;
-                        }
-                        try {
-                            socketIo.close(error => error ? reject(error) : resolve());
-                        } catch (error) {
-                            reject(error);
-                        }
-                    });
+                    const socketClose = socketIo ? closeSocketServer(socketIo) : Promise.resolve();
                     const outcomes = await Promise.allSettled([
                         socketClose,
                         app?.close() ?? Promise.resolve(),

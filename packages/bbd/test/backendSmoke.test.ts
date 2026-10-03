@@ -1624,19 +1624,29 @@ test("composition root boots; ping/health open, password + local-token trusted, 
             "admin-get-findmy-key-status"
         );
         assert.equal(openApi.paths["/api/v1/admin/findmy/keys/import"]?.post?.operationId, "admin-import-findmy-keys");
-        assert.equal(Object.keys(openApi.paths).length, 120, "the complete document has every reviewed path");
+        for (const [path, method, operationId] of [
+            ["/api/v1/message/imessage-text", "post", "send-imessage-text"],
+            ["/api/v1/message/search/bounded", "post", "search-messages-bounded"],
+            ["/api/v1/sync/repair-snapshot", "post", "repair-snapshot"],
+            ["/api/v1/admin/device-credentials", "get", "admin-list-device-credentials"],
+            ["/api/v1/admin/device-credentials/issue", "post", "admin-issue-device-credential"],
+            ["/api/v1/admin/device-credentials/revoke", "post", "admin-revoke-device-credential"]
+        ] as const) {
+            assert.equal(openApi.paths[path]?.[method]?.operationId, operationId);
+        }
+        assert.equal(Object.keys(openApi.paths).length, 131, "the complete document has every reviewed path");
         const operationIds = Object.values(openApi.paths).flatMap(pathItem =>
             Object.values(pathItem).flatMap(operation =>
                 operation.operationId === undefined ? [] : [operation.operationId]
             )
         );
-        assert.equal(operationIds.length, 134, "the complete document has every reviewed operation");
+        assert.equal(operationIds.length, 144, "the complete document has every reviewed operation");
         const manualOperationIds = new Set(MANUAL_ROUTE_CONTRACTS.map(route => route.operationId));
         assert.equal(manualOperationIds.size, 10, "the manual-route inventory remains exact");
         assert.equal(
             operationIds.filter(operationId => !manualOperationIds.has(operationId)).length,
-            124,
-            "the real OperationRegistry contributes exactly 124 operations"
+            134,
+            "the real OperationRegistry contributes exactly 134 operations"
         );
         assert.equal(openApi.components.securitySchemes["apiKey"], undefined, "query-password auth is not advertised");
         assert.doesNotMatch(JSON.stringify(openApi), /[?&](?:password|guid|token)=/i);
@@ -4982,7 +4992,6 @@ test("composition root permanently rejects query auth while Bearer and Socket au
         assert.equal(envelope.data.legacy_query_auth_removal_date, "2026-09-13");
 
         let rejectedNotice: { message?: unknown } | undefined;
-        let rejectedDisconnect = false;
         rejectedSocket = io(base, {
             query: { password: "query-policy-pass-123" },
             transports: ["websocket"],
@@ -4990,18 +4999,15 @@ test("composition root permanently rejects query auth while Bearer and Socket au
             reconnection: false,
             autoConnect: false
         });
-        rejectedSocket.on("unauthorized", notice => {
-            rejectedNotice = notice as { message?: unknown };
-        });
-        rejectedSocket.on("disconnect", () => {
-            rejectedDisconnect = true;
+        rejectedSocket.on("connect_error", error => {
+            rejectedNotice = (error as Error & { data: { message?: unknown } }).data;
         });
         rejectedSocket.connect();
         await waitFor(
-            () => rejectedNotice !== undefined && rejectedDisconnect,
+            () => rejectedNotice !== undefined,
             "retired Socket.IO query credential was not rejected"
         );
-        assert.deepEqual(rejectedNotice, { message: "authentication required" });
+        assert.deepEqual(rejectedNotice, { message: "authentication required", code: "AUTH_REQUIRED" });
         assert.equal(rejectedSocket.connected, false);
 
         supportedSocket = io(base, {

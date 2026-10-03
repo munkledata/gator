@@ -86,6 +86,10 @@ export function mountRcsAttachmentRoutes(app: FastifyInstance, deps: RcsAttachme
                 return reply.status(500).send(envelope);
             }
             if (!result || result.signal.aborted || deps.currentProviderEpoch() !== attachmentIdentity.providerEpoch) {
+                // An opened cache hit belongs to this request even when its authority expires
+                // before streaming. Complete closure here; an epoch change need not abort the
+                // cache signal, and clear() may only have scheduled asynchronous destruction.
+                if (result?.source === "disk") await destroyReadStream(result.stream);
                 return reply.status(404).send(failure(404, ResponseMessage.NOT_FOUND));
             }
 

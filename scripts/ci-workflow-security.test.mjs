@@ -158,6 +158,7 @@ function assertRequiredNpmExecutionSteps(source) {
                 name: "Check and build UI",
                 run:
                     "npm run -w @bluebubbles/ui typecheck\n" +
+                    "npm run -w @bluebubbles/ui typecheck:e2e\n" +
                     "npm run -w @bluebubbles/ui lint\n" +
                     "npm run -w @bluebubbles/ui test\n" +
                     "npm run -w @bluebubbles/ui test:coverage\n" +

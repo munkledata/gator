@@ -115,6 +115,13 @@ export class DeletedMessageReader {
         return this.#enabled;
     }
 
+    /** Connection-local change proof; never compare this token across reader/connection owners. */
+    readChangeToken(): string {
+        const version = this.#db.pragma("data_version", { simple: true });
+        const ownChanges = this.#db.prepare("SELECT total_changes()").safeIntegers().pluck().get();
+        return `${version}:${ownChanges}`;
+    }
+
     /**
      * The DB's current max `delete_date` (raw Apple nanos), or 0 when the table is absent/empty.
      *
@@ -127,14 +134,14 @@ export class DeletedMessageReader {
     currentMaxDeleteDate(): number {
         if (!this.#enabled) return 0;
         try {
-            const row = this.#db.prepare(
-                `SELECT MAX(crmj.delete_date) AS m FROM ${RECOVERABLE_JOIN_TABLE} crmj ` +
-                `JOIN message m ON m.ROWID = crmj.message_id ` +
-                `LEFT JOIN chat c ON c.ROWID = crmj.chat_id ` +
-                `WHERE ${DELETION_CANDIDATE_SQL}`
-            ).get() as
-                | { m: unknown }
-                | undefined;
+            const row = this.#db
+                .prepare(
+                    `SELECT MAX(crmj.delete_date) AS m FROM ${RECOVERABLE_JOIN_TABLE} crmj ` +
+                        `JOIN message m ON m.ROWID = crmj.message_id ` +
+                        `LEFT JOIN chat c ON c.ROWID = crmj.chat_id ` +
+                        `WHERE ${DELETION_CANDIDATE_SQL}`
+                )
+                .get() as { m: unknown } | undefined;
             return isAppleNanosecondDeleteDate(row?.m) ? row.m : 0;
         } catch {
             // A transient SqliteError (BUSY/IOERR), or — defensively — a delete_date that vanished
@@ -250,8 +257,10 @@ export class DeletedMessageReader {
             `JOIN message m ON m.ROWID = crmj.message_id ` +
             `LEFT JOIN chat c ON c.ROWID = crmj.chat_id `;
         const sql =
-            select + `WHERE ${DELETION_CANDIDATE_SQL} AND crmj.delete_date > @maxDeleteDate ` +
-            `ORDER BY crmj.delete_date ASC` + (limit != null ? ` LIMIT @limit` : "");
+            select +
+            `WHERE ${DELETION_CANDIDATE_SQL} AND crmj.delete_date > @maxDeleteDate ` +
+            `ORDER BY crmj.delete_date ASC` +
+            (limit != null ? ` LIMIT @limit` : "");
         const params: Record<string, number> = { maxDeleteDate };
         if (limit != null) params["limit"] = limit;
         let raw = this.#db.prepare(sql).all(params) as {

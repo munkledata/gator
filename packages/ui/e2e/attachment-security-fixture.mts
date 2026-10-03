@@ -3,6 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import Fastify from "fastify";
 import { mountAttachmentRoutes } from "../../bbd/src/api/attachmentRoutes";
+import { API_ROUTER_OPTIONS } from "../../bbd/src/api/routerPolicy";
 import { mountRcsAttachmentRoutes } from "../../bbd/src/api/rcsAttachmentRoutes";
 import { DownloadGrantService } from "../../bbd/src/api/downloadGrant";
 import { mountFastify } from "../../bbd/src/api/fastifyAdapter";
@@ -14,10 +15,12 @@ import type {
     OpenAttachmentLocation
 } from "../../bbd/src/data/imessage/AttachmentStreamer";
 import type { StoredRcsAttachment } from "../../bbd/src/rcs/RcsCacheStore";
+import { rcsAttachmentGuid } from "../../bbd/src/rcs/rcsProviderIdentity";
 import { RcsMediaCache, type RcsMediaSource } from "../../bbd/src/rcs/RcsMediaCache";
 
 export const ATTACHMENT_SECURITY_FIXTURE_PORT = 43111;
 export const ATTACHMENT_SECURITY_FIXTURE_ORIGIN = `http://127.0.0.1:${ATTACHMENT_SECURITY_FIXTURE_PORT}`;
+const FIXTURE_PROVIDER_EPOCH = `gpe1_${Buffer.alloc(32, 0x41).toString("base64url")}`;
 const ATTACHMENT_SECURITY_PASSWORD = "attachment-browser-password";
 // The Playwright spec and its webServer run in separate processes. A deterministic fixture-only
 // key lets the spec construct URLs the server can verify; production never injects a key and gets
@@ -27,7 +30,7 @@ const downloadGrants = new DownloadGrantService({ key: Buffer.alloc(32, 0x5a) })
 export function attachmentSecurityDownloadPath(routeKind: "imessage" | "rcs", id: string): string {
     return downloadGrants.issue(
         routeKind === "imessage" ? "attachment-download" : "rcs-attachment-download",
-        id
+        routeKind === "rcs" ? rcsAttachmentGuid(`message-${id}`, id, FIXTURE_PROVIDER_EPOCH) : id
     ).url;
 }
 
@@ -206,7 +209,7 @@ const PARENT_PAGE = `<!doctype html>
  * and the real RCS disk-cache path remain production code.
  */
 export async function startAttachmentSecurityFixture(): Promise<RunningAttachmentSecurityFixture> {
-    const app = Fastify();
+    const app = Fastify({ routerOptions: API_ROUTER_OPTIONS });
     const fixtureDir = fs.mkdtempSync(path.join(os.tmpdir(), "gator-attachment-browser-"));
     const imessageDefinitions = makeDefinitions("imessage");
     const rcsDefinitions = makeDefinitions("rcs");
@@ -259,7 +262,10 @@ export async function startAttachmentSecurityFixture(): Promise<RunningAttachmen
     const mediaCache = new RcsMediaCache({
         cacheDir: path.join(fixtureDir, "rcs-cache"),
         sidecar,
-        lookup: mediaID => rcsAttachments.get(mediaID),
+        lookup: (messageId, mediaID) => {
+            const attachment = rcsAttachments.get(mediaID);
+            return attachment?.messageId === messageId ? attachment : undefined;
+        },
         logger,
         fetchImpl
     });
@@ -288,9 +294,15 @@ export async function startAttachmentSecurityFixture(): Promise<RunningAttachmen
         auth
     });
     mountRcsAttachmentRoutes(app, {
-        cache: { getAttachmentByMediaId: mediaID => rcsAttachments.get(mediaID) },
+        cache: {
+            getAttachment: (messageId, mediaID) => {
+                const attachment = rcsAttachments.get(mediaID);
+                return attachment?.messageId === messageId ? attachment : undefined;
+            }
+        },
         mediaCache,
         enabled: () => true,
+        currentProviderEpoch: () => FIXTURE_PROVIDER_EPOCH,
         auth,
         logger
     });

@@ -1,5 +1,8 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { z } from "zod";
 import { defineOperation } from "../src/api/Operation";
 import { executeOperation } from "../src/api/execute";
@@ -11,6 +14,8 @@ import { InMemorySecretStore } from "../src/data/config-db/SecretStore";
 import { SecretStorageUnavailableError, VaultedConfigStore } from "../src/data/config-db/VaultedConfigStore";
 import { generateDataKey, unwrap, wrap } from "../src/data/config-db/secretEnvelope";
 import { createConsoleLogger, type Logger, type LogLevel } from "../src/core/logger";
+import { composeBackendAccess } from "../src/bootstrap/composeBackendAccess";
+import { TestApplicationDatabase } from "./fixtures/testApplicationDatabase";
 
 const silent = createConsoleLogger("t", { level: "fatal" });
 
@@ -257,16 +262,30 @@ test("idempotent: a second create() restores verifier auth and recoverable envel
     assert.equal(authenticated.status, 200, "restart preserves shared-password verifier authentication");
 });
 
-test("shared password rotation and clear use non-recoverable verifiers and survive restarts", async () => {
+test("shared password rotation and clear use non-recoverable verifiers and survive restarts", async t => {
     const oldPassword = "PASSWORD_ROTATION_OLD_CANARY_indigo_fox";
     const newPassword = "PASSWORD_ROTATION_NEW_CANARY_amber_owl";
     const secrets = new InMemorySecretStore();
     const inner = new InMemoryConfigStore({ password: oldPassword });
     const store = await VaultedConfigStore.create(inner, secrets, silent);
     const oldVerifier = inner.getSharedPasswordVerifier();
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-password-generation-"));
+    const database = new TestApplicationDatabase(path.join(directory, "config.db"));
+    t.after(() => {
+        database.close();
+        fs.rmSync(directory, { recursive: true, force: true });
+    });
+    const access = composeBackendAccess({
+        runtimeOptions: {}, configStore: store, configBus: new EventBus<ConfigEvents>(),
+        logger: silent, applicationDatabaseConnection: database.connection
+    });
+    const originalGeneration = store.sharedPasswordGeneration;
+    assert.equal(access.auth.sharedPasswordGeneration, originalGeneration);
     await assertSharedPasswordProtected(store, inner, oldPassword);
 
     await store.setConfig({ password: newPassword });
+    assert.ok(store.sharedPasswordGeneration > originalGeneration);
+    assert.equal(access.auth.sharedPasswordGeneration, store.sharedPasswordGeneration, "composition reads the live authority revision");
     await assertSharedPasswordProtected(store, inner, newPassword);
     assert.equal(await store.verifySharedPassword(oldPassword), "unauthorized", "rotation revokes the old password");
     assert.notEqual(inner.getSharedPasswordVerifier(), oldVerifier, "rotation replaces the dedicated verifier");
@@ -276,7 +295,9 @@ test("shared password rotation and clear use non-recoverable verifiers and survi
     const rotated = await VaultedConfigStore.create(inner, secrets, silent);
     await assertSharedPasswordProtected(rotated, inner, newPassword, "rotated auth credential verifies after restart");
 
+    const beforeClearGeneration = rotated.sharedPasswordGeneration;
     await rotated.setConfig({ password: "" });
+    assert.ok(rotated.sharedPasswordGeneration > beforeClearGeneration, "clear revokes in-flight admission too");
     assert.equal(rotated.getConfig().password, "");
     assert.equal(inner.getSharedPasswordVerifier(), null, "clear removes the password verifier");
     assert.equal(inner.getSecretsBlob().password, undefined, "clear leaves no recoverable password envelope");

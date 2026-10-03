@@ -72,7 +72,7 @@ test("Devices renders registered safe metadata, refreshes, and clears back to em
     await expect(page.getByText(registrationToken)).toHaveCount(0);
 
     await manage.press("Enter");
-    await page.getByRole("menuitem", { name: "Clear Devices" }).press("Enter");
+    await page.getByRole("menuitem", { name: "Clear notification registrations" }).press("Enter");
     const purged = page.waitForResponse(
         response =>
             response.request().method() === "POST" && new URL(response.url()).pathname === "/api/v1/admin/devices/purge"

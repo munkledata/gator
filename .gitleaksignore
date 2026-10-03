@@ -19,3 +19,28 @@ packages/bbd/test/vaultedConfigStore.test.ts:private-key:11
 packages/bbd/test/webpush.test.ts:generic-api-key:18
 scripts/check-secrets.test.mjs:private-key:23
 scripts/check-secrets.test.mjs:generic-api-key:29
+
+# Reviewed historical Swift layout: type declarations, generated fake PEM fixtures,
+# explicit LEAKED/passphrase/sign-in test constants, and an updater PUBLIC verification key.
+# Exact commit/path/rule/line fingerprints keep new or adjacent credentials detectable.
+1fef3bd142892a147f744b83278144809ca6f164:Sources/BBEvents/SealedCodec.swift:generic-api-key:191
+1fef3bd142892a147f744b83278144809ca6f164:Sources/BBUpdates/AppcastSigning.swift:generic-api-key:79
+1fef3bd142892a147f744b83278144809ca6f164:Sources/BBUpdates/AppcastSigning.swift:generic-api-key:90
+1fef3bd142892a147f744b83278144809ca6f164:Sources/BBUpdates/AppcastSigning.swift:generic-api-key:112
+1fef3bd142892a147f744b83278144809ca6f164:Tests/BBAuthTests/TokenIssuerTests.swift:generic-api-key:27
+1fef3bd142892a147f744b83278144809ca6f164:Tests/BBPushKitTests/GoogleAuthTests.swift:private-key:71
+1fef3bd142892a147f744b83278144809ca6f164:Tests/BBPushKitTests/CredentialsAndSendTests.swift:private-key:17
+1fef3bd142892a147f744b83278144809ca6f164:Tests/BBProxyTests/TunnelCommandLineTests.swift:generic-api-key:81
+1fef3bd142892a147f744b83278144809ca6f164:Tests/BBProxyTests/TunnelCommandLineTests.swift:generic-api-key:169
+1fef3bd142892a147f744b83278144809ca6f164:Tests/BBSystemTests/TailscaleTests.swift:generic-api-key:264
+1fef3bd142892a147f744b83278144809ca6f164:Tests/BBSystemTests/TailscaleTests.swift:generic-api-key:329
+1fef3bd142892a147f744b83278144809ca6f164:Tests/BlueBubblesAppTests/UpdaterPolicyTests.swift:generic-api-key:31
+1fef3bd142892a147f744b83278144809ca6f164:Tests/CompositionTests/ProxyAttentionAlertTests.swift:generic-api-key:50
+1fef3bd142892a147f744b83278144809ca6f164:Tests/CompositionTests/MigrationStateTests.swift:generic-api-key:369
+1fef3bd142892a147f744b83278144809ca6f164:Tests/CompositionTests/MigrationStateTests.swift:generic-api-key:405
+1fef3bd142892a147f744b83278144809ca6f164:Tests/CompositionTests/MigrationStateTests.swift:generic-api-key:421
+b40018ec3c473a087ba8dbb3cc77a8b032674e11:swift/Tests/BBSystemTests/TailscaleTests.swift:generic-api-key:241
+b40018ec3c473a087ba8dbb3cc77a8b032674e11:swift/Tests/BBSystemTests/TailscaleTests.swift:generic-api-key:306
+6fc58afb88d9ca41ae75b4cfc8bc8c39d2586f4b:swift/Tests/CompositionTests/MigrationStateTests.swift:generic-api-key:369
+6fc58afb88d9ca41ae75b4cfc8bc8c39d2586f4b:swift/Tests/CompositionTests/MigrationStateTests.swift:generic-api-key:405
+6fc58afb88d9ca41ae75b4cfc8bc8c39d2586f4b:swift/Tests/CompositionTests/MigrationStateTests.swift:generic-api-key:421

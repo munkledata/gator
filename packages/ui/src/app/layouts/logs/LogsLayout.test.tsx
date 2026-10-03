@@ -74,6 +74,7 @@ describe("LogsLayout", () => {
         renderWithProviders(<LogsLayout />, { preloadedState: preloaded() });
 
         expect(screen.getByRole("heading", { level: 1, name: "Logs & Debugging" })).toBeInTheDocument();
+        expect(screen.getAllByRole("heading", { level: 1 })).toHaveLength(1);
         expect(screen.getByText(/available only in the Gator desktop app on the server Mac/i)).toHaveTextContent(
             /Remote browsers and clients cannot view or export server logs/i
         );
@@ -86,6 +87,7 @@ describe("LogsLayout", () => {
 
     test("renders info logs but hides debug and Messages-app logs by default", () => {
         renderWithProviders(<LogsLayout />, { preloadedState: preloaded() });
+        expect(screen.getAllByRole("heading", { level: 1 })).toHaveLength(1);
 
         expect(screen.getByText("Server started")).toBeInTheDocument();
         expect(screen.queryByText("A debug detail")).not.toBeInTheDocument();
@@ -237,6 +239,7 @@ describe("LogsLayout", () => {
 
         const alert = await screen.findByRole("alert");
         expect(alert).toHaveTextContent("Unable to complete the requested log action. Please try again.");
+        expect(screen.getAllByRole("heading", { level: 1 })).toHaveLength(1);
         expect(screen.getAllByRole("alert")).toHaveLength(1);
         expect(screen.queryByText(/sensitive IPC detail/i)).not.toBeInTheDocument();
         await waitFor(() => expect(screen.queryByRole("menu")).not.toBeInTheDocument());

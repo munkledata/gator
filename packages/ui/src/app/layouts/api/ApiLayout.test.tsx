@@ -144,6 +144,7 @@ describe("ApiLayout webhook management", () => {
         renderWithProviders(<ApiLayout />);
 
         expect(screen.getByRole("heading", { level: 1, name: "API & Webhooks" })).toBeInTheDocument();
+        expect(screen.getAllByRole("heading", { level: 1 })).toHaveLength(1);
         expect(screen.getByText(/available only in the Gator desktop app on the server Mac/i)).toHaveTextContent(
             /Remote browsers and clients cannot list, create, update, or delete webhooks/i
         );
@@ -163,6 +164,7 @@ describe("ApiLayout webhook management", () => {
 
         const region = screen.getByRole("region", { name: "Webhooks" });
         expect(region).toHaveAttribute("aria-busy", "true");
+        expect(screen.getAllByRole("heading", { level: 1 })).toHaveLength(1);
         expect(screen.getByRole("status", { name: "Loading webhooks" })).toBeInTheDocument();
         expect(screen.getByRole("button", { name: "Manage" })).toBeDisabled();
 
@@ -198,6 +200,7 @@ describe("ApiLayout webhook management", () => {
         });
         expect(webhooksRegion).toHaveAttribute("aria-busy", "false");
         expect(screen.getByRole("alert")).toHaveTextContent("Webhooks could not be loaded. Please try again.");
+        expect(screen.getAllByRole("heading", { level: 1 })).toHaveLength(1);
 
         listGate = null;
         await act(async () => {
@@ -245,6 +248,7 @@ describe("ApiLayout webhook management", () => {
 
     test("loads the first-class webhook list on mount with safe string-id data", async () => {
         renderWithProviders(<ApiLayout />);
+        expect(screen.getAllByRole("heading", { level: 1 })).toHaveLength(1);
 
         expect(screen.getByLabelText("Loading webhooks")).toBeInTheDocument();
         expect(await screen.findByText(initialWebhook().url)).toBeInTheDocument();

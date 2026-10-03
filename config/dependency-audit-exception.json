@@ -1,0 +1,20 @@
+{
+  "id": "NPM-DEV-01",
+  "owner": "Gator repository maintainer",
+  "advisory": "GHSA-ch52-4w7c-c8xp",
+  "reviewedAt": "2026-10-02T00:00:00.000Z",
+  "expiresAt": "2026-10-16T00:00:00.000Z",
+  "auditFingerprint": "90f5cc1a3ae2b3ceabba7dff784a1fe233df92e8033165729226b25dc06ac137",
+  "lockNodePaths": [
+    "node_modules/app-builder-lib",
+    "node_modules/app-builder-lib/node_modules/@electron/get",
+    "node_modules/cacheable-request",
+    "node_modules/dmg-builder",
+    "node_modules/electron-builder",
+    "node_modules/electron-builder-squirrel-windows",
+    "node_modules/got",
+    "node_modules/http-cache-semantics"
+  ],
+  "lockNodesFingerprint": "d1cd9cbb5d991356b0632b934b9596f962a6b6e4ccdd40fba0665ffb69bbaddd",
+  "packagerConfigSha256": "c17417e85f286ca03fbe30e637fac39cd778f72fb4e7b55752611cfdfea8b347"
+}

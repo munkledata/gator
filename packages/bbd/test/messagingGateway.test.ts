@@ -404,3 +404,36 @@ test("staged RCS media rechecks live readiness after its delayed file load", asy
     await attempt.preparation;
     assert.deepEqual(calls, []);
 });
+
+test("maximum provider chat IDs reach RCS unchanged and oversized encoded IDs never dispatch", async () => {
+    const conversationID = "📱".repeat(256);
+    const calls: string[] = [];
+    const sender = new RcsSender({
+        source: () => ({ baseUrl: () => "http://synthetic-sidecar", secret: "synthetic" }),
+        logger,
+        fetchImpl: (async (_url, init) => {
+            const body = JSON.parse(String(init?.body)) as { conversationID: string; tmpID: string };
+            calls.push(body.conversationID);
+            return new Response(JSON.stringify({ status: "SUCCESS", tmpID: body.tmpID, type: "RCS" }));
+        }) as typeof fetch
+    });
+    const gateway = createMessagingGateway({
+        imessageTransport: () => {
+            throw new Error("unexpected iMessage fallback");
+        },
+        rcsTransport: () => sender,
+        rcsEnabled: () => true,
+        rcsReady: () => true,
+        rcsProviderEpoch: () => PROVIDER_EPOCH
+    });
+    const oversized = `RCS;-;g1.${PROVIDER_EPOCH}.${Buffer.from(conversationID + "a").toString("base64url")}`;
+    assert.deepEqual(gateway.admitTextSend({ chatGuid: oversized, text: "test" }), {
+        kind: "unavailable",
+        reason: "rcs-bridge-unavailable"
+    });
+    assert.deepEqual(calls, []);
+    const accepted = gateway.admitTextSend({ chatGuid: rcsChatGuid(conversationID, PROVIDER_EPOCH), text: "test" });
+    assert.equal(accepted.kind, "ready");
+    if (accepted.kind === "ready") await accepted.dispatch();
+    assert.deepEqual(calls, [conversationID]);
+});

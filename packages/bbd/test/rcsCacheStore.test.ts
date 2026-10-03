@@ -3173,3 +3173,28 @@ test("deep_swept_at is consumed only by a deep sweep that actually completed", (
         assert.equal(store.getSyncState("c1")?.deepSweptAt, 2000, "a completed deep sweep does consume it");
     });
 });
+
+test("provider source-ID bounds are enforced before persistence and on persisted attachment reads", () => {
+    withStorePath((store, dbPath) => {
+        const maximum = "📱".repeat(256);
+        const accepted = msg({ messageID: maximum, conversationID: maximum,
+            attachments: [{ mediaID: maximum, mimeType: "image/jpeg", fileName: "image.jpg" }] });
+        store.upsertMessage(accepted);
+        assert.equal(store.getMessage(maximum)?.messageID, maximum);
+        assert.equal(store.getAttachment(maximum, maximum)?.mediaID, maximum);
+        for (const invalid of ["a".repeat(1_025), "📱".repeat(257), "\ud800", "a\n", "a\0"]) {
+            for (const message of [msg({ messageID: invalid }), msg({ conversationID: invalid }),
+                msg({ attachments: [{ mediaID: invalid, mimeType: "image/jpeg", fileName: "image.jpg" }] })]) {
+                assert.throws(() => store.upsertMessage(message), /invalid RCS message snapshot/);
+            }
+            assert.throws(() => store.upsertConversation({ conversationID: invalid, type: "RCS", name: "",
+                participants: [], isGroup: false, lastMessageSnippet: "", lastMessageTimestampMs: 0, unread: false }),
+                /invalid RCS conversation snapshot/);
+        }
+        const database = new Database(dbPath);
+        try { database.prepare("UPDATE rcs_attachments SET media_id = ?").run("a".repeat(1_025)); }
+        finally { database.close(); }
+        assert.equal(store.getAttachment(maximum, "a".repeat(1_025)), undefined);
+        assert.deepEqual(store.getAttachments(maximum), []);
+    });
+});

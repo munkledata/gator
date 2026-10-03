@@ -120,7 +120,7 @@ test("ordinary message and chat reads exclude Recently Deleted rows", () => {
         `CREATE TABLE message(
             ROWID INTEGER PRIMARY KEY AUTOINCREMENT,
             guid TEXT, text TEXT, date INTEGER,
-            date_edited INTEGER DEFAULT 0, date_retracted INTEGER DEFAULT 0,
+            date_edited INTEGER DEFAULT 0, date_retracted INTEGER DEFAULT 0, message_summary_info BLOB,
             associated_message_type INTEGER DEFAULT 0, is_from_me INTEGER DEFAULT 0
         );
         CREATE TABLE chat(ROWID INTEGER PRIMARY KEY AUTOINCREMENT, guid TEXT);
@@ -138,14 +138,16 @@ test("ordinary message and chat reads exclude Recently Deleted rows", () => {
     );
     const message = introspectTable(db, "message");
     const reader = new MessageReader(db, message);
+    assert.equal(
+        reader.supportsTextSearch,
+        true,
+        "fixture reaches deletion filtering instead of the unsupported-schema gate"
+    );
     const guids = (rows: Record<string, unknown>[]) => rows.map(row => row["guid"]);
 
     assert.deepEqual(guids(reader.readSince(INITIAL_CURSOR).rows), ["active"]);
     assert.deepEqual(guids(reader.queryAfter({ afterRowId: 0, limit: 10 })), ["active"]);
-    assert.deepEqual(
-        guids(reader.queryAfter({ afterTimestamp: Date.UTC(2001, 0, 1), limit: 10 })),
-        ["active"]
-    );
+    assert.deepEqual(guids(reader.queryAfter({ afterTimestamp: Date.UTC(2001, 0, 1), limit: 10 })), ["active"]);
     assert.deepEqual(guids(reader.queryAfter({ limit: 10 })), ["active"]);
     assert.deepEqual(guids(reader.search({ text: "shared", limit: 10 })), ["active"]);
     assert.deepEqual(guids(reader.searchBoundedText("shared")), ["active"]);
@@ -198,9 +200,7 @@ test("narrow edit eligibility requires one recent sent plain-text part with no r
     assert.equal(reader.isMessageEligibleForEdit("iMessage;-;+15551234567", "message-guid", now), true);
     db.prepare("UPDATE message SET date = ? WHERE ROWID = 1").run(unixMsToAppleNanos(now - 15 * 60_000 - 1));
     assert.equal(reader.isMessageEligibleForEdit("iMessage;-;+15551234567", "message-guid", now), false);
-    db.prepare("UPDATE message SET date = ?, date_retracted = 1 WHERE ROWID = 1").run(
-        unixMsToAppleNanos(now - 60_000)
-    );
+    db.prepare("UPDATE message SET date = ?, date_retracted = 1 WHERE ROWID = 1").run(unixMsToAppleNanos(now - 60_000));
     assert.equal(reader.isMessageEligibleForEdit("iMessage;-;+15551234567", "message-guid", now), false);
     db.prepare("UPDATE message SET date_retracted = 0 WHERE ROWID = 1").run();
     db.prepare("INSERT INTO message_attachment_join VALUES (1, 99)").run();
@@ -244,7 +244,9 @@ test("narrow unsend eligibility enforces the two-minute ordinary part-zero envel
     assert.equal(eligible(), true, "a non-threaded conversation backreference does not prove a quoted reply");
     db.prepare("UPDATE message SET thread_originator_guid = 'thread-root' WHERE ROWID = 1").run();
     assert.equal(eligible(), false, "an actual thread originator rejects unsend");
-    db.prepare("UPDATE message SET thread_originator_guid = NULL, thread_originator_part = '0:0:1' WHERE ROWID = 1").run();
+    db.prepare(
+        "UPDATE message SET thread_originator_guid = NULL, thread_originator_part = '0:0:1' WHERE ROWID = 1"
+    ).run();
     assert.equal(eligible(), false, "an orphaned thread-originator part also rejects unsend");
     db.prepare("UPDATE message SET thread_originator_part = NULL WHERE ROWID = 1").run();
     assert.equal(eligible(), true);

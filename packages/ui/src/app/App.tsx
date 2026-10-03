@@ -106,6 +106,7 @@ export const AppBootstrapGate = (): React.JSX.Element => {
     const problemResources = useAppSelector(selectProblemBootstrapResources);
     const bootstrapResources = useAppSelector(state => state.bootstrap.resources);
     const setupState = useAppSelector(state => state.config.setup_state);
+    const configWriteAwaitingSettlement = useAppSelector(state => state.bootstrap.configWriteAwaitingSettlement);
     const setupStateKnown = setupState === 'complete' || setupState === 'required';
 
     if (bootstrapPhase === 'idle' || bootstrapPhase === 'loading') {
@@ -135,6 +136,15 @@ export const AppBootstrapGate = (): React.JSX.Element => {
 
     return (
         <CapabilityMatrixProvider>
+            {configWriteAwaitingSettlement ? (
+                <div style={{ position: 'fixed', bottom: 16, right: 16, width: 'min(32rem, calc(100vw - 32px))', zIndex: 1000 }}>
+                    <Alert title="Waiting for a settings change" color="yellow" variant="filled">
+                        A settings change is taking longer than expected. Its outcome is not yet confirmed.
+                        Later changes are waiting for it to finish. Check for a confirmation prompt on the server Mac;
+                        do not repeat the change while it is pending.
+                    </Alert>
+                </div>
+            ) : null}
             {bootstrapPhase === 'degraded' ? (
                 <BootstrapProblem
                     problemResources={displayedProblemResources}

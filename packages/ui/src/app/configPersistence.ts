@@ -72,6 +72,9 @@ export type ConfigAuthorityRereadRequest =
 export const serverConfigSnapshotReceived = createAction<AcceptedServerConfigSnapshot>(
     'config/serverSnapshotReceived'
 );
+// Presentation only: one queue owner waits for an already dispatched mutation to settle.
+// This action carries no setting names/values and grants no retry or cancellation authority.
+export const configWriteSettlementChanged = createAction<boolean>('config/writeSettlementChanged');
 export const configAuthorityRereadRequested = createAction<ConfigAuthorityRereadRequest>(
     'config/authorityRereadRequested'
 );
@@ -668,6 +671,7 @@ export function createConfigPersistenceListener() {
                 }
             } catch (error) {
                 observedWriteTimedOut = error instanceof ConfigWriteTimeoutError;
+                if (observedWriteTimedOut) listenerApi.dispatch(configWriteSettlementChanged(true));
                 await rereadAuthorityAfterAmbiguousWrite();
                 const current = (listenerApi.getState() as StateWithConfig).config;
                 const rollback: ConfigRestoreItem[] = [];
@@ -701,6 +705,7 @@ export function createConfigPersistenceListener() {
                         await rereadAuthorityAfterAmbiguousWrite();
                     }
                 } finally {
+                    if (observedWriteTimedOut) listenerApi.dispatch(configWriteSettlementChanged(false));
                     releaseQueue();
                 }
             }

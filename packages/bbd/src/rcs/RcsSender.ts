@@ -2,7 +2,7 @@ import type { Logger } from "../core/logger";
 import { formatSafeErrorMetadata } from "../core/safeError";
 import { readBoundedResponseText } from "../networking/outboundRequest";
 import type { RcsSidecarConversation } from "./rcsTypes";
-import { isRcsProviderEpoch, RCS_PROVIDER_EPOCH_HEADER } from "./rcsProviderIdentity";
+import { isRcsProviderEpoch, isRcsSourceId, RCS_PROVIDER_EPOCH_HEADER } from "./rcsProviderIdentity";
 
 /**
  * The narrow slice of {@link RcsSidecarService} the sender needs — just the loopback base URL
@@ -192,7 +192,7 @@ function classifyConversationResponse(value: unknown): RcsSidecarConversation | 
     const lastMessageSnippet = value.lastMessageSnippet;
     const lastMessageTimestampMs = value.lastMessageTimestampMs;
     const unread = value.unread;
-    if (typeof conversationID !== "string" || conversationID.length === 0) return undefined;
+    if (!isRcsSourceId(conversationID)) return undefined;
     if (typeof type !== "string" || typeof name !== "string" || typeof lastMessageSnippet !== "string") {
         return undefined;
     }

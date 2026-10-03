@@ -3,6 +3,7 @@ import {
     test as base,
     type APIRequestContext,
     type APIResponse,
+    type BrowserContext,
     type Locator,
     type Page,
     type Request,
@@ -17,7 +18,7 @@ import {
 import { E2E_DAEMON_ORIGIN, E2E_LOCAL_AUTH_HEADERS, E2E_UI_SESSION } from "./auth-fixture.mts";
 
 export { expect };
-export type { APIRequestContext, APIResponse, Locator, Page, Request, Response };
+export type { APIRequestContext, APIResponse, BrowserContext, Locator, Page, Request, Response };
 
 export { E2E_DAEMON_ORIGIN, E2E_LOCAL_AUTH_HEADERS, E2E_UI_SESSION };
 
@@ -37,18 +38,18 @@ export async function recordedShellChannels(page: Page): Promise<string[]> {
 // Playwright and grants no route beyond the same production allowlist enforced below.
 const E2E_BRIDGE_CALL_HEADER = "x-gator-e2e-bridge-call";
 
-function isMainAppFrame(page: Page, request: Request): boolean {
+function isMainAppFrame(page: Page, request: Request, expectedOrigin: string): boolean {
     try {
-        return request.frame() === page.mainFrame() && isSafeRendererUrl(page.url(), E2E_DAEMON_ORIGIN);
+        return request.frame() === page.mainFrame() && isSafeRendererUrl(page.url(), expectedOrigin);
     } catch {
         return false;
     }
 }
 
-function isBridgeAdminRequest(request: Request): boolean {
+function isBridgeAdminRequest(request: Request, expectedOrigin: string): boolean {
     if (request.headers()[E2E_BRIDGE_CALL_HEADER] !== "1") return false;
     const url = new URL(request.url());
-    if (url.origin !== E2E_DAEMON_ORIGIN) return false;
+    if (url.origin !== expectedOrigin) return false;
     return isPrivilegedRoute(request.method(), `${url.pathname}${url.search}`);
 }
 
@@ -56,7 +57,7 @@ function isBridgeAdminRequest(request: Request): boolean {
  * Emulate Electron's two enforcement points without placing either test token in page state:
  * the page receives only the closed bridge, while this Playwright/Node route injects headers.
  */
-async function installRendererBoundary(page: Page): Promise<void> {
+async function installRendererBoundary(page: Page, expectedOrigin: string): Promise<void> {
     // WebSocket upgrades are not routed through page.route(), so seed only the deliberately
     // unprivileged session here. The HTTP route below strips it from every ineligible destination.
     await page.setExtraHTTPHeaders({ [UI_SESSION_HEADER]: E2E_UI_SESSION });
@@ -74,14 +75,14 @@ async function installRendererBoundary(page: Page): Promise<void> {
             }
         }
 
-        const mainAppFrame = isMainAppFrame(page, request);
-        if (mainAppFrame && isBridgeAdminRequest(request)) {
+        const mainAppFrame = isMainAppFrame(page, request, expectedOrigin);
+        if (mainAppFrame && isBridgeAdminRequest(request, expectedOrigin)) {
             headers["x-bbd-local-auth"] = E2E_LOCAL_AUTH_HEADERS["x-bbd-local-auth"];
         } else {
             const result = applyRendererSessionHeader({
                 url: request.url(),
                 requestHeaders: headers,
-                expectedOrigin: E2E_DAEMON_ORIGIN,
+                expectedOrigin,
                 expectedWebContentsId: 1,
                 requestWebContentsId: 1,
                 requesterMatchesWindow: mainAppFrame,
@@ -160,8 +161,9 @@ async function installRendererBoundary(page: Page): Promise<void> {
 }
 
 export const test = base.extend({
-    page: async ({ page }, use) => {
-        await installRendererBoundary(page);
+    page: async ({ page, baseURL }, use) => {
+        if (!baseURL) throw new Error("The renderer fixture requires an isolated daemon baseURL");
+        await installRendererBoundary(page, new URL(baseURL).origin);
         await use(page);
     }
 });

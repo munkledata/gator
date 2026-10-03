@@ -95,9 +95,8 @@ function admitChatStateRow(value: unknown): { maxMessageDate: number; messageCou
  *
  * Incrementality is skip-unchanged: each chat's newest date, count, and (where Apple's schema
  * exposes Recently Deleted) digest of visible message ROWIDs are recorded in the destination
- * manifest. A matching fingerprint is only a skip candidate:
- * the expected nonempty export must also be a stable, safe file. Missing and zero-byte
- * outputs are rebuilt immediately. This deliberately does not parse unchanged JSON.
+ * manifest. Digest the actual exported content in the same SQLite snapshot as the payload.
+ * A matching digest skips a rewrite only when the destination still has its exact saved bytes.
  */
 export class ConversationExporter {
     readonly #db: DatabaseType.Database;
@@ -130,25 +129,30 @@ export class ConversationExporter {
                 const guid = typeof chatRow["guid"] === "string" ? (chatRow["guid"] as string) : null;
                 if (!guid) continue;
 
-                const state = this.#chatState(guid);
+                const prepared = this.#prepareChatExport(guid, opts.nowMs ?? Date.now());
+                if (!prepared) continue; // Chat disappeared since enumeration; no fabricated empty archive.
                 const known = pendingStates.has(guid)
                     ? pendingStates.get(guid)
                     : Object.hasOwn(manifest.chats, guid)
                       ? manifest.chats[guid]
                       : undefined;
-                const targetPath = path.join(destination.conversations.canonicalPath, chatFileName(chatRow, guid));
+                const targetPath = path.join(destination.conversations.canonicalPath, prepared.fileName);
                 if (
                     known &&
-                    known.maxMessageDate === state.maxMessageDate &&
-                    known.messageCount === state.messageCount &&
-                    known.visibleMessageRowIdsSha256 === state.visibleMessageRowIdsSha256 &&
-                    (await hasVerifiedConversationFile(destination, targetPath))
+                    known.contentSha256 === prepared.state.contentSha256 &&
+                    typeof known.payloadSha256 === "string" &&
+                    typeof known.payloadBytes === "number" &&
+                    (await hasVerifiedConversationFile(
+                        destination,
+                        targetPath,
+                        known.payloadSha256,
+                        known.payloadBytes
+                    ))
                 ) {
                     skipped++;
                     continue;
                 }
 
-                const prepared = this.#prepareChatExport(chatRow, guid, opts.nowMs ?? Date.now());
                 await commitConversationFile(destination, targetPath, prepared.payload);
                 pendingStates.set(guid, prepared.state);
                 exported++;
@@ -249,11 +253,14 @@ export class ConversationExporter {
 
     /** Pair the visible-message fingerprint and exported message reads in one short SQLite snapshot. */
     #prepareChatExport(
-        chatRow: Record<string, unknown>,
         guid: string,
         nowMs: number
-    ): { state: ChatExportState; payload: Buffer } {
+    ): { state: ChatExportState; payload: Buffer; fileName: string } | null {
         const read = this.#db.transaction(() => {
+            // Enumeration can precede an awaited file operation. Refresh mutable chat fields
+            // inside the same read transaction as participants, messages and attachments.
+            const chatRow = this.#reader.getChatByGuid(guid);
+            if (!chatRow) return null;
             const state = this.#chatState(guid);
             const rowId = Number(chatRow["ROWID"]);
             const participants = this.#reader.getParticipants([rowId]).get(rowId) ?? [];
@@ -275,13 +282,18 @@ export class ConversationExporter {
                 return serializeMessage(row, { attachments: attachmentsByGuid.get(mguid) ?? [] });
             });
 
-            const doc = {
-                exportedAt: nowMs,
+            const content = {
                 chat: serializeChat(chatRow, { participants }),
                 messages
             };
-
-            return { state, payload: Buffer.from(JSON.stringify(doc, null, 2), "utf8") };
+            const payload = Buffer.from(JSON.stringify({ exportedAt: nowMs, ...content }, null, 2), "utf8");
+            state.contentSha256 = createHash("sha256")
+                .update("gator-conversation-content-v1\0")
+                .update(JSON.stringify(content))
+                .digest("hex");
+            state.payloadSha256 = createHash("sha256").update(payload).digest("hex");
+            state.payloadBytes = payload.length;
+            return { state, payload, fileName: chatFileName(chatRow, guid) };
         });
         return read();
     }
@@ -397,7 +409,12 @@ async function assertConversationDestination(destination: ConversationDestinatio
     await assertPinnedDirectory(destination.root);
 }
 
-async function hasVerifiedConversationFile(destination: ConversationDestination, targetPath: string): Promise<boolean> {
+async function hasVerifiedConversationFile(
+    destination: ConversationDestination,
+    targetPath: string,
+    expectedDigest: string,
+    expectedBytes: number
+): Promise<boolean> {
     await assertConversationDestination(destination);
 
     let handle: FileHandle;
@@ -413,6 +430,7 @@ async function hasVerifiedConversationFile(destination: ConversationDestination,
 
     let expectedIdentity: PathIdentity | undefined;
     let expectedSize: bigint | undefined;
+    let contentMatches = false;
     let primaryError: unknown;
     try {
         const openedStats = await handle.stat({ bigint: true });
@@ -420,6 +438,24 @@ async function hasVerifiedConversationFile(destination: ConversationDestination,
         expectedIdentity = identityOf(openedStats);
         expectedSize = openedStats.size;
         await assertSafeFilePath(targetPath, handle, expectedIdentity, expectedSize);
+        if (expectedSize === BigInt(expectedBytes)) {
+            // Bound the read by the known payload size and use the held no-follow descriptor.
+            const digest = createHash("sha256");
+            const chunk = Buffer.allocUnsafe(64 * 1024);
+            let offset = 0;
+            while (offset < expectedBytes) {
+                const { bytesRead } = await handle.read(
+                    chunk,
+                    0,
+                    Math.min(chunk.length, expectedBytes - offset),
+                    offset
+                );
+                if (bytesRead === 0) break;
+                digest.update(chunk.subarray(0, bytesRead));
+                offset += bytesRead;
+            }
+            contentMatches = offset === expectedBytes && digest.digest("hex") === expectedDigest;
+        }
         await assertConversationDestination(destination);
         await assertSafeFilePath(targetPath, handle, expectedIdentity, expectedSize);
     } catch (error) {
@@ -438,7 +474,7 @@ async function hasVerifiedConversationFile(destination: ConversationDestination,
 
     await assertOwnedPath(targetPath, expectedIdentity, expectedSize);
     await assertConversationDestination(destination);
-    return expectedSize > 0n;
+    return contentMatches;
 }
 
 async function commitConversationFile(

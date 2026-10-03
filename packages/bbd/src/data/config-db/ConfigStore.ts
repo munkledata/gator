@@ -132,6 +132,8 @@ export interface ConfigStore {
     ): Promise<Config>;
     /** Present only on the composed secure store; raw persistence stores do not authenticate. */
     verifySharedPassword?(presented: string | undefined): Promise<SharedPasswordVerification>;
+    /** Value-free live revision of the secure password authority, including rotation and clear. */
+    readonly sharedPasswordGeneration?: number;
     /** Credential-free status for internal composition and the sanitized dashboard projection. */
     sharedPasswordConfigured?(): boolean;
     listDevices(): Promise<Device[]>;

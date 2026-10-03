@@ -5,7 +5,7 @@ import { formatSafeErrorMetadata } from "../../core/safeError";
 import type { DomainEvents } from "../../events";
 import type { DeletedMessageReader } from "./DeletedMessageReader";
 import { FileCursorStore } from "./FileCursorStore";
-import { IMessageListener, type DeletionObservationWriter } from "./IMessageListener";
+import { IMessageListener, type DeletionObservationWriter, type IMessageListenerOptions } from "./IMessageListener";
 import type { MessageReader } from "./MessageReader";
 import { ChatDbWatcher } from "./watcher";
 
@@ -16,6 +16,7 @@ export interface ReadPathCompositionOptions {
     readonly messageReader: MessageReader;
     readonly deletedMessageReader: DeletedMessageReader;
     readonly observeDeletedMessages?: DeletionObservationWriter;
+    readonly readObservedDeletions?: IMessageListenerOptions["readObservedDeletions"];
     readonly bus: EventBus<DomainEvents>;
     readonly logger: Logger;
 }
@@ -36,7 +37,8 @@ export function composeReadPath(options: ReadPathCompositionOptions): ReadPathCo
         options.bus,
         options.logger,
         options.deletedMessageReader,
-        options.observeDeletedMessages
+        options.observeDeletedMessages,
+        { readObservedDeletions: options.readObservedDeletions }
     );
     const watcher = new ChatDbWatcher(
         options.messagesDirectory,

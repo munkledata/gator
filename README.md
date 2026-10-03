@@ -215,12 +215,18 @@ tests in `scripts/bump-version.test.mjs`.
 
 ### Updating and Gatekeeper
 
-There is no in-app auto-updater and no currently supported public production artifact. Every local
-package uses explicit ad-hoc signing and is never notarized. Only the protected tag workflow may use
-Developer ID and Apple notarization credentials. A Gatekeeper refusal does not mean a build is safe
-to deploy. Do not bypass Gatekeeper for a production install. Upgrade, rollback, state-backup, signature,
-notarization, and Gatekeeper verification requirements are maintained in the
-[operator and release runbook](docs/OPERATOR_RUNBOOK.md).
+There is no in-app auto-updater and no currently supported public production artifact. Production
+release work remains paused under the [owner's local release plan](RELEASE_PLAN_2026-09-12.md).
+The chosen production path is a locally built, signed and notarized candidate with a separate manual
+upload. The supported local production wrapper and exact-candidate acceptance are still pending.
+Existing local development packaging uses ad-hoc signing and is not notarized. The retained protected
+tag workflow is optional historical tooling, not a requirement or authorization to resume release.
+
+A Gatekeeper refusal does not mean a build is safe to deploy. Do not bypass Gatekeeper for a
+production install. Current capability limits, backup/restore, signatures and upgrade/rollback
+requirements are maintained in the [operator runbook](docs/OPERATOR_RUNBOOK.md). Review repairs are
+tracked in the [feature-preservation follow-ups](REMEDIATION_FEATURE_PRESERVATION_FOLLOWUPS.md); dated acceptance records apply only to their
+recorded server, helper and client bytes.
 
 ## Wire protocol
 

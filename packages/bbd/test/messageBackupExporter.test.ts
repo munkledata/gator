@@ -225,6 +225,81 @@ test("unchanged chats are skipped; a new message re-exports only that chat", asy
     }
 });
 
+test("content fingerprints include edits below the maximum edit date, participants, and attachments", async () => {
+    const db = seedSingleChat();
+    db.exec("ALTER TABLE message ADD COLUMN date_edited INTEGER DEFAULT 0");
+    db.exec("ALTER TABLE message ADD COLUMN date_retracted INTEGER DEFAULT 0");
+    db.exec("ALTER TABLE message ADD COLUMN is_read INTEGER DEFAULT 0");
+    db.exec("UPDATE message SET date_edited = 9000 WHERE guid = 'm-new'");
+    const root = tmpRoot();
+    const manifest = emptyManifest();
+    const finalPath = path.join(root, "conversations", aliceFileName());
+    try {
+        const exporter = new ConversationExporter(db);
+        await exporter.exportChanged(root, manifest, { nowMs: 1 });
+        db.exec("UPDATE message SET text = 'corrected older text', date_edited = 2000 WHERE guid = 'm-old'");
+        assert.deepEqual(await exporter.exportChanged(root, manifest, { nowMs: 2 }), { exported: 1, skipped: 0 });
+        assert.equal(JSON.parse(readFileSync(finalPath, "utf8")).messages[0].text, "corrected older text");
+
+        db.exec("UPDATE handle SET id = '+1222'; UPDATE attachment SET transfer_name = 'renamed.png'");
+        assert.deepEqual(await exporter.exportChanged(root, manifest, { nowMs: 3 }), { exported: 1, skipped: 0 });
+        const doc = JSON.parse(readFileSync(finalPath, "utf8"));
+        assert.equal(doc.chat.participants[0].address, "+1222");
+        assert.equal(doc.messages[1].attachments[0].transferName, "renamed.png");
+        const bytes = readFileSync(finalPath);
+        assert.deepEqual(await exporter.exportChanged(root, manifest, { nowMs: 4 }), { exported: 0, skipped: 1 });
+        assert.deepEqual(readFileSync(finalPath), bytes, "generated export timestamps do not force rewrites");
+        db.exec(
+            "UPDATE message SET is_read=1 WHERE guid='m-new'; UPDATE message SET date_retracted=4000 WHERE guid='m-old'"
+        );
+        assert.deepEqual(await exporter.exportChanged(root, manifest, { nowMs: 5 }), { exported: 1, skipped: 0 });
+        const retracted = JSON.parse(readFileSync(finalPath, "utf8"));
+        assert.equal(retracted.messages[0].text, null, "export cannot retain retracted text");
+        assert.equal(retracted.messages[1].isRead, true, "mutable status belongs to the content digest");
+    } finally {
+        db.close();
+        rmSync(root, { recursive: true, force: true });
+    }
+});
+
+test("same-size corrupt export is repaired despite unchanged content and manifest", async () => {
+    const db = seedSingleChat();
+    const root = tmpRoot();
+    const manifest = emptyManifest();
+    const finalPath = path.join(root, "conversations", aliceFileName());
+    try {
+        const exporter = new ConversationExporter(db);
+        await exporter.exportChanged(root, manifest, { nowMs: 1 });
+        const good = readFileSync(finalPath);
+        const corrupt = Buffer.from(good);
+        corrupt[corrupt.indexOf("hello")] = "j".charCodeAt(0);
+        writeFileSync(finalPath, corrupt);
+        assert.deepEqual(await exporter.exportChanged(root, manifest, { nowMs: 2 }), { exported: 1, skipped: 0 });
+        assert.equal(JSON.parse(readFileSync(finalPath, "utf8")).messages[0].text, "hello");
+    } finally {
+        db.close();
+        rmSync(root, { recursive: true, force: true });
+    }
+});
+
+test("legacy manifests without content proof rebuild a safe existing export once", async () => {
+    const db = seedSingleChat();
+    const root = tmpRoot();
+    const manifest = manifestWithAliceFingerprint();
+    const finalPath = path.join(root, "conversations", aliceFileName());
+    try {
+        mkdirSync(path.dirname(finalPath), { recursive: true });
+        writeFileSync(finalPath, '{"stale":"legacy"}');
+        const exporter = new ConversationExporter(db);
+        assert.deepEqual(await exporter.exportChanged(root, manifest), { exported: 1, skipped: 0 });
+        assert.deepEqual(await exporter.exportChanged(root, manifest), { exported: 0, skipped: 1 });
+        assert.equal(JSON.parse(readFileSync(finalPath, "utf8")).messages[0].text, "hello");
+    } finally {
+        db.close();
+        rmSync(root, { recursive: true, force: true });
+    }
+});
+
 test("a matching manifest entry rebuilds a missing conversation export", async () => {
     const db = seedSingleChat();
     const root = tmpRoot();
@@ -759,7 +834,11 @@ test("Recently Deleted fingerprint and exported message rows share one SQLite sn
                             const value = Reflect.get(statementTarget, statementProperty, statementTarget);
                             if (statementProperty === "all" && typeof value === "function") {
                                 return (...args: unknown[]) => {
-                                    if (injectVisibilityChange && !injected) {
+                                    if (
+                                        injectVisibilityChange &&
+                                        !injected &&
+                                        (args[0] as { chatGuid?: string })?.chatGuid === ALICE_GUID
+                                    ) {
                                         writer
                                             .prepare("INSERT INTO chat_recoverable_message_join VALUES (?, ?)")
                                             .run(1, 1);
@@ -1683,10 +1762,12 @@ test("a __proto__ chat guid becomes an own manifest key only after a confirmed c
         assert.equal(result.exported, 1);
         assert.equal(Object.getPrototypeOf(manifest.chats), originalPrototype);
         assert.equal(Object.hasOwn(manifest.chats, "__proto__"), true);
-        assert.deepEqual(Object.getOwnPropertyDescriptor(manifest.chats, "__proto__")?.value, {
-            maxMessageDate: 2000,
-            messageCount: 2
-        });
+        const state = Object.getOwnPropertyDescriptor(manifest.chats, "__proto__")?.value;
+        assert.equal(state.maxMessageDate, 2000);
+        assert.equal(state.messageCount, 2);
+        assert.match(state.contentSha256, /^[0-9a-f]{64}$/);
+        assert.match(state.payloadSha256, /^[0-9a-f]{64}$/);
+        assert.ok(state.payloadBytes > 0);
     } finally {
         db.close();
         rmSync(root, { recursive: true, force: true });

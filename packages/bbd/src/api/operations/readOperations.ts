@@ -8,6 +8,7 @@ import type { AttachmentReader } from "../../data/imessage/AttachmentReader";
 import type { MessageReader } from "../../data/imessage/MessageReader";
 import type { DeletedMessageReader } from "../../data/imessage/DeletedMessageReader";
 import type { DeletionObservationStore } from "../../data/config-db/DeletionObservationStore";
+import { DeletionObservationCoordinator } from "../../data/imessage/DeletionObservationCoordinator";
 import { COCOA_EPOCH_UNIX_MS, appleDateToUnixMs, unixMsToAppleNanos } from "../../data/imessage/appleConstants";
 import { serializeChat, type ChatExtra } from "../../serialize/chatSerializer";
 import { serializeMessage, type MessageExtra } from "../../serialize/messageSerializer";
@@ -659,6 +660,7 @@ export interface ReadOperationDeps {
     deletedMessageReader?: DeletedMessageReader;
     /** Durable config.db ordering for clients that explicitly send `ledger=1`. */
     deletionObservationStore?: DeletionObservationStore;
+    deletionObservationCoordinator?: DeletionObservationCoordinator;
     /**
      * The RCS read cache (Prompt 6). When absent OR {@link ReadOperationDeps.rcsEnabled}
      * returns false, RCS is ENTIRELY inert — every response is byte-identical to the
@@ -773,6 +775,9 @@ async function resolveDimensions(
  * handlers is the same shape: read -> serialize -> defineContractOperation.
  */
 export function buildReadOperations(deps: ReadOperationDeps): Operation[] {
+    const deletionObservations = deps.deletionObservationCoordinator ?? (deps.deletionObservationStore
+        ? new DeletionObservationCoordinator(deps.deletedMessageReader, deps.deletionObservationStore)
+        : undefined);
     const queryChatsContract = AdminDashboardOperations.queryChats;
     return [
         defineContractOperation({
@@ -1392,17 +1397,12 @@ export function buildReadOperations(deps: ReadOperationDeps): Operation[] {
 
                 const ledgerCursor = input.cursor ? decodeDeletionLedgerCursor(input.cursor) : null;
                 const wantsLedger = input.ledger === 1 || ledgerCursor !== null;
-                if (wantsLedger && deps.deletionObservationStore) {
-                    const sourceRows = !reader || !reader.enabled ? [] : reader.readCurrentExact();
+                if (wantsLedger && deletionObservations) {
                     // Every new/reset v2 stream replays retained observations from zero. The server
                     // has no trusted per-client delivery record that could distinguish an old row
                     // already applied from an older-timestamp row that appeared late. App-side
                     // tombstones are idempotent, so replay is the only lossless establishment.
-                    const page = deps.deletionObservationStore.observeAndReadPage(
-                        sourceRows,
-                        ledgerCursor,
-                        DELETED_MESSAGES_MAX
-                    );
+                    const page = deletionObservations.readPage(ledgerCursor, DELETED_MESSAGES_MAX);
                     const response: MessageDeletedPageV1 = {
                         deleted: page.rows.map(row => ({
                             guid: row.guid,

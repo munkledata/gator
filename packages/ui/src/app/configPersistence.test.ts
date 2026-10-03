@@ -72,6 +72,34 @@ beforeEach(() => {
 });
 
 describe("config persistence listener", () => {
+    it.each(["resolve", "reject"] as const)("keeps a timed-out write visible and ordered until its late %s", async settlement => {
+        vi.useFakeTimers();
+        try {
+            const first = deferred<Record<string, unknown>>();
+            const second = deferred<Record<string, unknown>>();
+            mockUpdateConfig.mockReturnValueOnce(first.promise).mockReturnValueOnce(second.promise);
+            const store = testStore({ server_address: "original" });
+            store.dispatch(setConfig({ name: "server_address", value: "older" }));
+            await vi.advanceTimersByTimeAsync(0);
+            store.dispatch(setConfig({ name: "server_address", value: "newer" }));
+            await vi.advanceTimersByTimeAsync(15_000);
+            expect(store.getState().bootstrap.configWriteAwaitingSettlement).toBe(true);
+            expect(mockUpdateConfig).toHaveBeenCalledTimes(1);
+            expect(store.getState().config.server_address).toBe("newer");
+            if (settlement === "resolve") first.resolve({ server_address: "older" });
+            else first.reject(new Error("late transport rejection"));
+            await vi.advanceTimersByTimeAsync(0);
+            expect(mockUpdateConfig).toHaveBeenCalledTimes(2);
+            expect(store.getState().bootstrap.configWriteAwaitingSettlement).toBe(false);
+            second.resolve({ server_address: "newer" });
+            await vi.advanceTimersByTimeAsync(0);
+            expect(store.getState().config.server_address).toBe("newer");
+            expect(store.getState().configMutations.server_address?.status).toBe("confirmed");
+        } finally {
+            vi.useRealTimers();
+        }
+    });
+
     it("keeps reducers pure and sends one batched daemon patch", async () => {
         mockUpdateConfig.mockResolvedValue({ socket_port: 4321, server_address: "https://example.test" });
         const store = testStore();
@@ -110,7 +138,7 @@ describe("config persistence listener", () => {
         expect(store.getState().config).toEqual({ server_address: "before" });
         expect(store.getState().configMutations.server_address).toEqual({
             status: "failed",
-            error: "The setting was not saved. The previous confirmed value was restored."
+            error: "The setting could not be confirmed. The previous confirmed value is shown."
         });
     });
 

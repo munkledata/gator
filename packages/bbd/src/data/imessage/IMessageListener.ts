@@ -3,7 +3,7 @@ import type { Logger } from "../../core/logger";
 import { formatSafeErrorMetadata } from "../../core/safeError";
 import type { DomainEvents } from "../../events";
 import type { MessageReader } from "./MessageReader";
-import type { DeletedMessageReader, ExactDeletedMessageRow } from "./DeletedMessageReader";
+import type { DeletedMessageReader, DeletedReadResult, ExactDeletedMessageRow } from "./DeletedMessageReader";
 import { type Cursor, INITIAL_CURSOR } from "./cursor";
 import { isPendingScheduled } from "./appleConstants";
 
@@ -26,6 +26,8 @@ export interface IMessageListenerStatus {
 export interface IMessageListenerOptions {
     /** Injectable monotonic clock for deterministic poll-age health checks. */
     now?: () => number;
+    /** Shared durable observation owner; returns only after every observed deletion is persisted. */
+    readObservedDeletions?: (cursor: Cursor) => DeletedReadResult;
 }
 
 const asNumber = (v: unknown): number => (typeof v === "number" ? v : 0);
@@ -53,6 +55,7 @@ export class IMessageListener {
     readonly #bus: EventBus<DomainEvents>;
     readonly #logger: Logger;
     readonly #observeDeletedMessages: DeletionObservationWriter | undefined;
+    readonly #readObservedDeletions: IMessageListenerOptions["readObservedDeletions"];
     readonly #now: () => number;
     #cursor: Cursor = INITIAL_CURSOR;
     #pollTail: Promise<void> = Promise.resolve();
@@ -80,6 +83,7 @@ export class IMessageListener {
         this.#logger = logger.child({ component: "IMessageListener" });
         this.#deletedReader = deletedReader;
         this.#observeDeletedMessages = observeDeletedMessages;
+        this.#readObservedDeletions = options.readObservedDeletions;
         this.#now = options.now ?? (() => performance.now());
     }
 
@@ -227,7 +231,9 @@ export class IMessageListener {
         if (this.#deletedReader) {
             try {
                 let del: ReturnType<DeletedMessageReader["readSince"]>;
-                if (this.#observeDeletedMessages) {
+                if (this.#readObservedDeletions) {
+                    del = this.#readObservedDeletions(previous);
+                } else if (this.#observeDeletedMessages) {
                     const exactPoll = this.#deletedReader.readCurrentExactSince(previous);
                     // This synchronous durable write must succeed before fanout or cursor advance.
                     // A failure leaves the deletion mark unchanged so the next poll retries.

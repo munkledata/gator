@@ -44,6 +44,8 @@ export interface AuthConfig {
     password: string;
     /** Versioned, non-recoverable shared-password authority used by packaged production. */
     verifySharedPassword?: (presented: string | undefined) => Promise<SharedPasswordVerification>;
+    /** Live, value-free revision when the async password authority supports rotation. */
+    readonly sharedPasswordGeneration?: number;
     /**
      * Per-boot secret owned by Electron main's closed privileged proxy. It is never exposed to
      * renderer JavaScript and never derived from source IP (see {@link file://./auth.ts}

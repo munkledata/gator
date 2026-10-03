@@ -13,7 +13,7 @@ import {
 
 const VERSION = "2.0.15";
 const LOCKED_COMPONENTS = {
-    electron: "42.10.1",
+    electron: "42.11.10",
     "better-sqlite3": "13.0.3",
     "node-mac-contacts": "1.7.2",
     "node-mac-permissions": "2.5.0"
@@ -153,7 +153,7 @@ test("release SBOM rejects a missing shipped Electron runtime", () => {
     sbom.components = sbom.components.filter(component => component.name !== "electron");
     assert.throws(
         () => validateSbom(sbom, VERSION, packageLock()),
-        /does not contain exact locked shipped component electron@42\.10\.1/
+        /does not contain exact locked shipped component electron@42\.11\.10/
     );
 });
 
@@ -165,7 +165,7 @@ test("release SBOM rejects an Electron version that differs from the package loc
     electron.purl = "pkg:npm/electron@42.10.0";
     assert.throws(
         () => validateSbom(sbom, VERSION, packageLock()),
-        /does not contain exact locked shipped component electron@42\.10\.1/
+        /does not contain exact locked shipped component electron@42\.11\.10/
     );
 });
 

@@ -56,6 +56,7 @@ function fakeSocketIo(options: {
     const socket = {
         id: options.id,
         data: {} as Record<string, unknown>,
+        conn: { readyState: "open" },
         handshake: {
             address: options.address ?? "127.0.0.1",
             auth: options.auth ?? {},
@@ -75,9 +76,17 @@ function fakeSocketIo(options: {
             disconnectCalls.push(force);
         }
     };
+    let middleware: (socket: unknown, next: (error?: Error & { data?: unknown }) => void) => void;
     const io = {
+        use: (handler: typeof middleware) => {
+            middleware = handler;
+        },
         on: (event: string, handler: (connected: unknown) => void) => {
-            if (event === "connection") handler(socket);
+            if (event === "connection")
+                middleware(socket, error => {
+                    if (error) emitted.push({ event: "connect_error", data: error.data });
+                    else handler(socket);
+                });
         }
     };
     return { io: io as unknown as Server, socket, handlers, emitted, joinedRooms, disconnectCalls };
@@ -99,7 +108,11 @@ function mountedSocketConnections(
     registry: OperationRegistry = new OperationRegistry().register(authProbe)
 ): (options: Parameters<typeof fakeSocketIo>[0]) => ReturnType<typeof fakeSocketIo> {
     let connect: ((socket: unknown) => void) | undefined;
+    let middleware: (socket: unknown, next: (error?: Error & { data?: unknown }) => void) => void;
     const io = {
+        use: (handler: typeof middleware) => {
+            middleware = handler;
+        },
         on: (event: string, handler: (socket: unknown) => void) => {
             if (event === "connection") connect = handler;
         }
@@ -108,7 +121,10 @@ function mountedSocketConnections(
     return options => {
         assert.ok(connect, "Socket.IO connection handler must be mounted");
         const peer = fakeSocketIo(options);
-        connect(peer.socket);
+        middleware(peer.socket, error => {
+            if (error) peer.emitted.push({ event: "connect_error", data: error.data });
+            else connect!(peer.socket);
+        });
         return peer;
     };
 }
@@ -175,19 +191,20 @@ test("deprecated socket query and shared-password auth aliases are permanently r
                 query: "query" in source ? source.query : undefined
             });
             assert.deepEqual(peer.joinedRooms, [], source.expected);
-            assert.deepEqual(peer.disconnectCalls, [true], source.expected);
+            assert.deepEqual(peer.disconnectCalls, [], source.expected);
         }
     }
 
     const warnings = logger.calls.filter(call => call.level === "warn").map(call => call.message);
     assert.deepEqual(
         warnings,
-        sources.map(
-            source => `socket authentication used deprecated credential transport; source=${source.expected}`
-        ),
+        sources.map(source => `socket authentication used deprecated credential transport; source=${source.expected}`),
         "each closed source class warns once even when many connections repeat it"
     );
-    assert.equal(logger.calls.every(call => call.args.length === 0), true);
+    assert.equal(
+        logger.calls.every(call => call.args.length === 0),
+        true
+    );
     const retained = logger.calls.map(call => call.message).join("\n");
     for (const canary of [password, ...privateIds]) {
         assert.equal(retained.includes(canary), false, `deprecation telemetry leaked ${canary}`);
@@ -240,7 +257,7 @@ test("an invalid auth-object credential cannot downgrade to a correct query cred
 
     for (const peer of [malformed, wrong]) {
         assert.deepEqual(peer.joinedRooms, []);
-        assert.deepEqual(peer.disconnectCalls, [true]);
+        assert.deepEqual(peer.disconnectCalls, []);
     }
     assert.equal(
         logger.calls.filter(call => call.level === "warn" && call.message.includes("source=query_password")).length,
@@ -308,7 +325,7 @@ test("local admin capability is rejected by every Socket.IO transport", () => {
     });
     for (const peer of [authOnly, queryOnly, headerOnly]) {
         assert.deepEqual(peer.joinedRooms, []);
-        assert.deepEqual(peer.disconnectCalls, [true]);
+        assert.deepEqual(peer.disconnectCalls, []);
     }
 
     const passwordWithQueryToken = connect({
@@ -346,10 +363,17 @@ test("socket authentication rejection retains only its closed result", () => {
     });
     mountSocket(locked.io, new OperationRegistry(), { logger, auth });
 
-    assert.deepEqual(unauthorized.emitted, [{ event: "unauthorized", data: { message: "authentication required" } }]);
-    assert.deepEqual(locked.emitted, [{ event: "unauthorized", data: { message: "too many failed attempts" } }]);
-    assert.deepEqual(unauthorized.disconnectCalls, [true]);
-    assert.deepEqual(locked.disconnectCalls, [true]);
+    assert.deepEqual(unauthorized.emitted, [
+        { event: "connect_error", data: { message: "authentication required", code: "AUTH_REQUIRED" } }
+    ]);
+    assert.deepEqual(locked.emitted, [
+        {
+            event: "connect_error",
+            data: { message: "too many failed attempts", code: "AUTH_RATE_LIMITED", retryAfterMs: 60_000 }
+        }
+    ]);
+    assert.deepEqual(unauthorized.disconnectCalls, []);
+    assert.deepEqual(locked.disconnectCalls, []);
     assert.deepEqual(unauthorized.joinedRooms, []);
     assert.deepEqual(locked.joinedRooms, []);
     assert.deepEqual(Object.keys(unauthorized.handlers), []);
@@ -413,15 +437,16 @@ test("socket credential authority failures return a generic correlated error and
 
     assert.deepEqual(transport.joinedRooms, []);
     assert.deepEqual(Object.keys(transport.handlers), []);
-    assert.deepEqual(transport.disconnectCalls, [true]);
+    assert.deepEqual(transport.disconnectCalls, []);
     assert.equal(transport.emitted.length, 1);
-    assert.equal(transport.emitted[0]?.event, "unauthorized");
+    assert.equal(transport.emitted[0]?.event, "connect_error");
     type FailureEnvelope = {
         status: number;
         message: string;
         error?: { type?: string; message?: string; retryable?: boolean; requestId?: string };
     };
-    const envelope = transport.emitted[0]?.data as FailureEnvelope;
+    const envelope = transport.emitted[0]?.data as FailureEnvelope & { code: string };
+    assert.equal(envelope.code, "AUTH_UNAVAILABLE");
     const requestId = envelope.error?.requestId;
     assert.equal(envelope.status, 500);
     assert.equal(envelope.message, "Server Error");
@@ -512,9 +537,7 @@ test("socket handler failures return a generic correlated error without retainin
         error?: { type?: string; message?: string; retryable?: boolean; requestId?: string };
     };
     const acknowledgement = await new Promise<FailureAcknowledgement>(resolve => {
-        void transport.handlers[event]!(payload, response =>
-            resolve(response as FailureAcknowledgement)
-        );
+        void transport.handlers[event]!(payload, response => resolve(response as FailureAcknowledgement));
     });
 
     assert.deepEqual(receivedPayload, payload, "the private payload still reaches the operation handler");

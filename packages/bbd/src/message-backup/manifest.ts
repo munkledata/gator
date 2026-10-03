@@ -22,6 +22,11 @@ export interface ChatExportState {
     messageCount: number;
     /** Present on schemas that expose Recently Deleted membership; missing legacy values refresh once. */
     visibleMessageRowIdsSha256?: string;
+    /** Digest of the actual stable exported content (excludes exportedAt). */
+    contentSha256?: string;
+    /** Exact saved bytes, checked before an unchanged export may be skipped. */
+    payloadSha256?: string;
+    payloadBytes?: number;
 }
 
 export interface AttachmentCopyState {
@@ -524,6 +529,19 @@ function parseManifest(bytes: Buffer): BackupManifest {
                 SHA256_PATTERN.test(state.visibleMessageRowIdsSha256)
             ) {
                 chat.visibleMessageRowIdsSha256 = state.visibleMessageRowIdsSha256;
+            }
+            if (
+                typeof state.contentSha256 === "string" &&
+                SHA256_PATTERN.test(state.contentSha256) &&
+                typeof state.payloadSha256 === "string" &&
+                SHA256_PATTERN.test(state.payloadSha256) &&
+                typeof state.payloadBytes === "number" &&
+                Number.isSafeInteger(state.payloadBytes) &&
+                state.payloadBytes > 0
+            ) {
+                chat.contentSha256 = state.contentSha256;
+                chat.payloadSha256 = state.payloadSha256;
+                chat.payloadBytes = state.payloadBytes;
             }
             defineRecordValue(chats, guid, chat);
         }

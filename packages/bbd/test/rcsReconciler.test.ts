@@ -77,6 +77,7 @@ interface Harness {
     phoneEpochGate: RcsPhoneEpochGate;
     cleanup: () => void;
     setNow: (n: number) => void;
+    restart: () => Promise<void>;
 }
 
 /**
@@ -188,9 +189,16 @@ function harness(opts: {
             }),
         prefetchMedia: (messageID, mediaID) => prefetched.push(`${messageID}:${mediaID}`)
     };
+    let rec = new RcsReconciler(deps);
     return {
         store,
-        rec: new RcsReconciler(deps),
+        get rec() {
+            return rec;
+        },
+        restart: async () => {
+            await rec.stop();
+            rec = new RcsReconciler(deps);
+        },
         calls,
         recovered,
         prefetched,
@@ -900,7 +908,7 @@ test("RcsReconciler leaves a failed recovery member retryable before watermark o
     const reachedLogger = JSON.stringify(captured.calls);
     assert.match(reachedLogger, /ingest failed; errno=-5/);
     assert.match(reachedLogger, /sweep failed; attempt=1 cooldown=0; errno=-5/);
-    assert.match(reachedLogger, /sweep completed; reason=id-ahead pages=1 stored=2 outcome=clean/);
+    assert.match(reachedLogger, /sweep completed; reason=continuation pages=1 stored=2 outcome=clean/);
     assert.doesNotMatch(
         reachedLogger,
         /violet otter|alice|private\.txt|private\.example|url-token-canary|bearer-token-canary|PRIVATE_MESSAGE_CANARY|PRIVATE_CONVERSATION_CANARY|PRIVATE_PHONE_CANARY|PRIVATE_GAP_CURSOR_CANARY|8765432101(200|23[45])/
@@ -1513,6 +1521,94 @@ test("the 24h deep-sweep backstop reads ONE page, not the whole history", async 
         await h.rec.tick();
         assert.equal(pages, 1, "the daily backstop costs exactly one page per conversation");
         assert.equal(h.store.getSyncState("c1")?.deepSweptAt, 25 * 60 * 60_000, "and consumes the interval");
+    } finally {
+        h.cleanup();
+    }
+});
+
+test("an overdue maintenance sweep cannot hide a two-page forward gap", async () => {
+    const h = harness({
+        now: 25 * 60 * 60_000,
+        routes: {
+            "/status": { paired: true, phoneID: "p1" },
+            "folder=inbox": [conv("c1", "200")],
+            "folder=archive": [],
+            "cursor=older": { messages: Array.from({ length: 50 }, (_, i) => message(String(150 - i), "c1")) },
+            "/conversations/c1/messages": {
+                messages: Array.from({ length: 50 }, (_, i) => message(String(200 - i), "c1")),
+                cursor: "older"
+            }
+        }
+    });
+    try {
+        h.store.advanceWatermark("c1", "100", 1000, "p1");
+        h.store.recordSweep("c1", { outcome: "clean", newMax: 100, newMaxTsMs: 1000, deep: true, now: 0 });
+        await h.rec.tick();
+        for (let id = 101; id <= 200; id++) assert.ok(h.store.getMessage(String(id)), `recovered ${id}`);
+        assert.equal(h.store.getSyncState("c1")?.hwMsgId, 200);
+        assert.equal(h.store.getSyncState("c1")?.gapCursor, null);
+    } finally {
+        h.cleanup();
+    }
+});
+
+test("maintenance discovering a newer page cannot advance unproven coverage", async () => {
+    const h = harness({
+        now: 25 * 60 * 60_000,
+        routes: {
+            "/status": { paired: true, phoneID: "p1" },
+            "folder=inbox": [conv("c1", "100")],
+            "folder=archive": [],
+            "/conversations/c1/messages": { messages: [message("200", "c1")], cursor: "older" }
+        }
+    });
+    try {
+        h.store.advanceWatermark("c1", "100", 1000, "p1");
+        h.store.recordSweep("c1", { outcome: "clean", newMax: 100, newMaxTsMs: 1000, deep: true, now: 0 });
+        await h.rec.tick();
+        assert.ok(h.store.getMessage("200"), "observed content is still useful");
+        assert.equal(h.store.getSyncState("c1")?.hwMsgId, 100, "one page cannot claim the unread gap");
+        assert.equal(h.calls.filter(call => call.includes("/messages")).length, 1);
+    } finally {
+        h.cleanup();
+    }
+});
+
+test("a failed second page resumes despite live arrivals advancing the watermark", async () => {
+    let fail = true;
+    const h = harness({
+        now: 25 * 60 * 60_000,
+        routes: {
+            "/status": { paired: true, phoneID: "p1" },
+            "folder=inbox": [conv("c1", "200")],
+            "folder=archive": [],
+            "cursor=older": () =>
+                fail
+                    ? new Error("fixture page unavailable")
+                    : {
+                          messages: [message("150", "c1")],
+                          cursor: "oldest"
+                      },
+            "cursor=oldest": { messages: [message("101", "c1")] },
+            "/conversations/c1/messages": { messages: [message("200", "c1")], cursor: "older" }
+        }
+    });
+    try {
+        h.store.advanceWatermark("c1", "100", 1000, "p1");
+        await h.rec.tick();
+        const failed = h.store.getSyncState("c1")!;
+        assert.equal(failed.gapCursor, "older");
+        assert.equal(failed.hwMsgId, 100);
+        h.store.upsertMessage(message("150", "c1"));
+        h.store.advanceWatermark("c1", "200", 2000, "p1");
+        await h.restart();
+        fail = false;
+        h.setNow(failed.nextAttemptAt + 1);
+        const before = h.calls.length;
+        await h.rec.tick();
+        assert.ok(h.calls.slice(before).find(call => call.includes("cursor=older")));
+        assert.ok(h.store.getMessage("101"), "duplicate page below a live watermark must not end recovery early");
+        assert.equal(h.store.getSyncState("c1")?.gapCursor, null);
     } finally {
         h.cleanup();
     }

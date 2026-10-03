@@ -77,7 +77,7 @@ export function statusRank(status: string): number {
 }
 
 /** Why a sweep was scheduled — logged, so the degraded branches are visible rather than silent. */
-export type SweepReason = "never-swept" | "id-ahead" | "timestamp-ahead" | "deep-sweep";
+export type SweepReason = "never-swept" | "continuation" | "id-ahead" | "timestamp-ahead" | "deep-sweep";
 
 export interface SweepDecision {
     sweep: boolean;
@@ -97,8 +97,8 @@ export interface SweepDecision {
  * predicate written as `state.hwMsgId === 0` reads `undefined`, throws or skips, and they stay
  * empty forever. Hence `!state ||` first, before anything else.
  *
- * Order matters: the deep-sweep backstop is checked BEFORE the "we look current" exits,
- * because its entire purpose is to fire when every other test says clean. Interior holes —
+ * Finish pending walks and forward gaps before the bounded maintenance backstop. The backstop
+ * still runs when every currency test says clean. Interior holes —
  * which prod demonstrably has, ids 15858/15933/15934/15984 missing while newer ids in the same
  * range arrived fine — are invisible to a watermark comparison by construction.
  */
@@ -116,17 +116,15 @@ export function needsSweep(
         return { sweep: true, reason: "never-swept", deep: true, behind: Number.MAX_SAFE_INTEGER };
     }
 
-    // The unconditional backstop. Checked before the currency tests precisely because it must
-    // fire when they would say "clean".
-    if (now - state.deepSweptAt > DEEP_SWEEP_INTERVAL_MS) {
-        return { sweep: true, reason: "deep-sweep", deep: true, behind: 0 };
+    if (state.gapCursor) {
+        // The persisted cursor proves unfinished work even when live delivery advanced the
+        // watermark. That moving watermark cannot prove coverage of the remaining older pages.
+        return { sweep: true, reason: "continuation", deep: true, behind: Number.MAX_SAFE_INTEGER };
     }
 
     const latest = numericId(conv.latestMessageID);
-    if (latest > 0) {
-        return latest > state.hwMsgId
-            ? { sweep: true, reason: "id-ahead", deep: false, behind: latest - state.hwMsgId }
-            : { sweep: false, deep: false, behind: 0 };
+    if (latest > state.hwMsgId) {
+        return { sweep: true, reason: "id-ahead", deep: false, behind: latest - state.hwMsgId };
     }
 
     // DEGRADED FALLBACK — only when the phone sent no id at all. The timestamp is a far weaker
@@ -134,9 +132,13 @@ export function needsSweep(
     // that sees this reason should log it: a bridge permanently in this branch is not delivering
     // `latestMessageID` and the gap gate is weaker than designed.
     const ts = conv.lastMessageTimestampMs ?? 0;
-    return ts > state.hwTsMs
-        ? { sweep: true, reason: "timestamp-ahead", deep: false, behind: 1 }
-        : { sweep: false, deep: false, behind: 0 };
+    if (latest === 0 && ts > state.hwTsMs) {
+        return { sweep: true, reason: "timestamp-ahead", deep: false, behind: 1 };
+    }
+    if (now - state.deepSweptAt > DEEP_SWEEP_INTERVAL_MS) {
+        return { sweep: true, reason: "deep-sweep", deep: true, behind: 0 };
+    }
+    return { sweep: false, deep: false, behind: 0 };
 }
 
 /**

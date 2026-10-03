@@ -105,6 +105,7 @@ const ROUTE_KEYBOARD_TARGETS = {
         "input:Server Password",
         "button:Show password",
         "button:Save password",
+        "button:Generate secure password",
         "input:Local Port",
         "button:Save port",
         "button:TLS / HTTPS +",
@@ -612,7 +613,9 @@ test("authenticated dashboard navigation reaches and scans every major screen in
 
     const navigation = page.getByRole("navigation", { name: "Primary navigation" });
     await expect(navigation).toBeVisible();
-    const firstLink = navigation.getByRole("link", { name: UI_ROUTES[0].label, exact: true });
+    const firstRoute = UI_ROUTES[0];
+    if (!firstRoute) throw new Error("The reviewed navigation inventory must not be empty");
+    const firstLink = navigation.getByRole("link", { name: firstRoute.label, exact: true });
     await firstLink.focus();
 
     for (const [index, route] of UI_ROUTES.entries()) {

@@ -146,6 +146,7 @@ jobs:
       - name: Check and build UI
         run: |
           npm run -w @bluebubbles/ui typecheck
+          npm run -w @bluebubbles/ui typecheck:e2e
           npm run -w @bluebubbles/ui lint
           npm run -w @bluebubbles/ui test
           npm run -w @bluebubbles/ui test:coverage

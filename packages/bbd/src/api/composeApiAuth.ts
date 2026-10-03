@@ -7,6 +7,7 @@ export interface ApiAuthCompositionOptions {
     /** Read on every authentication attempt so a live password rotation revokes the old value. */
     readPassword: () => string;
     verifySharedPassword?: (presented: string | undefined) => Promise<SharedPasswordVerification>;
+    readSharedPasswordGeneration?: () => number | undefined;
     localToken?: string;
     uiSessionToken?: string;
     deviceCredentials?: DeviceCredentialAuthority;
@@ -21,6 +22,9 @@ export function composeApiAuth(options: ApiAuthCompositionOptions): AuthConfig {
         localToken: options.localToken,
         uiSessionToken: options.uiSessionToken,
         verifySharedPassword: options.verifySharedPassword,
+        get sharedPasswordGeneration(): number | undefined {
+            return options.readSharedPasswordGeneration?.();
+        },
         deviceCredentials: options.deviceCredentials,
         rateLimiter: new RateLimiter()
     };

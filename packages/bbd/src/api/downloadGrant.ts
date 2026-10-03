@@ -1,3 +1,4 @@
+import { parseRcsAttachmentGuid, parseRcsChatGuid, RCS_ATTACHMENT_GUID_MAX_LENGTH } from "../rcs/rcsProviderIdentity";
 import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 
 /** A download grant is deliberately short-lived and never survives a daemon restart. */
@@ -191,15 +192,30 @@ export class DownloadGrantService {
         expiresSeconds: number
     ): string {
         const encodedResource = Buffer.from(resourceId, "utf8").toString("base64url");
-        const canonical = ["bbd-download-grant", VERSION, "GET", target, routePattern, encodedResource, expiresSeconds].join(
-            "\n"
-        );
+        const canonical = [
+            "bbd-download-grant",
+            VERSION,
+            "GET",
+            target,
+            routePattern,
+            encodedResource,
+            expiresSeconds
+        ].join("\n");
         return createHmac("sha256", key).update(canonical, "utf8").digest("base64url");
     }
 }
 
 export function isValidDownloadGrantResourceId(value: string): boolean {
-    if (value.length === 0 || value === "." || value === ".." || Buffer.byteLength(value, "utf8") > MAX_RESOURCE_ID_BYTES) {
+    // Canonical RCS IDs are ASCII and leave ample room in the output URL for their full epoch
+    // and owner pair. Keep the existing byte bound for arbitrary identifiers.
+    if (value.length <= RCS_ATTACHMENT_GUID_MAX_LENGTH && (parseRcsAttachmentGuid(value) || parseRcsChatGuid(value)))
+        return true;
+    if (
+        value.length === 0 ||
+        value === "." ||
+        value === ".." ||
+        Buffer.byteLength(value, "utf8") > MAX_RESOURCE_ID_BYTES
+    ) {
         return false;
     }
     // This deny-list intentionally matches control bytes before signing a caller-owned resource ID.

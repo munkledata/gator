@@ -1,7 +1,10 @@
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { reviewBuildAuditException } from "./dependency-audit-exception.mjs";
+
+const repositoryRoot = fileURLToPath(new URL("../", import.meta.url));
 
 export const DEPENDENCY_REPORTS = [
     {
@@ -126,7 +129,9 @@ export function collectDependencyReports(
         mkdir = fs.mkdirSync,
         write = fs.writeFileSync,
         rename = fs.renameSync,
-        remove = fs.rmSync
+        remove = fs.rmSync,
+        now = Date.now(),
+        read = fs.readFileSync
     } = {}
 ) {
     const results = [];
@@ -138,6 +143,7 @@ export function collectDependencyReports(
         let commandErrorCode = null;
         try {
             execution = run("npm", report.args, {
+                cwd: repositoryRoot,
                 encoding: "utf8",
                 maxBuffer: 64 * 1024 * 1024,
                 stdio: ["ignore", "pipe", "pipe"],
@@ -182,6 +188,10 @@ export function collectDependencyReports(
         });
     }
 
+    for (const result of results) {
+        result.policyException = reviewBuildAuditException(result, repositoryRoot, { now, read });
+    }
+
     // Never merge with a previous run. A fresh directory plus atomic per-file renames means an
     // interrupted local rerun cannot masquerade as one complete report set.
     let directoryReady = false;
@@ -216,7 +226,8 @@ export function collectDependencyReports(
         commandErrorCode: result.commandErrorCode,
         validJson: result.validJson,
         writeSucceeded: result.writeSucceeded,
-        writeErrorCode: result.writeErrorCode
+        writeErrorCode: result.writeErrorCode,
+        ...(result.policyException === null ? {} : { policyException: result.policyException })
     }]));
     let statusWriteSucceeded = false;
     let statusWriteErrorCode = directoryReady ? null : outputErrorCode ?? "OUTPUT_UNAVAILABLE";
@@ -233,7 +244,7 @@ export function collectDependencyReports(
     return {
         ok: outputErrorCode === null
             && statusWriteSucceeded
-            && results.every(result => result.exitCode === 0
+            && results.every(result => reportPassedPolicy(result)
                 && result.commandErrorCode === null
                 && result.validJson
                 && result.writeSucceeded),
@@ -242,6 +253,17 @@ export function collectDependencyReports(
         statusWriteSucceeded,
         statusWriteErrorCode
     };
+}
+
+function reportPassedPolicy(result) {
+    if (result.policyException?.decision === "accepted") return true;
+    if (result.exitCode !== 0) return false;
+    if (result.key === "runtimeAudit" || result.key === "fullAudit") {
+        // A finding cannot pass just because an npm wrapper returned the wrong exit status.
+        return result.parsed?.metadata?.vulnerabilities?.total === 0
+            && Object.keys(result.parsed?.vulnerabilities ?? {}).length === 0;
+    }
+    return true;
 }
 
 export function dependencyReportSummary({ results }) {
@@ -258,7 +280,8 @@ export function dependencyReportSummary({ results }) {
         const commandError = result.commandErrorCode === null ? "" : `; commandError=${result.commandErrorCode}`;
         const write = result.writeSucceeded ? "; write=ok" : "; write=failed";
         const writeError = result.writeErrorCode === null ? "" : `; writeError=${result.writeErrorCode}`;
-        return `${result.label}: exit=${result.exitCode ?? "unavailable"}; json=${result.validJson ? "valid" : "invalid"}${detail}${commandError}${write}${writeError}`;
+        const exception = result.policyException === null ? "" : `; exception=${result.policyException.id}:${result.policyException.decision}; expires=${result.policyException.expiresAt}`;
+        return `${result.label}: exit=${result.exitCode ?? "unavailable"}; json=${result.validJson ? "valid" : "invalid"}${detail}${commandError}${write}${writeError}${exception}`;
     });
 }
 
@@ -275,7 +298,7 @@ if (import.meta.url === invokedPath) {
             console.error(`dependency report status unavailable: code=${outcome.statusWriteErrorCode}`);
         }
         const failed = outcome.results
-            .filter(result => result.exitCode !== 0
+            .filter(result => !reportPassedPolicy(result)
                 || result.commandErrorCode !== null
                 || !result.validJson
                 || !result.writeSucceeded)

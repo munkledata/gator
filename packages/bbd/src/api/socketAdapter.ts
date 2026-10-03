@@ -3,6 +3,7 @@ import { isDeviceCredentialToken, type DeviceCredentialScope } from "@bluebubble
 import type { OperationRegistry } from "./registry";
 import { createInternalErrorEnvelope, executeOperation, type AuthConfig } from "./execute";
 import {
+    authorizeDevicePrincipal,
     checkApiCredential,
     checkApiCredentialAsync,
     clientIpForRateLimit,
@@ -33,10 +34,12 @@ const SOCKET_OPERATION_DRAIN_INCOMPLETE_MESSAGE = "socket operation shutdown did
 
 function createSocketOperationOwner(): SocketOperationOwner & {
     admit(operation: () => Promise<void>): boolean;
+    accepting(): boolean;
 } {
     const tasks = new Set<Promise<void>>();
     let accepting = true;
     return {
+        accepting: () => accepting,
         admit(operation) {
             if (!accepting) return false;
             // Install ownership before invoking peer-controlled operation/ack code in a microtask.
@@ -224,7 +227,7 @@ function extractUiSessionHeader(socket: Socket): PresentedUiSession {
  *
  * Unlike the legacy adapter, the connection itself is authenticated **at handshake**:
  * a socket that presents neither an enabled raw-loopback renderer-session header nor a valid
- * shared-password/device credential is disconnected immediately (audit S6), so it never joins the
+ * shared-password/device credential receives `connect_error` before connection, so it never joins the
  * broadcast room and never receives a pushed event. Once authenticated, the connection can invoke
  * eligible events; the shared
  * {@link executeOperation} always receives `trusted:false`, so the socket surface can never become
@@ -246,7 +249,42 @@ export function mountSocket(io: Server, registry: OperationRegistry, deps: Socke
         deps.logger.warn(`socket authentication used deprecated credential transport; source=${deprecated}`);
     };
 
-    io.on("connection", async (socket: Socket) => {
+    type Admission = { principal: AuthPrincipal; rateKey: string; passwordGeneration: number | string };
+    const admissions = new WeakMap<Socket, Admission>();
+    // Packaged authority exposes only a revision. The explicit plaintext test/headless fallback
+    // instead compares its current password; neither value is published to socket data or logs.
+    const passwordGeneration = (): number | string => deps.auth.sharedPasswordGeneration ?? deps.auth.password;
+    const isAdmissionCurrent = (admitted: Admission): boolean => {
+        if (admitted.principal.kind === "device") {
+            return (
+                authorizeDevicePrincipal(admitted.principal, admitted.principal.scopes, deps.auth.deviceCredentials) ===
+                "ok"
+            );
+        }
+        return admitted.principal.kind !== "shared-password" || admitted.passwordGeneration === passwordGeneration();
+    };
+    const admissionErrors = {
+        AUTH_REQUIRED: "authentication required",
+        AUTH_RATE_LIMITED: "too many failed attempts",
+        AUTH_UNAVAILABLE: "authentication unavailable"
+    } as const;
+    const rejectConnection = (
+        next: (error?: Error) => void,
+        code: keyof typeof admissionErrors,
+        diagnostic?: ReturnType<typeof createInternalErrorEnvelope>
+    ): void => {
+        const message = admissionErrors[code];
+        // Namespace rejection disables Socket.IO's automatic reconnect. Stable codes let clients
+        // retry temporary admission failures without guessing from prose or replaying operations.
+        const data = {
+            ...(diagnostic ?? { message }),
+            code,
+            ...(code === "AUTH_RATE_LIMITED" ? { retryAfterMs: 60_000 } : {})
+        };
+        next(Object.assign(new Error(message), { data }));
+    };
+    const authenticate = async (socket: Socket, next: (error?: Error) => void): Promise<void> => {
+        const generation = passwordGeneration();
         // Warn on attempted URL aliases even when a supported higher-priority credential owns the
         // decision. The bounded warning vocabulary cannot retain any peer-controlled value.
         for (const source of observedQueryCredentialSources(socket)) warnDeprecatedSource(source);
@@ -259,9 +297,7 @@ export function mountSocket(io: Server, registry: OperationRegistry, deps: Socke
         // alias that always fails. A bad higher-priority value can never downgrade to a lower one.
         const credential =
             explicitCredential ??
-            (uiSession.present
-                ? { source: "ui_session" as const }
-                : extractQueryCredential(socket));
+            (uiSession.present ? { source: "ui_session" as const } : extractQueryCredential(socket));
         warnDeprecatedSource(credential.source);
         const uiSessionAuthenticated =
             !explicitCredential &&
@@ -283,13 +319,14 @@ export function mountSocket(io: Server, registry: OperationRegistry, deps: Socke
             // shared password limiter or falling back to query credentials.
             if (!explicitCredential && uiSession.present) {
                 deps.logger.debug("socket authentication rejected; result=unauthorized");
-                socket.emit("unauthorized", { message: "authentication required" });
-                socket.disconnect(true);
+                rejectConnection(next, "AUTH_REQUIRED");
                 return;
             }
             let decision: Awaited<ReturnType<typeof checkApiCredentialAsync>>;
+            let passwordAuthorityBusy = false;
+            const verifySharedPassword = deps.auth.verifySharedPassword;
             try {
-                decision = deps.auth.verifySharedPassword
+                decision = verifySharedPassword
                     ? await checkApiCredentialAsync(
                           credential.value,
                           deps.auth.password,
@@ -297,7 +334,11 @@ export function mountSocket(io: Server, registry: OperationRegistry, deps: Socke
                           deps.auth.rateLimiter,
                           deps.auth.deviceCredentials,
                           false,
-                          deps.auth.verifySharedPassword
+                          async presented => {
+                              const result = await verifySharedPassword(presented);
+                              passwordAuthorityBusy = result === "busy";
+                              return result;
+                          }
                       )
                     : checkApiCredential(
                           credential.value,
@@ -311,34 +352,65 @@ export function mountSocket(io: Server, registry: OperationRegistry, deps: Socke
                 // failure is an unavailable authentication authority, never permission to fall
                 // through to the shared password or escape into the daemon's fatal process handler.
                 const envelope = createInternalErrorEnvelope(deps.logger, error, { kind: "socket-operation" });
-                try {
-                    socket.emit("unauthorized", envelope);
-                } catch {
-                    // A peer transport failure cannot undo the fail-closed authentication decision.
-                }
-                try {
-                    socket.disconnect(true);
-                } catch {
-                    // Disconnect is best-effort at this already-denied connection boundary.
-                }
+                rejectConnection(next, "AUTH_UNAVAILABLE", envelope);
                 return;
             }
             if (decision.result !== "ok") {
                 const locked = decision.result === "locked";
-                const reason = locked ? "too many failed attempts" : "authentication required";
                 const logResult = locked ? "locked" : "unauthorized";
                 deps.logger.debug(`socket authentication rejected; result=${logResult}`);
-                socket.emit("unauthorized", { message: reason });
-                socket.disconnect(true);
+                // Busy verification still consumed the shared guess budget above. Distinguishing
+                // temporary capacity from a bad credential does not reopen the password oracle.
+                rejectConnection(
+                    next,
+                    locked ? "AUTH_RATE_LIMITED" : passwordAuthorityBusy ? "AUTH_UNAVAILABLE" : "AUTH_REQUIRED"
+                );
                 return;
             }
             principal = decision.principal;
         }
         if (!principal) {
-            socket.emit("unauthorized", { message: "authentication required" });
+            rejectConnection(next, "AUTH_REQUIRED");
+            return;
+        }
+        // Async verification may outlive disconnect or listener shutdown. Never publish a late
+        // principal or attach operation handlers to a socket that has already lost admission.
+        if (socket.conn.readyState !== "open" || !operationOwner.accepting()) return;
+        const admitted = { principal, rateKey, passwordGeneration: generation };
+        if (!isAdmissionCurrent(admitted)) {
+            rejectConnection(next, "AUTH_REQUIRED");
+            return;
+        }
+        admissions.set(socket, admitted);
+        next();
+    };
+    io.use((socket, next) => {
+        void authenticate(socket, next).catch(error => {
+            const envelope = createInternalErrorEnvelope(deps.logger, error, { kind: "socket-operation" });
+            rejectConnection(next, "AUTH_UNAVAILABLE", envelope);
+        });
+    });
+    io.on("connection", (socket: Socket) => {
+        const admitted = admissions.get(socket);
+        admissions.delete(socket);
+        if (!admitted || !operationOwner.accepting()) {
             socket.disconnect(true);
             return;
         }
+        // Socket.IO schedules connection after middleware. Revocation/rotation can happen in
+        // that gap, when the hub cannot yet see this socket. Recheck synchronously before any
+        // principal, private room or operation handler becomes visible.
+        try {
+            if (!isAdmissionCurrent(admitted)) {
+                socket.disconnect(true);
+                return;
+            }
+        } catch (error) {
+            createInternalErrorEnvelope(deps.logger, error, { kind: "socket-operation" });
+            socket.disconnect(true);
+            return;
+        }
+        const { principal, rateKey } = admitted;
         (socket.data as Record<string, unknown>)[SOCKET_AUTH_PRINCIPAL_DATA_KEY] = principal;
         if (principal.kind === "device") {
             for (const scope of principal.scopes) void socket.join(deviceCredentialScopeRoom(scope));

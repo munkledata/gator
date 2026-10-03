@@ -1801,3 +1801,93 @@ Done when:
 - [x] Server capability reporting matches the real available runtime for the restored read-only slice.
 - [ ] Current Gator exposes and successfully exercises each restored capability.
 - [ ] Required security, packaged-Mac, and physical-phone evidence is recorded without private data.
+
+## POST-02 — Versioned synchronization recovery design (2026-10-02)
+
+**Status:** design proposal; no new wire protocol, restore event, retention rule or RCS snapshot
+repair is implemented by the October review repairs. The repository maintainer owns server/client
+agreement with the current Gator client before implementation. Existing supported clients keep their
+current behavior. This section is the product-design home for these limitations, not a second release
+ledger. The deletion pagination optimization and forward RCS gap repair do not close them.
+
+### Delete and restore events
+
+Introduce a separately advertised protocol version whose durable event identity contains the ledger
+epoch, provider epoch, monotonic sequence and exact message identity. Event kinds are `deleted` and
+`restored`. A restore requires a successful positive lookup of the exact message in the active source;
+disappearance from Recently Deleted, a failed read or an absent page is not proof of restoration.
+
+Persist a proven transition and its sequence atomically before publishing it. On the client, commit
+the message-state change and applied sequence together; ignore older/repeated events. Maintain the
+legacy delete-only response for existing supported clients, and explicitly declare that it cannot
+repair restoration. A new client must negotiate the version before using restore semantics. A
+provider replacement changes identity rather than making old events apply to a different account.
+
+Acceptance: delete → restore → delete; equal source timestamps; offline replay; repeated pages;
+crashes before/after each transaction; source disappearance; wrong provider; and mixed supported
+versions. A partially completed crawl must never advance a client beyond its durable applied state.
+
+### Durable cursors and retention
+
+Bind each continuation to ledger identity, provider identity and a fixed upper sequence for its
+crawl. Use an authenticated, bounded cursor rather than trusting a client-supplied epoch or limit.
+Persist the client's checkpoint with its applied changes. A server restart with the same ledger
+should not force a full replay; an old state backup or replaced ledger must invalidate an incompatible
+checkpoint explicitly.
+
+Publish the oldest retained sequence. A checkpoint below it gets a fixed `repair_required` result,
+never an empty success. Repair establishes a new snapshot boundary before incremental replay resumes.
+Do not prune until the current client handles that result and tested snapshot recovery. Select a
+retention duration from measured storage cost and the supported offline interval; do not invent one
+solely to reduce a benchmark. Time-based expiry alone cannot identify what an offline client saw.
+
+Acceptance: long offline clients, old-backup restoration, pruning during a crawl, server/client
+restart, provider change, interrupted repair and events arriving after the snapshot boundary. Keep
+one controlled durable writer. The October coordinator caches source observation only; its cache is
+not a replacement for the durable ledger and cannot authorize pruning.
+
+The local synthetic ledger measured 5,812,224 bytes for 50,000 rows and 11,669,504 bytes for
+100,000 rows after checkpointing its write-ahead log (base schema: 102,400 bytes). Complete 500-row
+page replay took 105/173 ms with a warm coordinator and 541/844 ms after a fresh runtime/coordinator,
+including one source scan. IDs were short synthetic `message-<N>` values; these are not universal
+bytes-per-event estimates and exclude network transfer and client rendering. Retention remains
+undecided; no rows were pruned to obtain these measurements.
+
+### Provider-scoped snapshot repair
+
+Negotiate repair per provider and provider epoch. A complete iMessage snapshot may reconcile only
+that iMessage namespace. It must never delete RCS rows. Keep RCS refresh additive while its provider
+offers no proof of complete history: neither an evicted local cache nor the last fetched bounded page
+is a complete snapshot.
+
+Before enabling destructive RCS reconciliation, require a provider coverage token or equivalent
+provable boundary, stable paging rules and explicit invalidation when history changes. Pairing or
+phone replacement starts a new provider epoch. A failure, missing page or changed epoch aborts repair
+without deleting local history; a future complete snapshot commits provider-scoped reconciliation
+before recording its checkpoint.
+
+Acceptance: mixed iMessage/RCS history; local cache eviction; incomplete pagination; changing history
+during a crawl; pairing/phone replacement; cancellation; and interrupted final commit. Until those
+properties can be established, keep the limitation visible and retain additive RCS recovery.
+
+### October recovery drills and remaining cost
+
+The synthetic archive drill independently checks readable JSON, read-only SQLite integrity/data,
+participants and attachment hashes after edits/deletions, interrupted publication and missing/corrupt
+manifests. The separate application-state drill copies three stopped synthetic stores with disposable
+in-memory key material. It verifies ciphertext recovery, revoked credentials, provider identity,
+durable uncertain-send receipts and pending schedules without starting a sender. Missing/wrong keys
+preserve ciphertext and block secret writes. These are automated repository fixtures, not production
+Keychain export, cross-Mac migration or live restore acceptance.
+
+On the October local synthetic benchmark, deletion continuations use one established observation
+boundary and take about 0.5–1.1 ms of work, with a competing loopback request around 1–3.3 ms. Initial
+50,000/100,000-row population still takes roughly 235/452 ms; changed-source checks take 44/119 ms.
+The observation cache retains roughly 11 MB in those fixtures. These remaining main-thread pauses
+are a performance limitation. Retain the shared coordinator for this repair; a supervised worker
+would require separate cancellation, writer ownership and coherent-snapshot design and measurement.
+
+Correct incremental archive detection reads actual exported content: unchanged 1,000/10,000-message
+exports measured about 11/230 ms versus the former edit-blind 2/4 ms shortcut. Initial export and
+output size remain comparable. This cost is accepted for correctness; do not restore the old skip
+based only on message counts and maximum dates.

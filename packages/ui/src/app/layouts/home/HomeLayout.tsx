@@ -13,7 +13,7 @@ import {
     Skeleton,
     Tooltip
 } from '@mantine/core';
-import { encode } from 'uqr';
+import { generate, correction, mode } from 'lean-qr';
 import {
     AiFillEye,
     AiFillEyeInvisible,
@@ -44,113 +44,17 @@ type ConnectionQrCodeData = {
     darkPath: string;
 };
 
-// qrcode-generator selected a mask after scoring a test matrix whose format/version cells were
-// blank. Reproduce that scoring boundary so the smaller encoder keeps the dashboard's established
-// QR matrices instead of changing their pixels solely because two libraries rank masks differently.
-const scoreLegacyQrMask = (sourceModules: ReadonlyArray<ReadonlyArray<boolean>>): number => {
-    const modules = sourceModules.map(row => [...row]);
-    const moduleCount = modules.length;
-
-    for (let index = 0; index < 15; index += 1) {
-        if (index < 6) modules[index][8] = false;
-        else if (index < 8) modules[index + 1][8] = false;
-        else modules[moduleCount - 15 + index][8] = false;
-
-        if (index < 8) modules[8][moduleCount - index - 1] = false;
-        else if (index < 9) modules[8][15 - index] = false;
-        else modules[8][14 - index] = false;
-    }
-    modules[moduleCount - 8][8] = false;
-
-    const version = (moduleCount - 17) / 4;
-    if (version >= 7) {
-        for (let index = 0; index < 18; index += 1) {
-            modules[Math.floor(index / 3)][index % 3 + moduleCount - 11] = false;
-            modules[index % 3 + moduleCount - 11][Math.floor(index / 3)] = false;
-        }
-    }
-
-    let score = 0;
-    for (let row = 0; row < moduleCount; row += 1) {
-        for (let column = 0; column < moduleCount; column += 1) {
-            let sameCount = 0;
-            const dark = modules[row][column];
-            for (let rowOffset = -1; rowOffset <= 1; rowOffset += 1) {
-                if (row + rowOffset < 0 || row + rowOffset >= moduleCount) continue;
-                for (let columnOffset = -1; columnOffset <= 1; columnOffset += 1) {
-                    if (column + columnOffset < 0 || column + columnOffset >= moduleCount) continue;
-                    if (rowOffset === 0 && columnOffset === 0) continue;
-                    if (dark === modules[row + rowOffset][column + columnOffset]) sameCount += 1;
-                }
-            }
-            if (sameCount > 5) score += 3 + sameCount - 5;
-        }
-    }
-
-    for (let row = 0; row < moduleCount - 1; row += 1) {
-        for (let column = 0; column < moduleCount - 1; column += 1) {
-            const darkCount = Number(modules[row][column])
-                + Number(modules[row + 1][column])
-                + Number(modules[row][column + 1])
-                + Number(modules[row + 1][column + 1]);
-            if (darkCount === 0 || darkCount === 4) score += 3;
-        }
-    }
-
-    for (let row = 0; row < moduleCount; row += 1) {
-        for (let column = 0; column < moduleCount - 6; column += 1) {
-            if (modules[row][column]
-                && !modules[row][column + 1]
-                && modules[row][column + 2]
-                && modules[row][column + 3]
-                && modules[row][column + 4]
-                && !modules[row][column + 5]
-                && modules[row][column + 6]) score += 40;
-        }
-    }
-    for (let column = 0; column < moduleCount; column += 1) {
-        for (let row = 0; row < moduleCount - 6; row += 1) {
-            if (modules[row][column]
-                && !modules[row + 1][column]
-                && modules[row + 2][column]
-                && modules[row + 3][column]
-                && modules[row + 4][column]
-                && !modules[row + 5][column]
-                && modules[row + 6][column]) score += 40;
-        }
-    }
-
-    let darkCount = 0;
-    for (const row of modules) {
-        for (const dark of row) darkCount += Number(dark);
-    }
-    const darkRatio = Math.abs(100 * darkCount / moduleCount / moduleCount - 50) / 5;
-    return score + darkRatio * 10;
-};
-
+// Preserve the existing UTF-8 byte payload and error-correction level. Use the standard
+// encoder mask and surround the matrix with a four-module white quiet zone. Scanning
+// depends on decoded bytes, not a historical pixel pattern.
 const createConnectionQrCode = (value: string): ConnectionQrCodeData => {
-    const bytes = Array.from(new TextEncoder().encode(value));
-    const encodeMask = (maskPattern: number) => encode(bytes, {
-        border: 0,
-        boostEcc: false,
-        ecc: 'L',
-        maskPattern
-    });
-    let qr = encodeMask(0);
-    let bestScore = scoreLegacyQrMask(qr.data);
-    for (let maskPattern = 1; maskPattern < 8; maskPattern += 1) {
-        const candidate = encodeMask(maskPattern);
-        const candidateScore = scoreLegacyQrMask(candidate.data);
-        if (candidateScore < bestScore) {
-            qr = candidate;
-            bestScore = candidateScore;
-        }
-    }
-    const moduleCount = qr.size;
+    const bytes = new TextEncoder().encode(value);
+    const qr = generate(mode.bytes(bytes), { minCorrectionLevel: correction.L, maxCorrectionLevel: correction.L });
+    const moduleCount = qr.size + 8;
     const darkPath: string[] = [];
     for (let row = 0; row < moduleCount; row += 1) {
         for (let column = 0; column < moduleCount; column += 1) {
-            if (qr.data[row][column]) {
+            if (qr.get(column - 4, row - 4)) {
                 darkPath.push(`M ${column} ${row} l 1 0 0 1 -1 0 Z`);
             }
         }

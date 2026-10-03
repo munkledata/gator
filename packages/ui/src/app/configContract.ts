@@ -5,58 +5,12 @@
  * fields cannot silently become arbitrary Redux state.
  */
 
-import type { SanitizedConfigResult } from '@bluebubbles/admin-contract';
-
-/** Exact first-class response names mapped into the dashboard's existing state shape. */
-const CANONICAL_CONFIG_KEY_MAP = {
-    configSchemaVersion: 'config_schema_version',
-    setupState: 'setup_state',
-    passwordConfigured: 'password_configured',
-    socketPort: 'socket_port',
-    serverAddress: 'server_address',
-    autoCaffeinate: 'auto_caffeinate',
-    autoStart: 'auto_start',
-    autoStartMethod: 'auto_start_method',
-    enablePrivateApi: 'enable_private_api',
-    enableFtPrivateApi: 'enable_ft_private_api',
-    encryptComs: 'encrypt_coms',
-    tunnelProvider: 'tunnel_provider',
-    cloudflareDdnsEnabled: 'cloudflare_ddns_enabled',
-    cloudflareDdnsRecord: 'cloudflare_ddns_record',
-    cloudflareDdnsZone: 'cloudflare_ddns_zone',
-    cloudflareDdnsProxied: 'cloudflare_ddns_proxied',
-    cloudflareDdnsIntervalSeconds: 'cloudflare_ddns_interval_seconds',
-    tlsEnabled: 'tls_enabled',
-    tlsPort: 'tls_port',
-    tlsMode: 'tls_mode',
-    tlsCertPath: 'tls_cert_path',
-    tlsKeyPath: 'tls_key_path',
-    tlsDomain: 'tls_domain',
-    acmeEmail: 'acme_email',
-    acmeStaging: 'acme_staging',
-    rcsEnabled: 'rcs_enabled',
-    rcsPingMinutes: 'rcs_ping_minutes',
-    rcsReconcileEnabled: 'rcs_reconcile_enabled',
-    rcsDiscoveryMinutes: 'rcs_discovery_minutes',
-    openFindmyOnStartup: 'open_findmy_on_startup',
-    messageBackupEnabled: 'message_backup_enabled',
-    messageBackupDestinationType: 'message_backup_destination_type',
-    messageBackupFolderPath: 'message_backup_folder_path',
-    messageBackupSmbUrl: 'message_backup_smb_url',
-    messageBackupSmbUsername: 'message_backup_smb_username',
-    messageBackupInterval: 'message_backup_interval',
-    messageBackupRetainSnapshots: 'message_backup_retain_snapshots',
-    persistLogs: 'persist_logs',
-    errorLogIngestionEnabled: 'error_log_ingestion_enabled',
-    tutorialIsDone: 'tutorial_is_done',
-    proxyService: 'proxy_service',
-    autoLockMac: 'auto_lock_mac',
-    startMinimized: 'start_minimized',
-    startViaTerminal: 'start_via_terminal',
-    useCustomCertificate: 'use_custom_certificate',
-    facetimeCalling: 'facetime_calling',
-    hideDockIcon: 'hide_dock_icon'
-} as const satisfies Readonly<Partial<Record<keyof SanitizedConfigResult, string>>>;
+import {
+    CONFIG_CANONICAL_KEY_MAP as CANONICAL_CONFIG_KEY_MAP,
+    CONFIG_DASHBOARD_VALUE_GUARDS,
+    CONFIG_SECRET_KEY_MAP,
+    type SanitizedConfigResult
+} from '@bluebubbles/admin-contract';
 
 type CanonicalConfigResponseKey = keyof typeof CANONICAL_CONFIG_KEY_MAP;
 type ReadableConfigValueMap = {
@@ -101,12 +55,6 @@ type ValueGuard = (value: unknown) => boolean;
 
 const isBoolean: ValueGuard = value => typeof value === 'boolean';
 const isString: ValueGuard = value => typeof value === 'string';
-const isPositiveInteger: ValueGuard = value => typeof value === 'number' && Number.isInteger(value) && value > 0;
-const integerInRange =
-    (minimum: number, maximum: number): ValueGuard =>
-    value =>
-        typeof value === 'number' && Number.isInteger(value) && value >= minimum && value <= maximum;
-const isRcsPingMinutes = integerInRange(1, 239);
 const oneOf =
     <T extends string>(values: readonly T[]): ValueGuard =>
     (value: unknown): boolean =>
@@ -150,56 +98,12 @@ const isPublicNotificationConfig: ValueGuard = value => {
  * them, but the config reader below rejects them if a daemon ever tries to return one.
  */
 export const CONFIG_VALUE_GUARDS: Readonly<Record<ConfigKey, ValueGuard>> = {
-    config_schema_version: value => value === 1,
-    setup_state: oneOf(['required', 'complete'] as const),
-    password_configured: isBoolean,
-    socket_port: integerInRange(1, 65_535),
-    server_address: isString,
+    ...CONFIG_DASHBOARD_VALUE_GUARDS,
     password: isString,
-    auto_caffeinate: isBoolean,
-    auto_start: isBoolean,
-    auto_start_method: oneOf(['unset', 'login-item'] as const),
-    enable_private_api: isBoolean,
-    enable_ft_private_api: isBoolean,
-    encrypt_coms: isBoolean,
-    tunnel_provider: oneOf(['zrok', 'lan', 'none'] as const),
-    cloudflare_ddns_enabled: isBoolean,
     cloudflare_ddns_api_token: isString,
-    cloudflare_ddns_record: isString,
-    cloudflare_ddns_zone: isString,
-    cloudflare_ddns_proxied: isBoolean,
-    cloudflare_ddns_interval_seconds: integerInRange(60, 2_147_483),
-    tls_enabled: isBoolean,
-    tls_port: integerInRange(1, 65_535),
-    tls_mode: oneOf(['self-signed', 'letsencrypt', 'custom'] as const),
-    tls_cert_path: isString,
-    tls_key_path: isString,
-    tls_domain: isString,
-    acme_email: isString,
-    acme_staging: isBoolean,
-    rcs_enabled: isBoolean,
-    rcs_ping_minutes: isRcsPingMinutes,
-    rcs_reconcile_enabled: isBoolean,
-    rcs_discovery_minutes: isPositiveInteger,
-    open_findmy_on_startup: isBoolean,
-    message_backup_enabled: isBoolean,
-    message_backup_destination_type: oneOf(['folder', 'smb'] as const),
-    message_backup_folder_path: isString,
-    message_backup_smb_url: isString,
-    message_backup_smb_username: isString,
     message_backup_smb_password: isString,
-    message_backup_interval: oneOf(['hourly', 'daily', 'weekly'] as const),
-    message_backup_retain_snapshots: isPositiveInteger,
-    persist_logs: isBoolean,
-    error_log_ingestion_enabled: isBoolean,
-    tutorial_is_done: isBoolean,
-    proxy_service: isString,
-    auto_lock_mac: isBoolean,
-    start_minimized: isBoolean,
-    start_via_terminal: isBoolean,
-    use_custom_certificate: isBoolean,
-    facetime_calling: isBoolean,
-    hide_dock_icon: isBoolean,
+    // Legacy responses retain the existing permissive nested-object check; the wire client
+    // checks captured own data properties before a value reaches this adapter.
     notifications: isPublicNotificationConfig
 };
 
@@ -236,10 +140,7 @@ const RETIRED_ZROK_CONFIG_GUARDS: Readonly<Record<string, ValueGuard>> = {
 const INVALID_RETIRED_ZROK_RESPONSE = 'The server returned an invalid retired Zrok configuration value';
 
 /** Canonical spellings are forbidden too, even though the route contract excludes them. */
-const CANONICAL_WRITE_ONLY_CONFIG_KEY_MAP = {
-    cloudflareDdnsApiToken: 'cloudflare_ddns_api_token',
-    messageBackupSmbPassword: 'message_backup_smb_password'
-} as const satisfies Readonly<Record<string, ConfigKey>>;
+const CANONICAL_WRITE_ONLY_CONFIG_KEY_MAP = CONFIG_SECRET_KEY_MAP;
 
 const ownMappedConfigKey = (mapping: Readonly<Record<string, ConfigKey>>, key: string): ConfigKey | undefined =>
     Object.prototype.hasOwnProperty.call(mapping, key) ? mapping[key] : undefined;

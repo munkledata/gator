@@ -1,25 +1,11 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import {
-    Badge,
-    Box,
-    Button,
-    Code,
-    Divider,
-    Group,
-    Stack,
-    Table,
-    Text,
-    TextInput,
-} from '@mantine/core';
+import { Badge, Box, Button, Code, Divider, Group, Stack, Table, Text, TextInput } from '@mantine/core';
 import type {
     DeviceCredentialSummary,
     IssueDeviceCredentialResult,
+    RevokeDeviceCredentialResult
 } from '@bluebubbles/admin-contract';
-import {
-    getDeviceCredentials,
-    issueDeviceCredential,
-    revokeDeviceCredential,
-} from '../utils/IpcUtils';
+import { getDeviceCredentials, issueDeviceCredential, revokeDeviceCredential } from '../utils/IpcUtils';
 import { copyToClipboard } from '../utils/GenericUtils';
 import { showErrorToast, showSuccessToast } from '../utils/ToastUtils';
 import { TableScrollRegion } from './TableScrollRegion';
@@ -34,6 +20,11 @@ const REVOKE_ERROR = 'Failed to revoke the paired-client credential.';
 // while issuance is in flight could make the unrecoverable value disappear as the route unmounts.
 let credentialIssueRequest: Promise<IssueDeviceCredentialResult> | null = null;
 let retainedIssuedToken: string | null = null;
+let credentialRevokeRequest: {
+    credential: DeviceCredentialSummary;
+    request: Promise<RevokeDeviceCredentialResult>;
+} | null = null;
+let credentialMutationGeneration = 0;
 
 const startCredentialIssue = (name: string): Promise<IssueDeviceCredentialResult> => {
     if (credentialIssueRequest !== null) return credentialIssueRequest;
@@ -42,36 +33,66 @@ const startCredentialIssue = (name: string): Promise<IssueDeviceCredentialResult
     void request.then(
         result => {
             retainedIssuedToken = result.token;
+            credentialMutationGeneration += 1;
             if (credentialIssueRequest === request) credentialIssueRequest = null;
         },
         () => {
             if (credentialIssueRequest === request) credentialIssueRequest = null;
+        }
+    );
+    return request;
+};
+
+const startCredentialRevoke = (credential: DeviceCredentialSummary): Promise<RevokeDeviceCredentialResult> => {
+    const request = revokeDeviceCredential(credential.id);
+    credentialRevokeRequest = { credential, request };
+    void request.then(
+        () => {
+            credentialMutationGeneration += 1;
+            if (credentialRevokeRequest?.request === request) credentialRevokeRequest = null;
         },
+        () => {
+            if (credentialRevokeRequest?.request === request) credentialRevokeRequest = null;
+        }
     );
     return request;
 };
 
 export const DeviceCredentialsPanel = (): React.JSX.Element => {
     const mounted = useRef(false);
-    const [credentials, setCredentials] = useState<DeviceCredentialSummary[]>([]);
+    const refreshGeneration = useRef(0);
+    const [credentials, setCredentials] = useState<DeviceCredentialSummary[] | null>(null);
+    const [loading, setLoading] = useState(true);
+    const [loadFailed, setLoadFailed] = useState(false);
+    // A confirmed mutation remains visible even if its follow-up inventory read fails.
+    const [confirmedRevocations, setConfirmedRevocations] = useState<ReadonlySet<string>>(new Set());
     const [name, setName] = useState('My phone');
     const [issuedToken, setIssuedToken] = useState<string | null>(() => retainedIssuedToken);
     const [pending, setPending] = useState(false);
 
-    const refresh = useCallback(async (showError = true): Promise<void> => {
+    const refresh = useCallback(async (): Promise<void> => {
+        if (!mounted.current) return;
+        const generation = ++refreshGeneration.current;
+        const mutationGeneration = credentialMutationGeneration;
+        const current = (): boolean =>
+            mounted.current &&
+            generation === refreshGeneration.current &&
+            mutationGeneration === credentialMutationGeneration;
+        setLoading(true);
+        setLoadFailed(false);
         try {
             const nextCredentials = await getDeviceCredentials();
-            if (mounted.current) setCredentials(nextCredentials);
+            if (current()) setCredentials(nextCredentials);
         } catch {
-            if (showError && mounted.current) {
-                showErrorToast({ id: 'device-credentials', description: LOAD_ERROR });
-            }
+            if (current()) setLoadFailed(true);
+        } finally {
+            if (current()) setLoading(false);
         }
     }, []);
 
     useEffect(() => {
         mounted.current = true;
-        void refresh(false);
+        void refresh();
         const outstandingIssue = credentialIssueRequest;
         if (outstandingIssue !== null) {
             setPending(true);
@@ -79,19 +100,48 @@ export const DeviceCredentialsPanel = (): React.JSX.Element => {
                 result => {
                     if (!mounted.current) return;
                     setIssuedToken(result.token);
+                    setCredentials(previous => [
+                        ...(previous ?? []).filter(item => item.id !== result.credential.id),
+                        result.credential
+                    ]);
                     setPending(false);
-                    void refresh(false);
+                    void refresh();
                 },
                 () => {
                     if (!mounted.current) return;
                     setPending(false);
-                    void refresh(false);
+                    void refresh();
                     showErrorToast({ id: 'device-credentials', description: ISSUE_ERROR });
-                },
+                }
             );
+        }
+        const outstandingRevoke = credentialRevokeRequest;
+        if (outstandingRevoke !== null) {
+            setPending(true);
+            void outstandingRevoke.request
+                .then(
+                    () => {
+                        if (!mounted.current) return;
+                        const credential = outstandingRevoke.credential;
+                        setCredentials(previous => [
+                            ...(previous ?? []).filter(item => item.id !== credential.id),
+                            credential
+                        ]);
+                        setConfirmedRevocations(previous => new Set([...previous, credential.id]));
+                    },
+                    () => {
+                        if (mounted.current) showErrorToast({ id: 'device-credentials', description: REVOKE_ERROR });
+                    }
+                )
+                .finally(() => {
+                    if (!mounted.current) return;
+                    setPending(false);
+                    void refresh();
+                });
         }
         return () => {
             mounted.current = false;
+            refreshGeneration.current += 1;
         };
     }, [refresh]);
 
@@ -99,6 +149,7 @@ export const DeviceCredentialsPanel = (): React.JSX.Element => {
         if (
             pending ||
             credentialIssueRequest !== null ||
+            credentialRevokeRequest !== null ||
             retainedIssuedToken !== null ||
             name.trim().length === 0
         ) {
@@ -109,7 +160,11 @@ export const DeviceCredentialsPanel = (): React.JSX.Element => {
             const result = await startCredentialIssue(name.trim());
             if (!mounted.current) return;
             setIssuedToken(result.token);
-            await refresh(false);
+            setCredentials(previous => [
+                ...(previous ?? []).filter(item => item.id !== result.credential.id),
+                result.credential
+            ]);
+            await refresh();
             if (mounted.current) {
                 showSuccessToast({
                     id: 'device-credentials',
@@ -117,7 +172,7 @@ export const DeviceCredentialsPanel = (): React.JSX.Element => {
                 });
             }
         } catch {
-            await refresh(false);
+            await refresh();
             if (mounted.current) {
                 showErrorToast({ id: 'device-credentials', description: ISSUE_ERROR });
             }
@@ -127,11 +182,19 @@ export const DeviceCredentialsPanel = (): React.JSX.Element => {
     };
 
     const revoke = async (credential: DeviceCredentialSummary): Promise<void> => {
-        if (pending || credential.revokedAt !== null) return;
+        if (
+            pending ||
+            credentialRevokeRequest !== null ||
+            credential.revokedAt !== null ||
+            confirmedRevocations.has(credential.id)
+        )
+            return;
         setPending(true);
         try {
-            const result = await revokeDeviceCredential(credential.id);
-            await refresh(false);
+            const result = await startCredentialRevoke(credential);
+            if (!mounted.current) return;
+            setConfirmedRevocations(previous => new Set([...previous, credential.id]));
+            await refresh();
             if (mounted.current) {
                 showSuccessToast({
                     id: 'device-credentials',
@@ -152,46 +215,48 @@ export const DeviceCredentialsPanel = (): React.JSX.Element => {
     return (
         <Stack p={20}>
             <SectionTitle>Paired Client Credentials</SectionTitle>
-            <Divider orientation='horizontal' />
-            <Text c='dimmed'>
-                Create a separate, revocable sign-in for each phone. It permits normal client features but not
-                server settings, webhooks, logs, or other administrator actions. Use it only with a client version
-                that supports scoped device credentials; older clients still need the shared password.
+            <Divider orientation="horizontal" />
+            <Text c="dimmed">
+                Create a separate, revocable sign-in for each phone. It permits normal client features but not server
+                settings, webhooks, logs, or other administrator actions. Use it only with a client version that
+                supports scoped device credentials; older clients still need the shared password.
             </Text>
-            <Group align='end'>
+            <Group align="end">
                 <TextInput
-                    label='Device name'
+                    label="Device name"
                     value={name}
                     maxLength={256}
                     disabled={pending}
                     onChange={event => setName(event.currentTarget.value)}
                 />
                 <Button
-                    type='button'
+                    type="button"
                     disabled={pending || issuedToken !== null || name.trim().length === 0}
                     onClick={() => void issue()}
                 >
                     Create Credential
                 </Button>
-                <Button type='button' variant='default' disabled={pending} onClick={() => void refresh()}>
+                <Button type="button" variant="default" disabled={pending} onClick={() => void refresh()}>
                     Refresh
                 </Button>
             </Group>
 
             {issuedToken !== null ? (
-                <Box role='status' aria-live='polite'>
+                <Box role="status" aria-live="polite">
                     <Text fw={600}>Copy this credential now</Text>
-                    <Text size='sm' c='dimmed'>
+                    <Text size="sm" c="dimmed">
                         Gator stores only a one-way verifier, so this value cannot be recovered after you dismiss it.
                     </Text>
-                    <Code block style={{ wordBreak: 'break-all', marginTop: 8 }}>{issuedToken}</Code>
-                    <Group mt='sm'>
-                        <Button type='button' onClick={() => void copyToClipboard(issuedToken)}>
+                    <Code block style={{ wordBreak: 'break-all', marginTop: 8 }}>
+                        {issuedToken}
+                    </Code>
+                    <Group mt="sm">
+                        <Button type="button" onClick={() => void copyToClipboard(issuedToken)}>
                             Copy Credential
                         </Button>
                         <Button
-                            type='button'
-                            variant='default'
+                            type="button"
+                            variant="default"
                             onClick={() => {
                                 retainedIssuedToken = null;
                                 setIssuedToken(null);
@@ -203,10 +268,23 @@ export const DeviceCredentialsPanel = (): React.JSX.Element => {
                 </Box>
             ) : null}
 
-            {credentials.length === 0 ? (
+            {loading ? <Text role="status">Loading paired-client credentials…</Text> : null}
+            {loadFailed ? (
+                <Box role="alert">
+                    <Text>
+                        {LOAD_ERROR}{' '}
+                        {credentials !== null ? 'Showing the last known inventory.' : 'The inventory is unavailable.'}
+                    </Text>
+                    <Button type="button" variant="default" disabled={pending} onClick={() => void refresh()}>
+                        Retry loading credentials
+                    </Button>
+                </Box>
+            ) : null}
+            {credentials?.length === 0 && !loadFailed && !loading ? (
                 <Text>You have not created any paired-client credentials yet.</Text>
-            ) : (
-                <TableScrollRegion label='Paired client credentials table'>
+            ) : null}
+            {credentials !== null && credentials.length > 0 ? (
+                <TableScrollRegion label="Paired client credentials table">
                     <Table>
                         <Table.Caption>Locally approved, revocable client credentials</Table.Caption>
                         <Table.Thead>
@@ -231,17 +309,30 @@ export const DeviceCredentialsPanel = (): React.JSX.Element => {
                                             : new Date(credential.lastUsedAt).toLocaleString()}
                                     </Table.Td>
                                     <Table.Td>
-                                        <Badge color={credential.revokedAt === null ? 'green' : 'gray'}>
-                                            {credential.revokedAt === null ? 'Active' : 'Revoked'}
+                                        <Badge
+                                            color={
+                                                credential.revokedAt === null &&
+                                                !confirmedRevocations.has(credential.id)
+                                                    ? 'green'
+                                                    : 'gray'
+                                            }
+                                        >
+                                            {credential.revokedAt === null && !confirmedRevocations.has(credential.id)
+                                                ? 'Active'
+                                                : 'Revoked'}
                                         </Badge>
                                     </Table.Td>
                                     <Table.Td>
                                         <Button
-                                            type='button'
-                                            color='red'
-                                            variant='light'
-                                            size='xs'
-                                            disabled={pending || credential.revokedAt !== null}
+                                            type="button"
+                                            color="red"
+                                            variant="light"
+                                            size="xs"
+                                            disabled={
+                                                pending ||
+                                                credential.revokedAt !== null ||
+                                                confirmedRevocations.has(credential.id)
+                                            }
                                             onClick={() => void revoke(credential)}
                                         >
                                             Revoke
@@ -252,7 +343,7 @@ export const DeviceCredentialsPanel = (): React.JSX.Element => {
                         </Table.Tbody>
                     </Table>
                 </TableScrollRegion>
-            )}
+            ) : null}
         </Stack>
     );
 };

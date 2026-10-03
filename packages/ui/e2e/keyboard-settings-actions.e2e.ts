@@ -1,4 +1,5 @@
 import type { Route } from "@playwright/test";
+import AxeBuilder from "@axe-core/playwright";
 import {
     E2E_DAEMON_ORIGIN,
     E2E_LOCAL_AUTH_HEADERS,
@@ -242,6 +243,52 @@ test("default feature switches save and persist their keyboard choices", async (
     await expect(page.locator('[aria-busy="true"]')).toHaveCount(0);
     for (const [name] of switches) {
         await expect(page.getByRole("checkbox", { name })).toBeChecked();
+    }
+});
+
+test("an uncertain settings write stays visible and holds later changes until settlement", async ({ page }, testInfo) => {
+    await gotoSettings(page);
+    let releaseWrite!: () => void;
+    const heldWrite = new Promise<void>(resolve => { releaseWrite = resolve; });
+    let confirmArrival!: () => void;
+    const arrived = new Promise<void>(resolve => { confirmArrival = resolve; });
+    const writes: Record<string, unknown>[] = [];
+    await page.route("**/api/v1/admin/config", async route => {
+        const body = route.request().postDataJSON() as Record<string, unknown>;
+        writes.push(body);
+        if (writes.length === 1) {
+            confirmArrival();
+            await heldWrite;
+        }
+        await route.fallback();
+    });
+    try {
+        const firstSaved = page.waitForResponse(response => isConfigWrite(response, "start_minimized", true));
+        const secondSaved = page.waitForResponse(response => isConfigWrite(response, "hide_dock_icon", true));
+        await activate(page, page.getByRole("checkbox", { name: "Start Minimized" }), "Space");
+        await arrived;
+        await activate(page, page.getByRole("checkbox", { name: "Hide Dock Icon" }), "Space");
+
+        const waiting = page.getByRole("alert", { name: "Waiting for a settings change" });
+        await expect(waiting).toBeVisible({ timeout: 20_000 });
+        await expect(waiting).toContainText("Its outcome is not yet confirmed");
+        await expect(waiting).toContainText("Later changes are waiting for it to finish");
+        expect(writes).toEqual([{ start_minimized: true }]);
+        await expect(waiting.getByRole("button")).toHaveCount(0);
+        const accessibility = await new AxeBuilder({ page }).include('[role="alert"]').analyze();
+        expect(accessibility.violations).toEqual([]);
+        await page.screenshot({ path: testInfo.outputPath("settings-write-waiting.png") });
+
+        releaseWrite();
+        expect((await firstSaved).ok()).toBe(true);
+        expect((await secondSaved).ok()).toBe(true);
+        await expect(waiting).toBeHidden();
+        expect(writes).toEqual([{ start_minimized: true }, { hide_dock_icon: true }]);
+        await page.reload();
+        await expect(page.getByRole("checkbox", { name: "Start Minimized" })).toBeChecked();
+        await expect(page.getByRole("checkbox", { name: "Hide Dock Icon" })).toBeChecked();
+    } finally {
+        releaseWrite();
     }
 });
 

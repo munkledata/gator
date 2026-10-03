@@ -1141,6 +1141,10 @@ export class VaultedConfigStore implements ConfigStore {
         return this.#sharedPasswordAuthority.verify(presented);
     }
 
+    get sharedPasswordGeneration(): number {
+        return this.#sharedPasswordAuthority.generation;
+    }
+
     sharedPasswordConfigured(): boolean {
         return this.#sharedPasswordAuthority.configured;
     }

@@ -1154,10 +1154,6 @@ export class RcsReconciler implements Service {
         // watermark is allowed to jump to what the conversation claims. Three guards keep that
         // honest:
         //   - `reachedGround` — budget exhaustion never licenses a leap, only a real proof does.
-        //     Belt-and-braces today: `newMax` starts at the watermark and a deep sweep only runs
-        //     when the claim is NOT ahead of it, so clean-on-budget cannot currently coincide with
-        //     `convLatest > newMax`. Kept because that reasoning depends on needsSweep's priority
-        //     order, which is a gate detail this function should not have to trust.
         //   - `recovered === 0` — a walk that is still pulling messages is converging normally;
         //     let it advance on what it saw and leap on a later, quieter pass.
         //   - the 24h deep sweep re-walks with the watermark ignored, so an id we leapt over that
@@ -1175,8 +1171,10 @@ export class RcsReconciler implements Service {
 
         this.#deps.cache.recordSweep(convId, {
             outcome,
-            newMax,
-            newMaxTsMs,
+            // A maintenance page is a successful spot-check, not proof of the gap beneath it.
+            // Its returned head may be newer than discovery's view; retain the coverage fence.
+            newMax: reachedGround ? newMax : (state?.hwMsgId ?? 0),
+            newMaxTsMs: reachedGround ? newMaxTsMs : (state?.hwTsMs ?? 0),
             // Only a deep sweep that actually COMPLETED may consume the 24h interval. Stamping it
             // on a capped or aborted walk burns the interior-hole backstop for a full day without
             // having re-read anything — the one check that finds prod's missing ids.

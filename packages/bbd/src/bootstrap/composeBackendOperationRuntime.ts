@@ -20,6 +20,7 @@ import type { CoreOperationDeps } from "../api/operations/coreOperations";
 import { buildDeviceCredentialOperations } from "../api/operations/deviceCredentialOperations";
 import type { ConfigStore } from "../data/config-db/ConfigStore";
 import type { DeletionObservationStore } from "../data/config-db/DeletionObservationStore";
+import type { DeletionObservationCoordinator } from "../data/imessage/DeletionObservationCoordinator";
 import { readRepairSnapshotSource, RepairSnapshotFence } from "../recovery/RepairSnapshotFence";
 import type { EventBus } from "../core/bus";
 import type { ConfigEvents } from "../config/ConfigService";
@@ -49,6 +50,7 @@ export interface BackendOperationRuntimeOptions {
     urlPreviewProxy?: UrlPreviewProxy;
     applicationDatabaseConnection: BackendDeliveryRuntimeOptions["applicationDatabaseConnection"];
     deletionObservationStore: DeletionObservationStore;
+    deletionObservationCoordinator: DeletionObservationCoordinator;
     userDataDirectory: BackendOperationCapabilitiesOptions["userDataDirectory"];
     registerEagerResource: (resource: BackendCompositionResource) => void;
     logBuffer: BackendOperationCapabilitiesOptions["logBuffer"];
@@ -182,10 +184,7 @@ export function composeBackendOperationRuntime(
         prepareDeletionLedger: () => {
             // Classify only the Apple source read as temporarily unavailable. A failure in Gator's
             // durable observation ledger remains an internal error instead of being hidden as chat.db.
-            const sourceRows = readRepairSnapshotSource(() =>
-                readModel.deletedMessageReader.enabled ? readModel.deletedMessageReader.readCurrentExact() : []
-            );
-            options.deletionObservationStore.observe(sourceRows);
+            options.deletionObservationCoordinator.observeCurrent(readRepairSnapshotSource);
         },
         readDeletionAuthority: () => options.deletionObservationStore.readAuthority(),
         readRcsEnabled: rcsEnabled
@@ -251,6 +250,7 @@ export function composeBackendOperationRuntime(
             messageReader: readModel.messageReader,
             deletedMessageReader: readModel.deletedMessageReader,
             deletionObservationStore: options.deletionObservationStore,
+            deletionObservationCoordinator: options.deletionObservationCoordinator,
             rcsCacheStore: rcsCache,
             rcsEnabled: rcsDataEnabled,
             rcsProviderEpoch: () => rcsPhoneEpochGate.currentProviderEpoch(),

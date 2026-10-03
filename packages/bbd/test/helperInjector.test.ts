@@ -62,8 +62,11 @@ const flush = async (n = 12): Promise<void> => {
     for (let i = 0; i < n; i++) await new Promise(r => setTimeout(r, 0));
 };
 
-async function waitFor(check: () => boolean, message: string): Promise<void> {
-    for (let i = 0; i < 50; i++) {
+async function waitFor(check: () => boolean, message: string, timeoutMs = 1_000): Promise<void> {
+    // Real child exits need a wall-clock allowance under the parallel workspace suite;
+    // counting fifty event-loop turns can expire before the fifth process has exited.
+    const deadline = performance.now() + timeoutMs;
+    while (performance.now() < deadline) {
         if (check()) return;
         await flush(1);
     }

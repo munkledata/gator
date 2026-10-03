@@ -21,6 +21,7 @@ import {
     type BootstrapResourceState,
     type BootstrapState
 } from "./bootstrap";
+import { configWriteSettlementChanged } from './configPersistence';
 import { setConfig } from "./slices/ConfigSlice";
 import { act, cleanup, renderWithProviders, screen } from "../test/testUtils";
 
@@ -47,6 +48,18 @@ const bootstrapState = (
 });
 
 describe("App bootstrap gate", () => {
+    it("explains uncertain settings and clears the message only when the queue owner settles", () => {
+        const rendered = renderWithProviders(<AppBootstrapGate />, {
+            preloadedState: { bootstrap: bootstrapState("ready"), config: { setup_state: "complete" } }
+        });
+        act(() => rendered.store.dispatch(configWriteSettlementChanged(true)));
+        expect(screen.getByRole("alert", { name: "Waiting for a settings change" })).toHaveTextContent("Its outcome is not yet confirmed.");
+        expect(screen.getByRole("alert", { name: "Waiting for a settings change" })).toHaveTextContent("Later changes are waiting");
+        expect(screen.queryByRole("button", { name: /retry.*change/i })).not.toBeInTheDocument();
+        act(() => rendered.store.dispatch(configWriteSettlementChanged(false)));
+        expect(screen.queryByText("Waiting for a settings change")).not.toBeInTheDocument();
+    });
+
     it("shows only configuration guidance while the first bootstrap effect leaves idle", () => {
         renderWithProviders(<AppBootstrapGate />, {
             preloadedState: { bootstrap: bootstrapState("idle") }

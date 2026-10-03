@@ -215,6 +215,11 @@ export class SharedPasswordAuthority {
         return this.#verifier !== null;
     }
 
+    /** Value-free revision used to fence a verified connection before publishing its rooms. */
+    get generation(): number {
+        return this.#generation;
+    }
+
     /** Replace the persisted authority after its verifier has committed; cached proof is revoked. */
     rotate(verifier: string): void {
         const parsed = requireSharedPasswordVerifier(verifier);

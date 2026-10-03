@@ -242,6 +242,7 @@ function fakeSocket(options: {
     const disconnects: unknown[] = [];
     const socket = {
         data: {},
+        conn: { readyState: "open" },
         handshake: {
             address: options.address ?? "127.0.0.1",
             auth: options.auth ?? {},
@@ -260,7 +261,11 @@ function fakeSocket(options: {
 
 function socketConnector(options: { allowUiSession: boolean; rateLimiter?: RateLimiter; logger?: Logger }) {
     let connect: ((socket: unknown) => void) | undefined;
+    let middleware: (socket: unknown, next: (error?: Error & { data?: unknown }) => void) => void;
     const io = {
+        use: (handler: typeof middleware) => {
+            middleware = handler;
+        },
         on: (event: string, handler: (socket: unknown) => void) => {
             if (event === "connection") connect = handler;
         }
@@ -278,7 +283,10 @@ function socketConnector(options: { allowUiSession: boolean; rateLimiter?: RateL
     return (peerOptions: Parameters<typeof fakeSocket>[0]) => {
         const peer = fakeSocket(peerOptions);
         assert.ok(connect);
-        connect(peer.socket);
+        middleware(peer.socket, error => {
+            if (error) peer.emitted.push({ event: "connect_error", data: error.data });
+            else connect!(peer.socket);
+        });
         return peer;
     };
 }
@@ -309,7 +317,7 @@ test("primary Socket accepts only the injected loopback header and joins only th
 
     const javascriptVisibleAttempt = connect({ auth: { uiSession: UI_SESSION } });
     assert.deepEqual(javascriptVisibleAttempt.joinedRooms, []);
-    assert.deepEqual(javascriptVisibleAttempt.disconnects, [true]);
+    assert.deepEqual(javascriptVisibleAttempt.disconnects, []);
 });
 
 test("Socket auth-object credentials own the decision before the injected UI-session header", async () => {
@@ -320,7 +328,7 @@ test("Socket auth-object credentials own the decision before the injected UI-ses
         headers: { [UI_SESSION_HEADER]: UI_SESSION }
     });
     assert.deepEqual(rejected.joinedRooms, []);
-    assert.deepEqual(rejected.disconnects, [true]);
+    assert.deepEqual(rejected.disconnects, []);
 
     const password = connect({
         auth: { password: PASSWORD },
@@ -333,7 +341,7 @@ test("Socket auth-object credentials own the decision before the injected UI-ses
         headers: { [UI_SESSION_HEADER]: "wrong-session" }
     });
     assert.deepEqual(localAdminAttempt.joinedRooms, []);
-    assert.deepEqual(localAdminAttempt.disconnects, [true]);
+    assert.deepEqual(localAdminAttempt.disconnects, []);
 });
 
 test("wrong or duplicate Socket UI-session headers do not fall back or touch the password limiter", () => {
@@ -346,7 +354,7 @@ test("wrong or duplicate Socket UI-session headers do not fall back or touch the
             headers: { [UI_SESSION_HEADER]: sessionHeader }
         });
         assert.deepEqual(denied.joinedRooms, []);
-        assert.deepEqual(denied.disconnects, [true]);
+        assert.deepEqual(denied.disconnects, []);
 
         const validPassword = connect({ auth: { password: PASSWORD } });
         assert.deepEqual(validPassword.joinedRooms, [AUTHED_ROOM]);
@@ -361,12 +369,12 @@ test("Socket UI session rejects non-loopback peers and TLS/tunnel-style disabled
         headers: { [UI_SESSION_HEADER]: UI_SESSION, "x-forwarded-for": "127.0.0.1" }
     });
     assert.deepEqual(remote.joinedRooms, []);
-    assert.deepEqual(remote.disconnects, [true]);
+    assert.deepEqual(remote.disconnects, []);
 
     for (const listener of ["tls", "tunnel"] as const) {
         const connect = socketConnector({ allowUiSession: false });
         const peer = connect({ headers: { [UI_SESSION_HEADER]: UI_SESSION } });
         assert.deepEqual(peer.joinedRooms, [], `${listener} listener rejects the primary-only session`);
-        assert.deepEqual(peer.disconnects, [true]);
+        assert.deepEqual(peer.disconnects, []);
     }
 });

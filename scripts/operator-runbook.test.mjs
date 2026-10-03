@@ -65,7 +65,9 @@ test("release guidance remains aligned with the fail-closed package configuratio
     assert.match(builderConfig, /"afterSign": "\.\/scripts\/adhoc-sign\.js"/);
     assert.match(builderConfig, /"notarize": false/);
 
-    assert.match(runbook, /Public production publishing remains blocked/);
+    assert.match(runbook, /Production release work remains \*\*paused\*\*/);
+    assert.match(runbook, /upload manually as a separate owner action/);
+    assert.match(runbook, /attestations and draft-release workflows are optional/);
     assert.match(
         runbook,
         /nonpublishing `package:smoke` path twice.*explicit ad-hoc identity with `--publish never`/s
@@ -122,7 +124,7 @@ test("operator runbook covers the repository-controlled recovery and incident bo
         /Attachment staging remains isolated under the exact `bluebubbles-helper\/uploads\/gator-server` child/
     );
     assert.match(sourceAt("packages/bbd/src/data/config-db/VaultedConfigStore.ts"), /type = "secret_storage_unavailable"/);
-    assert.match(sourceAt("packages/ui/src/app/layouts/devices/DevicesLayout.tsx"), />\s*Clear Devices\s*</);
+    assert.match(sourceAt("packages/ui/src/app/layouts/devices/DevicesLayout.tsx"), />\s*Clear notification registrations\s*</);
     assert.match(sourceAt("packages/ui/src/app/components/fields/TlsField.tsx"), /Serve HTTPS \(TLS\) for remote clients/);
     assert.match(
         sourceAt("packages/ui/src/app/components/fields/ProxySetupField.tsx"),
@@ -136,7 +138,7 @@ test("operator runbook covers the repository-controlled recovery and incident bo
     assert.match(runbook, /Restart Gator to close sockets/);
     assert.match(
         runbook,
-        /The \*\*Remove notification registration\*\* action beside one device removes only that saved push target;\s*\*\*Devices → Manage → Clear Devices\*\* removes every saved push-notification registration\. Neither\s+action revokes scoped API access/
+        /The \*\*Remove notification registration\*\* action beside one device removes only that saved push target;\s*\*\*Devices → Manage → Clear notification registrations\*\* removes every saved push-notification registration\. Neither\s+action revokes scoped API access/
     );
     assert.match(sourceAt("docs/MESSAGE_BACKUP.md"), /Never overwrite Apple's live `~\/Library\/Messages\/chat\.db`/);
     assert.match(runbook, /same macOS account with the matching Keychain/);

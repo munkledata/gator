@@ -19,6 +19,7 @@ import type { Logger } from "./core/logger";
 import type { LogBuffer } from "./core/logBuffer";
 import type { SecretStore } from "./data/config-db/SecretStore";
 import { DeletionObservationStore } from "./data/config-db/DeletionObservationStore";
+import { DeletionObservationCoordinator } from "./data/imessage/DeletionObservationCoordinator";
 import type { AutoStartRuntimeReconciler } from "./api/operations/runtimeStatusOperations";
 import type { ShellSettings } from "./host-platform/shellSettings";
 import type { BackupExcluder } from "./host-platform/backupExclusion";
@@ -346,6 +347,7 @@ export async function startBbdBackend(options: BackendOptions = {}): Promise<Run
         // in their exact registration order.
         const deletionObservationStore = new DeletionObservationStore(applicationDatabaseConnection);
         deletionObservationStore.startRuntimeEpoch();
+        const deletionObservationCoordinator = new DeletionObservationCoordinator(deletedMessageReader, deletionObservationStore);
         const operationRuntime = composeBackendOperationRuntime({
             backendLogging,
             readPersistAllLogs: () => Boolean(config.persistLogs),
@@ -364,6 +366,7 @@ export async function startBbdBackend(options: BackendOptions = {}): Promise<Run
             urlPreviewProxy: options.urlPreviewProxy,
             applicationDatabaseConnection,
             deletionObservationStore,
+            deletionObservationCoordinator,
             userDataDirectory: userDataPath,
             registerEagerResource: resource => compositionGuard.register(resource),
             logBuffer,
@@ -529,6 +532,7 @@ export async function startBbdBackend(options: BackendOptions = {}): Promise<Run
             messageReader,
             deletedMessageReader,
             observeDeletedMessages: rows => deletionObservationStore.observe(rows),
+            readObservedDeletions: cursor => deletionObservationCoordinator.readSince(cursor),
             domainBus
         });
         const { systemRuntime, rcsControlRuntime, readPath } = backgroundRuntime;

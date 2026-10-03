@@ -116,6 +116,15 @@ test("needsSweep: the 24h deep sweep fires even when every currency test says cl
     assert.equal(needsSweep(conv("100"), fresh, NOW).sweep, false);
 });
 
+test("needsSweep: forward gaps and unfinished walks outrank overdue maintenance", () => {
+    const overdue = state({ deepSweptAt: NOW - DEEP_SWEEP_INTERVAL_MS - 1 });
+    assert.equal(needsSweep(conv("200"), overdue, NOW).reason, "id-ahead");
+    assert.equal(needsSweep(conv(undefined, 9000), overdue, NOW).reason, "timestamp-ahead");
+    const resumed = needsSweep(conv("200"), { ...overdue, hwMsgId: 200, gapCursor: "older" }, NOW);
+    assert.equal(resumed.reason, "continuation");
+    assert.equal(resumed.deep, true, "live arrivals cannot turn an unfinished walk into proven coverage");
+});
+
 test("needsSweep: backoff suppresses EVERY reason, including the deep sweep", () => {
     // A failing conversation must not be hammered merely because a day elapsed.
     const backedOff = state({
@@ -176,5 +185,8 @@ test("orderSweepQueue puts never-swept first, then furthest behind", () => {
         "never-swept wins; then the biggest gap"
     );
     // Pure: the input array is not mutated.
-    assert.deepEqual(q.map(x => x.id), ["a", "b", "c"]);
+    assert.deepEqual(
+        q.map(x => x.id),
+        ["a", "b", "c"]
+    );
 });

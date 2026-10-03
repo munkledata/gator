@@ -141,7 +141,10 @@ test("manifest: load of missing/corrupt file yields empty; save round-trips atom
         m.chats["chat-1"] = {
             maxMessageDate: 42,
             messageCount: 7,
-            visibleMessageRowIdsSha256: "a".repeat(64)
+            visibleMessageRowIdsSha256: "a".repeat(64),
+            contentSha256: "b".repeat(64),
+            payloadSha256: "c".repeat(64),
+            payloadBytes: 123
         };
         m.attachments["g1"] = { path: "ab/x.png", size: 10 };
         await saveManifest(root, m);

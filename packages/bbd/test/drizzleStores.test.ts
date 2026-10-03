@@ -25,6 +25,18 @@ import { DEFAULT_CONFIG, migrateConfigPayload } from "../src/config/configSchema
 import { TestApplicationDatabase } from "./fixtures/testApplicationDatabase";
 
 const silentLogger = createConsoleLogger("drizzle-store-test", { level: "fatal" });
+
+async function assertProtectedPassword(store: VaultedConfigStore, inner: DrizzleConfigStore, password: string): Promise<void> {
+    assert.equal(store.sharedPasswordConfigured(), true);
+    assert.match(store.getConfig().password ?? "", /^__gator_shared_password_configured_v1__:/u);
+    assert.notEqual(store.getConfig().password, password, "live config does not expose password plaintext");
+    assert.equal(inner.getConfig().password, "", "durable config keeps the shared password redacted");
+    assert.equal(inner.getSecretsBlob().password, undefined, "no recoverable password envelope remains");
+    assert.notEqual(inner.getSharedPasswordVerifier(), null, "the one-way verifier is durable");
+    assert.equal(await store.verifySharedPassword(password), "ok");
+    assert.equal(await store.verifySharedPassword(`${password}-incorrect`), "unauthorized");
+}
+
 const webhookVaultKey = randomBytes(32).toString("base64");
 const webhookVault = {
     seal: (plaintext: string): string => wrap(plaintext, webhookVaultKey),
@@ -1744,7 +1756,7 @@ test(
 );
 
 test(
-    "the real Drizzle-backed vault migrates, redacts, and rehydrates a password",
+    "the real Drizzle-backed vault migrates and reloads a one-way password verifier",
     withDb(async (dbPath, database) => {
         const password = "PASSWORD_DRIZZLE_VAULT_CANARY_green_falcon";
         const secrets = new InMemorySecretStore();
@@ -1752,18 +1764,16 @@ test(
         await inner.setConfig({ password });
 
         const vaulted = await VaultedConfigStore.create(inner, secrets, silentLogger);
-        assert.equal(vaulted.getConfig().password, password);
+        await assertProtectedPassword(vaulted, inner, password);
         assert.equal(inner.getConfig().password, "", "the durable config row is redacted");
-        const dataKey = await secrets.get("__bbd_secrets_data_key__");
-        assert.ok(dataKey);
-        assert.equal(unwrap(inner.getSecretsBlob().password!, dataKey), password);
+        assert.equal(inner.getSecretsBlob().password, undefined, "password is stored only as a one-way verifier");
 
         const restarted = await VaultedConfigStore.create(
             new DrizzleConfigStore(database.connection),
             secrets,
             silentLogger
         );
-        assert.equal(restarted.getConfig().password, password, "restart hydrates from durable ciphertext");
+        await assertProtectedPassword(restarted, inner, password);
         void dbPath;
     })
 );
@@ -1832,7 +1842,7 @@ test(
             silentLogger
         );
         assert.equal(Object.hasOwn(restarted.getConfig(), unknownKey), false);
-        assert.equal(restarted.getConfig().password, "ROTATED_VAULT_PASSWORD_CANARY");
+        await assertProtectedPassword(restarted, inner, "ROTATED_VAULT_PASSWORD_CANARY");
         void dbPath;
     })
 );
@@ -2539,7 +2549,7 @@ test("the real Drizzle-backed vault durably retires ARCH-04 product-independent 
                 } as never)) as unknown as Record<string, unknown>;
                 assert.deepEqual(updated[fixture.canonicalKey], fixture.canonicalValue);
                 assert.equal(Object.hasOwn(updated, fixture.aliasKey), false);
-                assert.equal(vaulted.getConfig().password, password, "live password is hydrated exactly");
+                await assertProtectedPassword(vaulted, inner, password);
                 assert.equal(inner.getConfig().password, "", "password is redacted in the same inner commit");
                 assert.deepEqual(
                     (inner.getConfig() as unknown as Record<string, unknown>)[fixture.canonicalKey],
@@ -2551,9 +2561,7 @@ test("the real Drizzle-backed vault durably retires ARCH-04 product-independent 
                     "inner cache retires the alias"
                 );
 
-                const dataKey = await secrets.get("__bbd_secrets_data_key__");
-                assert.ok(dataKey);
-                assert.equal(unwrap(inner.getSecretsBlob().password!, dataKey), password);
+                assert.equal(inner.getSecretsBlob().password, undefined, "password is stored only as a one-way verifier");
                 assert.equal(JSON.stringify(inner.getSecretsBlob()).includes(password), false);
 
                 const durableRaw = (
@@ -2577,7 +2585,7 @@ test("the real Drizzle-backed vault durably retires ARCH-04 product-independent 
                     fixture.canonicalValue
                 );
                 assert.equal(Object.hasOwn(restarted.getConfig(), fixture.aliasKey), false);
-                assert.equal(restarted.getConfig().password, password, "restart hydrates the rotated password");
+                await assertProtectedPassword(restarted, inner, password);
                 assert.equal(
                     (
                         database.connection.sqlite.prepare("SELECT value FROM config WHERE key = 'config'").get() as {
@@ -3191,7 +3199,8 @@ test(
             persist_logs: undefined,
             error_log_ingestion_enabled: undefined
         });
-        assert.equal(updated.password, password);
+        assert.equal(updated.password, vaulted.getConfig().password, "response carries only the configured marker");
+        await assertProtectedPassword(vaulted, inner, password);
         assert.equal(updated.socketPort, 1234);
         assert.equal(Object.hasOwn(updated, "socket_port"), false);
         assert.equal(updated.serverAddress, "");
@@ -3331,9 +3340,7 @@ test(
         assert.equal(Object.hasOwn(inner.getConfig(), "persist_logs"), false);
         assert.equal(inner.getConfig().errorLogIngestionEnabled, false);
         assert.equal(Object.hasOwn(inner.getConfig(), "error_log_ingestion_enabled"), false);
-        const dataKey = await secrets.get("__bbd_secrets_data_key__");
-        assert.ok(dataKey);
-        assert.equal(unwrap(inner.getSecretsBlob().password!, dataKey), password);
+        assert.equal(inner.getSecretsBlob().password, undefined, "password is stored only as a one-way verifier");
         assert.equal(
             JSON.stringify(inner.getSecretsBlob()).includes(password),
             false,
@@ -3422,7 +3429,7 @@ test(
             secrets,
             silentLogger
         );
-        assert.equal(restarted.getConfig().password, password, "restart hydrates the rotated password");
+        await assertProtectedPassword(restarted, inner, password);
         assert.equal(restarted.getConfig().socketPort, 1234);
         assert.equal(Object.hasOwn(restarted.getConfig(), "socket_port"), false);
         assert.equal(restarted.getConfig().serverAddress, "");

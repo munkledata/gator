@@ -20,7 +20,7 @@ import { E2E_LOCAL_TOKEN, E2E_UI_SESSION } from "./auth-fixture.mts";
  * renderer session at the network layer, while privileged fixture calls receive the local-admin
  * header from Node-side routing. Neither credential is exposed as a window property.
  */
-export const E2E_PORT = 43110;
+const E2E_PORT = process.env.GATOR_E2E_SETUP_DAEMON === "1" ? 43112 : 43110;
 
 const E2E_CONTACTS: readonly Contact[] = [
     {
@@ -73,17 +73,18 @@ const here = path.dirname(fileURLToPath(import.meta.url));
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), "gator-e2e-"));
 const statsFixture = createStatsChatDbFixture(dir);
 
-const attachmentFixture = await startAttachmentSecurityFixture();
-const cloudflareDdnsFetch: DdnsFetch = async (url, init = {}) => {
+const attachmentFixture = process.env.GATOR_E2E_SETUP_DAEMON === "1"
+    ? undefined : await startAttachmentSecurityFixture();
+const cloudflareDdnsFetch: DdnsFetch = async (url, init) => {
     let body: unknown;
     if (url === "https://api.ipify.org?format=json") {
         body = { ip: "8.8.4.4" };
     } else if (url.includes("/zones?name=")) {
         body = { success: true, result: [{ id: "e2e-zone" }] };
-    } else if (url.includes("/dns_records?") && (init.method ?? "GET") === "GET") {
+    } else if (url.includes("/dns_records?") && (init?.method ?? "GET") === "GET") {
         body = { success: true, result: [] };
-    } else if (url.endsWith("/zones/e2e-zone/dns_records") && init.method === "POST") {
-        const request = JSON.parse(init.body ?? "{}") as {
+    } else if (url.endsWith("/zones/e2e-zone/dns_records") && init?.method === "POST") {
+        const request = JSON.parse(init?.body ?? "{}") as {
             type?: unknown;
             name?: unknown;
             content?: unknown;
@@ -119,5 +120,5 @@ const running = await startBbdBackend({
 });
 
 console.log(
-    `e2e daemon ready on :${running.port}; attachment fixture on :${attachmentFixture.port} (userData: ${dir})`
+    `e2e daemon ready on :${running.port}; attachment fixture on :${attachmentFixture?.port ?? "not started for isolated setup"} (userData: ${dir})`
 );

@@ -1,5 +1,5 @@
 import { describe, test, expect, vi, beforeEach, afterEach } from "vitest";
-import { createHash } from "node:crypto";
+import jsQR from "jsqr";
 import React from "react";
 import { act, renderWithProviders, screen, userEvent, cleanup, waitFor, within } from "../../../test/testUtils";
 
@@ -69,8 +69,6 @@ const renderHome = () =>
     renderWithProviders(<HomeLayout />, {
         preloadedState: { config }
     });
-
-const sha256 = (value: string): string => createHash("sha256").update(value).digest("hex");
 
 const deferred = <T,>() => {
     let resolve!: (value: T) => void;
@@ -520,50 +518,70 @@ describe("HomeLayout", () => {
     });
 
     test.each([
-        {
-            label: "ASCII",
-            payload: "qr-payload",
-            darkModules: 232,
-            matrixDigest: "bfe37e7df7193893219fd4b8e50f3dd0aa3da8d6639f7c0ee4a84b95b8374d07"
-        },
-        {
-            label: "UTF-8",
-            payload: "🔒 server",
-            darkModules: 218,
-            matrixDigest: "4ce9cf9e6e8f39cb397b04bb7b110acf2ae77434c5e9adbb08e485367cc56fb2"
+        { label: "ASCII pairing", payload: JSON.stringify(["synthetic-password", "https://example.test"]) },
+        { label: "UTF-8 pairing", payload: JSON.stringify(["🔒 café 日本語", "https://example.test/path"]) },
+        // Version 40-L byte mode holds 2,953 bytes; the JSON syntax/address account for 7 bytes.
+        { label: "largest byte-mode pairing", payload: JSON.stringify(["x".repeat(2_946), ""]) }
+    ])("independently decodes the $label QR and preserves its SVG display contract", async ({ payload }) => {
+        buildQrData.mockReturnValue(payload);
+        renderHome();
+        await userEvent.click(screen.getByRole("button", { name: "Show QR Code" }));
+        await userEvent.type(await screen.findByLabelText("Current server password"), "explicit-password");
+        await userEvent.click(screen.getByRole("button", { name: "Generate QR code" }));
+
+        const svg = await screen.findByRole("img", { name: "Server connection QR code" });
+        expect(svg.tagName.toLowerCase()).toBe("svg");
+        expect(svg).toHaveAttribute("width", "256");
+        expect(svg).toHaveAttribute("height", "256");
+        expect(svg).toHaveAttribute("shape-rendering", "crispEdges");
+        expect(svg.querySelector('[fill="#FFFFFF"]')).not.toBeNull();
+        const modules = Number(svg.getAttribute("viewBox")?.split(" ")[2]);
+        expect(modules).toBeGreaterThanOrEqual(29);
+        const pathData = svg.querySelector('path[fill="#000000"]')?.getAttribute("d") ?? "";
+        // Rasterize the SVG's exact module coordinates, including its own white quiet zone.
+        // The test adds no margin and uses a separate decoder, not encoder output, as its oracle.
+        const scale = 4;
+        const width = modules * scale;
+        const pixels = new Uint8ClampedArray(width * width * 4).fill(255);
+        for (const match of pathData.matchAll(/M (\d+) (\d+) l 1 0 0 1 -1 0 Z/g)) {
+            const moduleX = Number(match[1]);
+            const moduleY = Number(match[2]);
+            expect(moduleX).toBeGreaterThanOrEqual(4);
+            expect(moduleY).toBeGreaterThanOrEqual(4);
+            expect(moduleX).toBeLessThan(modules - 4);
+            expect(moduleY).toBeLessThan(modules - 4);
+            const x = moduleX * scale;
+            const y = moduleY * scale;
+            for (let dy = 0; dy < scale; dy += 1) {
+                for (let dx = 0; dx < scale; dx += 1) {
+                    const offset = ((y + dy) * width + x + dx) * 4;
+                    pixels[offset] = pixels[offset + 1] = pixels[offset + 2] = 0;
+                }
+            }
         }
-    ])(
-        "renders the established $label level-L QR matrix and SVG contract",
-        async ({ payload, darkModules, matrixDigest }) => {
-            buildQrData.mockReturnValue(payload);
-            renderHome();
+        const decoded = jsQR(pixels, width, width, { inversionAttempts: "dontInvert" });
+        expect(decoded?.data).toBe(payload);
+        expect(decoded?.binaryData).toEqual(Array.from(new TextEncoder().encode(payload)));
+    });
 
-            await userEvent.click(screen.getByRole("button", { name: "Show QR Code" }));
-            await userEvent.type(await screen.findByLabelText("Current server password"), "explicit-password");
-            await userEvent.click(screen.getByRole("button", { name: "Generate QR code" }));
+    test("rejects a pairing payload one byte above capacity without rendering or exposing it", async () => {
+        const payload = JSON.stringify(["x".repeat(2_947), ""]);
+        expect(new TextEncoder().encode(payload)).toHaveLength(2_954);
+        buildQrData.mockReturnValue(payload);
+        renderHome();
+        await userEvent.click(screen.getByRole("button", { name: "Show QR Code" }));
+        const input = await screen.findByLabelText("Current server password");
+        await userEvent.type(input, "temporary-password");
+        await userEvent.click(screen.getByRole("button", { name: "Generate QR code" }));
 
-            const svg = await screen.findByRole("img", { name: "Server connection QR code" });
-            expect(svg.tagName.toLowerCase()).toBe("svg");
-            expect(svg).toHaveAttribute("width", "256");
-            expect(svg).toHaveAttribute("height", "256");
-            expect(svg).toHaveAttribute("viewBox", "0 0 21 21");
-            expect(svg).toHaveAttribute("shape-rendering", "crispEdges");
-            expect(svg.querySelector('[fill="#FFFFFF"]')).not.toBeNull();
-
-            const foregroundPath = svg.querySelector('path[fill="#000000"]');
-            const pathData = foregroundPath?.getAttribute("d") ?? "";
-            const darkCoordinates = new Set(
-                [...pathData.matchAll(/M (\d+) (\d+) l 1 0 0 1 -1 0 Z/g)].map(match => `${match[2]}:${match[1]}`)
-            );
-            expect(darkCoordinates.size).toBe(darkModules);
-            const matrix = Array.from({ length: 21 }, (_, row) =>
-                Array.from({ length: 21 }, (_, column) => (darkCoordinates.has(`${row}:${column}`) ? "1" : "0")).join(
-                    ""
-                )
-            ).join("");
-            expect(sha256(matrix)).toBe(matrixDigest);
-        }
-    );
+        const error = within(screen.getByRole("dialog", { name: "QR Code" })).getByRole("alert");
+        expect(error).toHaveTextContent("The server address and password are too long to fit in a QR code.");
+        expect(error).not.toHaveTextContent(payload);
+        expect(screen.queryByRole("img", { name: "Server connection QR code" })).not.toBeInTheDocument();
+        expect(input).toHaveFocus();
+        expect(input).toHaveAttribute("aria-invalid", "true");
+        expect(input).toHaveAttribute("aria-describedby", expect.stringContaining(error.id));
+    });
 
     test("associates an empty-password error with the field and focuses it", async () => {
         renderHome();

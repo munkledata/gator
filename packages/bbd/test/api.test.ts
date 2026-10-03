@@ -2291,6 +2291,7 @@ function fakeSocketIo(handshake: Record<string, unknown>) {
     const fakeSocket = {
         id: "sock-1",
         data: {} as Record<string, unknown>,
+        conn: { readyState: "open" },
         handshake: { address: "127.0.0.1", query: {}, headers: {}, auth: {}, ...handshake },
         on: (event: string, fn: (data: unknown, ack?: (r: unknown) => void) => void) => {
             handlers[event] = fn;
@@ -2303,9 +2304,14 @@ function fakeSocketIo(handshake: Record<string, unknown>) {
             disconnected = true;
         }
     };
+    let middleware: (socket: unknown, next: (error?: Error & { data?: unknown }) => void) => void;
     const fakeIo = {
+        use: (handler: typeof middleware) => { middleware = handler; },
         on: (event: string, fn: (socket: unknown) => void) => {
-            if (event === "connection") fn(fakeSocket);
+            if (event === "connection") middleware(fakeSocket, error => {
+                if (error) emitted.push({ event: "connect_error", data: error.data });
+                else fn(fakeSocket);
+            });
         }
     };
     return {
@@ -2390,7 +2396,7 @@ test("Socket.IO connection without a credential is disconnected and never joins 
     const { registry } = setup();
     const t = fakeSocketIo({ query: {} });
     mountSocket(t.fakeIo as any, registry, { logger: silent, auth: { password: PASSWORD } });
-    assert.equal(t.disconnected, true);
+    assert.equal(t.disconnected, false);
     assert.equal(t.joinedRooms.size, 0, "rejected socket never joins a broadcast room");
     assert.equal(t.handlers["ping"], undefined, "no op handlers registered for a rejected socket");
 });
@@ -2403,8 +2409,8 @@ test("Socket.IO handshakes without credentials cannot consume or reveal the pass
     for (let i = 0; i < 3; i++) {
         const anonymous = fakeSocketIo({});
         mountSocket(anonymous.fakeIo as never, registry, deps);
-        assert.equal(anonymous.disconnected, true);
-        assert.deepEqual(anonymous.emitted, [{ event: "unauthorized", data: { message: "authentication required" } }]);
+        assert.equal(anonymous.disconnected, false);
+        assert.deepEqual(anonymous.emitted, [{ event: "connect_error", data: { message: "authentication required", code: "AUTH_REQUIRED" } }]);
     }
 
     const succeedsAfterAnonymousTraffic = fakeSocketIo({ auth: { password: PASSWORD } });
@@ -2414,23 +2420,23 @@ test("Socket.IO handshakes without credentials cannot consume or reveal the pass
 
     const explicitFailure = fakeSocketIo({ auth: { password: "wrong" } });
     mountSocket(explicitFailure.fakeIo as never, registry, deps);
-    assert.equal(explicitFailure.disconnected, true);
+    assert.equal(explicitFailure.disconnected, false);
     assert.deepEqual(explicitFailure.emitted, [
-        { event: "unauthorized", data: { message: "authentication required" } }
+        { event: "connect_error", data: { message: "authentication required", code: "AUTH_REQUIRED" } }
     ]);
 
     const anonymousWhileLocked = fakeSocketIo({});
     mountSocket(anonymousWhileLocked.fakeIo as never, registry, deps);
     assert.deepEqual(
         anonymousWhileLocked.emitted,
-        [{ event: "unauthorized", data: { message: "authentication required" } }],
+        [{ event: "connect_error", data: { message: "authentication required", code: "AUTH_REQUIRED" } }],
         "missing credentials do not reveal existing lockout state"
     );
 
     const locked = fakeSocketIo({ auth: { password: PASSWORD } });
     mountSocket(locked.fakeIo as never, registry, deps);
-    assert.equal(locked.disconnected, true);
-    assert.deepEqual(locked.emitted, [{ event: "unauthorized", data: { message: "too many failed attempts" } }]);
+    assert.equal(locked.disconnected, false);
+    assert.deepEqual(locked.emitted, [{ event: "connect_error", data: { message: "too many failed attempts", code: "AUTH_RATE_LIMITED", retryAfterMs: 60_000 } }]);
     assert.equal(locked.joinedRooms.size, 0);
 });
 
@@ -2438,7 +2444,7 @@ test("Socket.IO rejects the local-admin token as a credential (audit S1)", () =>
     const { registry } = setup();
     const t = fakeSocketIo({ auth: { localAuth: LOCAL_TOKEN } });
     mountSocket(t.fakeIo as any, registry, { logger: silent, auth: { password: PASSWORD, localToken: LOCAL_TOKEN } });
-    assert.equal(t.disconnected, true);
+    assert.equal(t.disconnected, false);
     assert.deepEqual([...t.joinedRooms], [], "the REST-only admin capability never authenticates a socket");
 });
 
@@ -2493,7 +2499,7 @@ test("Socket.IO: the local admin token cannot open adminOnly ops", () => {
     const registry = new OperationRegistry().registerAll([adminOnlyOp, plainAuthOp]);
     const t = fakeSocketIo({ auth: { localAuth: LOCAL_TOKEN } });
     mountSocket(t.fakeIo as any, registry, { logger: silent, auth: { password: PASSWORD, localToken: LOCAL_TOKEN } });
-    assert.equal(t.disconnected, true);
+    assert.equal(t.disconnected, false);
     assert.equal(t.handlers["admin-thing"], undefined);
 });
 

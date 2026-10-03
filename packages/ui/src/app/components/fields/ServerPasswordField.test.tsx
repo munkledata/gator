@@ -215,7 +215,7 @@ describe("ServerPasswordField", () => {
         });
 
         const alert = await screen.findByRole("alert");
-        expect(alert).toHaveTextContent("The setting was not saved");
+        expect(alert).toHaveTextContent("The setting could not be confirmed");
         expect(document.body).not.toHaveTextContent(rawFailure);
         expect(input).toHaveValue("brand-new-password");
         expect(input).toHaveFocus();

@@ -1773,7 +1773,9 @@ test("pushed-event handler failures are observed without disconnecting the helpe
     }
 });
 
-test("pushed-event work is bounded and fenced across stop and restart", { timeout: 1_000 }, async () => {
+// This integration scenario performs several bounded native volume lookups. The stop deadline
+// is asserted separately below; do not confuse it with the total start/stop/restart budget.
+test("pushed-event work is bounded and fenced across stop and restart", { timeout: 10_000 }, async () => {
     const privateCanary = "PRIVATE_EVENT_LIFECYCLE_CANARY_839e";
     const socketPath = sockPath();
     const logger = new CapturingLogger();

@@ -28,14 +28,14 @@ import { DeviceCredentialsPanel } from '../../components/DeviceCredentialsPanel'
 
 
 const CLEAR_CONFIRMATION =
-    'Are you sure you want to clear your registered devices?<br /><br />' +
-    'Each cleared client must be registered again before it can connect.';
+    'Clear all notification registrations? Clients must register again to receive notifications.<br /><br />' +
+    'This does not revoke access. Revoke paired-client credentials or rotate the shared server password to block connections.';
 const REMOVE_REGISTRATION_CONFIRMATION =
     'This does not revoke a paired device credential. To block durable access, also revoke ' +
-    'the corresponding credential in the Device Credentials section above, or rotate the ' +
+    'the corresponding credential in the Paired Client Credentials section above, or rotate the ' +
     'shared server password for a legacy client.';
 const REFRESH_DEVICES_ERROR = 'Failed to refresh devices. Please try again.';
-const CLEAR_DEVICES_ERROR = 'Failed to clear registered devices. Please try again.';
+const CLEAR_DEVICES_ERROR = 'Failed to clear notification registrations. Please try again.';
 const REMOVE_DEVICE_ERROR = 'Failed to remove the notification registration. Please try again.';
 type TestNotificationRequest = ReturnType<typeof sendTestNotification>;
 type RemoveRegistrationRequest = {
@@ -167,7 +167,7 @@ export const DevicesLayout = (): React.JSX.Element => {
         // A list request started before this confirmed mutation no longer owns the device state.
         deviceListStateGeneration += 1;
         dispatch(clear());
-        showSuccessToast({ id: 'devices', description: `Cleared ${result.removed} registered device(s).` });
+        showSuccessToast({ id: 'devices', description: `Cleared ${result.removed} notification registration(s).` });
     };
 
     const removeNotificationRegistration = async (): Promise<void> => {
@@ -330,12 +330,12 @@ export const DevicesLayout = (): React.JSX.Element => {
                                 leftSection={<FiTrash aria-hidden='true' focusable='false' />}
                                 onClick={openClearDevicesConfirmation}
                             >
-                                Clear Devices
+                                Clear notification registrations
                             </Menu.Item>
                         </Menu.Dropdown>
                     </Menu>
                     {testNotificationPending ? (
-                        <Text role='status' aria-live='polite' fz='sm' c='dimmed' mt='sm'>
+                        <Text role='status' aria-label='Test notification status' aria-live='polite' fz='sm' c='dimmed' mt='sm'>
                             Sending test notification…
                         </Text>
                     ) : null}

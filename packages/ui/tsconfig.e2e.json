@@ -1,0 +1,9 @@
+{
+    "extends": "../bbd/tsconfig.json",
+    "compilerOptions": {
+        "lib": ["ES2022", "DOM", "DOM.Iterable"],
+        "allowImportingTsExtensions": true,
+        "allowJs": true
+    },
+    "include": ["e2e/**/*.ts", "e2e/**/*.mts", "playwright.config.ts"]
+}

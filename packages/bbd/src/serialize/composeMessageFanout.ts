@@ -25,13 +25,9 @@ export interface MessageFanoutComposition {
 }
 
 /** Own the incoming-message bus, its sole fanout subscriber, and the shutdown drain barrier. */
-export function composeMessageFanout(
-    options: MessageFanoutCompositionOptions
-): MessageFanoutComposition {
+export function composeMessageFanout(options: MessageFanoutCompositionOptions): MessageFanoutComposition {
     const bus = new EventBus<DomainEvents>((_event, error) =>
-        options.logger.error(
-            `backend: event listener failed; bus=domain; ${formatSafeErrorMetadata(error)}`
-        )
+        options.logger.error(`backend: event listener failed; bus=domain; ${formatSafeErrorMetadata(error)}`)
     );
     wireMessageFanout(bus, {
         emit: options.emit,
@@ -40,19 +36,26 @@ export function composeMessageFanout(
         hydrate: row => {
             const rowId = Number(row["ROWID"]);
             const chats = Number.isFinite(rowId)
-                ? options.chatReader.getChatsForMessages([rowId]).get(rowId) ?? []
+                ? (options.chatReader.getChatsForMessages([rowId]).get(rowId) ?? [])
                 : [];
             const handleId = Number(row["handle_id"]);
             const handle =
                 Number.isFinite(handleId) && handleId > 0
-                    ? options.handleReader.getHandlesByRowIds([handleId]).get(handleId) ?? null
+                    ? (options.handleReader.getHandlesByRowIds([handleId]).get(handleId) ?? null)
                     : null;
             const guid = row["guid"];
-            const attachments =
-                typeof guid === "string" && guid.length > 0
-                    ? options.attachmentReader.getMessageAttachments(guid)
-                    : [];
-            return { chats, handle, attachments };
+            try {
+                const attachments =
+                    typeof guid === "string" && guid.length > 0
+                        ? options.attachmentReader.getMessageAttachments(guid)
+                        : [];
+                return { chats, handle, attachments };
+            } catch (error) {
+                // Optional metadata must not discard the routing already resolved above. Omit
+                // attachments: an empty list would falsely claim a successful, empty lookup.
+                options.logger.error(`live attachment hydration failed; ${formatSafeErrorMetadata(error)}`);
+                return { chats, handle };
+            }
         },
         notify: options.notify
     });

@@ -26,7 +26,7 @@ const ConfigMutationSlice = createSlice({
             for (const key of action.payload) {
                 state[key] = {
                     status: 'failed',
-                    error: 'The setting was not saved. The previous confirmed value was restored.'
+                    error: 'The setting could not be confirmed. The previous confirmed value is shown.'
                 };
             }
         }

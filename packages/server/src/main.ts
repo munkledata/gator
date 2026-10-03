@@ -857,7 +857,7 @@ async function handOffCommittedPrivacyErase(plan: GatorPrivacyErasePlan): Promis
     app.exit(0);
 }
 
-function requestStrictBackendShutdownForPrivacyErase(
+function requestStrictBackendShutdown(
     authority: BackendAuthoritySnapshot,
     timeoutMs: number
 ): Promise<void> {
@@ -938,7 +938,7 @@ async function performNativeConfirmedPrivacyErase(authority: BackendAuthoritySna
     isQuitting = true;
     try {
         const plan = getGatorPrivacyErasePlan();
-        await requestStrictBackendShutdownForPrivacyErase(authority, PRIVACY_ERASE_BACKEND_TIMEOUT_MS);
+        await requestStrictBackendShutdown(authority, PRIVACY_ERASE_BACKEND_TIMEOUT_MS);
         const snapshot = await preflightGatorPrivacyErase(plan);
         await commitGatorPrivacyErase(plan, snapshot);
         await closeElectronDataWritersForPrivacyErase();
@@ -1196,7 +1196,7 @@ function registerRendererBridgeHandlers(): void {
                         isQuitting = true;
                         // This existing protocol only drains services and returns a matching
                         // receipt. None of the privacy-erase deletion/commit steps are called.
-                        await requestStrictBackendShutdownForPrivacyErase(authority, PRIVACY_ERASE_BACKEND_TIMEOUT_MS);
+                        await requestStrictBackendShutdown(authority, PRIVACY_ERASE_BACKEND_TIMEOUT_MS);
                     },
                     exit: () => app.exit(0)
                 });

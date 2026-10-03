@@ -1774,6 +1774,30 @@ test("get-deleted-messages: ledger opt-in emits the canonical digest-locked v2 f
     assert.notEqual(decodeDeletionLedgerCursor((response.data as { cursor: string }).cursor), null);
 });
 
+test("get-deleted-messages: fixed-boundary pages share one unchanged source observation", async t => {
+    const observations = createDeletionObservationStore();
+    const harness = deletionHarness(Array.from({ length: 1200 }, (_, i) => ({
+        chatId: 1, messageId: i + 1, deleteDate: BigInt(DEL_NS_1) + BigInt(i)
+    })), observations.store);
+    t.after(() => { harness.db.close(); observations.database.close(); });
+    const scan = t.mock.method(harness.deletedMessageReader, "readCurrentExact");
+    const operation = harness.operation("get-deleted-messages");
+    let cursor: string | undefined;
+    const guids = new Set<string>();
+    for (;;) {
+        const response = await executeOperation(operation, {
+            input: cursor ? { cursor } : { ledger: 1, after: 0 }, credential: "pw"
+        }, ctx, auth);
+        assert.equal(response.status, 200);
+        const page = response.data as { deleted: { guid: string }[]; cursor: string; hasMore: boolean };
+        for (const row of page.deleted) guids.add(row.guid);
+        cursor = page.cursor;
+        if (!page.hasMore) break;
+    }
+    assert.equal(guids.size, 1200);
+    assert.equal(scan.mock.callCount(), 1, "continuation must not repeat the full source scan");
+});
+
 test("get-deleted-messages: v2 observes same-date lower-ROWID and older late rows after a terminal page", async () => {
     const observations = createDeletionObservationStore();
     const harness = deletionHarness([{ chatId: 1, messageId: 3, deleteDate: DEL_NS_2 }], observations.store);

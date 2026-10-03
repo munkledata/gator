@@ -16,6 +16,7 @@ import {
     configAuthorityRereadFailed,
     configAuthorityRereadRequested,
     configAuthorityRereadSettled,
+    configWriteSettlementChanged,
     serverConfigSnapshotReceived,
     type ConfigAuthorityMode
 } from './configPersistence';
@@ -66,6 +67,7 @@ export interface BootstrapState {
     configLegacyCompatibilityConfirmed?: boolean;
     configAuthorityRereadRevision?: number;
     configAuthorityRereadInFlight?: boolean;
+    configWriteAwaitingSettlement?: boolean;
     configAuthorityRereadTargetGeneration?: string | null;
     configAuthorityRereadTargetRevision?: number | null;
     alertsRevision?: number;
@@ -93,6 +95,7 @@ export const initialBootstrapState: BootstrapState = {
     configLegacyCompatibilityConfirmed: false,
     configAuthorityRereadRevision: 0,
     configAuthorityRereadInFlight: false,
+    configWriteAwaitingSettlement: false,
     configAuthorityRereadTargetGeneration: null,
     configAuthorityRereadTargetRevision: null,
     alertsRevision: 0,
@@ -245,6 +248,9 @@ const BootstrapSlice = createSlice({
                         diagnostics
                     };
                 }
+            })
+            .addCase(configWriteSettlementChanged, (state, action) => {
+                state.configWriteAwaitingSettlement = action.payload;
             })
             .addCase(configAuthorityRereadRequested, (state, action) => {
                 const preserveExistingTarget =

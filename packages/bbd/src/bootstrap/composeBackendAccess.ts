@@ -26,7 +26,7 @@ export interface BackendAccessRuntimeOptions {
 
 export interface BackendAccessCompositionOptions {
     runtimeOptions: BackendAccessRuntimeOptions;
-    configStore: Pick<ConfigStore, "getConfig" | "verifySharedPassword">;
+    configStore: Pick<ConfigStore, "getConfig" | "verifySharedPassword" | "sharedPasswordGeneration">;
     configBus: Pick<EventBus<ConfigEvents>, "on">;
     logger: Pick<Logger, "info">;
     applicationDatabaseConnection: ApplicationDatabaseConnection;
@@ -74,6 +74,9 @@ export function composeBackendAccess(
         readPassword: () =>
             runtimeOptions.password ?? (configStore.verifySharedPassword ? "" : configStore.getConfig().password),
         verifySharedPassword: persistedPasswordVerifier,
+        readSharedPasswordGeneration: persistedPasswordVerifier
+            ? () => configStore.sharedPasswordGeneration
+            : undefined,
         localToken: runtimeOptions.localAuthToken,
         uiSessionToken: runtimeOptions.uiSessionToken,
         deviceCredentials

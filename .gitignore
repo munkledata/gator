@@ -12,6 +12,9 @@ release/
 .yarn
 .yarnrc*
 
+# Recreated from the pinned Go graph for offline sidecar equivalence/source archives.
+/packages/rcs-sidecar/vendor/
+
 # Never commit captured auth cookies / session dumps — they are live Google
 # account credentials (a real cookie capture was once committed under
 # packages/rcs-sidecar/spike/ and had to be purged from history).

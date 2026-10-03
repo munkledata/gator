@@ -169,10 +169,14 @@ test("HTTP and scheduled refreshes share the FIFO and explicit unpair blocks Fir
     assert.equal(identifierCalls(controlPlane, "createExclusiveRunner").length, 1);
 
     const runControlOperation = findVariable(controlPlane, "runControlOperation");
-    assert.equal(identifierCalls(runControlOperation.initializer, "runExclusive").length, 1);
+    assert.equal(propertyCalls(runControlOperation.initializer, "run").filter(call =>
+        call.expression.expression.getText(operationsAst) === "runExclusive"
+    ).length, 1);
 
     const refreshForHttp = findVariable(controlPlane, "refreshForHttp");
-    assert.equal(identifierCalls(refreshForHttp.initializer, "runExclusive").length, 1);
+    assert.equal(propertyCalls(refreshForHttp.initializer, "run").filter(call =>
+        call.expression.expression.getText(operationsAst) === "runExclusive"
+    ).length, 1);
     assert.equal(identifierCalls(refreshForHttp.initializer, "refreshFromFirefox").length, 1);
 
     const httpHandler = operationHandler(controlPlane, "rcs-reauth-now");

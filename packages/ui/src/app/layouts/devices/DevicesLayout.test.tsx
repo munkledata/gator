@@ -26,13 +26,14 @@ vi.mock("../../utils/ToastUtils", () => ({
 
 // getDevices is the refresh seam; clearDevices is fired by DevicesSlice.clear();
 // sendTestNotification backs the "Send Test Notification" menu item.
-const { getDevices, clearDevices, removeDevice, sendTestNotification } = vi.hoisted(() => ({
+const { getDevices, clearDevices, removeDevice, sendTestNotification, getDeviceCredentials } = vi.hoisted(() => ({
     getDevices: vi.fn(),
+    getDeviceCredentials: vi.fn(),
     clearDevices: vi.fn(),
     removeDevice: vi.fn(),
     sendTestNotification: vi.fn()
 }));
-vi.mock("../../utils/IpcUtils", () => ({ getDevices, clearDevices, removeDevice, sendTestNotification }));
+vi.mock("../../utils/IpcUtils", () => ({ getDevices, clearDevices, removeDevice, sendTestNotification, getDeviceCredentials }));
 
 import { DevicesLayout } from "./DevicesLayout";
 import { showSuccessToast, showErrorToast } from "../../utils/ToastUtils";
@@ -41,6 +42,7 @@ afterEach(cleanup);
 beforeEach(() => {
     vi.clearAllMocks();
     getDevices.mockResolvedValue(makeDevices());
+    getDeviceCredentials.mockResolvedValue([]);
     clearDevices.mockResolvedValue({ removed: 2 });
     removeDevice.mockImplementation(async (id: string) => ({ removed: id }));
     sendTestNotification.mockResolvedValue({ total: 2, sent: 2, failed: 0, configured: true });
@@ -124,7 +126,7 @@ describe("DevicesLayout", () => {
         manageButton.focus();
         await userEvent.keyboard("{Enter}");
 
-        for (const name of ["Refresh Devices", "Send Test Notification", "Clear Devices"]) {
+        for (const name of ["Refresh Devices", "Send Test Notification", "Clear notification registrations"]) {
             const item = await screen.findByRole("menuitem", { name });
             expect(item.tagName).toBe("BUTTON");
             expect(item).toHaveAttribute("type", "button");
@@ -178,14 +180,14 @@ describe("DevicesLayout", () => {
 
         expect(manageButton).toHaveFocus();
         await waitFor(() => expect(screen.queryByRole("menuitem", { name: "Send Test Notification" })).not.toBeInTheDocument());
-        expect(screen.getByRole("status")).toHaveTextContent("Sending test notification…");
+        expect(screen.getByRole("status", { name: "Test notification status" })).toHaveTextContent("Sending test notification…");
 
         aboutButton.focus();
         await act(async () => {
             send.resolve({ total: 2, sent: 2, failed: 0, configured: true });
             await send.promise;
         });
-        await waitFor(() => expect(screen.queryByRole("status")).not.toBeInTheDocument());
+        await waitFor(() => expect(screen.queryByRole("status", { name: "Test notification status" })).not.toBeInTheDocument());
         expect(showSuccessToast).toHaveBeenCalledWith({
             id: "test-push",
             description: "Test notification sent to 2 device(s)!"
@@ -247,7 +249,7 @@ describe("DevicesLayout", () => {
         });
 
         expect(sendTestNotification).toHaveBeenCalledTimes(1);
-        expect(screen.getByRole("status")).toHaveTextContent("Sending test notification…");
+        expect(screen.getByRole("status", { name: "Test notification status" })).toHaveTextContent("Sending test notification…");
         expect(showSuccessToast).not.toHaveBeenCalled();
         expect(showErrorToast).not.toHaveBeenCalled();
 
@@ -255,13 +257,13 @@ describe("DevicesLayout", () => {
         const pendingItem = await screen.findByRole("menuitem", { name: "Send Test Notification" });
         expect(pendingItem).toBeDisabled();
         expect(screen.getByRole("menuitem", { name: "Refresh Devices" })).toBeEnabled();
-        expect(screen.getByRole("menuitem", { name: "Clear Devices" })).toBeEnabled();
+        expect(screen.getByRole("menuitem", { name: "Clear notification registrations" })).toBeEnabled();
         fireEvent.click(pendingItem);
         expect(sendTestNotification).toHaveBeenCalledTimes(1);
 
         firstSend.resolve({ total: 2, sent: 2, failed: 0, configured: true });
 
-        await waitFor(() => expect(screen.queryByRole("status")).not.toBeInTheDocument());
+        await waitFor(() => expect(screen.queryByRole("status", { name: "Test notification status" })).not.toBeInTheDocument());
         expect(showSuccessToast).toHaveBeenCalledTimes(1);
         await waitFor(() => expect(pendingItem).toBeEnabled());
 
@@ -303,7 +305,7 @@ describe("DevicesLayout", () => {
             expect.objectContaining({ description: expect.stringContaining("sensitive provider detail") })
         );
         expect(showSuccessToast).not.toHaveBeenCalled();
-        expect(screen.queryByRole("status")).not.toBeInTheDocument();
+        expect(screen.queryByRole("status", { name: "Test notification status" })).not.toBeInTheDocument();
 
         await userEvent.click(manageButton);
         await userEvent.click(await screen.findByRole("menuitem", { name: "Send Test Notification" }));
@@ -322,7 +324,7 @@ describe("DevicesLayout", () => {
 
         await userEvent.click(screen.getByRole("button", { name: "Manage" }));
         await userEvent.click(await screen.findByRole("menuitem", { name: "Send Test Notification" }));
-        expect(screen.getByRole("status")).toHaveTextContent("Sending test notification…");
+        expect(screen.getByRole("status", { name: "Test notification status" })).toHaveTextContent("Sending test notification…");
 
         unmount();
         await act(async () => {
@@ -353,7 +355,7 @@ describe("DevicesLayout", () => {
             </StrictMode>,
             { preloadedState: withDevices() }
         );
-        expect(screen.getByRole("status")).toHaveTextContent("Sending test notification…");
+        expect(screen.getByRole("status", { name: "Test notification status" })).toHaveTextContent("Sending test notification…");
         const manageButton = screen.getByRole("button", { name: "Manage" });
         await userEvent.click(manageButton);
         const inheritedItem = await screen.findByRole("menuitem", { name: "Send Test Notification" });
@@ -363,7 +365,7 @@ describe("DevicesLayout", () => {
 
         firstSend.resolve({ total: 2, sent: 2, failed: 0, configured: true });
 
-        await waitFor(() => expect(screen.queryByRole("status")).not.toBeInTheDocument());
+        await waitFor(() => expect(screen.queryByRole("status", { name: "Test notification status" })).not.toBeInTheDocument());
         expect(showSuccessToast).toHaveBeenCalledExactlyOnceWith({
             id: "test-push",
             description: "Test notification sent to 2 device(s)!"
@@ -427,7 +429,7 @@ describe("DevicesLayout", () => {
         });
         expect(dialog).toHaveTextContent("This does not revoke a paired device credential.");
         expect(dialog).toHaveTextContent(
-            "revoke the corresponding credential in the Device Credentials section above"
+            "revoke the corresponding credential in the Paired Client Credentials section above"
         );
         expect(dialog).toHaveTextContent("rotate the shared server password for a legacy client");
         expect(screen.getByRole("button", { name: "Remove registration" })).toBeEnabled();
@@ -633,10 +635,10 @@ describe("DevicesLayout", () => {
         const manage = screen.getByRole("button", { name: "Manage" });
 
         await userEvent.click(manage);
-        await userEvent.click(await screen.findByText("Clear Devices"));
+        await userEvent.click(await screen.findByText("Clear notification registrations"));
 
         const dialog = await screen.findByRole("dialog", { name: "Are you sure?" });
-        expect(dialog).toHaveTextContent("Each cleared client must be registered again before it can connect.");
+        expect(dialog).toHaveTextContent("This does not revoke access.");
         expect(dialog).not.toHaveTextContent(/re-register your Gator client/i);
         const accept = screen.getByRole("button", { name: "Yes" });
         const decline = screen.getByRole("button", { name: "No" });
@@ -675,17 +677,17 @@ describe("DevicesLayout", () => {
         expect(clearDevices).toHaveBeenCalledTimes(1);
         expect(showSuccessToast).toHaveBeenCalledExactlyOnceWith({
             id: "devices",
-            description: "Cleared 2 registered device(s)."
+            description: "Cleared 2 notification registration(s)."
         });
     });
 
-    test("returns focus to Manage after cancelling Clear Devices from its removed menu item", async () => {
+    test("returns focus to Manage after cancelling Clear notification registrations from its removed menu item", async () => {
         renderWithProviders(<DevicesLayout />, { preloadedState: withDevices() });
 
         const manage = screen.getByRole("button", { name: "Manage" });
         manage.focus();
         await userEvent.keyboard("{Enter}");
-        const clearItem = await screen.findByRole("menuitem", { name: "Clear Devices" });
+        const clearItem = await screen.findByRole("menuitem", { name: "Clear notification registrations" });
         clearItem.focus();
         await userEvent.keyboard("{Enter}");
 
@@ -713,7 +715,7 @@ describe("DevicesLayout", () => {
         const manage = screen.getByRole("button", { name: "Manage" });
 
         await userEvent.click(manage);
-        await userEvent.click(await screen.findByText("Clear Devices"));
+        await userEvent.click(await screen.findByText("Clear notification registrations"));
         const dialog = await screen.findByRole("dialog", { name: "Are you sure?" });
         const accept = screen.getByRole("button", { name: "Yes" });
         const decline = screen.getByRole("button", { name: "No" });
@@ -722,7 +724,7 @@ describe("DevicesLayout", () => {
 
         const alert = await screen.findByRole("alert");
         expect(screen.getAllByRole("alert")).toHaveLength(1);
-        expect(alert).toHaveTextContent("Failed to clear registered devices. Please try again.");
+        expect(alert).toHaveTextContent("Failed to clear notification registrations. Please try again.");
         expect(alert).toHaveFocus();
         expect(document.body).not.toHaveTextContent(rawFailure);
         expect(dialog).toBeInTheDocument();
@@ -746,7 +748,7 @@ describe("DevicesLayout", () => {
         expect(showErrorToast).not.toHaveBeenCalled();
         expect(showSuccessToast).toHaveBeenCalledExactlyOnceWith({
             id: "devices",
-            description: "Cleared 2 registered device(s)."
+            description: "Cleared 2 notification registration(s)."
         });
     });
 });

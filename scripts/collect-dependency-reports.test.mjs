@@ -361,3 +361,115 @@ if (command === "audit" && args.includes("--omit=dev")) process.exitCode = 1;
     assert.doesNotMatch(`${staleExecution.stdout}\n${staleExecution.stderr}`, /SENSITIVE_FAKE_NPM_MARKER/);
     assert.equal(fs.readFileSync(path.join(staleOutput, "status.json"), "utf8"), "stale evidence");
 });
+
+const reviewedAudit = JSON.parse(fs.readFileSync(new URL("./fixtures/npm-audit-http-cache-semantics.json", import.meta.url), "utf8"));
+const reviewTime = Date.parse("2026-10-03T12:00:00.000Z");
+
+function auditRun({ runtime = false, fullExit = 1, changeAudit = () => {} } = {}) {
+    return (_command, args) => {
+        const selected = args[0] === "audit" && (runtime || !args.includes("--omit=dev"));
+        const payload = selected ? structuredClone(reviewedAudit) : validPayload(args);
+        if (selected) changeAudit(payload);
+        return { status: selected ? fullExit : 0, stdout: JSON.stringify(payload) };
+    };
+}
+
+test("the exact dormant build-tool finding is dated policy acceptance, never a clean raw audit", () => {
+    const output = temporaryOutput();
+    const outcome = collectDependencyReports(output, { run: auditRun(), now: reviewTime });
+    assert.equal(outcome.ok, true);
+    const status = JSON.parse(fs.readFileSync(path.join(output, "status.json"), "utf8"));
+    assert.equal(status.fullAudit.exitCode, 1);
+    assert.deepEqual(status.fullAudit.policyException, {
+        id: "NPM-DEV-01", expiresAt: "2026-10-16T00:00:00.000Z", decision: "accepted"
+    });
+    assert.equal(status.runtimeAudit.policyException, undefined);
+    assert.deepEqual(JSON.parse(fs.readFileSync(path.join(output, "npm-audit-full.json"), "utf8")), reviewedAudit);
+    assert.match(dependencyReportSummary(outcome).join("\n"), /full audit: exit=1;.*vulnerabilities=8;.*exception=NPM-DEV-01:accepted/);
+});
+
+test("the same advisory cannot be exempted from the runtime audit", () => {
+    const outcome = collectDependencyReports(temporaryOutput(), {
+        run: auditRun({ runtime: true }), now: reviewTime
+    });
+    assert.equal(outcome.ok, false);
+    assert.equal(outcome.results[0].policyException, null);
+});
+
+test("a reported vulnerability fails even when the audit incorrectly exits zero", () => {
+    const outcome = collectDependencyReports(temporaryOutput(), {
+        run: auditRun({ runtime: true, fullExit: 0 }), now: reviewTime
+    });
+    assert.equal(outcome.ok, false);
+    assert.ok(outcome.results.every(result => result.policyException === null));
+});
+
+test("the exception rejects clock rollback and expires at the stated UTC boundary", () => {
+    for (const now of [Date.parse("2026-10-01T23:59:59.999Z"), Date.parse("2026-10-16T00:00:00.000Z"), NaN]) {
+        const outcome = collectDependencyReports(temporaryOutput(), { run: auditRun(), now });
+        assert.equal(outcome.ok, false);
+        assert.equal(outcome.results[1].policyException?.reason, "outside-review-window");
+    }
+});
+
+test("new advisories, new transitive nodes, changed severity and changed advisory identity require review", () => {
+    const mutations = [
+        audit => { audit.vulnerabilities["http-cache-semantics"].via.push({ source: 999999, url: "https://example.invalid/new-advisory", severity: "high" }); },
+        audit => { audit.vulnerabilities.got.nodes.push("node_modules/another-package/node_modules/got"); },
+        audit => { audit.vulnerabilities.got.severity = "critical"; },
+        audit => { audit.vulnerabilities["http-cache-semantics"].via[0].url = "https://example.invalid/replaced-advisory"; },
+        audit => { audit.metadata.vulnerabilities.high += 1; audit.metadata.vulnerabilities.total += 1; },
+        audit => { audit.error = { code: "AUDIT_UNAVAILABLE" }; }
+    ];
+    for (const changeAudit of mutations) {
+        const outcome = collectDependencyReports(temporaryOutput(), { run: auditRun({ changeAudit }), now: reviewTime });
+        assert.equal(outcome.ok, false);
+        assert.notEqual(outcome.results[1].policyException?.decision, "accepted");
+    }
+});
+
+test("locked versions, source integrity, dependency edges and runtime promotion invalidate the exception", () => {
+    const mutations = [
+        node => { node.version = "4.2.1"; },
+        node => { node.integrity += "changed"; },
+        node => { node.resolved = "https://example.invalid/substituted-package.tgz"; },
+        node => { node.dependencies = { unexpected: "1.0.0" }; },
+        node => { delete node.dev; }
+    ];
+    for (const mutate of mutations) {
+        const read = (file, encoding) => {
+            const source = fs.readFileSync(file, encoding);
+            if (!file.endsWith("package-lock.json")) return source;
+            const lock = JSON.parse(source);
+            mutate(lock.packages["node_modules/http-cache-semantics"]);
+            return JSON.stringify(lock);
+        };
+        const outcome = collectDependencyReports(temporaryOutput(), { run: auditRun(), now: reviewTime, read });
+        assert.equal(outcome.ok, false);
+        assert.equal(outcome.results[1].policyException?.reason, "locked-packages-changed");
+    }
+});
+
+test("changed download configuration and missing policy cannot retain the exception", () => {
+    for (const changedFile of ["electron-builder-config.js", "dependency-audit-exception.json"]) {
+        const read = (file, encoding) => {
+            if (!file.endsWith(changedFile)) return fs.readFileSync(file, encoding);
+            if (changedFile.endsWith(".json")) throw new Error("policy missing");
+            return Buffer.from("module.exports = { electronDownload: { downloadOptions: { cache: new Map() } } };");
+        };
+        const outcome = collectDependencyReports(temporaryOutput(), { run: auditRun(), now: reviewTime, read });
+        assert.equal(outcome.ok, false);
+        assert.notEqual(outcome.results[1].policyException?.decision, "accepted");
+    }
+});
+
+test("the exception does not hide command errors or failures writing its evidence", () => {
+    const output = temporaryOutput();
+    const run = auditRun({ fullExit: 2 });
+    assert.equal(collectDependencyReports(output, { run, now: reviewTime }).ok, false);
+    const write = (file, source) => {
+        if (file.endsWith("npm-audit-full.json.tmp")) throw codedError("fixture disk full", "ENOSPC");
+        fs.writeFileSync(file, source);
+    };
+    assert.equal(collectDependencyReports(temporaryOutput(), { run: auditRun(), now: reviewTime, write }).ok, false);
+});

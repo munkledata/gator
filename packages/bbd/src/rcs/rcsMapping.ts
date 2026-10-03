@@ -10,7 +10,7 @@
  */
 import type { AttachmentV1, ChatV1, HandleV1, MessageV1 } from "@bluebubbles/protocol";
 import type { CachedRcsSidecarMessage, RcsSidecarAttachment, RcsSidecarConversation } from "./rcsTypes";
-import { isRcsChatGuid, parseRcsChatGuid, rcsAttachmentGuid, rcsChatGuid, rcsMessageGuid } from "./rcsProviderIdentity";
+import { parseRcsChatGuid, rcsAttachmentGuid, rcsChatGuid, rcsMessageGuid } from "./rcsProviderIdentity";
 
 export { isRcsChatGuid, parseRcsChatGuid, rcsChatGuid, rcsMessageGuid } from "./rcsProviderIdentity";
 

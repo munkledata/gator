@@ -5,16 +5,44 @@ current source supports; it is not evidence that a production Mac or release art
 drill. Host-specific history remains in [PROD_OPS.md](PROD_OPS.md) and must not be copied as a
 generic procedure.
 
+## Start here
+
+- **Ownership:** the Electron desktop shell owns the daemon process; the daemon owns its supervised
+  listeners, stores and RCS sidecar. The dashboard uses the typed administration contract. Keep
+  privileged desktop actions inside the local bridge; an ordinary phone credential is not an
+  administration credential.
+- **Recovery:** a message archive is for reading exported messages and attachments. A stopped
+  application-state backup preserves configuration, credentials, provider identity, schedules and
+  send receipts. Encrypted configuration additionally needs its matching macOS Keychain material.
+  Neither backup substitutes for the other; never restore an archive over the live Messages database.
+- **When something fails:** inspect the dashboard's service status and local diagnostics first.
+  Preserve a stopped matching app/state copy before upgrade or rollback. An unknown send outcome is
+  not permission to retry; unknown configuration writes must settle before later writes proceed.
+- **Host boundary:** use the dedicated host/account described below. The accepted SIP/boot settings
+  and same-user access assumptions are explicit exceptions, not protections Gator supplies.
+  `rcs-session.json` is sensitive owner-only plaintext and remains sensitive in backups.
+- **Current capability and release decisions:** use the
+  [feature follow-ups](../REMEDIATION_FEATURE_PRESERVATION_FOLLOWUPS.md),
+  [product plan](../POST_REMEDIATION_PLAN_2026-09-18.md) and
+  [paused local release plan](../RELEASE_PLAN_2026-09-12.md). Dated device passes apply only to their
+  recorded artifacts. Source checks do not establish physical-device or clean-Mac acceptance.
+- **Maintenance:** the repository maintainer owns weekly and pre-candidate dependency/advisory
+  review under the [dependency policy](DEPENDENCY_SECURITY_POLICY.md).
+
 ## Current production status
 
-Public production publishing remains blocked. `npm run release`, `npm run release-server`, and the
-package-level release command fail closed; all local packages use an explicit ad-hoc identity and
-are never notarized. The manual `Production release candidate` GitHub workflow is the only source
-path allowed to use Developer ID and Apple notarization credentials. It accepts a protected stable
-tag, requires the complete same-commit CI graph, signs and notarizes the app and DMG on an ARM64
-macOS runner, verifies a fixed evidence set, creates GitHub provenance/SBOM attestations, and then
-creates a draft release. A draft is not permission to deploy or publish. Do not bypass Gatekeeper to
-treat a local artifact or an unaccepted draft as trusted.
+Production release work remains **paused**. The owner-selected authority is the
+[local release plan](../RELEASE_PLAN_2026-09-12.md): build/sign/notarize locally, retain candidate
+verification evidence, then upload manually as a separate owner action. Hosted builds, GitHub
+attestations and draft-release workflows are optional. They are not prerequisites for this local
+path and do not authorize resuming it. A supported local production wrapper and exact-candidate
+acceptance remain pending.
+
+`npm run release`, `npm run release-server`, and the package-level release command fail closed.
+Existing local development packages use an explicit ad-hoc identity and are never notarized; they
+are not production evidence. The retained manual `Production release candidate` workflow is
+historical optional tooling with its own protections, documented below for anyone who deliberately
+chooses that alternative later. Do not bypass Gatekeeper for installation.
 
 `@bluebubbles/bbd` is bundled as the Electron application's internal daemon resource. The former
 standalone Node SEA prototype and its disabled upload workflow are retired; there is no supported
@@ -1109,6 +1137,25 @@ React Native WebSocket handshake; when present, including for browser clients, i
 duplicated `Host`, and a malformed, duplicated, or cross-host `Origin`, are rejected before Socket.IO
 reserves connection capacity.
 
+Authentication finishes before the client receives `connect`. Missing, invalid, locked-out, or revoked
+credentials produce `connect_error`; clients must not wait for a later `unauthorized` event.
+Use the stable `data.code` for admission recovery, rather than parsing the human-readable message:
+
+- `AUTH_REQUIRED`: missing, invalid, revoked or superseded credentials. Stop automatic retries and
+  require credential recovery.
+- `AUTH_RATE_LIMITED`: the shared password guess budget is locked. `retryAfterMs: 60000` requests a
+  conservative one-minute delay; it is not an exact remaining lockout measurement.
+- `AUTH_UNAVAILABLE`: authentication storage failed or the bounded password verifier is busy. A
+  client may retry connection admission with bounded backoff. Busy verification still consumes the
+  existing guess budget.
+
+Namespace rejection disables Socket.IO's automatic retry. Any explicit retry must belong to the
+current connection/credential generation and stop after credential rejection, replacement or logout.
+The optional correlated diagnostic envelope remains generic; the admission code governs this
+connection-only recovery. Send the first operation only after `connect`, including after a reconnect.
+Reconnecting must not replay application operations. A transport timeout does not prove a send failed:
+retain the original attempt identity and reconcile its outcome before retrying uncertain work.
+
 ## Password rotation and device revocation
 
 Prefer a separate scoped credential for each client version that advertises support. In the local
@@ -1194,7 +1241,7 @@ credential: never share or log it, and configure every reverse proxy and support
 redact the `downloadGrant` query value.
 
 The **Remove notification registration** action beside one device removes only that saved push target;
-**Devices → Manage → Clear Devices** removes every saved push-notification registration. Neither
+**Devices → Manage → Clear notification registrations** removes every saved push-notification registration. Neither
 action revokes scoped API access, disconnects sockets, rotates the shared password, or unpairs RCS.
 Use the adjacent credential list to revoke a scoped client. A legacy client with the current shared
 password can register again; for a lost legacy client, rotate the password, restart Gator, remove its
@@ -1377,14 +1424,36 @@ artifact.
 1. **Record:** time, version/commit, macOS version, symptoms, affected clients, and enabled ingress.
 2. **Preserve:** copy logs and take a stopped-state backup before Reset, reinstall, or cleanup.
 3. **Contain:** disable zrok, built-in TLS, DDNS updates, and external ingress as applicable.
-4. **Revoke:** rotate the server password, restart Gator, clear push devices, and unpair or rotate
-   third-party credentials whose exposure is plausible.
+4. **Revoke:** revoke affected scoped access credentials, rotate the shared server password, and
+   unpair or rotate third-party credentials whose exposure is plausible. Remove affected notification
+   registrations separately; removing a push target does not revoke API access.
 5. **Recover:** unlock/restart for Keychain failures; follow [RCS recovery](RCS_RUNBOOK.md#failure-modes);
    use [message-backup recovery boundaries](MESSAGE_BACKUP.md#restore-notes) for archived content.
 6. **Verify:** check local health first, then retained clients, then each deliberately restored public
-   path. Confirm old credentials and removed devices cannot reconnect or receive pushes.
+   path. Confirm revoked credentials and the old shared password cannot reconnect, and removed
+   notification registrations no longer receive pushes.
 7. **Review:** retain a timeline, root cause, exact recovery evidence, and follow-up owner. Never put
    secrets in the incident record.
+
+### Historical Firebase configuration review hold — SECRET-01
+
+The October 2 full-history secret scan retains one unresolved candidate at commit
+`6fc58afb88d9ca41ae75b4cfc8bc8c39d2586f4b`,
+`swift/Fixtures/http/get_api_v1_fcm_client-5baa61-200.json:55`. The candidate value's SHA-256 is
+`f4f55feecde0059320d37adb8af851bb42482f23380fe7d5fae631aa2c8bba49`; do not copy the value into an
+issue, log or command. It is historical Android Firebase client configuration, absent from current
+application source. Firebase client API keys can be intentionally public, but this file does not
+prove that the owning project's API restrictions or retirement make this particular key safe.
+
+**Owner action:** use the owning Google Cloud/Firebase account to identify the key privately and
+verify its API restrictions and current enabled/deleted state against the
+[Firebase API key guidance](https://firebase.google.com/docs/projects/api-keys). Read-only project
+metadata access with the available account returned permission denied/project unavailable on
+October 2, so the review could not establish those facts. No request authenticated with this key,
+credential change, or live Firebase data access was performed. Keep the exact historical finding
+visible until the owner records either verified public restricted configuration or appropriate
+retirement/rotation evidence. This is an unresolved classification hold, not a proven private-key
+compromise and not permission to rewrite history or rotate a production credential automatically.
 
 ## Packaged Mac accessibility acceptance
 
@@ -1427,7 +1496,8 @@ exception is a release blocker.
 These commands are required evidence, not a claim that the current checkout passes. Run them on the
 exact reviewed commit with Node 24.19.0 and npm 11.19.0. Any failure blocks the artifact.
 
-Repository source keeps `.github/workflows/main.yml` manual-only. A dispatch rejects branches,
+The following hosted-workflow description is retained for an **optional** alternative; it does not
+supersede the paused local release plan. Repository source keeps `.github/workflows/main.yml` manual-only. A dispatch rejects branches,
 unprotected tags, prerelease spellings, tags whose version differs from any reviewed manifest, and
 tagged commits that are not reachable from the protected default branch. The exact tagged commit must
 pass the complete reusable CI graph before the signing job can enter the protected `production`
@@ -1452,8 +1522,8 @@ does not regenerate or rename them after attestation. A workflow failure cannot 
 release; a partial upload can leave only a draft, which the owner must inspect and deliberately
 delete before retrying.
 
-Before treating that graph as enforced, the repository owner must complete and record these hosted
-settings on the default branch:
+If the owner separately chooses the hosted alternative, complete and record these hosted settings
+before relying on that graph:
 
 1. Commit the reviewed workflows, then require the exact **Required CI gate** check in branch
    protection or a repository ruleset. Require pull requests and prevent an unreviewed direct push
@@ -1468,7 +1538,8 @@ settings on the default branch:
    `uname -m`, Node architecture, job durations, required-check result, draft URL, artifact digest,
    and proof that no failure created a public release or retained signing material.
 4. If the GitHub plan does not permit private-repository branch/ruleset or environment protections,
-   keep publishing disabled. Do not substitute an unenforced status badge or a local run.
+   keep the hosted alternative disabled. A local candidate follows the separate local release gates;
+   an unenforced status badge is not verification evidence.
 
 Freeze the candidate before running the merge boundary. Prefer a dedicated review worktree, as
 exercised for FP-002 on 2026-10-02; other sessions may keep working in their original checkout.
@@ -1546,9 +1617,10 @@ For the transferred PKG-06 signed-host check, use the exact clean, downloaded ca
    exposed, then disable the share and confirm public reachability ends. The owner-selected Caddy
    deployment is a separate deployment fact and does not waive this candidate acceptance.
 
-Before a draft can be made public, the release owner must record all of the following:
+Before a candidate can be distributed, the release owner must record all of the following:
 
-- a clean, reviewed, tagged commit whose required hosted CI checks passed on that exact commit;
+- a clean, reviewed, versioned commit with the complete verification graph passing on that exact
+  commit; local logs are the chosen evidence, while hosted CI may supplement them;
 - an explicit, reviewed version change created before the artifact build;
 - complete native-binary provenance and a reviewed SBOM, including final packaged-signature evidence
   for the bundled zrok v2 release and live public-tunnel compatibility evidence for the advertised
@@ -1560,12 +1632,14 @@ Before a draft can be made public, the release owner must record all of the foll
   enabled native feature has its reviewed ARM64 payload, and the Private API inventory contains only
   the reviewed narrowly gated Messages helper while FaceTime, historical, and arbitrary helpers are absent;
 - install, upgrade, state restore, rollback, and public-ingress tests on production-like Macs; and
-- the protected workflow's checksum and GitHub attestation verification; and
-- independent approval to publish the exact already-attested draft without rebuilding it.
+- checksums and provenance for the final bytes; verify GitHub attestations too if the optional
+  hosted alternative produced the candidate; and
+- explicit owner approval for the separate manual upload of the exact verified bytes without rebuilding.
 
 Local artifact-inspection commands for a trusted candidate include the following synthetic paths.
 They must all succeed before installation, but cannot substitute for the notarization record and
-live drills above.
+live drills above. The `gh attestation` commands apply only to a candidate built by the optional
+hosted workflow; the signature and Gatekeeper checks apply to both paths.
 
 ```bash
 GATOR_APP="/path/to/Gator.app"
@@ -1594,11 +1668,12 @@ xcrun stapler validate "$GATOR_APP"
 ### Signing credential rotation and legacy cleanup
 
 For planned rotation, create the replacement Developer ID certificate and restricted App Store
-Connect API key first, replace only the three protected secrets, update the three public identifiers
+Connect API key first, replace the local wrapper's protected inputs (or the three protected hosted
+secrets if that alternative is used), update the three public identifiers
 if they changed, and build a new version/tag. After the replacement candidate passes the complete
 checklist, revoke the old certificate/API key in Apple's portals and remove every exported copy.
-For suspected compromise, stop approving the `production` environment immediately, remove its P12
-and API-key secrets, revoke both credentials at Apple, preserve sanitized workflow evidence, and do
+For suspected compromise, stop local signing and any optional `production` environment immediately,
+remove the affected signing inputs, revoke both credentials at Apple, preserve sanitized evidence, and do
 not resume until a new key/certificate and new tagged candidate pass. Never place a P12, private key,
 password, API-key contents, or Keychain export in a ticket, log, release asset, or repository secret.
 
@@ -1613,7 +1688,8 @@ host. A self-signed certificate has no central revocation service, so removing a
 copies, old app artifacts, Keychain entries, and obsolete macOS privacy entries is the revocation
 procedure. Do not delete the login Keychain or any broader Keychains directory.
 
-Until all hosted settings and live acceptance conditions are met, keep every release in draft and
+Until the chosen local release gates and exact-candidate acceptance conditions are met, keep production
+release work paused and
 do not install by bypassing Gatekeeper. The broader dependency and binary policy is documented in
 [DEPENDENCY_SECURITY_POLICY.md](DEPENDENCY_SECURITY_POLICY.md). The completed `DOC-03` remediation
 scope is recorded in [REMEDIATION_PLAN_2026-08-03.md](../REMEDIATION_PLAN_2026-08-03.md). `REL-01`,

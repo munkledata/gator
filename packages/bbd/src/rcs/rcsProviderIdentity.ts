@@ -13,6 +13,17 @@ export const RCS_MESSAGE_GUID_PREFIX = "rcs-";
 export const RCS_ATTACHMENT_GUID_PREFIX = "rcs-media-";
 
 const RCS_SCOPED_ID_VERSION = "g1";
+/** Source IDs stay generous but finite, including when encoded twice in an attachment path. */
+export const RCS_SOURCE_ID_MAX_BYTES = 1_024;
+const RCS_ENCODED_SOURCE_ID_MAX_LENGTH = Math.ceil((RCS_SOURCE_ID_MAX_BYTES * 4) / 3);
+const RCS_SCOPED_TOKEN_OVERHEAD = RCS_SCOPED_ID_VERSION.length + 1 + 48 + 1;
+export const RCS_CHAT_GUID_MAX_LENGTH =
+    RCS_CHAT_GUID_PREFIX.length + RCS_SCOPED_TOKEN_OVERHEAD + RCS_ENCODED_SOURCE_ID_MAX_LENGTH;
+export const RCS_MESSAGE_GUID_MAX_LENGTH =
+    RCS_MESSAGE_GUID_PREFIX.length + RCS_SCOPED_TOKEN_OVERHEAD + RCS_ENCODED_SOURCE_ID_MAX_LENGTH;
+export const RCS_ATTACHMENT_GUID_MAX_LENGTH =
+    RCS_ATTACHMENT_GUID_PREFIX.length + RCS_SCOPED_TOKEN_OVERHEAD + 2 * RCS_ENCODED_SOURCE_ID_MAX_LENGTH + 1;
+
 const BASE64URL_PATTERN = /^[A-Za-z0-9_-]+$/;
 
 export interface RcsProviderSourceIdentity {
@@ -37,18 +48,30 @@ export function isRcsProviderEpoch(value: unknown): value is string {
     }
 }
 
+export function isRcsSourceId(value: unknown): value is string {
+    return (
+        typeof value === "string" &&
+        value.length > 0 &&
+        value.length <= RCS_SOURCE_ID_MAX_BYTES &&
+        Buffer.byteLength(value, "utf8") <= RCS_SOURCE_ID_MAX_BYTES &&
+        !/\p{Cc}/u.test(value) &&
+        Buffer.from(value, "utf8").toString("utf8") === value
+    );
+}
+
 function encodeSourceId(value: string): string {
     if (value.length === 0) throw new Error("RCS source identity must not be empty");
+    if (!isRcsSourceId(value)) throw new Error("invalid RCS source identity");
     return Buffer.from(value, "utf8").toString("base64url");
 }
 
 function decodeSourceId(value: string): string | undefined {
-    if (!BASE64URL_PATTERN.test(value)) return undefined;
+    if (value.length > RCS_ENCODED_SOURCE_ID_MAX_LENGTH || !BASE64URL_PATTERN.test(value)) return undefined;
     try {
         const bytes = Buffer.from(value, "base64url");
         if (bytes.length === 0 || bytes.toString("base64url") !== value) return undefined;
         const decoded = bytes.toString("utf8");
-        if (decoded.length === 0 || !Buffer.from(decoded, "utf8").equals(bytes)) return undefined;
+        if (!isRcsSourceId(decoded) || !Buffer.from(decoded, "utf8").equals(bytes)) return undefined;
         return decoded;
     } catch {
         return undefined;
@@ -87,7 +110,7 @@ export function rcsChatGuid(conversationId: string, providerEpoch: string): stri
 }
 
 export function parseRcsChatGuid(guid: string): RcsProviderSourceIdentity | undefined {
-    if (!guid.startsWith(RCS_CHAT_GUID_PREFIX)) return undefined;
+    if (guid.length > RCS_CHAT_GUID_MAX_LENGTH || !guid.startsWith(RCS_CHAT_GUID_PREFIX)) return undefined;
     return parseScopedSourceToken(guid.slice(RCS_CHAT_GUID_PREFIX.length));
 }
 
@@ -96,7 +119,7 @@ export function rcsMessageGuid(messageId: string, providerEpoch: string): string
 }
 
 export function parseRcsMessageGuid(guid: string): RcsProviderSourceIdentity | undefined {
-    if (!guid.startsWith(RCS_MESSAGE_GUID_PREFIX)) return undefined;
+    if (guid.length > RCS_MESSAGE_GUID_MAX_LENGTH || !guid.startsWith(RCS_MESSAGE_GUID_PREFIX)) return undefined;
     return parseScopedSourceToken(guid.slice(RCS_MESSAGE_GUID_PREFIX.length));
 }
 
@@ -109,7 +132,7 @@ export function rcsAttachmentGuid(messageId: string, mediaId: string, providerEp
 }
 
 export function parseRcsAttachmentGuid(guid: string): RcsProviderAttachmentIdentity | undefined {
-    if (!guid.startsWith(RCS_ATTACHMENT_GUID_PREFIX)) return undefined;
+    if (guid.length > RCS_ATTACHMENT_GUID_MAX_LENGTH || !guid.startsWith(RCS_ATTACHMENT_GUID_PREFIX)) return undefined;
     const parts = guid.slice(RCS_ATTACHMENT_GUID_PREFIX.length).split(".");
     if (parts.length !== 4 || parts[0] !== RCS_SCOPED_ID_VERSION || !isRcsProviderEpoch(parts[1])) {
         return undefined;

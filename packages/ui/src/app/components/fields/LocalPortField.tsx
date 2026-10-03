@@ -43,7 +43,7 @@ export const LocalPortField = ({ helpText }: LocalPortFieldProps): React.JSX.Ele
             return;
         }
 
-        setPortError(portMutation.error ?? 'The setting was not saved. The previous confirmed value was restored.');
+        setPortError(portMutation.error ?? 'The setting could not be confirmed. The previous confirmed value is shown.');
     }, [port, portMutation?.error, portMutation?.status, saveAttemptActive]);
 
     const showPortError = (message: string): void => {

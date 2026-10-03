@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import type DatabaseType from "better-sqlite3";
 import type { ApplicationDatabaseConnection } from "./ApplicationDatabase";
 import { DELETION_OBSERVATIONS_TABLE, DELETION_OBSERVATION_STATE_TABLE } from "./applicationDatabaseMigrations";
 
@@ -108,6 +109,7 @@ export class DeletionObservationStore {
     readonly #now: () => number;
     readonly #createEpoch: () => string;
     #runtimeEpochStarted = false;
+    #observationRevision = 0;
 
     constructor(
         connection: Pick<ApplicationDatabaseConnection, "sqlite">,
@@ -134,19 +136,25 @@ export class DeletionObservationStore {
             return this.#replaceEpoch(previous);
         });
         rotate.immediate();
+        this.#observationRevision++;
         this.#runtimeEpochStarted = true;
     }
 
     /** Append exact observations without reading or advancing any client checkpoint. */
-    observe(sourceRows: readonly DeletionObservationInput[]): void {
+    observe(sourceRows: readonly DeletionObservationInput[]): string {
         const observedAt = currentTimestamp(this.#now);
         const prepared = sourceRows.map(row => ({ row, identity: canonicalIdentity(row) }));
         const sqlite = this.#connection.sqlite;
         const write = sqlite.transaction(() => {
-            this.#readOrRepairEpoch();
+            const epoch = this.#readOrRepairEpoch();
             this.#insertPrepared(prepared, observedAt);
+            return { epoch, head: this.#readHead(), externalVersion: sqlite.pragma("data_version", { simple: true }) };
         });
-        write.immediate();
+        const stamp = write.immediate();
+        if (prepared.length > 0) this.#observationRevision++;
+        // Capture under the writer lock. An external commit after release must invalidate the
+        // observation, rather than being accidentally included in its successful cache stamp.
+        return `${stamp.externalVersion}:${this.#observationRevision}:${stamp.epoch}:${stamp.head}`;
     }
 
     /** Read the process generation and durable head as one serialized repair authority. */
@@ -157,6 +165,18 @@ export class DeletionObservationStore {
             head: this.#readHead()
         }));
         return read.immediate();
+    }
+
+    /** Same-owner writes, external commits, and repaired authority invalidate observation reuse. */
+    readObservationVersion(): string {
+        const authority = this.readAuthority();
+        const externalVersion = this.#connection.sqlite.pragma("data_version", { simple: true });
+        return `${externalVersion}:${this.#observationRevision}:${authority.epoch}:${authority.head}`;
+    }
+
+    /** Read only the retained ledger; source observation belongs to its shared coordinator. */
+    readPage(requested: DeletionObservationCheckpoint | null, limit: number): DeletionObservationPage {
+        return this.observeAndReadPage([], requested, limit);
     }
 
     observeAndReadPage(
@@ -234,58 +254,57 @@ export class DeletionObservationStore {
                 hasMore
             };
         });
-        return writeAndRead.immediate();
+        const page = writeAndRead.immediate();
+        if (prepared.length > 0) this.#observationRevision++;
+        return page;
     }
 
     #insertPrepared(
         prepared: ReadonlyArray<{ row: DeletionObservationInput; identity: string }>,
         observedAt: number
     ): void {
+        if (prepared.length === 0) return;
         const sqlite = this.#connection.sqlite;
-        const insert = sqlite.prepare(
-            "INSERT INTO " +
-                DELETION_OBSERVATIONS_TABLE +
-                " (identity, message_guid, chat_guid, delete_date, observed_at) VALUES (?, ?, ?, ?, ?) " +
-                "ON CONFLICT(identity) DO NOTHING"
-        );
-        const readIdentity = sqlite
-            .prepare(
-                "SELECT identity, sequence, message_guid AS messageGuid, chat_guid AS chatGuid," +
-                    " delete_date AS deleteDate FROM " +
-                    DELETION_OBSERVATIONS_TABLE +
-                    " WHERE identity = ? LIMIT 1"
-            )
-            .safeIntegers();
-        const deleteIdentity = sqlite.prepare(
-            "DELETE FROM " + DELETION_OBSERVATIONS_TABLE + " WHERE identity = ?"
-        );
-        for (const candidate of prepared) {
-            // SQLite consumes an AUTOINCREMENT value even when ON CONFLICT suppresses the row. The
-            // immediate transaction serializes writers, so this preflight avoids sequence gaps;
-            // the unique index remains the final corruption/concurrency safeguard.
-            const stored = readIdentity.get(candidate.identity) as StoredObservationRow | undefined;
-            if (stored !== undefined) {
-                let exact = false;
-                try {
-                    const parsed = parseStoredObservation(stored);
-                    exact =
-                        parsed.guid === candidate.row.guid &&
-                        parsed.chatGuid === candidate.row.chatGuid &&
-                        parsed.deleteDate === candidate.row.deleteDate;
-                } catch {
-                    // A matching identity with a mismatched/malformed payload is corrupt. Replace
-                    // it at a fresh sequence so clients already past the old row can observe repair.
-                }
-                if (exact) continue;
-                deleteIdentity.run(candidate.identity);
-            }
-            insert.run(
+        // Bound each VALUES clause, while keeping the full observation atomic. Batch the indexed
+        // existence checks inside SQLite instead of crossing into JS once per retained row.
+        const batchSize = 250;
+        const statements = new Map<number, { remove: DatabaseType.Statement; insert: DatabaseType.Statement }>();
+        for (let offset = 0; offset < prepared.length; offset += batchSize) {
+            const batch = prepared.slice(offset, offset + batchSize);
+            const bindings = batch.flatMap(candidate => [
                 candidate.identity,
                 candidate.row.guid,
                 candidate.row.chatGuid,
-                candidate.row.deleteDate,
-                observedAt
-            );
+                candidate.row.deleteDate
+            ]);
+            let pair = statements.get(batch.length);
+            if (!pair) {
+                const values = batch.map((_, index) => `(${index}, ?, ?, ?, ?)`).join(",");
+                const incoming = `WITH incoming(ordinal, identity, message_guid, chat_guid, delete_date) AS (VALUES ${values}) `;
+                // Repair a malformed retained payload at a NEW sequence so clients past its old
+                // position see the correction. Identity is the exact canonical tuple, not a hash.
+                const remove = sqlite.prepare(
+                    incoming +
+                        `DELETE FROM ${DELETION_OBSERVATIONS_TABLE} WHERE identity IN (` +
+                        `SELECT i.identity FROM incoming i JOIN ${DELETION_OBSERVATIONS_TABLE} o ON o.identity = i.identity ` +
+                        `WHERE typeof(o.sequence) <> 'integer' OR o.sequence <= 0 ` +
+                        `OR o.message_guid IS NOT i.message_guid OR o.chat_guid IS NOT i.chat_guid ` +
+                        `OR typeof(o.delete_date) <> 'integer' OR o.delete_date IS NOT i.delete_date)`
+                );
+                // Filter before INSERT: ON CONFLICT alone burns AUTOINCREMENT values for unchanged
+                // observations. GROUP BY also deduplicates repeated source rows within this batch.
+                const insert = sqlite.prepare(
+                    incoming +
+                        `INSERT INTO ${DELETION_OBSERVATIONS_TABLE} (identity, message_guid, chat_guid, delete_date, observed_at) ` +
+                        `SELECT i.identity, i.message_guid, i.chat_guid, i.delete_date, ? FROM incoming i ` +
+                        `WHERE NOT EXISTS (SELECT 1 FROM ${DELETION_OBSERVATIONS_TABLE} o WHERE o.identity = i.identity) ` +
+                        `GROUP BY i.identity ORDER BY MIN(i.ordinal)`
+                );
+                pair = { remove, insert };
+                statements.set(batch.length, pair);
+            }
+            pair.remove.run(...bindings);
+            pair.insert.run(...bindings, observedAt);
         }
     }
 

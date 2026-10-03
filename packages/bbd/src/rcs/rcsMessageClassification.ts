@@ -1,7 +1,7 @@
 import { types as utilTypes } from "node:util";
 import { isBoundedRcsPhoneId } from "@bluebubbles/admin-contract";
 import type { RcsSidecarAttachment, RcsSidecarMessage, RcsSidecarReaction } from "./rcsTypes";
-import { isRcsProviderEpoch } from "./rcsProviderIdentity";
+import { isRcsProviderEpoch, isRcsSourceId } from "./rcsProviderIdentity";
 
 const RCS_MESSAGE_TYPES: ReadonlySet<string> = new Set(["SMS", "MMS", "RCS"]);
 const RCS_MESSAGE_STATUSES: ReadonlySet<string> = new Set([
@@ -50,7 +50,7 @@ function classifyAttachment(value: unknown): RcsSidecarAttachment | undefined {
     const fileName = ownDataValue(record, "fileName");
     const sizeBytes = ownDataValue(record, "sizeBytes");
     const decryptionKey = ownDataValue(record, "decryptionKey");
-    if (!mediaID?.present || typeof mediaID.value !== "string" || mediaID.value.length === 0) return undefined;
+    if (!mediaID?.present || !isRcsSourceId(mediaID.value)) return undefined;
     if (!mimeType?.present || typeof mimeType.value !== "string") return undefined;
     if (!fileName?.present || typeof fileName.value !== "string") return undefined;
     if (
@@ -94,10 +94,10 @@ export function classifyRcsSidecarMessageCore(value: unknown): ClassifiedRcsSide
         const isOld = ownDataValue(record, "isOld");
         const attachments = ownDataValue(record, "attachments");
 
-        if (!messageID?.present || typeof messageID.value !== "string" || messageID.value.length === 0) {
+        if (!messageID?.present || !isRcsSourceId(messageID.value)) {
             return undefined;
         }
-        if (!conversationID?.present || typeof conversationID.value !== "string" || conversationID.value.length === 0) {
+        if (!conversationID?.present || !isRcsSourceId(conversationID.value)) {
             return undefined;
         }
         if (!providerEpoch || (providerEpoch.present && !isRcsProviderEpoch(providerEpoch.value))) {

@@ -27,6 +27,14 @@ export const E2E_STATS_EXPECTATIONS = {
         topGroup: "Year Browser Group",
         bestFriend: "Year Browser Friend"
     },
+    // The oldest retained Year band is 100 days old, so these two windows share totals.
+    "180-days": {
+        messageCount: 10,
+        imageCount: 10,
+        videoCount: 4,
+        topGroup: "Year Browser Group",
+        bestFriend: "Year Browser Friend"
+    },
     "30-days": {
         messageCount: 6,
         imageCount: 6,

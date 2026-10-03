@@ -1,3 +1,4 @@
+import { API_ROUTER_OPTIONS } from "./routerPolicy";
 import Fastify, { type FastifyServerOptions } from "fastify";
 import type { HealthStatus, Service } from "../core/lifecycle";
 import type { Logger } from "../core/logger";
@@ -7,6 +8,7 @@ import type { AuthConfig } from "./execute";
 import type { OperationRegistry } from "./registry";
 import { mountSocket, type SocketOperationOwner } from "./socketAdapter";
 import { createPolicySocketServer } from "./socketPolicy";
+import { closeSocketServer } from "./closeSocketServer";
 
 type PrimaryHttpPhase = "new" | "starting" | "running" | "stopping" | "stopped" | "failed";
 
@@ -61,10 +63,9 @@ function primaryHttpHealth(phase: PrimaryHttpPhase, listening: () => boolean): H
 }
 
 /** Own the primary Fastify/Socket.IO listener without taking ownership of borrowed route services. */
-export function composePrimaryHttpListener(
-    options: PrimaryHttpListenerOptions
-): PrimaryHttpListenerComposition {
+export function composePrimaryHttpListener(options: PrimaryHttpListenerOptions): PrimaryHttpListenerComposition {
     const app = Fastify({
+        routerOptions: API_ROUTER_OPTIONS,
         bodyLimit: options.bodyLimit,
         frameworkErrors: options.frameworkErrors,
         connectionTimeout: options.connectionTimeout,
@@ -112,17 +113,7 @@ export function composePrimaryHttpListener(
                 try {
                     const socketIo = options.sockets.current("primary");
                     if (socketIo !== null) options.sockets.detach("primary", socketIo);
-                    const socketClose = new Promise<void>((resolve, reject) => {
-                        if (socketIo === null) {
-                            resolve();
-                            return;
-                        }
-                        try {
-                            socketIo.close(error => error ? reject(error) : resolve());
-                        } catch (error) {
-                            reject(error);
-                        }
-                    });
+                    const socketClose = socketIo ? closeSocketServer(socketIo) : Promise.resolve();
                     const outcomes = await Promise.allSettled([
                         socketClose,
                         app.close(),

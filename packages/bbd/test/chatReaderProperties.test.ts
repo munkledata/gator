@@ -6,16 +6,22 @@ import { ColumnSet } from "../src/data/imessage/schema";
 
 const PROPERTIES_SQL = "SELECT properties FROM chat WHERE guid = @guid LIMIT 1";
 
-function readerWith(opts: {
-    chatColumns?: string[];
-    row?: unknown;
-    prepareError?: unknown;
-    readError?: unknown;
-}): { reader: ChatReader; prepareCalls: string[]; getCalls: unknown[] } {
+function readerWith(opts: { chatColumns?: string[]; row?: unknown; prepareError?: unknown; readError?: unknown }): {
+    reader: ChatReader;
+    prepareCalls: string[];
+    getCalls: unknown[];
+} {
     const prepareCalls: string[] = [];
     const getCalls: unknown[] = [];
     const db = {
         prepare(sql: string) {
+            // Constructor capability probes are independent of the properties read under test.
+            if (sql === "SELECT 1 FROM sqlite_master WHERE type='table' AND name = ?") {
+                return { get: () => undefined };
+            }
+            if (sql === 'PRAGMA table_info("message_attachment_join")') {
+                return { all: () => [] };
+            }
             prepareCalls.push(sql);
             assert.equal(sql, PROPERTIES_SQL);
             if (opts.prepareError !== undefined) throw opts.prepareError;

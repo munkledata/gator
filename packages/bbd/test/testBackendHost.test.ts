@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { createECDH, randomBytes } from "node:crypto";
+import { createECDH, createHash, randomBytes } from "node:crypto";
 import { createServer } from "node:net";
 import { test } from "node:test";
 import Database from "better-sqlite3";
@@ -1198,10 +1198,21 @@ test("the real backend composes host-owned Message Backup and Statistics through
         );
 
         assert.equal(fs.readFileSync(path.join(backupRoot, "attachments", "ab", "pic.png"), "utf8"), "png-bytes");
-        assert.deepEqual(JSON.parse(fs.readFileSync(path.join(backupRoot, "attachments-manifest.json"), "utf8")), {
+        const manifest = JSON.parse(fs.readFileSync(path.join(backupRoot, "attachments-manifest.json"), "utf8"));
+        const chatManifest = manifest.chats["iMessage;-;synthetic-backup"];
+        const payload = fs.readFileSync(path.join(backupRoot, "conversations", conversations[0]!));
+        assert.match(chatManifest.contentSha256, /^[a-f0-9]{64}$/u);
+        assert.equal(chatManifest.payloadBytes, payload.length);
+        assert.equal(chatManifest.payloadSha256, createHash("sha256").update(payload).digest("hex"));
+        assert.deepEqual(manifest, {
             version: 1,
             chats: {
-                "iMessage;-;synthetic-backup": { maxMessageDate: 1_000, messageCount: 1 }
+                "iMessage;-;synthetic-backup": {
+                    maxMessageDate: 1_000, messageCount: 1,
+                    contentSha256: chatManifest.contentSha256,
+                    payloadBytes: payload.length,
+                    payloadSha256: chatManifest.payloadSha256
+                }
             },
             attachments: {
                 "synthetic-attachment": {
@@ -1599,7 +1610,8 @@ test("real backend message reads and actions preserve HTTP and Socket.IO parity 
                     path: "/api/v1/chat/:guid/icon"
                 },
                 url: `/api/v1/chat/${encodedRcsChatGuid}/icon`,
-                socketInput: { guid: rcsChatGuid },
+                httpInput: { tempGuid: "remove-icon-no-dispatch" },
+                socketInput: { guid: rcsChatGuid, tempGuid: "remove-icon-no-dispatch" },
                 detail: "This action is not supported for RCS."
             },
             {
@@ -1630,8 +1642,18 @@ test("real backend message reads and actions preserve HTTP and Socket.IO parity 
             "the complete permanently unsupported RCS action group is covered"
         );
         for (const scenario of unsupportedActions) {
+            // Narrow group-photo mutations are REST-only. Preserve that boundary instead of
+            // inventing a socket handler just to maintain a historical parity fixture.
+            const restOnly = scenario.operation.name === "remove-group-icon";
+            if (restOnly) {
+                await assert.rejects(
+                    socket!.timeout(100).emitWithAck(scenario.operation.name, scenario.socketInput),
+                    /timed out/u
+                );
+                assert.equal(socket!.connected, true);
+            }
             assert.deepEqual(
-                await callBoth(scenario),
+                restOnly ? await callHttpCase(scenario) : await callBoth(scenario),
                 {
                     status: 400,
                     message: "Bad Request",

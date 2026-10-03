@@ -54,6 +54,7 @@ function isCanonicalGeneratedVCard(bytes: Buffer): boolean {
         return false;
     }
     const withoutCrlf = text.replaceAll("\r\n", "");
+    // eslint-disable-next-line no-control-regex -- Explicitly reject forbidden control bytes at this boundary.
     if (withoutCrlf.includes("\r") || withoutCrlf.includes("\n") || /[\u0000-\u001f\u007f-\u009f]/u.test(withoutCrlf)) {
         return false;
     }

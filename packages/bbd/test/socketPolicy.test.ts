@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
 import fs from "node:fs";
-import { createServer } from "node:http";
+import { createServer, request } from "node:http";
 import type { IncomingMessage } from "node:http";
 import test from "node:test";
 import type { Server as SocketServer } from "socket.io";
@@ -387,4 +387,74 @@ test("engine hooks observe accepted and rejected handshakes without becoming an 
         eio: { "3": 1, "4": 1, missing: 1, other: 0 }
     });
     assert.deepEqual(lines, [], "a hostile diagnostic logger is fully contained");
+});
+
+test("existing Engine.IO sessions reject missing or mismatched protocol revisions before upgrading", async () => {
+    const server = createServer();
+    const io = createPolicySocketServer(server, {
+        listener: "primary",
+        logger: capturingLogger([]),
+        maxHttpBufferSize: 1_048_576
+    });
+    const sessions = new Map<string, { protocol: number; close(discard?: boolean): void }>();
+    io.engine.on("connection", socket => sessions.set(socket.id, socket));
+    await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+    const address = server.address();
+    assert.ok(address && typeof address !== "string");
+    const baseUrl = `http://127.0.0.1:${address.port}`;
+    try {
+        for (const revision of ["", "&EIO=3", "&EIO=invalid"]) {
+            const handshake = await fetch(`${baseUrl}/socket.io/?transport=polling&EIO=4`);
+            assert.equal(handshake.status, 200);
+            const { sid } = JSON.parse((await handshake.text()).slice(1)) as { sid: string };
+            const status = await new Promise<number>((resolve, reject) => {
+                const req = request(`${baseUrl}/socket.io/?transport=websocket&sid=${sid}${revision}`, {
+                    headers: {
+                        Connection: "Upgrade",
+                        Upgrade: "websocket",
+                        "Sec-WebSocket-Version": "13",
+                        "Sec-WebSocket-Key": Buffer.from("the sample nonce").toString("base64")
+                    }
+                });
+                req.setTimeout(2_000, () => req.destroy(new Error("upgrade did not settle")));
+                req.once("error", reject);
+                req.once("response", response => {
+                    response.resume();
+                    resolve(response.statusCode!);
+                });
+                req.once("upgrade", (response, socket) => {
+                    socket.destroy();
+                    resolve(response.statusCode!);
+                });
+                req.end();
+            });
+            assert.equal(status, 400, `an EIO4 session must reject upgrade revision ${revision || "missing"}`);
+            assert.equal(sessions.get(sid)?.protocol, 4);
+            sessions.get(sid)?.close(true);
+        }
+        const client = createSocketClient(baseUrl, {
+            autoConnect: false,
+            reconnection: false,
+            timeout: 2_000,
+            transports: ["polling", "websocket"]
+        });
+        try {
+            const connected = new Promise<void>((resolve, reject) => {
+                client.once("connect", resolve);
+                client.once("connect_error", reject);
+            });
+            client.connect();
+            const engine = client.io.engine;
+            const upgraded = new Promise<void>((resolve, reject) => {
+                engine.once("upgrade", () => resolve());
+                engine.once("upgradeError", reject);
+            });
+            await Promise.all([connected, upgraded]);
+            assert.equal(engine.transport.name, "websocket", "normal protocol-4 upgrades still work");
+        } finally {
+            client.disconnect();
+        }
+    } finally {
+        await new Promise<void>(resolve => io.close(() => resolve()));
+    }
 });

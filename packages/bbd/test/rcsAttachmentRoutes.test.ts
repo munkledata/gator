@@ -139,11 +139,13 @@ function makeMediaCache(cacheDir: string, impl: typeof fetch, att: StoredRcsAtta
 class ClearAfterDiskHitCache extends RcsMediaCache {
     clearedAfterOpen = false;
     lastDiskFd: number | undefined;
+    lastDiskStream: fs.ReadStream | undefined;
 
     override async ensureCached(att: StoredRcsAttachment) {
         const result = await super.ensureCached(att);
         if (result?.source === "disk") {
             this.lastDiskFd = result.fd;
+            this.lastDiskStream = result.stream;
             this.clear();
             this.clearedAfterOpen = true;
         }
@@ -339,8 +341,65 @@ test("rcs attachment route revokes a disk hit when the cache is cleared after op
         assert.equal(response.statusCode, 404);
         assert.equal(calls.length, 1, "the route did not re-fetch the attachment");
         assert.deepEqual(mediaCache.info(), { count: 0, size: 0 });
+        assert.equal(mediaCache.lastDiskStream?.closed, true, "the rejected disk stream closed before the response");
         assertClosedDescriptor(mediaCache.lastDiskFd);
     } finally {
+        await app.close();
+        fs.rmSync(cacheDir, { recursive: true, force: true });
+    }
+});
+
+test("rcs attachment route closes a disk hit rejected after the provider epoch changes", async () => {
+    const cacheDir = tmpDir();
+    const { impl, calls } = stubFetch("MEDIA");
+    let currentEpoch = PROVIDER_EPOCH;
+    let diskResult: Extract<Awaited<ReturnType<RcsMediaCache["ensureCached"]>>, { source: "disk" }> | undefined;
+    class ReplaceEpochAfterDiskHitCache extends RcsMediaCache {
+        override async ensureCached(att: StoredRcsAttachment, providerEpoch?: string) {
+            const result = await super.ensureCached(att, providerEpoch);
+            if (result?.source === "disk") {
+                diskResult = result;
+                currentEpoch = STALE_PROVIDER_EPOCH;
+            }
+            return result;
+        }
+    }
+    const mediaCache = new ReplaceEpochAfterDiskHitCache({
+        cacheDir,
+        sidecar: fakeSidecar,
+        lookup: (messageId, mediaID) => (messageId === ATT.messageId && mediaID === ATT.mediaID ? ATT : undefined),
+        fetchImpl: impl,
+        logger
+    });
+    assert.equal((await mediaCache.ensureCached(ATT))?.source, "memory");
+    const app = Fastify();
+    mountRcsAttachmentRoutes(app, {
+        cache: fakeCache(ATT),
+        mediaCache,
+        enabled: () => true,
+        currentProviderEpoch: () => currentEpoch,
+        auth: { password: "pw" },
+        logger
+    });
+    try {
+        const response = await app.inject({ method: "GET", url: attachmentUrl(ATT), headers: PASSWORD_HEADERS });
+        assert.equal(response.statusCode, 404);
+        assert.equal(response.headers["content-disposition"], undefined, "retired attachment metadata is not sent");
+        assert.equal(response.headers["accept-ranges"], undefined);
+        assert.equal(calls.length, 1, "the retired attachment was not re-fetched");
+        assert.ok(diskResult);
+        assert.equal(diskResult.signal.aborted, false, "epoch rejection must release its own descriptor");
+        assert.equal(diskResult.stream.closed, true, "the rejected disk stream closed before the response");
+        assertClosedDescriptor(diskResult.fd);
+    } finally {
+        // Release the exact descriptor even if an assertion fails.
+        if (diskResult && !diskResult.stream.closed) {
+            const { stream } = diskResult;
+            await new Promise<void>(resolve => {
+                stream.once("close", resolve);
+                stream.destroy();
+            });
+        }
         await app.close();
         fs.rmSync(cacheDir, { recursive: true, force: true });
     }
