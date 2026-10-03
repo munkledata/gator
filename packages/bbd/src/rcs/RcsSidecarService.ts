@@ -83,6 +83,7 @@ export interface ChildHandle {
 export interface SpawnOptions {
     env: NodeJS.ProcessEnv;
     cwd?: string;
+    stdio: ["pipe", "pipe", "pipe"];
 }
 export type SpawnLike = (cmd: string, args: string[], opts: SpawnOptions) => ChildHandle;
 
@@ -607,6 +608,8 @@ export class RcsSidecarService implements Service {
             BBD_RCS_SECRET: this.#secret,
             BBD_RCS_SESSION_FILE: this.#deps.sessionFile,
             BBD_RCS_LOG_LEVEL: this.#deps.logLevel ?? "info",
+            // The unused stdin pipe is a parent lifeline: EOF means this supervisor exited.
+            BBD_RCS_PARENT_LIFETIME: "stdin-eof",
             // Liveness-ping cadence (libgm NotifyDittoActivity). Advisory for the child.
             BBD_RCS_PING_MINUTES: String(this.#deps.settings().pingMinutes)
         });
@@ -639,7 +642,12 @@ export class RcsSidecarService implements Service {
 
         this.#stopped = false;
         this.#logSafely("info", () => `starting rcs sidecar on loopback port ${this.#port}`);
-        const child = this.#spawn(command.cmd, command.args, { env: this.#childEnv(), cwd: command.cwd });
+        const child = this.#spawn(command.cmd, command.args, {
+            env: this.#childEnv(),
+            cwd: command.cwd,
+            // Keep stdin open without sending data; the OS closes it even on supervisor SIGKILL.
+            stdio: ["pipe", "pipe", "pipe"]
+        });
         const run = this.#createRun(child);
         this.#lastStatusResponsive = false;
         this.#run = run;

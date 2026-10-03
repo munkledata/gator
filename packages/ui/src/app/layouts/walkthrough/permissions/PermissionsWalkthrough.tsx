@@ -29,9 +29,9 @@ export const PermissionsWalkthrough = (): React.JSX.Element => {
                 <PermissionRequirements />
                 <SectionTitle my={20}>Quick Guide</SectionTitle>
                 <Text fz='md' mt={20}>
-                    Use the gear button next to Full Disk Access or Accessibility to open that permission in System
-                    Settings. Turn on Gator in the app list. If Gator is not listed, use the add button and choose Gator
-                    from Applications.
+                    Use the labelled settings shortcuts to open the relevant System Settings page. Opening a shortcut
+                    does not grant access. For Full Disk Access, turn on Gator in the app list. If Gator is not listed,
+                    use the add button and choose Gator from Applications.
                 </Text>
                 <Text fz='md' mt={12}>
                     Return to Gator and choose Refresh macOS permissions. If macOS asks you to quit and reopen Gator

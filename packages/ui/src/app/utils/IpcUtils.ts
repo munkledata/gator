@@ -207,6 +207,12 @@ export const openFullDiskPrefs = (): Promise<void> => invokeShellAction('open-fu
 export const openAccessibilityPrefs = (): Promise<void> =>
     invokeShellAction('open-accessibility-preferences');
 
+export const openContactsPrefs = (): Promise<void> => invokeShellAction('open-contacts-preferences');
+
+export const openAutomationPrefs = (): Promise<void> => invokeShellAction('open-automation-preferences');
+
+export const openNotificationPrefs = (): Promise<void> => invokeShellAction('open-notification-preferences');
+
 export const getPrivateApiStatus = async (): Promise<PrivateApiStatus> => {
     return await adminContractClient.getPrivateApiStatus();
 };

@@ -2,7 +2,90 @@
 
 package main
 
-import "testing"
+import (
+	"errors"
+	"io"
+	"strings"
+	"testing"
+	"time"
+)
+
+type failedParentReader struct{}
+
+func (failedParentReader) Read([]byte) (int, error) {
+	return 0, errors.New("parent pipe read failed")
+}
+
+func TestWatchParentLifetime(t *testing.T) {
+	t.Run("disabled and unknown modes leave stdin alone", func(t *testing.T) {
+		for _, mode := range []string{"", "other"} {
+			watchParentLifetime(mode, nil, time.Millisecond,
+				func() { t.Errorf("cleanup called for %q", mode) },
+				func(int) { t.Errorf("exit called for %q", mode) })
+		}
+	})
+
+	t.Run("live pipe stays alive and EOF allows cleanup", func(t *testing.T) {
+		parent, supervisor := io.Pipe()
+		defer parent.Close()
+		defer supervisor.Close()
+		cleaned := make(chan struct{})
+		exited := make(chan int, 1)
+		watchParentLifetime("stdin-eof", parent, time.Second,
+			func() { close(cleaned) }, func(code int) { exited <- code })
+		if _, err := supervisor.Write([]byte("ignored lifetime pipe data")); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case <-cleaned:
+			t.Fatal("cleaned up while supervisor still owned the pipe")
+		default:
+		}
+		if err := supervisor.Close(); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case code := <-exited:
+			if code != 0 {
+				t.Fatalf("successful cleanup exited with code %d", code)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("did not exit after parent EOF")
+		}
+	})
+
+	for _, parent := range []struct {
+		name string
+		io.Reader
+	}{
+		{"EOF", strings.NewReader("")},
+		{"read error", failedParentReader{}},
+	} {
+		t.Run(parent.name+" forces exit even when cleanup hangs", func(t *testing.T) {
+			cleanupStarted := make(chan struct{})
+			releaseCleanup := make(chan struct{})
+			defer close(releaseCleanup)
+			exited := make(chan int, 1)
+			watchParentLifetime("stdin-eof", parent.Reader, 20*time.Millisecond, func() {
+				close(cleanupStarted)
+				<-releaseCleanup
+			}, func(code int) { exited <- code })
+			select {
+			case <-cleanupStarted:
+			case <-time.After(time.Second):
+				t.Fatal("parent loss did not begin cleanup")
+			}
+			select {
+			case code := <-exited:
+				if code != 1 {
+					t.Fatalf("hung cleanup exited with code %d", code)
+				}
+			case <-time.After(time.Second):
+				t.Fatal("hung cleanup bypassed the finite parent-loss deadline")
+			}
+		})
+	}
+}
 
 func TestParsePingMinutes(t *testing.T) {
 	tests := []struct {

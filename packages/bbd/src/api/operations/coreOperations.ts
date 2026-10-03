@@ -74,6 +74,7 @@ const ServerInfoResultSchema = z
         supports_imessage_effects: z.boolean(),
         supports_imessage_mentions: z.boolean(),
         supports_imessage_formatted_messages: z.boolean(),
+        supports_imessage_plain_text: z.boolean(),
         supports_imessage_group_rename: z.boolean(),
         supports_imessage_group_photo: z.boolean(),
         supports_imessage_group_participant_add: z.boolean(),
@@ -507,6 +508,8 @@ export interface CoreOperationDeps {
     supportsIMessageEdit?: () => boolean;
     /** True only for the fixed short-window, sent, plain-text part-zero unsend command. */
     supportsIMessageUnsend?: () => boolean;
+    /** True only while the fixed canonical-GUID plain-message helper command is live. */
+    supportsIMessagePlainText?: () => boolean;
     /** True only for the dedicated exact whole-message deletion command. */
     supportsIMessageRemoteDelete?: () => boolean;
     /** True only for the dedicated server-generated location-card command. */
@@ -611,6 +614,7 @@ export function buildCoreOperations(deps: CoreOperationDeps): Operation[] {
                         supports_imessage_effects: false,
                         supports_imessage_mentions: false,
                         supports_imessage_formatted_messages: false,
+                        supports_imessage_plain_text: false,
                         supports_imessage_group_rename: false,
                         supports_imessage_group_photo: false,
                         supports_imessage_group_participant_add: false,
@@ -859,6 +863,13 @@ export function buildCoreOperations(deps: CoreOperationDeps): Operation[] {
                     supports_imessage_unsend: (() => {
                         try {
                             return deps.supportsIMessageUnsend?.() === true;
+                        } catch {
+                            return false;
+                        }
+                    })(),
+                    supports_imessage_plain_text: (() => {
+                        try {
+                            return deps.supportsIMessagePlainText?.() === true;
                         } catch {
                             return false;
                         }

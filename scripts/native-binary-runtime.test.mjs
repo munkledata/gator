@@ -142,7 +142,7 @@ function privateApiFixture() {
         minimumMacOS: "26.0",
         sdk: "27.0",
         installName: "@rpath/BlueBubblesHelper.dylib",
-        machOUuid: "C54106B6-11E2-30AC-9816-DC0FB009779E",
+        machOUuid: "9FE4D0CE-0A7A-3343-AEC2-8A3E5EBF497C",
         packagingPolicy: { allowedTransforms: ["developer-id-resign-v1"] },
         sourceSignature: {
             kind: "apple-development",
@@ -156,12 +156,12 @@ function privateApiFixture() {
         provenance: {
             status: "pinned-repository-bundle",
             sourceRepository: "https://github.com/BlueBubblesApp/bluebubbles-helper.git",
-            sourceRevision: "859636d6c9c6a1da42946e837705c5dbd2147f8d",
+            sourceRevision: "49514a1c4b4b1b273c0a3eab3bb329e8ed769465",
             sourceBundlePath:
-                "provenance/bluebubbles-helper/bluebubbles-helper-859636d6c9c6a1da42946e837705c5dbd2147f8d.bundle",
-            sourceBundleSha256: "bd715aa663982fe0692a0983103e2454a58f856f23d059734f641481de45dd1e",
+                "provenance/bluebubbles-helper/bluebubbles-helper-49514a1c4b4b1b273c0a3eab3bb329e8ed769465.bundle",
+            sourceBundleSha256: "170472340e6e59f77cba24c3e137f33da1f4e18d6ce2ada818f7b6dbe95e325c",
             sourceBinarySize: fs.statSync(current.binary).size,
-            sourceBinarySha256: "0bc83bca0fc4e151d75ebe8e8f900762d013b7a5f4e45ea70232f7c252ad2c12"
+            sourceBinarySha256: "4e7a8f51ca22cd3b6c8c6b9af26db0e24f4e31cf9d262a119fcad17895a490f3"
         },
         securityReview: { status: "source-reviewed" }
     });
@@ -384,8 +384,8 @@ function developerIdPrivateApiFixture() {
     entry.sha256 = sha256(fs.readFileSync(current.binary));
     entry.packagingTransform = {
         kind: "developer-id-resign-v1",
-        sourceBinarySize: 599808,
-        sourceBinarySha256: "0bc83bca0fc4e151d75ebe8e8f900762d013b7a5f4e45ea70232f7c252ad2c12",
+        sourceBinarySize: 601520,
+        sourceBinarySha256: "4e7a8f51ca22cd3b6c8c6b9af26db0e24f4e31cf9d262a119fcad17895a490f3",
         finalBinarySize: entry.size,
         finalBinarySha256: entry.sha256,
         contentProof: {

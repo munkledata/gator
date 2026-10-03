@@ -39,9 +39,9 @@ const confirmationActions = {
     restartViaTerminal: {
         message:
             'Are you sure you want to restart via terminal?<br /><br />' +
-            'Doing so will stop the server, close the server, then ' +
-            'restart it in a terminal window. ' +
-            'This may help with debugging by allowing you to view the raw server logs.',
+            'This will stop Gator and restart the installed app in a Terminal window with live server output. ' +
+            'Your configuration and pairing are preserved. ' +
+            'Closing that Terminal session may stop Gator.',
         func: restartViaTerminal
     },
     restartServices: {

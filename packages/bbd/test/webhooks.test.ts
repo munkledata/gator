@@ -14,6 +14,7 @@ import {
 } from "../src/networking/webhook";
 import type { OutboundResolver } from "../src/networking/outboundRequest";
 import { wireMessageFanout } from "../src/serialize/messageFanout";
+import { composeMessageFanout, type MessageFanoutCompositionOptions } from "../src/serialize/composeMessageFanout";
 import { FileCursorStore } from "../src/data/imessage/FileCursorStore";
 import { INITIAL_CURSOR } from "../src/data/imessage/cursor";
 import { EventBus } from "../src/core/bus";
@@ -288,7 +289,7 @@ test("domain-bus drain waits for webhook and push while isolating one rejected s
     assert.deepEqual(await draining, { status: "drained", pending: 0 });
 });
 
-test("live fanout carries hydrated chats[]/handle + top-level chatGuid (audit F1)", async () => {
+test("live fanout carries chat, sender, and attachment metadata to every sink", async () => {
     const bus = new EventBus<DomainEvents>();
     const emitted: Array<{ type: string; dto: Record<string, unknown> }> = [];
     const hooked: Array<{ type: string; dto: Record<string, unknown> }> = [];
@@ -303,7 +304,14 @@ test("live fanout carries hydrated chats[]/handle + top-level chatGuid (audit F1
             assert.equal(Number(row.ROWID), 42);
             return {
                 chats: [{ guid: "iMessage;-;+15551234567", chat_identifier: "+15551234567", display_name: "Alice" }],
-                handle: { id: "+15551234567", service: "iMessage" }
+                handle: { id: "+15551234567", service: "iMessage" },
+                attachments: [{
+                    guid: "location-attachment",
+                    mime_type: "text/x-vlocation",
+                    uti: "public.vlocation",
+                    transfer_name: "Current-Location.loc.vcf",
+                    filename: "/private/source-location.loc.vcf"
+                }]
             };
         }
     });
@@ -317,9 +325,47 @@ test("live fanout carries hydrated chats[]/handle + top-level chatGuid (audit F1
     assert.equal(dto.chatGuid, "iMessage;-;+15551234567", "top-level chatGuid (belt-and-suspenders)");
     assert.deepEqual((dto.chats as Array<{ guid: string }>)[0]!.guid, "iMessage;-;+15551234567", "hydrated chats[]");
     assert.ok(dto.handle, "hydrated sender handle");
+    assert.equal((dto.attachments as Array<{ mimeType: string }>)[0]!.mimeType, "text/x-vlocation");
+    assert.equal(JSON.stringify(dto).includes("/private/source-location"), false, "source path stays private");
     // The SAME enriched dto reaches the socket, webhook, AND push sinks.
     assert.deepEqual(emitted[0]!.dto, hooked[0]!.dto);
     assert.deepEqual(emitted[0]!.dto, pushed[0]!.dto);
+});
+
+test("composed live fanout rehydrates attachments when a later message update arrives", async () => {
+    const emitted: Array<{ type: string; dto: Record<string, unknown> }> = [];
+    const requestedGuids: string[] = [];
+    let attachments: Record<string, unknown>[] = [];
+    const fanout = composeMessageFanout({
+        chatReader: {
+            getChatsForMessages: () => new Map([[42, [{ guid: "iMessage;-;test-chat" }]]])
+        } as unknown as MessageFanoutCompositionOptions["chatReader"],
+        handleReader: {
+            getHandlesByRowIds: () => new Map()
+        } as unknown as MessageFanoutCompositionOptions["handleReader"],
+        attachmentReader: {
+            getMessageAttachments: (guid: string) => {
+                requestedGuids.push(guid);
+                return attachments;
+            }
+        } as unknown as MessageFanoutCompositionOptions["attachmentReader"],
+        emit: (type, dto) => emitted.push({ type, dto: dto as Record<string, unknown> }),
+        webhook: () => {},
+        notify: () => {},
+        logger: silent,
+        drainTimeoutMs: 1_000
+    });
+    const row = { ROWID: 42, guid: "location-message", text: null, is_from_me: 1 };
+    fanout.bus.emit("new-message", row);
+    assert.deepEqual(emitted[0]!.dto.attachments, []);
+
+    attachments = [{ guid: "location-attachment", mime_type: "text/x-vlocation", uti: "public.vlocation" }];
+    fanout.bus.emit("updated-message", { ...row, is_delivered: 1 });
+    assert.deepEqual(requestedGuids, ["location-message", "location-message"]);
+    assert.equal(emitted[1]!.type, "updated-message");
+    assert.equal(emitted[1]!.dto.guid, "location-message");
+    assert.equal((emitted[1]!.dto.attachments as Array<{ guid: string }>)[0]!.guid, "location-attachment");
+    assert.deepEqual(await fanout.bus.drain({ timeoutMs: 1_000 }), { status: "drained", pending: 0 });
 });
 
 test("live fanout still emits (without chats[]) when hydration throws (audit F1/F19)", () => {

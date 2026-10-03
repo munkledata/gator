@@ -265,7 +265,7 @@ export class ChatReader {
             "balloon_bundle_id",
             "expressive_send_style_id",
             "thread_originator_guid",
-            "reply_to_guid",
+            "thread_originator_part",
             "part_count",
             "schedule_type",
             "schedule_state"
@@ -313,7 +313,9 @@ export class ChatReader {
             !empty(row["subject"]) ||
             !empty(row["expressive_send_style_id"]) ||
             !empty(row["thread_originator_guid"]) ||
-            !empty(row["reply_to_guid"]) ||
+            // macOS also populates reply_to_guid on ordinary non-threaded sends. It cannot
+            // prove a quoted reply; require both actual thread-originator fields to be empty.
+            !empty(row["thread_originator_part"]) ||
             row["part_count"] !== 1 ||
             !zero(row["schedule_type"]) ||
             !zero(row["schedule_state"])

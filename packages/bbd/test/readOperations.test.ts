@@ -19,6 +19,8 @@ import { executeOperation } from "../src/api/execute";
 import { createConsoleLogger } from "../src/core/logger";
 import { rcsAttachmentGuid, rcsChatGuid, rcsMessageGuid } from "../src/rcs/rcsProviderIdentity";
 import type { CachedRcsSidecarMessage, RcsSidecarConversation } from "../src/rcs/rcsTypes";
+import { serializeMessage } from "../src/serialize/messageSerializer";
+import { serializeChat } from "../src/serialize/chatSerializer";
 
 const ctx = { logger: createConsoleLogger("t", { level: "fatal" }) };
 const auth = { password: "pw" };
@@ -155,6 +157,55 @@ function ops(db: Database.Database) {
     const list = buildReadOperations({ chatReader, handleReader, attachmentReader, messageReader });
     return (name: string) => list.find(o => o.name === name)!;
 }
+
+test("message read schemas preserve bounded formatting and reject retracted or unknown-attribute rich bodies", () => {
+    const database = seed();
+    try {
+        const by = ops(database);
+        const formatted = {
+            ...serializeMessage({ guid: "formatted", text: "styled" }),
+            attributedBody: [
+                { string: "styled", runs: [{ range: [0, 6], attributes: { __kIMTextBoldAttributeName: 1 } }] }
+            ]
+        };
+        for (const name of ["get-chat-messages", "query-messages"]) {
+            assert.deepEqual(by(name).outputSchema.parse({ messages: [formatted] }), { messages: [formatted] });
+            assert.equal(
+                by(name).outputSchema.safeParse({ messages: [{ ...formatted, dateRetracted: 1 }] }).success,
+                false
+            );
+            assert.equal(
+                by(name).outputSchema.safeParse({
+                    messages: [{ ...formatted, messageSummaryInfo: { retractedParts: [0] } }]
+                }).success,
+                false
+            );
+            assert.equal(
+                by(name).outputSchema.safeParse({
+                    messages: [
+                        {
+                            ...formatted,
+                            attributedBody: [
+                                { string: "styled", runs: [{ range: [0, 6], attributes: { secretPath: "/private" } }] }
+                            ]
+                        }
+                    ]
+                }).success,
+                false
+            );
+        }
+        const chat = { ...serializeChat({ guid: "chat" }), lastMessage: formatted };
+        assert.deepEqual(by("get-chats").outputSchema.parse({ chats: [chat] }), { chats: [chat] });
+        assert.equal(
+            by("get-chats").outputSchema.safeParse({
+                chats: [{ ...chat, lastMessage: { ...formatted, dateRetracted: 1 } }]
+            }).success,
+            false
+        );
+    } finally {
+        database.close();
+    }
+});
 
 test("get-chats adopts the exact shared descriptor and preserves legacy input parsing", () => {
     const operation = ops(seed())("get-chats");
@@ -1333,6 +1384,15 @@ test("search-messages-bounded: input and output stay inside the fixed global-sea
         false,
         "a dependency cannot make the response exceed the app's 50-row merge budget"
     );
+    const message = exampleMessage as { chatGuid: string; chats: { guid: string }[] };
+    const { chatGuid: _owner, ...ownerless } = message;
+    for (const malformed of [
+        ownerless,
+        { ...message, chatGuid: "iMessage;-;conflicting-owner" },
+        { ...message, chats: [...message.chats, ...message.chats] }
+    ]) {
+        assert.equal(operation.outputSchema.safeParse({ messages: [malformed] }).success, false);
+    }
 });
 
 test("search-messages: chatGuid filter scopes to one chat (via chat_message_join)", async () => {
@@ -1400,7 +1460,12 @@ test("search-messages-bounded: returns only matching rows with mandatory chat an
     assert.equal(r.status, 200);
     const messages = (
         r.data as {
-            messages: { guid: string; chats: { guid: string }[]; handle: { address: string } | null }[];
+            messages: {
+                guid: string;
+                chatGuid: string;
+                chats: { guid: string }[];
+                handle: { address: string } | null;
+            }[];
         }
     ).messages;
     assert.deepEqual(
@@ -1414,6 +1479,45 @@ test("search-messages-bounded: returns only matching rows with mandatory chat an
     assert.deepEqual(
         messages.map(message => message.handle?.address),
         ["+2222", "+1111"]
+    );
+    assert.ok(messages.every(message => message.chats.length === 1 && message.chatGuid === message.chats[0]?.guid));
+});
+
+test("search-messages-bounded: multi-chat membership retains the ordinary canonical owner", async () => {
+    const db = seedTwoChats();
+    db.prepare(
+        `INSERT INTO chat_message_join(chat_id, message_id)
+        SELECT chat.ROWID, message.ROWID FROM chat, message
+        WHERE chat.guid = ? AND message.guid = ?`
+    ).run("iMessage;-;+2222", "a-old");
+    const by = ops(db);
+    const bounded = await executeOperation(
+        by("search-messages-bounded"),
+        { input: { text: "old" }, credential: "pw" },
+        ctx,
+        auth
+    );
+    const hit = (
+        bounded.data as { messages: { guid: string; chatGuid: string; chats: { guid: string }[] }[] }
+    ).messages.find(message => message.guid === "a-old");
+    assert.equal(hit?.chatGuid, "iMessage;-;+1111");
+    assert.deepEqual(
+        hit?.chats.map(chat => chat.guid),
+        ["iMessage;-;+1111"]
+    );
+    const legacy = await executeOperation(
+        by("search-messages"),
+        { input: { text: "old", with: "chats" }, credential: "pw" },
+        ctx,
+        auth
+    );
+    const legacyHit = (
+        legacy.data as { messages: { guid: string; chatGuid?: string; chats: { guid: string }[] }[] }
+    ).messages.find(message => message.guid === "a-old");
+    assert.equal(legacyHit?.chatGuid, undefined);
+    assert.deepEqual(
+        legacyHit?.chats.map(chat => chat.guid),
+        ["iMessage;-;+1111", "iMessage;-;+2222"]
     );
 });
 

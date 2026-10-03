@@ -23,10 +23,26 @@ talks only over HTTP (arm's-length IPC). Never import this package into the TS c
 | `BBD_RCS_SECRET`       | yes      | Bearer token required on **every** request (constant-time compared)                                                                                                                                                                    |
 | `BBD_RCS_SESSION_FILE` | yes      | Absolute, clean path to the `AuthData` JSON session. Its real, current-user-owned parent must be `0700`; no path component may be an untrusted symlink. The file may not exist yet (boots unpaired) and is durably replaced at `0600`. |
 | `BBD_RCS_LOG_LEVEL`    | no       | `trace\|debug\|info\|warn\|error` (default `info`)                                                                                                                                                                                     |
+| `BBD_RCS_PARENT_LIFETIME` | no    | `stdin-eof` makes stdin a supervisor-owned lifetime pipe. Keep its write end open while supervising; EOF or a read error triggers bounded shutdown. Absent/other values preserve standalone behavior. |
 
 Binds **loopback only** (127.0.0.1) by listen address, not just a check. Graceful
 shutdown on SIGINT/SIGTERM: stop accepting → disconnect libgm → flush session →
 close `/events` subscribers.
+
+The bbd supervisor opts into `BBD_RCS_PARENT_LIFETIME=stdin-eof` with a dedicated
+stdin pipe. It sends no commands or secrets on this pipe. If the supervisor dies,
+the sidecar immediately stops HTTP admission and cancels requests. Its HTTP
+listener remains bound while it drains handlers and shuts down the bridge,
+including the final session save. This port ownership
+prevents a replacement child from opening the same session while the old child
+still writes it; newly arriving requests receive 503. Only after that cleanup
+completes are the listener and HTTP connections closed.
+An independent **3-second** exit deadline prevents a blocked startup or cleanup
+from leaving an orphan that occupies the replacement sidecar's port. A forced
+deadline exit is containment, not a guarantee that in-flight work completed or
+that a final session save ran. This watcher is armed before session startup and
+suppresses logging after parent loss because stdout/stderr belonged to that parent.
+Normal SIGINT/SIGTERM shutdown and manual standalone invocation are unchanged.
 
 ## HTTP API
 

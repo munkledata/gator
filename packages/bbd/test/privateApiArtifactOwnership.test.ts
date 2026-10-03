@@ -1,0 +1,239 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import net from "node:net";
+import os from "node:os";
+import path from "node:path";
+import { test, type TestContext } from "node:test";
+import {
+    serializePrivateApiOwnershipReceipt,
+    type PrivateApiArtifactIdentity,
+    type PrivateApiOwnershipReceipt
+} from "@bluebubbles/admin-contract";
+import {
+    PrivateApiArtifactCleanupError,
+    PrivateApiArtifactOwnership,
+    PrivateApiArtifactOwnershipConflictError,
+    type PrivateApiArtifactOwnershipOptions
+} from "../src/private-api/PrivateApiArtifactOwnership";
+
+const VOLUME_A = "7a502e5d-d39b-42e1-9717-123456789abc";
+const VOLUME_B = "7a502e5d-d39b-42e1-9717-123456789abd";
+const HANDSHAKE = '{"secret":"a"}\n';
+
+async function createFixture(t: TestContext, publication: "none" | "socket" | "full" = "full") {
+    // Use a short canonical path: macOS Unix-domain sockets have a small pathname limit.
+    const root = fs.mkdtempSync(path.join(fs.realpathSync.native(os.tmpdir()), "bo-"));
+    fs.chmodSync(root, 0o700);
+    const socketPath = path.join(root, "s");
+    const handshakeFilePath = path.join(root, "h", "handshake.json");
+    const receiptPath = path.join(root, "receipts", "messages.json");
+    fs.mkdirSync(path.dirname(handshakeFilePath), { mode: 0o700 });
+    const server = net.createServer();
+    t.after(async () => {
+        if (server.listening) await new Promise<void>(resolve => server.close(() => resolve()));
+        fs.rmSync(root, { recursive: true, force: true });
+    });
+    await new Promise<void>((resolve, reject) => {
+        server.once("error", reject);
+        server.listen(socketPath, () => {
+            server.removeListener("error", reject);
+            resolve();
+        });
+    });
+    fs.chmodSync(socketPath, 0o600);
+
+    let volumeUuid: string | undefined = VOLUME_A;
+    let unavailableParent: string | undefined;
+    let resolverScopes = 0;
+    const options: PrivateApiArtifactOwnershipOptions = {
+        receiptRoot: path.dirname(receiptPath),
+        role: "messages",
+        socketPath,
+        handshakeFilePath,
+        createVolumeResolver: () => {
+            resolverScopes++;
+            return (parentPath, currentDev) => {
+                assert.equal(fs.lstatSync(parentPath, { bigint: true }).dev, currentDev);
+                return parentPath === unavailableParent ? undefined : volumeUuid;
+            };
+        }
+    };
+    const ownership = new PrivateApiArtifactOwnership(options);
+    if (publication !== "none") ownership.publishSocketOwnership();
+    if (publication === "full") ownership.publishHandshake(HANDSHAKE);
+
+    return {
+        root,
+        socketPath,
+        handshakeFilePath,
+        receiptPath,
+        ownership,
+        options,
+        freshOwnership: () => new PrivateApiArtifactOwnership(options),
+        setVolume: (uuid: string | undefined) => { volumeUuid = uuid; },
+        setUnavailableParent: (parentPath: string) => { unavailableParent = parentPath; },
+        resolverScopes: () => resolverScopes,
+        readReceipt: () => JSON.parse(fs.readFileSync(receiptPath, "utf8")) as PrivateApiOwnershipReceipt,
+        writeReceipt: (receipt: PrivateApiOwnershipReceipt) => {
+            fs.writeFileSync(receiptPath, serializePrivateApiOwnershipReceipt(receipt), { mode: 0o600 });
+        }
+    };
+}
+
+function withDifferentDev(identity: PrivateApiArtifactIdentity): PrivateApiArtifactIdentity {
+    return { ...identity, dev: (BigInt(identity.dev) + 1n).toString(10) };
+}
+
+function withoutVolume(identity: PrivateApiArtifactIdentity): PrivateApiArtifactIdentity {
+    const { volumeUuid: _volumeUuid, ...legacy } = identity;
+    return legacy;
+}
+
+test("v2 ownership recovers the same volume after its transient device number changes", async t => {
+    const fixture = await createFixture(t);
+    const receipt = fixture.readReceipt();
+    assert.equal(receipt.version, 2);
+    assert.equal(receipt.socket.volumeUuid, VOLUME_A);
+    fixture.writeReceipt({
+        ...receipt,
+        socket: withDifferentDev(receipt.socket),
+        handshake: { ...withDifferentDev(receipt.handshake!), sha256: receipt.handshake!.sha256 }
+    });
+    const before = fixture.resolverScopes();
+    fixture.freshOwnership().prepareForStart();
+    assert.equal(fixture.resolverScopes(), before + 1, "one fresh resolver scopes the whole cleanup");
+    assert.equal(fs.existsSync(fixture.socketPath), false);
+    assert.equal(fs.existsSync(fixture.handshakeFilePath), false);
+    assert.equal(fs.existsSync(fixture.receiptPath), false);
+});
+
+test("a different volume preserves both shared artifacts and their ownership receipt", async t => {
+    const fixture = await createFixture(t);
+    const receiptBytes = fs.readFileSync(fixture.receiptPath, "utf8");
+    fixture.setVolume(VOLUME_B);
+    const fresh = fixture.freshOwnership();
+    assert.throws(() => fresh.prepareForStart(), PrivateApiArtifactOwnershipConflictError);
+    assert.throws(() => fresh.removeOwnedArtifacts(), PrivateApiArtifactCleanupError);
+    assert.equal(fs.lstatSync(fixture.socketPath).isSocket(), true);
+    assert.equal(fs.readFileSync(fixture.handshakeFilePath, "utf8"), HANDSHAKE);
+    assert.equal(fs.readFileSync(fixture.receiptPath, "utf8"), receiptBytes);
+});
+
+test("changed handshake metadata or bytes cannot authorize cleanup or receipt loss", async t => {
+    for (const change of ["replacement", "same-size-bytes"] as const) {
+        await t.test(change, async child => {
+            const fixture = await createFixture(child);
+            const receiptBytes = fs.readFileSync(fixture.receiptPath, "utf8");
+            if (change === "replacement") {
+                const replacementPath = path.join(fixture.root, "replacement");
+                fs.writeFileSync(replacementPath, HANDSHAKE, { mode: 0o600 });
+                fs.renameSync(replacementPath, fixture.handshakeFilePath);
+            } else {
+                fs.writeFileSync(fixture.handshakeFilePath, '{"secret":"b"}\n');
+            }
+            const changedBytes = fs.readFileSync(fixture.handshakeFilePath, "utf8");
+            const fresh = fixture.freshOwnership();
+            assert.throws(() => fresh.prepareForStart(), PrivateApiArtifactOwnershipConflictError);
+            assert.throws(() => fresh.removeOwnedArtifacts(), PrivateApiArtifactCleanupError);
+            assert.equal(fs.lstatSync(fixture.socketPath).isSocket(), true);
+            assert.equal(fs.readFileSync(fixture.handshakeFilePath, "utf8"), changedBytes);
+            assert.equal(fs.readFileSync(fixture.receiptPath, "utf8"), receiptBytes);
+        });
+    }
+});
+
+test("unavailable volume identity fails closed for cleanup and new ownership publication", async t => {
+    const fixture = await createFixture(t);
+    const receiptBytes = fs.readFileSync(fixture.receiptPath, "utf8");
+    const publicationScopes = fixture.resolverScopes();
+    assert.equal(fixture.ownership.ownsListeningSocket(), true);
+    fixture.setVolume(undefined);
+    assert.equal(fixture.ownership.ownsListeningSocket(), true, "live ownership does not need a volume probe");
+    assert.equal(fixture.resolverScopes(), publicationScopes, "health checks never create a volume resolver");
+    const fresh = fixture.freshOwnership();
+    assert.throws(() => fresh.prepareForStart(), PrivateApiArtifactOwnershipConflictError);
+    assert.throws(() => fresh.removeOwnedArtifacts(), PrivateApiArtifactCleanupError);
+    assert.equal(fs.lstatSync(fixture.socketPath).isSocket(), true);
+    assert.equal(fs.readFileSync(fixture.handshakeFilePath, "utf8"), HANDSHAKE);
+    assert.equal(fs.readFileSync(fixture.receiptPath, "utf8"), receiptBytes);
+
+    const unpublished = await createFixture(t, "none");
+    unpublished.setVolume(undefined);
+    assert.throws(() => unpublished.ownership.publishSocketOwnership(), /volume identity is unavailable/u);
+    assert.equal(fs.existsSync(unpublished.receiptPath), false);
+    assert.equal(fs.existsSync(unpublished.handshakeFilePath), false);
+
+    const socketOnly = await createFixture(t, "socket");
+    const socketReceiptBytes = fs.readFileSync(socketOnly.receiptPath, "utf8");
+    socketOnly.setUnavailableParent(path.dirname(socketOnly.handshakeFilePath));
+    assert.throws(() => socketOnly.ownership.publishHandshake(HANDSHAKE), /volume identity is unavailable/u);
+    assert.equal(fs.existsSync(socketOnly.handshakeFilePath), false, "volume preflight occurs before writing");
+    assert.equal(fs.readFileSync(socketOnly.receiptPath, "utf8"), socketReceiptBytes);
+});
+
+test("a replacement socket fails the live identity check without a volume probe", async t => {
+    const fixture = await createFixture(t);
+    const replacementPath = path.join(fixture.root, "replacement");
+    const replacement = net.createServer();
+    t.after(async () => {
+        if (replacement.listening) await new Promise<void>(resolve => replacement.close(() => resolve()));
+    });
+    await new Promise<void>((resolve, reject) => {
+        replacement.once("error", reject);
+        replacement.listen(replacementPath, () => {
+            replacement.removeListener("error", reject);
+            resolve();
+        });
+    });
+    fs.chmodSync(replacementPath, 0o600);
+    fs.renameSync(replacementPath, fixture.socketPath);
+    const publicationScopes = fixture.resolverScopes();
+    assert.equal(fixture.ownership.ownsListeningSocket(), false);
+    assert.equal(fixture.resolverScopes(), publicationScopes, "replacement checks do not create a resolver");
+});
+
+test("legacy v1 ownership requires the same device number even when a UUID is available", async t => {
+    for (const changedDev of [false, true]) {
+        await t.test(changedDev ? "changed device retained" : "same device cleaned", async child => {
+            const fixture = await createFixture(child);
+            const receipt = fixture.readReceipt();
+            const socket = withoutVolume(receipt.socket);
+            const handshake = withoutVolume(receipt.handshake!);
+            fixture.writeReceipt({
+                version: 1,
+                role: receipt.role,
+                socket: changedDev ? withDifferentDev(socket) : socket,
+                handshake: {
+                    ...(changedDev ? withDifferentDev(handshake) : handshake),
+                    sha256: receipt.handshake!.sha256
+                }
+            });
+            const receiptBytes = fs.readFileSync(fixture.receiptPath, "utf8");
+            const fresh = fixture.freshOwnership();
+            if (changedDev) {
+                assert.throws(() => fresh.prepareForStart(), PrivateApiArtifactOwnershipConflictError);
+                assert.throws(() => fresh.removeOwnedArtifacts(), PrivateApiArtifactCleanupError);
+                assert.equal(fs.readFileSync(fixture.receiptPath, "utf8"), receiptBytes);
+                assert.equal(fs.lstatSync(fixture.socketPath).isSocket(), true);
+                assert.equal(fs.readFileSync(fixture.handshakeFilePath, "utf8"), HANDSHAKE);
+            } else {
+                // UUID availability is not a requirement for strict same-device legacy cleanup.
+                fixture.setVolume(undefined);
+                fresh.prepareForStart();
+                assert.equal(fs.existsSync(fixture.receiptPath), false);
+                assert.equal(fs.existsSync(fixture.socketPath), false);
+                assert.equal(fs.existsSync(fixture.handshakeFilePath), false);
+            }
+        });
+    }
+});
+
+test("a socket-only receipt cannot be cleared while an unreceipted handshake exists", async t => {
+    const fixture = await createFixture(t, "socket");
+    const receiptBytes = fs.readFileSync(fixture.receiptPath, "utf8");
+    fs.writeFileSync(fixture.handshakeFilePath, HANDSHAKE, { mode: 0o600 });
+    assert.throws(() => fixture.ownership.removeOwnedArtifacts(), PrivateApiArtifactCleanupError);
+    assert.equal(fs.readFileSync(fixture.receiptPath, "utf8"), receiptBytes);
+    assert.equal(fs.lstatSync(fixture.socketPath).isSocket(), true);
+    assert.equal(fs.readFileSync(fixture.handshakeFilePath, "utf8"), HANDSHAKE);
+});

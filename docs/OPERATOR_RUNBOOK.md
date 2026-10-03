@@ -31,7 +31,8 @@ The signed native manifest pins that file's reviewed source and binary identity,
 verification rejects every other Private API payload. On Apple Silicon macOS 26 or later with SIP
 fully disabled, Electron may hand the exact verified path and digest to one daemon-owned injector and
 socket for separately gated availability, read-only account status, vetted send-from-alias change,
-one-to-one new-chat, existing-chat JPEG/PNG/PDF and M4A upload, optional captions, classic part-zero
+one-to-one new-chat, existing-chat unstyled one-to-one text with exact message-ID acknowledgement,
+JPEG/PNG/PDF and M4A upload, optional captions, classic part-zero
 reactions, exact-part-zero plain-text replies, one-time bounded scheduled attachments, generated
 contact cards, typing, read/unread state, recent part-zero edit/unsend, allowlisted effects, bounded
 formatted messages and group mentions, exact-group rename/photo/participant/leave actions, and exact
@@ -39,19 +40,68 @@ whole-message deletion from Mac history. Every slice has its own live gate. On m
 runtime additionally fails
 closed unless `kern.bootargs` exactly matches the complete owner-approved string recorded below. The
 current repository artifact is signed helper SHA-256
-`0bc83bca0fc4e151d75ebe8e8f900762d013b7a5f4e45ea70232f7c252ad2c12` from source revision
-`859636d6c9c6a1da42946e837705c5dbd2147f8d`. Its source, validator, build, signature, manifest, and
-repository-admission checks passed, and the formatted-message and whole-message remote-delete
-production source gates are enabled. Package verification is a separate byte-identity check; the
-replacement is not installed, loaded, or live-tested. The preceding 2026-09-28 locally verified package contains revision `6ac7253...` with
-signed SHA-256 `a879c7eda40d28131f9b2d397fd8b4019a346f7772c741aa032d2bf83ed7492c`. That earlier package is
-installed in `/Applications/Gator.app`; its signature, launch, and loopback liveness check passed, and
-the prior app and stopped state are retained under
-`~/Library/Application Support/gator-state-backups/post01-messages-20260928.C6Q5ar/`. The helper's
-runtime load and live feature checks for that installed artifact remain pending because current
-`kern.bootargs` omits the required
-AMFI activation argument. That earlier package success must not be cited as evidence for the new
-artifact or any live mutation. The FaceTime helper and all historical helper binaries remain excluded.
+`4e7a8f51ca22cd3b6c8c6b9af26db0e24f4e31cf9d262a119fcad17895a490f3` from source revision
+`49514a1c4b4b1b273c0a3eab3bb329e8ed769465`. It adds only the fixed narrow unstyled-text command
+for a proven existing one-to-one iMessage chat. It returns the actual native object's canonical UUID
+after one dispatch, rather than guessing identity from message text or timing. The explicit server
+route does not redirect AppleScript requests. Unknown dispatch outcomes have durable nonexpiring
+tombstones and must not be retried or routed through another transport. Success receipts expire after
+90 days; that expiry is not permission to resend stale interrupted phone work. Source review,
+Messages-only build, Apple Development signature verification, 200 existing helper validation checks,
+23 relevant selectors, 12 focused existing admission checks, 7 focused server checks, and
+server/protocol typechecks passed. The local Gator 2.0.15 package built at
+`2026-09-30T00:06:23Z` from base `75537204...` with `sourceDirty: true` passed full package and
+strict app-signature verification. Its manifest SHA-256 is
+`a445cc69e1f08b76e4e702aaec3eea1218063a10452563c2e6a04633907e0d3e`.
+The package is now installed in `/Applications/Gator.app`; its strict app seal passed and all
+486 copied files/links matched the package's bytes, file modes, and link targets. The previous app
+and stopped whole-state backup are recoverably preserved together under
+`/Users/munkle/Library/Application Support/gator-state-backups/plain-identity-20260929.SNAbYhzN`;
+all nine copied SQLite stores passed immutable read-only `quick_check`. Fresh Messages authenticated
+the new helper, and refreshed injector/availability-helper health is HEALTHY. Local/public ping
+returned HTTP 200; overall readiness remains NOT READY because of separate degraded/unhealthy RCS
+state. No AMFI change, reinjection, or new credential was needed. The matching physical Samsung
+ordinary-send/cold-reopen/Unsend check remains open. The installed Play 0.1.58 / code 79 has no new
+client path, and its signing certificate differs from the local bundle's upload certificate; do not
+uninstall it or erase its data
+to work around that mismatch. This is not clean-release or matching-device acceptance.
+
+The preceding Unsend checkpoint used signed helper SHA-256
+`6b76db925eba8678e21cd626625530d9d959e543d94150818030702c23ef4e16` from source revision
+`c4741a5b84db6de8b67902b47d53fab72b7f9b26`. Source review, the Messages-only build, Apple
+Development signature, and admission review passed. The existing validator passed 186 checks with
+zero failures and both new runtime selectors resolved. The replacement fixes narrow Unsend's
+macOS 27 history guard, requiring zero previous edits and an unedited-part flag; all other guards and
+single-dispatch/non-retryable outcome semantics remain unchanged. Release diagnostics contain only
+constant stage/outcome strings. Local Gator package verification and installation in
+`/Applications/Gator.app` passed for these exact bytes. Strict app-signature verification passed;
+all 893 installed files matched the package, with manifest SHA-256
+`8e76138f86dfb9636f04054c9ae9110329de981a731c8fc7c13cbf9b9363c849`. The local Gator 2.0.15
+package was built at `2026-09-29T21:07:29Z` from server base
+`75537204bfe72da8740ad09544d9dc156bc77017`, truthfully recording `sourceDirty: true`, with
+Node 24.19.0, npm 11.19.0, and Electron 42.10.1. Fresh Messages loaded and authenticated the helper;
+the injector and availability-helper health reporters were healthy. Local/public ping returned HTTP
+200, but overall readiness at this replacement checkpoint was NOT READY because of unrelated
+degraded/unhealthy RCS readiness. At that original checkpoint the fresh Mac/Samsung Unsend check
+had not run. The later server-only correction build at `2026-09-29T21:28:26Z` with the same helper
+passed exact part-zero Unsend and cold-reopen acceptance, as recorded in the root post-remediation
+plan. Those later results are not live acceptance of the new `49514a1...` artifact.
+
+The replaced app and its stopped whole-state backup are recoverably preserved together under
+`/Users/munkle/Library/Application Support/gator-state-backups/unsend-20260929.1o3wAN1Q`.
+All nine inventoried SQLite databases, including `Shared Dictionary/db`, returned `quick_check: ok`.
+
+The preceding `859636d...` artifact, signed SHA-256
+`0bc83bca0fc4e151d75ebe8e8f900762d013b7a5f4e45ea70232f7c252ad2c12`, was previously installed
+in `/Applications/Gator.app` and passed package/signature checks and authenticated helper loading.
+Its local Mac/Samsung Play v79 checks accepted edit, effects, formatted server sync, whole-message
+deletion, and current-location delivery/rendering; Unsend was rejected before dispatch. The
+[dated device checkpoint](../POST_REMEDIATION_PLAN_2026-09-18.md) records the applicable build and
+evidence. These historical passes are not live acceptance of the new replacement; the new installation
+and loading were checked independently above.
+The earlier 2026-09-28 app and stopped-state backup remains recoverable under
+`~/Library/Application Support/gator-state-backups/post01-messages-20260928.C6Q5ar/`.
+The FaceTime helper and all historical helper binaries remain excluded.
 The generic Messages mutation transport, unlisted helper mutations and event consumers, and the public
 reinjection operation stay disconnected.
 
@@ -94,7 +144,8 @@ certificates, and authenticates the app seal again after resource inspection. Ru
 transformed bytes only through the complete record; merely changing the helper or self-asserting
 matching certificate text still fails closed. No real Developer-ID package was built for this
 checkpoint, so signing, notarization, clean installation, helper admission/handshake, and Current
-Location remain mandatory release/device proof. Do not treat the local ad-hoc package or host mocks
+Location on that release candidate remain mandatory release proof. Do not treat the selected local
+Play v79 checks, local ad-hoc package, or host mocks
 as that proof.
 
 Gator never changes SIP, AMFI, or library validation itself. This owner-approved single-user host has
@@ -169,7 +220,7 @@ or entitlement.
 | Gator message archive           | The optional archive described in [MESSAGE_BACKUP.md](MESSAGE_BACKUP.md) contains snapshots, JSON exports, and copied attachments. It is not an application-state backup and has no in-app restore.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
 | Logs                            | In a packaged app, use **Debug & Logs → Manage → Open Log Location** to locate the rolling `bbd.log` files. They are separate from the application-state directory and receive their own best-effort exclusion.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
 | Imported Find My keys           | New imports live under `~/Library/Application Support/gator-server/FindMyKeys`, inside Gator's owner-only state root. The former `bluebubbles-server/FindMyKeys` location is a shared BlueBubbles compatibility path: Gator neither imports from nor deletes it automatically.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
-| Narrow Private API state        | Gator may inject one exact reviewed Messages helper only for separately gated availability, account status, vetted send-from-alias change, one-to-one new-chat, existing-chat JPEG/PNG/PDF and M4A voice upload, optional captions, classic reactions, exact-part-zero plain-text replies, one-time scheduled attachments, generated contact cards, typing, read/unread state, recent part-zero edit/unsend, allowlisted effects, bounded formatted messages and group mentions, exact-group rename/photo/participant/leave actions, and exact whole-message deletion from Mac history. Format-specific behavior and each mutation require their matching live capabilities. The reply path passed local packaged-Mac and physical-Samsung development-client acceptance on 2026-09-25 with one send and no retry; the phone showed the quoted original and Delivered. The current `859636d...` artifact and its formatted-message and remote-delete gates are repository-admitted; it is not installed, loaded, or live-tested. Broad or unlisted Messages mutations, helper events, FaceTime, historical helpers, and public reinjection remain disabled. Role receipts live under Gator's private state, and attachment staging remains isolated under the exact `bluebubbles-helper/uploads/gator-server` child. |
+| Narrow Private API state        | Gator may inject one exact reviewed Messages helper only for separately gated availability, account status, vetted send-from-alias change, one-to-one new-chat, existing-chat unstyled text with exact canonical message-ID acknowledgement, JPEG/PNG/PDF and M4A voice upload, optional captions, classic reactions, exact-part-zero plain-text replies, one-time scheduled attachments, generated contact cards, typing, read/unread state, recent part-zero edit/unsend, allowlisted effects, bounded formatted messages and group mentions, exact-group rename/photo/participant/leave actions, and exact whole-message deletion from Mac history. Format-specific behavior and each mutation require their matching live capabilities. The reply path passed local packaged-Mac and physical-Samsung development-client acceptance on 2026-09-25 with one send and no retry; the phone showed the quoted original and Delivered. The preceding `859636d...` artifact passed selected historical local Mac/Samsung Play v79 checks. The preceding `c4741a5...` build passed scoped Unsend and cold-reopen acceptance. The current `49514a1...` plain-text identity artifact passed source/build/signature/admission/package review, installation, and authenticated loading; its matching phone send/reopen acceptance remains open. Broad or unlisted Messages mutations, helper events, FaceTime, historical helpers, and public reinjection remain disabled. Role receipts live under Gator's private state, and attachment staging remains isolated under the exact `bluebubbles-helper/uploads/gator-server` child. |
 
 Attachment staging remains isolated under the exact `bluebubbles-helper/uploads/gator-server` child.
 
@@ -1419,8 +1470,10 @@ settings on the default branch:
 4. If the GitHub plan does not permit private-repository branch/ruleset or environment protections,
    keep publishing disabled. Do not substitute an unenforced status badge or a local run.
 
-Freeze the candidate before running the merge boundary. Stop every editor, agent, watcher, and other
-process that can write source; then capture both the exact commit and the complete dirty-state record
+Freeze the candidate before running the merge boundary. Prefer a dedicated review worktree, as
+exercised for FP-002 on 2026-10-02; other sessions may keep working in their original checkout.
+Stop every editor, agent, watcher, and other process that can write the candidate's source;
+then capture both the exact commit and the complete dirty-state record
 outside the checkout. After the final command, capture them again. A changed commit or any status
 difference invalidates the entire run even when every command printed green; do not splice results
 from before and after a source change.
@@ -1437,9 +1490,12 @@ git status --porcelain=v1 --untracked-files=all > "$candidate_evidence_dir/statu
 cmp "$candidate_evidence_dir/status.before" "$candidate_evidence_dir/status.after"
 ```
 
-Preserve the candidate SHA and both status files with the verification record. Do not describe a run
-against the present uncommitted remediation tree as frozen merely because its status stayed stable;
-FP-002 still requires a reviewed, committed candidate containing every replacement file.
+Preserve the candidate SHA and both status files with the verification record. Start clean and also
+compare a content inventory before and after the run: unchanged dirty-status letters alone do not
+prove unchanged file contents. Any candidate source edit invalidates the run. FP-002 now preserves
+the reviewed source in local `review/fp-002-20261002`; resolve its exact current SHA before testing.
+Its changed-file lint used existing dependency links, not a clean dependency installation or the
+FP-003 aggregate gate. Use candidate-local dependencies for that later gate.
 
 ```bash
 nvm use

@@ -11,6 +11,9 @@ export { STATS_RANGES } from "./v1/statistics";
 export * from "./v1/pushEncryption";
 export {
     FCM_PUSH_ENCRYPTION_TYPE,
+    MESSAGE_ATTRIBUTED_BODY_MAX_RUNS,
+    MESSAGE_ATTRIBUTED_BODY_MAX_UTF8_BYTES,
+    MESSAGE_ATTRIBUTED_BODY_STYLE_KEYS,
     MESSAGE_PART_ATTACHMENT_GUID_MAX_UTF8_BYTES,
     MESSAGE_PART_INDEX_MAX,
     MESSAGE_PART_TOPOLOGY_MAX_OWNERSHIP,
@@ -25,6 +28,7 @@ export {
 } from "./v1/entities";
 export type {
     MessageV1,
+    MessageAttributedBodyV1,
     MessagePartKindV1,
     MessagePartTopologyV1,
     MessageDeletedV1,

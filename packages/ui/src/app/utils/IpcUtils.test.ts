@@ -125,7 +125,10 @@ describe("IpcUtils typed shell wrappers", () => {
         ["restartServices", "hot-restart"],
         ["fullRestart", "full-restart"],
         ["openFullDiskPrefs", "open-fulldisk-preferences"],
-        ["openAccessibilityPrefs", "open-accessibility-preferences"]
+        ["openAccessibilityPrefs", "open-accessibility-preferences"],
+        ["openContactsPrefs", "open-contacts-preferences"],
+        ["openAutomationPrefs", "open-automation-preferences"],
+        ["openNotificationPrefs", "open-notification-preferences"]
     ] as const)("%s uses the shell action's void result contract", async (name, channel) => {
         invokeMock.mockResolvedValue("IGNORED");
 

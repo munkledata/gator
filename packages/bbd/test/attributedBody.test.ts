@@ -1,6 +1,130 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { attributedBodyText } from "../src/data/imessage/attributedBody";
+import { NSAttributedString, Unarchiver } from "@parseaple/typedstream";
+import { MessageAttributedBodySchema } from "@bluebubbles/admin-contract";
+import {
+    MESSAGE_ATTRIBUTED_BODY_MAX_RUNS,
+    MESSAGE_ATTRIBUTED_BODY_MAX_UTF8_BYTES,
+    MESSAGE_ATTRIBUTED_BODY_STYLE_KEYS
+} from "@bluebubbles/protocol";
+import {
+    attributedBodyText,
+    decodeAttributedBodyFormatting,
+    MESSAGE_METADATA_BLOB_MAX_BYTES
+} from "../src/data/imessage/attributedBody";
+import { serializeMessage } from "../src/serialize/messageSerializer";
+
+// Synthetic Foundation NSArchiver fixture: four styles over `A😀bold`, then a zero-valued style
+// and a plain tail. Unknown, mention, and attachment attributes are deliberately present to prove
+// their values do not cross the wire. No fixture was copied from a real user's conversation.
+const FORMATTED_BLOB = Buffer.from(
+    "BAtzdHJlYW10eXBlZIHoA4QBQISEhBlOU011dGFibGVBdHRyaWJ1dGVkU3RyaW5nAISEEk5TQXR0cmlidXRlZFN0cmluZwCEhAhOU09iamVjdACFkoSEhA9OU011dGFibGVTdHJpbmcBhIQITlNTdHJpbmcBlYQBKxNB8J+YgGJvbGQgcGxhaW4gZW5khoQCaUkBB5KEhIQMTlNEaWN0aW9uYXJ5AJWEAWkIkoSYmCNfX2tJTVRleHRTdHJpa2V0aHJvdWdoQXR0cmlidXRlTmFtZYaShISECE5TTnVtYmVyAISEB05TVmFsdWUAlYQBKoSEAXGfAYaShJiYHF9fa0lNTWVudGlvbkNvbmZpcm1lZE1lbnRpb26GkoSYmA9QUklWQVRFX01FTlRJT06GkoSYmAx1bmtub3duLXBhdGiGkoSYmBgvcHJpdmF0ZS9hdHRhY2htZW50L2ZpbGWGkoSYmBxfX2tJTVRleHRJdGFsaWNBdHRyaWJ1dGVOYW1lhpKckoSYmCJfX2tJTUZpbGVUcmFuc2ZlckdVSURBdHRyaWJ1dGVOYW1lhpKEmJgXUFJJVkFURV9BVFRBQ0hNRU5UX0dVSUSGkoSYmBpfX2tJTVRleHRCb2xkQXR0cmlidXRlTmFtZYaSnJKEmJgdX19rSU1NZXNzYWdlUGFydEF0dHJpYnV0ZU5hbWWGkoSdnp+fAIaShJiYH19fa0lNVGV4dFVuZGVybGluZUF0dHJpYnV0ZU5hbWWGkpyGmQIGkoSamwGSp5KphpkDBJKEmpsAhoY=",
+    "base64"
+);
+
+test("four-style attributed body survives serialization using bounded client runs and drops unknown attributes", () => {
+    const projected = decodeAttributedBodyFormatting(FORMATTED_BLOB);
+    assert.deepEqual(projected, [
+        {
+            string: "A😀bold plain end",
+            runs: [
+                {
+                    range: [0, 7],
+                    attributes: Object.fromEntries(MESSAGE_ATTRIBUTED_BODY_STYLE_KEYS.map(key => [key, 1]))
+                },
+                { range: [7, 6], attributes: {} },
+                { range: [13, 4], attributes: {} }
+            ]
+        }
+    ]);
+    assert.deepEqual(MessageAttributedBodySchema.parse(projected), projected);
+    const message = serializeMessage({ guid: "formatted", text: "A😀bold plain end", attributedBody: FORMATTED_BLOB });
+    assert.deepEqual(message.attributedBody, projected);
+    assert.doesNotMatch(JSON.stringify(message.attributedBody), /PRIVATE_|unknown-path|\/private\/attachment/);
+});
+
+test("formatted body is omitted for plain, malformed, oversized, and retraction-evidenced messages", () => {
+    assert.equal(decodeAttributedBodyFormatting(EDITED_BLOB), null);
+    assert.equal(decodeAttributedBodyFormatting(Buffer.from(MESSAGE_ATTRIBUTED_BODY_STYLE_KEYS[0])), null);
+    assert.equal(decodeAttributedBodyFormatting(Buffer.alloc(MESSAGE_METADATA_BLOB_MAX_BYTES + 1)), null);
+    for (const row of [
+        { text: "plain" },
+        { attributedBody: EDITED_BLOB },
+        { attributedBody: FORMATTED_BLOB, date_retracted: 1 },
+        {
+            attributedBody: FORMATTED_BLOB,
+            message_summary_info: Buffer.from(
+                "YnBsaXN0MDDRAQJScnChAxAACAsOEAAAAAAAAAEBAAAAAAAAAAQAAAAAAAAAAAAAAAAAAAAS",
+                "base64"
+            )
+        },
+        { attributedBody: FORMATTED_BLOB, message_summary_info: Buffer.from("ambiguous summary") }
+    ]) {
+        assert.equal("attributedBody" in serializeMessage({ guid: "g", ...row }), false);
+    }
+});
+
+test("formatted projection rejects unsafe ranges and decoded limits, and removes inline placeholders", t => {
+    const attributes = { __kIMTextBoldAttributeName: 1 };
+    let body = new NSAttributedString("A😀B", [{ range: [0, 4], attributes }]);
+    t.mock.method(Unarchiver, "open", () => ({ decodeAll: () => [body] }));
+    const blob = Buffer.from(MESSAGE_ATTRIBUTED_BODY_STYLE_KEYS[0]);
+    for (const ranges of [
+        [
+            [0, 2],
+            [2, 2]
+        ], // Splits the emoji's surrogate pair.
+        [
+            [0, 1],
+            [2, 2]
+        ], // Gap.
+        [
+            [0, 3],
+            [2, 2]
+        ], // Overlap.
+        [[0, 5]],
+        [[0, 0]],
+        [[0, 3]],
+        [[0, 1.5]]
+    ]) {
+        body = new NSAttributedString(
+            "A😀B",
+            ranges.map(range => ({ range, attributes }))
+        );
+        assert.equal(decodeAttributedBodyFormatting(blob), null);
+        assert.equal(
+            MessageAttributedBodySchema.safeParse([
+                { string: "A😀B", runs: ranges.map(range => ({ range, attributes })) }
+            ]).success,
+            false
+        );
+    }
+    body = new NSAttributedString("😀".repeat(MESSAGE_ATTRIBUTED_BODY_MAX_UTF8_BYTES / 4 + 1), [
+        { range: [0, MESSAGE_ATTRIBUTED_BODY_MAX_UTF8_BYTES / 2 + 2], attributes }
+    ]);
+    assert.equal(decodeAttributedBodyFormatting(blob), null);
+    body = new NSAttributedString(
+        "a".repeat(MESSAGE_ATTRIBUTED_BODY_MAX_RUNS + 1),
+        Array.from({ length: MESSAGE_ATTRIBUTED_BODY_MAX_RUNS + 1 }, (_, index) => ({ range: [index, 1], attributes }))
+    );
+    assert.equal(decodeAttributedBodyFormatting(blob), null);
+    body = new NSAttributedString("a\uFFFCb", [
+        { range: [0, 1], attributes },
+        { range: [1, 1], attributes: { __kIMFileTransferGUIDAttributeName: "never-emitted" } },
+        { range: [2, 1], attributes: {} }
+    ]);
+    const projected = decodeAttributedBodyFormatting(blob);
+    assert.deepEqual(projected, [
+        {
+            string: "ab",
+            runs: [
+                { range: [0, 1], attributes },
+                { range: [1, 1], attributes: {} }
+            ]
+        }
+    ]);
+    assert.deepEqual(MessageAttributedBodySchema.parse(projected), projected);
+});
 
 // A real chat.db `attributedBody` typedstream blob from an EDITED iMessage (the `text` column was
 // empty). The edited body — with a multi-byte "ë" — lives only in here.

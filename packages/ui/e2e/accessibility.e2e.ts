@@ -125,10 +125,13 @@ const ROUTE_KEYBOARD_TARGETS = {
         "input:Hide Dock Icon",
         "switch:Automatically back up messages and attachments",
         "button:Refresh macOS permissions",
-        "button:How to fix Full Disk Access",
         "button:Open Full Disk Access settings",
-        "button:How to fix Accessibility",
         "button:Open Accessibility settings",
+        "button:Open Contacts settings",
+        "button:Open Automation settings",
+        "button:Open Notifications settings",
+        "button:How to fix Full Disk Access",
+        "button:How to fix Accessibility",
         "button:How to fix Contacts",
         "button:Refresh attachment cache information",
         "button:Clear attachment cache",
@@ -534,14 +537,23 @@ test("Settings runtime, host, and destructive actions produce observable keyboar
 
     const hostActions = [
         ["Open Full Disk Access settings", "Enter"],
-        ["Open Accessibility settings", "Space"]
+        ["Open Accessibility settings", "Space"],
+        ["Open Contacts settings", "Enter"],
+        ["Open Automation settings", "Space"],
+        ["Open Notifications settings", "Enter"]
     ] as const;
     for (const [name, key] of hostActions) {
         const action = page.getByRole("button", { name });
         await activateWithKeyboard(page, action, key);
         await expect(action).toBeEnabled();
     }
-    expect(await recordedShellChannels(page)).toEqual(["open-fulldisk-preferences", "open-accessibility-preferences"]);
+    expect(await recordedShellChannels(page)).toEqual([
+        "open-fulldisk-preferences",
+        "open-accessibility-preferences",
+        "open-contacts-preferences",
+        "open-automation-preferences",
+        "open-notification-preferences"
+    ]);
 
     for (const [name, key] of [
         ["Reset Tutorial", "Enter"],

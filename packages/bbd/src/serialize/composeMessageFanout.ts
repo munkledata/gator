@@ -2,6 +2,7 @@ import { EventBus } from "../core/bus";
 import { createEventBusDrainService, type Service } from "../core/lifecycle";
 import type { Logger } from "../core/logger";
 import { formatSafeErrorMetadata } from "../core/safeError";
+import type { AttachmentReader } from "../data/imessage/AttachmentReader";
 import type { ChatReader } from "../data/imessage/ChatReader";
 import type { HandleReader } from "../data/imessage/HandleReader";
 import type { DomainEvents } from "../events";
@@ -10,6 +11,7 @@ import { wireMessageFanout, type MessageFanoutEvent } from "./messageFanout";
 export interface MessageFanoutCompositionOptions {
     readonly chatReader: ChatReader;
     readonly handleReader: HandleReader;
+    readonly attachmentReader: AttachmentReader;
     readonly emit: (type: string, dto: unknown) => void;
     readonly webhook: (type: string, dto: unknown) => void | Promise<void>;
     readonly notify: (type: MessageFanoutEvent, dto: unknown) => void | Promise<void>;
@@ -45,7 +47,12 @@ export function composeMessageFanout(
                 Number.isFinite(handleId) && handleId > 0
                     ? options.handleReader.getHandlesByRowIds([handleId]).get(handleId) ?? null
                     : null;
-            return { chats, handle };
+            const guid = row["guid"];
+            const attachments =
+                typeof guid === "string" && guid.length > 0
+                    ? options.attachmentReader.getMessageAttachments(guid)
+                    : [];
+            return { chats, handle, attachments };
         },
         notify: options.notify
     });

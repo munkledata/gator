@@ -103,15 +103,15 @@ const expectedMessagesHelperContract = {
     path: "packages/server/appResources/private-api/macos11/BlueBubblesHelper.dylib",
     product: "BlueBubblesHelper",
     version: "0.0.20",
-    size: 599808,
-    sha256: "0bc83bca0fc4e151d75ebe8e8f900762d013b7a5f4e45ea70232f7c252ad2c12",
+    size: 601520,
+    sha256: "4e7a8f51ca22cd3b6c8c6b9af26db0e24f4e31cf9d262a119fcad17895a490f3",
     architectures: ["arm64e"],
     helperRole: "messages",
     helperProtocolVersion: 3,
     minimumMacOS: "26.0",
     sdk: "27.0",
     installName: "@rpath/BlueBubblesHelper.dylib",
-    machOUuid: "C54106B6-11E2-30AC-9816-DC0FB009779E",
+    machOUuid: "9FE4D0CE-0A7A-3343-AEC2-8A3E5EBF497C",
     packagingPolicy: { allowedTransforms: ["developer-id-resign-v1"] },
     sourceSignature: {
         kind: "apple-development",
@@ -127,14 +127,14 @@ const expectedMessagesHelperContract = {
     provenance: {
         status: "pinned-repository-bundle",
         sourceRepository: "https://github.com/BlueBubblesApp/bluebubbles-helper.git",
-        sourceRevision: "859636d6c9c6a1da42946e837705c5dbd2147f8d",
+        sourceRevision: "49514a1c4b4b1b273c0a3eab3bb329e8ed769465",
         sourceDirectory: "Messages/MacOS-11+",
         sourceBundlePath:
-            "provenance/bluebubbles-helper/bluebubbles-helper-859636d6c9c6a1da42946e837705c5dbd2147f8d.bundle",
-        sourceBundleSha256: "bd715aa663982fe0692a0983103e2454a58f856f23d059734f641481de45dd1e",
-        sourceBinarySize: 599808,
-        sourceBinarySha256: "0bc83bca0fc4e151d75ebe8e8f900762d013b7a5f4e45ea70232f7c252ad2c12",
-        unsignedBuildSha256: "df29c44fa276c7802a06d9971d3ccb066fbd33b2b136fd7172e1dc6f102dafb9",
+            "provenance/bluebubbles-helper/bluebubbles-helper-49514a1c4b4b1b273c0a3eab3bb329e8ed769465.bundle",
+        sourceBundleSha256: "170472340e6e59f77cba24c3e137f33da1f4e18d6ce2ada818f7b6dbe95e325c",
+        sourceBinarySize: 601520,
+        sourceBinarySha256: "4e7a8f51ca22cd3b6c8c6b9af26db0e24f4e31cf9d262a119fcad17895a490f3",
+        unsignedBuildSha256: "708c8be1dadf8b2742301cb2ec45593a199fa176bd8186b5ea2544aefa309a1d",
         buildCommand: messagesHelperBuildCommand,
         buildEnvironment: {
             xcode: "27.0 (27A266a)",
@@ -445,11 +445,7 @@ function manifestViolations(document, { hash = sha256 } = {}) {
                     const bundleDetails = `${bundleCheck.stdout}\n${bundleCheck.stderr}`;
                     if (bundleCheck.status !== 0) {
                         violations.push(`${label}: repository source bundle is invalid`);
-                    } else if (
-                        !bundleDetails.includes(
-                            `${entry.provenance.sourceRevision} refs/heads/master`
-                        )
-                    ) {
+                    } else if (!bundleDetails.includes(`${entry.provenance.sourceRevision} refs/heads/master`)) {
                         violations.push(`${label}: repository source bundle does not contain the reviewed revision`);
                     }
                 }

@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { AdminDashboardOperations } from "@bluebubbles/admin-contract";
+import { AdminDashboardOperations, MessageAttributedBodySchema } from "@bluebubbles/admin-contract";
 import { defineContractOperation, type Operation } from "../Operation";
 import { NotFoundError } from "../execute";
 import type { ChatReader } from "../../data/imessage/ChatReader";
@@ -435,6 +435,7 @@ const ChatMessageBaseSchema = z
         clientAttemptGeneration: z.number().int().min(1).max(RCS_CLIENT_ATTEMPT_GENERATION_MAX).optional(),
         originalROWID: NullableFiniteNumber,
         text: z.string().nullable(),
+        attributedBody: MessageAttributedBodySchema.optional(),
         subject: z.string().nullable(),
         dateCreated: NullableFiniteNumber,
         dateRead: NullableFiniteNumber,
@@ -470,11 +471,17 @@ const ChatMessageBaseSchema = z
 
 function validateMessageContentProjection(message: z.infer<typeof ChatMessageBaseSchema>, ctx: z.RefinementCtx): void {
     validateRcsAttemptCorrelation(message, ctx);
-    const topology = message.messagePartTopology;
-    if (!topology) return;
-
     const retractedParts = message.messageSummaryInfo?.retractedParts ?? [];
     const retractionEvidence = message.dateRetracted !== null || retractedParts.length > 0;
+    if (retractionEvidence && message.attributedBody !== undefined) {
+        ctx.addIssue({
+            code: "custom",
+            path: ["attributedBody"],
+            message: "retracted attributed body must be omitted"
+        });
+    }
+    const topology = message.messagePartTopology;
+    if (!topology) return;
     if (topology.complete) {
         const currentPartIndexes = new Set(topology.currentParts.map(part => part.index));
         const removedPartIndexes = topology.originalPartIndexes.filter(index => !currentPartIndexes.has(index));
@@ -609,11 +616,21 @@ const BoundedSearchMessagesInput = z
 const BoundedSearchChatSchema = ChatSchema.extend({ guid: z.string().min(1) }).strict();
 const BoundedSearchMessageSchema = HydratedMessageBaseSchema.extend({
     guid: z.string().min(1),
-    chats: z.array(BoundedSearchChatSchema).min(1),
+    chatGuid: z.string().min(1),
+    chats: z.array(BoundedSearchChatSchema).length(1),
     handle: HandleSchema.nullable()
 })
     .strict()
-    .superRefine(validateRcsAttemptCorrelation);
+    .superRefine((message, context) => {
+        validateRcsAttemptCorrelation(message, context);
+        if (message.chatGuid !== message.chats[0]?.guid) {
+            context.addIssue({
+                code: z.ZodIssueCode.custom,
+                path: ["chatGuid"],
+                message: "search message and chat routing identity must match"
+            });
+        }
+    });
 const BoundedSearchMessagePageResult = z
     .object({ messages: z.array(BoundedSearchMessageSchema).max(BOUNDED_SEARCH_MESSAGES_LIMIT) })
     .strict();
@@ -1231,6 +1248,7 @@ export function buildReadOperations(deps: ReadOperationDeps): Operation[] {
                         messages: [
                             {
                                 guid: "message-guid-42",
+                                chatGuid: "iMessage;-;+15551234567",
                                 originalROWID: 42,
                                 text: "Meeting at 3",
                                 subject: null,
@@ -1289,19 +1307,29 @@ export function buildReadOperations(deps: ReadOperationDeps): Operation[] {
                 const handlesByRowId = deps.handleReader.getHandlesByRowIds(handleIds);
 
                 return {
-                    messages: messages.map(row => {
-                        const chats = (chatsByMsg.get(Number(row["ROWID"])) ?? []).filter(
+                    messages: messages.flatMap(row => {
+                        // Match ordinary sync/fanout's lowest-ROWID canonical chat. Search emits
+                        // one explicit owner, not every membership, so installed clients cannot
+                        // mistake legitimate multi-chat rows for conflicting routing identities.
+                        const chat = (chatsByMsg.get(Number(row["ROWID"])) ?? []).find(
                             chat => typeof chat["guid"] === "string" && chat["guid"].length > 0
                         );
+                        // A chat may disappear between the search and hydration reads.
+                        if (!chat) return [];
                         const serialized = serializeMessage(row, {
-                            chats,
+                            chats: [chat],
                             handle: handlesByRowId.get(Number(row["handle_id"])) ?? null
                         });
-                        return {
-                            ...serialized,
-                            chats: serialized.chats ?? [],
-                            handle: serialized.handle ?? null
-                        };
+                        const chatGuid = serialized.chats?.[0]?.guid;
+                        if (!chatGuid) return [];
+                        return [
+                            {
+                                ...serialized,
+                                chatGuid,
+                                chats: serialized.chats ?? [],
+                                handle: serialized.handle ?? null
+                            }
+                        ];
                     })
                 };
             }

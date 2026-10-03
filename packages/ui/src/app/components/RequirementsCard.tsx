@@ -98,6 +98,7 @@ interface RequirementsCardProps {
     solutionFallback?: string;
     iconFocusable?: 'false';
     renderAction?: (item: RequirementsCardItem) => React.ReactNode;
+    notice?: React.ReactNode;
 }
 
 export const RequirementsCard = ({
@@ -112,7 +113,8 @@ export const RequirementsCard = ({
     onRefresh,
     solutionFallback,
     iconFocusable,
-    renderAction
+    renderAction,
+    notice
 }: RequirementsCardProps): React.JSX.Element => {
     const regionRef = React.useRef<HTMLDivElement | null>(null);
     const refresh = (): void => {
@@ -127,6 +129,7 @@ export const RequirementsCard = ({
         busy={busy}
         error={error}
         focusRef={regionRef}
+        notice={notice}
         actions={(
             <ActionIcon
                 type='button'

@@ -222,7 +222,8 @@ test("narrow unsend eligibility enforces the two-minute ordinary part-zero envel
             is_audio_message INTEGER DEFAULT 0, item_type INTEGER DEFAULT 0,
             associated_message_guid TEXT, associated_message_type INTEGER DEFAULT 0,
             balloon_bundle_id TEXT, expressive_send_style_id TEXT,
-            thread_originator_guid TEXT, reply_to_guid TEXT, part_count INTEGER DEFAULT 1,
+            thread_originator_guid TEXT, thread_originator_part TEXT,
+            reply_to_guid TEXT, part_count INTEGER DEFAULT 1,
             schedule_type INTEGER DEFAULT 0, schedule_state INTEGER DEFAULT 0
         );
         CREATE TABLE chat_message_join(chat_id INTEGER, message_id INTEGER);
@@ -238,6 +239,14 @@ test("narrow unsend eligibility enforces the two-minute ordinary part-zero envel
     });
     const eligible = () => reader.isMessageEligibleForUnsend("iMessage;-;+15551234567", "message-guid", now);
 
+    assert.equal(eligible(), true);
+    db.prepare("UPDATE message SET reply_to_guid = 'previous-conversation-message' WHERE ROWID = 1").run();
+    assert.equal(eligible(), true, "a non-threaded conversation backreference does not prove a quoted reply");
+    db.prepare("UPDATE message SET thread_originator_guid = 'thread-root' WHERE ROWID = 1").run();
+    assert.equal(eligible(), false, "an actual thread originator rejects unsend");
+    db.prepare("UPDATE message SET thread_originator_guid = NULL, thread_originator_part = '0:0:1' WHERE ROWID = 1").run();
+    assert.equal(eligible(), false, "an orphaned thread-originator part also rejects unsend");
+    db.prepare("UPDATE message SET thread_originator_part = NULL WHERE ROWID = 1").run();
     assert.equal(eligible(), true);
     db.prepare("UPDATE message SET date = ? WHERE ROWID = 1").run(unixMsToAppleNanos(now - 2 * 60_000 - 1));
     assert.equal(eligible(), false);

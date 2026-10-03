@@ -13,7 +13,7 @@ export type MessageFanoutEvent = keyof Pick<
 
 /**
  * Hydration the fanout resolves per live message so the emitted DTO carries the same
- * chat/sender association the sync (query) path does. The raw chat.db row from
+ * chat/sender association and attachment metadata the sync (query) path does. The raw chat.db row from
  * `MessageReader.readSince` projects only message-table columns (no chat join, no handle),
  * so without this the live `new-message`/`updated-message` DTO had no `chats[]`/`handle` —
  * and the app, which routes incoming messages on `chats[0].guid`, couldn't place them in a
@@ -22,6 +22,8 @@ export type MessageFanoutEvent = keyof Pick<
 export interface FanoutHydration {
     chats: Record<string, unknown>[];
     handle: Record<string, unknown> | null;
+    /** Metadata only; serialized attachment DTOs never include the source file path. */
+    attachments?: Record<string, unknown>[];
 }
 
 export interface MessageFanoutDeps {
@@ -32,7 +34,7 @@ export interface MessageFanoutDeps {
     /** Deliver a push notification to registered devices (optional sink). */
     notify?: (type: MessageFanoutEvent, dto: unknown) => void | Promise<void>;
     /**
-     * Resolve the message's chats[] + sender handle from the raw row (by ROWID / handle_id).
+     * Resolve chats[], sender handle, and attachments from the raw row's exact identities.
      * Injected so this module stays free of the chat.db readers. Optional: when absent the
      * DTO omits chats[]/handle exactly as before (back-compat for callers/tests).
      */
@@ -66,7 +68,7 @@ function settleSink(run: () => void | Promise<void>, report: (error: unknown) =>
 
 /**
  * The "serialize once → fan out to sinks" flow, wired live: subscribe the new/updated
- * message domain events, hydrate the raw row's chat association + sender handle, serialize
+ * message domain events, hydrate chat association, sender handle, and attachments, serialize
  * the row to the v1 DTO exactly once (now WITH `chats[]`/`handle`, matching the sync path),
  * attach a top-level `chatGuid` for robustness, then deliver to the Socket.IO sink, the
  * webhook sink, and (optionally) the push-notification sink. The producer (IMessageListener)
@@ -76,7 +78,7 @@ export function wireMessageFanout(bus: EventBus<DomainEvents>, deps: MessageFano
     const handler = (type: "new-message" | "updated-message") => (raw: DomainEvents["new-message"]) => {
         const row = raw ?? {};
 
-        // Hydrate chats[]/handle so the live DTO carries the chat association (audit F1). A
+        // Hydrate the same associations as REST, including newly available attachments on updates. A
         // hydration failure must not drop the event — degrade to an unhydrated DTO and log.
         let extra: MessageExtra | undefined;
         let chatGuid: string | null = null;
@@ -84,6 +86,7 @@ export function wireMessageFanout(bus: EventBus<DomainEvents>, deps: MessageFano
             try {
                 const h = deps.hydrate(row);
                 extra = { chats: h.chats, handle: h.handle };
+                if ("attachments" in h) extra.attachments = h.attachments ?? [];
                 chatGuid = firstChatGuid(h.chats);
             } catch (e) {
                 deps.logger?.error(

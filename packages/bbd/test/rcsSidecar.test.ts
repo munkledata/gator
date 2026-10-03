@@ -40,6 +40,7 @@ function fakeChild(options: { exitOnSignal?: ProcessSignal | null } = {}) {
         args: [] as string[],
         cmd: "",
         env: {} as NodeJS.ProcessEnv,
+        stdio: [] as string[],
         exitOnSignal: options.exitOnSignal === undefined ? ("SIGTERM" as ProcessSignal) : options.exitOnSignal,
         killResults: new Map<ProcessSignal, boolean>(),
         killErrors: new Map<ProcessSignal, unknown>()
@@ -108,6 +109,7 @@ function makeService(
             fc.state.cmd = cmd;
             fc.state.args = args;
             fc.state.env = opts.env;
+            fc.state.stdio = opts.stdio;
             return fc.child;
         },
         statusProbe: async () => status,
@@ -129,6 +131,8 @@ test("rcs sidecar spawns the binary with the env contract and exposes port/secre
     assert.equal(t.fc.state.env.BBD_RCS_SESSION_FILE, "/tmp/rcs-session.json");
     assert.equal(t.fc.state.env.BBD_RCS_LOG_LEVEL, "info");
     assert.equal(t.fc.state.env.BBD_RCS_PING_MINUTES, "20");
+    assert.equal(t.fc.state.env.BBD_RCS_PARENT_LIFETIME, "stdin-eof");
+    assert.deepEqual(t.fc.state.stdio, ["pipe", "pipe", "pipe"], "stdin remains the parent lifeline");
     assert.ok((t.fc.state.env.BBD_RCS_SECRET ?? "").length > 0, "a per-boot secret is generated");
     assert.equal(t.fc.state.env.HOME, ambientEnvironment.HOME, "ordinary runtime context remains available");
     for (const key of [

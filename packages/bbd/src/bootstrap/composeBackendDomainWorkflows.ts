@@ -47,6 +47,7 @@ export interface BackendDomainWorkflowsOptions {
     captureScheduledMessageTick?: (tick: () => Promise<number>) => void;
     chatReader: MessageFanoutCompositionOptions["chatReader"];
     handleReader: MessageFanoutCompositionOptions["handleReader"];
+    attachmentReader: MessageFanoutCompositionOptions["attachmentReader"];
     webhooks: Pick<WebhookComposition, "operations" | "subscriber">;
     notifications: Pick<NotificationsComposition, "pushMessage">;
     errorReports: Pick<ErrorReportsComposition, "ingestionOperations">;
@@ -107,6 +108,7 @@ export function composeBackendDomainWorkflows(
     const messageFanout = composeMessageFanout({
         chatReader: options.chatReader,
         handleReader: options.handleReader,
+        attachmentReader: options.attachmentReader,
         emit: emitMessagesRead,
         webhook: (type, dto) => options.webhooks.subscriber.onEvent(type, dto),
         notify: options.notifications.pushMessage,

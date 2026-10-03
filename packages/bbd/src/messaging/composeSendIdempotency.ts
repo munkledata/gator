@@ -9,6 +9,7 @@ import {
 import { IdempotencyCache } from "./IdempotencyCache";
 import { isFaceTimeLinkSuccessMarker } from "../private-api/FaceTimeLinkCreator";
 import { isFaceTimeCallStartSuccessMarker } from "../private-api/FaceTimeCallStarter";
+import { isValidIMessageTextAcknowledgement } from "../private-api/IMessageTextSender";
 import { SqliteIdempotencyStore, type IdempotencyReplayValueContext } from "./SqliteIdempotencyStore";
 
 /**
@@ -76,6 +77,12 @@ function isSendReplayValue(value: unknown, context: IdempotencyReplayValueContex
             (guid === undefined || (typeof guid === "string" && guid.length > 0)) &&
             typeof viaPrivateApi === "boolean") ||
         (hasOnly(values, ["guid"]) && typeof guid === "string" && guid.length > 0) ||
+        (hasOnly(values, ["guid", "tempGuid", "viaPrivateApi"]) &&
+            isValidIMessageTextAcknowledgement(guid) &&
+            validTempGuid &&
+            tempGuid === context.key &&
+            guid !== tempGuid &&
+            viaPrivateApi === true) ||
         (hasOnly(values, ["guid", "viaPrivateApi", "attemptGuid"]) &&
             typeof guid === "string" &&
             guid.length > 0 &&

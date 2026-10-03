@@ -52,6 +52,9 @@ const expectedShellChannels = [
     "open-app-location",
     "open-fulldisk-preferences",
     "open-accessibility-preferences",
+    "open-contacts-preferences",
+    "open-automation-preferences",
+    "open-notification-preferences",
     "restart-via-terminal",
     "hot-restart",
     "full-restart",
@@ -108,6 +111,9 @@ const expectedRoutes = [
 test("the pure policy exposes exactly the reviewed closed bridge inventories", () => {
     assert.deepEqual([...shellContract.ADMIN_SHELL_CHANNEL_VALUES], expectedShellChannels);
     assert.deepEqual([...policy.SHELL_CHANNELS], expectedShellChannels);
+    for (const channel of expectedShellChannels.filter(value => value.endsWith("-preferences"))) {
+        assert.equal(shellContract.ADMIN_SHELL_VOID_RESULT_CHANNEL_VALUES.includes(channel), true, channel);
+    }
     assert.deepEqual([...policy.PRIVILEGED_ROUTE_PATTERNS], expectedRoutes);
     assert.equal(new Set(policy.SHELL_CHANNELS).size, expectedShellChannels.length);
     assert.equal("PRIVILEGED_ADMIN_COMMANDS" in policy, false);
@@ -1195,6 +1201,22 @@ test("AST/source guards keep preload closed and server/UI inventories synchroniz
     const traySource = mainSource.slice(mainSource.indexOf("function createTray"), mainSource.indexOf("const stopBackend"));
     assert.match(traySource, /label: "Open Gator"/);
     assert.doesNotMatch(traySource, /Open in Browser|shell\.openExternal\(backendOrigin\)/);
+    assert.match(
+        variableInitializerText(mainSource, "main.ts", "sysPref"),
+        /^\(pane: string\): Promise<void> =>\s*shell\.openExternal\(`x-apple\.systempreferences:com\.apple\.preference\.security\?\$\{pane\}`\)$/
+    );
+    const shellHandlersSource = variableInitializerText(mainSource, "main.ts", "handlers");
+    assert.match(shellHandlersSource, /"open-contacts-preferences": \(\) => sysPref\("Privacy_Contacts"\)/);
+    assert.match(shellHandlersSource, /"open-automation-preferences": \(\) => sysPref\("Privacy_Automation"\)/);
+    assert.match(
+        shellHandlersSource,
+        /"open-notification-preferences": \(\) =>\s*shell\.openExternal\("x-apple\.systempreferences:com\.apple\.preference\.notifications"\)/
+    );
+    const shellHandlerSource = ipcHandlerSource(mainSource, "main.ts", "RENDERER_BRIDGE_CHANNELS.shell");
+    assert.match(
+        shellHandlerSource,
+        /assertTrustedRenderer\(event\);[\s\S]*if \(request\.channel === "open-external"\) \{[\s\S]*\} else if \(request\.data !== undefined\) \{\s*throw new Error\("shell payload denied"\);\s*\}[\s\S]*await confirmPrivilegedCall\(event, call, privacyEraseAuthority\);\s*assertTrustedRenderer\(event\);/
+    );
     const confirmationStart = mainSource.indexOf("async function confirmPrivilegedCall");
     const proxyStart = mainSource.indexOf("async function proxyPrivilegedRequest");
     assert.ok(confirmationStart >= 0 && proxyStart > confirmationStart);
