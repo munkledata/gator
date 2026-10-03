@@ -76,10 +76,22 @@ an ordered restore or another successful scoped snapshot supplies that proof.
 
 Network reads happen outside the database writer. Bounded client transactions apply events and
 their REST continuation together; realtime events use the existing durable incoming queue.
-Restoration payloads and per-message state may commit before a replayable page completes, but a page cannot acknowledge
-unapplied transitions. Repair also checks the captured local write fence before reconciliation,
+Restoration payloads and proven chat ownership may commit before a replayable page completes;
+REST state transitions and the page checkpoint commit together. Replaying an ownerless live restore
+can fill in its proven owner without weakening sequence ordering or clearing a newer deletion.
+A page validates every event, then projects only the last state for each message, retaining any
+consistent known owner. Conflicting owners reject the page before hydration or writes. This prevents
+an intermediate restore from briefly exposing a message whose final state on the page is deleted.
+A page cannot acknowledge unapplied transitions. Repair also checks the captured local write fence before reconciliation,
 so intervening writes cancel the stale attempt. Restart or interrupted repair retries from durable
 state rather than assuming the previous attempt completed.
+
+Foreground synchronization allows up to 1,000 event pages per call; background prerequisite
+recovery allows five. Reaching a limit with more history available preserves the last committed
+checkpoint and reports incomplete recovery instead of success. A later foreground refresh or
+eligible event resumes from that checkpoint. Background recovery does not guarantee an automatic
+retry or perform a full provider snapshot; repair-required authority needs foreground recovery.
+Histories exceeding the foreground limit need another refresh.
 
 ## Retention and operating limits
 

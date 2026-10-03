@@ -1804,12 +1804,34 @@ Done when:
 
 ## POST-02 — Versioned synchronization recovery (updated 2026-10-03)
 
-**Status:** server and matching Gator client implementation in progress under the owner's request
-to implement the longer-term synchronization updates. Focused migration, durable-ledger, restart,
-rollback-witness, authentication, replay, and provider-snapshot checks pass; final integration and
-repository-wide verification are still pending. This supersedes the October 2 design-only status.
+**Status:** implemented in the server and matching Gator client, with source verification complete
+on October 3. Durable delete/restore replay, authenticated checkpoints, rollback detection, explicit
+retention boundaries, and Apple-provider snapshot repair are implemented. Local deletion receipts
+remain protected, and RCS recovery remains additive. This supersedes the October 2 design-only status.
 The [implemented contract and operating limits](docs/SYNCHRONIZATION.md) are the technical reference;
-this section remains the plan home. Production release and physical-phone acceptance remain separate.
+this section remains the plan home. Production release and physical-phone acceptance for this new
+candidate remain pending and coordinated separately; older migration-52 phone evidence does not
+verify the new migration-53 client.
+
+### Verified source candidate
+
+- Server checkpoint `1482ee4595d66965c28228bb1651d43bdc843010`: full `npm run check` passed,
+  including 5,435 JavaScript/TypeScript tests, Go checks, nine Python tests, types, lint, builds,
+  and the UI bundle budget.
+- Client checkpoint `35c446212bd57577a39dde568243b978a222b58b`: the frozen full database-safety
+  suite passed all 115 tests with no skips, including all 14 adversarial groups. The complete
+  two-project Jest run passed 538 suites and 6,670 tests, with two existing suite/test skips.
+  UI coverage passed every configured floor: 88.35% statements, 82.24% branches, 88.69% functions,
+  and 91.32% lines. Types, formatting, lint, migration checks, and inventory reconciliation passed.
+- Actual server responses were accepted by the matching client wire validators. Independent
+  review covered source ownership, replay ordering, migration history, and database-write metadata.
+  Review corrections preserve owners after cache eviction, safely hydrate replayed ownerless
+  restores, retire newly inactive attachments, and project only each message's final state within
+  a page so intermediate restores cannot briefly reveal a finally deleted message.
+
+The automated fixtures use disposable data. They do not establish packaged-Mac, Android SQLCipher,
+process-death, or live-account acceptance for this candidate. Retention duration/automation and
+destructive RCS reconciliation remain the explicit decisions described below.
 
 ### Delete and restore events
 
