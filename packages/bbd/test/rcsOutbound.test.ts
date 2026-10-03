@@ -105,7 +105,7 @@ test("RCS send-error push requires exact messages:write authority and fails clos
                     createdAt: 0
                 }
             ],
-            removeDevice: async () => undefined
+            removeDeviceIfDeliveryTargetMatches: async () => false
         },
         configService: {} as ConfigService,
         initialConfig: config.notifications,

@@ -13,6 +13,8 @@ import {
     type IMessageListenerOptions
 } from "../src/data/imessage/IMessageListener";
 import { FileCursorStore } from "../src/data/imessage/FileCursorStore";
+import { composeReadPath } from "../src/data/imessage/composeReadPath";
+import { ChatDbWatcher } from "../src/data/imessage/watcher";
 import {
     INITIAL_CURSOR,
     MAX_PENDING_SCHEDULED_ROW_IDS,
@@ -239,6 +241,95 @@ test("overlapping polls expose overdue health without changing FIFO cursor or de
         store.releaseSecondSave();
         await Promise.allSettled([firstPoll, secondPoll].filter((poll): poll is Promise<number> => poll !== undefined));
         db.close();
+    }
+});
+
+test("read-path shutdown drains an accepted cursor save before reporting a watcher close failure", async (t) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-read-path-stop-"));
+    const db = seed();
+    const cursorFile = path.join(dir, "cursor.json");
+    const closeError = new Error("synthetic watcher close failure");
+    const listeners: IMessageListener[] = [];
+    const originalInit = IMessageListener.prototype.init;
+    t.mock.method(IMessageListener.prototype, "init", function (this: IMessageListener) {
+        listeners.push(this);
+        return originalInit.call(this);
+    });
+    let releaseSave!: () => void;
+    let markSaveStarted!: () => void;
+    const saveGate = new Promise<void>(resolve => {
+        releaseSave = resolve;
+    });
+    const saveStarted = new Promise<void>(resolve => {
+        markSaveStarted = resolve;
+    });
+    const originalSave = FileCursorStore.prototype.save;
+    t.mock.method(FileCursorStore.prototype, "save", async function (this: FileCursorStore, cursor: Cursor) {
+        markSaveStarted();
+        await saveGate;
+        await originalSave.call(this, cursor);
+    });
+    const originalStop = ChatDbWatcher.prototype.stop;
+    let watcherStops = 0;
+    t.mock.method(ChatDbWatcher.prototype, "stop", function (this: ChatDbWatcher) {
+        originalStop.call(this);
+        watcherStops++;
+        throw closeError;
+    });
+    const bus = new EventBus<DomainEvents>();
+    const delivered: unknown[] = [];
+    bus.on("new-message", message => delivered.push(message));
+    const { service } = composeReadPath({
+        chatDatabaseUnavailable: false,
+        cursorFilePath: cursorFile,
+        messagesDirectory: dir,
+        messageReader: new MessageReader(db, introspectTable(db, "message")),
+        deletedMessageReader: new DeletedMessageReader(db),
+        bus,
+        logger: silent
+    });
+    let poll: Promise<number> | undefined;
+    let stopping: Promise<void> | undefined;
+    try {
+        await service.start();
+        assert.equal(listeners.length, 1);
+        const listener = listeners[0];
+        assert.ok(listener);
+        poll = listener.poll();
+        await saveStarted;
+        assert.equal(delivered.length, 1, "the accepted poll is waiting on cursor persistence after delivery");
+        assert.equal(listener.cursor.lastRowId, 0);
+
+        let stopSettled = false;
+        stopping = Promise.resolve(service.stop!());
+        void stopping.then(
+            () => { stopSettled = true; },
+            () => { stopSettled = true; }
+        );
+        await new Promise<void>(resolve => setImmediate(resolve));
+        assert.equal(watcherStops, 1, "watcher resources are closed before the accepted poll drains");
+        assert.equal(
+            stopSettled,
+            false,
+            "a watcher close failure must not release the accepted poll's drain barrier"
+        );
+        assert.equal(fs.existsSync(cursorFile), false, "the held save has not committed a durable cursor");
+
+        releaseSave();
+        await assert.rejects(stopping, error => error === closeError);
+        assert.equal(await poll, 1);
+        const durableCursor = await new FileCursorStore(cursorFile).load();
+        assert.equal(durableCursor.lastRowId, 1, "the cursor commits before shutdown reports its close failure");
+        assert.deepEqual(listener.cursor, durableCursor);
+        assert.equal(delivered.length, 1);
+    } finally {
+        releaseSave();
+        await Promise.allSettled(
+            [poll, stopping].filter((work): work is Promise<void> | Promise<number> => work !== undefined)
+        );
+        await Promise.resolve(service.stop?.()).catch(() => {});
+        db.close();
+        fs.rmSync(dir, { recursive: true, force: true });
     }
 });
 

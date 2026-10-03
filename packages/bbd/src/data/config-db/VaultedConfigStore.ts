@@ -33,9 +33,10 @@ import {
 /** Durable marker committed with redaction and removed only after SQLite byte purging succeeds. */
 const PLAINTEXT_PURGE_PENDING_KEY = "__bbd_plaintext_purge_pending_v1__";
 const PLAINTEXT_PURGE_PENDING_VALUE = "1";
-const RETIRED_ZROK_TOKEN_KEYCHAIN_ACCOUNTS = ["zrokToken", "zrok_token"] as const satisfies readonly (
-    typeof GATOR_KEYCHAIN_LEGACY_SECRET_ACCOUNT_VALUES
-)[number][];
+const RETIRED_ZROK_TOKEN_KEYCHAIN_ACCOUNTS = [
+    "zrokToken",
+    "zrok_token"
+] as const satisfies readonly (typeof GATOR_KEYCHAIN_LEGACY_SECRET_ACCOUNT_VALUES)[number][];
 const DEVICE_PUSH_KEY_ENVELOPE_MAX_BYTES = maximumSecretEnvelopeStorageBytes(
     FCM_PUSH_ENCRYPTION_KEY_STORAGE_PLAINTEXT_BYTES
 );
@@ -398,7 +399,10 @@ export class VaultedConfigStore implements ConfigStore {
         const supportsRetiredZrokTokenCleanup = retiredCleanupCapabilities.every(
             capability => capability !== undefined
         );
-        if (!supportsRetiredZrokTokenCleanup && retiredCleanupCapabilities.some(capability => capability !== undefined)) {
+        if (
+            !supportsRetiredZrokTokenCleanup &&
+            retiredCleanupCapabilities.some(capability => capability !== undefined)
+        ) {
             throw new SecretStorageUnavailableError(
                 "The configuration store cannot safely finish obsolete Zrok credential cleanup. Existing stored data was preserved."
             );
@@ -411,9 +415,7 @@ export class VaultedConfigStore implements ConfigStore {
                 // reintroduce a retired representation. The store atomically resets completion in
                 // that case before ordinary config parsing or envelope verification can erase it.
                 await this.#inner.stripRetiredZrokTokenStorage!.call(this.#inner);
-                retiredZrokTokenCleanupPending = !this.#inner.isRetiredZrokTokenCleanupComplete!.call(
-                    this.#inner
-                );
+                retiredZrokTokenCleanupPending = !this.#inner.isRetiredZrokTokenCleanupComplete!.call(this.#inner);
             } catch (error) {
                 this.#logger.error(
                     `retired Zrok credential storage cleanup failed; result=startup-aborted; ${formatSafeErrorMetadata(
@@ -1609,6 +1611,12 @@ export class VaultedConfigStore implements ConfigStore {
 
     removeDevice(id: string): Promise<void> {
         return this.#inner.removeDevice(id);
+    }
+
+    removeDeviceIfDeliveryTargetMatches(expected: Device): Promise<boolean> {
+        // Delivery identity is persisted independently of encrypted payload keys; do not decrypt
+        // or split the underlying store's atomic comparison and deletion.
+        return this.#inner.removeDeviceIfDeliveryTargetMatches(expected);
     }
 
     purgeDevices(): Promise<number> {

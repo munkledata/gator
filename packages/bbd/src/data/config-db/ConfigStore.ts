@@ -146,6 +146,11 @@ export interface ConfigStore {
      */
     upsertDeviceWithPushEncryptionKeyEnvelope?(device: Device, envelope?: string): Promise<void>;
     removeDevice(id: string): Promise<void>;
+    /**
+     * Atomically remove only the captured failed delivery target. A refreshed registration under
+     * the same device ID must survive a late failure from its previous target.
+     */
+    removeDeviceIfDeliveryTargetMatches(expected: Device): Promise<boolean>;
     /** Delete every persisted device row, including rows from providers this build cannot decode. */
     purgeDevices(): Promise<number>;
 }
@@ -335,12 +340,44 @@ export class InMemoryConfigStore implements ConfigStore {
         this.#devicePushKeyEnvelopes.delete(id);
     }
 
+    async removeDeviceIfDeliveryTargetMatches(expected: Device): Promise<boolean> {
+        // No await may separate the comparison from either deletion.
+        if (!deviceDeliveryTargetsMatch(this.#devices.get(expected.id), expected)) return false;
+        this.#devices.delete(expected.id);
+        this.#devicePushKeyEnvelopes.delete(expected.id);
+        return true;
+    }
+
     async purgeDevices(): Promise<number> {
         const removed = this.#devices.size;
         this.#devices.clear();
         this.#devicePushKeyEnvelopes.clear();
         return removed;
     }
+}
+
+/** Delivery identity excludes display/activity and payload-encryption metadata. */
+export function deviceDeliveryTargetsMatch(current: Device | undefined, expected: Device): boolean {
+    if (!current || typeof current.id !== "string" || current.id.length === 0 || current.id !== expected.id) {
+        return false;
+    }
+    if (current.provider === "fcm" && expected.provider === "fcm") {
+        return typeof current.token === "string" && current.token.length > 0 && current.token === expected.token;
+    }
+    if (current.provider !== "webpush" || expected.provider !== "webpush") return false;
+    const subscription = current.subscription;
+    const expectedSubscription = expected.subscription;
+    return (
+        typeof subscription?.endpoint === "string" &&
+        subscription.endpoint.length > 0 &&
+        subscription.endpoint === expectedSubscription?.endpoint &&
+        typeof subscription.keys?.p256dh === "string" &&
+        subscription.keys.p256dh.length > 0 &&
+        subscription.keys.p256dh === expectedSubscription.keys?.p256dh &&
+        typeof subscription.keys.auth === "string" &&
+        subscription.keys.auth.length > 0 &&
+        subscription.keys.auth === expectedSubscription.keys.auth
+    );
 }
 
 function withoutPushEncryptionKey(device: Device): Device {

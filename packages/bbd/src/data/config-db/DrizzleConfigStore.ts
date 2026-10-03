@@ -4,6 +4,7 @@ import { configTable, devicesTable } from "./tables";
 import { type Config, migrateConfigPayloadWithUnknownFields, parseConfig } from "../../config/configSchema";
 import {
     SHARED_PASSWORD_VERIFIER_CONFIG_KEY,
+    deviceDeliveryTargetsMatch,
     type ConfigPersistencePatch,
     type ConfigStore,
     type PersistedDeviceRecord,
@@ -742,6 +743,22 @@ export class DrizzleConfigStore implements ConfigStore {
 
     async removeDevice(id: string): Promise<void> {
         this.#db.delete(devicesTable).where(eq(devicesTable.id, id)).run();
+    }
+
+    async removeDeviceIfDeliveryTargetMatches(expected: Device): Promise<boolean> {
+        // Hold the write reservation across the bounded read and delete. There is no asynchronous
+        // gap in which a registration refresh (including another connection) can replace the row.
+        const remove = this.#database.sqlite.transaction(() => {
+            const row = this.#db
+                .select(DEVICE_READ_PROJECTION)
+                .from(devicesTable)
+                .where(eq(devicesTable.id, expected.id))
+                .get();
+            const current = row === undefined ? undefined : (rowToDevice(row) ?? undefined);
+            if (!deviceDeliveryTargetsMatch(current, expected)) return false;
+            return this.#db.delete(devicesTable).where(eq(devicesTable.id, expected.id)).run().changes === 1;
+        });
+        return remove.immediate();
     }
 
     async purgeDevices(): Promise<number> {

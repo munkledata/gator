@@ -1,6 +1,9 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { createDecipheriv } from "node:crypto";
+import { createDecipheriv, createECDH } from "node:crypto";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import {
     decodeFcmPushEnvelopeIdentityV3,
     FCM_PUSH_ENCRYPTION_TYPE,
@@ -13,7 +16,11 @@ import { buildNotificationRegistry } from "../src/notifications/buildNotificatio
 import { composeNotifications } from "../src/notifications/composeNotifications";
 import { WebPushProvider } from "../src/notifications/WebPushProvider";
 import { PushHttpError } from "../src/notifications/pushErrors";
-import { InMemoryConfigStore } from "../src/data/config-db/ConfigStore";
+import { InMemoryConfigStore, type ConfigStore } from "../src/data/config-db/ConfigStore";
+import { DrizzleConfigStore } from "../src/data/config-db/DrizzleConfigStore";
+import { VaultedConfigStore } from "../src/data/config-db/VaultedConfigStore";
+import { InMemorySecretStore } from "../src/data/config-db/SecretStore";
+import { TestApplicationDatabase } from "./fixtures/testApplicationDatabase";
 import { NotificationsConfigSchema } from "../src/config/configSchema";
 import type { ConfigService } from "../src/config/ConfigService";
 import { createConsoleLogger, type Logger } from "../src/core/logger";
@@ -1984,7 +1991,7 @@ test("dispatch prunes a DEAD Web Push subscription (410 Gone) end to end", async
 });
 
 test("one dead FCM send removes all three snapshotted duplicate rows from the real store", async () => {
-    // Exercises the exact backend wiring: onDeadDevice = device => configStore.removeDevice(device.id).
+    // Exercises the backend's atomic target-conditional cleanup for every captured duplicate.
     const store = new InMemoryConfigStore();
     const duplicates: FcmDevice[] = [
         fcmDevice,
@@ -1995,13 +2002,208 @@ test("one dead FCM send removes all three snapshotted duplicate rows from the re
     assert.equal((await store.listDevices()).length, 3);
 
     const dead = fakeTransport(404);
-    const reg = new NotificationRegistry(silent, { onDeadDevice: d => store.removeDevice(d.id) });
+    const reg = new NotificationRegistry(silent, {
+        onDeadDevice: async device => {
+            await store.removeDeviceIfDeliveryTargetMatches(device);
+        }
+    });
     reg.register(new FcmProvider({ credentials: creds, fetch: dead.fetch, sign: () => "SIG", now: () => 0 }));
     const results = await reg.dispatch(await store.listDevices(), payload);
 
     assert.equal(results.length, 1, "three rows for one target produce one DeliveryResult");
     assert.equal(dead.calls.filter(call => call.url.includes(":send")).length, 1, "the target is contacted once");
     assert.deepEqual(await store.listDevices(), [], "every snapshotted row for the dead target was removed");
+});
+
+type PruningStoreKind = "memory" | "sqlite" | "vaulted-memory" | "vaulted-sqlite";
+const PRUNING_STORE_KINDS: readonly PruningStoreKind[] = ["memory", "sqlite", "vaulted-memory", "vaulted-sqlite"];
+
+async function withPruningStore(kind: PruningStoreKind, run: (store: ConfigStore) => Promise<void>): Promise<void> {
+    const dir = kind.endsWith("sqlite") ? mkdtempSync(join(tmpdir(), "gator-notification-prune-")) : undefined;
+    const database = dir === undefined ? undefined : new TestApplicationDatabase(join(dir, "config.db"));
+    try {
+        const inner = database === undefined ? new InMemoryConfigStore() : new DrizzleConfigStore(database.connection);
+        const store = kind.startsWith("vaulted-")
+            ? await VaultedConfigStore.create(inner, new InMemorySecretStore(), silent)
+            : inner;
+        await run(store);
+    } finally {
+        database?.close();
+        if (dir !== undefined) rmSync(dir, { recursive: true, force: true });
+    }
+}
+
+function pruningWebPushDevice(): WebPushDevice {
+    const ecdh = createECDH("prime256v1");
+    return {
+        id: "webpush-device",
+        name: "Browser",
+        provider: "webpush",
+        createdAt: 1,
+        subscription: {
+            endpoint: "https://push.example/synthetic-subscription",
+            keys: { p256dh: ecdh.generateKeys().toString("base64url"), auth: Buffer.alloc(16, 1).toString("base64url") }
+        }
+    };
+}
+
+for (const kind of PRUNING_STORE_KINDS) {
+    for (const duplicate of [false, true]) {
+        test(`late FCM failure preserves a refreshed delivery target; store=${kind}; duplicate=${duplicate}`, async () => {
+            await withPruningStore(kind, async store => {
+                const config = NotificationsConfigSchema.parse({ fcm: { enabled: true, serviceAccount: ACCOUNT } });
+                await store.setConfig({ notifications: config });
+                await store.upsertDevice(fcmDevice);
+                if (duplicate) await store.upsertDevice({ ...fcmDevice, id: "unchanged-duplicate" });
+                const admitted = deferred<void>();
+                const release = deferred<void>();
+                let sends = 0;
+                const notifications = composeNotifications({
+                    configStore: store,
+                    configService: {} as ConfigService,
+                    initialConfig: config,
+                    redirectUri: "http://127.0.0.1/unused-callback",
+                    emitToAuthed: () => {},
+                    logger: silent,
+                    fcmSign: () => "SIG",
+                    fcmFetch: async url => {
+                        if (url === "https://oauth2.googleapis.com/token") return tokenResponse("synthetic-access");
+                        assert.equal(url, "https://fcm.googleapis.com/v1/projects/proj-1/messages:send");
+                        sends++;
+                        admitted.resolve();
+                        await release.promise;
+                        return { ok: false, status: 404, text: async () => assert.fail("error bodies stay unread") };
+                    }
+                });
+                const pending = notifications.pushMessage("new-message", { guid: "synthetic-guid" });
+                try {
+                    await admitted.promise;
+                    await store.upsertDevice({ ...fcmDevice, token: "refreshed-target", lastActiveAt: 2 });
+                    release.resolve();
+                    await pending;
+                    assert.equal(sends, 1, "duplicates share the captured old-target send");
+                    const rows = await store.listDevices();
+                    assert.equal(rows.length, 1, "the refreshed target must survive the old target's failure");
+                    assert.equal(rows[0]?.id, fcmDevice.id, "unchanged dead duplicates are still removed");
+                    assert.equal((rows[0] as FcmDevice).token, "refreshed-target");
+                } finally {
+                    release.resolve();
+                    await pending.catch(() => {});
+                    await notifications.services.warmup.stop?.();
+                    await notifications.services.webPushTransport.stop?.();
+                }
+            });
+        });
+    }
+
+    test(`conditional delivery cleanup preserves changed targets and removes unchanged targets; store=${kind}`, async () => {
+        await withPruningStore(kind, async store => {
+            assert.equal(
+                await store.removeDeviceIfDeliveryTargetMatches(fcmDevice),
+                false,
+                "missing rows are unchanged"
+            );
+            await store.upsertDevice(fcmDevice);
+            assert.equal(await store.removeDeviceIfDeliveryTargetMatches({ ...fcmDevice, id: "other" }), false);
+            assert.equal(await store.removeDeviceIfDeliveryTargetMatches({ ...fcmDevice, token: "old-token" }), false);
+            assert.equal((await store.listDevices()).length, 1);
+
+            const webpush = { ...pruningWebPushDevice(), id: fcmDevice.id };
+            await store.upsertDevice(webpush);
+            assert.equal(
+                await store.removeDeviceIfDeliveryTargetMatches(fcmDevice),
+                false,
+                "a changed provider survives"
+            );
+            assert.equal(await store.removeDeviceIfDeliveryTargetMatches(webpush), true);
+
+            for (const replacement of [
+                { ...webpush, subscription: { ...webpush.subscription, endpoint: "https://push.example/refreshed" } },
+                {
+                    ...webpush,
+                    subscription: {
+                        ...webpush.subscription,
+                        keys: { ...webpush.subscription.keys, auth: Buffer.alloc(16, 2).toString("base64url") }
+                    }
+                },
+                {
+                    ...webpush,
+                    subscription: {
+                        ...webpush.subscription,
+                        keys: { ...webpush.subscription.keys, p256dh: pruningWebPushDevice().subscription.keys.p256dh }
+                    }
+                }
+            ]) {
+                await store.upsertDevice(replacement);
+                assert.equal(
+                    await store.removeDeviceIfDeliveryTargetMatches(webpush),
+                    false,
+                    "a renewed subscription survives"
+                );
+                assert.equal(await store.removeDeviceIfDeliveryTargetMatches(replacement), true);
+            }
+
+            await store.upsertDevice({ ...fcmDevice, name: "Renamed", lastActiveAt: 99, pushEncryptionKeyVersion: 2 });
+            assert.equal(
+                await store.removeDeviceIfDeliveryTargetMatches(fcmDevice),
+                true,
+                "name, activity and payload-encryption metadata do not revive the same dead delivery target"
+            );
+            assert.equal(await store.removeDeviceIfDeliveryTargetMatches(fcmDevice), false, "cleanup is idempotent");
+
+            await store.upsertDevice({ ...fcmDevice, token: "fresh-token" });
+            await store.removeDevice(fcmDevice.id);
+            assert.equal((await store.listDevices()).length, 0, "explicit removal remains unconditional");
+        });
+    });
+}
+
+test("conditional delivery cleanup preserves malformed SQLite registrations without reading unbounded data", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "gator-notification-prune-malformed-"));
+    const database = new TestApplicationDatabase(join(dir, "config.db"));
+    try {
+        const store = new DrizzleConfigStore(database.connection);
+        for (const registration of [
+            "{invalid",
+            '{"token":7}',
+            '{"token":""}',
+            " ".repeat(33 * 1024),
+            Buffer.from("bad")
+        ]) {
+            await store.upsertDevice(fcmDevice);
+            database.connection.sqlite
+                .prepare("UPDATE devices SET registration = ? WHERE id = ?")
+                .run(registration, fcmDevice.id);
+            assert.equal(await store.removeDeviceIfDeliveryTargetMatches(fcmDevice), false);
+            assert.equal(
+                (database.connection.sqlite.prepare("SELECT COUNT(*) AS count FROM devices").get() as { count: number })
+                    .count,
+                1
+            );
+        }
+    } finally {
+        database.close();
+        rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+test("vaulted conditional cleanup does not open encrypted payload keys", async () => {
+    const inner = new InMemoryConfigStore();
+    const store = await VaultedConfigStore.create(inner, new InMemorySecretStore(), silent);
+    const encryptedDevice = { ...fcmDevice, pushEncryptionKey: Buffer.alloc(32, 4).toString("base64url") };
+    await store.upsertDevice(encryptedDevice);
+    const [before] = await inner.listPersistedDevices();
+    assert.equal(typeof before?.pushEncryptionKeyEnvelope, "string");
+    const readPersisted = inner.listPersistedDevices.bind(inner);
+    inner.listPersistedDevices = () => assert.fail("conditional cleanup must not read encrypted payload keys");
+    try {
+        assert.equal(await store.removeDeviceIfDeliveryTargetMatches({ ...fcmDevice, token: "stale-target" }), false);
+        assert.equal((await readPersisted())[0]?.pushEncryptionKeyEnvelope, before?.pushEncryptionKeyEnvelope);
+        assert.equal(await store.removeDeviceIfDeliveryTargetMatches(fcmDevice), true);
+        assert.deepEqual(await readPersisted(), [], "the matched row and its envelope are removed together");
+    } finally {
+        inner.listPersistedDevices = readPersisted;
+    }
 });
 
 test("one duplicate prune rejection does not block the remaining duplicates or another dead target", async () => {
@@ -2015,7 +2217,7 @@ test("one duplicate prune rejection does not block the remaining duplicates or a
     const attempted: Device[] = [];
     const removed: Device[] = [];
     const failedId = `id-1-${privateCanary}`;
-    // Prod's callback returns a Promise (configStore.removeDevice), so reject one duplicate only.
+    // Production cleanup is asynchronous, so reject one duplicate only.
     const reg = new NotificationRegistry(logger, {
         onDeadDevice: device => {
             attempted.push(device);

@@ -182,6 +182,18 @@ bounded Caddy access-log evidence contained no credential query marker or unreda
 header. This endpoint depends on the staging Mac, its Gator app, the private SSH path, and the local
 tunnel LaunchAgent remaining healthy.
 
+**Home-network transport update (2026-10-03):** The local tunnel now connects to
+`bubbles@192.168.1.11`, the verified home-network address of the same remote Mac. Its existing SSH
+host key matches the previously trusted Tailscale target. Only the SSH destination changed;
+strict host-key checking and the loopback-only `127.0.0.1:2284:127.0.0.1:1234` forwarding remain.
+Tailscale stays off, as selected by the owner while at home. The public ping returned **200** and
+unauthenticated server-info returned **401** after reloading only the tunnel job. The remote
+forward was confirmed listening on `127.0.0.1:2284`, and Gator's local listener process did not
+change. This address requires home-network reachability; away-from-home access must use an
+available, verified route rather than silently enabling Tailscale's saved exit-node setting.
+The previous local tunnel plist and verification receipt are retained in
+`../gator-mac-prebuild-checks-2026-10-03-q1xfzw6e/`, relative to the repository root.
+
 The exact pre-SSH-tunnel Caddy rollback copy is
 `/Users/bubbles/caddy/caddyfile.json.pre-gator-ssh-tunnel-20260913-final`. During rollback, restore
 and reload that Caddy configuration **before** stopping or unloading the local tunnel LaunchAgent;

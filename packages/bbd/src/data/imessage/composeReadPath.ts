@@ -81,8 +81,12 @@ export function composeReadPath(options: ReadPathCompositionOptions): ReadPathCo
         stop: async () => {
             generation += 1;
             phase = "stopped";
-            if (!options.chatDatabaseUnavailable) watcher.stop();
-            await listener.drain();
+            try {
+                if (!options.chatDatabaseUnavailable) watcher.stop();
+            } finally {
+                // A failed watcher close still owes accepted polls their persistence barrier.
+                await listener.drain();
+            }
         },
         health: () => {
             if (options.chatDatabaseUnavailable) {

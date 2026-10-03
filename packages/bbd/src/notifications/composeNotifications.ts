@@ -73,7 +73,7 @@ export interface TestPushResult {
     configured: boolean;
 }
 
-type NotificationConfigStore = Pick<ConfigStore, "getConfig" | "listDevices" | "removeDevice">;
+type NotificationConfigStore = Pick<ConfigStore, "getConfig" | "listDevices" | "removeDeviceIfDeliveryTargetMatches">;
 
 export interface NotificationsCompositionOptions {
     configStore: NotificationConfigStore;
@@ -583,7 +583,9 @@ export function composeNotifications(options: NotificationsCompositionOptions): 
         },
         webpush: webPushTransport,
         webpushEnabled: () => options.configStore.getConfig().notifications.webpush.enabled === true,
-        onDeadDevice: device => options.configStore.removeDevice(device.id)
+        onDeadDevice: async device => {
+            await options.configStore.removeDeviceIfDeliveryTargetMatches(device);
+        }
     });
 
     let warmupTask: Promise<void> | null = null;
