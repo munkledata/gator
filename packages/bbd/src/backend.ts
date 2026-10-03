@@ -1,4 +1,5 @@
 import path from "node:path";
+import { composeMessageState } from "./bootstrap/composeMessageState";
 import type { AdminCapabilityDeploymentMode } from "@bluebubbles/admin-contract/capabilities";
 
 import type { Daemon } from "./bootstrap/daemon";
@@ -348,6 +349,16 @@ export async function startBbdBackend(options: BackendOptions = {}): Promise<Run
         const deletionObservationStore = new DeletionObservationStore(applicationDatabaseConnection);
         deletionObservationStore.startRuntimeEpoch();
         const deletionObservationCoordinator = new DeletionObservationCoordinator(deletedMessageReader, deletionObservationStore);
+        const messageState = composeMessageState({
+            connection: applicationDatabaseConnection,
+            chatDatabase: readModel.chatDatabase,
+            userDataDirectory: userDataPath,
+            // Observation begins after composition. Socket emission reduces latency; the durable
+            // journal owns replay if no client is connected or the process stops before emission.
+            onCommitted: events => {
+                for (const event of events) emitToDeviceScopes(["messages:read"], "message-state-changed", event);
+            }
+        });
         const operationRuntime = composeBackendOperationRuntime({
             backendLogging,
             readPersistAllLogs: () => Boolean(config.persistLogs),
@@ -367,6 +378,7 @@ export async function startBbdBackend(options: BackendOptions = {}): Promise<Run
             applicationDatabaseConnection,
             deletionObservationStore,
             deletionObservationCoordinator,
+            messageState,
             userDataDirectory: userDataPath,
             registerEagerResource: resource => compositionGuard.register(resource),
             logBuffer,
@@ -533,6 +545,7 @@ export async function startBbdBackend(options: BackendOptions = {}): Promise<Run
             deletedMessageReader,
             observeDeletedMessages: rows => deletionObservationStore.observe(rows),
             readObservedDeletions: cursor => deletionObservationCoordinator.readSince(cursor),
+            observeMessageState: messageState.supported ? messageState.observe : undefined,
             domainBus
         });
         const { systemRuntime, rcsControlRuntime, readPath } = backgroundRuntime;

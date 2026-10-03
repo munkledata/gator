@@ -25,6 +25,7 @@ import { readRepairSnapshotSource, RepairSnapshotFence } from "../recovery/Repai
 import type { EventBus } from "../core/bus";
 import type { ConfigEvents } from "../config/ConfigService";
 import { buildUrlPreviewOperations } from "../api/operations/urlPreviewOperations";
+import type { MessageStateComposition } from "./composeMessageState";
 import { createUrlPreviewProxy, type UrlPreviewProxy } from "../networking/urlPreviewProxy";
 
 export interface BackendOperationCapabilityAvailability {
@@ -51,6 +52,7 @@ export interface BackendOperationRuntimeOptions {
     applicationDatabaseConnection: BackendDeliveryRuntimeOptions["applicationDatabaseConnection"];
     deletionObservationStore: DeletionObservationStore;
     deletionObservationCoordinator: DeletionObservationCoordinator;
+    messageState: MessageStateComposition;
     userDataDirectory: BackendOperationCapabilitiesOptions["userDataDirectory"];
     registerEagerResource: (resource: BackendCompositionResource) => void;
     logBuffer: BackendOperationCapabilitiesOptions["logBuffer"];
@@ -187,7 +189,12 @@ export function composeBackendOperationRuntime(
             options.deletionObservationCoordinator.observeCurrent(readRepairSnapshotSource);
         },
         readDeletionAuthority: () => options.deletionObservationStore.readAuthority(),
-        readRcsEnabled: rcsEnabled
+        readRcsEnabled: rcsEnabled,
+        messageState: {
+            prepare: options.messageState.observe,
+            authority: options.messageState.authority,
+            checkpoint: owner => options.messageState.store.checkpointAtHead(owner)
+        }
     });
     const urlPreview = options.urlPreviewProxy ?? createUrlPreviewProxy();
     const registry = composeOperationRegistry({
@@ -204,6 +211,7 @@ export function composeBackendOperationRuntime(
             // Reflect the live database capability rather than a static advertised flag.
             supportsMessageDeleted: readModel.deletedMessageReader.enabled,
             supportsMessageSearch: readModel.messageReader.supportsTextSearch,
+            messageStateProviderEpoch: () => options.messageState.available() ? options.messageState.providerEpoch() : null,
             supportsIMessageAvailability: () => privateApi.imessageAvailability.isConnected(),
             supportsIMessageAccountStatus: privateApi.supportsIMessageAccountStatus,
             supportsIMessageAliasChange: privateApi.supportsIMessageAliasChange,
@@ -251,12 +259,14 @@ export function composeBackendOperationRuntime(
             deletedMessageReader: readModel.deletedMessageReader,
             deletionObservationStore: options.deletionObservationStore,
             deletionObservationCoordinator: options.deletionObservationCoordinator,
+            messageState: options.messageState,
             rcsCacheStore: rcsCache,
             rcsEnabled: rcsDataEnabled,
             rcsProviderEpoch: () => rcsPhoneEpochGate.currentProviderEpoch(),
             attachmentDimensions: readModel.attachmentReads.dimensions
         },
         repairSnapshotFence,
+        messageState: options.messageState,
         statsOperations: readModel.stats.operations,
         action: {
             sender,

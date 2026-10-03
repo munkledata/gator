@@ -92,6 +92,10 @@ const ServerInfoResultSchema = z
         supports_imessage_scheduled_attachment: z.boolean(),
         supports_message_part_topology: z.boolean(),
         supports_repair_snapshot: z.boolean(),
+        supports_message_state_sync: z.boolean().optional(),
+        message_state_sync_version: z.literal(1).optional(),
+        imessage_provider_epoch: z.string().uuid().nullable().optional(),
+        supports_provider_repair_snapshot: z.boolean().optional(),
         supports_rcs_send_attempt_ownership: z.boolean(),
         supports_rcs_epoch_qualified_ids: z.boolean(),
         rcs_provider_epoch: z.string().refine(isRcsProviderEpoch).nullable(),
@@ -454,6 +458,8 @@ export interface CoreOperationDeps {
      * degraded read path or an older macOS reports the capability off.
      */
     supportsMessageDeleted?: boolean;
+    /** Available only with a verified local source and durable, writable synchronization authority. */
+    messageStateProviderEpoch?: () => string | null;
     /** Whether the live chat.db schema can return routable bounded message text hits. */
     supportsMessageSearch?: boolean;
     /** True only while the exact read-only Messages helper is authenticated. */
@@ -937,6 +943,17 @@ export function buildCoreOperations(deps: CoreOperationDeps): Operation[] {
                     // Deletion detection active (Recently-Deleted table present + reader enabled),
                     // so clients may subscribe to `message-deleted` (schema-gaps P6).
                     supports_message_deleted: deps.supportsMessageDeleted ?? false,
+                    ...(() => {
+                        if (!deps.messageStateProviderEpoch) return {};
+                        let epoch: string | null = null;
+                        try { epoch = deps.messageStateProviderEpoch(); } catch { /* fail closed */ }
+                        return {
+                            supports_message_state_sync: epoch !== null,
+                            message_state_sync_version: 1 as const,
+                            imessage_provider_epoch: epoch,
+                            supports_provider_repair_snapshot: epoch !== null
+                        };
+                    })(),
                     // Search is advertised only when the live schema supports message identity,
                     // portable ordering, visibility filtering, and mandatory chat routing.
                     supports_message_search: deps.supportsMessageSearch ?? false,

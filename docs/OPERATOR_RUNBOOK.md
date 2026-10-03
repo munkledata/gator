@@ -811,6 +811,9 @@ beside the retained source.
   /bin/chmod -RN "$GATOR_RESTORE_STAGE"
   /bin/chmod -R u+rwX,go-rwx "$GATOR_RESTORE_STAGE"
   verify_gator_databases "$GATOR_RESTORE_STAGE"
+  # A copied witness cannot prove that this restored ledger is the latest history.
+  # Discard only the staged copy so startup creates a new synchronization epoch.
+  /bin/rm -f "$GATOR_RESTORE_STAGE/message-state-witness/anchor.json"
   assert_gator_stopped "$GATOR_STATE_DIR"
   if move_directory_exact "$GATOR_STATE_DIR" "$GATOR_PREVIOUS_STATE"; then
     :
@@ -971,6 +974,8 @@ directory into an existing live-state directory.
     echo "Original-state restore failed; failed restored state was put back" >&2
     exit 1
   fi
+  # Explicit rollback is another known restore, even when the old profile included a witness.
+  /bin/rm -f "$GATOR_STATE_DIR/message-state-witness/anchor.json"
   /usr/bin/open /Applications/Gator.app
   echo "Original state restored; retain the failed restored state for diagnosis"
 )
@@ -982,6 +987,28 @@ original Keychain data key was migrated through an approved macOS Keychain proce
 **Reset Gator is not a restore tool.** It deletes selected configuration database files and the
 message cursor, then returns to first-run setup. It does not import a message archive, prove secure
 erasure, or replace an incident backup.
+
+### Synchronization after an application-state restore
+
+The negotiated message-state stream keeps a small owner-only rollback witness at
+`message-state-witness/anchor.json` under the application-state directory. Normal restart preserves
+its ledger identity. A missing witness or a database/witness mismatch creates a new ledger epoch
+(history identity), so clients must complete a provider-scoped snapshot before resuming events.
+The restore and explicit rollback blocks above discard only the witness in the state being
+activated. Preserve the retained backup and all other databases and key material.
+
+Always discard this witness before the first launch after a known whole-profile or filesystem
+restore, including restoration tools outside this runbook. Copying both an old database and its
+matching witness can look like an ordinary restart. An authenticated client cursor can expose some
+such rollbacks, but a cursor from the shared prefix cannot; backup exclusions alone are not proof.
+Never delete the witness during ordinary operation or use repeated deletion to bypass an I/O error.
+
+If the Apple Messages database file is replaced while Gator is running, synchronization becomes
+unavailable until restart. The reopened file gets a new provider identity, and the client repairs
+only Apple Messages history (including SMS). This identity tracks the local database file, not an
+independently verified Apple account. RCS remains additive and local deletion receipts remain in
+force. No automatic event pruning is enabled. Protocol details, recovery limits, and the explicit
+local-admin cleanup boundary are in [SYNCHRONIZATION.md](SYNCHRONIZATION.md).
 
 **Erase All Local Gator Data is a separate destructive action.** It uses a native macOS confirmation,
 strictly stops the daemon, closes the renderer/session writers, commits and stages the fixed erase

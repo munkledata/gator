@@ -2,6 +2,7 @@ import { randomBytes, randomUUID } from "node:crypto";
 import { isWebhookDeletionId } from "@bluebubbles/admin-contract";
 import Database from "better-sqlite3";
 import type { RetiredZrokTokenStorageStripResult } from "./ConfigStore";
+import { migrateMessageState, verifyMessageStateSchema } from "./messageStateSchema";
 
 export const APPLICATION_DATABASE_MIGRATION_TABLE = "bbd_schema_migrations";
 export const LEGACY_BACKUP_PURGE_PENDING_KEY = "__bbd_internal_legacy_backup_purge_pending_v1__";
@@ -968,7 +969,8 @@ const APPLICATION_MIGRATIONS: readonly ApplicationMigration[] = [
     { version: 11, name: "deletion-observation-ledger", up: migrateDeletionObservations },
     { version: 12, name: "client-backup-revisions", up: migrateBackupRevisions },
     { version: 13, name: "legacy-backup-purge", up: migrateLegacyBackupPurge },
-    { version: 14, name: "retired-zrok-token-cleanup", up: migrateRetiredZrokTokenCleanup }
+    { version: 14, name: "retired-zrok-token-cleanup", up: migrateRetiredZrokTokenCleanup },
+    { version: 15, name: "versioned-message-state", up: migrateMessageState }
 ];
 
 function prepareMigrationTable(sqlite: Database.Database): void {
@@ -1056,6 +1058,7 @@ export function verifyApplicationDatabaseSchema(sqlite: Database.Database): void
     assertCurrentTable(sqlite, "message_backup_runs", MESSAGE_BACKUP_RUN_COLUMNS);
     assertCurrentTable(sqlite, "device_credentials", DEVICE_CREDENTIAL_COLUMNS);
     assertDeletionObservationSchema(sqlite);
+    verifyMessageStateSchema(sqlite);
     assertExactUniqueIndex(sqlite, "device_credentials", "device_credentials_verifier_unique", ["verifier"]);
     assertExactUniqueIndex(sqlite, "device_credentials", "device_credentials_device_unique", ["device_id"]);
     const migrationColumns = columnsFor(sqlite, APPLICATION_DATABASE_MIGRATION_TABLE);

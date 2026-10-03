@@ -9,6 +9,7 @@ import { buildReadOperations, type ReadOperationDeps } from "./operations/readOp
 import { buildRecoveryOperations, withRepairSnapshotPageFence } from "./operations/recoveryOperations";
 import { OperationRegistry } from "./registry";
 import type { RepairSnapshotFence } from "../recovery/RepairSnapshotFence";
+import { buildMessageStateOperations, type MessageStateOperationDeps } from "./operations/messageStateOperations";
 
 export interface OperationRegistryCompositionOptions {
     downloadGrantOperations: readonly Operation[];
@@ -20,6 +21,7 @@ export interface OperationRegistryCompositionOptions {
     runtimeStatusOperations: readonly Operation[];
     read: ReadOperationDeps;
     repairSnapshotFence: RepairSnapshotFence;
+    messageState?: MessageStateOperationDeps;
     statsOperations: readonly Operation[];
     action: ActionOperationDeps;
     handle: HandleOperationDeps;
@@ -54,6 +56,7 @@ export function composeOperationRegistry(options: OperationRegistryCompositionOp
                 )
             )
             .registerAll(withDeviceScopes(buildRecoveryOperations(options.repairSnapshotFence), ["messages:read"]))
+            .registerAll(options.messageState ? buildMessageStateOperations(options.messageState) : [])
             .registerAll(withDeviceScopes(options.statsOperations, ["messages:read"]))
             .registerAll(withDeviceScopes(buildActionOperations(options.action), ["messages:write"]))
             .registerAll(withDeviceScopes(buildHandleOperations(options.handle), ["messages:read"]))

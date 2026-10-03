@@ -31,6 +31,8 @@ export interface OperationContext {
     principal?: AuthPrincipal;
     /** Opaque repair lease supplied only by the HTTP adapter; never treated as authentication. */
     repairSnapshotToken?: string;
+    /** Set only by the validated lease wrapper, never by client input or a raw header. */
+    repairSnapshotProvider?: "imessage";
     /** HTTP-only acknowledgement installed by the adapter after a repair page validates. */
     acknowledgeRepairSnapshotPage?: (token: string) => void;
     /** Register one repair-page effect that runs only after the handler output validates. */

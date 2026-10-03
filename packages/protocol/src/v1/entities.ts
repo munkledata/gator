@@ -481,6 +481,12 @@ export interface ServerInfoV1 {
      * endpoint. Old servers omit this field, which clients must treat as unsupported.
      */
     supports_repair_snapshot?: boolean;
+    /** Negotiated Apple-source delete/restore stream; legacy delete-only clients are unchanged. */
+    supports_message_state_sync?: boolean;
+    message_state_sync_version?: 1;
+    /** The verified local Messages database source, not an inferred Apple account login. */
+    imessage_provider_epoch?: string | null;
+    supports_provider_repair_snapshot?: boolean;
     /**
      * Additive: RCS sends can round-trip a durable ownership triple through acknowledgements,
      * live message events, failure events, and cached message queries. Old servers omit it.

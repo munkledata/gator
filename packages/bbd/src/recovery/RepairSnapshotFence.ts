@@ -1,4 +1,6 @@
 import { randomUUID } from "node:crypto";
+import type { MessageStateIdentityV1, ProviderRepairResultV2 } from "@bluebubbles/protocol";
+import { MessageStateError } from "../data/config-db/MessageStateStore";
 
 const DEFAULT_TTL_MS = 2 * 60 * 60 * 1000;
 const DEFAULT_MAX_ACTIVE = 64;
@@ -46,6 +48,20 @@ export function readRepairSnapshotSource<T>(read: () => T): T {
     }
 }
 
+/** Keep known synchronization-unavailable outcomes inside the repair endpoint's typed contract. */
+function readMessageStateForRepair<T>(read: () => T): T {
+    try { return read(); }
+    catch (error) {
+        if (error instanceof MessageStateError && error.status === 503) {
+            throw new RepairSnapshotError(503, "repair_snapshot_unavailable", REPAIR_SNAPSHOT_UNAVAILABLE_MESSAGE, error);
+        }
+        if (error instanceof MessageStateError && error.status === 409) {
+            throw new RepairSnapshotError(409, "repair_snapshot_changed", REPAIR_SNAPSHOT_CHANGED_MESSAGE, error);
+        }
+        throw error;
+    }
+}
+
 export interface RepairSnapshotConfigAuthority {
     readonly generation: string;
     readonly revision: number;
@@ -63,6 +79,11 @@ export interface RepairSnapshotFenceOptions {
     readonly prepareDeletionLedger: () => void;
     readonly readDeletionAuthority: () => RepairSnapshotDeletionAuthority;
     readonly readRcsEnabled: () => boolean;
+    readonly messageState?: {
+        prepare(): void;
+        authority(): Omit<MessageStateIdentityV1, "provider"> & { head: string; headHash: string };
+        checkpoint(owner: string): string;
+    };
     readonly now?: () => number;
     readonly generateToken?: () => string;
     readonly ttlMs?: number;
@@ -76,6 +97,7 @@ interface RepairSnapshotStamp {
     readonly configRevision: number;
     readonly deletionEpoch: string;
     readonly deletionHead: bigint;
+    readonly messageState?: Omit<MessageStateIdentityV1, "provider"> & { head: string; headHash: string };
 }
 
 interface RepairSnapshotLease {
@@ -84,6 +106,8 @@ interface RepairSnapshotLease {
     readonly stamp: RepairSnapshotStamp;
     pageCount: number;
     pagesInFlight: number;
+    readonly provider?: "imessage";
+    readonly checkpoint?: string;
 }
 
 function positiveSafeInteger(value: number, label: string): number {
@@ -99,7 +123,11 @@ function sameStamp(left: RepairSnapshotStamp, right: RepairSnapshotStamp): boole
         left.configGeneration === right.configGeneration &&
         left.configRevision === right.configRevision &&
         left.deletionEpoch === right.deletionEpoch &&
-        left.deletionHead === right.deletionHead
+        left.deletionHead === right.deletionHead &&
+        left.messageState?.ledgerEpoch === right.messageState?.ledgerEpoch &&
+        left.messageState?.providerEpoch === right.messageState?.providerEpoch &&
+        left.messageState?.head === right.messageState?.head &&
+        left.messageState?.headHash === right.messageState?.headHash
     );
 }
 
@@ -128,6 +156,7 @@ export class RepairSnapshotFence {
     readonly #prepareDeletionLedger: () => void;
     readonly #readDeletionAuthority: () => RepairSnapshotDeletionAuthority;
     readonly #readRcsEnabled: () => boolean;
+    readonly #messageState: RepairSnapshotFenceOptions["messageState"];
     readonly #now: () => number;
     readonly #generateToken: () => string;
     readonly #ttlMs: number;
@@ -141,6 +170,7 @@ export class RepairSnapshotFence {
         this.#prepareDeletionLedger = options.prepareDeletionLedger;
         this.#readDeletionAuthority = options.readDeletionAuthority;
         this.#readRcsEnabled = options.readRcsEnabled;
+        this.#messageState = options.messageState;
         this.#now = options.now ?? Date.now;
         this.#generateToken = options.generateToken ?? randomUUID;
         this.#ttlMs = positiveSafeInteger(options.ttlMs ?? DEFAULT_TTL_MS, "repair snapshot ttlMs");
@@ -152,14 +182,30 @@ export class RepairSnapshotFence {
     }
 
     begin(owner: string): { token: string; expiresAt: number } {
+        return this.#begin(owner);
+    }
+
+    beginProvider(owner: string): Extract<ProviderRepairResultV2, { action: "begin" }> {
+        const result = this.#begin(owner, "imessage");
+        const lease = this.#leases.get(result.token)!;
+        const identity = lease.stamp.messageState!;
+        return {
+            version: 2, action: "begin", provider: "imessage", ...result,
+            ledgerEpoch: identity.ledgerEpoch, providerEpoch: identity.providerEpoch,
+            checkpoint: lease.checkpoint!, sequence: identity.head
+        };
+    }
+
+    #begin(owner: string, provider?: "imessage"): { token: string; expiresAt: number } {
         const admissionTime = this.#now();
         this.#removeExpired(admissionTime);
         if (this.#leases.size >= this.#maxActive || this.#countActiveForOwner(owner) >= this.#maxActivePerOwner) {
             throw new RepairSnapshotError(503, "repair_snapshot_capacity", REPAIR_SNAPSHOT_CAPACITY_MESSAGE);
         }
-        const beforePreparation = this.#captureStamp();
+        const beforePreparation = this.#captureStamp(provider);
         this.#prepareDeletionLedger();
-        const stamp = this.#captureStamp();
+        if (provider) readMessageStateForRepair(() => this.#messageState!.prepare());
+        const stamp = this.#captureStamp(provider);
         if (!sameBaseStamp(beforePreparation, stamp)) {
             throw new RepairSnapshotError(409, "repair_snapshot_changed", REPAIR_SNAPSHOT_CHANGED_MESSAGE);
         }
@@ -168,8 +214,18 @@ export class RepairSnapshotFence {
         if (!Number.isSafeInteger(expiresAt)) {
             throw new RangeError("repair snapshot expiry exceeds the safe integer range");
         }
-        this.#leases.set(token, { owner, expiresAt, stamp, pageCount: 0, pagesInFlight: 0 });
+        // There is no await between capturing the source stamp and minting this boundary.
+        const checkpoint = provider ? readMessageStateForRepair(() => this.#messageState!.checkpoint(owner)) : undefined;
+        if (!sameStamp(stamp, this.#captureStamp(provider))) {
+            throw new RepairSnapshotError(409, "repair_snapshot_changed", REPAIR_SNAPSHOT_CHANGED_MESSAGE);
+        }
+        this.#leases.set(token, { owner, expiresAt, stamp, pageCount: 0, pagesInFlight: 0, provider, checkpoint });
         return { token, expiresAt };
+    }
+
+    /** Scope comes from an authenticated, owner-bound lease, never from page input. */
+    providerForPage(owner: string, token: string): "imessage" | undefined {
+        return this.#validatedPageLease(owner, token).provider;
     }
 
     /** Validate before a page reads and return the one-shot completion for a valid response. */
@@ -198,7 +254,7 @@ export class RepairSnapshotFence {
         }
         let current: RepairSnapshotStamp;
         try {
-            current = this.#captureStamp();
+            current = this.#captureStamp(lease.provider);
         } catch (error) {
             this.#leases.delete(token);
             throw error;
@@ -211,6 +267,20 @@ export class RepairSnapshotFence {
     }
 
     finish(owner: string, token: string): void {
+        this.#finish(owner, token);
+    }
+
+    finishProvider(owner: string, token: string): Extract<ProviderRepairResultV2, { action: "finish" }> {
+        const lease = this.#finish(owner, token, "imessage");
+        const identity = lease.stamp.messageState!;
+        return {
+            version: 2, action: "finish", provider: "imessage", stable: true,
+            providerEpoch: identity.providerEpoch, ledgerEpoch: identity.ledgerEpoch,
+            checkpoint: lease.checkpoint!, sequence: identity.head
+        };
+    }
+
+    #finish(owner: string, token: string, provider?: "imessage"): RepairSnapshotLease {
         const now = this.#now();
         this.#removeExpired(now);
         const lease = this.#leases.get(token);
@@ -220,6 +290,9 @@ export class RepairSnapshotFence {
             throw new RepairSnapshotError(409, "repair_snapshot_invalid", REPAIR_SNAPSHOT_INVALID_MESSAGE);
         }
         this.#leases.delete(token);
+        if (lease.provider !== provider) {
+            throw new RepairSnapshotError(409, "repair_snapshot_invalid", REPAIR_SNAPSHOT_INVALID_MESSAGE);
+        }
         // The documented client is sequential. Still fail closed if a buggy or hostile caller
         // races finish against a page whose validated output has not completed yet.
         if (lease.pagesInFlight > 0) {
@@ -228,10 +301,11 @@ export class RepairSnapshotFence {
         if (lease.pageCount === 0) {
             throw new RepairSnapshotError(409, "repair_snapshot_unbound", REPAIR_SNAPSHOT_UNBOUND_MESSAGE);
         }
-        const current = this.#captureStamp();
+        const current = this.#captureStamp(lease.provider);
         if (!sameStamp(lease.stamp, current)) {
             throw new RepairSnapshotError(409, "repair_snapshot_changed", REPAIR_SNAPSHOT_CHANGED_MESSAGE);
         }
+        return lease;
     }
 
     cancel(owner: string, token: string): boolean {
@@ -242,14 +316,17 @@ export class RepairSnapshotFence {
         return true;
     }
 
-    #captureStamp(): RepairSnapshotStamp {
+    #captureStamp(provider?: "imessage"): RepairSnapshotStamp {
         if (!this.#chatDatabaseAvailable()) {
             throw new RepairSnapshotError(503, "repair_snapshot_unavailable", REPAIR_SNAPSHOT_UNAVAILABLE_MESSAGE);
         }
         // RCS has its own SQLite owner. Its existing journal sequence does not cover every
         // conversation/attachment/cache mutation, so accepting it here would be a false proof.
-        if (this.#readRcsEnabled()) {
+        if (!provider && this.#readRcsEnabled()) {
             throw new RepairSnapshotError(409, "repair_snapshot_rcs_active", REPAIR_SNAPSHOT_RCS_MESSAGE);
+        }
+        if (provider && !this.#messageState) {
+            throw new RepairSnapshotError(503, "repair_snapshot_unavailable", REPAIR_SNAPSHOT_UNAVAILABLE_MESSAGE);
         }
         const config = this.#readConfigAuthority();
         const chatDataVersion = readRepairSnapshotSource(this.#readChatDataVersion);
@@ -279,7 +356,8 @@ export class RepairSnapshotFence {
             configGeneration: config.generation,
             configRevision: config.revision,
             deletionEpoch: deletion.epoch,
-            deletionHead: deletion.head
+            deletionHead: deletion.head,
+            messageState: provider ? readMessageStateForRepair(() => this.#messageState!.authority()) : undefined
         };
     }
 

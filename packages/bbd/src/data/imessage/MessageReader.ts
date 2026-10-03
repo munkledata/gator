@@ -580,4 +580,13 @@ export class MessageReader {
             `AND ${this.#visibleMessagePredicate()}`;
         return this.#db.prepare(sql).all(...guids) as Record<string, unknown>[];
     }
+
+    /** Strict restoration lookup: hidden duplicates still make a GUID's identity ambiguous. */
+    byUniqueGuid(guid: string): Record<string, unknown> | undefined {
+        return this.#db.transaction(() => {
+            const identities = this.#db.prepare("SELECT ROWID FROM message WHERE guid = ? LIMIT 2").all(guid);
+            if (identities.length > 1) throw new Error("message GUID is ambiguous");
+            return identities.length === 0 ? undefined : this.byGuid([guid])[0];
+        }).deferred();
+    }
 }

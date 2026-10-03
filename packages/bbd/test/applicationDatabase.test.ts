@@ -51,7 +51,8 @@ const EXPECTED_APPLICATION_MIGRATIONS = [
     { version: 11, name: "deletion-observation-ledger" },
     { version: 12, name: "client-backup-revisions" },
     { version: 13, name: "legacy-backup-purge" },
-    { version: 14, name: "retired-zrok-token-cleanup" }
+    { version: 14, name: "retired-zrok-token-cleanup" },
+    { version: 15, name: "versioned-message-state" }
 ] as const;
 
 interface NativeDatabasePrototype {
@@ -427,7 +428,7 @@ test("v14 retires every database Zrok-token representation and leaves completion
 
         const seed = new Database(dbPath);
         try {
-            seed.prepare("DELETE FROM " + APPLICATION_DATABASE_MIGRATION_TABLE + " WHERE version = 14").run();
+            seed.prepare("DELETE FROM " + APPLICATION_DATABASE_MIGRATION_TABLE + " WHERE version >= 14").run();
             seed.prepare("DELETE FROM config WHERE key = ?").run(RETIRED_ZROK_TOKEN_CLEANUP_STATE_KEY);
             const upsert = seed.prepare(
                 "INSERT INTO config (key, value) VALUES (?, ?) " +

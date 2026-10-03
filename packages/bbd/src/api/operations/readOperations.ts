@@ -49,6 +49,8 @@ import {
     rcsHandle
 } from "../../rcs/rcsMapping";
 import { isRcsProviderEpoch } from "../../rcs/rcsProviderIdentity";
+import { MessageStateError } from "../../data/config-db/MessageStateStore";
+import { MESSAGE_STATE_ERRORS } from "./messageStateOperations";
 
 const Pagination = {
     limit: z.coerce.number().int().min(1).max(1000).optional(),
@@ -661,6 +663,10 @@ export interface ReadOperationDeps {
     /** Durable config.db ordering for clients that explicitly send `ledger=1`. */
     deletionObservationStore?: DeletionObservationStore;
     deletionObservationCoordinator?: DeletionObservationCoordinator;
+    messageState?: {
+        providerEpoch(): string;
+        readSnapshot<T>(read: () => T): T;
+    };
     /**
      * The RCS read cache (Prompt 6). When absent OR {@link ReadOperationDeps.rcsEnabled}
      * returns false, RCS is ENTIRELY inert — every response is byte-identical to the
@@ -781,6 +787,44 @@ export function buildReadOperations(deps: ReadOperationDeps): Operation[] {
     const queryChatsContract = AdminDashboardOperations.queryChats;
     return [
         defineContractOperation({
+            name: "get-message-state-message", method: "POST", path: "/api/v1/sync/message-state/message",
+            auth: true, restOnly: true, rejectHttpQuery: true,
+            input: z.object({
+                version: z.literal(1), provider: z.literal("imessage"), providerEpoch: z.string().uuid(),
+                guid: z.string().min(1).max(8192).refine(value => Buffer.byteLength(value, "utf8") <= 8192)
+            }).strict(),
+            outputSchema: z.object({ message: HydratedMessageSchema }).strict(),
+            errors: MESSAGE_STATE_ERRORS,
+            summary: "Hydrate one positively active message after a restoration transition",
+            handler: (_context, input) => {
+                const state = deps.messageState;
+                if (!state) throw new MessageStateError(503, "message_state_unavailable", "message state is unavailable");
+                return state.readSnapshot(() => {
+                    if (state.providerEpoch() !== input.providerEpoch) {
+                        throw new MessageStateError(409, "repair_required", "message state requires provider-scoped repair");
+                    }
+                    let row: Record<string, unknown> | undefined;
+                    try {
+                        row = deps.messageReader.byUniqueGuid(input.guid);
+                    } catch {
+                        // An ambiguous source identity or failed read cannot prove restoration.
+                        throw new MessageStateError(503, "message_state_unavailable", "message state is unavailable");
+                    }
+                    if (!row) throw new NotFoundError("active message was not found");
+                    const chats = deps.chatReader.getChatsForMessages([Number(row["ROWID"])]).get(Number(row["ROWID"])) ?? [];
+                    const activeChats = chats.filter(chat => typeof chat["guid"] === "string" &&
+                        deps.chatReader.hasMessageInChat(chat["guid"], input.guid));
+                    if (activeChats.length === 0) throw new NotFoundError("active message was not found");
+                    if (activeChats.length !== 1) {
+                        throw new MessageStateError(503, "message_state_unavailable", "message state is unavailable");
+                    }
+                    const handle = deps.handleReader.getHandlesByRowIds([Number(row["handle_id"])]).get(Number(row["handle_id"])) ?? null;
+                    const attachments = deps.attachmentReader.getMessageAttachments(input.guid);
+                    return { message: serializeMessage(row, { chats: activeChats, handle, attachments }) };
+                });
+            }
+        }),
+        defineContractOperation({
             ...queryChatsContract,
             auth: true,
             input: queryChatsContract.inputSchema,
@@ -806,7 +850,7 @@ export function buildReadOperations(deps: ReadOperationDeps): Operation[] {
             summary: "List chats",
             handler: (_ctx, input) => {
                 const want = new Set(input.with ?? []);
-                const activeRcs = activeRcsStore(deps);
+                const activeRcs = _ctx.repairSnapshotProvider === "imessage" ? undefined : activeRcsStore(deps);
 
                 // No RCS (disabled or unwired) → the original path, byte-identical to before.
                 if (!activeRcs) {
@@ -973,6 +1017,9 @@ export function buildReadOperations(deps: ReadOperationDeps): Operation[] {
             ],
             summary: "Messages in a chat (newest first)",
             handler: async (_ctx, input) => {
+                if (_ctx.repairSnapshotProvider === "imessage" && isRcsChatGuid(input.guid)) {
+                    throw new NotFoundError("chat is outside the repair provider");
+                }
                 // A current epoch-qualified RCS chat is served from the cache. `listMessages` returns
                 // oldest→newest; we reverse to honor the op's newest-first contract and apply
                 // limit/offset over that reversed window. The mapped `MessageV1` always carries

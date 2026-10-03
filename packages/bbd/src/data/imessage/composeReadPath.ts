@@ -17,6 +17,7 @@ export interface ReadPathCompositionOptions {
     readonly deletedMessageReader: DeletedMessageReader;
     readonly observeDeletedMessages?: DeletionObservationWriter;
     readonly readObservedDeletions?: IMessageListenerOptions["readObservedDeletions"];
+    readonly observeMessageState?: IMessageListenerOptions["observeMessageState"];
     readonly bus: EventBus<DomainEvents>;
     readonly logger: Logger;
 }
@@ -38,7 +39,7 @@ export function composeReadPath(options: ReadPathCompositionOptions): ReadPathCo
         options.logger,
         options.deletedMessageReader,
         options.observeDeletedMessages,
-        { readObservedDeletions: options.readObservedDeletions }
+        { readObservedDeletions: options.readObservedDeletions, observeMessageState: options.observeMessageState }
     );
     const watcher = new ChatDbWatcher(
         options.messagesDirectory,

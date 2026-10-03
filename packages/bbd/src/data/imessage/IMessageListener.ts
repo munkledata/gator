@@ -28,6 +28,8 @@ export interface IMessageListenerOptions {
     now?: () => number;
     /** Shared durable observation owner; returns only after every observed deletion is persisted. */
     readObservedDeletions?: (cursor: Cursor) => DeletedReadResult;
+    /** Independent versioned transition observation; failures never suppress legacy delivery. */
+    observeMessageState?: () => void;
 }
 
 const asNumber = (v: unknown): number => (typeof v === "number" ? v : 0);
@@ -56,6 +58,7 @@ export class IMessageListener {
     readonly #logger: Logger;
     readonly #observeDeletedMessages: DeletionObservationWriter | undefined;
     readonly #readObservedDeletions: IMessageListenerOptions["readObservedDeletions"];
+    readonly #observeMessageState: IMessageListenerOptions["observeMessageState"];
     readonly #now: () => number;
     #cursor: Cursor = INITIAL_CURSOR;
     #pollTail: Promise<void> = Promise.resolve();
@@ -65,6 +68,7 @@ export class IMessageListener {
     #pollTimingUnreliable = false;
     #messageReadFailed = false;
     #deletionReadFailed = false;
+    #messageStateReadFailed = false;
     #pollFailed = false;
     #cursorSaveFailed = false;
 
@@ -84,6 +88,7 @@ export class IMessageListener {
         this.#deletedReader = deletedReader;
         this.#observeDeletedMessages = observeDeletedMessages;
         this.#readObservedDeletions = options.readObservedDeletions;
+        this.#observeMessageState = options.observeMessageState;
         this.#now = options.now ?? (() => performance.now());
     }
 
@@ -116,7 +121,7 @@ export class IMessageListener {
         }
         return {
             messageReadFailed: this.#messageReadFailed,
-            deletionReadFailed: this.#deletionReadFailed,
+            deletionReadFailed: this.#deletionReadFailed || this.#messageStateReadFailed,
             pollFailed: this.#pollFailed,
             cursorSaveFailed: this.#cursorSaveFailed,
             pollOverdue
@@ -228,6 +233,15 @@ export class IMessageListener {
         // (transient chat.db busy) — never propagates out of poll (invariant 5, audit F19).
         let nextCursor = cursor;
         let deletedCount = 0;
+        if (this.#observeMessageState) {
+            try {
+                this.#observeMessageState();
+                this.#messageStateReadFailed = false;
+            } catch (error) {
+                this.#messageStateReadFailed = true;
+                this.#logger.error(`message state observation failed; outcome=retry; ${formatSafeErrorMetadata(error)}`);
+            }
+        }
         if (this.#deletedReader) {
             try {
                 let del: ReturnType<DeletedMessageReader["readSince"]>;

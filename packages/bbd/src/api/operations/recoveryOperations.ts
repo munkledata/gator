@@ -1,6 +1,9 @@
 import { z } from "zod";
 import {
     REPAIR_SNAPSHOT_HEADER,
+    MESSAGE_STATE_CURSOR_MAX_LENGTH,
+    type ProviderRepairRequestV2,
+    type ProviderRepairResultV2,
     type RepairSnapshotRequestV1,
     type RepairSnapshotResultV1
 } from "@bluebubbles/protocol";
@@ -19,12 +22,12 @@ import {
 export { REPAIR_SNAPSHOT_HEADER };
 
 const Token = z.string().uuid();
-const RepairSnapshotInput: z.ZodType<RepairSnapshotRequestV1> = z.discriminatedUnion("action", [
+const LegacyRepairSnapshotInput = z.discriminatedUnion("action", [
     z.object({ action: z.literal("begin") }).strict(),
     z.object({ action: z.literal("finish"), token: Token }).strict(),
     z.object({ action: z.literal("cancel"), token: Token }).strict()
 ]);
-const RepairSnapshotResult: z.ZodType<RepairSnapshotResultV1> = z.discriminatedUnion("action", [
+const LegacyRepairSnapshotResult = z.discriminatedUnion("action", [
     z
         .object({
             version: z.literal(1),
@@ -35,6 +38,30 @@ const RepairSnapshotResult: z.ZodType<RepairSnapshotResultV1> = z.discriminatedU
         .strict(),
     z.object({ version: z.literal(1), action: z.literal("finish"), stable: z.literal(true) }).strict(),
     z.object({ version: z.literal(1), action: z.literal("cancel"), cancelled: z.boolean() }).strict()
+]);
+
+const ProviderRequestIdentity = { version: z.literal(2), provider: z.literal("imessage") };
+const ProviderResultIdentity = {
+    ...ProviderRequestIdentity,
+    providerEpoch: z.string().uuid(), ledgerEpoch: z.string().uuid(),
+    checkpoint: z.string().min(1).max(MESSAGE_STATE_CURSOR_MAX_LENGTH),
+    sequence: z.string().regex(/^(?:0|[1-9][0-9]{0,18})$/)
+};
+const RepairSnapshotInput: z.ZodType<RepairSnapshotRequestV1 | ProviderRepairRequestV2> = z.union([
+    LegacyRepairSnapshotInput,
+    z.discriminatedUnion("action", [
+        z.object({ ...ProviderRequestIdentity, action: z.literal("begin") }).strict(),
+        z.object({ ...ProviderRequestIdentity, action: z.literal("finish"), token: Token }).strict(),
+        z.object({ ...ProviderRequestIdentity, action: z.literal("cancel"), token: Token }).strict()
+    ])
+]);
+const RepairSnapshotResult: z.ZodType<RepairSnapshotResultV1 | ProviderRepairResultV2> = z.union([
+    LegacyRepairSnapshotResult,
+    z.discriminatedUnion("action", [
+        z.object({ ...ProviderResultIdentity, action: z.literal("begin"), token: Token, expiresAt: z.number().int().positive() }).strict(),
+        z.object({ ...ProviderResultIdentity, action: z.literal("finish"), stable: z.literal(true) }).strict(),
+        z.object({ ...ProviderRequestIdentity, action: z.literal("cancel"), cancelled: z.boolean() }).strict()
+    ])
 ]);
 
 export function repairSnapshotOwnerKey(principal: AuthPrincipal | undefined): string {
@@ -106,9 +133,10 @@ export function withRepairSnapshotPageFence(operations: readonly Operation[], fe
                 if (token === undefined) return operation.handler(context, input);
 
                 const owner = repairSnapshotOwnerKey(context.principal);
+                const provider = fence.providerForPage(owner, token);
                 const completePage = fence.preparePage(owner, token);
                 try {
-                    const output = await operation.handler(context, input);
+                    const output = await operation.handler({ ...context, repairSnapshotProvider: provider }, input);
                     const acknowledge = () => {
                         completePage();
                         try {
@@ -195,6 +223,14 @@ export function buildRecoveryOperations(fence: RepairSnapshotFence): Operation[]
             summary: "Begin, verify, or cancel an unchanged repair read-source lease",
             handler: (context, input) => {
                 const owner = repairSnapshotOwnerKey(context.principal);
+                if ("version" in input && input.version === 2) {
+                    if (input.action === "begin") return fence.beginProvider(owner);
+                    if (input.action === "finish") return fence.finishProvider(owner, input.token);
+                    return {
+                        version: 2 as const, action: "cancel" as const, provider: "imessage" as const,
+                        cancelled: fence.cancel(owner, input.token)
+                    };
+                }
                 if (input.action === "begin") {
                     return { version: 1 as const, action: "begin" as const, ...fence.begin(owner) };
                 }

@@ -1,4 +1,5 @@
 import type DatabaseType from "better-sqlite3";
+import { realpathSync, statSync } from "node:fs";
 import type { Service } from "../../core/lifecycle";
 import type { Logger } from "../../core/logger";
 import { AttachmentReader } from "./AttachmentReader";
@@ -23,6 +24,8 @@ export interface ChatDatabaseComposition {
     readonly messageReader: MessageReader;
     readonly deletedMessageReader: DeletedMessageReader;
     readonly service: Service;
+    /** Stable file identity of this exact opened source; replacement requires a new owner. */
+    readSourceIdentity(): string;
     /** Idempotent emergency cleanup for failures outside Supervisor ownership. */
     close(): void;
 }
@@ -31,12 +34,28 @@ export interface ChatDatabaseComposition {
 export function composeChatDatabase(
     options: ChatDatabaseCompositionOptions
 ): ChatDatabaseComposition {
+    const sourceIdentity = (): string => {
+        const canonical = realpathSync(options.databasePath);
+        const stat = statSync(canonical, { bigint: true });
+        if (!stat.isFile()) throw new Error("chat database source is not a file");
+        return JSON.stringify([canonical, String(stat.dev), String(stat.ino), String(stat.birthtimeNs)]);
+    };
+    let beforeOpen: string | null = null;
+    try { beforeOpen = sourceIdentity(); } catch { /* legacy degraded startup remains available */ }
     const { db: database, degraded: unavailable } = openChatDbOrEmpty(options.databasePath);
     const close = (): void => {
         if (database.open) database.close();
     };
 
     try {
+        let openedIdentity: string | null = null;
+        try { if (!unavailable && beforeOpen === sourceIdentity()) openedIdentity = beforeOpen; } catch { /* unavailable identity */ }
+        const readSourceIdentity = (): string => {
+            if (!database.open || openedIdentity === null || sourceIdentity() !== openedIdentity) {
+                throw new Error("chat database source changed; restart required");
+            }
+            return openedIdentity;
+        };
         if (unavailable) {
             options.logger.warn(
                 "backend: read path degraded; source=chat-database; outcome=unavailable"
@@ -89,6 +108,7 @@ export function composeChatDatabase(
             messageReader,
             deletedMessageReader,
             service,
+            readSourceIdentity,
             close
         };
     } catch (error) {

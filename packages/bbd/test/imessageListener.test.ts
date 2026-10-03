@@ -150,6 +150,31 @@ test("poll emits new-message for inserts and persists the cursor", async () => {
     assert.equal(store.saved.lastRowId, 1);
 });
 
+test("failed message-state observation preserves ordinary delivery and retries without new messages", async () => {
+    const db = seed();
+    const store = new FakeCursorStore();
+    let attempts = 0;
+    const { listener, news } = listenerFor(db, store, {
+        observeMessageState: () => {
+            attempts++;
+            if (attempts === 1) throw new Error("synthetic durable observation failure");
+        }
+    });
+    try {
+        await listener.init();
+        assert.equal(await listener.poll(), 1);
+        assert.equal(news.length, 1);
+        assert.equal(store.saved.lastRowId, 1);
+        assert.equal(listener.status().deletionReadFailed, true);
+        assert.equal(await listener.poll(), 0);
+        assert.equal(attempts, 2);
+        assert.equal(news.length, 1);
+        assert.equal(listener.status().deletionReadFailed, false);
+    } finally {
+        db.close();
+    }
+});
+
 test("overlapping polls expose overdue health without changing FIFO cursor or delivery", async () => {
     const db = seed();
     const store = new BlockingTwoSavesCursorStore();
