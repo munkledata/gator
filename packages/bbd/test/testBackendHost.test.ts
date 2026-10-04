@@ -5495,7 +5495,8 @@ test("the real backend shares runtime-status snapshots across HTTP and Socket.IO
                 ft_available: false,
                 ft_connected: false,
                 ft_enabled: false,
-                ft_unavailable_reason: "trusted_helper_unavailable"
+                ft_unavailable_reason: "trusted_helper_unavailable",
+                messages_helper: { state: "unavailable" }
             }
         });
     } finally {
