@@ -74,7 +74,7 @@ const MESSAGES_HELPER_SOURCE_BINARY_SHA256 = "4e7a8f51ca22cd3b6c8c6b9af26db0e24f
 const MESSAGES_HELPER_UNSIGNED_SHA256 = "708c8be1dadf8b2742301cb2ec45593a199fa176bd8186b5ea2544aefa309a1d";
 const MESSAGES_HELPER_SIZE = 601520;
 const MESSAGES_HELPER_MACH_O_UUID = "9FE4D0CE-0A7A-3343-AEC2-8A3E5EBF497C";
-const DEVELOPER_ID_SIGNATURE_FIXTURE = Buffer.from("developer-id-signature-fixture");
+const RESIGNED_SIGNATURE_FIXTURE = Buffer.from("resigned-signature-fixture");
 const DEVELOPER_ID_CERTIFICATE_FIXTURE = Buffer.from("developer-id-leaf-certificate-fixture");
 const DEVELOPER_ID_CERTIFICATE_SHA1 = createHash("sha1")
     .update(DEVELOPER_ID_CERTIFICATE_FIXTURE)
@@ -93,13 +93,15 @@ const OPTIONAL_BUNDLED_LICENSE = {
 };
 const SIGNATURE_METADATA = [
     "Identifier=com.gator.server",
-    "CodeDirectory v=20500 size=433 flags=0x10002(adhoc,runtime) hashes=3+7 location=embedded"
+    "CodeDirectory v=20500 size=433 flags=0x10002(adhoc,runtime) hashes=3+7 location=embedded",
+    "Signature=adhoc",
+    "TeamIdentifier=not set"
 ].join("\n");
 const MESSAGES_HELPER_SIGNATURE_METADATA = [
     "Identifier=BlueBubblesHelper",
-    "CodeDirectory v=20500 size=433 flags=0x10000(runtime) hashes=3+7 location=embedded",
-    "Authority=Apple Development: Example (L7FS2LN3TW)",
-    "TeamIdentifier=L7FS2LN3TW",
+    "CodeDirectory v=20500 size=433 flags=0x10002(adhoc,runtime) hashes=3+7 location=embedded",
+    "Signature=adhoc",
+    "TeamIdentifier=not set",
     "Timestamp=none"
 ].join("\n");
 
@@ -110,6 +112,14 @@ function successfulSignatureCommand(command, args) {
             : SIGNATURE_METADATA;
     }
     if (command !== "/usr/bin/codesign") return undefined;
+    if (args.includes("--sign")) {
+        const target = String(args.at(-1) ?? "");
+        const bytes = fs.readFileSync(target);
+        if (bytes.subarray(-RESIGNED_SIGNATURE_FIXTURE.length).equals(RESIGNED_SIGNATURE_FIXTURE)) {
+            fs.writeFileSync(target, bytes.subarray(0, -RESIGNED_SIGNATURE_FIXTURE.length));
+        }
+        return "";
+    }
     if (args.includes("--entitlements")) {
         const targetName = path.basename(String(args.at(-1) ?? ""));
         if (targetName === "Gator.app" || targetName === "Gator Helper.app") {
@@ -431,7 +441,7 @@ function fakePackage(outputDirectory = "mac-arm64") {
                           sdk: "27.0",
                           installName: "@rpath/BlueBubblesHelper.dylib",
                           machOUuid: MESSAGES_HELPER_MACH_O_UUID,
-                          packagingPolicy: { allowedTransforms: ["developer-id-resign-v1"] },
+                          packagingPolicy: { allowedTransforms: ["developer-id-resign-v1", "local-adhoc-resign-v1"] },
                           helperRole: "messages",
                           helperProtocolVersion: 3,
                           sourceSignature: {
@@ -470,6 +480,7 @@ function fakePackage(outputDirectory = "mac-arm64") {
     for (const relative of REQUIRED_NATIVE_PAYLOADS) {
         fs.chmodSync(path.join(appResources, relative), 0o755);
     }
+    addLocalAdhocMessagesHelperTransform(app);
     fakeApplications.set(path.resolve(root), app);
     return { root, app };
 }
@@ -479,7 +490,7 @@ function addDeveloperIdMessagesHelperTransform(
     { teamIdentifier = "OUTERTEAM1", certificateSha1 = DEVELOPER_ID_CERTIFICATE_SHA1 } = {}
 ) {
     const helper = path.join(app, MESSAGES_HELPER_PACKAGED_PATH);
-    fs.appendFileSync(helper, DEVELOPER_ID_SIGNATURE_FIXTURE);
+    fs.writeFileSync(helper, Buffer.concat([fs.readFileSync(MESSAGES_HELPER_SOURCE_PATH), RESIGNED_SIGNATURE_FIXTURE]));
     const manifestPath = path.join(app, "Contents/Resources/appResources/native-binary-manifest.json");
     const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
     const entry = manifest.files.find(candidate => candidate.product === "BlueBubblesHelper");
@@ -522,6 +533,21 @@ function addDeveloperIdMessagesHelperTransform(
     return { entry, helper, manifestPath };
 }
 
+function addLocalAdhocMessagesHelperTransform(app) {
+    const result = addDeveloperIdMessagesHelperTransform(app);
+    const manifest = JSON.parse(fs.readFileSync(result.manifestPath, "utf8"));
+    const entry = manifest.files.find(candidate => candidate.product === "BlueBubblesHelper");
+    entry.packagingTransform.kind = "local-adhoc-resign-v1";
+    for (const signature of [entry.packagingTransform.signature, entry.packagingTransform.outerSignature]) {
+        signature.kind = "adhoc";
+        signature.secureTimestamp = false;
+        delete signature.teamIdentifier;
+        delete signature.certificateSha1;
+    }
+    fs.writeFileSync(result.manifestPath, JSON.stringify(manifest));
+    return { ...result, entry };
+}
+
 function developerIdRun(
     app,
     {
@@ -536,7 +562,7 @@ function developerIdRun(
     return (command, args, options) => {
         if (command === "/bin/sh") {
             const target = String(args.at(-1) ?? "");
-            const isMessagesHelper = target.endsWith(path.join(...MESSAGES_HELPER_PACKAGED_PATH.split("/")));
+            const isMessagesHelper = path.basename(target) === "BlueBubblesHelper.dylib";
             if (isMessagesHelper && helperMetadata) return helperMetadata;
             return [
                 isMessagesHelper ? "Identifier=BlueBubblesHelper" : "Identifier=com.gator.server",
@@ -549,9 +575,9 @@ function developerIdRun(
         if (command === "/usr/bin/codesign" && args.includes("--sign")) {
             const target = String(args.at(-1) ?? "");
             const bytes = fs.readFileSync(target);
-            const suffix = bytes.subarray(bytes.length - DEVELOPER_ID_SIGNATURE_FIXTURE.length);
-            if (suffix.equals(DEVELOPER_ID_SIGNATURE_FIXTURE)) {
-                fs.writeFileSync(target, bytes.subarray(0, bytes.length - DEVELOPER_ID_SIGNATURE_FIXTURE.length));
+            const suffix = bytes.subarray(bytes.length - RESIGNED_SIGNATURE_FIXTURE.length);
+            if (suffix.equals(RESIGNED_SIGNATURE_FIXTURE)) {
+                fs.writeFileSync(target, bytes.subarray(0, bytes.length - RESIGNED_SIGNATURE_FIXTURE.length));
             }
             return "";
         }
@@ -560,7 +586,7 @@ function developerIdRun(
             if (certificateArgument) {
                 const certificatePrefix = certificateArgument.slice("--extract-certificates=".length);
                 const target = String(args.at(-1) ?? "");
-                const isMessagesHelper = target.endsWith(path.join(...MESSAGES_HELPER_PACKAGED_PATH.split("/")));
+                const isMessagesHelper = path.basename(target) === "BlueBubblesHelper.dylib";
                 fs.writeFileSync(`${certificatePrefix}0`, isMessagesHelper ? helperCertificate : outerCertificate);
                 return "";
             }
@@ -885,7 +911,7 @@ test("packaged Messages helper must have no entitlements and a valid nested sign
         if (
             command === "/usr/bin/codesign" &&
             args.includes("--entitlements") &&
-            path.relative(entitlementFixture.app, args.at(-1)) === MESSAGES_HELPER_PACKAGED_PATH
+            path.basename(args.at(-1)) === "BlueBubblesHelper.dylib"
         ) {
             return buildPlist({ "com.apple.security.cs.allow-jit": true });
         }
@@ -902,7 +928,7 @@ test("packaged Messages helper must have no entitlements and a valid nested sign
         if (
             command === "/usr/bin/codesign" &&
             args.includes("--verify") &&
-            path.relative(signatureFixture.app, args.at(-1)) === MESSAGES_HELPER_PACKAGED_PATH
+            path.basename(args.at(-1)) === "BlueBubblesHelper.dylib"
         ) {
             throw new Error("invalid helper signature");
         }
@@ -914,50 +940,76 @@ test("packaged Messages helper must have no entitlements and a valid nested sign
     );
 });
 
-test("local packaging rejects an altered Messages helper signing profile", () => {
+test("local packaging requires an actual ad-hoc helper and outer signing profile", () => {
     const cases = [
-        {
-            name: "ad hoc signature",
-            metadata: [
-                "Identifier=BlueBubblesHelper",
-                "CodeDirectory v=20500 size=433 flags=0x10002(adhoc,runtime) hashes=3+7 location=embedded",
-                "TeamIdentifier=L7FS2LN3TW"
-            ].join("\n"),
-            expected: /must preserve its Apple Development signature/
-        },
-        {
-            name: "missing hardened runtime",
-            metadata: [
-                "Identifier=BlueBubblesHelper",
-                "CodeDirectory v=20500 size=433 flags=0x0(none) hashes=3+7 location=embedded",
-                "Authority=Apple Development: Example (L7FS2LN3TW)",
-                "TeamIdentifier=L7FS2LN3TW"
-            ].join("\n"),
-            expected: /Messages helper must enable the hardened runtime/
-        },
-        {
-            name: "wrong Apple Development Team ID",
-            metadata: [
-                "Identifier=BlueBubblesHelper",
-                "CodeDirectory v=20500 size=433 flags=0x10000(runtime) hashes=3+7 location=embedded",
-                "Authority=Apple Development: Example (OTHERTEAM2)",
-                "TeamIdentifier=OTHERTEAM2"
-            ].join("\n"),
-            expected: /must use the reviewed Apple Development Team ID/
-        }
+        [
+            "Apple Development signature",
+            MESSAGES_HELPER_SIGNATURE_METADATA.replace("Signature=adhoc", "Authority=Apple Development: Example"),
+            /must use an ad-hoc signature/
+        ],
+        [
+            "extra signing flag",
+            MESSAGES_HELPER_SIGNATURE_METADATA.replace("0x10002(adhoc,runtime)", "0x10102(adhoc,hard,runtime)"),
+            /must use an ad-hoc CodeDirectory/
+        ],
+        [
+            "missing ad-hoc flag",
+            MESSAGES_HELPER_SIGNATURE_METADATA.replace("0x10002(adhoc,runtime)", "0x10000(runtime)"),
+            /must use an ad-hoc CodeDirectory/
+        ],
+        [
+            "missing hardened runtime",
+            MESSAGES_HELPER_SIGNATURE_METADATA.replace("0x10002(adhoc,runtime)", "0x2(adhoc)"),
+            /must enable the hardened runtime/
+        ],
+        [
+            "Team ID",
+            MESSAGES_HELPER_SIGNATURE_METADATA.replace("TeamIdentifier=not set", "TeamIdentifier=OTHERTEAM2"),
+            /must not have a Team ID/
+        ],
+        [
+            "certificate authority",
+            MESSAGES_HELPER_SIGNATURE_METADATA + "\nAuthority=Apple Development: Example",
+            /must not have a signing certificate/
+        ],
+        [
+            "secure timestamp",
+            MESSAGES_HELPER_SIGNATURE_METADATA.replace("Timestamp=none", "Timestamp=Oct 4, 2026 at 12:00:00 PM"),
+            /must not have a secure signing timestamp/
+        ]
     ];
+    for (const [name, metadata, expected] of cases) {
+        for (const target of ["BlueBubblesHelper.dylib", "Gator.app"]) {
+            const { root, app } = fakePackage();
+            const fallback = successfulRun(app);
+            const run = (command, args, options) => {
+                if (command === "/bin/sh" && path.basename(String(args.at(-1) ?? "")) === target) {
+                    return target === "Gator.app"
+                        ? metadata.replace("Identifier=BlueBubblesHelper", "Identifier=com.gator.server")
+                        : metadata;
+                }
+                return fallback(command, args, options);
+            };
+            assert.throws(() => verifyPackagedApp(root, { run }), expected, `${target}: ${name}`);
+        }
+    }
+});
 
-    for (const signatureCase of cases) {
-        const { root } = fakePackage();
-        const run = (command, args) => {
-            if (command === "/bin/sh" && path.basename(String(args.at(-1) ?? "")) === "BlueBubblesHelper.dylib") {
-                return signatureCase.metadata;
+test("local packaging rejects extracted certificates even when metadata claims an ad-hoc signature", () => {
+    for (const target of ["Gator.app", "BlueBubblesHelper.dylib"]) {
+        const { root, app } = fakePackage();
+        const fallback = successfulRun(app);
+        const run = (command, args, options) => {
+            const certificateArgument = args.find(argument => argument.startsWith("--extract-certificates="));
+            if (command === "/usr/bin/codesign" && certificateArgument && path.basename(args.at(-1)) === target) {
+                fs.writeFileSync(
+                    `${certificateArgument.slice("--extract-certificates=".length)}0`,
+                    "unexpected certificate"
+                );
             }
-            const signatureResult = successfulSignatureCommand(command, args);
-            if (signatureResult !== undefined) return signatureResult;
-            throw new Error(`unexpected external verification before ${signatureCase.name} rejection: ${command}`);
+            return fallback(command, args, options);
         };
-        assert.throws(() => verifyPackagedApp(root, { run }), signatureCase.expected, signatureCase.name);
+        assert.throws(() => verifyPackagedApp(root, { run }), /must not have a signing certificate/, target);
     }
 });
 
@@ -968,10 +1020,7 @@ test("local packaging rejects changed Messages helper bytes", () => {
     changed[0] ^= 0xff;
     fs.writeFileSync(helper, changed);
 
-    assert.throws(
-        () => verifyPackagedApp(root, { run: signatureOnlyRun }),
-        /Messages helper bytes differ from the reviewed signed source helper/
-    );
+    assert.throws(() => verifyPackagedApp(root, { run: signatureOnlyRun }), /helper transform final hash is incorrect/);
 });
 
 test("a Developer-ID Messages helper must use the outer app Team ID", () => {
@@ -979,12 +1028,10 @@ test("a Developer-ID Messages helper must use the outer app Team ID", () => {
     const outerTeam = "OUTERTEAM1";
     const run = (command, args) => {
         if (command === "/bin/sh") {
-            const relative = path.relative(app, args.at(-1));
-            const team = relative === MESSAGES_HELPER_PACKAGED_PATH ? "OTHERTEAM2" : outerTeam;
+            const isMessagesHelper = path.basename(args.at(-1)) === "BlueBubblesHelper.dylib";
+            const team = isMessagesHelper ? "OTHERTEAM2" : outerTeam;
             return [
-                relative === MESSAGES_HELPER_PACKAGED_PATH
-                    ? "Identifier=BlueBubblesHelper"
-                    : "Identifier=com.gator.server",
+                isMessagesHelper ? "Identifier=BlueBubblesHelper" : "Identifier=com.gator.server",
                 "CodeDirectory v=20500 size=433 flags=0x10000(runtime) hashes=3+7 location=embedded",
                 "Authority=Developer ID Application: Example",
                 `TeamIdentifier=${team}`,
@@ -1019,6 +1066,177 @@ test("a Developer-ID Messages helper must use the outer app Team ID", () => {
         () => verifyPackagedApp(root, { run }),
         /packaged component must use the outer app Team ID: .*BlueBubblesHelper\.dylib/
     );
+});
+
+test("packaging accepts a local ad-hoc transform only with independently verified content and signatures", () => {
+    const { root, app } = fakePackage();
+    assert.equal(verifyPackagedApp(root, { run: successfulRun(app) }), app);
+});
+
+test("packaging rejects missing, mixed-profile, or unapproved local transform evidence", () => {
+    const mutations = [
+        [
+            entry => {
+                delete entry.packagingTransform;
+            },
+            /local ad-hoc helper transform is missing/
+        ],
+        [
+            entry => {
+                entry.packagingTransform.kind = "developer-id-resign-v1";
+            },
+            /local ad-hoc helper transform is missing/
+        ],
+        [
+            entry => {
+                entry.packagingPolicy.allowedTransforms.push("unknown-v1");
+            },
+            /packaging policy does not match/
+        ],
+        [
+            entry => {
+                entry.packagingTransform.signature.teamIdentifier = "FORGEDTEAM";
+            },
+            /actual local ad-hoc signature/
+        ],
+        [
+            entry => {
+                entry.packagingTransform.signature.certificateSha1 = "A".repeat(40);
+            },
+            /actual local ad-hoc signature/
+        ],
+        [
+            entry => {
+                entry.packagingTransform.outerSignature.kind = "developer-id";
+            },
+            /actual outer local ad-hoc signature/
+        ],
+        [
+            entry => {
+                entry.packagingTransform.outerSignature.secureTimestamp = true;
+            },
+            /actual outer local ad-hoc signature/
+        ],
+        [
+            entry => {
+                entry.packagingTransform.contentProof.sourceCanonicalSha256 = "0".repeat(64);
+            },
+            /independently recomputed canonical bytes/
+        ]
+    ];
+    for (const [mutate, expected] of mutations) {
+        const { root, app } = fakePackage();
+        const manifestPath = path.join(app, "Contents/Resources/appResources/native-binary-manifest.json");
+        const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
+        mutate(manifest.files.find(candidate => candidate.product === "BlueBubblesHelper"));
+        fs.writeFileSync(manifestPath, JSON.stringify(manifest));
+        assert.throws(() => verifyPackagedApp(root, { run: successfulRun(app) }), expected);
+    }
+});
+
+test("packaging rejects local signing evidence under a Developer-ID outer signature", () => {
+    const { root, app } = fakePackage();
+    assert.throws(
+        () => verifyPackagedApp(root, { run: developerIdRun(app) }),
+        /Developer-ID helper transform is missing/
+    );
+});
+
+test("local packaging rejects changed executable bytes even when final hashes are refreshed", () => {
+    const { root, app } = fakePackage();
+    const { helper, manifestPath } = addLocalAdhocMessagesHelperTransform(app);
+    const changed = fs.readFileSync(helper);
+    changed[0] ^= 0xff;
+    fs.writeFileSync(helper, changed);
+    const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
+    const entry = manifest.files.find(candidate => candidate.product === "BlueBubblesHelper");
+    entry.sha256 = createHash("sha256").update(changed).digest("hex");
+    entry.packagingTransform.finalBinarySha256 = entry.sha256;
+    fs.writeFileSync(manifestPath, JSON.stringify(manifest));
+    assert.throws(
+        () => verifyPackagedApp(root, { run: successfulRun(app) }),
+        /source and final contents are not canonically equivalent/
+    );
+});
+
+test("packaging binds helper signature inspection to the exact bytes used for canonical proof", () => {
+    const { root, app } = fakePackage();
+    const helper = path.join(app, MESSAGES_HELPER_PACKAGED_PATH);
+    const approved = fs.readFileSync(helper);
+    const forbiddenSignature = Buffer.from("unapproved-signature-fixture");
+    const unapproved = Buffer.concat([fs.readFileSync(MESSAGES_HELPER_SOURCE_PATH), forbiddenSignature]);
+    const manifestPath = path.join(app, "Contents/Resources/appResources/native-binary-manifest.json");
+    const fallback = successfulRun(app);
+    let swaps = 0;
+    const run = (command, args, options) => {
+        const target = String(args.at(-1) ?? "");
+        if (command === "/usr/bin/codesign" && args.includes("--sign")) {
+            const bytes = fs.readFileSync(target);
+            if (bytes.subarray(-forbiddenSignature.length).equals(forbiddenSignature)) {
+                fs.writeFileSync(target, bytes.subarray(0, -forbiddenSignature.length));
+                return "";
+            }
+        }
+        // Model a writer switching signing-only bytes around every live-path signature read.
+        // The unapproved signature is left in place for the later stable content snapshot.
+        if (target === helper && command === "/usr/bin/codesign" && args.includes("--verify")) {
+            fs.writeFileSync(helper, approved);
+        }
+        if (
+            command === "/bin/sh" &&
+            path.basename(target) === "BlueBubblesHelper.dylib" &&
+            fs.readFileSync(target).equals(unapproved)
+        ) {
+            return MESSAGES_HELPER_SIGNATURE_METADATA.replace(
+                "Signature=adhoc",
+                "Authority=Apple Development: Unapproved"
+            );
+        }
+        const result = fallback(command, args, options);
+        if (
+            command === "/usr/bin/codesign" &&
+            args.includes("--entitlements") &&
+            path.basename(target) === "BlueBubblesHelper.dylib"
+        ) {
+            fs.writeFileSync(helper, unapproved);
+            const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
+            const entry = manifest.files.find(candidate => candidate.product === "BlueBubblesHelper");
+            entry.size = unapproved.length;
+            entry.sha256 = createHash("sha256").update(unapproved).digest("hex");
+            entry.packagingTransform.finalBinarySize = entry.size;
+            entry.packagingTransform.finalBinarySha256 = entry.sha256;
+            fs.writeFileSync(manifestPath, JSON.stringify(manifest));
+            swaps += 1;
+        }
+        return result;
+    };
+    assert.throws(
+        () => verifyPackagedApp(root, { run }),
+        /Messages helper changed after signature inspection|must use an ad-hoc signature|packaged signing identity changed/
+    );
+    assert.ok(swaps > 0);
+});
+
+test("packaging rejects helper substitution after its content proof even with unchanged signature metadata", () => {
+    for (const developerId of [false, true]) {
+        const { root, app } = fakePackage();
+        if (developerId) addDeveloperIdMessagesHelperTransform(app);
+        const fallback = developerId ? developerIdRun(app) : successfulRun(app);
+        let replaced = false;
+        const run = (command, args, options) => {
+            const result = fallback(command, args, options);
+            if (command === TRUSTED_ELECTRON_BINARY) {
+                const helper = path.join(app, MESSAGES_HELPER_PACKAGED_PATH);
+                const changed = fs.readFileSync(helper);
+                changed[0] ^= 0xff;
+                fs.writeFileSync(helper, changed);
+                replaced = true;
+            }
+            return result;
+        };
+        assert.throws(() => verifyPackagedApp(root, { run }), /Messages helper changed after its content proof/);
+        assert.equal(replaced, true);
+    }
 });
 
 test("packaging accepts a Developer-ID helper only with matching outer-sealed transform evidence", () => {
@@ -1643,7 +1861,7 @@ test("packaging smoke rejects a linked appResources directory", () => {
     fs.symlinkSync(moved, appResources);
     assert.throws(
         () => verifyPackagedApp(root, { run: signatureOnlyRun }),
-        /required file path contains a symbolic link: .*appResources/
+        /Messages helper signature snapshot could not be captured safely: symbolic links are not allowed/
     );
 });
 

@@ -86,6 +86,17 @@ recorded helper and outer fingerprints to their actual leaf certificates; runtim
 complete sealed record. Host tests cover the fail-closed policy, but a real signed, notarized,
 installed, and launched candidate is still required for release acceptance.
 
+Local-compatible packages use the separate `local-adhoc-resign-v1` transform. It replaces only the
+packaged helper's signature, requires the same source-to-final content comparison, and records the
+final bytes in the outer-sealed manifest. Both the helper and outer app must have valid ad-hoc
+signatures with hardened runtime; the helper keeps its exact identifier and no entitlements.
+Certificate metadata, mixed local/Developer-ID records, incomplete proof, and later byte changes
+are rejected. The tracked Apple Development-signed source and its provenance remain unchanged.
+This signing form passed isolated AMFI-on signature validation on macOS 27.0.1 with the existing
+anonymous helper snapshot. It does not briefly expose the launch copy through a filename.
+Credentials still use the separate anonymous descriptor.
+It does not establish Developer-ID compatibility or replace live Messages connection verification.
+
 The reviewed launcher writes file descriptor 4 as exact ASCII
 `48-lowercase-hex-secret:canonical-decimal-launcherPID`; the helper verifies the Unix-socket peer PID
 and effective user ID, then matches that peer PID to the inherited launcher PID. This avoids the

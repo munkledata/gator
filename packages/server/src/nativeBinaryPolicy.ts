@@ -118,6 +118,7 @@ const PRIVATE_API_HELPER_SOURCE_BUNDLE_SHA256 = "170472340e6e59f77cba24c3e137f33
 const PRIVATE_API_HELPER_SOURCE_BINARY_SHA256 = "4e7a8f51ca22cd3b6c8c6b9af26db0e24f4e31cf9d262a119fcad17895a490f3";
 const PRIVATE_API_HELPER_SOURCE_BINARY_SIZE = 601_520;
 const PRIVATE_API_HELPER_PACKAGING_TRANSFORM = "developer-id-resign-v1";
+const PRIVATE_API_HELPER_LOCAL_PACKAGING_TRANSFORM = "local-adhoc-resign-v1";
 const PRIVATE_API_HELPER_CONTENT_PROOF_ALGORITHM = "codesign-adhoc-resign-v1";
 const PRIVATE_API_HELPER_PACKAGED_SIGNATURE = "developer-id";
 const PRIVATE_API_HELPER_OUTER_IDENTIFIER = "com.gator.server";
@@ -485,8 +486,9 @@ function applyPrivateApiHelperPolicy(entry: NativeBinaryEntry): NativeBinaryEntr
         Array.isArray(entry.sourceSignature?.entitlements) && entry.sourceSignature.entitlements.length === 0;
     const exactPackagingPolicy =
         Array.isArray(entry.packagingPolicy?.allowedTransforms) &&
-        entry.packagingPolicy.allowedTransforms.length === 1 &&
-        entry.packagingPolicy.allowedTransforms[0] === PRIVATE_API_HELPER_PACKAGING_TRANSFORM;
+        entry.packagingPolicy.allowedTransforms.length === 2 &&
+        entry.packagingPolicy.allowedTransforms[0] === PRIVATE_API_HELPER_PACKAGING_TRANSFORM &&
+        entry.packagingPolicy.allowedTransforms[1] === PRIVATE_API_HELPER_LOCAL_PACKAGING_TRANSFORM;
     if (
         entry.path !== PRIVATE_API_HELPER_PATH ||
         entry.product !== PRIVATE_API_HELPER_PRODUCT ||
@@ -570,7 +572,37 @@ function applyPrivateApiHelperPolicy(entry: NativeBinaryEntry): NativeBinaryEntr
         transform.outerSignature.hardenedRuntime === true &&
         transform.outerSignature.verification === "valid" &&
         transform.outerSignature.secureTimestamp === true;
-    if (!sourcePreserved && !developerIdResigned) {
+    // Local packaging may normalize only the signature so AMFI can validate an anonymous snapshot.
+    // The signer and package verifier independently recompute content parity and inspect the actual
+    // ad-hoc outer/helper signatures. This sealed record grants no Developer-ID release admission.
+    const localAdhocResigned =
+        transform?.kind === PRIVATE_API_HELPER_LOCAL_PACKAGING_TRANSFORM &&
+        Object.keys(transform).sort().join(",") ===
+            "contentProof,finalBinarySha256,finalBinarySize,kind,outerSignature,signature,sourceBinarySha256,sourceBinarySize" &&
+        transform.sourceBinarySize === PRIVATE_API_HELPER_SOURCE_BINARY_SIZE &&
+        transform.sourceBinarySha256 === PRIVATE_API_HELPER_SOURCE_BINARY_SHA256 &&
+        transform.finalBinarySize === entry.size &&
+        transform.finalBinarySha256 === entry.sha256 &&
+        completeMatchingContentProof &&
+        (contentProof?.sourceCanonicalSize ?? 0) <= 8 * 1024 * 1024 &&
+        Object.keys(transform.signature ?? {})
+            .sort()
+            .join(",") === "entitlements,hardenedRuntime,identifier,kind,secureTimestamp,verification" &&
+        transform.signature?.kind === "adhoc" &&
+        transform.signature.identifier === PRIVATE_API_HELPER_SOURCE_IDENTIFIER &&
+        transform.signature.hardenedRuntime === true &&
+        emptyPackagedEntitlements &&
+        transform.signature.verification === "valid" &&
+        transform.signature.secureTimestamp === false &&
+        Object.keys(transform.outerSignature ?? {})
+            .sort()
+            .join(",") === "hardenedRuntime,identifier,kind,secureTimestamp,verification" &&
+        transform.outerSignature?.kind === "adhoc" &&
+        transform.outerSignature.identifier === PRIVATE_API_HELPER_OUTER_IDENTIFIER &&
+        transform.outerSignature.hardenedRuntime === true &&
+        transform.outerSignature.verification === "valid" &&
+        transform.outerSignature.secureTimestamp === false;
+    if (!sourcePreserved && !developerIdResigned && !localAdhocResigned) {
         throw new NativeBinaryIntegrityError(
             "PROVENANCE_UNTRUSTED",
             "Private API helper packaging does not preserve or prove the reviewed source payload"

@@ -11,6 +11,7 @@ import { fileURLToPath } from "node:url";
 const require = createRequire(import.meta.url);
 const {
     buildDeveloperIdMessagesHelperTransform,
+    buildLocalAdhocMessagesHelperTransform,
     inspectCodeSignature,
     refreshNativeBinaryManifest,
     resolveSignId,
@@ -56,7 +57,7 @@ function createReviewedMessagesHelperApp(prefix = "gator-reviewed-helper-") {
                     path: MESSAGES_HELPER_MANIFEST_PATH,
                     size: MESSAGES_HELPER_SOURCE_SIZE,
                     sha256: MESSAGES_HELPER_SOURCE_SHA256,
-                    packagingPolicy: { allowedTransforms: ["developer-id-resign-v1"] },
+                    packagingPolicy: { allowedTransforms: ["developer-id-resign-v1", "local-adhoc-resign-v1"] },
                     provenance: {
                         sourceBinarySize: MESSAGES_HELPER_SOURCE_SIZE,
                         sourceBinarySha256: MESSAGES_HELPER_SOURCE_SHA256
@@ -67,6 +68,122 @@ function createReviewedMessagesHelperApp(prefix = "gator-reviewed-helper-") {
     );
     return { app, helper, resources, root };
 }
+
+function localSignature(identifier = "com.gator.server") {
+    return {
+        identity: "-",
+        identifier,
+        signatureKind: "adhoc",
+        teamIdentifier: "not set",
+        flags: "0x10002(adhoc,runtime)",
+        hardenedRuntime: true,
+        runtimeVersion: "26.0.0",
+        entitlementsEmpty: identifier === "BlueBubblesHelper",
+        entitlementsSha256: "entitlements",
+        requirementsSha256: "requirements",
+        internalRequirementsCount: 0,
+        verification: "valid",
+        secureTimestamp: false
+    };
+}
+
+test("local helper transform records only reviewed ad-hoc signing evidence", () => {
+    const { app } = createReviewedMessagesHelperApp();
+    const transform = buildLocalAdhocMessagesHelperTransform(app, localSignature(), {
+        env: { GATOR_SIGNING_PROFILE: "local-compatible" },
+        inspectSignature: () => localSignature("BlueBubblesHelper"),
+        run: () => ""
+    });
+    assert.deepEqual(transform, {
+        kind: "local-adhoc-resign-v1",
+        sourceBinarySize: MESSAGES_HELPER_SOURCE_SIZE,
+        sourceBinarySha256: MESSAGES_HELPER_SOURCE_SHA256,
+        finalBinarySize: MESSAGES_HELPER_SOURCE_SIZE,
+        finalBinarySha256: MESSAGES_HELPER_SOURCE_SHA256,
+        contentProof: {
+            algorithm: MESSAGES_HELPER_CONTENT_PROOF_ALGORITHM,
+            sourceCanonicalSize: MESSAGES_HELPER_SOURCE_SIZE,
+            sourceCanonicalSha256: MESSAGES_HELPER_SOURCE_SHA256,
+            finalCanonicalSize: MESSAGES_HELPER_SOURCE_SIZE,
+            finalCanonicalSha256: MESSAGES_HELPER_SOURCE_SHA256
+        },
+        signature: {
+            kind: "adhoc",
+            identifier: "BlueBubblesHelper",
+            hardenedRuntime: true,
+            entitlements: [],
+            verification: "valid",
+            secureTimestamp: false
+        },
+        outerSignature: {
+            kind: "adhoc",
+            identifier: "com.gator.server",
+            hardenedRuntime: true,
+            verification: "valid",
+            secureTimestamp: false
+        }
+    });
+    for (const profile of [undefined, "", "  "]) {
+        assert.deepEqual(
+            buildLocalAdhocMessagesHelperTransform(app, localSignature(), {
+                env: { GATOR_SIGNING_PROFILE: profile },
+                inspectSignature: () => localSignature("BlueBubblesHelper"),
+                run: () => ""
+            }),
+            transform,
+            "default and blank profiles remain local-compatible"
+        );
+    }
+});
+
+test("local helper transform rejects mixed profiles and unexpected signing privileges", () => {
+    const { app } = createReviewedMessagesHelperApp();
+    for (const profile of ["developer-id", "unreviewed"]) {
+        assert.throws(
+            () =>
+                buildLocalAdhocMessagesHelperTransform(app, localSignature(), {
+                    env: { GATOR_SIGNING_PROFILE: profile },
+                    run: () => ""
+                }),
+            /local-compatible profile/
+        );
+    }
+    const invalid = [
+        { identity: "A".repeat(40) },
+        { signatureKind: "apple-development" },
+        { teamIdentifier: "ABCDE12345" },
+        { hardenedRuntime: false },
+        { flags: "0x11002(adhoc,restrict,runtime)" },
+        { verification: "invalid" },
+        { secureTimestamp: true },
+        { identifier: "wrong" }
+    ];
+    for (const change of invalid) {
+        assert.throws(
+            () =>
+                buildLocalAdhocMessagesHelperTransform(
+                    app,
+                    { ...localSignature(), ...change },
+                    {
+                        env: { GATOR_SIGNING_PROFILE: "local-compatible" },
+                        run: () => ""
+                    }
+                ),
+            /approved ad-hoc outer signature/
+        );
+    }
+    for (const change of [...invalid, { entitlementsEmpty: false }]) {
+        assert.throws(
+            () =>
+                buildLocalAdhocMessagesHelperTransform(app, localSignature(), {
+                    env: { GATOR_SIGNING_PROFILE: "local-compatible" },
+                    inspectSignature: () => ({ ...localSignature("BlueBubblesHelper"), ...change }),
+                    run: () => ""
+                }),
+            /approved ad-hoc signature/
+        );
+    }
+});
 
 test("an explicit ad-hoc identity never reads or unlocks the stable-signing keychain", () => {
     const forbidden = () => {
@@ -205,11 +322,32 @@ test("signature inspection rejects invalid and linker-signed Electron placeholde
     assert.throws(() => inspectCodeSignature("/tmp/Gator.app", { env: {}, inspect }), /linker-signed placeholder/);
 });
 
+test("signature inspection rejects certificate evidence attached to an ad-hoc signature", () => {
+    for (const evidence of ["authority", "certificate"]) {
+        assert.throws(
+            () =>
+                inspectCodeSignature("/tmp/Gator.app", {
+                    env: {},
+                    inspect: (_command, args) => {
+                        if (args.includes("--verify")) return { status: 0, stdout: "", stderr: "" };
+                        if (evidence === "certificate") {
+                            const prefix = args.find(arg => arg.startsWith("--extract-certificates=")).split("=")[1];
+                            fs.writeFileSync(`${prefix}0`, "unexpected certificate");
+                        }
+                        return {
+                            status: 0,
+                            stdout: "",
+                            stderr: `Signature=adhoc\n${evidence === "authority" ? "Authority=Apple Development: Unreviewed\n" : ""}`
+                        };
+                    }
+                }),
+            /unexpectedly contains certificate evidence/
+        );
+    }
+});
+
 test("final signing hashes already-signed sidecars and preserves the outer and nested signing metadata", () => {
-    const root = fs.mkdtempSync(path.join(os.tmpdir(), "gator-final-sign-order-"));
-    temporaryRoots.push(root);
-    const app = path.join(root, "Gator.app");
-    const resources = path.join(app, "Contents/Resources/appResources");
+    const { app, resources } = createReviewedMessagesHelperApp("gator-final-sign-order-");
     const sidecar = path.join(resources, "macos/daemons/gator-rcs/arm64/gator-rcs");
     const nestedModule = path.join(app, "Contents/Resources/app/node_modules/native/addon.node");
     fs.mkdirSync(path.dirname(sidecar), { recursive: true });
@@ -221,6 +359,7 @@ test("final signing hashes already-signed sidecars and preserves the outer and n
         JSON.stringify({
             schemaVersion: 1,
             files: [
+                ...JSON.parse(fs.readFileSync(path.join(resources, "native-binary-manifest.json"), "utf8")).files,
                 {
                     path: "packages/server/appResources/macos/daemons/gator-rcs/arm64/gator-rcs",
                     size: 1,
@@ -236,37 +375,35 @@ test("final signing hashes already-signed sidecars and preserves the outer and n
         return "";
     };
     const signature = {
-        identity: "ABCDEF0123456789ABCDEF0123456789ABCDEF01",
-        identifier: "com.gator.server",
-        flags: "0x10000(runtime)",
-        runtimeVersion: "26.0.0",
+        ...localSignature(),
         entitlementsSha256: "entitlements-fingerprint",
         requirementsSha256: "requirement-fingerprint",
         internalRequirementsCount: 1,
-        secureTimestamp: true
+        secureTimestamp: false
     };
 
     signPackagedApp(app, {
         signature,
         env: {},
         run,
-        inspectSignature: () => ({ ...signature })
+        inspectSignature: target => (target === app ? { ...signature } : localSignature("BlueBubblesHelper"))
     });
 
     const manifest = JSON.parse(fs.readFileSync(path.join(resources, "native-binary-manifest.json"), "utf8"));
     const bytes = fs.readFileSync(sidecar);
-    assert.equal(manifest.files[0].size, bytes.length);
-    assert.equal(manifest.files[0].sha256, createHash("sha256").update(bytes).digest("hex"));
+    assert.equal(manifest.files[1].size, bytes.length);
+    assert.equal(manifest.files[1].sha256, createHash("sha256").update(bytes).digest("hex"));
+    assert.equal(manifest.files[0].packagingTransform.kind, "local-adhoc-resign-v1");
     assert.equal(fs.readFileSync(nestedModule, "utf8"), "nested-signature-must-not-change");
     assert.deepEqual(
-        calls.map(call => call.args),
+        calls.filter(call => call.args.at(-1) === app).map(call => call.args),
         [
             [
                 "--force",
                 "--sign",
                 signature.identity,
                 "--preserve-metadata=identifier,entitlements,requirements,flags,runtime",
-                "--timestamp",
+                "--timestamp=none",
                 app
             ],
             ["--verify", "--deep", "--strict", "--verbose=2", app]
@@ -394,35 +531,15 @@ test("afterSign records a complete Developer-ID Messages helper transform before
 });
 
 test("final signing fails closed if hardened-runtime, entitlements, or requirements change", () => {
-    const root = fs.mkdtempSync(path.join(os.tmpdir(), "gator-final-sign-metadata-"));
-    temporaryRoots.push(root);
-    const app = path.join(root, "Gator.app");
-    const resources = path.join(app, "Contents/Resources/appResources");
-    const sidecar = path.join(resources, "private-api/macos11/Helper.dylib");
-    fs.mkdirSync(path.dirname(sidecar), { recursive: true });
-    fs.writeFileSync(sidecar, "signed-payload");
-    fs.writeFileSync(
-        path.join(resources, "native-binary-manifest.json"),
-        JSON.stringify({
-            schemaVersion: 1,
-            files: [
-                {
-                    path: "packages/server/appResources/private-api/macos11/Helper.dylib",
-                    size: 1,
-                    sha256: "0".repeat(64)
-                }
-            ]
-        })
-    );
+    const { app, resources } = createReviewedMessagesHelperApp("gator-final-sign-metadata-");
+    const manifestPath = path.join(resources, "native-binary-manifest.json");
+    const originalManifest = fs.readFileSync(manifestPath);
     const signature = {
-        identity: "ABCDEF0123456789ABCDEF0123456789ABCDEF01",
-        identifier: "com.gator.server",
-        flags: "0x10000(runtime)",
-        runtimeVersion: "26.0.0",
+        ...localSignature(),
         entitlementsSha256: "expected-entitlements",
         requirementsSha256: "expected-requirement",
         internalRequirementsCount: 1,
-        secureTimestamp: true
+        secureTimestamp: false
     };
 
     assert.throws(
@@ -431,25 +548,32 @@ test("final signing fails closed if hardened-runtime, entitlements, or requireme
                 signature,
                 env: {},
                 run: () => "",
-                inspectSignature: () => ({
-                    ...signature,
-                    flags: "0x0(none)",
-                    entitlementsSha256: "stripped-entitlements"
-                })
+                inspectSignature: target =>
+                    target !== app
+                        ? localSignature("BlueBubblesHelper")
+                        : {
+                              ...signature,
+                              flags: "0x0(none)",
+                              entitlementsSha256: "stripped-entitlements"
+                          }
             }),
         /protected signature metadata: flags/
     );
 
+    fs.writeFileSync(manifestPath, originalManifest);
     assert.throws(
         () =>
             signPackagedApp(app, {
                 signature,
                 env: {},
                 run: () => "",
-                inspectSignature: () => ({
-                    ...signature,
-                    requirementsSha256: "changed-requirement"
-                })
+                inspectSignature: target =>
+                    target !== app
+                        ? localSignature("BlueBubblesHelper")
+                        : {
+                              ...signature,
+                              requirementsSha256: "changed-requirement"
+                          }
             }),
         /protected signature metadata: requirementsSha256/
     );
@@ -504,7 +628,7 @@ test("Developer-ID signing refuses source drift before re-signing the Messages h
                     path: "packages/server/appResources/private-api/macos11/BlueBubblesHelper.dylib",
                     size: 601520,
                     sha256: "4e7a8f51ca22cd3b6c8c6b9af26db0e24f4e31cf9d262a119fcad17895a490f3",
-                    packagingPolicy: { allowedTransforms: ["developer-id-resign-v1"] },
+                    packagingPolicy: { allowedTransforms: ["developer-id-resign-v1", "local-adhoc-resign-v1"] },
                     provenance: {
                         sourceBinarySize: 601520,
                         sourceBinarySha256: "4e7a8f51ca22cd3b6c8c6b9af26db0e24f4e31cf9d262a119fcad17895a490f3"
@@ -518,10 +642,7 @@ test("Developer-ID signing refuses source drift before re-signing the Messages h
     const changed = fs.readFileSync(helper);
     changed[0] ^= 0xff;
     fs.writeFileSync(helper, changed);
-    assert.throws(
-        () => assertReviewedMessagesHelperInput(app),
-        /developer-id signing refused an unreviewed Messages helper input/
-    );
+    assert.throws(() => assertReviewedMessagesHelperInput(app), /signing refused an unreviewed Messages helper input/);
 });
 
 test("Developer-ID signing holds the exact reviewed helper bytes across the signing await", async () => {
@@ -545,6 +666,7 @@ test("Developer-ID signing holds the exact reviewed helper bytes across the sign
 });
 
 test("scoped-entitlement custom-sign ignores inherited MacPackager signApp", async () => {
+    const { app } = createReviewedMessagesHelperApp();
     let packagerSignCalls = 0;
     let testSignCalls = 0;
     const fakePackager = Object.create({
@@ -554,8 +676,9 @@ test("scoped-entitlement custom-sign ignores inherited MacPackager signApp", asy
         }
     });
 
-    await signScopedEntitlements({ app: path.join(os.tmpdir(), "Gator.app"), identity: "-" }, fakePackager, {
+    await signScopedEntitlements({ app, identity: "-" }, fakePackager, {
         env: { GATOR_SIGNING_PROFILE: "local-compatible" },
+        run: () => "",
         signApp: async () => {
             testSignCalls += 1;
         }
@@ -563,6 +686,110 @@ test("scoped-entitlement custom-sign ignores inherited MacPackager signApp", asy
 
     assert.equal(packagerSignCalls, 0);
     assert.equal(testSignCalls, 1);
+});
+
+test("local signing fixes the helper identifier and refuses pre-sign drift or post-sign content changes", async () => {
+    const { app, helper } = createReviewedMessagesHelperApp();
+    let calls = 0;
+    await signScopedEntitlements(
+        {
+            app,
+            identity: "-",
+            ignore: () => true,
+            optionsForFile: () => ({
+                entitlements: "unreviewed.plist",
+                hardenedRuntime: false,
+                signatureFlags: "kill",
+                timestamp: "https://unreviewed.invalid",
+                requirements: "unreviewed requirement",
+                additionalArguments: ["--identifier", "unreviewed"]
+            })
+        },
+        undefined,
+        {
+            env: {},
+            run: () => "",
+            signApp: async options => {
+                calls += 1;
+                assert.equal(options.ignore(helper), false);
+                assert.deepEqual(options.optionsForFile(helper), {
+                    entitlements: fileURLToPath(
+                        new URL("../packages/server/scripts/entitlements.mac.none.plist", import.meta.url)
+                    ),
+                    hardenedRuntime: true,
+                    signatureFlags: "runtime",
+                    timestamp: "none",
+                    requirements: undefined,
+                    additionalArguments: ["--identifier", "BlueBubblesHelper"]
+                });
+            }
+        }
+    );
+    assert.equal(calls, 1);
+    await assert.rejects(
+        signScopedEntitlements({ app, identity: "-" }, undefined, {
+            env: { GATOR_SIGNING_PROFILE: "local-compatible" },
+            run: () => "",
+            signApp: async () => {
+                const changed = fs.readFileSync(helper);
+                changed[16 * 1024] ^= 0xff;
+                fs.writeFileSync(helper, changed);
+            }
+        }),
+        /not canonically equivalent/
+    );
+    await assert.rejects(
+        signScopedEntitlements({ app, identity: "-" }, undefined, {
+            env: {},
+            signApp: async () => assert.fail("changed helper must not reach signing")
+        }),
+        /signing refused an unreviewed Messages helper input/
+    );
+    await assert.rejects(
+        signScopedEntitlements({ app, identity: "certificate" }, undefined, {
+            env: {},
+            signApp: async () => assert.fail("certificate must not enter local signing")
+        }),
+        /explicit ad-hoc identity/
+    );
+});
+
+test("local sealing rejects code changes and post-proof substitution before final verification", () => {
+    const { app, helper, resources } = createReviewedMessagesHelperApp();
+    const original = fs.readFileSync(helper);
+    const changed = Buffer.from(original);
+    changed[16 * 1024] ^= 0xff;
+    fs.writeFileSync(helper, changed);
+    assert.throws(
+        () =>
+            buildLocalAdhocMessagesHelperTransform(app, localSignature(), {
+                env: {},
+                run: () => "",
+                inspectSignature: () => localSignature("BlueBubblesHelper")
+            }),
+        /not canonically equivalent/
+    );
+    fs.writeFileSync(helper, original);
+    let sealedBeforeResign = false;
+    assert.throws(
+        () =>
+            signPackagedApp(app, {
+                signature: localSignature(),
+                env: {},
+                run: (command, args) => {
+                    if (args.includes("--force") && args.at(-1) === app) {
+                        sealedBeforeResign =
+                            JSON.parse(fs.readFileSync(path.join(resources, "native-binary-manifest.json"), "utf8"))
+                                .files[0].packagingTransform.kind === "local-adhoc-resign-v1";
+                        fs.writeFileSync(helper, changed);
+                    }
+                    return "";
+                },
+                inspectSignature: target => localSignature(target === app ? "com.gator.server" : "BlueBubblesHelper")
+            }),
+        /Messages helper changed after its source-to-final proof/
+    );
+    assert.equal(sealedBeforeResign, true);
 });
 
 test("stable helper snapshots reject linked paths, hardlinks, and same-size rewrites", () => {
@@ -691,7 +918,7 @@ test("afterSign rejects helper substitution after the transform is written", () 
     assert.equal(substituted, true);
 });
 
-test("local packaging preserves only the reviewed Messages helper signature", () => {
+test("local packaging signs the reviewed Messages helper and preserves other ignore rules", () => {
     const app = path.join(os.tmpdir(), "Gator.app");
     const helper = path.join(app, "Contents/Resources/appResources/private-api/macos11/BlueBubblesHelper.dylib");
     const existingPattern = /existing-pattern/u;
@@ -701,7 +928,7 @@ test("local packaging preserves only the reviewed Messages helper signature", ()
     const localRule = ignoreForProfile(app, existingRules, SIGNING_PROFILES.localCompatible);
     assert.equal(typeof localRule, "function");
     assert.equal(existingRules.length, 2);
-    assert.equal(localRule(helper), true);
+    assert.equal(localRule(helper), false);
     assert.equal(localRule(path.join(app, "Contents", "existing-pattern")), true);
     assert.equal(localRule(path.join(app, "Contents", "existing-helper.dylib")), true);
     assert.equal(localRule(`${helper}.backup`), false);
@@ -832,9 +1059,7 @@ test(
         skip: process.platform !== "darwin"
     },
     () => {
-        const root = fs.mkdtempSync(path.join(os.tmpdir(), "gator-real-codesign-"));
-        temporaryRoots.push(root);
-        const app = path.join(root, "Gator.app");
+        const { root, app, helper: messagesHelper } = createReviewedMessagesHelperApp("gator-real-codesign-");
         const appContents = path.join(app, "Contents");
         const appExecutable = path.join(appContents, "MacOS/Gator");
         const helper = path.join(appContents, "Frameworks/Gator Helper.app");
@@ -869,6 +1094,7 @@ test(
             JSON.stringify({
                 schemaVersion: 1,
                 files: [
+                    ...JSON.parse(fs.readFileSync(path.join(resources, "native-binary-manifest.json"), "utf8")).files,
                     {
                         path: "packages/server/appResources/private-api/macos11/Helper.dylib",
                         size: 1,
@@ -894,11 +1120,27 @@ test(
                 ],
                 { stdio: "pipe" }
             );
+        execFileSync(
+            "/usr/bin/codesign",
+            [
+                "--force",
+                "--sign",
+                "-",
+                "--identifier",
+                "BlueBubblesHelper",
+                "--options",
+                "runtime",
+                "--timestamp=none",
+                messagesHelper
+            ],
+            { stdio: "pipe" }
+        );
         sign(helper);
         sign(app);
 
         const beforeApp = inspectCodeSignature(app);
         const beforeHelper = inspectCodeSignature(helper);
+        const beforeMessagesHelper = fs.readFileSync(messagesHelper);
         signPackagedApp(app);
         const afterApp = inspectCodeSignature(app);
         const afterHelper = inspectCodeSignature(helper);
@@ -910,6 +1152,17 @@ test(
         assert.equal(beforeApp.internalRequirementsCount, 0);
         assert.equal(afterApp.internalRequirementsCount, 0);
         assert.deepEqual(afterHelper, beforeHelper);
+        assert.deepEqual(fs.readFileSync(messagesHelper), beforeMessagesHelper);
+        const manifest = JSON.parse(fs.readFileSync(path.join(resources, "native-binary-manifest.json"), "utf8"));
+        const transform = manifest.files[0].packagingTransform;
+        assert.equal(transform.kind, "local-adhoc-resign-v1");
+        assert.equal(transform.signature.identifier, "BlueBubblesHelper");
+        assert.equal(transform.signature.kind, "adhoc");
+        assert.equal(transform.contentProof.sourceCanonicalSha256, transform.contentProof.finalCanonicalSha256);
+        assert.equal(
+            createHash("sha256").update(fs.readFileSync(REVIEWED_MESSAGES_HELPER)).digest("hex"),
+            MESSAGES_HELPER_SOURCE_SHA256
+        );
         assert.match(afterApp.flags, /runtime/);
         execFileSync("codesign", ["--verify", "--deep", "--strict", app], { stdio: "pipe" });
     }

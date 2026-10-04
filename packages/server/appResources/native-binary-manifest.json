@@ -103,7 +103,7 @@
       "installName": "@rpath/BlueBubblesHelper.dylib",
       "machOUuid": "9FE4D0CE-0A7A-3343-AEC2-8A3E5EBF497C",
       "packagingPolicy": {
-        "allowedTransforms": ["developer-id-resign-v1"]
+        "allowedTransforms": ["developer-id-resign-v1", "local-adhoc-resign-v1"]
       },
       "sourceSignature": {
         "kind": "apple-development",

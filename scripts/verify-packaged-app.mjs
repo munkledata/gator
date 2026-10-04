@@ -16,7 +16,8 @@ const require = createRequire(import.meta.url);
 const {
     MAX_MESSAGES_HELPER_BYTES,
     proveMessagesHelperContentEquivalent,
-    readStableRegularFileSnapshot
+    readStableRegularFileSnapshot,
+    withPrivateMessagesHelperCopy
 } = require("../packages/server/scripts/messages-helper-signing-proof.js");
 
 // Exercise the same TypeScript policy used by the Electron shell without making Node reinterpret
@@ -170,8 +171,8 @@ const MESSAGES_HELPER_SOURCE_BUNDLE_PATH =
 const MESSAGES_HELPER_SOURCE_PATH = "packages/server/appResources/private-api/macos11/BlueBubblesHelper.dylib";
 const MESSAGES_HELPER_SOURCE_BINARY_SHA256 = "4e7a8f51ca22cd3b6c8c6b9af26db0e24f4e31cf9d262a119fcad17895a490f3";
 const MESSAGES_HELPER_SOURCE_SIZE = 601520;
-const MESSAGES_HELPER_SOURCE_TEAM_IDENTIFIER = "L7FS2LN3TW";
 const MESSAGES_HELPER_TRANSFORM_KIND = "developer-id-resign-v1";
+const MESSAGES_HELPER_LOCAL_TRANSFORM_KIND = "local-adhoc-resign-v1";
 export const REQUIRED_PRIVATE_API_FILES = ["macos11/BlueBubblesHelper.dylib"];
 export const REQUIRED_NATIVE_PAYLOADS = [
     "macos/daemons/gator-rcs/arm64/gator-rcs",
@@ -1112,7 +1113,7 @@ function readReviewedMessagesHelperSnapshots(app) {
 function verifyMessagesHelperPackagingEvidence(entry, app, signaturePolicy, run) {
     assert.deepEqual(
         entry?.packagingPolicy,
-        { allowedTransforms: [MESSAGES_HELPER_TRANSFORM_KIND] },
+        { allowedTransforms: [MESSAGES_HELPER_TRANSFORM_KIND, MESSAGES_HELPER_LOCAL_TRANSFORM_KIND] },
         "Messages helper packaging policy does not match the reviewed transform"
     );
     assert.equal(
@@ -1127,32 +1128,20 @@ function verifyMessagesHelperPackagingEvidence(entry, app, signaturePolicy, run)
     );
 
     const { packaged, source } = readReviewedMessagesHelperSnapshots(app);
-
-    if (!signaturePolicy.developerIdSigned) {
-        assert.equal(
-            entry.packagingTransform,
-            undefined,
-            "local packaged Messages helper must not contain production signing evidence"
-        );
-        assert.equal(
-            packaged.size,
-            MESSAGES_HELPER_SOURCE_SIZE,
-            "local packaged Messages helper size differs from the reviewed signed source helper"
-        );
-        assert.equal(
-            packaged.sha256,
-            MESSAGES_HELPER_SOURCE_BINARY_SHA256,
-            "local packaged Messages helper bytes differ from the reviewed signed source helper"
-        );
-        assert.ok(
-            packaged.bytes.equals(source.bytes),
-            "local packaged Messages helper bytes differ from the tracked reviewed source helper"
-        );
-        return;
-    }
+    assert.equal(
+        packaged.sha256,
+        signaturePolicy.messagesHelperSha256,
+        "Messages helper changed after signature inspection"
+    );
 
     const transform = entry.packagingTransform;
-    assert.equal(transform?.kind, MESSAGES_HELPER_TRANSFORM_KIND, "Developer-ID helper transform is missing");
+    assert.equal(
+        transform?.kind,
+        signaturePolicy.developerIdSigned ? MESSAGES_HELPER_TRANSFORM_KIND : MESSAGES_HELPER_LOCAL_TRANSFORM_KIND,
+        signaturePolicy.developerIdSigned
+            ? "Developer-ID helper transform is missing"
+            : "local ad-hoc helper transform is missing"
+    );
     assert.equal(transform.sourceBinarySize, MESSAGES_HELPER_SOURCE_SIZE, "helper transform source size is incorrect");
     assert.equal(
         transform.sourceBinarySha256,
@@ -1177,6 +1166,19 @@ function verifyMessagesHelperPackagingEvidence(entry, app, signaturePolicy, run)
         recomputedContentProof,
         "helper transform content proof does not match independently recomputed canonical bytes"
     );
+    if (!signaturePolicy.developerIdSigned) {
+        assert.deepEqual(
+            transform.signature,
+            signaturePolicy.messagesHelperSignature,
+            "helper transform does not match the actual local ad-hoc signature"
+        );
+        assert.deepEqual(
+            transform.outerSignature,
+            signaturePolicy.outerSignature,
+            "helper transform does not match the actual outer local ad-hoc signature"
+        );
+        return packaged;
+    }
     assert.match(
         transform.signature?.certificateSha1,
         /^[0-9A-F]{40}$/,
@@ -1214,6 +1216,7 @@ function verifyMessagesHelperPackagingEvidence(entry, app, signaturePolicy, run)
         signaturePolicy.outerSignature,
         "helper transform does not match the actual outer Developer-ID signature"
     );
+    return packaged;
 }
 
 function verifyPackagedRuntimeEntryGraph(app) {
@@ -1299,7 +1302,7 @@ function readCodeSignatureMetadata(run, executable, description) {
     );
 }
 
-function readCodeSigningCertificateSha1(run, executable, description) {
+function readCodeSigningCertificateSha1(run, executable, description, { requireAbsent = false } = {}) {
     const temporaryRoot = fs.mkdtempSync(path.join(os.tmpdir(), "gator-codesign-certificate-"));
     const certificatePrefix = path.join(temporaryRoot, "certificate-");
     try {
@@ -1308,6 +1311,10 @@ function readCodeSigningCertificateSha1(run, executable, description) {
             `--extract-certificates=${certificatePrefix}`,
             executable
         ]);
+        if (requireAbsent) {
+            assert.deepEqual(fs.readdirSync(temporaryRoot), [], `${description} must not have a signing certificate`);
+            return undefined;
+        }
         const certificate = readStableRegularFileSnapshot(temporaryRoot, "certificate-0", {
             description: `${description} leaf signing certificate`,
             maxBytes: MAX_SIGNING_CERTIFICATE_BYTES
@@ -1333,6 +1340,26 @@ function assertSecureTimestamp(metadata, description) {
     assert.ok(
         value && sentinel !== "none" && sentinel !== "not set",
         `${description} must have a secure signing timestamp`
+    );
+}
+
+function assertLocalAdhocSignature(metadata, description) {
+    assert.match(metadata, /^Signature=adhoc$/m, `${description} must use an ad-hoc signature`);
+    assert.match(
+        metadata,
+        /^CodeDirectory .*\bflags=0x0*10002\(adhoc,runtime\)(?: |$)/m,
+        `${description} must use an ad-hoc CodeDirectory with only the runtime flag`
+    );
+    assert.doesNotMatch(metadata, /^Authority=/m, `${description} must not have a signing certificate`);
+    const teamIdentifier = metadata.match(/^TeamIdentifier=(.*)$/m)?.[1]?.trim();
+    assert.ok(teamIdentifier === undefined || teamIdentifier === "not set", `${description} must not have a Team ID`);
+    const timestamp = metadata
+        .match(/^Timestamp=(.*)$/m)?.[1]
+        ?.trim()
+        .toLowerCase();
+    assert.ok(
+        timestamp === undefined || timestamp === "none" || timestamp === "not set",
+        `${description} must not have a secure signing timestamp`
     );
 }
 
@@ -1369,6 +1396,9 @@ function verifySignaturePolicy(run, app, { requireDeveloperId = false, expectedT
             "Developer ID packaged app signature must expose a Team ID"
         );
         assertSecureTimestamp(metadata, "Developer ID packaged app");
+    } else {
+        assertLocalAdhocSignature(metadata, "local packaged app");
+        readCodeSigningCertificateSha1(run, app, "local packaged app", { requireAbsent: true });
     }
     if (requireDeveloperId) {
         assert.equal(developerIdSigned, true, "production packaged app must use a Developer ID Application identity");
@@ -1386,84 +1416,97 @@ function verifySignaturePolicy(run, app, { requireDeveloperId = false, expectedT
         "packaged app entitlements do not match the reviewed policy"
     );
     let messagesHelperSignature;
+    let messagesHelperSha256;
     for (const [relative, policy] of EXPECTED_NESTED_ENTITLEMENT_POLICIES) {
-        const executable = path.join(app, relative);
-        const description = `packaged component ${relative}`;
-        runChecked(run, `${description} signature verification failed`, CODESIGN, [
-            "--verify",
-            "--strict",
-            "--verbose=2",
-            executable
-        ]);
-        const componentMetadata = readCodeSignatureMetadata(run, executable, description);
-        if (developerIdSigned) {
-            assert.match(
-                componentMetadata,
-                /^Authority=Developer ID Application:/m,
-                `Developer ID packaged component must use Developer ID: ${relative}`
-            );
-            assert.equal(
-                componentMetadata.match(/^TeamIdentifier=(.+)$/m)?.[1]?.trim(),
-                outerTeamIdentifier,
-                `packaged component must use the outer app Team ID: ${relative}`
-            );
-            assertSecureTimestamp(componentMetadata, `Developer ID packaged component ${relative}`);
-        }
-        if (relative === MESSAGES_HELPER_PACKAGED_PATH) {
-            assert.match(
-                componentMetadata,
-                /^Identifier=BlueBubblesHelper$/m,
-                "packaged Messages helper signature identifier is incorrect"
-            );
-            assertHardenedRuntime(componentMetadata, "packaged Messages helper");
+        const inspectComponent = executable => {
+            const description = `packaged component ${relative}`;
+            runChecked(run, `${description} signature verification failed`, CODESIGN, [
+                "--verify",
+                "--strict",
+                "--verbose=2",
+                executable
+            ]);
+            const componentMetadata = readCodeSignatureMetadata(run, executable, description);
             if (developerIdSigned) {
                 assert.match(
                     componentMetadata,
                     /^Authority=Developer ID Application:/m,
-                    "Developer ID packaged Messages helper must use Developer ID"
+                    `Developer ID packaged component must use Developer ID: ${relative}`
                 );
                 assert.equal(
                     componentMetadata.match(/^TeamIdentifier=(.+)$/m)?.[1]?.trim(),
                     outerTeamIdentifier,
-                    "production packaged Messages helper must use the outer app Team ID"
+                    `packaged component must use the outer app Team ID: ${relative}`
                 );
-                assertSecureTimestamp(componentMetadata, "Developer ID packaged Messages helper");
-            } else {
+                assertSecureTimestamp(componentMetadata, `Developer ID packaged component ${relative}`);
+            }
+            if (relative === MESSAGES_HELPER_PACKAGED_PATH) {
                 assert.match(
                     componentMetadata,
-                    /^Authority=Apple Development:/m,
-                    "local packaged Messages helper must preserve its Apple Development signature"
+                    /^Identifier=BlueBubblesHelper$/m,
+                    "packaged Messages helper signature identifier is incorrect"
                 );
-                assert.equal(
-                    componentMetadata.match(/^TeamIdentifier=(.+)$/m)?.[1]?.trim(),
-                    MESSAGES_HELPER_SOURCE_TEAM_IDENTIFIER,
-                    "local packaged Messages helper must use the reviewed Apple Development Team ID"
-                );
+                assertHardenedRuntime(componentMetadata, "packaged Messages helper");
+                if (developerIdSigned) {
+                    assert.match(
+                        componentMetadata,
+                        /^Authority=Developer ID Application:/m,
+                        "Developer ID packaged Messages helper must use Developer ID"
+                    );
+                    assert.equal(
+                        componentMetadata.match(/^TeamIdentifier=(.+)$/m)?.[1]?.trim(),
+                        outerTeamIdentifier,
+                        "production packaged Messages helper must use the outer app Team ID"
+                    );
+                    assertSecureTimestamp(componentMetadata, "Developer ID packaged Messages helper");
+                } else {
+                    assertLocalAdhocSignature(componentMetadata, "local packaged Messages helper");
+                    readCodeSigningCertificateSha1(run, executable, "local packaged Messages helper", {
+                        requireAbsent: true
+                    });
+                }
             }
-        }
-        const expectedEntitlements = policy === APP_AND_UTILITY_ENTITLEMENT_POLICY ? expectedAppEntitlements : policy;
-        const componentEntitlements = readCodeEntitlements(run, executable, description);
-        assert.deepEqual(
-            componentEntitlements,
-            expectedEntitlements,
-            `packaged component entitlements do not match the reviewed policy: ${relative}`
-        );
+            const expectedEntitlements =
+                policy === APP_AND_UTILITY_ENTITLEMENT_POLICY ? expectedAppEntitlements : policy;
+            const componentEntitlements = readCodeEntitlements(run, executable, description);
+            assert.deepEqual(
+                componentEntitlements,
+                expectedEntitlements,
+                `packaged component entitlements do not match the reviewed policy: ${relative}`
+            );
+            if (relative === MESSAGES_HELPER_PACKAGED_PATH) {
+                const certificateSha1 = developerIdSigned
+                    ? readCodeSigningCertificateSha1(run, executable, "Developer ID packaged Messages helper")
+                    : undefined;
+                messagesHelperSignature = {
+                    kind: developerIdSigned ? "developer-id" : "adhoc",
+                    identifier: componentMetadata.match(/^Identifier=(.+)$/m)?.[1]?.trim(),
+                    ...(developerIdSigned
+                        ? {
+                              teamIdentifier: componentMetadata.match(/^TeamIdentifier=(.+)$/m)?.[1]?.trim(),
+                              certificateSha1
+                          }
+                        : {}),
+                    hardenedRuntime: /^CodeDirectory .*[,(]runtime[,)].*$/m.test(componentMetadata),
+                    entitlements: Object.keys(componentEntitlements).sort(),
+                    verification: "valid",
+                    secureTimestamp: developerIdSigned
+                        ? Boolean(componentMetadata.match(/^Timestamp=(.+)$/m)?.[1]?.trim())
+                        : false
+                };
+            }
+        };
         if (relative === MESSAGES_HELPER_PACKAGED_PATH) {
-            const certificateSha1 = developerIdSigned
-                ? readCodeSigningCertificateSha1(run, executable, "Developer ID packaged Messages helper")
-                : undefined;
-            messagesHelperSignature = {
-                kind: developerIdSigned ? "developer-id" : "apple-development",
-                identifier: componentMetadata.match(/^Identifier=(.+)$/m)?.[1]?.trim(),
-                teamIdentifier: componentMetadata.match(/^TeamIdentifier=(.+)$/m)?.[1]?.trim(),
-                certificateSha1,
-                hardenedRuntime: /^CodeDirectory .*[,(]runtime[,)].*$/m.test(componentMetadata),
-                entitlements: Object.keys(componentEntitlements).sort(),
-                verification: "valid",
-                secureTimestamp: developerIdSigned
-                    ? Boolean(componentMetadata.match(/^Timestamp=(.+)$/m)?.[1]?.trim())
-                    : false
-            };
+            const snapshot = readStableRegularFileSnapshot(app, relative, {
+                description: "Messages helper signature snapshot",
+                maxBytes: MAX_MESSAGES_HELPER_BYTES
+            });
+            messagesHelperSha256 = snapshot.sha256;
+            // Signature/profile checks and later canonical proof must authenticate the same bytes,
+            // even when the package path is replaced between external inspection commands.
+            withPrivateMessagesHelperCopy(snapshot.bytes, inspectComponent);
+        } else {
+            inspectComponent(path.join(app, relative));
         }
     }
     for (const relative of HARDENED_ELECTRON_HELPERS) {
@@ -1500,13 +1543,15 @@ function verifySignaturePolicy(run, app, { requireDeveloperId = false, expectedT
         outerSignature: {
             kind: developerIdSigned ? "developer-id" : "adhoc",
             identifier: "com.gator.server",
-            teamIdentifier: outerTeamIdentifier,
-            certificateSha1: outerCertificateSha1,
+            ...(developerIdSigned
+                ? { teamIdentifier: outerTeamIdentifier, certificateSha1: outerCertificateSha1 }
+                : {}),
             hardenedRuntime: true,
             verification: "valid",
             secureTimestamp: developerIdSigned
         },
-        messagesHelperSignature
+        messagesHelperSignature,
+        messagesHelperSha256
     };
 }
 
@@ -2241,6 +2286,7 @@ export function verifyPackagedApp(
             "packaged native manifest inventory does not match the reviewed payload set"
         );
         verifyNativeLicenseEvidence(app, nativeManifest);
+        let verifiedMessagesHelper;
         for (const relative of REQUIRED_NATIVE_PAYLOADS) {
             const binary = path.join(appResources, ...relative.split("/"));
             if (relative === MESSAGES_HELPER_PAYLOAD) {
@@ -2248,7 +2294,12 @@ export function verifyPackagedApp(
                     entry => entry?.path === `${APP_RESOURCES_PREFIX}${MESSAGES_HELPER_PAYLOAD}`
                 );
                 assert.ok(manifestEntry, "packaged Messages helper manifest entry is missing");
-                verifyMessagesHelperPackagingEvidence(manifestEntry, app, signaturePolicy, run);
+                verifiedMessagesHelper = verifyMessagesHelperPackagingEvidence(
+                    manifestEntry,
+                    app,
+                    signaturePolicy,
+                    run
+                );
                 verifyPrivateApiHelper(manifestPath, binary);
             } else {
                 verifyNativeBinary(manifestPath, binary);
@@ -2314,6 +2365,11 @@ export function verifyPackagedApp(
             requireDeveloperId: production,
             expectedTeamId
         });
+        assert.equal(
+            finalSignaturePolicy.messagesHelperSha256,
+            verifiedMessagesHelper?.sha256,
+            "Messages helper changed after its content proof"
+        );
         assert.deepEqual(
             finalSignaturePolicy,
             initialSignaturePolicy,
@@ -2326,6 +2382,15 @@ export function verifyPackagedApp(
             "--verbose=2",
             app
         ]);
+
+        const finalMessagesHelper = readStableRegularFileSnapshot(app, MESSAGES_HELPER_PACKAGED_PATH, {
+            description: "final packaged Messages helper",
+            maxBytes: MAX_MESSAGES_HELPER_BYTES
+        });
+        assert.ok(
+            verifiedMessagesHelper && finalMessagesHelper.bytes.equals(verifiedMessagesHelper.bytes),
+            "Messages helper changed after its content proof"
+        );
 
         return app;
     } finally {

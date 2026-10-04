@@ -112,7 +112,7 @@ const expectedMessagesHelperContract = {
     sdk: "27.0",
     installName: "@rpath/BlueBubblesHelper.dylib",
     machOUuid: "9FE4D0CE-0A7A-3343-AEC2-8A3E5EBF497C",
-    packagingPolicy: { allowedTransforms: ["developer-id-resign-v1"] },
+    packagingPolicy: { allowedTransforms: ["developer-id-resign-v1", "local-adhoc-resign-v1"] },
     sourceSignature: {
         kind: "apple-development",
         identifier: "BlueBubblesHelper",
@@ -411,7 +411,7 @@ function manifestViolations(document, { hash = sha256 } = {}) {
             if (
                 entry.product === "BlueBubblesHelper" &&
                 (JSON.stringify(entry.packagingPolicy) !==
-                    JSON.stringify({ allowedTransforms: ["developer-id-resign-v1"] }) ||
+                    JSON.stringify({ allowedTransforms: ["developer-id-resign-v1", "local-adhoc-resign-v1"] }) ||
                     entry.packagingTransform !== undefined)
             ) {
                 violations.push(`${label}: tracked helper packaging policy is invalid`);

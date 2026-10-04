@@ -31,11 +31,11 @@ const JIT_HELPER_PATHS = new Set([
     "Contents/Frameworks/Gator Helper (GPU).app",
     "Contents/Frameworks/Gator Helper (GPU).app/Contents/MacOS/Gator Helper (GPU)"
 ]);
-const LOCAL_COMPATIBLE_PRESERVED_HELPER = "Contents/Resources/appResources/private-api/macos11/BlueBubblesHelper.dylib";
+const MESSAGES_HELPER_PACKAGED_PATH = "Contents/Resources/appResources/private-api/macos11/BlueBubblesHelper.dylib";
 const MESSAGES_HELPER_MANIFEST_PATH = "packages/server/appResources/private-api/macos11/BlueBubblesHelper.dylib";
 const MESSAGES_HELPER_SOURCE_SIZE = 601_520;
 const MESSAGES_HELPER_SOURCE_SHA256 = "4e7a8f51ca22cd3b6c8c6b9af26db0e24f4e31cf9d262a119fcad17895a490f3";
-const MESSAGES_HELPER_TRANSFORM_KIND = "developer-id-resign-v1";
+const MESSAGES_HELPER_TRANSFORM_KINDS = ["developer-id-resign-v1", "local-adhoc-resign-v1"];
 const NATIVE_MANIFEST_PATH = "Contents/Resources/appResources/native-binary-manifest.json";
 const MAX_NATIVE_MANIFEST_BYTES = 1024 * 1024;
 
@@ -62,22 +62,22 @@ function entitlementsForFile(appPath, filePath, profile = SIGNING_PROFILES.local
     return ENTITLEMENT_FILES.none;
 }
 
-/** Keep the reviewed helper's existing local signature while retaining every caller-supplied rule. */
+/** Sign the admitted local helper while retaining ignore rules for every other component. */
 function ignoreForProfile(appPath, existingIgnore, profile = SIGNING_PROFILES.localCompatible) {
     if (profile !== SIGNING_PROFILES.localCompatible) return existingIgnore;
     const existingRules =
         existingIgnore === undefined ? [] : Array.isArray(existingIgnore) ? [...existingIgnore] : [existingIgnore];
     // @electron/osx-sign 2.0.1 normalizes a single rule but drops an array in validateOptsIgnore.
-    // Collapse every rule into one predicate so both caller rules and the exact helper exclusion run.
+    // Collapse rules into one predicate; the admitted helper must receive its local signature.
     return filePath =>
-        existingRules.some(rule => (typeof rule === "function" ? rule(filePath) : filePath.match(rule) !== null)) ||
-        normalizedRelativePath(appPath, filePath) === LOCAL_COMPATIBLE_PRESERVED_HELPER;
+        normalizedRelativePath(appPath, filePath) !== MESSAGES_HELPER_PACKAGED_PATH &&
+        existingRules.some(rule => (typeof rule === "function" ? rule(filePath) : filePath.match(rule) !== null));
 }
 
-/** Refuse to production-sign anything except the exact reviewed Apple-Development helper input. */
+/** Refuse to sign anything except the exact reviewed Apple-Development helper input. */
 function assertReviewedMessagesHelperInput(appPath) {
     const appRoot = path.resolve(appPath);
-    const helper = readStableRegularFileSnapshot(appRoot, LOCAL_COMPATIBLE_PRESERVED_HELPER, {
+    const helper = readStableRegularFileSnapshot(appRoot, MESSAGES_HELPER_PACKAGED_PATH, {
         description: "pre-sign Messages helper",
         maxBytes: MAX_MESSAGES_HELPER_BYTES
     });
@@ -100,11 +100,11 @@ function assertReviewedMessagesHelperInput(appPath) {
         entry.provenance?.sourceBinarySize !== MESSAGES_HELPER_SOURCE_SIZE ||
         entry.provenance?.sourceBinarySha256 !== MESSAGES_HELPER_SOURCE_SHA256 ||
         !Array.isArray(allowedTransforms) ||
-        allowedTransforms.length !== 1 ||
-        allowedTransforms[0] !== MESSAGES_HELPER_TRANSFORM_KIND ||
+        allowedTransforms.length !== MESSAGES_HELPER_TRANSFORM_KINDS.length ||
+        allowedTransforms.some((kind, index) => kind !== MESSAGES_HELPER_TRANSFORM_KINDS[index]) ||
         entry.packagingTransform !== undefined
     ) {
-        throw new Error("developer-id signing refused an unreviewed Messages helper input");
+        throw new Error("signing refused an unreviewed Messages helper input");
     }
     return helper;
 }
@@ -122,8 +122,10 @@ async function sign(
     if (profile === SIGNING_PROFILES.developerId && (!configuration.identity || configuration.identity === "-")) {
         throw new Error("developer-id signing profile requires a certificate identity");
     }
-    const reviewedHelper =
-        profile === SIGNING_PROFILES.developerId ? assertReviewedMessagesHelperInput(configuration.app) : undefined;
+    if (profile === SIGNING_PROFILES.localCompatible && configuration.identity !== "-") {
+        throw new Error("local-compatible signing profile requires an explicit ad-hoc identity");
+    }
+    const reviewedHelper = assertReviewedMessagesHelperInput(configuration.app);
     const builderOptionsForFile = configuration.optionsForFile;
     await signApp({
         ...configuration,
@@ -133,21 +135,24 @@ async function sign(
         optionsForFile(filePath) {
             return {
                 ...(builderOptionsForFile ? builderOptionsForFile(filePath) : {}),
-                entitlements: entitlementsForFile(configuration.app, filePath, profile)
+                entitlements: entitlementsForFile(configuration.app, filePath, profile),
+                ...(normalizedRelativePath(configuration.app, filePath) === MESSAGES_HELPER_PACKAGED_PATH
+                    ? {
+                          hardenedRuntime: true,
+                          signatureFlags: "runtime",
+                          requirements: undefined,
+                          additionalArguments: ["--identifier", "BlueBubblesHelper"],
+                          ...(profile === SIGNING_PROFILES.localCompatible ? { timestamp: "none" } : {})
+                      }
+                    : {})
             };
         }
     });
-    if (reviewedHelper !== undefined) {
-        const finalHelper = readStableRegularFileSnapshot(
-            path.resolve(configuration.app),
-            LOCAL_COMPATIBLE_PRESERVED_HELPER,
-            {
-                description: "post-sign Messages helper",
-                maxBytes: MAX_MESSAGES_HELPER_BYTES
-            }
-        );
-        proveContentEquivalent(reviewedHelper.bytes, finalHelper.bytes, { run, env });
-    }
+    const finalHelper = readStableRegularFileSnapshot(path.resolve(configuration.app), MESSAGES_HELPER_PACKAGED_PATH, {
+        description: "post-sign Messages helper",
+        maxBytes: MAX_MESSAGES_HELPER_BYTES
+    });
+    proveContentEquivalent(reviewedHelper.bytes, finalHelper.bytes, { run, env });
 }
 
 module.exports = sign;

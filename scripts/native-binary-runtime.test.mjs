@@ -143,7 +143,7 @@ function privateApiFixture() {
         sdk: "27.0",
         installName: "@rpath/BlueBubblesHelper.dylib",
         machOUuid: "9FE4D0CE-0A7A-3343-AEC2-8A3E5EBF497C",
-        packagingPolicy: { allowedTransforms: ["developer-id-resign-v1"] },
+        packagingPolicy: { allowedTransforms: ["developer-id-resign-v1", "local-adhoc-resign-v1"] },
         sourceSignature: {
             kind: "apple-development",
             identifier: "BlueBubblesHelper",
@@ -424,6 +424,96 @@ test("Private API helper verification accepts a complete outer-sealed Developer-
     const verified = verifyPrivateApiHelper(current.manifest, current.binary);
     assert.equal(verified.sha256, current.document.files[0].sha256);
     assert.equal(verified.packagingTransform.kind, "developer-id-resign-v1");
+});
+
+function localAdhocPrivateApiFixture() {
+    const current = developerIdPrivateApiFixture();
+    const transform = current.document.files[0].packagingTransform;
+    transform.kind = "local-adhoc-resign-v1";
+    for (const signature of [transform.signature, transform.outerSignature]) {
+        signature.kind = "adhoc";
+        signature.secureTimestamp = false;
+        delete signature.teamIdentifier;
+        delete signature.certificateSha1;
+    }
+    fs.writeFileSync(current.manifest, JSON.stringify(current.document));
+    return current;
+}
+
+test("Private API helper verification accepts the complete sealed local ad-hoc transform", () => {
+    const current = localAdhocPrivateApiFixture();
+    const verified = verifyPrivateApiHelper(current.manifest, current.binary);
+    assert.equal(verified.sha256, sha256(fs.readFileSync(current.binary)));
+    assert.equal(verified.packagingTransform.kind, "local-adhoc-resign-v1");
+    assert.equal(verified.sourceSignature.kind, "apple-development", "tracked source provenance remains intact");
+
+    const tampered = fs.readFileSync(current.binary);
+    tampered[64] ^= 1;
+    fs.writeFileSync(current.binary, tampered);
+    expectCode("PAYLOAD_HASH_MISMATCH", () => verifyPrivateApiHelper(current.manifest, current.binary));
+});
+
+test("local helper admission rejects incomplete proofs, mixed signing profiles, and additional privileges", () => {
+    const mutations = [
+        ["missing transform", entry => delete entry.packagingTransform],
+        [
+            "Developer-ID transform with local signatures",
+            entry => (entry.packagingTransform.kind = "developer-id-resign-v1")
+        ],
+        ["unapproved local transform", entry => entry.packagingPolicy.allowedTransforms.pop()],
+        ["changed source provenance", entry => (entry.provenance.sourceBinarySha256 = "0".repeat(64))],
+        ["changed source size", entry => (entry.packagingTransform.sourceBinarySize -= 1)],
+        ["changed source hash", entry => (entry.packagingTransform.sourceBinarySha256 = "0".repeat(64))],
+        ["changed final size", entry => (entry.packagingTransform.finalBinarySize -= 1)],
+        ["changed final hash", entry => (entry.packagingTransform.finalBinarySha256 = "0".repeat(64))],
+        ["missing proof", entry => delete entry.packagingTransform.contentProof],
+        ["unknown proof algorithm", entry => (entry.packagingTransform.contentProof.algorithm = "unknown")],
+        [
+            "unequal canonical bytes",
+            entry => (entry.packagingTransform.contentProof.finalCanonicalSha256 = "9".repeat(64))
+        ],
+        ["unequal canonical size", entry => (entry.packagingTransform.contentProof.finalCanonicalSize += 1)],
+        [
+            "empty canonical content",
+            entry => {
+                entry.packagingTransform.contentProof.sourceCanonicalSize = 0;
+                entry.packagingTransform.contentProof.finalCanonicalSize = 0;
+            }
+        ],
+        [
+            "oversized canonical content",
+            entry => {
+                entry.packagingTransform.contentProof.sourceCanonicalSize = 8 * 1024 * 1024 + 1;
+                entry.packagingTransform.contentProof.finalCanonicalSize = 8 * 1024 * 1024 + 1;
+            }
+        ],
+        ["extra proof field", entry => (entry.packagingTransform.contentProof.extra = true)],
+        ["extra transform field", entry => (entry.packagingTransform.fallback = "named-path")],
+        ["missing helper signature", entry => delete entry.packagingTransform.signature],
+        ["certificate helper signature", entry => (entry.packagingTransform.signature.kind = "developer-id")],
+        ["wrong helper identifier", entry => (entry.packagingTransform.signature.identifier = "OtherHelper")],
+        ["extra helper privilege", entry => entry.packagingTransform.signature.entitlements.push("allow-jit")],
+        ["missing helper hardening", entry => delete entry.packagingTransform.signature.hardenedRuntime],
+        ["invalid helper signature", entry => (entry.packagingTransform.signature.verification = "invalid")],
+        ["helper timestamp", entry => (entry.packagingTransform.signature.secureTimestamp = true)],
+        ["helper Team ID", entry => (entry.packagingTransform.signature.teamIdentifier = "ABCDE12345")],
+        ["helper certificate", entry => (entry.packagingTransform.signature.certificateSha1 = "A".repeat(40))],
+        ["null helper certificate", entry => (entry.packagingTransform.signature.certificateSha1 = null)],
+        ["missing outer signature", entry => delete entry.packagingTransform.outerSignature],
+        ["certificate outer signature", entry => (entry.packagingTransform.outerSignature.kind = "developer-id")],
+        ["wrong outer identifier", entry => (entry.packagingTransform.outerSignature.identifier = "other.app")],
+        ["missing outer hardening", entry => delete entry.packagingTransform.outerSignature.hardenedRuntime],
+        ["invalid outer signature", entry => (entry.packagingTransform.outerSignature.verification = "invalid")],
+        ["outer timestamp", entry => (entry.packagingTransform.outerSignature.secureTimestamp = true)],
+        ["outer Team ID", entry => (entry.packagingTransform.outerSignature.teamIdentifier = "ABCDE12345")],
+        ["outer certificate", entry => (entry.packagingTransform.outerSignature.certificateSha1 = "A".repeat(40))]
+    ];
+    for (const [label, mutate] of mutations) {
+        const current = localAdhocPrivateApiFixture();
+        mutate(current.document.files[0]);
+        fs.writeFileSync(current.manifest, JSON.stringify(current.document));
+        expectCode("PROVENANCE_UNTRUSTED", () => verifyPrivateApiHelper(current.manifest, current.binary), label);
+    }
 });
 
 test("Private API helper verification rejects incomplete or mismatched Developer-ID transforms", () => {

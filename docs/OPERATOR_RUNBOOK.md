@@ -177,6 +177,15 @@ Location on that release candidate remain mandatory release proof. Do not treat 
 Play v79 checks, local ad-hoc package, or host mocks
 as that proof.
 
+Local-compatible packaging applies `local-adhoc-resign-v1` to the reviewed helper. The signing hook
+and package verifier independently prove that only its signature changed, require the actual local
+app/helper signing profile, and bind the final helper digest to the sealed manifest. This preserves
+the launcher's anonymous helper and credential descriptors. On the AMFI-enabled macOS 27.0.1 test
+host, first validating the Apple Development-signed helper after unlinking its launch file fails;
+an ad-hoc-signed copy passes the isolated signature check. That diagnostic does not prove a live
+Messages connection or a Developer-ID release. Require **Connected** on the installed candidate
+and record the host's SIP and library-validation settings separately from its AMFI setting.
+
 Gator never changes SIP, AMFI, or library validation itself. Earlier acceptance on this single-user
 host used fully disabled SIP and these NVRAM boot arguments:
 `amfi_get_out_of_my_way=1 amfi_allow_any_signature=1 -arm64e_preview_abi ipc_control_port_options=0`.

@@ -72,6 +72,15 @@ both real leaf certificates, and finishes with another complete app-seal check. 
 either the exact untransformed local source payload or the complete outer-sealed transform shape. A
 refreshed digest or self-asserted certificate without that chain is rejected.
 
+The separate `local-adhoc-resign-v1` transform applies only to local-compatible packaging with actual
+ad-hoc app and helper signatures. It reuses the same pinned source capture and independent canonical
+content comparison, retains hardened runtime and empty helper entitlements, and rejects certificate
+metadata or mixed signing profiles. The final helper bytes remain hash-bound to the sealed manifest.
+This signing form passed isolated AMFI-on signature validation on macOS 27.0.1 while preserving the
+launcher's never-named snapshot and anonymous credential delivery. There is no runtime re-signing,
+named-file fallback, or weakening of the Developer-ID release policy. Actual helper authentication
+on each installed candidate remains an independent acceptance requirement.
+
 `.gitattributes` applies Git LFS prospectively to the three admitted native payload paths—ARM64
 `gator-rcs`, ARM64 `zrok`, and the ARM64e Messages helper—and to each exact retained helper source
 bundle. New revisions of those paths must be added with Git LFS available. This policy deliberately

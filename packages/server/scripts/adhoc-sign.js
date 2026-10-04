@@ -41,6 +41,7 @@ const MESSAGES_HELPER_SOURCE_PATH = "appResources/private-api/macos11/BlueBubble
 const MESSAGES_HELPER_SOURCE_SHA256 = "4e7a8f51ca22cd3b6c8c6b9af26db0e24f4e31cf9d262a119fcad17895a490f3";
 const MESSAGES_HELPER_SOURCE_SIZE = 601_520;
 const MESSAGES_HELPER_TRANSFORM_KIND = "developer-id-resign-v1";
+const LOCAL_MESSAGES_HELPER_TRANSFORM_KIND = "local-adhoc-resign-v1";
 const MAX_NATIVE_MANIFEST_BYTES = 1024 * 1024;
 const MAX_SIGNING_CERTIFICATE_BYTES = 1024 * 1024;
 
@@ -106,7 +107,9 @@ function refreshNativeBinaryManifest(appResourcesDir, { messagesHelperTransform 
                     throw new Error("Messages helper signing transform was present before afterSign");
                 }
                 if (
-                    messagesHelperTransform.kind !== MESSAGES_HELPER_TRANSFORM_KIND ||
+                    ![MESSAGES_HELPER_TRANSFORM_KIND, LOCAL_MESSAGES_HELPER_TRANSFORM_KIND].includes(
+                        messagesHelperTransform.kind
+                    ) ||
                     messagesHelperTransform.sourceBinarySize !== MESSAGES_HELPER_SOURCE_SIZE ||
                     messagesHelperTransform.sourceBinarySha256 !== MESSAGES_HELPER_SOURCE_SHA256 ||
                     messagesHelperTransform.finalBinarySize !== entry.size ||
@@ -127,7 +130,7 @@ function refreshNativeBinaryManifest(appResourcesDir, { messagesHelperTransform 
         }
     }
     if (messagesHelperTransform !== undefined && !seen.has(MESSAGES_HELPER_MANIFEST_PATH)) {
-        throw new Error("production package is missing the reviewed Messages helper manifest entry");
+        throw new Error("package is missing the reviewed Messages helper manifest entry");
     }
     const contents = `${JSON.stringify(manifest, null, 2)}\n`;
     let temporary;
@@ -219,6 +222,9 @@ function inspectCodeSignature(appPath, { env = process.env, inspect = spawnSync 
 
         let identity;
         if (/^Signature=adhoc$/m.test(details)) {
+            if (/^Authority=/m.test(details) || fs.readdirSync(certificateDir).length !== 0) {
+                throw new Error("ad-hoc signature unexpectedly contains certificate evidence");
+            }
             identity = "-";
         } else {
             // Use the leaf certificate fingerprint, not its display name. Names are not unique,
@@ -426,6 +432,76 @@ function buildDeveloperIdMessagesHelperTransform(
 
 exports.buildDeveloperIdMessagesHelperTransform = buildDeveloperIdMessagesHelperTransform;
 
+function isLocalAdhocSignature(signature, identifier) {
+    return (
+        signature?.identity === "-" &&
+        signature.signatureKind === "adhoc" &&
+        signature.identifier === identifier &&
+        (signature.teamIdentifier === null || signature.teamIdentifier === "not set") &&
+        /^0x0*10002\(adhoc,runtime\)$/u.test(signature.flags ?? "") &&
+        signature.hardenedRuntime === true &&
+        signature.verification === "valid" &&
+        signature.secureTimestamp === false
+    );
+}
+
+/** Local packaging changes only the signature; runtime still receives the verified anonymous copy. */
+function buildLocalAdhocMessagesHelperTransform(
+    appPath,
+    outerSignature,
+    { env = process.env, inspectSignature = inspectCodeSignature, run = execFileSync } = {}
+) {
+    if ((env.GATOR_SIGNING_PROFILE?.trim() || "local-compatible") !== "local-compatible") {
+        throw new Error("local helper sealing requires the local-compatible profile");
+    }
+    if (!isLocalAdhocSignature(outerSignature, "com.gator.server")) {
+        throw new Error("local helper sealing requires the approved ad-hoc outer signature");
+    }
+    const sourceHelper = readStableRegularFileSnapshot(path.resolve(__dirname, ".."), MESSAGES_HELPER_SOURCE_PATH, {
+        description: "tracked source Messages helper",
+        maxBytes: MAX_MESSAGES_HELPER_BYTES
+    });
+    if (sourceHelper.size !== MESSAGES_HELPER_SOURCE_SIZE || sourceHelper.sha256 !== MESSAGES_HELPER_SOURCE_SHA256) {
+        throw new Error("local helper sealing requires the hash-pinned tracked source helper");
+    }
+    const finalHelper = readStableRegularFileSnapshot(path.resolve(appPath), MESSAGES_HELPER_PACKAGED_PATH, {
+        description: "final packaged Messages helper",
+        maxBytes: MAX_MESSAGES_HELPER_BYTES
+    });
+    const contentProof = proveMessagesHelperContentEquivalent(sourceHelper.bytes, finalHelper.bytes, { run, env });
+    const helperSignature = withPrivateMessagesHelperCopy(finalHelper.bytes, stableHelperPath =>
+        inspectSignature(stableHelperPath, { env })
+    );
+    if (!isLocalAdhocSignature(helperSignature, "BlueBubblesHelper") || helperSignature.entitlementsEmpty !== true) {
+        throw new Error("local Messages helper does not have the approved ad-hoc signature");
+    }
+    return {
+        kind: LOCAL_MESSAGES_HELPER_TRANSFORM_KIND,
+        sourceBinarySize: sourceHelper.size,
+        sourceBinarySha256: sourceHelper.sha256,
+        finalBinarySize: finalHelper.size,
+        finalBinarySha256: finalHelper.sha256,
+        contentProof,
+        signature: {
+            kind: "adhoc",
+            identifier: helperSignature.identifier,
+            hardenedRuntime: true,
+            entitlements: [],
+            verification: "valid",
+            secureTimestamp: false
+        },
+        outerSignature: {
+            kind: "adhoc",
+            identifier: outerSignature.identifier,
+            hardenedRuntime: true,
+            verification: "valid",
+            secureTimestamp: false
+        }
+    };
+}
+
+exports.buildLocalAdhocMessagesHelperTransform = buildLocalAdhocMessagesHelperTransform;
+
 function assertFinalMessagesHelperUnchanged(appPath, transform) {
     const helper = readStableRegularFileSnapshot(path.resolve(appPath), MESSAGES_HELPER_PACKAGED_PATH, {
         description: "post-seal Messages helper",
@@ -465,7 +541,11 @@ function signPackagedApp(
     if (!existingSignature) {
         throw new Error("the packaged app must be signed before its integrity manifest is sealed");
     }
-    const productionSigning = env.GATOR_SIGNING_PROFILE?.trim() === "developer-id";
+    const profile = env.GATOR_SIGNING_PROFILE?.trim() || "local-compatible";
+    if (profile !== "developer-id" && profile !== "local-compatible") {
+        throw new Error("manifest sealing requires a local-compatible or developer-id profile");
+    }
+    const productionSigning = profile === "developer-id";
     if (productionSigning) {
         if (existingSignature.identity === "-") {
             throw new Error("production manifest sealing requires a certificate signature");
@@ -487,7 +567,7 @@ function signPackagedApp(
     // selected. Deliberately omit --deep so nested code metadata is never overwritten.
     const messagesHelperTransform = productionSigning
         ? buildDeveloperIdMessagesHelperTransform(appPath, existingSignature, { env, inspectSignature, run })
-        : undefined;
+        : buildLocalAdhocMessagesHelperTransform(appPath, existingSignature, { env, inspectSignature, run });
     const manifestEntries = refreshNativeBinaryManifest(path.join(appPath, "Contents", "Resources", "appResources"), {
         messagesHelperTransform
     });
