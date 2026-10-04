@@ -48,7 +48,7 @@ const servicePresentation = (status: AdminServiceHealth): {
 
 export const ServiceHealthPanel = (): React.JSX.Element => {
     const bridgeAvailable = isAdminRouteBridgeAvailable();
-    const [health, refreshHealth] = useBoundedRead(adminContractClient.getAdminHealth, bridgeAvailable);
+    const [health, refreshHealth] = useBoundedRead(adminContractClient.getAdminHealth, bridgeAvailable, { autoRefresh: true });
 
     const services = health ? Object.entries(health.services).sort(compareServiceNames) : [];
 

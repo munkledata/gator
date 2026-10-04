@@ -33,7 +33,7 @@ const PRESENTATION: Record<HelperState, { label: string; color: string; explanat
 };
 
 export const MessagesHelperStatus = (): React.JSX.Element => {
-    const [status, refreshStatus] = useBoundedRead(adminContractClient.getPrivateApiStatus);
+    const [status, refreshStatus] = useBoundedRead(adminContractClient.getPrivateApiStatus, true, { autoRefresh: true });
     const headingId = useId();
     const regionRef = useRef<HTMLDivElement>(null);
     const helper = status?.messages_helper;
@@ -66,7 +66,7 @@ export const MessagesHelperStatus = (): React.JSX.Element => {
                 </Text>
             </Stack>
             <Text size='sm' c='dimmed'>
-                The legacy Private API switches do not control this helper. Refresh to check its current connection.
+                The legacy Private API switches do not control this helper. Status refreshes automatically while this page is visible.
             </Text>
         </Stack>
     );

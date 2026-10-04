@@ -110,6 +110,22 @@ const expectNoUnrelatedIdentityCalls = (): void => {
 };
 
 describe("HomeLayout", () => {
+    test("helper polling and focus refresh do not poll identity or environment", async () => {
+        vi.useFakeTimers();
+        try {
+            renderHome();
+            await act(async () => { await vi.advanceTimersByTimeAsync(20_000); });
+            expect(getPrivateApiStatus).toHaveBeenCalledTimes(3);
+            await act(async () => { window.dispatchEvent(new Event("focus")); });
+            expect(getPrivateApiStatus).toHaveBeenCalledTimes(4);
+            expect(getRuntimeIdentity).toHaveBeenCalledTimes(1);
+            expectNoUnrelatedIdentityCalls();
+        } finally {
+            cleanup();
+            vi.useRealTimers();
+        }
+    });
+
     test("renders the authoritative running version independently from persisted configuration", async () => {
         const request = deferred<typeof environmentInfo>();
         getEnvironment.mockReturnValueOnce(request.promise);

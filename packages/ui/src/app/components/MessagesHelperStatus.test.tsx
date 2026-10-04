@@ -119,4 +119,35 @@ describe('MessagesHelperStatus', () => {
         expect(screen.queryByText('Connected')).not.toBeInTheDocument();
         expect(screen.getByText('Unknown')).toBeInTheDocument();
     });
+
+    test('automatic refresh updates the connection without stealing focus and clears failed success', async () => {
+        vi.useFakeTimers();
+        const next = deferred<PrivateApiStatus>();
+        getPrivateApiStatus
+            .mockResolvedValueOnce(snapshot('authenticated'))
+            .mockReturnValueOnce(next.promise)
+            .mockRejectedValueOnce(new Error('PRIVATE_AUTOMATIC_FAILURE'))
+            .mockResolvedValueOnce(snapshot('authenticated'));
+        renderWithProviders(<MessagesHelperStatus />);
+        await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+        const button = screen.getByRole('button', { name: 'Refresh Messages helper status' });
+        button.focus();
+
+        await act(async () => { await vi.advanceTimersByTimeAsync(10_000); });
+        expect(getPrivateApiStatus).toHaveBeenCalledTimes(2);
+        expect(screen.getByText('Connected')).toBeInTheDocument();
+        expect(screen.queryByText('Checking…')).not.toBeInTheDocument();
+        expect(button).toHaveFocus();
+        await act(async () => { next.resolve(snapshot('waiting_for_authentication')); });
+        expect(screen.getByText('Waiting for connection')).toBeInTheDocument();
+        expect(button).toHaveFocus();
+
+        await act(async () => { await vi.advanceTimersByTimeAsync(10_000); });
+        expect(screen.getByRole('alert')).toHaveTextContent('Could not check the Messages helper.');
+        expect(screen.queryByText('Waiting for connection')).not.toBeInTheDocument();
+        expect(document.body).not.toHaveTextContent('PRIVATE_AUTOMATIC_FAILURE');
+        await act(async () => { await vi.advanceTimersByTimeAsync(10_000); });
+        expect(screen.getByText('Connected')).toBeInTheDocument();
+        expect(button).toHaveFocus();
+    });
 });

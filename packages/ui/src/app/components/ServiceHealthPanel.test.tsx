@@ -166,4 +166,38 @@ describe("ServiceHealthPanel", () => {
             consoleError.mockRestore();
         }
     });
+
+    test("automatic timeout removes healthy readiness and a later focus refresh recovers", async () => {
+        vi.useFakeTimers();
+        const pending = deferred<AdminHealthResult>();
+        getAdminHealth.mockResolvedValueOnce(healthyResult()).mockReturnValueOnce(pending.promise);
+        renderWithProviders(<ServiceHealthPanel />);
+        await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+        expect(screen.getByText("Readiness: Ready")).toBeInTheDocument();
+        await act(async () => { await vi.advanceTimersByTimeAsync(10_000); });
+        expect(screen.getByText("Readiness: Ready")).toBeInTheDocument();
+        expect(screen.queryByRole("status", { name: "Loading service status" })).not.toBeInTheDocument();
+        await act(async () => { await vi.advanceTimersByTimeAsync(4_000); });
+        expect(screen.queryByText("Readiness: Ready")).not.toBeInTheDocument();
+        expect(screen.getByRole("alert")).toHaveTextContent("Service status unavailable");
+        await act(async () => {
+            pending.reject(new Error("private transport failure"));
+        });
+        await act(async () => { window.dispatchEvent(new Event("focus")); });
+        expect(screen.getByText("Readiness: Ready")).toBeInTheDocument();
+        expect(getAdminHealth).toHaveBeenCalledTimes(3);
+    });
+
+    test("an unavailable desktop bridge never admits automatic status requests", async () => {
+        vi.useFakeTimers();
+        isAdminRouteBridgeAvailable.mockReturnValue(false);
+        renderWithProviders(<ServiceHealthPanel />);
+        await act(async () => {
+            await vi.advanceTimersByTimeAsync(30_000);
+            window.dispatchEvent(new Event("focus"));
+            document.dispatchEvent(new Event("visibilitychange"));
+        });
+        expect(screen.getByText("Desktop app only")).toBeInTheDocument();
+        expect(getAdminHealth).not.toHaveBeenCalled();
+    });
 });
