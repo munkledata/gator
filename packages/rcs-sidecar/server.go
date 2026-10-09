@@ -156,6 +156,11 @@ func (s *Server) handlePairStatus(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleUnpair(w http.ResponseWriter, r *http.Request) {
+	// bbd sends an empty JSON object that nothing here uses, but read it to the end anyway: Go's
+	// HTTP server only notices a client that hung up once the request body has been fully read.
+	// Without this, an /unpair that bbd had already abandoned kept waiting with mutations paused,
+	// and could still delete the session long after bbd had reported the unpair as failed.
+	_, _ = io.Copy(io.Discard, http.MaxBytesReader(nil, r.Body, 64<<10))
 	if err := s.bridge.UnpairContext(r.Context()); err != nil {
 		if errors.Is(err, errMutationAdmissionClosed) {
 			writeBridgeErr(w, err)

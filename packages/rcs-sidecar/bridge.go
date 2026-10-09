@@ -172,11 +172,14 @@ func (g *mutationGate) finish() {
 
 // closeAndCommit atomically closes admission, waits for exact physical drain,
 // and establishes the point after which session deletion may proceed. A caller
-// cancellation before that commit reopens admission and leaves the session intact.
-func (g *mutationGate) closeAndCommit(ctx context.Context) (uint64, error) {
+// cancellation before that commit reopens admission and leaves the session intact,
+// and so does a drain still unfinished after drainTimeout (a stuck libgm call).
+func (g *mutationGate) closeAndCommit(ctx context.Context, drainTimeout time.Duration) (uint64, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	ctx, cancel := context.WithTimeout(ctx, drainTimeout)
+	defer cancel()
 	g.mu.Lock()
 	if g.phase != mutationGateOpen {
 		g.mu.Unlock()
@@ -201,7 +204,7 @@ func (g *mutationGate) closeAndCommit(ctx context.Context) (uint64, error) {
 			g.drained = nil
 		}
 		g.mu.Unlock()
-		return 0, fmt.Errorf("%w: unpair canceled before active mutations drained", errMutationAdmissionClosed)
+		return 0, fmt.Errorf("%w: unpair canceled or timed out before active mutations drained", errMutationAdmissionClosed)
 	}
 
 	g.mu.Lock()
@@ -348,6 +351,14 @@ const rpcTimeout = 30 * time.Second
 // timed out MAY have reached Google, so auto-retrying it risks a double-send.
 var errRPCTimeout = errors.New("timed out waiting for Google Messages — the phone or bridge connection may be down")
 
+// mutationDrainTimeout bounds how long Unpair and re-pairing wait for already-admitted mutations to
+// finish, including libgm calls that outlived rpcTimeout. libgm can wait forever for a phone that
+// never answers, and nothing can interrupt that wait, so without this limit one stuck call kept the
+// mutation gate closed (every send, reaction, read receipt and media download answered 503) until
+// the sidecar restarted. Giving up reopens the gate and leaves the session untouched. 30s keeps the
+// answer well inside bbd's 60s control-request timeout.
+const mutationDrainTimeout = 30 * time.Second
+
 // Bridge wraps a single libgm.Client, owns the AuthData session file, tracks the
 // pairing/connection state, and fans out normalized events to /events consumers.
 // All mutable state is guarded: `mu` for client+pair state, `hubMu` for the
@@ -426,6 +437,9 @@ type Bridge struct {
 	// Overrides rpcTimeout when > 0. Tests set a few milliseconds so the timeout
 	// assertions run instantly instead of waiting out the real 30s cap.
 	rpcTimeoutOverride time.Duration
+
+	// Overrides mutationDrainTimeout when > 0, for the same reason.
+	mutationDrainTimeoutOverride time.Duration
 
 	// libgm liveness-ping cadence, applied to every client this bridge creates. Zero
 	// leaves libgm's own default (see SetPingInterval).
@@ -605,6 +619,15 @@ func (b *Bridge) rpcDeadline() time.Duration {
 		return b.rpcTimeoutOverride
 	}
 	return rpcTimeout
+}
+
+// mutationDrainDeadline is how long Unpair and re-pairing wait for admitted mutations to drain —
+// mutationDrainTimeout, unless a test shortened it via mutationDrainTimeoutOverride.
+func (b *Bridge) mutationDrainDeadline() time.Duration {
+	if b.mutationDrainTimeoutOverride > 0 {
+		return b.mutationDrainTimeoutOverride
+	}
+	return mutationDrainTimeout
 }
 
 // Start resumes a saved session if there is one. It NEVER returns an error for a
@@ -847,7 +870,8 @@ func (b *Bridge) StartPairing(cookies map[string]string) error {
 // The emoji is surfaced via GET /pair/status while the human taps it. Re-pairing first closes
 // mutation admission and drains every request accepted under the prior provider epoch; only then
 // may it replace the libgm client and clear that epoch. This keeps an in-flight ID-bearing request
-// from migrating to the newly paired provider identity.
+// from migrating to the newly paired provider identity. Like Unpair, it gives up (and changes
+// nothing) if that drain is still unfinished after mutationDrainTimeout.
 func (b *Bridge) StartPairingContext(ctx context.Context, cookies map[string]string) error {
 	b.lifecycleMu.RLock()
 	defer b.lifecycleMu.RUnlock()
@@ -855,7 +879,7 @@ func (b *Bridge) StartPairingContext(ctx context.Context, cookies map[string]str
 		return errMutationAdmissionClosed
 	}
 
-	mutationEpoch, err := b.mutations.closeAndCommit(ctx)
+	mutationEpoch, err := b.mutations.closeAndCommit(ctx, b.mutationDrainDeadline())
 	if err != nil {
 		return err
 	}
@@ -1054,6 +1078,8 @@ func (b *Bridge) Unpair() error {
 // accepted by the sidecar, including libgm RPC goroutines that outlived their
 // logical timeout. The gate is acquired before sessionMu: an admitted mutation
 // may itself need sessionMu for token refresh, so the opposite order deadlocks.
+// If that drain is still unfinished after mutationDrainTimeout (a phone that never
+// answered), Unpair fails without deleting anything and admission reopens.
 func (b *Bridge) UnpairContext(ctx context.Context) error {
 	b.lifecycleMu.RLock()
 	defer b.lifecycleMu.RUnlock()
@@ -1061,7 +1087,7 @@ func (b *Bridge) UnpairContext(ctx context.Context) error {
 		return errMutationAdmissionClosed
 	}
 
-	mutationEpoch, err := b.mutations.closeAndCommit(ctx)
+	mutationEpoch, err := b.mutations.closeAndCommit(ctx, b.mutationDrainDeadline())
 	if err != nil {
 		return err
 	}

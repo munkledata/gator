@@ -10,6 +10,8 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -980,6 +982,180 @@ func TestUnpairIsIdempotentWithoutSessionFile(t *testing.T) {
 	pairStatus := b.PairStatus()
 	if pairStatus.Emoji != "" || pairStatus.LastError != "" {
 		t.Fatalf("Unpair retained pairing metadata: %+v", pairStatus)
+	}
+}
+
+// pairedBridgeWithSessionFile builds a Bridge that looks paired and has a session file on disk,
+// so a test can tell whether an Unpair deleted the session.
+func pairedBridgeWithSessionFile(t *testing.T) (*Bridge, string) {
+	t.Helper()
+	sessionFile := filepath.Join(privateBridgeTestDir(t), "rcs-session.json")
+	if err := os.WriteFile(sessionFile, []byte(`{"sessionCanary":true}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	b := NewBridge(zerolog.Nop(), sessionFile)
+	sess := &libgm.AuthData{Browser: &gmproto.Device{}}
+	b.mu.Lock()
+	b.sessionGeneration = 1
+	b.sess = sess
+	b.cli = b.newClient(sess, b.sessionGeneration)
+	b.state = StatePaired
+	b.mu.Unlock()
+	return b, sessionFile
+}
+
+// startStuckLibgmCall reproduces a send, read receipt or typing update whose libgm call the phone
+// never answers. Every mutation runs its libgm calls through callRPCForMutation, which stops
+// waiting after its timeout (errRPCTimeout, a 504) but lets the call keep its share of the
+// mutation lease until libgm really returns. The returned function makes the stuck call finally
+// return; it also runs when the test ends.
+func startStuckLibgmCall(t *testing.T, b *Bridge) (answer func()) {
+	t.Helper()
+	lease, err := b.beginMutation()
+	if err != nil {
+		t.Fatal(err)
+	}
+	answered := make(chan struct{})
+	answer = sync.OnceFunc(func() { close(answered) })
+	t.Cleanup(answer)
+	_, err = callRPCForMutation(10*time.Millisecond, lease, func() (struct{}, error) {
+		<-answered
+		return struct{}{}, nil
+	})
+	lease.release() // the request itself is over; only the libgm call still holds the lease
+	if !errors.Is(err, errRPCTimeout) {
+		t.Fatalf("stuck libgm call returned %v, want errRPCTimeout", err)
+	}
+	return answer
+}
+
+// mutationsAdmitted reports whether the mutation gate would accept a new send, reaction, read
+// receipt, typing update or media download right now.
+func mutationsAdmitted(b *Bridge) bool {
+	lease, err := b.beginMutation()
+	if err != nil {
+		return false
+	}
+	lease.release()
+	return true
+}
+
+// mutationsIdle reports whether no admitted mutation or libgm call holds the gate any more.
+func mutationsIdle(b *Bridge) bool {
+	b.mutations.mu.Lock()
+	defer b.mutations.mu.Unlock()
+	return b.mutations.active == 0
+}
+
+// eventually polls cond for up to two seconds and reports whether it became true.
+func eventually(cond func() bool) bool {
+	deadline := time.Now().Add(2 * time.Second)
+	for !cond() {
+		if time.Now().After(deadline) {
+			return false
+		}
+		time.Sleep(time.Millisecond)
+	}
+	return true
+}
+
+// TestUnpairGivesUpOnALibgmCallThatNeverReturns is the regression guard for a stuck Google call
+// blocking Unpair. libgm waits forever for a phone that never answers, and Unpair used to wait for
+// that call with no limit while holding the mutation gate closed, so every send, reaction, read
+// receipt and media download answered 503 until the sidecar restarted. Unpair must instead give
+// up after mutationDrainTimeout, reopen the gate, and leave the session alone, even when the
+// stuck call returns later.
+func TestUnpairGivesUpOnALibgmCallThatNeverReturns(t *testing.T) {
+	b, sessionFile := pairedBridgeWithSessionFile(t)
+	b.mutationDrainTimeoutOverride = 50 * time.Millisecond
+	answerStuckCall := startStuckLibgmCall(t, b)
+
+	unpairDone := make(chan error, 1)
+	go func() { unpairDone <- b.Unpair() }()
+	select {
+	case err := <-unpairDone:
+		if !errors.Is(err, errMutationAdmissionClosed) {
+			t.Fatalf("Unpair with a stuck libgm call = %v, want a mutation-admission error", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Unpair was still waiting for the stuck libgm call after 2s")
+	}
+	if !mutationsAdmitted(b) {
+		t.Fatal("mutations are still paused after Unpair gave up")
+	}
+
+	// The phone finally answers. Nothing may delete the session now that Unpair has failed.
+	answerStuckCall()
+	if !eventually(func() bool { return mutationsIdle(b) }) {
+		t.Fatal("the stuck call still held the mutation gate after it returned")
+	}
+	if _, err := os.Stat(sessionFile); err != nil {
+		t.Fatalf("session file is gone after the failed Unpair: %v", err)
+	}
+	if state := b.PairStatus().State; state != string(StatePaired) {
+		t.Fatalf("state = %q after the failed Unpair, want %q", state, StatePaired)
+	}
+
+	// With nothing stuck any more, a retried Unpair works normally.
+	if err := b.Unpair(); err != nil {
+		t.Fatalf("Unpair after the stuck call returned: %v", err)
+	}
+	if _, err := os.Stat(sessionFile); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("session file survived a successful Unpair: %v", err)
+	}
+}
+
+// TestAbandonedUnpairRequestStopsWaiting covers the HTTP side of the same failure. bbd gives up on
+// POST /unpair after its own timeout, but Go's HTTP server only notices that a client has gone
+// away once the request body has been read to the end, and handleUnpair never read bbd's "{}".
+// So the abandoned Unpair kept the mutation gate closed, and when the stuck call finally returned
+// it deleted the session, long after bbd had reported the unpair as failed. This needs a real
+// socket: an in-memory test request can never hang up.
+func TestAbandonedUnpairRequestStopsWaiting(t *testing.T) {
+	b, sessionFile := pairedBridgeWithSessionFile(t)
+	// Keep the real 30s drain limit, so only noticing the hang-up can end the wait within this test.
+	srv := httptest.NewServer(NewServer(b, "secret", zerolog.Nop()).Handler())
+	t.Cleanup(srv.Close)
+	answerStuckCall := startStuckLibgmCall(t, b)
+
+	ctx, hangUp := context.WithCancel(context.Background())
+	defer hangUp()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, srv.URL+"/unpair", strings.NewReader("{}"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Authorization", "Bearer secret")
+	req.Header.Set("Content-Type", "application/json")
+	clientErr := make(chan error, 1)
+	go func() {
+		resp, err := srv.Client().Do(req)
+		if err == nil {
+			resp.Body.Close()
+		}
+		clientErr <- err
+	}()
+
+	// Once Unpair is waiting for the stuck call, hang up the way bbd does when its timeout fires.
+	if !eventually(func() bool { return !mutationsAdmitted(b) }) {
+		t.Fatal("Unpair never paused mutations")
+	}
+	hangUp()
+	if err := <-clientErr; err == nil {
+		t.Fatal("Unpair answered while a libgm call was stuck; want it still waiting when the client hung up")
+	}
+	if !eventually(func() bool { return mutationsAdmitted(b) }) {
+		t.Error("mutations were still paused 2s after the client abandoned /unpair")
+	}
+
+	// The phone finally answers. srv.Close waits for every handler to finish, so afterwards we
+	// know whether the abandoned Unpair went on to delete the session.
+	answerStuckCall()
+	srv.Close()
+	if _, err := os.Stat(sessionFile); err != nil {
+		t.Fatalf("abandoned Unpair deleted the session after the stuck call returned: %v", err)
+	}
+	if state := b.PairStatus().State; state != string(StatePaired) {
+		t.Fatalf("state = %q after the abandoned Unpair, want %q", state, StatePaired)
 	}
 }
 
