@@ -2465,6 +2465,12 @@ export class RcsCacheStore {
      * Raise a conversation's high-water mark. MONOTONIC BY CONSTRUCTION — it can only ever move
      * forward, and only for the same `phoneId`.
      *
+     * NOT FOR LIVE ARRIVALS. The watermark means "a sweep has proven we hold every message up to
+     * here", and one live message proves nothing about the ids beneath it. The live listener used
+     * to call this per message, which let a message arriving after an outage hide the whole gap
+     * beneath it from the reconciler. Production now moves the watermark only through
+     * `recordSweep`; tests use this method to stage one.
+     *
      * A watermark that could go backwards would silently re-open a gap the sweep had already
      * closed; one that could be lowered by a stale page would re-sweep forever. So the guard lives
      * in the SQL (`WHERE excluded.hw_msg_id > hw_msg_id`) rather than in a caller that might
@@ -2474,7 +2480,7 @@ export class RcsCacheStore {
      * compare incomparable ids, the row resets to the new phone's value.
      *
      * AN EMPTY `phoneId` MEANS "THE CALLER DOES NOT KNOW", NEVER "A DIFFERENT PHONE". This
-     * distinction is load-bearing and getting it wrong cost a real bug: the live path calls this
+     * distinction is load-bearing and getting it wrong cost a real bug: the live path called this
      * with no phone id (it has none — only the reconciler polls `/status`), while the reconciler's
      * `recordProbe` stamps the real one on the same row. With a naive `stored <> incoming` test,
      * `'p1' <> ''` is true, so the RE-PAIR RESET branch fired on ordinary live traffic and set the

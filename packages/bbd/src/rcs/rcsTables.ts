@@ -112,7 +112,10 @@ export const rcsSyncStateTable = sqliteTable("rcs_sync_state", {
     convId: text("conv_id").primaryKey(),
     /** Scopes the watermark to one pairing — a re-pair means a different id space entirely. */
     phoneId: text("phone_id").notNull().default(""),
-    /** Numeric messageID high-water: the newest id we hold for this conversation. */
+    /**
+     * Numeric messageID high-water: a sweep has PROVEN we hold every message up to this id. Only a
+     * clean sweep raises it; a live message stored above it is not proof of the ids beneath.
+     */
     hwMsgId: integer("hw_msg_id").notNull().default(0),
     /** Diagnostics + degraded fallback only. Never the primary gap test — see above. */
     hwTsMs: integer("hw_ts_ms").notNull().default(0),

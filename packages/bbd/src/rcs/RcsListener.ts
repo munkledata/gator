@@ -1003,13 +1003,16 @@ export class RcsListener implements Service {
             return;
         }
 
-        // FORWARD-CURRENCY BOOKKEEPING (Phase 2 — recorded now, acted on by the Phase 3 sweep).
+        // FORWARD-CURRENCY BOOKKEEPING: the journal says "we learned this, at this position", which
+        // is what lets a client ask for everything since N instead of having to have been
+        // connected at the instant.
         //
-        // Two separate facts, deliberately not one:
-        //   - the watermark says "this is the newest id we hold for this conversation", which is
-        //     what lets a later sweep decide whether the phone has moved on without us;
-        //   - the journal says "we learned this, at this position", which is what lets a client
-        //     ask for everything since N instead of having to have been connected at the instant.
+        // DELIBERATELY NO WATERMARK HERE. The watermark means "a sweep has proven we hold every
+        // message up to this id", and one live frame proves nothing about the ids beneath it: after
+        // an outage, or a reconnect replay that is only partial, message 201 can arrive while
+        // 101..200 were never stored. Raising the watermark to 201 here hid that gap from the
+        // reconciler for good. Leaving it alone means discovery sees the phone ahead of it and
+        // sweeps, and that sweep stops as soon as it reads back into messages we already hold.
         //
         // Gated on `isNew || changed` so the common re-delivery — socket and FCM both carrying the
         // same message — neither churns the journal nor drags an old row back to the head. Wrapped
@@ -1018,7 +1021,6 @@ export class RcsListener implements Service {
         // entirely, which is the failure mode this whole plan exists to remove.
         if (isNew || changed) {
             try {
-                this.#deps.cache.advanceWatermark(msg.conversationID, msg.messageID, msg.timestampMs ?? 0);
                 this.#deps.cache.bumpIngestSeq(msg.messageID);
             } catch (e) {
                 this.#deps.logger.warn(

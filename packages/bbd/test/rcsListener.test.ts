@@ -1687,10 +1687,10 @@ test("RcsListener logging omits private cache, bookkeeping, reaction, and synthe
         if (message.messageID.endsWith("-cache")) throw rcsPrivateError("cache upsert private failure", "EACCES");
         return realUpsertMessage(message);
     };
-    const realAdvanceWatermark = cache.advanceWatermark.bind(cache);
-    cache.advanceWatermark = (conversationId, messageId, timestampMs, phoneId) => {
+    const realBumpIngestSeq = cache.bumpIngestSeq.bind(cache);
+    cache.bumpIngestSeq = messageId => {
         if (messageId.endsWith("-bookkeeping")) throw rcsPrivateError("bookkeeping private failure");
-        realAdvanceWatermark(conversationId, messageId, timestampMs, phoneId);
+        return realBumpIngestSeq(messageId);
     };
     const realGetReactions = cache.getReactions.bind(cache);
     cache.getReactions = messageId => {

@@ -388,6 +388,20 @@ export class RcsReconciler implements Service {
     #throttledAt = 0;
     /** Set by a BROWSER_ACTIVE / MOBILE_DATABASE_SYNC_COMPLETE alert — discover early, once. */
     #discoveryHint = false;
+    /**
+     * The newest message id each UNFINISHED walk has already read, keyed by conversation and tied
+     * to the saved cursor the walk will resume from.
+     *
+     * A walk too long for one tick is capped and later resumes from that cursor, which only reads
+     * OLDER pages. So the tick that finishes it never sees the newest ids itself. Without this
+     * memory, the finished walk could not raise the watermark past the old one, and the next sweep
+     * would re-walk the same conversation forever. With it, the finishing tick claims exactly what
+     * the whole walk read, and nothing that reached the phone after the walk began.
+     *
+     * In memory on purpose: it is only a shortcut. After a restart the resumed walk claims just
+     * what it read itself, and the next sweep starts again from the newest message.
+     */
+    readonly #walkHighs = new Map<string, { cursor: string; id: number; tsMs: number }>();
     /** True while a sweep is running, so the listener can suppress phone-replayed deletes. */
     get sweeping(): boolean {
         return this.#sweeping;
@@ -776,11 +790,12 @@ export class RcsReconciler implements Service {
         return { ...identity, reset: true };
     }
 
-    /** Drop alert-derived state that belonged to the prior, now-erased phone namespace. */
+    /** Drop in-memory state that belonged to the prior, now-erased phone namespace. */
     #resetPhoneEpochSignals(): void {
         this.#throttled = false;
         this.#throttledAt = 0;
         this.#discoveryHint = false;
+        this.#walkHighs.clear();
     }
 
     #openPhoneEpoch(identity: RcsProviderIdentity): void {
@@ -1014,6 +1029,13 @@ export class RcsReconciler implements Service {
         let recovered = 0;
         let newMax = state?.hwMsgId ?? 0;
         let newMaxTsMs = state?.hwTsMs ?? 0;
+        // A resumed walk already read everything from its first page down to `cursor` on earlier
+        // ticks, so it starts from the newest id those ticks saw (see #walkHighs).
+        const earlier = this.#walkHighs.get(convId);
+        if (resumed && earlier && earlier.cursor === cursor && earlier.id > newMax) {
+            newMax = earlier.id;
+            newMaxTsMs = earlier.tsMs;
+        }
         let outcome: "clean" | "capped" | "error";
         let errorMetadata: string | null = null;
         // Did this walk actually PROVE we hold the ground — by reading back into the watermark, or
@@ -1119,6 +1141,11 @@ export class RcsReconciler implements Service {
         if (!this.#canReconcile(generation) || signal.aborted) {
             return { recovered, complete: false };
         }
+        // An unfinished walk saves `cursor` below, so remember how far up it has read for the tick
+        // that resumes it. A finished walk needs nothing remembered.
+        const resumeAt = outcome === "clean" ? undefined : cursor;
+        if (resumeAt) this.#walkHighs.set(convId, { cursor: resumeAt, id: newMax, tsMs: newMaxTsMs });
+        else this.#walkHighs.delete(convId);
         const now = this.#now();
         if (outcome === "error") {
             const attempts = (state?.attempts ?? 0) + 1;
@@ -1151,17 +1178,21 @@ export class RcsReconciler implements Service {
         // occupied the entire per-tick budget while doing nothing.
         //
         // Reaching ground IS the proof that we hold everything the phone will hand over, so the
-        // watermark is allowed to jump to what the conversation claims. Three guards keep that
+        // watermark is allowed to jump to what the conversation claims. Four guards keep that
         // honest:
         //   - `reachedGround` — budget exhaustion never licenses a leap, only a real proof does.
         //   - `recovered === 0` — a walk that is still pulling messages is converging normally;
         //     let it advance on what it saw and leap on a later, quieter pass.
+        //   - `!resumed` — only a walk that started at the newest page has seen the head. A
+        //     resumed walk read OLDER pages only, so messages that reached the phone after its
+        //     first tick were never read; leaping would claim them. It keeps what the whole walk
+        //     read (#walkHighs), and the next sweep reads down from the new head.
         //   - the 24h deep sweep re-walks with the watermark ignored, so an id we leapt over that
         //     later materialises is still found PROVIDED it is within the newest page — which a
         //     leapt id is, by construction, since it sat at the conversation head. Anything deeper
         //     is outside that backstop's one-page budget, as it always was.
         const convLatest = numericId(conv.latestMessageID);
-        if (outcome === "clean" && reachedGround && recovered === 0 && convLatest > newMax) {
+        if (outcome === "clean" && reachedGround && recovered === 0 && !resumed && convLatest > newMax) {
             this.#deps.logger.debug(
                 "rcs-reconcile: clean sweep reached ground; advanced watermark to an unreachable phone claim"
             );
@@ -1177,8 +1208,9 @@ export class RcsReconciler implements Service {
             newMaxTsMs: reachedGround ? newMaxTsMs : (state?.hwTsMs ?? 0),
             // Only a deep sweep that actually COMPLETED may consume the 24h interval. Stamping it
             // on a capped or aborted walk burns the interior-hole backstop for a full day without
-            // having re-read anything — the one check that finds prod's missing ids.
-            deep: deep && outcome === "clean",
+            // having re-read anything — the one check that finds prod's missing ids. A resumed walk
+            // never re-read the newest page this tick, so it cannot stand in for that check either.
+            deep: deep && outcome === "clean" && !resumed,
             now,
             attempts: 0,
             // A capped walk gets a short cooling-off AND keeps its place, so the queue is not
@@ -1227,12 +1259,12 @@ export class RcsReconciler implements Service {
                 this.#deps.cache.bumpIngestSeq(m.messageID);
                 this.#deps.onRecovered?.(m, res.isNew);
             }
-            // DELIBERATELY NO advanceWatermark HERE. The live path calls it per message because a
-            // live arrival really does mean "we are at the head". A sweep does not: advancing per
-            // message would raise the watermark from inside a walk that may still end `capped` or
-            // `error`, silently defeating recordSweep's guarantee that only a sweep which PROVED
-            // contiguity may move it. The sweep's watermark moves in exactly one place — the
-            // recordSweep call in #sweepOne, on a clean outcome.
+            // DELIBERATELY NO advanceWatermark HERE, and none on the live path either: one message
+            // proves nothing about the ids beneath it. Advancing per message would raise the
+            // watermark from inside a walk that may still end `capped` or `error`, silently
+            // defeating recordSweep's guarantee that only a sweep which PROVED contiguity may move
+            // it. The watermark moves in exactly one place — the recordSweep call in #sweepOne, on
+            // a clean outcome.
             for (const att of m.attachments ?? []) {
                 if (att.mediaID && att.decryptionKey) {
                     this.#deps.prefetchMedia?.(m.messageID, att.mediaID, providerEpoch);

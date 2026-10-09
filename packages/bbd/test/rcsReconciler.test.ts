@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { RcsReconciler, SidecarHttpError, type RcsReconcilerDeps } from "../src/rcs/RcsReconciler";
 import { RcsCacheStore } from "../src/rcs/RcsCacheStore";
+import { RcsListener } from "../src/rcs/RcsListener";
 import { RcsPhoneEpochGate } from "../src/rcs/RcsPhoneEpochGate";
 import { ConfigService, type ConfigEvents } from "../src/config/ConfigService";
 import { InMemoryConfigStore } from "../src/data/config-db/ConfigStore";
@@ -82,10 +83,11 @@ interface Harness {
 
 /**
  * Build a reconciler over a real temp-file store and a fake sidecar. `routes` maps a URL
- * SUBSTRING to the JSON it answers with (or a thrower / hanger).
+ * SUBSTRING to the JSON it answers with (or a thrower / hanger). A function route is called with
+ * the request URL.
  */
 function harness(opts: {
-    routes: Record<string, unknown | (() => unknown)>;
+    routes: Record<string, unknown | ((url: string) => unknown)>;
     reconcileEnabled?: boolean;
     enabled?: boolean | (() => boolean);
     running?: boolean;
@@ -119,7 +121,7 @@ function harness(opts: {
         assert.ok(init?.signal instanceof AbortSignal, `every reconciler request must be bounded: ${u}`);
         for (const [frag, body] of Object.entries(opts.routes)) {
             if (!u.includes(frag)) continue;
-            const value = typeof body === "function" ? (body as () => unknown)() : body;
+            const value = typeof body === "function" ? (body as (url: string) => unknown)(u) : body;
             if (value instanceof Error) throw value;
             // `{ __status: n }` responds with a non-2xx status, so tests can exercise the
             // reconciler's status-aware retry (a 502 is transient, a 400 never is).
@@ -1608,6 +1610,177 @@ test("a failed second page resumes despite live arrivals advancing the watermark
         await h.rec.tick();
         assert.ok(h.calls.slice(before).find(call => call.includes("cursor=older")));
         assert.ok(h.store.getMessage("101"), "duplicate page below a live watermark must not end recovery early");
+        assert.equal(h.store.getSyncState("c1")?.gapCursor, null);
+    } finally {
+        h.cleanup();
+    }
+});
+
+// ---- the watermark may only cover messages a sweep actually read (A08a, X3) ----
+
+const range = (from: number, to: number): number[] => Array.from({ length: to - from + 1 }, (_, i) => from + i);
+
+/**
+ * One `/messages` page from a fake phone thread holding `ids`: newest first, 50 per page, with an
+ * absolute `before-<id>` cursor so paging stays contiguous while new messages reach the head.
+ */
+function phonePage(ids: readonly number[], url: string): unknown {
+    const before = Number(/cursor=before-(\d+)/.exec(url)?.[1] ?? Number.POSITIVE_INFINITY);
+    const older = [...ids].sort((a, b) => b - a).filter(id => id < before);
+    const page = older.slice(0, 50);
+    return {
+        messages: page.map(id => message(String(id), "c1")),
+        ...(older.length > page.length ? { cursor: `before-${page[page.length - 1]}` } : {})
+    };
+}
+
+/** Deliver one message through a REAL RcsListener's `/events` stream, exactly as a live arrival. */
+async function deliverLive(store: RcsCacheStore, msg: RcsSidecarMessage): Promise<void> {
+    const frame = new TextEncoder().encode(`${JSON.stringify({ kind: "message", ...msg })}\n`);
+    let connections = 0;
+    const listener = new RcsListener({
+        source: { baseUrl: () => "http://sidecar", secret: "s", isRunning: () => true },
+        enabled: () => true,
+        identityReady: () => true,
+        acceptsIdentity: (_phoneId, providerEpoch) => providerEpoch === PROVIDER_EPOCH,
+        currentPhoneId: () => "p1",
+        currentProviderEpoch: () => PROVIDER_EPOCH,
+        cache: store,
+        fanout: { emit: () => {}, webhook: () => {} },
+        logger: silent,
+        reconnectDelayMs: 5,
+        // The first connection carries the frame; a reconnect stays open until stop() aborts it.
+        fetchImpl: (async (_url: unknown, init?: { signal?: AbortSignal }) => {
+            connections += 1;
+            const first = connections === 1;
+            const body = new ReadableStream<Uint8Array>({
+                start(controller) {
+                    if (first) {
+                        controller.enqueue(frame);
+                        controller.close();
+                    } else {
+                        init?.signal?.addEventListener("abort", () => controller.error(new Error("aborted")));
+                    }
+                }
+            });
+            return { ok: true, body } as unknown as Response;
+        }) as unknown as typeof fetch
+    });
+    listener.start();
+    try {
+        for (let i = 0; i < 200 && !store.getMessage(msg.messageID); i++) {
+            await new Promise(resolve => setTimeout(resolve, 5));
+        }
+        assert.ok(store.getMessage(msg.messageID), "the live frame reached the cache");
+    } finally {
+        await listener.stop();
+    }
+}
+
+test("a live message above an unread gap does not move the watermark past the gap", async () => {
+    // A08a. We hold and have proven 1..100. The phone holds 1..201: 101..200 arrived during an
+    // outage, and 201 arrives live (or as the tail of a partial reconnect replay) before the
+    // reconciler reaches this thread.
+    const phone = range(1, 201);
+    const h = harness({
+        routes: {
+            "/status": { paired: true, phoneID: "p1" },
+            "folder=inbox": [conv("c1", "201")],
+            "folder=archive": [],
+            "/conversations/c1/messages": (url: string) => phonePage(phone, url)
+        }
+    });
+    try {
+        for (const id of range(1, 100)) h.store.upsertMessage(message(String(id), "c1"));
+        h.store.recordSweep("c1", { outcome: "clean", newMax: 100, newMaxTsMs: 1000, deep: true, now: 1_000_000 });
+
+        await deliverLive(h.store, message("201", "c1"));
+        assert.equal(h.store.getSyncState("c1")?.hwMsgId, 100, "one live message proves nothing about 101..200");
+
+        await h.rec.tick();
+        for (const id of range(101, 200)) assert.ok(h.store.getMessage(String(id)), `recovered ${id}`);
+        assert.equal(h.store.getSyncState("c1")?.hwMsgId, 201, "the sweep that read the gap is what moves it");
+    } finally {
+        h.cleanup();
+    }
+});
+
+test("a resumed walk cannot leap the watermark over messages that reached the phone after it began", async () => {
+    // X3. We hold and have proven 1..250, and the phone's head is 300. The sweep stores 300..251,
+    // then its second page fails, so the walk keeps its cursor. Meanwhile 301..320 reach the
+    // phone but not us. Resuming from the cursor reads only OLDER pages, so it must not claim them.
+    const phone = range(1, 300);
+    let failSecondPage = true;
+    const h = harness({
+        routes: {
+            "/status": { paired: true, phoneID: "p1" },
+            "folder=inbox": () => [conv("c1", String(Math.max(...phone)))],
+            "folder=archive": [],
+            "/conversations/c1/messages": (url: string) => {
+                if (failSecondPage && url.includes("cursor=before-251")) {
+                    failSecondPage = false;
+                    return new Error("fixture page unavailable");
+                }
+                return phonePage(phone, url);
+            }
+        }
+    });
+    try {
+        for (const id of range(1, 250)) h.store.upsertMessage(message(String(id), "c1"));
+        h.store.recordSweep("c1", { outcome: "clean", newMax: 250, newMaxTsMs: 2500, deep: true, now: 1_000_000 });
+        await h.rec.tick();
+        const failed = h.store.getSyncState("c1")!;
+        assert.equal(failed.gapCursor, "before-251", "the failed walk keeps its place");
+        assert.equal(failed.hwMsgId, 250);
+
+        phone.push(...range(301, 320));
+        h.setNow(failed.nextAttemptAt + 5 * 60_000); // past the backoff and the discovery cadence
+        await h.rec.tick();
+        const resumed = h.store.getSyncState("c1")!;
+        assert.equal(resumed.gapCursor, null, "the resumed walk reached the oldest message");
+        assert.equal(resumed.hwMsgId, 300, "it claims the head it started from, never the newer 320");
+        assert.equal(resumed.deepSweptAt, 1_000_000, "nor does it count as the daily newest-page check");
+
+        h.setNow(failed.nextAttemptAt + 10 * 60_000);
+        await h.rec.tick();
+        for (const id of range(301, 320)) assert.ok(h.store.getMessage(String(id)), `recovered ${id}`);
+        assert.equal(h.store.getSyncState("c1")?.hwMsgId, 320);
+    } finally {
+        h.cleanup();
+    }
+});
+
+test("a walk spanning several ticks never claims an unread id and still lands on the head", async () => {
+    // 300 unread messages above a proven 100 fill one tick's budget, so the walk is capped and the
+    // next tick resumes it; 401..410 reach the phone (not us) in between. The resuming tick reads
+    // only older pages we already hold, so it must remember the newest id the walk began with.
+    // With no memory it could never move the watermark and would re-walk forever; leaping to the
+    // phone's claim instead would cover 401..410 without reading them.
+    const phone = range(1, 400);
+    const h = harness({
+        routes: {
+            "/status": { paired: true, phoneID: "p1" },
+            "folder=inbox": () => [conv("c1", String(Math.max(...phone)))],
+            "folder=archive": [],
+            "/conversations/c1/messages": (url: string) => phonePage(phone, url)
+        }
+    });
+    try {
+        for (const id of range(1, 100)) h.store.upsertMessage(message(String(id), "c1"));
+        h.store.recordSweep("c1", { outcome: "clean", newMax: 100, newMaxTsMs: 1000, deep: true, now: 1_000_000 });
+        for (let tick = 1; tick <= 6; tick++) {
+            h.setNow(1_000_000 + tick * 6 * 60_000); // past the capped retry and the discovery cadence
+            await h.rec.tick();
+            if (tick === 1) {
+                assert.equal(h.store.getSyncState("c1")?.outcome, "capped", "the walk needs a second tick");
+                phone.push(...range(401, 410));
+            }
+            const hw = h.store.getSyncState("c1")?.hwMsgId ?? 0;
+            const unread = phone.filter(id => id <= hw && !h.store.getMessage(String(id)));
+            assert.deepEqual(unread, [], `tick ${tick}: the watermark covers only messages we hold`);
+        }
+        assert.equal(h.store.getSyncState("c1")?.hwMsgId, 410, "the walk converged on the real head");
+        assert.equal(h.store.countMessages("c1"), 410);
         assert.equal(h.store.getSyncState("c1")?.gapCursor, null);
     } finally {
         h.cleanup();
