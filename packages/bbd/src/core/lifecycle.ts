@@ -72,7 +72,10 @@ export interface Service {
 export interface EventBusDrainServiceOptions {
     /** A short, finite shutdown budget for already-accepted listener work. */
     timeoutMs: number;
-    /** Service name exposed to the Supervisor; runtime names are never copied into lifecycle logs. */
+    /**
+     * Service name exposed to the Supervisor. It reaches lifecycle logs only through the
+     * Supervisor's label check (lowercase letters, digits and dashes); anything else logs as "unnamed".
+     */
     name?: string;
 }
 
@@ -163,7 +166,8 @@ export class Supervisor {
                     "error",
                     () =>
                         `lifecycle: service transition; phase=start; outcome=failed-rollback; ` +
-                        `serviceOrdinal=${serviceOrdinal}; ${formatSafeErrorMetadata(e)}`
+                        `serviceOrdinal=${serviceOrdinal}; service=${safeServiceLabel(service.name)}; ` +
+                        formatSafeErrorMetadata(e)
                 );
                 await this.stop();
                 return err(error);
@@ -277,6 +281,14 @@ export class Supervisor {
         }
         return Object.fromEntries(entries);
     }
+}
+
+/**
+ * Service names are fixed labels in code, such as "http". A name reaches the log only when it looks
+ * like one (lowercase letters, digits and dashes); anything else is logged as "unnamed".
+ */
+function safeServiceLabel(name: unknown): string {
+    return typeof name === "string" && /^[a-z][a-z0-9-]{0,63}$/.test(name) ? name : "unnamed";
 }
 
 function retainedLifecycleLogCount(value: number): number {

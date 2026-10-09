@@ -135,7 +135,53 @@ test("rolls back already-started services when one fails", async () => {
         {
             level: "error",
             message:
-                "lifecycle: service transition; phase=start; outcome=failed-rollback; serviceOrdinal=2; code=EACCES errno=5"
+                "lifecycle: service transition; phase=start; outcome=failed-rollback; serviceOrdinal=2; " +
+                "service=unnamed; code=EACCES errno=5"
+        },
+        {
+            level: "info",
+            message: "lifecycle: service transition; phase=stop; outcome=begin; serviceOrdinal=2"
+        },
+        {
+            level: "info",
+            message: "lifecycle: service transition; phase=stop; outcome=begin; serviceOrdinal=1"
+        }
+    ]);
+});
+
+test("the rollback line names a failing service whose name is a fixed label", async () => {
+    const capture = makeLifecycleLogCapture();
+    const failure = Object.assign(new Error(LIFECYCLE_PRIVATE_CANARIES.join(" | ")), { code: "EADDRINUSE", errno: -48 });
+    const sup = new Supervisor(
+        [
+            recordingService("application-database", []),
+            {
+                name: "http",
+                start: () => {
+                    throw failure;
+                }
+            }
+        ],
+        capture.logger
+    );
+
+    const result = await sup.start();
+
+    assert.equal(isErr(result) ? result.error : undefined, failure);
+    assertReviewedLifecycleLogs(capture, [
+        {
+            level: "info",
+            message: "lifecycle: service transition; phase=start; outcome=begin; serviceOrdinal=1"
+        },
+        {
+            level: "info",
+            message: "lifecycle: service transition; phase=start; outcome=begin; serviceOrdinal=2"
+        },
+        {
+            level: "error",
+            message:
+                "lifecycle: service transition; phase=start; outcome=failed-rollback; serviceOrdinal=2; " +
+                "service=http; code=EADDRINUSE errno=-48"
         },
         {
             level: "info",

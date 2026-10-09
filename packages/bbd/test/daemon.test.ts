@@ -138,7 +138,7 @@ test("a failing service rolls back and start throws (no half-init)", async () =>
     assert.equal(caught, failure, "daemon startup still throws the original service error");
     assert.deepEqual(log, ["start:a", "stop:a"]);
     const logs = capturedLogText(logger);
-    assert.match(logs, /phase=start; outcome=failed-rollback; serviceOrdinal=2; code=EIO/);
+    assert.match(logs, /phase=start; outcome=failed-rollback; serviceOrdinal=2; service=unnamed; code=EIO/);
     for (const canary of [
         privateServiceName,
         privateErrorProse,
