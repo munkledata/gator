@@ -32,12 +32,16 @@ import { randomBytes } from "crypto";
 import { execFile, execFileSync, spawn } from "child_process";
 import {
     createDaemonPrivacyEraseShutdownRequest,
+    DAEMON_STARTUP_PARTS,
     parseDaemonPrivacyEraseShutdownResult,
+    parseDaemonStartupPart,
     type AdminShellInputByChannel,
-    type AdminShellResultByChannel
+    type AdminShellResultByChannel,
+    type DaemonStartupPart
 } from "@bluebubbles/admin-contract";
 import { installRendererNavigationGuards } from "./navigationPolicy";
 import { createShellFatalProcessErrorHandlers, formatSafeShellError } from "./processErrors";
+import { BackendStartupFailure, GATOR_LOG_FOLDER, startupFailureDialogDetail } from "./startupFailureDialog";
 import {
     createNativeBinaryVerificationGeneration,
     NativeBinaryIntegrityError,
@@ -437,12 +441,12 @@ function forkBackend(): Promise<number> {
             }
         };
 
-        const failBeforeReady = (message: string): void => {
+        const failBeforeReady = (message: string, part?: DaemonStartupPart): void => {
             if (promiseSettled || becameReady) return;
             promiseSettled = true;
             closeBootstrapChannel();
             child.kill();
-            reject(new Error(message));
+            reject(new BackendStartupFailure(message, part));
         };
 
         child.once("spawn", () => {
@@ -491,6 +495,7 @@ function forkBackend(): Promise<number> {
             type?: string;
             port?: number;
             message?: string;
+            part?: unknown;
             shellSettings?: ShellSettings;
             data?: unknown;
             entry?: unknown;
@@ -513,7 +518,10 @@ function forkBackend(): Promise<number> {
                 if (msg.shellSettings) shellSettings = msg.shellSettings;
                 resolve(msg.port);
             } else if (msg?.type === "error") {
-                failBeforeReady("bbd backend failed to start");
+                failBeforeReady(
+                    "bbd backend failed to start",
+                    msg.part === undefined ? undefined : parseDaemonStartupPart(msg.part)
+                );
             }
         });
         // A SECOND, always-on listener for post-`ready` messages (the handler above stops at the
@@ -553,8 +561,8 @@ function onUnexpectedExit(code: number | undefined): void {
         );
         dialog.showErrorBox(
             "Gator keeps crashing",
-            "The backend exited repeatedly and could not be restarted, so the app will close. " +
-                "Details were written to the startup-error.log in the app's log folder."
+            "The background service exited repeatedly and could not be restarted, so Gator will close. " +
+                `Details are in bbd.log and startup-error.log in ${GATOR_LOG_FOLDER}.`
         );
         app.quit();
         return;
@@ -577,7 +585,8 @@ function onUnexpectedExit(code: number | undefined): void {
                 }
             })
             .catch(err => {
-                logStartupError(formatSafeShellError("backendRespawnFailed", err));
+                const part = err instanceof BackendStartupFailure ? err.part : undefined;
+                logStartupError(`${formatSafeShellError("backendRespawnFailed", err)}; part=${part ?? "not-reported"}`);
                 onUnexpectedExit(undefined);
             });
     }, delay);
@@ -1391,13 +1400,27 @@ if (!app.requestSingleInstanceLock()) {
                 if (win == null && backendPort !== null) createWindow(backendPort);
             });
         } catch (err) {
-            logStartupError(formatSafeShellError("backendStartupFailed", err));
-            dialog.showErrorBox(
-                "Gator couldn't start",
-                `The backend failed to start, so the app will close.\n\n${
-                    (err as Error)?.message ?? err
-                }\n\nDetails were written to the startup-error.log in the app's log folder.`
-            );
+            const part = err instanceof BackendStartupFailure ? err.part : undefined;
+            logStartupError(`${formatSafeShellError("backendStartupFailed", err)}; part=${part ?? "not-reported"}`);
+            const choice = dialog.showMessageBoxSync({
+                type: "error",
+                title: "Gator couldn't start",
+                message: "Gator couldn't start",
+                detail: startupFailureDialogDetail(
+                    part === undefined ? undefined : DAEMON_STARTUP_PARTS[part],
+                    err instanceof Error ? err.message : "unexpected startup error"
+                ),
+                buttons: ["Open Log Folder", "Quit"],
+                defaultId: 0,
+                cancelId: 1
+            });
+            if (choice === 0) {
+                try {
+                    await shell.openPath(app.getPath("logs"));
+                } catch {
+                    // Quitting continues even if Finder could not open the folder.
+                }
+            }
             app.exit(1);
         }
     });
