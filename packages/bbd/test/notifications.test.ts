@@ -2540,6 +2540,196 @@ test("V3 fanout binds one logical occurrence, suppresses unmanaged rows, and rej
     await restarted.beginStop();
 });
 
+const FCM_READY_HEALTH = {
+    ok: true,
+    detail: "notification registry and FCM credentials are ready",
+    classification: { state: "healthy", requirement: "required" }
+} as const;
+
+function fcmSends(transport: ReturnType<typeof fakeTransport>): { token: string; data: Record<string, string> }[] {
+    return transport.calls
+        .filter(call => call.url.includes(":send"))
+        .map(call => JSON.parse(call.body).message as { token: string; data: Record<string, string> });
+}
+
+function loggedLines(logger: CapturingLogger, level: CapturedLogLevel, prefix: string): string[] {
+    return logger.calls
+        .filter(call => call.level === level && String(call.args[0]).startsWith(prefix))
+        .map(call => String(call.args[0]));
+}
+
+test("an unreadable server installation id skips only V3 encrypted pushes and recovers on a later push", async () => {
+    const installationId = "10000000-0000-4000-8000-000000000001";
+    const v3Device = "30000000-0000-4000-8000-000000000003";
+    const v2Device = "60000000-0000-4000-8000-000000000006";
+    const principal = "70000000-0000-4000-8000-000000000007";
+    const key = Buffer.alloc(32, 0x44).toString("base64url");
+    const store = new InMemoryConfigStore();
+    const notificationsConfig = NotificationsConfigSchema.parse({ fcm: { enabled: true, serviceAccount: ACCOUNT } });
+    await store.setConfig({ notifications: notificationsConfig });
+    for (const [id, token, type] of [
+        [v3Device, "v3-token", FCM_PUSH_ENCRYPTION_TYPE_V3],
+        [v2Device, "v2-token", FCM_PUSH_ENCRYPTION_TYPE]
+    ] as const) {
+        await store.upsertDevice({
+            id,
+            name: id,
+            provider: "fcm",
+            token,
+            createdAt: 0,
+            pushEncryptionKey: key,
+            pushEncryptionType: type
+        });
+    }
+    // The first read throws and the second returns a damaged value. Later reads work again.
+    const storedIds: (string | Error)[] = [new Error("PRIVATE_INSTALLATION_ID_CANARY"), "not-a-uuid"];
+    const transport = fakeTransport();
+    const logger = new CapturingLogger();
+    // Composing must not read the id, so a damaged row can no longer stop Gator at startup.
+    const notifications = composeNotifications({
+        configStore: store,
+        configService: {} as ConfigService,
+        initialConfig: notificationsConfig,
+        redirectUri: "http://127.0.0.1/oauth/callback",
+        emitToAuthed: () => {},
+        logger,
+        fcmFetch: transport.fetch,
+        fcmSign: () => "SIG",
+        readServerInstallationId: () => {
+            const next = storedIds.shift() ?? installationId;
+            if (next instanceof Error) throw next;
+            return next;
+        },
+        readPushDeviceAuthority: () => ({
+            managedDeviceIds: new Set([v3Device]),
+            authorizedDeviceIds: new Set([v3Device]),
+            authorizedPrincipalIdsByDeviceId: new Map([[v3Device, principal]])
+        })
+    });
+
+    await notifications.pushMessage("new-message", { guid: "first-message", text: "hello" });
+    await notifications.pushMessage("new-message", { guid: "second-message", text: "hello" });
+    const degradedSends = fcmSends(transport);
+    assert.deepEqual(
+        degradedSends.filter(send => send.token === "v2-token").map(send => send.data.encryptionType),
+        [FCM_PUSH_ENCRYPTION_TYPE, FCM_PUSH_ENCRYPTION_TYPE],
+        "other encrypted pushes keep working"
+    );
+    assert.deepEqual(
+        degradedSends.filter(send => send.token === "v3-token").map(send => send.data),
+        [
+            { type: "new-message", data: "{}" },
+            { type: "new-message", data: "{}" }
+        ],
+        "the V3 device gets no message content while its encryption id is unreadable"
+    );
+    assert.deepEqual(loggedLines(logger, "warn", "push: the saved server installation id could not be read"), [
+        "push: the saved server installation id could not be read, so V3 encrypted pushes are skipped; " +
+            "other pushes keep working; details=omitted"
+    ]);
+    assert.deepEqual(await notifications.services.warmup.health!(), {
+        ok: false,
+        detail: "V3 encrypted push notifications are skipped because the server installation id could not be read",
+        classification: { state: "degraded", requirement: "required" }
+    });
+
+    await notifications.pushMessage("new-message", { guid: "third-message", text: "hello" });
+    const recoveredV3 = fcmSends(transport).filter(send => send.token === "v3-token").at(-1)!;
+    assert.equal(recoveredV3.data.encryptionType, FCM_PUSH_ENCRYPTION_TYPE_V3, "V3 encrypted pushes resume");
+    assert.deepEqual(loggedLines(logger, "info", "push: the server installation id"), [
+        "push: the server installation id can be read again; V3 encrypted pushes resumed"
+    ]);
+    assert.deepEqual(await notifications.services.warmup.health!(), FCM_READY_HEALTH);
+    assertSafeLogCalls(logger, ["PRIVATE_INSTALLATION_ID_CANARY", "not-a-uuid", installationId]);
+    await notifications.beginStop();
+});
+
+test("unreadable saved device credentials pause pushes, say so once, and recover on a later push", async () => {
+    const store = new InMemoryConfigStore();
+    const notificationsConfig = NotificationsConfigSchema.parse({ fcm: { enabled: true, serviceAccount: ACCOUNT } });
+    await store.setConfig({ notifications: notificationsConfig });
+    await store.upsertDevice(fcmDevice);
+    let authorityReadable = true;
+    const transport = fakeTransport();
+    const logger = new CapturingLogger();
+    const notifications = composeNotifications({
+        configStore: store,
+        configService: {} as ConfigService,
+        initialConfig: notificationsConfig,
+        redirectUri: "http://127.0.0.1/oauth/callback",
+        emitToAuthed: () => {},
+        logger,
+        fcmFetch: transport.fetch,
+        fcmSign: () => "SIG",
+        readPushDeviceAuthority: () => {
+            if (!authorityReadable) throw new Error("PRIVATE_DEVICE_CREDENTIAL_CANARY");
+            return {
+                managedDeviceIds: new Set<string>(),
+                authorizedDeviceIds: new Set<string>(),
+                authorizedPrincipalIdsByDeviceId: new Map<string, string>()
+            };
+        }
+    });
+
+    await notifications.pushMessage("new-message", { guid: "before" });
+    assert.equal(fcmSends(transport).length, 1);
+    assert.deepEqual(await notifications.services.warmup.health!(), FCM_READY_HEALTH);
+
+    authorityReadable = false;
+    await notifications.pushMessage("new-message", { guid: "paused-one" });
+    await notifications.pushMessage("new-message", { guid: "paused-two" });
+    assert.equal(fcmSends(transport).length, 1, "no push is sent while device credentials cannot be checked");
+    assert.deepEqual(loggedLines(logger, "warn", "push: saved device credentials"), [
+        "push: saved device credentials could not be read, so pushes are paused; details=omitted"
+    ]);
+    assert.deepEqual(await notifications.services.warmup.health!(), {
+        ok: false,
+        detail: "push notifications are paused because saved device credentials could not be read",
+        classification: { state: "degraded", requirement: "required" }
+    });
+
+    authorityReadable = true;
+    await notifications.pushMessage("new-message", { guid: "after" });
+    assert.equal(fcmSends(transport).length, 2, "pushes resume");
+    assert.deepEqual(loggedLines(logger, "info", "push: saved device credentials"), [
+        "push: saved device credentials can be read again; pushes resumed"
+    ]);
+    assert.deepEqual(await notifications.services.warmup.health!(), FCM_READY_HEALTH);
+    assertSafeLogCalls(logger, ["PRIVATE_DEVICE_CREDENTIAL_CANARY"]);
+    await notifications.beginStop();
+});
+
+test("unreadable device credentials keep the warm-up row optional while notifications are turned off", async () => {
+    const store = new InMemoryConfigStore();
+    const notificationsConfig = NotificationsConfigSchema.parse({ fcm: { enabled: false } });
+    await store.setConfig({ notifications: notificationsConfig });
+    const notifications = composeNotifications({
+        configStore: store,
+        configService: {} as ConfigService,
+        initialConfig: notificationsConfig,
+        redirectUri: "http://127.0.0.1/oauth/callback",
+        emitToAuthed: () => {},
+        logger: silent,
+        readPushDeviceAuthority: () => {
+            throw new Error("device credentials are unreadable");
+        }
+    });
+    assert.equal((await notifications.services.warmup.health!()).classification?.requirement, "optional");
+
+    // Every new message still asks for push targets, even while notifications are turned off.
+    await notifications.pushMessage("new-message", { guid: "while-notifications-are-off" });
+    assert.deepEqual(
+        await notifications.services.warmup.health!(),
+        {
+            ok: false,
+            detail: "push notifications are paused because saved device credentials could not be read",
+            classification: { state: "degraded", requirement: "optional" }
+        },
+        "a turned-off feature must not make Gator report Not ready"
+    );
+    await notifications.beginStop();
+});
+
 test("buildNotificationRegistry: FCM is the default and is registered", () => {
     const config = NotificationsConfigSchema.parse({});
     assert.equal(config.defaultProvider, "fcm");

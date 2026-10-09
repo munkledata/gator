@@ -186,3 +186,25 @@ test("a locked Keychain with a saved webhook signing secret no longer stops Gato
         removeRoot(root);
     }
 });
+
+test("a damaged server installation id no longer stops Gator from starting", async () => {
+    const root = makeRoot();
+    const secrets = new InMemorySecretStore();
+    try {
+        await bootOnce(root, secrets);
+
+        const config = await composeApplicationConfig({ directory: root, secretStore: secrets, logger: silent });
+        try {
+            config.connection.sqlite
+                .prepare("INSERT OR REPLACE INTO config (key, value) VALUES (?, ?)")
+                .run("server-installation-id-v1", "not-a-uuid");
+        } finally {
+            config.close();
+        }
+
+        // The id is used only to encrypt V3 pushes, so a damaged row must not block startup.
+        await bootOnce(root, secrets);
+    } finally {
+        removeRoot(root);
+    }
+});

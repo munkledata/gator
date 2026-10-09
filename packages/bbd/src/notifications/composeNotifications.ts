@@ -463,10 +463,36 @@ function classifyNotificationRegistryHealth(
 export function composeNotifications(options: NotificationsCompositionOptions): NotificationsComposition {
     const now = options.now ?? Date.now;
     const randomUuid = options.randomUuid ?? randomUUID;
-    const serverInstallationId = options.readServerInstallationId?.();
-    if (serverInstallationId !== undefined && !isCanonicalFcmPushUuidV4(serverInstallationId)) {
-        throw new Error("server installation identity is invalid");
-    }
+
+    // The installation id is read only when a V3 push needs it, so a damaged row skips V3
+    // encrypted pushes instead of stopping Gator at startup. A failed read is tried again on the
+    // next push; only a good id is kept.
+    let cachedServerInstallationId: string | undefined;
+    let serverInstallationIdUnreadable = false;
+    const readServerInstallationId = (): string | undefined => {
+        if (cachedServerInstallationId !== undefined) return cachedServerInstallationId;
+        if (!options.readServerInstallationId) return undefined;
+        try {
+            const id = options.readServerInstallationId();
+            if (!isCanonicalFcmPushUuidV4(id)) throw new Error("server installation identity is invalid");
+            cachedServerInstallationId = id;
+        } catch (error) {
+            if (!serverInstallationIdUnreadable) {
+                serverInstallationIdUnreadable = true;
+                options.logger.warn(
+                    `push: the saved server installation id could not be read, so V3 encrypted pushes are skipped; other pushes keep working; ${formatSafeErrorMetadata(error)}`
+                );
+            }
+            return undefined;
+        }
+        if (serverInstallationIdUnreadable) {
+            serverInstallationIdUnreadable = false;
+            options.logger.info("push: the server installation id can be read again; V3 encrypted pushes resumed");
+        }
+        return cachedServerInstallationId;
+    };
+
+    let pushDeviceAuthorityUnreadable = false;
     const listAuthorizedDevices = async (requiredScopes: readonly DeviceCredentialScope[]) => {
         const devices = await options.configStore.listDevices();
         if (!options.readPushDeviceAuthority) {
@@ -479,8 +505,20 @@ export function composeNotifications(options: NotificationsCompositionOptions): 
             authority = options.readPushDeviceAuthority([
                 ...new Set<DeviceCredentialScope>([...requiredScopes, "push:self"])
             ]);
-        } catch {
+        } catch (error) {
+            // Fail closed: send nothing while the saved device credentials cannot be checked.
+            // Say so once when it starts, and once when it clears.
+            if (!pushDeviceAuthorityUnreadable) {
+                pushDeviceAuthorityUnreadable = true;
+                options.logger.warn(
+                    `push: saved device credentials could not be read, so pushes are paused; ${formatSafeErrorMetadata(error)}`
+                );
+            }
             return [];
+        }
+        if (pushDeviceAuthorityUnreadable) {
+            pushDeviceAuthorityUnreadable = false;
+            options.logger.info("push: saved device credentials can be read again; pushes resumed");
         }
         return devices.flatMap(device => {
             const managed = authority.managedDeviceIds.has(device.id);
@@ -555,13 +593,9 @@ export function composeNotifications(options: NotificationsCompositionOptions): 
             const encryptionType = device.pushEncryptionType ?? FCM_PUSH_ENCRYPTION_TYPE;
             if (encryptionType === FCM_PUSH_ENCRYPTION_TYPE_V3) {
                 const principalId = device.pushEncryptionPrincipalId;
-                if (
-                    serverInstallationId === undefined ||
-                    !isCanonicalFcmPushUuidV4(principalId) ||
-                    identity === undefined
-                ) {
-                    return null;
-                }
+                if (!isCanonicalFcmPushUuidV4(principalId) || identity === undefined) return null;
+                const serverInstallationId = readServerInstallationId();
+                if (serverInstallationId === undefined) return null;
                 return {
                     data: encryptFcmPayloadV3(json, pushEncryptionKey, eventType, {
                         serverInstallationId,
@@ -613,7 +647,29 @@ export function composeNotifications(options: NotificationsCompositionOptions): 
                 throw new Error("notification shutdown did not complete");
             }
         },
-        health: () => classifyNotificationRegistryHealth(options.configStore, registry)
+        health: () => {
+            const status = classifyNotificationRegistryHealth(options.configStore, registry);
+            // A push problem found while running turns this row Degraded. The row keeps its
+            // required/optional classification (pushes are attempted even while notifications are
+            // turned off), and a row that is already Unhealthy stays Unhealthy.
+            if (status.classification?.state === "unhealthy") return status;
+            const requirement = status.classification?.requirement ?? "required";
+            if (pushDeviceAuthorityUnreadable) {
+                return {
+                    ok: false,
+                    detail: "push notifications are paused because saved device credentials could not be read",
+                    classification: { state: "degraded", requirement }
+                };
+            }
+            if (serverInstallationIdUnreadable) {
+                return {
+                    ok: false,
+                    detail: "V3 encrypted push notifications are skipped because the server installation id could not be read",
+                    classification: { state: "degraded", requirement }
+                };
+            }
+            return status;
+        }
     };
     const webPushTransportService: Service = {
         name: "web-push-transport",
