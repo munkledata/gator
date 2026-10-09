@@ -73,10 +73,14 @@ export function composeBackendFoundation(
     });
     const { logBuffer, logger } = backendLogging;
     const frameworkErrors = createSafeFastifyFrameworkErrors(logger);
+    // Electron's log folder (~/Library/Logs/Gator) is outside the data folder, so attach it first:
+    // then a failed data-folder check below still reaches bbd.log.
+    const earlyFileLog = runtimeOptions.logsDir ? backendLogging.attachDurableSink(runtimeOptions.logsDir) : undefined;
     const environment = composeBackendEnvironment(runtimeOptions);
 
     // Durable warnings must exist before backup exclusion or secret/config composition can fail.
-    const fileLog = backendLogging.attachDurableSink(environment.effectiveLogsDir);
+    // Without a separate log folder, the default one lives inside the data folder checked above.
+    const fileLog = earlyFileLog ?? backendLogging.attachDurableSink(environment.effectiveLogsDir);
 
     return {
         backendLogging,

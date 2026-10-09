@@ -170,5 +170,8 @@ async function runDaemonEntry(): Promise<void> {
 }
 
 void runDaemonEntry().catch((error: unknown) => {
-    reportDaemonEntryStartupFailure(error, entryReporter, code => process.exit(code));
+    // Give the Electron parent a moment to receive the message that names the part.
+    reportDaemonEntryStartupFailure(error, entryReporter, code => {
+        setTimeout(() => process.exit(code), 250);
+    });
 });

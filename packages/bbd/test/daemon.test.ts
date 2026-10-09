@@ -8,6 +8,7 @@ import {
     reportDaemonEntryStartupFailure,
     type DaemonEntryParentMessage
 } from "../src/bootstrap/daemon";
+import { BackendStartupError } from "../src/bootstrap/startupFailure";
 import { LifecycleShutdownIncompleteError, type Service } from "../src/core/lifecycle";
 import { HeadlessHostPlatform, type HostPlatform } from "../src/host-platform/electron-adapter";
 import { createConsoleLogger, type Logger } from "../src/core/logger";
@@ -300,9 +301,12 @@ test("daemon entry startup failure keeps metadata local and sends fixed public p
     );
 
     assert.deepEqual(order, ["log:error", "parent:error", "exit"]);
-    assert.deepEqual(messages, [{ type: "error", message: DAEMON_STARTUP_ERROR_MESSAGE }]);
+    assert.deepEqual(messages, [{ type: "error", message: DAEMON_STARTUP_ERROR_MESSAGE, part: "unknown" }]);
     assert.deepEqual(exits, [1]);
-    assert.equal(capturedLogText(logger), "bbd backend failed to start; result=exiting; code=EADDRINUSE status=503");
+    assert.equal(
+        capturedLogText(logger),
+        "bbd backend failed to start; result=exiting; part=unknown; error=Error; code=EADDRINUSE status=503"
+    );
     const retained = `${capturedLogText(logger)}\n${JSON.stringify(messages)}`;
     for (const canary of [
         privateProse,
@@ -312,6 +316,51 @@ test("daemon entry startup failure keeps metadata local and sends fixed public p
         "DAEMON_ENTRY_QUERY_TOKEN_CANARY_8b40",
         privatePath,
         "DAEMON_ENTRY_ADDRESS_CANARY_dcb3.internal"
+    ]) {
+        assert.equal(retained.includes(canary), false, `retained startup report leaked ${canary}`);
+    }
+});
+
+test("daemon entry names the failed part and a reviewed SQLite code, never the error text", () => {
+    // Same class name as better-sqlite3's error, so the log can say which kind of error it was.
+    class SqliteError extends Error {}
+    const privateProse = "DAEMON_ENTRY_SQLITE_PROSE_CANARY_3f8d /Users/private/DAEMON_ENTRY_SQLITE_PATH_CANARY_a2c4";
+    const busy = Object.assign(new SqliteError(privateProse), { code: "SQLITE_BUSY" });
+    const logger = new CapturingLogger();
+    const messages: DaemonEntryParentMessage[] = [];
+    const exits: number[] = [];
+
+    reportDaemonEntryStartupFailure(
+        new BackendStartupError("settings", busy),
+        { logger, postMessage: message => messages.push(message) },
+        code => exits.push(code)
+    );
+
+    assert.equal(
+        capturedLogText(logger),
+        "bbd backend failed to start; result=exiting; part=settings; error=SqliteError; sqlite=SQLITE_BUSY; details=omitted"
+    );
+    assert.deepEqual(messages, [{ type: "error", message: DAEMON_STARTUP_ERROR_MESSAGE, part: "settings" }]);
+    assert.deepEqual(exits, [1]);
+
+    // A code that only looks like an SQLite code is dropped like any other unreviewed value.
+    const lookalike = new CapturingLogger();
+    reportDaemonEntryStartupFailure(
+        new BackendStartupError("settings", Object.assign(new SqliteError(privateProse), { code: "SQLITE_PRIVATE_CANARY" })),
+        { logger: lookalike },
+        () => undefined
+    );
+    assert.equal(
+        capturedLogText(lookalike),
+        "bbd backend failed to start; result=exiting; part=settings; error=SqliteError; details=omitted"
+    );
+
+    const retained = `${capturedLogText(logger)}\n${capturedLogText(lookalike)}\n${JSON.stringify(messages)}`;
+    for (const canary of [
+        "DAEMON_ENTRY_SQLITE_PROSE_CANARY_3f8d",
+        "DAEMON_ENTRY_SQLITE_PATH_CANARY_a2c4",
+        "/Users/private",
+        "SQLITE_PRIVATE_CANARY"
     ]) {
         assert.equal(retained.includes(canary), false, `retained startup report leaked ${canary}`);
     }

@@ -7,7 +7,7 @@ import { spawn } from "node:child_process";
 import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
 import { createFatalProcessErrorHandlers } from "../src/bootstrap/processErrors";
-import { handleBbdStartupFailure } from "../src/bootstrap/startupFailure";
+import { BackendStartupError, handleBbdStartupFailure } from "../src/bootstrap/startupFailure";
 
 const require = createRequire(import.meta.url);
 const tsxCli = require.resolve("tsx/cli");
@@ -122,6 +122,29 @@ test("the headless startup fallback keeps safe error codes but omits arbitrary p
     assert.match(stderr, /code=EADDRINUSE/);
     assert.match(stderr, /status=503/);
     assert.doesNotMatch(stderr, /violet otter|stderr-secret|alice|private-message/);
+});
+
+test("the headless startup fallback names the failed part and a reviewed SQLite code", () => {
+    class SqliteError extends Error {}
+    const exits: number[] = [];
+    const originalError = console.error;
+    const fallback: unknown[][] = [];
+    console.error = (...args: unknown[]) => fallback.push(args);
+    try {
+        handleBbdStartupFailure(
+            new BackendStartupError("settings", Object.assign(new SqliteError(PRIVATE_ERROR_TEXT), { code: "SQLITE_BUSY" })),
+            (code) => exits.push(code)
+        );
+    } finally {
+        console.error = originalError;
+    }
+
+    assert.deepEqual(exits, [1]);
+    assert.equal(fallback.length, 1);
+    assert.deepEqual(fallback[0], [
+        "[bbd] backend failed to start; part=settings; error=SqliteError; sqlite=SQLITE_BUSY; details=omitted"
+    ]);
+    assert.doesNotMatch(String(fallback[0]?.[0]), /violet otter|stderr-secret|alice|private-message/);
 });
 
 test("the fallback rejects an identifier-shaped private value in error.code", () => {

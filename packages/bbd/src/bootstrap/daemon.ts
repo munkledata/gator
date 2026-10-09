@@ -6,17 +6,17 @@ import {
 } from "../core/lifecycle";
 import { isErr } from "../core/result";
 import { createConsoleLogger, type Logger } from "../core/logger";
-import { formatSafeErrorMetadata } from "../core/safeError";
 import { HeadlessHostPlatform, type HostPlatform } from "../host-platform/electron-adapter";
 import type { ShellSettings } from "../host-platform/shellSettings";
 import type { BackendRendererLogEntry } from "./composeBackendLogging";
-import type { DaemonPrivacyEraseShutdownResult } from "@bluebubbles/admin-contract";
+import { formatStartupCause, startupFailureDetails } from "./startupFailure";
+import type { DaemonPrivacyEraseShutdownResult, DaemonStartupPart } from "@bluebubbles/admin-contract";
 
 export const DAEMON_STARTUP_ERROR_MESSAGE = "backend failed to start";
 
 export type DaemonEntryParentMessage =
     | { type: "ready"; port: number; shellSettings: ShellSettings }
-    | { type: "error"; message: typeof DAEMON_STARTUP_ERROR_MESSAGE }
+    | { type: "error"; message: typeof DAEMON_STARTUP_ERROR_MESSAGE; part: DaemonStartupPart }
     | { type: "new-log"; entry: BackendRendererLogEntry }
     | DaemonPrivacyEraseShutdownResult;
 
@@ -49,14 +49,18 @@ export function reportDaemonEntryLog(
     });
 }
 
-/** Persist reviewed metadata, send a fixed public parent message, and retain exit status 1. */
+/**
+ * Write which part of startup failed (plus reviewed metadata) to bbd.log, tell the parent the same
+ * fixed part id, and retain exit status 1.
+ */
 export function reportDaemonEntryStartupFailure(
     error: unknown,
     reporter: DaemonEntryReporter,
     exit: (code: number) => void
 ): void {
-    reporter.logger.error(`bbd backend failed to start; result=exiting; ${formatSafeErrorMetadata(error)}`);
-    reporter.postMessage?.({ type: "error", message: DAEMON_STARTUP_ERROR_MESSAGE });
+    const { part, cause } = startupFailureDetails(error);
+    reporter.logger.error(`bbd backend failed to start; result=exiting; part=${part}; ${formatStartupCause(cause)}`);
+    reporter.postMessage?.({ type: "error", message: DAEMON_STARTUP_ERROR_MESSAGE, part });
     exit(1);
 }
 

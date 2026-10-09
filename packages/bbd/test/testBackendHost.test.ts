@@ -36,6 +36,7 @@ import {
     FCM_PUSH_KEY_ROTATION_OVERLAP_MS
 } from "@bluebubbles/protocol";
 import { buildDeviceCredentialOperations } from "../src/api/operations/deviceCredentialOperations";
+import { BackendStartupError } from "../src/bootstrap/startupFailure";
 import { createConsoleLogger } from "../src/core/logger";
 import type { FcmResponse } from "../src/notifications/FcmProvider";
 import { SCHEDULED_DELIVERY_UNCONFIRMED_MESSAGE } from "../src/scheduled/ScheduledMessage";
@@ -272,7 +273,10 @@ test("a real test host rolls back partial startup and recovers on the same port"
     try {
         await assert.rejects(
             () => TestBackendHost.create({ port: blockedPort }),
-            (error: NodeJS.ErrnoException) => error.code === "EADDRINUSE"
+            (error: unknown) =>
+                error instanceof BackendStartupError &&
+                error.part === "services" &&
+                (error.cause as NodeJS.ErrnoException).code === "EADDRINUSE"
         );
         assert.deepEqual(testBackendHostRoots(), rootsBefore, "failed create removes its exact owned root");
         assert.equal(fs.existsSync(foreignRoot), true, "failed create leaves another process's root untouched");

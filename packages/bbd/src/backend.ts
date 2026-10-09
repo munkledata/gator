@@ -1,8 +1,10 @@
 import path from "node:path";
 import { composeMessageState } from "./bootstrap/composeMessageState";
+import type { DaemonStartupPart } from "@bluebubbles/admin-contract";
 import type { AdminCapabilityDeploymentMode } from "@bluebubbles/admin-contract/capabilities";
 
 import type { Daemon } from "./bootstrap/daemon";
+import { BackendStartupError } from "./bootstrap/startupFailure";
 import type { BackendRendererLogEntry } from "./bootstrap/composeBackendLogging";
 import { composeBackendAccess } from "./bootstrap/composeBackendAccess";
 import { composeBackendApiRuntime } from "./bootstrap/composeBackendApiRuntime";
@@ -227,6 +229,21 @@ export interface RunningBackend {
  * fall back to sensible defaults.
  */
 export async function startBbdBackend(options: BackendOptions = {}): Promise<RunningBackend> {
+    // progress remembers which part of startup was running, so a failure can name it without
+    // copying error text. composeAndStartBackend runs synchronously up to its first await, so the
+    // option snapshots at its top are still taken before the caller gets control back.
+    const progress: { part: DaemonStartupPart } = { part: "data-folders" };
+    try {
+        return await composeAndStartBackend(options, progress);
+    } catch (error) {
+        throw new BackendStartupError(progress.part, error);
+    }
+}
+
+async function composeAndStartBackend(
+    options: BackendOptions,
+    progress: { part: DaemonStartupPart }
+): Promise<RunningBackend> {
     // A test harness can retain one exact composed Scheduler trigger. Snapshot the setter before
     // the first await so later caller mutation cannot replace its generation owner during boot.
     const captureScheduledMessageTick = options.captureScheduledMessageTick;
@@ -241,6 +258,7 @@ export async function startBbdBackend(options: BackendOptions = {}): Promise<Run
     if (options.backupExcluder) {
         await foundationPreparation.runBackupExclusion();
     }
+    progress.part = "settings";
     const applicationConfig = await foundationPreparation.composeApplicationConfig();
     const foundation = foundationPreparation.complete(applicationConfig);
     const {
@@ -278,6 +296,7 @@ export async function startBbdBackend(options: BackendOptions = {}): Promise<Run
         });
         const { config, port, auth, downloadGrants, bindHost } = access;
 
+        progress.part = "messages-database";
         // Read-only chat.db owner and its immediate borrowed read-model consumers (Phase 3).
         const readModel = composeBackendReadModel({
             databasePath: chatDbPath,
@@ -299,6 +318,7 @@ export async function startBbdBackend(options: BackendOptions = {}): Promise<Run
             chatBackgrounds
         } = readModel;
 
+        progress.part = "helper";
         // Write path (Phase 5): attachment staging, the AppleScript fallback, disconnected broad
         // mutation transports, and one narrowly admitted Messages helper for read-only availability
         // plus one-to-one plain iMessage new-chat. Only Electron can hand off the exact manifest-
@@ -321,6 +341,7 @@ export async function startBbdBackend(options: BackendOptions = {}): Promise<Run
         });
         const { attachmentWrites, privateApi } = writePath;
         const { messagesTransport: transport, faceTimeTransport: transportFt, sender, helperReinjection } = privateApi;
+        progress.part = "send-history";
         // Compose local shell settings, durable send reservations, and local capabilities in their
         // exact post-Private-API order.
         const localRuntime = composeBackendLocalRuntime({
@@ -344,6 +365,7 @@ export async function startBbdBackend(options: BackendOptions = {}): Promise<Run
         });
         const { shellSettings, sendIdempotencyRuntime, sendIdempotency, scheduledSendIdempotency, contacts, findMy } =
             localRuntime;
+        progress.part = "message-sync";
         // Compose delivery, the capability owners that depend on it, and the initial operation surface
         // in their exact registration order.
         const deletionObservationStore = new DeletionObservationStore(applicationDatabaseConnection);
@@ -359,6 +381,7 @@ export async function startBbdBackend(options: BackendOptions = {}): Promise<Run
                 for (const event of events) emitToDeviceScopes(["messages:read"], "message-state-changed", event);
             }
         });
+        progress.part = "notifications";
         const operationRuntime = composeBackendOperationRuntime({
             backendLogging,
             readPersistAllLogs: () => Boolean(config.persistLogs),
@@ -425,6 +448,7 @@ export async function startBbdBackend(options: BackendOptions = {}): Promise<Run
             attachZrokAvailability
         } = operationRuntime;
 
+        progress.part = "scheduled-messages";
         const domainWorkflows = composeBackendDomainWorkflows({
             registry,
             connection: applicationDatabaseConnection,
@@ -459,6 +483,7 @@ export async function startBbdBackend(options: BackendOptions = {}): Promise<Run
         });
         const { scheduledMessages, messageFanout, domainBus, backups, helperEvents } = domainWorkflows;
 
+        progress.part = "runtime-setup";
         // Own the dedicated loopback target, Zrok control plane, and its admin operations in their
         // established order; shared routes and Daemon health are still attached later.
         const deploymentMode = options.deploymentMode ?? "headless";
@@ -600,6 +625,7 @@ export async function startBbdBackend(options: BackendOptions = {}): Promise<Run
         const { primaryHttp, tls } = apiRuntime;
         const httpService = primaryHttp.service;
 
+        progress.part = "services";
         const backendDaemon = composeBackendDaemon({
             // The tunnel API service is ordered BEFORE Zrok so its loopback port is bound when Zrok
             // reads `backendTarget` from settings (audit F17).
