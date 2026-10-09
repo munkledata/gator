@@ -35,7 +35,24 @@ export interface ScheduledMessagesComposition {
 export function composeScheduledMessages(deps: ScheduledMessagesCompositionDeps): ScheduledMessagesComposition {
     const now = deps.now ?? Date.now;
     const onChange = deps.onChange;
-    const store = new DrizzleScheduledMessageStore(deps.connection, { now });
+    // Due rows this version cannot read are skipped, never sent and never changed. Log only when
+    // their number goes from zero to some, or from some back to zero. Health stays as it is,
+    // because every readable message still sends.
+    let unreadableDueRows = 0;
+    const store = new DrizzleScheduledMessageStore(deps.connection, {
+        now,
+        onUnreadableRows: count => {
+            const previous = unreadableDueRows;
+            unreadableDueRows = count;
+            if (previous === 0 && count > 0) {
+                deps.logger.warn(
+                    `scheduler: stored scheduled messages could not be read and are skipped; other scheduled messages keep sending; skipped_count=${Math.min(count, 10_000)}`
+                );
+            } else if (previous > 0 && count === 0) {
+                deps.logger.info("scheduler: no unreadable scheduled messages remain");
+            }
+        }
+    });
     const operations = buildScheduledOperations({
         store,
         now,

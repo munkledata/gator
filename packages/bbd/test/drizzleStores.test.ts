@@ -1113,6 +1113,40 @@ test(
     })
 );
 
+test(
+    "an unreadable scheduled row is skipped and left unchanged while readable rows keep working",
+    withDb(async (dbPath, database) => {
+        const reportedCounts: number[] = [];
+        const store = new DrizzleScheduledMessageStore(database.connection, {
+            onUnreadableRows: count => reportedCounts.push(count)
+        });
+        const valid = await store.create({ chatGuid: "c", text: "valid", scheduledFor: 0 });
+        const unreadable = await store.create({ chatGuid: "c", text: "saved by an older version", scheduledFor: 0 });
+        // Older versions accepted any method string; this build no longer knows this one.
+        database.connection.sqlite
+            .prepare("UPDATE scheduled_messages SET method = ? WHERE id = ?")
+            .run("legacy-method", unreadable.id);
+
+        assert.deepEqual(
+            (await store.due(1_000)).map(message => message.id),
+            [valid.id]
+        );
+        assert.deepEqual(reportedCounts, [1], "due() reports how many due rows it skipped");
+        assert.deepEqual(
+            (await store.list()).map(message => message.id),
+            [valid.id]
+        );
+        assert.equal(await store.get(unreadable.id), undefined, "an unreadable row reads like a missing one");
+        assert.deepEqual(
+            database.connection.sqlite
+                .prepare("SELECT status, method FROM scheduled_messages WHERE id = ?")
+                .get(unreadable.id),
+            { status: "pending", method: "legacy-method" },
+            "nothing is written to a row Gator cannot read"
+        );
+    })
+);
+
 // ---------------------------------------------------------------------------
 // DrizzleBackupStore
 // ---------------------------------------------------------------------------

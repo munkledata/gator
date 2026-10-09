@@ -62,7 +62,8 @@ const ADMITTED_ATTACHMENT_DATA_STORAGE_SQL = sql<boolean>`
 `;
 
 // A successful claim reads one row once. SQLite CASE evaluation is lazy: only an explicit
-// narrow-attachment row can return private bytes. Legacy or malformed methods remain inert.
+// narrow-attachment row can return private bytes. Legacy or malformed methods remain inert: reads
+// skip such a row, so it is never claimed, written or sent.
 const SCHEDULED_MESSAGE_CLAIM_PROJECTION = {
     ...SCHEDULED_MESSAGE_READ_PROJECTION,
     claimedAttachmentData: sql<string | null>`
@@ -190,10 +191,19 @@ function requireScheduledContent(text: string, attachmentName: string | undefine
 export class DrizzleScheduledMessageStore implements ScheduledMessageStore {
     readonly #db: BetterSQLite3Database;
     readonly #now: () => number;
+    readonly #onUnreadableRows: ((count: number) => void) | undefined;
 
-    constructor(database: ApplicationDatabaseConnection, opts: { now?: () => number } = {}) {
+    constructor(
+        database: ApplicationDatabaseConnection,
+        opts: {
+            now?: () => number;
+            /** Called by every due() with how many due rows could not be read and were skipped (often 0). */
+            onUnreadableRows?: (count: number) => void;
+        } = {}
+    ) {
         this.#db = database.drizzle;
         this.#now = opts.now ?? (() => Date.now());
+        this.#onUnreadableRows = opts.onUnreadableRows;
     }
 
     async create(input: CreateScheduledMessage): Promise<ScheduledMessage> {
@@ -352,11 +362,8 @@ export class DrizzleScheduledMessageStore implements ScheduledMessageStore {
     }
 
     async list(): Promise<ScheduledMessage[]> {
-        return this.#db
-            .select(SCHEDULED_MESSAGE_READ_PROJECTION)
-            .from(scheduledMessagesTable)
-            .all()
-            .map(admittedRowToMessage);
+        const rows = this.#db.select(SCHEDULED_MESSAGE_READ_PROJECTION).from(scheduledMessagesTable).all();
+        return readableRowsToMessages(rows).messages;
     }
 
     async get(id: string): Promise<ScheduledMessage | undefined> {
@@ -365,7 +372,9 @@ export class DrizzleScheduledMessageStore implements ScheduledMessageStore {
             .from(scheduledMessagesTable)
             .where(eq(scheduledMessagesTable.id, id))
             .get();
-        return row ? admittedRowToMessage(row) : undefined;
+        if (!row) return undefined;
+        // A row this version cannot read is answered like a missing one: 404, not 500.
+        return readableRowsToMessages([row]).messages[0];
     }
 
     async delete(id: string): Promise<boolean> {
@@ -412,12 +421,18 @@ export class DrizzleScheduledMessageStore implements ScheduledMessageStore {
     }
 
     async due(nowMs: number): Promise<ScheduledMessage[]> {
-        return this.#db
+        const rows = this.#db
             .select(SCHEDULED_MESSAGE_READ_PROJECTION)
             .from(scheduledMessagesTable)
             .where(and(eq(scheduledMessagesTable.status, "pending"), lte(scheduledMessagesTable.scheduledFor, nowMs)))
-            .all()
-            .map(admittedRowToMessage);
+            .all();
+        const { messages, unreadableCount } = readableRowsToMessages(rows);
+        try {
+            this.#onUnreadableRows?.(unreadableCount);
+        } catch {
+            // Reporting is best-effort and must never stop the readable messages from sending.
+        }
+        return messages;
     }
 
     async claim(id: string, nowMs: number): Promise<ScheduledMessageClaim | null> {
@@ -601,4 +616,26 @@ function admittedRowToMessage(row: typeof scheduledMessagesTable.$inferSelect): 
     const message = rowToMessage(row);
     requireScheduledContent(message.text, message.attachmentName);
     return message;
+}
+
+/**
+ * Read rows one at a time. A row this version cannot read (for example one an older version saved
+ * with a method this version does not know) is skipped and counted instead of failing the whole
+ * read, so one bad row cannot hide or stop every other scheduled message. Nothing is written to a
+ * skipped row: it stays pending, hidden and unsent.
+ */
+function readableRowsToMessages(rows: readonly (typeof scheduledMessagesTable.$inferSelect)[]): {
+    messages: ScheduledMessage[];
+    unreadableCount: number;
+} {
+    const messages: ScheduledMessage[] = [];
+    let unreadableCount = 0;
+    for (const row of rows) {
+        try {
+            messages.push(admittedRowToMessage(row));
+        } catch {
+            unreadableCount += 1;
+        }
+    }
+    return { messages, unreadableCount };
 }

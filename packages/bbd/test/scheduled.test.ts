@@ -7,6 +7,8 @@ import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { InMemoryScheduledMessageStore, type ScheduledMessageStore } from "../src/scheduled/ScheduledMessage";
 import { Scheduler } from "../src/scheduled/Scheduler";
+import { DrizzleScheduledMessageStore } from "../src/scheduled/DrizzleScheduledMessageStore";
+import { composeScheduledMessages } from "../src/scheduled/composeScheduledMessages";
 import { buildScheduledOperations } from "../src/api/operations/scheduledOperations";
 import { executeOperation } from "../src/api/execute";
 import { MessageDispatchError, MessageSender } from "../src/messaging/MessageSender";
@@ -16,6 +18,7 @@ import { createConsoleLogger, type Logger, type LogLevel } from "../src/core/log
 import { IdempotencyCache, type IdempotencyPersistence } from "../src/messaging/IdempotencyCache";
 import { SqliteIdempotencyStore } from "../src/messaging/SqliteIdempotencyStore";
 import { FakeAttachmentStager } from "./fixtures/fakeAttachmentStager";
+import { TestApplicationDatabase } from "./fixtures/testApplicationDatabase";
 
 const silent = createConsoleLogger("t", { level: "fatal" });
 const ctx = { logger: silent };
@@ -152,6 +155,94 @@ test("scheduler sends only due messages and marks them sent", async () => {
 
     // a second tick at the same time sends nothing new
     assert.equal(await scheduler.tick(), 0);
+});
+
+/** A real config.db scheduled store holding one readable and one unreadable due row. */
+async function withUnreadableScheduledRow(
+    run: (fixture: { database: TestApplicationDatabase; validId: string; unreadableId: string }) => Promise<void>
+): Promise<void> {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), "bbd-scheduled-unreadable-"));
+    const database = new TestApplicationDatabase(path.join(dir, "config.db"));
+    try {
+        const store = new DrizzleScheduledMessageStore(database.connection, { now: () => 1_000 });
+        const valid = await store.create({ chatGuid: "c", text: "valid", scheduledFor: 1_000 });
+        const unreadable = await store.create({ chatGuid: "c", text: "older version", scheduledFor: 1_000 });
+        // Older versions accepted any method string; this build no longer knows this one.
+        database.connection.sqlite
+            .prepare("UPDATE scheduled_messages SET method = ? WHERE id = ?")
+            .run("legacy-method", unreadable.id);
+        await run({ database, validId: valid.id, unreadableId: unreadable.id });
+    } finally {
+        database.close();
+        await fs.rm(dir, { recursive: true, force: true });
+    }
+}
+
+function storedStatus(database: TestApplicationDatabase, id: string): unknown {
+    return database.connection.sqlite.prepare("SELECT status FROM scheduled_messages WHERE id = ?").get(id);
+}
+
+test("one unreadable stored row does not stop the Scheduler from sending the readable ones", async () => {
+    await withUnreadableScheduledRow(async ({ database, validId, unreadableId }) => {
+        const store = new DrizzleScheduledMessageStore(database.connection, { now: () => 5_000 });
+        const transport = new FakeTransport();
+        const scheduler = new Scheduler(store, senderWith(transport), silent, { now: () => 5_000 });
+
+        assert.equal(await scheduler.tick(), 1, "the readable due row is sent");
+        assert.equal(transport.requests.length, 1);
+        assert.deepEqual(storedStatus(database, validId), { status: "sent" });
+        assert.deepEqual(storedStatus(database, unreadableId), { status: "pending" }, "never written or sent");
+    });
+});
+
+test("composed scheduled messages warn once about unreadable rows and note when none remain", async () => {
+    await withUnreadableScheduledRow(async ({ database, unreadableId }) => {
+        const capture = makeSchedulerLogCapture();
+        const transport = new FakeTransport();
+        const composed = composeScheduledMessages({
+            connection: database.connection,
+            sender: senderWith(transport),
+            logger: capture.logger,
+            idempotency: new IdempotencyCache<unknown>({ now: () => 5_000 }),
+            onChange: () => {},
+            intervalMs: 60_000,
+            now: () => 5_000
+        });
+        await composed.service.start();
+        try {
+            assert.equal(await composed.manualTick(), 1);
+            assert.equal(await composed.manualTick(), 0);
+            const skippedLines = (): string[] =>
+                capture.entries
+                    .filter(entry => entry.message.startsWith("scheduler: stored scheduled messages"))
+                    .map(entry => `${entry.level}:${entry.message}`);
+            assert.deepEqual(skippedLines(), [
+                "warn:scheduler: stored scheduled messages could not be read and are skipped; " +
+                    "other scheduled messages keep sending; skipped_count=1"
+            ]);
+            assert.equal(transport.requests.length, 1);
+            assert.equal(
+                (await composed.service.health?.())?.ok,
+                true,
+                "every readable message still sends, so scheduler health is unchanged"
+            );
+
+            // delete() never parses the row, so it can still remove the unreadable one.
+            assert.equal(await new DrizzleScheduledMessageStore(database.connection).delete(unreadableId), true);
+            assert.equal(await composed.manualTick(), 0);
+            await composed.manualTick();
+            assert.equal(skippedLines().length, 1, "the warning is not repeated");
+            assert.deepEqual(
+                capture.entries
+                    .filter(entry => entry.message === "scheduler: no unreadable scheduled messages remain")
+                    .map(entry => entry.level),
+                ["info"]
+            );
+            for (const entry of capture.entries) assert.deepEqual(entry.args, []);
+        } finally {
+            await composed.service.stop?.();
+        }
+    });
 });
 
 test("a send failure remains failed when its diagnostic logger throws (and is not retried)", async () => {
