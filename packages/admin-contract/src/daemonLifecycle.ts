@@ -101,3 +101,37 @@ export function parseDaemonPrivacyEraseShutdownResult(
         outcome: value.outcome
     };
 }
+
+/**
+ * The parts of startup the daemon can name when it cannot start, each with the label the Electron
+ * shell shows in its "Gator couldn't start" dialog. The daemon writes the id to bbd.log and sends
+ * it to the shell, and the operator runbook's "Gator won't start" table maps each id to a fix.
+ * Ids and labels are fixed text, so they never carry an error message, a path or a secret.
+ */
+export const DAEMON_STARTUP_PARTS = Object.freeze({
+    "data-folders": "Gator's data folders",
+    settings: "the settings database (config.db) or the Keychain",
+    "messages-database": "the Messages database (chat.db)",
+    helper: "attachment staging or the Messages helper",
+    "send-history": "the sent-message history, Contacts or Find My",
+    "message-sync": "message sync",
+    notifications: "notifications, webhooks or the RCS database",
+    "scheduled-messages": "scheduled messages or message backup",
+    "runtime-setup": "remote access, RCS media, background tasks or the web server",
+    services: "starting a background service",
+    unknown: "a step Gator could not name"
+} as const);
+
+/** One fixed startup part id, for example "settings". */
+export type DaemonStartupPart = keyof typeof DAEMON_STARTUP_PARTS;
+
+/**
+ * Read a startup part id that arrived from the other process. Only a string that is one of the
+ * fixed ids is accepted. Anything else, including inherited names such as "toString", becomes
+ * "unknown", so a bad value can never select unexpected text.
+ */
+export function parseDaemonStartupPart(value: unknown): DaemonStartupPart {
+    return typeof value === "string" && Object.hasOwn(DAEMON_STARTUP_PARTS, value)
+        ? (value as DaemonStartupPart)
+        : "unknown";
+}
