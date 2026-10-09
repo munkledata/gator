@@ -369,10 +369,16 @@ class DiscardedCursorStore extends FakeCursorStore {
     readonly discardedUnreadableCursor = true;
 }
 
-/** The same, while cursor.json also cannot be written (for example a second hard link or another owner). */
+/**
+ * The same, while cursor.json also cannot be written (for example a second hard link or another owner).
+ * Setting `writable` stands for the owner fixing the file while Gator keeps running.
+ */
 class DiscardedUnwritableCursorStore extends DiscardedCursorStore {
-    override async save(_cursor: Cursor): Promise<void> {
-        throw new Error("simulated unwritable cursor.json");
+    writable = false;
+
+    override async save(cursor: Cursor): Promise<void> {
+        if (!this.writable) throw new Error("simulated unwritable cursor.json");
+        await super.save(cursor);
     }
 }
 
@@ -417,6 +423,27 @@ test("an unusable cursor.json that cannot be saved still skips the history only 
         assert.equal(await listener.poll(), 0);
         assert.equal(news.length, 0, "the history is not read and sent again on the next poll");
         assert.equal(updates.length, 0);
+    } finally {
+        db.close();
+    }
+});
+
+test("a cursor.json fixed while Gator runs is saved on the next poll, even with no new message", async () => {
+    const db = seedThreeMessages();
+    const store = new DiscardedUnwritableCursorStore();
+    const { listener, news } = listenerFor(db, store);
+    try {
+        await listener.init();
+        await listener.poll();
+        assert.equal(listener.status().cursorSaveFailed, true);
+        assert.equal(store.saved.lastRowId, 0, "the caught-up position is only in memory");
+
+        store.writable = true; // the owner fixes cursor.json while Gator keeps running
+        assert.equal(await listener.poll(), 0, "an idle poll: nothing new in chat.db");
+        assert.deepEqual(store.saved, listener.cursor, "the caught-up position is now saved");
+        assert.equal(store.saved.lastRowId, 3, "so a restart does not send the skipped history again");
+        assert.equal(listener.status().cursorSaveFailed, false, "read-path health recovers");
+        assert.equal(news.length, 0);
     } finally {
         db.close();
     }

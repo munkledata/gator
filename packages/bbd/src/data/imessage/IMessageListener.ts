@@ -292,7 +292,11 @@ export class IMessageListener {
             }
         }
 
-        if (rows.length > 0 || messageCursorChanged || deletedCount > 0) {
+        const changed = rows.length > 0 || messageCursorChanged || deletedCount > 0;
+        // After a failed save, retry it on every poll, even one with no changes. Otherwise a
+        // cursor.json fixed while Gator runs keeps its old position until the next message, and a
+        // restart before then sends everything since that old position again.
+        if (changed || this.#cursorSaveFailed) {
             // Publish the new in-memory mark only after its durable copy succeeds. If persistence
             // fails, the caller logs the rejection and the next watcher tick rereads these rows;
             // duplicate delivery is safer than suppressing them until the daemon restarts.
@@ -301,9 +305,11 @@ export class IMessageListener {
                 this.#cursorSaveFailed = false;
             } catch (error) {
                 this.#cursorSaveFailed = true;
+                // Two cases keep going instead of rethrowing; health still reports the failed save.
                 // The catch-up sent no messages, so keeping its marks in memory is safe. It stops the
                 // whole history from being read again on every poll while cursor.json cannot be saved.
-                if (!skipHistory) throw error;
+                // A retry on a poll with no changes has nothing to read again.
+                if (changed && !skipHistory) throw error;
             }
             this.#cursor = nextCursor;
             this.#logger.debug(
