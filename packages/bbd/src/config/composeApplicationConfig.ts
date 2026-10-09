@@ -65,10 +65,27 @@ export async function composeApplicationConfig(
             )
         );
         const configService = new ConfigService(configStore, configBus, options.logger);
+        // While saved credentials are locked, show application-database as Degraded so Service
+        // Status says something is wrong. The vault has already logged a line starting
+        // "config vault" that says why.
+        const databaseService: Service = {
+            name: database.name,
+            start: () => database.start(),
+            stop: () => database.stop(),
+            health: () => {
+                const status = database.health();
+                if (!status.ok || configStore.secureStorageAvailable) return status;
+                return {
+                    ok: false,
+                    detail: "saved credentials are locked because the macOS login Keychain was unavailable when Gator started; unlock it, then quit and reopen Gator",
+                    classification: { state: "degraded", requirement: "required" }
+                };
+            }
+        };
 
         return {
             connection: database.connection,
-            databaseService: database,
+            databaseService,
             configStore,
             configBus,
             configService,

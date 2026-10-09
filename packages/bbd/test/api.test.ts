@@ -1813,7 +1813,7 @@ test("register-device reports a redacted retryable 503 when secure key storage i
         status: 503,
         message: "Service Unavailable",
         error: {
-            message: "Secure credential storage is unavailable. Unlock the macOS login Keychain and try again.",
+            message: "Secure credential storage is unavailable. Unlock the macOS login Keychain, then quit and reopen Gator.",
             type: "secret_storage_unavailable",
             retryable: true
         }

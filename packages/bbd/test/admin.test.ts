@@ -1682,7 +1682,8 @@ test("all first-class push credential mutations publish the same fixed retryable
             status: 503,
             message: "Service Unavailable",
             error: {
-                message: "Secure credential storage is unavailable. Unlock the macOS login Keychain and try again.",
+                message:
+                    "Secure credential storage is unavailable. Unlock the macOS login Keychain, then quit and reopen Gator.",
                 type: "secret_storage_unavailable",
                 retryable: true
             }

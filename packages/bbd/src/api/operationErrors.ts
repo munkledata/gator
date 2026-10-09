@@ -6,6 +6,6 @@ export const SECRET_STORAGE_UNAVAILABLE_ERROR = {
     description: "A credential cannot be read or changed safely while the macOS Keychain is unavailable.",
     type: "secret_storage_unavailable",
     retryable: true,
-    exampleMessage: "Secure credential storage is unavailable. Unlock the macOS login Keychain and try again.",
-    fallbackMessage: "Secure credential storage is unavailable. Unlock the macOS login Keychain and try again."
+    exampleMessage: "Secure credential storage is unavailable. Unlock the macOS login Keychain, then quit and reopen Gator.",
+    fallbackMessage: "Secure credential storage is unavailable. Unlock the macOS login Keychain, then quit and reopen Gator."
 } as const satisfies OperationErrorContract;

@@ -258,6 +258,8 @@ function clone<T>(v: T): T {
  * A credential mutation could not be committed without writing plaintext. The operation layer
  * already maps errors carrying these fields to a typed 503 response, so the dashboard receives an
  * actionable, retryable failure instead of either a generic 500 or a false-success response.
+ * The vault checks the Keychain only at startup, so the default message asks for a restart; the
+ * request works again once Gator has been reopened with the Keychain unlocked.
  */
 export class SecretStorageUnavailableError extends Error {
     readonly status = 503 as const;
@@ -265,7 +267,7 @@ export class SecretStorageUnavailableError extends Error {
     readonly retryable = true;
 
     constructor(
-        message = "Secure credential storage is unavailable. Unlock the macOS login Keychain and try again.",
+        message = "Secure credential storage is unavailable. Unlock the macOS login Keychain, then quit and reopen Gator.",
         cause?: unknown
     ) {
         super(message, cause === undefined ? undefined : { cause });
@@ -1141,6 +1143,14 @@ export class VaultedConfigStore implements ConfigStore {
 
     verifySharedPassword(presented: string | undefined): Promise<SharedPasswordVerification> {
         return this.#sharedPasswordAuthority.verify(presented);
+    }
+
+    /**
+     * False when the Keychain or the data key was unavailable at startup. Saved credentials then
+     * stay locked until Gator restarts.
+     */
+    get secureStorageAvailable(): boolean {
+        return this.#vaulting && this.#dataKey !== null;
     }
 
     get sharedPasswordGeneration(): number {

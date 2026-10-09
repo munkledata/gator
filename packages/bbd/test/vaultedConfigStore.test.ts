@@ -6615,7 +6615,8 @@ test("an unavailable secret write crosses the operation boundary as a retryable 
                 description: "The credential cannot be stored securely while Keychain is unavailable.",
                 type: "secret_storage_unavailable",
                 retryable: true,
-                exampleMessage: "Secure credential storage is unavailable. Unlock the macOS login Keychain and try again."
+                exampleMessage:
+                    "Secure credential storage is unavailable. Unlock the macOS login Keychain, then quit and reopen Gator."
             }
         ],
         handler: async () => {
@@ -6629,8 +6630,20 @@ test("an unavailable secret write crosses the operation boundary as a retryable 
     assert.equal(result.status, 503);
     assert.equal(result.error?.type, "secret_storage_unavailable");
     assert.equal(result.error?.retryable, true);
-    assert.match(result.error?.message ?? "", /Secure credential storage is unavailable/);
+    // The vault only checks the Keychain at startup, so the message must ask for a restart.
+    assert.equal(
+        result.error?.message,
+        "Secure credential storage is unavailable. Unlock the macOS login Keychain, then quit and reopen Gator."
+    );
     assert.ok(!rawPersisted(inner).includes("OPERATION_CANARY"));
+});
+
+test("secureStorageAvailable says whether saved credentials could be unlocked at startup", async () => {
+    const locked = await VaultedConfigStore.create(new InMemoryConfigStore({}), new InMemorySecretStore(false), silent);
+    assert.equal(locked.secureStorageAvailable, false, "a locked Keychain leaves saved credentials locked");
+
+    const unlocked = await VaultedConfigStore.create(new InMemoryConfigStore({}), new InMemorySecretStore(), silent);
+    assert.equal(unlocked.secureStorageAvailable, true);
 });
 
 test("vault logging accepts only reviewed strings and never private error or credential data", async t => {
