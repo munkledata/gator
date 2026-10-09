@@ -24,6 +24,11 @@ export interface WebhookComposition {
 /** Compose one shared webhook store, dispatcher, subscriber, operation set, and lifecycle owner. */
 export function composeWebhooks(options: WebhookCompositionOptions): WebhookComposition {
     const store = new DrizzleWebhookStore(options.connection, options.secretEnvelopeVault);
+    if (store.startupMaintenanceFailed) {
+        options.logger.warn(
+            "webhooks: startup checks did not finish; stored webhooks are unchanged, but webhooks may not send until Gator restarts (usually the login Keychain was locked)"
+        );
+    }
     const dispatcher = new WebhookDispatcher({
         logger: options.logger,
         allow: options.allow
@@ -37,7 +42,15 @@ export function composeWebhooks(options: WebhookCompositionOptions): WebhookComp
             name: "webhook-dispatcher",
             start: () => dispatcher.start(),
             stop: () => dispatcher.stop(),
-            health: () => dispatcher.health()
+            health: () => {
+                const status = dispatcher.health();
+                if (!status.ok || !store.startupMaintenanceFailed) return status;
+                return {
+                    ok: false,
+                    detail: "webhook startup checks did not finish; webhooks may not send until Gator restarts",
+                    classification: { state: "degraded", requirement: "optional" }
+                };
+            }
         }
     };
 }

@@ -21,6 +21,13 @@ import { EventBus } from "../src/core/bus";
 import { executeOperation } from "../src/api/execute";
 import { createConsoleLogger, type Logger } from "../src/core/logger";
 import type { DomainEvents } from "../src/events";
+import type { ApplicationDatabaseConnection } from "../src/data/config-db/ApplicationDatabase";
+import { DrizzleConfigStore } from "../src/data/config-db/DrizzleConfigStore";
+import { InMemorySecretStore } from "../src/data/config-db/SecretStore";
+import { VaultedConfigStore } from "../src/data/config-db/VaultedConfigStore";
+import { DrizzleWebhookStore } from "../src/webhooks/DrizzleWebhookStore";
+import { composeWebhooks } from "../src/webhooks/composeWebhooks";
+import { TestApplicationDatabase } from "./fixtures/testApplicationDatabase";
 
 const silent = createConsoleLogger("t", { level: "fatal" });
 const ctx = { logger: silent };
@@ -791,4 +798,126 @@ test("backend supervises webhook shutdown after producers but before the config 
         /const dispatcher = new WebhookDispatcher[\s\S]*new WebhookSubscriber\(store, dispatcher,[\s\S]*start: \(\) => dispatcher\.start\(\)[\s\S]*stop: \(\) => dispatcher\.stop\(\)/,
         "the subscriber and lifecycle service must retain the same dispatcher instance"
     );
+});
+
+/** Give each webhook startup test its own throwaway config.db. */
+async function withConfigDatabase(run: (database: TestApplicationDatabase) => Promise<void>): Promise<void> {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-webhook-startup-"));
+    const database = new TestApplicationDatabase(path.join(dir, "config.db"));
+    try {
+        await run(database);
+    } finally {
+        database.close();
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+}
+
+const WEBHOOK_PURGE_MARKER = "__bbd_webhook_plaintext_purge_pending_v1__";
+
+test("a locked Keychain with a saved webhook signing secret turns webhooks off instead of stopping Gator", async () => {
+    await withConfigDatabase(async database => {
+        const secrets = new InMemorySecretStore();
+        const vault = await VaultedConfigStore.create(new DrizzleConfigStore(database.connection), secrets, silent);
+        await new DrizzleWebhookStore(database.connection, vault.secretEnvelopeVault).create({
+            url: "https://hooks.example.com/locked",
+            events: ["*"],
+            secret: "PRIVATE_WEBHOOK_SIGNING_SECRET"
+        });
+        const storedRows = () => database.connection.sqlite.prepare("SELECT secret, secret_envelope FROM webhooks").all();
+        const rowsBefore = storedRows();
+
+        // The next start finds the login Keychain locked, so the vault starts degraded.
+        secrets.setAvailable(false);
+        const lockedVault = await VaultedConfigStore.create(new DrizzleConfigStore(database.connection), secrets, silent);
+        const { logger, calls } = recordingLogger();
+        const webhooks = composeWebhooks({
+            connection: database.connection,
+            secretEnvelopeVault: lockedVault.secretEnvelopeVault,
+            logger,
+            allow: () => true
+        });
+
+        assert.deepEqual(
+            calls.filter(call => call.message.startsWith("webhooks: startup checks did not finish")),
+            [
+                {
+                    message:
+                        "webhooks: startup checks did not finish; stored webhooks are unchanged, but webhooks may not " +
+                        "send until Gator restarts (usually the login Keychain was locked)",
+                    args: []
+                }
+            ],
+            "one fixed warning says why webhooks are off"
+        );
+        await webhooks.service.start();
+        try {
+            assert.deepEqual(await webhooks.service.health!(), {
+                ok: false,
+                detail: "webhook startup checks did not finish; webhooks may not send until Gator restarts",
+                classification: { state: "degraded", requirement: "optional" }
+            });
+            // Listing still fails closed, so no webhook can be sent without its signature.
+            const list = webhooks.operations.find(operation => operation.name === "list-webhooks")!;
+            assert.deepEqual(await executeOperation(list, { input: {}, trusted: true }, ctx, auth), {
+                status: 503,
+                message: "Service Unavailable",
+                error: {
+                    message:
+                        "Secure credential storage is unavailable. Unlock the macOS login Keychain, then quit and reopen Gator.",
+                    type: "secret_storage_unavailable",
+                    retryable: true
+                }
+            });
+        } finally {
+            await webhooks.service.stop!();
+        }
+        assert.deepEqual(storedRows(), rowsBefore, "the saved webhook and its encrypted secret are unchanged");
+    });
+});
+
+test("a webhook purge that cannot finish at startup keeps its marker, and the next start finishes it", async () => {
+    await withConfigDatabase(async database => {
+        const sqlite = database.connection.sqlite;
+        sqlite.prepare("INSERT INTO config (key, value) VALUES (?, ?)").run(WEBHOOK_PURGE_MARKER, "1");
+        const markerPresent = () => sqlite.prepare("SELECT 1 FROM config WHERE key = ?").get(WEBHOOK_PURGE_MARKER) !== undefined;
+        const busyConnection: ApplicationDatabaseConnection = {
+            sqlite,
+            drizzle: database.connection.drizzle,
+            compact: () => {
+                throw Object.assign(new Error("database is locked"), { code: "SQLITE_BUSY" });
+            }
+        };
+
+        const store = new DrizzleWebhookStore(busyConnection);
+        assert.equal(store.startupMaintenanceFailed, true);
+        assert.equal(markerPresent(), true, "the purge marker stays so the next start retries");
+
+        const restarted = new DrizzleWebhookStore(database.connection);
+        assert.equal(restarted.startupMaintenanceFailed, false);
+        assert.equal(markerPresent(), false, "a start that can compact the database finishes the purge");
+    });
+});
+
+test("an edit that leaves the secret alone keeps a legacy signing secret that could not be migrated yet", async () => {
+    await withConfigDatabase(async database => {
+        // An old version saved this webhook's signing secret as plain text.
+        database.connection.sqlite
+            .prepare("INSERT INTO webhooks (id, url, events, secret, created_at) VALUES (?, ?, ?, ?, ?)")
+            .run("legacy-webhook", "https://hooks.example.com/legacy", '["*"]', "legacy-signing-secret", 1);
+        // The Keychain is locked, so startup cannot move that secret into encrypted storage.
+        const lockedVault = await VaultedConfigStore.create(
+            new DrizzleConfigStore(database.connection),
+            new InMemorySecretStore(false),
+            silent
+        );
+        const store = new DrizzleWebhookStore(database.connection, lockedVault.secretEnvelopeVault);
+        assert.equal(store.startupMaintenanceFailed, true);
+
+        await store.update("legacy-webhook", { url: "https://hooks.example.com/moved" });
+        assert.deepEqual(
+            (await store.list()).map(webhook => [webhook.url, webhook.secret]),
+            [["https://hooks.example.com/moved", "legacy-signing-secret"]],
+            "the edit keeps the signing secret instead of silently turning signing off"
+        );
+    });
 });

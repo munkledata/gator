@@ -30,7 +30,7 @@ const INVALID_WEBHOOK_DELETE_INPUT_MESSAGE = "Webhook delete input is invalid";
 const WEBHOOK_SECRET_PURGE_MARKER_KEY = "__bbd_webhook_plaintext_purge_pending_v1__";
 const WEBHOOK_SECRET_PURGE_MARKER_VALUE = "1";
 const WEBHOOK_SECRET_STORAGE_UNAVAILABLE_MESSAGE =
-    "Secure webhook credential storage is unavailable. Unlock the macOS login Keychain and try again.";
+    "Secure webhook credential storage is unavailable. Unlock the macOS login Keychain, then quit and reopen Gator.";
 const WEBHOOK_SECRET_READ_FAILURE_MESSAGE =
     "A stored webhook signing credential could not be read safely. Restore Keychain access or a trusted configuration backup before restarting.";
 const WEBHOOK_SECRET_MIGRATION_FAILURE_MESSAGE =
@@ -133,13 +133,31 @@ export class DrizzleWebhookStore implements WebhookStore {
     readonly #db: BetterSQLite3Database;
     readonly #database: ApplicationDatabaseConnection;
     readonly #vault: SecretEnvelopeVault | undefined;
+    #startupMaintenanceFailed = false;
 
     constructor(database: ApplicationDatabaseConnection, vault?: SecretEnvelopeVault) {
         this.#database = database;
         this.#db = database.drizzle;
         this.#vault = vault;
-        this.#retryPendingPlaintextPurge(database);
-        this.#migrateLegacySecrets(database);
+        try {
+            this.#retryPendingPlaintextPurge(database);
+            this.#migrateLegacySecrets(database);
+        } catch {
+            // Both steps change nothing when they fail: the purge marker stays, the migration
+            // transaction rolls back, and the envelope check writes nothing. So a locked Keychain,
+            // a busy config.db or one bad legacy secret must not stop Gator. While the vault is
+            // degraded, list() still fails closed, so no webhook is sent unsigned. The next start
+            // runs these steps again.
+            this.#startupMaintenanceFailed = true;
+        }
+    }
+
+    /**
+     * True when the startup purge or legacy-secret migration could not finish. Stored rows were
+     * left unchanged.
+     */
+    get startupMaintenanceFailed(): boolean {
+        return this.#startupMaintenanceFailed;
     }
 
     /** Retry a crash-durable physical purge before any Keychain-dependent migration work. */
@@ -212,7 +230,8 @@ export class DrizzleWebhookStore implements WebhookStore {
 
             if (row.secretEnvelope !== null) {
                 // Authentication and schema validation happen before any row is changed. A stale
-                // or wrong Keychain key therefore aborts startup without clearing recoverable data.
+                // or wrong Keychain key therefore stops this migration without clearing
+                // recoverable data, and the constructor reports it as unfinished maintenance.
                 openWebhookSecret(row.secretEnvelope, this.#vault);
             }
             if (row.secret === "") emptyPlaintextRows.push(row.rowid);
@@ -329,12 +348,16 @@ export class DrizzleWebhookStore implements WebhookStore {
             : updated.secret === undefined
               ? null
               : sealWebhookSecret(updated.secret, this.#vault);
+        // An edit that leaves the secret alone keeps a legacy plain-text secret that startup could
+        // not migrate yet (for example while the Keychain was locked). Clearing it here would
+        // silently turn signing off; the next successful start still migrates it.
+        const secret = admittedPatch.secret === undefined && row.secretEnvelope === null ? row.secret : null;
         this.#db
             .update(webhooksTable)
             .set({
                 url: updated.url,
                 events: JSON.stringify(updated.events),
-                secret: null,
+                secret,
                 secretEnvelope
             })
             .where(eq(webhooksTable.id, admitted.data.id))
