@@ -568,6 +568,11 @@ export interface HelperInjectorDeps {
     hideDelayMs?: number;
     /** Finite wait for the exact owned loops and kill operations during shutdown. */
     stopDrainTimeoutMs?: number;
+    /**
+     * Waits before restarting a target whose launches hit the five-crash cap, one wait per retry
+     * round. Omitted means no restart, which is the behaviour before this option existed.
+     */
+    failureCapRetryDelaysMs?: readonly number[];
 }
 
 export interface HelperInjectorStatus {
@@ -616,6 +621,9 @@ export class HelperInjector {
     readonly #backoffMs: number;
     readonly #hideDelayMs: number;
     readonly #stopDrainTimeoutMs: number;
+    readonly #failureCapRetryDelaysMs: readonly number[] | undefined;
+    /** Failure-cap retry rounds each target has used in this run, keyed by app name. */
+    readonly #failureCapRoundsUsed = new Map<string, number>();
     /** Immutable descriptor-derived snapshots of targets accepted by the Electron trust gate. */
     readonly #helperBaselines = new Map<InjectableTarget, HelperFileFingerprint | null>();
 
@@ -631,6 +639,7 @@ export class HelperInjector {
         this.#backoffMs = deps.backoffMs ?? DEFAULT_RELAUNCH_BACKOFF_MS;
         this.#hideDelayMs = deps.hideDelayMs ?? DEFAULT_HIDE_DELAY_MS;
         this.#stopDrainTimeoutMs = finiteStopDeadline(deps.stopDrainTimeoutMs);
+        this.#failureCapRetryDelaysMs = deps.failureCapRetryDelaysMs;
         // Preserve pre-start refresh/reinject compatibility with one initially open generation.
         // Every later generation is created only by an explicit start().
         this.#owner = this.#createGeneration();
@@ -966,7 +975,36 @@ export class HelperInjector {
             this.#logger.error(
                 `helper injection stopped; target=${safeTargetLabel(t.appName)} attempts=${MAX_FAILURES} result=failure_cap`
             );
+            this.#retryAfterFailureCap(owner, t);
         }
+    }
+
+    /**
+     * After the five-crash cap, wait and then start the target's loop again, once per configured
+     * delay. This is not awaited: while it waits no loop is owned, so health shows the helper as not
+     * supervised. stop() aborts the generation, which ends the wait early without a restart.
+     */
+    #retryAfterFailureCap(owner: HelperGeneration, t: InjectableTarget): void {
+        const delays = this.#failureCapRetryDelaysMs;
+        if (delays === undefined) return;
+        const roundsUsed = this.#failureCapRoundsUsed.get(t.appName) ?? 0;
+        const waitMs = delays[roundsUsed];
+        if (waitMs === undefined) {
+            this.#logger.warn(
+                `helper injection disabled for this run; target=${safeTargetLabel(t.appName)} result=retries_exhausted; restart Gator to try again`
+            );
+            return;
+        }
+        if (roundsUsed === 0) {
+            this.#logger.warn(
+                `helper injection paused after repeated crashes; target=${safeTargetLabel(t.appName)} retries=${delays.length}`
+            );
+        }
+        this.#failureCapRoundsUsed.set(t.appName, roundsUsed + 1);
+        // delay() resolves (never rejects) when the generation is aborted, so stop() cancels the wait.
+        void delay(waitMs, owner.controller.signal).then(() => {
+            if (this.#ownsOpenGeneration(owner)) this.#ensureLoop(owner, t);
+        });
     }
 
     #hasExpectedHelper(t: InjectableTarget): boolean {

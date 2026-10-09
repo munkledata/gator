@@ -599,6 +599,83 @@ test("retries then gives up after MAX_FAILURES consecutive spawn failures", asyn
     fs.unlinkSync(dylib);
 });
 
+/** A Messages injector whose every launch fails, with opt-in retries after the crash cap. */
+function crashingInjector(tag: string, failureCapRetryDelaysMs: readonly number[]) {
+    const runner = new MockRunner();
+    runner.rejectSpawn = true;
+    const dylib = tmpDylib(tag);
+    const logger = new CapturingLogger();
+    const injector = new HelperInjector({
+        runner,
+        logger,
+        backoffMs: 0,
+        hideDelayMs: 0,
+        failureCapRetryDelaysMs,
+        targets: [
+            {
+                appName: "Messages",
+                dylibPath: dylib,
+                expectedSha256: dylibSha256(dylib),
+                secret: helperSecret,
+                socketPath: helperSocketPath,
+                isEnabled: () => true
+            }
+        ]
+    });
+    const linesContaining = (text: string): string[] =>
+        logger.calls.map(call => String(call.args[0])).filter(line => line.includes(text));
+    return { runner, dylib, logger, injector, linesContaining };
+}
+
+test("after the crash cap, delayed retry rounds restart the helper and then give up", async () => {
+    const { runner, dylib, logger, injector, linesContaining } = crashingInjector("cap-retry", [5, 5, 5]);
+    try {
+        await injector.start();
+        await waitFor(
+            () => linesContaining("result=retries_exhausted").length > 0,
+            "the injector gives up after its last retry round"
+        );
+        // Five launches before the first cap, then five more in each of the three retry rounds.
+        assert.equal(runner.spawns.length, 20);
+        assert.equal(linesContaining("result=failure_cap").length, 4);
+        assert.deepEqual(linesContaining("helper injection paused after repeated crashes"), [
+            "helper injection paused after repeated crashes; target=messages retries=3"
+        ]);
+        assert.deepEqual(linesContaining("result=retries_exhausted"), [
+            "helper injection disabled for this run; target=messages result=retries_exhausted; restart Gator to try again"
+        ]);
+        assertSafeInjectorLogs(logger, [dylib, (runner.spawnError as Error).message]);
+
+        await new Promise(resolve => setTimeout(resolve, 50));
+        assert.equal(runner.spawns.length, 20, "nothing is launched after the retries run out");
+        assert.equal(injector.status().messagesLoopOwned, false);
+    } finally {
+        await injector.stop();
+        fs.unlinkSync(dylib);
+    }
+});
+
+test("stop() during a crash-cap pause cancels the pending retry", async () => {
+    const { runner, dylib, injector, linesContaining } = crashingInjector("cap-retry-stop", [100]);
+    try {
+        await injector.start();
+        await waitFor(
+            () => linesContaining("helper injection paused after repeated crashes").length > 0,
+            "the injector pauses after the crash cap"
+        );
+        assert.equal(runner.spawns.length, 5);
+        assert.equal(injector.status().messagesLoopOwned, false, "no loop is owned while paused");
+
+        await injector.stop();
+        await new Promise(resolve => setTimeout(resolve, 150));
+        assert.equal(runner.spawns.length, 5, "stop() cancelled the pending retry");
+        assert.equal(linesContaining("result=retries_exhausted").length, 0);
+    } finally {
+        await injector.stop();
+        fs.unlinkSync(dylib);
+    }
+});
+
 test("production spawnInjected feeds unsuccessful exits into the bounded failure cap", { timeout: 5_000 }, async () => {
     const directory = fs.mkdtempSync(path.join(os.tmpdir(), "bb-helper-real-exit-"));
     const privateBinaryCanary = "HELPER_REAL_BINARY_PATH_CANARY_52bc";

@@ -92,7 +92,10 @@ export interface PrivateApiRuntimeCompositionOptions {
     verifiedFaceTimeNarrowHelper?: VerifiedFaceTimeNarrowHelper;
     /** Test-only OS process seam. Production always uses the real macOS runner. */
     helperProcessRunner?: HelperProcessRunner;
-    /** Test-only retry timing. Production waits 30 s, 2 min, then 10 min before each retry. */
+    /**
+     * Test-only retry timing, for a helper listener that could not start and for a helper that
+     * keeps crashing at launch. Production waits 30 s, 2 min, then 10 min before each retry.
+     */
     helperListenerRetryDelaysMs?: readonly number[];
     /** Default-off admission gate. A verified helper alone never enables message creation. */
     enableIMessageNewChat?: boolean;
@@ -361,7 +364,10 @@ function classifyFaceTimeNarrowTransportHealth(
 
 const LEFTOVER_HELPER_FILES_REASON = "leftover helper files have no matching Gator ownership record";
 const HELPER_LISTENER_FAILED_REASON = "the helper listener could not be started";
-/** Waits before each retry of a helper listener that could not start: 30 s, 2 min, then 10 min. */
+/**
+ * Waits before each retry of a helper listener that could not start, and of a helper that crashed
+ * five times in a row at launch: 30 s, 2 min, then 10 min.
+ */
 const HELPER_LISTENER_RETRY_DELAYS_MS: readonly number[] = [30_000, 2 * 60_000, 10 * 60_000];
 /** Fixed manual recovery for the give-up log line; never a runtime-derived path. */
 const LEFTOVER_HELPER_FILES_RECOVERY = {
@@ -567,6 +573,9 @@ export function composePrivateApiRuntime(options: PrivateApiRuntimeCompositionOp
         faceTimeCallStartSourceEnabled ||
         faceTimeCallAnswerSourceEnabled ||
         faceTimeCallLeaveSourceEnabled;
+    // A helper listener that could not start, and a helper that crashed five times in a row at
+    // launch, both wait 30 s, 2 min and 10 min before each retry.
+    const retryDelaysMs = options.helperListenerRetryDelaysMs ?? HELPER_LISTENER_RETRY_DELAYS_MS;
     const injector = new HelperInjector({
         targets: [
             ...(verifiedMessagesCandidate
@@ -600,7 +609,8 @@ export function composePrivateApiRuntime(options: PrivateApiRuntimeCompositionOp
                 : [])
         ],
         runner: options.helperProcessRunner ?? new MacHelperProcessRunner(),
-        logger: options.logger
+        logger: options.logger,
+        failureCapRetryDelaysMs: retryDelaysMs
     });
     const artifactAvailable = verifiedMessagesCandidate !== undefined && injector.isAvailable("Messages");
     const faceTimeNarrowArtifactAvailable =
@@ -713,7 +723,6 @@ export function composePrivateApiRuntime(options: PrivateApiRuntimeCompositionOp
     };
     // A helper listener that could not start turns off only that helper while Gator retries it. A
     // retry that succeeds refreshes the injector, which skipped that helper while its listener was down.
-    const retryDelaysMs = options.helperListenerRetryDelaysMs ?? HELPER_LISTENER_RETRY_DELAYS_MS;
     const messagesListener = new OptionalHelperListener(
         "Messages",
         availabilityTransport,
