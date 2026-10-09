@@ -16,6 +16,9 @@ generic procedure.
   send receipts. Encrypted configuration additionally needs its matching macOS Keychain material.
   Neither backup substitutes for the other; never restore an archive over the live Messages database.
 - **When something fails:** inspect the dashboard's service status and local diagnostics first.
+  If Gator will not start at all, see [Gator won't start](#gator-wont-start). If Gator runs but
+  Service Status shows a row as Degraded or Unhealthy, see
+  [Gator is running but Service Status shows Degraded or Unhealthy](#gator-is-running-but-service-status-shows-degraded-or-unhealthy).
   Preserve a stopped matching app/state copy before upgrade or rollback. An unknown send outcome is
   not permission to retry; unknown configuration writes must settle before later writes proceed.
 - **Host boundary:** use the dedicated host/account described below. The accepted SIP/boot settings
@@ -265,7 +268,7 @@ or entitlement.
 | Custom certificate files        | A custom certificate or private key may live outside Gator's state directory. Back it up and protect it according to the operator's certificate policy.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
 | Apple Messages data             | `~/Library/Messages` is owned by macOS. Gator reads it; this runbook never replaces Apple's live `chat.db`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
 | Gator message archive           | The optional archive described in [MESSAGE_BACKUP.md](MESSAGE_BACKUP.md) contains snapshots, JSON exports, and copied attachments. It is not an application-state backup and has no in-app restore.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
-| Logs                            | In a packaged app, use **Debug & Logs → Manage → Open Log Location** to locate the rolling `bbd.log` files. They are separate from the application-state directory and receive their own best-effort exclusion.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
+| Logs                            | When Gator runs as the desktop app, the rolling `bbd.log` files and `startup-error.log` are in `~/Library/Logs/Gator`, and **Debug & Logs → Manage → Open Log Location** opens that folder. They are separate from the application-state directory and receive their own best-effort exclusion.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
 | Imported Find My keys           | New imports live under `~/Library/Application Support/gator-server/FindMyKeys`, inside Gator's owner-only state root. The former `bluebubbles-server/FindMyKeys` location is a shared BlueBubbles compatibility path: Gator neither imports from nor deletes it automatically.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
 | Narrow Private API state        | Gator may inject one exact reviewed Messages helper only for separately gated availability, account status, vetted send-from-alias change, one-to-one new-chat, existing-chat unstyled text with exact canonical message-ID acknowledgement, JPEG/PNG/PDF and M4A voice upload, optional captions, classic reactions, exact-part-zero plain-text replies, one-time scheduled attachments, generated contact cards, typing, read/unread state, recent part-zero edit/unsend, allowlisted effects, bounded formatted messages and group mentions, exact-group rename/photo/participant/leave actions, and exact whole-message deletion from Mac history. Format-specific behavior and each mutation require their matching live capabilities. The reply path passed local packaged-Mac and physical-Samsung development-client acceptance on 2026-09-25 with one send and no retry; the phone showed the quoted original and Delivered. The preceding `859636d...` artifact passed selected historical local Mac/Samsung Play v79 checks. The preceding `c4741a5...` build passed scoped Unsend and cold-reopen acceptance. The current `49514a1...` plain-text identity artifact passed source/build/signature/admission/package review, installation, and authenticated loading; its matching phone send/reopen acceptance remains open. Broad or unlisted Messages mutations, helper events, FaceTime, historical helpers, and public reinjection remain disabled. Role receipts live under Gator's private state, and attachment staging remains isolated under the exact `bluebubbles-helper/uploads/gator-server` child. |
 
@@ -451,6 +454,69 @@ threshold, observe the expected failed-probe count and bounded restart, and conf
 response plus every enabled service afterward. Keep the process identifier and private paths out of
 shared evidence. If automatic recovery fails or flaps, disable the watchdog, resume/reopen Gator
 manually, and treat that result as a release blocker rather than increasing kill scope.
+
+## Gator won't start
+
+If Gator's background service cannot start, Gator shows **Gator couldn't start**, names the part that
+failed, and closes. Nothing is deleted. Gator does not retry a failed first start by itself, so it
+stays off until you reopen it.
+
+1. Click **Open Log Folder** in that box, or open `~/Library/Logs/Gator` in Finder
+   (**Go → Go to Folder**). In the newest `bbd.log`, find the last line that contains
+   `bbd backend failed to start`, for example
+   `bbd backend failed to start; result=exiting; part=settings; error=SqliteError; sqlite=SQLITE_BUSY; details=omitted`.
+   For `part=services`, a line shortly above it names the service, for example
+   `lifecycle: service transition; phase=start; outcome=failed-rollback; serviceOrdinal=20; service=http; code=EADDRINUSE errno=-48`.
+   `startup-error.log` in the same folder repeats the part. These startup lines contain only fixed
+   labels and codes, but treat every log as private.
+2. Two checks find most data-folder problems. Gator refuses links, and items owned by another user,
+   inside its data folder (a common cause is starting Gator once with `sudo`):
+
+    ```bash
+    GATOR_STATE="$HOME/Library/Application Support/gator-server"
+    find "$GATOR_STATE" -maxdepth 2 -type l ! -name 'Singleton*'   # links Gator will not follow
+    find "$GATOR_STATE" ! -user "$USER"                           # items owned by someone else
+    ```
+
+    The `Singleton*` links belong to the Electron shell and are normal. Put the real folder back where
+    a link was, and change ownership only for items you recognize.
+
+3. Find the part in the table, apply the fix, and reopen Gator. If nothing fits, quit Gator, take the
+   [offline application-state backup](#offline-application-state-backup), and keep the logs before
+   changing anything else. Never delete `config.db`, the Keychain data key, `cursor.json` or
+   `message-state-witness/anchor.json` to get past a startup error.
+
+| `part=` | What Gator was setting up | What to do |
+| --- | --- | --- |
+| `data-folders` | the data folder and `cache/private-temp` | Run the step 2 checks. A common cause is moving `cache` to another disk and leaving a link in its place. |
+| `settings` | `config.db` and the Keychain-protected credentials | `sqlite=SQLITE_BUSY` or `SQLITE_LOCKED`: quit any other Gator, BlueBubbles, database browser or `sqlite3` window that has `config.db` open. `SQLITE_FULL` or `code=ENOSPC`: free disk space. `SQLITE_CORRUPT` or `SQLITE_NOTADB`: follow [Restore or rollback application state](#restore-or-rollback-application-state). `SQLITE_READONLY`, `code=EACCES` or `code=EPERM`: run the step 2 ownership check. No code, right after installing an older Gator: reinstall the newer one, because an older version cannot open newer state ([Install, upgrade, and rollback boundary](#install-upgrade-and-rollback-boundary)). An earlier line that contains `result=startup-aborted` means a check of the saved credentials failed: see [macOS Keychain failure](#macos-keychain-failure). |
+| `messages-database` | reading Apple's `chat.db` | A missing or unreadable `chat.db` no longer stops Gator. Run the step 2 checks, then keep the logs and report the line. |
+| `helper` | attachment staging and the Messages helper | Run the step 2 checks. `private-api-ownership` must be a real folder you own. |
+| `send-history` | `send-idempotency.db`, `scheduled-send-idempotency.db`, Contacts and Find My | Run the step 2 checks first. If they find nothing, it is usually a damaged send-history file: quit Gator, move both files and any `-wal` or `-shm` files next to them into a new dated folder (do not delete them), and reopen. Gator then forgets which recent sends it already handled, so a phone that retries one could send it twice. Check in Messages before resending anything a phone shows as failed. |
+| `message-sync` | message-sync bookkeeping in `config.db` | Same as `settings` (usually a full disk, or `config.db` held open by another app). |
+| `notifications`, `scheduled-messages`, `runtime-setup` | push, webhooks, the RCS database and media cache, scheduled sends, message backup, remote access, the web server | Run the step 2 checks (for example a linked `cache/rcs-media`). Otherwise keep the logs and report the line. |
+| `services` | starting the background services | `service=http` with `code=EADDRINUSE`: another app is using Gator's port. Run `lsof -nP -iTCP:<port> -sTCP:LISTEN` with your port and quit that app, or wait a minute if an old Gator is still closing. `service=application-database`: see `settings`. Anything else: keep the logs and report the line. |
+| `unknown`, or no part | before the service could name a step | Read `startup-error.log`. Reinstall the same Gator version if it mentions a missing or changed bundled file. |
+
+### Gator is running but Service Status shows Degraded or Unhealthy
+
+Some parts can fail without stopping Gator. **Home → Service Status** then shows that row as Degraded
+(or Unhealthy), and Readiness may say Not ready. The dashboard shows only each row's name, its status
+badge and whether it is required. The reason is one line in `bbd.log`, written when the problem
+starts (and usually another when it clears). Unless the table says the row recovers by itself, fix
+the cause, then quit and reopen Gator (or use **Debug & Logs → Manage → Full Restart**).
+
+| Row | `bbd.log` line starts with | Meaning and fix |
+| --- | --- | --- |
+| `read-path` | `message sync is unavailable` | The message-sync stream for phones is off. Reading and delivering messages still work, and Gator retries on every poll. If it lasts more than a minute, quit and reopen Gator. If the line comes back after that, run `ls -l "$HOME/Library/Application Support/gator-server/message-state-witness/anchor.json"`: it must be one normal file you own, with link count 1, under 1 KB. Only if it is a link, has a link count above 1, belongs to another user, or is larger: quit Gator, move it into a dated backup folder, and reopen. Phones then re-sync their message history once. Do not move it for any other reason (see [Synchronization after an application-state restore](#synchronization-after-an-application-state-restore)). |
+| `read-path` | `read path: cursor.json could not be used` | Gator skipped messages already in `chat.db` instead of sending them again, so messages that arrived while it was off were not pushed (phones still fetch them). If `read-path` stays Degraded, `cursor.json` cannot be saved, and each new message may be pushed again every few seconds until it is fixed. Quit Gator, then in the data folder (`~/Library/Application Support/gator-server`) run `cp cursor.json cursor.json.new && mv cursor.json.new cursor.json` (fixes a second hard link) or `sudo chown "$USER" cursor.json` (fixes another owner), and reopen. Do not delete `cursor.json`: a missing file makes Gator send the whole history again. |
+| `chat-database` and `read-path` (Unhealthy) | `backend: read path degraded; source=chat-database` | `outcome=unavailable`: Gator could not open `chat.db`. Grant Full Disk Access, then reopen Gator. `outcome=unreadable`: Gator opened `chat.db` but could not read it. Quit and reopen Gator; if it repeats, keep the logs and report it. Never edit `chat.db`. |
+| `application-database` | `config vault` | Saved credentials are locked, so features that need them (for example push, DDNS, zrok and SMB) and credential changes stop working. Unlock the login Keychain, then quit and reopen Gator. See [macOS Keychain failure](#macos-keychain-failure). |
+| `webhook-dispatcher` | `webhooks: startup checks did not finish` | Stored webhooks are unchanged, but webhooks may not send. Unlock the Keychain (or quit other apps that hold `config.db` open), then quit and reopen Gator. |
+| `notification-warm-up` | `push: saved device credentials could not be read` or `push: the saved server installation id could not be read` | A row in `config.db` is damaged, so pushes are paused (or V3 encrypted pushes are skipped). Gator checks again on every push and logs a `... can be read again` line when it clears. Until then, **Devices → Send Test Notification** may wrongly say that no devices are registered. If it does not clear, quit Gator and restore the latest offline application-state backup. Never edit `config.db` while Gator runs. |
+| `upload-staging-sweeper` | `upload staging check failed` | Attachment sends may be refused. Usually a staging folder holds an extra item, often a Finder `.DS_Store`. Quit Gator, open `~/Library/Containers/com.apple.MobileSMS/Data/Library/Application Support/bluebubbles-helper/uploads/gator-server`, remove only the extra item from the `gator-upload-*` or `gator-icon-*` folder (each may hold only one file), and reopen. If the folder cannot be created at all, grant Full Disk Access. Gator re-checks every 5 minutes and logs `upload staging check passed` when it clears. |
+| `private-api-helper-injector` | `helper injection paused after repeated crashes` | Messages crashed five times in a row at launch with the helper. Gator tries again after 30 seconds, 2 minutes and 10 minutes. If `helper injection disabled for this run` follows, quit and reopen Gator. If this keeps happening after a macOS update, the helper needs an update. |
+| (stays Healthy) | `scheduler: stored scheduled messages could not be read and are skipped` | Some scheduled messages saved by an older version cannot be read. They are hidden and never sent; the others keep sending. Remove them with **Scheduled Messages → Delete All** (this also removes the valid ones), or leave them. |
 
 ## Offline application-state backup
 
@@ -1312,11 +1378,16 @@ controls reading the phone's address book and never grants or prompts for Contac
 
 ## macOS Keychain failure
 
-Typical signals are `secret store unavailable` in `bbd.log` or a retryable
-`secret_storage_unavailable` error while saving a credential. During that state:
+Typical signals are a `bbd.log` line that starts with `config vault` (for example
+`config vault unavailable; encrypted credentials could not be loaded`), **Home → Service Status**
+showing `application-database` as Degraded, or a retryable `secret_storage_unavailable` error that
+says "Unlock the macOS login Keychain, then quit and reopen Gator." while saving a credential. During
+that state:
 
 - existing ciphertext is preserved;
 - encrypted cloud, push, DDNS, zrok, and SMB credentials may be unavailable for that run;
+- webhooks may stop sending until Gator restarts, but a saved webhook signing secret no longer stops
+  Gator from starting;
 - unrelated public settings can still be saved; and
 - new, changed, or cleared credentials fail closed instead of falling back to plaintext.
 
@@ -1432,16 +1503,19 @@ owned-ingress teardown is the remediation drill, not proof for a future producti
 
 Server diagnostics are local to the Mac. Gator has no remote `get-logs`, `/server/logs`, live-log
 Socket.IO stream, or server-log export API. Open **Debug & Logs** in the Gator desktop app and use
-**Open Log Location** to collect retained files through Finder. A phone's **Settings → App Logs**
-contains that phone's bounded client diagnostics; it is not a copy of the Mac server logs.
+**Open Log Location** to collect retained files through Finder. When the dashboard cannot open (for
+example because Gator will not start), open `~/Library/Logs/Gator` in Finder (**Go → Go to Folder**)
+instead; it holds the rolling `bbd.log` files and `startup-error.log`. A phone's
+**Settings → App Logs** contains that phone's bounded client diagnostics; it is not a copy of the Mac
+server logs.
 
 Warnings, errors, and fatal events are written to rotating owner-only `bbd.log` files. The logger
 redacts values in structured objects whose keys look secret, but already-interpolated strings cannot
 be reliably scrubbed. Treat every log as sensitive.
 
 1. Note the incident time and timezone before restarting anything.
-2. Use **Open Log Location** and copy the relevant generations into a new owner-only support folder.
-   Preserve the originals unchanged.
+2. Use **Open Log Location** (or `~/Library/Logs/Gator` in Finder) and copy the relevant generations
+   into a new owner-only support folder. Preserve the originals unchanged.
 3. Search the copy for likely credentials without printing matching lines:
 
     ```bash
