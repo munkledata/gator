@@ -32,13 +32,16 @@ async function waitFor(check: () => boolean, message: string): Promise<void> {
     assert.fail(message);
 }
 
-/** A logger that keeps only warning lines; every other level stays quiet like `silent`. */
-function collectWarnings(): { logger: Logger; warnings: string[] } {
+/** A logger that keeps info and warning lines; every other level stays quiet like `silent`. */
+function collectLogs(): { logger: Logger; infos: string[]; warnings: string[] } {
+    const infos: string[] = [];
     const warnings: string[] = [];
     const logger: Logger = {
         trace: () => undefined,
         debug: () => undefined,
-        info: () => undefined,
+        info: message => {
+            infos.push(message);
+        },
         warn: message => {
             warnings.push(message);
         },
@@ -46,7 +49,7 @@ function collectWarnings(): { logger: Logger; warnings: string[] } {
         fatal: () => undefined,
         child: () => logger
     };
-    return { logger, warnings };
+    return { logger, infos, warnings };
 }
 
 test("a verified read-only helper never connects mutation transports", async () => {
@@ -555,7 +558,7 @@ test("a leftover helper socket Gator cannot prove it created disables only that 
                     runnerCalls.push("spawn");
                 }
             };
-            const { logger, warnings } = collectWarnings();
+            const { logger, warnings } = collectLogs();
             const runtime = composePrivateApiRuntime({
                 messagesContainer: path.join(root, "Messages"),
                 faceTimeContainer: path.join(root, "FaceTime"),
@@ -566,6 +569,8 @@ test("a leftover helper socket Gator cannot prove it created disables only that 
                     ? { verifiedMessagesHelper: verifiedHelper }
                     : { verifiedFaceTimeNarrowHelper: verifiedHelper, enableFaceTimeCallAnswer: true }),
                 helperProcessRunner: runner,
+                // Retry almost at once, so the test also covers every retry and the final give-up.
+                helperListenerRetryDelaysMs: [1, 1],
                 logger
             });
             // The real backend's supervised order: both helper listeners and the injector start first,
@@ -596,7 +601,7 @@ test("a leftover helper socket Gator cannot prove it created disables only that 
                 assert.deepEqual(health[healthName]?.classification, { state: "degraded", requirement: "optional" });
                 assert.match(
                     health[healthName]?.detail ?? "",
-                    /disabled for this run: leftover helper files have no matching Gator ownership record/
+                    /is off: leftover helper files have no matching Gator ownership record/
                 );
                 assert.equal(health["private-api-helper-injector"]?.ok, true, "the injector is idle, not broken");
                 if (helper === "Messages") {
@@ -607,17 +612,22 @@ test("a leftover helper socket Gator cannot prove it created disables only that 
                     });
                 }
 
-                assert.equal(warnings.length, 1, "exactly one log line names the cause");
+                // Only the first failure and the final give-up are logged, not each retry.
+                await waitFor(() => warnings.length === 2, "the retries did not give up");
+                assert.match(warnings[0]!, new RegExp(`^${helper} helper is off for now: leftover helper files`));
                 assert.match(
-                    warnings[0]!,
+                    warnings[1]!,
                     new RegExp(`^${helper} helper disabled for this run: leftover helper files`)
                 );
-                assert.equal(warnings[0]!.includes(socketName), true, "the line names the file to remove");
-                assert.equal(warnings[0]!.includes(root), false, "the line carries no private runtime path");
+                assert.equal(warnings[1]!.includes(socketName), true, "the give-up line names the file to remove");
+                for (const line of warnings) {
+                    assert.equal(line.includes(root), false, "no line carries a private runtime path");
+                }
 
                 await supervisor.stopStrict();
+                assert.equal(warnings.length, 2, "nothing more is logged");
                 assert.deepEqual(runnerCalls, [], `${helper} is never killed or launched toward an unowned socket`);
-                assert.equal(leftoverConnections, 0, "Gator never connects to the leftover socket");
+                assert.equal(leftoverConnections, 0, "Gator never connects to the leftover socket, even on retries");
                 assert.equal(fs.lstatSync(leftoverSocketPath).isSocket(), true, "Gator never deletes the leftover");
             } finally {
                 await supervisor.stop();
@@ -625,5 +635,128 @@ test("a leftover helper socket Gator cannot prove it created disables only that 
                 fs.rmSync(root, { recursive: true, force: true });
             }
         });
+    }
+});
+
+/**
+ * Messages helper services whose first listener start fails with an ordinary error (not leftover
+ * helper files): a plain file sits where the Messages container's Library folder belongs. Deleting
+ * `blocker` lets a later retry succeed. The fake app keeps running until shutdown aborts it.
+ */
+function blockedMessagesListener(retryDelaysMs: readonly number[]) {
+    const root = fs.mkdtempSync(path.join(fs.realpathSync("/tmp"), "bb-pa-retry-"));
+    const helperPath = path.join(root, "MessagesHelper.dylib");
+    fs.writeFileSync(helperPath, "reviewed Messages helper bytes");
+    const blocker = path.join(root, "Messages", "Library");
+    fs.mkdirSync(path.dirname(blocker), { recursive: true, mode: 0o700 });
+    fs.writeFileSync(blocker, "");
+    const runnerCalls: string[] = [];
+    const runner: HelperProcessRunner = {
+        resolveAppBinary: appName => {
+            runnerCalls.push(`resolve:${appName}`);
+            return `/System/Applications/${appName}.app/Contents/MacOS/${appName}`;
+        },
+        killApp: async appName => {
+            runnerCalls.push(`kill:${appName}`);
+        },
+        hideApp: async appName => {
+            runnerCalls.push(`hide:${appName}`);
+        },
+        spawnInjected: (_binaryPath, _launch, signal) => {
+            runnerCalls.push("spawn");
+            return new Promise<void>(resolve => {
+                if (signal?.aborted) resolve();
+                else signal?.addEventListener("abort", () => resolve(), { once: true });
+            });
+        }
+    };
+    const { logger, infos, warnings } = collectLogs();
+    const runtime = composePrivateApiRuntime({
+        messagesContainer: path.join(root, "Messages"),
+        faceTimeContainer: path.join(root, "FaceTime"),
+        privateApiOwnershipReceiptRoot: path.join(root, "receipts"),
+        configStore: new InMemoryConfigStore(),
+        attachmentStager: new FakeAttachmentStager(),
+        verifiedMessagesHelper: {
+            path: helperPath,
+            sha256: createHash("sha256").update(fs.readFileSync(helperPath)).digest("hex")
+        },
+        helperProcessRunner: runner,
+        helperListenerRetryDelaysMs: retryDelaysMs,
+        logger
+    });
+    // The real backend's supervised order for the helper services.
+    const supervisor = new Supervisor(
+        [runtime.services.messagesTransport, runtime.services.faceTimeNarrowTransport, runtime.services.injector],
+        silent
+    );
+    return { root, blocker, runnerCalls, infos, warnings, runtime, supervisor };
+}
+
+test("a helper listener that could not start is retried, and its helper launches once it is up", async () => {
+    const { root, blocker, runnerCalls, infos, warnings, runtime, supervisor } = blockedMessagesListener([20]);
+    try {
+        const started = await supervisor.start();
+        if (!started.ok) assert.fail(`a failed helper listener stopped the whole server: ${started.error.name}`);
+        let health = await supervisor.health();
+        assert.equal(
+            health["imessage-availability-helper"]?.detail,
+            "Read-only iMessage availability helper is off: the helper listener could not be started"
+        );
+        assert.equal(runnerCalls.length, 0, "no helper is launched while its listener is down");
+        assert.equal(warnings.length, 1);
+        assert.match(warnings[0]!, /^Messages helper is off for now: the helper listener could not be started;/);
+        assert.equal(warnings[0]!.includes(root), false, "the line carries no private runtime path");
+
+        // The cause goes away before the retry runs (nothing above waited for a timer).
+        fs.rmSync(blocker);
+        await waitFor(() => runtime.imessageAvailabilityStatus().listening, "the helper listener was not retried");
+        health = await supervisor.health();
+        assert.deepEqual(
+            health["imessage-availability-helper"],
+            {
+                ok: false,
+                detail: "Read-only iMessage availability helper is waiting to authenticate",
+                classification: { state: "degraded", requirement: "optional" }
+            },
+            "health is back to a normal start that waits for the helper to connect"
+        );
+
+        // The injector skipped the helper while its listener was down; recovery launches it now.
+        await waitFor(() => runnerCalls.includes("spawn"), "the recovered helper was not launched");
+        assert.deepEqual(runnerCalls, ["resolve:Messages", "kill:Messages", "spawn"]);
+        health = await supervisor.health();
+        assert.equal(
+            health["private-api-helper-injector"]?.detail,
+            "Every admitted Private API helper injection is supervised"
+        );
+        assert.equal(warnings.length, 1, "a retry that succeeds logs no warning");
+        assert.equal(infos.filter(line => line.startsWith("Messages helper recovered")).length, 1);
+    } finally {
+        await supervisor.stop();
+        fs.rmSync(root, { recursive: true, force: true });
+    }
+});
+
+test("stopping the server cancels a pending helper listener retry", async () => {
+    const { root, blocker, runnerCalls, warnings, runtime, supervisor } = blockedMessagesListener([100]);
+    try {
+        const started = await supervisor.start();
+        if (!started.ok) assert.fail(`a failed helper listener stopped the whole server: ${started.error.name}`);
+        assert.equal(warnings.length, 1, "the first failure is logged and a retry is pending");
+
+        await supervisor.stopStrict();
+        // With the cause gone, a retry that outlived shutdown would now start the listener.
+        fs.rmSync(blocker);
+        await new Promise(resolve => setTimeout(resolve, 300));
+        assert.equal(fs.existsSync(path.join(root, "Messages", "bb-pa.sock")), false, "no listener starts");
+        assert.equal(runtime.imessageAvailabilityStatus().listening, false);
+        assert.deepEqual(runnerCalls, [], "no helper is launched after shutdown");
+        assert.equal(warnings.length, 1, "nothing more is tried or logged");
+    } finally {
+        await supervisor.stop();
+        // Also stop the listener itself, so a retry that wrongly outlived shutdown cannot leak it.
+        await runtime.services.messagesTransport.stop?.();
+        fs.rmSync(root, { recursive: true, force: true });
     }
 });

@@ -92,6 +92,8 @@ export interface PrivateApiRuntimeCompositionOptions {
     verifiedFaceTimeNarrowHelper?: VerifiedFaceTimeNarrowHelper;
     /** Test-only OS process seam. Production always uses the real macOS runner. */
     helperProcessRunner?: HelperProcessRunner;
+    /** Test-only retry timing. Production waits 30 s, 2 min, then 10 min before each retry. */
+    helperListenerRetryDelaysMs?: readonly number[];
     /** Default-off admission gate. A verified helper alone never enables message creation. */
     enableIMessageNewChat?: boolean;
     /** Default-off source gate; requires a newly reviewed helper artifact before activation. */
@@ -260,7 +262,7 @@ function classifyAvailabilityTransportHealth(
     if (disabledReason !== undefined) {
         return {
             ok: false,
-            detail: `Read-only iMessage availability helper is disabled for this run: ${disabledReason}`,
+            detail: `Read-only iMessage availability helper is off: ${disabledReason}`,
             classification: { state: "degraded", requirement: "optional" }
         };
     }
@@ -332,7 +334,7 @@ function classifyFaceTimeNarrowTransportHealth(
     if (disabledReason !== undefined) {
         return {
             ok: false,
-            detail: `Dedicated narrow FaceTime helper is disabled for this run: ${disabledReason}`,
+            detail: `Dedicated narrow FaceTime helper is off: ${disabledReason}`,
             classification: { state: "degraded", requirement: "optional" }
         };
     }
@@ -359,7 +361,9 @@ function classifyFaceTimeNarrowTransportHealth(
 
 const LEFTOVER_HELPER_FILES_REASON = "leftover helper files have no matching Gator ownership record";
 const HELPER_LISTENER_FAILED_REASON = "the helper listener could not be started";
-/** Fixed manual recovery for the startup log line; never a runtime-derived path. */
+/** Waits before each retry of a helper listener that could not start: 30 s, 2 min, then 10 min. */
+const HELPER_LISTENER_RETRY_DELAYS_MS: readonly number[] = [30_000, 2 * 60_000, 10 * 60_000];
+/** Fixed manual recovery for the give-up log line; never a runtime-derived path. */
 const LEFTOVER_HELPER_FILES_RECOVERY = {
     Messages:
         "quit Gator, delete bb-pa.sock (and Library/Application Support/bluebubbles-helper/handshake.json, " +
@@ -370,34 +374,131 @@ const LEFTOVER_HELPER_FILES_RECOVERY = {
 } as const;
 
 /**
- * Start one optional helper listener without letting its failure stop the whole server. On failure
- * only this helper is disabled for this run: its injector target launches only while this listener
- * is up, one log line names the cause, and the returned fixed reason is reported in health.
+ * One optional helper listener whose start failure never stops the whole server. On failure only
+ * this helper is off: its injector target launches only while this listener is up, and health
+ * reports the fixed reason. Gator then tries the start again after each retry delay, which is safe
+ * because a start only inspects file metadata and never connects to or deletes a file Gator cannot
+ * prove it created. Only the first failure, a recovery, and the final give-up are logged.
  */
-async function startOptionalHelperListener(
-    helper: "Messages" | "FaceTime",
-    transport: FramedUdsTransport,
-    logger: Logger
-): Promise<string | undefined> {
-    try {
-        await transport.start();
-        return undefined;
-    } catch (error) {
-        const leftoverFiles = error instanceof PrivateApiArtifactOwnershipConflictError;
-        const reason = leftoverFiles ? LEFTOVER_HELPER_FILES_REASON : HELPER_LISTENER_FAILED_REASON;
+class OptionalHelperListener {
+    readonly #helper: "Messages" | "FaceTime";
+    readonly #transport: FramedUdsTransport;
+    readonly #logger: Logger;
+    readonly #retryDelaysMs: readonly number[];
+    /** Called when a retry succeeds, to launch the helper the injector skipped while this was down. */
+    readonly #onRecovered: () => Promise<void>;
+    #disabledReason: string | undefined;
+    #retryTimer: ReturnType<typeof setTimeout> | undefined;
+    /** Bumped by every start() and stop(), so an attempt left over from an earlier run is ignored. */
+    #run = 0;
+
+    constructor(
+        helper: "Messages" | "FaceTime",
+        transport: FramedUdsTransport,
+        logger: Logger,
+        retryDelaysMs: readonly number[],
+        onRecovered: () => Promise<void>
+    ) {
+        this.#helper = helper;
+        this.#transport = transport;
+        this.#logger = logger;
+        this.#retryDelaysMs = retryDelaysMs;
+        this.#onRecovered = onRecovered;
+    }
+
+    /** Why this helper is off after a failed start; undefined while it is up or not yet started. */
+    get disabledReason(): string | undefined {
+        return this.#disabledReason;
+    }
+
+    async start(): Promise<void> {
+        this.#cancelRetry();
+        this.#disabledReason = undefined;
+        await this.#attempt(this.#run, 0);
+    }
+
+    stop(): Promise<void> {
+        this.#cancelRetry();
+        return this.#transport.stop();
+    }
+
+    /** Clear a pending retry, and make an attempt that is still running ignore its result. */
+    #cancelRetry(): void {
+        clearTimeout(this.#retryTimer);
+        this.#retryTimer = undefined;
+        this.#run++;
+    }
+
+    async #attempt(run: number, retriesDone: number): Promise<void> {
         try {
-            logger.warn(
-                leftoverFiles
-                    ? `${helper} helper disabled for this run: ${reason}, so Gator will not use or delete them; ` +
-                          "other services keep running. To restore it (only if no other BlueBubbles server is " +
-                          `running): ${LEFTOVER_HELPER_FILES_RECOVERY[helper]}`
-                    : `${helper} helper disabled for this run: ${reason}; other services keep running. ` +
-                          `Restart Gator to try again; ${formatSafeErrorMetadata(error)}`
+            await this.#transport.start();
+        } catch (error) {
+            if (run === this.#run) this.#handleFailure(run, retriesDone, error);
+            return;
+        }
+        if (run !== this.#run || this.#disabledReason === undefined) return;
+        this.#disabledReason = undefined;
+        this.#log("info", () => `${this.#helper} helper recovered: its listener started after an earlier failure`);
+        try {
+            await this.#onRecovered();
+        } catch (error) {
+            this.#log(
+                "warn",
+                () => `${this.#helper} helper launch after recovery failed; ${formatSafeErrorMetadata(error)}`
             );
+        }
+    }
+
+    #handleFailure(run: number, retriesDone: number, error: unknown): void {
+        const leftoverFiles = error instanceof PrivateApiArtifactOwnershipConflictError;
+        this.#disabledReason = leftoverFiles ? LEFTOVER_HELPER_FILES_REASON : HELPER_LISTENER_FAILED_REASON;
+        const retryDelayMs = this.#retryDelaysMs[retriesDone];
+        if (retryDelayMs === undefined) {
+            this.#logFailure(error, true);
+            return;
+        }
+        if (retriesDone === 0) this.#logFailure(error, false);
+        const timer = setTimeout(() => {
+            this.#retryTimer = undefined;
+            void this.#attempt(run, retriesDone + 1);
+        }, retryDelayMs);
+        timer.unref();
+        this.#retryTimer = timer;
+    }
+
+    #logFailure(error: unknown, givingUp: boolean): void {
+        this.#log("warn", () => {
+            const leftoverFiles = error instanceof PrivateApiArtifactOwnershipConflictError;
+            const cause = leftoverFiles
+                ? `${LEFTOVER_HELPER_FILES_REASON}, so Gator will not use or delete them`
+                : HELPER_LISTENER_FAILED_REASON;
+            const errorDetails = leftoverFiles ? "" : `; ${formatSafeErrorMetadata(error)}`;
+            if (!givingUp) {
+                return (
+                    `${this.#helper} helper is off for now: ${cause}; other services keep running. ` +
+                    `Gator will try again up to ${this.#retryDelaysMs.length} times${errorDetails}`
+                );
+            }
+            if (leftoverFiles) {
+                return (
+                    `${this.#helper} helper disabled for this run: ${cause}; other services keep running. ` +
+                    "To restore it (only if no other BlueBubbles server is running): " +
+                    LEFTOVER_HELPER_FILES_RECOVERY[this.#helper]
+                );
+            }
+            return (
+                `${this.#helper} helper disabled for this run: ${cause}; other services keep running. ` +
+                `Restart Gator to try again${errorDetails}`
+            );
+        });
+    }
+
+    #log(level: "info" | "warn", message: () => string): void {
+        try {
+            this.#logger[level](message());
         } catch {
             // Diagnostics are best-effort and must never turn a disabled helper into a failed start.
         }
-        return reason;
     }
 }
 
@@ -610,9 +711,23 @@ export function composePrivateApiRuntime(options: PrivateApiRuntimeCompositionOp
             connected: artifactAvailable && transport.connected
         };
     };
-    // Set when a helper listener could not start; only that helper stays disabled for this run.
-    let messagesHelperDisabledReason: string | undefined;
-    let faceTimeHelperDisabledReason: string | undefined;
+    // A helper listener that could not start turns off only that helper while Gator retries it. A
+    // retry that succeeds refreshes the injector, which skipped that helper while its listener was down.
+    const retryDelaysMs = options.helperListenerRetryDelaysMs ?? HELPER_LISTENER_RETRY_DELAYS_MS;
+    const messagesListener = new OptionalHelperListener(
+        "Messages",
+        availabilityTransport,
+        options.logger,
+        retryDelaysMs,
+        () => injector.refresh()
+    );
+    const faceTimeListener = new OptionalHelperListener(
+        "FaceTime",
+        faceTimeNarrowTransport,
+        options.logger,
+        retryDelaysMs,
+        () => injector.refresh()
+    );
 
     // The legacy broad reinject control remains closed. Lifecycle startup alone owns narrowly
     // admitted fixed-command helpers; no public/admin command can widen or inject them.
@@ -707,34 +822,20 @@ export function composePrivateApiRuntime(options: PrivateApiRuntimeCompositionOp
         services: {
             messagesTransport: {
                 name: "imessage-availability-helper",
-                start: async () => {
-                    if (!artifactAvailable) return;
-                    messagesHelperDisabledReason = await startOptionalHelperListener(
-                        "Messages",
-                        availabilityTransport,
-                        options.logger
-                    );
-                },
-                stop: () => availabilityTransport.stop(),
+                start: () => (artifactAvailable ? messagesListener.start() : Promise.resolve()),
+                stop: () => messagesListener.stop(),
                 health: () =>
-                    classifyAvailabilityTransportHealth(imessageAvailabilityStatus(), messagesHelperDisabledReason)
+                    classifyAvailabilityTransportHealth(imessageAvailabilityStatus(), messagesListener.disabledReason)
             },
             faceTimeNarrowTransport: {
                 name: "facetime-narrow-helper",
-                start: async () => {
-                    if (!faceTimeNarrowArtifactAvailable) return;
-                    faceTimeHelperDisabledReason = await startOptionalHelperListener(
-                        "FaceTime",
-                        faceTimeNarrowTransport,
-                        options.logger
-                    );
-                },
-                stop: () => faceTimeNarrowTransport.stop(),
+                start: () => (faceTimeNarrowArtifactAvailable ? faceTimeListener.start() : Promise.resolve()),
+                stop: () => faceTimeListener.stop(),
                 health: () =>
                     classifyFaceTimeNarrowTransportHealth(
                         faceTimeNarrowArtifactAvailable,
                         faceTimeNarrowTransport.status(),
-                        faceTimeHelperDisabledReason
+                        faceTimeListener.disabledReason
                     )
             },
             injector: {
@@ -744,11 +845,11 @@ export function composePrivateApiRuntime(options: PrivateApiRuntimeCompositionOp
                 health: () => {
                     const status = injector.status();
                     return classifyInjectorHealth({
-                        // A helper disabled for this run is deliberately never launched, so it is not
-                        // counted as an admitted injection awaiting supervision.
-                        messagesArtifactAvailable: artifactAvailable && messagesHelperDisabledReason === undefined,
+                        // A helper whose listener could not start is deliberately never launched, so it
+                        // is not counted as an admitted injection awaiting supervision.
+                        messagesArtifactAvailable: artifactAvailable && messagesListener.disabledReason === undefined,
                         faceTimeArtifactAvailable:
-                            faceTimeNarrowArtifactAvailable && faceTimeHelperDisabledReason === undefined,
+                            faceTimeNarrowArtifactAvailable && faceTimeListener.disabledReason === undefined,
                         messagesLoopOwned: status.messagesLoopOwned,
                         faceTimeLoopOwned: status.faceTimeLoopOwned,
                         stopTimedOut: status.stopTimedOut
