@@ -6,7 +6,7 @@ import path from "node:path";
 import Database from "better-sqlite3";
 import { startBbdBackend, type RunningBackend } from "../src/backend";
 import { composeMessageState } from "../src/bootstrap/composeMessageState";
-import { createConsoleLogger, type Logger } from "../src/core/logger";
+import { createConsoleLogger, type Logger, type LogLevel } from "../src/core/logger";
 import { InMemorySecretStore } from "../src/data/config-db/SecretStore";
 import { composeChatDatabase } from "../src/data/imessage/composeChatDatabase";
 import { TestApplicationDatabase } from "./fixtures/testApplicationDatabase";
@@ -16,6 +16,26 @@ import { TestContactsSource, TestPermissions } from "./support/TestBackendHost";
 
 const silent = createConsoleLogger("read-path-startup", { level: "fatal" });
 const PASSWORD = "example-read-path-password";
+
+/** Keeps every log line as "level:message" so a test can check exactly what was written. */
+function recordingLogger(): { logger: Logger; lines: string[] } {
+    const lines: string[] = [];
+    const record =
+        (level: LogLevel) =>
+        (message: string): void => {
+            lines.push(`${level}:${message}`);
+        };
+    const logger: Logger = {
+        trace: record("trace"),
+        debug: record("debug"),
+        info: record("info"),
+        warn: record("warn"),
+        error: record("error"),
+        fatal: record("fatal"),
+        child: () => logger
+    };
+    return { logger, lines };
+}
 
 /** The production-shaped synthetic chat.db used by messageStateHttp.integration.test.ts. */
 function seedSource(file: string): Database.Database {
@@ -133,6 +153,31 @@ test("a damaged message-state authority row turns off only message sync and is l
     }
 });
 
+test("a chat.db that opens but cannot be read is treated like a missing chat.db", () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-read-path-startup-"));
+    const file = path.join(root, "chat.db");
+    fs.writeFileSync(file, "not a database");
+    const { logger, lines } = recordingLogger();
+    try {
+        const chat = composeChatDatabase({ databasePath: file, logger });
+        try {
+            assert.equal(chat.unavailable, true);
+            assert.deepEqual(chat.service.health?.(), {
+                ok: false,
+                detail: "chat database is unavailable",
+                classification: { state: "unhealthy", requirement: "required" }
+            });
+            assert.deepEqual(lines, ["warn:backend: read path degraded; source=chat-database; outcome=unreadable"]);
+            assert.throws(() => chat.readSourceIdentity(), /restart required/, "never the message-state source");
+        } finally {
+            chat.close();
+        }
+        assert.equal(fs.readFileSync(file, "utf8"), "not a database", "chat.db is never written");
+    } finally {
+        fs.rmSync(root, { recursive: true, force: true });
+    }
+});
+
 /** A short /tmp root keeps helper socket paths under the macOS 104-byte limit, as TestBackendHost does. */
 function backendRoot(): { root: string; messagesDir: string } {
     const root = fs.mkdtempSync(path.join("/tmp", "bbd-rps-"));
@@ -189,6 +234,24 @@ async function bootIsolatedBackend(
         logger
     });
 }
+
+test("the daemon starts when chat.db is not a readable database", async () => {
+    const { root, messagesDir } = backendRoot();
+    const badChatDb = path.join(root, "bad-chat.db");
+    fs.writeFileSync(badChatDb, "not a database");
+    const { logger, lines } = recordingLogger();
+    try {
+        const running = await bootIsolatedBackend(root, messagesDir, logger, badChatDb);
+        await running.stop();
+        assert.ok(lines.includes("warn:backend: read path degraded; source=chat-database; outcome=unreadable"));
+        assert.ok(
+            !lines.some(line => line.includes("source=chat-database; outcome=unavailable")),
+            "exactly one chat.db line per start"
+        );
+    } finally {
+        fs.rmSync(root, { recursive: true, force: true });
+    }
+});
 
 test("the daemon starts with a production-shaped chat.db and an oversized message-state witness", async () => {
     const { root, messagesDir } = backendRoot();

@@ -1,4 +1,4 @@
-import type DatabaseType from "better-sqlite3";
+import Database from "better-sqlite3";
 import { realpathSync, statSync } from "node:fs";
 import type { Service } from "../../core/lifecycle";
 import type { Logger } from "../../core/logger";
@@ -16,7 +16,7 @@ export interface ChatDatabaseCompositionOptions {
 }
 
 export interface ChatDatabaseComposition {
-    readonly database: DatabaseType.Database;
+    readonly database: Database.Database;
     readonly unavailable: boolean;
     readonly chatReader: ChatReader;
     readonly handleReader: HandleReader;
@@ -28,6 +28,20 @@ export interface ChatDatabaseComposition {
     readSourceIdentity(): string;
     /** Idempotent emergency cleanup for failures outside Supervisor ownership. */
     close(): void;
+}
+
+/** Read the schema once and build every reader that shares this one database handle. */
+function buildReaders(database: Database.Database) {
+    const schema = introspectSchema(database);
+    return {
+        chatReader: new ChatReader(database, schema),
+        handleReader: new HandleReader(database, schema.handle),
+        attachmentReader: new AttachmentReader(database, schema.attachment),
+        messageReader: new MessageReader(database, schema.message),
+        // Capability-gated on the macOS Recently Deleted schema. The same reader later seeds the
+        // cursor's deletion mark so historical deletions do not replay on first use.
+        deletedMessageReader: new DeletedMessageReader(database)
+    };
 }
 
 /** Own the read-only chat database, schema snapshot, and every reader sharing that handle. */
@@ -42,12 +56,35 @@ export function composeChatDatabase(
     };
     let beforeOpen: string | null = null;
     try { beforeOpen = sourceIdentity(); } catch { /* legacy degraded startup remains available */ }
-    const { db: database, degraded: unavailable } = openChatDbOrEmpty(options.databasePath);
+    let { db: database, degraded: unavailable } = openChatDbOrEmpty(options.databasePath);
     const close = (): void => {
         if (database.open) database.close();
     };
 
     try {
+        if (unavailable) {
+            options.logger.warn(
+                "backend: read path degraded; source=chat-database; outcome=unavailable"
+            );
+        }
+        let readers: ReturnType<typeof buildReaders>;
+        try {
+            readers = buildReaders(database);
+        } catch (error) {
+            // The empty fallback database should always work; if it does not, startup stops.
+            if (unavailable) throw error;
+            // chat.db opened but cannot be read (for example it is damaged or not a database).
+            // Treat it like a missing chat.db: close the real file and use an empty in-memory
+            // database, so only reading messages is unavailable until Gator restarts.
+            database.close();
+            database = new Database(":memory:");
+            unavailable = true;
+            readers = buildReaders(database);
+            options.logger.warn(
+                "backend: read path degraded; source=chat-database; outcome=unreadable"
+            );
+        }
+        // Decided only now, so a chat.db that could not be read is never the message-state source.
         let openedIdentity: string | null = null;
         try { if (!unavailable && beforeOpen === sourceIdentity()) openedIdentity = beforeOpen; } catch { /* unavailable identity */ }
         const readSourceIdentity = (): string => {
@@ -56,19 +93,6 @@ export function composeChatDatabase(
             }
             return openedIdentity;
         };
-        if (unavailable) {
-            options.logger.warn(
-                "backend: read path degraded; source=chat-database; outcome=unavailable"
-            );
-        }
-        const schema = introspectSchema(database);
-        const chatReader = new ChatReader(database, schema);
-        const handleReader = new HandleReader(database, schema.handle);
-        const attachmentReader = new AttachmentReader(database, schema.attachment);
-        const messageReader = new MessageReader(database, schema.message);
-        // Capability-gated on the macOS Recently Deleted schema. The same reader later seeds the
-        // cursor's deletion mark so historical deletions do not replay on first use.
-        const deletedMessageReader = new DeletedMessageReader(database);
         const service: Service = {
             name: "chat-database",
             // The handle opens eagerly so schema capabilities can compose the operation registry.
@@ -102,11 +126,7 @@ export function composeChatDatabase(
         return {
             database,
             unavailable,
-            chatReader,
-            handleReader,
-            attachmentReader,
-            messageReader,
-            deletedMessageReader,
+            ...readers,
             service,
             readSourceIdentity,
             close
