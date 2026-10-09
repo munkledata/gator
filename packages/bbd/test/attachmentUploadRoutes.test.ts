@@ -31,6 +31,7 @@ import {
     UploadStagingSweeper,
     UploadStagingError
 } from "../src/api/attachmentUploadRoutes";
+import { composeAttachmentWrites } from "../src/api/composeAttachmentWrites";
 import { mountFastify } from "../src/api/fastifyAdapter";
 import { OperationRegistry } from "../src/api/registry";
 import {
@@ -2089,6 +2090,90 @@ test("the lifecycle sweeper retries a failed rm without another upload and joins
     } finally {
         await sweeper.stop();
         fs.rmSync(stagingDir, { recursive: true, force: true });
+    }
+});
+
+test("a stray file in an upload folder makes the sweeper Degraded until it is removed", async () => {
+    // A second entry in one upload folder (often a Finder .DS_Store) makes the staging check fail
+    // closed, so attachment sends may be refused. Health must say so instead of reporting ok.
+    const stagingDir = tmpDir();
+    const strayFolder = path.join(stagingDir, "gator-upload-6f1d2c3b-4a5e-4f60-8a7b-9c0d1e2f3a4b");
+    fs.mkdirSync(strayFolder);
+    fs.writeFileSync(path.join(strayFolder, "photo.jpg"), "jpeg");
+    fs.writeFileSync(path.join(strayFolder, ".DS_Store"), "finder");
+    const old = new Date(Date.now() - 60 * 60_000);
+    fs.utimesSync(strayFolder, old, old);
+    const checkFailedLine =
+        "warn:upload staging check failed, so attachment sends may be refused; other services keep running; status=503";
+    const cleanupIncompleteLine = "warn:upload staging cleanup incomplete; failed_count=1; retry=pending";
+
+    const composedLogger = new CapturingLogger();
+    const attachmentWrites = composeAttachmentWrites({
+        stagingDirectory: stagingDir,
+        uploadConcurrency: 1,
+        uploadTimeoutMs: 60_000,
+        logger: composedLogger
+    });
+    const sweeperLogger = new CapturingLogger();
+    const sweeper = new UploadStagingSweeper({
+        directory: stagingDir,
+        maxAgeMs: 1,
+        uploadGate: new UploadConcurrencyGate({ minFreeBytes: 0 }),
+        logger: sweeperLogger
+    });
+    try {
+        await attachmentWrites.sweeperService.start();
+        assert.deepEqual(await attachmentWrites.sweeperService.health?.(), {
+            ok: false,
+            detail: "upload staging check failed; attachment sends may be refused until the staging folder is fixed",
+            classification: { state: "degraded", requirement: "required" }
+        });
+        assert.equal(
+            assertUploadLogsSafe(composedLogger, [stagingDir, strayFolder]),
+            `${checkFailedLine}\n${cleanupIncompleteLine}`,
+            "exactly one staging-check warning is logged"
+        );
+        assert.equal(fs.existsSync(path.join(strayFolder, ".DS_Store")), true, "the fail-closed check deletes nothing");
+
+        await sweeper.runOnce();
+        assert.equal(sweeper.uploadsBlocked, true);
+        fs.rmSync(path.join(strayFolder, ".DS_Store"));
+        await sweeper.runOnce();
+        assert.equal(sweeper.uploadsBlocked, false, "removing only the stray entry clears the block");
+        assert.equal(
+            assertUploadLogsSafe(sweeperLogger, [stagingDir, strayFolder]),
+            `${checkFailedLine}\n${cleanupIncompleteLine}\ninfo:upload staging check passed; attachment sends resumed`
+        );
+    } finally {
+        await attachmentWrites.sweeperService.stop?.();
+        await sweeper.stop();
+        fs.rmSync(stagingDir, { recursive: true, force: true });
+    }
+});
+
+test("a staging path that is a regular file no longer rejects the sweeper start", async () => {
+    const parent = tmpDir();
+    const stagingDir = path.join(parent, UPLOAD_PRIVATE_CANARIES.stagingPath);
+    fs.writeFileSync(stagingDir, UPLOAD_PRIVATE_CANARIES.payload);
+    const sweeperLogger = new CapturingLogger();
+    const sweeper = new UploadStagingSweeper({
+        directory: stagingDir,
+        maxAgeMs: 1,
+        uploadGate: new UploadConcurrencyGate({ minFreeBytes: 0 }),
+        logger: sweeperLogger
+    });
+    try {
+        await sweeper.start();
+        assert.equal(sweeper.uploadsBlocked, true, "attachment sends may be refused while the path is a file");
+        assert.equal(sweeper.isActive(), true, "the 5-minute re-check keeps running");
+        assert.equal(
+            assertUploadLogsSafe(sweeperLogger, [stagingDir]),
+            "warn:upload staging check failed, so attachment sends may be refused; other services keep running; " +
+                "code=EEXIST errno=-17"
+        );
+    } finally {
+        await sweeper.stop();
+        fs.rmSync(parent, { recursive: true, force: true });
     }
 });
 
@@ -4840,8 +4925,8 @@ test("upload staging sweeper logs safe reconciliation and bounded cleanup outcom
         await reconciliationSweeper.runOnce();
         assert.equal(
             assertUploadLogsSafe(reconciliationLogger, [stagingDir]),
-            "warn:upload staging manifest reconciliation failed; retry=pending; code=EACCES\n" +
-                "warn:upload staging cleanup incomplete; failed_count=1; retry=pending"
+            "warn:upload staging check failed, so attachment sends may be refused; other services keep running; " +
+                "code=EACCES"
         );
 
         const stalePath = path.join(stagingDir, `gator-upload-${UPLOAD_PRIVATE_CANARIES.filename}`);
@@ -4877,7 +4962,7 @@ test("upload staging sweeper tick omits a hostile unavailable root path and raw 
     let resolveTick!: () => void;
     const tickLogged = new Promise<void>(resolve => (resolveTick = resolve));
     const tickLogger = new CapturingLogger(call => {
-        if (call.message.startsWith("upload staging cleanup tick failed")) resolveTick();
+        if (call.message.startsWith("upload staging check failed")) resolveTick();
     });
     const sweeper = new UploadStagingSweeper({
         directory: stagingDir,
@@ -4894,7 +4979,10 @@ test("upload staging sweeper tick omits a hostile unavailable root path and raw 
         await within("safe upload sweeper tick log", tickLogged, 2_000);
         await sweeper.stop();
         const lines = assertUploadLogsSafe(tickLogger, [stagingDir]);
-        assert.match(lines, /^warn:upload staging cleanup tick failed; retry=pending; code=EEXIST errno=-17(?:\n|$)/);
+        assert.match(
+            lines,
+            /^warn:upload staging check failed, so attachment sends may be refused; other services keep running; code=EEXIST errno=-17(?:\n|$)/
+        );
     } finally {
         await sweeper.stop();
         fs.rmSync(parent, { recursive: true, force: true });
@@ -5187,7 +5275,7 @@ test("attachment upload Logger calls have a reviewed one-string-argument AST inv
     };
     visit(sourceFile);
 
-    assert.equal(calls.length, 17, "audit every Logger call in attachmentUploadRoutes");
+    assert.equal(calls.length, 18, "audit every Logger call in attachmentUploadRoutes");
     for (const call of calls) {
         assert.equal(call.arguments.length, 1, `${call.getText(sourceFile)} must receive exactly one argument`);
         assert.doesNotMatch(
@@ -5200,8 +5288,9 @@ test("attachment upload Logger calls have a reviewed one-string-argument AST inv
         calls.map(call => call.arguments[0]!.getText(sourceFile)),
         [
             "`upload staging cleanup tick failed; retry=pending; ${formatSafeErrorMetadata(error)}`",
-            "`upload staging manifest reconciliation failed; retry=pending; ${formatSafeErrorMetadata(error)}`",
             "`upload staging cleanup incomplete; failed_count=${boundedUploadLogCount(failed)}; retry=pending`",
+            "`upload staging check failed, so attachment sends may be refused; other services keep running; ${formatSafeErrorMetadata(error)}`",
+            '"upload staging check passed; attachment sends resumed"',
             "`attachment RCS preparation cleanup identity check failed; ${formatSafeErrorMetadata(checkError)}`",
             "`attachment RCS preparation cleanup failed; reservation=retained; ${formatSafeErrorMetadata(error)}`",
             "`attachment RCS preparation handoff failed; reconciliation=pending; ${formatSafeErrorMetadata(error)}`",

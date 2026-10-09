@@ -2389,6 +2389,8 @@ export interface UploadStagingSweeperOptions {
 /**
  * Lifecycle-owned orphan cleanup. Request-time sweeping remains as a fast opportunistic path, but
  * this timer is the durable backstop: a failed rm is retried even if no client uploads again.
+ * Each sweep also runs the staging check that guards every attachment send. A failed check is
+ * recorded in uploadsBlocked and re-checked on every tick; it never stops Gator from starting.
  */
 export class UploadStagingSweeper {
     readonly #directory: string;
@@ -2399,6 +2401,7 @@ export class UploadStagingSweeper {
     readonly #removePath?: (path: string) => Promise<void>;
     #timer: NodeJS.Timeout | null = null;
     #inFlight: Promise<void> | null = null;
+    #uploadsBlocked = false;
 
     constructor(options: UploadStagingSweeperOptions) {
         this.#directory = path.resolve(options.directory);
@@ -2411,7 +2414,8 @@ export class UploadStagingSweeper {
 
     async start(): Promise<void> {
         if (this.#timer) return;
-        await fs.mkdir(this.#directory, { recursive: true });
+        // runOnce() records a failed staging check instead of throwing, so a bad staging folder
+        // never stops Gator from starting. (The check itself creates the folder when it is missing.)
         await this.runOnce();
         this.#timer = setInterval(() => {
             void this.runOnce().catch(error =>
@@ -2431,9 +2435,17 @@ export class UploadStagingSweeper {
         await this.#inFlight;
     }
 
-    /** Scheduling ownership only; individual sweep outcomes remain retry-only diagnostics. */
+    /** Scheduling ownership only; a failed staging check is reported by uploadsBlocked instead. */
     isActive(): boolean {
         return this.#timer !== null;
+    }
+
+    /**
+     * True while the last staging check failed. Attachment sends may then be refused with 503
+     * staging_check_failed until the staging folder is fixed and a later check passes.
+     */
+    get uploadsBlocked(): boolean {
+        return this.#uploadsBlocked;
     }
 
     async runOnce(): Promise<void> {
@@ -2446,26 +2458,27 @@ export class UploadStagingSweeper {
 
     async #sweep(): Promise<void> {
         let failed = 0;
-        for (const prefix of ["gator-upload-", "gator-icon-"] as const) {
-            const result = await sweepOldStagingDirs(
-                this.#directory,
-                prefix,
-                this.#maxAgeMs,
-                async cleanedPath => await this.#uploadGate.noteStagingPathCleaned(cleanedPath),
-                this.#removePath
-            );
-            failed += result.failed;
-        }
+        let checkFailed = false;
+        let checkError: unknown;
         try {
+            for (const prefix of ["gator-upload-", "gator-icon-"] as const) {
+                const result = await sweepOldStagingDirs(
+                    this.#directory,
+                    prefix,
+                    this.#maxAgeMs,
+                    async cleanedPath => await this.#uploadGate.noteStagingPathCleaned(cleanedPath),
+                    this.#removePath
+                );
+                failed += result.failed;
+            }
             await this.#uploadGate.reconcileStaging(this.#directory, this.#maxAgeMs + this.#intervalMs);
         } catch (error) {
-            failed += 1;
-            logSafely(() =>
-                this.#logger.warn(
-                    `upload staging manifest reconciliation failed; retry=pending; ${formatSafeErrorMetadata(error)}`
-                )
-            );
+            // Every attachment send runs these same checks, so while they fail those sends may be
+            // refused. Remember that for health instead of throwing.
+            checkFailed = true;
+            checkError = error;
         }
+        this.#recordStagingCheck(checkFailed, checkError);
         if (failed > 0) {
             logSafely(() =>
                 this.#logger.warn(
@@ -2473,6 +2486,20 @@ export class UploadStagingSweeper {
                 )
             );
         }
+    }
+
+    /** Log only when the staging check turns from passing to failing or back, then remember it. */
+    #recordStagingCheck(checkFailed: boolean, error: unknown): void {
+        if (checkFailed && !this.#uploadsBlocked) {
+            logSafely(() =>
+                this.#logger.warn(
+                    `upload staging check failed, so attachment sends may be refused; other services keep running; ${formatSafeErrorMetadata(error)}`
+                )
+            );
+        } else if (!checkFailed && this.#uploadsBlocked) {
+            logSafely(() => this.#logger.info("upload staging check passed; attachment sends resumed"));
+        }
+        this.#uploadsBlocked = checkFailed;
     }
 }
 

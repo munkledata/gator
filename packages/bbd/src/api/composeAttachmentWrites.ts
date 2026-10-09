@@ -58,18 +58,27 @@ export function composeAttachmentWrites(options: AttachmentWriteCompositionOptio
         name: "upload-staging-sweeper",
         start: () => sweeper.start(),
         stop: () => sweeper.stop(),
-        health: () =>
-            sweeper.isActive()
-                ? {
-                      ok: true,
-                      detail: "Upload staging cleanup scheduling is active",
-                      classification: { state: "healthy", requirement: "required" }
-                  }
-                : {
-                      ok: false,
-                      detail: "Upload staging cleanup scheduling is inactive",
-                      classification: { state: "unhealthy", requirement: "required" }
-                  }
+        health: () => {
+            if (!sweeper.isActive()) {
+                return {
+                    ok: false,
+                    detail: "Upload staging cleanup scheduling is inactive",
+                    classification: { state: "unhealthy", requirement: "required" }
+                };
+            }
+            if (sweeper.uploadsBlocked) {
+                return {
+                    ok: false,
+                    detail: "upload staging check failed; attachment sends may be refused until the staging folder is fixed",
+                    classification: { state: "degraded", requirement: "required" }
+                };
+            }
+            return {
+                ok: true,
+                detail: "Upload staging cleanup scheduling is active",
+                classification: { state: "healthy", requirement: "required" }
+            };
+        }
     };
 
     return {
