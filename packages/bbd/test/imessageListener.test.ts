@@ -364,6 +364,107 @@ test("a restart resumes from the persisted cursor (no re-emit)", async () => {
     assert.equal(second.news.length, 0);
 });
 
+/** A store whose saved cursor.json existed but could not be used, so load() returned the initial cursor. */
+class DiscardedCursorStore extends FakeCursorStore {
+    readonly discardedUnreadableCursor = true;
+}
+
+/** The same, while cursor.json also cannot be written (for example a second hard link or another owner). */
+class DiscardedUnwritableCursorStore extends DiscardedCursorStore {
+    override async save(_cursor: Cursor): Promise<void> {
+        throw new Error("simulated unwritable cursor.json");
+    }
+}
+
+function seedThreeMessages(): Database.Database {
+    const db = seed();
+    const insert = db.prepare("INSERT INTO message(guid, date) VALUES (?, ?)");
+    insert.run("g2", 2000);
+    insert.run("g3", 3000);
+    return db;
+}
+
+test("an unusable saved cursor catches up once without sending existing messages again", async () => {
+    const db = seedThreeMessages();
+    const store = new DiscardedCursorStore();
+    const { listener, news, updates } = listenerFor(db, store);
+    try {
+        await listener.init();
+        await listener.poll();
+        assert.equal(news.length, 0, "messages already in chat.db are not sent again");
+        assert.equal(updates.length, 0);
+        assert.equal(store.saved.lastRowId, 3, "the cursor still moves past the skipped history");
+
+        db.prepare("INSERT INTO message(guid, date) VALUES (?, ?)").run("g4", 4000);
+        await listener.poll();
+        assert.equal(news.length, 1, "a message that arrives afterwards is delivered normally");
+        assert.equal(updates.length, 0);
+    } finally {
+        db.close();
+    }
+});
+
+test("an unusable cursor.json that cannot be saved still skips the history only once", async () => {
+    const db = seedThreeMessages();
+    const { listener, news, updates } = listenerFor(db, new DiscardedUnwritableCursorStore());
+    try {
+        await listener.init();
+        await listener.poll();
+        assert.equal(news.length, 0, "the catch-up sends nothing");
+        assert.equal(listener.status().cursorSaveFailed, true, "read-path health still reports the failed save");
+        assert.equal(listener.cursor.lastRowId, 3, "the caught-up marks are kept in memory");
+
+        assert.equal(await listener.poll(), 0);
+        assert.equal(news.length, 0, "the history is not read and sent again on the next poll");
+        assert.equal(updates.length, 0);
+    } finally {
+        db.close();
+    }
+});
+
+test("the read path warns once and skips the history when cursor.json cannot be used", async (t) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bbd-read-path-cursor-"));
+    const cursorFile = path.join(dir, "cursor.json");
+    fs.writeFileSync(cursorFile, "{not json", { mode: 0o600 });
+    const db = seedThreeMessages();
+    const listeners: IMessageListener[] = [];
+    const originalInit = IMessageListener.prototype.init;
+    t.mock.method(IMessageListener.prototype, "init", function (this: IMessageListener) {
+        listeners.push(this);
+        return originalInit.call(this);
+    });
+    const { logger, calls } = recordingLogger();
+    const bus = new EventBus<DomainEvents>();
+    const delivered: unknown[] = [];
+    bus.on("new-message", message => delivered.push(message));
+    const { service } = composeReadPath({
+        chatDatabaseUnavailable: false,
+        cursorFilePath: cursorFile,
+        messagesDirectory: dir,
+        messageReader: new MessageReader(db, introspectTable(db, "message")),
+        deletedMessageReader: new DeletedMessageReader(db),
+        bus,
+        logger
+    });
+    try {
+        await service.start();
+        assert.deepEqual(
+            calls.map(call => `${call.level}:${String(call.args[0])}`),
+            [
+                "warn:read path: cursor.json could not be used, so messages already in chat.db are skipped " +
+                    "instead of being sent again; new messages are delivered normally"
+            ]
+        );
+        assert.equal(await listeners[0]!.poll(), 3);
+        assert.equal(delivered.length, 0, "the three messages already in chat.db are not sent again");
+        assert.equal((await new FileCursorStore(cursorFile).load()).lastRowId, 3, "the repaired cursor is saved");
+    } finally {
+        await service.stop?.();
+        db.close();
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+});
+
 test("message sync failures are logged once when they start and once when they stop", async () => {
     const db = seed();
     const { logger, calls } = recordingLogger();

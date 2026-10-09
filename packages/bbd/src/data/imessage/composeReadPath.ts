@@ -67,6 +67,12 @@ export function composeReadPath(options: ReadPathCompositionOptions): ReadPathCo
             try {
                 await listener.init();
                 if (activeGeneration !== generation) return;
+                if (cursorStore.discardedUnreadableCursor) {
+                    options.logger.warn(
+                        "read path: cursor.json could not be used, so messages already in chat.db are skipped " +
+                            "instead of being sent again; new messages are delivered normally"
+                    );
+                }
                 watcher.start();
                 if (activeGeneration !== generation) {
                     watcher.stop();

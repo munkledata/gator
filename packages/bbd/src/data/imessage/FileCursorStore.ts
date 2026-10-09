@@ -136,14 +136,22 @@ function requireCursorForSave(value: unknown): Cursor {
 
 /**
  * Persists the detection cursor to a JSON file, so a restart resumes exactly where
- * it left off. A missing/corrupt file resets to the initial cursor (a one-time
- * backfill), never a crash.
+ * it left off. A missing file is a fresh install and starts from the initial cursor
+ * (a one-time backfill). A file that exists but cannot be used also starts from the
+ * initial cursor, but sets {@link discardedUnreadableCursor} so the listener skips the
+ * existing history instead of sending it all again. Neither case is a crash.
  */
 export class FileCursorStore implements CursorStore {
     readonly #directoryPath: string;
     readonly #fileName: string;
     readonly #seedMaxDeleteDate: () => number;
     #directory: OwnerOnlyDirectory | null = null;
+    /**
+     * True after the last load() could not use the saved cursor.json: it (or its folder) could
+     * not be read safely, or its contents were invalid. A missing file is a fresh install and
+     * leaves this false.
+     */
+    discardedUnreadableCursor = false;
 
     constructor(filePath: string, opts: FileCursorStoreOptions = {}) {
         this.#directoryPath = path.dirname(filePath);
@@ -157,30 +165,50 @@ export class FileCursorStore implements CursorStore {
     }
 
     async load(): Promise<Cursor> {
+        this.discardedUnreadableCursor = false;
+        // The message marks restart at 0, but deletions must NOT backfill: seed maxDeleteDate to
+        // the current max so pre-existing Recently-Deleted rows don't emit.
+        const initialCursor = (): Cursor => ({
+            ...INITIAL_CURSOR,
+            pendingScheduledRowIds: [],
+            maxDeleteDate: this.#seed()
+        });
+
+        let contents: Buffer | null;
         try {
-            const contents = readOwnerOnlyFileBuffer(
+            contents = readOwnerOnlyFileBuffer(
                 this.#prepareDirectory(),
                 this.#fileName,
                 CURSOR_JSON_MAX_BYTES
             );
-            if (contents === null) throw new Error("cursor file does not exist");
-            const parsed: unknown = JSON.parse(contents.toString("utf8"));
-            const classified = classifyCursor(parsed);
-            if (!classified) throw new Error("cursor file is malformed");
-            const base = classified.cursor;
-            // Migration/first-run seeding (schema-gaps P6): a pre-P6 cursor file has no
-            // `maxDeleteDate` key, so the reviewed default would otherwise remain 0 and
-            // replay every historical deletion once. Detect the MISSING key (not a genuine 0) and
-            // seed to the DB's current max instead. A file that already carries the key (post-P6)
-            // keeps its persisted value untouched.
-            if (classified.missingDeleteDate) base.maxDeleteDate = this.#seed();
-            return base;
         } catch {
-            // Missing/corrupt file = fresh install. The message marks reset to 0 (the intended
-            // one-time backfill of new-message events), but deletions must NOT backfill — seed
-            // maxDeleteDate to the current max so pre-existing Recently-Deleted rows don't emit.
-            return { ...INITIAL_CURSOR, pendingScheduledRowIds: [], maxDeleteDate: this.#seed() };
+            // The file (or its folder) could not be read safely: a read error, a second hard link,
+            // another owner, or too large. Start over, but flag it so the history is not sent again.
+            this.discardedUnreadableCursor = true;
+            return initialCursor();
         }
+        // A missing file is a fresh install: the intended one-time backfill of new-message events.
+        if (contents === null) return initialCursor();
+
+        let classified: ReturnType<typeof classifyCursor>;
+        try {
+            classified = classifyCursor(JSON.parse(contents.toString("utf8")));
+        } catch {
+            classified = null; // malformed JSON
+        }
+        if (!classified) {
+            // The file exists but holds no valid cursor. Start over, but flag it as above.
+            this.discardedUnreadableCursor = true;
+            return initialCursor();
+        }
+        const base = classified.cursor;
+        // Migration/first-run seeding (schema-gaps P6): a pre-P6 cursor file has no
+        // `maxDeleteDate` key, so the reviewed default would otherwise remain 0 and
+        // replay every historical deletion once. Detect the MISSING key (not a genuine 0) and
+        // seed to the DB's current max instead. A file that already carries the key (post-P6)
+        // keeps its persisted value untouched.
+        if (classified.missingDeleteDate) base.maxDeleteDate = this.#seed();
+        return base;
     }
 
     /**

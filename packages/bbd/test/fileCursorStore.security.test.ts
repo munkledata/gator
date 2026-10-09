@@ -124,6 +124,45 @@ test("load classifies persisted cursor fields before query authority", async () 
     }
 });
 
+test("a missing cursor.json is a fresh install and is not flagged as discarded", async () => {
+    const root = tempRoot();
+    try {
+        const store = new FileCursorStore(path.join(root, "state", "cursor.json"));
+        assert.deepEqual(await store.load(), INITIAL_CURSOR);
+        assert.equal(store.discardedUnreadableCursor, false);
+    } finally {
+        fs.rmSync(root, { recursive: true, force: true });
+    }
+});
+
+test("a hard-linked or malformed cursor.json is flagged as discarded until a valid load", async () => {
+    const root = tempRoot();
+    try {
+        const dir = path.join(root, "state");
+        const file = path.join(dir, "cursor.json");
+        const secondLink = path.join(root, "second-link.json");
+        fs.mkdirSync(dir, { mode: 0o700 });
+        fs.writeFileSync(file, JSON.stringify({ ...INITIAL_CURSOR, lastRowId: 12345 }), { mode: 0o600 });
+        // A restore tool such as `cp -al` can leave a second hard link, which Gator refuses to trust.
+        fs.linkSync(file, secondLink);
+        const store = new FileCursorStore(file, { seedMaxDeleteDate: () => 77 });
+
+        assert.deepEqual(await store.load(), { ...INITIAL_CURSOR, maxDeleteDate: 77 });
+        assert.equal(store.discardedUnreadableCursor, true, "a hard-linked file is a saved cursor that was discarded");
+
+        fs.rmSync(secondLink);
+        fs.writeFileSync(file, "{not json");
+        assert.equal((await store.load()).lastRowId, 0);
+        assert.equal(store.discardedUnreadableCursor, true, "malformed JSON is a saved cursor that was discarded");
+
+        fs.writeFileSync(file, JSON.stringify({ ...INITIAL_CURSOR, lastRowId: 9 }));
+        assert.equal((await store.load()).lastRowId, 9);
+        assert.equal(store.discardedUnreadableCursor, false, "a later valid load clears the flag");
+    } finally {
+        fs.rmSync(root, { recursive: true, force: true });
+    }
+});
+
 test("a cursor-file symlink resets safely and save never overwrites its target", async () => {
     const root = tempRoot();
     const outside = tempRoot();

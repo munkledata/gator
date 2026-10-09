@@ -11,6 +11,12 @@ import { isPendingScheduled } from "./appleConstants";
 export interface CursorStore {
     load(): Promise<Cursor>;
     save(cursor: Cursor): Promise<void>;
+    /**
+     * True when the last load() found a saved cursor it could not use and returned the initial
+     * cursor instead. The listener then catches up once without sending the messages already in
+     * chat.db again. Stores that never discard a saved cursor can leave this out.
+     */
+    readonly discardedUnreadableCursor?: boolean;
 }
 
 export type DeletionObservationWriter = (rows: readonly ExactDeletedMessageRow[]) => void;
@@ -71,6 +77,8 @@ export class IMessageListener {
     #messageStateReadFailed = false;
     #pollFailed = false;
     #cursorSaveFailed = false;
+    /** Set when init() got the initial cursor in place of an unusable saved one. */
+    #skipHistoryOnce = false;
 
     constructor(
         reader: MessageReader,
@@ -94,6 +102,7 @@ export class IMessageListener {
 
     async init(): Promise<void> {
         this.#cursor = await this.#cursorStore.load();
+        this.#skipHistoryOnce = this.#cursorStore.discardedUnreadableCursor === true;
     }
 
     get cursor(): Cursor {
@@ -185,6 +194,9 @@ export class IMessageListener {
 
     async #pollOnce(): Promise<number> {
         const previous = this.#cursor;
+        // After an unusable saved cursor, the first successful read only catches up: it moves the
+        // marks past the messages already in chat.db without sending them again.
+        const skipHistory = this.#skipHistoryOnce;
         // A transient chat.db read failure (SQLITE_BUSY/IOERR while Messages is writing) must degrade
         // to "no message changes this tick" + a log, never throw out of poll (audit F19). We do NOT
         // return early: deletion detection below uses an INDEPENDENT cursor/table, so a persistent
@@ -200,6 +212,7 @@ export class IMessageListener {
             cursor = result.cursor;
             messageCursorChanged = result.cursorChanged;
             this.#messageReadFailed = false;
+            if (skipHistory) this.#skipHistoryOnce = false;
         } catch (e) {
             this.#messageReadFailed = true;
             this.#logger.error(
@@ -208,6 +221,7 @@ export class IMessageListener {
         }
 
         let suppressed = 0;
+        let emitted = 0;
         for (const row of rows) {
             // Apple "Send Later" (schema-gaps P2): a still-PENDING scheduled row was INSERTed with a
             // FUTURE date and hasn't sent — emitting it would surface/notify a message from the future.
@@ -221,8 +235,11 @@ export class IMessageListener {
                 suppressed++;
                 continue;
             }
+            // Catching up: the cursor still advances past this row, but it is not sent again.
+            if (skipHistory) continue;
             const isNew = asNumber(row["ROWID"]) > previous.lastRowId;
             this.#bus.emit(isNew ? "new-message" : "updated-message", row);
+            emitted++;
         }
 
         // Deletion detection, same tick. Ordered AFTER the message EMIT so a deletion-read failure
@@ -284,11 +301,13 @@ export class IMessageListener {
                 this.#cursorSaveFailed = false;
             } catch (error) {
                 this.#cursorSaveFailed = true;
-                throw error;
+                // The catch-up sent no messages, so keeping its marks in memory is safe. It stops the
+                // whole history from being read again on every poll while cursor.json cannot be saved.
+                if (!skipHistory) throw error;
             }
             this.#cursor = nextCursor;
             this.#logger.debug(
-                `imessage poll completed; changes_emitted=${rows.length - suppressed} ` +
+                `imessage poll completed; changes_emitted=${emitted} ` +
                     `pending_suppressed=${suppressed} deletions_emitted=${deletedCount}`
             );
         }
