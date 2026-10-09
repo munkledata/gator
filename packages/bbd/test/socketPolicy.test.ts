@@ -2,7 +2,8 @@ import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
 import fs from "node:fs";
 import { createServer, request } from "node:http";
-import type { IncomingMessage } from "node:http";
+import type { IncomingMessage, Server as HttpServer } from "node:http";
+import type { Duplex } from "node:stream";
 import test from "node:test";
 import type { Server as SocketServer } from "socket.io";
 import { io as createSocketClient, type Socket as ClientSocket } from "socket.io-client";
@@ -12,6 +13,7 @@ import {
     attachSocketPolicyTelemetry,
     createPolicySocketServer,
     createSocketServerOptions,
+    SOCKET_POLICY_AUTHENTICATION_DEADLINE_MS,
     SOCKET_POLICY_CAPACITY_MESSAGE,
     SOCKET_POLICY_MAX_CONNECTIONS,
     SOCKET_POLICY_REQUEST_REJECTION_MESSAGE,
@@ -37,6 +39,68 @@ function capturingLogger(lines: string[], throwOnReport = false): Logger {
     return logger;
 }
 
+async function listenOnLoopback(server: HttpServer): Promise<string> {
+    await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+    const address = server.address();
+    assert.ok(address && typeof address !== "string");
+    return `http://127.0.0.1:${address.port}`;
+}
+
+/** Send one hand-built WebSocket handshake. A 101 response hands back the socket, still open. */
+function sendUpgrade(
+    baseUrl: string,
+    transport: string,
+    headers: Record<string, string>
+): Promise<{ status: number; socket?: Duplex }> {
+    return new Promise((resolve, reject) => {
+        const req = request(`${baseUrl}/socket.io/?EIO=4&transport=${transport}`, {
+            headers: { Connection: "Upgrade", ...headers }
+        });
+        req.setTimeout(2_000, () => req.destroy(new Error("upgrade did not settle")));
+        req.once("error", reject);
+        req.once("response", response => {
+            response.resume();
+            resolve({ status: response.statusCode! });
+        });
+        req.once("upgrade", (response, socket) => {
+            // The request timeout above must not later destroy a socket the caller keeps open.
+            socket.setTimeout(0);
+            resolve({ status: response.statusCode!, socket });
+        });
+        req.end();
+    });
+}
+
+/** Connect one real Socket.IO client over WebSocket; rejects if it is refused. */
+async function connectClient(baseUrl: string, auth: Record<string, string> = {}): Promise<ClientSocket> {
+    const socket = createSocketClient(baseUrl, {
+        autoConnect: false,
+        reconnection: false,
+        timeout: 2_000,
+        transports: ["websocket"],
+        auth
+    });
+    try {
+        await new Promise<void>((resolve, reject) => {
+            socket.once("connect", resolve);
+            socket.once("connect_error", reject);
+            socket.connect();
+        });
+    } catch (error) {
+        socket.disconnect();
+        throw error;
+    }
+    return socket;
+}
+
+async function waitFor(condition: () => boolean, message: string): Promise<void> {
+    const giveUpAt = Date.now() + 2_000;
+    while (!condition()) {
+        if (Date.now() > giveUpAt) assert.fail(message);
+        await new Promise(resolve => setTimeout(resolve, 20));
+    }
+}
+
 test("the shared Socket.IO policy requires Engine.IO 4 and pins finite current-default deadlines", () => {
     assert.deepEqual(createSocketServerOptions(1_048_576), {
         allowEIO3: false,
@@ -53,6 +117,7 @@ test("the shared Socket.IO policy requires Engine.IO 4 and pins finite current-d
         upgradeTimeout: 10_000,
         connectTimeout: 45_000
     });
+    assert.equal(SOCKET_POLICY_AUTHENTICATION_DEADLINE_MS, 10_000);
     assert.throws(() => createSocketServerOptions(0), /positive safe integer/);
     assert.throws(() => createSocketServerOptions(Number.MAX_SAFE_INTEGER + 1), /positive safe integer/);
 });
@@ -283,6 +348,127 @@ test("shared Socket.IO connection admission caps live clients and releases slots
         releaseHeldId?.();
         first?.disconnect();
         replacement?.disconnect();
+        await new Promise<void>(resolve => io.close(() => resolve()));
+    }
+});
+
+test("WebSocket upgrades that ws rejects give their reserved slot back", async () => {
+    const server = createServer();
+    // The production authentication deadline (10 s) stays in force, so only the closed connection
+    // can return these slots within this test.
+    const io = createPolicySocketServer(server, {
+        listener: "primary",
+        logger: capturingLogger([]),
+        maxHttpBufferSize: 1_048_576,
+        maxConnections: 2
+    });
+    let client: ClientSocket | undefined;
+    try {
+        const baseUrl = await listenOnLoopback(server);
+        const validKey = Buffer.from("the sample nonce").toString("base64");
+        // Each passes the Host/Origin policy, takes a slot, and is then refused by ws with no
+        // Engine.IO connection or connection_error event.
+        const malformedHandshakes: Record<string, string>[] = [
+            { Upgrade: "websocket", "Sec-WebSocket-Version": "13", "Sec-WebSocket-Key": "not-a-valid-key" },
+            { Upgrade: "websocket", "Sec-WebSocket-Key": validKey },
+            { Upgrade: "not-websocket", "Sec-WebSocket-Version": "13", "Sec-WebSocket-Key": validKey }
+        ];
+        for (let round = 0; round < 2; round += 1) {
+            for (const headers of malformedHandshakes) {
+                assert.equal((await sendUpgrade(baseUrl, "websocket", headers)).status, 400);
+            }
+        }
+        assert.equal(io.engine.clientsCount, 0);
+
+        client = await connectClient(baseUrl);
+        assert.equal(client.connected, true, "a legitimate client still gets a slot");
+    } finally {
+        client?.disconnect();
+        await new Promise<void>(resolve => io.close(() => resolve()));
+    }
+});
+
+test("a WebSocket handshake sent for the polling transport gives its slot back", async () => {
+    const server = createServer();
+    const io = createPolicySocketServer(server, {
+        listener: "primary",
+        logger: capturingLogger([]),
+        maxHttpBufferSize: 1_048_576,
+        maxConnections: 2,
+        authenticationDeadlineMs: 200
+    });
+    const heldOpen: Duplex[] = [];
+    let client: ClientSocket | undefined;
+    try {
+        const baseUrl = await listenOnLoopback(server);
+        const headers = {
+            Upgrade: "websocket",
+            "Sec-WebSocket-Version": "13",
+            "Sec-WebSocket-Key": Buffer.from("the sample nonce").toString("base64")
+        };
+        for (let index = 0; index < 2; index += 1) {
+            const upgraded = await sendUpgrade(baseUrl, "polling", headers);
+            assert.equal(upgraded.status, 101, "ws accepts the handshake before Engine.IO silently closes it");
+            // Like an attacker, never answer the server's close frame, so the connection stays open.
+            heldOpen.push(upgraded.socket!);
+        }
+        const refused = await fetch(`${baseUrl}/socket.io/?EIO=4&transport=polling`);
+        assert.equal(refused.status, 403, "the two handshakes really did take both slots");
+        await refused.json();
+
+        // Past the authentication deadline, those slots must be free even though the connections are open.
+        await new Promise(resolve => setTimeout(resolve, 600));
+        client = await connectClient(baseUrl);
+        assert.equal(client.connected, true, "a legitimate client gets a slot back");
+    } finally {
+        for (const socket of heldOpen) socket.destroy();
+        client?.disconnect();
+        await new Promise<void>(resolve => io.close(() => resolve()));
+    }
+});
+
+test("connections that never authenticate lose their slot at the authentication deadline", async () => {
+    const server = createServer();
+    const io = createPolicySocketServer(server, {
+        listener: "primary",
+        logger: capturingLogger([]),
+        maxHttpBufferSize: 1_048_576,
+        maxConnections: 2,
+        authenticationDeadlineMs: 200
+    });
+    // Production authenticates in Socket.IO namespace middleware (socketAdapter.ts); model that here.
+    io.use((socket, next) => {
+        next(socket.handshake.auth.token === "synthetic-token" ? undefined : new Error("authentication required"));
+    });
+    let client: ClientSocket | undefined;
+    try {
+        const baseUrl = await listenOnLoopback(server);
+        const openSession = async (): Promise<string> => {
+            const handshake = await fetch(`${baseUrl}/socket.io/?EIO=4&transport=polling`);
+            assert.equal(handshake.status, 200);
+            return (JSON.parse((await handshake.text()).slice(1)) as { sid: string }).sid;
+        };
+        // One session never asks to authenticate. The other fails authentication, then never polls
+        // again, so its connect_error reply stays queued on the server.
+        await openSession();
+        const failedSid = await openSession();
+        const failedLogin = await fetch(`${baseUrl}/socket.io/?EIO=4&transport=polling&sid=${failedSid}`, {
+            method: "POST",
+            body: '40{"token":"wrong"}'
+        });
+        assert.equal(await failedLogin.text(), "ok");
+        assert.equal(io.engine.clientsCount, 2);
+        const refused = await fetch(`${baseUrl}/socket.io/?EIO=4&transport=polling`);
+        assert.equal(refused.status, 403, "the unauthenticated sessions really did take both slots");
+        await refused.json();
+
+        await waitFor(() => io.engine.clientsCount === 0, "unauthenticated sessions kept their slots");
+        client = await connectClient(baseUrl, { token: "synthetic-token" });
+        await new Promise(resolve => setTimeout(resolve, 600));
+        assert.equal(client.connected, true, "the deadline never closes an authenticated client");
+        assert.equal(io.engine.clientsCount, 1);
+    } finally {
+        client?.disconnect();
         await new Promise<void>(resolve => io.close(() => resolve()));
     }
 });

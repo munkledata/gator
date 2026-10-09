@@ -15,6 +15,11 @@ export const SOCKET_POLICY_TIMEOUTS = {
 } as const;
 /** Per-listener cap across established clients and asynchronous handshake reservations. */
 export const SOCKET_POLICY_MAX_CONNECTIONS = 64;
+/**
+ * A new connection must authenticate within this time or it is closed, so a client without
+ * credentials cannot hold a slot under the cap above for longer than this.
+ */
+export const SOCKET_POLICY_AUTHENTICATION_DEADLINE_MS = 10_000;
 export const SOCKET_POLICY_CAPACITY_MESSAGE = "Socket.IO connection capacity reached";
 export const SOCKET_POLICY_REQUEST_REJECTION_MESSAGE = "Socket.IO request rejected";
 
@@ -52,6 +57,12 @@ interface EngineSocketObservation {
 
 interface EngineConnectionErrorObservation {
     req?: IncomingMessage;
+}
+
+/** The parts of an Engine.IO connection that the authentication deadline uses. */
+interface EngineConnection {
+    close(discard?: boolean): void;
+    once(event: "close", listener: () => void): unknown;
 }
 
 type ObservedHeaders = Readonly<Record<string, string | string[] | undefined>>;
@@ -345,17 +356,27 @@ export function createPolicySocketServer(
         maxHttpBufferSize: number;
         /** Test seam; production uses the fixed shared connection cap. */
         maxConnections?: number;
+        /** Test seam; production uses the fixed authentication deadline. */
+        authenticationDeadlineMs?: number;
     }
 ): SocketServer {
     const maxConnections = deps.maxConnections ?? SOCKET_POLICY_MAX_CONNECTIONS;
     if (!Number.isSafeInteger(maxConnections) || maxConnections <= 0) {
         throw new TypeError("maxConnections must be a positive safe integer");
     }
+    const authenticationDeadlineMs = deps.authenticationDeadlineMs ?? SOCKET_POLICY_AUTHENTICATION_DEADLINE_MS;
+    if (!Number.isSafeInteger(authenticationDeadlineMs) || authenticationDeadlineMs <= 0) {
+        throw new TypeError("authenticationDeadlineMs must be a positive safe integer");
+    }
 
     let pendingAdmissions = 0;
-    const reservations = new WeakSet<IncomingMessage>();
+    /** Each reserved handshake, mapped to a function that cancels its fallback releases. */
+    const reservations = new WeakMap<IncomingMessage, () => void>();
     const releaseReservation = (request: IncomingMessage | undefined): void => {
-        if (!request || !reservations.delete(request)) return;
+        const cancelFallbacks = request ? reservations.get(request) : undefined;
+        if (!request || !cancelFallbacks) return;
+        reservations.delete(request);
+        cancelFallbacks();
         pendingAdmissions -= 1;
     };
 
@@ -373,7 +394,18 @@ export function createPolicySocketServer(
                 callback(SOCKET_POLICY_CAPACITY_MESSAGE, false);
                 return;
             }
-            reservations.add(request);
+            // Engine.IO normally settles a reservation through the connection/connection_error
+            // events below. It emits neither when its `ws` WebSocket library refuses an upgrade (for
+            // example a bad Sec-WebSocket-Key), or when `ws` accepts a WebSocket sent for the polling
+            // transport and Engine.IO then closes it. So the slot also comes back when the request's
+            // connection closes, and at the latest at the authentication deadline.
+            const release = (): void => releaseReservation(request);
+            const deadline = setTimeout(release, authenticationDeadlineMs).unref();
+            request.socket?.once("close", release);
+            reservations.set(request, () => {
+                clearTimeout(deadline);
+                request.socket?.off("close", release);
+            });
             pendingAdmissions += 1;
             try {
                 callback(null, true);
@@ -386,6 +418,17 @@ export function createPolicySocketServer(
     const engine = io.engine;
     engine.on("connection", (socket: EngineSocketObservation) => releaseReservation(socket.request));
     engine.on("connection_error", (error: EngineConnectionErrorObservation) => releaseReservation(error.req));
+    // Authentication is Socket.IO namespace middleware (socketAdapter.ts), so a client reaches io's
+    // "connection" event only after it has authenticated. Any Engine.IO connection that has not got
+    // there by the deadline is closed. `close(true)` drops the transport at once; a plain close can
+    // leave an idle polling session holding its slot for up to 30 more seconds.
+    const authenticationDeadlines = new WeakMap<EngineConnection, NodeJS.Timeout>();
+    engine.on("connection", (socket: EngineConnection) => {
+        const deadline = setTimeout(() => socket.close(true), authenticationDeadlineMs).unref();
+        authenticationDeadlines.set(socket, deadline);
+        socket.once("close", () => clearTimeout(deadline));
+    });
+    io.on("connection", socket => clearTimeout(authenticationDeadlines.get(socket.conn)));
     attachSocketPolicyTelemetry(io, deps.listener, deps.logger);
     return io;
 }
