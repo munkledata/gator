@@ -174,7 +174,8 @@ func (g *mutationGate) finish() {
 // and establishes the point after which session deletion may proceed. A caller
 // cancellation before that commit reopens admission and leaves the session intact,
 // and so does a drain still unfinished after drainTimeout (a stuck libgm call).
-func (g *mutationGate) closeAndCommit(ctx context.Context, drainTimeout time.Duration) (uint64, error) {
+// It returns the commit epoch and, when it gave up waiting, how many mutations were still running.
+func (g *mutationGate) closeAndCommit(ctx context.Context, drainTimeout time.Duration) (uint64, int, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -183,7 +184,7 @@ func (g *mutationGate) closeAndCommit(ctx context.Context, drainTimeout time.Dur
 	g.mu.Lock()
 	if g.phase != mutationGateOpen {
 		g.mu.Unlock()
-		return 0, errMutationAdmissionClosed
+		return 0, 0, errMutationAdmissionClosed
 	}
 	g.phase = mutationGateClosing
 	g.epoch++
@@ -199,27 +200,28 @@ func (g *mutationGate) closeAndCommit(ctx context.Context, drainTimeout time.Dur
 	case <-drained:
 	case <-ctx.Done():
 		g.mu.Lock()
+		stillRunning := g.active
 		if g.phase == mutationGateClosing && g.epoch == epoch {
 			g.phase = mutationGateOpen
 			g.drained = nil
 		}
 		g.mu.Unlock()
-		return 0, fmt.Errorf("%w: unpair canceled or timed out before active mutations drained", errMutationAdmissionClosed)
+		return 0, stillRunning, fmt.Errorf("%w: unpair canceled or timed out before active mutations drained", errMutationAdmissionClosed)
 	}
 
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	if g.phase != mutationGateClosing || g.epoch != epoch {
-		return 0, errMutationAdmissionClosed
+		return 0, 0, errMutationAdmissionClosed
 	}
 	if ctx.Err() != nil {
 		g.phase = mutationGateOpen
 		g.drained = nil
-		return 0, fmt.Errorf("%w: unpair canceled before the destructive boundary", errMutationAdmissionClosed)
+		return 0, 0, fmt.Errorf("%w: unpair canceled before the destructive boundary", errMutationAdmissionClosed)
 	}
 	g.phase = mutationGateCommitted
 	g.drained = nil
-	return epoch, nil
+	return epoch, 0, nil
 }
 
 func (g *mutationGate) reopen(epoch uint64) {
@@ -355,7 +357,8 @@ var errRPCTimeout = errors.New("timed out waiting for Google Messages — the ph
 // finish, including libgm calls that outlived rpcTimeout. libgm can wait forever for a phone that
 // never answers, and nothing can interrupt that wait, so without this limit one stuck call kept the
 // mutation gate closed (every send, reaction, read receipt and media download answered 503) until
-// the sidecar restarted. Giving up reopens the gate and leaves the session untouched. 30s keeps the
+// the sidecar restarted. Giving up reopens the gate, leaves the session untouched, and answers 503;
+// bbd then restarts the sidecar (which ends the stuck call) and tries once more. 30s keeps the
 // answer well inside bbd's 60s control-request timeout.
 const mutationDrainTimeout = 30 * time.Second
 
@@ -630,6 +633,19 @@ func (b *Bridge) mutationDrainDeadline() time.Duration {
 	return mutationDrainTimeout
 }
 
+// warnIfDrainGaveUp logs that Unpair or re-pairing stopped waiting for admitted mutations and how
+// many were still running, so an operator can tell a Google call the phone never answered (one
+// call, ended by bbd restarting the sidecar) from slow media transfers.
+func (b *Bridge) warnIfDrainGaveUp(operation string, stillRunning int) {
+	if stillRunning == 0 {
+		return
+	}
+	b.log.Warn().
+		Str("operation", operation).
+		Int("active_mutations", boundedLogCount(stillRunning)).
+		Msg("Gave up waiting for in-flight Google calls; the session was left unchanged")
+}
+
 // Start resumes a saved session if there is one. It NEVER returns an error for a
 // credential/connectivity problem. It rejects only after permanent Bridge shutdown admission has
 // closed, when this instance can no longer be restarted safely.
@@ -879,8 +895,9 @@ func (b *Bridge) StartPairingContext(ctx context.Context, cookies map[string]str
 		return errMutationAdmissionClosed
 	}
 
-	mutationEpoch, err := b.mutations.closeAndCommit(ctx, b.mutationDrainDeadline())
+	mutationEpoch, stillRunning, err := b.mutations.closeAndCommit(ctx, b.mutationDrainDeadline())
 	if err != nil {
+		b.warnIfDrainGaveUp("pair", stillRunning)
 		return err
 	}
 	defer b.mutations.reopen(mutationEpoch)
@@ -1087,8 +1104,9 @@ func (b *Bridge) UnpairContext(ctx context.Context) error {
 		return errMutationAdmissionClosed
 	}
 
-	mutationEpoch, err := b.mutations.closeAndCommit(ctx, b.mutationDrainDeadline())
+	mutationEpoch, stillRunning, err := b.mutations.closeAndCommit(ctx, b.mutationDrainDeadline())
 	if err != nil {
+		b.warnIfDrainGaveUp("unpair", stillRunning)
 		return err
 	}
 	defer b.mutations.reopen(mutationEpoch)

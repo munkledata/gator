@@ -107,6 +107,8 @@ function setup(
         readCookies?: RcsOperationDeps["readCookies"];
         controlTimeoutMs?: number;
         statusTimeoutMs?: number;
+        /** Runs when the control plane restarts the sidecar, e.g. to make the new process healthy. */
+        onRestart?: () => void;
     } = {}
 ) {
     const available = opts.available ?? true;
@@ -121,6 +123,7 @@ function setup(
     const staged: string[] = [];
     let stagedClears = 0;
     let stagedAllowed = opts.stageAccepted ?? true;
+    let restarts = 0;
     const { logger, lines } = recordingLogger();
 
     const rcs: RcsSidecarHandle = {
@@ -128,6 +131,11 @@ function setup(
         secret: "SEKRET",
         isAvailable: () => available,
         isRunning: () => running,
+        refresh: async () => {
+            restarts += 1;
+            order.push("sidecar:restart");
+            opts.onRestart?.();
+        },
         acceptsRecoveryCookies: () => stagedAllowed,
         admissionGeneration: opts.admissionGeneration ?? (() => 1),
         allowStagedCookies: () => {
@@ -257,6 +265,7 @@ function setup(
         staged,
         stagedAllowed: () => stagedAllowed,
         stagedClears: () => stagedClears,
+        restarts: () => restarts,
         reconciliationInvalidations: () => reconciliationInvalidations,
         phoneEpochGateCloses: () => phoneEpochGateCloses,
         triggerFirefoxRefresh: plane.triggerFirefoxRefresh,
@@ -1546,6 +1555,111 @@ test("rcs-unpair persists cleanup intent but never erases local stores when side
     assert.equal(t.stagedClears(), 0, "failed sidecar unpair must not discard repair cookies");
 });
 
+// ---- a Google call that never returns (lost or wiped phone) ----
+//
+// The sidecar's /unpair and /pair/start first wait for every Google call it already accepted. Such
+// a call can wait forever, so the sidecar gives up after 30 s and answers 503. Only a new sidecar
+// process ends the stuck call, so the control plane restarts the sidecar and tries once more while
+// local writers stay paused. Before this, every attempt failed the same way until a manual restart,
+// and the admin saw an opaque, non-retryable 500.
+
+test("rcs-unpair restarts a sidecar stuck on a Google call and retries once while writers stay paused", async () => {
+    const responders: Record<string, { status?: number; body?: unknown }> = { "/unpair": { status: 503 } };
+    const t = setup({
+        responders,
+        onRestart: () => {
+            responders["/unpair"] = { status: 200, body: { ok: true } };
+        }
+    });
+    const result = await executeOperation(t.by("rcs-unpair"), trustedReq({}), t.ctx, auth);
+
+    assert.equal(result.status, 200);
+    assert.deepEqual(result.data, RCS_UNPAIR_SUCCESS_FIXTURE);
+    assert.equal(t.restarts(), 1);
+    assert.deepEqual(t.order, [
+        "local:quiesce",
+        "cleanup:required",
+        "sidecar:/unpair",
+        "sidecar:restart",
+        "sidecar:/status",
+        "sidecar:/unpair",
+        "cleanup:database",
+        "cleanup:media",
+        "local:resume"
+    ]);
+    assert.ok(t.lines.some(line => line.startsWith("warn") && line.includes("operation=unpair")));
+});
+
+test("rcs-pair-start restarts a sidecar stuck on a Google call and retries once while writers stay paused", async () => {
+    const responders: Record<string, { status?: number; body?: unknown }> = {
+        "/pair/start": { status: 503 },
+        "/pair/status": { body: { state: "awaiting_emoji", emoji: "🍕" } }
+    };
+    const t = setup({
+        responders,
+        onRestart: () => {
+            responders["/pair/start"] = { status: 202, body: {} };
+        }
+    });
+    const cookies = "SID=retried-canary";
+    const result = await executeOperation(t.by("rcs-pair-start"), trustedReq({ cookies }), t.ctx, auth);
+
+    assert.equal(result.status, 200);
+    assert.deepEqual(result.data, { started: true, state: "awaiting_emoji", emoji: "🍕" });
+    assert.equal(t.restarts(), 1);
+    assert.deepEqual(t.order, [
+        "local:quiesce",
+        "sidecar:/pair/start",
+        "sidecar:restart",
+        "sidecar:/status",
+        "sidecar:/pair/start",
+        "sidecar:/pair/status",
+        "local:resume"
+    ]);
+    assert.ok(!t.lines.join("\n").includes("retried-canary"), "cookies leaked into logs");
+});
+
+test("unpair and re-pair answer a retryable 503 when the sidecar is still stuck after one restart", async () => {
+    for (const tc of [
+        { op: "rcs-unpair", path: "/unpair", input: {} },
+        { op: "rcs-pair-start", path: "/pair/start", input: { cookies: "SID=pair" } }
+    ]) {
+        const t = setup({ responders: { [tc.path]: { status: 503 } } });
+        const result = await executeOperation(t.by(tc.op), trustedReq(tc.input), t.ctx, auth);
+
+        assert.equal(result.status, 503, `${tc.op}: a stuck sidecar is a temporary outage, not a server error`);
+        assert.equal(result.error?.type, "rcs_unavailable");
+        assert.equal(result.error?.retryable, true);
+        assert.equal(result.error?.message, RCS_UNAVAILABLE_MESSAGE);
+        assert.equal(t.restarts(), 1, `${tc.op}: restart at most once per request`);
+        assert.equal(t.calls.filter(call => call.url.endsWith(tc.path)).length, 2);
+        assert.deepEqual(t.cleanupCalls, [], `${tc.op}: nothing local is erased when the sidecar did not unpair`);
+        assert.equal(t.order.at(-1), "local:resume");
+    }
+});
+
+test("a restarted sidecar that never answers ends unpair with a retryable 503 instead of waiting forever", async t => {
+    t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
+    const runtime = setup({ responders: { "/unpair": { status: 503 }, "/status": { status: 500 } } });
+    let settled = false;
+    const pending = executeOperation(runtime.by("rcs-unpair"), trustedReq({}), runtime.ctx, auth).finally(() => {
+        settled = true;
+    });
+    for (let step = 0; step < 100 && !settled; step += 1) {
+        await settleTasks();
+        t.mock.timers.tick(250);
+    }
+    const result = await pending;
+
+    assert.equal(result.status, 503);
+    assert.equal(result.error?.retryable, true);
+    assert.equal(runtime.restarts(), 1);
+    assert.ok(runtime.calls.filter(call => call.url.endsWith("/status")).length > 1, "kept asking until the deadline");
+    assert.equal(runtime.calls.filter(call => call.url.endsWith("/unpair")).length, 1, "no retry before it answers");
+    assert.deepEqual(runtime.cleanupCalls, []);
+    assert.equal(runtime.order.at(-1), "local:resume");
+});
+
 test("rcs-unpair leaves the sidecar untouched when cleanup intent is not durably recorded", async () => {
     const privateCanary = "/Users/alice/private/rcs.db Bearer cleanup-intent-secret";
     const t = setup({ cleanupRequirementError: new Error(privateCanary) });
@@ -1687,6 +1801,7 @@ test("a wedged sidecar times out the control-plane call as 503 instead of hangin
             secret: "SEKRET",
             isAvailable: () => true,
             isRunning: () => true,
+            refresh: async () => {},
             onSlowLadder: false,
             lastExitReason: null,
             stageCookies: () => {},

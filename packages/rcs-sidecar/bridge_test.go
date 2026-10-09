@@ -1159,6 +1159,54 @@ func TestAbandonedUnpairRequestStopsWaiting(t *testing.T) {
 	}
 }
 
+// TestSessionChangeRoutesAnswer503WhileALibgmCallIsStuck pins the answer bbd relies on. When a
+// libgm call the phone never answers keeps Unpair or re-pairing from starting, both routes must
+// answer 503 (/pair/start used to answer 409): bbd reacts to exactly that 503 by restarting the
+// sidecar, which ends the stuck call, and trying once more. Giving up is logged with the number of
+// calls still running, so a stuck call can be told apart from slow media transfers.
+func TestSessionChangeRoutesAnswer503WhileALibgmCallIsStuck(t *testing.T) {
+	for _, route := range []struct{ path, body, operation string }{
+		{"/unpair", `{}`, "unpair"},
+		{"/pair/start", `{"cookies":"SID=a; HSID=a; SSID=a; OSID=a; APISID=a; SAPISID=a"}`, "pair"},
+	} {
+		t.Run(route.operation, func(t *testing.T) {
+			b, sessionFile := pairedBridgeWithSessionFile(t)
+			log, sink := captureLogger()
+			b.log = log
+			b.mutationDrainTimeoutOverride = 50 * time.Millisecond
+			b.pairFn = func(context.Context, *libgm.Client, func(string)) error {
+				return errors.New("pairing must not start while a libgm call is stuck")
+			}
+			startStuckLibgmCall(t, b)
+
+			req := httptest.NewRequest(http.MethodPost, route.path, strings.NewReader(route.body))
+			req.Header.Set("Authorization", "Bearer secret")
+			rec := httptest.NewRecorder()
+			handlerDone := make(chan struct{})
+			go func() {
+				defer close(handlerDone)
+				NewServer(b, "secret", zerolog.Nop()).Handler().ServeHTTP(rec, req)
+			}()
+			select {
+			case <-handlerDone:
+			case <-time.After(2 * time.Second):
+				t.Fatalf("%s was still waiting for the stuck libgm call after 2s", route.path)
+			}
+
+			if rec.Code != http.StatusServiceUnavailable {
+				t.Fatalf("%s with a stuck libgm call = %d, want 503; body: %s", route.path, rec.Code, rec.Body.String())
+			}
+			if _, err := os.Stat(sessionFile); err != nil {
+				t.Fatalf("session file is gone after %s gave up: %v", route.path, err)
+			}
+			entry := decodeFirstLogEntry(t, sink)
+			if entry["level"] != "warn" || entry["operation"] != route.operation || entry["active_mutations"] != float64(1) {
+				t.Fatalf("log entry = %v, want a warning for %q with active_mutations 1", entry, route.operation)
+			}
+		})
+	}
+}
+
 func TestRESTIdentityResultsRejectEpochChangeDuringAwait(t *testing.T) {
 	t.Run("conversations", func(t *testing.T) {
 		b := NewBridge(zerolog.Nop(), "")

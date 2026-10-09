@@ -97,6 +97,12 @@ export interface RcsSidecarHandle {
     /** True when this installation can resolve a command that launches the sidecar. */
     isAvailable(): boolean;
     isRunning(): boolean;
+    /**
+     * Restart the child: stop it, then start a fresh one if RCS is still enabled (see
+     * RcsSidecarService.refresh). Unpair and re-pair use this to end a Google call that never
+     * returns, which nothing inside the old process can stop.
+     */
+    refresh(): Promise<void>;
     /** Hold fresh cookies until the child revives (see RcsSidecarService.stageCookies). */
     stageCookies?(cookies: string): boolean | void;
     /** Permit recovery-cookie staging after an explicit pairing request is accepted. */
@@ -431,6 +437,63 @@ async function readSidecarPairStatus(
         // Includes malformed JSON and non-2xx bodies. Never preserve the body-derived message.
         throw new RcsUnavailableError("The RCS bridge did not return a valid pairing status.");
     }
+}
+
+/** How long unpair and re-pair wait for a restarted sidecar to answer before trying once more. */
+const SIDECAR_RESTART_READY_TIMEOUT_MS = 15_000;
+/** Pause between "are you up yet?" probes of a restarted sidecar. */
+const SIDECAR_RESTART_PROBE_INTERVAL_MS = 250;
+
+/**
+ * POST /unpair or /pair/start. Both first wait for every Google call the sidecar already accepted.
+ * When the phone is lost or wiped, such a call can wait forever and nothing inside the sidecar can
+ * stop it, so the sidecar gives up after 30 seconds and answers 503. Only a new process ends that
+ * call: restart the sidecar, wait until it answers, and try once more. The caller keeps local RCS
+ * writers paused throughout. A 503 that outlives the restart becomes the usual retryable
+ * RcsUnavailableError instead of an opaque 500.
+ */
+async function postSessionChange(
+    deps: RcsOperationDeps,
+    path: "/unpair" | "/pair/start",
+    body: unknown
+): Promise<void> {
+    try {
+        await sidecarFetch(deps, "POST", path, body);
+        return;
+    } catch (error) {
+        if (!isSidecarControlHttpStatus(error, 503)) throw error;
+    }
+    deps.logger.warn(
+        `rcs sidecar gave up waiting for a stuck Google call; restarting it and retrying once; operation=${sidecarOperationName(
+            path
+        )}`
+    );
+    await deps.rcs.refresh();
+    await waitForRestartedSidecar(deps);
+    try {
+        await sidecarFetch(deps, "POST", path, body);
+    } catch (error) {
+        if (isSidecarControlHttpStatus(error, 503)) {
+            throw new RcsUnavailableError(RCS_UNAVAILABLE_ERROR.fallbackMessage);
+        }
+        throw error;
+    }
+}
+
+/** Wait until a freshly restarted sidecar answers GET /status, or fail with a retryable 503. */
+async function waitForRestartedSidecar(deps: RcsOperationDeps): Promise<void> {
+    const deadline = Date.now() + SIDECAR_RESTART_READY_TIMEOUT_MS;
+    while (Date.now() < deadline) {
+        ensureUp(deps);
+        try {
+            await sidecarFetch(deps, "GET", "/status", undefined, deps.statusTimeoutMs ?? SIDECAR_STATUS_TIMEOUT_MS);
+            return;
+        } catch {
+            // The new process has not bound its port yet; ask again shortly.
+            await new Promise(resolve => setTimeout(resolve, SIDECAR_RESTART_PROBE_INTERVAL_MS));
+        }
+    }
+    throw new RcsUnavailableError(RCS_UNAVAILABLE_ERROR.fallbackMessage);
 }
 
 interface ExclusiveRunResult<T> {
@@ -1047,7 +1110,7 @@ export function createRcsControlPlane(deps: RcsOperationDeps): RcsControlPlane {
 
                         // CRITICAL: never log `input.cookies` — they are live Google session credentials.
                         deps.logger.info("rcs-pair-start: kicking off Gaia pairing (cookies redacted)");
-                        await sidecarFetch(deps, "POST", "/pair/start", { cookies: input.cookies });
+                        await postSessionChange(deps, "/pair/start", { cookies: input.cookies });
                         deps.rcs.allowStagedCookies();
                         // Return the initial pair state so the UI can render it immediately, then poll.
                         const status = await readSidecarPairStatus(deps);
@@ -1277,7 +1340,7 @@ export function createRcsControlPlane(deps: RcsOperationDeps): RcsControlPlane {
                         }
 
                         deps.logger.info("rcs-unpair: local writers drained; deleting the session and local RCS cache");
-                        await sidecarFetch(deps, "POST", "/unpair", {});
+                        await postSessionChange(deps, "/unpair", {});
                         deps.rcs.clearStagedCookies();
 
                         try {

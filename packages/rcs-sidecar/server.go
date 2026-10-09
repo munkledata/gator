@@ -145,6 +145,12 @@ func (s *Server) handlePairStart(w http.ResponseWriter, r *http.Request) {
 		s.log.Warn().Int("missing_count", boundedLogCount(len(missing))).Msg("Some required cookies missing; pairing may fail")
 	}
 	if err := s.bridge.StartPairingContext(r.Context(), cookies); err != nil {
+		if errors.Is(err, errMutationAdmissionClosed) {
+			// 503, as /unpair answers: usually an earlier Google call is still stuck, and bbd reacts
+			// to this 503 by restarting the sidecar and trying once more.
+			writeBridgeErr(w, err)
+			return
+		}
 		writeErr(w, http.StatusConflict, err.Error())
 		return
 	}
