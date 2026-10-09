@@ -18,7 +18,6 @@ import {
     fsyncOwnerOnlyDirectory,
     readFileDescriptorBufferBounded,
     writeOwnerOnlyFileAtomic,
-    writeOwnerOnlyFileExclusive,
     type OwnerOnlyDirectory
 } from "../core/ownerOnlyFs";
 import {
@@ -69,6 +68,7 @@ export interface PrivateApiArtifactOwnershipOptions {
     readonly role: PrivateApiOwnershipRole;
     /** Reviewed runtime paths. They are intentionally never serialized into the receipt. */
     readonly socketPath: string;
+    /** Only older Gator versions wrote this file; it is now removed only when a receipt proves it. */
     readonly handshakeFilePath: string;
     /** One fresh, operation-local volume snapshot; injectable for focused reboot checks. */
     readonly createVolumeResolver?: () => PrivateApiVolumeResolver;
@@ -375,8 +375,11 @@ function receiptsEqual(left: PrivateApiOwnershipReceipt, right: PrivateApiOwners
 }
 
 /**
- * Owns the two fixed shared artifacts for one role without ever treating a persisted pathname as
+ * Owns the fixed shared socket for one role without ever treating a persisted pathname as
  * authority. Every shared-path delete is admitted by exact receipt metadata and current bytes.
+ * Gator no longer writes a handshake (rendezvous) file: the helper gets the socket path from its
+ * launch environment. A handshake file is touched only when an older Gator's receipt proves that
+ * Gator wrote it; any other file at that path is not Gator's and is left alone.
  */
 export class PrivateApiArtifactOwnership {
     readonly #role: PrivateApiOwnershipRole;
@@ -399,29 +402,27 @@ export class PrivateApiArtifactOwnership {
         this.#receiptFileName = `${this.#role}.json`;
     }
 
-    /** Inspect both generic paths before deleting either. Any conflict preserves both. */
+    /**
+     * Inspect the socket, plus any handshake file an older receipt proves Gator wrote, before
+     * deleting either. Any conflict preserves both.
+     */
     prepareForStart(): void {
         const resolveVolume = this.#createVolumeResolver();
+        // Keep the shared helper folder present and owner-only, as before, so an older receipt's
+        // handshake path can always be inspected.
         ensureOwnerOnlyDirectory(path.dirname(this.#handshakeFilePath));
         const prior = this.#readReceipt();
+        const legacyHandshake = prior?.receipt.handshake ?? null;
         const socket = inspectArtifact(this.#socketPath, "socket", prior?.receipt.socket ?? null, resolveVolume);
-        const handshake = inspectArtifact(
-            this.#handshakeFilePath,
-            "handshake",
-            prior?.receipt.handshake ?? null,
-            resolveVolume
-        );
-        if (socket.state === "mismatch" || handshake.state === "mismatch") {
+        const handshake = legacyHandshake
+            ? inspectArtifact(this.#handshakeFilePath, "handshake", legacyHandshake, resolveVolume)
+            : null;
+        if (socket.state === "mismatch" || handshake?.state === "mismatch") {
             throw new PrivateApiArtifactOwnershipConflictError();
         }
 
-        if (handshake.state === "exact" && prior?.receipt.handshake) {
-            const removed = removeExactArtifact(
-                this.#handshakeFilePath,
-                "handshake",
-                prior.receipt.handshake,
-                resolveVolume
-            );
+        if (handshake?.state === "exact" && legacyHandshake) {
+            const removed = removeExactArtifact(this.#handshakeFilePath, "handshake", legacyHandshake, resolveVolume);
             if (removed.state === "exact") throw new PrivateApiArtifactCleanupError();
         }
         if (socket.state === "exact" && prior) {
@@ -430,7 +431,8 @@ export class PrivateApiArtifactOwnership {
         }
         if (
             inspectArtifact(this.#socketPath, "socket", null, resolveVolume).state !== "absent" ||
-            inspectArtifact(this.#handshakeFilePath, "handshake", null, resolveVolume).state !== "absent"
+            (legacyHandshake !== null &&
+                inspectArtifact(this.#handshakeFilePath, "handshake", null, resolveVolume).state !== "absent")
         ) {
             throw new PrivateApiArtifactOwnershipConflictError();
         }
@@ -454,45 +456,6 @@ export class PrivateApiArtifactOwnership {
         this.#writeReceipt(receipt, null);
     }
 
-    /** Exclusively commit canonical rendezvous bytes, then extend the receipt with its exact hash. */
-    publishHandshake(contents: string): void {
-        const resolveVolume = this.#createVolumeResolver();
-        const socketReceipt = this.#activeReceipt;
-        if (
-            !socketReceipt ||
-            socketReceipt.handshake !== null ||
-            inspectArtifact(this.#socketPath, "socket", socketReceipt.socket, resolveVolume).state !== "exact"
-        ) {
-            throw new Error("private API socket ownership is unavailable");
-        }
-        const encoded = Buffer.from(contents, "utf8");
-        if (encoded.byteLength > MAX_HANDSHAKE_BYTES) {
-            throw new Error("private API handshake is too large");
-        }
-        const directory = ensureOwnerOnlyDirectory(path.dirname(this.#handshakeFilePath));
-        const handshakeVolumeUuid = resolveVolume(directory.path, directory.identity.dev);
-        assertOwnerOnlyDirectory(directory);
-        if (!handshakeVolumeUuid) throw new Error("private API handshake volume identity is unavailable");
-        writeOwnerOnlyFileExclusive(directory, path.basename(this.#handshakeFilePath), encoded);
-        const observed = captureArtifact(this.#handshakeFilePath, "handshake", resolveVolume);
-        if (!observed?.sha256) throw new Error("private API handshake ownership is unavailable");
-        if (observed.volumeUuid !== handshakeVolumeUuid) {
-            throw new Error("private API handshake volume identity changed");
-        }
-        const handshake: PrivateApiHandshakeIdentity = {
-            ...stableIdentity(observed.identity, observed.volumeUuid),
-            sha256: observed.sha256
-        };
-        const fullReceipt: PrivateApiOwnershipReceipt = {
-            ...socketReceipt,
-            handshake
-        };
-        // Retain the exact in-memory authority before the durable extension. If that write fails,
-        // this generation can still remove only the handshake it just created during unwind.
-        this.#activeReceipt = fullReceipt;
-        this.#writeReceipt(fullReceipt, socketReceipt);
-    }
-
     /** True only while the fixed socket path still names this generation's receipted listener. */
     ownsListeningSocket(): boolean {
         const expected = this.#activeReceipt?.socket;
@@ -509,7 +472,8 @@ export class PrivateApiArtifactOwnership {
 
     /**
      * Remove only exact current artifacts. Replacements are preserved. The private receipt is
-     * cleared only after BOTH shared paths are positively absent, including unreceipted paths.
+     * cleared only after the socket path, and any handshake file the receipt proves, is positively
+     * absent.
      */
     removeOwnedArtifacts(): void {
         let expected = this.#activeReceipt;
@@ -520,14 +484,16 @@ export class PrivateApiArtifactOwnership {
             expected ??= diskReceipt?.receipt ?? null;
             if (!expected) return;
 
-            const handshake = expected.handshake;
-            const initialHandshake = inspectArtifact(this.#handshakeFilePath, "handshake", handshake, resolveVolume);
+            const legacyHandshake = expected.handshake;
+            const initialHandshake = legacyHandshake
+                ? inspectArtifact(this.#handshakeFilePath, "handshake", legacyHandshake, resolveVolume)
+                : null;
             const initialSocket = inspectArtifact(this.#socketPath, "socket", expected.socket, resolveVolume);
-            if (initialHandshake.state === "mismatch" || initialSocket.state === "mismatch") {
+            if (initialHandshake?.state === "mismatch" || initialSocket.state === "mismatch") {
                 throw new PrivateApiArtifactCleanupError(new PrivateApiArtifactOwnershipConflictError());
             }
-            if (handshake && initialHandshake.state === "exact") {
-                removeExactArtifact(this.#handshakeFilePath, "handshake", handshake, resolveVolume);
+            if (legacyHandshake && initialHandshake?.state === "exact") {
+                removeExactArtifact(this.#handshakeFilePath, "handshake", legacyHandshake, resolveVolume);
             }
             if (initialSocket.state === "exact") {
                 removeExactArtifact(this.#socketPath, "socket", expected.socket, resolveVolume);
@@ -535,20 +501,18 @@ export class PrivateApiArtifactOwnership {
 
             if (
                 inspectArtifact(this.#socketPath, "socket", expected.socket, resolveVolume).state !== "absent" ||
-                inspectArtifact(this.#handshakeFilePath, "handshake", handshake, resolveVolume).state !== "absent"
+                (legacyHandshake !== null &&
+                    inspectArtifact(this.#handshakeFilePath, "handshake", legacyHandshake, resolveVolume).state !==
+                        "absent")
             ) {
                 throw new PrivateApiArtifactCleanupError();
             }
 
-            // Re-read because the in-memory full receipt can be newer than a failed socket-only
-            // disk publish. Clear whatever exact receipt remains only when BOTH shared paths are
-            // still positively absent; a null handshake receipt cannot excuse an unknown file.
+            // Re-read because the in-memory receipt can be newer than a failed disk publish. Clear
+            // whatever exact receipt remains only while the socket path is still positively absent.
             diskReceipt = this.#readReceipt();
             if (diskReceipt) {
-                if (
-                    inspectArtifact(this.#socketPath, "socket", null, resolveVolume).state !== "absent" ||
-                    inspectArtifact(this.#handshakeFilePath, "handshake", null, resolveVolume).state !== "absent"
-                ) {
+                if (inspectArtifact(this.#socketPath, "socket", null, resolveVolume).state !== "absent") {
                     throw new PrivateApiArtifactCleanupError(new PrivateApiArtifactOwnershipConflictError());
                 }
                 this.#removeExactReceipt(diskReceipt);

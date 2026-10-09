@@ -5,7 +5,8 @@ import net from "node:net";
 import path from "node:path";
 import { test } from "node:test";
 import { HELPER_PROTOCOL_VERSION } from "@bluebubbles/protocol";
-import { createConsoleLogger } from "../src/core/logger";
+import { Supervisor } from "../src/core/lifecycle";
+import { createConsoleLogger, type Logger } from "../src/core/logger";
 import { InMemoryConfigStore } from "../src/data/config-db/ConfigStore";
 import type { HelperLaunchMaterial, HelperProcessRunner } from "../src/host-platform/HelperInjector";
 import {
@@ -29,6 +30,23 @@ async function waitFor(check: () => boolean, message: string): Promise<void> {
         await new Promise(resolve => setTimeout(resolve, 10));
     }
     assert.fail(message);
+}
+
+/** A logger that keeps only warning lines; every other level stays quiet like `silent`. */
+function collectWarnings(): { logger: Logger; warnings: string[] } {
+    const warnings: string[] = [];
+    const logger: Logger = {
+        trace: () => undefined,
+        debug: () => undefined,
+        info: () => undefined,
+        warn: message => {
+            warnings.push(message);
+        },
+        error: () => undefined,
+        fatal: () => undefined,
+        child: () => logger
+    };
+    return { logger, warnings };
 }
 
 test("a verified read-only helper never connects mutation transports", async () => {
@@ -212,17 +230,15 @@ test("a verified read-only helper never connects mutation transports", async () 
                 "bluebubbles-helper",
                 "handshake.json"
             );
-            const rendezvous = JSON.parse(fs.readFileSync(handshakePath, "utf8")) as Record<string, unknown>;
-            assert.deepEqual(rendezvous, { socketPath: path.join(root, "Messages", "bb-pa.sock") });
-            assert.equal(Object.hasOwn(rendezvous, "secret"), false);
+            // The helper learns the socket path from its launch environment, so no file is written.
+            assert.equal(fs.existsSync(handshakePath), false, "no rendezvous file is published");
 
             await runtime.services.injector.start();
             await waitFor(() => capturedLaunch !== undefined, "the read-only helper launch was not scheduled");
             assert.equal(capturedLaunch!.dylibPath, helperPath);
             assert.equal(capturedLaunch!.expectedSha256, helperSha256);
-            assert.equal(capturedLaunch!.socketPath, rendezvous["socketPath"]);
+            assert.equal(capturedLaunch!.socketPath, path.join(root, "Messages", "bb-pa.sock"));
             assert.match(capturedLaunch!.secret, /^[0-9a-f]{48}$/);
-            assert.equal(JSON.stringify(rendezvous).includes(capturedLaunch!.secret), false);
         } finally {
             await runtime.services.injector.stop?.();
             await runtime.services.messagesTransport.stop?.();
@@ -418,9 +434,7 @@ test("the dedicated narrow FaceTime helper cannot lend authority to the broad tr
         await runtime.services.faceTimeNarrowTransport.start();
         assert.equal((await runtime.services.faceTimeNarrowTransport.health?.())?.ok, false);
 
-        const rendezvous = JSON.parse(fs.readFileSync(faceTimeHandshakePath, "utf8")) as Record<string, unknown>;
-        assert.deepEqual(rendezvous, { socketPath: faceTimeSocketPath });
-        assert.equal(Object.hasOwn(rendezvous, "secret"), false);
+        assert.equal(fs.existsSync(faceTimeHandshakePath), false, "no rendezvous file is published");
         const receiptText = fs.readFileSync(faceTimeReceiptPath, "utf8");
         assert.equal((JSON.parse(receiptText) as Record<string, unknown>)["role"], "facetime");
         assert.equal(receiptText.includes(faceTimeSocketPath), false);
@@ -431,9 +445,8 @@ test("the dedicated narrow FaceTime helper cannot lend authority to the broad tr
         assert.equal(capturedBinaryPath, "/System/Applications/FaceTime.app/Contents/MacOS/FaceTime");
         assert.equal(capturedLaunch!.dylibPath, helperPath);
         assert.equal(capturedLaunch!.expectedSha256, helperSha256);
-        assert.equal(capturedLaunch!.socketPath, rendezvous["socketPath"]);
+        assert.equal(capturedLaunch!.socketPath, faceTimeSocketPath);
         assert.match(capturedLaunch!.secret, /^[0-9a-f]{48}$/);
-        assert.equal(JSON.stringify(rendezvous).includes(capturedLaunch!.secret), false);
         assert.equal(receiptText.includes(capturedLaunch!.secret), false);
 
         helperSocket = await new Promise<net.Socket>((resolve, reject) => {
@@ -494,5 +507,123 @@ test("the dedicated narrow FaceTime helper cannot lend authority to the broad tr
         await Promise.resolve(runtime.services.injector.stop?.()).catch(() => undefined);
         await Promise.resolve(runtime.services.faceTimeNarrowTransport.stop?.()).catch(() => undefined);
         fs.rmSync(root, { recursive: true, force: true });
+    }
+});
+
+test("a leftover helper socket Gator cannot prove it created disables only that helper", async t => {
+    const cases = [
+        { helper: "Messages", socketName: "bb-pa.sock", healthName: "imessage-availability-helper" },
+        { helper: "FaceTime", socketName: "bb-pa-ft.sock", healthName: "facetime-narrow-helper" }
+    ] as const;
+    for (const { helper, socketName, healthName } of cases) {
+        await t.test(helper, async () => {
+            const root = fs.mkdtempSync(path.join(fs.realpathSync("/tmp"), "bb-pa-leftover-"));
+            const helperPath = path.join(root, `${helper}Helper.dylib`);
+            fs.writeFileSync(helperPath, `reviewed ${helper} helper bytes`);
+            const verifiedHelper = {
+                path: helperPath,
+                sha256: createHash("sha256").update(fs.readFileSync(helperPath)).digest("hex")
+            };
+            // A live listener at the helper's fixed path that this Gator never created: a crash
+            // leftover, a Time Machine restore, or a socket planted by another process. With no
+            // ownership receipt, Gator must never connect to it, launch a helper at it, or delete it.
+            const leftoverSocketPath = path.join(root, helper, socketName);
+            fs.mkdirSync(path.dirname(leftoverSocketPath), { recursive: true, mode: 0o700 });
+            let leftoverConnections = 0;
+            const leftover = net.createServer(socket => {
+                leftoverConnections++;
+                socket.destroy();
+            });
+            await new Promise<void>((resolve, reject) => {
+                leftover.once("error", reject);
+                leftover.listen(leftoverSocketPath, () => resolve());
+            });
+            fs.chmodSync(leftoverSocketPath, 0o600);
+            const runnerCalls: string[] = [];
+            const runner: HelperProcessRunner = {
+                resolveAppBinary: appName => {
+                    runnerCalls.push(`resolve:${appName}`);
+                    return `/System/Applications/${appName}.app/Contents/MacOS/${appName}`;
+                },
+                killApp: async appName => {
+                    runnerCalls.push(`kill:${appName}`);
+                },
+                hideApp: async appName => {
+                    runnerCalls.push(`hide:${appName}`);
+                },
+                spawnInjected: async () => {
+                    runnerCalls.push("spawn");
+                }
+            };
+            const { logger, warnings } = collectWarnings();
+            const runtime = composePrivateApiRuntime({
+                messagesContainer: path.join(root, "Messages"),
+                faceTimeContainer: path.join(root, "FaceTime"),
+                privateApiOwnershipReceiptRoot: path.join(root, "receipts"),
+                configStore: new InMemoryConfigStore(),
+                attachmentStager: new FakeAttachmentStager(),
+                ...(helper === "Messages"
+                    ? { verifiedMessagesHelper: verifiedHelper }
+                    : { verifiedFaceTimeNarrowHelper: verifiedHelper, enableFaceTimeCallAnswer: true }),
+                helperProcessRunner: runner,
+                logger
+            });
+            // The real backend's supervised order: both helper listeners and the injector start first,
+            // then HTTP and every later service, stood in for here by one service that records its start.
+            let laterServicesStarted = false;
+            const supervisor = new Supervisor(
+                [
+                    runtime.services.messagesTransport,
+                    runtime.services.faceTimeNarrowTransport,
+                    runtime.services.injector,
+                    {
+                        name: "http-and-later-services",
+                        start: () => {
+                            laterServicesStarted = true;
+                        }
+                    }
+                ],
+                silent
+            );
+
+            try {
+                const started = await supervisor.start();
+                if (!started.ok) assert.fail(`a leftover helper file stopped the whole server: ${started.error.name}`);
+                assert.equal(laterServicesStarted, true, "HTTP and every later service still start");
+
+                const health = await supervisor.health();
+                assert.equal(health[healthName]?.ok, false);
+                assert.deepEqual(health[healthName]?.classification, { state: "degraded", requirement: "optional" });
+                assert.match(
+                    health[healthName]?.detail ?? "",
+                    /disabled for this run: leftover helper files have no matching Gator ownership record/
+                );
+                assert.equal(health["private-api-helper-injector"]?.ok, true, "the injector is idle, not broken");
+                if (helper === "Messages") {
+                    assert.deepEqual(runtime.imessageAvailabilityStatus(), {
+                        artifactAvailable: true,
+                        listening: false,
+                        connected: false
+                    });
+                }
+
+                assert.equal(warnings.length, 1, "exactly one log line names the cause");
+                assert.match(
+                    warnings[0]!,
+                    new RegExp(`^${helper} helper disabled for this run: leftover helper files`)
+                );
+                assert.equal(warnings[0]!.includes(socketName), true, "the line names the file to remove");
+                assert.equal(warnings[0]!.includes(root), false, "the line carries no private runtime path");
+
+                await supervisor.stopStrict();
+                assert.deepEqual(runnerCalls, [], `${helper} is never killed or launched toward an unowned socket`);
+                assert.equal(leftoverConnections, 0, "Gator never connects to the leftover socket");
+                assert.equal(fs.lstatSync(leftoverSocketPath).isSocket(), true, "Gator never deletes the leftover");
+            } finally {
+                await supervisor.stop();
+                await new Promise<void>(resolve => leftover.close(() => resolve()));
+                fs.rmSync(root, { recursive: true, force: true });
+            }
+        });
     }
 });

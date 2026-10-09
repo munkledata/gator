@@ -67,17 +67,13 @@ export interface PrivateApiTransportStatus {
     connected: boolean;
 }
 
-export type FramedUdsRendezvousPublication = "socket-and-secret" | "socket-only";
-
 export interface FramedUdsTransportOptions {
     socketPath: string;
-    /** Shared secret the dylib must present in its handshake. */
+    /** Shared secret the dylib must present in its handshake. It is kept only in memory. */
     secret: string;
-    /** Persist both fields by default; select socket-only only for a caller designed for that shape. */
-    rendezvousPublication?: FramedUdsRendezvousPublication;
     /** Exact helper role admitted on this socket. */
     expectedProcess: HelperHandshake["process"];
-    /** Exact role-scoped authority for the shared generic socket + rendezvous paths. */
+    /** Exact role-scoped authority for the shared generic socket path. */
     artifactOwnership: PrivateApiArtifactOwnership;
     logger: Logger;
     defaultTimeoutMs?: number;
@@ -218,7 +214,6 @@ async function settlesWithin(tasks: readonly Promise<void>[], timeoutMs: number)
 export class FramedUdsTransport implements PrivateApiTransport {
     readonly #socketPath: string;
     readonly #secret: string;
-    readonly #rendezvousPublication: FramedUdsRendezvousPublication;
     readonly #expectedProcess: HelperHandshake["process"];
     readonly #artifactOwnership: PrivateApiArtifactOwnership;
     readonly #logger: Logger;
@@ -238,10 +233,6 @@ export class FramedUdsTransport implements PrivateApiTransport {
     constructor(opts: FramedUdsTransportOptions) {
         this.#socketPath = opts.socketPath;
         this.#secret = opts.secret;
-        this.#rendezvousPublication = opts.rendezvousPublication ?? "socket-and-secret";
-        if (this.#rendezvousPublication !== "socket-and-secret" && this.#rendezvousPublication !== "socket-only") {
-            throw new RangeError("private API rendezvous publication must be socket-and-secret or socket-only");
-        }
         if (opts.expectedProcess !== "messages" && opts.expectedProcess !== "facetime") {
             throw new RangeError("private API expected process must be messages or facetime");
         }
@@ -395,8 +386,6 @@ export class FramedUdsTransport implements PrivateApiTransport {
             ownershipPublishAttempted = true;
             this.#artifactOwnership.publishSocketOwnership();
             this.#assertStartActive(command);
-            await this.#writeHandshakeFile();
-            this.#assertStartActive(command);
             this.#acceptingConnections = true;
             this.#logSafely("info", "private-api transport listening");
         } catch (error) {
@@ -495,20 +484,6 @@ export class FramedUdsTransport implements PrivateApiTransport {
             }
         });
         if (server.listening) throw new Error("private-api listener shutdown did not complete");
-    }
-
-    /**
-     * Commit the configured fields into the role's fixed 0600 rendezvous file. The ownership
-     * manager publishes only its metadata and SHA-256; receipt bytes never contain the path or
-     * secret. Failure is fatal so helper injection cannot start without owned rendezvous.
-     */
-    async #writeHandshakeFile(): Promise<void> {
-        const rendezvous =
-            this.#rendezvousPublication === "socket-only"
-                ? { socketPath: this.#socketPath }
-                : { socketPath: this.#socketPath, secret: this.#secret };
-        this.#artifactOwnership.publishHandshake(JSON.stringify(rendezvous));
-        this.#logSafely("info", "private-api handshake file written");
     }
 
     #onConnection(socket: net.Socket): void {

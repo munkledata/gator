@@ -10,10 +10,7 @@ import {
     PrivateApiTransportError,
     type FramedUdsTransportOptions
 } from "../src/private-api/PrivateApiTransport";
-import {
-    PrivateApiArtifactOwnership,
-    PrivateApiArtifactOwnershipConflictError
-} from "../src/private-api/PrivateApiArtifactOwnership";
+import { PrivateApiArtifactOwnership } from "../src/private-api/PrivateApiArtifactOwnership";
 import { encodeFrame, FrameDecoder } from "../src/private-api/framing";
 import { HELPER_PROTOCOL_VERSION, type HelperHandshake } from "@bluebubbles/protocol";
 import { createConsoleLogger, type Logger } from "../src/core/logger";
@@ -90,7 +87,7 @@ function temporaryFixtureDirectory(): Promise<string> {
     return fs.mkdtemp(path.join(canonicalTemporaryRoot, "bt-"));
 }
 
-type ArtifactOwnershipCall = "prepareForStart" | "publishSocketOwnership" | "publishHandshake" | "removeOwnedArtifacts";
+type ArtifactOwnershipCall = "prepareForStart" | "publishSocketOwnership" | "removeOwnedArtifacts";
 
 type TransportFixtureOptions = Omit<FramedUdsTransportOptions, "artifactOwnership" | "expectedProcess"> & {
     expectedProcess?: HelperHandshake["process"];
@@ -116,11 +113,6 @@ class ObservedArtifactOwnership extends PrivateApiArtifactOwnership {
     override publishSocketOwnership(): void {
         this.onCall?.("publishSocketOwnership");
         super.publishSocketOwnership();
-    }
-
-    override publishHandshake(contents: string): void {
-        this.onCall?.("publishHandshake");
-        super.publishHandshake(contents);
     }
 
     override removeOwnedArtifacts(): void {
@@ -236,26 +228,24 @@ test("start is single-flight while starting and ready, then permits a same-insta
         assert.equal(transport.start(), admitted, "a ready transport keeps the same successful lease");
         assert.equal(serverCreations, 1);
         assert.equal(socketChmods, 1);
-        assert.deepEqual(ownershipCalls, ["prepareForStart", "publishSocketOwnership", "publishHandshake"]);
+        assert.deepEqual(ownershipCalls, ["prepareForStart", "publishSocketOwnership"]);
         assert.deepEqual(
             logger.calls.map(call => call.args[0]),
-            ["private-api handshake file written", "private-api transport listening"]
+            ["private-api transport listening"]
+        );
+        await assert.rejects(
+            fs.stat(handshakeFilePath),
+            error => (error as NodeJS.ErrnoException).code === "ENOENT",
+            "no rendezvous file is published"
         );
 
         await transport.stop();
-        for (const target of [socketPath, handshakeFilePath]) {
-            await assert.rejects(
-                fs.stat(target),
-                error => (error as NodeJS.ErrnoException).code === "ENOENT",
-                "receipt-authorized cleanup removes the exact owned artifact"
-            );
-        }
-        assert.deepEqual(ownershipCalls, [
-            "prepareForStart",
-            "publishSocketOwnership",
-            "publishHandshake",
-            "removeOwnedArtifacts"
-        ]);
+        await assert.rejects(
+            fs.stat(socketPath),
+            error => (error as NodeJS.ErrnoException).code === "ENOENT",
+            "receipt-authorized cleanup removes the exact owned socket"
+        );
+        assert.deepEqual(ownershipCalls, ["prepareForStart", "publishSocketOwnership", "removeOwnedArtifacts"]);
         admitted = transport.start();
         assert.equal(transport.start(), admitted, "the restarted physical attempt is also single-flight");
         await admitted;
@@ -264,20 +254,13 @@ test("start is single-flight while starting and ready, then permits a same-insta
         assert.deepEqual(ownershipCalls, [
             "prepareForStart",
             "publishSocketOwnership",
-            "publishHandshake",
             "removeOwnedArtifacts",
             "prepareForStart",
-            "publishSocketOwnership",
-            "publishHandshake"
+            "publishSocketOwnership"
         ]);
         assert.deepEqual(
             logger.calls.map(call => call.args[0]),
-            [
-                "private-api handshake file written",
-                "private-api transport listening",
-                "private-api handshake file written",
-                "private-api transport listening"
-            ]
+            ["private-api transport listening", "private-api transport listening"]
         );
     } finally {
         await admitted?.catch(() => undefined);
@@ -392,7 +375,7 @@ test("stop cancels a start during pre-bind ownership preparation and permits one
         await restarted;
         assert.equal(serverCreations, 1);
         assert.equal((await fs.stat(socketPath)).mode & 0o777, 0o600);
-        assert.equal((await fs.stat(handshakeFilePath)).mode & 0o777, 0o600);
+        await assert.rejects(fs.stat(handshakeFilePath), error => (error as NodeJS.ErrnoException).code === "ENOENT");
     } finally {
         await starting?.catch(() => undefined);
         await stopping?.catch(() => undefined);
@@ -454,7 +437,7 @@ test("a start requested during exact stop cleanup queues once and owns the repla
         await restarted;
         assert.equal(serverCreations, 2, "exactly one replacement server is created");
         assert.equal((await fs.stat(socketPath)).mode & 0o777, 0o600);
-        assert.equal((await fs.stat(handshakeFilePath)).mode & 0o777, 0o600);
+        await assert.rejects(fs.stat(handshakeFilePath), error => (error as NodeJS.ErrnoException).code === "ENOENT");
         await nextTurn();
         assert.equal((await fs.stat(socketPath)).isSocket(), true, "stale cleanup cannot unlink the replacement");
 
@@ -547,7 +530,7 @@ test("post-bind start-stop-start-stop cancels both starts and leaves one clean r
         await finalStart;
         assert.equal(serverCreations, 2, "a fresh explicit generation remains usable");
         assert.equal((await fs.stat(socketPath)).isSocket(), true);
-        assert.equal((await fs.stat(handshakeFilePath)).mode & 0o777, 0o600);
+        await assert.rejects(fs.stat(handshakeFilePath), error => (error as NodeJS.ErrnoException).code === "ENOENT");
         finalClient = await fakeDylib(socketPath, "s", (message, reply) => {
             reply({ transactionId: message["transactionId"], identifier: "fresh-generation-ok" });
         });
@@ -585,11 +568,9 @@ test("transport success logs exclude socket, handshake, request, response, and c
 
     try {
         await transport.start();
-        const handshakeFile = await fs.readFile(handshakeFilePath, "utf8");
-        assert.match(handshakeFile, new RegExp(privateCanary));
-        assert.match(handshakeFile, new RegExp(socketPath.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
+        // The secret is never written to disk: the launcher hands it to the helper directly.
+        await assert.rejects(fs.stat(handshakeFilePath), error => (error as NodeJS.ErrnoException).code === "ENOENT");
         assert.equal((await fs.stat(tempDir)).mode & 0o777, 0o700);
-        assert.equal((await fs.stat(handshakeFilePath)).mode & 0o777, 0o600);
 
         client = await fakeDylib(socketPath, privateCanary, (message, reply) => {
             receivedRequest = message;
@@ -603,11 +584,7 @@ test("transport success logs exclude socket, handshake, request, response, and c
         assert.match(JSON.stringify(receivedRequest), new RegExp(privateCanary));
 
         const logs = assertSafeLogCalls(logger, [privateCanary, socketPath, handshakeFilePath]);
-        assert.deepEqual(logs.split("\n"), [
-            "private-api handshake file written",
-            "private-api transport listening",
-            "private-api helper authenticated"
-        ]);
+        assert.deepEqual(logs.split("\n"), ["private-api transport listening", "private-api helper authenticated"]);
 
         client.destroy();
         await transport.stop();
@@ -619,15 +596,14 @@ test("transport success logs exclude socket, handshake, request, response, and c
     }
 });
 
-test("socket-only rendezvous omits the secret without weakening in-memory handshake auth", async () => {
+test("no rendezvous file is written and in-memory handshake auth still holds", async () => {
     const tempDir = await temporaryFixtureDirectory();
     const socketPath = path.join(tempDir, "private-api.sock");
     const handshakeFilePath = path.join(tempDir, "handshake.json");
-    const secret = "PRIVATE_SOCKET_ONLY_RENDEZVOUS_SECRET";
+    const secret = "PRIVATE_IN_MEMORY_HANDSHAKE_SECRET";
     const transport = createTransportFixture({
         socketPath,
         secret,
-        rendezvousPublication: "socket-only",
         handshakeFilePath,
         logger: silent
     });
@@ -636,7 +612,7 @@ test("socket-only rendezvous omits the secret without weakening in-memory handsh
 
     try {
         await transport.start();
-        assert.deepEqual(JSON.parse(await fs.readFile(handshakeFilePath, "utf8")), { socketPath });
+        await assert.rejects(fs.stat(handshakeFilePath), error => (error as NodeJS.ErrnoException).code === "ENOENT");
 
         rejected = await connectRawClient(socketPath);
         const rejectedClosed = new Promise<void>(resolve => rejected!.once("close", () => resolve()));
@@ -724,8 +700,7 @@ test("transport runtime failure logs omit handshake, framing, socket-error, and 
         await new Promise<void>(resolve => framingClient.once("close", () => resolve()));
 
         const logs = assertSafeLogCalls(logger, [privateCanary, socketPath, handshakeFilePath, tempDir]);
-        assert.equal(logger.calls.length, 5, "every retained failure-family log must be exercised exactly once");
-        assert.match(logs, /^private-api handshake file written/m);
+        assert.equal(logger.calls.length, 4, "every retained failure-family log must be exercised exactly once");
         assert.match(logs, /^private-api transport listening/m);
         assert.match(logs, /private-api helper handshake rejected/);
         assert.match(logs, /private-api client socket error; code=ECONNRESET/);
@@ -743,7 +718,7 @@ test("transport runtime failure logs omit handshake, framing, socket-error, and 
     }
 });
 
-test("transport rejects a planted handshake-file symlink without overwriting its target", async () => {
+test("a planted handshake-file symlink is never followed, written, or removed", async () => {
     const tempDir = await temporaryFixtureDirectory();
     const outside = path.join(tempDir, "outside-canary.json");
     const handshakeFilePath = path.join(tempDir, "handshake.json");
@@ -759,11 +734,14 @@ test("transport rejects a planted handshake-file symlink without overwriting its
         await fs.writeFile(outside, "DO-NOT-OVERWRITE");
         await fs.symlink(outside, handshakeFilePath);
 
-        await assert.rejects(transport.start(), error => error instanceof PrivateApiArtifactOwnershipConflictError);
+        // Gator no longer writes this file, and no receipt proves the link is Gator's, so the
+        // transport starts normally and leaves both the link and its target untouched.
+        await transport.start();
+        await transport.stop();
 
         assert.equal(await fs.readFile(outside, "utf8"), "DO-NOT-OVERWRITE");
         assert.equal((await fs.lstat(handshakeFilePath)).isSymbolicLink(), true);
-        assert.deepEqual(logger.calls, [], "ownership preflight fails before the transport can log success");
+        assertSafeLogCalls(logger, ["PRIVATE_HANDSHAKE_SECRET_CANARY", socketPath, handshakeFilePath]);
     } finally {
         await transport.stop().catch(() => undefined);
         await fs.rm(tempDir, { recursive: true, force: true });
@@ -900,11 +878,7 @@ test("malformed helper replies fail closed and release pending capacity", async 
         assert.deepEqual(availability.extra, { available: true });
 
         const logs = assertSafeLogCalls(logger, [privateCanary, socketPath]);
-        assert.deepEqual(logs.split("\n"), [
-            "private-api handshake file written",
-            "private-api transport listening",
-            "private-api helper authenticated"
-        ]);
+        assert.deepEqual(logs.split("\n"), ["private-api transport listening", "private-api helper authenticated"]);
     } finally {
         client?.destroy();
         await transport.stop().catch(() => undefined);
@@ -967,7 +941,6 @@ test("classifies pushed-event envelopes before invoking handlers", async () => {
 
         const retainedLogs = logger.calls.map(call => String(call.args[0]));
         assert.deepEqual(retainedLogs, [
-            "private-api handshake file written",
             "private-api transport listening",
             "private-api helper authenticated",
             ...Array.from({ length: 6 }, () => "private-api event envelope rejected")
@@ -1118,7 +1091,6 @@ test("accepts only the exact numeric helper protocol version", async () => {
         assert.deepEqual(
             logger.calls.map(call => String(call.args[0])),
             [
-                "private-api handshake file written",
                 "private-api transport listening",
                 "private-api helper authenticated",
                 ...Array.from({ length: 7 }, () => "private-api helper handshake rejected")
@@ -1760,7 +1732,6 @@ test("pushed-event handler failures are observed without disconnecting the helpe
 
         const logs = assertSafeLogCalls(logger, [privateCanary, socketPath]);
         assert.deepEqual(logs.split("\n"), [
-            "private-api handshake file written",
             "private-api transport listening",
             "private-api helper authenticated",
             "private-api event handler failed",
@@ -1964,11 +1935,7 @@ test("pending admission rejects overflow before dispatch and recovers after ackn
         assert.deepEqual(receivedActions, ["hold-capacity", "after-capacity"]);
 
         const logs = assertSafeLogCalls(logger, [privateCanary, socketPath]);
-        assert.deepEqual(logs.split("\n"), [
-            "private-api handshake file written",
-            "private-api transport listening",
-            "private-api helper authenticated"
-        ]);
+        assert.deepEqual(logs.split("\n"), ["private-api transport listening", "private-api helper authenticated"]);
     } finally {
         client?.destroy();
         await transport.stop().catch(() => undefined);

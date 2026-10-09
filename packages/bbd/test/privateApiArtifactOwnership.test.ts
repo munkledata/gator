@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import net from "node:net";
 import os from "node:os";
@@ -7,6 +8,7 @@ import { test, type TestContext } from "node:test";
 import {
     serializePrivateApiOwnershipReceipt,
     type PrivateApiArtifactIdentity,
+    type PrivateApiHandshakeIdentity,
     type PrivateApiOwnershipReceipt
 } from "@bluebubbles/admin-contract";
 import {
@@ -20,7 +22,30 @@ const VOLUME_A = "7a502e5d-d39b-42e1-9717-123456789abc";
 const VOLUME_B = "7a502e5d-d39b-42e1-9717-123456789abd";
 const HANDSHAKE = '{"secret":"a"}\n';
 
-async function createFixture(t: TestContext, publication: "none" | "socket" | "full" = "full") {
+/**
+ * Recreate what an older Gator left behind: it also wrote a handshake file and extended the
+ * receipt with that file's exact identity and SHA-256. Gator no longer writes the file, but it
+ * must still remove a copy that such a receipt proves it created.
+ */
+function writeLegacyHandshake(handshakeFilePath: string, receiptPath: string): void {
+    fs.writeFileSync(handshakeFilePath, HANDSHAKE, { mode: 0o600, flag: "wx" });
+    const stats = fs.lstatSync(handshakeFilePath, { bigint: true });
+    const handshake: PrivateApiHandshakeIdentity = {
+        dev: stats.dev.toString(10),
+        volumeUuid: VOLUME_A,
+        ino: stats.ino.toString(10),
+        uid: stats.uid.toString(10),
+        mode: stats.mode.toString(10),
+        nlink: stats.nlink.toString(10),
+        size: stats.size.toString(10),
+        birthtimeNs: stats.birthtimeNs.toString(10),
+        sha256: createHash("sha256").update(HANDSHAKE).digest("hex")
+    };
+    const receipt = JSON.parse(fs.readFileSync(receiptPath, "utf8")) as PrivateApiOwnershipReceipt;
+    fs.writeFileSync(receiptPath, serializePrivateApiOwnershipReceipt({ ...receipt, handshake }));
+}
+
+async function createFixture(t: TestContext, publication: "none" | "socket" | "legacy" = "legacy") {
     // Use a short canonical path: macOS Unix-domain sockets have a small pathname limit.
     const root = fs.mkdtempSync(path.join(fs.realpathSync.native(os.tmpdir()), "bo-"));
     fs.chmodSync(root, 0o700);
@@ -43,7 +68,6 @@ async function createFixture(t: TestContext, publication: "none" | "socket" | "f
     fs.chmodSync(socketPath, 0o600);
 
     let volumeUuid: string | undefined = VOLUME_A;
-    let unavailableParent: string | undefined;
     let resolverScopes = 0;
     const options: PrivateApiArtifactOwnershipOptions = {
         receiptRoot: path.dirname(receiptPath),
@@ -54,13 +78,13 @@ async function createFixture(t: TestContext, publication: "none" | "socket" | "f
             resolverScopes++;
             return (parentPath, currentDev) => {
                 assert.equal(fs.lstatSync(parentPath, { bigint: true }).dev, currentDev);
-                return parentPath === unavailableParent ? undefined : volumeUuid;
+                return volumeUuid;
             };
         }
     };
     const ownership = new PrivateApiArtifactOwnership(options);
     if (publication !== "none") ownership.publishSocketOwnership();
-    if (publication === "full") ownership.publishHandshake(HANDSHAKE);
+    if (publication === "legacy") writeLegacyHandshake(handshakeFilePath, receiptPath);
 
     return {
         root,
@@ -71,7 +95,6 @@ async function createFixture(t: TestContext, publication: "none" | "socket" | "f
         options,
         freshOwnership: () => new PrivateApiArtifactOwnership(options),
         setVolume: (uuid: string | undefined) => { volumeUuid = uuid; },
-        setUnavailableParent: (parentPath: string) => { unavailableParent = parentPath; },
         resolverScopes: () => resolverScopes,
         readReceipt: () => JSON.parse(fs.readFileSync(receiptPath, "utf8")) as PrivateApiOwnershipReceipt,
         writeReceipt: (receipt: PrivateApiOwnershipReceipt) => {
@@ -162,13 +185,6 @@ test("unavailable volume identity fails closed for cleanup and new ownership pub
     assert.throws(() => unpublished.ownership.publishSocketOwnership(), /volume identity is unavailable/u);
     assert.equal(fs.existsSync(unpublished.receiptPath), false);
     assert.equal(fs.existsSync(unpublished.handshakeFilePath), false);
-
-    const socketOnly = await createFixture(t, "socket");
-    const socketReceiptBytes = fs.readFileSync(socketOnly.receiptPath, "utf8");
-    socketOnly.setUnavailableParent(path.dirname(socketOnly.handshakeFilePath));
-    assert.throws(() => socketOnly.ownership.publishHandshake(HANDSHAKE), /volume identity is unavailable/u);
-    assert.equal(fs.existsSync(socketOnly.handshakeFilePath), false, "volume preflight occurs before writing");
-    assert.equal(fs.readFileSync(socketOnly.receiptPath, "utf8"), socketReceiptBytes);
 });
 
 test("a replacement socket fails the live identity check without a volume probe", async t => {
@@ -228,12 +244,18 @@ test("legacy v1 ownership requires the same device number even when a UUID is av
     }
 });
 
-test("a socket-only receipt cannot be cleared while an unreceipted handshake exists", async t => {
-    const fixture = await createFixture(t, "socket");
-    const receiptBytes = fs.readFileSync(fixture.receiptPath, "utf8");
-    fs.writeFileSync(fixture.handshakeFilePath, HANDSHAKE, { mode: 0o600 });
-    assert.throws(() => fixture.ownership.removeOwnedArtifacts(), PrivateApiArtifactCleanupError);
-    assert.equal(fs.readFileSync(fixture.receiptPath, "utf8"), receiptBytes);
-    assert.equal(fs.lstatSync(fixture.socketPath).isSocket(), true);
-    assert.equal(fs.readFileSync(fixture.handshakeFilePath, "utf8"), HANDSHAKE);
+test("a handshake file without a receipt no longer blocks start or cleanup, and is never deleted", async t => {
+    // For example, an older Gator crashed after writing the file but before recording it. Gator
+    // no longer writes or reads this file, so a copy it cannot prove it created is simply left alone.
+    for (const step of ["next start", "shutdown cleanup"] as const) {
+        await t.test(step, async child => {
+            const fixture = await createFixture(child, "socket");
+            fs.writeFileSync(fixture.handshakeFilePath, HANDSHAKE, { mode: 0o600 });
+            if (step === "next start") fixture.freshOwnership().prepareForStart();
+            else fixture.ownership.removeOwnedArtifacts();
+            assert.equal(fs.existsSync(fixture.socketPath), false, "the receipted socket is still removed");
+            assert.equal(fs.existsSync(fixture.receiptPath), false, "the receipt is cleared");
+            assert.equal(fs.readFileSync(fixture.handshakeFilePath, "utf8"), HANDSHAKE, "the unproven file is kept");
+        });
+    }
 });

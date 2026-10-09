@@ -3,6 +3,7 @@ import { randomBytes } from "node:crypto";
 import type { HelperReinjectionCoordinator } from "../api/operations/adminOperations";
 import type { Logger } from "../core/logger";
 import type { HealthStatus, Service } from "../core/lifecycle";
+import { formatSafeErrorMetadata } from "../core/safeError";
 import type { ConfigStore } from "../data/config-db/ConfigStore";
 import { HelperInjector, MacHelperProcessRunner, type HelperProcessRunner } from "../host-platform/HelperInjector";
 import { AppleScriptFallback, type AppleScriptRunner } from "../messaging/appleScriptFallback";
@@ -16,7 +17,7 @@ import {
     type TransportRequest,
     type TransportResponse
 } from "./PrivateApiTransport";
-import { PrivateApiArtifactOwnership } from "./PrivateApiArtifactOwnership";
+import { PrivateApiArtifactOwnership, PrivateApiArtifactOwnershipConflictError } from "./PrivateApiArtifactOwnership";
 import { HelperIMessageAvailabilityReader, type IMessageAvailabilityReader } from "./IMessageAvailabilityReader";
 import { HelperIMessageNewChatCreator } from "./IMessageNewChatCreator";
 import { HelperIMessageAttachmentUploader } from "./IMessageAttachmentUploader";
@@ -245,12 +246,22 @@ class DisabledPrivateApiTransport implements PrivateApiTransport {
     }
 }
 
-function classifyAvailabilityTransportHealth(status: IMessageAvailabilityRuntimeStatus): HealthStatus {
+function classifyAvailabilityTransportHealth(
+    status: IMessageAvailabilityRuntimeStatus,
+    disabledReason: string | undefined
+): HealthStatus {
     if (!status.artifactAvailable) {
         return {
             ok: true,
             detail: "Read-only iMessage availability helper is not available in this deployment",
             classification: { state: "healthy", requirement: "optional" }
+        };
+    }
+    if (disabledReason !== undefined) {
+        return {
+            ok: false,
+            detail: `Read-only iMessage availability helper is disabled for this run: ${disabledReason}`,
+            classification: { state: "degraded", requirement: "optional" }
         };
     }
     if (!status.listening) {
@@ -308,13 +319,21 @@ function classifyInjectorHealth(options: {
 
 function classifyFaceTimeNarrowTransportHealth(
     artifactAvailable: boolean,
-    transport: { listening: boolean; connected: boolean }
+    transport: { listening: boolean; connected: boolean },
+    disabledReason: string | undefined
 ): HealthStatus {
     if (!artifactAvailable) {
         return {
             ok: true,
             detail: "Dedicated narrow FaceTime helper is unavailable in this deployment",
             classification: { state: "healthy", requirement: "optional" }
+        };
+    }
+    if (disabledReason !== undefined) {
+        return {
+            ok: false,
+            detail: `Dedicated narrow FaceTime helper is disabled for this run: ${disabledReason}`,
+            classification: { state: "degraded", requirement: "optional" }
         };
     }
     if (!transport.listening) {
@@ -338,6 +357,50 @@ function classifyFaceTimeNarrowTransportHealth(
     };
 }
 
+const LEFTOVER_HELPER_FILES_REASON = "leftover helper files have no matching Gator ownership record";
+const HELPER_LISTENER_FAILED_REASON = "the helper listener could not be started";
+/** Fixed manual recovery for the startup log line; never a runtime-derived path. */
+const LEFTOVER_HELPER_FILES_RECOVERY = {
+    Messages:
+        "quit Gator, delete bb-pa.sock (and Library/Application Support/bluebubbles-helper/handshake.json, " +
+        "if present) inside ~/Library/Containers/com.apple.MobileSMS/Data, then reopen Gator",
+    FaceTime:
+        "quit Gator, delete bb-pa-ft.sock (and Library/Application Support/bluebubbles-helper/handshake-ft.json, " +
+        "if present) inside ~/Library/Containers/com.apple.FaceTime/Data, then reopen Gator"
+} as const;
+
+/**
+ * Start one optional helper listener without letting its failure stop the whole server. On failure
+ * only this helper is disabled for this run: its injector target launches only while this listener
+ * is up, one log line names the cause, and the returned fixed reason is reported in health.
+ */
+async function startOptionalHelperListener(
+    helper: "Messages" | "FaceTime",
+    transport: FramedUdsTransport,
+    logger: Logger
+): Promise<string | undefined> {
+    try {
+        await transport.start();
+        return undefined;
+    } catch (error) {
+        const leftoverFiles = error instanceof PrivateApiArtifactOwnershipConflictError;
+        const reason = leftoverFiles ? LEFTOVER_HELPER_FILES_REASON : HELPER_LISTENER_FAILED_REASON;
+        try {
+            logger.warn(
+                leftoverFiles
+                    ? `${helper} helper disabled for this run: ${reason}, so Gator will not use or delete them; ` +
+                          "other services keep running. To restore it (only if no other BlueBubbles server is " +
+                          `running): ${LEFTOVER_HELPER_FILES_RECOVERY[helper]}`
+                    : `${helper} helper disabled for this run: ${reason}; other services keep running. ` +
+                          `Restart Gator to try again; ${formatSafeErrorMetadata(error)}`
+            );
+        } catch {
+            // Diagnostics are best-effort and must never turn a disabled helper into a failed start.
+        }
+        return reason;
+    }
+}
+
 /** Own the helper transports, injection control, send fallback, and their lifecycle adapters. */
 export function composePrivateApiRuntime(options: PrivateApiRuntimeCompositionOptions): PrivateApiRuntimeComposition {
     const messagesSocketPath = path.join(options.messagesContainer, "bb-pa.sock");
@@ -353,7 +416,6 @@ export function composePrivateApiRuntime(options: PrivateApiRuntimeCompositionOp
         socketPath: messagesSocketPath,
         secret: availabilitySecret,
         expectedProcess: "messages",
-        rendezvousPublication: "socket-only",
         artifactOwnership: new PrivateApiArtifactOwnership({
             receiptRoot: options.privateApiOwnershipReceiptRoot,
             role: "messages",
@@ -370,7 +432,6 @@ export function composePrivateApiRuntime(options: PrivateApiRuntimeCompositionOp
         socketPath: faceTimeNarrowSocketPath,
         secret: faceTimeNarrowSecret,
         expectedProcess: "facetime",
-        rendezvousPublication: "socket-only",
         artifactOwnership: new PrivateApiArtifactOwnership({
             receiptRoot: options.privateApiOwnershipReceiptRoot,
             role: "facetime",
@@ -416,8 +477,10 @@ export function composePrivateApiRuntime(options: PrivateApiRuntimeCompositionOp
                           secret: availabilitySecret,
                           socketPath: messagesSocketPath,
                           // This narrowly admitted read-only capability is automatic. The retired broad
-                          // enablePrivateApi preference continues to authorize nothing.
-                          isEnabled: () => true
+                          // enablePrivateApi preference continues to authorize nothing. Launch only while
+                          // Gator's own listener owns socketPath, so the helper never presents its secret
+                          // to a leftover or planted socket.
+                          isEnabled: () => availabilityTransport.status().listening
                       }
                   ]
                 : []),
@@ -429,7 +492,8 @@ export function composePrivateApiRuntime(options: PrivateApiRuntimeCompositionOp
                           expectedSha256: verifiedFaceTimeCandidate.sha256,
                           secret: faceTimeNarrowSecret,
                           socketPath: faceTimeNarrowSocketPath,
-                          isEnabled: () => true
+                          // Same rule: launch only while Gator's own listener owns socketPath.
+                          isEnabled: () => faceTimeNarrowTransport.status().listening
                       }
                   ]
                 : [])
@@ -546,6 +610,9 @@ export function composePrivateApiRuntime(options: PrivateApiRuntimeCompositionOp
             connected: artifactAvailable && transport.connected
         };
     };
+    // Set when a helper listener could not start; only that helper stays disabled for this run.
+    let messagesHelperDisabledReason: string | undefined;
+    let faceTimeHelperDisabledReason: string | undefined;
 
     // The legacy broad reinject control remains closed. Lifecycle startup alone owns narrowly
     // admitted fixed-command helpers; no public/admin command can widen or inject them.
@@ -640,18 +707,34 @@ export function composePrivateApiRuntime(options: PrivateApiRuntimeCompositionOp
         services: {
             messagesTransport: {
                 name: "imessage-availability-helper",
-                start: () => (artifactAvailable ? availabilityTransport.start() : Promise.resolve()),
+                start: async () => {
+                    if (!artifactAvailable) return;
+                    messagesHelperDisabledReason = await startOptionalHelperListener(
+                        "Messages",
+                        availabilityTransport,
+                        options.logger
+                    );
+                },
                 stop: () => availabilityTransport.stop(),
-                health: () => classifyAvailabilityTransportHealth(imessageAvailabilityStatus())
+                health: () =>
+                    classifyAvailabilityTransportHealth(imessageAvailabilityStatus(), messagesHelperDisabledReason)
             },
             faceTimeNarrowTransport: {
                 name: "facetime-narrow-helper",
-                start: () => (faceTimeNarrowArtifactAvailable ? faceTimeNarrowTransport.start() : Promise.resolve()),
+                start: async () => {
+                    if (!faceTimeNarrowArtifactAvailable) return;
+                    faceTimeHelperDisabledReason = await startOptionalHelperListener(
+                        "FaceTime",
+                        faceTimeNarrowTransport,
+                        options.logger
+                    );
+                },
                 stop: () => faceTimeNarrowTransport.stop(),
                 health: () =>
                     classifyFaceTimeNarrowTransportHealth(
                         faceTimeNarrowArtifactAvailable,
-                        faceTimeNarrowTransport.status()
+                        faceTimeNarrowTransport.status(),
+                        faceTimeHelperDisabledReason
                     )
             },
             injector: {
@@ -661,8 +744,11 @@ export function composePrivateApiRuntime(options: PrivateApiRuntimeCompositionOp
                 health: () => {
                     const status = injector.status();
                     return classifyInjectorHealth({
-                        messagesArtifactAvailable: artifactAvailable,
-                        faceTimeArtifactAvailable: faceTimeNarrowArtifactAvailable,
+                        // A helper disabled for this run is deliberately never launched, so it is not
+                        // counted as an admitted injection awaiting supervision.
+                        messagesArtifactAvailable: artifactAvailable && messagesHelperDisabledReason === undefined,
+                        faceTimeArtifactAvailable:
+                            faceTimeNarrowArtifactAvailable && faceTimeHelperDisabledReason === undefined,
                         messagesLoopOwned: status.messagesLoopOwned,
                         faceTimeLoopOwned: status.faceTimeLoopOwned,
                         stopTimedOut: status.stopTimedOut
