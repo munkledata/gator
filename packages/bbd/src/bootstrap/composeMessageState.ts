@@ -28,7 +28,17 @@ export function composeMessageState(options: {
         }
     };
     // Establish restart/restore authority before routes or polling can issue a checkpoint.
-    if (reader.available && !source.unavailable) store.bindProvider(sourceIdentity());
+    if (reader.available && !source.unavailable) {
+        try {
+            store.bindProvider(sourceIdentity());
+        } catch {
+            // A failure here (an unreadable, linked or oversized witness, a damaged authority row,
+            // a failed witness save, or chat.db replaced during startup) leaves only message sync
+            // unavailable. The store accepts no authority, so message-state routes already answer
+            // 503 message_state_unavailable and available() is false. The read path binds again on
+            // every poll and logs the first failure.
+        }
+    }
     const coordinator = new MessageStateCoordinator(reader, store, sourceIdentity, { onCommitted: options.onCommitted });
     const authority = () => {
         sourceIdentity();

@@ -234,12 +234,19 @@ export class IMessageListener {
         let nextCursor = cursor;
         let deletedCount = 0;
         if (this.#observeMessageState) {
+            // Message sync is retried on every poll, so log only when it stops and when it comes back.
             try {
                 this.#observeMessageState();
+                if (this.#messageStateReadFailed) this.#logger.info("message sync recovered");
                 this.#messageStateReadFailed = false;
             } catch (error) {
+                if (!this.#messageStateReadFailed) {
+                    this.#logger.warn(
+                        "message sync is unavailable; messages are still delivered; retrying on every poll " +
+                            `(a failed sync save needs a Gator restart); ${formatSafeErrorMetadata(error)}`
+                    );
+                }
                 this.#messageStateReadFailed = true;
-                this.#logger.error(`message state observation failed; outcome=retry; ${formatSafeErrorMetadata(error)}`);
             }
         }
         if (this.#deletedReader) {

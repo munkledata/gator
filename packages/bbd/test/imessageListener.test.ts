@@ -364,6 +364,45 @@ test("a restart resumes from the persisted cursor (no re-emit)", async () => {
     assert.equal(second.news.length, 0);
 });
 
+test("message sync failures are logged once when they start and once when they stop", async () => {
+    const db = seed();
+    const { logger, calls } = recordingLogger();
+    let attempts = 0;
+    const listener = new IMessageListener(
+        new MessageReader(db, introspectTable(db, "message")),
+        new FakeCursorStore(),
+        new EventBus<DomainEvents>(),
+        logger,
+        undefined,
+        undefined,
+        {
+            observeMessageState: () => {
+                attempts++;
+                if (attempts <= 2) throw Object.assign(new Error("PRIVATE_SYNC_CANARY /Users/someone"), { status: 503 });
+            }
+        }
+    );
+    try {
+        await listener.init();
+        await listener.poll();
+        await listener.poll();
+        await listener.poll();
+        assert.equal(attempts, 3);
+        assert.deepEqual(
+            calls.filter(call => call.level !== "debug").map(call => `${call.level}:${String(call.args[0])}`),
+            [
+                "warn:message sync is unavailable; messages are still delivered; retrying on every poll " +
+                    "(a failed sync save needs a Gator restart); status=503",
+                "info:message sync recovered"
+            ]
+        );
+        assert.ok(calls.every(call => call.args.length === 1 && typeof call.args[0] === "string"));
+        assert.ok(!JSON.stringify(calls).includes("PRIVATE_SYNC_CANARY"), "the error message is never logged");
+    } finally {
+        db.close();
+    }
+});
+
 // ── Apple "Send Later" scheduled messages (schema-gaps P2) ──────────────────────────────────────
 
 /**
