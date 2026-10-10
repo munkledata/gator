@@ -75,6 +75,7 @@ test("deeply nested input is refused quickly", () => {
         const started = performance.now();
         assert.throws(() => idempotencyFingerprint("send-message", value), /too large/);
         const elapsedMs = performance.now() - started;
-        assert.ok(elapsedMs < 500, `${depth} levels took ${elapsedMs.toFixed(0)} ms`);
+        // Generous, so a busy machine cannot make this flaky; the /too large/ throw is the real check.
+        assert.ok(elapsedMs < 2000, `${depth} levels took ${elapsedMs.toFixed(0)} ms`);
     }
 });

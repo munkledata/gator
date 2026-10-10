@@ -968,8 +968,13 @@ test("the helper allowlist matches the narrow senders", async () => {
     assert.deepEqual(sorted(await actionsSentBy("IMessage")), sorted(HELPER_ACTIONS_BY_ROLE.messages));
     assert.deepEqual(sorted(await actionsSentBy("FaceTime")), sorted(HELPER_ACTIONS_BY_ROLE.facetime));
 
-    const runtimeSource = await fs.readFile(new URL("composePrivateApiRuntime.ts", senderDirectory), "utf8");
-    assert.equal(runtimeSource.includes("isActionAllowed"), false, "production must keep the fixed list");
+    // No production file may switch the allowlist off; only PrivateApiTransport.ts names the option.
+    const sourceDirectory = new URL("../src/", import.meta.url);
+    for (const file of await fs.readdir(sourceDirectory, { recursive: true })) {
+        if (!file.endsWith(".ts") || file === path.join("private-api", "PrivateApiTransport.ts")) continue;
+        const source = await fs.readFile(new URL(file, sourceDirectory), "utf8");
+        assert.equal(source.includes("isActionAllowed"), false, `${file} must not change the helper allowlist`);
+    }
 });
 
 test("surfaces top-level reply siblings via `extra` (helper replies like { transactionId, available })", async () => {
